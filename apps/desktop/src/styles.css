@@ -2514,7 +2514,7 @@ p {
 .browser-pane, .resizer-left, .editor-pane, .resizer-right, .ai-pane { grid-row: 1; }
 .partner-panel {
   display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  grid-template-rows: auto minmax(0, 1fr) auto;
   min-height: 0;
   height: calc(100vh - 154px);
   /* Inset so focus rings and borders of children are not clipped by overflow. */
@@ -2522,13 +2522,17 @@ p {
   box-sizing: border-box;
   overflow: hidden;
 }
-.partner-view-tabs { display: flex; gap: 4px; }
-.partner-view-tabs { border-bottom: 1px solid var(--line); padding: 4px 0 8px; }
-.partner-view-tabs button { border: 0; border-radius: 6px; padding: 6px 9px; color: var(--text-secondary); background: transparent; }
-.partner-view-tabs button.active { color: var(--text-primary); background: var(--surface-3); box-shadow: inset 0 0 0 1px var(--line); }
-.partner-tab-count { display: inline-grid; min-width: 17px; height: 17px; margin-left: 6px; place-items: center; border-radius: 999px; color: var(--text-primary); background: var(--surface-3); font-size: 9px; }
-.partner-proposals-heading { margin-top: 10px; }
-.partner-panel > .proposal-list { min-height: 0; overflow-y: auto; scrollbar-gutter: stable; padding: 2px 2px 12px; }
+.partner-content-scroll { display: flex; flex-direction: column; min-height: 0; gap: 8px; overflow-y: auto; scrollbar-gutter: stable; padding: 4px 2px 8px; }
+.partner-inline-section { flex: 0 0 auto; min-width: 0; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-1); }
+.partner-inline-section > summary { position: sticky; top: 0; z-index: 1; padding: 9px 10px; color: var(--text-primary); background: var(--surface-2); border-radius: 8px; cursor: pointer; font-size: 11px; font-weight: 650; }
+.partner-inline-section[open] > summary { border-bottom: 1px solid var(--line); border-radius: 8px 8px 0 0; }
+.partner-inline-section:not([open]) > :not(summary) { display: none; }
+.production-skill-details:not([open]) > :not(summary) { display: none; }
+.production-skill-details > summary { cursor: pointer; }
+.production-skill-details > summary h4 { margin: 0; }
+.partner-inline-section > .proposal-list, .partner-inline-section > .inactive-drafts { min-height: 0; overflow: visible; scrollbar-gutter: stable; padding: 8px; }
+.partner-inline-section .proposal-card { margin-bottom: 8px; }
+.partner-inline-section .production-panel { border: 0; background: transparent; }
 .proposal-card .card-actions { position: sticky; bottom: 0; z-index: 3; margin: 8px -8px -8px; border-top: 1px solid var(--line); padding: 8px; background: color-mix(in srgb, var(--surface-2) 94%, transparent); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }
 .ai-route-details { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 6px; color: var(--text-secondary); font-size: 10px; }
 .ai-route-details summary { cursor: pointer; }
@@ -2582,6 +2586,8 @@ p {
 .ai-send-button:disabled { color: var(--text-secondary); background: var(--surface-3); box-shadow: none; opacity: .62; }
 .partner-panel .ai-chat-composer,
 .partner-panel .chat-messages-list { background: var(--surface-1); }
+.partner-panel .chat-messages-list { flex: 0 0 auto; min-height: 0; overflow: visible; border-bottom: 0; border-radius: 10px; margin: 0; }
+.partner-panel .ai-chat-composer { flex: 0 0 auto; z-index: 4; border-top: 1px solid var(--line); border-radius: 10px; margin: 0 0 4px; box-shadow: 0 -8px 16px color-mix(in srgb, var(--surface-1) 84%, transparent); }
 .ai-chat-composer textarea:focus { border-color: var(--draft-accent); box-shadow: 0 0 0 2px var(--shadow-color); }
 .partner-settings-button, .ai-wait-cancel, .ai-retry-button { width: 28px; height: 28px; padding: 0; }
 .ai-execution-status { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; margin: 7px 0; border-left: 3px solid var(--draft-accent); padding: 6px 8px; background: var(--info-soft); font-size: 10px; text-transform: capitalize; }

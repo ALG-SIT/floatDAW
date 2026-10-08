@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "../i18n";
 import { MarkdownMessage } from "./MarkdownMessage";
@@ -77,6 +77,12 @@ type ProductionPanelProps = {
   revision: number;
   disabled?: boolean;
   onStateChanged?: () => Promise<void>;
+  embedded?: boolean;
+  refreshToken?: number;
+  preferredSessionId?: string;
+  initialSessionId?: string;
+  onSessionSelected?: (sessionId: string) => void;
+  onPreferredSessionConsumed?: (sessionId: string) => void;
 };
 
 type Message = (english: string, japanese: string) => string;
@@ -114,11 +120,12 @@ function displayFidelity(fidelity: BranchPreview["preview"]["fidelity"]): string
 }
 
 /** Production session, skill reader, and purpose-based branch adoption panel. */
-export function ProductionPanel({ revision, disabled = false, onStateChanged }: ProductionPanelProps) {
+export function ProductionPanel({ revision, disabled = false, onStateChanged, embedded = false, refreshToken = 0, preferredSessionId, initialSessionId, onSessionSelected, onPreferredSessionConsumed }: ProductionPanelProps) {
   const { language } = useI18n();
   const ja = language === "ja";
   const message: Message = (en, jp) => ja ? jp : en;
   const [sessions, setSessions] = useState<ProductionSession[]>([]);
+  const [sessionsReady, setSessionsReady] = useState(false);
   const [sessionId, setSessionId] = useState("");
   const [session, setSession] = useState<ProductionSession | null>(null);
   const [creatingSession, setCreatingSession] = useState(false);
@@ -142,6 +149,32 @@ export function ProductionPanel({ revision, disabled = false, onStateChanged }: 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const selectedSessionIdRef = useRef("");
+  const latestPreferredSessionId = useRef(preferredSessionId);
+  const latestInitialSessionId = useRef(initialSessionId);
+  const latestRefreshToken = useRef(refreshToken);
+  const initialRefreshToken = useRef(refreshToken);
+  latestPreferredSessionId.current = preferredSessionId;
+  latestInitialSessionId.current = initialSessionId;
+  latestRefreshToken.current = refreshToken;
+  const consumedPreferredSessionId = useRef<string | undefined>(undefined);
+  const lastProcessedRefreshToken = useRef(refreshToken);
+  const sharedRefreshGeneration = useRef(0);
+
+  const updateSessionId = useCallback((next: string) => {
+    selectedSessionIdRef.current = next;
+    setSessionId(next);
+    onSessionSelected?.(next);
+  }, [onSessionSelected]);
+  const manuallySelectSessionId = useCallback((next: string) => {
+    sharedRefreshGeneration.current += 1;
+    const abandonedPreferredId = latestPreferredSessionId.current;
+    if (abandonedPreferredId) {
+      consumedPreferredSessionId.current = abandonedPreferredId;
+      onPreferredSessionConsumed?.(abandonedPreferredId);
+    }
+    updateSessionId(next);
+  }, [onPreferredSessionConsumed, updateSessionId]);
 
   const call = useCallback(async <T,>(method: string, params: Record<string, unknown> = {}) => {
     return agentCall<T>(method, params);
@@ -150,10 +183,10 @@ export function ProductionPanel({ revision, disabled = false, onStateChanged }: 
   const refreshSessions = useCallback(async (preferredId?: string) => {
     const next = await call<ProductionSession[]>("list_production_sessions");
     setSessions(next);
-    const selected = preferredId ?? sessionId;
-    if (selected && next.some((item) => item.session_id === selected)) setSessionId(selected);
-    else setSessionId(next[0]?.session_id ?? "");
-  }, [call, sessionId]);
+    const selected = preferredId ?? selectedSessionIdRef.current;
+    if (selected && next.some((item) => item.session_id === selected)) updateSessionId(selected);
+    else updateSessionId(next[0]?.session_id ?? "");
+  }, [call, updateSessionId]);
 
   useEffect(() => {
     let active = true;
@@ -164,17 +197,37 @@ export function ProductionPanel({ revision, disabled = false, onStateChanged }: 
     ]).then(([nextSessions, nextSkills, nextOverview]) => {
       if (!active) return;
       setSessions(nextSessions);
-      setSessionId(nextSessions[0]?.session_id ?? "");
+      const initialPreferredId = latestPreferredSessionId.current;
+      const selectedSessionId = initialPreferredId && nextSessions.some((item) => item.session_id === initialPreferredId)
+        ? initialPreferredId
+        : latestInitialSessionId.current && nextSessions.some((item) => item.session_id === latestInitialSessionId.current)
+        ? latestInitialSessionId.current
+        : nextSessions[0]?.session_id ?? "";
+      updateSessionId(selectedSessionId);
+      if (initialPreferredId && selectedSessionId === initialPreferredId) {
+        consumedPreferredSessionId.current = initialPreferredId;
+        onPreferredSessionConsumed?.(initialPreferredId);
+      }
       setCreatingSession(nextSessions.length === 0);
       setSkills(nextSkills);
       setOverview(nextOverview);
       if (nextSkills.some((item) => item.id === "production")) setSkillId("production");
+      const currentRefreshToken = latestRefreshToken.current;
+      lastProcessedRefreshToken.current = currentRefreshToken === initialRefreshToken.current
+        && initialPreferredId && selectedSessionId !== initialPreferredId && currentRefreshToken > 0
+        ? currentRefreshToken - 1
+        : initialRefreshToken.current;
+      setSessionsReady(true);
       setError(null);
     }).catch((cause: unknown) => {
-      if (active) setError(String(cause));
+      if (active) {
+        setError(String(cause));
+        lastProcessedRefreshToken.current = initialRefreshToken.current;
+        setSessionsReady(true);
+      }
     });
     return () => { active = false; };
-  }, [call]);
+  }, [call, onPreferredSessionConsumed, updateSessionId]);
 
   useEffect(() => {
     if (!skillId) return;
@@ -191,17 +244,26 @@ export function ProductionPanel({ revision, disabled = false, onStateChanged }: 
     setBranchId((current) => next.some((item) => item.branch_id === current) ? current : next[0]?.branch_id ?? "");
   }, [call]);
 
-  const refreshSharedState = useCallback(async () => {
+  const refreshSharedState = useCallback(async (preferredId?: string) => {
+    const generation = ++sharedRefreshGeneration.current;
+    const isCurrent = () => generation === sharedRefreshGeneration.current;
     const [nextSessions, nextOverview] = await Promise.all([
       call<ProductionSession[]>("list_production_sessions"),
       call<ProjectOverview>("get_project_overview"),
     ]);
+    if (!isCurrent()) return;
     setSessions(nextSessions);
     setOverview(nextOverview);
-    const nextSessionId = nextSessions.some((item) => item.session_id === sessionId)
-      ? sessionId
+    const nextSessionId = preferredId && nextSessions.some((item) => item.session_id === preferredId)
+      ? preferredId
+      : nextSessions.some((item) => item.session_id === selectedSessionIdRef.current)
+      ? selectedSessionIdRef.current
       : nextSessions[0]?.session_id ?? "";
-    setSessionId(nextSessionId);
+    updateSessionId(nextSessionId);
+    if (preferredId && nextSessionId === preferredId) {
+      consumedPreferredSessionId.current = preferredId;
+      onPreferredSessionConsumed?.(preferredId);
+    }
     setCreatingSession(nextSessions.length === 0);
     if (!nextSessionId) {
       setSession(null);
@@ -217,6 +279,7 @@ export function ProductionPanel({ revision, disabled = false, onStateChanged }: 
       call<ProductionSession>("get_production_session", { session_id: nextSessionId }),
       call<WorkBranch[]>("list_work_branches", { session_id: nextSessionId }),
     ]);
+    if (!isCurrent()) return;
     setSession(nextSession);
     setPlanDraft(nextSession.plan.join("\n"));
     setBranches(nextBranches);
@@ -232,10 +295,22 @@ export function ProductionPanel({ revision, disabled = false, onStateChanged }: 
     }
 
     const nextBranch = await call<WorkBranch>("get_work_branch", { branch_id: nextBranchId });
+    if (!isCurrent()) return;
     setBranch(nextBranch);
     setSelectedChangeIds((current) => current.filter((id) => nextBranch.changes.some((change) => change.change_id === id)));
     setPreview(null);
-  }, [branchId, call, sessionId]);
+  }, [branchId, call, onPreferredSessionConsumed, updateSessionId]);
+
+  const refreshSharedStateRef = useRef(refreshSharedState);
+  useEffect(() => { refreshSharedStateRef.current = refreshSharedState; }, [refreshSharedState]);
+  useEffect(() => {
+    if (!sessionsReady || refreshToken === lastProcessedRefreshToken.current) return;
+    lastProcessedRefreshToken.current = refreshToken;
+    const newPreferredId = preferredSessionId && preferredSessionId !== consumedPreferredSessionId.current
+      ? preferredSessionId
+      : undefined;
+    void refreshSharedStateRef.current(newPreferredId).catch((cause: unknown) => setError(String(cause)));
+  }, [preferredSessionId, refreshToken, sessionsReady]);
 
   useEffect(() => {
     if (!sessionId) {
@@ -442,11 +517,11 @@ export function ProductionPanel({ revision, disabled = false, onStateChanged }: 
   const analysis = preview?.preview.analysis;
 
   return (
-    <section className="ci-panel production-panel" style={{ flex: "1 1 0", minHeight: 0, overflowY: "auto" }} data-testid="production-panel" aria-label={message("Production", "制作")}>
+    <section className={`ci-panel production-panel${embedded ? " is-embedded" : ""}`} style={{ flex: embedded ? "none" : "1 1 0", minHeight: 0, overflowY: embedded ? "visible" : "auto" }} data-testid="production-panel" aria-label={message("Production", "制作")}>
       <header className="ci-track-header">
         <h3>{message("Production", "制作")}</h3>
         <span className="ci-track-kind">{message(`Project revision ${revision}`, `プロジェクト revision ${revision}`)}</span>
-        <button type="button" disabled={disabled || busy} onClick={() => void run(refreshSharedState, message("Production state refreshed.", "制作状態を更新しました。"))}>{message("Refresh", "更新")}</button>
+        <button type="button" disabled={disabled || busy || !sessionsReady} onClick={() => void run(refreshSharedState, message("Production state refreshed.", "制作状態を更新しました。"))}>{message("Refresh", "更新")}</button>
       </header>
 
       {(error || notice) && <div className={error ? "analysis-banner danger" : "analysis-banner"} role={error ? "alert" : "status"}>{error ?? notice}</div>}
@@ -456,7 +531,7 @@ export function ProductionPanel({ revision, disabled = false, onStateChanged }: 
         {sessions.length > 0 && (
           <label className="ci-label">
             {message("Session", "セッション")}
-            <select aria-label={message("Production session", "制作セッション")} value={sessionId} disabled={disabled || busy} onChange={(event) => setSessionId(event.target.value)}>
+            <select aria-label={message("Production session", "制作セッション")} value={sessionId} disabled={disabled || busy} onChange={(event) => manuallySelectSessionId(event.target.value)}>
               {sessions.map((item) => <option key={item.session_id} value={item.session_id}>{item.goal}</option>)}
             </select>
           </label>
@@ -466,7 +541,7 @@ export function ProductionPanel({ revision, disabled = false, onStateChanged }: 
           <div className="production-form" style={formStyle}>
             <label style={fieldStyle}>{message("Goal", "目標")}<textarea style={textAreaStyle} aria-label={message("Goal", "目標")} value={goalDraft} onChange={(event) => setGoalDraft(event.target.value)} placeholder={message("Describe the song or production outcome", "楽曲や制作の目標を入力")}/></label>
             <label style={fieldStyle}>{message("Constraints", "制約")}<textarea style={textAreaStyle} aria-label={message("Constraints", "制約")} value={constraintsDraft} onChange={(event) => setConstraintsDraft(event.target.value)} placeholder={message("One constraint per line", "制約を1行ずつ入力")}/></label>
-            <button type="button" disabled={disabled || busy || !goalDraft.trim()} onClick={() => void createSession()}>{message("Create session", "セッションを作成")}</button>
+            <button type="button" disabled={disabled || busy || !sessionsReady || !goalDraft.trim()} onClick={() => void createSession()}>{message("Create session", "セッションを作成")}</button>
             {session && <button type="button" disabled={disabled || busy} onClick={() => setCreatingSession(false)}>{message("Cancel", "キャンセル")}</button>}
           </div>
         )}
@@ -489,16 +564,16 @@ export function ProductionPanel({ revision, disabled = false, onStateChanged }: 
         )}
       </section>
 
-      <section className="ci-section" style={sectionStyle} aria-labelledby="production-skill-heading">
-        <h4 id="production-skill-heading">{message("Production skills", "制作Skills")}</h4>
+      <details className="ci-section production-skill-details" style={sectionStyle} aria-labelledby="production-skill-heading" open={!embedded}>
+        <summary><h4 id="production-skill-heading">{message("Production skills", "制作Skills")}</h4></summary>
         <label className="ci-label">{message("Skill", "Skill")}
           <select aria-label={message("Production skill", "制作Skill")} value={skillId} disabled={disabled || skills.length === 0} onChange={(event) => setSkillId(event.target.value)}>
             {skills.map((skill) => <option key={skill.id} value={skill.id}>{skill.name}</option>)}
           </select>
         </label>
         {skills.find((skill) => skill.id === skillId) && <small>{skills.find((skill) => skill.id === skillId)?.description} · v{skills.find((skill) => skill.id === skillId)?.version}</small>}
-        {skillContent && <article className="production-skill-document" style={{ maxHeight: 280, overflowY: "auto", padding: 8, border: "1px solid var(--line-soft)", borderRadius: 6 }}><MarkdownMessage>{skillContent.replace(/^---[\s\S]*?---\s*/, "")}</MarkdownMessage></article>}
-      </section>
+        {skillContent && <article className="production-skill-document" style={{ maxHeight: embedded ? "none" : 280, overflowY: embedded ? "visible" : "auto", padding: 8, border: "1px solid var(--line-soft)", borderRadius: 6 }}><MarkdownMessage>{skillContent.replace(/^---[\s\S]*?---\s*/, "")}</MarkdownMessage></article>}
+      </details>
 
       {session && <section className="ci-section" style={sectionStyle} aria-labelledby="production-branch-heading">
         <h4 id="production-branch-heading">{message("Work branches and selective adoption", "作業ブランチと部分採用")}</h4>

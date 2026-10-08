@@ -68,6 +68,7 @@ export interface ChatMessage {
   route?: AiRouteSummary;
   streaming?: boolean;
   sourcePrompt?: string;
+  productionSessionId?: string;
   proposalStatus?: "not_requested" | "ready" | "needs_repair";
   validationErrors?: { code: string; message: string }[];
   planArtifacts?: { stage: string; status: string; content: unknown }[];
@@ -1351,6 +1352,20 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const [aiAnnouncement, setAiAnnouncement] = useState("");
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const chatViewportRef = useRef<HTMLDivElement | null>(null);
+  const attachChatViewport = useCallback((node: HTMLDivElement | null) => {
+    chatViewportRef.current = node;
+    if (node) node.scrollTop = chatScrollRef.current.follow ? node.scrollHeight : chatScrollRef.current.top;
+  }, []);
+  const [preferredProductionSessionId, setPreferredProductionSessionId] = useState<string | undefined>();
+  const [selectedProductionSessionId, setSelectedProductionSessionId] = useState<string | undefined>();
+  const handleProductionSessionSelected = useCallback((sessionId: string) => {
+    setSelectedProductionSessionId(sessionId);
+  }, []);
+  const handleProductionSessionConsumed = useCallback((sessionId: string) => {
+    setPreferredProductionSessionId((current) => current === sessionId ? undefined : current);
+  }, []);
+  const [proposalDetailsOpen, setProposalDetailsOpen] = useState(false);
+  const [productionDetailsOpen, setProductionDetailsOpen] = useState(false);
   const chatScrollRef = useRef({ follow: true, top: 0 });
   const [focusPartnerTarget, setFocusPartnerTarget] = useState<{ kind: "chat" | "draft"; id: string } | null>(null);
   useEffect(() => {
@@ -1362,14 +1377,9 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const [aiScopeMode, setAiScopeMode] = useState<AiScopeMode>("project");
   const [refiningDraftIds, setRefiningDraftIds] = useState<Set<string>>(() => new Set());
   const [previewingDraftIds, setPreviewingDraftIds] = useState<Set<string>>(() => new Set());
-  const [partnerView, setPartnerView] = useState<"chat" | "proposals" | "production">("chat");
   useEffect(() => {
     if (!focusPartnerTarget) return;
-    const targetView = focusPartnerTarget.kind === "draft" ? "proposals" : "chat";
-    if (partnerView !== targetView) {
-      setPartnerView(targetView);
-      return;
-    }
+    if (focusPartnerTarget.kind === "draft") setProposalDetailsOpen(true);
     const selector = focusPartnerTarget.kind === "draft"
       ? `[data-proposal-id="${focusPartnerTarget.id}"]`
       : `[data-chat-message-id="${focusPartnerTarget.id}"]`;
@@ -1377,8 +1387,9 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       document.querySelector<HTMLElement>(selector)?.scrollIntoView({ behavior: "smooth", block: "center" });
       setFocusPartnerTarget(null);
     });
-  }, [focusPartnerTarget, partnerView, ui.drafts]);
+  }, [focusPartnerTarget, ui.drafts]);
   const [aiElapsedSeconds, setAiElapsedSeconds] = useState(0);
+  const [productionRefreshToken, setProductionRefreshToken] = useState(0);
   useEffect(() => {
     if (!aiGenerating) {
       setAiElapsedSeconds(0);
@@ -3423,8 +3434,16 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         sourcePrompt: prompt,
         proposalStatus: res.proposal_status,
         validationErrors: res.validation_errors,
-        planArtifacts: res.plan_artifacts,
+        planArtifacts: res.plan_artifacts ?? [],
       };
+
+      const productionArtifact = (res.plan_artifacts ?? []).find((artifact) => artifact.stage === "production_session");
+      const productionContent = productionArtifact?.content;
+      if (productionContent !== null && typeof productionContent === "object" && !Array.isArray(productionContent)
+        && "session_id" in productionContent && typeof productionContent.session_id === "string") {
+        modelMsg.productionSessionId = productionContent.session_id;
+        setPreferredProductionSessionId(productionContent.session_id);
+      }
 
       setChatMessages((prev) => prev.map((message) => message.id === modelMsg.id ? modelMsg : message));
       if (res.draft_id) {
@@ -3457,6 +3476,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     } finally {
       if (aiRequestGateRef.current.finish(reqId)) {
         setAiGenerating(false);
+        setProductionRefreshToken((value) => value + 1);
       }
     }
   };
@@ -4449,28 +4469,16 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             </button>
           </div>
 
-          <nav className="partner-view-tabs" role="tablist" aria-label={t("partner.viewsLabel")}>
-            <button type="button" role="tab" aria-selected={partnerView === "chat"} className={partnerView === "chat" ? "active" : ""} onClick={() => setPartnerView("chat")}>{t("partner.chatTab")}</button>
-            <button type="button" role="tab" aria-selected={partnerView === "proposals"} className={partnerView === "proposals" ? "active" : ""} onClick={() => setPartnerView("proposals")}>{t("partner.proposalsTab")}<span className="partner-tab-count">{pendingDrafts.length}</span></button>
-            <button type="button" role="tab" aria-selected={partnerView === "production"} className={partnerView === "production" ? "active" : ""} onClick={() => setPartnerView("production")}>{t("partner.productionTab")}</button>
-          </nav>
-
-          {partnerView === "production" ? <ProductionPanel revision={ui.project?.revision ?? 0} disabled={aiGenerating} onStateChanged={refreshProductionSnapshot} /> : !appSettings?.ai?.provider ? (
-            <div className="ai-not-configured">
+          <div className="partner-content-scroll" ref={attachChatViewport} onScroll={(event) => {
+            const node = event.currentTarget;
+            chatScrollRef.current = { top: node.scrollTop, follow: node.scrollHeight - node.clientHeight - node.scrollTop < 24 };
+          }}>
+            {!appSettings?.ai?.provider && <div className="ai-not-configured">
               <p>{t("partner.notConfigured")}</p>
               <button className="btn-confirm" onClick={() => setShowSettings(true)}>{t("partner.btnConfigure")}</button>
-            </div>
-          ) : partnerView === "chat" ? (
+            </div>}
             <>
               <div className="chat-messages-list" tabIndex={0}
-                ref={(node) => {
-                  chatViewportRef.current = node;
-                  if (node) node.scrollTop = chatScrollRef.current.follow ? node.scrollHeight : chatScrollRef.current.top;
-                }}
-                onScroll={(event) => {
-                  const node = event.currentTarget;
-                  chatScrollRef.current = { top: node.scrollTop, follow: node.scrollHeight - node.clientHeight - node.scrollTop < 24 };
-                }}
               >
               {chatMessages.length === 0 && !aiGenerating && !aiError ? (
                 <div className="chat-empty-note">
@@ -4553,59 +4561,11 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
 
               </div>
 
-              <form
-                className="ai-chat-composer"
-                aria-label={t("aiDock.label")}
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  void submitAiPrompt();
-                }}
-              >
-                <div className="ai-chat-target">
-                  <Icon name="target" />
-                  <span><b>{t("aiDock.target")}</b>{aiTargetLabel}</span>
-                  <label className="ai-scope-select">
-                    <span>{t("ai.scopeMode")}</span>
-                    <select aria-label={t("ai.scopeMode")} title={t(effectiveAiScopeMode === "selection" ? "ai.scopeSelectionOption" : "ai.scopeProjectOption")} value={effectiveAiScopeMode} onChange={(event) => setAiScopeMode(event.target.value as AiScopeMode)} disabled={aiGenerating}>
-                      <option value="project">{t("ai.scopeProjectOption")}</option>
-                      <option value="selection" disabled={!hasAiSelection}>{t("ai.scopeSelectionOption")}</option>
-                    </select>
-                  </label>
-                </div>
-                <div className="ai-prompt-field">
-                  <label>
-                    <span className="sr-only">{t("aiDock.label")}</span>
-                    <textarea
-                      ref={aiPromptRef}
-                      value={aiPrompt}
-                      rows={2}
-                      onChange={(event) => {
-                        setAiPrompt(event.target.value);
-                        event.currentTarget.style.height = "auto";
-                        event.currentTarget.style.height = `${Math.min(event.currentTarget.scrollHeight, 132)}px`;
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && !aiGenerating) {
-                          event.preventDefault();
-                          void submitAiPrompt();
-                        }
-                      }}
-                      placeholder={t("aiDock.placeholder")}
-                    />
-                  </label>
-                  <button className="ai-send-button" type="submit" aria-label={t("partner.send")} title={t("partner.send")} disabled={ui.busy || aiGenerating || !aiPrompt.trim()}><Icon name="send" /></button>
-                </div>
-                <span className="sr-only" role="status" aria-live="polite">{aiAnnouncement}</span>
-              </form>
-            </>
-          ) : null}
 
-          {partnerView === "proposals" && <><div className="section-heading partner-proposals-heading">
-            <div>
-              <h2>{t("partner.proposalsTitle")}</h2>
-              <span>{t("partner.pending", { count: pendingDrafts.length })}</span>
-            </div>
-          </div>
+            </>
+
+          <details open={proposalDetailsOpen} onToggle={(event) => setProposalDetailsOpen(event.currentTarget.open)} className="partner-inline-section" data-testid="partner-proposals-details">
+            <summary>{t("partner.proposalsTab")} · {t("partner.pending", { count: pendingDrafts.length })}</summary>
           <div className="proposal-list">
             {pendingDrafts.length === 0 ? (
               <p className="muted">{t("partner.empty")}</p>
@@ -4883,8 +4843,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                 </article>
               ))
             )}
-          </div></>}
-          {partnerView === "proposals" && inactiveDrafts.length > 0 && (
+          </div>
+          {inactiveDrafts.length > 0 && (
             <div className="inactive-drafts">
               <span>
                 {t("partner.retainedDrafts", { count: inactiveDrafts.length })}
@@ -4908,6 +4868,56 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               ))}
             </div>
           )}
+          </details>
+          <details open={productionDetailsOpen} onToggle={(event) => setProductionDetailsOpen(event.currentTarget.open)} className="partner-inline-section" data-testid="partner-production-details">
+            <summary>{t("partner.productionTab")}</summary>
+            <ProductionPanel revision={ui.project?.revision ?? 0} disabled={aiGenerating} onStateChanged={refreshProductionSnapshot} embedded refreshToken={productionRefreshToken} preferredSessionId={preferredProductionSessionId} initialSessionId={selectedProductionSessionId} onSessionSelected={handleProductionSessionSelected} onPreferredSessionConsumed={handleProductionSessionConsumed} />
+          </details>
+          </div>
+              <form
+                className="ai-chat-composer"
+                aria-label={t("aiDock.label")}
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void submitAiPrompt();
+                }}
+              >
+                <div className="ai-chat-target">
+                  <Icon name="target" />
+                  <span><b>{t("aiDock.target")}</b>{aiTargetLabel}</span>
+                  <label className="ai-scope-select">
+                    <span>{t("ai.scopeMode")}</span>
+                    <select aria-label={t("ai.scopeMode")} title={t(effectiveAiScopeMode === "selection" ? "ai.scopeSelectionOption" : "ai.scopeProjectOption")} value={effectiveAiScopeMode} onChange={(event) => setAiScopeMode(event.target.value as AiScopeMode)} disabled={aiGenerating}>
+                      <option value="project">{t("ai.scopeProjectOption")}</option>
+                      <option value="selection" disabled={!hasAiSelection}>{t("ai.scopeSelectionOption")}</option>
+                    </select>
+                  </label>
+                </div>
+                <div className="ai-prompt-field">
+                  <label>
+                    <span className="sr-only">{t("aiDock.label")}</span>
+                    <textarea
+                      ref={aiPromptRef}
+                      value={aiPrompt}
+                      rows={2}
+                      onChange={(event) => {
+                        setAiPrompt(event.target.value);
+                        event.currentTarget.style.height = "auto";
+                        event.currentTarget.style.height = `${Math.min(event.currentTarget.scrollHeight, 132)}px`;
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && !aiGenerating) {
+                          event.preventDefault();
+                          void submitAiPrompt();
+                        }
+                      }}
+                      placeholder={t("aiDock.placeholder")}
+                    />
+                  </label>
+                  <button className="ai-send-button" type="submit" aria-label={t("partner.send")} title={t("partner.send")} disabled={ui.busy || aiGenerating || !aiPrompt.trim() || !appSettings?.ai?.provider}><Icon name="send" /></button>
+                </div>
+                <span className="sr-only" role="status" aria-live="polite">{aiAnnouncement}</span>
+              </form>
         </section>}
 
         {contextTab === "inspector" && (

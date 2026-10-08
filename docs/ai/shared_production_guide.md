@@ -106,6 +106,17 @@ Windowsでは同梱`floatctl`のautomation経路を使う。低機能のengine-o
 `cargo test -p float-tools --test mcp_stdio`または`python3 scripts/shared_production_accept.py --keep`を実行する。
 制作パネルの「更新」で、外部Agentが追加・更新したsession/branchを再取得できる。
 
+## 一つのチャット画面で制作する
+
+Partnerのチャットへ作曲・編曲・音色選択・Mixなどを依頼する。進捗、編集結果、測定の報告は同じ会話に表示する。
+Partner内の会話・提案・制作タブを切り替える必要はない。入力欄は画面下部に残り、会話と候補・制作記録は一つの領域でスクロールする。
+
+- 「提案」を開くと、従来のdraftの変更選択、preview、採用、Undoを扱える。会話内の提案リンクも同じ画面で候補を開く。
+- 「制作」を開くと、制作sessionの目標・計画・判断/測定記録、目的ごとのwork branchの候補選択、render、部分採用を扱える。
+  Skills本文は必要なときに展開する。内部Partnerが作成したsessionは、その実行結果から選択して表示する。
+- AI実行後はcore revisionが変わらない場合も制作記録を更新する。外部Agentによる変更は「制作」内の「更新」で再取得する。
+- provider未設定でも候補・制作記録を閲覧・操作できる。チャットによるLLMへの依頼にはprovider設定が必要である。
+
 ## 内部Partnerの実行と完了判定
 
 内部Partnerは同じcatalog/Skillsを使い、操作結果を再読しながら最大24 steps / 120 KBの範囲で進める。

@@ -37,7 +37,7 @@ test("creates an audio track through the visible UI and supports undo/redo", asy
   // library share a side-panel slot. A contextual action must reveal its
   // destination instead of changing a panel that is currently hidden.
   await page.getByRole("button", { name: "AI Partner", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Partner", exact: true })).toBeVisible();
+  await expect(page.locator(".partner-panel").getByRole("heading", { name: "AI Partner", exact: true })).toBeVisible();
 
   await page.getByRole("button", { name: "Undo" }).click();
   await expect(trackStatus).toHaveAttribute("data-track-count", "0");
