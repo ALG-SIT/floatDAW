@@ -109,6 +109,8 @@ Windowsでは同梱`floatctl`のautomation経路を使う。低機能のengine-o
 ## 内部Partnerの実行と完了判定
 
 内部Partnerは同じcatalog/Skillsを使い、操作結果を再読しながら最大24 steps / 120 KBの範囲で進める。
+初回および再取得したカタログは会話内で操作名・概要・必須引数・CommandKindへ要約し、個別schemaを必要時に取得する。
+完全なカタログはrun artifactに残し、数値測定やその他のtool resultを一律に要約しない。
 音色変更・録音・Command commit後には古い測定を無効にし、完了時に現在のproject revisionとfull-mix解析のrevisionを照合する。
 これは解析した区間の信号評価であり、全曲を解析した保証ではない。未計測・低fidelity・競合時は音声未確認として報告する。
 自分が開始した録音中は完了できず、停止・上限・キャンセル時にはその録音と試奏をbest-effortで終える。

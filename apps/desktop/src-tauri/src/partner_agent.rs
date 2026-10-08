@@ -124,29 +124,11 @@ pub(crate) async fn run(
         return Err("The DAW agent tool registry is empty".to_owned());
     }
     let schema = step_schema(&methods);
+    let command_kinds = command_kind_summaries_from_catalog(&tools);
     let root_text = serde_json::to_string_pretty(&root).unwrap_or_else(|_| root.to_string());
-    let compact_tools: Vec<Value> = tool_list
-        .iter()
-        .map(|tool| {
-            let method = tool
-                .get("method")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let required = tool
-                .pointer("/parameters/required")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            json!({
-                "method": method,
-                "description": tool.get("description").cloned().unwrap_or(Value::Null),
-                "required_parameters": required,
-                "example_arguments": tool_example(method)
-            })
-        })
-        .collect();
-    let tools_text =
-        serde_json::to_string_pretty(&compact_tools).unwrap_or_else(|_| "[]".to_owned());
+    let compact_tools = compact_partner_tool_catalog(&tools, &command_kinds);
+    let tools_text = serde_json::to_string_pretty(&compact_tools)
+        .unwrap_or_else(|_| "{\"tools\":[],\"available_command_kinds\":[]}".to_owned());
     let session = if methods
         .iter()
         .any(|method| method == "create_production_session")
@@ -869,7 +851,12 @@ pub(crate) async fn run(
             role: "model".into(),
             content: step_value.to_string(),
         });
-        conversation.push(AiChatRole { role: "user".into(), content: format!("Tool result for {method}: {}\nContinue according to the Skill. If this was an edit, evaluate the resulting audio before deciding whether more work is needed.", result) });
+        let conversation_result = if method == "get_agent_tools" {
+            compact_partner_tool_catalog(&result, &command_kinds)
+        } else {
+            result.clone()
+        };
+        conversation.push(AiChatRole { role: "user".into(), content: format!("Tool result for {method}: {}\nContinue according to the Skill. If this was an edit, evaluate the resulting audio before deciding whether more work is needed.", conversation_result) });
         let context_bytes = partner_context_bytes(fixed_context_bytes, &conversation);
         if context_bytes > MAX_CONTEXT_BYTES {
             record_context_limit_stop(
@@ -1080,6 +1067,83 @@ pub(crate) async fn run(
         plan_artifacts: artifacts,
         context_bytes,
         schema_bytes: serde_json::to_vec(&schema).ok().map(|v| v.len()),
+    })
+}
+
+fn command_kind_summaries_from_catalog(catalog: &Value) -> Vec<Value> {
+    let Some(tool) = catalog
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|tool| tool.get("method").and_then(Value::as_str) == Some("get_command_schema"))
+    else {
+        return Vec::new();
+    };
+    let schema = &tool["parameters"];
+    let Some(kind_schema) = schema.pointer("/properties/kind") else {
+        return Vec::new();
+    };
+    let resolved = kind_schema
+        .get("$ref")
+        .and_then(Value::as_str)
+        .and_then(|reference| reference.strip_prefix("#/$defs/"))
+        .and_then(|name| schema.get("$defs").and_then(|defs| defs.get(name)))
+        .unwrap_or(kind_schema);
+    let Some(variants) = resolved.get("oneOf").and_then(Value::as_array) else {
+        return resolved
+            .get("enum")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|kind| json!({"kind":kind,"description":"Command kind; call get_command_schema(kind) for exact fields."}))
+            .collect();
+    };
+    variants
+        .iter()
+        .filter_map(|variant| {
+            let kind = variant
+                .pointer("/const")
+                .and_then(Value::as_str)
+                .or_else(|| variant.pointer("/enum/0").and_then(Value::as_str))?;
+            let description = variant
+                .get("description")
+                .and_then(Value::as_str)
+                .or_else(|| variant.get("title").and_then(Value::as_str))
+                .unwrap_or("Command kind; call get_command_schema(kind) for exact fields.");
+            Some(json!({"kind":kind,"description":description}))
+        })
+        .collect()
+}
+
+fn compact_partner_tool_catalog(catalog: &Value, command_kinds: &[Value]) -> Value {
+    let tools = catalog
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|tool| {
+            let method = tool
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let required = tool
+                .pointer("/parameters/required")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            json!({
+                "method": method,
+                "description": tool.get("description").cloned().unwrap_or(Value::Null),
+                "required_parameters": required,
+                "example_arguments": tool_example(method)
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "tools": tools,
+        "available_command_kinds": command_kinds,
+        "exact_operation_schema": "Call get_agent_tool_schema(method) before using an unfamiliar operation.",
+        "exact_command_schema": "Call get_command_schema(kind) before constructing or recovering a Command payload."
     })
 }
 
@@ -1434,6 +1498,7 @@ mod tests {
     struct ScriptedProvider {
         responses: Mutex<VecDeque<crate::ai_provider::AiResponse>>,
         system: Arc<Mutex<Vec<String>>>,
+        seen_conversations: Arc<Mutex<Vec<Vec<AiChatRole>>>>,
         calls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
@@ -1463,6 +1528,10 @@ mod tests {
             _allow_loopback_http_for_https: bool,
         ) -> BoxFuture<'a, Result<crate::ai_provider::AiResponse, String>> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.seen_conversations
+                .lock()
+                .unwrap()
+                .push(_messages.to_vec());
             if let Some(instruction) = system_instruction {
                 self.system.lock().unwrap().push(instruction.to_owned());
             }
@@ -1672,6 +1741,7 @@ mod tests {
                 json!({"instance_id":instance,"note":60,"velocity":100}),
             )])),
             system: Arc::new(Mutex::new(Vec::new())),
+            seen_conversations: Arc::new(Mutex::new(Vec::new())),
             calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let result = run_runtime(run(
@@ -1738,6 +1808,7 @@ mod tests {
         let provider = ScriptedProvider {
             responses: Mutex::new(responses),
             system: Arc::new(Mutex::new(Vec::new())),
+            seen_conversations: Arc::new(Mutex::new(Vec::new())),
             calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let result = run_runtime(run(
@@ -1825,6 +1896,7 @@ mod tests {
         let provider = ScriptedProvider {
             responses: Mutex::new(responses),
             system: Arc::new(Mutex::new(Vec::new())),
+            seen_conversations: Arc::new(Mutex::new(Vec::new())),
             calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let result = run_runtime(run(
@@ -1946,6 +2018,7 @@ mod tests {
         let provider = ScriptedProvider {
             responses: Mutex::new(responses),
             system: Arc::new(Mutex::new(Vec::new())),
+            seen_conversations: Arc::new(Mutex::new(Vec::new())),
             calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let result = run_runtime(run(
@@ -2031,6 +2104,101 @@ mod tests {
     }
 
     #[test]
+    fn agent_catalog_is_compact_for_initial_and_subsequent_partner_context() {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot_for_test(directory.path());
+        let catalog = serde_json::to_value(booted.facade.get_agent_tools()).unwrap();
+        let command_kinds = command_kind_summaries_from_catalog(&catalog);
+        assert!(!command_kinds.is_empty());
+        let compact = compact_partner_tool_catalog(&catalog, &command_kinds);
+        assert!(
+            serde_json::to_vec(&compact).unwrap().len()
+                < serde_json::to_vec(&catalog).unwrap().len()
+        );
+        let compact_methods = compact["tools"].as_array().unwrap();
+        for original in catalog.as_array().unwrap() {
+            let method = original["method"].as_str().unwrap();
+            let entry = compact_methods
+                .iter()
+                .find(|entry| entry["method"] == method)
+                .unwrap_or_else(|| panic!("missing compact method {method}"));
+            assert_eq!(
+                entry["required_parameters"],
+                original
+                    .pointer("/parameters/required")
+                    .cloned()
+                    .unwrap_or(json!([])),
+                "required fields for {method}"
+            );
+            assert!(entry.get("example_arguments").is_some(), "{method}");
+        }
+        assert!(command_kinds.iter().any(|entry| {
+            entry["kind"] == "add_track"
+                && entry["description"]
+                    .as_str()
+                    .is_some_and(|text| !text.is_empty())
+        }));
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = ScriptedProvider {
+            responses: Mutex::new(VecDeque::from([
+                step("get_agent_tools", json!({})),
+                done_step("Catalog reviewed"),
+            ])),
+            system: Arc::new(Mutex::new(Vec::new())),
+            seen_conversations: seen.clone(),
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let result = run_runtime(run(
+            &booted.facade,
+            &provider,
+            AiProviderKind::Ollama,
+            "http://localhost".into(),
+            "test-model".into(),
+            None,
+            vec![AiChatRole {
+                role: "user".into(),
+                content: "Check the available DAW tools".into(),
+            }],
+            Duration::from_secs(15),
+            CancellationToken::new(),
+            edit_route(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+        let observed = seen.lock().unwrap();
+        assert!(observed.len() >= 2);
+        let subsequent_context = observed[1]
+            .iter()
+            .find(|message| message.content.contains("Tool result for get_agent_tools:"))
+            .unwrap();
+        assert!(
+            subsequent_context
+                .content
+                .contains("available_command_kinds")
+        );
+        assert!(subsequent_context.content.contains("required_parameters"));
+        assert!(
+            !subsequent_context
+                .content
+                .contains("\"parameters\":{\"type\"")
+        );
+        assert!(result.plan_artifacts.iter().any(|artifact| {
+            artifact.stage == "tool:get_agent_tools"
+                && artifact
+                    .content
+                    .as_array()
+                    .is_some_and(|tools| tools.iter().any(|tool| tool.get("parameters").is_some()))
+        }));
+        drop(observed);
+        booted.runtime.close_session().unwrap();
+    }
+
+    #[test]
     fn generated_step_schema_keeps_calls_inside_the_shared_registry() {
         let schema = step_schema(&["get_project_overview".into(), "execute_commands".into()]);
         assert_eq!(
@@ -2081,6 +2249,7 @@ mod tests {
         let provider = ScriptedProvider {
             responses: Mutex::new(VecDeque::new()),
             system: Arc::new(Mutex::new(Vec::new())),
+            seen_conversations: Arc::new(Mutex::new(Vec::new())),
             calls: calls.clone(),
         };
         let result = run_runtime(run(
@@ -2137,6 +2306,7 @@ mod tests {
                 telemetry: None,
             }])),
             system: Arc::new(Mutex::new(Vec::new())),
+            seen_conversations: Arc::new(Mutex::new(Vec::new())),
             calls: calls.clone(),
         };
         let result = run_runtime(run(
@@ -2210,6 +2380,7 @@ mod tests {
         let provider = ScriptedProvider {
             responses: Mutex::new(responses),
             system: system.clone(),
+            seen_conversations: Arc::new(Mutex::new(Vec::new())),
             calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let route = edit_route();
@@ -2338,6 +2509,7 @@ mod tests {
                 },
             ])),
             system: Arc::new(Mutex::new(Vec::new())),
+            seen_conversations: Arc::new(Mutex::new(Vec::new())),
             calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let result = run_runtime(run(
@@ -2390,6 +2562,7 @@ mod tests {
         let provider = ScriptedProvider {
             responses: Mutex::new(VecDeque::new()),
             system: Arc::new(Mutex::new(Vec::new())),
+            seen_conversations: Arc::new(Mutex::new(Vec::new())),
             calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let cancelled_result = run_runtime(run(
@@ -2424,6 +2597,7 @@ mod tests {
         let provider = ScriptedProvider {
             responses: Mutex::new(repeated),
             system: Arc::new(Mutex::new(Vec::new())),
+            seen_conversations: Arc::new(Mutex::new(Vec::new())),
             calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let result = run_runtime(run(
