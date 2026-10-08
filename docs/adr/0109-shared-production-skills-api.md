@@ -65,7 +65,7 @@
 ## Implementation evidence
 
 本ADR作成時点で、静的Skill registry、`agent_call`/tool catalog、production session/work branch操作、
-MCP/bridge呼び出しの実装が存在する。内部Partnerの実行ループ移行は後続PRで行う。共有APIの存在は旧すべての入口が同じAPIへ移行済みであることを
+内部Partner経路とMCP/bridge呼び出しの実装が存在する。共有APIの存在は旧すべての入口が同じAPIへ移行済みであることを
 示さない。ビルド・テスト結果は実行ログまたはCIで別途確認し、本ADRはテスト成功を宣言しない。
 
 ## Supersedes

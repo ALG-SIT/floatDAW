@@ -1,7 +1,6 @@
 # 共通制作Agentガイド
 
 このガイドは、内部Partner、GUI制作パネル、外部MCP/bridge/headless Agentが共有する制作操作面の使い方を示す。
-この基盤PRでは共通APIと制作UIを実装し、内部Partnerの自律実行ループ・Jev Skill routingは後続PRで有効にする。
 設計判断は[ADR-0109](../adr/0109-shared-production-skills-api.md)、無人受け入れ経路は
 [エージェント検証ガイド](agent_verification_guide.md)を参照する。
 
@@ -107,6 +106,16 @@ Windowsでは同梱`floatctl`のautomation経路を使う。低機能のengine-o
 `cargo test -p float-tools --test mcp_stdio`または`python3 scripts/shared_production_accept.py --keep`を実行する。
 制作パネルの「更新」で、外部Agentが追加・更新したsession/branchを再取得できる。
 
+## 内部Partnerの実行と完了判定
+
+内部Partnerは同じcatalog/Skillsを使い、操作結果を再読しながら最大24 steps / 120 KBの範囲で進める。
+初回および再取得したカタログは会話内で操作名・概要・必須引数・CommandKindへ要約し、個別schemaを必要時に取得する。
+完全なカタログはrun artifactに残し、数値測定やその他のtool resultを一律に要約しない。
+音色変更・録音・Command commit後には古い測定を無効にし、完了時に現在のproject revisionとfull-mix解析のrevisionを照合する。
+これは解析した区間の信号評価であり、全曲を解析した保証ではない。未計測・低fidelity・競合時は音声未確認として報告する。
+自分が開始した録音中は完了できず、停止・上限・キャンセル時にはその録音と試奏をbest-effortで終える。
+別の実行が開始した録音の停止は拒否する。cleanupが失敗した場合も結果と未完了状態を保持し、成功扱いしない。
+
 ## Jevを使う場合
 
 内部PartnerのJev Skill routingは任意の高速化である。設定でJevを有効化しcloud consentがある場合のみ、現在のpromptと
@@ -121,7 +130,7 @@ context選択に従い、不要なproject contextを送らない。
 
 ## 共通面の現状と制限
 
-共通operation catalog、共有Skills、production session/work branch操作、MCP/bridgeからの
+共通operation catalog、共有Skills、内部Partnerの共有API利用、production session/work branch操作、MCP/bridgeからの
 共通operation呼び出しが実装されている。一方、従来のTauri IPC、MCP tool、floatctl command等の全操作を共通operationへ
 移し替えたわけではない。接続するたびに`get_agent_tools`と`get_capabilities`を確認し、実装済みoperationのみ利用する。
 

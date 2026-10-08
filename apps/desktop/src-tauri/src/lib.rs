@@ -28,6 +28,7 @@ pub mod jev_router;
 /// Launch argument parsing.
 pub mod launch;
 mod native_plugin_editors;
+mod partner_agent;
 /// Projectless plug-in catalog and discovery lifecycle.
 pub mod plugin_catalog;
 mod plugin_editors;

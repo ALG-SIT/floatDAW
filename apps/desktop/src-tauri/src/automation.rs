@@ -1198,6 +1198,11 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                     scope_track_id,
                     scope_clip_id,
                     None,
+                    jev_secret.map(|secret| crate::partner_agent::JevSkillConfig {
+                        endpoint: settings.ai.jev_endpoint.clone(),
+                        model: settings.ai.jev_model.clone(),
+                        secret,
+                    }),
                 )
                 .await
             })??;
