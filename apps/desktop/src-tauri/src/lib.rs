@@ -6,6 +6,8 @@
 //! Tauri single-webview shell for Float DAW Phase 0.
 
 mod agent_adapter;
+mod agent_runtime_operations;
+mod agent_sound_recording;
 mod ai_planning;
 /// AI provider clients and types.
 pub mod ai_provider;

@@ -343,6 +343,15 @@ struct ProductionSnapshot {
     branches: HashMap<Uuid, WorkBranch>,
 }
 
+fn production_snapshot_fingerprint(snapshot: &ProductionSnapshot) -> ToolResult<String> {
+    let mut sessions: Vec<_> = snapshot.sessions.iter().collect();
+    sessions.sort_by_key(|(id, _)| **id);
+    let mut branches: Vec<_> = snapshot.branches.iter().collect();
+    branches.sort_by_key(|(id, _)| **id);
+    let bytes = serde_json::to_vec(&(sessions, branches)).map_err(|_| internal())?;
+    Ok(blake3::hash(&bytes).to_hex().to_string())
+}
+
 impl ProductionStore {
     /// Opaque identity shared by every Tool API using this project store.
     pub(crate) const fn scope_id(&self) -> Uuid {
@@ -387,19 +396,20 @@ impl ProductionStore {
         Ok(())
     }
 
-    fn persist(&self) -> ToolResult<()> {
+    fn persist(&self) -> ToolResult<String> {
         let _write_guard = self.persistence_lock.lock().map_err(|_| internal())?;
         let path = self
             .persistence_path
             .lock()
             .map_err(|_| internal())?
             .clone();
-        let Some(path) = path else {
-            return Ok(());
-        };
         let snapshot = ProductionSnapshot {
             sessions: self.sessions.lock().map_err(|_| internal())?.clone(),
             branches: self.branches.lock().map_err(|_| internal())?.clone(),
+        };
+        let fingerprint = production_snapshot_fingerprint(&snapshot)?;
+        let Some(path) = path else {
+            return Ok(fingerprint);
         };
         let bytes = serde_json::to_vec(&snapshot).map_err(|_| internal())?;
         let parent = path.parent().ok_or_else(internal)?;
@@ -407,11 +417,17 @@ impl ProductionStore {
         let tmp = path.with_extension(format!("json.{}.tmp", Uuid::new_v4()));
         std::fs::write(&tmp, bytes).map_err(|_| persistence_error())?;
         std::fs::rename(&tmp, &path).map_err(|_| persistence_error())?;
-        Ok(())
+        Ok(fingerprint)
+    }
+
+    /// Flushes the current production-session and branch snapshot to its project sidecar and
+    /// returns a stable content token for container-save invalidation.
+    pub fn persist_current_state(&self) -> ToolResult<String> {
+        self.persist()
     }
 
     fn persist_after_mutation(&self, entity_type: &str, id: Uuid, revision: u64) -> ToolResult<()> {
-        self.persist().map_err(|error| {
+        self.persist().map(|_| ()).map_err(|error| {
             error
                 .with_detail("state_applied", serde_json::json!(true))
                 .with_detail("entity_type", serde_json::json!(entity_type))

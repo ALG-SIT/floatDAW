@@ -854,7 +854,7 @@ pub struct DesktopFacade {
     save_lock: Arc<Mutex<()>>,
     /// Project revision of the last successful repack, so a save with nothing new to
     /// commit does not rewrite the whole container.
-    packed_revision: Arc<Mutex<Option<u64>>>,
+    packed_revision: Arc<Mutex<Option<(u64, String)>>>,
     app_version: String,
     load_notice: Option<String>,
     saved_state: Arc<Mutex<SavedState>>,
@@ -864,6 +864,16 @@ pub struct DesktopFacade {
     prior_history: Arc<Vec<PriorHistoryEntryView>>,
     prior_history_truncated: bool,
     preview_audio_cache: Arc<Mutex<PreviewAudioCache>>,
+}
+
+/// One instrument's atomic zone replacement, fenced to the revision it was planned against.
+pub(crate) struct InstrumentZoneLoad<'a> {
+    pub instance: float_core::InstanceId,
+    pub assignments: &'a [(u32, PathBuf)],
+    pub parameters: &'a [(String, f64)],
+    pub clear_slots: &'a [u32],
+    pub label: &'a str,
+    pub expected_revision: ProjectRevision,
 }
 
 impl DesktopFacade {
@@ -1405,6 +1415,14 @@ impl DesktopFacade {
 
     /// Stops capture and commits the resulting clip as one undoable Command batch.
     pub fn stop_recording(&self) -> Result<RecordingStatus, DesktopError> {
+        self.stop_recording_with_context(user_context(PermissionLevel::ExecuteSafe, false))
+    }
+
+    /// Stops capture and commits with the caller's authenticated execution context.
+    pub fn stop_recording_with_context(
+        &self,
+        context: ApplyContext,
+    ) -> Result<RecordingStatus, DesktopError> {
         if self
             .recording
             .lock()
@@ -1412,7 +1430,7 @@ impl DesktopFacade {
             .pending
             .is_some()
         {
-            return self.commit_pending_recording_take();
+            return self.commit_pending_recording_take(context);
         }
         // Obtain the immutable project before removing the only recoverable capture
         // owner. A failed Service query must leave the recording active.
@@ -1531,10 +1549,13 @@ impl DesktopFacade {
             controller.status.recording = false;
             controller.transport_guard = None;
         }
-        self.commit_pending_recording_take()
+        self.commit_pending_recording_take(context)
     }
 
-    fn commit_pending_recording_take(&self) -> Result<RecordingStatus, DesktopError> {
+    fn commit_pending_recording_take(
+        &self,
+        context: ApplyContext,
+    ) -> Result<RecordingStatus, DesktopError> {
         let _import_permit = self.admit_inline_import("Record take")?;
         let mut pending = self
             .recording
@@ -1602,15 +1623,18 @@ impl DesktopFacade {
                 self.service.apply_imported_media(
                     imported.as_ref().clone(),
                     batch.clone(),
-                    user_context(PermissionLevel::ExecuteSafe, false),
+                    context.clone(),
                 )?;
             }
             PendingRecordingTake::Midi { batch, .. } => {
+                let context = if matches!(context.actor(), Actor::User) {
+                    context.with_source(ActionSource::Midi)
+                } else {
+                    context
+                };
                 self.service.apply_batch(
                     batch.clone(),
-                    user_context(PermissionLevel::ExecuteSafe, false)
-                        .with_source(ActionSource::Midi)
-                        .with_action_id("recording.midi_take"),
+                    context.clone().with_action_id("recording.midi_take"),
                 )?;
             }
         }
@@ -1996,6 +2020,34 @@ impl DesktopFacade {
         clear_slots: &[u32],
         label: &str,
     ) -> Result<CommitView, DesktopError> {
+        let expected_revision = self.service.snapshot()?.revision();
+        self.load_instrument_zones_with_context(
+            InstrumentZoneLoad {
+                instance,
+                assignments,
+                parameters,
+                clear_slots,
+                label,
+                expected_revision,
+            },
+            user_context(PermissionLevel::ExecuteSafe, false),
+        )
+    }
+
+    /// Imports and assigns samples as one revision-fenced transaction under `context`.
+    pub(crate) fn load_instrument_zones_with_context(
+        &self,
+        load: InstrumentZoneLoad<'_>,
+        context: ApplyContext,
+    ) -> Result<CommitView, DesktopError> {
+        let InstrumentZoneLoad {
+            instance,
+            assignments,
+            parameters,
+            clear_slots,
+            label,
+            expected_revision,
+        } = load;
         if assignments.is_empty() {
             return Err(DesktopError::NoSamplesToLoad);
         }
@@ -2044,10 +2096,11 @@ impl DesktopFacade {
                 value: *value,
             }));
         }
-        let result = self.service.apply_imported_media_many(
+        let result = self.service.apply_imported_media_many_at_revision(
             imported,
             Batch::new(label.to_owned(), commands),
-            user_context(PermissionLevel::ExecuteSafe, false),
+            expected_revision,
+            context,
         )?;
         Ok(CommitView::from(result))
     }
@@ -2060,6 +2113,41 @@ impl DesktopFacade {
         instance: float_core::InstanceId,
         slot: u32,
         label: &str,
+    ) -> Result<CommitView, DesktopError> {
+        self.clear_instrument_media_with_context(
+            instance,
+            slot,
+            label,
+            user_context(PermissionLevel::ExecuteSafe, false),
+        )
+    }
+
+    /// Empties one instrument slot using the caller's authenticated context.
+    pub fn clear_instrument_media_with_context(
+        &self,
+        instance: float_core::InstanceId,
+        slot: u32,
+        label: &str,
+        context: ApplyContext,
+    ) -> Result<CommitView, DesktopError> {
+        let snapshot = self.service.snapshot()?;
+        self.clear_instrument_media_at_revision_with_context(
+            instance,
+            slot,
+            label,
+            snapshot.revision(),
+            context,
+        )
+    }
+
+    /// Clears an instrument slot only if the caller's captured revision is current.
+    pub fn clear_instrument_media_at_revision_with_context(
+        &self,
+        instance: float_core::InstanceId,
+        slot: u32,
+        label: &str,
+        expected_revision: ProjectRevision,
+        context: ApplyContext,
     ) -> Result<CommitView, DesktopError> {
         let snapshot = self.service.snapshot()?;
         let parameters = crate::factory_kit::sample_cleared_parameters(
@@ -2078,9 +2166,10 @@ impl DesktopFacade {
                 value: *value,
             }));
         }
-        let result = self.service.apply_batch(
+        let result = self.service.apply_batch_at_revision(
             Batch::new(label.to_owned(), commands),
-            user_context(PermissionLevel::ExecuteSafe, false),
+            expected_revision,
+            context,
         )?;
         Ok(CommitView::from(result))
     }
@@ -2095,7 +2184,7 @@ impl DesktopFacade {
         app: S,
         source: &Path,
         job_id: String,
-        action_source: ActionSource,
+        context: ApplyContext,
         build_batch: F,
     ) -> Result<String, DesktopError>
     where
@@ -2132,7 +2221,7 @@ impl DesktopFacade {
                     project_dir,
                     source_path,
                     thread_job_id,
-                    action_source,
+                    context,
                     cancel,
                     finished,
                     build_batch,
@@ -2160,62 +2249,56 @@ impl DesktopFacade {
         start_sample: i64,
         job_id: String,
     ) -> Result<String, DesktopError> {
-        self.import_media_to_track_with_source(
+        self.import_media_to_track_with_context(
             app,
             source,
             track_id,
             start_sample,
             job_id,
-            ActionSource::Ui,
+            user_context(PermissionLevel::ExecuteSafe, false).with_source(ActionSource::Ui),
         )
     }
 
-    /// Imports media using the given audit source while retaining the normal import worker.
-    pub(crate) fn import_media_to_track_with_source<S: EventSink>(
+    /// Imports media with authenticated caller identity while retaining the normal import worker.
+    pub(crate) fn import_media_to_track_with_context<S: EventSink>(
         &self,
         app: S,
         source: &Path,
         track_id: TrackId,
         start_sample: i64,
         job_id: String,
-        action_source: ActionSource,
+        context: ApplyContext,
     ) -> Result<String, DesktopError> {
         let track_name = source
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
-        self.spawn_import_job(
-            app,
-            source,
-            job_id,
-            action_source,
-            move |imported, frames| {
-                let clip_id = ClipId::from_uuid(Uuid::new_v4());
-                Ok(Batch::new(
-                    format!("Import {track_name}"),
-                    vec![
-                        Command::AddMediaAsset(AddMediaAsset {
-                            asset: imported.asset().clone(),
-                        }),
-                        Command::AddClip(AddClip {
-                            track: track_id,
-                            clip: clip_id,
-                            placement: ClipPlacement::Absolute {
-                                start: SampleTime::new(start_sample)?,
-                            },
-                            extent: ClipExtent::Samples { len: frames },
-                            content: ClipContent::Audio(AudioClipContent::new(
-                                imported.asset().id(),
-                                SampleTime::ZERO,
-                                frames,
-                                StretchMode::None,
-                            )?),
-                        }),
-                    ],
-                ))
-            },
-        )
+        self.spawn_import_job(app, source, job_id, context, move |imported, frames| {
+            let clip_id = ClipId::from_uuid(Uuid::new_v4());
+            Ok(Batch::new(
+                format!("Import {track_name}"),
+                vec![
+                    Command::AddMediaAsset(AddMediaAsset {
+                        asset: imported.asset().clone(),
+                    }),
+                    Command::AddClip(AddClip {
+                        track: track_id,
+                        clip: clip_id,
+                        placement: ClipPlacement::Absolute {
+                            start: SampleTime::new(start_sample)?,
+                        },
+                        extent: ClipExtent::Samples { len: frames },
+                        content: ClipContent::Audio(AudioClipContent::new(
+                            imported.asset().id(),
+                            SampleTime::ZERO,
+                            frames,
+                            StretchMode::None,
+                        )?),
+                    }),
+                ],
+            ))
+        })
     }
 
     /// Imports one WAV and commits media, track, and clip creation as one batch at a specified start sample.
@@ -2226,60 +2309,60 @@ impl DesktopFacade {
         start_sample: i64,
         job_id: String,
     ) -> Result<String, DesktopError> {
-        self.import_media_new_track_with_source(app, source, start_sample, job_id, ActionSource::Ui)
+        self.import_media_new_track_with_context(
+            app,
+            source,
+            start_sample,
+            job_id,
+            user_context(PermissionLevel::ExecuteSafe, false).with_source(ActionSource::Ui),
+        )
     }
 
-    /// Imports audio to a new track and records the supplied audit source.
-    pub(crate) fn import_media_new_track_with_source<S: EventSink>(
+    /// Imports audio to a new track using authenticated caller identity.
+    pub(crate) fn import_media_new_track_with_context<S: EventSink>(
         &self,
         app: S,
         source: &Path,
         start_sample: i64,
         job_id: String,
-        action_source: ActionSource,
+        context: ApplyContext,
     ) -> Result<String, DesktopError> {
         let track_name = source
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
-        self.spawn_import_job(
-            app,
-            source,
-            job_id,
-            action_source,
-            move |imported, frames| {
-                let track_id = TrackId::from_uuid(Uuid::new_v4());
-                let clip_id = ClipId::from_uuid(Uuid::new_v4());
-                Ok(Batch::new(
-                    format!("Import {track_name}"),
-                    vec![
-                        Command::AddMediaAsset(AddMediaAsset {
-                            asset: imported.asset().clone(),
-                        }),
-                        Command::AddTrack(AddTrack {
-                            id: track_id,
-                            kind: TrackKind::Audio,
-                            name: track_name.clone(),
-                        }),
-                        Command::AddClip(AddClip {
-                            track: track_id,
-                            clip: clip_id,
-                            placement: ClipPlacement::Absolute {
-                                start: SampleTime::new(start_sample)?,
-                            },
-                            extent: ClipExtent::Samples { len: frames },
-                            content: ClipContent::Audio(AudioClipContent::new(
-                                imported.asset().id(),
-                                SampleTime::ZERO,
-                                frames,
-                                StretchMode::None,
-                            )?),
-                        }),
-                    ],
-                ))
-            },
-        )
+        self.spawn_import_job(app, source, job_id, context, move |imported, frames| {
+            let track_id = TrackId::from_uuid(Uuid::new_v4());
+            let clip_id = ClipId::from_uuid(Uuid::new_v4());
+            Ok(Batch::new(
+                format!("Import {track_name}"),
+                vec![
+                    Command::AddMediaAsset(AddMediaAsset {
+                        asset: imported.asset().clone(),
+                    }),
+                    Command::AddTrack(AddTrack {
+                        id: track_id,
+                        kind: TrackKind::Audio,
+                        name: track_name.clone(),
+                    }),
+                    Command::AddClip(AddClip {
+                        track: track_id,
+                        clip: clip_id,
+                        placement: ClipPlacement::Absolute {
+                            start: SampleTime::new(start_sample)?,
+                        },
+                        extent: ClipExtent::Samples { len: frames },
+                        content: ClipContent::Audio(AudioClipContent::new(
+                            imported.asset().id(),
+                            SampleTime::ZERO,
+                            frames,
+                            StretchMode::None,
+                        )?),
+                    }),
+                ],
+            ))
+        })
     }
 
     /// Renders selected audio clips without track processing and replaces them in one history step.
@@ -2520,8 +2603,11 @@ impl DesktopFacade {
             .get())
     }
 
-    fn save_project_result(&self) -> Result<float_engine::EngineSaveResult, DesktopError> {
+    pub(crate) fn save_project_result(
+        &self,
+    ) -> Result<float_engine::EngineSaveResult, DesktopError> {
         let _save = self.save_lock.lock().map_err(|_| DesktopError::StateLock)?;
+        let production_fingerprint = self.tool_api.production_store().persist_current_state()?;
         let result = self
             .service
             .save_project(&self.project_dir, self.app_version.clone())?;
@@ -2534,7 +2620,8 @@ impl DesktopFacade {
             // Repacking costs I/O proportional to the whole project. Skip it when this
             // revision is already packed and the save captured nothing new; plug-in state
             // that was deferred or incomplete may still differ, so those always repack.
-            let up_to_date = *packed == Some(revision)
+            let pack_key = (revision, production_fingerprint);
+            let up_to_date = *packed == Some(pack_key.clone())
                 && !result.plugin_state_capture_deferred
                 && !result.plugin_state_capture_incomplete
                 && container.is_file();
@@ -2542,7 +2629,7 @@ impl DesktopFacade {
                 // Until the pack lands, the change is saved only in the working copy and
                 // the session stays dirty, so the next save retries the pack.
                 float_persist::container::pack_container(&self.project_dir, container)?;
-                *packed = Some(revision);
+                *packed = Some(pack_key);
             }
         }
         self.saved_state
@@ -3060,7 +3147,7 @@ fn user_context(permission: PermissionLevel, confirmed: bool) -> ApplyContext {
     .with_confirmation(confirmed)
 }
 
-fn now_timestamp() -> Timestamp {
+pub(crate) fn now_timestamp() -> Timestamp {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis())
@@ -3520,7 +3607,7 @@ fn run_import_job<S, F>(
     project_dir: PathBuf,
     source: PathBuf,
     job_id: String,
-    action_source: ActionSource,
+    context: ApplyContext,
     cancel: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
     build_batch: F,
@@ -3614,18 +3701,6 @@ fn run_import_job<S, F>(
         let publish_start = std::time::Instant::now();
         // A failed commit must stop the job: building and installing peaks for media that was
         // never added to the project publishes waveforms for a clip that does not exist.
-        let context = if matches!(action_source, ActionSource::Ai | ActionSource::Mcp) {
-            ApplyContext::execute(
-                Actor::AI {
-                    session_id: "agent-media-import".to_owned(),
-                },
-                now_timestamp(),
-                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, MAX_UI_BATCH_SIZE),
-            )
-            .with_source(action_source)
-        } else {
-            user_context(PermissionLevel::ExecuteSafe, false).with_source(action_source)
-        };
         service.apply_imported_media(imported.clone(), batch, context)?;
         timing_publish = publish_start.elapsed();
 

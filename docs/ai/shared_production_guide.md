@@ -68,7 +68,8 @@ BatchはCoreで検証され、失敗時に途中まで適用されない。直�
 必要な明示承認を経て`confirm_draft`を呼ぶ。receiptはruntime、revision、draft本文hashに束縛され、使い回しや内容変更は拒否される。
 このreceiptは人間のクリックを証明しない。Agentはモデル生成の`confirmed`値で代用せず、ユーザーの承認操作が必要な経路では
 UI等から返されたreceiptなしに確認操作を発行しない。undo/redoもrevision-bound history confirmationを使う。
-保存、履歴、Undo/redoは共通APIの操作を利用し、実際の結果を確認する。
+保存、履歴、Undo/redoは共通APIの操作を利用し、実際の結果を確認する。`save_current_project`はGUIと同じ保存処理を呼び、
+`.floatproj`への再packも行う。session/branchだけを更新した場合も保存対象となり、再起動後に保持される。
 
 セッションと作業ブランチはProjectルートの`production-state.json`へ保存され、`.floatproj`にも含まれる。
 現在は部分merge後の残り変更を自動rebaseしない。本体revisionが進んだbranchはstaleとなるため、
@@ -78,6 +79,12 @@ UI等から返されたreceiptなしに確認操作を発行しない。undo/red
 
 `get_plugin_catalog`/`start_plugin_scan`/`get_plugin_scan_status`、`import_media_to_track`/`import_media_new_track`、
 `export_audio`、`capture_start`/`capture_stop`/`capture_status`も同じruntime adapterから利用する。
+`get_factory_instrument_catalog`と`load_factory_instrument`/`load_factory_drum_kit`、`load_instrument_sample`/`clear_instrument_sample`で
+内蔵音色・サンプルを扱う。永続的な変更にはexpected revisionが必要で、実際のprincipalのactor/sourceと権限でCommandBusにcommitする。
+`arm_recording`/`start_recording`/`stop_recording`と`inject_midi`も共通操作であり、MIDI入力の無人検証に利用できる。
+`recording_inputs`、`get_runtime_state`、各meter/spectrum、plugin editorの状態は同じruntimeから取得する。
+機器・pluginが存在しない場合のdegradeは、GUI/headlessの別ではなく実行環境に基づく。
+
 import/exportは非同期であり、開始応答のpendingは完了を意味しない。`get_import_status({"job_id":"..."})`や
 `get_export_status({})`でterminal状態を確認する。内部Partnerもpendingのまま制作完了とは報告しない。
 

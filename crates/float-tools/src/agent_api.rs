@@ -505,7 +505,7 @@ impl ToolApi {
                             "This operation requires delegated execution permission.",
                         ));
                     }
-                    adapter.call(method, params)
+                    adapter.call_with_context(method, params, self.agent_apply_context())
                 } else {
                     self.production_call(method, params)
                 }

@@ -36,7 +36,7 @@ pub struct EngineAutosaveResult {
     pub recovery_ahead_of_manifest: bool,
 }
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -367,6 +367,9 @@ pub enum EngineServiceError {
     /// The project is frozen while a warm-open handoff settles its final snapshot.
     #[error("project editing is temporarily paused for the project handoff")]
     ProjectEditsFrozen,
+    /// An import attempted to replace an already registered playback media identifier.
+    #[error("imported media identifier is already registered: {0:?}")]
+    ImportedMediaAlreadyRegistered(MediaId),
     /// Another handoff already owns the project edit gate.
     #[error("project edit gate is already held")]
     ProjectEditGateAlreadyHeld,
@@ -2381,6 +2384,58 @@ impl EngineService {
             self.peaks.insert(media_id, pyramid);
         }
         match self.apply_batch(batch, context) {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                for media_id in media_ids {
+                    self.media.remove(&media_id);
+                    self.peaks.remove(&media_id);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Registers imported media and commits one batch only at its captured revision.
+    ///
+    /// Stale revisions and media-ID collisions are rejected before any playback maps are
+    /// changed; after preflight, rollback can safely remove only these new media entries.
+    pub fn apply_imported_media_many_at_revision(
+        &mut self,
+        imported: Vec<ImportedMedia>,
+        batch: Batch,
+        expected_revision: ProjectRevision,
+        context: ApplyContext,
+    ) -> Result<CommitResult, EngineServiceError> {
+        let current_revision = self.bus.revision();
+        if current_revision != expected_revision {
+            return Err(CommandError::StaleDraft {
+                base: expected_revision.get(),
+                current: current_revision.get(),
+            }
+            .into());
+        }
+
+        let mut imported_ids = HashSet::with_capacity(imported.len());
+        for media in &imported {
+            let media_id = media.asset().id();
+            if !imported_ids.insert(media_id)
+                || self.media.contains_key(&media_id)
+                || self.peaks.contains_key(&media_id)
+            {
+                return Err(EngineServiceError::ImportedMediaAlreadyRegistered(media_id));
+            }
+        }
+
+        let media_ids: Vec<MediaId> = imported.iter().map(|media| media.asset().id()).collect();
+        for media in &imported {
+            let media_id = media.asset().id();
+            let pyramid = media.peaks().cloned().unwrap_or_else(|| {
+                float_media::PeakPyramid::build_with_base(media.buffer(), 65536)
+            });
+            self.media.insert(media_id, media.buffer().clone());
+            self.peaks.insert(media_id, pyramid);
+        }
+        match self.apply_batch_at_revision(batch, expected_revision, context) {
             Ok(result) => Ok(result),
             Err(error) => {
                 for media_id in media_ids {
@@ -5002,6 +5057,13 @@ enum ServiceRequest {
         context: ApplyContext,
         response: mpsc::SyncSender<Result<CommitResult, EngineServiceError>>,
     },
+    ApplyImportedManyAtRevision {
+        imported: Vec<ImportedMedia>,
+        batch: Batch,
+        expected_revision: ProjectRevision,
+        context: ApplyContext,
+        response: mpsc::SyncSender<Result<CommitResult, EngineServiceError>>,
+    },
     RegisterPeaks {
         media_id: MediaId,
         peaks: float_media::PeakPyramid,
@@ -5538,6 +5600,29 @@ impl EngineServiceThread {
             .send(ServiceRequest::ApplyImportedMany {
                 imported,
                 batch,
+                context,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??)
+    }
+
+    /// Registers several imported media and commits them only at the captured revision.
+    pub fn apply_imported_media_many_at_revision(
+        &self,
+        imported: Vec<ImportedMedia>,
+        batch: Batch,
+        expected_revision: ProjectRevision,
+        context: ApplyContext,
+    ) -> Result<CommitResult, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::ApplyImportedManyAtRevision {
+                imported,
+                batch,
+                expected_revision,
                 context,
                 response,
             })
@@ -6606,6 +6691,25 @@ fn service_thread_loop(
                     Err(EngineServiceError::ProjectEditsFrozen)
                 } else {
                     service.apply_imported_media_many(imported, batch, context)
+                };
+                let _ = response.send(result);
+            }
+            ServiceRequest::ApplyImportedManyAtRevision {
+                imported,
+                batch,
+                expected_revision,
+                context,
+                response,
+            } => {
+                let result = if project_edits_frozen {
+                    Err(EngineServiceError::ProjectEditsFrozen)
+                } else {
+                    service.apply_imported_media_many_at_revision(
+                        imported,
+                        batch,
+                        expected_revision,
+                        context,
+                    )
                 };
                 let _ = response.send(result);
             }
@@ -8055,5 +8159,128 @@ mod async_plugin_capture_tests {
         }
         assert!(!service.transport().plugin_state_capture_active());
         service.join.lock().unwrap().take().unwrap().join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod imported_media_revision_tests {
+    use super::*;
+    use float_core::{
+        AudioClipContent, Clip, ClipFades, ClipId, ClipPlacement, Db, MixerState, ProjectId,
+        ProjectMeta, StretchMode, TimeSignature, Track, TrackKind, TrackMixState,
+    };
+
+    #[test]
+    fn stale_import_cannot_replace_a_registered_media_buffer_or_change_its_render() {
+        let directory = tempfile::tempdir().unwrap();
+        let media_id = MediaId::from_uuid(uuid::Uuid::new_v4());
+        let source_path = directory.path().join("replacement.wav");
+        let replacement: Vec<f32> = (0..256)
+            .map(|frame| if frame % 2 == 0 { 0.4 } else { -0.4 })
+            .collect();
+        float_media::write_f32_wave(&source_path, &replacement, 2, 48_000).unwrap();
+        let imported = MediaImportService::new(directory.path(), 48_000)
+            .import_wav(&source_path, media_id)
+            .unwrap();
+
+        let meta = ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(uuid::Uuid::new_v4()),
+            48_000,
+            float_core::TempoMap::constant(48_000, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let track_id = TrackId::from_uuid(uuid::Uuid::new_v4());
+        let clip = Clip::new(
+            ClipId::from_uuid(uuid::Uuid::new_v4()),
+            ClipPlacement::Absolute {
+                start: float_core::SampleTime::ZERO,
+            },
+            float_core::ClipExtent::samples(128).unwrap(),
+            float_core::ClipContent::Audio(
+                AudioClipContent::new(
+                    media_id,
+                    float_core::SampleTime::ZERO,
+                    128,
+                    StretchMode::None,
+                )
+                .unwrap(),
+            ),
+            ClipFades::default(),
+            Db::UNITY,
+        )
+        .unwrap();
+        let track = Track::from_parts(
+            track_id,
+            TrackKind::Audio,
+            "Existing media",
+            vec![clip],
+            Vec::new(),
+            Vec::new(),
+            TrackMixState::default(),
+        );
+        let project = Project::new(
+            meta,
+            vec![track],
+            MixerState::default(),
+            vec![imported.asset().clone()],
+        )
+        .unwrap();
+        let existing_samples: Vec<f32> = (0..256)
+            .map(|frame| ((frame as f32) * 0.17).sin() * 0.3)
+            .collect();
+        let existing_buffer =
+            float_media::MediaBuffer::new(existing_samples.clone(), 2, 48_000).unwrap();
+        let mut media = PlaybackMedia::new();
+        media.insert(media_id, existing_buffer.clone());
+        let mut service = EngineService::new(CommandBus::new(project.clone()), media, 16).unwrap();
+        let existing_peaks = service.peaks[&media_id].clone();
+        let before = service.render_project(&project, 0, 128).unwrap();
+        assert!(before.samples.iter().any(|sample| sample.abs() > 1e-6));
+
+        let error = service
+            .apply_imported_media_many_at_revision(
+                vec![imported.clone()],
+                Batch::new("stale replacement", Vec::new()),
+                ProjectRevision::new(1),
+                service_user_context(
+                    1,
+                    CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 64),
+                ),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            EngineServiceError::Command(CommandError::StaleDraft {
+                base: 1,
+                current: 0
+            })
+        ));
+        assert_eq!(service.media[&media_id].samples(), existing_samples);
+        assert_eq!(service.peaks[&media_id], existing_peaks);
+        assert_eq!(service.render_project(&project, 0, 128).unwrap(), before);
+
+        let collision = service
+            .apply_imported_media_many_at_revision(
+                vec![imported],
+                Batch::new("duplicate replacement", Vec::new()),
+                ProjectRevision::new(0),
+                service_user_context(
+                    2,
+                    CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 64),
+                ),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            collision,
+            EngineServiceError::ImportedMediaAlreadyRegistered(id) if id == media_id
+        ));
+        assert_eq!(
+            service.media[&media_id].samples(),
+            existing_buffer.samples()
+        );
+        assert_eq!(service.peaks[&media_id], existing_peaks);
+        assert_eq!(service.render_project(&project, 0, 128).unwrap(), before);
     }
 }

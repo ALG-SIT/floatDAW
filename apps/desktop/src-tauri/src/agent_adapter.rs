@@ -371,7 +371,7 @@ impl DesktopAgentAdapter {
 
 impl SharedAgentAdapter for DesktopAgentAdapter {
     fn descriptions(&self) -> Vec<AgentToolDescription> {
-        vec![
+        let mut descriptions = vec![
             description::<EmptyArgs>(
                 "get_plugin_catalog",
                 "Read installed plug-ins and current scan status.",
@@ -419,10 +419,19 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                 "analyze_audio_file",
                 "Measure a local WAV artifact's loudness, spectrum or diagnostics. Reads at most 60 seconds and reports the exact analyzed sample range and truncation.",
             ),
-        ]
+        ];
+        descriptions.extend(crate::agent_runtime_operations::descriptions());
+        descriptions.extend(crate::agent_sound_recording::descriptions());
+        descriptions
     }
 
     fn requires_execution(&self, method: &str) -> bool {
+        if let Some(required) = crate::agent_runtime_operations::requires_execution(method) {
+            return required;
+        }
+        if let Some(required) = crate::agent_sound_recording::requires_execution(method) {
+            return required;
+        }
         !matches!(
             method,
             "get_plugin_catalog"
@@ -434,7 +443,65 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
         )
     }
 
+    fn save_project(&self) -> Option<ToolResult<Value>> {
+        Some((|| {
+            let result = self.facade.save_project_result().map_err(|_| {
+                ToolError::new(
+                    ToolErrorCode::PersistenceFailed,
+                    "The project could not be saved. Check the project and storage status, then retry.",
+                )
+            })?;
+            Ok(json!({
+                "manifest": result.manifest(),
+                "capture_outcome_sequence": result.capture_outcome_sequence,
+                "plugin_state_capture_deferred": result.plugin_state_capture_deferred,
+                "plugin_state_capture_incomplete": result.plugin_state_capture_incomplete,
+            }))
+        })())
+    }
+
     fn call(&self, method: &str, params: Value) -> ToolResult<Value> {
+        self.call_with_context(
+            method,
+            params,
+            float_core::ApplyContext::execute(
+                float_core::Actor::AI {
+                    session_id: "desktop-runtime-agent".into(),
+                },
+                crate::facade::now_timestamp(),
+                float_core::CommandPolicy::for_level(
+                    float_core::PermissionLevel::ExecuteSafe,
+                    float_tools::DEFAULT_MAX_BATCH_SIZE,
+                ),
+            )
+            .with_source(float_core::ActionSource::Ai),
+        )
+    }
+
+    fn call_with_context(
+        &self,
+        method: &str,
+        params: Value,
+        context: float_core::ApplyContext,
+    ) -> ToolResult<Value> {
+        if crate::agent_sound_recording::requires_execution(method).is_some() {
+            return crate::agent_sound_recording::call(&self.facade, method, params, context)
+                .unwrap_or_else(|| {
+                    Err(ToolError::new(
+                        ToolErrorCode::NotAvailable,
+                        "Sound or recording operation is unavailable.",
+                    ))
+                });
+        }
+        if crate::agent_runtime_operations::requires_execution(method).is_some() {
+            return crate::agent_runtime_operations::call(&self.facade, method, params)
+                .unwrap_or_else(|| {
+                    Err(ToolError::new(
+                        ToolErrorCode::NotAvailable,
+                        "Runtime operation is unavailable.",
+                    ))
+                });
+        }
         match method {
             "analyze_audio_file" => {
                 let args: AnalyzeAudioFileArgs = decode(params)?;
@@ -467,13 +534,13 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                 };
                 let job_id = self
                     .facade
-                    .import_media_to_track_with_source(
+                    .import_media_to_track_with_context(
                         sink,
                         &args.path,
                         args.track_id,
                         args.start_sample,
                         args.job_id.clone(),
-                        float_core::ActionSource::Ai,
+                        context.clone(),
                     )
                     .map_err(|error| {
                         if let Ok(mut jobs) = self.jobs.lock() {
@@ -493,12 +560,12 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                 };
                 let job_id = self
                     .facade
-                    .import_media_new_track_with_source(
+                    .import_media_new_track_with_context(
                         sink,
                         &args.path,
                         args.start_sample,
                         args.job_id.clone(),
-                        float_core::ActionSource::Ai,
+                        context.clone(),
                     )
                     .map_err(|error| {
                         if let Ok(mut jobs) = self.jobs.lock() {

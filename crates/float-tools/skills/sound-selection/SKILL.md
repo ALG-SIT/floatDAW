@@ -14,3 +14,5 @@ Use when a track's instrument, patch, articulation, or character should change. 
 5. Record chosen sound identity and rationale, including unavailable dependencies. Re-render the ensemble.
 
 Route balance problems to [mixing](../mixing/SKILL.md); route role/register conflicts to [arrangement](../arrangement/SKILL.md). Consult [evaluation](../evaluation/SKILL.md) for a comparable assessment method.
+
+Inspect `get_factory_instrument_catalog` and `get_plugin_catalog` for available sounds. Fetch the schema before using `load_factory_instrument`, `load_factory_drum_kit`, `load_instrument_sample`, or `clear_instrument_sample`; persistent loads need the current project revision. `trigger_instrument_note` and `preview_plugin_editor_parameter` are temporary auditions, not saved changes: release auditioned notes and commit chosen parameters through Commands. A sound load invalidates earlier audio measurements; render and measure the new revision before claiming completion.

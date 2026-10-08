@@ -109,6 +109,48 @@ fn common_execution_is_revision_fenced_and_retains_undo() {
 }
 
 #[test]
+fn save_project_rejects_read_only_principals_before_touching_persistence() {
+    let (service, external, _) = api();
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("project");
+    let readonly = ToolApi::new_with_draft_store(
+        service.clone(),
+        "readonly",
+        PermissionLevel::ReadOnly,
+        Some(float_tools::ProjectPersistence::new(&target, "test")),
+        external.draft_store(),
+    );
+
+    let error = readonly.agent_call("save_project", json!({})).unwrap_err();
+    assert_eq!(error.code(), ToolErrorCode::PermissionDenied);
+    assert!(!target.exists());
+
+    let propose_only = ToolApi::new_with_draft_store(
+        service.clone(),
+        "propose-only",
+        PermissionLevel::ProposeOnly,
+        Some(float_tools::ProjectPersistence::new(&target, "test")),
+        external.draft_store(),
+    );
+    let error = propose_only
+        .agent_call("save_project", json!({}))
+        .unwrap_err();
+    assert_eq!(error.code(), ToolErrorCode::PermissionDenied);
+    assert!(!target.exists());
+
+    let writable = ToolApi::new_with_draft_store(
+        service,
+        "writable",
+        PermissionLevel::ExecuteSafe,
+        Some(float_tools::ProjectPersistence::new(&target, "test")),
+        external.draft_store(),
+    );
+    let saved = writable.agent_call("save_project", json!({})).unwrap();
+    assert_eq!(saved["manifest"]["project_revision"], 0);
+    assert!(target.join("manifests/current.json").is_file());
+}
+
+#[test]
 fn destructive_approval_is_exact_single_use_and_not_gui_bound() {
     let (_, external, internal) = api();
     let id = TrackId::from_uuid(Uuid::new_v4());
