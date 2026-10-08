@@ -202,3 +202,96 @@ test("keeps proposals, production workflow, and composer reachable in one view w
   await expect(composer).toBeInViewport();
   await page.screenshot({ path: testInfo.outputPath("partner-proposal-expanded.png") });
 });
+
+test("AI session artifacts focus only new sessions and preserve a manual selection across other runs", async ({ page }) => {
+  await installTauriFixture(page);
+  await page.addInitScript(() => {
+    const original = window.__TAURI_INTERNALS__!.invoke;
+    const sessions = [
+      { session_id: "session-a", revision: 1, goal: "Session A", constraints: [], plan: [], skill_versions: {}, records: [] },
+      { session_id: "session-b", revision: 1, goal: "Session B", constraints: [], plan: [], skill_versions: {}, records: [] },
+      { session_id: "session-c", revision: 1, goal: "Session C", constraints: [], plan: [], skill_versions: {}, records: [] },
+    ];
+    const result = (text: string, sessionId?: string) => ({
+      response: { text, proposed_batch: null },
+      route: { mode: "answer_only", project_summary: false, selection_detail: false, timeline_structure: false, plugin_catalog: false, action_catalog: false, command_schema: false, source: "fallback", reason: "Fixture route", confidence: null },
+      proposal_status: "not_requested",
+      validation_errors: [],
+      plan_artifacts: sessionId ? [{ stage: "production_session", status: "completed", content: { session_id: sessionId } }] : [],
+    });
+    let cancelPending: (() => void) | null = null;
+    window.__TAURI_INTERNALS__!.invoke = async (command, args = {}) => {
+      if (command === "get_app_settings") return { ...await original(command, args) as object, ai: { provider: "ollama", model: "fixture", cloud_consent: false, jev_enabled: false } };
+      if (command === "chat_ai") {
+        const messages = (args as { messages: Array<{ role: string; content: string }> }).messages;
+        const prompt = messages.at(-1)?.content ?? "";
+        if (prompt === "Generate session A") return result("Session A created.", "session-a");
+        if (prompt === "Unrelated question") return result("No production session needed.");
+        if (prompt === "Fail without a new session") throw new Error("timeout");
+        if (prompt === "Cancel without a new session") return new Promise((_resolve, reject) => {
+          cancelPending = () => reject(new Error("cancelled"));
+        });
+        if (prompt === "Generate session C") return result("Session C created.", "session-c");
+        throw new Error(`Unexpected prompt: ${prompt}`);
+      }
+      if (command === "cancel_ai_request") {
+        cancelPending?.();
+        cancelPending = null;
+        return null;
+      }
+      if (command === "agent_call") {
+        const payload = args as { method: string; params?: { session_id?: string } };
+        switch (payload.method) {
+          case "list_production_sessions": return sessions;
+          case "get_production_session": return sessions.find((item) => item.session_id === payload.params?.session_id) ?? sessions[0];
+          case "list_work_branches": return [];
+          case "list_production_skills": return [{ id: "production", name: "Production", description: "Shared production workflow", version: "1.0.0", child_skill_ids: [], content_hash: "fixture" }];
+          case "get_project_overview": return { revision: 0, sample_rate: 48_000, length_samples: 96_000 };
+          case "read_production_skill": return { summary: { id: "production", version: "1.0.0" }, content: "Fixture workflow." };
+          default: throw new Error(`Unexpected agent_call: ${payload.method}`);
+        }
+      }
+      return original(command, args);
+    };
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: /^Empty project/ }).click();
+  await page.getByRole("button", { name: "AI Partner", exact: true }).click();
+  const production = page.getByTestId("partner-production-details");
+  await production.locator(":scope > summary").click();
+  const sessionSelect = production.getByRole("combobox", { name: "Production session" });
+  const composer = page.locator(".ai-chat-composer");
+  const prompt = composer.locator("textarea");
+  const ask = async (question: string) => {
+    await prompt.fill(question);
+    await prompt.press("Enter");
+  };
+
+  await ask("Generate session A");
+  await expect(page.locator(".role-model").last()).toContainText("Session A created.");
+  await expect(sessionSelect).toHaveValue("session-a");
+
+  await sessionSelect.selectOption("session-b");
+  await page.locator(".context-tabs").getByRole("tab", { name: "History", exact: true }).click();
+  await page.locator(".context-tabs").getByRole("tab", { name: "Partner", exact: true }).click();
+  await expect(sessionSelect).toHaveValue("session-b");
+
+  await ask("Unrelated question");
+  await expect(page.locator(".role-model").last()).toContainText("No production session needed.");
+  await expect(sessionSelect).toHaveValue("session-b");
+
+  await ask("Fail without a new session");
+  await expect(page.locator(".chat-messages-list [role=alert]")).toBeVisible();
+  await expect(sessionSelect).toHaveValue("session-b");
+
+  await ask("Cancel without a new session");
+  await expect(page.locator(".ai-magic-wait")).toBeVisible();
+  await page.locator(".ai-wait-cancel").click();
+  await expect(page.locator(".ai-magic-wait")).toHaveCount(0);
+  await expect(sessionSelect).toHaveValue("session-b");
+
+  await ask("Generate session C");
+  await expect(page.locator(".role-model").last()).toContainText("Session C created.");
+  await expect(sessionSelect).toHaveValue("session-c");
+});

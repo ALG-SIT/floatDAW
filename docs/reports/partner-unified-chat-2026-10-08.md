@@ -9,7 +9,7 @@ Partner内の会話/提案/制作タブを廃止し、会話、提案の部分�
 Skills本文は制作欄で初期折りたたみにする。
 
 provider未設定でも制作と候補操作へ到達でき、LLMへの送信は設定まで無効にする。
-AI実行後はcore revision不変でも制作記録を再取得し、結果のproduction session IDを優先して表示する。
+AI実行後はcore revision不変でも制作記録を再取得し、生成されたproduction sessionへの移動は一度だけ行い、その後の通常応答・失敗・キャンセルおよびHistory等との画面往復では手動選択を維持する。初期読み込み中の新規session生成も更新を落とさず反映し、古い更新応答は破棄する。
 履歴等の外側context panelへ移動して戻った際は、チャットのスクロール位置と提案/制作の展開を保持する。
 
 ## 実バックエンドとReact UI
@@ -31,9 +31,9 @@ Partner→同画面の「制作」→Leadのみ選択→採用を実施した。
 ## 自動チェック
 
 - `npm run build`: PASS。
-- `npm test`: 69 files / 642 tests、Node sidecar tests 11件PASS。
-- `FLOAT_UI_TEST_PORT=1455 npx playwright test --reporter=line`: Chromium 64/64 PASS（31.9秒）。
-- ProductionPanelの追加回帰: core revision不変でも実行に紐づく制作sessionを表示。
+- `npm test`: 69 files / 646 tests、Node sidecar tests 11件PASS。
+- `FLOAT_UI_TEST_PORT=1455 npx playwright test --reporter=line`: Chromium 65/65 PASS（32.2秒）。
+- ProductionPanelの追加回帰: core revision不変でも実行に紐づく制作sessionを表示。生成A→手動B→通常refreshでB維持→新規Cへ移動、初期一覧の遅延中にCが生成される場合、Cの取得待ち中にBを手動選択した場合、画面往復後のB保持も確認。
 - ブラウザの追加/更新回帰: provider未設定時の制作/候補アクセス、部分選択、Skills本文の折りたたみ、
   長文と再試行、待機中のHistory→PartnerでscrollTop=50保持、入力欄の画面内配置。
 

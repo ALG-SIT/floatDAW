@@ -1357,6 +1357,13 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     if (node) node.scrollTop = chatScrollRef.current.follow ? node.scrollHeight : chatScrollRef.current.top;
   }, []);
   const [preferredProductionSessionId, setPreferredProductionSessionId] = useState<string | undefined>();
+  const [selectedProductionSessionId, setSelectedProductionSessionId] = useState<string | undefined>();
+  const handleProductionSessionSelected = useCallback((sessionId: string) => {
+    setSelectedProductionSessionId(sessionId);
+  }, []);
+  const handleProductionSessionConsumed = useCallback((sessionId: string) => {
+    setPreferredProductionSessionId((current) => current === sessionId ? undefined : current);
+  }, []);
   const [proposalDetailsOpen, setProposalDetailsOpen] = useState(false);
   const [productionDetailsOpen, setProductionDetailsOpen] = useState(false);
   const chatScrollRef = useRef({ follow: true, top: 0 });
@@ -4864,7 +4871,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           </details>
           <details open={productionDetailsOpen} onToggle={(event) => setProductionDetailsOpen(event.currentTarget.open)} className="partner-inline-section" data-testid="partner-production-details">
             <summary>{t("partner.productionTab")}</summary>
-            <ProductionPanel revision={ui.project?.revision ?? 0} disabled={aiGenerating} onStateChanged={refreshProductionSnapshot} embedded refreshToken={productionRefreshToken} preferredSessionId={preferredProductionSessionId} />
+            <ProductionPanel revision={ui.project?.revision ?? 0} disabled={aiGenerating} onStateChanged={refreshProductionSnapshot} embedded refreshToken={productionRefreshToken} preferredSessionId={preferredProductionSessionId} initialSessionId={selectedProductionSessionId} onSessionSelected={handleProductionSessionSelected} onPreferredSessionConsumed={handleProductionSessionConsumed} />
           </details>
           </div>
               <form
