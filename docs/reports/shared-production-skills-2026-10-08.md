@@ -22,12 +22,13 @@ macOS、debug build、48 kHz、headlessのnull audio backendを使用した。
 
 ```sh
 cargo build -p float-desktop -p float-tools --bins
-python3 scripts/shared_production_accept.py --work tmp/shared-production/accept-wave-final --keep
+python3 scripts/shared_production_accept.py --work tmp/shared-production/parity-accept --keep
 scripts/agent_accept.sh --work "$PWD/tmp/shared-production/standard-final"
 scripts/plugin_degrade_matrix.sh --work "$PWD/tmp/shared-production/degrade-final" --keep
 scripts/ui_layout_check.sh --work "$PWD/tmp/shared-production/layout-final" --keep
 ```
 
+- 共通catalogは89 operations。runtime state・recording inputs・master meter/spectrum・factory catalogのheadless取得もPASS。
 - 共有API受け入れ: PASS。インポート後revision 1、project mix 48,000 frames、fidelity full。
   true peak -9.111153 dBTP、5帯域のエネルギー合算によるRMS推定 -12.129215 dBFS。
   同じAPIから元WAVの指定範囲解析も成功した。
@@ -82,6 +83,11 @@ LM Studioの`qwen/qwen3.8-27b`をlocalhostで利用し、合成440 Hz音源を�
 - `npm run build`、`npm test`: PASS。Vitestは69 files / 641 tests、sidecar Node tests 11件。
 - `training_venv/bin/python -m pytest training`: 11 passed / 1 skipped。
 - `npm run test:ui`: Chromium 64 tests PASS。再試行後も初期会話を含むcontext上限を検査する回帰テストも追加した。
+- 追加runtime回帰: headless MIDI注入からAI actor/sourceの1 clip commit、factory drum kitのfinite/non-silent音声・変更前との差・Undo後の完全復元、stale revisionでbuffer/peaks/render維持を確認。GUI MIDIのsourceも維持する。
+- 保存回帰: 共通saveがGUIと同じ.floatproj packを使用し、core revision不変のsession-only変更を別work_rootへreopenして確認。制作記録だけの変更で両backend dirty表示が変わり、保存後cleanになる。制作UIも同一revisionの表示を再取得する。
+- 録音競合: 古いrecording session IDで別の新規録音を停止できず、正しいIDのみtakeをcommitしてIDを解除する。Partnerも取得したIDへ停止を束縛し、外部停止・置換を自分のcommitと扱わない。
+- Partner追加回帰: 15 passed / 1 ignored。録音中done拒否、実行終了時の録音確定、音色変更後の測定無効化、現在revisionのfull-mix解析確認、provider失敗時の試奏note-offを検証。
+- ReadOnlyでsample/factory/録音等をadapter dispatch前に拒否、MCP bridge importのactor/sourceが実callerに一致することも確認。
 - 追加契約: ReadOnly採用拒否、revision競合、cross-runtime/one-shot receipt、partial branch、
   post-commit保存失敗通知、track/clip isolation、PCM除外、schema参照閉包、GUI/headless catalog parityを検証。
 
