@@ -22,7 +22,7 @@ macOS、debug build、48 kHz、headlessのnull audio backendを使用した。
 
 ```sh
 cargo build -p float-desktop -p float-tools --bins
-python3 scripts/shared_production_accept.py --work tmp/shared-production/parity-accept --keep
+python3 scripts/shared_production_accept.py --work tmp/shared-production/final-runtime-accept --keep
 scripts/agent_accept.sh --work "$PWD/tmp/shared-production/standard-final"
 scripts/plugin_degrade_matrix.sh --work "$PWD/tmp/shared-production/degrade-final" --keep
 scripts/ui_layout_check.sh --work "$PWD/tmp/shared-production/layout-final" --keep
@@ -34,7 +34,7 @@ scripts/ui_layout_check.sh --work "$PWD/tmp/shared-production/layout-final" --ke
   同じAPIから元WAVの指定範囲解析も成功した。
 - 部分merge: 独立した候補2件から1件だけ選択しrevision 1→2、元トラックと選択候補だけの2 tracksとなった。
   exact receiptによるUndoでrevision 2→3、元の1 trackへ戻った。再起動後session IDも復元した。
-- 標準agent受け入れ: PASS。RT出力tapのcaptureはpeak 0.5、48,640 frames、discontinuities 0。
+- 標準agent受け入れ: PASS。RT出力tapのcaptureはpeak 0.5、57,344 frames、discontinuities 0。
 - plugin degrade matrix: 全組み合わせPASS。外部pluginがない条件を能力・fidelityとして扱う。
 - UI layout gate: PASS、描画範囲違反0。
 - Browser全体検証でexportのCancel出現時にStartボタンが1px伸長する既存不具合を検出した。
@@ -60,33 +60,37 @@ scripts/ui_layout_check.sh --work "$PWD/tmp/shared-production/layout-final" --ke
 LM Studioの`qwen/qwen3.8-27b`をlocalhostで利用し、合成440 Hz音源をインポートした隔離プロジェクトに対して
 「既存トラックのゲインを2 dB下げて本体に反映し、その後2秒を数値解析する。追加・削除はしない」と日本語で依頼した。
 
-- 最終版: PASS、144.77秒。revision 1→2、gain 0.0→-2.0 dB、トラック追加/削除なし。
+- 最終版: PASS、112.72秒（実装snapshot `875ef2b`）。revision 1→2、gain 0.0→-2.0 dB、トラック追加/削除なし。
 - 共通APIでoverview取得、Command schema取得、提案、実行、変更後分析を実行した。
-  最初の未知command名は構造化エラーになり、catalogを再取得して修復した。
+  completion checkで測定revision 2と現在revision 2の一致を確認した。
 - 変更後project mix、revision 2、0–96,000 samples、48 kHz、fidelity full。
   integrated loudness -14.72 LUFS、true peak -14.03 dBTP、centroid 460.06 Hz、crest factor 3.01 dB。
   clip/無音検出なし。測定JSONをsession recordに保存した。
-- 最終応答は日本語、draft_idなし、proposal_status=not_requested、validation_errorsなし。
+- 最終報告は日本語（途中の進捗文には英語も含む）、draft_idなし、proposal_status=not_requested、validation_errorsなし。
   実行済みの古いdraftに対する採用ボタンは出さない。
 - 途中の検証ではQwen3.6のprovider tool parse失敗と、Qwen3.8の巨大schema/strict JSON textによる未実行があった。
   必要なschema定義だけを返すよう縮小し、登録methodと厳密なstep schemaを検証したtext応答にも対応した。
-  改善後の2実行でedit→測定が成功したが、モデル全般や全制作タスクの成功率を保証する結果ではない。
+  改善後の複数実行でedit→測定が成功したが、モデル全般や全制作タスクの成功率を保証する結果ではない。
 
-ローカル機械記録は`tmp/shared-production/live4/report.json`。モデルの説明文中の比較・音楽的推測を、
+カタログは会話用にmethod/description/必須引数/Command語彙を要約し、完全な結果はartifactへ保存する。
+必要schemaは段階取得し、測定JSONを省略しない。最新実行のcontextは53,724 bytes。
+直前版の実行は103,127 bytesだったが、モデルの呼出し経路も異なるため性能の統制比較ではない。
+
+ローカル機械記録は`tmp/shared-production/live6/report.json`。モデルの説明文中の比較・音楽的推測を、
 測定していないbefore条件や聴感の検証済み事実に昇格させない。
 
 ## 自動チェックと未確認範囲
 
 - `cargo fmt --all -- --check`: PASS。
 - `cargo clippy --workspace --all-targets -- -D warnings`: PASS。
-- `cargo test --workspace`: PASS（全体ゲート）。childの早期エラー回収も追加テストでPASS。
+- `cargo test --workspace`: PASS（1,149 passed / 14 ignored、111 suites）。childの早期エラー回収も追加テストでPASS。
 - `npm run build`、`npm test`: PASS。Vitestは69 files / 641 tests、sidecar Node tests 11件。
 - `training_venv/bin/python -m pytest training`: 11 passed / 1 skipped。
 - `npm run test:ui`: Chromium 64 tests PASS。再試行後も初期会話を含むcontext上限を検査する回帰テストも追加した。
 - 追加runtime回帰: headless MIDI注入からAI actor/sourceの1 clip commit、factory drum kitのfinite/non-silent音声・変更前との差・Undo後の完全復元、stale revisionでbuffer/peaks/render維持を確認。GUI MIDIのsourceも維持する。
 - 保存回帰: 共通saveがGUIと同じ.floatproj packを使用し、core revision不変のsession-only変更を別work_rootへreopenして確認。制作記録だけの変更で両backend dirty表示が変わり、保存後cleanになる。制作UIも同一revisionの表示を再取得する。
 - 録音競合: 古いrecording session IDで別の新規録音を停止できず、正しいIDのみtakeをcommitしてIDを解除する。Partnerも取得したIDへ停止を束縛し、外部停止・置換を自分のcommitと扱わない。
-- Partner追加回帰: 15 passed / 1 ignored。録音中done拒否、実行終了時の録音確定、音色変更後の測定無効化、現在revisionのfull-mix解析確認、provider失敗時の試奏note-offを検証。
+- Partner追加回帰: 16 passed / 1 ignored。録音中done拒否、実行終了時の録音確定、音色変更後の測定無効化、現在revisionのfull-mix解析確認、provider失敗時の試奏note-offを検証。
 - ReadOnlyでsample/factory/録音等をadapter dispatch前に拒否、MCP bridge importのactor/sourceが実callerに一致することも確認。
 - 追加契約: ReadOnly採用拒否、revision競合、cross-runtime/one-shot receipt、partial branch、
   post-commit保存失敗通知、track/clip isolation、PCM除外、schema参照閉包、GUI/headless catalog parityを検証。
