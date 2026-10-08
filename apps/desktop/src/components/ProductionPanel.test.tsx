@@ -28,9 +28,9 @@ let listedSessions = [session];
 let listedBranches = [staleBranch];
 let projectOverview = { revision: 7, sample_rate: 48_000, length_samples: 480_000 };
 
-async function renderPanel(onStateChanged?: () => Promise<void>) {
+async function renderPanel(onStateChanged?: () => Promise<void>, props: { embedded?: boolean; refreshToken?: number; preferredSessionId?: string } = {}) {
   await act(async () => {
-    root.render(<I18nProvider><ProductionPanel revision={7} onStateChanged={onStateChanged} /></I18nProvider>);
+    root.render(<I18nProvider><ProductionPanel revision={7} onStateChanged={onStateChanged} {...props} /></I18nProvider>);
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
 }
@@ -49,7 +49,7 @@ beforeEach(() => {
       case "list_production_sessions": return Promise.resolve(listedSessions);
       case "list_production_skills": return Promise.resolve([]);
       case "get_project_overview": return Promise.resolve(projectOverview);
-      case "get_production_session": return Promise.resolve(session);
+      case "get_production_session": return Promise.resolve(listedSessions.find((item) => item.session_id === args?.params?.session_id) ?? session);
       case "list_work_branches": return Promise.resolve(listedBranches);
       case "get_work_branch": return Promise.resolve(staleBranch);
       default: return Promise.resolve({});
@@ -112,6 +112,24 @@ describe("ProductionPanel", () => {
     }));
     expect(mockInvoke).toHaveBeenCalledWith("agent_call", expect.objectContaining({
       method: "get_work_branch", params: { branch_id: "branch-1" },
+    }));
+  });
+
+  it("selects a session created by the latest Partner run and refreshes metadata in embedded mode", async () => {
+    const generatedSession = { ...session, session_id: "session-run", goal: "Latest Partner run" };
+    listedSessions = [session, generatedSession];
+    await renderPanel(undefined, { embedded: true, refreshToken: 1, preferredSessionId: "session-run" });
+
+    const panel = container.querySelector('[data-testid="production-panel"]');
+    const sessionSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Production session"]');
+    const skillsDisclosure = container.querySelector<HTMLDetailsElement>(".production-skill-details");
+    expect(panel?.classList.contains("is-embedded")).toBe(true);
+    expect(sessionSelect?.value).toBe("session-run");
+    expect(skillsDisclosure?.open).toBe(false);
+    expect(container.textContent).toContain("Latest Partner run");
+    expect(container.textContent).toContain("Work branches and selective adoption");
+    expect(mockInvoke).toHaveBeenCalledWith("agent_call", expect.objectContaining({
+      method: "get_production_session", params: { session_id: "session-run" },
     }));
   });
 });

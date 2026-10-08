@@ -153,7 +153,7 @@ test('menus, device controls, inspector and mixer remain themed and fit the comp
     await page.locator('.context-tabs').getByRole('tab', { name: tab, exact: true }).click();
     await page.screenshot({ path: `../../artifacts/theme-controls/${tab.toLowerCase()}.png` });
   }
-  await page.getByRole('button', { name: 'Close panel', exact: true }).click();
+  await page.locator('.context-close').click();
   await page.locator('.library-toggle').click();
   await page.screenshot({ path: '../../artifacts/theme-controls/library.png' });
   await page.locator('.library-toggle').click();

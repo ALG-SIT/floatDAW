@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "../i18n";
 import { MarkdownMessage } from "./MarkdownMessage";
@@ -77,6 +77,9 @@ type ProductionPanelProps = {
   revision: number;
   disabled?: boolean;
   onStateChanged?: () => Promise<void>;
+  embedded?: boolean;
+  refreshToken?: number;
+  preferredSessionId?: string;
 };
 
 type Message = (english: string, japanese: string) => string;
@@ -114,7 +117,7 @@ function displayFidelity(fidelity: BranchPreview["preview"]["fidelity"]): string
 }
 
 /** Production session, skill reader, and purpose-based branch adoption panel. */
-export function ProductionPanel({ revision, disabled = false, onStateChanged }: ProductionPanelProps) {
+export function ProductionPanel({ revision, disabled = false, onStateChanged, embedded = false, refreshToken = 0, preferredSessionId }: ProductionPanelProps) {
   const { language } = useI18n();
   const ja = language === "ja";
   const message: Message = (en, jp) => ja ? jp : en;
@@ -164,7 +167,10 @@ export function ProductionPanel({ revision, disabled = false, onStateChanged }: 
     ]).then(([nextSessions, nextSkills, nextOverview]) => {
       if (!active) return;
       setSessions(nextSessions);
-      setSessionId(nextSessions[0]?.session_id ?? "");
+      const selectedSessionId = preferredSessionId && nextSessions.some((item) => item.session_id === preferredSessionId)
+        ? preferredSessionId
+        : nextSessions[0]?.session_id ?? "";
+      setSessionId(selectedSessionId);
       setCreatingSession(nextSessions.length === 0);
       setSkills(nextSkills);
       setOverview(nextOverview);
@@ -174,7 +180,7 @@ export function ProductionPanel({ revision, disabled = false, onStateChanged }: 
       if (active) setError(String(cause));
     });
     return () => { active = false; };
-  }, [call]);
+  }, [call, preferredSessionId]);
 
   useEffect(() => {
     if (!skillId) return;
@@ -191,14 +197,16 @@ export function ProductionPanel({ revision, disabled = false, onStateChanged }: 
     setBranchId((current) => next.some((item) => item.branch_id === current) ? current : next[0]?.branch_id ?? "");
   }, [call]);
 
-  const refreshSharedState = useCallback(async () => {
+  const refreshSharedState = useCallback(async (preferredId?: string) => {
     const [nextSessions, nextOverview] = await Promise.all([
       call<ProductionSession[]>("list_production_sessions"),
       call<ProjectOverview>("get_project_overview"),
     ]);
     setSessions(nextSessions);
     setOverview(nextOverview);
-    const nextSessionId = nextSessions.some((item) => item.session_id === sessionId)
+    const nextSessionId = preferredId && nextSessions.some((item) => item.session_id === preferredId)
+      ? preferredId
+      : nextSessions.some((item) => item.session_id === sessionId)
       ? sessionId
       : nextSessions[0]?.session_id ?? "";
     setSessionId(nextSessionId);
@@ -236,6 +244,13 @@ export function ProductionPanel({ revision, disabled = false, onStateChanged }: 
     setSelectedChangeIds((current) => current.filter((id) => nextBranch.changes.some((change) => change.change_id === id)));
     setPreview(null);
   }, [branchId, call, sessionId]);
+
+  const refreshSharedStateRef = useRef(refreshSharedState);
+  useEffect(() => { refreshSharedStateRef.current = refreshSharedState; }, [refreshSharedState]);
+  useEffect(() => {
+    if (refreshToken === 0) return;
+    void refreshSharedStateRef.current(preferredSessionId).catch((cause: unknown) => setError(String(cause)));
+  }, [preferredSessionId, refreshToken]);
 
   useEffect(() => {
     if (!sessionId) {
@@ -442,7 +457,7 @@ export function ProductionPanel({ revision, disabled = false, onStateChanged }: 
   const analysis = preview?.preview.analysis;
 
   return (
-    <section className="ci-panel production-panel" style={{ flex: "1 1 0", minHeight: 0, overflowY: "auto" }} data-testid="production-panel" aria-label={message("Production", "制作")}>
+    <section className={`ci-panel production-panel${embedded ? " is-embedded" : ""}`} style={{ flex: embedded ? "none" : "1 1 0", minHeight: 0, overflowY: embedded ? "visible" : "auto" }} data-testid="production-panel" aria-label={message("Production", "制作")}>
       <header className="ci-track-header">
         <h3>{message("Production", "制作")}</h3>
         <span className="ci-track-kind">{message(`Project revision ${revision}`, `プロジェクト revision ${revision}`)}</span>
@@ -489,16 +504,16 @@ export function ProductionPanel({ revision, disabled = false, onStateChanged }: 
         )}
       </section>
 
-      <section className="ci-section" style={sectionStyle} aria-labelledby="production-skill-heading">
-        <h4 id="production-skill-heading">{message("Production skills", "制作Skills")}</h4>
+      <details className="ci-section production-skill-details" style={sectionStyle} aria-labelledby="production-skill-heading" open={!embedded}>
+        <summary><h4 id="production-skill-heading">{message("Production skills", "制作Skills")}</h4></summary>
         <label className="ci-label">{message("Skill", "Skill")}
           <select aria-label={message("Production skill", "制作Skill")} value={skillId} disabled={disabled || skills.length === 0} onChange={(event) => setSkillId(event.target.value)}>
             {skills.map((skill) => <option key={skill.id} value={skill.id}>{skill.name}</option>)}
           </select>
         </label>
         {skills.find((skill) => skill.id === skillId) && <small>{skills.find((skill) => skill.id === skillId)?.description} · v{skills.find((skill) => skill.id === skillId)?.version}</small>}
-        {skillContent && <article className="production-skill-document" style={{ maxHeight: 280, overflowY: "auto", padding: 8, border: "1px solid var(--line-soft)", borderRadius: 6 }}><MarkdownMessage>{skillContent.replace(/^---[\s\S]*?---\s*/, "")}</MarkdownMessage></article>}
-      </section>
+        {skillContent && <article className="production-skill-document" style={{ maxHeight: embedded ? "none" : 280, overflowY: embedded ? "visible" : "auto", padding: 8, border: "1px solid var(--line-soft)", borderRadius: 6 }}><MarkdownMessage>{skillContent.replace(/^---[\s\S]*?---\s*/, "")}</MarkdownMessage></article>}
+      </details>
 
       {session && <section className="ci-section" style={sectionStyle} aria-labelledby="production-branch-heading">
         <h4 id="production-branch-heading">{message("Work branches and selective adoption", "作業ブランチと部分採用")}</h4>
