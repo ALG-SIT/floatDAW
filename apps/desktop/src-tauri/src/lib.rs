@@ -5,6 +5,9 @@
 
 //! Tauri single-webview shell for Float DAW Phase 0.
 
+mod agent_adapter;
+mod agent_runtime_operations;
+mod agent_sound_recording;
 mod ai_planning;
 /// AI provider clients and types.
 pub mod ai_provider;
@@ -470,6 +473,9 @@ pub struct DesktopRuntime {
     pub(crate) shutdown_lock: Mutex<()>,
     /// Automation subscribers to mirror shell-initiated progress events into (when enabled).
     pub(crate) mirror_sink: Mutex<Option<Arc<dyn crate::events::DynEventSink>>>,
+    pub(crate) catalog: crate::plugin_catalog::PluginCatalogManager,
+    pub(crate) drafts: float_tools::DraftStore,
+    pub(crate) agent_adapter: Arc<crate::agent_adapter::DesktopAgentAdapter>,
 }
 
 impl DesktopRuntime {
@@ -638,6 +644,7 @@ impl DesktopRuntime {
 
 impl Drop for DesktopRuntime {
     fn drop(&mut self) {
+        self.drafts.clear_agent_adapter();
         let _ = self.shutdown_runtime(false);
     }
 }
@@ -708,7 +715,6 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::clone(&launch_document))
-        .manage(crate::plugin_catalog::PluginCatalogManager::default())
         .manage(crate::native_plugin_editors::NativeEditors::default());
     // Embedded WebDriver server (E2E test access to the WKWebView). Compiled ONLY
     // under the `e2e` feature — release/production builds never link it, so no
@@ -1282,6 +1288,8 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::jev_secret_source,
         commands::list_ai_models,
         commands::chat_ai,
+        commands::agent_call,
+        commands::get_agent_tools,
         commands::test_ai_provider,
         commands::mcp_endpoint_info,
         commands::cancel_ai_request,
@@ -1392,6 +1400,8 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::jev_secret_source,
         commands::list_ai_models,
         commands::chat_ai,
+        commands::agent_call,
+        commands::get_agent_tools,
         commands::test_ai_provider,
         commands::mcp_endpoint_info,
         commands::cancel_ai_request,
@@ -1511,6 +1521,8 @@ fn initialize_selected_runtime(
         drafts,
     } = booted;
     let runtime = Arc::new(runtime);
+    runtime.agent_adapter.set_event_sink(Arc::new(app.clone()));
+    app.manage(runtime.catalog.clone());
     if args.automation {
         let events = crate::events::EventBroadcaster::default();
         runtime.register_background_thread(spawn_event_pump(

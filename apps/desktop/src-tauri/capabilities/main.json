@@ -111,6 +111,8 @@
     "allow-get-plugin-catalog",
     "allow-start-plugin-scan",
     "allow-get-plugin-scan-status",
-    "allow-set-plugin-preferences"
+    "allow-set-plugin-preferences",
+    "allow-agent-call",
+    "allow-get-agent-tools"
   ]
 }

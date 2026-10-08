@@ -3,6 +3,8 @@
 use std::collections::BTreeSet;
 
 const EXPECTED_COMMANDS: &[&str] = &[
+    "agent_call",
+    "get_agent_tools",
     "apply_batch",
     "preview_track_param",
     "query_state",

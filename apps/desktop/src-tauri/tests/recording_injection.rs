@@ -198,6 +198,7 @@ fn midi_injection_records_notes_without_hardware() {
         .unwrap();
     facade.stop_recording().unwrap();
     let state = facade.query_state().unwrap();
+    assert_eq!(state.history[0].source, float_core::ActionSource::Midi);
     let clip = &state
         .tracks
         .iter()

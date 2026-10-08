@@ -41,6 +41,29 @@ async fn run_service_call<T: Send + 'static>(
 
 const EVENT_NAME: &str = "float://event";
 
+/// Invokes a shared production operation through the same API as external agents.
+#[tauri::command]
+pub async fn agent_call(
+    state: State<'_, Arc<DesktopRuntime>>,
+    method: String,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let facade = state.facade.clone();
+    run_service_call("agent_call", move || {
+        facade.agent_call(method, params).map_err(error_string)
+    })
+    .await
+}
+
+/// Returns operation descriptions and schemas shared with MCP and headless clients.
+#[tauri::command]
+pub async fn get_agent_tools(
+    state: State<'_, Arc<DesktopRuntime>>,
+) -> Result<Vec<float_tools::AgentToolDescription>, String> {
+    let facade = state.facade.clone();
+    run_service_call("get_agent_tools", move || Ok(facade.get_agent_tools())).await
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct SubscriptionView {
     event_name: &'static str,
@@ -1847,7 +1870,7 @@ pub async fn list_ai_models(
         .await
 }
 
-type AiProgressCallback = Arc<dyn Fn(&str) + Send + Sync>;
+pub(crate) type AiProgressCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Clone, Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]

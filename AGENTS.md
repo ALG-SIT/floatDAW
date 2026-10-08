@@ -20,7 +20,7 @@ Float DAWは「AIが操作できるDAW」ではなく、「人間とAIが同じ�
 
 - UI、AI、MCPからプロジェクト状態を直接変更しない。必ず既存または新規の`Command`と`CommandBus`を通す。
 - Batchはall-or-nothingにする。検証失敗や権限拒否で部分適用を残さない。
-- AI／モデル出力は事実や権限として扱わない。外部MCPは`ProposeOnly`で、信頼済みUIから採用されるまでプロジェクトへ反映しない。
+- AI／モデル出力は事実や権限として扱わない。内部Partner・外部MCP・headlessは共通のProduction/Agent APIを使い、認証済みprincipalに付与された権限に従う。外部Agentにも`ExecuteSafe`を付与でき、許可された操作は`CommandBus`経由でプロジェクト本体へ反映できる。権限境界、revision検査、Batchのall-or-nothingは維持する。破壊的操作は対象revisionと正確な内容に束縛した一回限りの明示承認を要する。詳細は[ADR-0109](docs/adr/0109-shared-production-skills-api.md)。
 - `project.json`を現在状態の正、メディア／プラグインstate blobを再生可能状態、`history.jsonl`を監査・Undo補助として扱う。
 - 時間変換を各層で再実装しない。`float-core`の`BeatTick` / `SampleTime`と変換APIを使う。
 - RTオーディオコールバックでは、ヒープ確保、ロック、ファイルI/O、ネットワーク、待機、ログ出力など非決定的・ブロッキング処理を行わない。グラフ構築と破棄は非RT側で行う。

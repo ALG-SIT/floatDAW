@@ -474,7 +474,7 @@ export interface Draft {
   expires_at_ms: number;
   status: "pending" | "adopted" | "rejected" | "expired" | "outdated" | "failed" | "cancelled";
   execution_status: "queued" | "preparing" | "processing" | "preview_available" | "applying" | "applied" | "failed" | "cancelled" | "outdated";
-  plan: { command_index: number; action_id: string; label: string; enabled: boolean }[];
+  plan: { command_index: number; action_id: string; label: string; enabled: boolean; requires_command_indices?: number[] }[];
   scope_summary: string;
   strength: number;
   failure_reason?: string;

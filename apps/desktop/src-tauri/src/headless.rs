@@ -123,6 +123,9 @@ pub fn run_headless(args: &LaunchArgs) -> Result<(), Box<dyn std::error::Error>>
     let runtime = Arc::new(runtime);
 
     let events = EventBroadcaster::default();
+    runtime
+        .agent_adapter
+        .set_event_sink(Arc::new(events.clone()));
     runtime.register_background_thread(crate::spawn_event_pump_public(
         events.clone(),
         facade.clone(),

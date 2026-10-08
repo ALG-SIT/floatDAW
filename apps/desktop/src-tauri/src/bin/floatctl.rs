@@ -11,6 +11,7 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -60,6 +61,8 @@ RUNTIME
 
 Exit codes: 0 ok, 1 RPC/transport error, 2 usage error.";
 
+static ERROR_JSON: AtomicBool = AtomicBool::new(false);
+
 #[derive(Deserialize)]
 struct Discovery {
     #[cfg_attr(windows, allow(dead_code))]
@@ -76,7 +79,12 @@ fn usage() -> ! {
 }
 
 fn fail(message: impl std::fmt::Display) -> ! {
-    eprintln!("floatctl: {message}");
+    let message = message.to_string();
+    if let Some(json) = message.strip_prefix("__RPC_ERROR_JSON__") {
+        eprintln!("{json}");
+    } else {
+        eprintln!("floatctl: {message}");
+    }
     std::process::exit(1)
 }
 
@@ -187,6 +195,10 @@ impl Connection {
                 continue;
             }
             if let Some(error) = response.get("error") {
+                if ERROR_JSON.load(Ordering::Relaxed) {
+                    let serialized = serde_json::to_string(error).unwrap_or_else(|_| "{}".into());
+                    return Err(format!("__RPC_ERROR_JSON__{serialized}"));
+                }
                 let message = error
                     .get("message")
                     .and_then(Value::as_str)
@@ -212,6 +224,10 @@ impl Connection {
                 .map_err(|error| error.to_string())?;
             let body: Value = response.json().await.map_err(|error| error.to_string())?;
             if let Some(error) = body.get("error") {
+                if ERROR_JSON.load(Ordering::Relaxed) {
+                    let serialized = serde_json::to_string(error).unwrap_or_else(|_| "{}".into());
+                    return Err(format!("__RPC_ERROR_JSON__{serialized}"));
+                }
                 return Err(error
                     .get("message")
                     .and_then(Value::as_str)
@@ -601,6 +617,10 @@ fn parse_script_line(line: &str, index: usize) -> Result<Option<Value>, String> 
 
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--error-json") {
+        ERROR_JSON.store(true, Ordering::Relaxed);
+        args.retain(|arg| arg != "--error-json");
+    }
     if args.first().is_some_and(|arg| arg == "guide") {
         print!(
             "{}",

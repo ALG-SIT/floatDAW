@@ -56,9 +56,90 @@ pub fn command_schema(kind: CommandKind) -> Result<Value, ToolError> {
             Value::String(format!("{kind_name}_command")),
         );
     }
+    retain_referenced_definitions(&mut schema);
     Ok(schema)
+}
+
+fn collect_definition_refs(value: &Value, refs: &mut std::collections::BTreeSet<String>) {
+    match value {
+        Value::Object(object) => {
+            if let Some(name) = object
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|reference| reference.strip_prefix("#/$defs/"))
+            {
+                refs.insert(name.to_owned());
+            }
+            for child in object.values() {
+                collect_definition_refs(child, refs);
+            }
+        }
+        Value::Array(items) => items
+            .iter()
+            .for_each(|item| collect_definition_refs(item, refs)),
+        _ => {}
+    }
+}
+
+// A single operation must not ship the definitions for every unrelated Command.
+// Follow the complete reference closure so nested/recursive schemas stay valid.
+pub(crate) fn retain_referenced_definitions(schema: &mut Value) {
+    let Some(object) = schema.as_object_mut() else {
+        return;
+    };
+    let Some(Value::Object(mut definitions)) = object.remove("$defs") else {
+        return;
+    };
+    let mut required = std::collections::BTreeSet::new();
+    for value in object.values() {
+        collect_definition_refs(value, &mut required);
+    }
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some(name) = required
+        .iter()
+        .find(|name| !visited.contains(*name))
+        .cloned()
+    {
+        visited.insert(name.clone());
+        if let Some(definition) = definitions.get(&name) {
+            collect_definition_refs(definition, &mut required);
+        }
+    }
+    definitions.retain(|name, _| required.contains(name));
+    object.insert("$defs".into(), Value::Object(definitions));
 }
 
 fn command_variant_name(value: &Value) -> Option<&str> {
     value.get("properties")?.get("kind")?.get("const")?.as_str()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_published_schema_keeps_the_complete_reference_closure() {
+        let all = published_command_schema();
+        for variant in all["oneOf"].as_array().unwrap() {
+            let Some(name) = command_variant_name(variant) else {
+                continue;
+            };
+            let kind: CommandKind = serde_json::from_value(Value::String(name.into())).unwrap();
+            let Ok(schema) = command_schema(kind) else {
+                continue;
+            };
+            let mut referenced = std::collections::BTreeSet::new();
+            collect_definition_refs(&schema, &mut referenced);
+            let definitions = schema["$defs"].as_object().unwrap();
+            assert_eq!(referenced, definitions.keys().cloned().collect(), "{name}");
+        }
+    }
+
+    #[test]
+    fn mix_command_schema_excludes_unrelated_composition_definitions() {
+        let schema = command_schema(CommandKind::SetTrackParam).unwrap();
+        assert!(serde_json::to_vec(&schema).unwrap().len() < 4000);
+        assert!(schema["$defs"].get("MidiClipContent").is_none());
+        assert!(schema["$defs"].get("SetTrackParam").is_some());
+    }
 }

@@ -171,6 +171,7 @@ jobs:
           cache-dependency-path: apps/desktop/package-lock.json
       - run: cargo build -p float-desktop -p float-tools --bins
       - run: scripts/agent_accept.sh --work "$RUNNER_TEMP/float-agent-accept" --keep
+      - run: python3 scripts/shared_production_accept.py --work "$RUNNER_TEMP/float-shared-production" --keep
       - run: scripts/plugin_degrade_matrix.sh --work "$RUNNER_TEMP/float-degrade" --keep
       # jsdom has no layout engine, so `npm test` cannot catch a CSS overflow. This
       # measures the real thing in Chromium; see scripts/ui_layout_check.sh.
@@ -211,6 +212,7 @@ jobs:
           path: |
             ${{ runner.temp }}/float-agent-accept/capture.wav
             ${{ runner.temp }}/float-agent-accept/analyze.json
+            ${{ runner.temp }}/float-shared-production/shared-production-report.json
             ${{ runner.temp }}/float-ui-layout/*.png
             apps/desktop/test-results/
             apps/desktop/playwright-report/

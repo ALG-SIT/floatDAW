@@ -1,6 +1,6 @@
 //! v3 §6.2 single Tool API implementation and v3 §11 permission boundary.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -193,6 +193,8 @@ struct SemanticRuntime {
 pub struct DraftStore {
     drafts: Arc<Mutex<HashMap<Uuid, StoredDraft>>>,
     subscribers: Arc<Mutex<Vec<std::sync::mpsc::Sender<()>>>>,
+    production: crate::ProductionStore,
+    agent_adapter: crate::SharedAgentAdapterSlot,
     max_entries: usize,
     expiry_ms: i64,
 }
@@ -202,6 +204,8 @@ impl Default for DraftStore {
         Self {
             drafts: Arc::new(Mutex::new(HashMap::new())),
             subscribers: Arc::new(Mutex::new(Vec::new())),
+            production: crate::ProductionStore::default(),
+            agent_adapter: crate::SharedAgentAdapterSlot::default(),
             max_entries: 100,
             expiry_ms: 30 * 60 * 1_000,
         }
@@ -209,6 +213,21 @@ impl Default for DraftStore {
 }
 
 impl DraftStore {
+    /// Installs the process-shared app-level operation adapter.
+    pub fn install_agent_adapter(&self, adapter: &std::sync::Arc<dyn crate::SharedAgentAdapter>) {
+        self.agent_adapter.install(adapter);
+    }
+
+    /// Clears the process-shared app-level operation adapter.
+    pub fn clear_agent_adapter(&self) {
+        self.agent_adapter.clear();
+    }
+
+    /// Returns the live process-shared adapter, if one is installed.
+    pub fn agent_adapter(&self) -> Option<std::sync::Arc<dyn crate::SharedAgentAdapter>> {
+        self.agent_adapter.get()
+    }
+
     /// Returns all pending drafts in stable identifier order.
     pub fn list(&self) -> ToolResult<Vec<DraftView>> {
         let store = self.lock()?;
@@ -369,6 +388,7 @@ pub struct ToolApi {
     policy: CommandPolicy,
     drafts: DraftStore,
     persistence: Option<ProjectPersistence>,
+    production_init_error: Option<ToolError>,
     semantic: Option<Arc<SemanticRuntime>>,
     param_model: Option<float_ml::ParamModelSpec>,
     refine_model: Option<float_ml::RefineModelSpec>,
@@ -378,6 +398,26 @@ pub struct ToolApi {
 }
 
 impl ToolApi {
+    /// Installs an app-level adapter shared by every ToolApi using this DraftStore.
+    pub fn install_agent_adapter(&self, adapter: &std::sync::Arc<dyn crate::SharedAgentAdapter>) {
+        self.drafts.install_agent_adapter(adapter);
+    }
+
+    /// Clears an app-level adapter shared by every ToolApi using this DraftStore.
+    pub fn clear_agent_adapter(&self) {
+        self.drafts.clear_agent_adapter();
+    }
+
+    /// Returns the currently installed shared app-level adapter.
+    pub fn shared_agent_adapter(&self) -> Option<std::sync::Arc<dyn crate::SharedAgentAdapter>> {
+        self.drafts.agent_adapter()
+    }
+
+    pub(crate) fn agent_apply_context(&self) -> float_core::ApplyContext {
+        float_core::ApplyContext::execute(self.actor(), now_timestamp(), self.policy.clone())
+            .with_source(self.action_source)
+    }
+
     /// Maps the engine's narrow runtime health snapshot into the stable Tool/UI view.
     ///
     /// Callers that only need health should use this instead of taking a full
@@ -413,12 +453,19 @@ impl ToolApi {
         persistence: Option<ProjectPersistence>,
         drafts: DraftStore,
     ) -> Self {
+        let production_init_error = persistence.as_ref().and_then(|target| {
+            drafts
+                .production
+                .configure_persistence(target.project_dir.clone())
+                .err()
+        });
         Self {
             service,
             session_id: session_id.into(),
             policy: CommandPolicy::for_level(permission_level, DEFAULT_MAX_BATCH_SIZE),
             drafts,
             persistence,
+            production_init_error,
             semantic: None,
             param_model: None,
             refine_model: None,
@@ -467,6 +514,322 @@ impl ToolApi {
     /// Returns the process-wide proposal store used by this connection.
     pub fn draft_store(&self) -> DraftStore {
         self.drafts.clone()
+    }
+
+    /// Returns the production session and branch store shared with APIs using this DraftStore.
+    pub fn production_store(&self) -> crate::ProductionStore {
+        self.drafts.production.clone()
+    }
+
+    /// Returns an opaque project-session scope for binding confirmation receipts.
+    pub(crate) fn approval_scope_id(&self) -> Uuid {
+        self.drafts.production.scope_id()
+    }
+
+    /// Executes one revision-guarded batch through the same policy and CommandBus as other edits.
+    pub fn execute_commands_at_revision(
+        &self,
+        batch: Batch,
+        expected_revision: u64,
+    ) -> ToolResult<CommitView> {
+        let timestamp = now_timestamp();
+        let result = self
+            .service
+            .apply_batch_at_revision(
+                batch,
+                ProjectRevision::new(expected_revision),
+                float_core::ApplyContext::execute(self.actor(), timestamp, self.policy.clone())
+                    .with_source(self.action_source),
+            )
+            .map_err(map_service_thread_error)?;
+        self.persist_after_commit()?;
+        let _ = self.drafts.mark_outdated(result.revision());
+        Ok(CommitView::from(result))
+    }
+
+    /// Applies one revision-fenced snapshot undo or redo through the shared CommandBus policy.
+    pub fn history_move(&self, redo: bool, expected_revision: u64) -> ToolResult<Value> {
+        let moved = if redo {
+            self.service
+                .redo_at_revision(expected_revision, self.policy.clone(), false)
+        } else {
+            self.service
+                .undo_at_revision(expected_revision, self.policy.clone(), false)
+        }
+        .map_err(map_service_thread_error)?;
+        self.persist_after_commit()?;
+        let _ = self.drafts.mark_outdated(moved.revision());
+        Ok(json!({"revision": moved.revision().get(), "diff": moved.structured_diff()}))
+    }
+
+    /// Applies a history move after the caller validated an opaque shared approval receipt.
+    pub fn history_move_confirmed(&self, redo: bool, expected_revision: u64) -> ToolResult<Value> {
+        let policy = CommandPolicy::for_level(
+            PermissionLevel::ExecuteDestructiveRequiresConfirm,
+            DEFAULT_MAX_BATCH_SIZE,
+        );
+        let moved = if redo {
+            self.service
+                .redo_at_revision(expected_revision, policy, true)
+        } else {
+            self.service
+                .undo_at_revision(expected_revision, policy, true)
+        }
+        .map_err(map_service_thread_error)?;
+        self.persist_after_commit()?;
+        let _ = self.drafts.mark_outdated(moved.revision());
+        Ok(json!({"revision": moved.revision().get(), "diff": moved.structured_diff()}))
+    }
+
+    /// Saves the current committed project using the configured project persistence target.
+    pub fn save_current_project(&self) -> ToolResult<Value> {
+        if matches!(
+            self.policy.permission_level(),
+            PermissionLevel::ReadOnly | PermissionLevel::ProposeOnly
+        ) {
+            return Err(ToolError::new(
+                ToolErrorCode::PermissionDenied,
+                "This principal has not been granted project execution.",
+            ));
+        }
+        if let Some(adapter) = self.shared_agent_adapter()
+            && let Some(result) = adapter.save_project()
+        {
+            return result;
+        }
+        self.production_store().persist_current_state()?;
+        let persistence = self.persistence.as_ref().ok_or_else(|| {
+            ToolError::new(
+                ToolErrorCode::PersistenceFailed,
+                "This project has no configured save target.",
+            )
+        })?;
+        let result = self
+            .service
+            .save_project(
+                persistence.project_dir.clone(),
+                persistence.app_version.clone(),
+            )
+            .map_err(map_service_thread_error)?;
+        Ok(json!({
+            "manifest": result.manifest(),
+            "capture_outcome_sequence": result.capture_outcome_sequence,
+            "plugin_state_capture_deferred": result.plugin_state_capture_deferred,
+            "plugin_state_capture_incomplete": result.plugin_state_capture_incomplete,
+        }))
+    }
+
+    /// Calls the shared production session/work-branch API used by internal and external agents.
+    ///
+    /// Supported methods: `create_production_session`, `get_production_session`,
+    /// `update_production_session`, `list_production_sessions`, `create_work_branch`,
+    /// `get_work_branch`, `list_work_branches`, `apply_branch_commands`, `render_work_branch`,
+    /// `merge_work_branch`, and `select_branch_changes`.
+    pub fn production_call(&self, method: &str, params: Value) -> ToolResult<Value> {
+        if let Some(error) = &self.production_init_error {
+            return Err(error.clone());
+        }
+        let changes_session_state = matches!(
+            method,
+            "create_production_session"
+                | "update_production_session"
+                | "create_work_branch"
+                | "apply_branch_commands"
+        );
+        if changes_session_state && self.policy.permission_level() == PermissionLevel::ReadOnly {
+            return Err(ToolError::new(
+                ToolErrorCode::PermissionDenied,
+                "This agent has read-only production-session access.",
+            ));
+        }
+        use crate::production::{
+            BranchCommandsRequest, BranchMergeRequest, BranchRenderRequest, BranchRenderResult,
+            BranchSelectionRequest, ProductionSessionCreate, ProductionSessionUpdate,
+            WorkBranchCreate, WorkBranchListRequest,
+        };
+        let store = self.production_store();
+        let value = match method {
+            "create_production_session" => {
+                let request: ProductionSessionCreate = parse_production_params(params)?;
+                serde_json::to_value(store.create_session(request.goal, request.constraints)?)
+                    .map_err(|_| production_internal())?
+            }
+            "get_production_session" => {
+                let id = param_uuid(&params, "session_id")?;
+                serde_json::to_value(store.get_session(id)?).map_err(|_| production_internal())?
+            }
+            "update_production_session" => {
+                let request: ProductionSessionUpdate = parse_production_params(params)?;
+                serde_json::to_value(store.update_session(request)?)
+                    .map_err(|_| production_internal())?
+            }
+            "list_production_sessions" => {
+                serde_json::to_value(store.list_sessions()?).map_err(|_| production_internal())?
+            }
+            "create_work_branch" => {
+                let request: WorkBranchCreate = parse_production_params(params)?;
+                let snapshot = self.snapshot()?;
+                if snapshot.revision().get() != request.base_revision {
+                    return Err(production_stale(
+                        request.base_revision,
+                        snapshot.revision().get(),
+                    ));
+                }
+                serde_json::to_value(
+                    store.create_branch(request.session_id, request.base_revision)?,
+                )
+                .map_err(|_| production_internal())?
+            }
+            "get_work_branch" => {
+                let id = param_uuid(&params, "branch_id")?;
+                serde_json::to_value(store.get_branch(id)?).map_err(|_| production_internal())?
+            }
+            "list_work_branches" => {
+                let request: WorkBranchListRequest = parse_production_params(params)?;
+                serde_json::to_value(store.list_branches(request.session_id)?)
+                    .map_err(|_| production_internal())?
+            }
+            "apply_branch_commands" => {
+                let request: BranchCommandsRequest = parse_production_params(params)?;
+                let branch = store.get_branch(request.branch_id)?;
+                require_current_branch_revision(self, &branch, request.expected_revision)?;
+                if branch.revision != request.expected_branch_revision {
+                    return Err(ToolError::new(
+                        ToolErrorCode::StaleDraft,
+                        "The work branch changed since it was read.",
+                    )
+                    .with_detail(
+                        "expected_branch_revision",
+                        json!(request.expected_branch_revision),
+                    )
+                    .with_detail("current_branch_revision", json!(branch.revision)));
+                }
+                let mut candidate = branch.batch.clone();
+                candidate.commands.extend(request.commands.iter().cloned());
+                if candidate.commands.len() > crate::MAX_BRANCH_COMMANDS {
+                    return Err(ToolError::new(
+                        ToolErrorCode::Validation,
+                        "The work branch command limit was exceeded.",
+                    )
+                    .with_detail("max_commands", json!(crate::MAX_BRANCH_COMMANDS)));
+                }
+                let expected_revision = request.expected_revision;
+                let branch = store.append_commands_validated(request, |candidate| {
+                    require_current_branch_revision(self, candidate, expected_revision)?;
+                    let validated = self
+                        .service
+                        .propose_batch(
+                            candidate.batch.clone(),
+                            float_core::ApplyContext::propose(
+                                self.actor(),
+                                now_timestamp(),
+                                self.policy.clone(),
+                            ),
+                        )
+                        .map_err(map_service_thread_error)?;
+                    Ok(crate::newly_created_branch_targets(
+                        candidate,
+                        validated.structured_diff(),
+                    ))
+                })?;
+                serde_json::to_value(branch).map_err(|_| production_internal())?
+            }
+            "render_work_branch" => {
+                let request: BranchRenderRequest = parse_production_params(params)?;
+                validate_range(request.range)?;
+                let snapshot = self.snapshot()?;
+                if snapshot.revision().get() != request.expected_revision {
+                    return Err(production_stale(
+                        request.expected_revision,
+                        snapshot.revision().get(),
+                    ));
+                }
+                store.with_branch_revision(
+                    request.branch_id,
+                    request.expected_branch_revision,
+                    |branch| {
+                        if branch.base_revision != request.expected_revision {
+                            return Err(production_stale(
+                                branch.base_revision,
+                                request.expected_revision,
+                            ));
+                        }
+                        let batch = if let Some(ids) = request.change_ids.as_ref() {
+                            crate::ProductionStore::selected_commands_from(branch, ids)?
+                        } else {
+                            branch.batch.clone()
+                        };
+                        let project = self.draft_project_from_snapshot(
+                            &snapshot,
+                            batch,
+                            self.policy.clone(),
+                        )?;
+                        let render = self
+                            .service
+                            .render_project(
+                                project,
+                                request.range.start_sample,
+                                request.range.end_sample,
+                            )
+                            .map_err(map_service_thread_error)?;
+                        let fidelity = preview_fidelity_with_health(
+                            &render.warnings,
+                            snapshot.plugin_health(),
+                        );
+                        serde_json::to_value(BranchRenderResult {
+                            branch_id: branch.branch_id,
+                            base_revision: snapshot.revision().get(),
+                            branch_revision: branch.revision,
+                            change_ids: request.change_ids.clone(),
+                            range: request.range,
+                            preview: preview_result(
+                                request.range,
+                                render,
+                                fidelity,
+                                Some(snapshot.revision().get()),
+                            ),
+                        })
+                        .map_err(|_| production_internal())
+                    },
+                )?
+            }
+            "select_branch_changes" => {
+                let request: BranchSelectionRequest = parse_production_params(params)?;
+                let branch = store.get_branch(request.branch_id)?;
+                require_current_branch_revision(self, &branch, request.expected_revision)?;
+                ensure_branch_revision(branch.revision, request.expected_branch_revision)?;
+                serde_json::to_value(
+                    store.selected_commands(request.branch_id, &request.change_ids)?,
+                )
+                .map_err(|_| production_internal())?
+            }
+            "merge_work_branch" => {
+                let request: BranchMergeRequest = parse_production_params(params)?;
+                store.with_branch_revision(
+                    request.branch_id,
+                    request.expected_branch_revision,
+                    |branch| {
+                        require_current_branch_revision(self, branch, request.expected_revision)?;
+                        let batch = if let Some(ids) = request.change_ids.as_ref() {
+                            crate::ProductionStore::selected_commands_from(branch, ids)?
+                        } else {
+                            branch.batch.clone()
+                        };
+                        serde_json::to_value(
+                            self.execute_commands_at_revision(batch, request.expected_revision)?,
+                        )
+                        .map_err(|_| production_internal())
+                    },
+                )?
+            }
+            _ => {
+                return Err(ToolError::new(
+                    ToolErrorCode::NotAvailable,
+                    "The requested production operation is not available.",
+                ));
+            }
+        };
+        Ok(value)
     }
 
     /// Returns tempo, meter, sample rate, tracks, length, and recent mixed-actor history.
@@ -588,16 +951,57 @@ impl ToolApi {
     ) -> ToolResult<AnalyzeAudioResult> {
         let snapshot = self.snapshot()?;
         let range = resolve_analysis_range(snapshot.project(), target)?;
-        let render = self
-            .service
-            .render_current(range.start_sample, range.end_sample)
-            .map_err(map_service_thread_error)?;
+        let (render, isolated_track) = match target {
+            AnalysisTarget::Track { track_id } => {
+                let batch = track_isolation_batch(snapshot.project(), track_id)?;
+                let project =
+                    self.draft_project_from_snapshot(&snapshot, batch, self.policy.clone())?;
+                let render = self
+                    .service
+                    .render_project(project, range.start_sample, range.end_sample)
+                    .map_err(map_service_thread_error)?;
+                (render, Some(track_id))
+            }
+            AnalysisTarget::Clip { clip_id } => {
+                let (track_id, _) = snapshot
+                    .project()
+                    .clip(clip_id)
+                    .ok_or_else(|| not_found("clip", json!(clip_id)))?;
+                let batch = clip_isolation_batch(snapshot.project(), track_id, clip_id)?;
+                let project = self.draft_project_from_snapshot(
+                    &snapshot,
+                    batch,
+                    CommandPolicy::for_level(
+                        PermissionLevel::ExecuteDestructiveRequiresConfirm,
+                        DEFAULT_MAX_BATCH_SIZE,
+                    ),
+                )?;
+                let render = self
+                    .service
+                    .render_project(project, range.start_sample, range.end_sample)
+                    .map_err(map_service_thread_error)?;
+                (render, Some(track_id))
+            }
+            AnalysisTarget::Range { .. } => (
+                self.service
+                    .render_project(
+                        snapshot.project().clone(),
+                        range.start_sample,
+                        range.end_sample,
+                    )
+                    .map_err(map_service_thread_error)?,
+                None,
+            ),
+        };
         let fidelity = preview_fidelity_with_health(&render.warnings, snapshot.plugin_health());
         if kind == AnalysisKind::Embedding {
             let embedding = self.embed_rendered_audio(&render.samples, render.sample_rate);
             return Ok(AnalyzeAudioResult {
                 target,
+                revision: snapshot.revision().get(),
                 range,
+                isolated_track,
+                render_scope: analysis_render_scope(target),
                 fidelity,
                 analysis: AnalysisSummary {
                     kind,
@@ -613,7 +1017,10 @@ impl ToolApi {
         }
         Ok(AnalyzeAudioResult {
             target,
+            revision: snapshot.revision().get(),
             range,
+            isolated_track,
+            render_scope: analysis_render_scope(target),
             fidelity,
             analysis: float_dsp::analyze_interleaved(&render.samples, 2, render.sample_rate, kind),
         })
@@ -651,7 +1058,11 @@ impl ToolApi {
         validate_range(range)?;
         let render = self
             .service
-            .render_current(range.start_sample, range.end_sample)
+            .render_project(
+                snapshot.project().clone(),
+                range.start_sample,
+                range.end_sample,
+            )
             .map_err(map_service_thread_error)?;
         let fidelity = preview_fidelity_with_health(&render.warnings, snapshot.plugin_health());
         let stereo = stereo_summary(&render.samples);
@@ -708,10 +1119,19 @@ impl ToolApi {
         let snapshot = self.snapshot()?;
         let render = self
             .service
-            .render_current(range.start_sample, range.end_sample)
+            .render_project(
+                snapshot.project().clone(),
+                range.start_sample,
+                range.end_sample,
+            )
             .map_err(map_service_thread_error)?;
         let fidelity = preview_fidelity_with_health(&render.warnings, snapshot.plugin_health());
-        Ok(preview_result(range, render, fidelity))
+        Ok(preview_result(
+            range,
+            render,
+            fidelity,
+            Some(snapshot.revision().get()),
+        ))
     }
 
     /// Compares the current state with a stored draft. The draft is rendered from
@@ -726,27 +1146,27 @@ impl ToolApi {
         let snapshot = self.snapshot()?;
         let base = self
             .service
-            .render_current(range.start_sample, range.end_sample)
-            .map_err(map_service_thread_error)?;
-        let (_proposed_draft, proposed) = self
-            .service
-            .render_draft(
-                draft.batch,
-                float_core::ApplyContext::propose(
-                    Actor::AI {
-                        session_id: draft.session_id,
-                    },
-                    now_timestamp(),
-                    self.policy.clone(),
-                ),
+            .render_project(
+                snapshot.project().clone(),
                 range.start_sample,
                 range.end_sample,
             )
             .map_err(map_service_thread_error)?;
+        let proposed_project =
+            self.draft_project_from_snapshot(&snapshot, draft.batch, self.policy.clone())?;
+        let proposed = self
+            .service
+            .render_project(proposed_project, range.start_sample, range.end_sample)
+            .map_err(map_service_thread_error)?;
         let base_fidelity = preview_fidelity_with_health(&base.warnings, snapshot.plugin_health());
         let proposed_fidelity = preview_fidelity(&proposed.warnings);
-        let base = preview_result(range, base, base_fidelity);
-        let proposed = preview_result(range, proposed, proposed_fidelity);
+        let base = preview_result(range, base, base_fidelity, Some(snapshot.revision().get()));
+        let proposed = preview_result(
+            range,
+            proposed,
+            proposed_fidelity,
+            Some(snapshot.revision().get()),
+        );
         let fidelity = merge_fidelity(&base.fidelity, &proposed.fidelity);
         let base_analysis = base.analysis.clone();
         let proposed_analysis = proposed.analysis.clone();
@@ -1517,7 +1937,7 @@ impl ToolApi {
             || draft.structured_diff().impact().destructive_effects() > 0;
         let draft_id = Uuid::new_v4();
         let now = now_millis();
-        let plan = plan_for_batch(&batch);
+        let plan = plan_for_batch(&batch, draft.structured_diff());
         self.drafts.insert(
             draft_id,
             StoredDraft {
@@ -1988,7 +2408,7 @@ impl ToolApi {
                 semantic_embedding: None,
                 action_source: self.action_source,
                 execution_status: AiExecutionStatus::PreviewAvailable,
-                plan: plan_for_batch(&batch_delta),
+                plan: plan_for_batch(&batch_delta, draft.structured_diff()),
                 strength: 1.0,
                 failure_reason: None,
             },
@@ -2111,13 +2531,16 @@ impl ToolApi {
 
     /// Commits a non-stale safe draft for an ExecuteSafe connection.
     pub fn adopt_draft(&self, draft_id: Uuid) -> ToolResult<CommitView> {
-        if self.policy.permission_level() == PermissionLevel::ProposeOnly {
+        if matches!(
+            self.policy.permission_level(),
+            PermissionLevel::ReadOnly | PermissionLevel::ProposeOnly
+        ) {
             return Err(ToolError::new(
                 ToolErrorCode::PermissionDenied,
-                "ProposeOnly connections cannot adopt drafts.",
+                "This connection has not been granted draft execution.",
             )
             .with_detail("draft_id", json!(draft_id))
-            .with_hint("Wait for a user to adopt the proposal in the Float DAW UI."));
+            .with_hint("Use a principal granted project execution permission."));
         }
         let draft = self.drafts.get(draft_id)?;
         if draft.session_id != self.session_id {
@@ -2126,10 +2549,10 @@ impl ToolApi {
         if draft.destructive {
             return Err(ToolError::new(
                 ToolErrorCode::ConfirmationRequired,
-                "Destructive draft adoption requires the trusted Float DAW UI.",
+                "Destructive draft adoption requires explicit approval of the exact edit.",
             )
             .with_detail("draft_id", json!(draft_id))
-            .with_hint("Wait for a user to review the native confirmation dialog."));
+            .with_hint("Use request_draft_confirmation and confirm_draft with the authenticated principal's delegated authority."));
         }
 
         // Build refinement lineage summary
@@ -2427,8 +2850,33 @@ impl ToolApi {
                 "The edited AI plan must contain valid enabled steps.",
             ));
         }
-        let mut commands = Vec::with_capacity(indices.len());
-        for index in indices {
+        let mut closure: BTreeSet<usize> = indices.into_iter().collect();
+        let mut pending: Vec<usize> = closure.iter().copied().collect();
+        while let Some(index) = pending.pop() {
+            let step = parent
+                .plan
+                .iter()
+                .find(|step| step.command_index == index)
+                .ok_or_else(|| {
+                    ToolError::new(
+                        ToolErrorCode::Validation,
+                        "The draft plan has an unresolved command step.",
+                    )
+                })?;
+            for required in &step.requires_command_indices {
+                if *required >= parent.batch.commands.len() {
+                    return Err(ToolError::new(
+                        ToolErrorCode::Internal,
+                        "A draft dependency references an invalid command.",
+                    ));
+                }
+                if closure.insert(*required) {
+                    pending.push(*required);
+                }
+            }
+        }
+        let mut commands = Vec::with_capacity(closure.len());
+        for index in closure {
             commands.push(scale_plan_command(
                 parent.batch.commands[index].clone(),
                 strength,
@@ -2695,6 +3143,24 @@ impl ToolApi {
 
     fn snapshot(&self) -> ToolResult<float_engine::EngineSnapshot> {
         self.service.snapshot().map_err(map_service_thread_error)
+    }
+
+    fn draft_project_from_snapshot(
+        &self,
+        snapshot: &float_engine::EngineSnapshot,
+        batch: Batch,
+        policy: CommandPolicy,
+    ) -> ToolResult<Project> {
+        let context = float_core::ApplyContext::propose(self.actor(), now_timestamp(), policy);
+        let mut bus =
+            float_core::CommandBus::with_revision(snapshot.project().clone(), snapshot.revision());
+        match bus.apply_batch(batch, context).map_err(map_command_error)? {
+            float_core::ApplyBatchResult::Proposed(draft) => Ok(draft.project().clone()),
+            float_core::ApplyBatchResult::Committed(_) => Err(ToolError::new(
+                ToolErrorCode::Internal,
+                "A detached analysis unexpectedly committed project changes.",
+            )),
+        }
     }
 
     fn persist_after_commit(&self) -> ToolResult<()> {
@@ -2989,6 +3455,9 @@ pub struct AiPlanStep {
     pub action_id: ActionId,
     /// Result-oriented user-visible step label.
     pub label: String,
+    /// Earlier command indices whose created entities this command references.
+    #[serde(default)]
+    pub requires_command_indices: Vec<usize>,
     /// Whether the step is included in the current draft.
     pub enabled: bool,
 }
@@ -3423,12 +3892,30 @@ pub struct PreviewWarning {
 pub struct AnalyzeAudioResult {
     /// Requested target.
     pub target: AnalysisTarget,
+    /// Committed revision used to resolve and render the target.
+    pub revision: u64,
     /// Resolved sample interval.
     pub range: SampleRange,
+    /// Containing track isolated for track/clip analysis.
+    pub isolated_track: Option<TrackId>,
+    /// Actual signal scope used for the render.
+    pub render_scope: AnalysisRenderScope,
     /// Reproduction fidelity.
     pub fidelity: PreviewFidelity,
     /// Numeric DSP summary.
     pub analysis: AnalysisSummary,
+}
+
+/// Signal scope used by `analyze_audio` after resolving its target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalysisRenderScope {
+    /// The requested sample range from the complete project mix.
+    ProjectMix,
+    /// The complete target track through its current processing chain.
+    IsolatedTrack,
+    /// Only the requested clip remains on its isolated track.
+    IsolatedClip,
 }
 
 /// Stereo image metrics of a rendered mix.
@@ -3500,6 +3987,9 @@ fn stereo_summary(interleaved: &[f32]) -> Option<StereoSummary> {
 pub struct PreviewResult {
     /// Rendered sample interval.
     pub range: SampleRange,
+    /// Committed project revision used to build the rendered project snapshot.
+    #[serde(default)]
+    pub source_revision: Option<u64>,
     /// Reproduction fidelity.
     pub fidelity: PreviewFidelity,
     /// Numeric DSP summary.
@@ -3919,9 +4409,11 @@ fn preview_result(
     range: SampleRange,
     render: float_engine::OfflineRender,
     fidelity: PreviewFidelity,
+    source_revision: Option<u64>,
 ) -> PreviewResult {
     PreviewResult {
         range,
+        source_revision,
         fidelity,
         analysis: float_dsp::analyze_interleaved(
             &render.samples,
@@ -4333,21 +4825,58 @@ fn batch_is_destructive(batch: &Batch) -> bool {
     })
 }
 
-fn plan_for_batch(batch: &Batch) -> Vec<AiPlanStep> {
+fn plan_for_batch(batch: &Batch, diff: &StructuredDiff) -> Vec<AiPlanStep> {
+    let created: BTreeSet<_> = crate::created_target_keys(diff).into_iter().collect();
+    let mut creators = HashMap::<String, usize>::new();
+    for (index, command) in batch.commands.iter().enumerate() {
+        let raw_ids = command_uuid_strings(command);
+        for target in &created {
+            if target
+                .rsplit_once(':')
+                .is_some_and(|(_, id)| raw_ids.contains(id))
+            {
+                creators.entry(target.clone()).or_insert(index);
+            }
+        }
+    }
     batch
         .commands
         .iter()
         .enumerate()
         .map(|(command_index, command)| {
             let definition = float_core::action_definition(command.kind());
+            let requires_command_indices = crate::command_entity_references(command)
+                .iter()
+                .filter_map(|reference| creators.get(reference).copied())
+                .filter(|required| *required < command_index)
+                .collect();
             AiPlanStep {
                 command_index,
                 action_id: definition.id,
                 label: definition.label,
+                requires_command_indices,
                 enabled: true,
             }
         })
         .collect()
+}
+
+fn command_uuid_strings(command: &Command) -> BTreeSet<String> {
+    fn visit(value: &Value, out: &mut BTreeSet<String>) {
+        match value {
+            Value::String(text) if Uuid::parse_str(text).is_ok() => {
+                out.insert(text.clone());
+            }
+            Value::Array(items) => items.iter().for_each(|item| visit(item, out)),
+            Value::Object(items) => items.values().for_each(|item| visit(item, out)),
+            _ => {}
+        }
+    }
+    let mut result = BTreeSet::new();
+    if let Ok(value) = serde_json::to_value(command) {
+        visit(&value, &mut result);
+    }
+    result
 }
 
 fn summarize_plan_scope(diff: &StructuredDiff) -> String {
@@ -4436,6 +4965,124 @@ fn scale_plan_command(command: Command, strength: f32) -> ToolResult<Command> {
         }
         other => other,
     })
+}
+
+fn track_isolation_batch(project: &Project, track_id: TrackId) -> ToolResult<Batch> {
+    if project.track(track_id).is_none() {
+        return Err(not_found("track", json!(track_id)));
+    }
+    let mut commands = vec![Command::SetTrackParam(SetTrackParam {
+        track: track_id,
+        value: TrackParam::Solo(true),
+    })];
+    commands.extend(
+        project
+            .tracks()
+            .iter()
+            .filter(|track| track.id() != track_id && track.solo())
+            .map(|track| {
+                Command::SetTrackParam(SetTrackParam {
+                    track: track.id(),
+                    value: TrackParam::Solo(false),
+                })
+            }),
+    );
+    Ok(Batch::new("Isolated audio analysis", commands))
+}
+
+fn clip_isolation_batch(
+    project: &Project,
+    track_id: TrackId,
+    clip_id: ClipId,
+) -> ToolResult<Batch> {
+    let track = project
+        .track(track_id)
+        .ok_or_else(|| not_found("track", json!(track_id)))?;
+    if !track.clips().iter().any(|clip| clip.id == clip_id) {
+        return Err(not_found("clip", json!(clip_id)));
+    }
+    let mut commands = track_isolation_batch(project, track_id)?.commands;
+    commands.extend(
+        track
+            .clips()
+            .iter()
+            .filter(|clip| clip.id != clip_id)
+            .map(|clip| Command::DeleteClip(float_core::DeleteClip { clip: clip.id })),
+    );
+    Ok(Batch::new("Isolated clip audio analysis", commands))
+}
+
+fn analysis_render_scope(target: AnalysisTarget) -> AnalysisRenderScope {
+    match target {
+        AnalysisTarget::Track { .. } => AnalysisRenderScope::IsolatedTrack,
+        AnalysisTarget::Clip { .. } => AnalysisRenderScope::IsolatedClip,
+        AnalysisTarget::Range { .. } => AnalysisRenderScope::ProjectMix,
+    }
+}
+
+fn parse_production_params<T: for<'de> Deserialize<'de>>(params: Value) -> ToolResult<T> {
+    serde_json::from_value(params).map_err(|_| {
+        ToolError::new(
+            ToolErrorCode::Validation,
+            "The production request does not match the operation schema.",
+        )
+    })
+}
+
+fn param_uuid(params: &Value, key: &str) -> ToolResult<Uuid> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .ok_or_else(|| {
+            ToolError::new(ToolErrorCode::Validation, "A valid identifier is required.")
+                .with_detail("field", json!(key))
+        })
+}
+
+fn require_current_branch_revision(
+    api: &ToolApi,
+    branch: &crate::WorkBranch,
+    expected: u64,
+) -> ToolResult<()> {
+    if branch.base_revision != expected {
+        return Err(production_stale(branch.base_revision, expected));
+    }
+    let actual = api.snapshot()?.revision().get();
+    if actual != expected {
+        return Err(production_stale(expected, actual));
+    }
+    Ok(())
+}
+
+fn production_stale(expected: u64, actual: u64) -> ToolError {
+    ToolError::new(
+        ToolErrorCode::StaleDraft,
+        "The project changed since this work branch was created.",
+    )
+    .with_detail("expected_revision", json!(expected))
+    .with_detail("current_revision", json!(actual))
+    .with_hint("Refresh project state and create a new branch from the current revision.")
+}
+
+fn ensure_branch_revision(actual: u64, expected: u64) -> ToolResult<()> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(ToolError::new(
+            ToolErrorCode::StaleDraft,
+            "The work branch changed since it was read.",
+        )
+        .with_detail("expected_branch_revision", json!(expected))
+        .with_detail("current_branch_revision", json!(actual)))
+    }
+}
+
+fn production_internal() -> ToolError {
+    ToolError::new(
+        ToolErrorCode::Internal,
+        "The production result could not be encoded.",
+    )
 }
 
 fn now_timestamp() -> Timestamp {
@@ -4746,6 +5393,280 @@ mod tests {
             drafts,
         );
         (service, api)
+    }
+
+    #[test]
+    fn invalid_cumulative_branch_edit_does_not_change_branch_state() {
+        let (_service, api) = test_api_with_drafts(DraftStore::default());
+        let session = api
+            .production_call(
+                "create_production_session",
+                json!({
+                    "goal": "Add a bass track", "constraints": []
+                }),
+            )
+            .unwrap();
+        let session_id = session["session_id"].as_str().unwrap();
+        let branch = api
+            .production_call(
+                "create_work_branch",
+                json!({
+                    "session_id": session_id, "base_revision": 0
+                }),
+            )
+            .unwrap();
+        let branch_id = branch["branch_id"].as_str().unwrap();
+        let created_track = TrackId::from_uuid(test_uuid(441));
+        api.production_call(
+            "apply_branch_commands",
+            json!({
+                "branch_id": branch_id,
+                "expected_revision": 0,
+                "expected_branch_revision": 0,
+                "label": "Create bass",
+                "commands": [Command::AddTrack(AddTrack {
+                    id: created_track, kind: TrackKind::Audio, name: "Bass".into()
+                })]
+            }),
+        )
+        .unwrap();
+
+        let missing_track = TrackId::from_uuid(test_uuid(442));
+        let rejected = api.production_call(
+            "apply_branch_commands",
+            json!({
+                "branch_id": branch_id,
+                "expected_revision": 0,
+                "expected_branch_revision": 1,
+                "label": "Invalid track edit",
+                "commands": [Command::SetTrackParam(SetTrackParam {
+                    track: missing_track,
+                    value: TrackParam::Volume(Db::UNITY),
+                })]
+            }),
+        );
+        assert!(rejected.is_err());
+        let current = api
+            .production_call("get_work_branch", json!({"branch_id": branch_id}))
+            .unwrap();
+        assert_eq!(current["revision"], 1);
+        assert_eq!(current["batch"]["commands"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn cumulative_core_diff_only_assigns_new_entities_to_their_creating_change() {
+        let (_service, api) = test_api_with_drafts(DraftStore::default());
+        let lead = TrackId::from_uuid(test_uuid(443));
+        let bass = TrackId::from_uuid(test_uuid(444));
+        let session = api
+            .production_call(
+                "create_production_session",
+                json!({"goal": "Build a song", "constraints": []}),
+            )
+            .unwrap();
+        let branch = api
+            .production_call(
+                "create_work_branch",
+                json!({"session_id": session["session_id"], "base_revision": 0}),
+            )
+            .unwrap();
+        let branch_id = branch["branch_id"].clone();
+        let append = |revision, label: &str, command: Command| {
+            api.production_call(
+                "apply_branch_commands",
+                json!({
+                    "branch_id": branch_id,
+                    "expected_revision": 0,
+                    "expected_branch_revision": revision,
+                    "label": label,
+                    "commands": [command]
+                }),
+            )
+            .unwrap()
+        };
+        append(
+            0,
+            "Create lead",
+            Command::AddTrack(AddTrack {
+                id: lead,
+                kind: TrackKind::Audio,
+                name: "Lead".into(),
+            }),
+        );
+        append(
+            1,
+            "Create bass",
+            Command::AddTrack(AddTrack {
+                id: bass,
+                kind: TrackKind::Audio,
+                name: "Bass".into(),
+            }),
+        );
+        let completed = append(
+            2,
+            "Set lead level",
+            Command::SetTrackParam(SetTrackParam {
+                track: lead,
+                value: TrackParam::Volume(Db::UNITY),
+            }),
+        );
+        let change_ids = completed["changes"].as_array().unwrap();
+        assert_eq!(change_ids[1]["produces"].as_array().unwrap().len(), 1);
+        assert!(change_ids[2]["produces"].as_array().unwrap().is_empty());
+        let selected = api
+            .production_call(
+                "select_branch_changes",
+                json!({
+                    "branch_id": branch_id,
+                    "expected_revision": 0,
+                    "expected_branch_revision": 3,
+                    "change_ids": [change_ids[2]["change_id"]]
+                }),
+            )
+            .unwrap();
+        let commands: Vec<Command> = serde_json::from_value(selected["commands"].clone()).unwrap();
+        assert_eq!(commands.len(), 2);
+        assert!(matches!(&commands[0], Command::AddTrack(command) if command.id == lead));
+        assert!(matches!(&commands[1], Command::SetTrackParam(command) if command.track == lead));
+    }
+
+    #[test]
+    fn read_only_agents_cannot_write_production_session_sidecar() {
+        let service = EngineService::new(
+            float_core::CommandBus::new(test_empty_project()),
+            HashMap::new(),
+            32,
+        )
+        .unwrap();
+        let (service, rt) = EngineServiceThread::spawn(service).unwrap();
+        drop(rt);
+        let api = ToolApi::new_with_draft_store(
+            Arc::new(service),
+            "read-only",
+            PermissionLevel::ReadOnly,
+            None,
+            DraftStore::default(),
+        );
+        let rejected = api.production_call(
+            "create_production_session",
+            json!({"goal": "Do not write", "constraints": []}),
+        );
+        assert_eq!(
+            rejected.unwrap_err().code(),
+            ToolErrorCode::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn clip_analysis_removes_other_clips_from_the_isolated_track_render() {
+        let (_service, api) = test_api_with_drafts(DraftStore::default());
+        let track = TrackId::from_uuid(test_uuid(451));
+        let target = ClipId::from_uuid(test_uuid(452));
+        let sibling = ClipId::from_uuid(test_uuid(453));
+        let content = || {
+            float_core::ClipContent::Midi(float_core::MidiClipContent {
+                notes: Vec::new(),
+                events: Vec::new(),
+                local_start: float_core::BeatTick::ZERO,
+                local_len: float_core::BeatTick::new(960).unwrap(),
+            })
+        };
+        let placement = |tick| float_core::ClipPlacement::Musical {
+            start: float_core::BeatTick::new(tick).unwrap(),
+        };
+        let command = |clip, tick| {
+            Command::AddClip(float_core::AddClip {
+                track,
+                clip,
+                placement: placement(tick),
+                extent: float_core::ClipExtent::Musical {
+                    len: float_core::BeatTick::new(960).unwrap(),
+                },
+                content: content(),
+            })
+        };
+        api.execute_commands_at_revision(
+            Batch::new(
+                "Create analysis clips",
+                vec![
+                    Command::AddTrack(float_core::AddTrack {
+                        id: track,
+                        kind: TrackKind::Midi,
+                        name: "MIDI".into(),
+                    }),
+                    command(target, 0),
+                    command(sibling, 480),
+                ],
+            ),
+            0,
+        )
+        .unwrap();
+
+        let result = api
+            .analyze_audio(AnalysisTarget::Clip { clip_id: target }, AnalysisKind::Full)
+            .unwrap();
+        assert_eq!(result.render_scope, AnalysisRenderScope::IsolatedClip);
+        assert_eq!(result.isolated_track, Some(track));
+        assert_eq!(result.revision, 1);
+        assert!(result.analysis.frames > 0);
+    }
+
+    #[test]
+    fn analysis_and_preview_report_the_revision_used_for_rendering() {
+        let (_service, api) = test_api_with_drafts(DraftStore::default());
+        let analysis = api
+            .analyze_audio(
+                AnalysisTarget::Range {
+                    range: SampleRange {
+                        start_sample: 0,
+                        end_sample: 128,
+                    },
+                },
+                AnalysisKind::Full,
+            )
+            .unwrap();
+        let preview = api
+            .render_preview(SampleRange {
+                start_sample: 0,
+                end_sample: 128,
+            })
+            .unwrap();
+        assert_eq!(analysis.revision, 0);
+        assert_eq!(preview.source_revision, Some(analysis.revision));
+    }
+
+    #[test]
+    fn draft_plan_exposes_core_entity_dependencies_and_closes_partial_selection() {
+        let (_service, api) = test_api_with_drafts(DraftStore::default());
+        let track = TrackId::from_uuid(test_uuid(461));
+        let proposal = api
+            .propose_commands(
+                Batch::new(
+                    "Create and set bass",
+                    vec![
+                        Command::AddTrack(float_core::AddTrack {
+                            id: track,
+                            kind: TrackKind::Audio,
+                            name: "Bass".into(),
+                        }),
+                        Command::SetTrackParam(SetTrackParam {
+                            track,
+                            value: TrackParam::Volume(Db::UNITY),
+                        }),
+                    ],
+                ),
+                None,
+            )
+            .unwrap();
+        let parent = api.drafts.get(proposal.draft_id).unwrap();
+        assert_eq!(parent.plan[0].requires_command_indices, Vec::<usize>::new());
+        assert_eq!(parent.plan[1].requires_command_indices, vec![0]);
+
+        let child = api
+            .edit_draft_plan(proposal.draft_id, vec![1], 1.0)
+            .unwrap();
+        let child = api.drafts.get(child.draft_id).unwrap();
+        assert_eq!(child.batch.commands.len(), 2);
     }
 
     fn test_add_track_batch(id: u128, label: &str) -> Batch {
