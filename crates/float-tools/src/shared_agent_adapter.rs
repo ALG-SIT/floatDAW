@@ -17,8 +17,27 @@ pub trait SharedAgentAdapter: Send + Sync {
         true
     }
 
+    /// Saves app-owned project formats after the Tool API has checked execution permission.
+    ///
+    /// Returns `None` when the adapter does not own the active save target; the Tool API then
+    /// uses its configured directory-project persistence path.
+    fn save_project(&self) -> Option<ToolResult<Value>> {
+        None
+    }
+
     /// Executes an adapter-owned operation after the ToolApi checks its policy.
     fn call(&self, method: &str, params: Value) -> ToolResult<Value>;
+
+    /// Executes with authenticated audit identity and policy supplied by the ToolApi,
+    /// rather than accepting transaction authority from model arguments.
+    fn call_with_context(
+        &self,
+        method: &str,
+        params: Value,
+        _context: float_core::ApplyContext,
+    ) -> ToolResult<Value> {
+        self.call(method, params)
+    }
 }
 
 /// Process-shared weak adapter slot; weak ownership avoids a facade/API reference cycle.

@@ -413,6 +413,11 @@ impl ToolApi {
         self.drafts.agent_adapter()
     }
 
+    pub(crate) fn agent_apply_context(&self) -> float_core::ApplyContext {
+        float_core::ApplyContext::execute(self.actor(), now_timestamp(), self.policy.clone())
+            .with_source(self.action_source)
+    }
+
     /// Maps the engine's narrow runtime health snapshot into the stable Tool/UI view.
     ///
     /// Callers that only need health should use this instead of taking a full
@@ -578,6 +583,21 @@ impl ToolApi {
 
     /// Saves the current committed project using the configured project persistence target.
     pub fn save_current_project(&self) -> ToolResult<Value> {
+        if matches!(
+            self.policy.permission_level(),
+            PermissionLevel::ReadOnly | PermissionLevel::ProposeOnly
+        ) {
+            return Err(ToolError::new(
+                ToolErrorCode::PermissionDenied,
+                "This principal has not been granted project execution.",
+            ));
+        }
+        if let Some(adapter) = self.shared_agent_adapter()
+            && let Some(result) = adapter.save_project()
+        {
+            return result;
+        }
+        self.production_store().persist_current_state()?;
         let persistence = self.persistence.as_ref().ok_or_else(|| {
             ToolError::new(
                 ToolErrorCode::PersistenceFailed,

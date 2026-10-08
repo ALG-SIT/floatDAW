@@ -1,0 +1,438 @@
+//! Shared Agent operations backed by live audio and plug-in runtime state.
+//!
+//! These complement the typed Command API with live measurements and temporary
+//! audition controls. Persistent parameter edits remain ordinary Commands.
+
+use crate::facade::DesktopFacade;
+use float_core::InstanceId;
+use float_engine::{AudioBackendAdapter, CpalBackend};
+use float_tools::{AgentToolDescription, ToolError, ToolErrorCode, ToolResult};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct InstanceArgs {
+    instance_id: InstanceId,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PluginStateArgs {
+    instance_id: InstanceId,
+    known_revision: Option<u64>,
+    known_generation: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PluginParameterPreviewArgs {
+    instance_id: InstanceId,
+    param_id: String,
+    value: f64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TriggerNoteArgs {
+    instance_id: InstanceId,
+    note: u8,
+    velocity: u8,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReinstantiateArgs {
+    instance_id: Option<InstanceId>,
+}
+
+fn description<T: JsonSchema>(method: &str, description: &str) -> AgentToolDescription {
+    AgentToolDescription {
+        method: method.to_owned(),
+        description: description.to_owned(),
+        parameters: serde_json::to_value(schemars::schema_for!(T))
+            .unwrap_or_else(|_| json!({"type":"object","additionalProperties":false})),
+    }
+}
+
+fn decode<T: serde::de::DeserializeOwned>(params: Value) -> ToolResult<T> {
+    serde_json::from_value(params).map_err(|_| {
+        ToolError::new(
+            ToolErrorCode::Validation,
+            "Invalid runtime operation arguments; consult get_agent_tools.",
+        )
+    })
+}
+
+fn encode<T: Serialize>(value: T) -> ToolResult<Value> {
+    serde_json::to_value(value)
+        .map_err(|_| ToolError::new(ToolErrorCode::Internal, "Cannot encode runtime result."))
+}
+
+fn validate_empty(params: &Value) -> ToolResult<()> {
+    decode::<Empty>(params.clone()).map(|_| ())
+}
+
+fn runtime_error(_error: impl std::fmt::Display) -> ToolError {
+    ToolError::new(
+        ToolErrorCode::Internal,
+        "The requested live runtime operation failed.",
+    )
+}
+
+/// Describes live measurements and temporary controls unavailable as project Commands.
+pub(crate) fn descriptions() -> Vec<AgentToolDescription> {
+    vec![
+        description::<Empty>(
+            "recording_inputs",
+            "List currently available audio and MIDI recording inputs.",
+        ),
+        description::<Empty>("output_devices", "List available audio output devices."),
+        description::<Empty>(
+            "get_runtime_state",
+            "Read current project, backend, recording, plug-in health, and missing-media runtime state without exposing settings or credentials.",
+        ),
+        description::<Empty>(
+            "query_track_meters",
+            "Read live post-fader peak meters for each track.",
+        ),
+        description::<Empty>(
+            "query_master_meter",
+            "Read live master LUFS and true peak measurements.",
+        ),
+        description::<Empty>(
+            "query_gain_reduction_meters",
+            "Read live built-in dynamics gain-reduction meters.",
+        ),
+        description::<Empty>(
+            "query_master_spectrum",
+            "Read the latest live master spectrum.",
+        ),
+        description::<Empty>(
+            "get_plugin_bus_layouts",
+            "Read negotiated live plug-in input/output bus layouts.",
+        ),
+        description::<InstanceArgs>(
+            "get_plugin_editor_meters",
+            "Read live input/output level and spectrum for one plug-in instance.",
+        ),
+        description::<PluginStateArgs>(
+            "get_plugin_editor_state",
+            "Read one plug-in instance's parameters and media slots, optionally only when changed.",
+        ),
+        description::<PluginParameterPreviewArgs>(
+            "preview_plugin_editor_parameter",
+            "Audition a temporary built-in plug-in parameter value without committing it.",
+        ),
+        description::<TriggerNoteArgs>(
+            "trigger_instrument_note",
+            "Audition or release one built-in instrument note without changing the project.",
+        ),
+        description::<MetronomeArgs>(
+            "set_metronome",
+            "Set temporary transport metronome state and click volume.",
+        ),
+        description::<ReinstantiateArgs>(
+            "reinstantiate_plugins",
+            "Rebuild the active plug-in graph from committed project state.",
+        ),
+    ]
+}
+
+/// Whether a runtime operation is read-only or changes transient runtime state.
+pub(crate) fn requires_execution(method: &str) -> Option<bool> {
+    Some(match method {
+        "recording_inputs"
+        | "output_devices"
+        | "get_runtime_state"
+        | "query_track_meters"
+        | "query_master_meter"
+        | "query_gain_reduction_meters"
+        | "query_master_spectrum"
+        | "get_plugin_bus_layouts"
+        | "get_plugin_editor_meters"
+        | "get_plugin_editor_state" => false,
+        "preview_plugin_editor_parameter"
+        | "trigger_instrument_note"
+        | "set_metronome"
+        | "reinstantiate_plugins" => true,
+        _ => return None,
+    })
+}
+
+/// Dispatches a runtime operation. `None` means another Agent registry owns `method`.
+pub(crate) fn call(
+    facade: &DesktopFacade,
+    method: &str,
+    params: Value,
+) -> Option<ToolResult<Value>> {
+    if matches!(
+        method,
+        "recording_inputs"
+            | "output_devices"
+            | "get_runtime_state"
+            | "query_track_meters"
+            | "query_master_meter"
+            | "query_gain_reduction_meters"
+            | "query_master_spectrum"
+            | "get_plugin_bus_layouts"
+    ) && let Err(error) = validate_empty(&params)
+    {
+        return Some(Err(error));
+    }
+    let result = match method {
+        "recording_inputs" => facade
+            .recording_inputs()
+            .map_err(runtime_error)
+            .and_then(encode),
+        "output_devices" => {
+            let mut backend = CpalBackend::new();
+            backend
+                .enumerate_devices()
+                .map_err(|_| {
+                    ToolError::new(
+                        ToolErrorCode::NotAvailable,
+                        "Audio output device enumeration is unavailable.",
+                    )
+                })
+                .and_then(|devices| {
+                    encode(
+                        devices
+                            .into_iter()
+                            .map(|device| OutputDevice {
+                                id: device.id,
+                                name: device.name,
+                                is_default_output: device.is_default_output,
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                })
+        }
+        "get_runtime_state" => facade.query_state().map_err(runtime_error).and_then(encode),
+        "query_track_meters" => facade
+            .query_track_meters()
+            .map_err(runtime_error)
+            .and_then(encode),
+        "query_master_meter" => facade
+            .query_master_meter()
+            .map_err(runtime_error)
+            .and_then(encode),
+        "query_gain_reduction_meters" => facade
+            .query_gain_reduction_meters()
+            .map_err(runtime_error)
+            .and_then(encode),
+        "query_master_spectrum" => facade
+            .query_master_spectrum()
+            .map_err(runtime_error)
+            .and_then(encode),
+        "get_plugin_bus_layouts" => facade
+            .query_plugin_bus_layouts()
+            .map_err(runtime_error)
+            .and_then(encode),
+        "get_plugin_editor_meters" => decode::<InstanceArgs>(params)
+            .and_then(|args| {
+                facade
+                    .plugin_editor_meters(args.instance_id)
+                    .map_err(runtime_error)
+            })
+            .and_then(encode),
+        "get_plugin_editor_state" => decode::<PluginStateArgs>(params)
+            .and_then(|args| {
+                facade
+                    .plugin_editor_state_if_changed(
+                        args.instance_id,
+                        args.known_revision,
+                        args.known_generation,
+                    )
+                    .map_err(runtime_error)
+            })
+            .and_then(encode),
+        "preview_plugin_editor_parameter" => {
+            decode::<PluginParameterPreviewArgs>(params).and_then(|args| {
+                if !args.value.is_finite() {
+                    return Err(ToolError::new(
+                        ToolErrorCode::Validation,
+                        "Preview parameter value must be finite.",
+                    ));
+                }
+                facade
+                    .preview_plugin_editor_parameter(args.instance_id, args.param_id, args.value)
+                    .map_err(runtime_error)
+                    .and_then(encode)
+            })
+        }
+        "trigger_instrument_note" => decode::<TriggerNoteArgs>(params).and_then(|args| {
+            if args.note > 127 || args.velocity > 127 {
+                return Err(ToolError::new(
+                    ToolErrorCode::Validation,
+                    "MIDI note and velocity must be in the 0–127 range.",
+                ));
+            }
+            facade
+                .trigger_instrument_note(args.instance_id, args.note, args.velocity)
+                .map_err(runtime_error)
+                .and_then(encode)
+        }),
+        "set_metronome" => decode::<MetronomeArgs>(params).and_then(|args| {
+            if !args.volume.is_finite() || !(0.0..=1.0).contains(&args.volume) {
+                return Err(ToolError::new(
+                    ToolErrorCode::Validation,
+                    "Metronome volume must be between 0 and 1.",
+                ));
+            }
+            facade
+                .set_metronome(args.enabled, args.volume)
+                .map_err(runtime_error)
+                .and_then(|()| encode(Value::Null))
+        }),
+        "reinstantiate_plugins" => decode::<ReinstantiateArgs>(params).and_then(|args| {
+            facade
+                .reinstantiate_plugins(args.instance_id)
+                .map_err(runtime_error)
+                .and_then(encode)
+        }),
+        _ => return None,
+    };
+    Some(result)
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct MetronomeArgs {
+    enabled: bool,
+    volume: f32,
+}
+
+#[derive(Serialize)]
+struct OutputDevice {
+    id: String,
+    name: String,
+    is_default_output: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::facade::BackendStatusView;
+    use float_core::PermissionLevel;
+    use float_tools::{DraftStore, ToolApi, open_project_service};
+    use std::sync::{Arc, Mutex};
+    use tempfile::tempdir;
+
+    #[test]
+    fn registry_exposes_runtime_metrics_and_audition_controls() {
+        let methods = descriptions()
+            .into_iter()
+            .map(|item| item.method)
+            .collect::<Vec<_>>();
+        for method in [
+            "recording_inputs",
+            "output_devices",
+            "get_runtime_state",
+            "query_track_meters",
+            "query_master_meter",
+            "query_gain_reduction_meters",
+            "query_master_spectrum",
+            "get_plugin_bus_layouts",
+            "get_plugin_editor_state",
+            "get_plugin_editor_meters",
+            "set_metronome",
+            "preview_plugin_editor_parameter",
+            "trigger_instrument_note",
+            "reinstantiate_plugins",
+        ] {
+            assert!(
+                methods.iter().any(|registered| registered == method),
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
+    fn policy_separates_observation_from_temporary_actions() {
+        for method in [
+            "recording_inputs",
+            "output_devices",
+            "get_runtime_state",
+            "query_track_meters",
+            "query_master_spectrum",
+            "get_plugin_editor_state",
+        ] {
+            assert_eq!(requires_execution(method), Some(false), "{method}");
+        }
+        for method in [
+            "set_metronome",
+            "preview_plugin_editor_parameter",
+            "trigger_instrument_note",
+            "reinstantiate_plugins",
+        ] {
+            assert_eq!(requires_execution(method), Some(true), "{method}");
+        }
+        assert_eq!(requires_execution("apply_batch"), None);
+    }
+
+    #[test]
+    fn operation_arguments_reject_unknown_fields() {
+        let parsed =
+            decode::<MetronomeArgs>(json!({"enabled": true, "volume": 0.3, "approve": true}));
+        assert!(parsed.is_err());
+        assert!(validate_empty(&json!({"ignored": true})).is_err());
+        assert!(validate_empty(&json!({})).is_ok());
+    }
+
+    #[test]
+    fn metronome_schema_matches_runtime_arguments_and_valid_call_executes() {
+        let description = descriptions()
+            .into_iter()
+            .find(|item| item.method == "set_metronome")
+            .expect("set_metronome is registered");
+        let required = description.parameters["required"]
+            .as_array()
+            .unwrap_or_else(|| panic!("schema required fields: {}", description.parameters));
+        assert!(required.iter().any(|field| field == "enabled"));
+        assert!(required.iter().any(|field| field == "volume"));
+        let properties = &description.parameters["properties"];
+        assert_eq!(properties["enabled"]["type"], "boolean");
+        assert_eq!(properties["volume"]["type"], "number");
+
+        let project_dir = tempdir().unwrap();
+        let (service, runtime, _) = open_project_service(
+            project_dir.path().join("metronome.floatproj"),
+            "agent-runtime-test",
+        )
+        .unwrap();
+        drop(runtime);
+        let api = Arc::new(ToolApi::new_with_draft_store(
+            Arc::clone(&service),
+            "agent-runtime-test",
+            PermissionLevel::ExecuteSafe,
+            None,
+            DraftStore::default(),
+        ));
+        let facade = DesktopFacade::new(
+            service,
+            api,
+            project_dir.path().join("metronome.floatproj"),
+            "agent-runtime-test",
+            None,
+            Some(0),
+            Arc::new(Mutex::new(BackendStatusView::default())),
+        );
+
+        assert!(
+            call(
+                &facade,
+                "set_metronome",
+                json!({"enabled": true, "volume": 0.3})
+            )
+            .expect("runtime operation is registered")
+            .is_ok()
+        );
+        assert_eq!(facade.revision().unwrap(), 0);
+    }
+}

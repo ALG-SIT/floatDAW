@@ -2,6 +2,38 @@
 
 use std::collections::BTreeSet;
 
+struct MutatingAgentSpy(std::sync::atomic::AtomicUsize);
+
+impl float_tools::SharedAgentAdapter for MutatingAgentSpy {
+    fn descriptions(&self) -> Vec<float_tools::AgentToolDescription> {
+        [
+            "load_instrument_sample",
+            "load_factory_instrument",
+            "arm_recording",
+            "start_recording",
+            "stop_recording",
+            "set_metronome",
+            "reinstantiate_plugins",
+        ]
+        .into_iter()
+        .map(|method| float_tools::AgentToolDescription {
+            method: method.to_owned(),
+            description: "Test mutation gate".into(),
+            parameters: serde_json::json!({"type":"object"}),
+        })
+        .collect()
+    }
+
+    fn call(
+        &self,
+        _method: &str,
+        _params: serde_json::Value,
+    ) -> float_tools::ToolResult<serde_json::Value> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(serde_json::Value::Null)
+    }
+}
+
 fn headless_rpc(
     test: impl FnOnce(&float_desktop::DesktopFacade, &float_desktop::automation::AutomationContext),
 ) {
@@ -29,6 +61,66 @@ fn headless_rpc(
             dir: project.join(".floatdaw"),
             http_port: Some(0),
             project_dir: project,
+            config_dir: directory.path().join("config"),
+            mirror_sink: None,
+            app_handle: None,
+        },
+    )
+    .unwrap();
+    test(&booted.facade, &server.context());
+    drop(server);
+    runtime.shutdown().unwrap();
+}
+
+fn headless_single_file_rpc(
+    test: impl FnOnce(&float_desktop::DesktopFacade, &float_desktop::automation::AutomationContext),
+) {
+    use float_desktop::automation::{AutomationConfig, AutomationServer};
+    use float_desktop::boot::{BootOptions, NonInteractivePrompter, boot_runtime};
+    let directory = tempfile::tempdir().unwrap();
+    let document = directory.path().join("single.floatproj");
+    let work_root = directory.path().join("seed-work");
+    let work_dir =
+        float_persist::container::create_container_work_dir(&document, &work_root).unwrap();
+    let meta = float_core::ProjectMeta::new(
+        1,
+        float_core::ProjectId::from_uuid(uuid::Uuid::new_v4()),
+        48_000,
+        float_core::TempoMap::constant(48_000, 120.0).unwrap(),
+        float_core::TimeSignature::new(4, 4).unwrap(),
+    )
+    .unwrap();
+    let project =
+        float_core::Project::new(meta, Vec::new(), Default::default(), Vec::new()).unwrap();
+    float_persist::save_project(
+        &work_dir,
+        &project,
+        float_core::ProjectRevision::new(0),
+        "test",
+    )
+    .unwrap();
+    float_persist::container::pack_container(&work_dir, &document).unwrap();
+
+    let booted = boot_runtime(
+        &BootOptions {
+            project_dir: document.clone(),
+            force_new: false,
+            app_version: "test".into(),
+            config_dir: directory.path().join("config"),
+            work_root: directory.path().join("runtime-work"),
+            audio: float_desktop::AudioMode::Null,
+        },
+        &NonInteractivePrompter::default(),
+    )
+    .unwrap();
+    let runtime = std::sync::Arc::new(booted.runtime);
+    let server = AutomationServer::start(
+        runtime.clone(),
+        Default::default(),
+        AutomationConfig {
+            dir: booted.facade.project_dir().join(".floatdaw"),
+            http_port: Some(0),
+            project_dir: booted.facade.project_dir().to_path_buf(),
             config_dir: directory.path().join("config"),
             mirror_sink: None,
             app_handle: None,
@@ -550,10 +642,51 @@ fn shared_production_operations_match_in_process_and_headless() {
             )
             .unwrap();
         assert_eq!(via_rpc, direct);
+        let via_rpc = dispatch(ctx, "get_agent_tools", &json!({})).unwrap();
         assert_eq!(
-            dispatch(ctx, "get_agent_tools", &json!({})).unwrap(),
+            via_rpc,
             serde_json::to_value(facade.get_agent_tools()).unwrap()
         );
+        let methods: Vec<_> = via_rpc
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["method"].as_str().unwrap())
+            .collect();
+        for method in [
+            "recording_inputs",
+            "output_devices",
+            "get_runtime_state",
+            "query_track_meters",
+            "query_master_meter",
+            "query_gain_reduction_meters",
+            "query_master_spectrum",
+            "get_plugin_bus_layouts",
+            "get_plugin_editor_meters",
+            "get_plugin_editor_state",
+            "preview_plugin_editor_parameter",
+            "trigger_instrument_note",
+            "set_metronome",
+            "reinstantiate_plugins",
+            "load_instrument_sample",
+            "clear_instrument_sample",
+            "load_factory_drum_kit",
+            "load_factory_instrument",
+            "arm_recording",
+            "start_recording",
+            "stop_recording",
+            "inject_midi",
+            "get_factory_instrument_catalog",
+        ] {
+            assert_eq!(
+                methods
+                    .iter()
+                    .filter(|candidate| **candidate == method)
+                    .count(),
+                1,
+                "{method}"
+            );
+        }
         let created=dispatch(ctx,"agent_call",&json!({"method":"create_production_session","params":{"goal":"Balance lead and bass","constraints":["Keep melody"]}})).unwrap();
         let read = facade
             .agent_call(
@@ -562,5 +695,228 @@ fn shared_production_operations_match_in_process_and_headless() {
             )
             .unwrap();
         assert_eq!(created, read);
+    });
+}
+
+#[test]
+fn readonly_principal_rejects_persistent_sound_and_recording_before_dispatch() {
+    use float_core::{
+        MixerState, PermissionLevel, Project, ProjectId, ProjectMeta, TempoMap, TimeSignature,
+    };
+    use float_engine::{EngineService, EngineServiceThread};
+    use float_tools::{DraftStore, ToolApi, ToolErrorCode};
+    use std::collections::HashMap;
+
+    let sample_rate = 48_000;
+    let meta = ProjectMeta::new(
+        1,
+        ProjectId::from_uuid(uuid::Uuid::new_v4()),
+        sample_rate,
+        TempoMap::constant(sample_rate, 120.0).unwrap(),
+        TimeSignature::new(4, 4).unwrap(),
+    )
+    .unwrap();
+    let project = Project::new(meta, Vec::new(), MixerState::default(), Vec::new()).unwrap();
+    let service =
+        EngineService::new(float_core::CommandBus::new(project), HashMap::new(), 32).unwrap();
+    let (service, runtime) = EngineServiceThread::spawn(service).unwrap();
+    drop(runtime);
+    let drafts = DraftStore::default();
+    let api = ToolApi::new_with_draft_store(
+        std::sync::Arc::new(service),
+        "read-only-test",
+        PermissionLevel::ReadOnly,
+        None,
+        drafts,
+    );
+    let adapter = std::sync::Arc::new(MutatingAgentSpy(std::sync::atomic::AtomicUsize::new(0)));
+    let adapter_trait: std::sync::Arc<dyn float_tools::SharedAgentAdapter> = adapter.clone();
+    api.install_agent_adapter(&adapter_trait);
+
+    for method in [
+        "load_instrument_sample",
+        "load_factory_instrument",
+        "arm_recording",
+        "start_recording",
+        "stop_recording",
+        "set_metronome",
+        "reinstantiate_plugins",
+    ] {
+        let error = api.agent_call(method, serde_json::json!({})).unwrap_err();
+        assert_eq!(error.code(), ToolErrorCode::PermissionDenied, "{method}");
+    }
+    assert_eq!(adapter.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+fn shared_import_preserves_authenticated_actor_and_source() {
+    use float_tools::ToolApiBackend;
+    use serde_json::json;
+
+    headless_rpc(|facade, _ctx| {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("agent-import.wav");
+        let mut writer = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        for sample in [0.0_f32, 0.25, -0.25, 0.0] {
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let job_id = uuid::Uuid::new_v4().to_string();
+        facade
+            .agent_call(
+                "import_media_new_track".into(),
+                json!({"path":path,"start_sample":0,"job_id":job_id}),
+            )
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let status = facade
+                .agent_call("get_import_status".into(), json!({"job_id":job_id}))
+                .unwrap();
+            if status["status"] == "completed" {
+                break;
+            }
+            assert_ne!(status["status"], "failed", "{status}");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "import timed out: {status}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let bridge = float_tools::BridgeClient::discover(facade.project_dir())
+            .unwrap()
+            .expect("headless runtime should publish its local MCP bridge");
+        let mcp_job_id = uuid::Uuid::new_v4().to_string();
+        bridge
+            .agent_call(
+                "import_media_new_track",
+                json!({"path":path,"start_sample":0,"job_id":mcp_job_id}),
+            )
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let status = bridge
+                .agent_call("get_import_status", json!({"job_id":mcp_job_id}))
+                .unwrap();
+            if status["status"] == "completed" {
+                break;
+            }
+            assert_ne!(status["status"], "failed", "{status}");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "MCP import timed out: {status}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let history = facade
+            .agent_call("get_history".into(), json!({"n":2}))
+            .unwrap();
+        let mcp_entry = &history["entries"][0];
+        assert_eq!(mcp_entry["actor"]["type"], "ai");
+        assert_ne!(mcp_entry["actor"]["session_id"], "desktop-ui");
+        assert_ne!(mcp_entry["actor"]["session_id"], "agent-media-import");
+        assert_eq!(mcp_entry["source"], "mcp");
+        let internal_entry = &history["entries"][1];
+        assert_eq!(internal_entry["actor"]["type"], "ai");
+        assert_eq!(internal_entry["actor"]["session_id"], "desktop-ui");
+        assert_eq!(internal_entry["source"], "ai");
+    });
+}
+
+#[test]
+fn shared_save_packs_single_file_and_updates_saved_state() {
+    use float_core::{AddTrack, Batch, Command, TrackId, TrackKind};
+    use serde_json::json;
+
+    headless_single_file_rpc(|facade, _ctx| {
+        let container = facade.container().unwrap().to_path_buf();
+        let track_id = TrackId::from_uuid(uuid::Uuid::new_v4());
+        facade
+            .agent_call(
+                "execute_commands".into(),
+                json!({
+                    "batch": Batch::new(
+                        "Save through shared API",
+                        vec![Command::AddTrack(AddTrack {
+                            id: track_id,
+                            kind: TrackKind::Audio,
+                            name: "Saved track".into(),
+                        })],
+                    ),
+                    "expected_revision": facade.query_state().unwrap().revision,
+                }),
+            )
+            .unwrap();
+        let session = facade
+            .agent_call(
+                "create_production_session".into(),
+                json!({"goal":"Survive shared save","constraints":[]}),
+            )
+            .unwrap();
+        assert!(facade.query_state().unwrap().has_unsaved_changes);
+
+        let first_save = facade.agent_call("save_project".into(), json!({})).unwrap();
+        let state = facade.query_state().unwrap();
+        assert!(!state.has_unsaved_changes);
+        assert_eq!(first_save["manifest"]["project_revision"], state.revision);
+
+        facade
+            .agent_call(
+                "update_production_session".into(),
+                json!({
+                    "session_id": session["session_id"],
+                    "expected_session_revision": session["revision"],
+                    "goal": "Updated goal without a project edit",
+                    "append_records": [{
+                        "record_id": uuid::Uuid::new_v4(),
+                        "kind": "note",
+                        "summary": "Saved through the shared path",
+                        "revision": state.revision,
+                        "references": [],
+                        "evidence": null,
+                        "created_at_ms": 1
+                    }]
+                }),
+            )
+            .unwrap();
+        let second_save = facade.agent_call("save_project".into(), json!({})).unwrap();
+        assert_eq!(facade.query_state().unwrap().revision, state.revision);
+        assert!(!facade.query_state().unwrap().has_unsaved_changes);
+        assert_eq!(second_save["manifest"]["project_revision"], state.revision);
+
+        let reopened = float_persist::container::open_container(
+            &container,
+            &container.with_extension("verification-work"),
+        )
+        .unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(reopened.work_dir.join("manifests/current.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest["project_revision"], state.revision);
+        let production: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(reopened.work_dir.join("production-state.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            production["sessions"][session["session_id"].as_str().unwrap()]["goal"],
+            "Updated goal without a project edit"
+        );
+        assert_eq!(
+            production["sessions"][session["session_id"].as_str().unwrap()]["records"][0]["summary"],
+            "Saved through the shared path"
+        );
     });
 }

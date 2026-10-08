@@ -113,7 +113,7 @@ def main() -> int:
         "runtime": "floatctl headless / NullBackend",
         "project_path": str(project),
         "sample_rate": 48_000,
-        "audio_source": "float-audio-lab generated sine WAV imported through Tauri automation",
+        "audio_source": "float-audio-lab generated sine WAV imported through shared Agent API",
     }
     try:
         run([
@@ -133,7 +133,7 @@ def main() -> int:
         # Never store, print, or report discovery credentials.
 
         import_job = str(uuid.uuid4())
-        floatctl_call(cli, project, "import_media_new_track", {
+        agent_call(cli, project, "import_media_new_track", {
             "path": str(audio), "start_sample": 0, "job_id": import_job,
         }, env)
         deadline = time.monotonic() + 30
@@ -162,11 +162,23 @@ def main() -> int:
             "analyze_audio", "render_preview", "create_production_session", "create_work_branch",
             "apply_branch_commands", "select_branch_changes", "render_work_branch",
             "merge_work_branch", "request_history_confirmation", "confirm_history",
+            "get_factory_instrument_catalog", "load_factory_instrument", "load_factory_drum_kit",
+            "load_instrument_sample", "clear_instrument_sample", "arm_recording",
+            "start_recording", "stop_recording", "inject_midi", "recording_inputs",
+            "get_runtime_state", "query_master_meter", "query_master_spectrum",
         }
         missing = sorted(required_operations - descriptions.keys())
         require(not missing, "shared operation catalog is missing: " + ", ".join(missing))
         require(all(isinstance(descriptions[name].get("parameters"), dict) for name in required_operations),
                 "shared operation catalog omitted a parameter schema")
+        runtime_state = agent_call(cli, project, "get_runtime_state", {}, env)
+        require(field(runtime_state, "revision") == initial_revision,
+                "shared runtime state disagrees with project overview")
+        factory = agent_call(cli, project, "get_factory_instrument_catalog", {}, env)
+        require(isinstance(factory, list) and bool(factory), "bundled instrument catalog is empty")
+        for method in ("recording_inputs", "query_master_meter", "query_master_spectrum"):
+            agent_call(cli, project, method, {}, env)
+        report["runtime_read_operations"] = "passed"
         skills = agent_call(cli, project, "list_production_skills", {}, env)
         require(isinstance(skills, list) and any(skill.get("id") == "production" for skill in skills),
                 "production root Skill was not discoverable")
