@@ -1,7 +1,6 @@
 # 共通制作Agentガイド
 
 このガイドは、内部Partner、GUI制作パネル、外部MCP/bridge/headless Agentが共有する制作操作面の使い方を示す。
-この基盤PRでは共通APIと制作UIを実装し、内部Partnerの自律実行ループ・Jev Skill routingは後続PRで有効にする。
 設計判断は[ADR-0109](../adr/0109-shared-production-skills-api.md)、無人受け入れ経路は
 [エージェント検証ガイド](agent_verification_guide.md)を参照する。
 
@@ -111,7 +110,7 @@ context選択に従い、不要なproject contextを送らない。
 
 ## 共通面の現状と制限
 
-共通operation catalog、共有Skills、production session/work branch操作、MCP/bridgeからの
+共通operation catalog、共有Skills、内部Partnerの共有API利用、production session/work branch操作、MCP/bridgeからの
 共通operation呼び出しが実装されている。一方、従来のTauri IPC、MCP tool、floatctl command等の全操作を共通operationへ
 移し替えたわけではない。接続するたびに`get_agent_tools`と`get_capabilities`を確認し、実装済みoperationのみ利用する。
 

@@ -584,6 +584,105 @@ fn validate_jev_endpoint(endpoint: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Selects a child production Skill using the full workflow document and prompt.
+/// Callers must gate this on the user's explicit Jev cloud consent.
+pub(crate) async fn select_production_skill(
+    prompt: &str,
+    root_skill: &str,
+    skill_documents: &[serde_json::Value],
+    endpoint: &str,
+    model: &str,
+    secret: &RedactedSecret,
+    timeout: Duration,
+) -> Result<Option<String>, String> {
+    validate_jev_endpoint(endpoint)?;
+    let candidates: Vec<_> = skill_documents
+        .iter()
+        .filter(|skill| {
+            skill
+                .pointer("/summary/id")
+                .and_then(serde_json::Value::as_str)
+                != Some("production")
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let state = serde_json::json!({
+        "user_request": prompt,
+        "production_skill": root_skill,
+        "available_skills": candidates,
+    });
+    if serde_json::to_vec(&state).map_or(true, |bytes| bytes.len() > 120_000) {
+        return Err("Production skill routing context exceeded its size limit".into());
+    }
+    let questions = serde_json::json!({
+        "skill_id": {
+            "type": "choice",
+            "instructions": "Choose the most relevant next skill according to the full production workflow and user request. Return an empty string when no child skill is needed yet.",
+            "criteria": candidates.iter().map(|skill| {
+                let id = skill.pointer("/summary/id").and_then(serde_json::Value::as_str).unwrap_or("");
+                let description = skill.pointer("/summary/description").and_then(serde_json::Value::as_str).unwrap_or("");
+                (id.to_owned(), description.to_owned())
+            }).collect::<std::collections::HashMap<_, _>>()
+        }
+    });
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout.min(Duration::from_secs(8)))
+        .build()
+        .map_err(|error| format!("Failed to build Jev client: {error}"))?;
+    let response = client
+        .post(endpoint)
+        .bearer_auth(secret.as_str())
+        .json(&serde_json::json!({"model": model, "state": state, "questions": questions}))
+        .send()
+        .await
+        .map_err(|error| format!("Jev skill routing request failed: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Jev skill routing returned HTTP {}",
+            response.status()
+        ));
+    }
+    #[derive(Deserialize)]
+    struct SkillAnswer {
+        choice: Option<String>,
+        confidence: Option<f64>,
+    }
+    #[derive(Deserialize)]
+    struct SkillResponse {
+        answers: std::collections::HashMap<String, SkillAnswer>,
+    }
+    let response: SkillResponse = response
+        .json()
+        .await
+        .map_err(|_| "Jev skill routing returned an invalid response".to_owned())?;
+    let answer = response
+        .answers
+        .get("skill_id")
+        .ok_or("Jev response omitted skill_id")?;
+    if answer.confidence.unwrap_or(0.0) < MIN_ROUTE_CONFIDENCE {
+        return Err("Jev skill routing confidence was too low".into());
+    }
+    let Some(id) = answer.choice.as_deref() else {
+        return Ok(None);
+    };
+    if id.is_empty() {
+        return Ok(None);
+    }
+    if candidates.iter().any(|skill| {
+        skill
+            .pointer("/summary/id")
+            .and_then(serde_json::Value::as_str)
+            == Some(id)
+    }) {
+        Ok(Some(id.to_owned()))
+    } else {
+        Err("Jev selected a skill outside the supplied registry".into())
+    }
+}
+
 fn plan_from_jev_answers(
     answers: &std::collections::HashMap<String, JevAnswer>,
 ) -> Result<RoutePlan, String> {

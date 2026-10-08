@@ -2394,6 +2394,7 @@ pub(crate) async fn chat_ai_core(
     scope_track_id: Option<String>,
     scope_clip_id: Option<String>,
     on_progress: Option<AiProgressCallback>,
+    jev_skill_config: Option<crate::partner_agent::JevSkillConfig>,
 ) -> Result<ChatAiResult, String> {
     let facade = facade.clone();
     let redacted = raw_secret.map(crate::secrets::RedactedSecret);
@@ -2409,6 +2410,26 @@ pub(crate) async fn chat_ai_core(
         .find(|message| message.role == "user")
         .map(|message| message.content.as_str())
         .unwrap_or_default();
+    if route.allows_proposal() {
+        return crate::partner_agent::run(
+            &facade,
+            provider_boundary,
+            provider,
+            ep.clone(),
+            model,
+            redacted,
+            messages,
+            to,
+            cancellation_token,
+            route,
+            on_text_delta,
+            on_progress,
+            jev_skill_config,
+            scope_track_id,
+            scope_clip_id,
+        )
+        .await;
+    }
     let context_plan = ContextPlan::for_request(prompt, &route);
     let plan_kind = context_plan.plan_kind;
     let (project, parameter_metadata) = {
@@ -3074,6 +3095,11 @@ pub async fn chat_ai(
         scope_track_id,
         scope_clip_id,
         Some(on_progress),
+        jev_secret.map(|secret| crate::partner_agent::JevSkillConfig {
+            endpoint: settings.ai.jev_endpoint.clone(),
+            model: settings.ai.jev_model.clone(),
+            secret,
+        }),
     )
     .await
 }
