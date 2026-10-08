@@ -3,6 +3,8 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+mod agent_api;
+mod agent_confirmation;
 mod api;
 mod bridge;
 mod demos;
@@ -10,16 +12,23 @@ mod http;
 mod launcher;
 mod mcp;
 mod metrics;
+mod production;
 mod project;
 mod schema;
+mod shared_agent_adapter;
+mod skills;
 mod templates;
 
+pub use agent_api::*;
 pub use api::*;
 pub use bridge::*;
 pub use http::*;
 pub use launcher::*;
 pub use mcp::*;
 pub use metrics::*;
+pub use production::*;
 pub use project::*;
 pub use schema::*;
+pub use shared_agent_adapter::*;
+pub use skills::*;
 pub use templates::*;

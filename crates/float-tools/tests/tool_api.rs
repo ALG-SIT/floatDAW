@@ -678,7 +678,7 @@ fn propose_only_connections_must_wait_for_trusted_ui_adoption() {
     assert_eq!(error.code(), ToolErrorCode::PermissionDenied);
     assert_eq!(
         error.hint(),
-        Some("Wait for a user to adopt the proposal in the Float DAW UI.")
+        Some("Use a principal granted project execution permission.")
     );
     assert_eq!(api.list_drafts().unwrap().len(), 1);
 }
@@ -1080,6 +1080,7 @@ fn preview_analysis_only_omits_audio_in_json() {
             start_sample: 0,
             end_sample: 1024,
         },
+        source_revision: None,
         fidelity: float_tools::PreviewFidelity::Full,
         analysis: float_dsp::analyze_interleaved(&[], 2, 48_000, float_dsp::AnalysisKind::Full),
         audio: Vec::new(),

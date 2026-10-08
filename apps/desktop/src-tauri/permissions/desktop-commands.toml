@@ -514,3 +514,13 @@ commands.allow = ["set_plugin_preferences"]
 identifier = "allow-set-plugin-editor-parameters"
 description = "Apply an atomic preset within the validated instance scope."
 commands.allow = ["set_plugin_editor_parameters"]
+
+[[permission]]
+identifier = "allow-agent-call"
+description = "Invoke the shared production operation surface."
+commands.allow = ["agent_call"]
+
+[[permission]]
+identifier = "allow-get-agent-tools"
+description = "Discover the shared production operations."
+commands.allow = ["get_agent_tools"]

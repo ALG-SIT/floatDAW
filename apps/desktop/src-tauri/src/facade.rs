@@ -867,6 +867,11 @@ pub struct DesktopFacade {
 }
 
 impl DesktopFacade {
+    /// Returns the live output tap used by GUI, headless, and shared agent capture.
+    pub(crate) fn output_tap(&self) -> float_engine::OutputTap {
+        self.service.output_tap()
+    }
+
     /// Directory of the currently open project (diagnostics/log destination).
     pub fn project_dir(&self) -> &std::path::Path {
         &self.project_dir
@@ -2090,6 +2095,7 @@ impl DesktopFacade {
         app: S,
         source: &Path,
         job_id: String,
+        action_source: ActionSource,
         build_batch: F,
     ) -> Result<String, DesktopError>
     where
@@ -2126,6 +2132,7 @@ impl DesktopFacade {
                     project_dir,
                     source_path,
                     thread_job_id,
+                    action_source,
                     cancel,
                     finished,
                     build_batch,
@@ -2153,36 +2160,62 @@ impl DesktopFacade {
         start_sample: i64,
         job_id: String,
     ) -> Result<String, DesktopError> {
+        self.import_media_to_track_with_source(
+            app,
+            source,
+            track_id,
+            start_sample,
+            job_id,
+            ActionSource::Ui,
+        )
+    }
+
+    /// Imports media using the given audit source while retaining the normal import worker.
+    pub(crate) fn import_media_to_track_with_source<S: EventSink>(
+        &self,
+        app: S,
+        source: &Path,
+        track_id: TrackId,
+        start_sample: i64,
+        job_id: String,
+        action_source: ActionSource,
+    ) -> Result<String, DesktopError> {
         let track_name = source
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
-        self.spawn_import_job(app, source, job_id, move |imported, frames| {
-            let clip_id = ClipId::from_uuid(Uuid::new_v4());
-            Ok(Batch::new(
-                format!("Import {track_name}"),
-                vec![
-                    Command::AddMediaAsset(AddMediaAsset {
-                        asset: imported.asset().clone(),
-                    }),
-                    Command::AddClip(AddClip {
-                        track: track_id,
-                        clip: clip_id,
-                        placement: ClipPlacement::Absolute {
-                            start: SampleTime::new(start_sample)?,
-                        },
-                        extent: ClipExtent::Samples { len: frames },
-                        content: ClipContent::Audio(AudioClipContent::new(
-                            imported.asset().id(),
-                            SampleTime::ZERO,
-                            frames,
-                            StretchMode::None,
-                        )?),
-                    }),
-                ],
-            ))
-        })
+        self.spawn_import_job(
+            app,
+            source,
+            job_id,
+            action_source,
+            move |imported, frames| {
+                let clip_id = ClipId::from_uuid(Uuid::new_v4());
+                Ok(Batch::new(
+                    format!("Import {track_name}"),
+                    vec![
+                        Command::AddMediaAsset(AddMediaAsset {
+                            asset: imported.asset().clone(),
+                        }),
+                        Command::AddClip(AddClip {
+                            track: track_id,
+                            clip: clip_id,
+                            placement: ClipPlacement::Absolute {
+                                start: SampleTime::new(start_sample)?,
+                            },
+                            extent: ClipExtent::Samples { len: frames },
+                            content: ClipContent::Audio(AudioClipContent::new(
+                                imported.asset().id(),
+                                SampleTime::ZERO,
+                                frames,
+                                StretchMode::None,
+                            )?),
+                        }),
+                    ],
+                ))
+            },
+        )
     }
 
     /// Imports one WAV and commits media, track, and clip creation as one batch at a specified start sample.
@@ -2193,42 +2226,60 @@ impl DesktopFacade {
         start_sample: i64,
         job_id: String,
     ) -> Result<String, DesktopError> {
+        self.import_media_new_track_with_source(app, source, start_sample, job_id, ActionSource::Ui)
+    }
+
+    /// Imports audio to a new track and records the supplied audit source.
+    pub(crate) fn import_media_new_track_with_source<S: EventSink>(
+        &self,
+        app: S,
+        source: &Path,
+        start_sample: i64,
+        job_id: String,
+        action_source: ActionSource,
+    ) -> Result<String, DesktopError> {
         let track_name = source
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
-        self.spawn_import_job(app, source, job_id, move |imported, frames| {
-            let track_id = TrackId::from_uuid(Uuid::new_v4());
-            let clip_id = ClipId::from_uuid(Uuid::new_v4());
-            Ok(Batch::new(
-                format!("Import {track_name}"),
-                vec![
-                    Command::AddMediaAsset(AddMediaAsset {
-                        asset: imported.asset().clone(),
-                    }),
-                    Command::AddTrack(AddTrack {
-                        id: track_id,
-                        kind: TrackKind::Audio,
-                        name: track_name.clone(),
-                    }),
-                    Command::AddClip(AddClip {
-                        track: track_id,
-                        clip: clip_id,
-                        placement: ClipPlacement::Absolute {
-                            start: SampleTime::new(start_sample)?,
-                        },
-                        extent: ClipExtent::Samples { len: frames },
-                        content: ClipContent::Audio(AudioClipContent::new(
-                            imported.asset().id(),
-                            SampleTime::ZERO,
-                            frames,
-                            StretchMode::None,
-                        )?),
-                    }),
-                ],
-            ))
-        })
+        self.spawn_import_job(
+            app,
+            source,
+            job_id,
+            action_source,
+            move |imported, frames| {
+                let track_id = TrackId::from_uuid(Uuid::new_v4());
+                let clip_id = ClipId::from_uuid(Uuid::new_v4());
+                Ok(Batch::new(
+                    format!("Import {track_name}"),
+                    vec![
+                        Command::AddMediaAsset(AddMediaAsset {
+                            asset: imported.asset().clone(),
+                        }),
+                        Command::AddTrack(AddTrack {
+                            id: track_id,
+                            kind: TrackKind::Audio,
+                            name: track_name.clone(),
+                        }),
+                        Command::AddClip(AddClip {
+                            track: track_id,
+                            clip: clip_id,
+                            placement: ClipPlacement::Absolute {
+                                start: SampleTime::new(start_sample)?,
+                            },
+                            extent: ClipExtent::Samples { len: frames },
+                            content: ClipContent::Audio(AudioClipContent::new(
+                                imported.asset().id(),
+                                SampleTime::ZERO,
+                                frames,
+                                StretchMode::None,
+                            )?),
+                        }),
+                    ],
+                ))
+            },
+        )
     }
 
     /// Renders selected audio clips without track processing and replaces them in one history step.
@@ -2588,6 +2639,20 @@ impl DesktopFacade {
     /// Lists process-wide MCP proposals.
     pub fn list_drafts(&self) -> Result<Vec<DraftView>, DesktopError> {
         Ok(self.tool_api.list_drafts()?)
+    }
+
+    /// Invokes the same production API used by MCP and headless clients.
+    pub fn agent_call(
+        &self,
+        method: String,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, DesktopError> {
+        Ok(self.tool_api.agent_call(&method, params)?)
+    }
+
+    /// Returns the shared production tool catalog.
+    pub fn get_agent_tools(&self) -> Vec<float_tools::AgentToolDescription> {
+        self.tool_api.shared_agent_tool_descriptions()
     }
 
     /// Returns the complete shared Action Registry for generated UI and help.
@@ -3455,6 +3520,7 @@ fn run_import_job<S, F>(
     project_dir: PathBuf,
     source: PathBuf,
     job_id: String,
+    action_source: ActionSource,
     cancel: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
     build_batch: F,
@@ -3548,11 +3614,19 @@ fn run_import_job<S, F>(
         let publish_start = std::time::Instant::now();
         // A failed commit must stop the job: building and installing peaks for media that was
         // never added to the project publishes waveforms for a clip that does not exist.
-        service.apply_imported_media(
-            imported.clone(),
-            batch,
-            user_context(PermissionLevel::ExecuteSafe, false),
-        )?;
+        let context = if matches!(action_source, ActionSource::Ai | ActionSource::Mcp) {
+            ApplyContext::execute(
+                Actor::AI {
+                    session_id: "agent-media-import".to_owned(),
+                },
+                now_timestamp(),
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, MAX_UI_BATCH_SIZE),
+            )
+            .with_source(action_source)
+        } else {
+            user_context(PermissionLevel::ExecuteSafe, false).with_source(action_source)
+        };
+        service.apply_imported_media(imported.clone(), batch, context)?;
         timing_publish = publish_start.elapsed();
 
         // Peak generation is best-effort refinement of an already-committed clip. A cancel

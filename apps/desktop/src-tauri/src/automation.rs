@@ -8,8 +8,7 @@
 //! * Method names are identical to the Tauri command names in `commands.rs`; params use the
 //!   same snake_case field names the command functions declare. `automation_contract.rs`
 //!   asserts every Tauri command has a dispatch arm here.
-//! * Permission: the RPC acts as the trusted UI (`ExecuteSafe`), unlike the external MCP
-//!   bridge (`ProposeOnly`). It therefore never leaves the local machine and always
+//! * Permission: the RPC acts as the trusted UI (`ExecuteSafe`), as does authenticated external MCP. It therefore never leaves the local machine and always
 //!   requires the launch token.
 //!
 //! Request  `{"id": <any>, "token": "…", "method": "<name>", "params": {…}}`
@@ -38,7 +37,7 @@ use axum::{
     routing::{get, post},
 };
 use float_core::{ActionId, ActionSource, Batch, ClipId, InstanceId, MediaId, TrackId, TrackParam};
-use float_engine::{InjectedMidiEvent, OutputCaptureReport, OutputCaptureSession};
+use float_engine::InjectedMidiEvent;
 use float_tools::SampleRange;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -124,7 +123,6 @@ impl AutomationConfig {
 pub struct AutomationContext {
     runtime: Arc<DesktopRuntime>,
     events: EventBroadcaster,
-    capture: Mutex<Option<OutputCaptureSession>>,
     shutdown: AtomicBool,
     started: Instant,
     config_dir: PathBuf,
@@ -200,12 +198,23 @@ struct Request {
 pub struct RpcError {
     /// Human-readable message (never includes secrets or internal paths beyond the project).
     pub message: String,
+    /// Structured Tool API failure, preserved for machine clients when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_error: Option<float_tools::ToolError>,
 }
 
 impl RpcError {
     fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            tool_error: None,
+        }
+    }
+
+    fn from_tool(error: float_tools::ToolError) -> Self {
+        Self {
+            message: error.to_string(),
+            tool_error: Some(error),
         }
     }
 }
@@ -331,6 +340,8 @@ pub const METHODS: &[&str] = &[
     "jev_secret_source",
     "list_ai_models",
     "chat_ai",
+    "agent_call",
+    "get_agent_tools",
     "test_ai_provider",
     "mcp_endpoint_info",
     "cancel_ai_request",
@@ -644,52 +655,12 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             })?;
             ok(Value::Null)
         }
-        "capture_start" => {
-            let path: PathBuf = param(params, "path")?;
-            let sample_rate: Option<u32> = param_opt(params, "sample_rate")?;
-            let sample_rate = match sample_rate {
-                Some(sr) => sr,
-                None => facade.query_state()?.sample_rate,
-            };
-            let mut slot = ctx
-                .capture
-                .lock()
-                .map_err(|_| RpcError::new("capture lock poisoned"))?;
-            if slot.is_some() {
-                return Err(RpcError::new("a capture session is already active"));
-            }
-            let session = ctx
-                .runtime
-                .service()
-                .output_tap()
-                .start_capture(&path, sample_rate)?;
-            *slot = Some(session);
-            ok(json!({ "path": path, "sample_rate": sample_rate }))
-        }
-        "capture_stop" => {
-            let session = ctx
-                .capture
-                .lock()
-                .map_err(|_| RpcError::new("capture lock poisoned"))?
-                .take()
-                .ok_or_else(|| RpcError::new("no capture session is active"))?;
-            let report: OutputCaptureReport = session.stop()?;
-            ok(report)
-        }
-        "capture_status" => {
-            let tap = ctx.runtime.service().output_tap();
-            let active = ctx
-                .capture
-                .lock()
-                .map(|slot| slot.is_some())
-                .unwrap_or(false);
-            ok(json!({
-                "active": active,
-                "enabled": tap.is_enabled(),
-                "captured_samples": tap.captured_samples(),
-                "dropped_samples": tap.dropped_samples(),
-            }))
-        }
+        "capture_start" => ok(facade.agent_call(
+            "capture_start".into(),
+            json!({"path": param::<PathBuf>(params, "path")?, "sample_rate": param_opt::<u32>(params, "sample_rate")?}),
+        )?),
+        "capture_stop" => ok(facade.agent_call("capture_stop".into(), json!({}))?),
+        "capture_status" => ok(facade.agent_call("capture_status".into(), json!({}))?),
         "wait_revision" => {
             let min_revision: u64 = param(params, "min_revision")?;
             let timeout_ms: u64 = param_opt(params, "timeout_ms")?.unwrap_or(5_000);
@@ -1131,6 +1102,16 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                 None => "Successfully connected to provider and retrieved model list.".to_owned(),
             })
         }
+        "get_agent_tools" => ok(facade.get_agent_tools()),
+        "agent_call" => {
+            let method = param(params, "method")?;
+            let arguments = param(params, "params")?;
+            let result = facade.agent_call(method, arguments).map_err(|error| match error {
+                crate::facade::DesktopError::Tool(tool_error) => RpcError::from_tool(tool_error),
+                other => RpcError::new(other.to_string()),
+            })?;
+            ok(result)
+        }
         "chat_ai" => {
             let provider: crate::ai_provider::AiProviderKind = param(params, "provider")?;
             if provider == crate::ai_provider::AiProviderKind::Gemini {
@@ -1341,10 +1322,16 @@ impl AutomationServer {
             <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
         )?;
         listener.set_nonblocking(true)?;
+        let catalog = runtime.catalog.clone();
+        runtime
+            .agent_adapter
+            .set_event_sink(Arc::new(FanOutSink::new(
+                events.clone(),
+                config.mirror_sink.clone(),
+            )));
         let ctx = Arc::new(AutomationContext {
             runtime,
             events,
-            capture: Mutex::new(None),
             shutdown: AtomicBool::new(false),
             started: Instant::now(),
             config_dir: config.config_dir.clone(),
@@ -1352,7 +1339,7 @@ impl AutomationServer {
             mirror_sink: config.mirror_sink.clone(),
             ai_provider: Arc::new(crate::ai_provider::RealAiProvider),
             ai_registry: crate::ai_provider::AiRequestRegistry::new(),
-            catalog: crate::plugin_catalog::PluginCatalogManager::default(),
+            catalog,
             app_handle: config.app_handle.clone(),
         });
         let http = match config.http_port {
@@ -1416,10 +1403,16 @@ impl AutomationServer {
         config: AutomationConfig,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         std::fs::create_dir_all(&config.dir)?;
+        let catalog = runtime.catalog.clone();
+        runtime
+            .agent_adapter
+            .set_event_sink(Arc::new(FanOutSink::new(
+                events.clone(),
+                config.mirror_sink.clone(),
+            )));
         let ctx = Arc::new(AutomationContext {
             runtime,
             events,
-            capture: Mutex::new(None),
             shutdown: AtomicBool::new(false),
             started: Instant::now(),
             config_dir: config.config_dir.clone(),
@@ -1427,7 +1420,7 @@ impl AutomationServer {
             mirror_sink: config.mirror_sink.clone(),
             ai_provider: Arc::new(crate::ai_provider::RealAiProvider),
             ai_registry: crate::ai_provider::AiRequestRegistry::new(),
-            catalog: crate::plugin_catalog::PluginCatalogManager::default(),
+            catalog,
             app_handle: config.app_handle.clone(),
         });
         let http = AutomationHttpServer::start(

@@ -14,11 +14,12 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    AnalysisTarget, AnalyzeAudioResult, Capabilities, CommandSchemaResult, CommitView,
-    ComparePreviewResult, ExplainResult, FxChainProposal, FxProposalContext, FxProposalResult,
-    HistoryResult, IntentVectorEstimate, ParameterMetadata, PartnerMetrics, PreviewResult,
-    ProjectOverview, ProposalResult, RejectDraftResult, SampleRange, SemanticDiversifyResult,
-    SemanticSearchResult, ToolApi, ToolError, ToolResult, TrackDetail, TransportStateView,
+    AgentCall, AgentToolDescription, AnalysisTarget, AnalyzeAudioResult, Capabilities,
+    CommandSchemaResult, CommitView, ComparePreviewResult, ExplainResult, FxChainProposal,
+    FxProposalContext, FxProposalResult, HistoryResult, IntentVectorEstimate, ParameterMetadata,
+    PartnerMetrics, PreviewResult, ProjectOverview, ProposalResult, RejectDraftResult, SampleRange,
+    SemanticDiversifyResult, SemanticSearchResult, ToolApi, ToolError, ToolResult, TrackDetail,
+    TransportStateView,
 };
 use float_dsp::AnalysisKind;
 
@@ -116,6 +117,10 @@ pub trait ToolApiBackend: Send + Sync {
     fn get_command_schema(&self, kind: CommandKind) -> ToolResult<CommandSchemaResult>;
     /// Returns partner validation metrics derived from the refinement journal.
     fn get_partner_metrics(&self) -> ToolResult<PartnerMetrics>;
+    /// Calls one transport-independent shared Agent operation.
+    fn agent_call(&self, method: &str, params: serde_json::Value) -> ToolResult<serde_json::Value>;
+    /// Returns the typed shared Agent operation catalog.
+    fn get_agent_tools(&self) -> ToolResult<Vec<AgentToolDescription>>;
 }
 
 impl ToolApiBackend for ToolApi {
@@ -269,6 +274,14 @@ impl ToolApiBackend for ToolApi {
 
     fn get_partner_metrics(&self) -> ToolResult<PartnerMetrics> {
         ToolApi::get_partner_metrics(self)
+    }
+
+    fn agent_call(&self, method: &str, params: serde_json::Value) -> ToolResult<serde_json::Value> {
+        ToolApi::agent_call(self, method, params)
+    }
+
+    fn get_agent_tools(&self) -> ToolResult<Vec<AgentToolDescription>> {
+        Ok(self.shared_agent_tool_descriptions())
     }
 }
 
@@ -469,6 +482,27 @@ impl FloatMcpServer {
 
 #[tool_router(router = tool_router)]
 impl FloatMcpServer {
+    /// Returns the parameter schemas for the shared Agent operation catalog.
+    #[tool(
+        name = "get_agent_tools",
+        description = "Return the shared Float DAW Agent operation catalog and parameter schemas."
+    )]
+    async fn get_agent_tools(&self) -> Json<ToolResponse<Vec<AgentToolDescription>>> {
+        Json(self.api.get_agent_tools().into())
+    }
+
+    /// Lists and invokes the same operation catalog exposed to all other Agent transports.
+    #[tool(
+        name = "agent_call",
+        description = "Call one shared Float DAW Agent operation. Start with method get_agent_tools, then use the published parameter schemas."
+    )]
+    async fn agent_call(
+        &self,
+        input: Parameters<AgentCall>,
+    ) -> Json<ToolResponse<serde_json::Value>> {
+        Json(self.api.agent_call(&input.0.method, input.0.params).into())
+    }
+
     /// Returns project tempo, meter, sample rate, tracks, length, and recent history.
     #[tool(
         name = "get_project_overview",

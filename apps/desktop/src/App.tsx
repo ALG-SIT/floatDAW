@@ -6,6 +6,7 @@ import { applySectionSelection } from "./sectionSelection";
 import { ProgressIndicator } from "./components/ProgressIndicator";
 import { Icon, type IconName } from "./components/Icon";
 import { AnalysisPanel } from "./components/AnalysisPanel";
+import { ProductionPanel } from "./components/ProductionPanel";
 import GainReductionMeter from "./components/GainReductionMeter";
 import EffectParamSlider from "./components/EffectParamSlider";
 import DeviceChain from "./components/DeviceChain";
@@ -99,24 +100,12 @@ export function resolveAiScope(
 
 type AiPlanStep = Draft["plan"][number];
 
-const PLAN_TRACK_CREATION = new Set(["add_clip", "insert_effect", "add_notes", "add_midi_events"]);
-const PLAN_CLIP_CREATION = new Set(["add_notes", "add_midi_events"]);
-
 export function planDependencies(plan: AiPlanStep[]): Map<number, number[]> {
-  const trackAdd = plan.find((step) => step.action_id === "add_track")?.command_index;
-  const clipAdd = plan.find((step) => step.action_id === "add_clip")?.command_index;
-  const dependencies = new Map<number, number[]>();
-  for (const step of plan) {
-    const required: number[] = [];
-    if (trackAdd !== undefined && PLAN_TRACK_CREATION.has(step.action_id) && step.command_index !== trackAdd) {
-      required.push(trackAdd);
-    }
-    if (clipAdd !== undefined && PLAN_CLIP_CREATION.has(step.action_id) && step.command_index !== clipAdd) {
-      required.push(clipAdd);
-    }
-    if (required.length > 0) dependencies.set(step.command_index, required);
-  }
-  return dependencies;
+  const indices = new Set(plan.map((step) => step.command_index));
+  return new Map(plan.flatMap((step) => {
+    const required = (step.requires_command_indices ?? []).filter((index) => indices.has(index) && index < step.command_index);
+    return required.length ? [[step.command_index, required] as const] : [];
+  }));
 }
 
 export function updatePlanSelection(
@@ -383,6 +372,7 @@ function routeModeLabel(mode: AiRouteSummary["mode"], t: (key: MessageKey) => st
 function routeReasonLabel(reason: string, t: (key: MessageKey) => string): string {
   const keys: Record<string, MessageKey> = {
     explicit_edit_request: "partner.routeReasonExplicitEdit",
+    skill_guided_partner_loop: "partner.routeReasonSkills",
     explicit_project_reference: "partner.routeReasonProjectReference",
     no_active_project: "partner.routeReasonNoProject",
     jev_classified_ambiguous_request: "partner.routeReasonJevAmbiguous",
@@ -394,14 +384,17 @@ function routeReasonLabel(reason: string, t: (key: MessageKey) => string): strin
   return t(keys[reason] ?? "partner.routeReasonFallbackProject");
 }
 
-function aiStageLabel(stage: "routing" | "context_preparation" | "generation" | "validation", t: (key: MessageKey) => string): string {
-  const keys: Record<typeof stage, MessageKey> = {
+function aiStageLabel(stage: string, t: (key: MessageKey, params?: Record<string, string | number>) => string): string {
+  const keys: Record<string, MessageKey> = {
     routing: "partner.stageRouting",
     context_preparation: "partner.stageContext",
     generation: "partner.stageGeneration",
     validation: "partner.stageValidation",
+    partner_skills: "partner.stageSkills",
+    partner_thinking: "partner.stageGeneration",
   };
-  return t(keys[stage]);
+  if (stage.startsWith("partner_tool:")) return t("partner.stageTool", { method: stage.slice("partner_tool:".length) });
+  return t(keys[stage] ?? "partner.stageGeneration");
 }
 
 function canRetryPlugin(status: PluginHealthStatus): boolean {
@@ -1365,11 +1358,11 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     if (viewport && chatScrollRef.current.follow) viewport.scrollTop = viewport.scrollHeight;
   }, [chatMessages]);
   const [aiGenerating, setAiGenerating] = useState(false);
-  const [aiStage, setAiStage] = useState<"routing" | "context_preparation" | "generation" | "validation">("routing");
+  const [aiStage, setAiStage] = useState<string>("routing");
   const [aiScopeMode, setAiScopeMode] = useState<AiScopeMode>("project");
   const [refiningDraftIds, setRefiningDraftIds] = useState<Set<string>>(() => new Set());
   const [previewingDraftIds, setPreviewingDraftIds] = useState<Set<string>>(() => new Set());
-  const [partnerView, setPartnerView] = useState<"chat" | "proposals">("chat");
+  const [partnerView, setPartnerView] = useState<"chat" | "proposals" | "production">("chat");
   useEffect(() => {
     if (!focusPartnerTarget) return;
     const targetView = focusPartnerTarget.kind === "draft" ? "proposals" : "chat";
@@ -1423,7 +1416,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void listen<{ request_id: string; stage: "routing" | "context_preparation" | "generation" | "validation" }>("float://ai-progress", (event) => {
+    void listen<{ request_id: string; stage: string }>("float://ai-progress", (event) => {
       const { request_id: requestId, stage } = event.payload;
       if (aiRequestGateRef.current.isCurrent(requestId)) setAiStage(stage);
     }).then((stop) => {
@@ -3388,7 +3381,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       }));
 
       interface ChatAiResult {
-        response: { text: string; proposed_batch: any };
+        response: { text: string; proposed_batch: unknown };
         draft_id?: string;
         base_revision?: number;
         route: AiRouteSummary;
@@ -4451,9 +4444,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           <nav className="partner-view-tabs" role="tablist" aria-label={t("partner.viewsLabel")}>
             <button type="button" role="tab" aria-selected={partnerView === "chat"} className={partnerView === "chat" ? "active" : ""} onClick={() => setPartnerView("chat")}>{t("partner.chatTab")}</button>
             <button type="button" role="tab" aria-selected={partnerView === "proposals"} className={partnerView === "proposals" ? "active" : ""} onClick={() => setPartnerView("proposals")}>{t("partner.proposalsTab")}<span className="partner-tab-count">{pendingDrafts.length}</span></button>
+            <button type="button" role="tab" aria-selected={partnerView === "production"} className={partnerView === "production" ? "active" : ""} onClick={() => setPartnerView("production")}>{t("partner.productionTab")}</button>
           </nav>
 
-          {!appSettings?.ai?.provider ? (
+          {partnerView === "production" ? <ProductionPanel revision={ui.project?.revision ?? 0} disabled={aiGenerating} /> : !appSettings?.ai?.provider ? (
             <div className="ai-not-configured">
               <p>{t("partner.notConfigured")}</p>
               <button className="btn-confirm" onClick={() => setShowSettings(true)}>{t("partner.btnConfigure")}</button>

@@ -15,12 +15,12 @@ use uuid::Uuid;
 #[cfg(unix)]
 use crate::ToolApi;
 use crate::{
-    AnalysisTarget, AnalyzeAudioResult, Capabilities, CommandSchemaResult, CommitView,
-    ComparePreviewResult, DraftStore, ExplainResult, FxChainProposal, FxProposalContext,
-    FxProposalResult, HistoryResult, IntentVectorEstimate, ParameterMetadata, PartnerMetrics,
-    PreviewResult, ProjectOverview, ProjectPersistence, ProposalResult, RejectDraftResult,
-    SampleRange, SemanticDiversifyResult, SemanticSearchResult, ToolApiBackend, ToolError,
-    ToolErrorCode, ToolResult, TrackDetail, TransportStateView,
+    AgentCall, AgentToolDescription, AnalysisTarget, AnalyzeAudioResult, Capabilities,
+    CommandSchemaResult, CommitView, ComparePreviewResult, DraftStore, ExplainResult,
+    FxChainProposal, FxProposalContext, FxProposalResult, HistoryResult, IntentVectorEstimate,
+    ParameterMetadata, PartnerMetrics, PreviewResult, ProjectOverview, ProjectPersistence,
+    ProposalResult, RejectDraftResult, SampleRange, SemanticDiversifyResult, SemanticSearchResult,
+    ToolApiBackend, ToolError, ToolErrorCode, ToolResult, TrackDetail, TransportStateView,
 };
 use float_dsp::AnalysisKind;
 
@@ -84,6 +84,9 @@ struct BridgeEnvelope {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", content = "input", rename_all = "snake_case")]
 enum BridgeRequest {
+    AgentCall {
+        call: AgentCall,
+    },
     GetProjectOverview,
     GetTrackDetail {
         track_id: TrackId,
@@ -287,6 +290,24 @@ impl BridgeClient {
 }
 
 impl ToolApiBackend for BridgeClient {
+    fn get_agent_tools(&self) -> ToolResult<Vec<AgentToolDescription>> {
+        self.call(BridgeRequest::AgentCall {
+            call: AgentCall {
+                method: "get_agent_tools".to_owned(),
+                params: serde_json::json!({}),
+            },
+        })
+    }
+
+    fn agent_call(&self, method: &str, params: Value) -> ToolResult<Value> {
+        self.call(BridgeRequest::AgentCall {
+            call: AgentCall {
+                method: method.to_owned(),
+                params,
+            },
+        })
+    }
+
     fn get_project_overview(&self) -> ToolResult<ProjectOverview> {
         self.call(BridgeRequest::GetProjectOverview)
     }
@@ -667,7 +688,7 @@ fn handle_bridge_stream(
                 let api = ToolApi::new_with_draft_store(
                     service,
                     envelope.session_id,
-                    PermissionLevel::ProposeOnly,
+                    PermissionLevel::ExecuteSafe,
                     persistence,
                     drafts,
                 );
@@ -722,6 +743,9 @@ fn peer_is_same_user(_stream: &std::os::unix::net::UnixStream) -> bool {
 #[cfg(unix)]
 fn dispatch(api: &ToolApi, request: BridgeRequest) -> BridgeReply {
     match request {
+        BridgeRequest::AgentCall { call } => {
+            BridgeReply::from_result(api.agent_call(&call.method, call.params))
+        }
         BridgeRequest::GetProjectOverview => BridgeReply::from_result(api.get_project_overview()),
         BridgeRequest::GetTrackDetail { track_id } => {
             BridgeReply::from_result(api.get_track_detail(track_id))
@@ -837,4 +861,188 @@ fn protocol_tool_error(message: impl Into<String>) -> ToolError {
         "The resident Float DAW bridge could not complete the request.",
     )
     .with_detail("reason", Value::String(message.into()))
+}
+
+#[cfg(test)]
+mod agent_call_tests {
+    use super::*;
+    use float_core::{
+        AddTrack, Command, CommandBus, MixerState, Project, ProjectId, ProjectMeta, TempoMap,
+        TimeSignature, TrackId, TrackKind,
+    };
+    use float_engine::EngineService;
+    use std::collections::HashMap;
+
+    #[test]
+    fn agent_call_bridge_request_preserves_the_shared_call_contract() {
+        let request = BridgeRequest::AgentCall {
+            call: AgentCall {
+                method: "read_production_skill".to_owned(),
+                params: serde_json::json!({"skill_id": "evaluation"}),
+            },
+        };
+        let encoded = serde_json::to_value(&request).expect("serialize bridge request");
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "op": "agent_call",
+                "input": {
+                    "call": {
+                        "method": "read_production_skill",
+                        "params": {"skill_id": "evaluation"}
+                    }
+                }
+            })
+        );
+        let decoded: BridgeRequest =
+            serde_json::from_value(encoded.clone()).expect("decode request");
+        assert_eq!(
+            serde_json::to_value(decoded).expect("re-encode request"),
+            encoded
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bridge_agent_call_matches_shared_catalog_sessions_and_safe_execution() {
+        let project = Project::new(
+            ProjectMeta::new(
+                1,
+                ProjectId::from_uuid(Uuid::from_u128(1)),
+                48_000,
+                TempoMap::constant(48_000, 120.0).expect("tempo map"),
+                TimeSignature::new(4, 4).expect("meter"),
+            )
+            .expect("project metadata"),
+            Vec::new(),
+            MixerState::default(),
+            Vec::new(),
+        )
+        .expect("empty project");
+        let engine = EngineService::new(CommandBus::new(project), HashMap::new(), 32)
+            .expect("engine service");
+        let (thread, runtime) =
+            float_engine::EngineServiceThread::spawn(engine).expect("service thread");
+        drop(runtime);
+        let service = Arc::new(thread);
+        let drafts = DraftStore::default();
+        let temp = tempfile::tempdir().expect("temporary project directory");
+        let server = BridgeServer::start(temp.path(), Arc::clone(&service), drafts.clone(), None)
+            .expect("resident bridge");
+        let bridge = BridgeClient::discover(temp.path())
+            .expect("discover bridge")
+            .expect("bridge present");
+        let local = ToolApi::new_with_draft_store(
+            Arc::clone(&service),
+            "parity-local",
+            PermissionLevel::ExecuteSafe,
+            None,
+            drafts,
+        );
+
+        assert_eq!(
+            serde_json::to_value(bridge.get_agent_tools().unwrap()).unwrap(),
+            serde_json::to_value(crate::agent_tool_descriptions()).unwrap()
+        );
+        for (method, params) in [
+            ("get_agent_tools", serde_json::json!({})),
+            ("list_production_skills", serde_json::json!({})),
+            (
+                "read_production_skill",
+                serde_json::json!({"skill_id": "evaluation"}),
+            ),
+        ] {
+            assert_eq!(
+                bridge.agent_call(method, params.clone()).unwrap(),
+                local.agent_call(method, params).unwrap(),
+                "bridge parity for {method}"
+            );
+        }
+
+        let created = bridge
+            .agent_call(
+                "create_production_session",
+                serde_json::json!({"goal": "Arrange a short instrumental", "constraints": ["Keep the hook"]}),
+            )
+            .expect("create session through bridge");
+        let session_id = created["session_id"].as_str().expect("session id");
+        assert_eq!(
+            bridge
+                .agent_call(
+                    "get_production_session",
+                    serde_json::json!({"session_id": session_id}),
+                )
+                .unwrap(),
+            created
+        );
+        assert_eq!(
+            local
+                .agent_call(
+                    "get_production_session",
+                    serde_json::json!({"session_id": session_id}),
+                )
+                .unwrap(),
+            created,
+            "production session state is shared between local and bridge access"
+        );
+        let current = bridge
+            .agent_call("get_project_overview", serde_json::json!({}))
+            .unwrap();
+        let expected_revision = current["revision"].as_u64().expect("revision");
+        let track_id = TrackId::from_uuid(Uuid::from_u128(9));
+        let batch = Batch::new(
+            "Add bass track",
+            vec![Command::AddTrack(AddTrack {
+                id: track_id,
+                name: "Bass".to_owned(),
+                kind: TrackKind::Midi,
+            })],
+        );
+        bridge
+            .agent_call(
+                "execute_commands",
+                serde_json::json!({"batch": batch, "expected_revision": expected_revision}),
+            )
+            .expect("safe edit commits through resident bridge");
+        assert_eq!(local.get_project_overview().unwrap().tracks.len(), 1);
+        assert_eq!(
+            local.get_project_overview().unwrap().tracks[0].track_id,
+            track_id
+        );
+        let committed = bridge
+            .agent_call("get_project_overview", serde_json::json!({}))
+            .unwrap();
+        let branch = bridge
+            .agent_call(
+                "create_work_branch",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "base_revision": committed["revision"]
+                }),
+            )
+            .expect("create isolated work branch");
+        let branch_id = branch["branch_id"].as_str().expect("branch id");
+        assert_eq!(
+            bridge
+                .agent_call(
+                    "get_work_branch",
+                    serde_json::json!({"branch_id": branch_id})
+                )
+                .unwrap(),
+            branch
+        );
+        assert_eq!(
+            local
+                .agent_call(
+                    "get_work_branch",
+                    serde_json::json!({"branch_id": branch_id})
+                )
+                .unwrap(),
+            branch,
+            "work branch state is shared between local and bridge access"
+        );
+
+        drop(server);
+        service.shutdown_shared().expect("shutdown service");
+    }
 }

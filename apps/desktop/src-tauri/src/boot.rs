@@ -213,12 +213,16 @@ pub fn boot_runtime<P: StartupPrompter>(
             Arc::clone(&service),
         );
         let drafts = DraftStore::default();
+        let catalog = crate::plugin_catalog::PluginCatalogManager::default();
         let tool_api = Arc::new(configure_ml(
             ToolApi::new_with_draft_store(
                 Arc::clone(&service),
                 "desktop-ui",
                 float_core::PermissionLevel::ExecuteSafe,
-                None,
+                Some(float_tools::ProjectPersistence::new(
+                    project_dir,
+                    &options.app_version,
+                )),
                 drafts.clone(),
             )
             .with_action_source(float_core::ActionSource::Ai),
@@ -227,8 +231,11 @@ pub fn boot_runtime<P: StartupPrompter>(
             ToolApi::new_with_draft_store(
                 Arc::clone(&service),
                 "desktop-http",
-                float_core::PermissionLevel::ProposeOnly,
-                None,
+                float_core::PermissionLevel::ExecuteSafe,
+                Some(float_tools::ProjectPersistence::new(
+                    project_dir,
+                    &options.app_version,
+                )),
                 drafts.clone(),
             )
             .with_action_source(float_core::ActionSource::Mcp),
@@ -246,7 +253,22 @@ pub fn boot_runtime<P: StartupPrompter>(
             backend,
         )
         .with_container(location.container.clone());
-        let bridge = BridgeServer::start(project_dir, Arc::clone(&service), drafts.clone(), None)?;
+        let adapter = Arc::new(crate::agent_adapter::DesktopAgentAdapter::new(
+            facade.clone(),
+            catalog.clone(),
+            options.config_dir.clone(),
+        ));
+        let adapter_trait: Arc<dyn float_tools::SharedAgentAdapter> = adapter.clone();
+        drafts.install_agent_adapter(&adapter_trait);
+        let bridge = BridgeServer::start(
+            project_dir.clone(),
+            Arc::clone(&service),
+            drafts.clone(),
+            Some(float_tools::ProjectPersistence::new(
+                project_dir,
+                &options.app_version,
+            )),
+        )?;
         Ok(BootedRuntime {
             runtime: DesktopRuntime {
                 audio: Mutex::new(Some(audio)),
@@ -260,6 +282,9 @@ pub fn boot_runtime<P: StartupPrompter>(
                 background_threads: Mutex::new(Vec::new()),
                 shutdown_lock: Mutex::new(()),
                 mirror_sink: Mutex::new(None),
+                catalog,
+                drafts: drafts.clone(),
+                agent_adapter: adapter,
             },
             facade,
             drafts,

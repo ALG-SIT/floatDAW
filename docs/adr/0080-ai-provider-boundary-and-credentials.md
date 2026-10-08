@@ -60,7 +60,10 @@ project, settings JSON, history, prompts, logs, or the WebView's persistent stor
    The packaged desktop executable delegates `--mcp-stdio --project PATH` to the same
    stdio launcher as the development `float-daw` binary, so a copied Claude Desktop
    configuration refers to an executable that actually ships with the application.
-   External connections remain `ProposeOnly`; adoption stays a trusted Float UI action.
+   **Superseded:** the former `ProposeOnly`-only external default and UI-only adoption
+   rule are updated by [ADR-0109](0109-shared-production-skills-api.md). An external
+   principal may be granted `ExecuteSafe`; edits still go through CommandBus and the
+   shared revision, validation, and atomicity boundaries.
 
 ## Minimum vertical slice
 
@@ -74,8 +77,9 @@ chat-only work is not completion.
 
 - Provider adapters are tested with a local mock server for models, success, timeout,
   cancellation, 429/5xx, malformed output, schema rejection, and redaction.
-- Tool API integration proves the provider cannot bypass `ProposeOnly`, base-revision
-  checks, draft adoption, or Undo.
+- Historical task-0080 verification checked that the provider could not bypass
+  `ProposeOnly`; current authorization behavior is specified by ADR-0109. Base-revision
+  checks, CommandBus validation, draft adoption, and Undo remain applicable.
 - MCP integration proves external proposal visibility and trusted adoption without
   exposing a bearer token in committed documentation or logs.
 - Local-provider failure and missing Gemini credentials must leave normal DAW startup,

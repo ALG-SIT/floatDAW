@@ -54,6 +54,7 @@ float-plugin = { path = "../../../crates/float-plugin" }
 float-ml = { path = "../../../crates/float-ml" }
 float-persist = { path = "../../../crates/float-persist" }
 float-tools = { path = "../../../crates/float-tools" }
+hound.workspace = true
 rubato.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -102,6 +103,5 @@ keyring = { version = "3", default-features = false, features = ["linux-native-s
 zeroize = "=1.8.1"
 
 [dev-dependencies]
-hound.workspace = true
 toml = "1.1.2"
 tauri = { version = "2.11.2", features = ["test"] }

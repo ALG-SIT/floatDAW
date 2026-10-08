@@ -46,7 +46,7 @@ fn call_tool(
 }
 
 #[test]
-fn stdio_initialize_list_capabilities_and_propose_only_adopt_rejection() {
+fn stdio_initialize_list_capabilities_and_authorized_adoption() {
     let temp = tempdir().unwrap();
     let project = temp.path().join("stdio.floatproj");
     let mut child = Command::new(env!("CARGO_BIN_EXE_float-daw"))
@@ -102,7 +102,9 @@ fn stdio_initialize_list_capabilities_and_propose_only_adopt_rejection() {
     );
     let listed = response_with_id(&mut stdout, 2);
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 26);
+    assert_eq!(tools.len(), 28);
+    assert!(tools.iter().any(|tool| tool["name"] == "agent_call"));
+    assert!(tools.iter().any(|tool| tool["name"] == "get_agent_tools"));
     let names: Vec<_> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
@@ -134,10 +136,30 @@ fn stdio_initialize_list_capabilities_and_propose_only_adopt_rejection() {
     assert!(propose_schema_text.contains("add_automation_point"));
     assert!(propose_schema_text.contains("upsert_send"));
 
+    let shared = call_tool(&mut stdin, &mut stdout, 30, "get_agent_tools", json!({}));
+    let operations = shared["result"]["structuredContent"]["result"]
+        .as_array()
+        .unwrap();
+    for required in [
+        "read_production_skill",
+        "import_media_new_track",
+        "get_plugin_catalog",
+        "export_audio",
+        "capture_start",
+        "merge_work_branch",
+    ] {
+        assert!(
+            operations
+                .iter()
+                .any(|operation| operation["method"] == required),
+            "standalone MCP must use the full production runtime: {required}"
+        );
+    }
+
     let capabilities = call_tool(&mut stdin, &mut stdout, 3, "get_capabilities", json!({}));
     assert_eq!(
         capabilities["result"]["structuredContent"]["result"]["permission_level"],
-        "propose_only"
+        "execute_safe"
     );
 
     let track_id = Uuid::from_u128(100);
@@ -172,14 +194,20 @@ fn stdio_initialize_list_capabilities_and_propose_only_adopt_rejection() {
         "adopt_draft",
         json!({ "draft_id": draft_id }),
     );
-    assert_eq!(adopted["result"]["structuredContent"]["ok"], json!(false));
-    assert_eq!(
-        adopted["result"]["structuredContent"]["error"]["code"],
-        json!("permission_denied")
+    assert_eq!(adopted["result"]["structuredContent"]["ok"], json!(true));
+    let state = call_tool(
+        &mut stdin,
+        &mut stdout,
+        6,
+        "get_project_overview",
+        json!({}),
     );
     assert_eq!(
-        adopted["result"]["structuredContent"]["error"]["hint"],
-        json!("Wait for a user to adopt the proposal in the Float DAW UI.")
+        state["result"]["structuredContent"]["result"]["tracks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
     );
 
     drop(stdin);

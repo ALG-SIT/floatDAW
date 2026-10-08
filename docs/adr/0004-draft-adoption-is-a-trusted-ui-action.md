@@ -39,3 +39,11 @@ whether to adopt or reject.
 - `execute_safe_commits_but_propose_only_rejects_direct_execution`
 - `bridge_proposal_ui_adoption_and_mcp_history_share_one_command_bus`
 - MCP stdio process test checks the structured `permission_denied` response and UI hint.
+
+## Superseded policy
+
+このADRの「外部MCPはProposeOnly」「採用は信頼済みFloat UIだけ」という権限方針は、
+[ADR-0109](0109-shared-production-skills-api.md)で更新された。現在はtransportではなく
+認証済みprincipalに付与された権限を基準とし、外部Agentにも`ExecuteSafe`を付与できる。
+CommandBusによる検証・原子的commit・履歴は引き続き必須である。このADRの旧テスト名や
+当時の検証記録は、その時点の仕様を示すもので現在の権限方針を規定しない。

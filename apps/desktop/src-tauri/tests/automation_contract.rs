@@ -535,3 +535,32 @@ fn service_waiting_gui_commands_yield_the_async_executor() {
         assert_async_facade_calls_are_offloaded(name, &body);
     }
 }
+
+#[test]
+fn shared_production_operations_match_in_process_and_headless() {
+    use float_desktop::automation::dispatch;
+    use serde_json::json;
+    headless_rpc(|facade, ctx| {
+        let params = json!({"method":"read_production_skill","params":{"skill_id":"production"}});
+        let via_rpc = dispatch(ctx, "agent_call", &params).unwrap();
+        let direct = facade
+            .agent_call(
+                "read_production_skill".into(),
+                json!({"skill_id":"production"}),
+            )
+            .unwrap();
+        assert_eq!(via_rpc, direct);
+        assert_eq!(
+            dispatch(ctx, "get_agent_tools", &json!({})).unwrap(),
+            serde_json::to_value(facade.get_agent_tools()).unwrap()
+        );
+        let created=dispatch(ctx,"agent_call",&json!({"method":"create_production_session","params":{"goal":"Balance lead and bass","constraints":["Keep melody"]}})).unwrap();
+        let read = facade
+            .agent_call(
+                "get_production_session".into(),
+                json!({"session_id":created["session_id"]}),
+            )
+            .unwrap();
+        assert_eq!(created, read);
+    });
+}

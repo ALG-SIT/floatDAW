@@ -31,6 +31,7 @@ apps/desktop/src-tauri/binaries/
 /apps/desktop/logs/
 /docs/ai/*
 !/docs/ai/agent_verification_guide.md
+!/docs/ai/shared_production_guide.md
 apps/desktop/test-results/
 apps/desktop/playwright-report/
 

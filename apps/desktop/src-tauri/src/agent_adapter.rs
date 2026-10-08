@@ -1,0 +1,709 @@
+//! Desktop/runtime resources exposed through the shared production Tool API.
+
+use crate::events::{DynEventSink, EventSink};
+use crate::facade::DesktopFacade;
+use crate::plugin_catalog::PluginCatalogManager;
+use float_core::TrackId;
+use float_dsp::{AnalysisKind, AnalysisSummary};
+use float_engine::{OutputCaptureReport, OutputCaptureSession};
+use float_tools::{
+    AgentToolDescription, SampleRange, SharedAgentAdapter, ToolError, ToolErrorCode, ToolResult,
+};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct EmptyArgs {}
+
+#[derive(Clone, Default)]
+struct AdapterEventSink(Option<Arc<dyn DynEventSink>>);
+
+impl EventSink for AdapterEventSink {
+    fn emit_json(&self, name: &str, payload: Value) {
+        if let Some(sink) = &self.0 {
+            sink.emit_json_dyn(name, payload);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ImportWaitSink {
+    forward: AdapterEventSink,
+    job_id: String,
+    jobs: Arc<Mutex<AgentJobState>>,
+}
+
+impl EventSink for ImportWaitSink {
+    fn emit_json(&self, name: &str, payload: Value) {
+        self.forward.emit_json(name, payload.clone());
+        if name != "float://import-progress"
+            || payload.get("job_id").and_then(Value::as_str) != Some(&self.job_id)
+        {
+            return;
+        }
+        let Some(stage) = payload.get("stage").and_then(Value::as_str) else {
+            return;
+        };
+        if let Ok(mut jobs) = self.jobs.lock() {
+            let status = match stage {
+                "done" => "completed",
+                "failed" => "failed",
+                "cancelled" => "cancelled",
+                _ => "running",
+            };
+            jobs.imports.insert(self.job_id.clone(), json!({
+                "job_id": self.job_id,
+                "status": status,
+                "stage": stage,
+                "progress": payload.get("progress").and_then(Value::as_f64),
+                "error": (status == "failed").then_some("Import failed; inspect runtime event details."),
+            }));
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ExportWaitSink {
+    forward: AdapterEventSink,
+    jobs: Arc<Mutex<AgentJobState>>,
+}
+
+impl EventSink for ExportWaitSink {
+    fn emit_json(&self, name: &str, payload: Value) {
+        self.forward.emit_json(name, payload.clone());
+        if name != "float://export-progress" {
+            return;
+        }
+        if let Ok(mut jobs) = self.jobs.lock() {
+            let done = payload
+                .get("done")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let failed = payload.get("error").and_then(Value::as_str).is_some();
+            jobs.export = Some(json!({
+                "status": if !done {"running"} else if failed {"failed"} else {"completed"},
+                "progress": payload.get("progress"),
+                "degraded": payload.get("degraded"),
+                "warnings": payload.get("warnings"),
+                "error": failed.then_some("Export failed; inspect runtime event details."),
+            }));
+        }
+    }
+}
+
+#[derive(Default)]
+struct AgentJobState {
+    imports: HashMap<String, Value>,
+    import_order: VecDeque<String>,
+    export: Option<Value>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ImportTrackArgs {
+    path: PathBuf,
+    track_id: TrackId,
+    start_sample: i64,
+    job_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ImportNewTrackArgs {
+    path: PathBuf,
+    start_sample: i64,
+    job_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ExportArgs {
+    config: ExportConfigArgs,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ExportConfigArgs {
+    output_path: PathBuf,
+    target_hz: u32,
+    bits_per_sample: u16,
+    range_kind: String,
+    is_stem: bool,
+    tail_seconds: Option<f32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CaptureStartArgs {
+    path: PathBuf,
+    sample_rate: Option<u32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CancelImportArgs {
+    job_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ImportStatusArgs {
+    job_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AnalyzeAudioFileArgs {
+    path: PathBuf,
+    kind: AnalysisKind,
+    range: Option<SampleRange>,
+}
+
+#[derive(Debug, serde::Serialize, JsonSchema)]
+struct AudioFileAnalysis {
+    path: PathBuf,
+    sample_rate: u32,
+    channels: u16,
+    source_frames: u64,
+    analyzed_range: SampleRange,
+    truncated: bool,
+    analysis: AnalysisSummary,
+}
+
+const MAX_AUDIO_FILE_ANALYSIS_SECONDS: u64 = 60;
+const MAX_AUDIO_FILE_ANALYSIS_SAMPLES: u64 = 16 * 1024 * 1024;
+
+fn analyze_audio_file(
+    path: &std::path::Path,
+    kind: AnalysisKind,
+    requested: Option<SampleRange>,
+) -> ToolResult<AudioFileAnalysis> {
+    if kind == AnalysisKind::Embedding {
+        return Err(ToolError::new(
+            ToolErrorCode::NotAvailable,
+            "Audio file embedding analysis is not available in the desktop runtime.",
+        ));
+    }
+    let mut reader = hound::WavReader::open(path).map_err(|_| {
+        ToolError::new(
+            ToolErrorCode::Validation,
+            "The audio file could not be decoded as a supported WAV.",
+        )
+    })?;
+    let spec = reader.spec();
+    if spec.channels == 0
+        || spec.channels > 64
+        || !(8_000..=384_000).contains(&spec.sample_rate)
+        || !matches!(
+            (spec.sample_format, spec.bits_per_sample),
+            (hound::SampleFormat::Float, 32) | (hound::SampleFormat::Int, 8 | 16 | 24 | 32)
+        )
+    {
+        return Err(ToolError::new(
+            ToolErrorCode::Validation,
+            "The WAV format must use 8–384 kHz, at least one channel, and PCM 8/16/24/32-bit or float32 samples.",
+        ));
+    }
+    let source_frames = u64::from(reader.duration());
+    if source_frames == 0 {
+        return Err(ToolError::new(
+            ToolErrorCode::Validation,
+            "The WAV contains no audio frames.",
+        ));
+    }
+    let start = requested.map_or(0, |range| range.start_sample);
+    let requested_end = requested.map_or(source_frames, |range| range.end_sample);
+    if requested_end <= start || start >= source_frames {
+        return Err(ToolError::new(
+            ToolErrorCode::Validation,
+            "The requested audio sample range is empty or outside the WAV.",
+        ));
+    }
+    let max_frames = (u64::from(spec.sample_rate) * MAX_AUDIO_FILE_ANALYSIS_SECONDS)
+        .min(MAX_AUDIO_FILE_ANALYSIS_SAMPLES / u64::from(spec.channels));
+    let end = requested_end
+        .min(source_frames)
+        .min(start.saturating_add(max_frames));
+    let truncated = end < requested_end;
+    reader.seek(start as u32).map_err(|_| {
+        ToolError::new(
+            ToolErrorCode::Validation,
+            "The requested audio sample range could not be read.",
+        )
+    })?;
+    let channels = usize::from(spec.channels);
+    let sample_count = usize::try_from((end - start) * channels as u64).map_err(|_| {
+        ToolError::new(
+            ToolErrorCode::Validation,
+            "The requested audio range is too large to analyze.",
+        )
+    })?;
+    let samples = match spec.sample_format {
+        hound::SampleFormat::Float => reader
+            .samples::<f32>()
+            .take(sample_count)
+            .collect::<Result<Vec<_>, _>>(),
+        hound::SampleFormat::Int => {
+            let scale = 2_f32.powi(i32::from(spec.bits_per_sample) - 1);
+            reader
+                .samples::<i32>()
+                .take(sample_count)
+                .map(|sample| sample.map(|value| value as f32 / scale))
+                .collect::<Result<Vec<_>, _>>()
+        }
+    }
+    .map_err(|_| {
+        ToolError::new(
+            ToolErrorCode::Validation,
+            "The requested WAV audio range is incomplete or corrupt.",
+        )
+    })?;
+    if samples.len() != sample_count || samples.iter().any(|sample| !sample.is_finite()) {
+        return Err(ToolError::new(
+            ToolErrorCode::Validation,
+            "The WAV contains incomplete frames or non-finite samples in the requested range.",
+        ));
+    }
+    Ok(AudioFileAnalysis {
+        path: std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        sample_rate: spec.sample_rate,
+        channels: spec.channels,
+        source_frames,
+        analyzed_range: SampleRange {
+            start_sample: start,
+            end_sample: end,
+        },
+        truncated,
+        analysis: float_dsp::analyze_interleaved(&samples, spec.channels, spec.sample_rate, kind),
+    })
+}
+
+fn description<T: JsonSchema>(method: &str, summary: &str) -> AgentToolDescription {
+    AgentToolDescription {
+        method: method.into(),
+        description: summary.into(),
+        parameters: serde_json::to_value(schemars::schema_for!(T))
+            .unwrap_or_else(|_| json!({"type":"object", "additionalProperties":false})),
+    }
+}
+
+fn decode<T: serde::de::DeserializeOwned>(params: Value) -> ToolResult<T> {
+    serde_json::from_value(params).map_err(|_| {
+        ToolError::new(
+            ToolErrorCode::Validation,
+            "Invalid desktop operation arguments; consult get_agent_tools.",
+        )
+    })
+}
+
+fn desktop_error(_error: impl std::fmt::Display) -> ToolError {
+    ToolError::new(
+        ToolErrorCode::Internal,
+        "Desktop operation failed; inspect the project and runtime status.",
+    )
+}
+
+/// Runtime-bound adapter for operations that require the desktop facade or audio output tap.
+pub(crate) struct DesktopAgentAdapter {
+    facade: DesktopFacade,
+    catalog: PluginCatalogManager,
+    config_dir: PathBuf,
+    capture: Mutex<Option<OutputCaptureSession>>,
+    event_sink: Mutex<Option<Arc<dyn DynEventSink>>>,
+    jobs: Arc<Mutex<AgentJobState>>,
+}
+
+impl DesktopAgentAdapter {
+    pub(crate) fn new(
+        facade: DesktopFacade,
+        catalog: PluginCatalogManager,
+        config_dir: PathBuf,
+    ) -> Self {
+        Self {
+            facade,
+            catalog,
+            config_dir,
+            capture: Mutex::new(None),
+            event_sink: Mutex::new(None),
+            jobs: Arc::new(Mutex::new(AgentJobState::default())),
+        }
+    }
+
+    pub(crate) fn set_event_sink(&self, sink: Arc<dyn DynEventSink>) {
+        if let Ok(mut current) = self.event_sink.lock() {
+            *current = Some(sink);
+        }
+    }
+
+    fn sink(&self) -> AdapterEventSink {
+        AdapterEventSink(self.event_sink.lock().ok().and_then(|sink| sink.clone()))
+    }
+
+    fn plugin_settings(&self) -> ToolResult<crate::settings::PluginSettings> {
+        let settings = crate::settings::load_settings(&self.config_dir.join("settings.json"))
+            .map_err(desktop_error)?;
+        self.catalog
+            .restore_cache(&self.config_dir, &settings.plugins.disabled)
+            .map_err(desktop_error)?;
+        Ok(settings.plugins)
+    }
+
+    fn register_import(&self, job_id: &str) -> ToolResult<()> {
+        let mut jobs = self.jobs.lock().map_err(desktop_error)?;
+        while jobs.import_order.len() >= 100 {
+            if let Some(oldest) = jobs.import_order.pop_front() {
+                jobs.imports.remove(&oldest);
+            }
+        }
+        jobs.import_order.push_back(job_id.to_owned());
+        jobs.imports.insert(
+            job_id.to_owned(),
+            json!({"job_id":job_id,"status":"pending","stage":"queued","progress":0.0}),
+        );
+        Ok(())
+    }
+}
+
+impl SharedAgentAdapter for DesktopAgentAdapter {
+    fn descriptions(&self) -> Vec<AgentToolDescription> {
+        vec![
+            description::<EmptyArgs>(
+                "get_plugin_catalog",
+                "Read installed plug-ins and current scan status.",
+            ),
+            description::<EmptyArgs>("get_plugin_scan_status", "Read plug-in discovery progress."),
+            description::<EmptyArgs>(
+                "start_plugin_scan",
+                "Start the app-wide isolated plug-in discovery scan.",
+            ),
+            description::<ImportTrackArgs>(
+                "import_media_to_track",
+                "Import local audio and add it to an existing track.",
+            ),
+            description::<ImportNewTrackArgs>(
+                "import_media_new_track",
+                "Import local audio into a new audio track.",
+            ),
+            description::<CancelImportArgs>("cancel_import", "Cancel an active audio import job."),
+            description::<ImportStatusArgs>(
+                "get_import_status",
+                "Read pending, running or terminal state for an imported audio job.",
+            ),
+            description::<ExportArgs>(
+                "export_audio",
+                "Render the project or stems to the requested output path.",
+            ),
+            description::<EmptyArgs>("cancel_export", "Cancel the active audio export."),
+            description::<EmptyArgs>(
+                "get_export_status",
+                "Read pending, running or terminal state for the latest audio export.",
+            ),
+            description::<CaptureStartArgs>(
+                "capture_start",
+                "Capture actual output-tap audio to a local WAV path.",
+            ),
+            description::<EmptyArgs>(
+                "capture_stop",
+                "Stop output-tap capture and return its sample report.",
+            ),
+            description::<EmptyArgs>(
+                "capture_status",
+                "Read output-tap capture and drop counters.",
+            ),
+            description::<AnalyzeAudioFileArgs>(
+                "analyze_audio_file",
+                "Measure a local WAV artifact's loudness, spectrum or diagnostics. Reads at most 60 seconds and reports the exact analyzed sample range and truncation.",
+            ),
+        ]
+    }
+
+    fn requires_execution(&self, method: &str) -> bool {
+        !matches!(
+            method,
+            "get_plugin_catalog"
+                | "get_plugin_scan_status"
+                | "get_import_status"
+                | "get_export_status"
+                | "capture_status"
+                | "analyze_audio_file"
+        )
+    }
+
+    fn call(&self, method: &str, params: Value) -> ToolResult<Value> {
+        match method {
+            "analyze_audio_file" => {
+                let args: AnalyzeAudioFileArgs = decode(params)?;
+                serde_json::to_value(analyze_audio_file(&args.path, args.kind, args.range)?)
+                    .map_err(desktop_error)
+            }
+            "get_plugin_catalog" => {
+                let _: EmptyArgs = decode(params)?;
+                self.plugin_settings()?;
+                serde_json::to_value(self.catalog.snapshot()).map_err(desktop_error)
+            }
+            "get_plugin_scan_status" => {
+                let _: EmptyArgs = decode(params)?;
+                self.plugin_settings()?;
+                serde_json::to_value(self.catalog.snapshot().status).map_err(desktop_error)
+            }
+            "start_plugin_scan" => {
+                let _: EmptyArgs = decode(params)?;
+                let settings = self.plugin_settings()?;
+                self.catalog.start_scan(&settings).map_err(desktop_error)?;
+                serde_json::to_value(self.catalog.snapshot().status).map_err(desktop_error)
+            }
+            "import_media_to_track" => {
+                let args: ImportTrackArgs = decode(params)?;
+                self.register_import(&args.job_id)?;
+                let sink = ImportWaitSink {
+                    forward: self.sink(),
+                    job_id: args.job_id.clone(),
+                    jobs: Arc::clone(&self.jobs),
+                };
+                let job_id = self
+                    .facade
+                    .import_media_to_track_with_source(
+                        sink,
+                        &args.path,
+                        args.track_id,
+                        args.start_sample,
+                        args.job_id.clone(),
+                        float_core::ActionSource::Ai,
+                    )
+                    .map_err(|error| {
+                        if let Ok(mut jobs) = self.jobs.lock() {
+                            jobs.imports.insert(args.job_id.clone(), json!({"job_id": args.job_id, "status":"failed", "stage":"failed", "error":"Import could not start."}));
+                        }
+                        desktop_error(error)
+                    })?;
+                Ok(json!({"job_id": job_id, "status": "pending", "stage": "queued"}))
+            }
+            "import_media_new_track" => {
+                let args: ImportNewTrackArgs = decode(params)?;
+                self.register_import(&args.job_id)?;
+                let sink = ImportWaitSink {
+                    forward: self.sink(),
+                    job_id: args.job_id.clone(),
+                    jobs: Arc::clone(&self.jobs),
+                };
+                let job_id = self
+                    .facade
+                    .import_media_new_track_with_source(
+                        sink,
+                        &args.path,
+                        args.start_sample,
+                        args.job_id.clone(),
+                        float_core::ActionSource::Ai,
+                    )
+                    .map_err(|error| {
+                        if let Ok(mut jobs) = self.jobs.lock() {
+                            jobs.imports.insert(args.job_id.clone(), json!({"job_id": args.job_id, "status":"failed", "stage":"failed", "error":"Import could not start."}));
+                        }
+                        desktop_error(error)
+                    })?;
+                Ok(json!({"job_id": job_id, "status": "pending", "stage": "queued"}))
+            }
+            "cancel_import" => {
+                let args: CancelImportArgs = decode(params)?;
+                self.facade.cancel_import(&args.job_id);
+                Ok(Value::Null)
+            }
+            "get_import_status" => {
+                let args: ImportStatusArgs = decode(params)?;
+                self.jobs
+                    .lock()
+                    .map_err(desktop_error)?
+                    .imports
+                    .get(&args.job_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        ToolError::new(
+                            ToolErrorCode::NotFound,
+                            "Import job not found or already expired.",
+                        )
+                    })
+            }
+            "export_audio" => {
+                let args: ExportArgs = decode(params)?;
+                if let Ok(mut jobs) = self.jobs.lock() {
+                    if jobs.export.as_ref().is_some_and(|status| {
+                        matches!(
+                            status.get("status").and_then(Value::as_str),
+                            Some("pending" | "running")
+                        )
+                    }) {
+                        return Err(ToolError::new(
+                            ToolErrorCode::Validation,
+                            "An audio export is already pending or running; poll get_export_status first.",
+                        ));
+                    }
+                    jobs.export = Some(json!({"status":"pending","progress":0.0}));
+                }
+                let sink = ExportWaitSink {
+                    forward: self.sink(),
+                    jobs: Arc::clone(&self.jobs),
+                };
+                let config = float_engine::ExportConfig {
+                    output_path: args.config.output_path,
+                    target_hz: args.config.target_hz,
+                    bits_per_sample: args.config.bits_per_sample,
+                    range_kind: args.config.range_kind,
+                    is_stem: args.config.is_stem,
+                    tail_seconds: args.config.tail_seconds.unwrap_or(2.0),
+                };
+                if let Err(error) = self.facade.export_audio(sink, config) {
+                    if let Ok(mut jobs) = self.jobs.lock()
+                        && jobs.export.as_ref().is_some_and(|status| {
+                            status.get("status").and_then(Value::as_str) == Some("pending")
+                        })
+                    {
+                        jobs.export =
+                            Some(json!({"status":"failed","error":"Export could not start."}));
+                    }
+                    return Err(desktop_error(error));
+                }
+                Ok(json!({"status":"pending","progress":0.0}))
+            }
+            "get_export_status" => {
+                let _: EmptyArgs = decode(params)?;
+                self.jobs
+                    .lock()
+                    .map_err(desktop_error)?
+                    .export
+                    .clone()
+                    .ok_or_else(|| {
+                        ToolError::new(
+                            ToolErrorCode::NotFound,
+                            "No export has been started in this runtime.",
+                        )
+                    })
+            }
+            "cancel_export" => {
+                let _: EmptyArgs = decode(params)?;
+                serde_json::to_value(self.facade.cancel_export().map_err(desktop_error)?)
+                    .map_err(desktop_error)
+            }
+            "capture_start" => {
+                let args: CaptureStartArgs = decode(params)?;
+                let sample_rate = args.sample_rate.unwrap_or(
+                    self.facade
+                        .query_state()
+                        .map_err(desktop_error)?
+                        .sample_rate,
+                );
+                let mut capture = self.capture.lock().map_err(desktop_error)?;
+                if capture.is_some() {
+                    return Err(ToolError::new(
+                        ToolErrorCode::Validation,
+                        "An output capture is already active.",
+                    ));
+                }
+                let session = self
+                    .facade
+                    .output_tap()
+                    .start_capture(&args.path, sample_rate)
+                    .map_err(desktop_error)?;
+                *capture = Some(session);
+                Ok(json!({"path": args.path, "sample_rate": sample_rate}))
+            }
+            "capture_stop" => {
+                let _: EmptyArgs = decode(params)?;
+                let session = self
+                    .capture
+                    .lock()
+                    .map_err(desktop_error)?
+                    .take()
+                    .ok_or_else(|| {
+                        ToolError::new(ToolErrorCode::NotFound, "No output capture is active.")
+                    })?;
+                let report: OutputCaptureReport = session.stop().map_err(desktop_error)?;
+                serde_json::to_value(report).map_err(desktop_error)
+            }
+            "capture_status" => {
+                let _: EmptyArgs = decode(params)?;
+                let tap = self.facade.output_tap();
+                Ok(
+                    json!({"active": self.capture.lock().map(|slot| slot.is_some()).unwrap_or(false), "enabled": tap.is_enabled(), "captured_samples": tap.captured_samples(), "dropped_samples": tap.dropped_samples()}),
+                )
+            }
+            _ => Err(ToolError::new(
+                ToolErrorCode::NotAvailable,
+                "Unknown desktop operation.",
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod audio_file_tests {
+    use super::*;
+
+    #[test]
+    fn analyzes_wav_samples_and_reports_clamped_source_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known-level.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+        for frame in 0..240_000_u32 {
+            let value = (0.25_f64
+                * (2.0 * std::f64::consts::PI * 1_000.0 * f64::from(frame) / 48_000.0).sin()
+                * f64::from(i16::MAX)) as i16;
+            writer.write_sample(value).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let report = analyze_audio_file(
+            &path,
+            AnalysisKind::Loudness,
+            Some(SampleRange {
+                start_sample: 0,
+                end_sample: 300_000,
+            }),
+        )
+        .unwrap();
+        assert_eq!(report.sample_rate, 48_000);
+        assert_eq!(report.channels, 1);
+        assert_eq!(report.source_frames, 240_000);
+        assert_eq!(report.analysis.frames, 240_000);
+        assert_eq!(
+            report.analyzed_range,
+            SampleRange {
+                start_sample: 0,
+                end_sample: 240_000
+            }
+        );
+        assert!(report.truncated);
+        let measured = report.analysis.loudness.unwrap().true_peak_dbtp;
+        assert!(
+            (-12.4..=-11.7).contains(&measured),
+            "measured {measured} dBTP"
+        );
+    }
+
+    #[test]
+    fn rejects_non_finite_float_wav_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("non-finite.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+        writer.write_sample(f32::NAN).unwrap();
+        writer.finalize().unwrap();
+        let error = analyze_audio_file(&path, AnalysisKind::Diagnostics, None).unwrap_err();
+        assert!(error.to_string().contains("non-finite"));
+    }
+}

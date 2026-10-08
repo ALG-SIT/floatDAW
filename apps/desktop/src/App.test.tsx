@@ -216,8 +216,8 @@ describe("AI request and MCP client helpers", () => {
   it("shows and enforces dependencies when selecting plan commands", () => {
     const plan = [
       { command_index: 0, action_id: "add_track", label: "Add track", enabled: true },
-      { command_index: 1, action_id: "add_clip", label: "Add clip", enabled: true },
-      { command_index: 2, action_id: "add_notes", label: "Add notes", enabled: true },
+      { command_index: 1, action_id: "add_clip", label: "Add clip", enabled: true, requires_command_indices: [0] },
+      { command_index: 2, action_id: "add_notes", label: "Add notes", enabled: true, requires_command_indices: [0, 1] },
     ];
     expect(planDependencies(plan).get(2)).toEqual([0, 1]);
     expect(updatePlanSelection(plan, [], 2, true)).toEqual([0, 1, 2]);
@@ -230,7 +230,7 @@ describe("AI request and MCP client helpers", () => {
     ];
     const structuralPlan = [
       ...parameterPlan,
-      { command_index: 1, action_id: "add_clip", label: "Add clip", enabled: true },
+      { command_index: 1, action_id: "add_clip", label: "Add clip", enabled: true, requires_command_indices: [0] },
     ];
     expect(canUseAdjustRouting(parameterPlan)).toBe(true);
     expect(canUseAdjustRouting(structuralPlan)).toBe(false);

@@ -3,6 +3,11 @@
 実プロジェクト・個人設定を使わず、生成物は ignored の `tmp/` または OS の一時領域へ置く。
 認証用 discovery の token を報告書・コミットへ転記しない。製品ビルドに `e2e` を有効化しない。
 
+内部Partner・GUI・MCP・headlessで共通の制作SkillsとAgent API、権限、production session、
+部分採用可能なwork branch、Jevの任意ルーティングについては
+[共通制作Agentガイド](shared_production_guide.md)を参照する。共有API経由の新しい操作面を説明する文書であり、
+既存の全Tauri/MCPコマンドがすでに統合済みという意味ではない。
+
 ## 準備
 
 ```powershell
