@@ -1294,9 +1294,7 @@ async fn append_session_record(
     let facade_clone = facade.clone();
     let first_params = params.clone();
     let first = tokio::task::spawn_blocking(move || {
-        facade_clone
-            .agent_call("update_production_session".into(), first_params)
-            .map_err(|error| error.to_string())
+        facade_clone.agent_call("update_production_session".into(), first_params)
     })
     .await
     .map_err(|_| "Production session checkpoint worker failed".to_owned())?;
@@ -1307,8 +1305,8 @@ async fn append_session_record(
                 .and_then(Value::as_u64)
                 .ok_or_else(|| "Production session update omitted its revision".to_owned());
         }
-        Err(error) if error.contains("session changed") => {}
-        Err(error) => return Err(error),
+        Err(error) if is_session_revision_conflict(&error) => {}
+        Err(error) => return Err(error.to_string()),
     }
     // Concurrent external-agent session writes are resolved by refreshing only
     // the session revision while preserving this append-only record.
@@ -1341,6 +1339,14 @@ async fn append_session_record(
         .get("revision")
         .and_then(Value::as_u64)
         .ok_or_else(|| "Production session update omitted its revision".to_owned())
+}
+
+fn is_session_revision_conflict(error: &crate::facade::DesktopError) -> bool {
+    matches!(
+        error,
+        crate::facade::DesktopError::Tool(tool_error)
+            if tool_error.code() == float_tools::ToolErrorCode::StaleDraft
+    )
 }
 
 fn step_schema(methods: &[String]) -> Value {
@@ -1494,6 +1500,22 @@ mod tests {
     use crate::ai_provider::{AiModelInfo, BoxFuture};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn session_checkpoint_retry_uses_structured_stale_code_not_message_text() {
+        let stale_with_changed_message =
+            crate::facade::DesktopError::Tool(float_tools::ToolError::new(
+                float_tools::ToolErrorCode::StaleDraft,
+                "Concurrent update; wording can change without changing the error code.",
+            ));
+        assert!(is_session_revision_conflict(&stale_with_changed_message));
+
+        let unrelated_error = crate::facade::DesktopError::Tool(float_tools::ToolError::new(
+            float_tools::ToolErrorCode::Validation,
+            "session changed due to invalid input",
+        ));
+        assert!(!is_session_revision_conflict(&unrelated_error));
+    }
 
     struct ScriptedProvider {
         responses: Mutex<VecDeque<crate::ai_provider::AiResponse>>,
