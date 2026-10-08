@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AnalysisPanel, type AnalysisPanelProps } from "./AnalysisPanel";
 import { I18nProvider } from "../i18n";
+import { resetAnalysisForTest } from "../analysisStore";
 import { resetMeteringForTest, updateMetering } from "../meteringStore";
 import type { ProjectAnalysisResult } from "../types";
 
@@ -88,6 +89,7 @@ beforeEach(() => {
   root = createRoot(container);
   mockInvoke.mockReset();
   resetMeteringForTest();
+  resetAnalysisForTest();
 });
 
 afterEach(() => {
@@ -113,7 +115,9 @@ describe("AnalysisPanel", () => {
     expect(text).toContain("Streaming (Spotify, YouTube)");
     expect(container.querySelector('[data-target="streaming"]')?.textContent).toContain("4.8 dB louder");
     expect(container.querySelector('[data-target="club"]')?.textContent).toContain("On target");
-    expect(container.querySelectorAll('[role="meter"]').length).toBe(5);
+    // LUFS gauge, true-peak bar, 5 spectrum bands, correlation meter (track peaks have no tracks with signal yet but still render bars).
+    expect(container.querySelectorAll('.analysis-results [role="meter"]').length).toBe(8);
+    expect(container.querySelector('[aria-label="Integrated loudness gauge (LUFS)"]')?.getAttribute("aria-valuenow")).toBe("-9.2");
     expect(text).toContain("0.62");
     expect(text).toContain("1 clipped section");
     expect(text).toContain("0:02.0");
@@ -207,5 +211,88 @@ describe("AnalysisPanel", () => {
     expect(rows).toEqual(["Lead0.0 dBFS", "Kick-6.0 dBFS"]);
     await click(button("Reset"));
     expect(container.textContent).toContain("no signal yet");
+  });
+
+  it("keeps the result across unmount and remount", async () => {
+    mockAnalyze(() => Promise.resolve(makeResult()));
+    await render();
+    await click(button("Analyze mix"));
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await render();
+    expect(container.textContent).toContain("-9.2");
+    expect(button("Analyze again")).toBeTruthy();
+  });
+
+  it("lands an in-flight analysis in the store after the panel unmounts", async () => {
+    let resolve!: (value: ProjectAnalysisResult) => void;
+    mockAnalyze(() => new Promise<ProjectAnalysisResult>((r) => { resolve = r; }));
+    await render();
+    await click(button("Analyze mix"));
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await render();
+    expect(button("Analyzing…").disabled).toBe(true);
+    await act(async () => resolve(makeResult()));
+    expect(container.textContent).toContain("-9.2");
+    expect(button("Analyze again").disabled).toBe(false);
+  });
+
+  it("remembers the scope and the peak hold across remounts", async () => {
+    const loopProps = { ...baseProps, loop: { enabled: true, start: 48_000, end: 96_000 } };
+    await render(loopProps);
+    await click(button("Loop region"));
+    await act(async () => {
+      updateMetering({ tracks: { t1: [0.5, 0.25] } });
+    });
+    await act(async () => root.unmount());
+    resetMeteringForTest();
+    root = createRoot(container);
+    await render(loopProps);
+    expect(button("Loop region").getAttribute("aria-pressed")).toBe("true");
+    expect(container.textContent).toContain("-6.0 dBFS");
+  });
+
+  it("emphasises re-analysis when stale", async () => {
+    mockAnalyze(() => Promise.resolve(makeResult()));
+    await render();
+    await click(button("Analyze mix"));
+    expect(button("Analyze again").classList.contains("prominent")).toBe(false);
+    await render({ ...baseProps, revision: 9 });
+    expect(button("Analyze again").classList.contains("prominent")).toBe(true);
+  });
+
+  it("renders summary verdict chips with severities", async () => {
+    mockAnalyze(() => Promise.resolve(makeResult()));
+    await render();
+    await click(button("Analyze mix"));
+    const sev = (id: string) => container.querySelector(`[data-chip="${id}"]`)?.getAttribute("data-severity");
+    expect(sev("peak")).toBe("danger");
+    expect(sev("loudness")).toBe("warn");
+    expect(sev("clipping")).toBe("danger");
+    expect(sev("stereo")).toBe("ok");
+    expect(container.querySelector(".analysis-verdict")?.textContent).toContain("worth checking");
+  });
+
+  it("flags unbalanced spectrum bands and draws clip ticks", async () => {
+    mockAnalyze(() => Promise.resolve(makeResult()));
+    await render();
+    await click(button("Analyze mix"));
+    // low_db - mid_db = 10 (ok), high_mid - mid = -6 (ok); force imbalance below.
+    expect(container.querySelectorAll("[data-flagged]").length).toBe(0);
+    expect(container.querySelectorAll(".g-clip").length).toBe(1);
+    mockAnalyze(() => Promise.resolve(makeResult({
+      analysis: {
+        ...makeResult().analysis,
+        spectrum: {
+          bands: { low_db: -5, low_mid_db: -18, mid_db: -30, high_mid_db: -40, high_db: -50 },
+          centroid_hz: 900,
+          crest_factor_db: 9,
+        },
+      },
+    })));
+    await click(button("Analyze again"));
+    expect(container.querySelectorAll("[data-flagged]").length).toBe(1);
+    expect(container.querySelector('[data-chip="balance"]')?.getAttribute("data-severity")).toBe("warn");
   });
 });

@@ -85,7 +85,7 @@ test("recording and global errors do not shift the timeline", async ({ page }) =
   await expect(page.locator(".session-notices [role=alert]")).toContainText("Test edit failed");
   expect(await page.locator(".timeline-section").boundingBox()).toEqual(bounds);
   await page.getByRole("button", { name: "Save", exact: true }).click();
-  await expect(page.locator(".status-bar .recording-preview")).toContainText("48000");
+  await expect(page.locator(".status-bar .recording-preview")).toContainText("REC 00:01.0");
   expect(await page.locator(".timeline-section").boundingBox()).toEqual(bounds);
 });
 

@@ -6,7 +6,7 @@ import { applySectionSelection } from "./sectionSelection";
 import { ProgressIndicator } from "./components/ProgressIndicator";
 import { Icon, type IconName } from "./components/Icon";
 import { AnalysisPanel } from "./components/AnalysisPanel";
-import { ProductionPanel } from "./components/ProductionPanel";
+import { PartnerWorkCandidates } from "./components/PartnerWorkCandidates";
 import GainReductionMeter from "./components/GainReductionMeter";
 import EffectParamSlider from "./components/EffectParamSlider";
 import DeviceChain from "./components/DeviceChain";
@@ -216,7 +216,8 @@ import type {
   SendRoute,
   TransportView,
 } from "./types";
-import { formatMusicalTick } from "./renderer";
+import { formatMusicalTick, clipStartSample, meterPosition, sampleToBeatTick, type Viewport } from "./renderer";
+import { noteName } from "./components/devices/deviceMath";
 
 type TranslateFn = (key: MessageKey, vars?: Record<string, string | number>) => string;
 const defaultT: TranslateFn = (key, vars) => formatMessage("en", key, vars);
@@ -272,8 +273,37 @@ function newJobId(): string {
   return `job-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function actorLabel(actor: DesktopState["history"][number]["actor"]): string {
-  return actor.type === "user" ? "User" : `AI · ${actor.session_id.slice(0, 8)}`;
+/** Who made a history edit, in words a person recognises (ids go in tooltips). */
+const TRACK_KIND_KEYS = {
+  audio: "track.kindAudio",
+  midi: "track.kindMidi",
+  bus: "track.kindBus",
+  master: "track.kindMaster",
+} as const satisfies Record<TrackDetail["kind"], MessageKey>;
+
+function actorLabel(entry: DesktopState["history"][number], t: TranslateFn): string {
+  if (entry.actor.type === "user") return t("history.actorYou");
+  return entry.source === "mcp" ? t("history.actorExternal") : t("history.actorAi");
+}
+
+/** Wall-clock time of a history entry; timestamps are epoch milliseconds. */
+function historyClock(timestamp: number): string | null {
+  if (!Number.isFinite(timestamp) || timestamp < 1e11) return null;
+  return new Date(timestamp).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+}
+
+/** Elapsed recording time as mm:ss.s. */
+function formatRecordingElapsed(frames: number, sampleRate: number): string {
+  const seconds = sampleRate > 0 ? Math.max(0, frames) / sampleRate : 0;
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds - minutes * 60;
+  return `${String(minutes).padStart(2, "0")}:${rest.toFixed(1).padStart(4, "0")}`;
+}
+
+/** Human label for a clip, which has no name: where it starts, in bars. */
+function clipBarLabel(clip: ClipDetail, timebase: Viewport, t: TranslateFn): string {
+  const position = meterPosition(sampleToBeatTick(clipStartSample(clip, timebase), timebase), timebase.meterSegments ?? []);
+  return t("clip.atBar", { bar: position.bar });
 }
 
 function objectValue(value: unknown): Record<string, unknown> | null {
@@ -323,6 +353,30 @@ function diffLine(change: DiffChange, t: (key: MessageKey, vars?: Record<string,
   }
   return t("partner.diffSummary", { operation: t(operationKeys[change.operation]), target });
 }
+
+function draftStatusKey(status: Draft["status"]): MessageKey {
+  const keys: Record<Draft["status"], MessageKey> = {
+    pending: "partner.draftState.pending",
+    adopted: "partner.draftState.adopted",
+    rejected: "partner.draftState.rejected",
+    expired: "partner.draftState.expired",
+    outdated: "partner.draftState.outdated",
+    failed: "partner.draftState.failed",
+    cancelled: "partner.draftState.cancelled",
+  };
+  return keys[status];
+}
+
+function formatSignedDb(value: number | null | undefined, fallback: string): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return fallback;
+  return `${value > 0 ? "+" : ""}${value.toFixed(1)} dB`;
+}
+
+const PARTNER_SUGGESTION_KEYS = [
+  "partner.suggestion.chorus",
+  "partner.suggestion.mixCheck",
+  "partner.suggestion.drums",
+] as const satisfies readonly MessageKey[];
 
 function executionStatusLabel(status: Draft["execution_status"], t: (key: MessageKey) => string): string {
   const keys: Record<Draft["execution_status"], MessageKey> = {
@@ -1063,6 +1117,7 @@ function makeFade(ms: number, curve: Fade["curve"], sampleRate: number): Fade | 
 interface ClipInspectorProps {
   clip: ClipDetail;
   trackName: string;
+  clipLabel: string;
   sampleRate: number;
   busy: boolean;
   onApplyBatch: (batch: Batch) => Promise<boolean>;
@@ -1073,6 +1128,7 @@ interface ClipInspectorProps {
 function ClipInspector({
   clip,
   trackName,
+  clipLabel,
   sampleRate,
   busy,
   onApplyBatch,
@@ -1130,7 +1186,7 @@ function ClipInspector({
         <div>
           <h2>{t("clip.title")}</h2>
           <span>
-            {trackName} · {clip.clip_id.slice(0, 8)}
+            {trackName} · {clipLabel}
           </span>
         </div>
       </div>
@@ -1356,16 +1412,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     chatViewportRef.current = node;
     if (node) node.scrollTop = chatScrollRef.current.follow ? node.scrollHeight : chatScrollRef.current.top;
   }, []);
-  const [preferredProductionSessionId, setPreferredProductionSessionId] = useState<string | undefined>();
-  const [selectedProductionSessionId, setSelectedProductionSessionId] = useState<string | undefined>();
-  const handleProductionSessionSelected = useCallback((sessionId: string) => {
-    setSelectedProductionSessionId(sessionId);
-  }, []);
-  const handleProductionSessionConsumed = useCallback((sessionId: string) => {
-    setPreferredProductionSessionId((current) => current === sessionId ? undefined : current);
-  }, []);
-  const [proposalDetailsOpen, setProposalDetailsOpen] = useState(false);
-  const [productionDetailsOpen, setProductionDetailsOpen] = useState(false);
   const chatScrollRef = useRef({ follow: true, top: 0 });
   const [focusPartnerTarget, setFocusPartnerTarget] = useState<{ kind: "chat" | "draft"; id: string } | null>(null);
   useEffect(() => {
@@ -1379,7 +1425,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const [previewingDraftIds, setPreviewingDraftIds] = useState<Set<string>>(() => new Set());
   useEffect(() => {
     if (!focusPartnerTarget) return;
-    if (focusPartnerTarget.kind === "draft") setProposalDetailsOpen(true);
     const selector = focusPartnerTarget.kind === "draft"
       ? `[data-proposal-id="${focusPartnerTarget.id}"]`
       : `[data-chat-message-id="${focusPartnerTarget.id}"]`;
@@ -2925,6 +2970,270 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     [pendingDrafts],
   );
   const inactiveDrafts = ui.drafts.filter((draft) => draft.status !== "pending");
+  const showTechnicalDetails = appSettings?.general.terminology_mode === "technical";
+  const orphanPendingDrafts = visiblePendingDrafts.filter((draft) => !chatMessages.some((message) => message.draftId === draft.draft_id));
+
+  const renderProposalCard = (draft: Draft) => (
+                <article
+                  className="proposal-card"
+                  key={draft.draft_id}
+                  data-proposal-branch={proposalBranchKey(draft)}
+                  data-proposal-id={draft.draft_id}
+                >
+                  <div className="proposal-meta">
+                    <span>{t("partner.sourceAi")}</span>
+                    {draft.destructive && <b>{t("partner.destructive")}</b>}
+                  </div>
+                  <h3>{draft.label}</h3>
+                  <div className={`ai-execution-status status-${draft.execution_status}`} role="status">
+                    <strong>{executionStatusLabel(draft.execution_status, t)}</strong>
+                    <span>{t("aiDock.target")}: {draft.scope_summary}</span>
+                  </div>
+                  <details className="proposal-diff-details">
+                    <summary>{t("partner.changeCount", { count: draft.diff.changes.length })}</summary>
+                    <ul>
+                      {draft.diff.changes.map((change, index) => (
+                        <li key={`${draft.draft_id}-${index}`}>{diffLine(change, t)}</li>
+                      ))}
+                    </ul>
+                  </details>
+                  {previews[draft.draft_id] && (
+                    <div className="preview-summary">
+                      {previews[draft.draft_id].fidelity.status !== "full" && (
+                        <p>{t("partner.fidelityWarning")}</p>
+                      )}
+                      <span>
+                        {t("partner.previewDelta", {
+                          lufs: formatSignedDb(previews[draft.draft_id].delta.integrated_lufs, t("common.na")),
+                          peak: formatSignedDb(previews[draft.draft_id].delta.true_peak_dbtp, t("common.na")),
+                        })}
+                      </span>
+                      {(previews[draft.draft_id].proposed.analysis.loudness?.true_peak_dbtp ?? -Infinity) >= 0 && (
+                        <p role="alert" className="error-text">
+                          {t("partner.clipWarning", { value: (previews[draft.draft_id].proposed.analysis.loudness?.true_peak_dbtp ?? 0).toFixed(2) })}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                  <details className="proposal-more">
+                    <summary>{t("partner.moreDetails")}</summary>
+                  {draft.plan.length > 0 && (
+                    <fieldset className="ai-plan-editor">
+                      <legend>{t("partner.planTitle")}</legend>
+                      {draft.plan.map((step) => {
+                        const selected = planSelections[draft.draft_id] ?? draft.plan.filter((item) => item.enabled).map((item) => item.command_index);
+                        return (
+                          <label key={`${draft.draft_id}-${step.command_index}`}>
+                            <input
+                              type="checkbox"
+                              checked={selected.includes(step.command_index)}
+                              onChange={(event) => setPlanSelections((current) => {
+                                const existing = current[draft.draft_id] ?? draft.plan.filter((item) => item.enabled).map((item) => item.command_index);
+                                return {
+                                  ...current,
+                                  [draft.draft_id]: event.target.checked
+                                    ? updatePlanSelection(draft.plan, existing, step.command_index, true)
+                                    : updatePlanSelection(draft.plan, existing, step.command_index, false),
+                                };
+                              })}
+                            />
+                            <span>
+                              <strong>{planStepLabel(step, t)}</strong>
+                              {(planDependencies(draft.plan).get(step.command_index) ?? []).length > 0 && (
+                                <small className="ai-plan-dependency">{t("partner.planDependsOn", { steps: (planDependencies(draft.plan).get(step.command_index) ?? []).map((index) => planStepLabel(draft.plan.find((item) => item.command_index === index) ?? step, t)).join(" · ") })}</small>
+                              )}
+                            </span>
+                          </label>
+                        );
+                      })}
+                      {draft.plan.some((step) => ["set_track_param", "set_effect_param", "set_clip_gain"].includes(step.action_id)) && (
+                        <div className="ai-plan-strength">
+                          <span>{t("partner.strength")}</span>
+                          <Knob label={t("partner.strength")} value={planStrength[draft.draft_id] ?? draft.strength} min={0} max={1} step={0.05} defaultValue={draft.strength}
+                            format={value => `${Math.round(value * 100)}%`} onChange={value => setPlanStrength(current => ({ ...current, [draft.draft_id]: value }))} onCommit={() => {}} />
+                        </div>
+                      )}
+                      <button
+                        className="secondary"
+                        onClick={() => void run(async () => {
+                          await invoke("edit_draft_plan", {
+                            draftId: draft.draft_id,
+                            enabledCommandIndices: planSelections[draft.draft_id] ?? draft.plan.filter((item) => item.enabled).map((item) => item.command_index),
+                            strength: planStrength[draft.draft_id] ?? draft.strength,
+                          });
+                          await refreshDraftProjection();
+                        }, false)}
+                      >{t("partner.updatePlan")}</button>
+                    </fieldset>
+                  )}
+                  {draft.analysis_before && draft.analysis_after && (
+                    <details className="analysis-diff">
+                      <summary>{t("partner.analysisTitle")}</summary>
+                        <table className="analysis-table">
+                        <thead>
+                          <tr>
+                            <th className="num-left">{t("partner.analysisHeaderMetric")}</th>
+                            <th>{t("partner.analysisHeaderBefore")}</th>
+                            <th>{t("partner.analysisHeaderAfter")}</th>
+                            <th>{t("partner.analysisHeaderDelta")}</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <tr>
+                            <td className="num-left">{t("partner.metricLoudness")}</td>
+                            <td>{draft.analysis_before.loudness?.integrated_lufs?.toFixed(2) ?? t("common.na")}</td>
+                            <td>{draft.analysis_after.loudness?.integrated_lufs?.toFixed(2) ?? t("common.na")}</td>
+                            <td className={((draft.analysis_after.loudness?.integrated_lufs ?? 0) - (draft.analysis_before.loudness?.integrated_lufs ?? 0)) >= 0 ? "delta-up" : "delta-down"}>
+                              {((draft.analysis_after.loudness?.integrated_lufs ?? 0) - (draft.analysis_before.loudness?.integrated_lufs ?? 0)).toFixed(2)}
+                            </td>
+                          </tr>
+                          <tr>
+                            <td className="num-left">{t("partner.metricCentroid")}</td>
+                            <td>{draft.analysis_before.spectrum?.centroid_hz?.toFixed(1) ?? t("common.na")}</td>
+                            <td>{draft.analysis_after.spectrum?.centroid_hz?.toFixed(1) ?? t("common.na")}</td>
+                            <td>
+                              {((draft.analysis_after.spectrum?.centroid_hz ?? 0) - (draft.analysis_before.spectrum?.centroid_hz ?? 0)).toFixed(1)}
+                            </td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </details>
+                  )}
+                  {draft.parent && (
+                    <div className="lineage-map">
+                      <strong>{t("partner.lineage")}</strong>
+                      <span>{t("partner.lineageBase", { id: draft.parent.slice(0, 8) })}</span>
+                      <Icon name="arrowRight" />
+                      <span className="lineage-route">
+                        {draft.routing === "replace" ? t("partner.lineageReplace") : draft.routing === "extend" ? t("partner.lineageExtend") : draft.routing === "adjust" ? t("partner.lineageAdjust") : draft.routing}
+                      </span>
+                      <Icon name="arrowRight" />
+                      <strong>{t("partner.lineageCurrent")}</strong>
+                    </div>
+                  )}
+                  <div className="refine-form">
+                    <strong className="refine-title">{t("partner.refineTitle")}</strong>
+                    <div className="refine-row">
+                      <select
+                        value={refineRouting[draft.draft_id] ?? (canUseAdjustRouting(draft.plan) ? "adjust" : "replace")}
+                        aria-label={t("partner.refineTitle")}
+                        onChange={(e) => {
+                          const value = e.target.value;
+                          if (value === "adjust" || value === "extend" || value === "replace") {
+                            setRefineRouting((prev) => ({ ...prev, [draft.draft_id]: value }));
+                          }
+                        }}
+                        style={{ padding: "4px", fontSize: "0.9em" }}
+                      >
+                        <option value="adjust" disabled={!canUseAdjustRouting(draft.plan)}>{t("partner.refineAdjust")}</option>
+                        <option value="extend">{t("partner.refineExtend")}</option>
+                        <option value="replace">{t("partner.refineReplace")}</option>
+                      </select>
+                      <input
+                        type="text"
+                        placeholder={t("partner.refinePlaceholder")}
+                        value={refineFeedback[draft.draft_id] ?? ""}
+                        onChange={(e) => setRefineFeedback(prev => ({ ...prev, [draft.draft_id]: e.target.value }))}
+                        disabled={refiningDraftIds.has(draft.draft_id)}
+                        style={{ flex: 1, padding: "4px", fontSize: "0.9em" }}
+                      />
+                      <button
+                        disabled={refiningDraftIds.has(draft.draft_id) || !(refineFeedback[draft.draft_id] ?? "").trim()}
+                        aria-busy={refiningDraftIds.has(draft.draft_id)}
+                        onClick={() => void submitAiRefine(draft, refineRouting[draft.draft_id] ?? (canUseAdjustRouting(draft.plan) ? "adjust" : "replace"), refineFeedback[draft.draft_id] ?? "")}
+                        style={{ padding: "4px 12px", fontSize: "0.9em" }}
+                      >
+                        {refiningDraftIds.has(draft.draft_id) ? t("partner.refineBusy") : t("partner.refineExecute")}
+                      </button>
+                    </div>
+                    <small className="refine-routing-hint">
+                      {(refineRouting[draft.draft_id] ?? (canUseAdjustRouting(draft.plan) ? "adjust" : "replace")) === "extend"
+                        ? t("partner.refineExtendHint")
+                        : (refineRouting[draft.draft_id] ?? (canUseAdjustRouting(draft.plan) ? "adjust" : "replace")) === "replace"
+                        ? t("partner.refineReplaceHint")
+                        : t("partner.refineAdjustHint")}
+                    </small>
+                  </div>
+  <button
+                      className="secondary"
+                      onClick={() => void run(async () => {
+                        await invoke("cancel_draft", { draftId: draft.draft_id });
+                        await refreshDraftProjection();
+                      }, false)}
+                    >{t("partner.discardDraft")}</button>
+                  </details>
+                  <div className="card-actions">
+                    <button
+                      className="secondary"
+                      disabled={previewingDraftIds.has(draft.draft_id)}
+                      aria-busy={previewingDraftIds.has(draft.draft_id)}
+                      onClick={() => {
+                        setPreviewingDraftIds((current) => new Set(current).add(draft.draft_id));
+                        void run(async () => {
+                          const result = await invoke<ComparePreviewResult>("compare_preview", {
+                            draftId: draft.draft_id,
+                            range: null,
+                          });
+                          setPreviews((current) =>
+                            addPreviewToCacheBudget(current, draft.draft_id, result),
+                          );
+                        }, false).finally(() => setPreviewingDraftIds((current) => {
+                          const next = new Set(current);
+                          next.delete(draft.draft_id);
+                          return next;
+                        }));
+                      }}
+                    >
+                      {previewingDraftIds.has(draft.draft_id) ? t("partner.stagePreview") : t("partner.btnABRender")}
+                    </button>
+                    {previews[draft.draft_id] && (
+                      <>
+                        <label className="preview-loudness-match">
+                          <input
+                            type="checkbox"
+                            checked={loudnessMatchedPreview}
+                            onChange={(event) => setLoudnessMatchedPreview(event.target.checked)}
+                          />
+                          {t("partner.loudnessMatch")}
+                        </label>
+                        <button
+                          className="secondary"
+                          onClick={() => void playPreview(draft.draft_id, "base")}
+                        >
+                          {t("partner.btnACurrent")}
+                        </button>
+                        <button
+                          className="secondary"
+                          onClick={() => void playPreview(draft.draft_id, "proposed")}
+                        >
+                          {t("partner.btnBProposed")}
+                        </button>
+                      </>
+                    )}
+                    <button
+                      disabled={ui.busy}
+                      aria-busy={ui.busy}
+                      onClick={() =>
+                        void run(() =>
+                          invoke("adopt_draft", { draftId: draft.draft_id }),
+                        )
+                      }
+                    >
+                      {t("partner.btnAdopt")}
+                    </button>
+                    <button
+                      className="secondary"
+                      onClick={() =>
+                        void run(() =>
+                          invoke("reject_draft", { draftId: draft.draft_id }),
+                        )
+                      }
+                    >
+                      {t("partner.btnReject")}
+                    </button>
+                  </div>
+                </article>
+  );
 
   const playPreview = useCallback(
     async (draftId: string, target: "base" | "proposed") => {
@@ -3211,8 +3520,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     clipId: selectedClip?.clip.clip_id,
   });
   const aiTargetTrack = aiScope.trackId ? tracks.find((track) => track.track_id === aiScope.trackId) ?? null : null;
-  const aiTargetLabel = aiScope.clipId && selectedClip
-    ? `${selectedClip.track.name} · clip ${selectedClip.clip.clip_id.slice(0, 8)}`
+  const aiTargetLabel = aiScope.clipId && selectedClip && ui.project
+    ? `${selectedClip.track.name} · ${clipBarLabel(selectedClip.clip, songMap(ui.project).timebase, t)}`
     : aiTargetTrack?.name ?? t("aiDock.projectTarget");
 
   const startBeatProject = async () => {
@@ -3354,8 +3663,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     }
 
     // Determine target scope string for frontend logs
-    const scopeStr = aiScope.clipId && selectedClip
-      ? t("ai.scopeClip", { id: selectedClip.clip.clip_id.slice(0, 8) })
+    const scopeStr = aiScope.clipId && selectedClip && ui.project
+      ? clipBarLabel(selectedClip.clip, songMap(ui.project).timebase, t)
       : aiTargetTrack
       ? t("ai.scopeTrack", { name: aiTargetTrack.name })
       : t("ai.scopeProject");
@@ -3442,7 +3751,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       if (productionContent !== null && typeof productionContent === "object" && !Array.isArray(productionContent)
         && "session_id" in productionContent && typeof productionContent.session_id === "string") {
         modelMsg.productionSessionId = productionContent.session_id;
-        setPreferredProductionSessionId(productionContent.session_id);
       }
 
       setChatMessages((prev) => prev.map((message) => message.id === modelMsg.id ? modelMsg : message));
@@ -3551,7 +3859,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         <h1>Float DAW</h1>
         <p>{ui.error ?? t("app.openingProject")}</p>
         {ui.error && (
-          <button onClick={() => window.location.reload()} className="retry-button" style={{ marginTop: "16px", padding: "8px 16px" }}>
+          <button onClick={() => window.location.reload()} className="retry-button loading-retry">
             {t("error.retry")}
           </button>
         )}
@@ -3685,15 +3993,15 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               revealContextPanel("inspector");
             }}>
               <i style={{ background: `hsl(${184 + index * 38} 54% 56%)` }} />
-              <span><strong>{track.name}</strong><small>{track.kind} · {t("browser.clipsCount", { count: track.clips.length })}</small></span>
+              <span><strong>{track.name}</strong><small>{t(TRACK_KIND_KEYS[track.kind])} · {t("browser.clipsCount", { count: track.clips.length })}</small></span>
               <b>{track.effects.length}</b>
             </button>
           ))}
           <p className="tree-label">{t("browser.previewTitle")}</p>
-          <div className="preview-list" style={{ padding: "0 8px 8px 8px" }}>
-            <div style={{ display: "flex", gap: "4px", marginBottom: "8px" }}>
+          <div className="preview-list">
+            <div className="preview-toolbar">
               <button 
-                className="button-sm" 
+                className="button-sm preview-add"
                 onClick={async () => {
                   try {
                     const selected = await invoke<string | null>("pick_audio_file");
@@ -3705,15 +4013,13 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                     console.error("Failed to pick file:", e);
                   }
                 }}
-                style={{ flex: 1, padding: "4px 8px", fontSize: "12px", cursor: "pointer", background: "var(--surface-2)", border: "1px solid var(--line)", borderRadius: "4px", color: "var(--text-primary)" }}
               >
                 <Icon name="plus" /> {t("browser.previewAdd")}
               </button>
               {recentFiles.length > 0 && (
                 <button 
-                  className="button-sm" 
+                  className="button-sm preview-clear"
                   onClick={clearRecentFiles}
-                  style={{ padding: "4px 8px", fontSize: "12px", cursor: "pointer", background: "transparent", border: "none", color: "var(--text-secondary)" }}
                 >
                   {t("browser.previewClear")}
                 </button>
@@ -3721,56 +4027,41 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             </div>
             
             {filteredRecentFiles.length === 0 ? (
-              <p style={{ fontSize: "11px", color: "var(--text-secondary)", margin: "8px 0" }}>{t("browser.previewNoFiles")}</p>
+              <p className="preview-empty">{t("browser.previewNoFiles")}</p>
             ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: "4px", maxHeight: "150px", overflowY: "auto" }}>
+              <div className="preview-files">
                 {filteredRecentFiles.map((file) => {
                   const parts = file.split(/[/\\]/);
                   const name = parts[parts.length - 1];
                   const isSelected = selectedPreviewFile === file;
                   const isPlaying = playingPreview === file;
                   return (
-                    <div 
-                      key={file} 
+                    <div
+                      key={file}
+                      className={`preview-file${isSelected ? " selected" : ""}`}
                       onClick={() => setSelectedPreviewFile(file)}
-                      style={{ 
-                        display: "flex", 
-                        alignItems: "center", 
-                        justifyContent: "space-between", 
-                        padding: "6px 8px", 
-                        borderRadius: "4px",
-                        background: isSelected ? "var(--accent-soft)" : "transparent",
-                        cursor: "pointer",
-                        fontSize: "12px"
-                      }}
                     >
-                      <span title={file} style={{ 
-                        whiteSpace: "nowrap", 
-                        overflow: "hidden", 
-                        textOverflow: "ellipsis", 
-                        marginRight: "8px",
-                        fontWeight: isSelected ? "bold" : "normal",
-                        flex: 1
-                      }}>
+                      <span title={file} className="preview-file-name">
                         {name}
                       </span>
-                      <div style={{ display: "flex", gap: "4px", flexShrink: 0, alignItems: "center" }}>
+                      <div className="preview-file-actions">
                         {isPlaying ? (
-                          <button 
+                          <button
+                            className="preview-stop"
                             aria-label={t("browser.previewStop")} onClick={(e) => { e.stopPropagation(); stopPreview(); }}
-                            style={{ background: "var(--danger-soft)", border: "none", color: "var(--text-primary)", padding: "2px 6px", borderRadius: "3px", cursor: "pointer", fontSize: "10px" }}
                           >
                             <Icon name="stop" />
                           </button>
                         ) : (
-                          <button 
+                          <button
+                            className="preview-play"
                             aria-label={t("browser.previewPlay")} onClick={(e) => { e.stopPropagation(); setSelectedPreviewFile(file); void playFilePreview(file); }}
-                            style={{ background: "var(--surface-2)", border: "none", color: "var(--text-primary)", padding: "2px 6px", borderRadius: "3px", cursor: "pointer", fontSize: "10px" }}
                           >
                             <Icon name="play" />
                           </button>
                         )}
-                        <button 
+                        <button
+                          className="preview-remove"
                           onClick={(e) => {
                             e.stopPropagation();
                             if (isSelected) setSelectedPreviewFile(null);
@@ -3780,9 +4071,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                               localStorage.setItem("float-daw-recent-previews", JSON.stringify(next));
                               return next;
                             });
-                          }} 
+                          }}
                           aria-label={t("browser.previewRemove", { name })}
-                          style={{ background: "transparent", border: "none", color: "var(--text-secondary)", padding: "2px 4px", cursor: "pointer", fontSize: "10px" }}
                         >
                           <Icon name="close" />
                         </button>
@@ -3794,22 +4084,14 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             )}
             
             {selectedPreviewFile && (
-              <div style={{ 
-                marginTop: "12px", 
-                padding: "8px", 
-                borderRadius: "4px", 
-                background: "var(--surface-2)",
-                display: "flex",
-                flexDirection: "column",
-                gap: "6px"
-              }}>
-                <button 
+              <div className="preview-import">
+                <button
+                  className="preview-import-button"
                   disabled={ui.busy || !!importActivity}
                   onClick={() => {
                     const target = selectedTrack?.kind === "audio" ? selectedTrack.track_id : null;
                     void importFiles([selectedPreviewFile], target, transport?.position_sample ?? 0);
                   }}
-                  style={{ width: "100%", padding: "6px 8px", fontSize: "11px", cursor: "pointer", background: "var(--warning-soft)", border: "none", color: "var(--text-primary)", fontWeight: "bold", borderRadius: "3px" }}
                 >
                   {t("app.importToTrack")}
                 </button>
@@ -3840,20 +4122,21 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             <div className="brand-row"><h1>Float</h1><span role="status" title={isCaptureActive ? t("topbar.pluginStateCapturingHelp") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncompleteHelp") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePendingHelp") : undefined} className={`project-state${ui.project.has_unsaved_changes || ui.project.plugin_state_capture_incomplete || ui.project.plugin_state_capture_deferred ? " project-state-unsaved" : ""}`}>{isSaving || isCaptureActive ? t("app.saving") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncomplete") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePending") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
           </div>
           <div className="topbar-actions">
-            <button ref={browserToggleRef} className="library-toggle" title={t("browser.title")} aria-expanded={browserOpen} onClick={() => { setBrowserOpen(!browserOpen); setContextOpen(false); }}><Icon name="sidebar" /><span className="sr-only">{t("browser.title")}</span></button>
-            <button className="assist-toggle" title={t("song.assist")} aria-expanded={contextOpen && contextTab === "partner"} onClick={() => contextOpen && contextTab === "partner" ? closeContext() : revealContextPanel("partner")}><Icon name="partner" /><span className="sr-only">{t("song.assist")}</span></button>
+            <button ref={browserToggleRef} className="library-toggle" title={t("browser.title")} aria-label={t("browser.title")} aria-expanded={browserOpen} onClick={() => { setBrowserOpen(!browserOpen); setContextOpen(false); }}><Icon name="sidebar" /><span className="sr-only">{t("browser.title")}</span></button>
+            <button className="assist-toggle" title={t("partner.title")} aria-label={t("partner.title")} aria-expanded={contextOpen && contextTab === "partner"} onClick={() => contextOpen && contextTab === "partner" ? closeContext() : revealContextPanel("partner")}><Icon name="partner" /><span className="sr-only">{t("partner.title")}</span></button>
             <button className="details-toggle" title={t("song.details")} aria-label={t("song.details")} aria-expanded={contextOpen && contextTab === "inspector"} onClick={() => contextOpen && contextTab === "inspector" ? closeContext() : revealContextPanel("inspector")}><Icon name="mix" /></button>
             <button
               disabled={ui.busy || !!importActivity}
               onClick={() => void chooseAndImportAudio()}
               title={t("app.import")}
+              aria-label={t("app.import")}
             >
               <Icon name="importFile" /><span className="sr-only">{t("app.import")}</span>
             </button>
             <button
               disabled={ui.busy}
               onClick={() => void saveProject()}
-              className="save-project-button" aria-busy={isSaving} title={`${t("app.save")} (${shortcutHint("save")})`}
+              className="save-project-button" aria-busy={isSaving} title={`${t("app.save")} (${shortcutHint("save")})`} aria-label={t("app.save")}
             >
               <Icon name="save" /><span className="sr-only">{t("app.save")}</span>
             </button>
@@ -3862,6 +4145,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               onClick={() => setShowSaveTemplate(true)}
               className="save-template-button"
               title={t("app.saveAsTemplate")}
+              aria-label={t("app.saveAsTemplate")}
             >
               <Icon name="template" /><span className="sr-only">{t("app.saveAsTemplate")}</span>
             </button>
@@ -4257,7 +4541,9 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                       setRenamingStripId(null);
                       if (name && name !== track.name) renameTrack(track, name);
                     }} />
-                : <strong title={`${track.name} (${t("mixer.renameHint")})`} onDoubleClick={() => setRenamingStripId(track.track_id)}>{track.name}</strong>}<small>{track.kind}</small>
+                : <button type="button" className="strip-name" title={`${track.name} (${t("mixer.renameHintKeys")})`} onDoubleClick={() => setRenamingStripId(track.track_id)} onKeyDown={event => {
+                    if (event.key === "Enter" || event.key === "F2") { event.preventDefault(); event.stopPropagation(); setRenamingStripId(track.track_id); }
+                  }}>{track.name}</button>}<small>{t(TRACK_KIND_KEYS[track.kind])}</small>
               <ChannelStripInserts
                 track={track}
                 getEffectDisplayName={(effect) => getEffectDisplayName(effect, pluginNames, t)}
@@ -4481,16 +4767,25 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               <div className="chat-messages-list" tabIndex={0}
               >
               {chatMessages.length === 0 && !aiGenerating && !aiError ? (
-                <div className="chat-empty-note">
-                  {t("partner.noHistory")}
-                </div>
+                appSettings?.ai?.provider ? (
+                  <div className="chat-empty-note">
+                    <p>{t("partner.noHistory")}</p>
+                    <div className="partner-suggestions" role="group" aria-label={t("partner.suggestionsLabel")}>
+                      {PARTNER_SUGGESTION_KEYS.map((key) => (
+                        <button key={key} type="button" className="partner-suggestion" onClick={() => {
+                          setAiPrompt(t(key));
+                          aiPromptRef.current?.focus();
+                        }}>{t(key)}</button>
+                      ))}
+                    </div>
+                  </div>
+                ) : null
               ) : (
                 <>
                   {chatMessages.map((msg) => (
                     <div key={msg.id} className={`chat-message role-${msg.role}`} data-chat-message-id={msg.id}>
                       <div className="chat-message-meta">
                         <span>{msg.role === "user" ? t("partner.roleYou") : t("partner.rolePartner")}</span>
-                        <span>{msg.provider} · {msg.scope}</span>
                       </div>
                       {msg.streaming && !msg.content ? (
                         <div className="ai-magic-wait" role="status" aria-live="polite">
@@ -4515,13 +4810,16 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                           )}
                         </>
                       )}
-                      {msg.draftId && (
-                        <div className="chat-message-draft">
-                          <span>{t("partner.draftGenerated")}</span>
-                          <button type="button" className="text-link" onClick={() => setFocusPartnerTarget({ kind: "draft", id: msg.draftId! })}>{msg.draftId.slice(0, 8)} · {t("partner.openDraft")}</button>
-                        </div>
+                      {msg.draftId && (() => {
+                        const draft = ui.drafts.find((item) => item.draft_id === msg.draftId);
+                        if (!draft) return null;
+                        if (draft.status === "pending") return renderProposalCard(draft);
+                        return <p className={`chat-draft-status status-${draft.status}`}><strong>{draft.label}</strong> · {t(draftStatusKey(draft.status))}</p>;
+                      })()}
+                      {msg.role === "model" && msg.productionSessionId && !msg.streaming && (
+                        <PartnerWorkCandidates sessionId={msg.productionSessionId} revision={ui.project?.revision ?? 0} disabled={aiGenerating} refreshToken={productionRefreshToken} onStateChanged={refreshProductionSnapshot} />
                       )}
-                      {msg.route && (
+                      {showTechnicalDetails && msg.route && (
                         <details className="ai-route-details">
                           <summary>{t("partner.routeDetails")} · {routeSourceLabel(msg.route.source, t)} · {routeModeLabel(msg.route.mode, t)}</summary>
                           <p>{routeReasonLabel(msg.route.reason, t)}</p>
@@ -4541,7 +4839,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                           </button>
                         </div>
                       )}
-                      {!!msg.planArtifacts?.length && (
+                      {showTechnicalDetails && !!msg.planArtifacts?.length && (
                         <details className="ai-plan-artifacts">
                           <summary>{t("partner.generationStages", { count: msg.planArtifacts.length })}</summary>
                           <ol>{msg.planArtifacts.map((artifact) => <li key={artifact.stage}><b>{artifact.stage}</b> · {artifact.status}</li>)}</ol>
@@ -4551,6 +4849,37 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                   ))}
                 </>
               )}
+
+              {orphanPendingDrafts.length > 0 && (
+                <section className="partner-orphan-drafts" aria-label={t("partner.externalProposals")}>
+                  <h3>{t("partner.externalProposals")}</h3>
+                  {orphanPendingDrafts.map(renderProposalCard)}
+                </section>
+              )}
+              {inactiveDrafts.length > 0 && (
+            <details className="inactive-drafts">
+              <summary>
+                {t("partner.retainedDrafts", { count: inactiveDrafts.length })}
+              </summary>
+              <button
+                className="secondary"
+                onClick={() => void run(() => invoke("clean_drafts"))}
+              >
+                {t("partner.btnClean")}
+              </button>
+              {inactiveDrafts.map((draft) => (
+                <article key={draft.draft_id} className="inactive-draft-row">
+                  <span><strong>{draft.label}</strong><small>{t(draftStatusKey(draft.status))}</small></span>
+                  {(draft.status === "outdated" || draft.status === "failed") && (
+                    <button onClick={() => void run(async () => {
+                      await invoke("retry_draft", { draftId: draft.draft_id });
+                      await refreshDraftProjection();
+                    }, false)}>{t("partner.retry")}</button>
+                  )}
+                </article>
+              ))}
+            </details>
+          )}
 
               {aiError && (
                 <div className="ai-error-container" role="alert">
@@ -4564,315 +4893,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
 
             </>
 
-          <details open={proposalDetailsOpen} onToggle={(event) => setProposalDetailsOpen(event.currentTarget.open)} className="partner-inline-section" data-testid="partner-proposals-details">
-            <summary>{t("partner.proposalsTab")} · {t("partner.pending", { count: pendingDrafts.length })}</summary>
-          <div className="proposal-list">
-            {pendingDrafts.length === 0 ? (
-              <p className="muted">{t("partner.empty")}</p>
-            ) : (
-              visiblePendingDrafts.map((draft) => (
-                <article
-                  className="proposal-card"
-                  key={draft.draft_id}
-                  data-proposal-branch={proposalBranchKey(draft)}
-                  data-proposal-id={draft.draft_id}
-                >
-                  <div className="proposal-meta">
-                    <span>{t("partner.sourceAi")} · {draft.session_id.slice(0, 8)}</span>
-                    {draft.destructive && <b>{t("partner.destructive")}</b>}
-                  </div>
-                  <h3>{draft.label}</h3>
-                  {chatMessages.some((message) => message.draftId === draft.draft_id) && (
-                    <button type="button" className="text-link proposal-origin-link" onClick={() => {
-                      const origin = chatMessages.find((message) => message.draftId === draft.draft_id);
-                      if (origin) setFocusPartnerTarget({ kind: "chat", id: origin.id });
-                    }}>{t("partner.originMessage")}</button>
-                  )}
-                  <div className={`ai-execution-status status-${draft.execution_status}`} role="status">
-                    <strong>{executionStatusLabel(draft.execution_status, t)}</strong>
-                    <span>{t("aiDock.target")}: {draft.scope_summary}</span>
-                    <small>{t("partner.snapshot", { revision: draft.base_revision })}</small>
-                  </div>
-                  {draft.plan.length > 0 && (
-                    <fieldset className="ai-plan-editor">
-                      <legend>{t("partner.planTitle")}</legend>
-                      {draft.plan.map((step) => {
-                        const selected = planSelections[draft.draft_id] ?? draft.plan.filter((item) => item.enabled).map((item) => item.command_index);
-                        return (
-                          <label key={`${draft.draft_id}-${step.command_index}`}>
-                            <input
-                              type="checkbox"
-                              checked={selected.includes(step.command_index)}
-                              onChange={(event) => setPlanSelections((current) => {
-                                const existing = current[draft.draft_id] ?? draft.plan.filter((item) => item.enabled).map((item) => item.command_index);
-                                return {
-                                  ...current,
-                                  [draft.draft_id]: event.target.checked
-                                    ? updatePlanSelection(draft.plan, existing, step.command_index, true)
-                                    : updatePlanSelection(draft.plan, existing, step.command_index, false),
-                                };
-                              })}
-                            />
-                            <span>
-                              <strong>{planStepLabel(step, t)}</strong>
-                              {(planDependencies(draft.plan).get(step.command_index) ?? []).length > 0 && (
-                                <small className="ai-plan-dependency">{t("partner.planDependsOn", { steps: (planDependencies(draft.plan).get(step.command_index) ?? []).map((index) => planStepLabel(draft.plan.find((item) => item.command_index === index) ?? step, t)).join(" · ") })}</small>
-                              )}
-                              <details><summary>{t("partner.commandDetails")}</summary><code>{step.action_id}</code></details>
-                            </span>
-                          </label>
-                        );
-                      })}
-                      {draft.plan.some((step) => ["set_track_param", "set_effect_param", "set_clip_gain"].includes(step.action_id)) && (
-                        <div className="ai-plan-strength">
-                          <span>{t("partner.strength")}</span>
-                          <Knob label={t("partner.strength")} value={planStrength[draft.draft_id] ?? draft.strength} min={0} max={1} step={0.05} defaultValue={draft.strength}
-                            format={value => `${Math.round(value * 100)}%`} onChange={value => setPlanStrength(current => ({ ...current, [draft.draft_id]: value }))} onCommit={() => {}} />
-                        </div>
-                      )}
-                      <button
-                        className="secondary"
-                        onClick={() => void run(async () => {
-                          await invoke("edit_draft_plan", {
-                            draftId: draft.draft_id,
-                            enabledCommandIndices: planSelections[draft.draft_id] ?? draft.plan.filter((item) => item.enabled).map((item) => item.command_index),
-                            strength: planStrength[draft.draft_id] ?? draft.strength,
-                          });
-                          await refreshDraftProjection();
-                        }, false)}
-                      >{t("partner.updatePlan")}</button>
-                    </fieldset>
-                  )}
-                  {draft.semantic_distance && (
-                    <div className="semantic-chip">
-                      {t("partner.semanticSpacing", { distance: draft.semantic_distance.nearest_distance === null ? t("common.na") : draft.semantic_distance.nearest_distance.toFixed(3) })}
-                    </div>
-                  )}
-                  <details className="proposal-diff-details">
-                    <summary>{t("partner.changeCount", { count: draft.diff.changes.length })}</summary>
-                    <ul>
-                      {draft.diff.changes.map((change, index) => (
-                        <li key={`${draft.draft_id}-${index}`}>{diffLine(change, t)}</li>
-                      ))}
-                    </ul>
-                  </details>
-                  {previews[draft.draft_id] && (
-                    <div className="preview-summary">
-                      <strong>
-                        {t("partner.fidelityTitle", { status: previews[draft.draft_id].fidelity.status })}
-                      </strong>
-                      {previews[draft.draft_id].fidelity.status !== "full" && (
-                        <p>{t("partner.fidelityWarning")}</p>
-                      )}
-                      <span>
-                        Δ LUFS{" "}
-                        {previews[draft.draft_id].delta.integrated_lufs?.toFixed(2) ?? t("common.na")} ·
-                        Δ Peak{" "}
-                        {previews[draft.draft_id].delta.true_peak_dbtp?.toFixed(2) ?? t("common.na")} dB
-                      </span>
-                      {(previews[draft.draft_id].proposed.analysis.loudness?.true_peak_dbtp ?? -Infinity) >= 0 && (
-                        <p role="alert" className="error-text">
-                          {t("partner.clipWarning", { value: (previews[draft.draft_id].proposed.analysis.loudness?.true_peak_dbtp ?? 0).toFixed(2) })}
-                        </p>
-                      )}
-                    </div>
-                  )}
-                  {draft.analysis_before && draft.analysis_after && (
-                    <details className="analysis-diff">
-                      <summary>{t("partner.analysisTitle")}</summary>
-                        <table className="analysis-table">
-                        <thead>
-                          <tr>
-                            <th className="num-left">{t("partner.analysisHeaderMetric")}</th>
-                            <th>{t("partner.analysisHeaderBefore")}</th>
-                            <th>{t("partner.analysisHeaderAfter")}</th>
-                            <th>{t("partner.analysisHeaderDelta")}</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          <tr>
-                            <td className="num-left">{t("partner.metricLoudness")}</td>
-                            <td>{draft.analysis_before.loudness?.integrated_lufs?.toFixed(2) ?? t("common.na")}</td>
-                            <td>{draft.analysis_after.loudness?.integrated_lufs?.toFixed(2) ?? t("common.na")}</td>
-                            <td className={((draft.analysis_after.loudness?.integrated_lufs ?? 0) - (draft.analysis_before.loudness?.integrated_lufs ?? 0)) >= 0 ? "delta-up" : "delta-down"}>
-                              {((draft.analysis_after.loudness?.integrated_lufs ?? 0) - (draft.analysis_before.loudness?.integrated_lufs ?? 0)).toFixed(2)}
-                            </td>
-                          </tr>
-                          <tr>
-                            <td className="num-left">{t("partner.metricCentroid")}</td>
-                            <td>{draft.analysis_before.spectrum?.centroid_hz?.toFixed(1) ?? t("common.na")}</td>
-                            <td>{draft.analysis_after.spectrum?.centroid_hz?.toFixed(1) ?? t("common.na")}</td>
-                            <td>
-                              {((draft.analysis_after.spectrum?.centroid_hz ?? 0) - (draft.analysis_before.spectrum?.centroid_hz ?? 0)).toFixed(1)}
-                            </td>
-                          </tr>
-                        </tbody>
-                      </table>
-                    </details>
-                  )}
-                  {draft.parent && (
-                    <div className="lineage-map">
-                      <strong>{t("partner.lineage")}</strong>
-                      <span>{t("partner.lineageBase", { id: draft.parent.slice(0, 8) })}</span>
-                      <Icon name="arrowRight" />
-                      <span className="lineage-route">
-                        {draft.routing === "replace" ? t("partner.lineageReplace") : draft.routing === "extend" ? t("partner.lineageExtend") : draft.routing === "adjust" ? t("partner.lineageAdjust") : draft.routing}
-                      </span>
-                      <Icon name="arrowRight" />
-                      <span style={{ fontWeight: "bold" }}>{t("partner.lineageCurrent")}</span>
-                    </div>
-                  )}
-                  <div className="refine-form">
-                    <strong style={{ display: "block", marginBottom: "4px" }}>{t("partner.refineTitle")}</strong>
-                    <div style={{ display: "flex", gap: "8px" }}>
-                      <select
-                        value={refineRouting[draft.draft_id] ?? (canUseAdjustRouting(draft.plan) ? "adjust" : "replace")}
-                        aria-label={t("partner.refineTitle")}
-                        onChange={(e) => {
-                          const value = e.target.value;
-                          if (value === "adjust" || value === "extend" || value === "replace") {
-                            setRefineRouting((prev) => ({ ...prev, [draft.draft_id]: value }));
-                          }
-                        }}
-                        style={{ padding: "4px", fontSize: "0.9em" }}
-                      >
-                        <option value="adjust" disabled={!canUseAdjustRouting(draft.plan)}>{t("partner.refineAdjust")}</option>
-                        <option value="extend">{t("partner.refineExtend")}</option>
-                        <option value="replace">{t("partner.refineReplace")}</option>
-                      </select>
-                      <input
-                        type="text"
-                        placeholder={t("partner.refinePlaceholder")}
-                        value={refineFeedback[draft.draft_id] ?? ""}
-                        onChange={(e) => setRefineFeedback(prev => ({ ...prev, [draft.draft_id]: e.target.value }))}
-                        disabled={refiningDraftIds.has(draft.draft_id)}
-                        style={{ flex: 1, padding: "4px", fontSize: "0.9em" }}
-                      />
-                      <button
-                        disabled={refiningDraftIds.has(draft.draft_id) || !(refineFeedback[draft.draft_id] ?? "").trim()}
-                        aria-busy={refiningDraftIds.has(draft.draft_id)}
-                        onClick={() => void submitAiRefine(draft, refineRouting[draft.draft_id] ?? (canUseAdjustRouting(draft.plan) ? "adjust" : "replace"), refineFeedback[draft.draft_id] ?? "")}
-                        style={{ padding: "4px 12px", fontSize: "0.9em" }}
-                      >
-                        {refiningDraftIds.has(draft.draft_id) ? t("partner.refineBusy") : t("partner.refineExecute")}
-                      </button>
-                    </div>
-                    <small className="refine-routing-hint">
-                      {(refineRouting[draft.draft_id] ?? (canUseAdjustRouting(draft.plan) ? "adjust" : "replace")) === "extend"
-                        ? t("partner.refineExtendHint")
-                        : (refineRouting[draft.draft_id] ?? (canUseAdjustRouting(draft.plan) ? "adjust" : "replace")) === "replace"
-                        ? t("partner.refineReplaceHint")
-                        : t("partner.refineAdjustHint")}
-                    </small>
-                  </div>
-                  <div className="card-actions">
-                    <button
-                      className="secondary"
-                      disabled={previewingDraftIds.has(draft.draft_id)}
-                      aria-busy={previewingDraftIds.has(draft.draft_id)}
-                      onClick={() => {
-                        setPreviewingDraftIds((current) => new Set(current).add(draft.draft_id));
-                        void run(async () => {
-                          const result = await invoke<ComparePreviewResult>("compare_preview", {
-                            draftId: draft.draft_id,
-                            range: null,
-                          });
-                          setPreviews((current) =>
-                            addPreviewToCacheBudget(current, draft.draft_id, result),
-                          );
-                        }, false).finally(() => setPreviewingDraftIds((current) => {
-                          const next = new Set(current);
-                          next.delete(draft.draft_id);
-                          return next;
-                        }));
-                      }}
-                    >
-                      {previewingDraftIds.has(draft.draft_id) ? t("partner.stagePreview") : t("partner.btnABRender")}
-                    </button>
-                    {previews[draft.draft_id] && (
-                      <>
-                        <label className="preview-loudness-match">
-                          <input
-                            type="checkbox"
-                            checked={loudnessMatchedPreview}
-                            onChange={(event) => setLoudnessMatchedPreview(event.target.checked)}
-                          />
-                          Loudness-matched A/B
-                        </label>
-                        <button
-                          className="secondary"
-                          onClick={() => void playPreview(draft.draft_id, "base")}
-                        >
-                          {t("partner.btnACurrent")}
-                        </button>
-                        <button
-                          className="secondary"
-                          onClick={() => void playPreview(draft.draft_id, "proposed")}
-                        >
-                          {t("partner.btnBProposed")}
-                        </button>
-                      </>
-                    )}
-                    <button
-                      onClick={() =>
-                        void run(() =>
-                          invoke("adopt_draft", { draftId: draft.draft_id }),
-                        )
-                      }
-                    >
-                      {t("partner.btnAdopt")}
-                    </button>
-                    <button
-                      className="secondary"
-                      onClick={() =>
-                        void run(() =>
-                          invoke("reject_draft", { draftId: draft.draft_id }),
-                        )
-                      }
-                    >
-                      {t("partner.btnReject")}
-                    </button>
-                    <button
-                      className="secondary"
-                      onClick={() => void run(async () => {
-                        await invoke("cancel_draft", { draftId: draft.draft_id });
-                        await refreshDraftProjection();
-                      }, false)}
-                    >{t("partner.discardDraft")}</button>
-                  </div>
-                </article>
-              ))
-            )}
-          </div>
-          {inactiveDrafts.length > 0 && (
-            <div className="inactive-drafts">
-              <span>
-                {t("partner.retainedDrafts", { count: inactiveDrafts.length })}
-              </span>
-              <button
-                className="secondary"
-                onClick={() => void run(() => invoke("clean_drafts"))}
-              >
-                {t("partner.btnClean")}
-              </button>
-              {inactiveDrafts.map((draft) => (
-                <article key={draft.draft_id} className="inactive-draft-row">
-                  <span><strong>{draft.label}</strong><small>{draft.status}{draft.failure_reason ? ` · ${draft.failure_reason}` : ""}</small></span>
-                  {(draft.status === "outdated" || draft.status === "failed") && (
-                    <button onClick={() => void run(async () => {
-                      await invoke("retry_draft", { draftId: draft.draft_id });
-                      await refreshDraftProjection();
-                    }, false)}>{t("partner.retry")}</button>
-                  )}
-                </article>
-              ))}
-            </div>
-          )}
-          </details>
-          <details open={productionDetailsOpen} onToggle={(event) => setProductionDetailsOpen(event.currentTarget.open)} className="partner-inline-section" data-testid="partner-production-details">
-            <summary>{t("partner.productionTab")}</summary>
-            <ProductionPanel revision={ui.project?.revision ?? 0} disabled={aiGenerating} onStateChanged={refreshProductionSnapshot} embedded refreshToken={productionRefreshToken} preferredSessionId={preferredProductionSessionId} initialSessionId={selectedProductionSessionId} onSessionSelected={handleProductionSessionSelected} onPreferredSessionConsumed={handleProductionSessionConsumed} />
-          </details>
+          {/* Proposals live inside the conversation that produced them; only proposals without an
+              originating message (external MCP agents, previous sessions) are listed here. */}
           </div>
               <form
                 className="ai-chat-composer"
@@ -4942,7 +4964,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             clipDetail={selectedClip ? (
               <>
                 <ClipPreview key={selectedClip.clip.clip_id} clip={selectedClip.clip} timebase={songMap(ui.project).timebase} />
-                <ClipInspector key={`${selectedClip.clip.clip_id}-${ui.project.revision}`} clip={selectedClip.clip} trackName={selectedClip.track.name} sampleRate={ui.project.sample_rate} busy={ui.busy} onApplyBatch={batch => applyBatch(batch)} />
+                <ClipInspector key={`${selectedClip.clip.clip_id}-${ui.project.revision}`} clip={selectedClip.clip} trackName={selectedClip.track.name} clipLabel={clipBarLabel(selectedClip.clip, songMap(ui.project).timebase, t)} sampleRate={ui.project.sample_rate} busy={ui.busy} onApplyBatch={batch => applyBatch(batch)} />
               </>
             ) : undefined}
                         terminologyMode={appSettings?.general.terminology_mode ?? "friendly"}
@@ -4960,18 +4982,20 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             {history.length === 0 && priorHistory.length === 0 && (
               <p className="history-empty">{t("history.empty")}</p>
             )}
-            {history.map((entry) => (
-              <article key={entry.history_entry_id}>
+            {history.map((entry) => {
+              const clock = historyClock(entry.timestamp);
+              return (
+              <article key={entry.history_entry_id} title={`${entry.source} · ${entry.diff_summary.operations.join(", ")} · ${t("history.snapshotArrow", { from: entry.base_snapshot_id, to: entry.resulting_snapshot_id })}`}>
                 <div>
                   <strong>{entry.label}</strong>
-                  <span>{actorLabel(entry.actor)} · {entry.source}</span>
+                  <span title={entry.actor.type === "ai" ? entry.actor.session_id : undefined}>{actorLabel(entry, t)}{clock ? ` · ${clock}` : ""}</span>
                 </div>
                 <small>
-                  {t("history.changesCount", { count: entry.diff_summary.change_count })} ·{" "}
-                  {entry.diff_summary.operations.join(", ")} · {t("history.snapshotArrow", { from: entry.base_snapshot_id, to: entry.resulting_snapshot_id })} · {t("history.undoLabel", { label: entry.undo_label })}
+                  {t("history.changesCount", { count: entry.diff_summary.change_count })} · {t("history.revertsLabel", { label: entry.undo_label })}
                 </small>
               </article>
-            ))}
+              );
+            })}
           </div>
           {priorHistory.length > 0 && <>
             {/* history.jsonl stores labels and command kinds only, so entries from
@@ -4990,14 +5014,13 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                   hold several entries with the same id; the append order is the
                   only stable key. */}
               {priorHistory.map((entry, index) => (
-                <article key={`prior-${index}-${entry.history_entry_id}`}>
+                <article key={`prior-${index}-${entry.history_entry_id}`} title={`${t("history.revisionLabel", { revision: entry.revision })} · ${entry.command_kinds.join(", ")}`}>
                   <div>
                     <strong>{entry.label}</strong>
                     <span>{entry.actor === "ai" ? t("history.actorAi") : t("history.actorUser")}</span>
                   </div>
-                  <small>
-                    {t("history.revisionLabel", { revision: entry.revision })} ·{" "}
-                    {entry.command_kinds.join(", ")}
+                  <small title={entry.command_kinds.join(", ")}>
+                    {historyClock(entry.timestamp) ?? t("history.revisionLabel", { revision: entry.revision })}
                   </small>
                 </article>
               ))}
@@ -5039,7 +5062,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         </div>
         <button type="button" className="audio-backend-status" title={backend?.detail || t("settings.tabAudio")} onClick={() => void openSettings()}>
           {t(backend?.state === "running" ? "statusbar.audioActive" : backend?.state === "transport_only" ? "statusbar.audioUnavailable" : "statusbar.audioStarting")}
-        </button><span title={t("settings.projectSampleRate")}>{ui.project.sample_rate / 1000} kHz</span><AudioEventHistory events={backend?.events ?? []} />
+        </button><span title={t("statusbar.sampleRate")}>{ui.project.sample_rate / 1000} kHz</span><AudioEventHistory events={backend?.events ?? []} />
         <div className="session-activity">
           {ui.busy && !isSaving && <span role="status" className="command-activity"><ProgressIndicator label={t("app.applying")} />{t("app.applying")}</span>}
         {importActivity && <div className="import-activity" role="status" aria-live="polite">
@@ -5074,7 +5097,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           </div>
 
         </div>}
-          {ui.project.recording.recording && <span className="recording-preview">REC +{ui.project.recording.preview_frames} smp · input {Math.round(ui.project.recording.input_level * 100)}%{ui.project.recording.received_note !== null ? ` · MIDI ${ui.project.recording.received_note}` : ""}</span>}
+          {ui.project.recording.recording && <span className="recording-preview" title={`${ui.project.recording.preview_frames} smp`}>{t("statusbar.recElapsed", { time: formatRecordingElapsed(ui.project.recording.preview_frames, ui.project.sample_rate) })} · {t("statusbar.recInput", { percent: Math.round(ui.project.recording.input_level * 100) })}{ui.project.recording.received_note !== null ? ` · ${t("statusbar.recMidi", { note: noteName(ui.project.recording.received_note) })}` : ""}</span>}
           {ui.project.recording.dropped_samples > 0 && <span role="alert" className="recording-drop">{t("recording.overflow", { count: ui.project.recording.dropped_samples })}</span>}
         </div><span data-testid="statusbar-tracks" data-track-count={tracks.length} data-revision={ui.project.revision}>{t("statusbar.tracksCount", { count: tracks.length })}</span><span>{ui.project.media_issues?.length ? t("statusbar.warningsCount", { count: ui.project.media_issues.length }) : t("statusbar.noWarnings")}</span>
         {pluginHealthAttentionTargets.length > 0 && (

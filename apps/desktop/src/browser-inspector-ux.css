@@ -80,3 +80,25 @@
   .ci-no-selection { padding-top: 18px; }
   .ci-abstract-knob { padding-block: 2px; }
 }
+
+/* Browser pane: file preview list and loading screen (formerly inline styles). */
+.loading-retry { margin-top: 16px; padding: 8px 16px; }
+.preview-list { padding: 0 8px 8px; }
+.preview-toolbar { display: flex; gap: 4px; margin-bottom: 8px; }
+.preview-add { flex: 1; padding: 4px 8px; border: 1px solid var(--line); border-radius: 4px; color: var(--text-primary); background: var(--surface-2); font-size: 12px; cursor: pointer; }
+.preview-clear { padding: 4px 8px; border: 0; color: var(--text-secondary); background: transparent; font-size: 12px; cursor: pointer; }
+.preview-empty { margin: 8px 0; color: var(--text-secondary); font-size: 11px; }
+.preview-files { display: flex; flex-direction: column; gap: 4px; max-height: 150px; overflow-y: auto; }
+.preview-file { display: flex; align-items: center; justify-content: space-between; padding: 6px 8px; border-radius: 4px; background: transparent; font-size: 12px; cursor: pointer; }
+.preview-file.selected { background: var(--accent-soft); }
+.preview-file-name { flex: 1; margin-right: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; }
+.preview-file.selected .preview-file-name { font-weight: 700; }
+.preview-file-actions { display: flex; flex-shrink: 0; align-items: center; gap: 4px; }
+.preview-play, .preview-stop, .preview-remove { border: 0; border-radius: 3px; padding: 2px 6px; color: var(--text-primary); font-size: 11px; cursor: pointer; }
+.preview-play { background: var(--surface-2); }
+.preview-stop { background: var(--danger-soft); }
+.preview-remove { padding: 2px 4px; color: var(--text-secondary); background: transparent; }
+.preview-import { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; padding: 8px; border-radius: 4px; background: var(--surface-2); }
+.preview-import-button { width: 100%; padding: 6px 8px; border: 0; border-radius: 3px; color: var(--on-accent); background: var(--accent); font-size: 11px; font-weight: 700; cursor: pointer; }
+.preview-import-button:hover:not(:disabled) { background: var(--accent-hover); }
+.preview-import-button:disabled { opacity: .5; cursor: not-allowed; }

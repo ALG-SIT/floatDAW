@@ -27,6 +27,8 @@ input[type=range] { accent-color: var(--accent); }
 }
 .song-map-shell > .browser-pane { left: 16px; }
 .song-map-shell > .ai-pane { right: 16px; }
+/* The floating pane pads 14px; keep the tab header inside it so the close button focus ring is not clipped. */
+.song-map-shell > .ai-pane .context-header { margin-inline: -14px; padding-right: 10px; }
 .song-map-shell.browser-closed > .browser-pane, .song-map-shell.context-closed > .ai-pane { display: none; }
 .song-map-shell.browser-open > .browser-pane, .song-map-shell.context-open > .ai-pane { display: flex; flex-direction: column; }
 .workspace-toolbar { position: relative; display: flex; align-items: center; flex-wrap: wrap; flex: 0 0 auto; min-height: 68px; gap: 4px 18px; padding: 10px 0; border-bottom: 1px solid var(--line-soft); }

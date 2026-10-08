@@ -53,3 +53,56 @@
 .mcp-snippet { position: relative; margin-top: 4px; }
 .mcp-snippet pre { margin: 0; padding: 8px; background: var(--surface-0); color: var(--text-secondary); border-radius: 4px; overflow-x: auto; font-size: 11px; white-space: pre-wrap; word-break: break-all; }
 .mcp-snippet button { position: absolute; right: 6px; top: 6px; padding: 2px 6px; font-size: 10px; }
+
+/* Visual summary, gauges and charts (inline SVG, theme tokens only). */
+.analysis-panel, .analysis-results, .analysis-card { min-width: 0; max-width: 100%; }
+.analysis-run.prominent { background: var(--accent); color: var(--on-accent); border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.analysis-stale-dim .analysis-results { opacity: 0.6; }
+.analysis-verdict { font-size: 14px !important; font-weight: 600; }
+.analysis-chips { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.analysis-chip { display: grid; grid-template-columns: 22px 1fr; gap: 8px; align-items: start; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--line-soft); }
+.analysis-chip-glyph { width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; font-weight: 700; color: var(--surface-1); }
+.analysis-chip-body { display: grid; gap: 1px; font-size: 12px; min-width: 0; overflow-wrap: anywhere; }
+.analysis-chip-body strong { font-size: 12px; }
+.analysis-chip-body span { color: var(--text-secondary); }
+.chip-ok { background: var(--success-soft); border-color: var(--success); }
+.chip-ok .analysis-chip-glyph { background: var(--success); }
+.chip-warn, .chip-info { background: var(--warning-soft); border-color: var(--warning); }
+.chip-warn .analysis-chip-glyph, .chip-info .analysis-chip-glyph { background: var(--warning); }
+.chip-danger { background: var(--danger-soft); border-color: var(--danger); }
+.chip-danger .analysis-chip-glyph { background: var(--danger); }
+
+.analysis-gauge, .analysis-spectrum { display: block; width: 100%; height: auto; max-width: 100%; overflow: visible; }
+.analysis-gauge .g-label, .analysis-spectrum .g-label { font-size: 10px; fill: var(--text-secondary); }
+.analysis-gauge .g-target-label { fill: var(--text-primary); }
+.g-track { fill: var(--surface-3); }
+.g-zone { fill: var(--accent); opacity: 0.25; }
+.g-zone-ok { fill: var(--success); opacity: 0.55; }
+.g-zone-warn { fill: var(--warning); opacity: 0.55; }
+.g-zone-danger { fill: var(--danger); opacity: 0.55; }
+.g-tick, .g-grid { stroke: var(--line); stroke-width: 1; }
+.g-target { stroke: var(--text-primary); stroke-width: 1.5; stroke-dasharray: 2 2; }
+.g-ceiling { stroke: var(--danger); stroke-width: 2; }
+.g-marker, .g-fill { fill: var(--text-primary); }
+.g-marker-line { stroke: var(--text-primary); stroke-width: 2; }
+.g-marker.ok, .g-fill.ok { fill: var(--success); }
+.g-marker.warn, .g-fill.warn { fill: var(--warning); }
+.g-marker.danger, .g-fill.danger { fill: var(--danger); }
+.g-marker-line.ok { stroke: var(--success); }
+.g-marker-line.warn { stroke: var(--warning); }
+.g-marker-line.danger { stroke: var(--danger); }
+.g-reference { fill: var(--success); opacity: 0.14; }
+.g-bar { fill: var(--accent); }
+.g-bar.flagged { fill: var(--warning); stroke: var(--danger); stroke-width: 1.5; }
+.analysis-spectrum .g-value { font-size: 10px; fill: var(--text-primary); font-variant-numeric: tabular-nums; }
+.analysis-spectrum .g-value.flagged { fill: var(--danger); font-weight: 700; }
+.analysis-spectrum .g-band-label { fill: var(--text-primary); font-size: 11px; }
+.g-clip { fill: var(--danger); }
+
+.analysis-track-peaks li { display: grid; grid-template-columns: minmax(48px, 30%) 1fr 72px; gap: 8px; align-items: center; }
+.analysis-peak-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.analysis-peak-bar { display: block; height: 8px; background: var(--surface-3); border-radius: 4px; overflow: hidden; }
+.analysis-peak-bar .fill { display: block; height: 100%; background: var(--success); }
+.analysis-peak-bar .fill.warn { background: var(--warning); }
+.analysis-peak-bar .fill.danger { background: var(--danger); }
+.analysis-peak-value { text-align: right; }

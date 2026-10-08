@@ -207,6 +207,8 @@ describe("TrackSends", () => {
       const enableButton = container.querySelector(".send-enable-toggle") as HTMLButtonElement;
       expect(enableButton).toBeTruthy();
       expect(enableButton.textContent).toBe("On");
+      expect(enableButton.getAttribute("aria-label")).toBe("Enable send");
+      expect(enableButton.getAttribute("aria-pressed")).toBe("true");
 
       await act(async () => {
         enableButton.click();

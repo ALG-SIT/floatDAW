@@ -201,6 +201,7 @@ pub(crate) async fn run(
             content: session.clone(),
         });
         instruction.push_str(&format!("\n\nProduction session:\n{session}"));
+        instruction.push_str(PRODUCTION_BRIEF_INSTRUCTION);
     }
     if let Some(id) = skill_choice
         && id != root_id
@@ -1070,6 +1071,10 @@ pub(crate) async fn run(
     })
 }
 
+/// The Partner UI has no goal/constraint form: the user only writes natural
+/// language, so the agent owns turning the request into a structured brief.
+const PRODUCTION_BRIEF_INSTRUCTION: &str = "\n\nThe production session above was created with the user's raw request as its goal. The user never fills in goal, constraint, or plan forms. When the request is a production task, derive from the request and conversation a concise goal, explicit constraints (for example tempo, key, length, sections, style, tracks to keep, loudness target), and a short step plan, and save them with update_production_session (use the session revision above as expected_session_revision) before editing. Do not ask the user to restate them; ask only about information that is genuinely missing and blocks the work.";
+
 fn command_kind_summaries_from_catalog(catalog: &Value) -> Vec<Value> {
     let Some(tool) = catalog
         .as_array()
@@ -1515,6 +1520,12 @@ mod tests {
             "session changed due to invalid input",
         ));
         assert!(!is_session_revision_conflict(&unrelated_error));
+    }
+
+    #[test]
+    fn production_brief_instruction_mentions_session_update_tool_and_revision() {
+        assert!(PRODUCTION_BRIEF_INSTRUCTION.contains("update_production_session"));
+        assert!(PRODUCTION_BRIEF_INSTRUCTION.contains("expected_session_revision"));
     }
 
     struct ScriptedProvider {
