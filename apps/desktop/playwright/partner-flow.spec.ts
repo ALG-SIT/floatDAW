@@ -85,30 +85,13 @@ test("keeps the one-screen conversation and composer reachable through waiting, 
   await page.screenshot({ path: testInfo.outputPath("partner-long-reply.png") });
 });
 
-test("keeps proposals, production workflow, and composer reachable in one view without an AI provider", async ({ page }, testInfo) => {
+test("lists external proposals compactly with no production forms and keeps the composer reachable without an AI provider", async ({ page }, testInfo) => {
   await installTauriFixture(page);
   await page.addInitScript(() => {
     const original = window.__TAURI_INTERNALS__!.invoke;
-    const session = {
-      session_id: "session-fixture",
-      revision: 1,
-      goal: "Fixture production session",
-      constraints: ["Keep the verse restrained"],
-      plan: ["Check the verse balance"],
-      skill_versions: { production: "1.0.0" },
-      records: [],
-    };
-    const branch = {
-      branch_id: "branch-fixture",
-      revision: 1,
-      session_id: session.session_id,
-      base_revision: 0,
-      batch: { label: "Verse texture", commands: [] },
-      changes: [{ change_id: "change-fixture", label: "Add verse texture", depends_on: [], command_indices: [0], references: [], produces: [] }],
-    };
     const draft = {
       draft_id: "draft-fixture",
-      session_id: session.session_id,
+      session_id: "external-session",
       label: "Chorus balance proposal",
       base_revision: 0,
       destructive: false,
@@ -124,24 +107,11 @@ test("keeps proposals, production workflow, and composer reachable in one view w
       scope_summary: "Project",
       strength: 1,
     };
-    const longSkill = "# Production workflow\n\n" + "Use the project session and work branch to evaluate changes.\n\n".repeat(35);
     (window as unknown as { __PARTNER_TEST_CAPTURE__: Record<string, unknown> }).__PARTNER_TEST_CAPTURE__ = {};
     window.__TAURI_INTERNALS__!.invoke = async (command, args = {}) => {
       if (command === "list_drafts") return [draft];
       if (command === "get_app_settings") return { ...await original(command, args) as object, ai: { provider: null, model: null, cloud_consent: false, jev_enabled: false } };
-      if (command === "agent_call") {
-        const payload = args as { method: string };
-        switch (payload.method) {
-          case "list_production_sessions": return [session];
-          case "get_production_session": return session;
-          case "list_work_branches": return [branch];
-          case "get_work_branch": return branch;
-          case "list_production_skills": return [{ id: "production", name: "Production", description: "Shared production workflow", version: "1.0.0", child_skill_ids: [], content_hash: "fixture" }];
-          case "read_production_skill": return { summary: { id: "production", version: "1.0.0" }, content: longSkill };
-          case "get_project_overview": return { revision: 0, sample_rate: 48_000, length_samples: 96_000 };
-          default: throw new Error(`Unexpected agent_call: ${payload.method}`);
-        }
-      }
+      if (command === "agent_call") throw new Error(`Unexpected agent_call: ${(args as { method: string }).method}`);
       if (command === "edit_draft_plan") {
         (window as unknown as { __PARTNER_TEST_CAPTURE__: Record<string, unknown> }).__PARTNER_TEST_CAPTURE__.editDraftPlan = args;
         return null;
@@ -155,41 +125,22 @@ test("keeps proposals, production workflow, and composer reachable in one view w
 
   const pane = page.locator(".partner-panel");
   const composer = pane.locator(".ai-chat-composer");
-  await expect(pane.locator(".partner-view-tabs")).toHaveCount(0);
   await expect(composer).toBeVisible();
   await expect(pane.locator(".ai-not-configured p")).toHaveText("AI Partner is not configured.");
   await expect(composer.getByRole("button", { name: "Send" })).toBeDisabled();
+  // The conversation is the only surface: no production/skills sections or goal/constraint forms.
+  await expect(pane.getByTestId("partner-production-details")).toHaveCount(0);
+  await expect(pane.getByTestId("partner-proposals-details")).toHaveCount(0);
+  await expect(pane.getByText("Production skills")).toHaveCount(0);
+  await expect(pane.locator(".partner-content-scroll textarea")).toHaveCount(0);
 
-  const production = page.getByTestId("partner-production-details");
-  const proposals = page.getByTestId("partner-proposals-details");
-  await expect(production).not.toHaveAttribute("open", "");
-  await expect(proposals).not.toHaveAttribute("open", "");
-  await expect(production.locator("[data-testid=production-panel]")).toBeHidden();
-  await expect(proposals.locator(".proposal-card")).toBeHidden();
-
-  await expect(composer).toBeInViewport();
-  await production.locator(":scope > summary").click();
-  await expect(production.getByRole("heading", { name: "Production session" })).toBeVisible();
-  await expect(production.locator(".production-panel p strong")).toHaveText("Fixture production session");
-  await expect(production.locator(".production-skill-details > summary")).toContainText("Production skills");
-  const skillDetails = production.locator(".production-skill-details");
-  await expect(skillDetails.locator(".production-skill-document")).toBeHidden();
-  await skillDetails.locator(":scope > summary").click();
-  await expect(skillDetails.locator(".production-skill-document")).toBeVisible();
-  await expect(production.getByText("Add verse texture")).toBeVisible();
-  await page.screenshot({ path: testInfo.outputPath("partner-production-expanded.png") });
-  const scroll = pane.locator(".partner-content-scroll");
-  await scroll.evaluate(node => { node.scrollTop = node.scrollHeight; });
-  await expect(composer).toBeInViewport();
-  await skillDetails.locator(":scope > summary").click();
-  await expect(skillDetails.locator(".production-skill-document")).toBeHidden();
-  await production.locator(":scope > summary").click();
-  await expect(production.locator("[data-testid=production-panel]")).toBeHidden();
-
-  await proposals.locator(":scope > summary").click();
-  const card = proposals.locator('[data-proposal-id="draft-fixture"]');
+  const card = pane.locator('.partner-orphan-drafts [data-proposal-id="draft-fixture"]');
   await expect(card).toBeVisible();
+  await expect(card).not.toContainText("external");
   const plan = card.locator(".ai-plan-editor");
+  await expect(plan).toBeHidden();
+  await expect(card.getByRole("button", { name: "Adopt" })).toBeVisible();
+  await card.locator(".proposal-more > summary").click();
   const choices = plan.getByRole("checkbox");
   await expect(choices).toHaveCount(2);
   await choices.nth(0).uncheck();
@@ -197,21 +148,27 @@ test("keeps proposals, production workflow, and composer reachable in one view w
   await plan.getByRole("button", { name: "Update and revalidate plan" }).click();
   await expect.poll(() => page.evaluate(() => (window as unknown as { __PARTNER_TEST_CAPTURE__: { editDraftPlan?: { enabledCommandIndices?: number[] } } }).__PARTNER_TEST_CAPTURE__.editDraftPlan?.enabledCommandIndices)).toEqual([1]);
 
+  const scroll = pane.locator(".partner-content-scroll");
   await scroll.evaluate(node => { node.scrollTop = node.scrollHeight; });
   await expect(composer).toBeInViewport();
-  await expect(composer).toBeInViewport();
+  const [composerBox, paneBox] = await Promise.all([composer.boundingBox(), pane.boundingBox()]);
+  expect(composerBox!.y + composerBox!.height).toBeLessThanOrEqual(paneBox!.y + paneBox!.height);
   await page.screenshot({ path: testInfo.outputPath("partner-proposal-expanded.png") });
 });
 
-test("AI session artifacts focus only new sessions and preserve a manual selection across other runs", async ({ page }) => {
+test("each Partner turn shows the brief it derived and its alternatives inline, adoptable from the chat", async ({ page }, testInfo) => {
   await installTauriFixture(page);
   await page.addInitScript(() => {
     const original = window.__TAURI_INTERNALS__!.invoke;
-    const sessions = [
-      { session_id: "session-a", revision: 1, goal: "Session A", constraints: [], plan: [], skill_versions: {}, records: [] },
-      { session_id: "session-b", revision: 1, goal: "Session B", constraints: [], plan: [], skill_versions: {}, records: [] },
-      { session_id: "session-c", revision: 1, goal: "Session C", constraints: [], plan: [], skill_versions: {}, records: [] },
-    ];
+    const session = { session_id: "session-a", revision: 2, goal: "Write a chorus", constraints: ["130 BPM", "Keep the drums"], plan: ["Write chords", "Balance the mix"], skill_versions: {}, records: [] };
+    const branch = {
+      branch_id: "branch-a", revision: 1, session_id: "session-a", base_revision: 0,
+      batch: { label: "Chorus ideas", commands: [] },
+      changes: [
+        { change_id: "pad", label: "Add pad track", depends_on: [], command_indices: [0], references: [], produces: [] },
+        { change_id: "chords", label: "Write pad chords", depends_on: ["pad"], command_indices: [1], references: [], produces: [] },
+      ],
+    };
     const result = (text: string, sessionId?: string) => ({
       response: { text, proposed_batch: null },
       route: { mode: "answer_only", project_summary: false, selection_detail: false, timeline_structure: false, plugin_catalog: false, action_catalog: false, command_schema: false, source: "fallback", reason: "Fixture route", confidence: null },
@@ -219,35 +176,23 @@ test("AI session artifacts focus only new sessions and preserve a manual selecti
       validation_errors: [],
       plan_artifacts: sessionId ? [{ stage: "production_session", status: "completed", content: { session_id: sessionId } }] : [],
     });
-    let cancelPending: (() => void) | null = null;
+    const capture = (window as unknown as { __PARTNER_TEST_CAPTURE__: Record<string, unknown> }).__PARTNER_TEST_CAPTURE__ = {};
     window.__TAURI_INTERNALS__!.invoke = async (command, args = {}) => {
       if (command === "get_app_settings") return { ...await original(command, args) as object, ai: { provider: "ollama", model: "fixture", cloud_consent: false, jev_enabled: false } };
       if (command === "chat_ai") {
         const messages = (args as { messages: Array<{ role: string; content: string }> }).messages;
         const prompt = messages.at(-1)?.content ?? "";
-        if (prompt === "Generate session A") return result("Session A created.", "session-a");
-        if (prompt === "Unrelated question") return result("No production session needed.");
-        if (prompt === "Fail without a new session") throw new Error("timeout");
-        if (prompt === "Cancel without a new session") return new Promise((_resolve, reject) => {
-          cancelPending = () => reject(new Error("cancelled"));
-        });
-        if (prompt === "Generate session C") return result("Session C created.", "session-c");
+        if (prompt === "Write a chorus at 130 BPM and keep the drums") return result("Here are two chorus ideas.", "session-a");
+        if (prompt === "What key is this?") return result("It is in A minor.");
         throw new Error(`Unexpected prompt: ${prompt}`);
       }
-      if (command === "cancel_ai_request") {
-        cancelPending?.();
-        cancelPending = null;
-        return null;
-      }
       if (command === "agent_call") {
-        const payload = args as { method: string; params?: { session_id?: string } };
+        const payload = args as { method: string; params?: Record<string, unknown> };
         switch (payload.method) {
-          case "list_production_sessions": return sessions;
-          case "get_production_session": return sessions.find((item) => item.session_id === payload.params?.session_id) ?? sessions[0];
-          case "list_work_branches": return [];
-          case "list_production_skills": return [{ id: "production", name: "Production", description: "Shared production workflow", version: "1.0.0", child_skill_ids: [], content_hash: "fixture" }];
-          case "get_project_overview": return { revision: 0, sample_rate: 48_000, length_samples: 96_000 };
-          case "read_production_skill": return { summary: { id: "production", version: "1.0.0" }, content: "Fixture workflow." };
+          case "get_production_session": return session;
+          case "list_work_branches": return [branch];
+          case "get_work_branch": return branch;
+          case "merge_work_branch": capture.merge = payload.params; return {};
           default: throw new Error(`Unexpected agent_call: ${payload.method}`);
         }
       }
@@ -258,40 +203,41 @@ test("AI session artifacts focus only new sessions and preserve a manual selecti
   await page.goto("/");
   await page.getByRole("button", { name: /^Empty project/ }).click();
   await page.getByRole("button", { name: "AI Partner", exact: true }).click();
-  const production = page.getByTestId("partner-production-details");
-  await production.locator(":scope > summary").click();
-  const sessionSelect = production.getByRole("combobox", { name: "Production session" });
-  const composer = page.locator(".ai-chat-composer");
-  const prompt = composer.locator("textarea");
-  const ask = async (question: string) => {
-    await prompt.fill(question);
-    await prompt.press("Enter");
-  };
+  const pane = page.locator(".partner-panel");
+  const prompt = pane.locator(".ai-chat-composer textarea");
 
-  await ask("Generate session A");
-  await expect(page.locator(".role-model").last()).toContainText("Session A created.");
-  await expect(sessionSelect).toHaveValue("session-a");
+  // Empty state offers example requests that fill the single chat box.
+  const suggestion = pane.locator(".partner-suggestion").first();
+  await expect(suggestion).toBeVisible();
+  await suggestion.click();
+  await expect(prompt).toHaveValue(/chorus/i);
 
-  await sessionSelect.selectOption("session-b");
+  await prompt.fill("Write a chorus at 130 BPM and keep the drums");
+  await prompt.press("Enter");
+  const reply = pane.locator(".role-model").last();
+  await expect(reply).toContainText("Here are two chorus ideas.");
+  const work = reply.getByTestId("partner-work");
+  await expect(work).toBeVisible();
+  await work.locator(".partner-work-brief > summary").click();
+  await expect(work).toContainText("130 BPM");
+  await expect(work).toContainText("Write chords");
+  await expect(reply.locator(".ai-route-details, .ai-plan-artifacts")).toHaveCount(0);
+
+  const boxes = work.getByRole("checkbox");
+  await expect(boxes).toHaveCount(2);
+  await expect(work.getByRole("button", { name: "Apply 2 changes" })).toBeEnabled();
+  await page.screenshot({ path: testInfo.outputPath("partner-turn-work.png") });
+
   await page.locator(".context-tabs").getByRole("tab", { name: "History", exact: true }).click();
   await page.locator(".context-tabs").getByRole("tab", { name: "Partner", exact: true }).click();
-  await expect(sessionSelect).toHaveValue("session-b");
+  await expect(pane.locator(".role-model").last().getByTestId("partner-work")).toBeVisible();
 
-  await ask("Unrelated question");
-  await expect(page.locator(".role-model").last()).toContainText("No production session needed.");
-  await expect(sessionSelect).toHaveValue("session-b");
+  await pane.locator(".role-model").last().getByRole("button", { name: "Apply 2 changes" }).click();
+  await expect(pane.locator(".role-model").last()).toContainText("Applied to the project");
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __PARTNER_TEST_CAPTURE__: { merge?: { change_ids?: string[] } } }).__PARTNER_TEST_CAPTURE__.merge?.change_ids)).toEqual(["pad", "chords"]);
 
-  await ask("Fail without a new session");
-  await expect(page.locator(".chat-messages-list [role=alert]")).toBeVisible();
-  await expect(sessionSelect).toHaveValue("session-b");
-
-  await ask("Cancel without a new session");
-  await expect(page.locator(".ai-magic-wait")).toBeVisible();
-  await page.locator(".ai-wait-cancel").click();
-  await expect(page.locator(".ai-magic-wait")).toHaveCount(0);
-  await expect(sessionSelect).toHaveValue("session-b");
-
-  await ask("Generate session C");
-  await expect(page.locator(".role-model").last()).toContainText("Session C created.");
-  await expect(sessionSelect).toHaveValue("session-c");
+  await prompt.fill("What key is this?");
+  await prompt.press("Enter");
+  await expect(pane.locator(".role-model").last()).toContainText("It is in A minor.");
+  await expect(pane.locator(".role-model").last().getByTestId("partner-work")).toHaveCount(0);
 });

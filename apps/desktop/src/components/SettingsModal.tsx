@@ -21,6 +21,8 @@ type CredentialSource = "missing" | "session" | "keychain" | "development_env";
 
 export type SettingsTab = "general" | "audio" | "plugins" | "ai" | "integrations";
 
+type AiProviderId = "ollama" | "lm_studio" | "gemini";
+
 export interface SettingsModalProps {
   settings: AppSettings;
   outputDevices: OutputDeviceView[];
@@ -84,6 +86,8 @@ export default function SettingsModal({
     jev_model: "jev-latest",
     jev_cloud_consent: false,
   };
+  // Per-provider endpoint/model kept for the lifetime of this modal session, so switching providers and back is lossless.
+  const providerMemoryRef = useRef<Partial<Record<AiProviderId, { endpoint: string; model: string }>>>({});
   const [secret, setSecret] = useState("");
   const [sessionOnly, setSessionOnly] = useState(false);
   const [secretSource, setSecretSource] = useState<CredentialSource>("missing");
@@ -512,11 +516,19 @@ export default function SettingsModal({
                 value={ai.provider ?? ""}
                 onChange={(e) => {
                   const val = e.target.value === "" ? null : (e.target.value as any);
+                  const memory = providerMemoryRef.current;
+                  // Remember the endpoint/model of the provider being left so switching back restores them.
+                  if (ai.provider) {
+                    memory[ai.provider] = { endpoint: ai.endpoint ?? "", model: ai.model ?? "" };
+                  }
+                  const remembered = val ? memory[val as AiProviderId] : undefined;
                   onChangeAi({
                     ...ai,
                     provider: val,
-                    endpoint: val === "gemini" ? "" : (val === "ollama" ? "http://127.0.0.1:11434" : (val === "lm_studio" ? "http://127.0.0.1:1234" : "")),
-                    model: "",
+                    endpoint: remembered
+                      ? remembered.endpoint
+                      : (val === "gemini" ? "" : (val === "ollama" ? "http://127.0.0.1:11434" : (val === "lm_studio" ? "http://127.0.0.1:1234" : ""))),
+                    model: remembered ? remembered.model : "",
                   });
                 }}
               >

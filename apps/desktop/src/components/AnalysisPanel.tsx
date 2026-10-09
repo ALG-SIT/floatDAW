@@ -1,11 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { useEffect } from "react";
 import { useI18n } from "../i18n";
 import type { MessageKey } from "../locales/en";
 import { useMeteringStore } from "../meteringStore";
+import {
+  accumulateTrackPeaks,
+  resetTrackPeaks,
+  runAnalysis,
+  setAnalysisScope,
+  useAnalysisStore,
+  type AnalysisScope,
+} from "../analysisStore";
 import type { ProjectAnalysisResult } from "../types";
 import {
-  BAND_FLOOR_DB,
   LOUDNESS_TARGETS,
   TRUE_PEAK_CEILING_DBTP,
   balanceFindings,
@@ -18,6 +24,7 @@ import {
   stereoVerdict,
   targetVerdict,
   truePeakVerdict,
+  type BalanceFinding,
   type Severity,
 } from "../analysisModel";
 
@@ -35,8 +42,7 @@ export interface AnalysisPanelProps {
   tracks: AnalysisPanelTrack[];
 }
 
-type Scope = "project" | "loop";
-type Status = "idle" | "loading" | "done" | "error";
+type Scope = AnalysisScope;
 
 const BAND_KEYS = [
   ["low_db", "analysis.bandLow"],
@@ -46,44 +52,61 @@ const BAND_KEYS = [
   ["high_db", "analysis.bandHigh"],
 ] as const satisfies readonly (readonly [string, MessageKey])[];
 
+const BAND_SHORT: Record<(typeof BAND_KEYS)[number][0], MessageKey> = {
+  low_db: "analysis.bandShortLow",
+  low_mid_db: "analysis.bandShortLowMid",
+  mid_db: "analysis.bandShortMid",
+  high_mid_db: "analysis.bandShortHighMid",
+  high_db: "analysis.bandShortHigh",
+};
+
+const FINDING_BAND: Record<BalanceFinding, (typeof BAND_KEYS)[number][0]> = {
+  bassHeavy: "low_db",
+  thinLow: "low_db",
+  bright: "high_mid_db",
+  dull: "high_db",
+};
+
 const MAX_CLIP_ROWS = 5;
+/** Shared SVG coordinate width; every graphic scales to the card width. */
+const W = 400;
+const PAD = 12;
+const LUFS_MIN = -30;
+const LUFS_MAX = -5;
+const TP_MIN = -12;
+const TP_MAX = 3;
+const BAND_CHART_FLOOR_DB = -60;
+const PEAK_BAR_FLOOR_DB = -60;
+
+function clamp(v: number, lo: number, hi: number) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+/** Maps a value in [min, max] to an x coordinate inside the padded SVG width. */
+function sx(v: number, min: number, max: number) {
+  return PAD + ((clamp(v, min, max) - min) / (max - min)) * (W - PAD * 2);
+}
+
+function sevOfPeak(v: "danger" | "warn" | "ok"): Severity {
+  return v;
+}
 
 /** Context-panel "Analysis" tab: offline mix analysis with delivery-target guidance and live track peaks. */
 export function AnalysisPanel({ revision, loop, tracks }: AnalysisPanelProps) {
   const { t } = useI18n();
+  const { scope, status, result, error } = useAnalysisStore();
   const loopUsable = Boolean(loop && loop.enabled && loop.end > loop.start);
-  const [scope, setScope] = useState<Scope>("project");
-  const [status, setStatus] = useState<Status>("idle");
-  const [result, setResult] = useState<ProjectAnalysisResult | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const requestId = useRef(0);
 
   const effectiveScope: Scope = scope === "loop" && loopUsable ? "loop" : "project";
 
-  const analyze = useCallback(async () => {
-    const id = ++requestId.current;
-    setStatus("loading");
-    setError(null);
+  const analyze = () => {
     const range = effectiveScope === "loop" && loop
       ? { start_sample: loop.start, end_sample: loop.end }
       : null;
-    try {
-      const next = await invoke<ProjectAnalysisResult>("analyze_project", { range });
-      if (id !== requestId.current) return;
-      setResult(next);
-      setStatus("done");
-    } catch (err) {
-      if (id !== requestId.current) return;
-      setError(String(err));
-      setStatus("error");
-    }
-  }, [effectiveScope, loop]);
+    void runAnalysis(range);
+  };
 
-  useEffect(() => () => {
-    requestId.current += 1;
-  }, []);
-
-  const stale = status === "done" && result !== null && result.revision !== revision;
+  const stale = result !== null && status !== "loading" && result.revision !== revision;
 
   return (
     <section
@@ -98,7 +121,7 @@ export function AnalysisPanel({ revision, loop, tracks }: AnalysisPanelProps) {
             type="button"
             className={effectiveScope === "project" ? "active" : ""}
             aria-pressed={effectiveScope === "project"}
-            onClick={() => setScope("project")}
+            onClick={() => setAnalysisScope("project")}
           >
             {t("analysis.scopeProject")}
           </button>
@@ -108,16 +131,16 @@ export function AnalysisPanel({ revision, loop, tracks }: AnalysisPanelProps) {
             aria-pressed={effectiveScope === "loop"}
             disabled={!loopUsable}
             title={loopUsable ? undefined : t("analysis.scopeLoopDisabled")}
-            onClick={() => setScope("loop")}
+            onClick={() => setAnalysisScope("loop")}
           >
             {t("analysis.scopeLoop")}
           </button>
         </div>
         <button
           type="button"
-          className="analysis-run"
+          className={`analysis-run${stale ? " prominent" : ""}`}
           disabled={status === "loading"}
-          onClick={() => void analyze()}
+          onClick={analyze}
         >
           {status === "loading"
             ? t("analysis.analyzing")
@@ -139,18 +162,31 @@ export function AnalysisPanel({ revision, loop, tracks }: AnalysisPanelProps) {
         </div>
       )}
       {stale && (
-        <div className="analysis-banner warn" role="status">
+        <div className="analysis-banner warn analysis-stale" role="status">
           {t("analysis.stale")}
         </div>
       )}
       {status === "idle" && !result && <p className="analysis-empty">{t("analysis.empty")}</p>}
 
-      {result && <AnalysisResults result={result} />}
+      {result && (
+        <div className={stale ? "analysis-stale-dim" : undefined}>
+          <AnalysisResults result={result} />
+        </div>
+      )}
 
       <TrackPeaks tracks={tracks} />
     </section>
   );
 }
+
+interface SummaryChip {
+  id: "loudness" | "peak" | "balance" | "stereo" | "clipping";
+  label: MessageKey;
+  severity: Severity;
+  message: string;
+}
+
+const CHIP_GLYPH: Record<Severity, string> = { ok: "✓", info: "i", warn: "!", danger: "✕" };
 
 function AnalysisResults({ result }: { result: ProjectAnalysisResult }) {
   const { t } = useI18n();
@@ -179,6 +215,50 @@ function AnalysisResults({ result }: { result: ProjectAnalysisResult }) {
   const plr = plrDb(integrated, loudness.true_peak_dbtp);
   const dynamics = dynamicsVerdict(plr);
   const findings = spectrum ? balanceFindings(spectrum.bands) : [];
+  const flaggedBands = new Set(findings.map((f) => FINDING_BAND[f]));
+  const stereoKind = stereo ? stereoVerdict(stereo.correlation) : null;
+  const stereoSeverity: Severity = stereoKind === "healthy" ? "ok" : stereoKind === "phase" ? "danger" : "warn";
+
+  const streaming = targetVerdict(integrated, LOUDNESS_TARGETS[0].lufs);
+  const chips: SummaryChip[] = [
+    {
+      id: "loudness",
+      label: "analysis.chip.loudness",
+      severity: streaming.kind === "on" ? "ok" : "warn",
+      message: t(`analysis.sum.loudness.${streaming.kind}` as MessageKey, { db: streaming.db.toFixed(1) }),
+    },
+    {
+      id: "peak",
+      label: "analysis.chip.peak",
+      severity: sevOfPeak(peakVerdict),
+      message: t(`analysis.sum.peak.${peakVerdict}` as MessageKey),
+    },
+  ];
+  if (spectrum) {
+    chips.push({
+      id: "balance",
+      label: "analysis.chip.balance",
+      severity: findings.length === 0 ? "ok" : "warn",
+      message: t(`analysis.sum.balance.${findings[0] ?? "ok"}` as MessageKey),
+    });
+  }
+  if (stereo && stereoKind) {
+    chips.push({
+      id: "stereo",
+      label: "analysis.chip.stereo",
+      severity: stereoSeverity,
+      message: t(`analysis.sum.stereo.${stereoKind}` as MessageKey),
+    });
+  }
+  chips.push({
+    id: "clipping",
+    label: "analysis.chip.clipping",
+    severity: clipping.length === 0 ? "ok" : "danger",
+    message: clipping.length === 0
+      ? t("analysis.sum.clipping.none")
+      : t("analysis.sum.clipping.found", { count: clipping.length }),
+  });
+  const problems = chips.filter((chip) => chip.severity !== "ok").length;
 
   return (
     <div className="analysis-results">
@@ -191,14 +271,34 @@ function AnalysisResults({ result }: { result: ProjectAnalysisResult }) {
         <div className="analysis-banner warn">{t("analysis.degraded")}</div>
       )}
 
+      <div className="analysis-card analysis-summary">
+        <h3>{t("analysis.summary")}</h3>
+        <p className={`analysis-verdict sev-${problems === 0 ? "ok" : "warn"}`}>
+          {problems === 0 ? t("analysis.summary.allGood") : t("analysis.summary.issues", { count: problems })}
+        </p>
+        <ul className="analysis-chips">
+          {chips.map((chip) => (
+            <li key={chip.id} className={`analysis-chip chip-${chip.severity}`} data-chip={chip.id} data-severity={chip.severity}>
+              <span className="analysis-chip-glyph" aria-hidden="true">{CHIP_GLYPH[chip.severity]}</span>
+              <span className="analysis-chip-body">
+                <strong>{t(chip.label)}</strong>
+                <span>{chip.message}</span>
+              </span>
+            </li>
+          ))}
+        </ul>
+      </div>
+
       <div className="analysis-card">
         <h3>{t("analysis.loudness")}</h3>
+        <LufsGauge integrated={integrated} />
+        <TruePeakBar dbtp={loudness.true_peak_dbtp} verdict={peakVerdict} />
         <dl className="analysis-stats">
           <div><dt>{t("analysis.integrated")}</dt><dd>{formatDb(integrated)}<small>LUFS</small></dd></div>
           <div><dt>{t("analysis.shortTermMax")}</dt><dd>{formatDb(loudness.max_short_term_lufs)}<small>LUFS</small></dd></div>
           <div>
             <dt>{t("analysis.truePeak")}</dt>
-            <dd className={`sev-${peakVerdict === "ok" ? "ok" : peakVerdict}`}>{formatDb(loudness.true_peak_dbtp)}<small>dBTP</small></dd>
+            <dd className={`sev-${peakVerdict}`}>{formatDb(loudness.true_peak_dbtp)}<small>dBTP</small></dd>
           </div>
           <div><dt>{t("analysis.plr")}</dt><dd>{formatDb(plr)}<small>dB</small></dd></div>
           {spectrum && (
@@ -233,28 +333,7 @@ function AnalysisResults({ result }: { result: ProjectAnalysisResult }) {
       {spectrum && (
         <div className="analysis-card">
           <h3>{t("analysis.spectrum")}</h3>
-          <ul className="analysis-bands">
-            {BAND_KEYS.map(([key, label]) => {
-              const value = spectrum.bands[key];
-              const pct = Math.max(0, Math.min(100, ((value - BAND_FLOOR_DB) / -BAND_FLOOR_DB) * 100));
-              return (
-                <li key={key}>
-                  <span>{t(label)}</span>
-                  <div
-                    className="analysis-band-bar"
-                    role="meter"
-                    aria-label={t(label)}
-                    aria-valuemin={BAND_FLOOR_DB}
-                    aria-valuemax={0}
-                    aria-valuenow={Number.isFinite(value) ? Math.round(value) : BAND_FLOOR_DB}
-                  >
-                    <div style={{ width: `${pct}%` }} />
-                  </div>
-                  <span className="analysis-band-value">{formatDb(value)}</span>
-                </li>
-              );
-            })}
-          </ul>
+          <SpectrumChart bands={spectrum.bands} flagged={flaggedBands} />
           <p className="analysis-meta">{t("analysis.centroid", { hz: Math.round(spectrum.centroid_hz) })}</p>
           <ul className="analysis-notes">
             {findings.length === 0 && <li className="sev-ok">{t("analysis.balance.ok")}</li>}
@@ -265,23 +344,28 @@ function AnalysisResults({ result }: { result: ProjectAnalysisResult }) {
         </div>
       )}
 
-      {stereo && (
+      {stereo && stereoKind && (
         <div className="analysis-card">
           <h3>{t("analysis.stereo")}</h3>
+          <CorrelationMeter correlation={stereo.correlation} severity={stereoSeverity} />
           <dl className="analysis-stats">
             <div><dt>{t("analysis.correlation")}</dt><dd>{stereo.correlation.toFixed(2)}</dd></div>
             <div><dt>{t("analysis.width")}</dt><dd>{stereo.width_db === null ? "—" : formatDb(stereo.width_db)}<small>dB</small></dd></div>
           </dl>
           <ul className="analysis-notes">
-            <li className={`sev-${stereoVerdict(stereo.correlation) === "healthy" ? "ok" : stereoVerdict(stereo.correlation) === "phase" ? "danger" : "warn"}`}>
-              {t(`analysis.stereo.${stereoVerdict(stereo.correlation)}` as MessageKey)}
-            </li>
+            <li className={`sev-${stereoSeverity}`}>{t(`analysis.stereo.${stereoKind}` as MessageKey)}</li>
           </ul>
         </div>
       )}
 
       <div className="analysis-card">
         <h3>{t("analysis.clipping")}</h3>
+        <ClipTimeline
+          clips={clipping}
+          totalFrames={analysis.frames || result.range.end_sample - result.range.start_sample}
+          startSeconds={startSeconds}
+          lengthSeconds={lengthSeconds}
+        />
         {clipping.length === 0 ? (
           <p className="sev-ok">{t("analysis.clipping.none")}</p>
         ) : (
@@ -301,24 +385,233 @@ function AnalysisResults({ result }: { result: ProjectAnalysisResult }) {
   );
 }
 
-/** Live per-track peak hold fed by the metering store; resets on demand. */
+function LufsGauge({ integrated }: { integrated: number }) {
+  const { t } = useI18n();
+  const x = sx(integrated, LUFS_MIN, LUFS_MAX);
+  const ticks = [-30, -25, -20, -15, -10, -5];
+  const nearest = LOUDNESS_TARGETS.reduce((a, b) =>
+    Math.abs(a.lufs - integrated) <= Math.abs(b.lufs - integrated) ? a : b);
+  const onTarget = targetVerdict(integrated, nearest.lufs).kind === "on";
+  return (
+    <svg
+      className="analysis-gauge"
+      viewBox={`0 0 ${W} 74`}
+      role="meter"
+      aria-label={t("analysis.gauge.lufs")}
+      aria-valuemin={LUFS_MIN}
+      aria-valuemax={LUFS_MAX}
+      aria-valuenow={Math.round(clamp(integrated, LUFS_MIN, LUFS_MAX) * 10) / 10}
+      aria-valuetext={`${formatDb(integrated)} LUFS`}
+    >
+      <rect x={PAD} y={30} width={W - PAD * 2} height={10} rx={5} className="g-track" />
+      {LOUDNESS_TARGETS.map((target) => (
+        <rect
+          key={`band-${target.id}`}
+          x={sx(target.lufs - 1, LUFS_MIN, LUFS_MAX)}
+          y={30}
+          width={sx(target.lufs + 1, LUFS_MIN, LUFS_MAX) - sx(target.lufs - 1, LUFS_MIN, LUFS_MAX)}
+          height={10}
+          className="g-zone"
+        />
+      ))}
+      {ticks.map((tick) => (
+        <g key={tick}>
+          <line x1={sx(tick, LUFS_MIN, LUFS_MAX)} x2={sx(tick, LUFS_MIN, LUFS_MAX)} y1={40} y2={45} className="g-tick" />
+          <text x={sx(tick, LUFS_MIN, LUFS_MAX)} y={56} textAnchor="middle" className="g-label">{tick}</text>
+        </g>
+      ))}
+      {LOUDNESS_TARGETS.map((target, i) => (
+        <g key={target.id} data-target-tick={target.id}>
+          <line x1={sx(target.lufs, LUFS_MIN, LUFS_MAX)} x2={sx(target.lufs, LUFS_MIN, LUFS_MAX)} y1={i % 2 === 0 ? 16 : 22} y2={40} className="g-target" />
+          <text x={sx(target.lufs, LUFS_MIN, LUFS_MAX)} y={i % 2 === 0 ? 12 : 69} textAnchor="middle" className="g-label g-target-label">
+            {t(`analysis.targetShort.${target.id}` as MessageKey)}
+          </text>
+        </g>
+      ))}
+      <path d={`M ${x - 6} 20 L ${x + 6} 20 L ${x} 32 Z`} className={`g-marker ${onTarget ? "ok" : "warn"}`} />
+      <line x1={x} x2={x} y1={30} y2={40} className={`g-marker-line ${onTarget ? "ok" : "warn"}`} />
+    </svg>
+  );
+}
+
+function TruePeakBar({ dbtp, verdict }: { dbtp: number; verdict: "danger" | "warn" | "ok" }) {
+  const { t } = useI18n();
+  const x = sx(dbtp, TP_MIN, TP_MAX);
+  return (
+    <svg
+      className="analysis-gauge analysis-peakbar"
+      viewBox={`0 0 ${W} 46`}
+      role="meter"
+      aria-label={t("analysis.gauge.truePeak")}
+      aria-valuemin={TP_MIN}
+      aria-valuemax={TP_MAX}
+      aria-valuenow={Math.round(clamp(dbtp, TP_MIN, TP_MAX) * 10) / 10}
+      aria-valuetext={`${formatDb(dbtp)} dBTP`}
+    >
+      <rect x={PAD} y={8} width={W - PAD * 2} height={10} rx={5} className="g-track" />
+      <rect x={sx(TRUE_PEAK_CEILING_DBTP, TP_MIN, TP_MAX)} y={8} width={sx(0, TP_MIN, TP_MAX) - sx(TRUE_PEAK_CEILING_DBTP, TP_MIN, TP_MAX)} height={10} className="g-zone-warn" />
+      <rect x={sx(0, TP_MIN, TP_MAX)} y={8} width={W - PAD - sx(0, TP_MIN, TP_MAX)} height={10} className="g-zone-danger" />
+      <rect x={PAD} y={8} width={Math.max(0, x - PAD)} height={10} rx={5} className={`g-fill ${verdict}`} />
+      <line x1={sx(TRUE_PEAK_CEILING_DBTP, TP_MIN, TP_MAX)} x2={sx(TRUE_PEAK_CEILING_DBTP, TP_MIN, TP_MAX)} y1={4} y2={22} className="g-target" />
+      <line x1={sx(0, TP_MIN, TP_MAX)} x2={sx(0, TP_MIN, TP_MAX)} y1={4} y2={22} className="g-ceiling" />
+      <text x={sx(TRUE_PEAK_CEILING_DBTP, TP_MIN, TP_MAX)} y={36} textAnchor="middle" className="g-label">{TRUE_PEAK_CEILING_DBTP}</text>
+      <text x={sx(0, TP_MIN, TP_MAX)} y={36} textAnchor="middle" className="g-label">0</text>
+      <text x={PAD} y={36} className="g-label">{TP_MIN} dBTP</text>
+    </svg>
+  );
+}
+
+function SpectrumChart({
+  bands,
+  flagged,
+}: {
+  bands: Record<(typeof BAND_KEYS)[number][0], number> & Record<string, number>;
+  flagged: Set<string>;
+}) {
+  const { t } = useI18n();
+  const chartH = 90;
+  const top = 16;
+  const slot = (W - PAD * 2) / BAND_KEYS.length;
+  const barW = slot * 0.56;
+  const midValue = bands.mid_db;
+  const yOf = (db: number) =>
+    top + chartH - ((clamp(db, BAND_CHART_FLOOR_DB, 0) - BAND_CHART_FLOOR_DB) / -BAND_CHART_FLOOR_DB) * chartH;
+  return (
+    <svg
+      className="analysis-spectrum"
+      viewBox={`0 0 ${W} ${top + chartH + 34}`}
+      role="group"
+      aria-label={t("analysis.spectrum")}
+    >
+      {[0, -20, -40, -60].map((db) => (
+        <g key={db}>
+          <line x1={PAD} x2={W - PAD} y1={yOf(db)} y2={yOf(db)} className="g-grid" />
+          <text x={W - PAD} y={yOf(db) - 2} textAnchor="end" className="g-label">{db}</text>
+        </g>
+      ))}
+      {Number.isFinite(midValue) && (
+        <rect
+          x={PAD}
+          y={yOf(midValue + 6)}
+          width={W - PAD * 2}
+          height={Math.max(0, yOf(midValue - 12) - yOf(midValue + 6))}
+          className="g-reference"
+        />
+      )}
+      {BAND_KEYS.map(([key, label], i) => {
+        const value = bands[key];
+        const cx = PAD + slot * i + slot / 2;
+        const y = yOf(Number.isFinite(value) ? value : BAND_CHART_FLOOR_DB);
+        const isFlagged = flagged.has(key);
+        return (
+          <g
+            key={key}
+            role="meter"
+            aria-label={t(label)}
+            aria-valuemin={BAND_CHART_FLOOR_DB}
+            aria-valuemax={0}
+            aria-valuenow={Number.isFinite(value) ? Math.round(value) : BAND_CHART_FLOOR_DB}
+            aria-valuetext={`${formatDb(value)} dB${isFlagged ? ` (${t("analysis.chart.flagged")})` : ""}`}
+            data-flagged={isFlagged ? "true" : undefined}
+          >
+            <rect x={cx - barW / 2} y={y} width={barW} height={Math.max(1, top + chartH - y)} rx={3} className={`g-bar${isFlagged ? " flagged" : ""}`} />
+            <text x={cx} y={Math.max(10, y - 4)} textAnchor="middle" className={`g-value${isFlagged ? " flagged" : ""}`}>{formatDb(value, 0)}</text>
+            <text x={cx} y={top + chartH + 14} textAnchor="middle" className="g-label g-band-label">{t(BAND_SHORT[key])}</text>
+            <text x={cx} y={top + chartH + 27} textAnchor="middle" className="g-label">{BAND_FREQ[key]}</text>
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
+/** Language-neutral frequency ranges shown under each band label. */
+const BAND_FREQ: Record<(typeof BAND_KEYS)[number][0], string> = {
+  low_db: "–120 Hz",
+  low_mid_db: "–500 Hz",
+  mid_db: "–2 kHz",
+  high_mid_db: "–6 kHz",
+  high_db: "6 kHz+",
+};
+
+function CorrelationMeter({ correlation, severity }: { correlation: number; severity: Severity }) {
+  const { t } = useI18n();
+  const x = sx(correlation, -1, 1);
+  const zone = (a: number, b: number, cls: string) => (
+    <rect x={sx(a, -1, 1)} y={14} width={sx(b, -1, 1) - sx(a, -1, 1)} height={12} className={cls} />
+  );
+  return (
+    <svg
+      className="analysis-gauge"
+      viewBox={`0 0 ${W} 58`}
+      role="meter"
+      aria-label={t("analysis.gauge.correlation")}
+      aria-valuemin={-1}
+      aria-valuemax={1}
+      aria-valuenow={Math.round(clamp(correlation, -1, 1) * 100) / 100}
+      aria-valuetext={correlation.toFixed(2)}
+    >
+      {zone(-1, 0, "g-zone-danger")}
+      {zone(0, 0.3, "g-zone-warn")}
+      {zone(0.3, 0.95, "g-zone-ok")}
+      {zone(0.95, 1, "g-zone-warn")}
+      <path d={`M ${x - 6} 6 L ${x + 6} 6 L ${x} 16 Z`} className={`g-marker ${severity}`} />
+      <line x1={x} x2={x} y1={14} y2={26} className={`g-marker-line ${severity}`} />
+      <text x={PAD} y={42} className="g-label">-1</text>
+      <text x={sx(0, -1, 1)} y={42} textAnchor="middle" className="g-label">0</text>
+      <text x={W - PAD} y={42} textAnchor="end" className="g-label">+1</text>
+      <text x={sx(-0.5, -1, 1)} y={54} textAnchor="middle" className="g-label">{t("analysis.zone.phase")}</text>
+      <text x={sx(0.15, -1, 1)} y={54} textAnchor="middle" className="g-label">{t("analysis.zone.wide")}</text>
+      <text x={sx(0.65, -1, 1)} y={54} textAnchor="middle" className="g-label">{t("analysis.zone.healthy")}</text>
+    </svg>
+  );
+}
+
+function ClipTimeline({
+  clips,
+  totalFrames,
+  startSeconds,
+  lengthSeconds,
+}: {
+  clips: { start_frame: number; end_frame: number }[];
+  totalFrames: number;
+  startSeconds: number;
+  lengthSeconds: number;
+}) {
+  const { t } = useI18n();
+  const total = Math.max(1, totalFrames);
+  return (
+    <svg
+      className="analysis-gauge analysis-cliptimeline"
+      viewBox={`0 0 ${W} 40`}
+      role="img"
+      aria-label={clips.length === 0 ? t("analysis.clipping.none") : t("analysis.clipping.timelineLabel", { count: clips.length })}
+    >
+      <rect x={PAD} y={6} width={W - PAD * 2} height={14} rx={3} className={clips.length === 0 ? "g-zone-ok" : "g-track"} />
+      {clips.map((clip) => (
+        <rect
+          key={clip.start_frame}
+          x={sx((clip.start_frame / total) * 100, 0, 100) - 1}
+          y={4}
+          width={Math.max(3, ((clip.end_frame - clip.start_frame) / total) * (W - PAD * 2))}
+          height={18}
+          className="g-clip"
+        />
+      ))}
+      <text x={PAD} y={36} className="g-label">{formatClock(startSeconds)}</text>
+      <text x={W - PAD} y={36} textAnchor="end" className="g-label">{formatClock(startSeconds + lengthSeconds)}</text>
+    </svg>
+  );
+}
+
+/** Live per-track peak hold fed by the metering store; the accumulated peaks persist across tab switches. */
 function TrackPeaks({ tracks }: { tracks: AnalysisPanelTrack[] }) {
   const { t } = useI18n();
   const metering = useMeteringStore().tracks;
-  const [peaks, setPeaks] = useState<Record<string, number>>({});
+  const { peaks } = useAnalysisStore();
 
   useEffect(() => {
-    setPeaks((current) => {
-      let next = current;
-      for (const [id, [l, r]] of Object.entries(metering)) {
-        const peak = Math.max(l, r);
-        if (peak > (current[id] ?? 0)) {
-          if (next === current) next = { ...current };
-          next[id] = peak;
-        }
-      }
-      return next;
-    });
+    accumulateTrackPeaks(metering);
   }, [metering]);
 
   const rows = tracks
@@ -330,7 +623,7 @@ function TrackPeaks({ tracks }: { tracks: AnalysisPanelTrack[] }) {
     <div className="analysis-card analysis-track-peaks">
       <div className="analysis-card-head">
         <h3>{t("analysis.trackPeaks")}</h3>
-        <button type="button" className="secondary" onClick={() => setPeaks({})}>
+        <button type="button" className="secondary" onClick={resetTrackPeaks}>
           {t("analysis.trackPeaksReset")}
         </button>
       </div>
@@ -338,12 +631,26 @@ function TrackPeaks({ tracks }: { tracks: AnalysisPanelTrack[] }) {
         <p className="analysis-empty">{t("analysis.trackPeaksNone")}</p>
       ) : (
         <ul>
-          {rows.map((row) => (
-            <li key={row.track_id} className={row.db >= -1 ? "sev-danger" : row.db >= -6 ? "sev-warn" : ""}>
-              <span>{row.name}</span>
-              <span>{Number.isFinite(row.db) ? `${row.db.toFixed(1)} dBFS` : t("analysis.trackPeaksIdle")}</span>
-            </li>
-          ))}
+          {rows.map((row) => {
+            const sev = row.db >= -1 ? "danger" : row.db >= -6 ? "warn" : "ok";
+            const pct = Number.isFinite(row.db) ? clamp(((row.db - PEAK_BAR_FLOOR_DB) / -PEAK_BAR_FLOOR_DB) * 100, 0, 100) : 0;
+            return (
+              <li key={row.track_id} className={sev === "ok" ? "" : `sev-${sev}`}>
+                <span className="analysis-peak-name">{row.name}</span>
+                <span
+                  className="analysis-peak-bar"
+                  role="meter"
+                  aria-label={row.name}
+                  aria-valuemin={PEAK_BAR_FLOOR_DB}
+                  aria-valuemax={0}
+                  aria-valuenow={Number.isFinite(row.db) ? Math.round(row.db) : PEAK_BAR_FLOOR_DB}
+                >
+                  <span className={`fill ${sev}`} style={{ width: `${pct}%` }} />
+                </span>
+                <span className="analysis-peak-value">{Number.isFinite(row.db) ? `${row.db.toFixed(1)} dBFS` : t("analysis.trackPeaksIdle")}</span>
+              </li>
+            );
+          })}
         </ul>
       )}
       <p className="analysis-meta">{t("analysis.trackPeaksHint")}</p>

@@ -268,7 +268,9 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 4px; color
 }
 .bottom-dock > :not(.deck-tabs) { min-height: 0; }
 .mixer-strips { display:flex; flex:1; min-height:0; overflow-x:auto; }
-.channel-strip { flex:0 0 116px; display:flex; flex-direction:column; align-items:center; gap:3px; border-top:3px solid; border-right:1px solid var(--line); padding:6px; }.channel-strip > strong { width:100%; overflow:hidden; text-align:center; font-size:9px; text-overflow:ellipsis; white-space:nowrap; }.channel-strip > small { color:var(--text-secondary);font-size:7px; }
+.channel-strip { flex:0 0 116px; display:flex; flex-direction:column; align-items:center; gap:3px; border-top:3px solid; border-right:1px solid var(--line); padding:6px; }.channel-strip > strong { width:100%; overflow:hidden; text-align:center; font-size:9px; text-overflow:ellipsis; white-space:nowrap; }.channel-strip > small { color:var(--text-secondary);font-size:9px; }
+.channel-strip > .strip-name { width:100%; border:0; padding:0; color:inherit; background:transparent; font:inherit; font-size:9px; font-weight:700; cursor:text; overflow:hidden; text-align:center; text-overflow:ellipsis; white-space:nowrap; }
+.channel-strip > .strip-name:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
 /* Mixer Channel Strip Inserts */
 .channel-strip-inserts { width: 100%; display: flex; flex-direction: column; gap: 2px; margin: 3px 0; border: 1px solid var(--line); border-radius: 4px; background: var(--surface-0); padding: 3px; box-sizing: border-box; }
 .inserts-header { display: flex; justify-content: space-between; align-items: center; padding: 1px 2px; border-bottom: 1px solid var(--line); margin-bottom: 2px; }
@@ -324,7 +326,7 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 4px; color
 .context-header { position: sticky; top: 0; z-index: 2; margin: 0 -16px; padding: 5px 16px; border-bottom: 1px solid var(--line); background: var(--surface-1); }
 .partner-mode { border: 1px solid var(--success); border-radius: 9px; padding: 3px 6px; color: var(--success); font-size: 8px; }
 .context-tabs { position: sticky; top: 62px; z-index: 2; justify-content: stretch; margin: 0 -16px 16px; border-bottom: 1px solid var(--line); background: var(--surface-1); }
-.context-tabs button { flex: 1; padding: 10px 2px; font-size: 9px; }
+.context-tabs button { flex: 1; padding: 10px 2px; font-size: 11px; }
 .proposal-card { border-style: dashed; border-color: var(--info); box-shadow: 0 7px 18px var(--shadow-color); background: var(--surface-2); }
 .proposal-card h3 { font-size: 14px; }.proposal-card ul { color: var(--text-primary); }
 .refine-form { margin-top: 12px; border-top: 1px solid var(--line); padding: 10px 0 8px; }
@@ -448,7 +450,7 @@ body { min-width: 1180px; background: var(--surface-0); }
 
 .ai-pane { padding:0 8px 12px; background:var(--surface-1); }
 .context-header { min-height:31px; margin:0 -8px; padding:3px 10px; }.context-header h2 { font-size:11px; }.partner-mode { display:none; }
-.context-tabs { top:31px; margin:0 -8px 7px; }.context-tabs button { padding:7px 2px; font-size:9px; }.context-tabs button.active { box-shadow:inset 0 -2px var(--shadow-color); background:var(--surface-2); }
+.context-tabs { top:31px; margin:0 -8px 7px; }.context-tabs button { padding:7px 2px; font-size:11px; }.context-tabs button.active { box-shadow:inset 0 -2px var(--shadow-color); background:var(--surface-2); }
 .inspector-empty { min-height:260px; border:1px solid var(--line); background:var(--surface-1); }.inspector-glyph { color:var(--accent); }
 .proposal-card { padding:10px; }.proposal-card h3 { font-size:12px; }
 
@@ -2515,24 +2517,54 @@ p {
 .partner-panel {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
+  /* Fill the context pane instead of guessing the chrome height; the pane is a flex column. */
+  flex: 1 1 auto;
   min-height: 0;
-  height: calc(100vh - 154px);
   /* Inset so focus rings and borders of children are not clipped by overflow. */
   padding: 3px;
   box-sizing: border-box;
   overflow: hidden;
 }
+.ai-pane:has(> .partner-panel) { overflow: hidden; }
 .partner-content-scroll { display: flex; flex-direction: column; min-height: 0; gap: 8px; overflow-y: auto; scrollbar-gutter: stable; padding: 4px 2px 8px; }
-.partner-inline-section { flex: 0 0 auto; min-width: 0; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-1); }
-.partner-inline-section > summary { position: sticky; top: 0; z-index: 1; padding: 9px 10px; color: var(--text-primary); background: var(--surface-2); border-radius: 8px; cursor: pointer; font-size: 11px; font-weight: 650; }
-.partner-inline-section[open] > summary { border-bottom: 1px solid var(--line); border-radius: 8px 8px 0 0; }
-.partner-inline-section:not([open]) > :not(summary) { display: none; }
-.production-skill-details:not([open]) > :not(summary) { display: none; }
-.production-skill-details > summary { cursor: pointer; }
-.production-skill-details > summary h4 { margin: 0; }
-.partner-inline-section > .proposal-list, .partner-inline-section > .inactive-drafts { min-height: 0; overflow: visible; scrollbar-gutter: stable; padding: 8px; }
-.partner-inline-section .proposal-card { margin-bottom: 8px; }
-.partner-inline-section .production-panel { border: 0; background: transparent; }
+.chat-message .proposal-card, .chat-message .partner-work { margin-top: 8px; }
+.proposal-more { border-top: 1px solid var(--line-soft); padding-top: 6px; }
+.proposal-more > summary { cursor: pointer; color: var(--text-secondary); font-size: 11px; }
+.proposal-more[open] > summary { margin-bottom: 8px; }
+.proposal-more > * + * { margin-top: 8px; }
+.refine-title { display: block; margin-bottom: 4px; }
+.refine-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.refine-row > input { flex: 1 1 140px; min-width: 0; }
+.chat-draft-status { margin: 8px 0 0; color: var(--text-secondary); font-size: 11px; }
+.chat-draft-status.status-adopted { color: var(--text-primary); }
+.partner-orphan-drafts { display: grid; gap: 8px; }
+.partner-orphan-drafts > h3 { margin: 4px 2px 0; font-size: 11px; color: var(--text-secondary); }
+details.inactive-drafts { display: grid; gap: 6px; padding: 6px 8px; color: var(--text-secondary); font-size: 11px; }
+details.inactive-drafts > summary { cursor: pointer; }
+details.inactive-drafts:not([open]) > :not(summary) { display: none; }
+.chat-empty-note { display: grid; gap: 12px; justify-items: center; }
+.chat-empty-note p { margin: 0; }
+.partner-suggestions { display: grid; gap: 6px; width: 100%; }
+.partner-suggestion { border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; color: var(--text-primary); background: var(--surface-2); font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
+.partner-suggestion:hover, .partner-suggestion:focus-visible { border-color: var(--draft-accent); }
+.partner-work { display: grid; gap: 8px; min-width: 0; }
+.partner-work-brief { border: 1px solid var(--line-soft); border-radius: 8px; padding: 6px 8px; background: var(--surface-1); font-size: 11px; }
+.partner-work-brief > summary { cursor: pointer; color: var(--text-secondary); }
+.partner-work-brief dl { display: grid; gap: 6px; margin: 8px 0 2px; }
+.partner-work-brief dt { color: var(--text-secondary); font-size: 10px; }
+.partner-work-brief dd { margin: 2px 0 0; color: var(--text-primary); }
+.partner-work-brief ul, .partner-work-brief ol { margin: 0; padding-left: 18px; }
+.partner-work-candidate { display: grid; gap: 8px; min-width: 0; border: 1px dashed var(--info); border-radius: 10px; padding: 10px; background: var(--surface-2); }
+.partner-work-candidate.is-stale { border-style: solid; border-color: var(--line); opacity: .75; }
+.partner-work-candidate header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; }
+.partner-work-candidate header strong { min-width: 0; overflow-wrap: anywhere; }
+.partner-work-candidate header small, .partner-work-hint { color: var(--text-secondary); font-size: 11px; margin: 0; }
+.partner-work-candidate fieldset { display: grid; gap: 6px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.partner-work-change { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px; align-items: start; font-size: 12px; }
+.partner-work-change small { color: var(--text-secondary); }
+.partner-work-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.partner-work-preview, .partner-work-ok { margin: 0; font-size: 11px; color: var(--text-primary); }
+.partner-work-error { margin: 0; font-size: 11px; color: var(--danger); }
 .proposal-card .card-actions { position: sticky; bottom: 0; z-index: 3; margin: 8px -8px -8px; border-top: 1px solid var(--line); padding: 8px; background: color-mix(in srgb, var(--surface-2) 94%, transparent); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }
 .ai-route-details { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 6px; color: var(--text-secondary); font-size: 10px; }
 .ai-route-details summary { cursor: pointer; }
@@ -2587,7 +2619,12 @@ p {
 .partner-panel .ai-chat-composer,
 .partner-panel .chat-messages-list { background: var(--surface-1); }
 .partner-panel .chat-messages-list { flex: 0 0 auto; min-height: 0; overflow: visible; border-bottom: 0; border-radius: 10px; margin: 0; }
-.partner-panel .ai-chat-composer { flex: 0 0 auto; z-index: 4; border-top: 1px solid var(--line); border-radius: 10px; margin: 0 0 4px; box-shadow: 0 -8px 16px color-mix(in srgb, var(--surface-1) 84%, transparent); }
+.partner-panel .ai-chat-composer { flex: 0 0 auto; z-index: 4; border-top: 1px solid var(--line); border-radius: 10px; margin: 0 0 4px; box-shadow: none; }
+/* The Partner composer sits in its own grid row outside the scroll area, so the floating fade/blur
+   band used by overlay composers would only smear the newest message and its action buttons. */
+.partner-panel .ai-chat-composer::before { content: none; }
+/* Proposal cards flow inside the conversation; their actions stay in the card, not stuck over other messages. */
+.partner-panel .proposal-card .card-actions { position: static; margin: 8px 0 0; padding: 8px 0 0; background: transparent; -webkit-backdrop-filter: none; backdrop-filter: none; }
 .ai-chat-composer textarea:focus { border-color: var(--draft-accent); box-shadow: 0 0 0 2px var(--shadow-color); }
 .partner-settings-button, .ai-wait-cancel, .ai-retry-button { width: 28px; height: 28px; padding: 0; }
 .ai-execution-status { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; margin: 7px 0; border-left: 3px solid var(--draft-accent); padding: 6px 8px; background: var(--info-soft); font-size: 10px; text-transform: capitalize; }

@@ -399,7 +399,7 @@ export function TrackSends({
                   min={-60}
                   max={6}
                   defaultValue={0}
-                  label="Gain"
+                  label={t("track.gain")}
                   onChange={(gain: number) => onPreviewGain(track.track_id, send.destination, gain)}
                   onCommit={(value: number) =>
                     onCommitGain(
@@ -423,17 +423,19 @@ export function TrackSends({
                   }}
                   title={t("track.prePost")}
                 >
-                  {send.pre_fader ? "PRE" : "POST"}
+                  {send.pre_fader ? t("send.preShort") : t("send.postShort")}
                 </button>
                 <button
                   type="button"
                   className={`send-enable-toggle ${send.enabled ? "active" : ""}`}
+                  aria-label={t("send.enableToggle")}
+                  aria-pressed={send.enabled}
                   onClick={(e) => {
                     e.stopPropagation();
                     onToggleEnabled(send);
                   }}
                 >
-                  {send.enabled ? "On" : "Off"}
+                  {send.enabled ? t("send.stateOn") : t("send.stateOff")}
                 </button>
                 <button
                   type="button"

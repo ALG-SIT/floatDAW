@@ -288,6 +288,63 @@ describe("SettingsModal", () => {
     expect(html).toContain("Audio, files, and project contents are not sent.");
   });
 
+  it("remembers each AI provider's endpoint and model within the session when switching providers", async () => {
+    const onChangeAi = vi.fn();
+    const render = async (ai: NonNullable<AppSettings["ai"]>) => {
+      await act(async () => {
+        root.render(
+          <I18nProvider initialLanguage="en">
+            <SettingsModal
+              settings={{ ...settings, ai }}
+              outputDevices={outputDevices}
+              inputDevices={inputDevices}
+              actualSampleRate={48000}
+              actualBufferSize={256}
+              initialTab="ai"
+              onChangeLanguage={() => undefined}
+              onChangeTerminology={() => undefined}
+              onChangeTheme={() => undefined}
+              onChangeAudio={() => undefined}
+              onApplyAudio={() => undefined}
+              onChangeAi={onChangeAi}
+              onClose={() => undefined}
+            />
+          </I18nProvider>,
+        );
+      });
+    };
+    const base = settings.ai!;
+    const selectProvider = async (value: string) => {
+      const select = container.querySelector("#settings-ai-provider") as HTMLSelectElement;
+      await act(async () => {
+        select.value = value;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      return onChangeAi.mock.calls.at(-1)?.[0];
+    };
+
+    await render({ ...base, provider: "ollama", endpoint: "http://gpu-box:11434", model: "llama3" });
+
+    // Leaving ollama for an unseen provider uses that provider's default endpoint and an empty model.
+    expect(await selectProvider("gemini")).toMatchObject({ provider: "gemini", endpoint: "", model: "" });
+    await render({ ...base, provider: "gemini", endpoint: "", model: "gemini-test" });
+
+    // Switching back restores the ollama endpoint and model that were in use.
+    expect(await selectProvider("ollama")).toMatchObject({
+      provider: "ollama",
+      endpoint: "http://gpu-box:11434",
+      model: "llama3",
+    });
+    await render({ ...base, provider: "ollama", endpoint: "http://gpu-box:11434", model: "llama3" });
+
+    // A provider never seen in this session still gets its default endpoint.
+    expect(await selectProvider("lm_studio")).toMatchObject({
+      provider: "lm_studio",
+      endpoint: "http://127.0.0.1:1234",
+      model: "",
+    });
+  });
+
   it("renders plugins tab when initialTab is plugins", async () => {
     await act(async () => {
       root.render(

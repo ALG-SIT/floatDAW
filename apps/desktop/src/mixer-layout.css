@@ -48,6 +48,7 @@
 
 /* Name */
 .dock-content .mixer-strips .channel-strip > strong,
+.dock-content .mixer-strips .channel-strip > .strip-name,
 .dock-content .mixer-strips .channel-strip > .strip-rename {
   grid-column: 1 / -1; grid-row: 1;
   min-width: 0; min-height: 20px; line-height: 20px;
