@@ -1,88 +1,94 @@
-# Task 0060 UX Batch Implementation Report
+# 0060 UXバッチ実装レポート
 
 ## 概要
 
-本タスク（`0060_ux_batch.md`）で定義された、Float DAWの操作性（UX）向上に伴うキーボードショートカット、グリッドスナップ、ナビゲーション、トラック操作の全要件を実装・検証しました。
+Float DAW の操作性（UX）の改善を、キーボードショートカット、グリッドのスナップ、ナビゲーション、トラック操作まで実装し、検証した。
 
 ---
 
 ## 1. 実装内容
 
-### A. キーボードショートカット体系の構築 (`App.tsx` グローバルハンドラ)
-*   **グローバル化と優先度の制御**:
-    *   `App.tsx` の最上位にグローバルキーボードショートカットのリスナー `onKeyDown` を実装。
-    *   `input`, `textarea`, `select`, `[contenteditable='true']` などの編集用要素にフォーカスがある場合や、IMEでの漢字・かな変換中（`event.isComposing`）はショートカットを無視する判定ロジックを統合しました。
-*   **実装したショートカット**:
-    *   `Space`: 再生 / 停止
-    *   `R`: 録音開始 / 停止
-    *   `Cmd+Z` / `Cmd+Shift+Z` (Windows/Linux では `Ctrl+Z` / `Ctrl+Shift+Z`): Undo / Redo
-    *   `Cmd+S` (Windows/Linux では `Ctrl+S`): プロジェクト保存
-    *   `Delete` / `Backspace`: 選択クリップの削除（`Timeline` コンポーネントへの ref 経由での委譲）
-    *   `Cmd+D` (Windows/Linux では `Ctrl+D`): 複製（`Timeline` コンポーネントへの ref 経由での委譲）
-    *   `Cmd+E` (Windows/Linux では `Ctrl+E`): プレイヘッド位置で選択クリップの分割
-    *   `M`: 選択されているトラックのミュート切替
-    *   `L`: ループの On / Off 切替
-    *   `+` / `-`: タイムラインの水平ズームイン・ズームアウト
-    *   `0`: プレイヘッドをプロジェクト先頭（サンプル位置0）にシーク
-    *   `Shift+F`: Zoom to fit（全クリップが画面内に収まる倍率に調整）
-    *   `?` (`Shift+/`): キーボードショートカット一覧（ヘルプモーダル）のトグル表示
-*   **ショートカット一覧（ヘルプモーダル）**:
-    *   `showShortcutsHelp` 状態を導入し、`?` を押すか modal-header の `×` もしくは `Esc` キーで閉じられるトグル式のヘルプモーダルを実装。
-    *   `en`, `ja`, `ko`, `de` の全ロケールに翻訳リソースを追加しました。
+### A. キーボードショートカット（`App.tsx` のグローバルハンドラ）
 
-### B. グリッドスナップ UI の統合 (`App.tsx` トップバー & `Timeline.tsx` ロジック)
-*   **トップバーへの統合**:
-    *   スナップ設定 UI（スナップ ON/OFF トグル、グリッド粒度セレクトボックス）を `App.tsx` の `topbar-actions` に追加しました。
-    *   磁石マーク（🧲）を使ったトグルと、ON のときのみ表示される粒度（小節、1/2、1/4、1/8、1/16、1/32、および三連符、オート）セレクトボックスを実装。
-    *   `Timeline.tsx` の下部ツールバーから重複するスナップ UI を削除し、トップバーのみに統合・同期しました。
-*   **ロジックの改善と拡張**:
-    *   `arrangementEditing.ts` で `SnapMode` を拡張し、三連符系（`1/2t`, `1/4t`, `1/8t`, `1/16t`）および `1/32` の間隔計算を追加。
-    *   `Timeline.tsx` の `quantize` 関数を、テンポマップ（`tempoChanges`）を考慮したティックとサンプルの相互変換を行うよう刷新。
-    *   ドラッグ（移動、トリム、マーカー操作）時、`Alt` キー（`event.altKey`）押下中はスナップを一時無効化（バイパス）する処理を導入。
+- **グローバル化と優先度の制御**
+  - `App.tsx` の最上位に、グローバルのキーボードリスナー `onKeyDown` を置いた。
+  - `input`、`textarea`、`select`、`[contenteditable='true']` などの編集用要素にフォーカスがあるとき、および IME で変換中（`event.isComposing`）のときは、ショートカットを無視する。この判定ロジックを1か所にまとめた。
+- **実装したショートカット**
+  - `Space`：再生 / 停止
+  - `R`：録音の開始 / 停止
+  - `Cmd+Z` / `Cmd+Shift+Z`（Windows / Linux では `Ctrl+Z` / `Ctrl+Shift+Z`）：Undo / Redo
+  - `Cmd+S`（Windows / Linux では `Ctrl+S`）：プロジェクトの保存
+  - `Delete` / `Backspace`：選択したクリップの削除（`Timeline` コンポーネントへの ref を通して委譲）
+  - `Cmd+D`（Windows / Linux では `Ctrl+D`）：複製（`Timeline` コンポーネントへの ref を通して委譲）
+  - `Cmd+E`（Windows / Linux では `Ctrl+E`）：プレイヘッドの位置で、選択したクリップを分割
+  - `M`：選択しているトラックのミュートを切り替える
+  - `L`：ループの On / Off を切り替える
+  - `+` / `-`：タイムラインを水平方向にズームイン / ズームアウトする
+  - `0`：プレイヘッドをプロジェクトの先頭（サンプル位置 0）へシークする
+  - `Shift+F`：全体表示（全クリップが画面内に収まる倍率に調整する。UI ラベルは「Zoom to fit」）
+  - `?`（`Shift+/`）：ショートカット一覧（ヘルプのモーダル）の表示を切り替える
+- **ショートカット一覧（ヘルプのモーダル）**
+  - `showShortcutsHelp` の状態を導入した。`?` を押すと開く。モーダルのヘッダーの `×` または `Esc` キーで閉じる。
+  - en、ja、ko、de のすべてのロケールに、翻訳リソースを加えた。
+
+### B. グリッドのスナップ UI の統合（`App.tsx` のトップバーと `Timeline.tsx` のロジック）
+
+- **トップバーへの統合**
+  - スナップの設定 UI（スナップの ON / OFF トグル、グリッド粒度のセレクトボックス）を、`App.tsx` の `topbar-actions` に加えた。
+  - 磁石のマーク（🧲）を使ったトグルと、ON のときだけ表示される粒度のセレクトボックスを実装した。粒度は、小節、1/2、1/4、1/8、1/16、1/32、三連符、オートから選ぶ。
+  - `Timeline.tsx` の下部ツールバーにあった重複するスナップ UI は削除した。トップバーだけに統合し、同期させた。
+- **ロジックの改善と拡張**
+  - `arrangementEditing.ts` で `SnapMode` を拡張した。三連符（`1/2t`、`1/4t`、`1/8t`、`1/16t`）と `1/32` の間隔の計算を加えた。
+  - `Timeline.tsx` の `quantize` 関数を、テンポマップ（`tempoChanges`）を考慮した tick とサンプルの相互変換を行うように改めた。
+  - ドラッグ（移動、トリム、マーカー操作）のとき、`Alt` キー（`event.altKey`）を押している間は、スナップを一時的に無効にする（バイパス）。
 
 ### C. ナビゲーションの改善
-*   **Zoom to fit**:
-    *   `Shift+F` またはツールバーの `Fit` ボタン押下時に全クリップがタイムラインに収まるよう `samplesPerPixel` を調整する処理をバインド。
-*   **プレイヘッド追従 (Auto-scroll)**:
-    *   再生中プレイヘッドが画面端（全体の 90% 以上または 0% 以下）に達した場合、自動スクロールする既存ロジックとトグルボタンを正常にバインド。
-*   **ピンチズーム・水平スクロール**:
-    *   `Timeline.tsx` の `onWheel` 関数において、トラックパッドからのピンチズーム（`event.ctrlKey || event.metaKey`）時にスクロール量に応じた指数関数的倍率 `Math.exp(event.deltaY * 0.005)` を掛けることで、滑らかなピンチズームを実現しました。
 
-### D. トラック操作の拡張 (`TrackHeader.tsx` & `App.tsx`)
-*   **ドラッグ＆ドロップによる並び替え**:
-    *   `TrackHeader` に HTML5 DnD 属性（`draggable={true}`, `onDragStart`, `onDragOver`, `onDrop`）を付与し、トラックヘッダー同士をドラッグすることで瞬時にトラックの並び替え（`ReorderTrack` コマンドの発行）ができるように実装しました。
-*   **カラーピッカーの追加**:
-    *   各トラックヘッダーの左端に、現在の色を示す小さなカラーチップ（丸いインジケーター）を配置。
-    *   カラーチップをクリックすると、`TRACK_COLORS` パレット（8色）が表示されるインラインカラーパレットを実装。
-    *   選択されたカスタム色は React State と `localStorage` （`float_track_colors`）を経由して永続化されます。
-*   **破壊的操作の Confirm の i18n 統一**:
-    *   トラック削除（`onDelete`）およびクリップ削除（`onApplyBatch` 内での検出）の際、Rust 側のネイティブダイアログを廃止し、フロントエンド側で `window.confirm(t("confirm.deleteTrack", ...))` もしくは `t("confirm.deleteClip")` にてダイアログを統一表示。
+- **全体表示（Zoom to fit）**
+  - `Shift+F`、またはツールバーの「Fit」ボタンを押すと、全クリップがタイムラインに収まるように `samplesPerPixel` を調整する。
+- **プレイヘッドの追従（自動スクロール）**
+  - 再生中、プレイヘッドが画面の端（全体の 90% 以上、または 0% 以下）に達すると、自動でスクロールする。既存のロジックとトグルボタンを正しく接続した。
+- **ピンチズームと水平スクロール**
+  - `Timeline.tsx` の `onWheel` で、トラックパッドのピンチズーム（`event.ctrlKey` または `event.metaKey`）のとき、スクロール量に応じた指数関数的な倍率 `Math.exp(event.deltaY * 0.005)` を掛ける。これによりなめらかにズームする。
 
----
+### D. トラック操作の拡張（`TrackHeader.tsx` と `App.tsx`）
 
-## 2. 変更・追加されたファイル
-
-*   `apps/desktop/src/locales/en.ts` / `ja.ts` / `ko.ts` / `de.ts` (ロケール文言の追加)
-*   `apps/desktop/src-tauri/src/commands.rs` (Rust 側ネイティブ削除ダイアログの削除)
-*   `apps/desktop/src/arrangementEditing.ts` (スナップの三連符・細分化の計算追加)
-*   `apps/desktop/src/Timeline.tsx` (quantize計算のテンポマップ対応、スナップバイパス、スクロール滑らかさ改善、TimelineRef エクスポート)
-*   `apps/desktop/src/components/TrackHeader.tsx` (カラーピッカー UI、DnD 並び替えの実装)
-*   `apps/desktop/src/App.tsx` (グローバルショートカット、ショートカットヘルプ、スナップ UI 統合、カラー永続化、Ref バインド)
-*   `apps/desktop/src/arrangementEditing.test.ts` (スナップ間隔テストの追加)
-*   `apps/desktop/src/shortcuts.test.tsx` (新規作成: ショートカット有効/無効条件のユニットテスト)
+- **ドラッグ＆ドロップによる並べ替え**
+  - `TrackHeader` に HTML5 の DnD 属性（`draggable={true}`、`onDragStart`、`onDragOver`、`onDrop`）を付けた。ヘッダー同士をドラッグすると、`ReorderTrack` コマンドを発行して並べ替える。
+- **カラーピッカー**
+  - 各トラックのヘッダーの左端に、現在の色を示す小さな丸いカラーチップを置いた。
+  - カラーチップをクリックすると、`TRACK_COLORS` のパレット（8色）をインラインで表示する。
+  - 選んだ色は、React の状態と `localStorage`（`float_track_colors`）を通して保存する。
+- **破壊的操作の確認文言の i18n 統一**
+  - トラックの削除（`onDelete`）と、クリップの削除（`onApplyBatch` の中で検出）では、Rust 側のネイティブダイアログをやめた。フロントエンドの `window.confirm(t("confirm.deleteTrack", ...))` と `t("confirm.deleteClip")` を使い、表示を統一した。
 
 ---
 
-## 3. テストと検証結果
+## 2. 変更・追加したファイル
 
-検証コマンドを実行し、フロントエンドとバックエンドのビルドおよびすべてのテストを PASS することを確認しました。
+- `apps/desktop/src/locales/en.ts`、`ja.ts`、`ko.ts`、`de.ts`（ロケール文言の追加）
+- `apps/desktop/src-tauri/src/commands.rs`（Rust 側のネイティブ削除ダイアログを削除）
+- `apps/desktop/src/arrangementEditing.ts`（スナップの三連符と細分化の計算を追加）
+- `apps/desktop/src/Timeline.tsx`（quantize の計算のテンポマップ対応、スナップのバイパス、スクロールのなめらかさの改善、TimelineRef の export）
+- `apps/desktop/src/components/TrackHeader.tsx`（カラーピッカー UI、DnD による並べ替え）
+- `apps/desktop/src/App.tsx`（グローバルショートカット、ショートカットのヘルプ、スナップ UI の統合、色の保存、ref のバインド）
+- `apps/desktop/src/arrangementEditing.test.ts`（スナップ間隔のテストを追加）
+- `apps/desktop/src/shortcuts.test.tsx`（新規作成。ショートカットの有効と無効の条件の単体テスト）
 
-### フロントエンド検証
-*   `npx tsc -b`: **PASS** (ビルド・型チェックエラーなし)
-*   `npm run build`: **PASS** (Vite ビルド成功)
-*   `npx vitest run`: **PASS** (57 個のテストが全てパス。`shortcuts.test.tsx` と `arrangementEditing.test.ts` の追加テストを含む)
+---
 
-### バックエンド検証
-*   `cargo clippy --workspace -- -D warnings`: **PASS** (コンパイルおよび警告なし)
-*   `cargo test`: **PASS** (すべての Rust ユニットテストと結合テストが成功)
-*   `cargo fmt --check`: **PASS** (コードフォーマットエラーなし)
+## 3. テストと検証の結果
+
+実装時点（0060）で検証コマンドを実行し、フロントエンドとバックエンドの build と、すべてのテストが成功したことを確認した。
+
+### フロントエンドの検証
+
+- `npx tsc -b`：成功（build、型チェックのエラーなし）
+- `npm run build`：成功（Vite の build が成功）
+- `npx vitest run`：成功（57個のテストがすべて通過。`shortcuts.test.tsx` と `arrangementEditing.test.ts` の追加テストを含む）
+
+### バックエンドの検証
+
+- `cargo clippy --workspace -- -D warnings`：成功（警告なし）
+- `cargo test`：成功（Rust のすべての単体テストと結合テストが成功）
+- `cargo fmt --check`：成功（フォーマットのエラーなし）

@@ -1,27 +1,25 @@
-# 0007 Tauri Single Webview Shell, MCP Bridge, and DOM UI
+# 0007 Tauri シングルウェブビューのシェル、MCP ブリッジ、DOM UI
 
-Date: 2026-06-11
+日付: 2026-06-11
 
-## Summary
+## 概要
 
-Float DAW Phase 0の常駐本体としてTauri 2 single-webview appを追加した。
-Tauri Core processが既存`EngineServiceThread`と共有`ToolApi` semanticsを所有し、
-React WebViewとMCP stdio bridgeの編集を同じCommandBusへ集約する。
+Float DAW Phase 0 の常駐本体として、Tauri 2 のシングルウェブビューのアプリを追加した。Tauri の Core プロセスが、既存の `EngineServiceThread` と共有の `ToolApi` の意味論を所有する。React のウェブビューと MCP stdio ブリッジによる編集は、同じ CommandBus に集約する。
 
-実装した主経路:
+実装した主な経路:
 
 - Tauri 2.11.2 / React 19.2.7 / TypeScript 6.0.3 / Vite 8.0.16
-- single main window (`label = "main"`) / single webview
-- 左ペイン: transport、track list、import、save、undo/redo
-- 右常駐ペイン: pending AI proposal cards、User/AI mixed history
-- deny-by-default custom-command ACLとcapability lint
-- Core-owned native destructive confirmation
-- Unix domain socket resident bridge + standalone fallback
-- `ProposeOnly` adopt拒否とtrusted UI adoption
+- 単一のメインウィンドウ（`label = "main"`）と単一のウェブビュー
+- 左ペイン: トランスポート、トラック一覧、取り込み、保存、undo/redo
+- 右の常駐ペイン: 保留中の AI 提案カード、User と AI が混在する履歴
+- 既定で拒否するカスタムコマンドの ACL と、capability の lint
+- Core が所有する、ネイティブの破壊的操作の確認
+- Unix ドメインソケットの常駐ブリッジと、スタンドアロンへのフォールバック
+- `ProposeOnly` の採用の拒否と、信頼された UI からの採用
 
-WebGL2 timeline、waveform、clip editing surfaceは0008へ送る。
+WebGL2 のタイムライン、波形、クリップ編集の画面は 0008 に送る。
 
-## Process and Thread Model
+## プロセスとスレッドのモデル
 
 ```mermaid
 flowchart LR
@@ -48,158 +46,152 @@ flowchart LR
   MCP -. "no resident discovery" .-> Standalone["standalone EngineServiceThread\n(previous mode retained)"]
 ```
 
-Ownership:
+所有の範囲:
 
 - Tauri Core: `DesktopRuntime`
-- project mutation: `EngineServiceThread`内の`CommandBus`のみ
-- audio callback: detached `RtProcessor`のみ
-- CPAL型: `AudioHost` thread内に閉じ、WebViewへ公開しない
-- WebView state: immutable serializable viewのみ
-- pending drafts: process-wide `DraftStore`
+- プロジェクトの変更: `EngineServiceThread` 内の `CommandBus` だけ
+- オーディオのコールバック: 切り離された `RtProcessor` だけ
+- CPAL の型: `AudioHost` のスレッド内に閉じ、ウェブビューに公開しない
+- ウェブビューの状態: シリアライズ可能な不変のビューだけ
+- 保留中の下書き: プロセス全体で共有する `DraftStore`
 
-Shutdown orderはaudio stream、bridge、Tool API/Serviceの順である。
-`EngineServiceThread::Drop`も最終Service shutdown/joinを行う。
+シャットダウンの順序は、オーディオのストリーム、ブリッジ、Tool API と Service の順である。`EngineServiceThread::Drop` も、最後の Service のシャットダウンと join を行う。
 
-## Startup and Load Decisions
+## 起動時と読み込みの判断
 
-起動時は次の順でproject directoryを得る。
+起動時は次の順序でプロジェクトのディレクトリを得る。
 
 1. `--project PATH`
-2. 未指定時はRust側native folder dialog
+2. 指定がない場合は、Rust 側のネイティブのフォルダ選択ダイアログ
 
-`plan_project_open`を追加し、Service構築前にload decisionを分離した。
+Service を構築する前に読み込みの判断を分けるため、`plan_project_open` を追加した。
 
-- `CreateNew`: 新規projectをatomic saveして開始
-- `LoadCurrent`: current manifest/projectを開始
-- `LoadBackup`: current不採用理由をnative warning dialogへ表示し、明示承認後だけ開始
-- `EnterRecovery`: recovery理由をnative error dialogとUI向け文字列で表示し、Phase 0では起動を中止
+- `CreateNew`: 新しいプロジェクトをアトミックに保存して開始する。
+- `LoadCurrent`: current のマニフェストとプロジェクトを開始する。
+- `LoadBackup`: current を採用しなかった理由を、ネイティブの警告ダイアログで表示する。明示的に承認された場合だけ開始する。
+- `EnterRecovery`: 復旧の理由を、ネイティブのエラーダイアログと UI 向けの文字列で表示する。Phase 0 では起動を中止する。
 
-backup/recoveryをsilent selectionしない。
+バックアップと復旧は、黙って選ばない。
 
-## Thin Facade and ACL
+## 薄いファサードと ACL
 
-`invoke_handler`登録は次の12 commandに固定した。
+`invoke_handler` への登録は、次の12コマンドに固定する。
 
-| Tauri command | ACL permission | Role |
+| Tauri コマンド | ACL の権限 | 役割 |
 |---|---|---|
-| `apply_batch` | `allow-apply-batch` | safe User batchを既存pipelineへ渡す |
-| `query_state` | `allow-query-state` | immutable UI view |
-| `subscribe_events` | `allow-subscribe-events` | event名と15 Hz契約 |
-| `import_media` | `allow-import-media` | Rust native WAV picker + import |
-| `save_project` | `allow-save-project` | atomic save |
-| `transport_control` | `allow-transport-control` | play/stop/seek |
-| `list_drafts` | `allow-list-drafts` | process-wide pending drafts |
-| `adopt_draft` | `allow-adopt-draft` | trusted UI adoption |
-| `reject_draft` | `allow-reject-draft` | trusted UI rejection |
-| `undo` | `allow-undo` | compiled snapshot undo |
-| `redo` | `allow-redo` | compiled snapshot redo |
-| `confirm_destructive` | `allow-confirm-destructive` | native confirmation後のdestructive batch |
+| `apply_batch` | `allow-apply-batch` | 安全な User のバッチを、既存のパイプラインに渡す |
+| `query_state` | `allow-query-state` | 不変の UI のビュー |
+| `subscribe_events` | `allow-subscribe-events` | イベント名と 15 Hz の契約 |
+| `import_media` | `allow-import-media` | Rust のネイティブ WAV 選択ダイアログと取り込み |
+| `save_project` | `allow-save-project` | アトミックな保存 |
+| `transport_control` | `allow-transport-control` | 再生、停止、シーク |
+| `list_drafts` | `allow-list-drafts` | プロセス全体の保留中の下書き |
+| `adopt_draft` | `allow-adopt-draft` | 信頼された UI からの採用 |
+| `reject_draft` | `allow-reject-draft` | 信頼された UI からの却下 |
+| `undo` | `allow-undo` | コンパイル済みのスナップショットの undo |
+| `redo` | `allow-redo` | コンパイル済みのスナップショットの redo |
+| `confirm_destructive` | `allow-confirm-destructive` | ネイティブの確認の後の、破壊的なバッチ |
 
 Capability:
 
-- identifier: `main-editor`
-- exact window label: `["main"]`
-- globなし
-- custom commandごとに1 permission
-- built-in event permissionはlisten/unlistenだけ
-- JS側dialog plugin permissionなし
+- 識別子: `main-editor`
+- ウィンドウのラベルは完全一致で `["main"]`
+- glob は使わない
+- カスタムコマンドごとに1つの権限
+- 組み込みのイベントの権限は listen と unlisten だけ
+- JS 側に dialog プラグインの権限はない
 
-`capability_lint.rs`が次を比較する。
+`capability_lint.rs` は、次の4つを比較する。
 
-1. `generate_handler!`登録名
-2. custom permissionの`commands.allow`
-3. main capabilityの`allow-*`
-4. exact window label
+1. `generate_handler!` に登録された名前
+2. カスタム権限の `commands.allow`
+3. main の capability の `allow-*`
+4. ウィンドウのラベルの完全一致
 
-WebView batchは`Batch`としてdeserializeされた後、User actorの
-`ApplyContext`で`EngineServiceThread::apply_batch`へ入り、
-validate -> dry-run -> diff -> permission -> graph compile -> commitを再実行する。
+ウェブビューのバッチは、`Batch` としてデシリアライズされた後、User の actor の `ApplyContext` で `EngineServiceThread::apply_batch` に入る。そこで validate、dry-run、差分、権限、グラフのコンパイル、コミットを再実行する。
 
-## UI State and Events
+## UI の状態とイベント
 
-React UIはtimelineを持たないDOM構成である。
+React の UI は、タイムラインを持たない DOM の構成である。
 
-- track name / clip count
-- gain dB / pan sliders
-- mute / solo
-- AddTrack / DeleteTrack
-- play / stop
-- sample position + bar.beat.tick
-- WAV import
-- User/AI mixed history
-- proposal label / diff bullet list / adopt / reject
-- save button + Cmd/Ctrl+S
+- トラック名とクリップ数
+- ゲイン（dB）とパンのスライダー
+- ミュートとソロ
+- AddTrack と DeleteTrack
+- 再生と停止
+- サンプル位置と bar.beat.tick
+- WAV の取り込み
+- User と AI が混在する履歴
+- 提案のラベル、差分の箇条書き、採用と却下
+- 保存ボタンと Cmd/Ctrl+S
 
-sampleからbar/beat/tickへの変換はRust側で`TempoMap::sample_to_beat`と
-`TICKS_PER_QUARTER`を使う。TypeScriptは変換式を持たない。
+サンプルから bar/beat/tick への変換は、Rust 側で `TempoMap::sample_to_beat` と `TICKS_PER_QUARTER` を使って行う。TypeScript は変換の式を持たない。
 
-`float://event`:
+`float://event` で通知するもの:
 
-- revision change + latest diff summary
-- draft list change
-- transport position (約15 Hz)
-- backend state/event change
+- リビジョンの変更と、最新の差分の要約
+- 下書きの一覧の変更
+- トランスポートの位置（約 15 Hz）
+- バックエンドの状態とイベントの変更
 
-UI event pumpはPhase 0のpolling実装である。push-based Service subscriptionは将来候補。
+UI のイベントのポンプは、Phase 0 ではポーリングで実装する。Service からのプッシュ型の購読は、将来の候補である。
 
-## Import Transaction
+## 取り込みのトランザクション
 
-`import_media`はRust native file pickerでWAVを選択する。
+`import_media` は、Rust のネイティブのファイル選択ダイアログで WAV を選ぶ。
 
-1. `MediaImportService::import_wav`
-2. proxy bufferをServiceへ登録
-3. 次の1 Batchをcompile-before-commit
+1. `MediaImportService::import_wav` を実行する。
+2. プロキシのバッファを Service に登録する。
+3. 次の1つのバッチを、コンパイルしてからコミットする。
    - `AddMediaAsset`
    - `AddTrack`
    - `AddClip`
-4. clip placementは`Absolute 0`
-5. extent/source lengthはimported proxy frames
+4. クリップの配置は `Absolute 0` とする。
+5. 長さとソースの長さは、取り込んだプロキシのフレーム数とする。
 
-batch失敗時は登録したplayback mediaをrollbackする。
+バッチが失敗した場合は、登録した再生用のメディアを巻き戻す。
 
-## Undo and Redo
+## undo と redo
 
-`EngineService`へundo/redoを追加した。
+`EngineService` に undo と redo を追加した。
 
-1. Service-owned `CommandBus`をclone
-2. candidate cloneでsnapshot move
-3. candidate projectをgraph compile
-4. 成功後だけService busを置換してpublish
+1. Service が所有する `CommandBus` を複製する。
+2. 複製した候補に対して、スナップショットを移動する。
+3. 候補のプロジェクトをグラフにコンパイルする。
+4. 成功したときだけ、Service のバスを置き換えて公開する。
 
-これによりcompile失敗時にcommitted stateだけが先行変更されない。
-`EngineSnapshot`はhistory cursorを保持し、UIへ`can_undo/can_redo`を返す。
+これにより、コンパイルに失敗したときにコミット済みの状態だけが先に変わることはない。`EngineSnapshot` は履歴のカーソルを保持し、UI に `can_undo` と `can_redo` を返す。
 
-## Core-Owned Destructive Confirmation
+## Core が所有する破壊的操作の確認
 
 対象:
 
-- direct UI `DeleteTrack` / future `DeleteClip`
-- destructive proposal adoption
-- destructive undo/redo
+- ウェブビューからの直接の `DeleteTrack`、将来の `DeleteClip`
+- 破壊的な提案の採用
+- 破壊的な undo と redo
 
 方式:
 
-- WebViewは`confirmed: true`を送れない
-- `confirm_destructive(batch)`のIPC入力はBatchだけ
-- `adopt_draft(draft_id)`のIPC入力はdraft IDだけ
-- Rust command handlerが`tauri-plugin-dialog`のnative warning dialogをblocking表示
-- dialog結果のboolはRust stack内だけで`DesktopFacade`へ渡る
-- Core policyは`ExecuteDestructiveRequiresConfirm` +
-  `ApplyContext::with_confirmation`で再検証する
+- ウェブビューは `confirmed: true` を送れない。
+- `confirm_destructive(batch)` の IPC の入力は Batch だけである。
+- `adopt_draft(draft_id)` の IPC の入力は、下書き ID だけである。
+- Rust のコマンドハンドラが、`tauri-plugin-dialog` のネイティブの警告ダイアログをブロッキングで表示する。
+- ダイアログの結果の bool は、Rust のスタック内だけで `DesktopFacade` に渡す。
+- Core のポリシーは、`ExecuteDestructiveRequiresConfirm` と `ApplyContext::with_confirmation` で再検証する。
 
-偽造不能性の根拠:
+偽造できないことの根拠:
 
-- capabilityでJS dialog pluginを公開していない
-- IPC schemaにconfirmation fieldがない
-- MCP bridgeは常に`ProposeOnly`
-- MCP `adopt_draft`はdestructive/safeを問わずdefault connectionでは拒否
-- native dialogを通らない`apply_batch`はdestructive batchを拒否
+- capability で JS 側の dialog プラグインを公開していない。
+- IPC のスキーマに確認のフィールドがない。
+- MCP ブリッジは常に `ProposeOnly` である。
+- MCP の `adopt_draft` は、破壊的かどうかに関係なく、既定の接続では拒否する。
+- ネイティブのダイアログを通らない `apply_batch` は、破壊的なバッチを拒否する。
 
-## Resident MCP Bridge
+## 常駐の MCP ブリッジ
 
-### Discovery
+### 発見
 
-project directory:
+プロジェクトのディレクトリ:
 
 ```text
 <project>/.floatdaw/bridge.json
@@ -215,40 +207,38 @@ project directory:
 }
 ```
 
-Phase 0 security:
+Phase 0 のセキュリティ:
 
-- discovery file mode `0600` (Unix)
-- socket名はlaunch UUID
-- bearer tokenもlaunch UUIDで毎desktop launchにrotate
-- requestごとにtokenとMCP session IDを送る
-- bridge server側permissionは固定`ProposeOnly`
-- discovery時にsocket connect probeを行い、stale endpointならstandaloneへfallback
-- normal shutdownでdiscovery fileとsocketを削除
+- 発見用のファイルのモードは `0600`（Unix）。
+- ソケットの名前は launch UUID。
+- ベアラートークンも launch UUID とし、デスクトップを起動するたびに入れ替える。
+- リクエストごとに、トークンと MCP のセッション ID を送る。
+- ブリッジのサーバ側の権限は `ProposeOnly` に固定する。
+- 発見の際にソケットへの接続確認を行い、古いエンドポイントならスタンドアロンにフォールバックする。
+- 正常終了時に、発見用のファイルとソケットを削除する。
 
-`float-daw --mcp-stdio --project PATH`:
+`float-daw --mcp-stdio --project PATH` の動作:
 
-1. resident discovery成功 -> `BridgeClient`をMCP backendとして使用
-2. discoveryなし/接続不可 -> 従来のstandalone project open
+1. 常駐の発見に成功 -> `BridgeClient` を MCP のバックエンドとして使う。
+2. 発見がない、または接続できない -> 従来のスタンドアロンのプロジェクトを開く。
 
-MCP adapterは`ToolApiBackend` trait上に薄く置き、local `ToolApi`と
-`BridgeClient`でtool semanticsを分岐させない。
+MCP のアダプタは `ToolApiBackend` トレイトの上に薄く置く。ローカルの `ToolApi` と `BridgeClient` で、ツールの意味論を分岐させない。
 
-### Phase 2 Hardening
+### Phase 2 の強化項目
 
-- OS peer credential検証
-- connectionごとのUI grantと短命token
-- tokenを平文project directoryへ置かないsecret storage
-- lock ownership/PID/start-time照合
-- stale discoveryのatomic cleanup
-- socket directory permissionの明示
-- audit logへconnect/disconnect/grant記録
-- token replay防止
-- Windows named pipe ACL
+- OS のピア認証情報の検証
+- 接続ごとの UI の許可と、短命のトークン
+- トークンを平文のプロジェクトのディレクトリに置かない、秘密情報の保管
+- ロックの所有権、PID、開始時刻の照合
+- 古い発見情報のアトミックなクリーンアップ
+- ソケットのディレクトリの権限の明示
+- 監査ログへの接続、切断、許可の記録
+- トークンの再利用の防止
+- Windows の名前付きパイプの ACL
 
-Windowsはcfg skeletonのみで、Phase 0 resident bridgeは起動しない。
-desktop自体は動作し、stdio launcherはstandaloneへfallbackする。
+Windows は cfg のスケルトンだけで、Phase 0 の常駐ブリッジは起動しない。デスクトップ自体は動作し、stdio のランチャーはスタンドアロンにフォールバックする。
 
-## Permission Model ADR
+## 権限モデルの ADR
 
 ADR:
 
@@ -256,63 +246,63 @@ ADR:
 
 決定:
 
-- `ProposeOnly`: propose可、adopt不可
-- refusal hint: UI adoptionを待つ
-- `ExecuteSafe`: own safe draft adopt可
-- destructive adopt: trusted UI native confirmation経由のみ
-- trusted UI adoption後のHistory actorはproposal ownerのAI sessionを保持
+- `ProposeOnly`: 提案はできるが、採用はできない。
+- 拒否のヒント: UI での採用を待つ。
+- `ExecuteSafe`: 自分の安全な下書きを採用できる。
+- 破壊的な採用: 信頼された UI のネイティブの確認を経由する場合だけ。
+- 信頼された UI で採用した後も、履歴の actor は提案の所有者である AI のセッションを保持する。
 
-更新テスト:
+更新したテスト:
 
-- ProposeOnly safe adopt拒否
-- ExecuteSafe safe adopt成功
-- MCP stdio structured `permission_denied` + hint
-- bridge propose -> façade adopt -> MCP get_historyのAI actor
+- ProposeOnly で安全な採用を拒否する。
+- ExecuteSafe で安全な採用が成功する。
+- MCP stdio が、構造化された `permission_denied` とヒントを返す。
+- ブリッジで提案し、ファサードで採用し、MCP の get_history で AI の actor を確認する。
 
-## Core/Engine/Persist Changes
+## Core、Engine、Persist の変更
 
-必要最小限の変更:
+必要最小限の変更。
 
 `float-engine`:
 
-- `EngineSnapshot`へhistory cursor / can_undo / can_redo
-- compile-before-switch undo/redo
-- imported media + caller-built Batchのatomic Service request
-- final Drop shutdown/join
+- `EngineSnapshot` に、履歴のカーソル、`can_undo`、`can_redo` を追加する。
+- コンパイルしてから切り替える undo と redo。
+- 取り込んだメディアと、呼び出し側が作るバッチを、1つの原子的な Service のリクエストにする。
+- 最後の Drop でのシャットダウンと join。
 
 `float-tools`:
 
-- process-wide `DraftStore`
-- trusted UI adopt/reject API
-- local/bridge共通`ToolApiBackend`
-- Unix bridge server/client/discovery
-- explicit project open plan
-- ProposeOnly adopt拒否
+- プロセス全体で共有する `DraftStore`
+- 信頼された UI からの採用と却下の API
+- ローカルとブリッジで共通の `ToolApiBackend`
+- Unix のブリッジのサーバ、クライアント、発見
+- 明示的なプロジェクトを開く計画
+- ProposeOnly の採用の拒否
 
 変更なし:
 
-- `float-core` model/command semantics
-- `float-persist` save/load rules
-- RT processor API
+- `float-core` のモデルとコマンドの意味論
+- `float-persist` の保存と読み込みの規則
+- RT プロセッサの API
 
 unsafe:
 
-- 追加なし
-- workspace `unsafe_code = forbid`を維持
+- 追加なし。
+- ワークスペースの `unsafe_code = forbid` を維持する。
 
-## Frontend Dependencies
+## フロントエンドの依存関係
 
-Runtime:
+実行時:
 
-| Package | Version |
+| パッケージ | バージョン |
 |---|---:|
 | `@tauri-apps/api` | 2.11.0 |
 | `react` | 19.2.7 |
 | `react-dom` | 19.2.7 |
 
-Development:
+開発時:
 
-| Package | Version |
+| パッケージ | バージョン |
 |---|---:|
 | `@tauri-apps/cli` | 2.11.2 |
 | `@types/react` | 19.2.17 |
@@ -322,31 +312,31 @@ Development:
 | `vite` | 8.0.16 |
 | `vitest` | 4.1.8 |
 
-`npm audit`: 0 vulnerabilities。
-本格license policy/checkは設計どおりPhase 1課題。
+`npm audit`: 脆弱性は0件。
+ライセンスの方針と確認の本格的な自動化は、設計どおり Phase 1 の課題である。
 
-## Tests
+## テスト
 
 Rust:
 
-- façade invalid batch leaves revision unchanged
-- façade valid batch commits through Service
-- destructive false confirmation leaves project unchanged
-- destructive true confirmation commits
-- capability registration/permission/capability exact-match lint
-- bridge propose -> list_drafts -> trusted façade adopt -> bridge get_history
-- import -> AddMediaAsset/AddTrack/AddClip -> mute -> undo -> transport -> save
-- ProposeOnly adopt拒否
-- ExecuteSafe safe adopt
-- existing workspace regression
+- ファサードに不正なバッチを渡しても、リビジョンは変わらない。
+- ファサードに正しいバッチを渡すと、Service を通してコミットされる。
+- 破壊的な操作で確認が偽（false）なら、プロジェクトは変わらない。
+- 破壊的な操作で確認が真（true）なら、コミットされる。
+- capability の登録、権限、capability の完全一致の lint。
+- ブリッジで提案 -> list_drafts -> 信頼されたファサードでの採用 -> ブリッジの get_history。
+- 取り込み -> AddMediaAsset/AddTrack/AddClip -> ミュート -> undo -> トランスポート -> 保存。
+- ProposeOnly で安全な採用を拒否する。
+- ExecuteSafe で安全な採用をする。
+- 既存のワークスペースの回帰テスト。
 
 TypeScript:
 
-- reducer draft event
-- reducer transport event
-- project state is not replaced by runtime-only events
+- reducer が下書きのイベントを処理する。
+- reducer がトランスポートのイベントを処理する。
+- 実行時だけのイベントでは、プロジェクトの状態は置き換わらない。
 
-Results:
+結果:
 
 ```text
 cargo test --workspace --locked
@@ -374,9 +364,9 @@ npm run tauri -- build --debug --bundles app
   target/debug/bundle/macos/Float DAW.app
 ```
 
-## Manual Verification
+## 手動での検証
 
-### Procedure
+### 手順
 
 ```text
 1. npm run tauri -- build --debug --bundles app
@@ -391,66 +381,64 @@ npm run tauri -- build --debug --bundles app
 9. UI DeleteTrack -> native confirmation reject/approve
 ```
 
-### Executed Results
+### 実行した結果
 
-GUI confirmed:
+GUI で確認したこと:
 
-- macOS app bundle起動
-- `tauri://localhost` single webview
-- exact `/tmp/float-daw-0007-manual.floatproj`表示
-- left editor / right AI panel固定レイアウト
-- transport, track area, save/import, history, proposal card controls
-- audio device unavailable時に`TRANSPORT_ONLY`を明示
-- separate stdio launcherが`mode=resident-desktop-bridge permission=ProposeOnly`を表示
-- MCP `propose_commands(AddTrack)`後、revision 0のままpending countが0 -> 1へ変化
-- proposal label、AI session、`add track` diff、Adopt/Reject buttonsが即時表示
+- macOS のアプリのバンドルが起動する。
+- `tauri://localhost` のシングルウェブビュー。
+- `/tmp/float-daw-0007-manual.floatproj` が正しく表示される。
+- 左のエディタと右の AI パネルの固定レイアウト。
+- トランスポート、トラックの領域、保存と取り込み、履歴、提案カードの操作部。
+- オーディオデバイスが使えないとき、`TRANSPORT_ONLY` を明示する。
+- 別の stdio のランチャーが `mode=resident-desktop-bridge permission=ProposeOnly` を表示する。
+- MCP の `propose_commands(AddTrack)` の後、リビジョンは 0 のまま、保留件数が 0 -> 1 に変わる。
+- 提案のラベル、AI のセッション、`add track` の差分、Adopt と Reject のボタンが即座に表示される。
 
-Headless façadeで実行確認:
+ヘッドレスのファサードで確認したこと:
 
-- WAV import -> track/clip表示相当state
-- mute -> undo -> unchanged restoration
-- play state
-- atomic save
-- trusted adopt後にAI actor history
-- MCP側get_historyへ同じhistory反映
-- destructive rejectで不変、internal confirmed pathで削除
+- WAV の取り込み -> トラックとクリップの表示に相当する状態。
+- ミュート -> undo -> 変更前の状態への復元。
+- 再生の状態。
+- アトミックな保存。
+- 信頼された採用の後の AI の actor の履歴。
+- MCP 側の get_history に同じ履歴が反映される。
+- 破壊的操作の拒否では不変のまま。内部の確認経路では削除される。
 
-この実行環境で未完のinteractive手順:
+この実行環境で完了していない対話的な手順:
 
-- GUI automation backendがdebug bundleへのclickを継続できず、Adopt/Deleteの実button clickは未完
-- audio output deviceを開けず、実音声再生は未確認
-- native dialogのapprove/reject両button操作は未確認
+- GUI の自動操作のバックエンドが、debug のバンドルへのクリックを継続できず、Adopt と Delete の実際のボタンのクリックは完了していない。
+- オーディオの出力デバイスを開けず、実際の音声の再生は確認していない。
+- ネイティブのダイアログで、承認と却下の両方のボタンの操作は確認していない。
 
-コード経路とheadless testsは上記3項目を検証するが、release acceptance前に
-実ユーザー操作でnative dialogと実音声を再確認する必要がある。
+コードの経路とヘッドレスのテストは上記の3項目を検証する。ただし、リリースの受け入れの前に、実際のユーザー操作でネイティブのダイアログと実際の音声を再確認する必要がある。
 
-## ADR Candidates
+## ADR 候補
 
-- UI event pumpをpollingからService push subscriptionへ移す時期
-- human review decisionをCommand historyと別audit recordに残すか
-- draft expiry、上限、connection disconnect後のownership
-- discovery token/peer credential modelのPhase 2仕様
-- Windows named pipe discovery/ACL
-- backup load後の次回save generation normalization
+- UI のイベントのポーリングを、Service のプッシュ型の購読に移す時期。
+- 人によるレビューの判断を、コマンドの履歴とは別の監査記録に残すか。
+- 下書きの有効期限、上限、接続が切れた後の所有権。
+- 発見用のトークンとピア認証情報のモデルの Phase 2 の仕様。
+- Windows の名前付きパイプの発見と ACL。
+- バックアップから読み込んだ後の、次回の保存の世代の正規化。
 
-## Unresolved Issues
+## 未解決の課題
 
-- Windows resident bridge未実装
-- EnterRecoveryは理由表示後に停止し、recovery editorは未実装
-- backend hotplug/default-device変更の完全なevent source
-- persisted history再読込
-- native dialogのmacOS/Windows実操作matrix
-- npm license policy automation
-- E2E/WebDriverは0008以降
+- Windows の常駐ブリッジは未実装。
+- EnterRecovery は理由を表示した後に停止する。復旧のエディタは未実装。
+- バックエンドのホットプラグと既定デバイスの変更について、イベントのソースが完全ではない。
+- 永続化された履歴の再読込。
+- ネイティブのダイアログの macOS と Windows での実操作の一覧。
+- npm のライセンス方針の自動化。
+- E2E と WebDriver は 0008 以降。
 
-## Next Task Handoff: 0008 WebGL2 Timeline
+## 次のタスクへの引き継ぎ: 0008 WebGL2 タイムライン
 
-- current single-webview/right-AI-pane skeletonを維持する
-- timeline stateは`query_state`のimmutable track/clip viewから構築する
-- sample/beat conversionをTSへ追加しない
-- waveform/viewport操作もCommand batchへ変換する
-- DeleteClipは既存`confirm_destructive`経路を使う
-- revision/draft/transport event契約を再利用する
-- WebGL canvas追加後もcustom Tauri commandを増やさない
-- first E2Eでimport、clip rendering、DeleteTrack/DeleteClip native dialog、
-  bridge proposal adoptionを実操作する
+- 現在のシングルウェブビューと右の AI パネルの骨格を維持する。
+- タイムラインの状態は、`query_state` の不変のトラックとクリップのビューから構築する。
+- サンプルと拍の変換を TypeScript に追加しない。
+- 波形とビューポートの操作も、コマンドのバッチに変換する。
+- DeleteClip は既存の `confirm_destructive` の経路を使う。
+- リビジョン、下書き、トランスポートのイベントの契約を再利用する。
+- WebGL の canvas を追加した後も、カスタムの Tauri コマンドを増やさない。
+- 最初の E2E では、取り込み、クリップの描画、DeleteTrack と DeleteClip のネイティブのダイアログ、ブリッジの提案の採用を、実際に操作して確認する。

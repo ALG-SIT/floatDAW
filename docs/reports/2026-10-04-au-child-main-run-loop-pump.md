@@ -1,104 +1,41 @@
-# AU child main-run-loop servicing and late MIDI note recovery
+# AU子プロセスのメインRunLoop処理と遅れたMIDIノートの復旧
 
-## Finding
+## 発見
 
-An AU instrument can accept its restored state and report healthy while still
-producing no audio for MIDI notes delivered during normal playback. In a clean
-paced-Null reproduction, the original Midnight Drums part was silent until the
-AU child's main thread serviced its Core Foundation run loop while the processor
-worker continued rendering. Pumping that run loop from the AU child control loop
-restored the original instrument without changing its state or MIDI.
+AUインストゥルメントは、復元された状態を受け入れて正常と報告しても、通常の再生中に届いたMIDIノートに対して音を出さないことがある。クリーンなpaced-Null再現では、元のMidnight Drumsパートは、AU子プロセスのメインスレッドがCore Foundation RunLoopを処理するまで無音だった。その間もプロセッサのワーカーはレンダリングを続けていた。AU子プロセスの制御ループからRunLoopを処理（pump）すると、状態もMIDIも変えずに元のインストゥルメントが鳴るようになった。
 
-The first source note is at project sample 265,846 (48 kHz, 5.53846 s). It falls
-at sample offset 118 in the 128-frame block beginning at sample 265,728. The
-source project contains 1,976 Drums notes. Both the saved project state
-`91bf8da3…` and the original K:Pop Drums preset state `652c3af5…` showed the
-same behavior.
+最初のソースノートは、プロジェクトサンプル265,846（48 kHz、5.53846秒）にある。開始サンプル265,728の128フレームのブロックでは、サンプルオフセット118に当たる。ソースプロジェクトにはDrumsのノートが1,976個ある。保存済みのプロジェクト状態 `91bf8da3…` と、元のK:Pop Drumsプリセット状態 `652c3af5…` の両方で、同じ挙動が出た。
 
-## Evidence
+## 根拠
 
-The comparison used isolated project copies, `floatctl launch --no-audio`, a
-48 kHz / 256-frame paced Null backend, and an 8-second capture from timeline
-sample zero. This is a sandbox/engine reproduction, not a physical-device RT
-measurement.
+比較は、分離したプロジェクトのコピー、`floatctl launch --no-audio`、48 kHz / 256フレームのpaced Nullバックエンド、タイムラインのサンプル0から始まる8秒の録音で行った。これはサンドボックスとエンジンでの再現であり、実機でのリアルタイム測定ではない。
 
-With the unmodified child host (`b75627d0…`), two clean captures each contained
-387,072 frames and were exactly silent. The engine xrun, capture-drop, and
-plugin-underrun deltas were all zero, the plugin remained available, and the
-backend reported no events.
+無修正の子ホスト（`b75627d0…`）では、クリーンな録音2回がそれぞれ387,072フレームを含み、完全に無音だった。エンジンのxrun、キャプチャ落ち、プラグインのアンダーランの増分はすべて0だった。プラグインは利用可能のままで、バックエンドにイベントは出ていなかった。
 
-With a private host differing only by an unconditional main-run-loop pump in the
-AU child's non-RT control loop (`37391142…`), both states rendered the first
-source note. The saved project state reached peak 0.78147 and RMS 0.03392; the
-library preset reached peak 0.66182 and RMS 0.03346. First activity appeared in
-the 20 ms window at capture sample 265,920, consistent with the source event
-near sample 265,846 and the window's 960-frame resolution. Both captures had
-zero engine xrun, capture-drop, and plugin-underrun deltas and no backend
-events. The exact reports and untrimmed captures remain under
-`tmp/demo-audit-20261003/worker-native-other/`.
+AU子プロセスの非RT制御ループに、メインRunLoopの処理を無条件に加えただけの差分を持つ専用ホスト（`37391142…`）では、両方の状態で最初のソースノートが鳴った。保存プロジェクト状態ではピーク0.78147、RMS 0.03392に達した。ライブラリプリセットではピーク0.66182、RMS 0.03346に達した。最初のアクティビティは、録音のサンプル265,920を含む20 msの窓に現れた。これはソースイベント（約265,846）と、窓の分解能960フレームに整合する。両録音ともエンジンのxrun、キャプチャ落ち、プラグインのアンダーランの増分は0で、バックエンドのイベントもなかった。正確なレポートと切り詰めていない録音は、`tmp/demo-audit-20261003/worker-native-other/` にある。
 
-Additional native-AU probes showed that waiting or calling `AudioUnitReset`
-without continued worker rendering did not recover the later note. Continued
-worker rendering while the main thread pumped its run loop did. This supports a
-main-thread servicing cause for this reproduction; it does not establish a
-vendor-independent readiness contract or explain every AU's loading behavior.
+ネイティブAUの追加プローブでは、ワーカーのレンダリングを続けずに待つことや `AudioUnitReset` を呼ぶことでは、後のノートは復旧しなかった。ワーカーのレンダリングを続けながらメインスレッドがRunLoopを処理すると、復旧した。これは、この再現の原因がメインスレッドの処理不足であることを支持する。ただし、ベンダーに依存しない準備完了の契約を立証するものではなく、すべてのAUの読み込みの挙動を説明するものでもない。
 
-## Change and scope
+## 変更と適用範囲
 
-The AU child control loop now calls the existing
-`NativeEditor::pump_main_run_loop()` each iteration, including when no editor is
-open. The loop already wakes to check child health and commands. The VST3 child
-uses the same pump unconditionally. AU processing, MIDI offsets, state restore,
-and the RT worker were not changed.
+AU子プロセスの制御ループは、毎回、既存の `NativeEditor::pump_main_run_loop()` を呼ぶようになった。エディタが開いていないときも呼ぶ。このループは元から子プロセスの健全性とコマンドを確認するために起きているので、その処理に加えた。VST3子プロセスも、同じ処理を無条件に行う。AUの処理、MIDIオフセット、状態の復元、RTワーカーは変更していない。
 
-The Apple SDK's Audio Unit dual-scheduling property was not accepted by this
-instrument (`AudioUnitSetProperty` and property-info query both returned
-`-10879`), so this fix does not depend on scheduled-event flags. This result is
-specific to the tested AU and should not be treated as proof that all plug-ins
-support dual scheduling.
+Apple SDKのAudio Unitの二重スケジューリングプロパティは、この音源では受け付けられなかった。`AudioUnitSetProperty` とプロパティ情報の照会が、どちらも `-10879` を返した。そのため、今回の修正はスケジュール済みイベントのフラグに依存しない。この結果は試したAUに固有のものであり、すべてのプラグインが二重スケジューリングに対応するとは解釈しない。
 
-## Validation boundary
+## 検証の範囲
 
-The permanent AU pump passed the focused macOS AU sandbox instrument smoke test,
-`cargo fmt --package float-plugin-sandbox -- --check`,
-`cargo clippy -p float-plugin-sandbox --all-targets -- -D warnings`, and a
-release build of `float-plugin-host`. The production-source release host
-(`ee0564fb…`) reproduced positive 8-second paced-Null captures with both the
-saved project state and original preset state. These are not physical-device RT
-measurements.
+恒久的なAUのpumpは、macOSのAUサンドボックス音源の集中スモークテストに通った。`cargo fmt --package float-plugin-sandbox -- --check`、`cargo clippy -p float-plugin-sandbox --all-targets -- -D warnings`、`float-plugin-host` のリリースビルドにも通った。本番ソースから作ったリリースホスト（`ee0564fb…`）では、保存プロジェクト状態でもプリセット状態でも、8秒のpaced Null録音が正の音量を示した。これらは実機のリアルタイム測定ではない。
 
-Two independent fresh offline renders of the full original Drums part now use
-the saved `91bf8da3…` state, retain all 1,976 source MIDI notes, and produce
-11,544,000 frames at 48 kHz in 32-bit float. Both renders have finite samples,
-no active repeated 128/256/512/1024-frame blocks, no internal exact-zero gaps
-beyond the 5.54-second source lead-in, and positive 100-ms windows at all
-1,976 expected note onsets. Their 20-ms envelope correlation is 0.99787 and
-whole-render RMS differs by 0.0046 dB. Separate fresh one-hit CommandBus
-probes for rare keys 37, 46, and 48 also produced nonzero audio. The detailed
-measurements and uncompressed WAVs remain in
-`tmp/demo-audit-20261003/worker-native-other/`.
+元のDrumsパート全体のオフラインレンダリングを、保存状態 `91bf8da3…` を使って2回独立に行った。どちらも新しく開始し、1,976個のMIDIノートすべてを保持した。48 kHz・32bit floatで11,544,000フレームを出力した。サンプルはすべて有限値だった。128/256/512/1024フレームのブロックが繰り返される箇所はなかった。ソースの先頭にある5.54秒の無音を除けば、内部に完全な0の区間はなかった。予想される1,976個のノート開始位置すべてで、100 msの窓に正の音量があった。20 msの包絡線の相関は0.99787、全体のRMSの差は0.0046 dBだった。稀なキー37、46、48については、それぞれ1打のCommandBusプローブを新しく行い、いずれも非ゼロの音声が出た。詳細な測定値と無圧縮WAVは `tmp/demo-audit-20261003/worker-native-other/` にある。
 
-The chosen take6 raw peak is 1.0743 (21 scalar samples above unity) and take5
-peak is 1.0929 (37 scalar samples above unity); both are finite 32-bit float
-headroom, not integer PCM saturation. Take6 compared with the current AAC decode
-after a uniform -4 dB gain has 20 ms and 2 s envelope correlations of 0.99801
-and 0.99925; whole-file RMS differs by 0.035 dB and peak is 0.67784 versus
-0.67034. The first source note is at sample 265,846 (key 36, velocity 94);
-take6's first nonzero sample is 266,108 (+262 frames, 5.458 ms), while AAC's
-is 265,920 (+74 frames, 1.542 ms). No offset or crop was applied. The old raw
-stem has an exact 40 ms leading zero run followed by pre-note activity to
-1.0666 s, then silence until the first source note; this may be residual
-synchronization audio from the earlier capture workflow. The AAC decode and
-new Float32 prints remain silent through the source lead-in.
+採用したtake6の生ピークは1.0743で、1.0を超えるスカラーサンプルは21個ある。take5のピークは1.0929で、1.0を超えるサンプルは37個ある。どちらも有限の32bit floatのヘッドルームであり、整数PCMの飽和ではない。take6を、均一に−4 dB下げた現行のAACデコードと比べると、20 msと2秒の包絡線相関は0.99801と0.99925だった。全体のRMSの差は0.035 dB、ピークは0.67784対0.67034だった。
 
-The AU reports continue to carry
-`plugin_load_readiness_unverified` as a degraded warning. Runtime status says
-the plugin is available with zero reported underruns, and observed positive
-audio proves the tested notes rendered; this does not convert the warning into
-a vendor readiness guarantee. The diagnostic Worker did not change source song projects or factory assets.
-The coordinator subsequently replaced the factory Drums AAC using verified take6. The non-macOS no-SDK Linux check passed after the VST3 stub signature was
-reconciled: all 11 tests passed, the VST3 stub Clippy check passed, and
-`cargo check -p float-plugin-sandbox --all-targets --target
-x86_64-unknown-linux-gnu` passed with the SDK disabled. The coordinator also completed workspace formatting, strict Clippy, all tests,
-Miri, release compilation, agent acceptance, and the 15-case backend-absence
-matrix after the final shared-source fixes.
+最初のソースノートはサンプル265,846（キー36、ベロシティ94）にある。take6で最初に非ゼロのサンプルは266,108（+262フレーム、5.458 ms）、AACでは265,920（+74フレーム、1.542 ms）だった。オフセットや切り出しは行っていない。旧い生ステムでは、40 msの完全な0の区間の後に、1.0666秒までノート前のアクティビティがあり、最初のソースノートまで無音が続く。これは前の録音作業の同期用の残留音声かもしれない。AACのデコードと新しいFloat32の出力は、ソースの先頭の無音区間の間ずっと無音である。
+
+AUのレポートには、引き続き `plugin_load_readiness_unverified` が劣化の警告として出る。ランタイムの状態ではプラグインは利用可能で、アンダーランは0と報告されている。試したノートが鳴ったことも観測されている。ただし、この警告がベンダーの準備完了保証に変わるわけではない。
+
+ソースの楽曲プロジェクトと工場出荷アセットは変更していない。その後、工場出荷のDrums AACは、検証済みのtake6に置き換えられた。
+
+macOS以外・SDKなしのLinux確認は、VST3スタブの署名を整合させた後に通った。11件のテストすべてに通り、VST3スタブのClippyチェックに通った。`cargo check -p float-plugin-sandbox --all-targets --target x86_64-unknown-linux-gnu` もSDK無効で通った。
+
+最終の共有ソース修正の後、ワークスペース全体で、整形、厳密なClippy、全テスト、Miri、リリースビルド、受け入れ確認、15ケースのバックエンド不在マトリクスが完了した。

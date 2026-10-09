@@ -1,45 +1,50 @@
-# 0068b ピアノロール CC/ピッチベンド レーン (UI) 実装レポート
+# 0068b ピアノロール CC/ピッチベンド レーン（UI）実装レポート
 
 ## 1. 概要
-0068a で core コマンド群 (`AddMidiEvents`, `DeleteMidiEvents`, `MoveMidiEvents`, `SetMidiEventValue`) が実装されたのを受け、本タスク (0068b) ではピアノロール下部に MIDI CC / PitchBend / ChannelPressure をマウス操作で編集できるレーン（CC/PBレーン）を追加しました。
+
+0068a の core のコマンド（`AddMidiEvents`、`DeleteMidiEvents`、`MoveMidiEvents`、`SetMidiEventValue`）を受けて、ピアノロール下部に、MIDI の CC、PitchBend、ChannelPressure をマウスで編集できるレーン（CC/PB レーン）を加えた。
 
 ---
 
 ## 2. 実装内容
-### 2.1. 型定義の追加 (`apps/desktop/src/types.ts`)
-- `MidiEventKind` (PitchBend, ControlChange, ChannelPressure) と `MidiEvent` インターフェースを追加。
-- `MidiClipContent` 内に `events` プロパティを追加。
-- `Command` のユニオン型に `add_midi_events`, `delete_midi_events`, `move_midi_events`, `set_midi_event_value` コマンドとそのペイロードを追加。
 
-### 2.2. レーン UI と編集ロジックの実装 (`apps/desktop/src/PianoRoll.tsx`)
-- ベロシティレーンの直下に **CC/PB レーン** を追加。
-- 左側サイドバーにレーン種別セレクタ (ピッチベンド、コントロールチェンジ、チャンネルプレッシャー) と、CC選択時のCC番号入力欄を設置。
-- タイムライン領域の水平スクロールをノートグリッドおよびベロシティレーンと同期。
-- `midiValueToY` および `yToMidiValue` ヘルパーによる縦軸値マッピング (PitchBend は 0..=16383 を中央8192基準にマップ、その他は 0..=127)。
-- SVG オーバーレイによる階段状（Staircase/Hold）の折れ線描画。
-- マウス操作のサポート：
-  - **ダブルクリック**: 空き領域でイベント追加、既存ノード上でイベント削除。
-  - **ドラッグ移動**: イベントの時間（スナップ対応）と値（縦軸ドラッグ）を同時に編集。
-  - **キーボード削除**: ノード選択中に `Delete` / `Backspace` で削除。
+### 2.1. 型定義の追加（`apps/desktop/src/types.ts`）
 
-### 2.3. 国際化 (i18n) 文言の追加
-- `en.ts`, `ja.ts`, `ko.ts`, `de.ts` のすべてに CC/PB レーンに関連する文言（レーン種別、ピッチベンド、コントロールチェンジ、チャンネルプレッシャー、CC番号）を追加。
+- `MidiEventKind`（PitchBend、ControlChange、ChannelPressure）と、`MidiEvent` のインターフェースを追加した。
+- `MidiClipContent` に `events` のプロパティを加えた。
+- `Command` の共用体に、`add_midi_events`、`delete_midi_events`、`move_midi_events`、`set_midi_event_value` のコマンドと、そのペイロードを加えた。
+
+### 2.2. レーンの UI と編集ロジック（`apps/desktop/src/PianoRoll.tsx`）
+
+- ベロシティレーンの直下に、CC/PB レーンを加えた。
+- 左のサイドバーに、レーンの種別のセレクタ（ピッチベンド、コントロールチェンジ、チャンネルプレッシャー）を置いた。CC を選んだときは、CC 番号の入力欄が現れる。
+- タイムラインの水平スクロールは、ノートのグリッドとベロシティレーンに同期する。
+- 縦軸の値の対応は、`midiValueToY` と `yToMidiValue` で行う。PitchBend は 0..=16383 を中央の 8192 を基準に対応させる。それ以外は 0..=127 を対応させる。
+- SVG のオーバーレイで、階段状（Staircase / Hold）の折れ線を描く。
+- マウス操作：
+  - **ダブルクリック**：空いている領域でイベントを追加する。既存のノードの上でダブルクリックすると、イベントを削除する。
+  - **ドラッグ移動**：イベントの時間（スナップに対応）と値（縦軸のドラッグ）を同時に編集する。
+  - **キーボードの削除**：ノードを選んだ状態で `Delete` / `Backspace` を押すと削除する。
+
+### 2.3. 国際化（i18n）の文言の追加
+
+- `en.ts`、`ja.ts`、`ko.ts`、`de.ts` のすべてに、CC/PB レーンの文言（レーンの種別、ピッチベンド、コントロールチェンジ、チャンネルプレッシャー、CC 番号）を加えた。
 
 ---
 
-## 3. ビルドおよびテスト実行結果
+## 3. ビルドとテストの結果
 
-> [!NOTE]
-> プロジェクトルート `/Volumes/FastSSD02/dev/floatAIDAW` の直下には `package.json` および `tsconfig.json` が配置されていないため、直接実行するとエラーになります。
-> そのため、ビルドおよびテストはフロントエンドのディレクトリである `/Volumes/FastSSD02/dev/floatAIDAW/apps/desktop` にて実行しています。
+ビルドとテストは、フロントエンドのディレクトリ `apps/desktop` で実行する。リポジトリのルートには `package.json` と `tsconfig.json` がないため、ルートで直接実行するとエラーになる。
 
-### 3.1. `npx tsc -b` 実行結果
+### 3.1. `npx tsc -b`
+
 ```bash
 $ npx tsc -b
-# (エラー出力なし、正常終了)
+# （エラー出力なし。正常終了）
 ```
 
-### 3.2. `npm run build` 実行結果
+### 3.2. `npm run build`
+
 ```bash
 $ npm run build
 
@@ -59,12 +64,13 @@ dist/assets/index-BHSKvw2Z.js   387.90 kB │ gzip: 115.93 kB
 ✓ built in 129ms
 ```
 
-### 3.3. `npx vitest run` 実行結果
-新しく作成した座標変換・値マッピング計算のテストも含め、すべてのテストがパスしました。
+### 3.3. `npx vitest run`
+
+座標の変換と値のマッピングの計算の新しいテストを含め、すべてのテストが通った。
 
 ```bash
 $ npx vitest run
- RUN  v4.1.8 /Volumes/FastSSD02/dev/floatAIDAW/apps/desktop
+ RUN  v4.1.8 apps/desktop
 
  ✓ src/shortcuts.test.tsx (3 tests) 2ms
  ✓ src/peakCache.test.ts (3 tests) 2ms
@@ -90,5 +96,12 @@ $ npx vitest run
 
 ---
 
-## 4. 未実装項目
-- 特になし。要求仕様である「点の追加/ドラッグ移動/削除」「undo/redo の連動」「PitchBend/任意CC/ChannelPressure の切替表示」「全ロケールへの対応」「ビルドおよびテスト完了」を完全に満たしています。
+## 4. 未実装の項目
+
+なし。対応範囲は次のとおり。
+
+- 点の追加、ドラッグによる移動、削除。
+- undo / redo との連動。
+- PitchBend、任意の CC、ChannelPressure の切り替えによる表示。
+- 全ロケールへの対応。
+- ビルドとテストの完了。

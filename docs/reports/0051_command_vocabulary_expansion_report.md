@@ -1,60 +1,60 @@
-# コマンド語彙の拡張 (0051_command_vocabulary_expansion) 作業報告書
+# コマンド語彙の拡張（0051_command_vocabulary_expansion）報告
 
-## 1. 概要 (Overview)
-`docs/tasks/0051_command_vocabulary_expansion.md` に記載された受け入れ条件を満たすため、DAWプロジェクトモデルの拡張、12種類の新規コマンドの追加、音声合成エンジン（float-engine）へのリアルタイム反映、TauriファサードおよびフロントエンドUI（Timeline / PianoRoll）への機能統合、後方互換性の保証を行いました。
+## 1. 概要
 
-検証コマンド（`cargo test`, `npm run build`, `npx vitest run`）の実行結果はすべて正常に完了し、受け入れ条件を満たしています。
+DAW のプロジェクトモデルを拡張し、12種類の新しいコマンドを追加した。音声エンジン（float-engine）でリアルタイムに反映し、Tauri のファサードとフロントエンドの UI（Timeline / PianoRoll）に機能を統合した。旧いファイルは後方互換性を保って読み込める。
 
 ---
 
-## 2. 実装内容の詳細 (Implementation Details)
+## 2. 実装内容
 
 ### 2.1 Project モデルの拡張
-* **`float-core`**:
-  * [project.rs](file:///Volumes/FastSSD02/dev/floatAIDAW/crates/float-core/src/project.rs) に `Marker` 構造体および `MarkerId` を定義し、`Project` に `markers: Arc<Vec<Marker>>` を追加。重複するマーカーIDのバリデーションを追加しました。
-  * [clip.rs](file:///Volumes/FastSSD02/dev/floatAIDAW/crates/float-core/src/clip.rs) の `Clip` 構造体に `muted: bool`, `color: Option<String>`, `reversed: bool` フィールドを追加し、デシリアライズ後方互換性を担保するデフォルト値を設定しました。
-  * [command.rs](file:///Volumes/FastSSD02/dev/floatAIDAW/crates/float-core/src/command.rs) に12種類の新しいコマンド（`DuplicateClip`, `SetClipMuted`, `SetClipColor`, `AddMarker`, `MoveMarker`, `RenameMarker`, `DeleteMarker`, `QuantizeNotes`, `TransposeNotes`, `HumanizeNotes`, `LegatoNotes`, `SetClipReversed`）の Payload 構造体を定義。構造および論理整合性のバリデーション、および `apply_command` による純粋なモデル適用処理を実装しました。
-  * `HumanizeNotes` では、決定性を担保するためにシンプルな LCG 乱数生成器 `SimpleRng` を `command.rs` 内に定義し、指定シードに応じた均一な乱数を生成するようにしました。
-  * `DiffTarget` および `DiffValue` に `Marker` を追加し、`describe_command` において正確な Structured Diff (`DiffChange`) の生成を記述しました。
 
-### 2.2 シリアライズと互換性保証
-* **`float-persist`**:
-  * [schema.rs](file:///Volumes/FastSSD02/dev/floatAIDAW/crates/float-persist/src/schema.rs) 内の `ProjectEnvelope` に `markers` フィールドを追加。デシリアライズ時に markers フィールドが存在しない古いファイルに対しても、デフォルトで空配列を割り当てることで後方互換性を維持しました。
+- **`float-core`**
+  - `crates/float-core/src/project.rs` に `Marker` 構造体と `MarkerId` を定義し、`Project` に `markers: Arc<Vec<Marker>>` を加えた。マーカー ID の重複を検証する。
+  - `crates/float-core/src/clip.rs` の `Clip` 構造体に `muted: bool`、`color: Option<String>`、`reversed: bool` を加えた。デシリアライズの後方互換性を保つため、既定値を設定した。
+  - `crates/float-core/src/command.rs` に、12種類の新しいコマンドの payload 構造体を定義した。対象は次のとおり。`DuplicateClip`、`SetClipMuted`、`SetClipColor`、`AddMarker`、`MoveMarker`、`RenameMarker`、`DeleteMarker`、`QuantizeNotes`、`TransposeNotes`、`HumanizeNotes`、`LegatoNotes`、`SetClipReversed`。構造と論理の整合性を検証し、`apply_command` で純粋なモデルへ適用する。
+  - `HumanizeNotes` の決定性を保つため、`command.rs` に線形合同法の乱数生成器 `SimpleRng` を定義した。指定された seed に応じて一様な乱数を生成する。
+  - `DiffTarget` と `DiffValue` に `Marker` を加えた。`describe_command` で、構造化された diff（`DiffChange`）を生成する。
 
-### 2.3 音声・MIDIレンダリングの拡張
-* **`float-engine`**:
-  * [graph.rs](file:///Volumes/FastSSD02/dev/floatAIDAW/crates/float-engine/src/graph.rs) にて `CompiledClip` に `muted` および `reversed` アトミックフラグを追加。`CompiledMidiNote` には `clip_id` と `muted` アトミックフラグを追加し、`render_sample` 実行時にミュートやリバース再生を反映するようにレンダラーを拡張しました。
-  * `update_parameters` 関数を更新し、アトミックなミュート・リバース状態変更がリアルタイムに音声スレッドへ同期されるように実装しました。
+### 2.2 シリアライズと互換性
 
-### 2.4 Tauri ファサードと UI 連携
-* **型定義の同期**:
-  * [types.ts](file:///Volumes/FastSSD02/dev/floatAIDAW/apps/desktop/src/types.ts) に `MarkerDetail` および `Command` 共用体型を拡張し、新規追加した12種のコマンド・マーカー構造体を同期させました。
-  * `DesktopStateView` ファサードに `markers` フィールドを追加し、フロントエンド側へ同期しました。
-* **`Timeline.tsx` UI & Context Menu**:
-  * クリップの右クリックメニュー（Cut / Copy / Paste / Duplicate / Delete に加え、`Mute/Unmute`, `Set Color`, `Reverse`）を新コマンドを介して実行可能にしました。
-  * ルーラー部分に HTML/CSS 絶対配置を利用したマーカーレーン（`timeline-marker-lane`）を実装しました。
-    * マーカーレーン上の**ダブルクリック**でマーカー追加（`AddMarker`）
-    * マーカーを**ドラッグ＆ドロップ**して位置変更（`MoveMarker`）
-    * マーカー右クリックメニューで名前変更（`RenameMarker`）および削除（`DeleteMarker`）
-* **`PianoRoll` (MIDI編集)**:
-  * ノート選択時（または選択がない場合は全ノートを対象）に `Quantize`, `Transpose +1/-1`, `Humanize`, `Legato` の操作バッチコマンドを実行するボタンを配置しました。
-* **`ClipInspector` (オーディオ)**:
-  * オーディオクリップ選択時に `Normalize` ボタンを追加。Tauri の `query_peaks_with_coverage` を呼び出し、クリップ内全体のピーク絶対値から 0dBFS に一致する `gain` を逆算し、`set_clip_gain` バッチコマンドを送出するロジックを実装しました。
+- **`float-persist`**
+  - `crates/float-persist/src/schema.rs` の `ProjectEnvelope` に `markers` のフィールドを加えた。`markers` のないファイルは、デシリアライズ時に空の配列を割り当てる。
 
----
+### 2.3 音声と MIDI のレンダリング
 
-## 3. 検証結果 (Verification Results)
+- **`float-engine`**
+  - `crates/float-engine/src/graph.rs` で、`CompiledClip` に `muted` と `reversed` のアトミックなフラグを加えた。`CompiledMidiNote` には `clip_id` と `muted` のアトミックなフラグを加えた。`render_sample` の実行時に、ミュートとリバース再生を反映する。
+  - `update_parameters` を更新した。ミュートとリバースの状態の変更は、アトミックな値を介して音声スレッドへリアルタイムに同期される。
 
-* **Rust 側の単体・統合テスト (`cargo test`)**:
-  * `float-core` のバリデーション・シリアライズ検証テスト、および各モジュールのテストが正常終了。
-  * `float-engine` のレンダリング・グラフコンパイルテストも完全にパス。
-* **フロントエンド・UI テスト (`npx vitest run`)**:
-  * `src/App.test.tsx` にて新規追加した MIDI 操作バッチコマンド（`makeQuantizeNotesCommand` 等）の送出コマンド構造を検証するテストを追加し、テストが成功。
-  * `src/Timeline.test.tsx` のモックプロパティの互換性修正を含め、すべてのテストがパス。
-* **Tauri アプリビルド (`npm run build`)**:
-  * TypeScript コンパイル（`tsc -b`）および Vite ビルド（`vite build`）が完全に成功し、型エラーやコンパイルエラーが無いことを確認しました。
+### 2.4 Tauri のファサードと UI
+
+- **型定義の同期**
+  - `apps/desktop/src/types.ts` で、`MarkerDetail` と `Command` の共用体型を拡張した。新しい12種のコマンドとマーカーの構造体を同期させた。
+  - `DesktopStateView` のファサードに `markers` のフィールドを加え、フロントエンドへ同期する。
+- **`Timeline.tsx` の UI とコンテキストメニュー**
+  - クリップの右クリックメニューに、Cut / Copy / Paste / Duplicate / Delete に加えて `Mute/Unmute`、`Set Color`、`Reverse` を置いた。いずれも新しいコマンドを通して実行する。
+  - ルーラーの部分に、HTML / CSS の絶対配置を使ったマーカーのレーン（`timeline-marker-lane`）を実装した。
+    - マーカーのレーンをダブルクリックすると、マーカーを追加する（`AddMarker`）。
+    - マーカーをドラッグ＆ドロップすると、位置を変える（`MoveMarker`）。
+    - マーカーの右クリックメニューで、名前を変更する（`RenameMarker`）か、削除する（`DeleteMarker`）。
+- **`PianoRoll`（MIDI の編集）**
+  - ノートを選んでいるとき（選択がないときは全ノートが対象）に、`Quantize`、`Transpose +1 / -1`、`Humanize`、`Legato` の操作を一括で実行するボタンを置いた。
+- **`ClipInspector`（オーディオ）**
+  - オーディオのクリップを選んだとき、`Normalize` ボタンを表示する。Tauri の `query_peaks_with_coverage` を呼び、クリップ全体のピークの絶対値から、0 dBFS に一致する `gain` を逆算する。その値を使い、`set_clip_gain` の一括コマンドを送る。
 
 ---
 
-## 4. 結論 (Conclusion)
-docs/tasks/0051_command_vocabulary_expansion.md に規定された全受け入れ条件を満たし、後方互換性およびリアルタイム性の要件を維持した形で、コマンド語彙 of 拡張実装が完了したことを報告いたします。
+## 3. 検証の結果
+
+- **Rust の単体テストと統合テスト（`cargo test`）**
+  - `float-core` のバリデーションとシリアライズのテスト、および各モジュールのテストが成功した。
+  - `float-engine` のレンダリングと graph のコンパイルのテストも、すべて成功した。
+- **フロントエンドの UI テスト（`npx vitest run`）**
+  - `src/App.test.tsx` に、新しい MIDI 操作の一括コマンド（`makeQuantizeNotesCommand` など）の送信構造を検証するテストを加えた。成功した。
+  - `src/Timeline.test.tsx` のモックのプロパティの互換性を修正し、すべてのテストが成功した。
+- **Tauri のアプリのビルド（`npm run build`）**
+  - TypeScript のコンパイル（`tsc -b`）と Vite のビルド（`vite build`）が成功した。型エラーやコンパイルエラーはない。
+
+上記の検証コマンド（`cargo test`、`npm run build`、`npx vitest run`）は、いずれも正常に終了した。

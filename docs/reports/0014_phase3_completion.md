@@ -1,218 +1,192 @@
-# 0014 Phase 3 Completion Attempt Report
+# 0014 Phase 3 完了作業の報告
 
-Date: 2026-06-13
-Scope: Task 0014, remaining Phase 3 software gates
+日付: 2026-06-13
+対象: 残っている Phase 3 のソフトウェア・ゲート（タスク0014）
 
-## Executive Status
+## 全体状況
 
-Phase 3 is **not complete** and this report does not make a false completion claim.
+Phase 3 は未完了である。
 
-Task 0014 closes the real self-CLAP EQ extensions and non-flat regression, self-CLAP
-graph selection, BuiltIn degraded bypass, VST3 scanner isolation, callback timestamp
-aggregation primitives, and HTTP grant UI/E2E plumbing. Five acceptance conditions
-remain Partial: P3-5, P3-7, P3-12, P3-14, and P3-15.
+実装が完了したのは、自前 CLAP の EQ 拡張と非フラットの回帰、自前 CLAP のグラフ選択、BuiltIn の劣化バイパス、VST3 スキャナの分離、コールバックのタイミング集計の基本部品、HTTP 権限の UI と E2E の配線である。未完了（部分的）の受け入れ条件は P3-5, P3-7, P3-12, P3-14, P3-15 の5件である。
 
-The blocking gaps are implementation gaps:
+完了を妨げている欠落は、次の実装上の欠落である。
 
-1. No compressor descriptor/DSP wrapper in the distributed self CLAP.
-2. No retained generic external `clack-host` processor in `CompiledGraph`; the self-CLAP
-   graph node executes the same shared RT DSP core after backend-qualified compilation.
-3. VST3 instantiate/state is not SDK-backed.
-4. Desktop CPAL timing summaries are not automatically submitted to `EngineService`.
-5. Desktop startup does not launch and retain the Streamable HTTP server.
+1. 配布する自前 CLAP にコンプレッサの descriptor と DSP ラッパーがない。
+2. `CompiledGraph` に、外部の汎用 `clack-host` プロセッサを保持していない。自前 CLAP のグラフノードは、バックエンドを明示したコンパイルの後に、共通の RT DSP コアを実行する。
+3. VST3 のインスタンス化と状態は、SDK を使っていない。
+4. デスクトップの CPAL タイミング集計は、`EngineService` に自動で送られていない。
+5. デスクトップの起動時に、Streamable HTTP サーバを起動して保持していない。
 
-## Baseline
+## 基準
 
-Before Task 0014 edits, the dirty Task 0013 worktree passed:
+タスク0013の作業ツリー（未コミットの変更を含む）は、次のすべてに合格していた。
 
 - `cargo test --workspace`
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `npm test -- --run`
 - `npx tsc --noEmit`
 - `npm run build`
-- existing Exact playback/golden and allocation tests
+- 既存の Exact の再生・ゴールデン・割り当てテスト
 
-Task 0013 reference for one track, EQ+Comp, 128 frames:
+タスク0013の参照値（トラック1本、EQ+Comp、128 フレーム）:
 
-- median 4,500 ns
+- 中央値 4,500 ns
 - p99 8,208 ns
-- max 30,875 ns
-- allocation violations 0
+- 最大 30,875 ns
+- 割り当て違反 0
 
-## Codex-Closed Conditions
+## 実装で完了した条件
 
-### Real self CLAP EQ
+### 実際の自前 CLAP の EQ
 
-- `float-self-clap` now executes `float-dsp::ThreeBandEq`, not a passthrough.
-- Four stable CLAP parameters are exposed: low gain, mid gain, mid frequency, high gain.
-- Params metadata/read, inactive and active flush, state save/load, and latency extensions
-  are registered through `clack-extensions`.
-- Audio processing consumes real `ParamValueEvent` input with sample offsets.
-- Parameter sharing is atomic; DSP history remains audio-processor-owned.
-- The process callback performs no heap allocation, locking, file I/O, or explicit syscall.
-- The real dynamically loaded binary passes tolerance against BuiltIn for multiple non-flat
-  settings, state restore, last-sample timing, and same-sample ordered events.
+- `float-self-clap` は、パススルーではなく `float-dsp::ThreeBandEq` を実行する。
+- 安定した CLAP パラメータを4つ公開する: 低域のゲイン、中域のゲイン、中域の周波数、高域のゲイン。
+- パラメータの metadata / read、非アクティブ時とアクティブ時の flush、状態の保存と読み込み、レイテンシ拡張を、`clack-extensions` で登録した。
+- 音声処理は、サンプルオフセット付きの実際の `ParamValueEvent` 入力を受け取る。
+- パラメータの共有はアトミックに行う。DSP の履歴は、音声プロセッサが保持する。
+- process コールバックは、ヒープ割り当て、ロック、ファイル I/O、明示的なシステムコールを行わない。
+- 実際に動的読み込みしたバイナリは、複数の非フラットな設定、状態の復元、最終サンプルのタイミング、同一サンプル内の順序付きイベントについて、BuiltIn との許容誤差内での一致を満たす。
 
-### Graph and Degraded Preview
+### グラフと劣化プレビュー
 
-- `backend=clap`, ID `dev.floatdaw.self-eq`, compiles as a normal effect node.
-- Offline and RT rendering use the same `render_block_impl` processor chain.
-- State blobs are verified before self-CLAP state decoding and graph publication.
-- Graph retirement remains on the existing basedrop path.
-- BuiltIn/CLAP instantiate, state, or parameter failures produce typed bypass warnings.
-- `OfflineRender` carries graph warnings into Tool API `PreviewFidelity::Degraded`.
-- An unavailable BuiltIn effect renders dry audio and opens successfully.
+- `backend=clap`、ID `dev.floatdaw.self-eq` は、通常のエフェクトノードとしてコンパイルされる。
+- オフラインと RT の描画は、同じ `render_block_impl` のプロセッサチェーンを使う。
+- 自前 CLAP の状態をデコードし、グラフを公開する前に、状態の blob を検証する。
+- グラフの回収は、既存の basedrop の経路を使う。
+- BuiltIn / CLAP のインスタンス化、状態、パラメータの失敗は、型付きのバイパス警告を生成する。
+- `OfflineRender` はグラフの警告を、Tool API の `PreviewFidelity::Degraded` へ渡す。
+- 利用できない BuiltIn エフェクトは、ドライ音声をそのまま描画し、正常に開く。
 
-### VST3 Scanner Isolation
+### VST3 スキャナの分離
 
-- Added `float-vst3-scanner` child process with JSON stdin/stdout protocol.
-- Arbitrary candidate paths are inspected outside the DAW process.
-- `crash-fixture.vst3` aborts the scanner; the parent receives `Vst3ScanError::Crashed`.
-- Trademark review: shipped text uses “VST3” only as a nominative format name. No VST
-  logo, Steinberg affiliation, or certification claim is included.
+- JSON の stdin / stdout プロトコルを使う子プロセス `float-vst3-scanner` を追加した。
+- 任意の候補パスは、DAW プロセスの外で検査する。
+- `crash-fixture.vst3` はスキャナを異常終了させ、親は `Vst3ScanError::Crashed` を受け取る。
+- 商標の扱い: 出荷するテキストで「VST3」は、形式の名称としてのみ使う。VST のロゴ、Steinberg との関係、認証の主張は含まない。
 
-### Backend Timing Plumbing
+### バックエンドのタイミング集計の基盤
 
-- CPAL callback-native timestamps feed a preallocated 4,096-entry atomic interval ring.
-- Control-side summaries report median, p99, max, xrun count, and sample count.
-- NullBackend supports caller-supplied synthetic timestamps.
-- `EngineService::record_callback_timing` maps summaries into `RuntimeMetrics`.
-- Callback recording is allocation-free and lock-free.
+- CPAL のコールバックのネイティブタイムスタンプを、事前に割り当てた 4,096 件の区間リング（アトミック）に記録する。
+- 制御側の集計は、中央値、p99、最大、xrun 数、サンプル数を報告する。
+- NullBackend は、呼び出し側が与えた合成タイムスタンプに対応する。
+- `EngineService::record_callback_timing` が、集計を `RuntimeMetrics` へ対応づける。
+- コールバックの記録は、割り当てを行わず、ロックも取らない。
 
-This metric is callback arrival interval, not DSP execution duration. DSP execution time
-continues to be measured explicitly around NullBackend callbacks.
+この指標はコールバックの到着間隔であり、DSP の実行時間ではない。DSP の実行時間は、NullBackend のコールバックの周りで明示的に計測する。
 
-### HTTP Grant Plumbing
+### HTTP 権限の配線
 
-- `HttpAuthRegistry` stores named grants separately from bearer tokens.
-- Trusted UI lists grants by public ID and revokes per grant.
-- Authentication middleware revalidates the registry on every request, so revoke is immediate.
-- React UI provides approval, one-time token display, listing, and revoke.
-- Real TCP HTTP E2E covers approval, reconnect, per-token revoke, and Origin rejection.
-- Tauri command registration, permission manifest, and capability lint remain consistent.
+- `HttpAuthRegistry` は、bearer トークンとは別に、名前付きの権限を保持する。
+- 信頼された UI は、公開 ID で権限を一覧し、権限ごとに取り消す。
+- 認証のミドルウェアは、リクエストごとにレジストリを再検証するため、取り消しは即時に効く。
+- React の UI が、承認、トークンの一回限りの表示、一覧、取り消しを提供する。
+- 実際の TCP による HTTP の E2E で、承認、再接続、トークンごとの取り消し、Origin の拒否を確認した。
+- Tauri のコマンド登録、権限マニフェスト、capability の lint は整合している。
 
-## Remaining Partial Conditions
+## 未完了（部分的）の条件
 
-### P3-5 / P3-7: Generic CLAP Graph Execution
+### P3-5 / P3-7: 汎用 CLAP のグラフ実行
 
-The distributed binary and real host cover EQ, params, state, latency, and event timing.
-However, the graph does not retain a live dynamically loaded `clack-host` processor. It uses
-the same RT DSP core for the backend-qualified self-CLAP node. A compressor self-CLAP is also
-missing. Therefore full BuiltIn EQ+Comp versus host-loaded EQ+Comp closure is not claimed.
+配布するバイナリと実際のホストは、EQ、パラメータ、状態、レイテンシ、イベントのタイミングを扱う。ただし、グラフは動的に読み込んだ `clack-host` のプロセッサを保持していない。バックエンドを明示した自前 CLAP のノードは、同じ RT DSP コアを使う。自前のコンプレッサ CLAP もない。したがって、BuiltIn の EQ+Comp とホストで読み込んだ EQ+Comp の完全な一致は主張しない。
 
-### P3-12: SDK-Backed VST3
+### P3-12: SDK を使った VST3
 
-Scanner isolation and crash containment are real. Instantiate/state remains a deterministic
-Float DSP stand-in. No VST3 SDK component factory, controller, stream state, or real bundle
-instantiation is implemented.
+スキャナの分離とクラッシュの封じ込めは実際に動作する。インスタンス化と状態は、決定的な Float DSP の代替実装のままである。VST3 SDK のコンポーネントファクトリ、コントローラ、ストリームの状態、実際のバンドルのインスタンス化は、未実装である。
 
-### P3-14: Desktop Automatic Aggregation
+### P3-14: デスクトップの自動集計
 
-The CPAL-native producer, synthetic layer, percentile aggregation, and Service metrics sink
-exist. `apps/desktop/src-tauri/src/runtime.rs` currently records timing as backend events but
-does not submit the summary to the resident `EngineServiceThread`.
+CPAL のネイティブ側の生成処理、合成の層、パーセンタイル集計、Service のメトリクスの出力先は存在する。`apps/desktop/src-tauri/src/runtime.rs` は、現在タイミングをバックエンドのイベントとして記録するが、集計を常駐の `EngineServiceThread` へ送っていない。
 
-### P3-15: Resident Desktop HTTP Server
+### P3-15: 常駐するデスクトップの HTTP サーバ
 
-Grant UI and real server E2E exist, but desktop setup only starts the existing local bridge.
-It does not create a Tokio server runtime, call `serve_streamable_http`, retain its handle,
-and bind UI-approved grants to that resident server.
+権限の UI と実際のサーバの E2E は存在する。しかし、デスクトップの初期化は既存のローカルブリッジを起動するだけである。Tokio のサーバランタイムを作成せず、`serve_streamable_http` を呼ばず、そのハンドルを保持せず、UI で承認された権限をその常駐サーバに結びつけていない。
 
-## Verification
+## 検証
 
-Final automated results:
+自動テストの結果:
 
-- `cargo test --workspace`: PASS.
-- `cargo clippy --workspace --all-targets -- -D warnings`: PASS.
-- `npm test -- --run`: PASS.
-- `npx tsc --noEmit`: PASS.
-- `npm run build`: PASS, JS 218.30 kB / gzip 68.77 kB.
-- `scripts/test-self-clap.sh`: PASS, two real-binary tests.
-- Exact plugin-free playback/golden cases: PASS.
-- BuiltIn and self-CLAP graph offline/RT comparisons: PASS.
-- Live PDC exact alignment: PASS.
-- Callback allocation checks: 0 violations.
-- VST3 scanner IPC/crash tests: PASS.
-- Real Streamable HTTP auth/revoke/Origin E2E: PASS.
+- `cargo test --workspace`: 成功。
+- `cargo clippy --workspace --all-targets -- -D warnings`: 成功。
+- `npm test -- --run`: 成功。
+- `npx tsc --noEmit`: 成功。
+- `npm run build`: 成功。JS 218.30 kB / gzip 68.77 kB。
+- `scripts/test-self-clap.sh`: 成功。実バイナリに対する2つのテスト。
+- Exact の、プラグインを使わない再生・ゴールデンのケース: 成功。
+- BuiltIn と自前 CLAP のグラフのオフライン/RT の比較: 成功。
+- ライブ経路の PDC の厳密な位相一致: 成功。
+- コールバックの割り当て確認: 違反 0。
+- VST3 スキャナの IPC とクラッシュのテスト: 成功。
+- 実際の Streamable HTTP の認証・取り消し・Origin の E2E: 成功。
 
-## RT Measurements
+## RT 計測
 
-Environment: release profile, synthetic NullBackend, 48 kHz, stereo, 128 frames.
-Synthetic xrun count was 0; allocation violations were 0.
+環境: release プロファイル、合成の NullBackend、48 kHz、ステレオ、128 フレーム。合成の xrun 数は 0、割り当て違反は 0 だった。
 
-### One Track, EQ + Compressor, 10,000 Blocks
+### トラック1本、EQ + コンプレッサ、10,000 ブロック
 
-- median: 4,916 ns
+- 中央値: 4,916 ns
 - p99: 6,333 ns
-- max: 31,917 ns
+- 最大: 31,917 ns
 - xrun: 0
-- allocation violations: 0
+- 割り当て違反: 0
 
-Against Task 0013:
+タスク0013との比較:
 
-- median: +416 ns (+9.2%)
-- p99: -1,875 ns (-22.8%)
-- max: +1,042 ns (+3.4%)
+- 中央値: +416 ns（+9.2%）
+- p99: -1,875 ns（-22.8%）
+- 最大: +1,042 ns（+3.4%）
 
-The mixed direction and small absolute values are consistent with host scheduling and timer
-jitter. The p99 is about 0.24% of the 2.667 ms callback period.
+方向が混在し、絶対値も小さいため、ホストのスケジューリングとタイマーの揺らぎと整合する。p99 は 2.667 ms のコールバック周期の約 0.24% である。
 
-### 64 Tracks, EQ + Compressor Per Track, 1,000 Blocks
+### 64 トラック、トラックごとに EQ + コンプレッサ、1,000 ブロック
 
-- average: 277,731 ns
-- median: 266,458 ns
+- 平均: 277,731 ns
+- 中央値: 266,458 ns
 - p99: 552,750 ns
-- max: 2,369,333 ns
+- 最大: 2,369,333 ns
 - xrun: 0
-- allocation violations: 0
+- 割り当て違反: 0
 
-Average is about 10.4%, p99 about 20.7%, and max about 88.9% of the callback period.
-The max tail reinforces that device-load measurement, not NullBackend average, is the real
-regression gate.
+平均は周期の約 10.4%、p99 は約 20.7%、最大は約 88.9% である。最大値の裾は、NullBackend では再現しない。実デバイス負荷での計測が、実際の回帰ゲートである。
 
-### Synthetic Variance
+### 合成値のばらつき
 
-Task 0012/0013 runs already showed p99 variation such as 1,333 ns versus 2,333 ns with
-identical code. Task 0014 similarly improved p99 while median/max moved slightly upward.
-NullBackend is useful for code-path and allocation regressions, but it does not model driver
-wakeup, device contention, OS scheduling, or callback deadline behavior.
+タスク0012・0013の実行でも、同じコードで p99 が 1,333 ns と 2,333 ns のように変動した。タスク0014でも同様に、p99 は改善し、中央値と最大は小幅に上がった。NullBackend は、コードの経路とアロケーションの回帰の確認には有用である。ただし、ドライバの起床、デバイスの競合、OS のスケジューリング、コールバックの締め切りの挙動は再現しない。
 
-## Manual Hardware Checklist for maluyuu
+## 手動のハードウェア確認項目
 
 ### Mac Studio
 
-- Run CoreAudio at 48 kHz / 128 frames for 10 minutes with 64 EQ+Comp tracks.
-- Record CPAL callback interval median/p99/max/xrun and explicit DSP duration statistics.
-- Audibly verify EQ automation at block boundaries and preset graph swaps.
-- Verify PDC with an impulse/null test through a real CLAP reporting non-zero latency.
-- Start the future resident desktop HTTP server; approve, reconnect, revoke one token, and
-  verify a disallowed Origin is rejected.
-- Measure desktop cold start and idle RSS.
+- CoreAudio を 48 kHz / 128 フレームで10分間、EQ+Comp を 64 トラックにして動かす。
+- CPAL のコールバック間隔の中央値 / p99 / 最大 / xrun と、明示的な DSP 実行時間の統計を記録する。
+- EQ のオートメーションをブロック境界で、プリセットのグラフ差し替えを音として確認する。
+- 非ゼロのレイテンシを報告する実際の CLAP を通して、インパルスまたはヌルテストで PDC を確認する。
+- 常駐デスクトップ HTTP サーバを起動したあと、承認、再接続、1トークンの取り消しを行い、許可されていない Origin が拒否されることを確認する。
+- デスクトップのコールドスタートとアイドル時の RSS を計測する。
 
-### Windows Notebook
+### Windows ノートPC
 
-- Repeat the 64-track test through WASAPI shared mode.
-- Verify scanner crash containment with a real malformed `.vst3` bundle.
-- Verify a real VST3 component can be instantiated and state can round-trip after the SDK
-  experiment replaces the stand-in.
-- Repeat HTTP approval/reconnect/revoke/Origin checks.
+- 64 トラックのテストを WASAPI の共有モードで繰り返す。
+- 実際の不正な `.vst3` バンドルで、スキャナのクラッシュ封じ込めを確認する。
+- SDK の実験で代替実装を置き換えたあと、実際の VST3 コンポーネントをインスタンス化し、状態を往復できることを確認する。
+- HTTP の承認、再接続、取り消し、Origin の確認を繰り返す。
 
-### Third-Party CLAP
+### サードパーティ CLAP
 
-- Parameter enumeration and inactive/active flush.
-- State round-trip and malformed-state rejection.
-- Dynamic latency change and PDC graph rebuild.
-- Main-thread callback request.
-- Remove/replace while RT still references the old graph.
-- Crash and invalid event behavior.
+- パラメータの列挙と、非アクティブ時・アクティブ時の flush。
+- 状態の往復と、不正な状態の拒否。
+- レイテンシの動的な変更と、PDC のグラフ再構築。
+- メインスレッドのコールバック要求。
+- RT が古いグラフをまだ参照している間の削除・置き換え。
+- クラッシュと不正なイベントの挙動。
 
 ## ADR
 
-No new ADR was added.
+ADR は新たに追加していない。
 
-- ADR-0009 remains the MSRV decision.
-- ADR-0010 remains the automation timebase decision.
-- ADR-0011 remains the static-parallelism deferral.
-- ADR-0012 remains the CLAP unsafe-boundary isolation decision.
+- ADR-0009 は、MSRV の決定として残る。
+- ADR-0010 は、オートメーションのタイムベースの決定として残る。
+- ADR-0011 は、静的並列化の延期として残る。
+- ADR-0012 は、CLAP の unsafe 境界の分離の決定として残る。
 
-The remaining items are unfinished implementations, not approved architecture deviations.
+残項目は未実装であり、承認済みのアーキテクチャからの逸脱ではない。

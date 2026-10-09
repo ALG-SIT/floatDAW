@@ -1,53 +1,53 @@
 # 0067 トラック gain/pan オートメーション + カーブ形状 実装報告
 
-## 使用モデル
-
-- OpenAI Codex (GPT-5)
-
 ## 実施結果
 
-設計書 `docs/design/0067_gain_pan_automation_curve.md` を正典として、0067 の core / engine / persist / schema / MCP 範囲を実装した。中核受け入れ条件であるトラック Volume/Pan オートメーションの再生反映、カーブ形状の `value_at` 反映、旧プロジェクトの後方互換ロードはいずれも数値・レンダリング・移行テストで確認済み。
+設計書 `docs/design/0067_gain_pan_automation_curve.md` を正典として、0067の core / engine / persist / schema / MCP の範囲を実装した。受け入れ条件は次の3点で、いずれも数値、レンダリング、移行のテストで確認した。
+
+- トラックの Volume / Pan のオートメーションが再生に反映される。
+- カーブ形状が `value_at` に反映される。
+- 旧プロジェクトを後方互換でロードできる。
 
 ## 実施内容
 
 ### データモデルと後方互換
 
-- `AutomationTarget` を `Plugin { .. }` / `TrackFader { track }` / `TrackPan { track }` のタグ付き enum に変更した。
-- カスタム `Deserialize` により、旧来の tag 無しフラット target を `Plugin` として読み込む。
-- `AutomationTarget::default()` は nil instance の `Plugin` を返し、既存 placeholder の意味を維持した。
-- `CurveShape` (`Linear` / `Hold` / `Bezier { tension }`) を追加し、`AutomationPoint.curve` を `#[serde(default)]` で追加した。curve 欠落時は `Linear` になる。
-- ネイティブ・トラックレーンはプラグイン差し替え時に orphan 化せず、再接続処理でも active を維持する。
+- `AutomationTarget` を、`Plugin { .. }` / `TrackFader { track }` / `TrackPan { track }` のタグ付き enum に変えた。
+- カスタムの `Deserialize` により、旧来のタグなしのフラットな target は `Plugin` として読み込む。
+- `AutomationTarget::default()` は、nil instance の `Plugin` を返す。既存のプレースホルダの意味を保つ。
+- `CurveShape`（`Linear` / `Hold` / `Bezier { tension }`）を加えた。`AutomationPoint.curve` は `#[serde(default)]` で追加した。curve がない場合は `Linear` になる。
+- ネイティブのトラックのレーンは、プラグインを差し替えても孤立しない。再接続の処理でも有効のまま保つ。
 
-### Command 層
+### Command の層
 
-- `AddAutomationPoint.curve: Option<CurveShape>` を追加し、省略時を `Linear` とした。
-- `SetAutomationCurve` を `{ target, point_index, curve }` に実体化した。
-- `track:<uuid>:fader` / `track:<uuid>:pan` を解決し、対象トラック上に active lane を作成する。新規ネイティブレーンの timebase は設計どおり Musical 既定。
-- Pan 値域、有限値、Bezier tension の有限性、対象トラック、point index を Command の既存検証経路で検査する。
-- `SetAutomationCurve` の undo は既存の snapshot undo により旧 curve を正確に復元し、専用テストで確認した。
+- `AddAutomationPoint.curve: Option<CurveShape>` を加えた。省略した場合は `Linear` とする。
+- `SetAutomationCurve` を `{ target, point_index, curve }` として実装した。
+- `track:<uuid>:fader` と `track:<uuid>:pan` を解決し、対象のトラックの上に有効なレーンを作る。新しいネイティブのレーンの timebase は、設計どおり Musical を既定とする。
+- Pan の値域、値の有限性、Bezier の tension の有限性、対象のトラック、point index は、Command の既存の検証経路で検査する。
+- `SetAutomationCurve` の取り消しは、既存のスナップショットによる取り消しで旧 curve を正確に戻す。専用のテストで確認した。
 
-### エンジン / RT 経路
+### エンジンと RT の経路
 
-- compiled point に `CurveShape` を保持し、`value_at` で Linear / Hold / Bezier を区間ごとに評価する。
-- Bezier は tension を `[-1, 1]` に clamp し、線形と3次 ease-in/ease-out の単調な線形ブレンドで評価する。非有限 tension も線形へフォールバックし、NaN を生成しない。
-- トラックごとの compiled Fader/Pan automation を追加し、Audio/MIDI、外部プラグイン後、Bus、Master、worker parallel path の全ミックス適用点へタイムライン sample を渡した。
-- Fader は既存 `db_to_gain`、Pan は既存の左右減衰則を再利用する。
-- compiled track automation は既存 automation と同じ atomic `write_state` / `manual_value` を使用し、`RtEvent::SetParam` の optional write から Touch/Latch/Suspend/Resume を配線した。
-- レンダリング中の確保はなく、追加したトラック automation レンダリングテストおよび既存 allocation-free テスト群が通過した。
+- compiled point に `CurveShape` を保持する。`value_at` は、区間ごとに Linear / Hold / Bezier を評価する。
+- Bezier の tension は `[-1, 1]` にクランプする。線形と3次の ease-in / ease-out の、単調な線形ブレンドで評価する。tension が有限でない場合も線形へフォールバックし、NaN を作らない。
+- トラックごとに compiled Fader と Pan のオートメーションを加えた。Audio / MIDI、外部プラグインの後、Bus、Master、ワーカー並列処理のすべてのミックスの適用点で、タイムラインのサンプルを渡す。
+- Fader は既存の `db_to_gain`、Pan は既存の左右の減衰則を再利用する。
+- compiled トラックのオートメーションは、既存のオートメーションと同じアトミックな `write_state` と `manual_value` を使う。`RtEvent::SetParam` の任意の書き込みから、Touch / Latch / Suspend / Resume を配線した。
+- レンダリング中に確保は行わない。追加したトラックのオートメーションのレンダリングのテストと、既存のメモリ確保なしのテスト群が通る。
 
-### 永続化 / MCP schema
+### 永続化と MCP schema
 
-- `float-persist::SCHEMA_VERSION` を 4 から 5 に更新し、schema 1～4 のロードを引き続き許可した。
-- schema 4 の tag 無し target・curve 無し point を `Plugin`・`Linear` へ移行する回帰テストを追加した。
+- `float-persist::SCHEMA_VERSION` を 4 から 5 に更新した。schema 1〜4 のロードは引き続き許可する。
+- schema 4 のタグなしの target と、curve のない point を、`Plugin` と `Linear` へ移行する回帰テストを加えた。
 - `float-tools::COMMAND_SCHEMA_VERSION` を 8 から 9 に更新した。
-- `AddAutomationPoint` / `SetAutomationCurve` の curve fields と track target 規約が公開 JSON Schema に現れることを回帰テストで確認した。
+- `AddAutomationPoint` と `SetAutomationCurve` の curve の項目と、トラックの target の規約が、公開された JSON Schema に現れることを回帰テストで確認した。
 
 ## 主な設計判断
 
-- curve の意味は左点から右点までの区間形状とし、Hold は右点の直前まで左値を保持し、右点上では右値になる。
-- Bezier は RT 安全性と単調性を優先し、正 tension を ease-in、負 tension を ease-out とする3次写像に限定した。`tension = 0` は厳密に線形。
-- static gain/pan の既存 graph-swap ramp は残し、該当 automation が存在するパラメータだけを sample 値で上書きする。
-- UI はタスクの変更禁止範囲に従い変更していない。write のエンジン配線のみ実装し、UI gesture 発火は対象外のままとした。
+- curve の意味は、左の点から右の点までの区間の形状とする。Hold は右の点の直前まで左の値を保つ。右の点の上では右の値になる。
+- Bezier は、RT の安全性と単調性を優先する。正の tension を ease-in、負の tension を ease-out とする3次の写像に限定した。`tension = 0` は厳密に線形になる。
+- 静的な gain / pan の既存の graph-swap ランプは残す。該当するオートメーションが存在するパラメータだけを、サンプルの値で上書きする。
+- UI は今回の対象外のため変更していない。エンジン側の書き込みの配線だけを実装した。UI からの gesture の発火は対象外である。
 
 ## 変更ファイル
 
@@ -67,46 +67,34 @@
 
 ## 実行コマンドと結果
 
-- `cargo build`: PASS (`dev` profile、24.47s)
-- `cargo clippy --workspace -- -D warnings`: PASS (警告 0、9.48s)
-- `cargo fmt --check`: PASS
-- `cargo test`: PASS
-  - workspace 全テスト成功。
-  - `float-engine/tests/playback_phase0.rs`: 52 passed / 2 ignored。ignored は既存 release-only measurement test。
-  - `float-persist/tests/persistence.rs`: 12 passed。
-  - `float-tools/tests/tool_api.rs`: 35 passed。
-- `git diff --check`: PASS
+- `cargo build`：合格（dev profile）
+- `cargo clippy --workspace -- -D warnings`：合格（warning 0）
+- `cargo fmt --check`：合格
+- `cargo test`：合格
+  - workspace の全テストが成功
+  - `float-engine/tests/playback_phase0.rs`：52 passed / 2 ignored。ignored は既存の release-only の計測テスト
+  - `float-persist/tests/persistence.rs`：12 passed
+  - `float-tools/tests/tool_api.rs`：35 passed
+- `git diff --check`：合格
 
-## 追加した中核テスト
+## 追加した中核のテスト
 
 - `track_fader_and_pan_automation_change_rendered_mix_sample_by_sample`
-  - Fader の dB automation が出力振幅をサンプルごとに変えることを確認。
-  - Pan automation が左から右へ定位を変え、区間値が既存パン則へ反映されることを確認。
-  - 同レンダリングを allocation guard 内で実行し、違反 0 を確認。
+  - Fader の dB オートメーションが、出力の振幅をサンプルごとに変えることを確認した。
+  - Pan オートメーションが左から右へ定位を変え、区間の値が既存のパン則へ反映されることを確認した。
+  - 同じレンダリングを、メモリ確保の監視（allocation guard）の内側で実行し、違反 0 を確認した。
 - `automation_value_at_applies_linear_hold_and_bezier_shapes`
-  - Linear 中点、Hold の右点直前と右点、Bezier 正負 tension の形状差を確認。
+  - Linear の中点、Hold の右の点の直前と右の点、Bezier の正と負の tension の形状の違いを確認した。
 - `cubic_ease_is_finite_monotonic_and_preserves_endpoints`
-  - tension `-1..=1`、0、NaN fallback で端点・有限性・単調性を確認。
+  - tension が `-1..=1`、0、NaN のフォールバックで、端点、有限性、単調性を確認した。
 - `track_automation_curve_command_is_undoable_and_uses_musical_lane_default`
-  - track target 解決、Musical 既定、curve 設定、undo による旧 Linear 復元を確認。
+  - トラックの target の解決、Musical の既定、curve の設定、取り消しによる旧 Linear への復元を確認した。
 - `schema_four_automation_without_kind_or_curve_migrates_to_plugin_linear`
-  - 旧 target と旧 point の後方互換ロードを確認。
-- `phase4_midi_commands_are_published` の schema 回帰を拡張
-  - track target 規約、optional curve、point index、Bezier schema を確認。
+  - 旧 target と旧 point の後方互換ロードを確認した。
+- `phase4_midi_commands_are_published` の schema 回帰を拡張した。
+  - トラックの target の規約、任意の curve、point index、Bezier の schema を確認した。
 
 ## 残課題
 
-- 0067 の core/engine/persist/schema/MCP 受け入れ条件に残課題なし。
-- パラメータピッカ、カーブ編集・描画、write gesture などの UI は設計書の今回対象外判断どおり未変更。
-
-## git 状態要約
-
-- 実装による tracked 変更: 12 files modified。
-- 本報告書: untracked の新規ファイルとして追加。
-- 作業開始前から存在した `.floatdaw/`、`autosave/`、`manifests/`、`project.json`、`tmp/*` の untracked files には触れていない。
-- commit / push / reset / clean は実行していない。
-
-## git diff --stat 要約
-
-- 報告書作成前の tracked 実装差分: 12 files changed, 798 insertions(+), 145 deletions(-)。
-- `git diff --stat` は untracked の本報告書を集計しない。
+- 0067 の core / engine / persist / schema / MCP の受け入れ条件に、残課題はない。
+- パラメータのピッカー、カーブの編集と描画、書き込みの gesture などの UI は、設計書の今回の対象外の判断により未変更である。

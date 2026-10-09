@@ -1,52 +1,61 @@
 # 0071b メーター UI 実装レポート
 
 ## 概要
-0071a が実装した音響エンジン計測および Tauri コマンド (`query_master_meter`, `query_gain_reduction_meters`, `query_master_spectrum`) のデータをフロントエンド UI に反映し、ミキサーやエフェクトラックで視覚的にモニタリングできるようにしました。
+
+0071a の音響エンジンの計測と、Tauri コマンド（`query_master_meter`、`query_gain_reduction_meters`、`query_master_spectrum`）のデータを、フロントエンドの UI に反映した。ミキサーとエフェクトラックで、視覚的にモニタリングできる。
 
 ## 実装内容
 
-### 1. マスターメーターの追加 (`src/components/MasterMeter.tsx`)
-- LUFS 瞬間値 (M)、短期値 (S)、統合値 (I) の数値表示およびバーメーターを配置。
-- トゥルーピーク (dBTP) の数値表示を追加（クリップ判定時に赤色強調）。
-- バーメーターにストリーミング基準目安値の `-14 LUFS` ターゲットライン（赤線）を表示。
-- マスタートラックのチャンネルストリップ幅を拡張（`min-width: 320px`）して、メーターを美しく配置。
+### 1. マスターメーターの追加（`src/components/MasterMeter.tsx`）
 
-### 2. EQ スペクトラムアナライザ (`src/components/SpectrumAnalyzer.tsx`)
-- HTML5 Canvas を使用し、オーディオのリアルタイム周波数スペクトラムを描画。
-- 周波数軸は対数スケール (Logarithmic: 20Hz - 20kHz) でプロットし、FFT ビン間を線形補間して滑らかに描画。
-- dB 軸 (0dB から -90dB) にてグリッドおよび主要ラベル（100Hz, 1kHz, 10kHz / -12dB, -24dB, -48dB, -72dB）を実装。
-- グラデーションと半透明塗りつぶしによるプレミアムなヴィジュアルデザイン。
+- LUFS の瞬時値（M）、短期値（S）、統合値（I）を数値とバーメーターで表示する。
+- True peak（dBTP）の数値を表示する。クリップの判定時は赤で強調する。
+- バーメーターに、配信の基準の目安として `-14 LUFS` の目標線（赤線）を表示する。
+- マスタートラックのチャンネルストリップの幅を `min-width: 320px` に広げ、メーターを収める。
 
-### 3. Dynamics エフェクト用 GR メーター
-- 内蔵エフェクトの Dynamics 系（`float.comp`, `float.limiter`, `float.gate`）のデバイス表示カード内にゲインリダクション (GR) メーターバーを追加。
-- `query_gain_reduction_meters` で取得した `gain_reduction_db` (dB) の値に基づいて、適用されている圧縮量をリアルタイムに描画（右から左に赤〜ピンクのグラデーションバーが伸びる）。
+### 2. EQ スペクトラムアナライザ（`src/components/SpectrumAnalyzer.tsx`）
 
-### 4. i18n 多言語サポート
-- 新規追加したメーター表記を `en.ts`, `ja.ts`, `ko.ts`, `de.ts` のすべてに登録。
+- HTML5 Canvas で、音声の周波数スペクトラムをリアルタイムに描画する。
+- 周波数軸は対数スケール（20 Hz〜20 kHz）でプロットする。FFT のビンの間は線形補間して、滑らかに描く。
+- dB 軸（0 dB〜-90 dB）にグリッドと主要なラベルを置く（100 Hz、1 kHz、10 kHz / -12 dB、-24 dB、-48 dB、-72 dB）。
+- グラデーションと半透明の塗りつぶしで描く。
 
-### 5. types.ts への型定義追加とポーリング相乗り
-- `MasterMeterView`, `GainReductionView`, `MasterSpectrumView` を `src/types.ts` に追加。
-- 既存のメーター更新用ポーリングループ（33ms 間隔）に安全な例外処理付きで 3 つのコマンド問い合わせを統合。
+### 3. Dynamics エフェクト用の GR メーター
+
+- 内蔵の Dynamics 系のエフェクト（`float.comp`、`float.limiter`、`float.gate`）のデバイスの表示カードに、ゲインリダクション（GR）のメーターバーを加えた。
+- `query_gain_reduction_meters` で得た `gain_reduction_db` の値に応じて、かかっている圧縮量を描く。右から左へ、赤からピンクのグラデーションのバーが伸びる。
+
+### 4. i18n の多言語対応
+
+- 新しいメーターの表記を、`en.ts`、`ja.ts`、`ko.ts`、`de.ts` のすべてに登録した。
+
+### 5. types.ts への型定義の追加と、ポーリングへの相乗り
+
+- `MasterMeterView`、`GainReductionView`、`MasterSpectrumView` を `src/types.ts` に追加した。
+- 既存のメーター更新用のポーリングループ（33 ms 間隔）に、3 つのコマンドの問い合わせを、例外を捕捉する処理付きで加えた。
 
 ---
 
-## 未実装項目
-- **なし** (設計書に記載された 0071b の全要件を完全実装)。
+## 未実装の項目
+
+なし。0071b の設計書に記載された要件は、すべて実装済みである。
 
 ---
 
-## 検証結果
+## 検証の結果
 
-### 1. TypeScript 型チェック (`npx tsc -b`)
-`/Volumes/FastSSD02/dev/floatAIDAW/apps/desktop` ディレクトリにて実行。エラーなしで正常終了。
+### 1. TypeScript の型チェック（`npx tsc -b`）
+
+`apps/desktop` で実行した。エラーなしで終了した。
 
 ```bash
 $ npx tsc -b
 # 正常終了（出力なし）
 ```
 
-### 2. アプリケーションビルド (`npm run build`)
-`/Volumes/FastSSD02/dev/floatAIDAW/apps/desktop` ディレクトリにて実行。成功。
+### 2. アプリケーションのビルド（`npm run build`）
+
+`apps/desktop` で実行した。成功。
 
 ```bash
 $ npm run build
@@ -67,12 +76,13 @@ dist/assets/index-CvOkcuc7.js   393.99 kB │ gzip: 117.80 kB
 ✓ built in 128ms
 ```
 
-### 3. 単体テスト (`npx vitest run`)
-新規追加した `MasterMeter.test.tsx` と `SpectrumAnalyzer.test.tsx` を含むすべてのテストケースがパス。
+### 3. 単体テスト（`npx vitest run`）
+
+新規に追加した `MasterMeter.test.tsx` と `SpectrumAnalyzer.test.tsx` を含め、すべてのテストが通った。
 
 ```bash
 $ npx vitest run
- RUN  v4.1.8 /Volumes/FastSSD02/dev/floatAIDAW/apps/desktop
+ RUN  v4.1.8 apps/desktop
 
  ✓ src/state.test.ts (2 tests) 2ms
  ✓ src/peakCache.test.ts (3 tests) 3ms
@@ -97,5 +107,3 @@ $ npx vitest run
    Start at  16:52:09
    Duration  273ms (transform 1.39s, setup 0ms, import 1.81s, tests 89ms, environment 1ms)
 ```
-
-以上。

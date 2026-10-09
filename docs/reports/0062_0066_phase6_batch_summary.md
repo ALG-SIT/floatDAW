@@ -1,104 +1,84 @@
 # Float DAW Phase 6 実装まとめ — 実用化バッチ (0062〜0066)
 
-作成日: 2026-07-14 / 作成者: Claude (主任開発者、自律実行)
-
 ## 1. 背景と目的
 
-maluyuu の指示 (外出中の長時間自律実装、質問なしの全権判断) により、
-(1) 現状把握 → (2) 既存DAW調査によるギャップ分析 → (3) 大規模改善計画 →
-(4) 計画実行、を一括で実施した。
+人が使う編集操作を、AI 側の Command 語彙と同じ水準へ引き上げる。
+計画の核心は、「Command 語彙には存在するが UI がない機能」と「全 DAW で標準なのに欠けている機能」を解消することである。
 
-- ギャップ分析: `docs/float_daw_gap_analysis_2026_07.md`
-- 計画: `docs/float_daw_phase6_plan.md`
+- ギャップ分析：`docs/archive/float_daw_gap_analysis_2026_07.md`
+- 計画：`docs/archive/float_daw_phase6_plan.md`
 
-計画の核心は「Command語彙に存在するのにUIが無い/全DAW標準なのに欠けている機能の解消。
-人間側の編集道具をAI側の語彙と同水準に引き上げる」こと。
+## 2. タスクとコミット
 
-## 2. タスクと担当
+| タスク | 内容 | コミット |
+|---|---|---|
+| 0062 | オートメーションレーンの UI | 7b5f858 |
+| 0063 | ピアノロールの刷新 | 901efb0 |
+| 0064 | サイクル再生 + ノートチェイス | 6fc8d74 |
+| 0065 | ルーティングの一般化 | 4125ae0 |
+| 0066 | Phase 6 の UI 配線 | cfd5b85 |
 
-| タスク | 内容 | 実装 | コミット |
-|---|---|---|---|
-| 0062 | オートメーションレーンUI | Antigravity (Gemini 3.5 Flash) | 7b5f858 |
-| 0063 | ピアノロール刷新 | Antigravity (Gemini 3.5 Flash) | 901efb0 |
-| 0064 | サイクル再生+ノートチェイス | Codex (gpt-5.6-sol, high) | 6fc8d74 |
-| 0065 | ルーティング一般化 | Codex (gpt-5.6-sol, high) | 4125ae0 |
-| 0066 | Phase6 UI配線 | Antigravity (Gemini 3.5 Flash) | cfd5b85 |
+## 3. 実装した機能
 
-並行実行: (0062∥0065)、(0063∥0064)。各ペアはファイル領域が素であることを
-確認・境界を指示書で固定の上で並行させた。0066 は全マージ後に単独実行。
+### 0062：オートメーションレーンの UI（フロントエンドのみ）
 
-## 3. 実装された機能
+- トラックを展開するレーン（TrackHeader の「A」トグル）。エフェクトチェーンのパラメータからレーンを作る。クリックで追加、ドラッグで移動、右クリックで削除、一括クリアができる。snap と Alt による一時的な無効化に対応する。
+- 描画は SVG のオーバーレイと、WebGL2 / DOM の動的なトラックレイアウト（trackLayouts）の同期で行う。
+- 対象はエフェクトのパラメータだけである。トラックの gain / pan は、Command 語彙にターゲットの表現がなかったため対象外とした（0067 で解消）。ポイントの移動と削除は、clear + re-add の単一バッチで行い、undo / redo を保証する。
 
-### 0062: オートメーションレーンUI (フロントエンドのみ)
-- トラック展開式レーン (TrackHeader「A」トグル)、エフェクトチェーンのパラメータから
-  レーン作成、クリック追加/ドラッグ移動/右クリック削除/一括クリア、snap+Alt bypass。
-- 描画はSVGオーバーレイ+WebGL2/DOMの動的トラックレイアウト同期 (trackLayouts機構)。
-- 設計判断: 対象はエフェクトパラメータのみ (トラックgain/panはCommand語彙に
-  ターゲット表現が無いため対象外 → 残課題)。ポイント移動/削除は
-  clear+re-add の単一バッチで undo/redo を保証。
+### 0063：ピアノロールの刷新（App.tsx から専用の PianoRoll.tsx へ）
 
-### 0063: ピアノロール刷新 (App.tsx から専用 PianoRoll.tsx へ)
-- 鍵盤列 (sticky)、ダブルクリック作成、ドラッグ移動 (複数選択の相対関係維持)、
-  右端リサイズ、ラバーバンド選択、velocityレーン、水平/垂直ズーム、プレイヘッド追従、
-  Quantize/Transpose/Humanize/Legato ツールバー、Delete/Cmd+D/矢印キー。
-- 全編集は既存 command batch 経由で undo/redo 対応。
+- 鍵盤の列（sticky）、ダブルクリックによる作成、ドラッグによる移動（複数選択の相対関係を保つ）、右端のリサイズ、ラバーバンドによる選択、ベロシティレーン、水平と垂直のズーム、プレイヘッドの追従、Quantize / Transpose / Humanize / Legato のツールバー、Delete / Cmd+D / 矢印キー。
+- すべての編集は、既存の command バッチを通す。undo / redo に対応する。
 
-### 0064: サイクル再生+ノートチェイス (エンジン/コア)
-- `SetLoopRegion` Command 新設 (undo/diff/capability/MCP schema v8 まで統合)。
-- project schema v4 (loop範囲永続化、schema 1〜3 からの移行+回帰テスト)。
-- サンプル精度のループ折返し+15msデクリック。RT alloc 0 維持。
-- ノートチェイス: seek/再生開始/折返し時に鳴っているべきノートを発音。
-  BuiltIn/CLAP/VST3/AU 全経路に note-on/off 配送 (VST3はSHMリングに
-  ノートイベントブロックを追加)。設定フラグでon/off (デフォルトon)。
+### 0064：サイクル再生 + ノートチェイス（エンジンと core）
 
-### 0065: ルーティング一般化 (エンジン/コア)
-- Bus→Bus 多段センド: コンパイル時トポロジカル順で各Busを1台ずつ完結処理、
-  二重レンダリング無し。UpsertSend 適用時にDFSで循環検出→RoutingViolation。
-- pre/post fader センド: `pre_fader` (serde default false)、project schema v3、
-  MCP command schema v7。pre はフェーダー/ミュート前をタップする数値テスト付き。
+- `SetLoopRegion` の Command を新設した。undo、diff、capability、MCP schema v8 まで統合した。
+- project schema v4 でループ範囲を永続化する。schema 1〜3 からの移行と、回帰テストを加えた。
+- サンプル精度のループの折り返しと、15 ms のクリック除去（デクリック）を行う。RT のメモリ確保は 0 を維持する。
+- ノートチェイス：seek、再生開始、折り返しのときに、鳴っているべきノートを発音する。BuiltIn、CLAP、VST3、AU のすべての経路で、ノートオン/オフを配送する（VST3 は SHM のリングにノートイベントのブロックを加える）。設定のフラグでオン/オフにできる（既定はオン）。
 
-### 0066: UI配線
-- ルーラーのループブレース (ドラッグ設定、snap追従)+トランスポートのサイクル
-  トグル (L ショートカットは元よりサイクルに割当済で衝突なしを監査)。
-- センド一覧UI: pre/post トグル、Bus→Bus センド作成、循環時のエラートースト。
+### 0065：ルーティングの一般化（エンジンと core）
 
-## 4. 検証ステータス (main HEAD = cfd5b85)
+- Bus → Bus の多段のセンド：コンパイル時のトポロジカル順で、各 Bus を1台ずつ完結させて処理する。二重のレンダリングはない。UpsertSend の適用時に DFS で循環を検出し、RoutingViolation とする。
+- pre / post フェーダーのセンド：`pre_fader`（serde の既定は false）。project schema v3、MCP command schema v7。pre は、フェーダーとミュートの前の信号を取り出す。数値のテストで確認した。
 
-各タスク完了ごとに Claude が独立再検証:
-- `cargo build` / `cargo clippy --workspace -- -D warnings` / `cargo fmt --check` /
-  `cargo test`: 全PASS (test suite 66本)
-- `apps/desktop`: `npx tsc -b` / `npm run build` / `npx vitest run` 15ファイル66テスト全緑
-- 詳細は docs/reports/0062〜0066 の各レポート参照
+### 0066：UI の配線
 
-## 5. 設計上の発見・記録事項
+- ルーラーのループのブレース（ドラッグで設定、snap に追従）と、トランスポートのサイクルのトグル。L キーのショートカットは、もともとサイクルに割り当てられていたため、衝突がないことを確かめた。
+- センドの一覧 UI：pre / post のトグル、Bus → Bus のセンドの作成、循環のときのエラートースト。
 
-- `SetAutomationCurve` は Phase 0 プレースホルダ (point_count truncate のみ) で、
-  カーブ形状 (bezier/step等) の概念がデータモデルに存在しない。カーブ形状は
-  Command語彙拡張が必要 (Phase 6.5 候補に登録)。
-- トラック gain/pan の AutomationTarget 表現が無い。オートメーション対象は
-  現状エフェクトパラメータのみ。同じく語彙拡張が必要。
-- 0062 のポイント編集は clear+re-add バッチ方式。ポイント数が多いレーンでは
-  diff サイズ制限 (DiffTooLarge) に当たる可能性があり、MovePoint 系の専用
-  コマンド追加を将来検討。
+## 4. 検証の状態（main HEAD = cfd5b85 時点）
 
-## 6. 残課題 (Phase 6.5 以降へ)
+- `cargo build`、`cargo clippy --workspace -- -D warnings`、`cargo fmt --check`、`cargo test`：すべて成功（テストは66本）。
+- `apps/desktop`：`npx tsc -b`、`npm run build`、`npx vitest run`（15ファイル、66テスト）がすべて成功。
+- 詳細は `docs/reports/0062〜0066` の各レポートを参照する。
 
-ギャップ分析の全リストは `docs/float_daw_gap_analysis_2026_07.md`。直近優先:
-- トラックgain/panオートメーション+カーブ形状 (語彙拡張)
-- ループ録音・パンチイン/アウト・コンピング
-- ピッチベンド/CC編集 (ピアノロール刷新済みで受け皿あり)
-- クロスフェード、拍子記号編集、グループトラック
-- GR/LUFSメーター、EQスペクトラム表示
-- D&Dオーディオインポート、ブラウザ試聴
-- App.tsx 分割リファクタ (Phase 7 冒頭、今回さらに肥大)
-- AI実モデル統合 (stem separation / audio-to-MIDI / CLAP embedding) — Phase 8
+## 5. 設計上の発見と記録事項
 
-## 7. maluyuu 手動確認チェックリスト (実機)
+- `SetAutomationCurve` は Phase 0 のプレースホルダだった（point_count の切り詰めだけ）。カーブの形状（bezier / step など）の概念はデータモデルになかった。カーブの形状には Command 語彙の拡張が必要である（Phase 6.5 の候補）。（0067 で解消）
+- トラックの gain / pan の AutomationTarget の表現がなかった。オートメーションの対象はエフェクトのパラメータだけだった。語彙の拡張が必要である。（0067 で解消）
+- 0062 のポイント編集は clear + re-add のバッチ方式である。ポイント数が多いレーンでは、diff のサイズの上限（DiffTooLarge）に当たる可能性がある。MovePoint 系のコマンドの追加を検討する。
 
-1. トラックヘッダ「A」→レーン作成→ポイント編集→再生でパラメータ変化を聴感確認
-2. ピアノロール: ダブルクリック作成→ドラッグ→ラバーバンド→velocity→undo/redo
-3. ルーラーでループ範囲をドラッグ→サイクルon→再生 (折返しのクリックノイズ有無)
-4. MIDIノート途中から再生開始→ノートチェイスで発音されること (外部プラグイン含む)
-5. Bus→Bus センド構成 (例: Track→BusA(delay)→BusB(reverb)→Master) の音声確認
-6. センド pre/post 切替→フェーダーを下げて pre センドが影響されないこと
-7. 循環センド (BusA→BusB→BusA) がエラートーストで拒否されること
+## 6. 残課題（Phase 6.5 以降へ）
+
+ギャップ分析の全リストは `docs/archive/float_daw_gap_analysis_2026_07.md` にある。直近の優先事項は次のとおり。
+
+- トラックの gain / pan のオートメーションとカーブ形状（語彙の拡張）。（0067 で対応済み）
+- ループ録音、パンチイン / アウト、コンピング。
+- ピッチベンド / CC の編集（ピアノロールの刷新で受け皿がある）。（0068 で対応済み）
+- クロスフェード、拍子記号の編集、グループトラック。
+- GR / LUFS のメーター、EQ のスペクトラム表示。
+- D&D のオーディオインポート、ブラウザの試聴。
+- App.tsx の分割のリファクタリング（Phase 7 の冒頭）。
+- AI の実モデルの統合（stem separation、audio-to-MIDI、CLAP embedding）。Phase 8。
+
+## 7. 手動確認項目（未実施）
+
+1. トラックヘッダーの「A」→ レーンを作成 → ポイントを編集 → 再生してパラメータの変化を確認する。
+2. ピアノロール：ダブルクリックで作成 → ドラッグ → ラバーバンド → ベロシティ → undo / redo。
+3. ルーラーでループ範囲をドラッグ → サイクルを ON → 再生（折り返しのクリックノイズの有無）。
+4. MIDI ノートを途中の位置から再生開始し、ノートチェイスで発音されること（外部プラグインを含む）。
+5. Bus → Bus のセンドの構成（例：Track → BusA（delay）→ BusB（reverb）→ Master）の音を確認する。
+6. センドの pre / post 切り替え。フェーダーを下げたとき、pre のセンドが影響されないこと。
+7. 循環するセンド（BusA → BusB → BusA）が、エラートーストで拒否されること。

@@ -1,34 +1,35 @@
-# タスク0072 オーディオ D&D インポート + ブラウザ試聴 実装報告
+# 0072 オーディオ D&D インポート + ブラウザ試聴 実装報告
 
 ## 1. 実装概要
-- **タイムラインへのドラッグ&ドロップ取り込み**:
-  - `Timeline.tsx` において HTML5 の `dragover` / `drop` イベントハンドラを利用して、ドロップ位置（x座標、y座標）からターゲットトラックおよびドロップ位置（サンプル数）を特定。
-  - Tauri の `tauri://drag-drop` リスナーを通じて OS ファイルパスを取得し、親の `handleDroppedFiles` に連携。
-  - バックエンド側に新設した Tauri コマンド `import_media_to_track` / `import_media_new_track` を介して、指定のトラック（または新規トラック）の指定サンプル位置に WAV ファイルをインポート・配置するよう実装。
-- **ブラウザ/試聴パネル**:
-  - `App.tsx` のサイドバーブラウザ（`browser-pane`）に「試聴再生」セクションを追加。
-  - ローカルファイルをリストに追加するための Tauri コマンド `pick_audio_file` を新設し、Tauri のダイアログ経由でファイルを選択して試聴リストに登録できるように実装。
-  - 登録されたファイルは、Tauri v2 の `convertFileSrc` （`asset:` プロトコル）を使用してブラウザの標準的な `<audio>` 音声再生経路で再生（試聴）可能。
+
+- **タイムラインへのドラッグ＆ドロップ取り込み**:
+  - `Timeline.tsx` において HTML5 の `dragover` / `drop` イベントハンドラを使い、ドロップ位置（x 座標、y 座標）からターゲットのトラックと、ドロップ位置（サンプル数）を特定する。
+  - Tauri の `tauri://drag-drop` リスナーを通じて OS のファイルパスを取得し、親の `handleDroppedFiles` に連携する。
+  - バックエンド側に新設した Tauri コマンド `import_media_to_track` / `import_media_new_track` を介して、指定のトラック（または新規トラック）の指定サンプル位置に WAV ファイルをインポートして配置する。
+- **ブラウザ / 試聴パネル**:
+  - `App.tsx` のサイドバーのブラウザ（`browser-pane`）に「試聴再生」セクションを追加した。
+  - ローカルファイルをリストに追加するための Tauri コマンド `pick_audio_file` を新設した。Tauri のダイアログ経由でファイルを選択し、試聴リストに登録できる。
+  - 登録されたファイルは、Tauri v2 の `convertFileSrc`（`asset:` プロトコル）を使い、ブラウザの標準的な `<audio>` の再生経路で試聴できる。
 - **i18n の追加**:
-  - 試聴再生に関連する UI 文言を `en/ja/ko/de` ロケールに追加。
+  - 試聴再生に関連する UI の文言を `en / ja / ko / de` のロケールに追加した。
 
 ## 2. 実行結果
 
-### `cargo check` (バックエンド)
+### `cargo check`（バックエンド）
 ```bash
-    Checking float-core v0.1.0 (/Volumes/FastSSD02/dev/floatAIDAW/crates/float-core)
-    Checking float-clap-host-adapter v0.1.0 (/Volumes/FastSSD02/dev/floatAIDAW/crates/float-clap-host-adapter)
-   Compiling float-desktop v0.1.0 (/Volumes/FastSSD02/dev/floatAIDAW/apps/desktop/src-tauri)
-    Checking float-media v0.1.0 (/Volumes/FastSSD02/dev/floatAIDAW/crates/float-media)
-    Checking float-persist v0.1.0 (/Volumes/FastSSD02/dev/floatAIDAW/crates/float-persist)
-    Checking float-engine v0.1.0 (/Volumes/FastSSD02/dev/floatAIDAW/crates/float-engine)
-    Checking float-tools v0.1.0 (/Volumes/FastSSD02/dev/floatAIDAW/crates/float-tools)
+    Checking float-core v0.1.0 (crates/float-core)
+    Checking float-clap-host-adapter v0.1.0 (crates/float-clap-host-adapter)
+   Compiling float-desktop v0.1.0 (apps/desktop/src-tauri)
+    Checking float-media v0.1.0 (crates/float-media)
+    Checking float-persist v0.1.0 (crates/float-persist)
+    Checking float-engine v0.1.0 (crates/float-engine)
+    Checking float-tools v0.1.0 (crates/float-tools)
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 34.90s
 ```
 
-### `cargo test` (バックエンド)
+### `cargo test`（バックエンド）
 ```bash
-   Compiling float-desktop v0.1.0 (/Volumes/FastSSD02/dev/floatAIDAW/apps/desktop/src-tauri)
+   Compiling float-desktop v0.1.0 (apps/desktop/src-tauri)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 6.66s
      Running unittests src/lib.rs (target/debug/deps/float_desktop-8b840878e8b68acd)
 
@@ -82,12 +83,12 @@ running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ```
 
-### `npx tsc -b` (フロントエンドタイプチェック)
+### `npx tsc -b`（フロントエンドの型チェック）
 ```bash
 (コンパイルエラーなしで正常終了)
 ```
 
-### `npm run build` (フロントエンドビルド)
+### `npm run build`（フロントエンドのビルド）
 ```bash
 vite v8.0.16 building client environment for production...
 transforming...✓ 41 modules transformed.
@@ -102,9 +103,9 @@ dist/assets/index-4MxEz7k9.js   380.90 kB │ gzip: 114.06 kB
 ✓ built in 163ms
 ```
 
-### `npx vitest run` (フロントエンドユニットテスト)
+### `npx vitest run`（フロントエンドの単体テスト）
 ```bash
- RUN  v4.1.8 /Volumes/FastSSD02/dev/floatAIDAW/apps/desktop
+ RUN  v4.1.8 apps/desktop
 
  ✓ src/shortcuts.test.tsx (3 tests) 2ms
  ✓ src/renderer.test.ts (2 tests) 3ms
@@ -129,4 +130,4 @@ dist/assets/index-4MxEz7k9.js   380.90 kB │ gzip: 114.06 kB
 ```
 
 ---
-**未実装項目: なし**
+**未実装項目：なし**

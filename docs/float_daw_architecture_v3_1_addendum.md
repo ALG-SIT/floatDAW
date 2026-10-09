@@ -5,7 +5,7 @@
 
 構成: A. 時間モデル / B. RTリソースの寿命 / C. Project StateとRuntime Graphの分離・A/B preview / D. Command schema方針 / E. Frontendのセキュリティ境界 / F. Project保存トランザクション / G. Automationの孤立状態方針 / H. ライセンス遵守 / I. テスト方針 / J. Phase別の追加受け入れ条件
 
-この文書は設計時点の補遺であり、現在の保存形式とAgent権限は[ADR-0107](adr/0107-single-file-project-container.md)、[ADR-0108](adr/0108-single-file-project-on-every-os.md)、[ADR-0109](adr/0109-shared-production-skills-api.md)を優先する。過去の`.floatproj`はフォルダ形式だったが、現在は単一ファイル形式である。当初の外部MCPに関する`ProposeOnly`の記述は接続方式ごとの旧設計であり、現在の権限は認証principalに付与されたgrantで決まる。Phaseの記述は当時の計画で、実装済みであることを示さない。
+Phase別要件の基準日: 2026-06-11。現行の保存形式は[ADR-0107](adr/0107-single-file-project-container.md)と[ADR-0108](adr/0108-single-file-project-on-every-os.md)、Agent権限は[ADR-0109](adr/0109-shared-production-skills-api.md)に従う。
 
 ---
 

@@ -1,82 +1,117 @@
-# Installed AU and VST3 stability matrix (2026-09-29)
+# インストール済みAU・VST3の安定性マトリクス（2026-09-29）
 
-## Method and changes
+## 方法と変更点
 
-Each plug-in was run in an isolated project and config with the real sandbox host via `scripts/verify_plugin_host.py`. The verifier inserts an effect after a built-in synth or a MIDI instrument directly, renders offline, captures the realtime master output, saves opaque state, shuts down, reloads, repeats the audio checks, and checks plug-in health. It now also checks that sandbox PIDs are gone after shutdown and correlates observed child PIDs with macOS `DiagnosticReports` so an exit-time crash cannot count as a pass. A `PASS` requires available health, finite nonzero output, zero dropped samples, successful state save/reload, no surviving child, and no matched crash report. It does not prove that an effect changed the audio as intended or that an instrument's sound is subjectively correct.
+各プラグインは、分離したプロジェクトと設定で、実際のサンドボックスホストを使って `scripts/verify_plugin_host.py` から実行した。検証スクリプトは、内蔵シンセまたはMIDIインストゥルメントの直後にエフェクトを直接挿入し、オフラインでレンダーし、リアルタイムのマスター出力を取得する。続けて不透明な状態を保存し、停止と再読み込みを行い、オーディオの確認を繰り返し、プラグインのヘルス状態を確認する。停止後にサンドボックスのPIDが残っていないことも確認する。観測した子PIDはmacOSの `DiagnosticReports` と突き合わせ、終了時のクラッシュが合格として数えられないようにした。
 
-The VST3 bridge now passes a real SDK `IHostApplication` context to the component and separate controller. Before this change it passed `nullptr` to the component and an `IComponentHandler` to the controller; the VST3 SDK requires the former context. It installs the component handler after controller initialization, calls `terminate` only for successfully initialized interfaces, and no longer advertises musical-position, tempo, or meter fields that the sandbox transport does not provide. The AU child now sends its READY/control protocol through a preserved pipe while redirecting plug-in-inherited stdout to stderr, preventing plug-in console logs from becoming protocol responses. Both changes stay outside the realtime callback. The engine now builds note-off indices outside the callback and uses exact-sample binary searches for note-on, note-off, and controller dispatch; this removes its per-sample scan of the entire MIDI song in instrument tracks.
+`PASS` には、次の条件が必要である。利用可能なヘルス状態、有限かつ0ではない出力、サンプル欠落0、状態の保存と再読み込みの成功、残存する子プロセスがないこと、一致するクラッシュレポートがないこと。ただし、エフェクトが意図どおりにオーディオを変えたことや、インストゥルメントの音が主観的に正しいことは証明しない。
 
-## AU matrix
+VST3ブリッジは、コンポーネントと別個のコントローラーに、実際のVST3 SDKの `IHostApplication` コンテキストを渡すようになった。変更前は、コンポーネントに `nullptr` を、コントローラーに `IComponentHandler` を渡していた。VST3 SDKは前者のコンテキストを要求する。コンポーネントハンドラーはコントローラーの初期化後に設定する。`terminate` は、初期化に成功したインターフェースに対してだけ呼ぶ。サンドボックスのtransportが提供しない音楽的な位置、テンポ、拍子のフィールドは、もう公開しない。
 
-These tests used the debug host, NullBackend, 48 kHz, and a separate project/config for each run. Each `PASS` below also had zero realtime dropped samples and xruns, no child left after either shutdown, and no matched sandbox crash report. Local raw reports are under `/tmp/au_stability_20260929/`.
+AUの子プロセスは、READY/制御のプロトコルを保持したパイプで送るようになった。プラグインが継承する標準出力は標準エラーへリダイレクトする。これにより、プラグインのコンソールログがプロトコルの応答として扱われなくなった。どちらの変更も、リアルタイムのコールバックの外側で行う。
 
-| Plug-in | Role | Reloaded offline peak / RMS | Outcome |
+エンジンは、note-offのインデックスをコールバックの外で作るようになった。note-on、note-off、コントローラーのディスパッチには、サンプル単位で正確な二分探索を使う。これにより、インストゥルメントトラックでMIDIソング全体をサンプルごとに走査していた処理をなくした。
+
+## AUマトリクス
+
+これらのテストは、デバッグホスト、NullBackend、48 kHzで行い、実行ごとに別のプロジェクトと設定を使った。以下の各 `PASS` は、リアルタイムのサンプル欠落とxrunが0で、どちらの停止後にも子プロセスが残らず、一致するサンドボックスのクラッシュレポートもないことを満たしている。ローカルの生レポートは `/tmp/au_stability_20260929/` にある。
+
+| プラグイン | 役割 | 再読み込み後のオフラインのピーク / RMS | 結果 |
 | --- | --- | ---: | --- |
-| Apple LowPass | effect | 0.06739 / 0.01848 | PASS |
-| Apple DynamicsProcessor | effect | 0.06000 / 0.01831 | PASS |
-| Apple Reverb2 | effect | 0.06026 / 0.01825 | PASS |
-| Apple DLSMusicDevice | instrument | 0.04991 / 0.01135 | PASS, including after AU stdout separation |
-| Apple MIDISynth | instrument | 0.10960 / 0.06712 | PASS |
-| Apple Sampler | instrument | 0.10960 / 0.06712 | PASS |
-| Analog Obsession BritPre | effect | 0.06484 / 0.01915 | PASS |
-| iZotope Vocal Doubler | effect | 0.09062 / 0.02388 | PASS |
-| Vital Audio Vital (`au:aumu:Vita:Tyte`) | instrument | 0.35831 / 0.12602 | PASS; 903 parameter entries, MIDI after reload |
-| UJAM USYNTH (`au:aumu:USYN:UJAM`) | instrument | 0 / 0 | Host/control/state/exit pass; audio FAIL because installed product reports unactivated or expired trial |
+| Apple LowPass | エフェクト | 0.06739 / 0.01848 | PASS |
+| Apple DynamicsProcessor | エフェクト | 0.06000 / 0.01831 | PASS |
+| Apple Reverb2 | エフェクト | 0.06026 / 0.01825 | PASS |
+| Apple DLSMusicDevice | インストゥルメント | 0.04991 / 0.01135 | PASS。AUの標準出力を分離した後も成功 |
+| Apple MIDISynth | インストゥルメント | 0.10960 / 0.06712 | PASS |
+| Apple Sampler | インストゥルメント | 0.10960 / 0.06712 | PASS |
+| Analog Obsession BritPre | エフェクト | 0.06484 / 0.01915 | PASS |
+| iZotope Vocal Doubler | エフェクト | 0.09062 / 0.02388 | PASS |
+| Vital Audio Vital（`au:aumu:Vita:Tyte`） | インストゥルメント | 0.35831 / 0.12602 | PASS。パラメータ903件。再読み込み後もMIDIが動作 |
+| UJAM USYNTH（`au:aumu:USYN:UJAM`） | インストゥルメント | 0 / 0 | ホスト・制御・状態・終了は成功。オーディオはFAIL。インストール済みの製品が未有効化または試用期限切れと報告 |
 
-UJAM wrote `initializing UJAM Lib` before READY and kept writing Node console output after READY. The old host read the first log as READY, disconnected, and the child then emitted `EPIPE`; a diagnostic run that skipped READY noise still consumed `checking for creatorUI` as a save response. After stdout separation, UJAM reported available health, 31 parameters, saved and restored state, and exited without a crash or leftover PID (`/tmp/au_stability_20260929/ujam_fd_split/report.json`). Its log reports an installed but unactivated or expired product and `activation: null`; nonzero audio was not obtained.
+UJAMは、READYの前に `initializing UJAM Lib` を書き出し、READYの後もNodeのコンソール出力を書き続けた。変更前のホストは最初のログをREADYとして読み、切断した。その後、子プロセスは `EPIPE` を出した。READYのノイズを飛ばす診断実行でも、`checking for creatorUI` を保存の応答として消費してしまった。標準出力を分離した後、UJAMは利用可能なヘルス状態、パラメータ31件、状態の保存と復元を報告した。クラッシュや残存PIDなしで終了した（`/tmp/au_stability_20260929/ujam_fd_split/report.json`）。そのログは、製品がインストールされているが未有効化または期限切れであり、`activation: null` だと報告している。ゼロではないオーディオは得られていない。
 
-## VST3 matrix
+## VST3マトリクス
 
-The debug host and same verifier were used. Local raw reports are under `tmp/vst3-lifecycle-*-20260929/` unless stated otherwise.
+デバッグホストと同じ検証スクリプトを使った。ローカルの生レポートは、特に断りのない限り `tmp/vst3-lifecycle-*-20260929/` にある。
 
-| Plug-in | Role | Outcome |
+| プラグイン | 役割 | 結果 |
 | --- | --- | --- |
-| iZotope Ozone 11 Equalizer | effect | PASS after host-context fix; full-fidelity offline render, realtime available, no crash or child residue |
-| Vital | instrument | PASS; MIDI/audio, save/reload, realtime peak 0.35834 and RMS 0.12602, no crash or child residue |
-| Native Instruments Raum, Mix=0.75 | effect | FAIL overall: audio/save/reload and realtime health passed, but three sandbox children crashed with SIGSEGV in NI `QApplication::~QApplication` on exit |
-| UADx Pultec EQP-1A | effect | FAIL: health varies between initial `bypassed_unhealthy` and initial Available followed by child disappearance; state save fails; cause unconfirmed |
-| Native Instruments Massive X | instrument | Available at initialization but default preset produced silence; no instrument-audio pass claimed |
+| iZotope Ozone 11 Equalizer | エフェクト | ホストコンテキストの修正後にPASS。フル忠実度のオフラインレンダー、リアルタイムが利用可能。クラッシュも子プロセスの残存もなし |
+| Vital | インストゥルメント | PASS。MIDI/オーディオ、保存/再読み込み、リアルタイムのピーク 0.35834、RMS 0.12602。クラッシュも子プロセスの残存もなし |
+| Native Instruments Raum、Mix=0.75 | エフェクト | 全体はFAIL。オーディオ、保存/再読み込み、リアルタイムのヘルスは成功したが、終了時にNIの `QApplication::~QApplication` でSIGSEGVにより子プロセス3件がクラッシュ |
+| UADx Pultec EQP-1A | エフェクト | FAIL。ヘルスが、初期の `bypassed_unhealthy` と、利用可能で始まった後に子プロセスが消える状態との間で変動。状態の保存が失敗。原因は未確定 |
+| Native Instruments Massive X | インストゥルメント | 初期化では利用可能だが、デフォルトのプリセットは無音。インストゥルメントのオーディオの成功は主張しない |
 
-Before the host-context fix, Ozone Equalizer's child crashed while initializing its component. The same installed plug-in passed after the fix (`tmp/vst3-lifecycle-ozone-20260929/report.json`). Raum's `vst3:7=0.75` processing and state survived reload, but the updated verifier found three matched macOS crash reports at shutdown (`tmp/vst3-lifecycle-raum-mix-20260929/report.json`). The main DAW remained running and no child PID remained, yet this is a shutdown-stability failure. A later UADx Pultec probe started Available and produced nonzero 2-second realtime audio (peak 0.06056, RMS 0.01826, zero drops/xruns), then its sandbox child disappeared before state save. Two child PIDs were observed and exited; no matching DiagnosticReport was found. The host does not expose their exit code or signal, so host, plug-in, and licensing causes remain unseparated (`tmp/vst3-handler-order-uad-pid-20260929/report.json`).
+Ozoneは、ホストコンテキストの修正の前には、コンポーネントの初期化中に子プロセスがクラッシュしていた。修正後、同じインストール済みプラグインが成功した（`tmp/vst3-lifecycle-ozone-20260929/report.json`）。
 
-The Ozone controller-order comparison rebuilt the **standalone `float-plugin-host` binary** for each condition. With the SDK-compliant order, 2/2 runs passed (child SHA-256 `5e24bb49…`); with the prior order, 2/2 passed (child SHA-256 `30741d…`). The final SDK-compliant source and a fresh standalone child (SHA-256 `48aa3dd8…`) then passed both Ozone and Vital with state reload, realtime audio, zero drops/xruns, no matched crash report, and no residual child. The earlier Ozone failures after a `float-desktop --bins` build used a stale standalone child (SHA-256 `8c8253…`) and are excluded from the order comparison. No order-dependent behavior was demonstrated by this installed Ozone bundle.
+Raumの `vst3:7=0.75` の処理と状態は、再読み込み後も保たれた。しかし、更新された検証スクリプトは、停止時に一致するmacOSのクラッシュレポートを3件見つけた（`tmp/vst3-lifecycle-raum-mix-20260929/report.json`）。メインのDAWは動き続け、子PIDも残らなかった。それでも、これは停止時の安定性の失敗である。
 
-A separate optional installed-Raum regression (`FLOAT_VST3_SYNC_REGRESSION_BUNDLE`) ran an unchanged baseline and `Sync=1.0` through the same block/state path. In one paired run, the baseline had no health transition. Sync produced one transient `BypassedUnhealthy` about 23 ms after processing began, then returned to Available; output remained nonzero and state save/load succeeded. Sandbox code maps this transient state to an underrun increase, not a child crash. One pair cannot establish its frequency or prove that the ProcessContext change caused it. Other Raum runs failed during initialization before Sync was set, and their NI Qt crash reports were at process exit, so those failures are not attributed to the parameter.
+UADx Pultecの検証では、利用可能な状態で開始し、2秒のリアルタイムのオーディオで0ではない出力（ピーク 0.06056、RMS 0.01826、欠落とxrunは0）を出した。その後、状態を保存する前にサンドボックスの子プロセスが消えた。観測された子PIDは2つで、どちらも終了した。一致するDiagnosticReportは見つからなかった。ホストは終了コードやシグナルを公開していない。そのため、ホスト、プラグイン、ライセンスのどれが原因かは切り分けられていない（`tmp/vst3-handler-order-uad-pid-20260929/report.json`）。
 
-## Duration and load
+Ozoneのコントローラー順序の比較では、条件ごとに**スタンドアロンの `float-plugin-host` バイナリ**をビルドし直した。SDK準拠の順序では2/2が成功した（子のSHA-256 `5e24bb49…`）。従来の順序でも2/2が成功した（子のSHA-256 `30741d…`）。最終的なSDK準拠のソースと、新しくビルドしたスタンドアロンの子（SHA-256 `48aa3dd8…`）は、OzoneとVitalの両方で、状態の再読み込み、リアルタイムのオーディオ、欠落0とxrun 0、一致するクラッシュレポートなし、子の残存なしで成功した。`float-desktop --bins` のビルド後に起きた以前のOzoneの失敗は、古いスタンドアロンの子（SHA-256 `8c8253…`）を使っていたため、順序の比較からは除外する。このインストール済みOzoneのバンドルでは、順序に依存する挙動は示されなかった。
 
-Release runs use 48 kHz, NullBackend, 256 frames unless the row states otherwise. CPU percent sums the DAW and sandbox children; 100% is approximately one core. Capture counts are from the real master-output tap. Reports store binary SHA-256, current Git revision, process samples, and backend metrics. The 10-minute runs below used the source/binary hashes recorded in each report; the VST3 lifecycle and AU stdout fixes were still being finalized, so compare only the exact builds in the raw reports.
+オプションのインストール済みRaum回帰テスト（`FLOAT_VST3_SYNC_REGRESSION_BUNDLE`）では、変更のないベースラインと `Sync=1.0` を、同じブロックと状態の経路で実行した。1組の実行では、ベースラインにヘルスの遷移はなかった。Syncでは、処理の開始から約23 ms後に一時的な `BypassedUnhealthy` が1回出た。その後は利用可能に戻った。出力は0ではないままで、状態の保存と読み込みは成功した。サンドボックスのコードは、この一時的な状態をアンダーランの増加として扱い、子プロセスのクラッシュとは扱わない。1組では頻度を特定できず、ProcessContextの変更が原因だと証明することもできない。他のRaum実行は、Syncを設定する前の初期化中に失敗した。そのNI Qtのクラッシュレポートはプロセス終了時のものだったため、それらの失敗はこのパラメータには帰属させない。
 
-| Plug-in / load | Duration | Captured frames | CPU median | RSS start → end | Xruns / drops | Outcome |
+## 実行時間と負荷
+
+リリース実行は、表で別に示す場合を除き、48 kHz、NullBackend、256フレームで行った。CPU使用率はDAWとサンドボックスの子プロセスの合計で、100%はおよそ1コア分である。キャプチャ数は、実際のマスター出力のタップから得た。レポートには、バイナリのSHA-256、Gitのリビジョン、プロセスのサンプル、バックエンドのメトリクスを保存する。以下の10分実行は、各レポートに記録されたソース/バイナリのハッシュを使った。VST3ライフサイクルとAU標準出力の修正は、当時まだ確定していなかった。そのため、比較は生レポートに記録された同一ビルドに限る。
+
+| プラグイン / 負荷 | 時間 | キャプチャフレーム数 | CPU中央値 | RSS 開始 → 終了 | xrun / 欠落 | 結果 |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| Apple LowPass, 1 track | 600 s | 28,801,024 | 23.9% | 63,632 → 68,112 KiB | 1 / 0 | Audio and exit pass; timing FAIL |
-| Raum, 8 tracks | 600 s | 17,945,856 | 157.6% | 1,594,016 → 1,597,728 KiB | 70,150 / 0 | Realtime FAIL at 256 frames |
-| Raum, 1 track, 256 frames | 60 s | 2,880,768 | 9.0% | 211,216 → 215,472 KiB | 0 / 0 | Audio/timing/parent exit PASS; child crash reports not collected |
-| Raum, 1 track, 512 frames | 60 s | 2,881,536 | 8.2% | 211,488 → 215,648 KiB | 0 / 0 | Audio/timing/parent exit PASS; child crash reports not collected |
-| Raum, 8 tracks, 512 frames | 60 s | 2,880,512 | 81.05% | 1,562,240 → 1,565,888 KiB | 0 / 0 | Audio/timing/parent exit PASS; child crash reports not collected |
-| Raum, 8 tracks, 512 frames | 600 s | 18,063,360 | 147.8% | 1,594,032 → 1,599,376 KiB | 35,282 / 0 | Realtime FAIL; 11/16 observed sandbox children had matched shutdown SIGSEGV reports |
-| Raum, 8 tracks, 512 frames, 72 s MIDI extent | 60 s | 2,880,512 | 81.8% | 1,563,360 → 1,566,912 KiB | 0 / 0 | Audio/timing PASS; 4/16 sandbox child SIGSEGV reports |
-| Raum, 8 tracks, 512 frames, 600 s MIDI extent | 60 s | 1,852,928 | 146.9% | 1,592,384 → 1,595,776 KiB | 3,625 / 0 | Realtime FAIL; 2/16 sandbox child SIGSEGV reports |
-| Raum, 8 tracks, 512 frames, 72 s MIDI extent, indexed engine | 60 s | 2,880,512 | 65.9% | +3,472 KiB | 0 / 0 | Audio/timing/shutdown PASS; 0 child crash reports |
-| Raum, 8 tracks, 512 frames, 600 s MIDI extent, indexed engine | 60 s | 2,883,072 | 70.9% | +3,600 KiB | 0 / 0 | Audio/timing PASS; 1/16 child SIGSEGV report |
-| Raum, final source, 8 tracks, 512 frames, 600 s MIDI extent | 600 s | 28,800,512 | 70.8% | 1,591,696 → 1,599,760 KiB | 0 / 0 | Realtime/audio PASS; 1/16 child SIGSEGV report |
+| Apple LowPass、1トラック | 600 s | 28,801,024 | 23.9% | 63,632 → 68,112 KiB | 1 / 0 | オーディオと終了は成功。タイミングはFAIL |
+| Raum、8トラック | 600 s | 17,945,856 | 157.6% | 1,594,016 → 1,597,728 KiB | 70,150 / 0 | 256フレームでリアルタイムFAIL |
+| Raum、1トラック、256フレーム | 60 s | 2,880,768 | 9.0% | 211,216 → 215,472 KiB | 0 / 0 | オーディオ、タイミング、親の終了はPASS。子のクラッシュレポートは未収集 |
+| Raum、1トラック、512フレーム | 60 s | 2,881,536 | 8.2% | 211,488 → 215,648 KiB | 0 / 0 | オーディオ、タイミング、親の終了はPASS。子のクラッシュレポートは未収集 |
+| Raum、8トラック、512フレーム | 60 s | 2,880,512 | 81.05% | 1,562,240 → 1,565,888 KiB | 0 / 0 | オーディオ、タイミング、親の終了はPASS。子のクラッシュレポートは未収集 |
+| Raum、8トラック、512フレーム | 600 s | 18,063,360 | 147.8% | 1,594,032 → 1,599,376 KiB | 35,282 / 0 | リアルタイムFAIL。観測したサンドボックスの子16件中11件に、一致する停止時のSIGSEGVレポート |
+| Raum、8トラック、512フレーム、MIDI長72秒 | 60 s | 2,880,512 | 81.8% | 1,563,360 → 1,566,912 KiB | 0 / 0 | オーディオとタイミングはPASS。サンドボックスの子16件中4件にSIGSEGVレポート |
+| Raum、8トラック、512フレーム、MIDI長600秒 | 60 s | 1,852,928 | 146.9% | 1,592,384 → 1,595,776 KiB | 3,625 / 0 | リアルタイムFAIL。子16件中2件にSIGSEGVレポート |
+| Raum、8トラック、512フレーム、MIDI長72秒、インデックス化したエンジン | 60 s | 2,880,512 | 65.9% | +3,472 KiB | 0 / 0 | オーディオ、タイミング、停止はPASS。子のクラッシュレポートは0件 |
+| Raum、8トラック、512フレーム、MIDI長600秒、インデックス化したエンジン | 60 s | 2,883,072 | 70.9% | +3,600 KiB | 0 / 0 | オーディオとタイミングはPASS。子16件中1件にSIGSEGVレポート |
+| Raum、最終ソース、8トラック、512フレーム、MIDI長600秒 | 600 s | 28,800,512 | 70.8% | 1,591,696 → 1,599,760 KiB | 0 / 0 | リアルタイムとオーディオはPASS。子16件中1件にSIGSEGVレポート |
 
-Apple LowPass had a single xrun around 99 s; worst callback 5.334625 ms versus a 5.333333 ms deadline. The run remains a timing failure until repeated. Raum's xrun rate was approximately 116 per second from the first minute through the tenth; capture throughput stayed near 30,000 frames/s versus the required 48,000. RSS rose about 5.7 MiB in the first two minutes, then remained near a plateau. This is a steady load limit at that track/buffer setting rather than an observed long-run memory leak. The raw reports are `tmp/perf-566e36a-au-lowpass-1track-10m-20260929/report.json` and `tmp/perf-566e36a-dirty-36a5a806-vst3-raum-8track-10m-20260929/report.json`.
+Apple LowPassでは、約99秒の時点でxrunが1回出た。最悪のコールバックは5.334625 msで、期限は5.333333 msだった。繰り返して確認するまで、この実行はタイミングの失敗のままとする。
 
-The earlier release-source 60-second boundary runs reached realtime throughput at both one track settings and at eight tracks with 512 frames. The eight-track 512-frame callback worst was 3.854 ms against a 10.667 ms deadline. Those runs preceded the MIDI indexing fix and checked the parent runtime's exit, but did not yet correlate child crash reports; in particular they do not clear Raum's separate NI Qt exit failure. The boundary artifacts are `tmp/perf-final-vst3raum-1track-256-60s-20260929/`, `tmp/perf-final-vst3raum-1track-512-60s-20260929/`, and `tmp/perf-final-vst3raum-8track-512-60s-20260929/`.
+Raumのxrunの頻度は、最初の1分から10分目まで、毎秒およそ116回だった。キャプチャのスループットは、必要な48,000フレーム/sに対して約30,000フレーム/sのままだった。RSSは最初の2分でおよそ5.7 MiB増え、その後はほぼ横ばいになった。これは、そのトラック数とバッファ設定での定常的な負荷の上限である。観測された長時間のメモリリークではない。生レポートは `tmp/perf-566e36a-au-lowpass-1track-10m-20260929/report.json` と `tmp/perf-566e36a-dirty-36a5a806-vst3-raum-8track-10m-20260929/report.json` にある。
 
-The later 8-track/512-frame/10-minute Raum run used 612 seconds of MIDI content (1,224 beats under the script's old `seconds + 12` default) and the release host SHA-256 `362e8dee4aad965d5a00effe0598aa83e9edc9e9f871813d01bf99801f599a5c`. It processed about 30,106 frames/s rather than 48,000; xruns accumulated from 125 in the first metrics bucket to 35,364 in the last (35,282 during the measured interval). Capture stayed finite and non-silent (peak 0.3423, RMS 0.06195), all eight plug-in health entries remained available, and the parent plus all children exited; 11 of 16 observed child PIDs had matching SIGSEGV reports. Peak callback p99 was 18.156 ms against the 10.667 ms period. RSS rose 5,344 KiB from start to end, with a maximum increase of 5,392 KiB.
+MIDIのインデックス修正より前に、リリース版ソースで行った60秒の境界条件の実行では、1トラックの両設定と、8トラック・512フレームでリアルタイムのスループットに到達していた。8トラック・512フレームのコールバックの最悪値は3.854 ms、期限は10.667 msだった。これらの実行では親ランタイムの終了は確認したが、子のクラッシュレポートとは突き合わせていない。特に、Raumの別のNI Qt終了時の失敗は解消しない。境界条件の成果物は `tmp/perf-final-vst3raum-1track-256-60s-20260929/`、`tmp/perf-final-vst3raum-1track-512-60s-20260929/`、`tmp/perf-final-vst3raum-8track-512-60s-20260929/` にある。
 
-To isolate song length from measured runtime, two more 60-second runs used the same old release binaries, eight Raum effects, NullBackend, 48 kHz and 512-frame buffer. Only MIDI extent differed: 72 seconds/144 beats versus 600 seconds/1,200 beats. The short song reached 48,000 frames/s with no xruns and 81.8% median CPU. The 600-second song began overrunning in its first metrics bucket (129 xruns), accumulated 3,625 total, captured about 30,882 frames/s, and used 146.9% median CPU. This shows that this workload's MIDI extent/note count is a material confounder in the 10-minute comparison; it does not show time-dependent degradation. Both paired runs had available plug-in health, finite non-silent capture and zero dropped samples, but also matched Raum child SIGSEGVs on shutdown (4/16 and 2/16 observed child PIDs respectively). Both used host binary SHA-256 `362e8dee4aad965d5a00effe0598aa83e9edc9e9f871813d01bf99801f599a5c`. The bridge/sandbox build-source SHA was recorded as `340e75636a71b17a7540505acff96b0c4faab78f3819b06468d8da53d7aaa004`; it differs from the checkout at measurement time. `crates/float-engine/src/graph.rs` SHA-256 was `2b2c3f4476eada0833564b3ed84c7fbbd1e5691a577ef6e3ad144becd52c5df9` and was not included in these old release binaries. Raw reports and WAV captures are under `tmp/perf-final-vst3raum-8track-512-10m-20260929/`, `tmp/perf-raummidi-8track512-measure60-song72-oldrelease-20260929/`, and `tmp/perf-raummidi-8track512-measure60-song600-oldrelease-20260929/`.
+8トラック・512フレーム・10分のRaum実行は、612秒のMIDI内容を使った（スクリプトの旧既定値 `seconds + 12` のもとでは1,224拍）。ホストのバイナリSHA-256は `362e8dee4aad965d5a00effe0598aa83e9edc9e9f871813d01bf99801f599a5c` である。処理量は48,000フレーム/sではなく、約30,106フレーム/sだった。xrunは、最初のメトリクスのバケットでの125から、最後の35,364まで蓄積した（測定区間では35,282）。キャプチャは有限で無音ではなかった（ピーク 0.3423、RMS 0.06195）。8つすべてのプラグインのヘルス状態は利用可能のままだった。親と全子プロセスは終了した。観測した子PID 16件のうち11件に、一致するSIGSEGVレポートがあった。コールバックp99のピークは18.156 msで、周期は10.667 msだった。RSSは開始から終了までに5,344 KiB増え、増加の最大値は5,392 KiBだった。
 
-After the engine's event indices were compiled into the release binaries, the same two 60-second workloads both reached realtime throughput with zero xruns and zero capture drops. The 600-second song's median CPU fell from 146.9% to 70.9%, with worst callback 3.948 ms below the 10.667 ms period; the short song used 65.9% median CPU. The final paired runs share desktop SHA-256 `e403141a…`, child SHA-256 `f19649c6…`, bridge/sandbox source SHA-256 `a70521a5…`, and engine source SHA-256 `2b2c3f44…`, with source verification in both reports. The new 72-second case also had no child crash; the 600-second case still had one matched Raum child SIGSEGV on shutdown, so improved realtime performance has not resolved NI's exit fault. Raw reports and WAV captures are under `tmp/perf-final-raummidi-8track512-measure60-song72-20260929/` and `tmp/perf-final-raummidi-8track512-measure60-song600-20260929/`.
+曲の長さと測定時間の影響を切り分けるため、旧リリースのバイナリ、8つのRaumエフェクト、NullBackend、48 kHz、512フレームのバッファで、さらに2つの60秒実行を行った。違うのはMIDIの長さだけで、72秒/144拍と600秒/1,200拍を比較した。
 
-The final-source 10-minute soak repeated the 600-second-song/8-track/512-frame condition. All 600 seconds had zero xruns; capture produced 28,800,512 frames (about 48,001 frames/s), peak 0.3280, RMS 0.06191, with no drops, non-finite values, or silent frames. All eight plug-in health entries stayed available. Median CPU was 70.8% (per-minute medians 68.45–71.65%). RSS grew 8,064 KiB early in the run, reached a maximum increase of 8,112 KiB, then remained at its plateau for about eight minutes. Maximum callback p99 was 1.835 ms and worst callback 3.971 ms against the 10.667 ms period. The parent and all 16 observed child PIDs exited in 2.33 seconds, but child PID 77200 had a matching SIGSEGV DiagnosticReport, leaving the NI shutdown-crash gate failed. This release used desktop SHA-256 `e403141ab482008fdfeb0e6d1d7f82a280c43ae4f77b623e6d9846f71d736a2a`, plug-in host SHA-256 `f19649c64641c1882f5d1fc499b41f43811a6fccdc1dbd632fcaf34369d6f4ce`, bridge/sandbox source SHA-256 `a70521a5b932c170f7fd82919b884301f53c946f334d31886093b9d320b60117`, and engine graph source SHA-256 `2b2c3f4476eada0833564b3ed84c7fbbd1e5691a577ef6e3ad144becd52c5df9`; both source hashes matched the build inputs recorded by the report. Raw metrics and capture are under `tmp/perf-final-raummidi-8track512-song600-10m-20260929/`.
+- 短い曲は、xrunなしで48,000フレーム/sに達し、CPU中央値は81.8%だった。
+- 600秒の曲は、最初のメトリクスのバケットから超過を始め（xrun 129件）、合計3,625件になった。キャプチャは約30,882フレーム/sで、CPU中央値は146.9%だった。
 
-## Quality gates and remaining limits
+このことから、この負荷ではMIDIの長さ（ノート数）が10分比較の重大な交絡要因だとわかる。ただし、時間による劣化を示すものではない。2組の実行はどちらも、利用可能なプラグインのヘルス、有限で無音ではないキャプチャ、サンプル欠落0だった。一方で、停止時には一致するRaumの子のSIGSEGVも出た（観測した子PIDのうち、それぞれ4/16と2/16）。どちらも同じホストバイナリ（`362e8dee…`）を使った。ブリッジ/サンドボックスのビルドソースのSHAは `340e75636a71b17a7540505acff96b0c4faab78f3819b06468d8da53d7aaa004` と記録されており、測定時点のチェックアウトとは異なる。`crates/float-engine/src/graph.rs` のSHA-256は `2b2c3f4476eada0833564b3ed84c7fbbd1e5691a577ef6e3ad144becd52c5df9` だったが、これは旧リリースのバイナリには含まれていなかった。生レポートとWAVは `tmp/perf-final-vst3raum-8track-512-10m-20260929/`、`tmp/perf-raummidi-8track512-measure60-song72-oldrelease-20260929/`、`tmp/perf-raummidi-8track512-measure60-song600-oldrelease-20260929/` にある。
 
-Focused gates passed: AU stdout subprocess test; sandbox AU effect, parameter/state, and instrument MIDI integration tests; `cargo test -p float-vst3` (11 tests); targeted engine MIDI unit and 11 playback tests; a new 8,192-note bit-exact/allocation-free render test; existing loop/chase allocation gate; `cargo test -p float-engine --test golden_render_0082` (3 tests); targeted Clippy for engine, VST3, and sandbox; `cargo +nightly miri test -p float-engine --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact`; and `cargo fmt --all -- --check`. Full gates also passed: `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --no-fail-fast`, `npm ci`, `npm run build`, `npm test` (45 files, 425 tests), `training_venv/bin/python -m pytest training` (11 passed, 1 skipped), `scripts/agent_accept.sh` (peak 0.5, 48,128 frames, zero discontinuities), `scripts/plugin_degrade_matrix.sh` (all 15 combinations), and `npm run e2e:build && npm run e2e` (2 files, 6 native WKWebView tests). `git diff --check` passed. GitHub Actions for the existing draft PR were blocked before runner assignment by the repository's billing/spending-limit state, so remote CI remains unverified.
+エンジンのイベントインデックスをリリースバイナリにコンパイルした後、同じ2つの60秒ワークロードは、どちらもxrun 0、キャプチャ欠落0でリアルタイムのスループットに到達した。600秒の曲のCPU中央値は146.9%から70.9%に下がった。コールバックの最悪値は3.948 msで、周期10.667 msを下回った。短い曲のCPU中央値は65.9%だった。最終の対の実行は、後述の10分ソークテストと同じビルドを使った。両方のレポートでソースを検証した。新しい72秒のケースでも子のクラッシュは出なかった。600秒のケースでは、停止時に一致するRaumの子のSIGSEGVが1件残った。そのため、リアルタイム性能の改善は、NIの終了時の障害を解消していない。生レポートとWAVは `tmp/perf-final-raummidi-8track512-measure60-song72-20260929/` と `tmp/perf-final-raummidi-8track512-measure60-song600-20260929/` にある。
 
-After those gates, the final release binaries also passed the real-plug-in verifier for Apple LowPass (AU effect), Vital (AU instrument), Ozone 11 Equalizer (VST3 effect), and Vital (VST3 instrument). Each run saved and reloaded, produced finite nonzero offline and realtime audio, reported available health, had zero dropped samples/xruns, left no sandbox child, and had no matched crash report. Reports are under `tmp/final-release-{apple-lowpass,au-vital,vst3-ozone,vst3-vital}-20260929/`. These four passes do not remove the separate Raum, UADx, and UJAM failures above.
+最終ソースの10分ソークテストは、600秒の曲/8トラック/512フレームの条件を繰り返した。
 
-The installed matrix covers the listed plug-ins on this Mac, not all AU/VST3 products. UJAM audio is blocked by its installed license state; UADx Pultec is unavailable for an undetermined reason; NI Raum's exit-time crash remains. This crash appears in NI's `QApplication` static destructor during child process exit; the host already avoids unloading the plug-in module, and there is no evidence that changing controller initialization order fixes it. The sandbox VST3 path still lacks project tempo/time-signature/position transport. The engine's built-in preview-tone fallback still scans all notes to synthesize audio on a MIDI track without an instrument processor; the event-dispatch index does not optimize that separate path. No physical loopback measurement is included.
+- 600秒すべてでxrunは0だった。キャプチャは28,800,512フレーム（約48,001フレーム/s）、ピーク 0.3280、RMS 0.06191。欠落、非有限値、無音フレームはなかった。
+- 8つのプラグインのヘルス状態はすべて利用可能のままだった。
+- CPU中央値は70.8%（毎分の中央値は68.45〜71.65%）。
+- RSSは実行の初期に8,064 KiB増え、増加の最大値は8,112 KiBに達した。その後、約8分間は横ばいだった。
+- コールバックp99の最大値は1.835 ms、最悪のコールバックは3.971 msで、周期10.667 msに対してである。
+- 親と観測した子PID 16件はすべて2.33秒で終了した。ただし、子PID 77200には一致するSIGSEGVのDiagnosticReportがあった。このため、NIの停止時クラッシュのゲートは失敗のままである。
+
+このリリースは次のビルドを使った。デスクトップのSHA-256 `e403141ab482008fdfeb0e6d1d7f82a280c43ae4f77b623e6d9846f71d736a2a`、プラグインホストのSHA-256 `f19649c64641c1882f5d1fc499b41f43811a6fccdc1dbd632fcaf34369d6f4ce`、ブリッジ/サンドボックスのソースSHA-256 `a70521a5b932c170f7fd82919b884301f53c946f334d31886093b9d320b60117`、エンジンのグラフのソースSHA-256 `2b2c3f4476eada0833564b3ed84c7fbbd1e5691a577ef6e3ad144becd52c5df9`。どちらのソースハッシュも、レポートに記録されたビルド入力と一致した。生のメトリクスとキャプチャは `tmp/perf-final-raummidi-8track512-song600-10m-20260929/` にある。
+
+## 品質ゲートと残りの制約
+
+集中的なゲートは成功した。AUの標準出力のサブプロセステスト。サンドボックスのAUエフェクト、パラメータ/状態、インストゥルメントMIDIの統合テスト。`cargo test -p float-vst3`（11件）。エンジンのMIDIの対象ユニットテストと11件の再生テスト。8,192ノートのビット一致かつアロケーションなしのレンダーテスト（新規追加）。既存のループ/chaseのアロケーションゲート。`cargo test -p float-engine --test golden_render_0082`（3件）。エンジン、VST3、サンドボックスの対象Clippy。`cargo +nightly miri test -p float-engine --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact`。`cargo fmt --all -- --check`。
+
+全体のゲートも成功した。`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --no-fail-fast`、`npm ci`、`npm run build`、`npm test`（45ファイル、425テスト）、`training_venv/bin/python -m pytest training`（11件成功、1件skip）、`scripts/agent_accept.sh`（peak 0.5、48,128フレーム、不連続0）、`scripts/plugin_degrade_matrix.sh`（15の組み合わせすべて）、`npm run e2e:build && npm run e2e`（2ファイル、ネイティブWKWebViewテスト6件）。`git diff --check` も成功した。既存のドラフトPRのGitHub Actionsは、リポジトリの課金/利用上限の状態により、ランナーの割り当て前にブロックされた。リモートのCIは未検証のままである。
+
+これらのゲートの後、最終リリースのバイナリは、実際のプラグインの検証スクリプトでも次の4件が成功した。Apple LowPass（AUエフェクト）、Vital（AUインストゥルメント）、Ozone 11 Equalizer（VST3エフェクト）、Vital（VST3インストゥルメント）。各実行は保存と再読み込みを行い、有限で0ではないオフラインとリアルタイムのオーディオを出し、利用可能なヘルス状態を報告した。サンプル/xrunの欠落は0で、サンドボックスの子を残さず、一致するクラッシュレポートもなかった。レポートは `tmp/final-release-{apple-lowpass,au-vital,vst3-ozone,vst3-vital}-20260929/` にある。この4件の成功は、上記のRaum、UADx、UJAMの失敗を解消しない。
+
+インストール済みマトリクスの対象は、このMac上で挙げたプラグインである。すべてのAU/VST3製品を対象とするものではない。
+
+- UJAMのオーディオは、インストール済みのライセンス状態によりブロックされている。
+- UADx Pultecは、原因が特定できない理由で利用できない。
+- NI Raumの終了時のクラッシュは残っている。このクラッシュは、子プロセスの終了時にNIの `QApplication` の静的デストラクタで発生する。ホストはすでにプラグインモジュールのアンロードを避けている。コントローラーの初期化順序を変えればこれが直るという証拠はない。
+- サンドボックスのVST3経路には、プロジェクトのテンポ、拍子、位置のtransportがまだない。
+- エンジンの内蔵プレビュートーンのフォールバックは、インストゥルメントのプロセッサがないMIDIトラックで、音声を合成するために全ノートを走査し続けている。イベントディスパッチのインデックスは、この別の経路を最適化しない。
+- 物理的なループバックの測定は含まれない。

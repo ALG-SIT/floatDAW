@@ -1,6 +1,6 @@
-# タスク0036 Phase 5 audio-to-parameter 訓練パイプライン
+# Phase 5 audio-to-parameter 訓練パイプライン
 
-ステータス: 実装完了。`training/` 新規追加のみで、既存 Rust crate / `apps/ml-worker` / Cargo 設定は未変更。
+ステータス: 実装完了。変更は `training/` の新規追加のみで、既存の Rust crate、`apps/ml-worker`、Cargo 設定には変更がない。
 
 ## 手順
 
@@ -25,7 +25,7 @@ python -m training.train \
   --output-onnx training/out/audio_to_parameters.onnx
 ```
 
-## モデル入出力仕様(0039 契約)
+## モデル入出力仕様
 
 入力 tensor:
 
@@ -41,21 +41,20 @@ python -m training.train \
 - shape: `[1, 5]`
 - target order: `clip_gain_db`, `track_volume_db`, `track_pan`, `eq_low_gain_db`, `eq_mid_gain_db`
 
-ターゲットは `command_batch.commands` の `SetClipGain`, `SetTrackParam(Volume/Pan)`, `SetEffectParam(low_gain_db/mid_gain_db)` から抽出する。該当コマンドがない成分は中立値 `0.0`。
+ターゲットは `command_batch.commands` の `SetClipGain`、`SetTrackParam(Volume/Pan)`、`SetEffectParam(low_gain_db/mid_gain_db)` から抽出する。該当するコマンドがない成分は中立値 `0.0` とする。
 
 ## 検証結果
 
-- `python training/smoke.py`: synthetic `SynthesisPair` JSONL 生成 → JSONL 読み込み → deterministic ridge linear regression → ONNX export → `onnxruntime` CPU inference → finite output を検証。
-- `pytest training/test_smoke.py`: 同じ end-to-end を pytest fixture として検証。
-- ONNX は opset 13、IR version 10、入力/出力は固定次元。0027 の fixture と同じく `onnxruntime.InferenceSession` でファイルロードできる。
+- `python training/smoke.py` は、synthetic `SynthesisPair` JSONL の生成、JSONL の読み込み、deterministic ridge linear regression による学習、ONNX へのexport、`onnxruntime` の CPU 推論までを実行し、出力が有限値であることを確認する。
+- `pytest training/test_smoke.py` は、同じ end-to-end の流れを pytest fixture として検証する。
+- ONNX は opset 13、IR version 10 で、入力と出力の次元は固定である。`onnxruntime.InferenceSession` でファイルを読み込める。
 
-## 未達
+## 未達・対象外
 
-- 品質評価は対象外。現状は小型の線形回帰で、実データ量・分布に対する精度保証はしていない。
-- 系統Aの全コマンドをモデル化していない。0036 の契約対象は数値的な主要 FX/ミキサーパラメータ 5 成分に限定。
-- `apps/ml-worker` への接続は未実装。タスク境界に従い本タスクでは ml-worker コードを変更していない。
+- 品質評価は対象外である。現状は小型の線形回帰であり、実データの量や分布に対する精度は保証していない。
+- 系統Aの全コマンドはモデル化していない。契約の対象は、数値的な主要 FX/ミキサーパラメータの 5 成分に限る。
+- `apps/ml-worker` への接続は未実装で、ml-worker のコードは変更していない。
 
-## 引き継ぎ
+## 後続への引き継ぎ
 
-0039 では `audio_features` の 18 次元を ml-worker 側で同じ順序に組み立て、`fx_parameters` 5 次元を受け取ってコマンド生成に接続する。契約定義は `training/contract.py` と `training/README.md` を正とする。
-
+後続の作業では、`audio_features` の 18 次元を ml-worker 側で同じ順序に組み立て、`fx_parameters` の 5 次元を受け取ってコマンドを生成する。契約の定義は `training/contract.py` と `training/README.md` を正とする。

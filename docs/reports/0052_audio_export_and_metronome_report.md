@@ -1,49 +1,54 @@
-# 作業報告書: オーディオ書き出しとメトロノーム機能の実装
+# オーディオ書き出しとメトロノーム機能の実装報告
 
 ## 1. 実装の概要
 
-`docs/tasks/0052_audio_export_and_metronome.md` に基づき、オーディオ書き出し（ミックスダウン/ステム）およびメトロノーム機能を実装しました。バックエンドでの正確な音声処理とRT安全（アロケーションフリー）の保証に加え、Tauriコマンドとフロントエンド（React/TypeScript）のUI接続を完了させました。
+オーディオの書き出し（ミックスダウンとステム）と、メトロノームの機能を実装した。バックエンドでは、正確な音声処理と RT 安全性（メモリ確保なし）を保証する。Tauri のコマンドと、フロントエンド（React / TypeScript）の UI を接続した。
 
 ---
 
-## 2. 設計判断と実装詳細
+## 2. 設計と実装
 
-### A. メトロノーム機能のRT安全設計
-- **波形バッファの事前生成**: リアルタイム（RT）スレッドでのメモリ割り当てを完全に回避するため、テンポマップと拍子情報およびサンプルレートに対応したクリック音バッファ（強拍用1000Hz、弱拍用500Hz、各50ms、リニアデケイ）を、非RTスレッドであるコンパイル時に事前生成して `CompiledGraph` に保持させました。
-- **拍境界の正確な検出**: レンジブロック内のサンプル範囲に対応する拍境界を、テンポマップ（`tempo_map.sample_to_beat`）を用いて正確に算出しました。
-- **アロケーションフリーの合成**: 再生状態を管理する `active_clicks` は、固定長配列 `[ActiveClick; 4]` を用いてRTスレッド内で状態管理され、メモリ割り当てやスレッドロックを一切発生させずに最終出力バッファへミックスダウンします。
+### A. メトロノームの RT 安全性
 
-### B. オーディオ書き出し（ミックスダウン / ステム）
-- **非同期処理**: 書き出しが開始されると、リアルタイムの再生を安全に停止（`transport.stop()`）したうえで、別スレッドを立ち上げて非同期でレンダリングを実行します。これにより、オーディオサービススレッドのブロッキングを防ぎます。
-- **ディザリング**: 16-bit WAV書き出し時には、決定論的なTPDF（三角確率密度関数）ノイズジェネレータを用いたディザリングを行い、24-bit/32-bit Float書き出しでは元の精度を維持します。
-- **ステム書き出し**: プロジェクトをクローンし、`tracks_mut()` を用いて対象のトラックのみを個別に `set_solo(true)` に設定したソログラフを作成してコンパイルとレンダリングを行います。
-- **進捗のリアルタイム通知**: レンダリングの進行状況に合わせて `float://export-progress` イベントを Tauri 経由でフロントエンドへブロードキャストします。
+- **クリック音のバッファを事前に生成する**：テンポマップ、拍子、サンプルレートに対応したクリック音のバッファを、非リアルタイムのスレッドでコンパイル時に生成し、`CompiledGraph` に保持する。強拍は 1000 Hz、弱拍は 500 Hz。いずれも 50 ms で、線形に減衰する。
+- **拍の境界を正確に検出する**：ブロック内のサンプル範囲に対応する拍の境界を、テンポマップ（`tempo_map.sample_to_beat`）を使って算出する。
+- **メモリ確保のない合成**：再生中のクリックの状態は、固定長の配列 `[ActiveClick; 4]` で管理する。リアルタイムのスレッド内で、メモリの確保やスレッドのロックを使わずに、出力バッファへミックスする。
 
-### C. Tauri / フロントエンド接続とセキュリティ（ACL）
-- **Tauriコマンド**: `set_metronome` および `export_audio` コマンドを追加し、`DesktopFacade` を介して `EngineService` の機能を公開しました。
-- **ACL設定**: Tauri v2 の権限管理に基づき、`capabilities/main.json` および `permissions/desktop-commands.toml` に `allow-set-metronome` と `allow-export-audio` を登録し、Ipcアクセス拒否（Permission Denied）を防止しました。
-- **UIコンポーネントとUX**:
-  - ツールバーにメトロノームのオン/オフ用のトグルボタンと音量調整用のスライダーを搭載しました。
-  - 美しいガラスモーフ調の「Export Audio」ダイアログを実装し、出力先パス（`tauri-plugin-dialog` のネイティブ保存ダイアログ呼び出しを含む）、サンプリングレート、ビット深度、書き出し範囲、ステム書き出しのチェックボックスを設定可能にしました。
-  - 書き出し中はリアルタイムの進捗バーと現在のレンダリング対象トラック名を表示し、完了・エラー表示を直感的に通知する設計にしました。
+### B. オーディオ書き出し（ミックスダウンとステム）
+
+- **非同期の処理**：書き出しを開始すると、リアルタイム再生を `transport.stop()` で停止する。そのうえで別のスレッドを立ち上げ、非同期でレンダリングする。これにより、オーディオサービスのスレッドがブロックされない。
+- **ディザリング**：16 bit の WAV 書き出しでは、決定論的な TPDF（三角確率密度関数）のノイズ生成器を使ってディザを適用する。24 bit と 32 bit float の書き出しは、元の精度を保つ。
+- **ステムの書き出し**：プロジェクトを複製し、`tracks_mut()` を使って対象のトラックだけを `set_solo(true)` に設定する。そのソロの graph を作り、コンパイルしてレンダリングする。
+- **進捗の通知**：レンダリングの進行に合わせて、`float://export-progress` イベントを Tauri 経由でフロントエンドへ送る。
+
+### C. Tauri とフロントエンドの接続、権限（ACL）
+
+- **Tauri のコマンド**：`set_metronome` と `export_audio` を追加した。`DesktopFacade` を通して `EngineService` の機能を公開する。
+- **ACL の設定**：Tauri v2 の権限管理に従い、`capabilities/main.json` と `permissions/desktop-commands.toml` に `allow-set-metronome` と `allow-export-audio` を登録した。登録がないと、権限拒否（Permission Denied）になる。
+- **UI のコンポーネントと操作**
+  - ツールバーに、メトロノームのオン / オフのトグルボタンと、音量のスライダーを置いた。
+  - 「Export Audio」のダイアログを実装した。出力先のパス（`tauri-plugin-dialog` のネイティブの保存ダイアログを呼び出す）、サンプルレート、ビット深度、書き出しの範囲、ステムの書き出しのチェックボックスを設定できる。
+  - 書き出し中は、進捗バーと、現在レンダリングしているトラックの名前を表示する。完了とエラーも表示する。
 
 ---
 
-## 3. 検証結果
+## 3. 検証の結果
 
-### A. ユニット・統合テスト
-新たに `crates/float-engine/tests/export_and_metronome_tests.rs` を作成し、以下の項目を網羅的に検証しました。
+### A. 単体テストと統合テスト
 
-1. **ミックスダウンWAVの検証**:
-   - 生成されたWAVファイルのヘッダー（spec、サンプリングレート、ビット深度）の正当性。
-   - ディザリング後のサンプルデータが、オフラインレンダリング結果（`render_current`）と規定の許容誤差範囲（16ビット精度における約±2.0 LSB以内）で完全に一致することの検証。
-2. **ステムWAVの検証**:
-   - 個々のトラックについて個別にWAVファイルが生成され、意図した通りのソロレンダー結果と一致することの検証。
-3. **メトロノームの正確性とRT安全性**:
-   - 小節頭（ダウンビート）で規定の周波数のサイン波が正しくトリガーされることの検証。
-   - `assert_no_alloc::assert_no_alloc` マクロを使用し、`RtProcessor::process` 実行中にヒープ割り当てが一切発生していないこと（アロケーションフリー）の検証。
+`crates/float-engine/tests/export_and_metronome_tests.rs` を新規に作成し、次の項目を検証した。
 
-**テスト実行結果**:
+1. **ミックスダウンの WAV**
+   - 生成された WAV ファイルのヘッダー（spec、サンプルレート、ビット深度）が正しい。
+   - ディザ後のサンプルデータが、オフラインのレンダリング結果（`render_current`）と、許容誤差（16 bit の精度で約 ±2.0 LSB 以内）の範囲で一致する。
+2. **ステムの WAV**
+   - 個々のトラックについて、個別の WAV ファイルが生成される。意図したとおりのソロのレンダリング結果と一致する。
+3. **メトロノームの正確さと RT 安全性**
+   - 小節の頭（ダウンビート）で、規定の周波数のサイン波が正しく発火する。
+   - `assert_no_alloc::assert_no_alloc` マクロを使い、`RtProcessor::process` の実行中にヒープの割り当てが起きないことを検証する。
+
+**テストの実行結果**：
+
 ```bash
 $ cargo test --test export_and_metronome_tests
 running 2 tests
@@ -53,10 +58,12 @@ test test_audio_export_mixdown_and_stems ... ok
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
 ```
 
-### B. フロントエンドテスト
-型安全性の検証を含むフロントエンド（TypeScript/React）のユニットテストを実行しました。
+### B. フロントエンドのテスト
 
-**テスト実行結果**:
+型の整合性を含む、フロントエンド（TypeScript / React）の単体テストを実行した。
+
+**テストの実行結果**：
+
 ```bash
 $ npm run test
 Test Files  10 passed (10)
@@ -65,30 +72,31 @@ Test Files  10 passed (10)
 ```
 
 ### C. 静的解析とフォーマット
-`cargo clippy` による警告の完全排除（0件）および `cargo fmt` に沿ったコード自動フォーマットの適用を完了しました。
+
+`cargo clippy` の警告は0件である。`cargo fmt` でコードを整形した。
 
 ---
 
-## 4. 編集ファイル一覧
+## 4. 変更箇所
 
-- **float-core (crates/float-core/src/)**
-  - `project.rs`: `tracks_mut`, `set_mute`, `set_solo` をパブリックに公開し、適切なドキュメントを追加。
-- **float-media (crates/float-media/src/)**
-  - `lib.rs`: `resample_interleaved` の公開、`export_audio_to_wav` の追加、ドキュメントの追加。
-- **float-engine (crates/float-engine/src/)**
-  - `graph.rs`: テンポマップに応じたメトロノームクリック用バッファの事前生成ロジックを追加。
-  - `transport.rs`: メトロノーム有効フラグと音量のAtomicな共有フィールドとゲッター/セッターを追加。
-  - `runtime.rs`: リアルタイムスレッドでのアロケーションフリーなクリック音ミックスロジックを追加。
-  - `service.rs`: `ExportConfig` と `ExportProgress` 定義および非同期エクスポート処理を追加。
-  - `tests/export_and_metronome_tests.rs`: 新規追加（動作検証およびアロケーションゼロ検証）。
-- **float-desktop (apps/desktop/src-tauri/src/)**
-  - `facade.rs`: `DesktopFacade` に `set_metronome` と `export_audio` を実装。
-  - `commands.rs`: `#[tauri::command]` として Tauri API を公開。
-  - `lib.rs`: Tauri コマンドの登録。
-  - `capabilities/main.json`: パーミッション追加。
-  - `permissions/desktop-commands.toml`: セキュリティ権限定義追加。
-- **frontend (apps/desktop/src/)**
-  - `types.ts`: `ExportConfig`, `ExportProgress` を追加し、`TransportView` にメトロノーム情報を追加。
-  - `state.test.ts`: モックオブジェクトの型整合性を修正。
-  - `App.tsx`: ツールバーへのメトロノーム・エクスポートボタン追加、エクスポート進捗ダイアログの実装。
-  - `styles.css`: エクスポートモーダル用のCSSスタイルを追加。
+- **float-core**（`crates/float-core/src/`）
+  - `project.rs`：`tracks_mut`、`set_mute`、`set_solo` を公開し、ドキュメントを加えた。
+- **float-media**（`crates/float-media/src/`）
+  - `lib.rs`：`resample_interleaved` を公開し、`export_audio_to_wav` を加えた。
+- **float-engine**（`crates/float-engine/src/`）
+  - `graph.rs`：テンポマップに応じたクリック音のバッファを事前に生成する処理を加えた。
+  - `transport.rs`：メトロノームの有効フラグと音量を、アトミックな共有フィールドとして持つ。getter と setter を加えた。
+  - `runtime.rs`：リアルタイムのスレッドで、メモリ確保なしにクリック音をミックスする処理を加えた。
+  - `service.rs`：`ExportConfig` と `ExportProgress` の定義と、非同期の書き出し処理を加えた。
+  - `tests/export_and_metronome_tests.rs`：新規追加（動作の検証と、メモリ確保がゼロであることの検証）。
+- **float-desktop**（`apps/desktop/src-tauri/src/`）
+  - `facade.rs`：`DesktopFacade` に `set_metronome` と `export_audio` を実装した。
+  - `commands.rs`：`#[tauri::command]` として Tauri の API を公開した。
+  - `lib.rs`：Tauri のコマンドを登録した。
+  - `capabilities/main.json`：権限を追加した。
+  - `permissions/desktop-commands.toml`：権限の定義を追加した。
+- **フロントエンド**（`apps/desktop/src/`）
+  - `types.ts`：`ExportConfig` と `ExportProgress` を追加し、`TransportView` にメトロノームの情報を加えた。
+  - `state.test.ts`：モックオブジェクトの型の整合性を修正した。
+  - `App.tsx`：ツールバーにメトロノームと書き出しのボタンを加え、書き出しの進捗ダイアログを実装した。
+  - `styles.css`：書き出しのモーダルのスタイルを加えた。

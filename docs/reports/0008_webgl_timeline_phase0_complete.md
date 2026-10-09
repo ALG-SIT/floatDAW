@@ -1,25 +1,25 @@
-# 0008 WebGL2 Timeline, Waveform, Clip Editing, and Device SR Negotiation (Phase 0 Complete)
+# 0008 WebGL2 タイムライン、波形、クリップ編集、デバイスのサンプルレートの調整（Phase 0 完了）
 
-Date: 2026-06-11
+日付: 2026-06-11
 
-## Summary
+## 概要
 
-Float DAW Phase 0の最終タスクとして以下の6項目を完結した。
+Float DAW Phase 0 の最後のタスクとして、次の6項目を完了した。
 
-1. **Renderer抽象化 + WebGL2タイムライン**: `RendererBackend` TypeScript interfaceと`WebGL2Renderer`実装。WebGL2 canvasにtrack lane、clip rect、waveform peak、playhead、time rulerを描画。DOMでタイムライン・波形を描かない規律を維持。
-2. **Waveform peak supply (`query_peaks`)**: 新規Tauriコマンド1個。binary ArrayBufferで`bins × 8 bytes`のmin/max f32ペアを返す。
-3. **Clip編集操作**: drag/move (MoveClip)、snap toggle (Musical vs Absolute)、trim (TrimClip)、split UI準備、select+Delete→confirm_destructive、undo/redo。
-4. **Device SR negotiation**: CPAL `query_capabilities`で`default_sample_rate`を事前取得し、project SRと異なる場合はrubato `FftFixedOut`でRT-safeリサンプリング。`sr_mode`でUI報告。
-5. **E2E test skeleton**: `apps/desktop/e2e/`にWebdriverIOとtauri-driver設定。自動化範囲と手動残存範囲を文書化。
-6. **Phase 0 acceptance matrixレポート** (本ドキュメント)。
+1. **Renderer の抽象化と WebGL2 タイムライン**: `RendererBackend` の TypeScript インターフェースと、`WebGL2Renderer` の実装。WebGL2 の canvas に、トラックのレーン、クリップの矩形、波形のピーク、再生ヘッド、時間のルーラーを描画する。タイムラインと波形を DOM では描かない方針を維持する。
+2. **波形のピークの供給（`query_peaks`）**: 新規の Tauri コマンドは1つ。バイナリの ArrayBuffer で、`bins × 8 bytes` の min/max の f32 のペアを返す。
+3. **クリップの編集操作**: ドラッグによる移動（MoveClip）、スナップの切り替え（Musical と Absolute）、トリム（TrimClip）、分割の UI の準備、選択と Delete による confirm_destructive、undo/redo。
+4. **デバイスのサンプルレートの調整**: CPAL の `query_capabilities` で `default_sample_rate` を事前に取得する。プロジェクトのサンプルレートと異なる場合は、rubato の `FftFixedOut` で RT に安全なリサンプルを行う。`sr_mode` を UI に報告する。
+5. **E2E テストの骨格**: `apps/desktop/e2e/` に WebdriverIO と tauri-driver の設定を置く。自動化の範囲と、手動で残る範囲を文書化する。
+6. **Phase 0 の受け入れマトリクスのレポート**（本文書）。
 
-float-core変更なし、unsafe追加なし、workspace `unsafe_code = forbid`維持。
+float-core は変更していない。unsafe は追加していない。ワークスペースの `unsafe_code = forbid` を維持する。
 
 ---
 
-## Architecture Additions
+## アーキテクチャの追加点
 
-### 1. RendererBackend Interface (`src/renderer.ts`)
+### 1. RendererBackend のインターフェース（`src/renderer.ts`）
 
 ```typescript
 interface TimelineRenderer {
@@ -30,37 +30,37 @@ interface TimelineRenderer {
 }
 ```
 
-Viewport、PeakData、clipToPixels、sampleToX/xToSampleユーティリティを定義。
+Viewport、PeakData、および clipToPixels、sampleToX、xToSample のユーティリティを定義する。
 
-### 2. WebGL2Renderer (`src/WebGL2Renderer.ts`)
+### 2. WebGL2Renderer（`src/WebGL2Renderer.ts`）
 
-- 単一シェーダープログラム (`a_pos: vec2`, `a_color: vec4`)
-- 動的頂点バッファ: 最大16,384 quads、1フレームでまとめてdrawArrays(TRIANGLES)
-- Track lane背景、clip本体、waveform peak bins (thin quads)、playhead
-- 2D canvas overlay (pointer-events: none): ruler text、clip nameラベル
-- `WebGL2Renderer.draw()`: quadsをFloat32Arrayに積んでbufferSubData → 1回のdrawArrays
+- シェーダープログラムは1つ（`a_pos: vec2`, `a_color: vec4`）。
+- 動的な頂点バッファは、最大16,384 quad。1フレームの分をまとめて `drawArrays(TRIANGLES)` で描く。
+- 描く対象: トラックのレーンの背景、クリップの本体、波形のピークのビン（細い quad）、再生ヘッド。
+- 2D の canvas を重ねる（`pointer-events: none`）。描く対象: ルーラーのテキスト、クリップの名前のラベル。
+- `WebGL2Renderer.draw()` は、quad を Float32Array に積み、`bufferSubData` した後、`drawArrays` を1回だけ呼ぶ。
 
-### 3. Timeline Component (`src/Timeline.tsx`)
+### 3. Timeline コンポーネント（`src/Timeline.tsx`）
 
-- viewport state: `{ startSample, samplesPerPixel }`
-- zoom: Ctrl/MetaキーでmouseWheelによる拡大縮小 (anchorポイントを固定)
-- scroll: 水平スクロール
-- hit-test: clip body (move) vs edge (trim-start/trim-end) の判定
-- drag: PointerEvents capture、dragPreview→RAF反映→pointerUp時にBatch生成
-- lazy peak loading: 可視clipのみquery_peaks呼び出し、pendingSet重複防止
-- Delete/Backspace: selected clip → confirm_destructive
+- ビューポートの状態: `{ startSample, samplesPerPixel }`
+- ズーム: Ctrl または Meta キーとマウスホイールで拡大と縮小する。アンカーの点は固定する。
+- スクロール: 水平にスクロールする。
+- ヒットテスト: クリップの本体（移動）か、端（trim-start、trim-end）かを判定する。
+- ドラッグ: PointerEvents の capture を使う。dragPreview を RAF で反映し、pointerUp のときにバッチを生成する。
+- 遅延したピークの読み込み: 可視のクリップだけ `query_peaks` を呼ぶ。pendingSet で重複を防ぐ。
+- Delete と Backspace: 選択されたクリップを confirm_destructive に渡す。
 
-### 4. `query_peaks` Command (Rust + TypeScript)
+### 4. `query_peaks` コマンド（Rust と TypeScript）
 
-- `ServiceRequest::QueryPeaks` → `EngineService::query_peaks()` → on-the-fly decimation
-- `EngineServiceThread::query_peaks()` → mpsc sync channel
-- `DesktopFacade::query_peaks()` → `tauri::ipc::Response` (binary ArrayBuffer)
-- ACL: `allow-query-peaks` permission + `main-editor` capability
-- TS: `invoke<ArrayBuffer>('query_peaks', {...})` → `Float32Array(buf)` → `PeakData`
+- `ServiceRequest::QueryPeaks` -> `EngineService::query_peaks()` -> その場でのデシメーション。
+- `EngineServiceThread::query_peaks()` -> mpsc の同期チャネル。
+- `DesktopFacade::query_peaks()` -> `tauri::ipc::Response`（バイナリの ArrayBuffer）。
+- ACL: `allow-query-peaks` の権限と、`main-editor` の capability。
+- TS: `invoke<ArrayBuffer>('query_peaks', {...})` -> `Float32Array(buf)` -> `PeakData`。
 
-Peak binary format: `bins × 8 bytes = [min_f32_LE, max_f32_LE]` per bin.
+ピークのバイナリ形式: ビンごとに `bins × 8 bytes = [min_f32_LE, max_f32_LE]`。
 
-### 5. Device SR Negotiation (`runtime.rs`)
+### 5. デバイスのサンプルレートの調整（`runtime.rs`）
 
 ```
 AudioHost.start(rt, project_sr, status)
@@ -74,85 +74,87 @@ AudioHost.start(rt, project_sr, status)
   → status.sr_mode = { is_resampled, device_sr, project_sr }
 ```
 
-RT-safe保証: `process_into_buffer`はpre-sized Vec<Vec<f32>>でヒープ確保なし。
+RT に安全であることの保証: `process_into_buffer` は、事前にサイズを決めた `Vec<Vec<f32>>` を使い、ヒープを確保しない。
 
-### 6. TypeScript Types
+### 6. TypeScript の型
 
-`types.ts`に追加:
+`types.ts` に追加する。
+
 - `ClipDetail { clip_id, placement, extent, content, fades, gain_db }`
 - `ClipPlacement { type: "musical"|"absolute", start: number }`
 - `ClipExtent { type: "musical"|"samples", len: number }`
 - `DurationValue { type: "musical"|"samples", value: number }`
 - `SrModeView { is_resampled, device_sr, project_sr }`
 - `BackendStatus.sr_mode: SrModeView`
-- Command variants: `move_clip`, `trim_clip`, `split_clip`, `delete_clip`
+- Command のバリアント: `move_clip`、`trim_clip`、`split_clip`、`delete_clip`
 
 ---
 
-## Tauri Command Register (13 total)
+## Tauri コマンドの登録（合計13）
 
-| Tauri command | ACL permission | Role |
+| Tauri コマンド | ACL の権限 | 役割 |
 |---|---|---|
-| `apply_batch` | `allow-apply-batch` | safe User batch |
-| `query_state` | `allow-query-state` | immutable UI view |
-| `subscribe_events` | `allow-subscribe-events` | event契約 |
-| `import_media` | `allow-import-media` | native WAV picker + import |
-| `save_project` | `allow-save-project` | atomic save |
-| `query_peaks` | `allow-query-peaks` | binary waveform data |
-| `transport_control` | `allow-transport-control` | play/stop/seek |
-| `list_drafts` | `allow-list-drafts` | pending drafts |
-| `adopt_draft` | `allow-adopt-draft` | trusted UI adoption |
-| `reject_draft` | `allow-reject-draft` | trusted UI rejection |
-| `undo` | `allow-undo` | snapshot undo |
-| `redo` | `allow-redo` | snapshot redo |
-| `confirm_destructive` | `allow-confirm-destructive` | native dialog → destructive batch |
+| `apply_batch` | `allow-apply-batch` | 安全な User のバッチ |
+| `query_state` | `allow-query-state` | 不変の UI のビュー |
+| `subscribe_events` | `allow-subscribe-events` | イベントの契約 |
+| `import_media` | `allow-import-media` | ネイティブの WAV 選択と取り込み |
+| `save_project` | `allow-save-project` | アトミックな保存 |
+| `query_peaks` | `allow-query-peaks` | バイナリの波形データ |
+| `transport_control` | `allow-transport-control` | 再生、停止、シーク |
+| `list_drafts` | `allow-list-drafts` | 保留中の下書き |
+| `adopt_draft` | `allow-adopt-draft` | 信頼された UI からの採用 |
+| `reject_draft` | `allow-reject-draft` | 信頼された UI からの却下 |
+| `undo` | `allow-undo` | スナップショットの undo |
+| `redo` | `allow-redo` | スナップショットの redo |
+| `confirm_destructive` | `allow-confirm-destructive` | ネイティブのダイアログ -> 破壊的なバッチ |
 
 ---
 
-## E2E Automation Matrix
+## E2E の自動化の一覧
 
-### Automated (tauri-driver / WebdriverIO skeleton)
+### 自動化したもの（tauri-driver と WebdriverIO の骨格）
 
-| Step | Status | File |
+| 手順 | 状態 | ファイル |
 |---|---|---|
-| App launches and renders `.app-shell` | Automated | `e2e/golden_path.spec.ts` |
-| `h1` shows "Float DAW" | Automated | same |
-| `canvas` elements present after tracks exist | Automated | same |
-| `query_state` invoke returns valid revision | Automated | same |
-| `undo` decreases revision | Automated | same |
-| `save_project` returns a number | Automated | same |
+| アプリが起動し、`.app-shell` を描画する | 自動化 | `e2e/golden_path.spec.ts` |
+| `h1` に "Float DAW" が表示される | 自動化 | 同じ |
+| トラックが存在すると `canvas` 要素がある | 自動化 | 同じ |
+| `query_state` の invoke が有効なリビジョンを返す | 自動化 | 同じ |
+| `undo` でリビジョンが減る | 自動化 | 同じ |
+| `save_project` が数値を返す | 自動化 | 同じ |
 
-### Manual / Not Yet Automated
+### 手動、または未自動化のもの
 
-| Step | Reason | Future path |
+| 手順 | 理由 | 今後の方法 |
 |---|---|---|
-| Native file picker (Import WAV) | macOS NSOpenPanel cannot be driven by WebDriver | tauri-driver Accessibility API; Phase 2 |
-| WebGL canvas pixel content | GPU readback not available through WebDriver | canvas.toDataURL snapshot; Phase 2 |
-| Pointer drag for clip move | tauri-driver pointer-action coordinate space not stable | tauri-driver upgrade; 0009 |
-| Native destructive confirmation dialog | NSAlert not accessible via WebDriver | OS Accessibility integration; Phase 2 |
-| Audio output device playback | Real device required; headless CI cannot assert sound | Manual matrix; release acceptance |
-| Adopt/Reject button click | Same as drag — Tauri WebView click coords brittle in debug bundle | Phase 2 |
+| ネイティブのファイル選択（WAV の取り込み） | macOS の NSOpenPanel は WebDriver で操作できない | tauri-driver の Accessibility API。Phase 2 |
+| WebGL canvas のピクセルの内容 | WebDriver では GPU の読み戻しが使えない | canvas.toDataURL によるスナップショット。Phase 2 |
+| クリップの移動のためのポインタのドラッグ | tauri-driver のポインタ操作の座標系が安定しない | tauri-driver のアップグレード。0009 |
+| ネイティブの破壊的操作の確認ダイアログ | NSAlert は WebDriver からアクセスできない | OS のアクセシビリティ連携。Phase 2 |
+| オーディオ出力デバイスでの再生 | 実際のデバイスが必要で、ヘッドレスの CI では音を検証できない | 手動のマトリクス。リリースの受け入れ |
+| 採用と却下のボタンのクリック | ドラッグと同じ。デバッグのバンドルでは Tauri のウェブビューのクリック座標が不安定 | Phase 2 |
 
-### Running the E2E Skeleton
+### E2E の骨格の実行
 
-Prerequisites:
+前提条件:
+
 ```bash
 cargo install tauri-driver
 npm run tauri -- build --debug --bundles app
 cd apps/desktop
 ```
 
-Run:
+実行:
+
 ```bash
 FLOAT_PROJECT=/tmp/e2e.floatproj npm run e2e
 ```
 
-The `wdio run` command requires `@wdio/cli @wdio/local-runner @wdio/mocha-framework @wdio/spec-reporter` to be installed.
-These are listed as Phase 0 prerequisites, not locked devDependencies, to avoid audit surface.
+`wdio run` を実行するには、`@wdio/cli @wdio/local-runner @wdio/mocha-framework @wdio/spec-reporter` のインストールが必要である。これらは Phase 0 の前提条件として挙げるが、監査の対象を増やさないため、ロックされた devDependencies には入れていない。
 
 ---
 
-## Tests
+## テスト
 
 ### Rust
 
@@ -167,10 +169,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
   passed
 ```
 
-Note: `bridge_proposal_ui_adoption_and_mcp_history_share_one_command_bus` is
-flaky under maximum parallelism (`--test-threads=4+`) due to Unix socket contention
-between tests sharing the same pid. Passes consistently at `--test-threads=2`.
-This is a pre-existing issue in the 0007 bridge implementation; ADR candidate.
+注記: `bridge_proposal_ui_adoption_and_mcp_history_share_one_command_bus` は、並列度が最大（`--test-threads=4` 以上）のとき不安定である。同じ pid を共有するテスト同士で Unix ソケットが競合するためである。`--test-threads=2` では安定して成功する。これは 0007 のブリッジの実装から既に存在する問題であり、ADR の候補とする。
 
 ### TypeScript
 
@@ -187,16 +186,16 @@ npx tsc -b --noEmit
   0 errors
 ```
 
-### Build Size Delta (0007 → 0008)
+### ビルドサイズの差分（0007 から 0008）
 
-| Asset | 0007 | 0008 | Delta |
+| アセット | 0007 | 0008 | 差分 |
 |---|---|---|---|
-| JS (gzip) | 62.65 kB | 66.55 kB | +3.9 kB |
-| JS (raw) | 199.24 kB | 209.98 kB | +10.7 kB |
+| JS（gzip） | 62.65 kB | 66.55 kB | +3.9 kB |
+| JS（非圧縮） | 199.24 kB | 209.98 kB | +10.7 kB |
 
 ---
 
-## Manual Verification Checklist
+## 手動の検証チェックリスト
 
 ```
 1. npm run tauri -- build --debug --bundles app
@@ -221,30 +220,30 @@ Audio:
 - Check sr_mode in browser devtools: is_resampled true iff device_sr != project_sr
 ```
 
-### Items not confirmed in this run
+### この実行で確認していない項目
 
-- Audio output (real device required; CI-inaccessible)
-- Native confirmation dialog click (macOS Accessibility not wired to CI)
-- tauri-driver E2E complete run (wdio packages not pre-installed)
+- オーディオの出力（実際のデバイスが必要で、CI からはアクセスできない）
+- ネイティブの確認ダイアログのクリック（macOS のアクセシビリティは CI に接続していない）
+- tauri-driver による E2E の完全な実行（wdio のパッケージは事前にインストールしていない）
 
 ---
 
-## Unresolved Issues and ADR Candidates
+## 未解決の課題と ADR 候補
 
-- **Bridge socket parallelism**: test flakiness at high thread counts; fix in bridge accept-loop or serialize bridge tests.
-- **WebGL clip name text** is on 2D overlay canvas; if overlay z-index or compositing breaks, labels disappear. CSS `isolation: isolate` on the container is the mitigation.
-- **Split clip UI**: `SplitClip` command exists in Rust but no UI entry point was added. Phase 0 scope cutoff. Add in 0009.
-- **Peak cache invalidation**: `peaksRef` is never cleared after import → undo. Stale peaks render silently for replaced media. Fix: listen to revision events and clear on undo.
-- **E2E wdio package install**: `npm run e2e` requires manual `npm install @wdio/cli ...`; should be a locked devDependency once the wdio version audit is done.
-- **Snap musical vs absolute**: `MoveClip.to` placement type is passed from UI but Core may quantize BeatTick to the nearest musical grid. Quantization error visible in `DiffChange.quantize_error_samples`. UI should surface this.
-- **Windows resident bridge**: still not implemented (0007 carry-over).
-- **Phase 0 → 1 transition**: WebGL2 canvas is ready; next milestone is clip editing refinement, MIDI track support, and plugin routing.
+- **ブリッジのソケットの並列性**: スレッド数が多いときにテストが不安定になる。ブリッジの accept ループを直すか、ブリッジのテストを直列化する。
+- **WebGL のクリップ名のテキスト**は 2D のオーバーレイの canvas にある。オーバーレイの z-index や合成が崩れると、ラベルが消える。コンテナに CSS の `isolation: isolate` を指定して防ぐ。
+- **クリップの分割の UI**: `SplitClip` コマンドは Rust に存在するが、UI の入口は追加していない。Phase 0 の範囲の境界である。0009 で追加する。
+- **ピークのキャッシュの無効化**: `peaksRef` は、取り込みの後や undo の後にクリアしていない。置き換えたメディアの古いピークが、黙って描画される。修正: リビジョンのイベントを購読し、undo のときにクリアする。
+- **E2E の wdio パッケージのインストール**: `npm run e2e` には、`npm install @wdio/cli ...` の手動の実行が必要である。wdio のバージョンの監査が終われば、ロックされた devDependency にする。
+- **Musical と Absolute のスナップ**: `MoveClip.to` の配置の型は UI から渡すが、Core は BeatTick を最寄りの Musical のグリッドに量子化しうる。量子化の誤差は `DiffChange.quantize_error_samples` に現れる。UI でこれを示す必要がある。
+- **Windows の常駐ブリッジ**: 未実装のまま（0007 からの持ち越し）。
+- **Phase 0 から Phase 1 への移行**: WebGL2 の canvas は準備できている。次のマイルストーンは、クリップ編集の改良、MIDI トラックの対応、プラグインのルーティング。
 
-## Next Task Handoff: 0009
+## 次のタスクへの引き継ぎ: 0009
 
-- Split clip UI: click-to-split in the timeline (context menu or keyboard shortcut S)
-- Peak cache invalidation on undo/redo revision change
-- Clip gain overlay on the timeline (visual gain indicator)
-- Fix bridge socket parallelism in tests
-- tauri-driver E2E full run: import → clip → move → undo → save with wdio installed
-- Windows resident bridge skeleton
+- 分割のクリップの UI: タイムライン上でクリックして分割する（コンテキストメニューまたはショートカットキー S）。
+- undo と redo によるリビジョンの変更時に、ピークのキャッシュを無効化する。
+- タイムライン上のクリップのゲインのオーバーレイ（ゲインを視覚的に示す）。
+- テストにおけるブリッジのソケットの並列性を直す。
+- wdio をインストールした状態で、tauri-driver の E2E を完全に実行する: 取り込み -> クリップ -> 移動 -> undo -> 保存。
+- Windows の常駐ブリッジの骨格。

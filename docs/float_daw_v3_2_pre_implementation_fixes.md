@@ -3,7 +3,7 @@
 作成日: 2026-06-11
 位置づけ: v3基本設計とv3.1補遺の境界条件を明確にする設計パッチ。中心となるCommand、Batch、Undo、ProjectStateとRuntimeGraphの分離、メディアproxy、プラグインstate blob、Prompt Injection Boundary、Tauri／MCP権限制御を引き継ぐ。
 
-この文書は当時の実装開始前要求を記録する。現在の保存形式とAgent権限は[ADR-0107](adr/0107-single-file-project-container.md)、[ADR-0108](adr/0108-single-file-project-on-every-os.md)、[ADR-0109](adr/0109-shared-production-skills-api.md)を優先する。過去の`.floatproj`はフォルダ形式だったが、現在は単一ファイル形式である。当初の外部MCPに関する`ProposeOnly`の記述は接続方式ごとの旧設計であり、現在の権限は認証principalに付与されたgrantで決まる。各Phaseは当時の計画を示し、実装済みとは限らない。
+Phase別要件の基準日: 2026-06-11。現行の保存形式は[ADR-0107](adr/0107-single-file-project-container.md)と[ADR-0108](adr/0108-single-file-project-on-every-os.md)、Agent権限は[ADR-0109](adr/0109-shared-production-skills-api.md)に従う。
 
 ---
 

@@ -1,95 +1,73 @@
-# Windows VST3 実制作検証と修正（2026-10-02）
+# Windows における VST3 の実制作検証と修正
 
-Windows 11 Home 10.0.26300 / MSVC 14.44 / Rust 1.97.1 / WebView2 154 / 150% DPI 表示。
-実機にインストール済みの VST3（Kontakt 8、Massive X、Yamaha 22種、iZotope Ozone 10・RX 10）
-と、Steinberg VST3 SDK（MIT、`external/vst3sdk`）からビルドした AGain / ADelay /
-note-expression-synth / host-checker を使い、headless（floatctl）とネイティブ GUI
-（WebView2 を CDP で操作、プラグイン窓は Win32 で撮影・操作）の両方で楽曲を組み立てた。
-Codex（GPT-5.6-Sol。指定の GPT-6.1-Sol は ChatGPT アカウントの Codex で
-`model is not supported` となり利用不可）を並列ワーカーとして監査・実装に使った。
+検証環境は Windows 11 Home 10.0.26300、MSVC 14.44、Rust 1.97.1、WebView2 154、150% DPI 表示。
 
-ブランチ: `fix/windows-vst3-hosting`。生成物・ログは ignored の `tmp/vst-win/`。
+実機にインストール済みの VST3（Kontakt 8、Massive X、Yamaha 22種、iZotope Ozone 10 と RX 10）と、Steinberg VST3 SDK（MIT、`external/vst3sdk`）からビルドした AGain、ADelay、note-expression-synth、host-checker を使った。headless（floatctl）とネイティブ GUI（WebView2 を CDP で操作し、プラグインの窓は Win32 で撮影・操作）の両方で楽曲を組み立てた。
+
+生成物とログは、ignored の `tmp/vst-win/` に置く。
 
 ## 開始時点の状態
 
-Windows では VST3 SDK ブリッジがビルドされず（`build.rs` が早期 return）、全 VST3 が
-スタブへ degrade していた。つまり Windows で外部プラグインは一切使えなかった。
+Windows では VST3 SDK のブリッジがビルドされず（`build.rs` が早期 return）、すべての VST3 がスタブへ degrade していた。そのため、Windows では外部プラグインを一切使えなかった。
 
 ## 発見した問題と修正
 
 | # | 問題（再現条件） | 原因 | 修正 |
 |---|---|---|---|
-| 1 | Windows で VST3 が一切ロードされない | ブリッジに Win32 ローダーが無い | `LoadLibraryExW`（バンドル `Contents/x86_64-win` と旧単体 DLL）、UTF-8→UTF-16、`InitDll`/`ExitDll`、`ole32` リンク、MSVC 向け `<cmath>` |
-| 2 | Kontakt 8 のスキャン後にスキャナが exit 127 | `ExitDll` 未呼び出しのまま終了 | モジュール解放時に `ExitDll` を対で呼ぶ |
-| 3 | Massive X が完全なスキャン結果を返した後 exit 21 → **永久ブラックリスト** | 終了時の `DLL_PROCESS_DETACH` で NI の ZeroMQ が assert | flush 後 `TerminateProcess` で終了（スキャナ・子ホスト） |
-| 4 | Massive X がノートに反応しない | 子のメインスレッドで Win32 メッセージを処理していない | メインループと待機中に `PeekMessage` ポンプ、コマンド待ちを `MsgWaitForMultipleObjectsEx` 化 |
-| 5 | 子ホストが DAW 異常終了後も残る | Windows に親死亡検知が無い | 全子プロセスを kill-on-close Job Object に登録（回帰テストあり） |
-| 6 | プラグインの stdout がプロトコル行に混入しうる | stdout 分離が macOS のみ | Win32 標準ハンドルと CRT fd 1 を stderr へ、プロトコルは専用複製ハンドル（テストを Windows でも実行） |
-| 7 | ネイティブエディタが Windows で開けない | macOS(AppKit) 実装のみ | Win32 HWND 実装（DPI v2、resize/constraint、WM_CLOSE、ポンプ）。失敗時は汎用エディタへ fallback（Codex） |
-| 8 | ベンダー UI でプリセット変更後、エディタが閉じ二度と開けない | 子の close 境界待ちがメッセージを処理せずタイムアウト、親は前回の close 失敗で再オープンを拒否 | 待機中のポンプ、前回失敗を再オープン阻害にしない |
-| 9 | 制作導線（Add Effect / Browser）で VST3 を選べない | 内蔵のみ列挙、検索はトラック/ファイルのみ | カタログ由来の一覧・検索・楽器ピッカー、楽器は置換（Codex） |
-| 10 | Browser 検索に `⌘F` 表示 | 固定文字列 | プラットフォーム別表記と Ctrl+F |
-| 11 | MIDI エフェクトの役割が UI で欠落 | Rust `midi_effect` と TS `midi` の不一致 | `midi_effect` に統一（Codex） |
-| 12 | スキャン期限が守られない・stderr 破棄・完全応答の破棄・子孫プロセス残留・ブラックリスト不一致 | 監査で確認 | 期限内ハッシュ、stderr 分離、完全応答の救済、Job Object、指紋付きブラックリスト（Codex） |
-| 13 | 既定探索パス不足（`%LOCALAPPDATA%\Programs\Common\VST3`）・拡張子大文字 | 同上 | 追加、再帰探索とループ防止（Codex） |
-| 14 | `floatctl launch` をパイプ/キャプチャすると永久に終わらない | 継承可能ハンドルを detach 後のランタイムが保持 | 自身の標準ハンドルの継承を外し、detach 時の stderr を一時ログへ |
-| 15 | `floatctl events` が Windows 未実装（書き出し完了/失敗を観測不能） | Unix socket 前提 | HTTP SSE `/events` クライアントを実装 |
-| 16 | `floatctl --help` の transport 例が誤り | `"type"` と記載 | `"action"` に修正 |
-| 17 | SDK 依存テストが Windows でリンク不能 | `c++.lib` 固定、`ole32` 不足 | Apple のみ libc++、ライブラリ経由でリンク |
-| 18 | 制作の保存で Massive X の state が保存されない（`state_ref: null`、`capture_incomplete`）→ 再読込で音色消失 | エディタ未接続時のベンダー発 `performEdit` を誰も消費せずキャプチャトークンが永久に無効。溢れ・gesture外 `performEdit` で `uncertain` が永久ラッチ | 未接続時は不透明なベンダー状態として吸収、次の静止境界で取得した blob を CommandBus で確定し上書きを破棄（ADR-0095 追補、Codex） |
-| 19 | ベンダー UI でプリセットを変えるとエディタが強制クローズ・部分的に巻き戻し | 128 イベントリング溢れを「不確実」として close/rollback | 外部 state 変化として扱い、窓は開いたまま（Codex） |
-| 20 | コールドスキャンが 27 秒予算を超え 4 件未検査（863 MiB を全ハッシュ） | 内容ハッシュ指紋 | stat 指紋（パス・種別・サイズ・mtime）、部分結果の保持と再開。コールド 9.9 秒、ウォーム 0.05 秒（Codex） |
-| 21 | 再生中の sandbox underrun | 子ワーカーが通常優先度 | MMCSS "Pro Audio"（交互 A/B 4組で、なし 56〜581/インスタンス、あり 4組中3組 0） |
-| 22 | 150% DPI で Ozone 10 の UI が 100% 描画 | プラグインがホストのスケール通知を使わない | attach 後にも再通知（Ozone は変化なし。既知の制約に記載） |
+| 1 | Windows で VST3 が一切ロードされない | ブリッジに Win32 のローダーがない | `LoadLibraryExW`（バンドルの `Contents/x86_64-win` と旧単体 DLL）、UTF-8 から UTF-16 への変換、`InitDll`/`ExitDll`、`ole32` のリンク、MSVC 向けの `<cmath>` |
+| 2 | Kontakt 8 のスキャン後にスキャナが exit 127 で終了 | `ExitDll` を呼ばずに終了していた | モジュール解放時に `ExitDll` を対で呼ぶ |
+| 3 | Massive X が完全なスキャン結果を返した後、exit 21 となり**永久にブラックリスト化** | 終了時の `DLL_PROCESS_DETACH` で NI の ZeroMQ が assert する | flush の後に `TerminateProcess` で終了する（スキャナと子ホスト） |
+| 4 | Massive X がノートに反応しない | 子プロセスのメインスレッドで Win32 メッセージを処理していない | メインループと待機中に `PeekMessage` でポンプし、コマンド待ちを `MsgWaitForMultipleObjectsEx` にする |
+| 5 | DAW が異常終了した後も子ホストが残る | Windows に親の終了を検知する仕組みがない | 全子プロセスを kill-on-close の Job Object に登録する（回帰テストあり） |
+| 6 | プラグインの stdout がプロトコルの行に混入しうる | stdout の分離が macOS でのみ行われていた | Win32 の標準ハンドルと CRT の fd 1 を stderr へ向け、プロトコルは専用の複製ハンドルを使う（テストは Windows でも実行） |
+| 7 | ネイティブエディタが Windows で開けない | macOS（AppKit）の実装だけがあった | Win32 の HWND 実装（DPI v2、resize と constraint、WM_CLOSE、ポンプ）。失敗時は汎用エディタへ fallback する |
+| 8 | ベンダー UI でプリセットを変更すると、エディタが閉じ、二度と開けない | 子の close 境界待ちがメッセージを処理せずタイムアウトし、親は前回の close 失敗を理由に再オープンを拒否していた | 待機中にポンプし、前回の失敗を再オープンの阻害にしない |
+| 9 | 制作の導線（Add Effect、Browser）で VST3 を選べない | 内蔵のプラグインだけを列挙し、検索はトラックとファイルだけが対象だった | カタログ由来の一覧、検索、楽器ピッカーを追加し、楽器は置換する |
+| 10 | Browser の検索に `⌘F` と表示される | 表記が固定文字列だった | プラットフォーム別の表記にし、Windows では Ctrl+F と表示する |
+| 11 | MIDI エフェクトの役割が UI で欠落する | Rust の `midi_effect` と TS の `midi` が一致していなかった | `midi_effect` に統一 |
+| 12 | スキャン期限が守られない、stderr が捨てられる、完全な応答が捨てられる、子孫プロセスが残る、ブラックリストが一致しない | 監査で確認 | 期限内のハッシュ、stderr の分離、完全な応答の救済、Job Object、指紋付きのブラックリスト |
+| 13 | 既定の探索パスが不足する（`%LOCALAPPDATA%\Programs\Common\VST3`）。拡張子の大文字を認識しない | 同上 | パスを追加し、再帰探索とループ防止を入れる |
+| 14 | `floatctl launch` をパイプやキャプチャすると、永久に終わらない | 継承可能なハンドルを、detach 後のランタイムが保持していた | 自身の標準ハンドルの継承を外し、detach 時の stderr は一時ログへ書く |
+| 15 | `floatctl events` が Windows で未実装のため、書き出しの完了と失敗を観測できない | Unix socket を前提にしていた | HTTP SSE の `/events` クライアントを実装 |
+| 16 | `floatctl --help` の transport の例が誤っている | `"type"` と記載していた | `"action"` に修正 |
+| 17 | SDK に依存するテストが Windows でリンクできない | `c++.lib` を固定で指定し、`ole32` が不足していた | Apple のみ libc++ を使い、ライブラリ経由でリンクする |
+| 18 | 制作の保存で Massive X の state が保存されない（`state_ref: null`、`capture_incomplete`）。再読込で音色が消える | エディタ未接続時にベンダーから発生した `performEdit` を誰も消費せず、キャプチャのトークンが永久に無効になった。溢れと gesture 外の `performEdit` で `uncertain` が永久にラッチされた | 未接続時は不透明なベンダー状態として吸収し、次の静止境界で取得した blob を CommandBus で確定して上書きを破棄する（ADR-0095 追補） |
+| 19 | ベンダー UI でプリセットを変えると、エディタが強制的に閉じ、一部が巻き戻る | 128 イベントのリングが溢れたのを「不確実」として、close と rollback していた | 外部の state 変化として扱い、窓は開いたままにする |
+| 20 | コールドスキャンが 27 秒の予算を超え、4 件が未検査になる（863 MiB を全ハッシュ） | 内容のハッシュを指紋にしていた | stat の指紋（パス、種別、サイズ、mtime）にし、部分結果を保持して再開できるようにする。コールドは 9.9 秒、ウォームは 0.05 秒 |
+| 21 | 再生中に sandbox の underrun が起きる | 子ワーカーが通常の優先度で動いていた | MMCSS の "Pro Audio" を使う（交互の A/B 4 組で、なしは 56〜581／インスタンス、ありは 4 組中 3 組が 0） |
+| 22 | 150% DPI で Ozone 10 の UI が 100% で描画される | プラグインがホストのスケール通知を使わない | attach 後にも再通知する（Ozone は変化なし。既知の制約として記載） |
 
 ## 修正後の実測（抜粋）
 
-- カタログ: 66件（内蔵11、VST3 55）。Kontakt/Massive X は instrument。
-- headless 楽曲（4トラック：Massive X+Yamaha Compressor、Kontakt、Float Synth+REV-X Hall、
-  Float Drums+Ozone EQ+Ozone Maximizer）: 全インスタンス available、Ozone Maximizer の
-  latency 810 を報告。RT キャプチャ 12 秒 peak 0.636 / dropped 0 / xrun 0、
-  オフラインレンダ 16 秒 -15.5 LUFS、ミックス書き出し 864,000 frames。
-- SDK note-expression-synth（基準音源）: RT・オフラインとも発音（-21.8 LUFS）。
-  ノート配送はホストとして正しい。Massive X の既定プリセット「Agonic Drone」は持続音が
-  断続的なドローンで、無音区間はプリセット特性（エディタで確認）。
-- underrun（16 秒再生、インスタンスごと）: debug+NullBackend 16〜31 → release+NullBackend
-  139〜272 → release+WASAPI(96 kHz/960) 19〜33 → メッセージ待機改善後 2〜12。停止中は 0。
-- SDK 依存テスト: `FLOAT_REQUIRE_VST3_SDK=1` で float-vst3 / float-plugin-sandbox /
-  float-plugin の 15 本の SDK 実プラグインテストが Windows で初めて実行され全て合格。
-- GUI: Massive X・Kontakt 8・Ozone 10 のネイティブ窓を表示（150% DPI）、リサイズに追従、
-  ×ボタンで閉じて再オープン可。Ozone ホストを再生中に強制終了しても DAW は継続し、
-  「Not responding」表示から Retry で復帰（旧プロセス残留なし）。
+- カタログ: 66件（内蔵11、VST3 55）。Kontakt と Massive X は instrument。
+- headless の楽曲（4トラック: Massive X と Yamaha Compressor、Kontakt、Float Synth と REV-X Hall、Float Drums と Ozone EQ と Ozone Maximizer）: すべてのインスタンスが available。Ozone Maximizer の latency は 810 を報告。RT キャプチャ 12 秒、peak 0.636、dropped 0、xrun 0。オフラインレンダリング 16 秒、-15.5 LUFS。ミックス書き出しは 864,000 frames。
+- SDK の note-expression-synth（基準音源）: RT とオフラインのどちらでも発音し、-21.8 LUFS。ノート配送はホストとして正しい。Massive X の既定プリセット「Agonic Drone」は、持続音が断続的なドローンである。無音区間はプリセットの特性で、エディタで確認した。
+- underrun（16 秒の再生、インスタンスごと）: debug と NullBackend で 16〜31、release と NullBackend で 139〜272、release と WASAPI（96 kHz、960）で 19〜33、メッセージ待機の改善後は 2〜12。停止中は 0。
+- SDK に依存するテスト: `FLOAT_REQUIRE_VST3_SDK=1` で、float-vst3、float-plugin-sandbox、float-plugin の SDK 実プラグインのテスト15本が Windows で初めて実行され、すべて合格。
+- GUI: Massive X、Kontakt 8、Ozone 10 のネイティブ窓を表示した（150% DPI）。リサイズに追従し、× ボタンで閉じて再オープンできる。Ozone のホストを再生中に強制終了しても DAW は継続した。「Not responding」が表示され、Retry で復帰した。旧プロセスは残らなかった。
+- 修正後、楽曲の再生中の underrun は、全インスタンスで 0（release、NullBackend、16 秒）。Massive X は、挿入直後、保存後、再読込後のいずれでも `plugin_state_capture_incomplete=false` で、`state_ref` が保存された。再読込後の blob のハッシュは一致した（既定状態）。GUI でベンダー UI からプリセットを変えても、エディタは開いたままで、保存時に state を取得した。
+- 品質ゲート: `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、SDK バンドルを有効にした `cargo test --workspace -- --test-threads=1` は 955 passed、0 failed、8 ignored。`npm test` は 525 passed。`npm run build` は成功。
 
-- 修正後: 楽曲の再生中 underrun は全インスタンス 0（release、NullBackend、16 秒）。
-  Massive X は挿入直後・保存後・再読込後とも `plugin_state_capture_incomplete=false`、
-  `state_ref` が保存され、再読込後の blob ハッシュが一致（既定状態）。GUI で
-  ベンダー UI からプリセットを変えてもエディタは開いたまま、保存で state を取得した。
-- 品質ゲート: `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
-  SDK バンドルを有効にした `cargo test --workspace -- --test-threads=1` が 955 passed / 0 failed /
-  8 ignored。`npm test` 525 passed、`npm run build` 成功。
-
-## 2026-10-03 追補（GPT-6.1-Sol による未解決項目の解消）
+## 2026-10-03 の追補（未解決項目の解消）
 
 | 項目 | 結果 |
 |---|---|
-| コンポーネント／コントローラの直接接続 | UI スレッドに固定したプロキシ経由に変更。UI スレッドの `notify` は同期転送、他スレッドは SDK 参照ホストと同じく `kResultFalse`（ADR-0033 追補）。実プラグイン4種の処理・state 復元を確認 |
-| Ozone 10 の DPI | Ozone は `IPlugViewContentScaleSupport` を実装していなかった（従来は存在しないメソッドへの呼び出しを成功扱い）。非対応ビューのみ Windows のビットマップ拡大へ（[ADR-0097](../adr/0097-windows-vst3-editor-dpi.md)）。対応ビュー（Yamaha/Kontakt/Massive X）は PMv2 のまま |
-| 楽器の二重挿入 | Service が sandbox READY とスキャン情報から解決した役割で Core が検証。RPC/AI 経由でも Batch 全体を拒否（ADR-0096）。既存の不正プロジェクトは読込可能で警告 |
-| エディタ名がクラス ID | カタログの製品名を使用 |
-| `shutdown` の未保存破棄 | 挙動は維持し、応答に `unsaved_changes_discarded` 等を追加 |
-| 編集中のプリセット変更が保存されない | Massive X の Animator が `beginEdit` 後に `endEdit` なしで値を送り続け、未完了のユーザージェスチャと誤認していた。実入力由来の操作のみを保護し、ベンダー由来の値は外部 state として扱う（ADR-0095 追補）。Bassy Circuit を保存→再読込で復元・RT 発音（peak 0.39〜0.48） |
-| コールド状態のオフラインレンダ無音 | 生成直後のオフライン用インスタンスがベンダーの非同期読込を待たずにレンダしていた。初回は最大5秒の実時間ペース準備を行い、読込未確認の警告を付与（ADR-0098）。Massive X 初回プレビュー -16.8 LUFS、Kontakt -20.3 LUFS。SDK 音源はビット一致 |
-| Massive X が鳴らない（環境） | NI のコンテンツ／インデックス状態に依存。Massive X Factory Library は未インストール。Claude デスクトップアプリ配下のプロセスでは `%LOCALAPPDATA%` がパッケージ用の場所へリダイレクトされ、NI データベースが分かれる（[調査](2026-10-02-massive-x-kontakt-investigation.md)） |
-| Kontakt の発音 | Factory Library 2 の Grand Piano で RT・オフライン・保存復元とも発音 |
+| コンポーネントとコントローラの直接接続 | UI スレッドに固定したプロキシ経由に変更した。UI スレッドの `notify` は同期転送し、他のスレッドは SDK の参照ホストと同じく `kResultFalse` を返す（ADR-0033 追補）。実プラグイン4種の処理と state 復元を確認 |
+| Ozone 10 の DPI | Ozone は `IPlugViewContentScaleSupport` を実装していなかった。従来は、存在しないメソッドの呼び出しを成功として扱っていた。非対応のビューのみ、Windows のビットマップ拡大を使う（[ADR-0097](../adr/0097-windows-vst3-editor-dpi.md)）。対応するビュー（Yamaha、Kontakt、Massive X）は PMv2 のまま |
+| 楽器の二重挿入 | Service が sandbox の READY とスキャン情報から解決した役割で、Core が検証する。RPC と AI 経由でも Batch 全体を拒否する（ADR-0096）。既存の不正なプロジェクトは読み込み可能で、警告を出す |
+| エディタ名がクラス ID になる | カタログの製品名を使う |
+| `shutdown` で未保存の変更が破棄される | 挙動は維持する。応答に `unsaved_changes_discarded` などを追加した |
+| 編集中のプリセット変更が保存されない | Massive X の Animator は、`beginEdit` の後に `endEdit` を送らずに値を送り続けるため、未完了のユーザージェスチャと誤認されていた。実入力由来の操作のみを保護し、ベンダー由来の値は外部の state として扱う（ADR-0095 追補）。Bassy Circuit は、保存後の再読込で復元され、RT でも発音した（peak 0.39〜0.48） |
+| コールド状態のオフラインレンダリングが無音になる | 生成直後のオフライン用インスタンスが、ベンダーの非同期読込を待たずにレンダリングしていた。初回は最大5秒の実時間ペースの準備を行い、読込が確認できない場合は警告を付ける（ADR-0098）。Massive X の初回プレビューは -16.8 LUFS、Kontakt は -20.3 LUFS。SDK の音源はビット一致 |
+| Massive X が鳴らない（環境） | NI のコンテンツとインデックスの状態に依存する。Massive X Factory Library は未インストール。デスクトップアプリ配下のプロセスでは、`%LOCALAPPDATA%` がパッケージ用の場所へリダイレクトされ、NI のデータベースが分かれる（[調査](2026-10-02-massive-x-kontakt-investigation.md)） |
+| Kontakt の発音 | Factory Library 2 の Grand Piano で、RT、オフライン、保存後の復元のいずれでも発音 |
 
-統合後のゲート: `cargo fmt --check`、workspace Clippy（`-D warnings`）、SDK バンドル有効の
-`cargo test --workspace -- --test-threads=1` 988 passed / 0 failed / 8 ignored、
-ゴールデンレンダ不変、`npm test` 525 passed、`npm run build` 成功。
+統合後のゲート: `cargo fmt --check`、workspace の Clippy（`-D warnings`）、SDK バンドルを有効にした `cargo test --workspace -- --test-threads=1` は 988 passed、0 failed、8 ignored。ゴールデンレンダリングは変わらない。`npm test` は 525 passed。`npm run build` は成功。
 
 ## 残る制約
 
-- Massive X の安定した初期化は NI 側の環境（Factory Library、インデックス、起動コンテキスト）に依存する。
-- オフラインの準備時間（5 秒）は読込完了の保証ではない。それ以上かかる音源は無音になり得るため、警告で示す。
-- Massive X のマクロをユーザーが実際にドラッグした場合の保護ジェスチャ／Undo は、決定的テストでのみ検証済み。
-- 150% の実画面、モニター間の DPI 変更、実機 ASIO、長時間負荷、インストーラ版、人間による試聴は未実施。
+- Massive X の安定した初期化は、NI 側の環境（Factory Library、インデックス、起動コンテキスト）に依存する。
+- オフラインの準備時間（5秒）は、読込完了を保証しない。それより時間がかかる音源は無音になりうるため、警告で示す。
+- Massive X のマクロをユーザーが実際にドラッグした場合の保護ジェスチャと Undo は、決定的なテストでのみ検証した。
+- 150% の実画面、モニター間の DPI の変更、実機の ASIO、長時間の負荷、インストーラー版、人による試聴は未実施。
 - GitHub Actions は未実行（未 push）。

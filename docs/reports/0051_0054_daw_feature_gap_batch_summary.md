@@ -1,80 +1,72 @@
-# Float DAW 実装まとめ — DAWギャップ解消バッチ (0051〜0054)
+# Float DAW 実装まとめ：DAWのギャップ解消バッチ（0051〜0054）
 
-作成日: 2026-07-12 / 作成者: Claude (開発パートナー)
+## 1. 目的と範囲
 
-## 1. 背景と経緯
+zrythm、openDAW、web-synth、AudioMass、waveform-playlist の5つの実装と Float DAW を比較し、Float DAW に不足している機能を4つのテーマに整理した。1つのバッチで、次の4テーマを実装した。
 
-zrythm / openDAW / web-synth / AudioMass / waveform-playlist の5実装と Float DAW を比較調査し、
-「DAWとして足りない機能」を4テーマに整理して1バッチで実装した。
-スコープは maluyuu が全項目を選択(編集言語拡充・書き出し+メトロノーム・テンポマップ+ストレッチ・録音)。
+- 編集の語彙の拡充
+- 書き出しとメトロノーム
+- テンポマップとストレッチ
+- 録音
 
-## 2. タスク経緯と担当
+各テーマの詳細は `docs/reports/0051` 〜 `0054` の各報告にある。
 
-| タスク | 内容 | 実装 | 検証・クローズ |
-|---|---|---|---|
-| 0051 | 編集言語拡充(12 Command) | Antigravity | Codex (0051b closeout) + Claude |
-| 0052 | WAV書き出し(mixdown/stem)+メトロノーム | Antigravity | Claude (capability_lint 修正1件) |
-| 0053 | テンポマップ+タイムストレッチ(WSOLA) | Codex (effort=high) | Claude |
-| 0054 | 録音(オーディオ/MIDI入力キャプチャ) | Codex (effort=high) | Claude |
+## 2. 実装した機能
 
-コミット: 994b9ec(ベースライン+タスク定義)→ bd5572b (0051) → bdaabc7 (0052) → 7fd8b8b (0053) → ea0a096 (0054)
+### 0051：編集の語彙の拡充
 
-## 3. 実装された機能
+- 新しい Command を12種追加した。DuplicateClip、SetClipMuted、SetClipColor、SetClipReversed、AddMarker、MoveMarker、RenameMarker、DeleteMarker、QuantizeNotes、TransposeNotes、HumanizeNotes（seed による決定的な処理）、LegatoNotes。
+- すべての Command は、diff、inverse、undo、project の後方互換、MCP に公開する schema、UI まで対応している。UI は、右クリックメニュー、マーカーのレーン、PianoRoll のボタン、Normalize を含む。
 
-### 0051: 編集言語拡充
-- 新Command 12種: DuplicateClip / SetClipMuted / SetClipColor / SetClipReversed、
-  AddMarker / MoveMarker / RenameMarker / DeleteMarker、
-  QuantizeNotes / TransposeNotes / HumanizeNotes(seed決定性) / LegatoNotes
-- 全て diff/inverse/undo/persist後方互換/MCP公開スキーマ/UI(右クリックメニュー・マーカーレーン・PianoRollボタン・Normalize)まで貫通
+### 0052：オーディオの書き出しとメトロノーム
 
-### 0052: オーディオ書き出し+メトロノーム
-- ミックスダウン/ステムWAV書き出し(44.1k/16bit TPDFディザ・48k/24bit、範囲選択、進捗イベント、書き出しダイアログ)
-- RT安全メトロノーム(事前生成クリックバッファ、assert_no_alloc検証、書き出しには含めない)
-- 書き出し・メトロノームは Command/undo に乗せない整理(一時状態)。書き出し実行は履歴ログに記録
+- ミックスダウンとステムの WAV 書き出しを追加した。44.1 kHz / 16 bit の場合は TPDF ディザを適用する。対象の形式は 48 kHz / 24 bit も含む。範囲の選択、進捗イベント、書き出しダイアログを含む。
+- リアルタイム安全なメトロノームを追加した。クリックのバッファは事前に生成し、`assert_no_alloc` で検証する。書き出しには含めない。
+- 書き出しとメトロノームは、Command / undo には乗せず、一時的な状態として扱う。書き出しの実行は履歴のログに記録する。
 
-### 0053: テンポマップ+タイムストレッチ
-- TempoMap(安定ID付きテンポチェンジ、区分線形変換)。新Command 4種(Add/Move/SetBpm/Delete TempoChange)
-- project schema v2 / command schema v5 に更新。旧形式は位置0マップへ自動移行
-- 自前WSOLA (float-dsp): Realtime(512grain)/High(2048grain)、SetClipStretch Command、
-  Rate指定と FitMusicalLength(テンポ追従)両対応。RT callback は事前生成バッファ読みのみ
-- property test 512ケース×3種(単調性・roundtrip)、境界サンプル正確性の解析解照合、
-  0.5x/2.0x ピッチ不変(440Hz誤差0Hz)
+### 0053：テンポマップとタイムストレッチ
 
-### 0054: 録音
-- オーディオ: cpal入力(デバイス列挙・全フォーマットf32変換)→ rtrb ring → 専用writerスレッド → 
-  一時WAV → BLAKE3 CAS登録 → `AddMediaAsset + AddClip` 単一バッチ確定(undo可能)
-- MIDI: midir 0.11(ADR: docs/adr/0054-midi-input.md)→ 固定サイズイベントring → 
-  note pairing・tempo-map tick変換 → `AddClip`(notes入り)バッチ確定
-- カウントイン(0/1/2小節、メトロノーム連動、入力prefixをサンプル正確に破棄)
-- アーム・入力選択・録音ボタン・カウントイン設定・入力レベル/受信ノートのライブ表示 UI
-- アーム等は一時状態として Command/履歴に乗せない。InputOverflow はイベント+atomicカウンタで通知
-- モックE2E 5本(NullBackend合成入力): 配置サンプル正確性・履歴・undo・MIDI tick照合
+- TempoMap を追加した。安定した ID を持つテンポの変更点を持ち、区分線形で時間を変換する。新しい Command を4種追加した（Add / Move / SetBpm / Delete TempoChange）。
+- project schema を v2、command schema を v5 へ更新した。旧い形式は、位置0のマップへ自動で移行する。
+- 自前の WSOLA（float-dsp）を実装した。Realtime（512 grain）と High（2048 grain）の2モードがある。`SetClipStretch` Command で、Rate と FitMusicalLength（テンポへの追従）の両方を指定できる。リアルタイムのコールバックは、事前に生成したバッファを読むだけである。
+- プロパティテストを、512ケース × 3種（単調性、往復変換）で実行した。境界のサンプルの正確さは解析解と照合した。0.5倍と2.0倍の再生でピッチが変わらないことを確認した（440 Hz の誤差は 0 Hz）。
 
-## 4. 検証ステータス (main HEAD = ea0a096)
+### 0054：録音
 
-- `cargo build` / `cargo clippy --workspace -- -D warnings` / `cargo fmt --check`: PASS
-- `cargo test`: 65 スイート全緑 (TEST_EXIT=0)
-- `apps/desktop`: `npx tsc -b` / `npm run build` PASS、`npx vitest run` 11ファイル39テスト全緑
-- 各タスクの詳細は docs/reports/0051〜0054 の各レポート参照
+- オーディオ入力の経路：cpal の入力（デバイスの列挙、全フォーマットの f32 への変換）→ rtrb のリングバッファ → 専用の writer スレッド → 一時的な WAV → BLAKE3 によるコンテンツアドレス格納（CAS）への登録 → `AddMediaAsset + AddClip` の単一のバッチで確定する。確定は undo 可能である。
+- MIDI 入力の経路：midir 0.11（ADR：`docs/adr/0054-midi-input.md`）→ 固定サイズのイベントリングバッファ → ノートのペアリングと、tempo map による tick への変換 → ノートを含む `AddClip` のバッチで確定する。
+- カウントイン（0 / 1 / 2小節）。メトロノームと連動し、入力の先頭をサンプル単位で正確に捨てる。
+- トラックのアーム、入力の選択、録音ボタン、カウントインの設定、入力レベルと受信したノートのライブ表示の UI を追加した。
+- アームなどは一時的な状態として、Command / 履歴には乗せない。InputOverflow は、イベントとアトミックなカウンタで通知する。
+- NullBackend の合成入力を使った E2E テストを5本追加した。配置のサンプルの正確さ、履歴、undo、MIDI の tick の照合を検証する。
 
-## 5. 既知の暫定措置・残課題
+## 3. 検証の結果
 
-- 0052: 書き出し中は再生停止する方針(並行再生は将来課題)
-- 0053: テンポチェンジはステップ変化のみ(ランプは将来)。拍子マップは未対応(単一拍子のまま)
-- 0054: ループ録音・パンチイン/アウト・コンピングは未実装(将来タスク候補)
-- 比較調査で確認済みだが今回スコープ外: フォルダ/グループトラック、シーン(クリップランチャー)、
-  モジュレータ、サイドチェインルーティング、PDC(プラグイン遅延補償)の体系的検証、クロスフェード
+作成時点での結果は次のとおり。
 
-## 6. maluyuu 手動確認チェックリスト(実機)
+- `cargo build`、`cargo clippy --workspace -- -D warnings`、`cargo fmt --check`：成功。
+- `cargo test`：65スイートがすべて成功した（終了コード 0）。
+- `apps/desktop`：`npx tsc -b`、`npm run build` が成功。`npx vitest run` は11ファイル39テストがすべて成功した。
 
-1. 録音: 実マイクで Audio トラックにアーム→カウントイン付き録音→波形確認→undo
-2. 録音: 実MIDIキーボードで Midi トラックに録音→PianoRoll でノート確認
-3. 書き出し: 実プロジェクトで mixdown / stems を書き出し、他DAW(Logic)で開いて確認
-4. メトロノーム: 再生中のクリック聴感確認、テンポチェンジ跨ぎの追従確認
-5. ストレッチ: オーディオクリップの 0.5x/2.0x 聴感確認(アーティファクト許容判断)
-6. UI: マーカーレーン操作、クリップ右クリック(duplicate/mute/color/reverse)、クオンタイズ系ボタン
+## 4. 既知の暫定措置と残課題
 
-## 7. 次フェーズ入口候補
+- 0052：書き出しの最中は再生を止める。並行して再生する方式は、将来の課題である。
+- 0053：テンポの変更点はステップの変化だけに対応する。ランプは将来の課題である。拍子のマップは未対応で、拍子は単一のままである。
+- 0054：ループ録音、パンチイン / アウト、コンピングは未実装である。将来のタスクの候補とする。
+- 比較調査で挙がったが、今回の対象外のもの：フォルダとグループのトラック、シーン（クリップランチャー）、モジュレータ、サイドチェインのルーティング、PDC（プラグインの遅延補償）の体系的な検証、クロスフェード。
 
-- 拍子マップ+ランプテンポ / クロスフェード+コンピング / PDC検証 / クリップランチャー
-- 録音トラジェクトリを refine journal(System B)へ接続し「録音→編集」も自己訓練データ化する検討
+## 5. 実機で確認が必要な項目
+
+次の項目は、自動テストの対象外である。実機で確認する。
+
+1. 録音：実際のマイクで Audio トラックをアームし、カウントイン付きで録音する。波形を確認し、undo する。
+2. 録音：実際の MIDI キーボードで Midi トラックに録音する。PianoRoll でノートを確認する。
+3. 書き出し：実際のプロジェクトで mixdown と stems を書き出し、別の DAW（Logic など）で開いて確認する。
+4. メトロノーム：再生中のクリックの音を聴いて確認する。テンポの変更点をまたいだ追従を確認する。
+5. ストレッチ：オーディオのクリップの0.5倍と2.0倍を聴いて確認する（アーティファクトが許容できるかを判断する）。
+6. UI：マーカーのレーンの操作、クリップの右クリック（duplicate、mute、color、reverse）、クオンタイズ系のボタン。
+
+## 6. 次のフェーズの候補
+
+- 拍子のマップ、ランプのテンポ、クロスフェード、コンピング、PDC の検証、クリップランチャー。
+- 録音の記録を refine journal（System B）へ接続し、録音から編集までの操作を自己訓練データとして使う。

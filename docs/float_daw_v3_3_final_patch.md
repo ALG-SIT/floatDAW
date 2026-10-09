@@ -2,9 +2,8 @@
 
 作成日: 2026-06-11
 位置づけ: v3基本設計、v3.1補遺、v3.2修正を統合する設計文書。中心設計を保ち、クリップの時間基準・長さ・source範囲・fade・時間変換を定義する。
-対象: クリップの時間基準、長さ、source範囲、fade、時間変換の契約。
 
-この文書は設計時点の要件を記録する。現在の保存形式とAgent権限は[ADR-0107](adr/0107-single-file-project-container.md)、[ADR-0108](adr/0108-single-file-project-on-every-os.md)、[ADR-0109](adr/0109-shared-production-skills-api.md)を優先する。過去の`.floatproj`はフォルダ形式だったが、現在は単一ファイル形式である。当初の外部MCPに関する`ProposeOnly`の記述は接続方式ごとの旧設計であり、現在の権限は認証principalに付与されたgrantで決まる。Phaseの記述は当時の計画で、実装済みであることを示さない。
+Phase別要件の基準日: 2026-06-11。現行の保存形式は[ADR-0107](adr/0107-single-file-project-container.md)と[ADR-0108](adr/0108-single-file-project-on-every-os.md)、Agent権限は[ADR-0109](adr/0109-shared-production-skills-api.md)に従う。
 
 TimeBaseはクリップの配置、長さ、source範囲、fadeに適用する。時間基準をそろえ、`BeatRange`と`SampleRange`を混同しないようにする。
 

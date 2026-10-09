@@ -1,292 +1,256 @@
-# タスク0073: macOS UI再同期クローズアウト — 実装・検証報告書
-
-作成日: 2026-07-17
-担当: Claude Sonnet / Antigravity Claude Sonnet / Codex
-ベース: `main` @ `547cd25`
+# 0073: macOS UI 再同期のクローズアウト — 実装と検証の報告
 
 ---
 
-## 1. 実施概要
+## 1. 実施の概要
 
-前フェーズ（0071/Fable-5）の未コミット差分を正とし、タスク仕様 `0073_ui_resync_closeout.md` が要求する5項目（A〜E）の実装・検証・live E2E・報告書作成を実行した。native WebDriver停止の原因を製品側のTimeline描画ループ増殖まで追跡して修正し、最終コードでlive E2Eを同一条件10回連続成功させた。静的・単体・統合・buildの全必須ゲートも合格した。初回作業ではタスク指示どおりcommitせず、受け入れ後の追加指示により本差分を単独コミットする。
+0071 の差分を基に、0073 の仕様（`0073_ui_resync_closeout.md`）が求める 5 項目（A〜E）を実装し、検証した。ライブの E2E も実行した。
+
+ネイティブの WebDriver が停止する原因は、製品側の Timeline の描画ループの増殖にあった。その原因まで遡って修正した。最終版のコードでは、ライブの E2E を同じ条件で 10 回連続して成功させた。静的検査、単体テスト、統合テスト、ビルドの必須ゲートも合格した。
 
 ---
 
-## 2. 実差分ファイル
+## 2. 変更したファイル
 
-### Tracked 修正済み（M）
+### 既存ファイルの変更
 
 | ファイル | 主な変更内容 |
 |---|---|
-| `Cargo.lock` | 依存更新に伴うロックファイル変化 |
-| `apps/desktop/e2e/wdio.config.ts` | embedded provider / workspace targetパス / stale process隔離 / artifacts設定 |
-| `apps/desktop/package.json` | wdio/tauri-service追加、e2e:buildスクリプト |
-| `apps/desktop/src-tauri/Cargo.toml` | e2e feature、tauri-plugin-wdio-webdriver optional化 |
-| `apps/desktop/src-tauri/permissions/desktop-commands.toml` | 診断コマンド権限追加（e2e用） |
-| `apps/desktop/src-tauri/src/commands.rs` | 診断コマンドfeature gate、report_ui_health |
-| `apps/desktop/src-tauri/src/facade.rs` | query_state → 単一EngineSnapshotから全フィールド構築（原子性） |
-| `apps/desktop/src-tauri/src/lib.rs` | base/e2e handler分割、pump再試行、FLOAT_TEST_ACTIVATE gate |
-| `apps/desktop/src-tauri/tauri.conf.json` | backgroundThrottling: disabled（公開API） |
-| `apps/desktop/src-tauri/tests/capability_lint.rs` | feature-aware化（base/e2e命令セット分離） |
-| `apps/desktop/src/App.tsx` | ResyncCoordinator統合、generation fencing、drafts分離修正 |
-| `apps/desktop/src/Timeline.tsx` | 単一requestAnimationFrameループへ統合（描画fan-out解消） |
-| `apps/desktop/src/main.tsx` | StrictMode配慮 |
-| `apps/desktop/vite.config.ts` | test mode build設定 |
-| `crates/float-clap-host-adapter/src/lib.rs` | clippy対応（items_after_test_module順序） |
-| `crates/float-tools/src/api.rs` | overview_from/track_detail_from/history_from公開 |
-| `crates/float-tools/tests/tool_api.rs` | 原子性テスト2件追加 |
+| `Cargo.lock` | 依存関係の更新に伴うロックファイルの変化 |
+| `apps/desktop/e2e/wdio.config.ts` | embedded provider、workspace のターゲットのパス、古いプロセスの隔離、artifacts の設定 |
+| `apps/desktop/package.json` | wdio / tauri-service の追加、e2e:build スクリプト |
+| `apps/desktop/src-tauri/Cargo.toml` | e2e feature。tauri-plugin-wdio-webdriver を optional にした |
+| `apps/desktop/src-tauri/permissions/desktop-commands.toml` | 診断コマンドの権限を追加（e2e 用） |
+| `apps/desktop/src-tauri/src/commands.rs` | 診断コマンドを feature でゲートする。report_ui_health |
+| `apps/desktop/src-tauri/src/facade.rs` | query_state は、単一の EngineSnapshot から全フィールドを作る（原子性） |
+| `apps/desktop/src-tauri/src/lib.rs` | base / e2e の handler に分割。pump の再試行。FLOAT_TEST_ACTIVATE のゲート |
+| `apps/desktop/src-tauri/tauri.conf.json` | backgroundThrottling: disabled（公開 API） |
+| `apps/desktop/src-tauri/tests/capability_lint.rs` | feature を考慮するように変更（base / e2e の命令セットを分離） |
+| `apps/desktop/src/App.tsx` | ResyncCoordinator の統合、世代による fencing、drafts の分離の修正 |
+| `apps/desktop/src/Timeline.tsx` | 単一の requestAnimationFrame ループへ統合（描画の増殖を解消） |
+| `apps/desktop/src/main.tsx` | StrictMode への配慮 |
+| `apps/desktop/vite.config.ts` | test mode のビルド設定 |
+| `crates/float-clap-host-adapter/src/lib.rs` | clippy 対応（items_after_test_module の順序） |
+| `crates/float-tools/src/api.rs` | overview_from / track_detail_from / history_from を公開 |
+| `crates/float-tools/tests/tool_api.rs` | 原子性のテストを 2 件追加 |
 
-### Untracked 新規（??）
+### 新規ファイル
 
 | ファイル | 内容 |
 |---|---|
-| `apps/desktop/.env.test` | test mode環境変数 |
-| `apps/desktop/e2e/resync.spec.ts` | event-loss → resync E2Eシナリオ |
-| `apps/desktop/e2e/uirun01.spec.ts` | UIRUN-01 E2Eシナリオ |
-| `apps/desktop/src-tauri/src/webview_tuning.rs` | activate_app / keep_webcontent_alive（feature gate） |
-| `apps/desktop/src-tauri/tauri.test.conf.json` | test config（main-editor capability合成、withGlobalTauri、wdio capability） |
-| `apps/desktop/src-tauri/tests/release_purity.rs` | production/test分離staticテスト |
-| `apps/desktop/src/resync.ts` | ResyncCoordinator実装（単一flight・monotonic guard） |
-| `apps/desktop/src/resync.test.ts` | coordinator単体テスト（trailing debounce・draft分離） |
-| `apps/desktop/src/rafLoop.ts` | outstanding frameを常に1件に保つ描画scheduler |
-| `apps/desktop/src/rafLoop.test.ts` | 100 frameでqueueが増殖しない回帰テスト |
-| `apps/desktop/src/testHooks.ts` | test-only hook（__FLOAT_TEST__） |
-| `apps/desktop/src/uiHealth.ts` | UIヘルス bridge/file転送 |
-| `crates/float-tools/tests/snapshot_perf.rs` | 性能測定テスト |
+| `apps/desktop/.env.test` | test mode の環境変数 |
+| `apps/desktop/e2e/resync.spec.ts` | event-loss → resync の E2E シナリオ |
+| `apps/desktop/e2e/uirun01.spec.ts` | UIRUN-01 の E2E シナリオ |
+| `apps/desktop/src-tauri/src/webview_tuning.rs` | activate_app / keep_webcontent_alive（feature でゲート） |
+| `apps/desktop/src-tauri/tauri.test.conf.json` | test 用の設定（main-editor capability の合成、withGlobalTauri、wdio の capability） |
+| `apps/desktop/src-tauri/tests/release_purity.rs` | 製品と test の分離の静的テスト |
+| `apps/desktop/src/resync.ts` | ResyncCoordinator の実装（単一の実行中処理と単調増加ガード） |
+| `apps/desktop/src/resync.test.ts` | coordinator の単体テスト（末尾デバウンスと drafts の分離） |
+| `apps/desktop/src/rafLoop.ts` | 未処理の frame を常に 1 件に保つ描画のスケジューラ |
+| `apps/desktop/src/rafLoop.test.ts` | 100 frame で queue が増えないことを確かめる回帰テスト |
+| `apps/desktop/src/testHooks.ts` | test だけの hook（__FLOAT_TEST__） |
+| `apps/desktop/src/uiHealth.ts` | UI の健全性の情報を bridge / ファイルへ転送 |
+| `crates/float-tools/tests/snapshot_perf.rs` | 性能の測定テスト |
 
 ---
 
-## 3. 項目別実装状態
+## 3. 項目ごとの実装の状態
 
-### A. snapshot / revision の正しさ ✅
+### A. snapshot / revision の正しさ（合格）
 
-- `facade.query_state` は `service.snapshot()` で1回だけ `EngineSnapshot` を取得し、
-  `ToolApi::overview_from/track_detail_from/history_from` で全フィールドを構築（torn snapshot不可）
-- **原子性テスト**（`crates/float-tools/tests/tool_api.rs`）:
-  - `single_snapshot_pairs_state_and_revision_atomically`: rev0とrev1が同一スナップショット内で整合することを証明 ✅
-  - `snapshots_taken_between_commits_are_never_mixed`: 16コミット×16スナップショットで revision == track_count を検証 ✅
-- **drafts/project revision分離**（spec §A-8）:
-  - `DraftsChanged` イベントはreducerに直接dispatch → `state.drafts = event.drafts`
-  - ResyncCoordinatorのmonotonic guardを経由しない（draft-only更新でproject revisionが変わらなくても正しくdrafts更新）
-  - `drafts_changed` ハンドラから不要な `refresh()`（full query_state）を削除（本フェーズ0073実装）
-  - テスト追加: "draft-only update on the same project revision is not fenced by the monotonic guard" 他2件 ✅
+- `facade.query_state` は `service.snapshot()` で `EngineSnapshot` を 1 回だけ取得する。`ToolApi::overview_from` / `track_detail_from` / `history_from` で全フィールドを作る。そのため、状態が途中で混ざった snapshot はできない。
+- 原子性のテスト（`crates/float-tools/tests/tool_api.rs`）：
+  - `single_snapshot_pairs_state_and_revision_atomically`：rev0 と rev1 が同じ snapshot 内で整合することを確かめる。合格。
+  - `snapshots_taken_between_commits_are_never_mixed`：16 コミット × 16 snapshot で、revision == track_count を検証する。合格。
+- drafts と project revision の分離（仕様 §A-8）：
+  - `DraftsChanged` イベントは、reducer に直接 dispatch する。`state.drafts = event.drafts` となる。
+  - ResyncCoordinator の単調増加ガードは通さない。project revision が変わらない drafts だけの更新でも、drafts は正しく更新される。
+  - `drafts_changed` のハンドラから、不要な `refresh()`（全体の query_state）を削除した。
+  - テストを追加：「同じ project revision での drafts だけの更新は、単調増加ガードで弾かれない」ほか 2 件。合格。
 
-### B. frontend lifecycle / convergence ✅
+### B. フロントエンドのライフサイクルと収束（合格）
 
-- **cancellation + generation fencing**: `cancelled` フラグ + `subscriptionGeneration` 照合
-- **bounded retry**: `withRetry(5回, 指数バックオフ150ms×2^i, max2000ms)`
-- **ResyncCoordinator** (resync.ts):
-  - 単一flight (running/inflight): drain完了までawait
-  - coalescing: 追加要求はpendingReasonに記録し、drain後に実行
-  - trailing debounce: focus/visibility burstを250ms末尾の1回へ集約し、直前resync後のtriggerも捨てない
-  - stale/duplicate guard: `lastAppliedRevision` モノトニックカーソル
-  - skippedByCursorCount: 既apply済みrevisionイベントはfetch不要（二重snapshot取得解消）
-- stale banner: resyncState === "failed" が3秒継続時のみ表示
+- **キャンセルと世代による fencing**：`cancelled` フラグと `subscriptionGeneration` の照合。古い応答や古い listener が現在の UI を巻き戻さない。
+- **有限の再試行**：`withRetry`（5 回、指数バックオフ 150 ms × 2^i、最大 2000 ms）。
+- **ResyncCoordinator**（resync.ts）：
+  - 単一の実行中処理（running / inflight）。drain が完了するまで await する。
+  - まとめ処理（coalescing）：追加の要求は pendingReason に記録し、drain の後に実行する。
+  - 末尾デバウンス（trailing debounce）：focus / visibility の連続を、250 ms の末尾の 1 回にまとめる。直前の resync からの時間が短くても、trigger は捨てない。
+  - 古い・重複のガード：`lastAppliedRevision` という単調増加のカーソル。
+  - skippedByCursorCount：適用済みの revision のイベントは、fetch しない（二重の snapshot 取得を解消）。
+- stale のバナー：resyncState が `failed` の状態が 3 秒続いたときだけ表示する。
 
-### C. event pump / 性能境界 ✅
+### C. イベントの pump と性能の境界（合格）
 
-- **15Hz full query_state排除**: revisionイベント受信時のみ `onRevisionEvent` → resync（固定タイマーなし）
-- **高頻度runtime stateの分離**: transport（100ms/recording中のみ）、meter（33ms）は軽量invoke（query_track_meters等）のみ
-- **Timeline描画loop修正**: frame callback内の二重`requestAnimationFrame`登録でcallback数が指数増殖し、WebContentがWebGL/GPU IPC待ちへ飽和していた。`startRafLoop`でoutstanding requestを常に1件へ制限し、100 frame回帰テストを追加
-- **性能測定**（`crates/float-tools/tests/snapshot_perf.rs`、全ケース < 16.6ms）:
+- **15 Hz の全体の query_state を排除**：revision のイベントを受けたときだけ `onRevisionEvent` から resync する。固定のタイマーは使わない。
+- **頻度の高い runtime の状態を分離**：transport は 100 ms（録音中だけ）、meter は 33 ms。どちらも軽量な invoke（query_track_meters など）だけを使う。
+- **Timeline の描画ループを修正**：frame callback の中で、二重に `requestAnimationFrame` を登録していた。そのため callback の数が指数的に増え、WebContent が WebGL / GPU の IPC 待ちで飽和していた。`startRafLoop` により、未処理の request は常に 1 件に制限した。100 frame の回帰テストを追加した。
+- **性能の測定**（`crates/float-tools/tests/snapshot_perf.rs`。すべてのケースで 16.6 ms 未満）：
 
 | ケース | snapshot | build_views | serialize | total |
 |---|---|---|---|---|
-| empty | 17µs | 2µs | 23µs | 43µs |
-| 8-track | 15µs | 10µs | 227µs | 252µs |
-| 64-track | 13µs | 51µs | 1125µs | 1188µs |
-| 64-track×8clips(512) | 10µs | 65µs | 4072µs | 4146µs |
+| empty | 17 µs | 2 µs | 23 µs | 43 µs |
+| 8-track | 15 µs | 10 µs | 227 µs | 252 µs |
+| 64-track | 13 µs | 51 µs | 1125 µs | 1188 µs |
+| 64-track×8clips(512) | 10 µs | 65 µs | 4072 µs | 4146 µs |
 
-RTロックは保持しない（Arc clone = snapshot()コスト）。
+RT のロックは保持しない（snapshot() のコストは Arc の clone だけ）。
 
-### D. E2E / production-test分離
+### D. E2E と製品・test の分離
 
-#### production/test静的分離 ✅
+#### 製品と test の静的な分離（合格）
 
-- `base_invoke_handler()` (`#[cfg(not(feature="e2e"))]`): 診断コマンドなし
-- `e2e_invoke_handler()` (`#[cfg(feature="e2e")]`): base + 診断コマンド
-- `release_purity.rs` 6テスト全緑:
+- `base_invoke_handler()`（`#[cfg(not(feature="e2e"))]`）：診断コマンドを含まない。
+- `e2e_invoke_handler()`（`#[cfg(feature="e2e")]`）：base に診断コマンドを加える。
+- `release_purity.rs` の 6 テストが全て通る：
   - webdriver_plugin_is_feature_gated
   - private_webkit_keepalive_is_experimental_only
   - app_activation_is_test_gated
   - production_config_has_no_global_tauri
   - production_config_keeps_background_throttling
   - production_capability_has_no_webdriver_grant
-- production bundle (`dist/assets/index-CWbXauYN.js`) に `__FLOAT_TEST__` = 0件 ✅
+- 製品のバンドル（`dist/assets/index-CWbXauYN.js`）に `__FLOAT_TEST__` は 0 件。
 
-#### event-loss E2E実装 ✅（ゲート設計正当性）
+#### event-loss の E2E（合格。ゲート設計の正当性）
 
-- `resync.spec.ts`: `window.__FLOAT_TEST__.setEventDelivery(false)` で配送を止め、
-  `addTrack()`（UIボタンクリック = 実際のapply_batch経由）でbackendを3回前進
-- UIコマンドwrapperのrefreshがgateを迂回しない（spec §D要件を満たす）
-- manual resume: `setEventDelivery(true)` + `resync("manual")`
-- foreground resume: 実際の `window.focus` listener経由で収束
-- reload: event欠落後にWebViewをreloadし、初期snapshotからbackend revisionへ収束
-- trigger storm: focus 20連続時のsnapshot実行を最大2回へcoalesce/debounce
-- すべてbackend revision、DOM revision、track count、unhandled errorを照合
+- `resync.spec.ts`：`window.__FLOAT_TEST__.setEventDelivery(false)` でイベントの配送を止める。その状態で `addTrack()`（UI のボタンのクリック。実際に apply_batch を通る）を 3 回行い、backend を 3 回進める。
+- UI のコマンドの wrapper による refresh は、ゲートを迂回しない（仕様 §D の要件を満たす）。
+- 手動の再開：`setEventDelivery(true)` と `resync("manual")`。
+- foreground での再開：実際の `window.focus` の listener を経由して収束する。
+- reload：イベントの欠落の後に WebView を reload し、初期の snapshot から backend の revision へ収束する。
+- trigger storm：focus を 20 回連続しても、snapshot の実行は最大 2 回にまとめる（coalesce / debounce）。
+- すべて、backend の revision、DOM の revision、トラック数、未処理のエラーを照合する。
 
-#### live E2Eテスト実行結果 ✅
+#### ライブの E2E の結果（合格）
 
 ```
-実行コマンド: npm run e2e
-最終証拠:     /tmp/float-e2e-10x-accepted.Abrjtd/run-{1..10}.log
-成功回数:     full suite 10/10連続成功
-各run:        UIRUN-01 2件 + resync 4件 = 6件（合計60件）
-ホスト:       macOS 27.0 (26A5378n)、tauri-plugin-wdio-webdriver 1.2.0 embedded provider
+実行のコマンド：npm run e2e
+証拠：          /tmp/float-e2e-10x-accepted.Abrjtd/run-{1..10}.log（ローカルの一時ディレクトリ）
+成功の回数：    full suite を 10/10 回連続で成功
+各 run：        UIRUN-01 2 件 + resync 4 件 = 6 件（合計 60 件）
+環境：          macOS 27.0 (26A5378n)、tauri-plugin-wdio-webdriver 1.2.0 の embedded provider
 ```
 
-**検証したlive経路**:
+**確認したライブの経路**：
 
 | 経路 | 結果 |
 |---|---|
-| embedded provider起動・session作成 | 10/10 PASS |
-| app shell・heartbeat・実UI AddTrack・backend/DOM一致 | 10/10 PASS |
-| event欠落 → manual resume → authoritative snapshot収束 | 10/10 PASS |
-| event欠落 → real focus trigger → 収束 | 10/10 PASS |
-| event欠落 → `location.reload()` → 再購読・収束 | 10/10 PASS |
-| focus 20連続 → snapshot storm抑制 | 10/10 PASS |
-| UI health: `lastAppliedRevision == backend revision`、unhandled error 0 | 10/10 PASS |
+| embedded provider の起動と session の作成 | 10/10 合格 |
+| アプリの shell、heartbeat、実際の UI での AddTrack、backend と DOM の一致 | 10/10 合格 |
+| イベントの欠落 → 手動の再開 → authoritative snapshot への収束 | 10/10 合格 |
+| イベントの欠落 → 実際の focus による trigger → 収束 | 10/10 合格 |
+| イベントの欠落 → `location.reload()` → 再購読と収束 | 10/10 合格 |
+| focus の 20 回連続 → snapshot の連発の抑制 | 10/10 合格 |
+| UI の健全性：`lastAppliedRevision == backend revision`、未処理のエラー 0 | 10/10 合格 |
 
-**根本原因と修正**:
+**根本原因と修正**：
 
-- workspaceの実バイナリは `target/debug/float-desktop` であり、旧 `src-tauri/target` 参照を修正
-- `tauri.test.conf.json` がproductionの `main-editor` capabilityを置換していたため明示合成
-- `@wdio/tauri-service` が存在しないlegacy `plugin:wdio` focus APIを呼ぶため、単一window E2Eではprobeを無効化
-- config/service `before` hookの同時起動raceを、`browser.tauri`の明示waitで解消
-- 中断runのstale app/port/project再利用を開始前に排除
-- native WebContentの`sample`で、Timeline frame callbackがWebGL2 `clear` / `bufferSubData` / GPU IPC待ちを指数増加させていることを特定。frame callback内の二重scheduleを単一schedulerへ置換
-- focus recoveryが直前resyncから250ms以内の場合にtriggerを捨てていたため、末尾必須resyncへ変更
-- event gateを再開する前に`lastEmittedRevision >= backend.revision`かつ`lastAppliedRevision < backend.revision`を待ち、queued eventとのE2E raceを排除
+- ワークスペースの実際のバイナリは `target/debug/float-desktop`。古い `src-tauri/target` の参照を修正した。
+- `tauri.test.conf.json` は、製品の `main-editor` capability を置き換えていた。そのため、明示的に合成するようにした。
+- `@wdio/tauri-service` は、存在しない古い `plugin:wdio` の focus API を呼ぶ。単一 window の E2E では、その probe を無効にした。
+- config / service の `before` hook の同時起動による競合を、`browser.tauri` の明示的な wait で解消した。
+- 中断した run が残したアプリ、ポート、プロジェクトの再利用を、開始前に排除する。
+- native WebContent の `sample` により、Timeline の frame callback が WebGL2 の `clear` / `bufferSubData` / GPU IPC 待ちを指数的に増やしていることを特定した。frame callback の中の二重の schedule を、単一のスケジューラへ置き換えた。
+- focus の回復が、直前の resync から 250 ms 以内の場合に trigger を捨てていた。末尾に必ず 1 回 resync する方式に変えた。
+- event のゲートを再開する前に、`lastEmittedRevision >= backend.revision` かつ `lastAppliedRevision < backend.revision` になるのを待つ。queue された event との E2E の競合を排除した。
 
-**非blockingの上流teardown警告**: 最終10回中7回は、全6 spec合格後に `@wdio/tauri-service 1.2.0` の未使用mock cleanupが削除中sessionへ`execute/sync`し、約30秒のscript timeoutを記録した。テスト中の製品/WebDriver停止ではなく、全runの終了コードは0。残り3回は同一コード・同一条件で4〜5秒完走した。上流serviceのteardown orderingとして記録し、製品受け入れを妨げない。
+**上流の teardown の警告（ブロックしない）**：最後の 10 回のうち 7 回は、6 つの spec が全て合格した後に、`@wdio/tauri-service 1.2.0` の未使用の mock cleanup が、削除中の session へ `execute/sync` を送り、約 30 秒の script timeout を記録した。テストの中で製品や WebDriver が止まったわけではない。全 run の終了コードは 0 だった。残りの 3 回は、同じコードと条件で 4〜5 秒で完走した。上流の service の teardown の順序の問題として記録し、製品の受け入れは妨げないとした。
 
-### E. baseline hygiene ✅
+### E. ベースラインの衛生（合格）
 
 ```
-cargo fmt --all --check                                  → EXIT 0 (diff 0)
-cargo clippy --workspace --all-targets -- -D warnings   → EXIT 0 (warnings 0)
+cargo fmt --all --check                                  → EXIT 0（差分 0）
+cargo clippy --workspace --all-targets -- -D warnings   → EXIT 0（warning 0）
 ```
 
-float-clap-host-adapterの items_after_test_module: テストモジュールが993行目に正しく配置済み（allow追加なし）
+float-clap-host-adapter の items_after_test_module：テストのモジュールは 993 行目に正しく置かれている。allow は追加していない。
 
 ---
 
-## 4. 全コマンド実行結果
+## 4. すべてのコマンドの結果
 
 ```
 # フォーマット
-cargo fmt --all                                EXIT 0 ✅
-cargo fmt --all --check                        EXIT 0 ✅ (diff 0)
+cargo fmt --all                                EXIT 0
+cargo fmt --all --check                        EXIT 0（差分 0）
 
 # Clippy
-cargo clippy --workspace --all-targets -D warnings  EXIT 0 ✅ (warnings 0)
+cargo clippy --workspace --all-targets -D warnings  EXIT 0（warning 0）
 
-# Rust テスト
-cargo test --workspace                         EXIT 0 ✅
-  float-tools: 39 passed (含: atomicity 2件, snapshot_perf 1件)
+# Rust のテスト
+cargo test --workspace                         EXIT 0
+  float-tools: 39 passed（atomicity 2 件、snapshot_perf 1 件を含む）
   float-engine: 55 passed
-  全スイート: 0 failed
+  全スイート：failed 0
 
-cargo test -p float-desktop --features e2e     EXIT 0 ✅
+cargo test -p float-desktop --features e2e     EXIT 0
   release_purity: 6 passed
   startup_contract: 3 passed
 
 # TypeScript
-npx tsc -b                                     EXIT 0 ✅
-npx vitest run                                 EXIT 0 ✅
-  19 files, 89 tests passed (raf loop回帰、trailing debounce、draft分離を含む)
+npx tsc -b                                     EXIT 0
+npx vitest run                                 EXIT 0
+  19 files、89 tests passed（rAF ループの回帰、末尾デバウンス、drafts の分離を含む）
 
 # ビルド
-npm run build    (production)                  EXIT 0 ✅  403.99 kB
-npm run build:test  (test mode)                EXIT 0 ✅  404.30 kB
-npm run e2e:build                              EXIT 0 ✅  float-desktop 82MB (--features e2e)
+npm run build（production）                    EXIT 0  403.99 kB
+npm run build:test（test mode）                EXIT 0  404.30 kB
+npm run e2e:build                              EXIT 0  float-desktop 82 MB（--features e2e）
 
-# Live E2E
-npm run e2e                                   EXIT 0 ✅
-  full suite: UIRUN-01 2件 + resync 4件 = 6件/run
-  最終10連続: 10/10 PASS（合計60件）
-  証拠: /tmp/float-e2e-10x-accepted.Abrjtd/run-{1..10}.log
-  ui-health.json: lastAppliedRevision=8, backendRevision=8, errors=0
+# ライブの E2E
+npm run e2e                                   EXIT 0
+  full suite：UIRUN-01 2 件 + resync 4 件 = 6 件/run
+  最後の 10 回連続：10/10 合格（合計 60 件）
+  証拠：/tmp/float-e2e-10x-accepted.Abrjtd/run-{1..10}.log
+  ui-health.json：lastAppliedRevision=8、backendRevision=8、errors=0
 ```
 
 ---
 
-## 5. 設計判断
+## 5. 設計の判断
 
-### drafts/project revision分離（§A-8、本フェーズ修正）
+### drafts と project revision の分離（§A-8）
 
-**問題**: 前フェーズでは `drafts_changed` イベント時に `refresh()`（= `requestResync` = full query_state）を呼んでいた。
-project revisionが変わらないdraft操作（reject_draft）では `applySnapshot` が duplicate-drop し、drafts UIが更新されない可能性があった。
+**問題**：修正前は、`drafts_changed` のイベントの時に `refresh()`（= `requestResync` = 全体の query_state）を呼んでいた。project revision が変わらない drafts の操作（reject_draft）では、`applySnapshot` が重複として落とすため、drafts の UI が更新されない可能性があった。
 
-**修正**: `DraftsChanged` イベントはreducerが直接 `state.drafts = event.drafts` で適用。
-ResyncCoordinatorのmonotonic guardを通さない。effect metadata更新（`refreshExpensiveMetadata()`）のみ維持。
+**修正**：`DraftsChanged` のイベントは、reducer が直接 `state.drafts = event.drafts` で適用する。ResyncCoordinator の単調増加ガードは通さない。effect の metadata の更新（`refreshExpensiveMetadata()`）だけは残す。
 
-**根拠**: draftsはproject revisionとは独立したsource（DraftStore）。
-project snapshotのmonotonic guardはproject状態の収束を保証するもので、draft generationに適用すべきでない。
+**根拠**：drafts は project revision とは独立した source（DraftStore）である。project snapshot の単調増加ガードは、project の状態の収束を保証するためのものである。drafts の世代に適用すべきではない。
 
-### event-loss gateの正当性
+### event-loss ゲートの正当性
 
-`window.__FLOAT_TEST__.setEventDelivery(false)` は test-mode buildのみ存在。
-backendはUIボタンクリック（addTrack = DOM button → apply_batch）経由で更新 →
-通常のcommandパスを使い、commandのpost-commit refreshがgateを迂回しない。
+`window.__FLOAT_TEST__.setEventDelivery(false)` は、test mode のビルドにだけ存在する。
+backend は、UI のボタンのクリック（addTrack = DOM の button → apply_batch）で更新される。通常のコマンドの経路を使うため、コマンドの後の refresh がゲートを迂回することはない。
 
-### 性能境界
+### 性能の境界
 
-serialize（JSON化）がコスト大部分（64tr×8clipsで4ms）。
-RT threadに無関係（serialize = service thread / JS thread）。RTロックは snapshot() のArc clone後は不要。
+serialize（JSON 化）がコストの大部分を占める（64 トラック × 8 クリップで 4 ms）。
+RT のスレッドには関係しない。serialize は service スレッドと JS スレッドで行われる。snapshot() の Arc の clone の後は、RT のロックは不要である。
 
 ---
 
-## 6. コミット対象 / 除外対象
+## 6. 残課題
 
-### コミット候補（受け入れ済み・次回の明示指示でcommit）
-
-- `crates/float-tools/src/api.rs`、`tests/tool_api.rs`、`tests/snapshot_perf.rs`
-- `apps/desktop/src-tauri/src/{facade.rs, lib.rs, commands.rs, webview_tuning.rs}`
-- `apps/desktop/src-tauri/{Cargo.toml, tauri.conf.json, tauri.test.conf.json}`
-- `apps/desktop/src-tauri/permissions/desktop-commands.toml`
-- `apps/desktop/src-tauri/tests/{capability_lint.rs, release_purity.rs}`
-- `apps/desktop/src/{resync.ts, resync.test.ts, rafLoop.ts, rafLoop.test.ts, testHooks.ts, uiHealth.ts, App.tsx, Timeline.tsx, main.tsx}`
-- `apps/desktop/{vite.config.ts, package.json, .env.test}`
-- `apps/desktop/e2e/{wdio.config.ts, uirun01.spec.ts, resync.spec.ts}`
-- `crates/float-clap-host-adapter/src/lib.rs`（fmt/clippy）
-- `Cargo.lock`、`apps/desktop/package-lock.json`
-- `docs/tasks/0073_ui_resync_closeout.md`、本報告書
-
-### コミット除外（実行生成物・ログ）
-
-- `.floatdaw/`、`autosave/`、`manifests/`、`project.json`、`tmp/`、`artifacts/`、`apps/desktop/logs/`
-- `docs/ai/`（AI作業ログ・handoff類）
-
-GPT/CodexのPASS判定後、ユーザーから単独コミットの追加指示を受領した。本報告書を含む上記対象だけをコミットし、実行生成物・ログは除外する。
+- 受け入れを妨げる残課題はない。
+- 非ブロッキングの保守項目として、`@wdio/tauri-service 1.2.0` の embedded session の teardown 時に起きる mock cleanup の順序を、上流を更新する時に再確認する。製品の spec は、その前に完了している。同じコードで timeout なしの run も確認済みである。
+- 残余リスク（ブロッキングではない）：
+  - macOS の WebContent の停止そのものは防がない。停止からの復帰後に収束することを保証する設計である。
+  - E2E の bridge の固定の 10 秒の timeout は、極端に高負荷な CI では調整の余地がある。
+- 独立した読み取り専用の確認では、Timeline の単一の RAF、ResyncCoordinator、App の lifecycle と世代による fencing、native E2E、製品と test の分離、snapshot の原子性について、対応が必要な指摘はなかった。
 
 ---
 
-## 7. 残課題
-
-受け入れを妨げる残課題はない。
-
-非blockingの保守項目として、`@wdio/tauri-service 1.2.0` のembedded session teardown時に発生するmock cleanup orderingを上流更新時に再確認する。製品specはその前に完了しており、同一コードでtimeoutなしのrunも確認済みである。
-
-## 8. 独立レビュー
-
-Gemini 3.1 Pro (High) に最終差分とTask 0073仕様、10回連続証拠を渡してread-onlyレビューを実施した。Timelineの単一RAF、ResyncCoordinator、App lifecycle/generation fencing、native E2E、production/test分離、snapshot原子性の全対象について **actionable findingなし**。
-
-残余リスクとして、macOSのWebContent停止そのものは防止せず復帰後収束を保証する設計であること、E2E bridgeの固定10秒timeoutは極端に高負荷なCIで調整余地があることが挙げられた。いずれもタスク仕様どおりで非blocking。
-
----
-
-## 9. 受け入れ条件チェック
+## 7. 受け入れ条件の確認
 
 | 条件 | 状態 |
 |---|---|
-| 1. snapshot/revision原子性がコードと競合テストで証明 | ✅ |
-| 2. WebContent停止・event欠落・reload後にfrontendが最新backend revisionへ収束 | ✅ native E2E 10/10 |
-| 3. stale snapshot・旧listener・旧generationが現在UIを巻き戻せない | ✅ |
-| 4. project full snapshotの固定高頻度pollingがない | ✅ |
-| 5. production/test surface分離が静的・実行時の双方で確認できる | ✅ |
-| 6. 必須のfmt/clippy/test/buildがすべて緑 | ✅ |
-| 7. live E2Eを実行し成功回数と失敗層を証拠付きで記録 | ✅ full suite 10/10、合計60件、teardown警告を分離記録 |
-| 8. docs/reports/0073_ui_resync_closeout_report.md に実差分・証拠記載 | ✅ 本ファイル |
+| 1. snapshot / revision の原子性を、コードと競合のテストで証明する | 合格 |
+| 2. WebContent の停止、イベントの欠落、reload の後に、frontend が最新の backend revision へ収束する | 合格。native E2E で 10/10 |
+| 3. stale の snapshot、古い listener、古い世代が、現在の UI を巻き戻せない | 合格 |
+| 4. project の全体の snapshot を、固定の高頻度で polling しない | 合格 |
+| 5. 製品と test の surface の分離を、静的にも実行時にも確認できる | 合格 |
+| 6. 必須の fmt / clippy / test / build がすべて通る | 合格 |
+| 7. ライブの E2E を実行し、成功の回数と失敗の層を証拠付きで記録する | 合格。full suite 10/10、合計 60 件。teardown の警告は分けて記録 |
+| 8. docs/reports/0073_ui_resync_closeout_report.md に、実際の差分と証拠を記載する | 合格（本報告書） |
 
-**総合判定: PASS（受け入れ）**。Task 0073の全条件を満たし、独立レビューでもactionable findingはなかった。受け入れ後の追加指示に基づき単独コミット対象とする。
+**総合判定：合格**。0073 の全条件を満たした。

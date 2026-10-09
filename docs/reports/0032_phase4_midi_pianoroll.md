@@ -1,45 +1,48 @@
-# Status: Complete
+# ステータス: 完了
 
-Task 0032 Phase 4 MIDI + Piano Roll is implemented without committing.
+タスク0032のPhase 4で、MIDI編集とピアノロールを実装した。
 
-## Acceptance Matrix
+## 受け入れマトリクス
 
-| # | Condition | Result | Evidence |
+| # | 条件 | 結果 | 根拠 |
 |---|---|---|---|
-| 1 | MIDI clip/note model roundtrip | PASS | `midi_clip_roundtrips_through_json`; existing persist `save_load_roundtrip_preserves_complete_project` passed in workspace test |
-| 2 | MIDI edit CommandBus 5-stage/undo/schema/injection boundary | PASS | `midi_note_commands_commit_diff_and_undo_through_command_bus`; `schema_v4_capabilities_publish_embedding_analysis`; `phase4_midi_commands_are_published` |
-| 3 | Note event RT path allocation-gated | PASS | `midi_note_synth_callback_path_is_allocation_free`, allocation violations 0 |
-| 4 | Built-in synth determinism | PASS | `midi_builtin_synth_is_bit_exact` |
-| 5 | Piano roll UI command editing | PASS | `piano roll command helpers` in `apps/desktop/src/App.test.tsx`; UI adds/displays/selects/moves/resizes/deletes/velocity-edits MIDI notes via Batch commands |
-| 6 | Build/test/clippy/fmt | PASS | `cargo test --workspace --all-targets`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo fmt --all -- --check`; `npm test -- --run`; `npx tsc -b`; `npm run build` |
-| 7 | plugin/semantic/ml unchanged | PASS | `git diff --name-only` only shows `float-core`, `float-engine`, `float-tools` schema/tests, `apps/desktop`, and this report |
+| 1 | MIDI のクリップとノートのモデルが JSON で往復する | 合格 | `midi_clip_roundtrips_through_json`。既存の persist の `save_load_roundtrip_preserves_complete_project` が workspace のテストで合格した |
+| 2 | MIDI 編集が CommandBus の5段階（validate、dry-run、diff、権限、commit / propose）、undo、schema、注入の境界を通る | 合格 | `midi_note_commands_commit_diff_and_undo_through_command_bus`; `schema_v4_capabilities_publish_embedding_analysis`; `phase4_midi_commands_are_published` |
+| 3 | ノートイベントの RT 経路が割り当て検査（allocation-gated）を通る | 合格 | `midi_note_synth_callback_path_is_allocation_free`。割り当て違反は0 |
+| 4 | 内蔵シンセの決定性 | 合格 | `midi_builtin_synth_is_bit_exact` |
+| 5 | ピアノロールの UI によるコマンド編集 | 合格 | `apps/desktop/src/App.test.tsx` の `piano roll command helpers`。UI は Batch コマンドを通じて MIDI ノートの追加、表示、選択、移動、長さ変更、削除、ベロシティ編集を行う |
+| 6 | build / test / clippy / fmt | 合格 | `cargo test --workspace --all-targets`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo fmt --all -- --check`; `npm test -- --run`; `npx tsc -b`; `npm run build` |
+| 7 | プラグイン、意味層、ML は未変更 | 合格 | `git diff --name-only` で、`float-core`、`float-engine`、`float-tools` の schema とテスト、`apps/desktop`、本報告書だけに変更があることを確認 |
 
-## Added / Changed Files
+## 追加・変更ファイル
 
-- `crates/float-core/src/command.rs`: implemented Phase 4 MIDI note commands: add, delete, move, resize, velocity. Commands are available, safe, diffable, undoable through existing snapshots, and published in schema.
-- `crates/float-core/tests/command_bus_properties.rs`: MIDI command/undo/injection-boundary and MIDI clip JSON roundtrip tests.
-- `crates/float-engine/src/event.rs`: added allocation-free `RtEvent::NoteOn` / `NoteOff` block event payloads.
-- `crates/float-engine/src/graph.rs`: compiles MIDI clip notes to sample ranges and renders a deterministic minimal sine synth.
-- `crates/float-engine/tests/playback_phase0.rs`: MIDI RT allocation gate and deterministic synth tests.
-- `crates/float-tools/src/schema.rs`: `COMMAND_SCHEMA_VERSION` bumped to 4.
-- `crates/float-tools/tests/tool_api.rs`: Phase 4 MIDI command schema availability tests.
-- `apps/desktop/src/*`: MIDI clip typing, piano roll UI, MIDI track/clip creation, command helper tests, and audio content serde shape fixes.
-- `docs/reports/0032_phase4_midi_pianoroll.md`: this report.
+- `crates/float-core/src/command.rs`: MIDI ノートのコマンドを実装した。追加、削除、移動、長さ変更、ベロシティ。コマンドは既存のスナップショットを通じて利用可能、安全、差分計算可能、undo 可能であり、schema に公開している。
+- `crates/float-core/tests/command_bus_properties.rs`: MIDI コマンドの undo と注入境界、MIDI クリップの JSON 往復のテスト。
+- `crates/float-engine/src/event.rs`: 割り当てのない `RtEvent::NoteOn` / `NoteOff` のブロックイベントのペイロードを追加した。
+- `crates/float-engine/src/graph.rs`: MIDI クリップのノートをサンプル範囲にコンパイルし、決定的な最小限の sine シンセをレンダリングする。
+- `crates/float-engine/tests/playback_phase0.rs`: MIDI の RT 割り当て検査と、シンセの決定性のテスト。
+- `crates/float-tools/src/schema.rs`: `COMMAND_SCHEMA_VERSION` を 4 に上げた。
+- `crates/float-tools/tests/tool_api.rs`: Phase 4 の MIDI コマンドの schema の利用可能性のテスト。
+- `apps/desktop/src/*`: MIDI クリップの型付け、ピアノロール UI、MIDI トラックとクリップの作成、コマンドヘルパーのテスト、オーディオコンテンツの serde の形状の修正。
+- `docs/reports/0032_phase4_midi_pianoroll.md`: 本報告書。
 
-## RT Invariants
+## RT の不変条件
 
-MIDI notes are converted during graph compilation into `CompiledMidiNote` values with absolute sample start/end. The RT callback only scans preallocated vectors and computes deterministic samples; it does not allocate, lock, or perform I/O. The new note RT event variants are plain copyable payloads; queue overflow does not use the SetParam coalescing mailbox for note events because coalescing note-on/off would break ordering semantics.
+MIDI ノートは、グラフのコンパイル時に `CompiledMidiNote` の値へ変換し、絶対サンプルの開始と終了を持たせる。RT のコールバックは、事前に確保したベクタを走査して決定的なサンプルを計算するだけである。割り当て、ロック、I/O は行わない。新しいノートの RT イベントのバリアントは、コピー可能な単純なペイロードである。キューがあふれても、ノートのイベントには SetParam の合体用メールボックスを使わない。note-on と note-off を合体させると順序の意味が壊れるためである。
 
-## Command Isomorphism
+## コマンドの同型性
 
-MIDI edits are normal `Command` variants and pass through the same validate, dry-run, diff, permission, commit/propose pipeline as UI and AI edits. The injection-boundary test uses an AI actor and an instruction-like MIDI track name; Core treats names as data and policy remains based on command kind plus structured diff.
+MIDI の編集は通常の `Command` のバリアントであり、UI と AI の編集と同じ validate、dry-run、diff、権限、commit / propose の経路を通る。注入境界のテストでは、AI のアクターと、命令のように見える MIDI トラック名を使う。Core は名前をデータとして扱い、ポリシーはコマンドの種類と構造化された diff に基づく。
 
-## Known Limits
+## 既知の限界
 
-- The built-in MIDI instrument is intentionally minimal: deterministic sine synthesis, no envelopes beyond short attack/release, no instrument selection, no sustain/pitch bend.
-- Piano roll editing is command-driven with buttons/slider rather than drag gestures. It displays notes and supports add, move, resize, velocity, and delete through the shared Batch API.
-- Core `Project` itself is not directly serde-serialized in `float-core`; project.json roundtrip remains owned by `float-persist`. The workspace persistence roundtrip passed.
+- 内蔵の MIDI 楽器は意図的に最小限にしている。決定的な sine の合成で、短いアタックとリリース以外のエンベロープはない。楽器の選択、サステイン、ピッチベンドには対応しない。
+- ピアノロールの編集は、ドラッグ操作ではなくボタンとスライダによるコマンド駆動である。ノートを表示し、共通の Batch API を通じて追加、移動、長さ変更、ベロシティ、削除に対応する。
+- `float-core` の `Project` 自体は serde で直接シリアライズしていない。project.json の往復は `float-persist` が担う。workspace の永続化の往復テストは合格した。
 
-## Handoff
+## 引き継ぎ
 
-Future work should add richer note identity if multi-select editing needs duplicate note disambiguation beyond exact note values, add drag interactions to the piano roll, and route MIDI note events into hosted instruments once plugin MIDI input is in scope.
+今後の作業では、次の3点を検討する。
+- 複数選択の編集で、ノートの値の完全一致を超えて重複を区別する必要がある場合は、ノートの識別情報を豊かにする。
+- ピアノロールにドラッグ操作を加える。
+- プラグインの MIDI 入力が対象に入った時点で、MIDI ノートのイベントをホストされた楽器へ流す。

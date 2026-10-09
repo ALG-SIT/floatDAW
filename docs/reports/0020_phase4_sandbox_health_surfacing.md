@@ -1,115 +1,90 @@
-# Task 0020: Phase 4 Sandbox Health Surfacing
+# 0020 Phase 4 サンドボックスの健全性の表面化の報告
 
-Date: 2026-06-19
+日付: 2026-06-19
 
-## Status
+## 状況
 
-Partial achievement.
+部分達成である。
 
-Sandbox plug-in health is now classified, observed outside the RT path, surfaced to desktop/UI and Tool API/AI, and connected to preview fidelity. Synthetic SIGKILL, heartbeat hang, and intentional shutdown regressions pass. The requested real AGain VST3 SIGKILL walkthrough was not run in this environment because `FLOAT_PLUGIN_HOST` and `FLOAT_VST3_AGAIN_BUNDLE` were not set.
+サンドボックスのプラグインの健全性は、分類され、RT の経路の外で観測され、デスクトップ / UI と Tool API / AI に表示され、プレビューの忠実度に接続されている。合成の SIGKILL、ハートビートの停止、意図的な終了の回帰テストは合格する。
 
-## Implementation Summary
+実 AGain の VST3 による SIGKILL の確認は、未実施である。必要な環境変数（`FLOAT_PLUGIN_HOST`、`FLOAT_VST3_AGAIN_BUNDLE`）が未設定のため、この環境では実行していない。
 
-- Expanded sandbox health from `Available/Unavailable` to `Available`, `BypassedUnhealthy`, `Crashed`, `Unavailable`, and `IntentionallyClosed`.
-- Added shared-memory child heartbeat:
-  - child heartbeat period: 100 ms
-  - Service-side hang deadline: 500 ms
-- Added non-RT sandbox polling:
-  - child process exit without an intentional close mark -> `Crashed`
-  - heartbeat deadline miss -> `Crashed`
-  - RT output deadline bypass observed by Service -> `BypassedUnhealthy`
-  - graph teardown / explicit child shutdown -> `IntentionallyClosed`
-- Changed sandbox RT deadline fallback to bypass/pass-through instead of silent zero output.
-- Added `PluginHealthSnapshot` to engine snapshots and graph health polling.
-- Surfaced health through:
-  - Tool API `get_project_overview`
-  - Tool API `get_track_detail`
-  - Tool API `get_capabilities`
-  - Desktop `DesktopStateView`
-  - React track/effect rows
-- Added desktop manual retry action:
-  - `reinstantiate_plugins` republishes a freshly compiled graph for the current project.
-  - No automatic respawn.
-- Connected live health to `PreviewFidelity::Degraded` for `Crashed`, `Unavailable`, and `BypassedUnhealthy`.
-- Added ADR-0032 for heartbeat timing, health classification, teardown/crash distinction, and manual recovery policy.
+## 実装の要点
 
-## Design Notes
+- サンドボックスの健全性を、`Available/Unavailable` から、`Available`、`BypassedUnhealthy`、`Crashed`、`Unavailable`、`IntentionallyClosed` の5種類へ拡張した。
+- 共有メモリの子プロセスのハートビートを追加した。
+  - 子プロセスのハートビートの周期: 100 ms
+  - Service 側のハング判定の期限: 500 ms
+- RT の経路の外でサンドボックスをポーリングする。
+  - 意図的な終了の印なしに子プロセスが終了 → `Crashed`
+  - ハートビートの期限切れ → `Crashed`
+  - Service が観測した RT の出力期限の超過によるバイパス → `BypassedUnhealthy`
+  - グラフの破棄、または子プロセスの明示的な終了 → `IntentionallyClosed`
+- サンドボックスの RT の締め切りのフォールバックを、無音の出力から、バイパス（そのまま通す）に変更した。
+- `PluginHealthSnapshot` をエンジンのスナップショットとグラフの健全性のポーリングに追加した。
+- 健全性を次の経路で表示する。
+  - Tool API の `get_project_overview`、`get_track_detail`、`get_capabilities`
+  - デスクトップの `DesktopStateView`
+  - React のトラック行とエフェクト行
+- デスクトップに手動の再試行を追加した。
+  - `reinstantiate_plugins` は、現在のプロジェクトについて、新しくコンパイルしたグラフを公開し直す。
+  - 自動の再起動はしない。
+- ライブの健全性を、`Crashed`、`Unavailable`、`BypassedUnhealthy` のとき `PreviewFidelity::Degraded` に接続した。
+- ADR-0032 を追加した。ハートビートの時間、健全性の分類、終了とクラッシュの区別、手動の復旧の方針を定める。
 
-RT invariant is preserved: audio processing reads atomic health and uses the shared-memory ring only. Process polling, heartbeat deadline evaluation, child termination, state snapshotting, UI events, and retry/recompile all happen outside the RT callback.
+## 設計上の注記
 
-Health is represented as typed enum data. Project-provided names and plug-in ids remain data fields and are not converted into prompts or control text. Existing prompt-injection regression remains green.
+RT の不変条件は保たれている。音声処理は、アトミックな健全性と共有メモリのリングだけを読む。プロセスのポーリング、ハートビートの期限の評価、子プロセスの終了、状態のスナップショット、UI のイベント、再試行と再コンパイルは、すべて RT のコールバックの外で行う。
 
-`IntentionallyClosed` is applied before graph teardown kills the child. This prevents normal graph replacement or shutdown from being reported as a crash.
+健全性は型付きの enum データとして表す。プロジェクトに由来する名前やプラグインの ID はデータのフィールドにとどめ、プロンプトや制御文字列へ変換しない。既存のプロンプトインジェクションの回帰テストは合格を維持する。
 
-## Acceptance Matrix
+`IntentionallyClosed` は、グラフの破棄が子プロセスを終了させる前に設定する。これにより、通常のグラフの差し替えや終了が、クラッシュとして報告されない。
 
-| # | Acceptance item | Status | Evidence / Caveat |
+## 受け入れの対応表
+
+| # | 条件 | 状態 | 根拠・注記 |
 |---|---|---|---|
-| 1 | During playback, SIGKILL real VST3 AGain child -> host continues with zero xruns, node bypass, `Crashed` reflected in desktop/UI/AI/preview fidelity | Partial | Synthetic cross-process sandbox SIGKILL test passes and reports `Crashed`; real AGain walkthrough not run because required env vars were absent. |
-| 2 | Hung but live child is detected as `Crashed` by heartbeat deadline | Achieved | `heartbeat_deadline_detects_hung_child_as_crashed` passes. |
-| 3 | Engine-intentional close is `IntentionallyClosed`, not `Crashed` | Achieved | `intentional_shutdown_is_not_reported_as_crash` passes; graph `Drop` marks before child termination. |
-| 4 | UI distinguishes `Crashed` / `Unavailable` and provides manual re-enable; no auto respawn | Achieved | React effect rows show status-specific labels and retry button for `Crashed`/`Unavailable`; retry calls `reinstantiate_plugins`; no automatic respawn loop added. |
-| 5 | Health is typed data for AI and prompt-injection boundary remains intact | Achieved | `PluginHealthView` is structured enum data in overview/detail/capabilities; `prompt_injection_text_stays_data_and_cannot_elevate_policy` passes. |
-| 6 | RT path invariant maintained | Achieved | Heartbeat/polling are non-RT; RT path reads atomic health only for health decisions and does not lock/poll processes. |
-| 7 | Phase 0-3 green, no-plugin golden bit-exact, 0017-0019 sandbox/transport/real VST3 tests green | Partial | `cargo test --workspace` passes, including existing sandbox/transport and SDK-gated VST3 tests. Real SDK-gated AGain tests were skipped where env vars were absent. |
+| 1 | 再生中に実際の VST3 AGain の子プロセスを SIGKILL → ホストは xrun ゼロで継続、ノードはバイパス、`Crashed` がデスクトップ / UI / AI / プレビューの忠実度に反映される | 部分達成 | 合成のクロスプロセスの SIGKILL テストが合格し、`Crashed` を報告する。実 AGain の確認は、環境変数が未設定のため未実施。 |
+| 2 | 停止しているが生きている子プロセスが、ハートビートの期限で `Crashed` と検出される | 達成 | `heartbeat_deadline_detects_hung_child_as_crashed` が合格。 |
+| 3 | エンジンが意図的に閉じた場合は `Crashed` ではなく `IntentionallyClosed` になる | 達成 | `intentional_shutdown_is_not_reported_as_crash` が合格。グラフの `Drop` は、子プロセスを終了させる前に印を付ける。 |
+| 4 | UI が `Crashed` と `Unavailable` を区別し、手動で再有効化できる。自動の再起動はしない | 達成 | React のエフェクト行は、状態ごとのラベルと、`Crashed` / `Unavailable` の再試行ボタンを表示する。再試行は `reinstantiate_plugins` を呼ぶ。自動の再起動ループは追加していない。 |
+| 5 | 健全性は AI 向けの型付きデータであり、プロンプトインジェクションの境界は保たれる | 達成 | `PluginHealthView` は、overview / detail / capabilities で構造化された enum データである。`prompt_injection_text_stays_data_and_cannot_elevate_policy` が合格。 |
+| 6 | RT の経路の不変条件が保たれる | 達成 | ハートビートとポーリングは RT の外で動く。RT の経路は、健全性の判断のためにアトミックな健全性だけを読み、ロックもプロセスのポーリングもしない。 |
+| 7 | Phase 0〜3 が合格し、プラグインなしのゴールデンがビット単位で一致し、0017〜0019 のサンドボックス・転送・実 VST3 のテストが合格する | 部分達成 | `cargo test --workspace` が合格。既存のサンドボックス・転送と、SDK 依存の VST3 のテストを含む。環境変数が未設定の箇所では、SDK 依存の実 AGain のテストはスキップされた。 |
 
-## Verification
+## 検証
 
-Commands run:
+実行したコマンド:
 
-- `cargo test -p float-plugin-sandbox -p float-engine -p float-tools` -> pass
-- `cargo test --workspace` -> pass
-- `cargo clippy --workspace --all-targets` -> pass, warning 0
-- `cargo fmt --all --check` -> pass after formatting
-- `cd apps/desktop && npm test` -> pass
-- `cd apps/desktop && npx tsc --noEmit` -> pass
-- `cd apps/desktop && npm run build` -> pass
+- `cargo test -p float-plugin-sandbox -p float-engine -p float-tools`: 合格
+- `cargo test --workspace`: 合格
+- `cargo clippy --workspace --all-targets`: 合格。警告 0
+- `cargo fmt --all --check`: 整形後に合格
+- `cd apps/desktop && npm test`: 合格
+- `cd apps/desktop && npx tsc --noEmit`: 合格
+- `cd apps/desktop && npm run build`: 合格
 
-Real VST3 walkthrough:
+実 VST3 の確認:
 
-- Checked for `FLOAT_PLUGIN_HOST`, `FLOAT_VST3_AGAIN_BUNDLE`, and `VST3*` environment variables.
-- None were present in this shell, so the real AGain SIGKILL run was not executed.
+- `FLOAT_PLUGIN_HOST`、`FLOAT_VST3_AGAIN_BUNDLE`、`VST3*` の環境変数を確認した。
+- いずれもこのシェルには設定されていなかったため、実 AGain の SIGKILL の確認は実行していない。
 
-## Changed Files
+## 既知の問題
 
-- `crates/float-plugin-sandbox/src/lib.rs`
-- `crates/float-plugin-sandbox/src/bin/float-plugin-host.rs`
-- `crates/float-plugin-sandbox/tests/sandbox.rs`
-- `crates/float-engine/src/graph.rs`
-- `crates/float-engine/src/runtime.rs`
-- `crates/float-engine/src/service.rs`
-- `crates/float-engine/src/lib.rs`
-- `crates/float-tools/src/api.rs`
-- `apps/desktop/src-tauri/src/commands.rs`
-- `apps/desktop/src-tauri/src/facade.rs`
-- `apps/desktop/src-tauri/src/lib.rs`
-- `apps/desktop/src-tauri/permissions/desktop-commands.toml`
-- `apps/desktop/src-tauri/capabilities/main.json`
-- `apps/desktop/src-tauri/tests/capability_lint.rs`
-- `apps/desktop/src/App.tsx`
-- `apps/desktop/src/state.ts`
-- `apps/desktop/src/styles.css`
-- `apps/desktop/src/types.ts`
-- `docs/adr/0032-sandbox-plugin-health-surfacing.md`
-- `docs/reports/0020_phase4_sandbox_health_surfacing.md`
+- 実 AGain の SIGKILL の確認は、この環境では完了していない。
+- ハートビートの時間は合成の既定値であり、実機とプラグインでの検証が必要である。
+- VST3 の正式な terminate の順序は、ADR-0030 に従い、次の段階で扱う。
+- `BypassedUnhealthy` は、RT の underrun カウンタが進んだ後に Service が観測する。プロセスのポーリングが RT から通知するものではない。
 
-## Known Issues
+## 次に扱う項目
 
-- Real AGain SIGKILL walkthrough is not completed in this environment.
-- Heartbeat timings are synthetic defaults and need hardware/plugin validation.
-- Formal VST3 terminate sequencing remains deferred to 0021 per ADR-0030.
-- `BypassedUnhealthy` is observed by Service after RT underrun counters advance; it is not pushed from RT by process polling.
+- プロセス寿命による解放の代わりに、VST3 の正式な terminate の順序を実装する。
+- AGain のパラメータ ID `0` 以外の、VST3 のパラメータ列挙。
+- `IComponentHandler::restartComponent` と HostChecker による、非ゼロのレイテンシ / PDC の検証。
 
-## Handoff
+その後の残項目:
 
-Task 0021 should cover:
-
-- Formal VST3 terminate sequencing instead of process-lifetime reclamation.
-- VST3 parameter enumeration beyond AGain parameter id `0`.
-- Non-zero latency/PDC validation through `IComponentHandler::restartComponent` and HostChecker.
-
-Later follow-ups remain:
-
-- Windows VST3 loading / `VirtualLock` / named shared memory.
-- Child RT priority sign-off.
-- Real 64-track hardware sign-off.
+- Windows での VST3 の読み込み、`VirtualLock`、名前付きの共有メモリ。
+- 子プロセスの RT 優先度の確認。
+- 実機での64トラックの確認。

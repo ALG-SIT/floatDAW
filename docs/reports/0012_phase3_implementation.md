@@ -1,136 +1,119 @@
-# 0012 Phase 3 Implementation Report
+# 0012 Phase 3 実装レポート
 
-Date: 2026-06-12
-Scope: Phase 3 "DAW character"
+日付: 2026-06-12
+範囲: Phase 3「DAW らしさ」
 
-## Executive Status
+## 全体の状態
 
-This change establishes the Phase 3 project model and several independently testable
-subsystems, but it does **not** complete the full Phase 3 acceptance gate. BuiltIn effects
-are currently bypassed by both offline and RT graph execution. In particular,
-external CLAP loading through `clack-host`, RT execution of the effect chain and automation,
-Service-side state-load replacement, isolated VST3 scanning, native callback timestamp
-aggregation, and HTTP revoke UI/E2E remain open.
+この変更で、Phase 3 のプロジェクトのモデルと、独立してテストできるいくつかのサブシステムを整えた。ただし、Phase 3 の受け入れゲートは**完了していない**。
+BuiltIn のエフェクトは、オフラインと RT のグラフの実行の両方でバイパスされている。未完了の項目は次のとおり。`clack-host` による外部 CLAP の読み込み、エフェクトチェーンとオートメーションの RT での実行、Service 側での状態読み込みによる差し替え、分離された VST3 のスキャン、ネイティブのコールバックのタイムスタンプの集約、HTTP の許可の取り消し UI と E2E。
 
-The detailed condition-by-condition verdict is in `phase3_acceptance_matrix.md`.
+条件ごとの詳細な判定は `phase3_acceptance_matrix.md` にある。
 
-## Baseline
+## 着手前の基準
 
-Before Phase 3 edits, the dirty Phase 2 worktree passed:
+Phase 3 の変更に着手する前、未コミットの変更がある Phase 2 の作業ツリーは、次をすべて通していた。
 
 - `cargo test --workspace`
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `npm test`
 - `npx tsc --noEmit`
 - `npm run build`
-- Existing Exact golden audio and allocation tests
+- 既存の Exact のゴールデンオーディオと、メモリ確保のテスト
 
-Baseline frontend: JS 216.74 kB / gzip 68.41 kB.
-Baseline release callback measurement from Phase 2: median 750 ns / p99 917 ns /
-max 2,166 ns, allocation violations 0.
+フロントエンドの基準: JS 216.74 kB / gzip 68.41 kB。
+Phase 2 のリリースビルドでのコールバック計測の基準: median 750 ns / p99 917 ns / max 2,166 ns、allocation violations 0。
 
-## Implemented
+## 実装した内容
 
 ### MSRV
 
-- Raised workspace and Clippy MSRV from Rust 1.85 to 1.89.
-- Kept `mmap-guard 0.2.0`.
-- Recorded rationale in ADR-0009.
+- ワークスペースと Clippy の MSRV を、Rust 1.85 から 1.89 に引き上げた。
+- `mmap-guard 0.2.0` は維持した。
+- 理由は ADR-0009 に記録した。
 
-### DSP and Plugin Model
+### DSP とプラグインのモデル
 
-- Added backend-independent three-band EQ and feed-forward compressor cores.
-- Added metadata for every parameter: stable ID, name, unit, range, default and plain
-  explanation.
-- Added `PluginBackend` / `PluginInstance`, backend-qualified IDs, BuiltIn EQ/Comp.
-- Added deterministic parameter/state save-load and latency reporting.
-- Added an asserted self-CLAP lifecycle and direct block-offset event mapping.
-- Added BuiltIn vs self-wrapper tolerance regression.
-- Added a limited VST3 feasibility backend for bundle discovery and Float DSP state tests.
+- バックエンドに依存しない、3バンドの EQ と、フィードフォワード型のコンプレッサのコア。
+- すべてのパラメータのメタデータ: 安定した ID、名前、単位、範囲、既定値、平易な説明。
+- `PluginBackend` / `PluginInstance`、バックエンドで修飾された ID、BuiltIn の EQ と Comp。
+- 決定的なパラメータと状態の保存と読み込み、レイテンシの報告。
+- 検証付きの自己 CLAP のライフサイクルと、ブロック内のオフセットへの直接のイベント対応づけ。
+- BuiltIn と自己ラッパーの許容差の回帰テスト。
+- バンドルの検出と Float DSP の状態のテストのための、限定的な VST3 の実現可能性の検証用バックエンド。
 
-### Core, Persistence and Commands
+### Core、永続化、コマンド
 
-- Replaced effect and automation placeholders with persisted Phase 3 data.
-- Added state refs, latency, enabled state, parameter maps and stable slots.
-- Added lane timebase, points, target stability and orphan/suspended/incompatible states.
-- Implemented effect and automation command/model internals, but kept their capabilities
-  `Planned { phase: 3 }` because rendered audio does not yet apply them.
-- Added `UpsertSend` / `RemoveSend`, CommandBus history and snapshot undo.
-- Added `blobs/plugin_state/{blake3}` storage, deduplication, verification and manifest refs.
-- Added reconnect priority implementation and tests.
+- エフェクトとオートメーションのプレースホルダを、永続化される Phase 3 のデータに置き換えた。
+- 状態の ref、レイテンシ、有効状態、パラメータのマップ、安定したスロットを追加した。
+- レーンの時間基準、ポイント、ターゲットの安定性、孤立、中断、非互換の状態を追加した。
+- エフェクトとオートメーションのコマンドとモデルの内部は実装したが、レンダリングされた音声にはまだ適用されないため、それらの利用可否は `Planned { phase: 3 }` のままにした。
+- `UpsertSend` / `RemoveSend` を追加した。CommandBus の履歴とスナップショットの undo に対応している。
+- `blobs/plugin_state/{blake3}` の保存領域を追加した。重複の排除、検証、マニフェストの参照を含む。
+- 再接続の優先度の実装とテストを追加した。
 
-### Engine and UI
+### エンジンと UI
 
-- Added compile-time PDC alignment using declared effect latency.
-- Added exact stereo impulse alignment regression.
-- Added Bus tracks and precompiled send routing to the RT graph.
-- Added effect/lane data to Tool and desktop state as read-only pending integration.
-- Added typed degradation warnings for every existing effect chain, including BuiltIn, to
-  analyze/render/compare.
+- 宣言されたエフェクトのレイテンシを使い、コンパイル時に PDC のアライメントを行う。
+- 正確なステレオのインパルスのアライメントの回帰テスト。
+- Bus トラックと、事前にコンパイルした send のルーティングを RT のグラフに追加した。
+- Tool と desktop の状態に、エフェクトとレーンのデータを、読み取り専用の統合待ちとして追加した。
+- 既存のエフェクトチェーンのすべて（BuiltIn を含む）について、analyze、render、compare に型付きの劣化警告を追加した。
 
-## Not Implemented
+## 未実装の範囲
 
-- `clack-host` external CLAP binary loading and a distributable self `.clap` artifact.
-- Engine RT processing through the BuiltIn/CLAP `PluginInstance` chain.
-- Engine offline processing through the BuiltIn/CLAP `PluginInstance` chain. Offline and RT
-  share `CompiledGraph::render_block_impl`, so both currently bypass the chain.
-- Automation curve interpolation into per-block plug-in events and touch/latch execution.
-- Service instantiate + state load + graph swap + basedrop retirement for preset loads.
-- Isolated VST3 scanner process and SDK-backed instantiate/state.
-- CPAL backend-native timestamp to Service p99/max/xrun aggregation.
-- HTTP grant revoke desktop UI and real Streamable HTTP client E2E.
-- Deadline-aware/static worker pool; deliberately deferred by ADR-0011.
+- `clack-host` による外部の CLAP バイナリの読み込みと、配布可能な自己 `.clap` の成果物。
+- BuiltIn と CLAP の `PluginInstance` のチェーンによる、エンジンの RT での処理。
+- BuiltIn と CLAP の `PluginInstance` のチェーンによる、エンジンのオフラインでの処理。オフラインと RT は `CompiledGraph::render_block_impl` を共有しているため、どちらも現在はチェーンをバイパスしている。
+- オートメーションのカーブの補間をブロックごとのプラグインのイベントに変換する処理と、touch と latch の動作。
+- プリセット読み込みのための、Service でのインスタンス化、状態の読み込み、グラフの差し替え、basedrop による回収。
+- 分離された VST3 のスキャナプロセスと、SDK を使ったインスタンス化と状態。
+- CPAL のバックエンドのネイティブのタイムスタンプから、Service への p99／最大値／xrun の集約。
+- HTTP の許可の取り消しのデスクトップ UI と、実際の Streamable HTTP クライアントによる E2E。
+- 締切を考慮した、静的なワーカープール。ADR-0011 により意図的に延期した。
 
-Consequently, InsertEffect/SetEffectParam/SetEffectEnabled/LoadPluginPreset/
-ReplacePluginChain and automation commands are not exposed in Tool schemas. Existing projects
-containing an effect chain render with `PreviewFidelity::Degraded`, warning code
-`builtin_processing_unavailable` or the corresponding external plug-in warning.
+そのため、InsertEffect、SetEffectParam、SetEffectEnabled、LoadPluginPreset、ReplacePluginChain、およびオートメーションのコマンドは、Tool のスキーマに公開していない。エフェクトチェーンを含む既存のプロジェクトは、`PreviewFidelity::Degraded` でレンダリングされる。警告コードは `builtin_processing_unavailable`、または対応する外部プラグインの警告である。
 
-These gaps are functional, not documentation-only. Phase 3 must not be marked complete until
-P3-1, P3-2, P3-7, P3-9, P3-10, P3-12, P3-14 and P3-15 are closed as specified in the matrix.
+これらの未実装は、機能の欠落であり、文書だけの問題ではない。Phase 3 は、マトリクスで定めた P3-1、P3-2、P3-7、P3-9、P3-10、P3-12、P3-14、P3-15 が閉じられるまで、完了とはしない。
 
-## Design Decisions
+## 設計上の判断
 
-- ADR-0009: raise MSRV to Rust 1.89 for the existing safe mmap dependency.
-- ADR-0010: choose automation timebase per lane (`Musical` or `AbsoluteSample`).
-- ADR-0011: defer track parallelism until Phase 4 measurement and automatic freeze.
+- ADR-0009: 既存の安全な mmap の依存のため、MSRV を Rust 1.89 に引き上げる。
+- ADR-0010: レーンごとにオートメーションの時間基準を選ぶ（`Musical` または `AbsoluteSample`）。
+- ADR-0011: トラックの並列化は、Phase 4 の計測と自動的な凍結の後まで延期する。
 
-No existing ADR was overturned.
+既存の ADR を覆したものはない。
 
-## Measurements
+## 計測
 
-Final values:
+最終の値:
 
-- `cargo test --workspace`: PASS.
-- `cargo clippy --workspace --all-targets -- -D warnings`: PASS, warning 0.
-- Frontend test/typecheck/build: PASS.
-- Frontend: JS 217.30 kB / gzip 68.56 kB.
-- Frontend gzip delta from Phase 2: +0.15 kB (+0.22%).
-- Release RT, 48 kHz stereo / 128 frames / 10,000 blocks:
-  median 1,000 ns / p99 1,333 ns / max 6,709 ns / allocation violations 0.
-- RT p99 delta from Phase 2: +416 ns (+45.4%). The absolute budget remains small, but this
-  single-host regression must be rechecked after real plug-in processing is connected.
-- xrun: 0 in the synthetic release callback run. Existing Service aggregation includes proxy
-  underruns; backend-native timestamp aggregation is not implemented.
+- `cargo test --workspace`: 成功。
+- `cargo clippy --workspace --all-targets -- -D warnings`: 成功、警告0件。
+- フロントエンドのテスト、型チェック、ビルド: 成功。
+- フロントエンド: JS 217.30 kB / gzip 68.56 kB。
+- Phase 2 からのフロントエンドの gzip の差分: +0.15 kB（+0.22%）。
+- リリースビルドの RT、48 kHz、ステレオ、128フレーム、10,000ブロック:
+  median 1,000 ns / p99 1,333 ns / max 6,709 ns / allocation violations 0。
+- Phase 2 からの RT の p99 の差分: +416 ns（+45.4%）。絶対的な予算は小さいままだが、この単一のホストでの後退は、実際のプラグインの処理をつないだ後に再確認する必要がある。
+- xrun: 合成したリリースのコールバックの実行では0件。既存の Service の集約にはプロキシの underrun が含まれる。バックエンドのネイティブのタイムスタンプの集約は未実装。
 
-## Phase 4 Handoff
+## Phase 4 への引き継ぎ
 
-1. Replace the in-process CLAP façade with `clack-host` loading of a generated self-CLAP.
-2. Put RT-safe processor handles directly in `CompiledGraph`; state load must build a new
-   processor off RT and publish it through the existing basedrop retirement sequence.
-3. Compile lane points through canonical tempo conversion into ordered BlockEvents and CLAP
-   event buffers; add touch/latch/suspend behavior.
-4. Add isolated VST3 scanner IPC and crash fixture before accepting arbitrary bundles.
-5. Connect CPAL callback timestamps and deadlines to Service metrics.
-6. Expose grant listing/revocation in trusted desktop UI and test with a real HTTP MCP client.
-7. Re-run 64-track measurements before reconsidering ADR-0011.
+1. インプロセスの CLAP の façade を、生成した自己 CLAP を `clack-host` で読み込む方式に置き換える。
+2. RT で安全なプロセッサのハンドルを `CompiledGraph` に直接置く。状態の読み込みでは、RT の外で新しいプロセッサを作り、既存の basedrop の回収の順序で公開する。
+3. レーンのポイントを、正準のテンポ変換により、順序付きの BlockEvent と CLAP のイベントバッファにコンパイルする。touch、latch、suspend の動作を追加する。
+4. 任意のバンドルを受け付ける前に、分離された VST3 スキャナの IPC と、クラッシュのフィクスチャを追加する。
+5. CPAL のコールバックのタイムスタンプと締切を、Service のメトリクスに接続する。
+6. 信頼された desktop UI で、許可の一覧と取り消しを公開し、実際の HTTP MCP クライアントでテストする。
+7. ADR-0011 を見直す前に、64トラックの計測を再実行する。
 
-## Manual / Hardware Verification
+## 手動とハードウェアでの検証
 
-- Real CoreAudio output with EQ/Comp after engine-chain integration.
-- Third-party CLAP stereo effect parameter/state/latency matrix.
-- CLAP crash, malformed state and lifecycle abuse cases.
-- VST3 scanner crash isolation and trademark review of all shipped copy.
-- macOS and Windows callback timestamp/xrun behavior.
-- Real HTTP client approval, reconnect, per-token revoke and Origin rejection.
-- Desktop cold start, idle RAM and 64-track CPU/RAM.
+- エンジンのチェーンへの統合後に、実際の CoreAudio の出力で EQ と Comp を確認する。
+- サードパーティのステレオ CLAP のエフェクトについて、パラメータ、状態、レイテンシのマトリクスを確認する。
+- CLAP のクラッシュ、不正な状態、ライフサイクルの乱用のケース。
+- VST3 のスキャナのクラッシュの分離と、出荷するすべての文言の商標の確認。
+- macOS と Windows でのコールバックのタイムスタンプと xrun の動作。
+- 実際の HTTP クライアントでの承認、再接続、トークンごとの取り消し、Origin の拒否。
+- デスクトップのコールドスタート、アイドル時のメモリ、64トラックの CPU とメモリ。

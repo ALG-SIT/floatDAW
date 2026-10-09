@@ -1,74 +1,54 @@
-# 0017 Phase 4 Sandbox Transport Report
+# 0017 Phase 4 サンドボックスの転送の報告
 
-Scope: real cross-process RT audio transport for the deterministic
-`dev.floatdaw.sandbox-gain` tenant. SDK-backed VST3 loading, health/UI surfacing,
-static track parallelism, and auto-freeze are intentionally out of scope.
+対象: 決定的な `dev.floatdaw.sandbox-gain` の対応に対する、プロセス間のリアルタイム音声転送。SDK を使った VST3 の読み込み、健全性の UI への表示、静的なトラック並列化、自動フリーズは対象外である。
 
-## Status
+## 状況
 
-Partial but materially advanced. The deterministic sandbox-gain processor now has
-a real child-process audio mode and a file-backed shared-memory fixed-block
-transport. Direct sandbox tests prove audio crosses the process boundary, a killed
-child is contained by deadline fallback, and the host-side path does not wait for
-the child. The live `CompiledGraph` sandbox-gain path was changed from per-sample
-in-process execution to block transport semantics with fixed PDC latency.
+部分達成である。決定的なサンドボックスゲインのプロセッサは、子プロセスによる実際の音声モードと、ファイルで裏づけた共有メモリの固定ブロック転送を持つ。サンドボックス単体のテストで、音声がプロセス境界を越えること、停止した子プロセスが締め切りによるフォールバックで封じ込められること、ホスト側の経路が子プロセスを待たないことを確認した。
 
-The remaining gap is operational integration: `CompiledGraph` discovers the child
-binary when available and falls back to deterministic local transport if no
-`float-plugin-host` executable is discoverable. Service-owned supervisor health
-propagation and desktop/UI surfacing remain task 0019 work.
+ライブの `CompiledGraph` のサンドボックスゲインの経路は、サンプルごとのプロセス内の実行から、固定の PDC レイテンシを伴うブロック転送の意味論へ変わった。
 
-## Implementation
+残る欠落は運用上の統合である。`CompiledGraph` は、利用可能なら子のバイナリを探し、`float-plugin-host` の実行ファイルが見つからなければ、決定的なローカルの転送にフォールバックする。Service が所有する supervisor の健全性の伝播と、デスクトップ / UI への表示は未実装である。
 
-- Added mmap-backed shared audio transport in `float-plugin-sandbox`.
-- Added `float-plugin-host --audio-shm <path>` child mode. The child polls the
-  shared input sequence and runs deterministic gain plus fixed delay outside the
-  host process.
-- Host transport publishes 128-frame stereo blocks into an 8-block ring and reads
-  one fixed block behind.
-- Deadline miss or killed child produces silence and increments underrun count;
-  explicit unhealthy state bypasses immediately.
-- Changed live sandbox-gain graph execution from per-frame host DSP to
-  block-input/block-output processing.
-- Added PDC accounting for the fixed transport latency:
-  `processor_latency + 128 samples`.
-- Changed offline rendering chunks to 128 frames so deterministic sandbox offline
-  and RT share block boundaries.
+## 実装
 
-## ADRs
+- `float-plugin-sandbox` に、mmap で裏づけた共有音声転送を追加した。
+- `float-plugin-host --audio-shm <path>` の子プロセスモードを追加した。子プロセスは、共有の入力シーケンスをポーリングし、ホストプロセスの外で決定的なゲインと固定の遅延を実行する。
+- ホスト側の転送は、128 フレームのステレオのブロックを8ブロックのリングへ公開し、1ブロック遅れで固定のブロックを読む。
+- 締め切りを逃した場合、または子プロセスが停止した場合は、無音を出し、underrun の数を増やす。明示的に不健全な状態になると、直ちにバイパスする。
+- ライブのサンドボックスゲインのグラフの実行を、フレームごとのホスト DSP から、ブロックの入力と出力による処理に変更した。
+- 固定の転送レイテンシの PDC 計算を追加した: `processor_latency + 128 samples`。
+- オフライン描画のチャンクを 128 フレームにした。これにより、決定的なサンドボックスのオフラインと RT が、ブロックの境界を共有する。
 
-- ADR-0020: shared-memory sandbox audio transport layout and RT contract.
-- ADR-0021: fixed-latency jitter/PDC policy.
-- ADR-0022: child audio-loop scheduling policy.
-- ADR-0023: per-instance process model remains viable for 0018, pending
-  real-device scale measurements.
+## ADR
 
-## Acceptance Matrix
+- ADR-0020: 共有メモリのサンドボックス音声転送のレイアウトと RT の契約。
+- ADR-0021: 固定レイテンシのジッタと PDC の方針。
+- ADR-0022: 子プロセスの音声ループのスケジューリング方針。
+- ADR-0023: 転送の導入後も、インスタンスごとのプロセスモデル（ADR-0015）を維持する。実機での規模の計測は未了。
 
-| # | Condition | Status | Evidence |
+## 受け入れの対応表
+
+| # | 条件 | 状態 | 根拠 |
 |---|---|---|---|
-| 1 | Audio crosses a real process boundary through shared-memory ring into live graph | Partial | `cross_process_shared_memory_gain_returns_fixed_latency_output` proves real child/mmap audio. `CompiledGraph` uses the block transport path; child discovery can fall back locally when the binary is unavailable. |
-| 2 | Playback SIGKILL -> deadline fallback -> host xrun zero | Partial | `sigkill_child_falls_back_without_blocking_host` kills the child and verifies bounded fallback/underrun. Host xrun remains zero in software tests; no real device run was performed. |
-| 3 | Host callback has no alloc/lock/file/syscall; ring read wait-free and health atomic | Achieved in code path | RT methods use preallocated arrays and mmap atomics only. Mapping/spawn/file I/O happen before RT. Existing allocation-gated RT tests pass. Syscall absence is code-review evidence, not OS tracing. |
-| 4 | Real roundtrip latency is PDC-compensated; jitter does not break phase | Achieved for fixed policy | ADR-0021 chooses fixed 128-sample transport latency. `pdc_aligns_tracks_through_vst3_sandbox_latency_exactly` verifies both peaks at sample 160 for 32 plugin + 128 transport latency. |
-| 5 | Child deterministic gain output bit-exact with 0016 in-process version when not late | Achieved with fixed-latency alignment | `cross_process_shared_memory_gain_returns_fixed_latency_output` verifies exact gain output after the fixed transport block. Live graph offline/RT output is bit-exact under the same block timing. |
-| 6 | Deterministic child offline/RT bit-exact | Achieved | `vst3_sandbox_gain_runs_in_live_compiled_graph_and_offline_matches_rt` renders 256 samples and compares RT/offline bit-exact. |
-| 7 | Phase 0-3 tests green and no-plugin golden maintained | Achieved for software tests | `cargo test --workspace` passed, including existing exact/golden and no-plugin paths. Phase 3 hardware sign-off remains outside this task. |
+| 1 | 音声が、共有メモリのリングを通じて実際のプロセス境界を越え、ライブのグラフに入る | 部分達成 | `cross_process_shared_memory_gain_returns_fixed_latency_output` で、実際の子プロセスと mmap の音声を確認。`CompiledGraph` はブロック転送の経路を使う。バイナリが利用できない場合は、子プロセスの探索からローカルへフォールバックする。 |
+| 2 | 再生中の SIGKILL → 締め切りによるフォールバック → ホストの xrun がゼロ | 部分達成 | `sigkill_child_falls_back_without_blocking_host` で、子プロセスを停止させ、フォールバックと underrun の上限を確認。ソフトウェアテストでは、ホストの xrun はゼロのまま。実デバイスでの実行はしていない。 |
+| 3 | ホストのコールバックは、割り当て、ロック、ファイル I/O、システムコールを行わず、リングの読み取りは待機なしで、健全性はアトミックである | コードの経路では達成 | RT のメソッドは、事前に確保した配列と mmap のアトミックのみを使う。マッピング、起動、ファイル I/O は RT の前に行う。既存の割り当てを検査する RT テストは合格。システムコールがないことは、コードレビューによる根拠であり、OS のトレースによるものではない。 |
+| 4 | 実際の往復のレイテンシが PDC で補償され、ジッタが位相を壊さない | 固定の方針では達成 | ADR-0021 は、固定の 128 サンプルの転送レイテンシを採る。`pdc_aligns_tracks_through_vst3_sandbox_latency_exactly` で、プラグインの 32 サンプルと転送の 128 サンプルを合わせた計 160 サンプルで、両方のピークが一致することを確認。 |
+| 5 | 固定レイテンシで整列した後、子プロセスの決定的なゲインの出力が、0016 のプロセス内版とビット単位で一致する | 固定レイテンシの整列により達成 | `cross_process_shared_memory_gain_returns_fixed_latency_output` で、固定の転送ブロックの後のゲイン出力が一致することを確認。同じブロックのタイミングの下で、ライブのグラフのオフラインと RT の出力はビット単位で一致する。 |
+| 6 | 決定的な子プロセスのオフラインと RT がビット単位で一致する | 達成 | `vst3_sandbox_gain_runs_in_live_compiled_graph_and_offline_matches_rt` が 256 サンプルを描画し、RT とオフラインがビット単位で一致することを比較。 |
+| 7 | Phase 0〜3 のテストが通り、プラグインなしのゴールデンが維持される | ソフトウェアテストでは達成 | `cargo test --workspace` が合格。既存の厳密・ゴールデンのテストとプラグインなしの経路を含む。Phase 3 の実機確認は本報告の範囲外。 |
 
-## Measurements and Caveats
+## 計測と留意点
 
-- Fixed transport latency: 128 samples at the graph sample rate.
-- PDC impulse verification: sandbox track with 32-sample processor delay aligns
-  with dry track at sample 160.
-- SIGKILL containment: killed child produced bounded silence fallback and an
-  underrun count increase without blocking host test code.
-- NullBackend/synthetic timing remains semantic only. No device-performance claim
-  is made; run-to-run variation is not suitable for real xrun performance
-  conclusions.
+- 固定の転送レイテンシ: グラフのサンプルレートで 128 サンプル。
+- PDC のインパルス検証: プロセッサの遅延が 32 サンプルのサンドボックスのトラックは、ドライのトラックとサンプル 160 で一致する。
+- SIGKILL による封じ込め: 停止した子プロセスは、有界な無音のフォールバックを生じ、ホストのテストコードをブロックせずに underrun の数を増やした。
+- NullBackend と合成のタイミングは、意味の確認にだけ使う。デバイス性能は計測していない。実行ごとのばらつきは、実際の xrun の性能の結論には向かない。
 
-## Verification
+## 検証
 
-Passed:
+合格:
 
 - `cargo test --workspace`
 - `cargo clippy --workspace --all-targets -- -D warnings`
@@ -76,44 +56,21 @@ Passed:
 - `cd apps/desktop && npx tsc --noEmit`
 - `cd apps/desktop && npm run build`
 
-Targeted evidence included in the workspace run:
+ワークスペースの実行に含まれる対象テスト:
 
 - `cross_process_shared_memory_gain_returns_fixed_latency_output`
 - `sigkill_child_falls_back_without_blocking_host`
 - `vst3_sandbox_gain_runs_in_live_compiled_graph_and_offline_matches_rt`
 - `pdc_aligns_tracks_through_vst3_sandbox_latency_exactly`
 
-## Known Gaps
+## 既知の欠落
 
-- SDK-backed Steinberg VST3 adapter remains task 0018.
-- Health propagation from supervisor to desktop/UI/API remains task 0019.
-- Child RT priority/MMCSS/CoreAudio scheduling is not implemented yet.
-- Real-device 64-track callback timing and xrun behavior were not measured.
-- The current mmap implementation uses file-backed mappings. The RT contract can
-  survive a future switch to named shared-memory handles.
+- SDK を使った Steinberg VST3 のアダプタは未実装。
+- Supervisor からデスクトップ / UI / API への健全性の伝播は未実装。
+- 子プロセスの RT 優先度、MMCSS、CoreAudio のスケジューリングは、まだ未実装。
+- 実デバイスでの64トラックのコールバックのタイミングと xrun の挙動は、計測していない。
+- 現在の mmap の実装は、ファイルで裏づけたマッピングを使う。RT の契約は、将来、名前付きの共有メモリハンドルへ切り替えても維持できる。
 
-## Per-Instance Process Finding
+## プロセスモデルについての判断
 
-Keep ADR-0015 for task 0018. The deterministic transport shows that one child
-process per tenant can be contained at the callback boundary and can be PDC
-compensated with a fixed one-block transport latency. This is enough to proceed
-to the SDK adapter. It is not enough to approve broad scale-out: real-device
-64-track measurements must still decide whether per-instance processes remain
-viable or need process pooling/batching.
-
-## Changed Files
-
-- `Cargo.lock`
-- `crates/float-plugin-sandbox/Cargo.toml`
-- `crates/float-plugin-sandbox/src/lib.rs`
-- `crates/float-plugin-sandbox/src/bin/float-plugin-host.rs`
-- `crates/float-plugin-sandbox/tests/sandbox.rs`
-- `crates/float-engine/src/graph.rs`
-- `crates/float-engine/src/service.rs`
-- `crates/float-engine/tests/playback_phase0.rs`
-- `docs/adr/0020-shared-memory-sandbox-audio-transport.md`
-- `docs/adr/0021-fixed-latency-jitter-pdc-for-sandbox.md`
-- `docs/adr/0022-sandbox-child-rt-scheduling-policy.md`
-- `docs/adr/0023-per-instance-sandbox-process-gate-after-transport.md`
-- `docs/reports/0017_phase4_sandbox_transport.md`
-
+ADR-0015（インスタンスごとに1つの子プロセス）は維持する。決定的な転送により、コールバックの境界で封じ込められ、固定の128サンプルの転送レイテンシで PDC を補償できることが分かった。これは SDK のアダプタへ進むには十分である。ただし、広い規模への拡大を承認するには不十分である。インスタンスごとのプロセスが有効か、プロセスのプーリングやバッチ処理が必要かは、実デバイスでの64トラックの計測で決める必要がある。

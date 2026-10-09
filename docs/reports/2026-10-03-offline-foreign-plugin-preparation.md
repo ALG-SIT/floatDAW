@@ -1,112 +1,71 @@
-# Cold offline foreign instrument preparation, 2026-10-03
+# 外部楽器のコールドなオフライン準備（2026-10-03）
 
-Branch: `codex61/offline-warmup`; isolated `floatAIDAW-wt-offline` build outputs.
-Decision: [ADR-0098](../adr/0098-offline-foreign-plugin-preparation.md), amending
-[ADR-0094](../adr/0094-plugin-production-lifecycle.md).
+決定: [ADR-0098](../adr/0098-offline-foreign-plugin-preparation.md)。[ADR-0094](../adr/0094-plugin-production-lifecycle.md) を改訂する。
 
-## Cause and controlled evidence
+## 原因と対照実験による証拠
 
-The offline cache checked sandbox health/heartbeat, rebuilt staging, reset the
-processor and immediately consumed the selected range faster than wall time.
-Sandbox READY is not a vendor sample/preset load-complete signal. The previous
-report's successful real-time Massive X audio therefore did not establish cold
-offline readiness. The saved Bassy Circuit project used here has one MIDI track,
-revision 15 and blob `d9d97ea1f9c3eb5aadddb882ea4b8b3356d9d770d4597976e856a7baed05b98b`.
+オフラインのキャッシュは、サンドボックスの健全性とハートビートを確認し、ステージングを再構築し、プロセッサをリセットした。その直後に、選択された範囲を実時間より速く消費していた。
 
-An otherwise identical release control temporarily set only `OFFLINE_WARMUP`
-to zero, retaining the new processing-only VST3 reset. A fresh headless runtime
-opened a copy of that project; its FIRST preview (192000 frames) took 0.53 s,
-peak 0, RMS 0, -120 dBTP and full-range silence. With five-second preparation,
-fresh first previews and exports became non-silent. This establishes the
-wall-time preparation race for this saved state/context. It does not identify
-the vendor's private loader implementation or prove a universal five-second
-loading bound.
+サンドボックスの READY は、ベンダーのサンプルやプリセットの読み込みが完了したことを示す信号ではない。そのため、前回の報告で成功したリアルタイムの Massive X の音声は、コールドなオフラインの準備完了を証明しない。ここで使った保存済みの Bassy Circuit プロジェクトは、MIDI トラック1本、revision 15、blob `d9d97ea1f9c3eb5aadddb882ea4b8b3356d9d770d4597976e856a7baed05b98b`。
 
-The fake delayed loader likewise failed its first-render non-silence assertion
-with preparation disabled and passed with preparation enabled. The stand-in's
-gain changes only after 100ms wall time since simulated restoration; processing
-more blocks does not accelerate it. Tests also cover budget uncertainty,
-cancellation without marking incomplete preparation complete, retained identity
-and repeated samples, and existing pool reuse across edits.
+同じ条件のリリース版の対照実験では、新しい処理専用の VST3 リセットは維持し、`OFFLINE_WARMUP` だけを一時的に0にした。新しいヘッドレスのランタイムで、そのプロジェクトのコピーを開いた。最初のプレビュー（192000 frames）は 0.53 秒で完了し、ピーク 0、RMS 0、-120 dBTP、全範囲が無音だった。5秒の準備を行うと、新しく開いた最初のプレビューと書き出しは無音ではなくなった。
 
-Inspection separately found VST3 `reset()` called the full component restart,
-including `setActive(false/true)`, on every pass. That lifecycle can release
-vendor resources. Routine reset now cycles only `setProcessing`; saved state
-and activation remain intact. Actual restartComponent requests keep the existing
-full restart path. The zero-budget control was already using processing-only
-reset, so changing activation alone did not fix its silence. Whether the old
-activation cycle independently restarted this vendor's load was not measured.
+これは、この保存された状態と環境において、実時間による準備の競合が起きていることを示す。ベンダーの非公開のローダーの実装を特定するものではない。また、5秒で読み込みが完了するという普遍的な上限を証明するものでもない。
 
-## Change and limits
+遅延して読み込む偽のローダーも、同様の結果だった。準備を無効にすると最初のレンダリングの非無音のアサートが失敗し、準備を有効にすると合格した。この代用品のゲインは、模擬した復元から100 ms の実時間が経過した後にのみ変わる。より多くのブロックを処理しても、速くはならない。
 
-Preparation uses the existing offline worker/pool, isolated from real-time
-processors. Newly created/restored enabled foreign processors receive silent
-input buses at real-time pace for a shared five-second budget. No project MIDI,
-automation or timeline advance occurs. Child main loops continue their existing
-message pumps. The control side retains prepared Arc identities; unchanged
-instances are reused across renders, while replaced instances prepare again.
-Per-render staging and processor history still reset. No state restore occurs
-in routine reset and preparation output is discarded.
+テストでは、予算の不確かさ、準備が未完了であるのに完了とみなさないキャンセル、保持された識別子と繰り返しのサンプル、編集をまたいだ既存のプールの再利用も扱う。
 
-Export cancellation is checked during health waits, between each child and in
-10ms pacing slices. Existing per-child process/startup waits still bound in-flight
-operations; a vendor call already in progress cannot be interrupted instantly.
-No eager background pool was added, avoiding another startup/version/cancellation
-lifecycle competing with real-time playback.
+別に確認したところ、VST3 の `reset()` は、毎回、`setActive(false/true)` を含む完全なコンポーネントの再起動を呼んでいた。このライフサイクルは、ベンダーのリソースを解放しうる。現在は、通常のリセットでは `setProcessing` だけをサイクルさせる。保存済みの状態とアクティベーションは維持する。実際の restartComponent の要求は、既存の完全な再起動の経路を使う。ゼロ予算の対照実験は、すでに処理専用のリセットを使っていた。そのため、アクティベーションの変更だけでは、無音は直らなかった。古いアクティベーションのサイクルが、このベンダーの読み込みを独立に再起動していたかどうかは、測定していない。
 
-VST3/AU expose no common sample-load-complete signal. Every enabled foreign
-processor therefore retains a `plugin_load_readiness_unverified` warning even
-after preparation or on a warm retry. Preview uses `fidelity.warnings`; export
-uses `ExportProgress.warnings` and the existing `degraded` flag. The latter now
-also covers loading uncertainty; all UI locales say export completed with
-warnings, avoiding a false assertion that an available instrument was bypassed.
-A loader taking longer can still be silent; warnings do not claim detected
-silence or readiness. State-size, restart-flag quiescence and silence heuristics
-were rejected because animation and legitimately silent programs confound them.
+## 変更と制限
 
-No CommandBus, project schema, RPC method, dependencies, shared-memory layout or
-audio callback changed. The added FFI call stays in float-vst3's existing unsafe
-boundary, with a SAFETY comment and repeated SDK state/reset/output coverage.
+準備は、既存のオフラインのワーカーとプールを使い、リアルタイムのプロセッサとは分離する。新しく作成または復元された、有効な外部のプロセッサには、共有の5秒の予算の間、実時間のペースで無音の入力バスを与える。プロジェクトの MIDI、オートメーション、タイムラインの前進は行わない。子プロセスのメインループは、既存のメッセージポンプを続ける。
 
-## Installed instruments and SDK references
+制御側は、準備済みの Arc の識別子を保持する。変更のないインスタンスはレンダリングをまたいで再利用し、置き換えられたインスタンスは再度準備する。レンダリングごとのステージングとプロセッサの履歴は、引き続きリセットする。通常のリセットでは、状態の復元は行わない。準備の出力は破棄する。
 
-Windows/MSVC release, SDK bridge required, tool-inherited launch context,
-isolated `FLOAT_CONFIG_DIR`, own matching release sidecar. The valid saved projects
-and their catalog were copied from the prior live-capture worktree; originals
-were never edited. No vendor browser, Native Access, NI configuration, Explorer
-parent substitution or GUI was used. Kontakt is Factory Library 2 Grand Piano,
-one track, revision 3, blob
-`128e3ec08fec889a891b4c37530f03f95039fcb01d2220a74beab3fe48532d59`.
+書き出しのキャンセルは、健全性の待機中、子プロセスの間、10 ms 単位のペーシングの間に確認する。既存の子ごとのプロセスと起動の待機は、進行中の操作に上限を設ける。すでに進行中のベンダーの呼び出しは、即座には中断できない。
 
-Both instruments hold MIDI 48/55/60 at velocity 110 for two bars at 120 BPM.
-Each table row opens a separate fresh runtime and executes that operation FIRST,
-without preceding playback, preview or export. 48kHz stereo, 192000 frames;
-exports are 24-bit, whole arrangement, zero extra tail. NullBackend is paced at
-48kHz/256; no physical device or real-time continuity certification is claimed.
-Seconds measure response/file completion including client overhead; export
-timers include approximately 0.3s event-subscription setup.
+バックグラウンドの常駐プールは追加していない。リアルタイム再生と競合する、別の起動、バージョン、キャンセルのライフサイクルを避けるためである。
 
-| First operation | Seconds | Peak | RMS | LUFS | dBTP |
+VST3 と AU には、サンプルの読み込み完了を示す共通の信号がない。そのため、有効な外部のプロセッサは、準備後やウォームの再試行の後でも、`plugin_load_readiness_unverified` の警告を保持する。
+
+- プレビューは `fidelity.warnings` を使う。
+- 書き出しは `ExportProgress.warnings` と、既存の `degraded` フラグを使う。
+- 後者は、読み込みの不確かさもカバーするようになった。すべての UI のロケールで、書き出しは警告付きで完了したと表示する。利用可能な楽器がバイパスされたという誤った断定を避けるためである。
+
+読み込みに時間がかかる場合は、依然として無音になりうる。警告は、無音の検出や準備完了を主張しない。状態のサイズ、再起動フラグの静止、無音のヒューリスティックは、採用しなかった。アニメーションや、正当に無音のプログラムが、それらを混乱させるためである。
+
+CommandBus、プロジェクトのスキーマ、RPC のメソッド、依存関係、共有メモリのレイアウト、オーディオのコールバックは変えていない。追加した FFI の呼び出しは、float-vst3 の既存の unsafe の境界に収め、SAFETY コメントを付け、SDK の状態、リセット、出力の繰り返しを扱うテストを追加した。
+
+## 使用した楽器と SDK の参照
+
+Windows の MSVC のリリース版を、SDK のブリッジを必須にして使った。起動はツールから継承したコンテキストで行い、`FLOAT_CONFIG_DIR` は分離し、対応するリリース版の sidecar を使った。有効な保存済みプロジェクトとそのカタログは、以前のライブ取得の作業ツリーからコピーした。元のファイルは編集していない。
+
+ベンダーのブラウザ、Native Access、NI の設定、Explorer を親にした置換、GUI は使っていない。Kontakt は Factory Library 2 の Grand Piano で、トラック1本、revision 3、blob `128e3ec08fec889a891b4c37530f03f95039fcb01d2220a74beab3fe48532d59`。
+
+どちらの楽器も、120 BPM で2小節にわたり、MIDI 48／55／60 をベロシティ110で保持する。
+
+- 各表の行は、別々の新しいランタイムを開き、その操作を最初に実行する。その前にプレイバック、プレビュー、書き出しは行わない。
+- 48 kHz ステレオ、192000 frames。書き出しは24ビット、アレンジ全体、末尾の余韻は0秒。
+- NullBackend は 48 kHz／256 でペースを制御した。物理デバイスやリアルタイムの連続性の認定は主張しない。
+- 秒数は、クライアントの処理を含む応答やファイルの完了までの時間を測定している。書き出しの計測には、約0.3秒のイベント購読のセットアップが含まれる。
+
+| 最初の操作 | 秒 | ピーク | RMS | LUFS | dBTP |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Massive X preview, zero-budget control | 0.53 | 0.000000 | 0.000000 | undefined | -120.00000 |
-| Massive X preview | 6.49 | 0.401736 | 0.132755 | -16.76973 | -7.91309 |
-| Massive X export | 6.34 | 0.379528 | 0.127379 | -17.26641 | -8.40282 |
-| Kontakt preview | 7.81 | 0.551620 | 0.057987 | -20.33384 | -5.16461 |
-| Kontakt export | 7.69 | 0.551620 | 0.057987 | -20.33385 | -5.16461 |
+| Massive X のプレビュー（ゼロ予算の対照） | 0.53 | 0.000000 | 0.000000 | undefined | -120.00000 |
+| Massive X のプレビュー | 6.49 | 0.401736 | 0.132755 | -16.76973 | -7.91309 |
+| Massive X の書き出し | 6.34 | 0.379528 | 0.127379 | -17.26641 | -8.40282 |
+| Kontakt のプレビュー | 7.81 | 0.551620 | 0.057987 | -20.33384 | -5.16461 |
+| Kontakt の書き出し | 7.69 | 0.551620 | 0.057987 | -20.33385 | -5.16461 |
 
-All prepared rows have no analyzed silence regions. Massive X Animator remains
-vendor/time dependent; its preview/export and separate fresh runs are not claimed
-bit-exact. SDK note-expression-synth and AGain each matched the zero-budget
-control exactly: 192000 stereo frames / 384000 samples, max and RMS difference 0,
-`float-audio-lab compare --tolerance 0`, identical true. The synth measured
--12.38852 LUFS / -3.32205 dBTP; AGain -33.40692 LUFS / -28.30526 dBTP.
+準備を行った行はすべて、解析した無音の区間がない。Massive X の Animator はベンダーと時刻に依存する。そのため、そのプレビューと書き出し、および別々の新しい実行の結果が、ビット単位で一致するとは主張しない。
 
-## Reproduction and artifacts
+SDK の note-expression-synth と AGain は、それぞれゼロ予算の対照と完全に一致した。192000 のステレオ frames（384000 サンプル）で、最大差と RMS の差はどちらも0。`float-audio-lab compare --tolerance 0` の結果は identical true。synth は -12.38852 LUFS、-3.32205 dBTP。AGain は -33.40692 LUFS、-28.30526 dBTP。
 
-All ignored artifacts are under this worktree's `tmp/offline/`. `env.ps1` records
-the SDK/reference bundle settings and debug sidecar for tests. `verify.py` uses
-the release sidecar and separate configuration/run directories. Launch output
-is always redirected to a file; discovery tokens are not reproduced here.
+## 再現手順と成果物
+
+ignore された成果物はすべて、この作業ツリーの `tmp/offline/` 配下にある。`env.ps1` は、テスト用の SDK と参照バンドルの設定、およびデバッグ版の sidecar を記録する。`verify.py` は、リリース版の sidecar と、別々の設定と実行のディレクトリを使う。起動の出力は常にファイルへリダイレクトする。Discovery のトークンは、ここには再現しない。
 
 ```powershell
 # Set STEINBERG_VST3_SDK_DIR and the four FLOAT_VST3_*_BUNDLE variables.
@@ -119,50 +78,34 @@ float-audio-lab analyze --wav C:\run\out.wav --report-json analysis.json
 floatctl --project P shutdown
 ```
 
-Run directories: `mx-preview-control-zero`, `mx-preview-delivery`, `mx-export-delivery`,
-`kontakt-preview-delivery`, `kontakt-export-delivery`, `sdk-{synth,again}-preview-{control-zero,delivery}`.
-Each contains state, numeric summary and raw preview/audio or WAV, with export
-progress events where applicable. `numeric-results.json` and
-`sdk-{synth,again}-comparison.json` collect the measurements. No screenshots
-apply: no GUI or native editor was opened.
+実行ディレクトリは、`mx-preview-control-zero`、`mx-preview-delivery`、`mx-export-delivery`、`kontakt-preview-delivery`、`kontakt-export-delivery`、`sdk-{synth,again}-preview-{control-zero,delivery}`。それぞれに、状態、数値の要約、生のプレビューや音声、または WAV を含む。該当する場合は、書き出しの進捗イベントも含む。測定値は `numeric-results.json` と `sdk-{synth,again}-comparison.json` にまとめた。GUI やネイティブのエディタは開いていないため、スクリーンショットはない。
 
-## Validation
+## 検証
 
-The final serialized gates passed with all four SDK bundles,
-`FLOAT_REQUIRE_VST3_SDK=1`, and this worktree's debug sidecar. Training requirements
-were installed into this worktree's own venv and put on PATH for ONNX fixtures.
+最終の直列化したゲートは、4つの SDK バンドル、`FLOAT_REQUIRE_VST3_SDK=1`、およびこの作業ツリーのデバッグ版の sidecar を使って合格した。学習用の依存関係は、この作業ツリーの専用の venv にインストールし、ONNX の fixture のために PATH に通した。
 
-| Gate | Result / log under `tmp/offline/` |
+| ゲート | 結果（`tmp/offline/` 配下のログ） |
 | --- | --- |
-| `cargo fmt --all -- --check` | pass, `final-fmt.log` |
-| `cargo clippy --workspace --all-targets -- -D warnings` | pass, `final-clippy.log` |
-| `cargo test --workspace -- --test-threads=1` | 983 passed / 0 failed / 8 ignored, including doctests; `workspace-tests.log` |
-| `cargo test -p float-engine -p float-vst3 -p float-plugin-sandbox -- --test-threads=1` | pass, `verified-targeted-tests.log`; later pacing refinement also passed the full workspace gate |
-| `cargo test -p float-engine --test golden_render_0082 -- --test-threads=1` | 3 passed; WAVs unchanged; `final-golden.log` |
-| `cargo build --release -p float-desktop -p float-tools -p float-plugin-sandbox -p float-plugin --bins` | pass; final instrument/SDK rows used this build; `delivery-release-build.log` |
-| `npm ci`; `npm run build`; `npm test` in `apps/desktop` | pass; 525 Vitest + 9 bundle tests; `offline-npm-ci.log`, `final-npm-{build,test}.log` |
+| `cargo fmt --all -- --check` | 合格（`final-fmt.log`） |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 合格（`final-clippy.log`） |
+| `cargo test --workspace -- --test-threads=1` | doctest を含めて 983 passed、0 failed、8 ignored（`workspace-tests.log`） |
+| `cargo test -p float-engine -p float-vst3 -p float-plugin-sandbox -- --test-threads=1` | 合格（`verified-targeted-tests.log`）。後のペーシングの改良も、workspace の全体のゲートに合格 |
+| `cargo test -p float-engine --test golden_render_0082 -- --test-threads=1` | 3 passed。WAV は変わらず（`final-golden.log`） |
+| `cargo build --release -p float-desktop -p float-tools -p float-plugin-sandbox -p float-plugin --bins` | 合格。最終の楽器と SDK の行は、このビルドを使った（`delivery-release-build.log`） |
+| `apps/desktop` で `npm ci`、`npm run build`、`npm test` | 合格。Vitest 525件、bundle テスト9件（`offline-npm-ci.log`、`final-npm-{build,test}.log`） |
 
-Ignored hardware/performance tests were not counted as successes. Normal MSVC
-builds emitted the existing localized linker-stdout warnings; combined release
-`--bins` builds also reported a Cargo PDB filename collision. The builds completed
-and Clippy passed with warnings denied. No suppression or threshold relaxation
-was introduced. Frontend build retained its existing large-chunk warning.
+ignore されたハードウェアとパフォーマンスのテストは、成功として数えていない。通常の MSVC のビルドでは、既存のローカライズされたリンカの標準出力の警告が出た。リリース版の `--bins` の結合ビルドでは、Cargo の PDB のファイル名の衝突も報告された。ビルドは完了し、Clippy は警告を禁止した状態で合格した。抑制やしきい値の緩和は導入していない。フロントエンドのビルドは、既存の大きな chunk の警告を残している。
 
-Initial runs exposed the intentional warning-contract changes in three existing
-test files; those assertions now require the exact warning and affected instance,
-while retaining audio equality/health checks. An RT worker deadline test failed
-during concurrent release LTO; its serialized rerun passed with the original
-threshold. Concurrency as the cause was not independently isolated. One early
-export monitor matched an underscore
-instead of the actual hyphenated event name and timed out despite completed export;
-the corrected driver verified a separate cold runtime. These attempts remain in
-local logs and are not counted as passing gates.
+最初の実行で、既存の3つのテストファイルにある、警告の契約の意図的な変更が表面化した。これらの確認は、正確な警告と影響を受けたインスタンスを要求するようになった。一方、音声の一致と健全性の確認は残している。並行するリリース版の LTO の最中に、RT ワーカーのデッドラインのテストが失敗した。直列で再実行すると、元のしきい値で合格した。並行性が原因であることは、独立には切り分けていない。
 
-No push or hosted GitHub Actions run. macOS/AU, physical devices, arbitrary large
-sample libraries and long-duration production are unverified. Five seconds is a
-minimum settling opportunity with explicit uncertainty, not a readiness guarantee.
+早い段階の書き出しモニターは、実際のハイフン付きのイベント名ではなく、アンダースコアの名前に一致させていたため、書き出しが完了していてもタイムアウトした。修正後のドライバーで、別のコールドなランタイムを検証した。これらの試行はローカルのログに残しており、合格したゲートとしては数えていない。
 
-All owned headless runtimes were shut down through floatctl. Final process
-inventory found no executable under this worktree running. No windows, servers,
-or sibling worktree processes were opened or stopped. Release executable SHA-256
-values are retained in `tmp/offline/delivery-binary-hashes.json`.
+## 未検証の範囲
+
+- GitHub の push と、ホストされた GitHub Actions の実行は行っていない。
+- macOS と AU、物理デバイス、任意の大きなサンプルライブラリ、長時間の本番運用は未検証。
+- 5秒は、不確かさを明示した上での、最低限の安定化の機会であり、準備完了の保証ではない。
+
+## 後片付け
+
+所有するヘッドレスのランタイムは、すべて floatctl で終了した。最終のプロセスの一覧では、この作業ツリーの実行中の実行ファイルはなかった。ウィンドウ、サーバー、兄弟の作業ツリーのプロセスは、開いたり停止したりしていない。リリース版の実行ファイルの SHA-256 は `tmp/offline/delivery-binary-hashes.json` に保持している。
