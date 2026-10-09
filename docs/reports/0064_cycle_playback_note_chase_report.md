@@ -1,49 +1,48 @@
 # 0064 サイクル再生 + ノートチェイス 実装レポート
 
-## 使用モデル
+## 実装の結果
 
-- GPT-5 Codex
+### プロジェクトの保存と Command
 
-## 実装結果
+- `LoopRegion` を Core のプロジェクト状態に加えた。`loop_enabled`、`loop_start`、`loop_end` を、絶対のタイムラインサンプルとして保持する。有効な場合は、Core の不変条件として `loop_start < loop_end` を検証する。
+- `SetLoopRegion` を新しい Command として加えた。`CommandKind`、全 capability の列挙、公開の serde / JsonSchema、apply / validate、構造化 diff（`DiffTarget::Project` / `DiffValue::LoopRegion`）、undo / redo の既存の規約へ接続した。
+- MCP の command schema の version を 7 から 8 へ更新した。
+- project schema の version を 3 から 4 へ更新した。schema 1 / 2 / 3 は引き続き読み込める。schema 3 以前でサイクルのフィールドがない場合は、disabled / 0 / 0 へ移行する。
+- サンプルレートを変えたときは、ループの両端も同じ比率で丸めてリサンプルする。
+- Tool API とデスクトップ facade の `SetLoop` は、runtime だけの更新ではなく、`SetLoopRegion` の commit を通す。これにより、保存、history、undo / redo、runtime への反映が同じ経路になる。
 
-### プロジェクト保存と Command
+### サンプル精度の折り返しとデクリック
 
-- `LoopRegion` を Core のプロジェクト状態へ追加し、`loop_enabled`、`loop_start`、`loop_end` を絶対タイムラインサンプルとして保持するようにした。有効時は `loop_start < loop_end` を Core invariant として検証する。
-- `SetLoopRegion` を新規 Command として追加した。`CommandKind`、全 capability 列挙、公開 serde/JsonSchema、apply/validate、構造化 diff (`DiffTarget::Project` / `DiffValue::LoopRegion`)、undo/redo の既存規約へ接続した。
-- MCP command schema version を 7 から 8 へ更新した。
-- project schema version を 3 から 4 へ更新した。schema 1/2/3 を引き続き読み込み可能とし、schema 3 以前で cycle フィールドが欠落する場合は disabled / 0 / 0 へ移行する。
-- サンプルレート変更時は loop の両端も同じ比率で丸めてリサンプルする。
-- Tool API と desktop facade の `SetLoop` は runtime-only 更新ではなく `SetLoopRegion` のコミットを通す。保存、history、undo/redo、runtime 反映が同じ経路になった。
-
-### サンプル精度の折返しとデクリック
-
-- コンパイル済みグラフが保存済み loop state を持ち、初期グラフおよび graph publish 時に lock-free transport atomics へ同期する。
-- RT callback は `[loop_start, loop_end)` を境界に出力バッファを分割し、`loop_end` の直後に同じ callback 内で `loop_start` から継続レンダーする。transport position は折返し後の正確なサンプルへ更新され、ブロックサイズに依存しない。
-- 折返し処理は既存 mixer ramp と同じ 15 ms / sample-rate ベースのランプ長を再利用し、loop end の fade-out と loop start の持続可能な fade-in を最終出力（メトロノームを含む）へ適用する。ランプ状態は RT processor の固定値だけで保持し、callback 中の確保はない。
-- オーディオクリップは折返し後の絶対 timeline sample で通常どおり再評価されるため、loop をまたぐクリップも source mapping をずらさず再開する。
+- コンパイル済みのグラフは、保存済みの loop state を持つ。初期のグラフと、graph publish のときに、lock-free な transport atomics へ同期する。
+- RT callback は、`[loop_start, loop_end)` を境界として出力バッファを分割する。`loop_end` の直後に、同じ callback の中で `loop_start` から続けてレンダリングする。transport の position は、折り返しの後の正確なサンプルへ更新される。ブロックサイズに依存しない。
+- 折り返しの処理は、既存の mixer の ramp と同じ、15 ms / sample-rate ベースの ramp 長を再利用する。loop end の fade-out と、loop start の fade-in を、最終出力（メトロノームを含む）へ適用する。ramp の状態は RT processor の固定値だけで保持し、callback の中で確保は行わない。
+- オーディオクリップは、折り返しの後の絶対のタイムラインサンプルで、通常どおり再評価される。そのため、ループをまたぐクリップも source のマッピングをずらさずに再開する。
 
 ### ノートチェイス
 
-- transport に `note_chase_enabled` engine setting を追加し、デフォルトを on とした。facade / Tool の transport view にも公開した。
-- BuiltIn instrument は timeline が非連続になった場合に既存 voice state を reset し、開始位置で `note.start < position < note.end` のノートを通常の note-on として再発音する。実 note-on 境界との二重発音は避け、同一サンプルでは従来どおり note-off を先に処理する。
-- seek、再生開始、loop wrap は同じ discontinuity 判定を通る。wrap 前の held voice は reset され、loop start で鳴るべきノートだけが chase され、その後の通常 note-off / 次周 note-on もサンプル境界どおり発火する。
-- 外部 CLAP は事前確保した note event vector を `NoteOnEvent` / `NoteOffEvent` として process input へマージする。
-- VST3 / AU は sandbox 共有メモリへ固定容量の sample-offset note event ring を追加した。VST3 child は固定容量 `IEventList`、AU child は `MusicDeviceMIDIEvent` へ通常の MIDI note-on/off として配送する。
-- 外部イベント経路では不連続時に key ごとの note-off を先に送り、chase note-on を続ける。MIDIトラックに外部processorがある場合は旧fallback sineを抑止する。
+- transport に `note_chase_enabled` のエンジン設定を加えた。既定は有効である。facade と Tool の transport view にも公開した。
+- BuiltIn instrument は、タイムラインが非連続になったときに、既存のボイスの状態をリセットする。開始位置で `note.start < position < note.end` のノートを、通常のノートオンとして再発音する。実際のノートオンの境界との二重発音は避ける。同じサンプルでは、従来どおりノートオフを先に処理する。
+- シーク、再生開始、ループの折り返しは、同じ非連続の判定を通る。折り返しの前の押下中（held）のボイスはリセットされる。ループ開始で鳴っているべきノートだけがチェイスされる。その後の通常のノートオフと、次の周回のノートオンも、サンプル境界どおりに発火する。
+- 外部の CLAP は、事前に確保したノートイベントの vector を、`NoteOnEvent` / `NoteOffEvent` として process の入力へマージする。
+- VST3 / AU には、サンドボックスの共有メモリに、固定容量のサンプルオフセット付きノートイベントのリングを加えた。VST3 の子は固定容量の `IEventList` へ、AU の子は `MusicDeviceMIDIEvent` へ、通常の MIDI のノートオン/オフとして配送する。
+- 外部のイベント経路では、非連続のときに、キーごとのノートオフを先に送り、そのあとにチェイスのノートオンを続ける。MIDI トラックに外部 processor がある場合は、旧来のサイン波フォールバックを抑止する。
 
 ## 設計判断
 
 ### Command と runtime の責務
 
-loop 範囲は編集可能なプロジェクト状態なので `SetLoopRegion` を structural Command とした。これにより proposal compile、commit、graph publish の順序を既存どおり維持でき、publish されたグラフの loop state を transport へ同期できる。Play / Stop / Seek と note-chase setting は引き続き runtime state である。
+ループ範囲は、編集可能なプロジェクト状態である。そのため `SetLoopRegion` を構造的な Command とした。これにより、提案のコンパイル、commit、graph publish の順序を既存のとおり保てる。publish されたグラフの loop state を、transport へ同期できる。
+再生、停止、シーク、ノートチェイスの設定は、引き続き runtime の状態である。
 
-### 折返しと PDC / レイテンシ
+### 折り返しと PDC / レイテンシ
 
-折返し判定は出力 timeline の `loop_end` で行う。各トラックは従来どおり `timeline_sample - compensated_delay` を source sample として扱うため、PDC の基準を変更していない。wrap による source discontinuity は各トラックで検出され、補償後の source position に対して voice reset / chase を行う。したがって PDC の最大レイテンシ計算や delay storage を再構築せず、出力上の loop 境界と既存のトラック整列を両立する。
+折り返しの判定は、出力のタイムラインの `loop_end` で行う。各トラックは従来どおり `timeline_sample - compensated_delay` を source のサンプルとして扱う。そのため PDC の基準は変えていない。
+折り返しによる source の非連続は、各トラックで検出する。補償後の source position に対して、ボイスのリセットとチェイスを行う。そのため、PDC の最大レイテンシの計算や delay storage を作り直す必要はない。出力上のループ境界と、既存トラックの整列を両立させる。
 
-### RT 安全性
+### RT の安全性
 
-loop 分割、ランプ、chase scan は固定状態とコンパイル済みノート配列だけを使う。CLAP vector は graph compile 時に capacity を確保し、VST3 は固定配列、sandbox は固定共有メモリ slot を使う。loop wrap + chase を `assert_no_alloc` 内で実行する回帰テストを追加した。
+ループの分割、ramp、チェイスのスキャンは、固定の状態とコンパイル済みノートの配列だけを使う。CLAP の vector は、グラフのコンパイル時に容量を確保する。VST3 は固定の配列を使う。サンドボックスは固定の共有メモリのスロットを使う。
+ループの折り返しとチェイスを `assert_no_alloc` の中で実行する回帰テストを加えた。
 
 ## 変更ファイル
 
@@ -69,22 +68,22 @@ loop 分割、ランプ、chase scan は固定状態とコンパイル済みノ�
 - `crates/float-vst3/src/lib.rs`
 - `docs/reports/0064_cycle_playback_note_chase_report.md`
 
-`apps/desktop/src/` は変更していない。
+`apps/desktop/src/` は変更していない。UI の配線は本レポートの範囲外である。0066 で対応した。
 
-## 追加・更新した主なテスト
+## 追加と更新した主なテスト
 
-- `SetLoopRegion` の validation、structured diff、apply、undo、redo。
-- schema 4 cycle roundtrip と schema 3 欠落フィールドの default migration。
-- callback途中の loop wrapで source sample mappingと最終transport positionを厳密比較。
-- loop wrap + BuiltIn note chase を `assert_no_alloc` で実行し allocation 0 を確認。
-- MIDIノート途中からの再生で `float.synth` が発音すること、および engine setting off で発音しないこと。
-- loop wrap後のheld note再発音と、同じ周回内のnote-offが次周でも再度releaseすること。
-- sandbox のsample-offset note-on/off slot受理。
-- 既存のCLAP、VST3、AU、PDC、worker pool、graph swap、metronome、export回帰をworkspace testで確認。
+- `SetLoopRegion` の検証、構造化 diff、apply、undo、redo。
+- schema 4 のサイクルの往復保存と、schema 3 で欠けたフィールドの既定値への移行。
+- callback の途中でループを折り返すとき、source のサンプルマッピングと最終の transport position を厳密に比較する。
+- ループの折り返しと BuiltIn のノートチェイスを `assert_no_alloc` の中で実行し、メモリ確保が 0 であることを確認する。
+- MIDI ノートを途中から再生したとき、`float.synth` が発音すること。エンジン設定が off のときは発音しないこと。
+- ループの折り返しの後に、押下中のノートが再発音されること。同じ周回内のノートオフが、次の周回でも再びリリースすること。
+- サンドボックスのサンプルオフセット付きノートオン/オフのスロットを受理すること。
+- 既存の CLAP、VST3、AU、PDC、ワーカープール、グラフ差し替え、メトロノーム、エクスポートの回帰を workspace テストで確認する。
 
-## 検証結果
+## 検証の結果
 
-2026-07-14 に以下を実行し、すべて PASS した。
+2026-07-14 時点で次を実行した。いずれも成功した。
 
 ```text
 cargo build
@@ -94,22 +93,14 @@ cargo test
 git diff --check
 ```
 
-- `cargo build`: PASS
-- clippy: warnings 0
-- fmt check: PASS
-- workspace tests: PASS
-- `float-engine` playback: 51 passed / 2 ignored（既存のrelease-only performance tests）
-- `git diff --check`: PASS
+- `cargo build`：成功
+- clippy：warning 0
+- fmt check：成功
+- workspace のテスト：成功
+- `float-engine` の playback：51 件成功 / 2 件 ignored（既存のリリース専用の性能テスト）
+- `git diff --check`：成功
 
 ## 残課題
 
-- 本タスクの受け入れ条件に対する残課題はない。
-- UI配線は対象外のため、`apps/desktop/src/` は後続タスク向けに未変更。
-
-## 作業ツリー要約
-
-最終確認時の `git status --short` では、本タスクのコード・テスト20ファイルと本レポートが未コミットである。加えて、開始前から存在する `tmp/` 配下の未追跡ログがある。これらのログは変更・削除していない。
-
-本タスク対象コードの `git diff --stat` は、レポートを除いて `20 files changed, 1104 insertions(+), 67 deletions(-)`。レポートは未追跡ファイルのため、このstatには含まれない。
-
-git commit / push は実施していない。
+- 本タスクの要件に対する残課題はない。
+- `apps/desktop/src/` は本レポートの時点では未変更である。

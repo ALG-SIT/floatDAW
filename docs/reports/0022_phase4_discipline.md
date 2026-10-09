@@ -1,125 +1,99 @@
-# Codex Task 0022 Report: Phase 4 Discipline Closeout
+# 0022 Phase 4 規律の確定作業の報告
 
-Date: 2026-07-07
+日付: 2026-07-07
 
-## Summary
+## 概要
 
-Task 0022 completed the 0021 closeout follow-ups: ADR wording was corrected by
-amendment, MCP 2026-07-28 migration is deliberately held by ADR, SDK-gated VST3
-coverage now fails when explicitly required, self CLAP binary-dependent tests no
-longer make `cargo test --workspace` depend on prior build order, and
-`test_out.txt` was removed/ignored.
+0021 の確定作業に続く残項目を完了した。内容は次のとおり。
 
-No RT audio callback behavior was moved to allocation, locking, file I/O, or
-syscall paths. The touched non-test runtime additions are non-RT service/test
-surface for targeted sandbox child termination and existing atomic PDC state.
+- ADR-0035 の表現を、追補（amendment）で訂正した。
+- MCP の 2026-07-28 版への移行は、ADR で意図的に保留した。
+- SDK 依存の VST3 のテストは、明示的に要求された場合に失敗するようにした。
+- 自前 CLAP のバイナリに依存するテストは、事前のビルド順序に依存しないようにした。`cargo test --workspace` の結果が、ビルドの順序で変わらない。
+- `test_out.txt` を削除し、`.gitignore` に追加した。
 
-## Implementation Notes
+RT のオーディオコールバックの振る舞いは、割り当て、ロック、ファイル I/O、システムコールへ変えていない。追加したランタイムの変更は、テストと、サンドボックスの子プロセスの終了を対象とする非 RT のサービス面、および既存のアトミックな PDC の状態に限られる。
 
-### ADR-0035 Amendment
+## 実装の要点
 
-Added `Amended (2026-07-07)` to
-`docs/adr/0035-non-zero-dynamic-latency-pdc-resolution.md`.
+### ADR-0035 の追補
 
-The amendment records that `resolve_pdc()` updates `chain_latency` and
-`compensated_delay` with atomic stores only; RT render Acquire-loads
-`compensated_delay` and adjusts the source index; no delayline resize happens on
-the RT path; fallback delay arrays are `[AtomicU32; 4096]` for L/R; sandbox
-latency is clamped by `MAX_SANDBOX_LATENCY_SAMPLES = 4096` and the fixed
-128-sample transport latency is added. It references the 0021 report §6.4 and
-`pdc_resolve_during_callback_path_is_allocation_free`.
+`docs/adr/0035-non-zero-dynamic-latency-pdc-resolution.md` に、`Amended (2026-07-07)` を追記した。
 
-The 4096 clamp remains a known limitation. Surfacing overflow is task 0023.
-Dynamic cap increases are left to a future non-RT graph recompilation path.
+追補の内容:
+
+- `resolve_pdc()` は、`chain_latency` と `compensated_delay` をアトミックな store で更新するだけである。
+- RT の render は `compensated_delay` をアトミックな Acquire で読み、ソースの索引を調整する。
+- RT の経路でディレイラインの resize は起きない。
+- フォールバックのディレイ配列は、L/R それぞれ `[AtomicU32; 4096]` である。
+- サンドボックスのレイテンシは `MAX_SANDBOX_LATENCY_SAMPLES = 4096` で clamp され、固定の transport レイテンシ 128 サンプルが加えられる。
+
+0021 報告の §6.4 と、`pdc_resolve_during_callback_path_is_allocation_free` を参照する。
+
+既知の制限: 4096 の clamp は、既知の制限として残る。clamp を超えたことの表示は、別の作業（0023）で扱う。clamp の上限の引き上げは、将来、非 RT のグラフの再コンパイル経路で扱う。
 
 ### ADR-0037
 
-Added `docs/adr/0037-mcp-2026-07-28-spec-hold.md`.
+`docs/adr/0037-mcp-2026-07-28-spec-hold.md` を追加した。
 
-Decision: Float stays on MCP 2025-11-25 until rmcp has stable 2026-07-28 support
-and Float completes a separate ADR for session-independent Tool API
-authentication. Impact scope and monitoring items are documented.
+決定: MCP は 2025-11-25 の版のままとする。rmcp が 2026-07-28 版を安定してサポートし、かつ Float がセッションに依存しない Tool API の認証について別の ADR を完成させるまで、移行しない。影響範囲と監視項目を文書化した。
 
-### SDK-Gated Skip Closure
+### SDK 依存テストの skip の扱い
 
-Added `FLOAT_REQUIRE_VST3_SDK` behavior:
+`FLOAT_REQUIRE_VST3_SDK` の挙動を追加した。
 
-- `float-vst3` exposes `sdk_bundle_or_skip()`.
-- `float-vst3` and `float-plugin-sandbox` SDK bundle discovery uses that helper.
-- `float-engine` AGain/host discovery now panics with an explicit message when
-  `FLOAT_REQUIRE_VST3_SDK` is set.
-- Unset behavior remains explicit skip + pass.
+- `float-vst3` は `sdk_bundle_or_skip()` を公開する。
+- `float-vst3` と `float-plugin-sandbox` の SDK バンドルの探索は、このヘルパーを使う。
+- `float-engine` の AGain / host の探索は、`FLOAT_REQUIRE_VST3_SDK` が設定されていると、明示的なメッセージで panic する。
+- 未設定のときの挙動は、従来どおり明示的な skip として合格にする。
 
-### Self CLAP Build-Order Discipline
+### 自前 CLAP のビルド順序の規律
 
-Chose explicit skip/fail rather than self-building cdylibs inside tests. This
-keeps test time and side effects bounded.
+テストの中で cdylib を自動ビルドするのではなく、明示的な skip / fail を選んだ。これにより、テストの時間と副作用を有界に保つ。
 
-- `FLOAT_REQUIRE_SELF_CLAP=1` turns missing self CLAP cdylib into a hard fail.
-- Missing cdylib without the require flag produces an explicit skip in
-  `float-self-clap` and engine CLAP-host integration tests.
-- Engine sandbox-child tests are serialized by a process-local test mutex so
-  default parallel `cargo test` no longer lets child-process timing tests
-  interfere with one another.
-- `sdk_again_sigkill_recovers_to_bypass_and_reports_crashed` now kills only its
-  own sandbox child instead of `pkill -f float-plugin-host`.
+- `FLOAT_REQUIRE_SELF_CLAP=1` を設定すると、自前 CLAP の cdylib がないことが hard fail になる。
+- 要求フラグがない状態で cdylib がなければ、`float-self-clap` とエンジンの CLAP ホスト統合テストは、明示的に skip する。
+- エンジンのサンドボックス子プロセスのテストは、プロセス内のテスト用の mutex で直列化した。デフォルトの並列な `cargo test` で、子プロセスの時間に依存するテスト同士が干渉しなくなった。
+- `sdk_again_sigkill_recovers_to_bypass_and_reports_crashed` は、`pkill -f float-plugin-host` ではなく、自分のサンドボックス子プロセスだけを kill するようにした。
 
-### Repository Hygiene
+### リポジトリの整理
 
-Removed untracked `test_out.txt` and added `test_out.txt` to `.gitignore`.
+未追跡の `test_out.txt` を削除し、`.gitignore` に `test_out.txt` を追加した。
 
-## Verification
+## 検証
 
-| Command | Result | Notes |
+| コマンド | 結果 | 備考 |
 | --- | --- | --- |
-| `cargo test -p float-vst3 -- --nocapture` | PASS | SDK bundles detected and AGain/ADelay/host-checker coverage ran. |
-| `FLOAT_REQUIRE_VST3_SDK=1 cargo test -p float-vst3 -- --nocapture` | PASS | Required SDK case with available bundles. |
-| `FLOAT_REQUIRE_VST3_SDK=1 FLOAT_VST3_AGAIN_BUNDLE=/tmp/float-missing-again.vst3 cargo test -p float-vst3 tests::sdk_backed_again_state_roundtrip_reproduces_output_when_bundle_is_configured -- --exact --nocapture` | EXPECTED FAIL | Failed with explicit message that AGain bundle is required and missing. |
-| `FLOAT_VST3_AGAIN_BUNDLE=/tmp/float-missing-again.vst3 cargo test -p float-vst3 tests::sdk_backed_again_state_roundtrip_reproduces_output_when_bundle_is_configured -- --exact --nocapture` | PASS | Explicit skip message, no require flag. |
-| `cargo test -p float-plugin-sandbox --test sandbox --features vst3-child -- --nocapture` | PASS | 9 passed. |
-| `FLOAT_REQUIRE_VST3_SDK=1 cargo test -p float-plugin-sandbox --test sandbox --features vst3-child -- --nocapture` | PASS | 9 passed with real SDK bundles. |
-| `find target/debug target/debug/deps -maxdepth 1 \( -name 'libfloat_self_clap.dylib' -o -name 'float_self_clap.dll' -o -name 'libfloat_self_clap.so' \) -print -delete` | PASS | Deleted existing self CLAP cdylib outputs before clean-order verification. |
-| `cargo test -p float-engine --test playback_phase0 -- --nocapture` | PASS | With cdylib absent, engine CLAP-host tests explicitly skipped. |
-| `cargo test --workspace` | PASS | Deterministic workspace result after clean cdylib deletion and fixes. |
-| `cargo clippy --workspace --all-targets -- -D warnings` | PASS | No warnings. |
-| `cargo fmt --all --check` | PASS | Formatting clean. |
-| `npm test` in `apps/desktop` | PASS | 1 test passed. |
-| `npx tsc -b` in `apps/desktop` | PASS | TypeScript build check. |
-| `npm run build` in `apps/desktop` | PASS | Runs `tsc -b && vite build`. |
+| `cargo test -p float-vst3 -- --nocapture` | 合格 | SDK のバンドルを検出し、AGain / ADelay / host-checker のテストを実行。 |
+| `FLOAT_REQUIRE_VST3_SDK=1 cargo test -p float-vst3 -- --nocapture` | 合格 | 利用可能なバンドルがある状態で、SDK を必須とした場合。 |
+| `FLOAT_REQUIRE_VST3_SDK=1 FLOAT_VST3_AGAIN_BUNDLE=/tmp/float-missing-again.vst3 cargo test -p float-vst3 tests::sdk_backed_again_state_roundtrip_reproduces_output_when_bundle_is_configured -- --exact --nocapture` | 想定どおりの失敗 | AGain のバンドルが必須であり、存在しないことを示す明示的なメッセージで失敗した。 |
+| `FLOAT_VST3_AGAIN_BUNDLE=/tmp/float-missing-again.vst3 cargo test -p float-vst3 tests::sdk_backed_again_state_roundtrip_reproduces_output_when_bundle_is_configured -- --exact --nocapture` | 合格 | 要求フラグなしで、明示的な skip メッセージを出す。 |
+| `cargo test -p float-plugin-sandbox --test sandbox --features vst3-child -- --nocapture` | 合格 | 9 passed。 |
+| `FLOAT_REQUIRE_VST3_SDK=1 cargo test -p float-plugin-sandbox --test sandbox --features vst3-child -- --nocapture` | 合格 | 実際の SDK バンドルで 9 passed。 |
+| `find target/debug target/debug/deps -maxdepth 1 \( -name 'libfloat_self_clap.dylib' -o -name 'float_self_clap.dll' -o -name 'libfloat_self_clap.so' \) -print -delete` | 合格 | ビルド順序の検証の前に、既存の自前 CLAP の cdylib の出力を削除した。 |
+| `cargo test -p float-engine --test playback_phase0 -- --nocapture` | 合格 | cdylib がない状態で、エンジンの CLAP ホストのテストは明示的に skip された。 |
+| `cargo test --workspace` | 合格 | cdylib を削除し、修正した後も、ワークスペースの結果は決定的。 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 合格 | 警告なし。 |
+| `cargo fmt --all --check` | 合格 | 整形済み。 |
+| `apps/desktop` の `npm test` | 合格 | 1 test passed。 |
+| `apps/desktop` の `npx tsc -b` | 合格 | TypeScript のビルド確認。 |
+| `apps/desktop` の `npm run build` | 合格 | `tsc -b && vite build` を実行。 |
 
-Note: `npm run tsc` was attempted and failed because `apps/desktop/package.json`
-has no `tsc` script. The equivalent `npx tsc -b` and `npm run build` both pass.
+注記: `apps/desktop` で `npm run tsc` を試したが、`apps/desktop/package.json` に `tsc` のスクリプトがないため失敗した。同等の `npx tsc -b` と `npm run build` は合格する。
 
-## Acceptance Matrix
+## 受け入れの対応表
 
-| # | Condition | Status | Evidence |
+| # | 条件 | 状態 | 根拠 |
 | --- | --- | --- | --- |
-| 1 | ADR-0035 amended with resize correction, atomic/store/load facts, preallocation, clamp, and 0023/future-task notes. | Achieved | `docs/adr/0035-non-zero-dynamic-latency-pdc-resolution.md`. |
-| 2 | ADR-0037 created with 2026-07-28 facts, hold decision, migration conditions, impact scope, monitoring. | Achieved | `docs/adr/0037-mcp-2026-07-28-spec-hold.md`. |
-| 3 | `FLOAT_REQUIRE_VST3_SDK=1` three-case verification recorded. | Achieved | PASS with bundles, expected FAIL with missing AGain override, PASS skip without require. |
-| 4 | Clean `cargo test --workspace` is deterministic with no self CLAP build-order dependency. | Achieved | cdylib outputs deleted, engine missing-cdylib skip verified, final `cargo test --workspace` PASS. |
-| 5 | Existing test suite green: workspace, clippy, fmt, desktop npm test/tsc/build, SDK sandbox. | Achieved | Verification table above. |
-| 6 | RT invariants maintained and allocation gates green. | Achieved | `pdc_resolve_during_callback_path_is_allocation_free`, callback allocation gates, and clippy/test suite PASS. |
+| 1 | ADR-0035 を、resize の訂正、アトミックな store / load の事実、事前割り当て、clamp、0023 と将来の作業の注記とともに追補する。 | 達成 | `docs/adr/0035-non-zero-dynamic-latency-pdc-resolution.md`。 |
+| 2 | ADR-0037 を、2026-07-28 版の事実、保留の決定、移行条件、影響範囲、監視とともに作成する。 | 達成 | `docs/adr/0037-mcp-2026-07-28-spec-hold.md`。 |
+| 3 | `FLOAT_REQUIRE_VST3_SDK=1` の3ケースの検証を記録する。 | 達成 | バンドルがある場合は合格、AGain の上書きが存在しない場合は想定どおりの失敗、要求フラグがない場合は skip で合格。 |
+| 4 | クリーンな `cargo test --workspace` が決定的で、自前 CLAP のビルド順序に依存しない。 | 達成 | cdylib の出力を削除し、エンジンの cdylib 欠落時の skip を確認。最終の `cargo test --workspace` は合格。 |
+| 5 | 既存のテストスイートが合格する: workspace、clippy、fmt、デスクトップの npm test / tsc / build、SDK のサンドボックス。 | 達成 | 上の検証の表。 |
+| 6 | RT の不変条件が保たれ、割り当てゲートが合格する。 | 達成 | `pdc_resolve_during_callback_path_is_allocation_free`、コールバックの割り当てゲート、clippy とテストスイートが合格。 |
 
-## Changed Files
+## 残る作業
 
-- `.gitignore`
-- `crates/float-vst3/src/lib.rs`
-- `crates/float-plugin-sandbox/tests/sandbox.rs`
-- `crates/float-plugin-sandbox/src/lib.rs`
-- `crates/float-engine/src/graph.rs`
-- `crates/float-engine/src/runtime.rs`
-- `crates/float-engine/src/service.rs`
-- `crates/float-engine/tests/playback_phase0.rs`
-- `crates/float-self-clap/tests/host_roundtrip.rs`
-- `docs/adr/0035-non-zero-dynamic-latency-pdc-resolution.md`
-- `docs/adr/0037-mcp-2026-07-28-spec-hold.md`
-- `docs/reports/0022_phase4_discipline.md`
-
-## Remaining Work
-
-- Task 0023: surface sandbox latency clamp overflow.
-- Future task: raise sandbox latency cap through non-RT graph recompilation if
-  required.
-- Future ADR: session-independent Tool API authentication before any MCP
-  2026-07-28 migration.
+- クランプ超過の表示（0023 の作業）。
+- 必要な場合、非 RT のグラフの再コンパイルを通してサンドボックスのレイテンシの上限を引き上げる作業。
+- MCP の 2026-07-28 版へ移行する前に、セッションに依存しない Tool API の認証を定める ADR。

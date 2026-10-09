@@ -1,29 +1,26 @@
 # AIパートナー機能 実推論・機能限界・UX包括監査
 
-作成日: 2026-09-21  
-対象ブランチ: `main`（調査開始時点で `origin/main` と一致）  
-対象範囲: AI Partner、LM Studio連携、プロジェクトコンテキスト、Command Draft、A/B Preview、ローカルONNX推論、関連UI  
+対象範囲: AI Partner、LM Studio連携、プロジェクトコンテキスト、Command Draft、A/B Preview、ローカルONNX推論、関連UI
 文書の目的: 後続の開発者・エージェントが、再調査から始めずに修正タスクを切り出し、実推論で回帰確認できるようにする
 
 ## 1. 結論
 
 現在のAIパートナーは、**小規模な編集要求を安全なCommand Draftへ変換する縦断経路**までは成立している。
-実際に、既存曲へ新しいMIDIトラック、内蔵音源、4小節のMIDIクリップを追加するDraftを生成し、
-Command検証、StructuredDiff、A/Bレンダー、音響指標比較まで通せた。
+実際に、既存曲へ新しいMIDIトラック、内蔵音源、4小節のMIDIクリップを追加するDraftを生成し、Command検証、StructuredDiff、A/Bレンダー、音響指標の比較まで通せた。
 
 一方で、Mix、既存曲に沿った作編曲、完全な楽曲制作を安定して任せられる段階ではない。
 主な理由は次のとおり。
 
 - AIへ渡すプロジェクト情報が、音楽的判断に必要な内容まで届いていない。
-- プロジェクト依存質問かどうかをLLMで事前分類しており、誤分類すると文脈が完全に失われる。
+- プロジェクト依存の質問かどうかをLLMで事前分類しており、誤分類すると文脈が完全に失われる。
 - 編集要求ごとに約54 KB、約15,000トークンの全Batch schemaを渡している。
 - UUID、Media ID、Command payloadの細部までモデルに直接生成させている。
 - 検証失敗をモデルへ戻して修復するループがない。
-- 完全な楽曲も単一の巨大Batchとして一発生成しようとする。
-- UI上の「精錬」は自然言語をLLMへ渡しておらず、現状の標準操作では失敗する。
+- 完全な楽曲も、単一の巨大Batchとして一度に生成しようとする。
+- UI上の「精錬」は、自然言語をLLMへ渡しておらず、現状の標準操作では失敗する。
 
-安全境界は有効である。今回の失敗では、存在しないMedia ID、不正UUID、不正なRefine routingを
-Command／Tool API層が拒否し、元プロジェクトは変更されなかった。したがって優先すべき方向は、
+安全境界は有効である。今回の失敗では、存在しないMedia ID、不正なUUID、不正なRefine routingを
+Command／Tool APIの層が拒否し、元プロジェクトは変更されなかった。したがって優先すべき方向は、
 この安全境界を緩めることではなく、**モデルへ渡す語彙を小さくし、アプリ側でID・文脈・検証・再試行を管理すること**である。
 
 ## 2. 関連文書
@@ -35,9 +32,7 @@ Command／Tool API層が拒否し、元プロジェクトは変更されなか�
 - `docs/design/0081_agent_autonomous_verification.md`
 - `AGENTS.md`
 
-直前の個別レポートでは、タイムアウト、エラー分類、Plugin IDコンテキストを修正している。
-本書はその後の現在状態を使い、質問、Mix、トラック制作、完全楽曲制作、Refine、A/B Previewを
-一段広く検証した結果である。
+タイムアウト、エラー分類、Plugin IDコンテキストの修正は、LM Studio連携の失敗を扱った個別レポートで済んでいる。本書は、その後の現在の状態を使い、質問、Mix、トラック制作、完全楽曲制作、Refine、A/B Previewを一段広く検証した結果である。
 
 ## 3. 検証環境
 
@@ -48,19 +43,17 @@ Command／Tool API層が拒否し、元プロジェクトは変更されなか�
 | Provider | LM Studio 0.4.25+1 |
 | Endpoint | `http://127.0.0.1:1234` |
 | Model | `qwen/qwen3.6-35b-a3b` |
-| アプリ設定timeout | 200秒 |
+| アプリ設定のtimeout | 200秒 |
 | Jev router | 無効 |
-| Cloud consent | 不要（loopback local provider） |
+| Cloud consent | 不要（ループバック接続のローカルプロバイダー） |
 
-LM Studioのモデル一覧には生成モデルだけでなく、
-`text-embedding-nomic-embed-text-v1.5` も含まれていた。Float DAWの `list_ai_models` は
-これをそのまま返した。
+LM Studioのモデル一覧には、生成モデルだけでなく `text-embedding-nomic-embed-text-v1.5` も含まれていた。Float DAWの `list_ai_models` は、これをそのまま返した。
 
 ### 3.2 プロジェクト
 
-元プロジェクトは変更せず、一時コピーをヘッドレス起動した。
+元プロジェクトは変更せず、一時コピーをヘッドレスで起動した。
 
-既存曲の検証には `Prism.floatproj` のコピーを使用した。
+既存曲の検証には `Prism.floatproj` のコピーを使った。
 
 | 項目 | 値 |
 | --- | --- |
@@ -70,7 +63,7 @@ LM Studioのモデル一覧には生成モデルだけでなく、
 | Clip | 合計43個 |
 | 主な役割 | Drums、Bass、Harmony、Motif、Lead、Atmosphere |
 
-完全楽曲制作の検証には、最近使われた空の `new.floatproj` のコピーを使用した。
+完全楽曲制作の検証には、最近使われた空の `new.floatproj` のコピーを使った。
 
 ### 3.3 操作経路
 
@@ -90,7 +83,7 @@ LM Studioのモデル一覧には生成モデルだけでなく、
 | E-02 | 現在の曲に基づくMix改善をDraft化 | 171.72秒 | 存在しないMedia IDを参照 | 失敗、安全に拒否 |
 | E-03 | 4小節のカウンターメロディTrackをDraft化 | 140.92秒 | Track＋Synth＋Clip＋4 Notes | 成功 |
 | E-04 | E-03を2秒A/Bレンダー | 3.9秒 | Full fidelity、指標取得 | 成功 |
-| E-05 | 空プロジェクトから16小節・4Track制作 | 134.83秒 | UUID欄へ不正文字列 | 失敗、安全に拒否 |
+| E-05 | 空プロジェクトから16小節・4Track制作 | 134.83秒 | UUID欄へ不正な文字列 | 失敗、安全に拒否 |
 | E-06 | UIからテンポとTrack数だけを質問 | 約30秒 | 「スナップショットにデータがない」と誤回答 | 失敗 |
 | E-07 | ONNX音響特徴→FX parameter IPC | 0.54秒 | 1 test passed | 成功 |
 | E-08 | ONNX refine parameter IPC | 0.29秒 | 1 test passed | 成功 |
@@ -105,15 +98,14 @@ LM Studioのモデル一覧には生成モデルだけでなく、
 > 実在する情報だけを根拠に答えてください。
 
 回答は、112 BPM、6 Track、Clip配置、Track名、Pan、Gain、FX構成、Note数を使って整理されていた。
-しかし、次の表現には根拠不足があった。
+しかし、次の表現には根拠が不足していた。
 
 - テンポからジャンルを推測した。
-- 「役割に応じたFX」と評価したが、LLMへFX parameter値は渡っていない。
+- 「役割に応じたFX」と評価したが、LLMへFX parameterの値は渡っていない。
 - 「周波数干渉」や「空間エフェクトの重複」を指摘したが、音声解析結果を参照していない。
-- Note数からエネルギーや単調さを推定したが、Note pitch、duration、chord、velocity分布は渡っていない。
+- Note数からエネルギーや単調さを推定したが、Note pitch、duration、chord、velocityの分布は渡っていない。
 
-したがって、現在の回答は「構造メタデータを使った一般的な助言」であり、
-実際の音を根拠とするMix診断ではない。
+したがって、現在の回答は「構造メタデータを使った一般的な助言」であり、実際の音を根拠とするMix診断ではない。
 
 ### 4.2 E-02: Mix改善Draft
 
@@ -137,10 +129,10 @@ Use an existing loaded media asset or repair the project proxy.
 
 評価:
 
-- Command検証とmedia境界は正しく働いた。
+- Command検証とmediaの境界は正しく働いた。
 - Draftは残らず、元プロジェクトも変更されなかった。
-- ただし約3分待った後、説明文、途中計画、生成済みの有効なCommandも全て失われた。
-- Mix要求なのにMedia IDを生成した理由を、現状のログ／UIから追跡できない。
+- ただし、約3分待った後に、説明文、途中の計画、生成済みの有効なCommandが全て失われた。
+- Mix要求なのにMedia IDを生成した理由は、現状のログとUIからは追跡できない。
 
 ### 4.3 E-03: 4小節のMIDI Track生成
 
@@ -159,8 +151,7 @@ Use an existing loaded media asset or repair the project proxy.
 NoteはMIDI key `72, 74, 67, 72` で、各小節の先頭へ1音ずつ配置された。
 Draft、StructuredDiff、plan、previewは正常に生成された。
 
-ただし、モデルの説明は「既存Leadと重ならない」と述べていたが、現在のコンテキストには
-既存LeadのNote pitchが含まれていない。実データ上はLeadの音域と重なっており、説明は検証済み事実ではない。
+ただし、モデルの説明は「既存Leadと重ならない」と述べていたが、現在のコンテキストには既存LeadのNote pitchが含まれていない。実データ上はLeadの音域と重なっており、説明は検証済みの事実ではない。
 
 ### 4.4 E-04: A/B Preview
 
@@ -172,12 +163,10 @@ E-03のDraftを2秒レンダーした。
 | True peak | -12.63 dBTP | -7.95 dBTP | +4.68 dB |
 | Spectral centroid | 362.9 Hz | 433.3 Hz | +70.4 Hz |
 
-Full fidelityでレンダーされ、clip／silence diagnosticも取得できた。
-これは現状のAIパートナーで最も信頼できる部分であり、AIの説明ではなくエンジン生成値を根拠にできる。
+Full fidelityでレンダーされ、clip／silenceの診断も取得できた。
+これは現状のAIパートナーで最も信頼できる部分であり、AIの説明ではなくエンジンが生成した値を根拠にできる。
 
-一方、UIが使う10秒レンダーをAutomation RPCで取得すると、base／proposedのraw sample配列を含む
-約52 MBのJSONレスポンスになった。音声配列をJSON numberとしてIPCする方式は、長時間Preview、
-複数Draft、低メモリ環境で問題になる。
+一方、UIが使う10秒レンダーをAutomation RPCで取得すると、base／proposedの生の音声サンプル配列を含む約52 MBのJSONレスポンスになった。音声配列をJSONの数値列としてIPCする方式は、長時間のPreview、複数Draft、低メモリ環境で問題になる。
 
 ### 4.5 E-05: 完全楽曲制作
 
@@ -188,7 +177,7 @@ Full fidelityでレンダーされ、clip／silence diagnosticも取得できた
 > 4つのMIDIトラックを作り、各トラックに適切なFloat内蔵音源を設定し、全セクションの
 > MIDIクリップとノートを含めてください。過度に複雑にせず、再生可能な採用前Draftとして一括提案してください。
 
-134.83秒後、UUID欄にUUIDではない文字列を生成し、Batch deserializationで失敗した。
+134.83秒後、UUID欄にUUIDではない文字列を生成し、Batchのデシリアライズで失敗した。
 
 ```text
 AI response contained an invalid batch schema:
@@ -196,8 +185,7 @@ UUID parsing failed: invalid character: found `t` at 0
 ```
 
 現行方式では、Track、Effect、Clip、Noteを含む巨大なBatchを一回のTool Callで生成する。
-作曲計画、和声決定、Track別生成、統合、レンダー評価、修正という段階がないため、
-出力規模が増えるほどID／schema／音楽的整合性のいずれかで失敗しやすい。
+作曲計画、和声の決定、Track別の生成、統合、レンダー評価、修正という段階がないため、出力規模が増えるほど、ID・schema・音楽的整合性のいずれかで失敗しやすい。
 
 ### 4.6 E-06: UIからの簡単なプロジェクト質問
 
@@ -210,9 +198,8 @@ UIには112 BPM、6 Trackのプロジェクトが表示されていたが、回�
 > 提示されたDAWプロジェクトのスナップショットには具体的なデータが含まれておらず、
 > テンポやトラック数を抽出できない。
 
-これは、事前のgeneration-provider routerが `answer_only` 相当へ誤分類し、
-`RoutePlan::normalize()` がproject contextを全てfalseにした可能性が高い。
-同じモデルで意図分類と本回答を行うため、単純な事実質問にも不安定性と追加待ち時間が入る。
+これは、事前の generation-provider router が `answer_only` 相当へ誤分類し、`RoutePlan::normalize()` がproject contextを全てfalseにした可能性が高い。
+同じモデルで意図分類と本回答を行うため、単純な事実の質問にも不安定性と追加の待ち時間が入る。
 
 ### 4.7 E-07／E-08: ローカルONNX推論
 
@@ -226,9 +213,8 @@ cargo test -p float-ml-worker --test supervisor \
   refine_inference_job_round_trips_over_ipc -- --exact --nocapture
 ```
 
-どちらも成功した。過去に観測された `UnexpectedEof` は今回の現在状態では再現しなかった。
-ただし、この成功はONNX worker-process IPCとfixture modelの成功であり、
-AI Partnerの通常会話、Mix提案、UIの自然言語Refineがこのモデルを利用していることを意味しない。
+どちらも成功した。以前観測された `UnexpectedEof` は、現在の状態では再現しなかった。
+ただし、この成功はONNX worker-process IPCとfixture modelの成功であり、AI Partnerの通常会話、Mix提案、UIの自然言語Refineがこのモデルを利用していることを意味しない。
 
 ### 4.8 E-09: 提案カードのRefine
 
@@ -245,45 +231,44 @@ UIはRefine時に次の形式を送っている。
 }
 ```
 
-デスクトップ経路は `use_model=false` で `ToolApi::refine_draft` を呼ぶ。
-自然言語フィードバックはCommandへ変換されず、ONNX refineも使われない。
-3 Commandの親Draftへ `adjust` と空Commandを渡した結果、次で失敗した。
+デスクトップの経路は `use_model=false` で `ToolApi::refine_draft` を呼ぶ。
+自然言語のフィードバックはCommandへ変換されず、ONNX refineも使われない。
+3 Commandの親Draftへ `adjust` と空のCommandを渡した結果、次のエラーで失敗した。
 
 ```text
 Routing violation: Adjust routing must preserve the exact command count of the parent batch
 ```
 
-したがって、現状の提案カードにあるRefine UIは、少なくとも通常の複数Command Draftに対して
-機能していない。
+したがって、現状の提案カードにあるRefine UIは、少なくとも通常の複数Command Draftに対して機能していない。
 
 ## 5. 現在できること
 
-- 一般的な音楽制作相談をローカル／クラウドproviderへ送る。
+- 一般的な音楽制作の相談を、ローカル／クラウドのプロバイダーへ送る。
 - tempo、Track数、Track名、Clip配置、Gain、Pan、Mute、Solo、FX ID、Note数を使った説明を生成する。
-- 小規模なTrack／Clip／MIDI Note／FX変更を、成功時にDraft化する。
-- AI出力を直接commitせず、Command validationとProposeOnly境界へ通す。
+- 小規模なTrack／Clip／MIDI Note／FXの変更を、成功時にDraft化する。
+- AIの出力を直接commitせず、Command validationとProposeOnlyの境界へ通す。
 - DraftのStructuredDiff、plan step、部分選択、strength、adopt／rejectを表示する。
-- 採用前にcurrent／proposedを同じエンジンでレンダーする。
-- LUFS、true peak、spectrum、diagnosticを比較する。
+- 採用前に、current／proposedを同じエンジンでレンダーする。
+- LUFS、true peak、spectrum、診断を比較する。
 - 不正なID、存在しないmedia、schema違反、stale revisionを拒否する。
-- リクエストのCancelと多重送信防止を行う。
+- リクエストのキャンセルと多重送信防止を行う。
 - AI処理中にPartner内のタブを移動して戻っても、待機状態を保持する。
 - ローカルONNX workerでparameter inferenceとrefine inferenceを実行する。
 
 ## 6. 現在できない、または保証できないこと
 
-- 既存曲を実際に聴いた上でのMix判断。
+- 既存曲を実際に聴いたうえでのMix判断。
 - 既存MIDIのpitch／rhythm／harmonyを根拠にした作編曲。
 - 既存Leadと衝突しないメロディ生成の保証。
 - key、chord、scale、voice leadingの自動理解と検証。
-- sectionごとの音楽的役割を使った長期構成生成。
+- sectionごとの音楽的役割を使った長期構成の生成。
 - 完全楽曲の安定した一括生成。
 - 生成結果をレンダーし、AI自身が再評価して修正する反復。
-- 自然言語Refine UIによるDraft修正。
+- 自然言語Refine UIによるDraftの修正。
 - ONNX refineを通常のPartner UIから確実に利用すること。
 - generative audio、歌声、波形そのものの生成。
-- Provider/modelのtool calling、context length、schema対応能力の事前判定。
-- LLMの説明中にある事実、推測、一般論の区別。
+- Provider／modelのtool calling、context length、schema対応能力の事前判定。
+- LLMの説明の中にある事実、推測、一般論の区別。
 
 ## 7. 原因別の問題一覧
 
@@ -292,7 +277,7 @@ Routing violation: Adjust routing must preserve the exact command count of the p
 #### AICTX-001: MIDI内容がNote数に縮約されすぎている [P0]
 
 `build_ai_context` はMIDI Clipについて `Notes: N` だけを出力する。
-pitch、start、len、velocity、pitch class histogram、range、rhythmic densityがない。
+pitch、start、len、velocity、ピッチクラスの分布、音域、リズム密度がない。
 
 影響:
 
@@ -301,32 +286,32 @@ pitch、start、len、velocity、pitch class histogram、range、rhythmic densit
 
 改善案:
 
-- 選択範囲のNote eventをcompactな構造で渡す。
-- 長尺曲はraw Note列ではなく、bar単位のpitch range、pitch class、onset density、velocity統計へ要約する。
-- chord／key推定は推定値としてconfidenceと共に渡す。
+- 選択範囲のNote eventを、compactな構造で渡す。
+- 長尺の曲はraw Note列ではなく、小節単位の音域、ピッチクラス、発音頻度（onset density）、ベロシティの統計へ要約する。
+- chord／keyの推定は、推定値であることを示すconfidenceと共に渡す。
 
 #### AICTX-002: 音響解析が会話LLMへ接続されていない [P0]
 
-A/B Previewや`float_dsp`には解析機能があるが、通常のMix質問で事前解析されない。
+A/B Previewや`float_dsp`には解析機能があるが、通常のMix質問では事前に解析されない。
 
 改善案:
 
-- Mix／master／音質質問だけ、対象範囲を短くレンダーして解析する。
-- loudness、peak、crest、band energy、centroid、silence、clippingをstructured contextへ追加する。
-- 「音声未解析」の場合はUIと回答instructionの両方で明示する。
+- Mix／master／音質の質問に限り、対象範囲を短くレンダーして解析する。
+- 音量、ピーク、クレスト、帯域エネルギー、重心、無音、クリッピングを、構造化されたコンテキストへ追加する。
+- 「音声未解析」の場合は、UIと回答instructionの両方で明示する。
 
 #### AICTX-003: FX parameterとsend／master情報が不足する [P0]
 
-現状はFX slot、Plugin ID、enabledを中心に渡し、parameter値や全体routingを十分に渡さない。
+現状はFX slot、Plugin ID、enabledを中心に渡し、parameterの値や全体のroutingを十分に渡していない。
 
 改善案:
 
-- parameter metadataに基づき、ユーザーに意味のある値だけを列挙する。
-- sends、master chain、meter、automation、plugin healthを必要時だけ追加する。
+- parameterのメタデータに基づき、ユーザーに意味のある値だけを列挙する。
+- sends、マスターチェーン、メーター、オートメーション、プラグインの状態を、必要なときだけ追加する。
 
-#### AICTX-004: 回答の根拠種別が表示されない [P1]
+#### AICTX-004: 回答の根拠の種類が表示されない [P1]
 
-実測値、project metadata、モデル推測、一般的な制作助言が同じ文体で表示される。
+実測値、プロジェクトのメタデータ、モデルの推測、一般的な制作助言が、同じ文体で表示される。
 
 改善案:
 
@@ -335,9 +320,9 @@ A/B Previewや`float_dsp`には解析機能があるが、通常のMix質問で�
 
 ### 7.2 対象範囲とrouting
 
-#### AIROUTE-001: 無選択時に先頭Trackを暗黙選択する [P0]
+#### AIROUTE-001: 無選択時に先頭Trackを暗黙に選択する [P0]
 
-`App.tsx` の現在実装:
+`App.tsx` の現在の実装:
 
 ```ts
 const aiTargetTrack = selectedTrack
@@ -346,88 +331,87 @@ const aiTargetTrack = selectedTrack
   ?? null;
 ```
 
-このため、何も選択していなくても今回のUIでは `対象 Drums` となり、
-`scope_track_id` が送られた。
+このため、何も選択していなくても、今回のUIでは `対象 Drums` となり、`scope_track_id` が送られた。
 
 改善案:
 
 - 選択なしは `project` scopeにする。
-- Track自動fallbackを廃止する。
+- Trackの自動fallbackを廃止する。
 - composerにscope selectorを置き、送信時に対象を固定表示する。
 
-#### AIROUTE-002: generation-provider routerがプロジェクト質問を誤分類する [P0]
+#### AIROUTE-002: generation-provider routerがプロジェクトの質問を誤分類する [P0]
 
-E-06で、プロジェクトに明示的に依存する質問へcontextが渡らなかった。
-
-改善案:
-
-- 「現在の曲」「このプロジェクト」「Track」「Clip」「tempo」など明白なケースは決定論的にcontextを付ける。
-- edit intentも「追加／変更／削除／作成」等の明白なケースはローカルclassifierで先に扱う。
-- LLM router失敗時のfallbackを `AnswerWithProjectContext` にするだけでなく、要求依存の安全側へ倒す。
-- route結果と理由をdebug UI／テストで観測可能にする。
-
-#### AIROUTE-003: 同じLLMをroutingと回答に二重利用する [P1]
-
-単純な質問でも事前LLM呼び出しが入り、遅延と誤分類点が増える。
+E-06では、プロジェクトに明示的に依存する質問へcontextが渡らなかった。
 
 改善案:
 
-- deterministic routerまたは小型ローカルclassifierを第一候補にする。
-- Jevを使う場合も、利用不能時に大型generation modelへ必ずfallbackする設計を見直す。
-- route cacheとprompt分類テストセットを導入する。
+- 「現在の曲」「このプロジェクト」「Track」「Clip」「tempo」など明白なケースは、決定論的にcontextを付ける。
+- edit intentも、「追加／変更／削除／作成」などの明白なケースは、ローカルのclassifierで先に扱う。
+- LLM routerの失敗時のfallbackを `AnswerWithProjectContext` にするだけでなく、要求に応じた安全側へ倒す。
+- route結果と理由を、debug UIとテストで観測可能にする。
+
+#### AIROUTE-003: 同じLLMをroutingと回答に二重利用している [P1]
+
+単純な質問でも、事前のLLM呼び出しが入り、遅延と誤分類の機会が増える。
+
+改善案:
+
+- 決定論的なrouterまたは小型のローカルclassifierを第一候補にする。
+- Jevを使う場合も、利用できないときに大型のgeneration modelへ必ずfallbackする設計を見直す。
+- 経路のキャッシュと、プロンプト分類のテストセットを導入する。
 
 ### 7.3 Tool schemaとID生成
 
 #### AITOOL-001: 全Batch schemaが約54 KB／約15k token [P0]
 
-全編集要求へ `schemars::schema_for!(float_core::Batch)` を渡す。
-小さなGain変更でも全Command語彙のprefillが必要になる。
+全編集要求へ `schemars::schema_for!(float_core::Batch)` を渡している。
+小さなGain変更でも、全Command語彙の前処理（prefill）が必要になる。
 
 改善案:
 
-- route結果から許可Commandを絞ったschemaを構築する。
-- `propose_mix_changes`、`create_midi_track`、`add_effect` など、アプリ所有の高水準toolへ分ける。
+- route結果から、許可するCommandを絞ったschemaを構築する。
+- `propose_mix_changes`、`create_midi_track`、`add_effect` など、アプリが所有する高水準toolへ分ける。
 - 最終的なCore Commandへの展開はアプリ側で行う。
-- schema byte数、推定token数、time-to-first-tokenをtelemetryへ記録する。
+- schemaのバイト数、推定トークン数、最初のトークンまでの時間をテレメトリへ記録する。
 
 #### AITOOL-002: UUIDをモデルに生成させている [P0]
 
-全曲制作で不正UUIDが発生した。UUIDの正しさは創作能力と無関係である。
+全曲制作で不正なUUIDが発生した。UUIDの正しさは創作能力とは無関係である。
 
 改善案:
 
-- モデルは `track_ref: "counter_synth"` のようなbatch-local aliasを返す。
+- モデルは `track_ref: "counter_synth"` のような、バッチ内のローカルな別名を返す。
 - バックエンドがUUIDを採番し、参照を解決する。
-- 既存entityはallowlistされたopaque handleだけを渡す。
+- 既存のentityは、許可リストに載った不透明なハンドルだけを渡す。
 
 #### AITOOL-003: Media IDをモデルが自由に作れる [P0]
 
-Mix Draftで存在しないMedia IDが生成された。
+Mix Draftで、存在しないMedia IDが生成された。
 
 改善案:
 
-- 利用可能mediaを短いhandleで列挙する。
-- mediaを必要としないrouteではmedia関連Commandをschemaから除外する。
-- sample／sampler生成は専用toolへ分離する。
+- 利用可能なmediaを、短いハンドルで列挙する。
+- mediaを必要としないrouteでは、media関連のCommandをschemaから除外する。
+- sample／samplerの生成は、専用のtoolへ分離する。
 
 #### AITOOL-004: Plugin catalogを渡してもparameter contractが弱い [P1]
 
-Plugin ID改善後も、どのparameterをどの範囲で設定すべきかをモデルが理解しにくい。
+Plugin IDの改善後も、どのparameterをどの範囲で設定すべきかを、モデルが理解しにくい。
 
 改善案:
 
-- route対象Pluginだけのparameter metadataをtool schemaへ含める。
-- friendly parameterとtechnical parameterの変換はアプリ側で行う。
+- route対象のPluginだけのparameterメタデータを、tool schemaへ含める。
+- friendly parameterとtechnical parameterの変換は、アプリ側で行う。
 
 #### AITOOL-005: モデル一覧にEmbedding modelが混在する [P1]
 
-`list_ai_models` はLM Studioの `/v1/models` を無加工で返す。
+`list_ai_models` は、LM Studioの `/v1/models` を無加工で返す。
 
 改善案:
 
-- capability APIがあるproviderではgeneration／embeddingを分類する。
-- 不明な場合は接続テストでchat completionを確認する。
-- UIにmodel capabilityとcontext lengthを表示する。
+- capability APIがあるプロバイダーでは、generationとembeddingを分類する。
+- 不明な場合は、接続テストでchat completionを確認する。
+- UIにmodelの機能とcontext lengthを表示する。
 
 ### 7.4 検証、修復、段階生成
 
@@ -437,124 +421,124 @@ schema、UUID、Media、Plugin、routingのいずれで失敗しても、その�
 
 改善案:
 
-1. AI出力をuntrusted planとして保持する。
+1. AIの出力を、信頼しないplanとして保持する。
 2. validation errorを構造化する。
-3. 元prompt、失敗した最小部分、許可値だけをモデルへ戻す。
-4. 最大1～2回だけrepairする。
-5. 同じエラーの繰り返しは停止する。
+3. 元のprompt、失敗した最小の部分、許可される値だけをモデルへ戻す。
+4. 最大1〜2回だけrepairする。
+5. 同じエラーが繰り返される場合は停止する。
 
 #### AIVAL-002: 失敗時に説明文と部分成果が失われる [P0]
 
-モデル応答に説明文があっても、Batch処理に失敗すると `chat_ai` 全体がErrになる。
+モデルの応答に説明文があっても、Batch処理に失敗すると `chat_ai` 全体がErrになる。
 
 改善案:
 
 - `ChatAiResult` を `text + proposal_status + validation_errors + repairable_plan` にする。
-- 無効Commandを含むDraftはcommit不能な「要修復plan」として表示する。
-- 有効なCommandだけを勝手に部分採用しない。
+- 無効なCommandを含むDraftは、commitできない「要修復のplan」として表示する。
+- 有効なCommandだけを、勝手に部分採用しない。
 
-#### AIVAL-003: 全曲制作が単一巨大Batch [P0]
-
-改善案:
-
-1. song brief
-2. section map
-3. harmonic plan
-4. Track plan
-5. TrackごとのClip生成
-6. deterministic music validation
-7. short render
-8. analysis
-9. bounded revision
-10. final combined Draft
-
-各段階を独立したartifact／Draftとして残し、失敗したTrackだけ再生成できるようにする。
-
-#### AIVAL-004: 音楽的validationが不足する [P1]
-
-schema上正しいNote列でも、調性外、音域衝突、過密、無音、重複Noteになり得る。
+#### AIVAL-003: 全曲制作が単一の巨大Batch [P0]
 
 改善案:
 
-- scale適合、pitch range、polyphony、overlap、bar境界、最低Note数／最大Note数を検査する。
-- hard errorとcreative warningを分ける。
-- 曲の制約はユーザーが変更可能にする。
+1. 楽曲の概要（song brief）
+2. セクションマップ（section map）
+3. 和声計画（harmonic plan）
+4. Track計画（Track plan）
+5. Trackごとの Clip生成
+6. 決定論的な音楽検証（deterministic music validation）
+7. 短いレンダー（short render）
+8. 解析（analysis）
+9. 上限付きの修正（bounded revision）
+10. 最終的に統合したDraft
 
-#### AIVAL-005: Render→Measure→Reviseループがない [P1]
+各段階を独立したartifact／Draftとして残し、失敗したTrackだけを再生成できるようにする。
+
+#### AIVAL-004: 音楽的なvalidationが不足する [P1]
+
+schema上は正しいNote列でも、調性外、音域の衝突、過密、無音、重複Noteになり得る。
 
 改善案:
 
-- Mix／full-song routeではDraft生成後に短い自動Previewを作る。
-- clipping、peak、silence、band imbalanceを決定論的に評価する。
-- 問題がある場合だけ、数値を添えて一回の修正を許可する。
+- スケールへの適合、音域、同時発音数（polyphony）、重なり、小節境界、最小・最大のNote数を検査する。
+- 致命的なエラー（hard error）と、創作上の警告（creative warning）を分ける。
+- 曲の制約は、ユーザーが変更できるようにする。
+
+#### AIVAL-005: レンダー→計測→修正のループがない [P1]
+
+改善案:
+
+- Mix／全曲のrouteでは、Draft生成後に短い自動Previewを作る。
+- クリッピング、ピーク、無音、帯域の偏りを、決定論的に評価する。
+- 問題がある場合だけ、数値を添えて1回の修正を許可する。
 
 ### 7.5 Refine
 
-#### AIREF-001: UIの自然言語RefineがLLMへ接続されていない [P0]
+#### AIREF-001: UIの自然言語Refineが LLMへ接続されていない [P0]
 
-`App.tsx` は空の `commands` を `refine_draft` へ渡す。入力文はrationale／labelにしか使われない。
+`App.tsx` は、空の `commands` を `refine_draft` へ渡している。入力文は、根拠（rationale）とラベルにしか使われない。
 
 改善案:
 
-- 親Draft、ユーザーfeedback、routing、現在revisionを `chat_ai` のrefine専用routeへ送る。
+- 親Draft、ユーザーのfeedback、routing、現在のrevisionを、`chat_ai` のrefine専用routeへ送る。
 - モデルには親Batch全体ではなく、変更可能なparameter／stepだけを渡す。
-- 結果をCoreの `validate_refine_routing` へ通す。
+- 結果を、Coreの `validate_refine_routing` へ通す。
 
-#### AIREF-002: デスクトップRefineでONNXが無効 [P1]
+#### AIREF-002: デスクトップのRefineでONNXが無効 [P1]
 
 Facadeは `use_model=false` で `ToolApi::refine_draft` を呼ぶ。
 
 改善案:
 
-- ONNXが適用できるFX／Mix refinementと、LLMが必要な構造変更を分離する。
-- 利用モデル、入力特徴量、変更parameter、degrade理由をDraftへ記録する。
+- ONNXを適用できるFX／Mixの調整と、LLMが必要な構造変更を分離する。
+- 利用したモデル、入力の特徴量、変更したparameter、degrade（縮退）の理由をDraftへ記録する。
 
 #### AIREF-003: Refine routingの意味がUIから分かりにくい [P1]
 
-「調整する／拡張する／置き換える」の制約が説明されず、失敗時もCommand countの内部ルールが露出する。
+「調整する／拡張する／置き換える」の制約が説明されておらず、失敗時にはCommand countの内部ルールが露出する。
 
 改善案:
 
-- 各routingの許可動作を短く表示する。
-- 現在のDraftで選択不可能なroutingはdisabledにする。
+- 各routingの許可される動作を短く表示する。
+- 現在のDraftで選択できないroutingは、無効化（disabled）する。
 
 ### 7.6 Previewと音声転送
 
-#### AIPREV-001: Preview audioを巨大なJSON number配列で返す [P0]
+#### AIPREV-001: Preview audioを巨大なJSONの数値配列で返す [P0]
 
-10秒、stereo、base＋proposedで約52 MBのJSONになった。
+10秒のstereo、base＋proposedで、約52 MBのJSONになった。
 
 改善案:
 
-- WAV／PCM Blob、temporary asset URL、binary IPC、streamingのいずれかへ変更する。
-- analysis-onlyとplayback-audio要求を分離する。
-- UIがまずanalysisだけ取得し、再生時にaudioをlazy loadする。
+- WAV／PCMのBlob、一時的なアセットURL、バイナリIPC、ストリーミングのいずれかへ変更する。
+- 解析のみの要求と、再生用の音声の要求を分離する。
+- UIはまず解析データだけを取得し、再生時に音声を遅延取得する。
 
-#### AIPREV-002: Preview範囲が固定の冒頭10秒 [P1]
+#### AIPREV-002: Previewの範囲が固定の冒頭10秒 [P1]
 
-提案が曲後半だけを変更しても、UIは0秒から10秒を比較する。
+提案が曲の後半だけを変更しても、UIは0秒から10秒を比較する。
 
 改善案:
 
 - StructuredDiffから変更範囲を求める。
-- Clip／automation／tailを含めた最小代表範囲を選ぶ。
+- Clip、オートメーション、余韻（tail）を含む、最小の代表範囲を選ぶ。
 - ユーザーがsectionまたはloop範囲を指定できるようにする。
 
-#### AIPREV-003: Loudness差によってBが良く聞こえやすい [P1]
+#### AIPREV-003: ラウドネスの差によって、Bが良く聞こえやすい [P1]
 
-今回の成功Draftは+3.70 LUFSだった。
+今回の成功したDraftは+3.70 LUFSだった。
 
 改善案:
 
-- raw level比較とloudness-matched比較を切り替えられるようにする。
-- peak悪化、clipping接近を採用ボタン付近へ警告表示する。
+- 生のレベルによる比較と、ラウドネスを揃えた比較を切り替えられるようにする。
+- ピークの悪化やクリッピングへの接近を、採用ボタンの近くに警告として表示する。
 
 ### 7.7 待機、エラー、表示
 
-#### AIUX-001: 待機段階が一括表示 [P0]
+#### AIUX-001: 待機の段階が一括表示になっている [P0]
 
-UIは「準備中」「考え中」と経過秒を表示する。経過時間表示とCancelは良い。
-しかし、routing、context build、provider prefill、generation、validation、previewのどこにいるか分からない。
+UIは「準備中」「考え中」と経過秒数を表示する。経過時間の表示とキャンセルは良い。
+しかし、経路決定、コンテキスト構築、プロバイダーの前処理、生成、検証、プレビューのどこにいるのかが分からない。
 
 改善案:
 
@@ -564,257 +548,255 @@ UIは「準備中」「考え中」と経過秒を表示する。経過時間表
 - `編集案を検証中`
 - `比較用プレビューを作成中`
 
-計測不能な段階へ偽の割合は出さず、段階名と経過時間を表示する。
+計測できない段階へ偽の割合は出さず、段階名と経過時間を表示する。
 
-#### AIUX-002: 約2～3分待った後にエラーだけ残る [P0]
+#### AIUX-002: 約2〜3分待った後にエラーだけが残る [P0]
 
 改善案:
 
-- 説明文、plan、validation statusを同じmessage cardに保持する。
+- 説明文、plan、validation statusを、同じmessage cardに保持する。
 - `修復して再試行`、`要求範囲を小さくする`、`会話回答だけ残す` を提供する。
 
-#### AIUX-003: 提案カードの主要操作が下へ隠れる [P1]
+#### AIUX-003: 提案カードの主要な操作が下へ隠れる [P1]
 
-右サイドパネルは狭く、plan、diff、analysis、refineの後にA/B／adopt／rejectがある。
-
-改善案:
-
-- card footerをstickyにする。
-- side panelをresize／full-screen可能にする。
-- 概要、音楽内容、実測、詳細Commandを折りたたみ階層にする。
-
-#### AIUX-004: 日本語UIへ英語ラベルが混在 [P1]
-
-`Preview Available`、`Add track`、`Add effect`、`Add clip`、`AI · DESKTOP` 等が表示された。
+右サイドパネルは狭く、plan、diff、analysis、refineの後に、A/B、adopt、rejectがある。
 
 改善案:
 
-- action labelとexecution statusをlocalization keyで表示する。
-- 内部action IDは詳細表示へ移す。
+- カードのフッターを固定表示（sticky）にする。
+- サイドパネルをリサイズ可能、全画面表示可能にする。
+- 概要、音楽内容、実測、詳細Commandを、折りたたみの階層にする。
 
-#### AIUX-005: Diffが音楽的内容を説明しない [P1]
+#### AIUX-004: 日本語UIに英語ラベルが混在している [P1]
 
-`add clip 1a2b3c4d` では、4小節／4 Notes／音域／配置が分からない。
+`Preview Available`、`Add track`、`Add effect`、`Add clip`、`AI · DESKTOP` などが表示された。
+
+改善案:
+
+- action labelとexecution statusを、localization keyで表示する。
+- 内部のaction IDは、詳細表示へ移す。
+
+#### AIUX-005: Diffが音楽的な内容を説明しない [P1]
+
+`add clip 1a2b3c4d` では、4小節、4 Notes、音域、配置が分からない。
 
 改善案:
 
 - `Counter Synthに4小節のMIDIクリップを追加`
-- `4 Notes、G4～D5、1小節ごとに1音`
-- Piano roll thumbnail
-- 変更sectionのtimeline highlight
+- `4 Notes、G4〜D5、1小節ごとに1音`
+- ピアノロールのサムネイル
+- 変更したsectionのtimeline highlight
 
 #### AIUX-006: 部分選択のCommand依存関係が見えない [P1]
 
-Track追加を外してClip追加だけ残すと成立しない。更新時のvalidationだけに頼ると理解しにくい。
+Track追加を外してClip追加だけを残すと成立しない。更新時のvalidationだけに頼ると、理解しにくい。
 
 改善案:
 
-- dependency graphを持つ。
-- 親stepを外すと依存stepも外すか、理由付きでdisabledにする。
+- 依存関係グラフ（dependency graph）を持つ。
+- 親のstepを外すとき、依存するstepも外すか、理由付きで無効化する。
 
 #### AIUX-007: Strengthが構造Commandにも表示される [P2]
 
-Track／Clip追加の100% knobは意味が不明確である。
+Track／Clip追加の100%のツマミは、意味が不明確である。
 
 改善案:
 
-- scale可能なparameter変更がある場合だけ表示する。
-- strengthがどの値へ作用するかPreviewする。
+- 強度（strength）で尺度を変えられるparameter変更がある場合だけ表示する。
+- strengthがどの値へ作用するかをPreviewで示す。
 
 #### AIUX-008: 会話とDraftの対応が弱い [P2]
 
-会話にはDraft ID短縮表示、提案タブにはカードがあるが、双方向の明確なナビゲーションが弱い。
+会話にはDraft IDの短縮表示があり、提案タブにはカードがあるが、双方向の明確なナビゲーションが弱い。
 
 改善案:
 
 - messageから該当Draftを開く。
-- Draftから生成prompt／説明へ戻る。
-- repair／refineのlineageを会話と同じthreadで表示する。
+- Draftから、生成に使ったpromptや説明へ戻る。
+- repair／refineの系譜（lineage）を、会話と同じスレッドに表示する。
 
 #### AIUX-009: Model選択時に能力と費用を判断できない [P2]
 
 改善案:
 
-- loaded／downloaded、generation／embedding、tool calling、context、local／cloudを表示する。
-- 選択モデルでschema smokeを実行し、編集可能／会話のみを示す。
+- 読み込み済み／ダウンロード済み、generation／embedding、tool calling、context、ローカル／クラウドを表示する。
+- 選択したモデルでschemaの簡易確認を実行し、編集可能か、会話のみかを示す。
 
 #### AIUX-010: 現状の良いUXを回帰させない [継続]
 
-次は今回確認できた良い挙動である。
+次は、今回の確認で良い挙動として見えたものである。
 
-- elapsed timeが表示される。
-- Cancelが待機カード内にある。
-- Partner内で会話→提案→会話と移動しても進行状態が残る。
+- 経過時間が表示される。
+- キャンセルが待機カード内にある。
+- Partner内で会話→提案→会話と移動しても、進行状態が残る。
 - Draftを採用前に表示する。
-- StructuredDiffと実測比較をAI説明から分離している。
-- Command validation失敗で元プロジェクトを変更しない。
+- StructuredDiffと実測比較を、AIの説明から分けている。
+- Command validationが失敗しても、元プロジェクトを変更しない。
 
 ## 8. 推奨実装順序
 
-### Phase A: 誤対象・壊れた導線の修正
+### Phase A: 誤った対象と壊れた導線の修正
 
-1. AIROUTE-001: 無選択時をproject scopeへ変更。
-2. AIROUTE-002: 明白なproject question／edit intentをdeterministic route。
-3. AIREF-001: Refine UIを実際の生成経路へ接続、または修正までUIをdisabled化。
-4. AITOOL-005: Embedding modelを生成モデル選択肢から除外。
-5. AIUX-004: status／action labelのlocalization。
+1. AIROUTE-001: 無選択時をproject scopeへ変更する。
+2. AIROUTE-002: 明白なプロジェクトの質問と編集の意図を、決定論的にrouteする。
+3. AIREF-001: Refine UIを実際の生成経路へ接続する。接続するまでは、UIを無効化する。
+4. AITOOL-005: Embedding modelを、生成モデルの選択肢から除外する。
+5. AIUX-004: status／action labelのローカライズ。
 
 ### Phase B: 小規模編集の成功率と速度
 
-1. AITOOL-001: route別schema縮小。
-2. AITOOL-002: server-side ID allocation。
-3. AITOOL-003: media handle allowlist。
-4. AIVAL-001／002: validation repairと部分成果保持。
-5. AIUX-001／002: stage progressとrepair UI。
+1. AITOOL-001: route別にschemaを縮小する。
+2. AITOOL-002: サーバー側でのID採番。
+3. AITOOL-003: mediaハンドルの許可リスト。
+4. AIVAL-001／002: validationによる修復と、部分成果の保持。
+5. AIUX-001／002: 段階の表示と、修復のUI。
 
 ### Phase C: 根拠のあるMix／作編曲
 
-1. AICTX-001: MIDI musical summary。
-2. AICTX-002／003: audio analysisとFX parameter context。
-3. AIVAL-004: deterministic music validation。
-4. AIPREV-001／002／003: preview転送、範囲、loudness match。
-5. AIREF-002: ONNX refineを対象限定で接続。
+1. AICTX-001: MIDIの音楽的な要約。
+2. AICTX-002／003: 音響解析とFX parameterのコンテキスト。
+3. AIVAL-004: 決定論的な音楽検証。
+4. AIPREV-001／002／003: Previewの転送、範囲、ラウドネスの揃え方。
+5. AIREF-002: ONNX refineを対象を限って接続する。
 
 ### Phase D: 完全楽曲制作
 
-1. AIVAL-003: staged song generation。
-2. Track単位のDraft／retry／lineage。
-3. AIVAL-005: Render→Measure→Revise。
-4. 最終統合Draftと、section別の受け入れ判定。
+1. AIVAL-003: 段階的な全曲生成。
+2. Track単位のDraft、再試行、系譜。
+3. AIVAL-005: レンダー→計測→修正。
+4. 最終的な統合Draftと、section別の受け入れ判定。
 
 ## 9. 最低限の受け入れ条件
 
-### 9.1 プロジェクト質問
+### 9.1 プロジェクトの質問
 
-- UI上で何も選択せず「このプロジェクトのテンポとトラック数」を送る。
-- scope表示が「プロジェクト全体」である。
+- UI上で何も選択せず、「このプロジェクトのテンポとトラック数」を送る。
+- scopeの表示が「プロジェクト全体」である。
 - 112 BPM、6 Trackと回答する。
-- routing結果がproject context付きであることを自動テストできる。
+- routing結果がproject context付きであることを、自動テストで確認できる。
 
-### 9.2 小規模Mix
+### 9.2 小規模なMix
 
-- Gain／Panのみの要求で、media／clip／plugin schemaを送らない。
+- Gain／Panのみの要求では、media／clip／pluginのschemaを送らない。
 - 30秒以内を目標にDraftを生成する。測定環境とモデルは記録する。
-- 不正Commandが出た場合は一度だけrepairし、説明文を失わない。
-- A/B分析でclipping、peak悪化、loudness差を表示する。
+- 不正なCommandが出た場合は、一度だけrepairし、説明文を失わない。
+- A/B分析で、クリッピング、ピークの悪化、ラウドネスの差を表示する。
 
 ### 9.3 MIDI Track制作
 
 - IDはバックエンドが生成する。
 - 既存Leadのpitch rangeを参照する。
-- 生成Noteが指定scale、bar範囲、pitch rangeへ収まる。
-- Draft cardにNote数、音域、長さ、配置を表示する。
+- 生成されたNoteが、指定されたscale、bar範囲、pitch rangeに収まる。
+- Draft cardに、Note数、音域、長さ、配置を表示する。
 
 ### 9.4 Refine
 
-- 「もう少し控えめにして」がLLMまたは対象ONNXモデルへ渡る。
-- 親Draftとのlineageを保持する。
-- `adjust` のCommand count／kind制約を満たす。
-- 変更前後のparameter差分が表示される。
-- 空Commandによるrouting violationを起こさない。
+- 「もう少し控えめにして」が、LLMまたは対象のONNXモデルへ渡る。
+- 親Draftとの系譜（lineage）を保持する。
+- `adjust` のCommand count／kindの制約を満たす。
+- 変更前後のparameterの差分が表示される。
+- 空のCommandによるrouting violationを起こさない。
 
 ### 9.5 完全楽曲
 
-- 16小節、4 Trackを単一Tool Callではなく段階生成する。
+- 16小節、4 Trackを、単一のTool Callではなく段階的に生成する。
 - section map、harmonic plan、Track planを中間成果として保持する。
 - Trackごとに再試行できる。
-- 全Clipが再生可能で、無効ID、参照切れ、範囲外Noteがない。
-- 最終レンダーにnon-finite／clippingがない。
-- intro／main／outroの密度差が機械的に観測できる。
-- 途中失敗しても成功済みTrackを失わない。
+- 全Clipが再生可能で、無効なID、参照切れ、範囲外のNoteがない。
+- 最終レンダーに、非有限値とクリッピングがない。
+- intro／main／outroの密度差を、機械的に観測できる。
+- 途中で失敗しても、成功済みのTrackを失わない。
 
 ### 9.6 Preview
 
-- 10秒stereo A/Bで、巨大なJSON number配列を返さない。
-- analysis-only取得は音声本体を転送しない。
-- audioは再生時に遅延取得する。
-- 変更範囲を自動選択できる。
+- 10秒のstereo A/Bで、巨大なJSONの数値配列を返さない。
+- 解析のみの取得では、音声本体を転送しない。
+- 音声は、再生時に遅延取得する。
+- 変更範囲を自動で選択できる。
 
 ## 10. 推奨テスト
 
 ### Rust
 
-- deterministic routeのtable-driven test。
-- project scopeとTrack scopeのcontext snapshot test。
-- batch-local aliasからUUIDへの解決test。
-- media allowlist外参照のrepair input test。
-- validation errorを秘密情報なしでモデル向け構造へ変換するtest。
-- Refineのadjust／extend／replace成功・拒否test。
-- Preview analysis-only responseにaudio配列がないこと。
+- 決定論的なrouteのテーブル駆動テスト。
+- project scopeとTrack scopeのcontext snapshotテスト。
+- バッチ内のローカル別名からUUIDへの解決テスト。
+- media allowlist外の参照に対する、repair入力のテスト。
+- validation errorを、秘密情報を含めずにモデル向けの構造へ変換するテスト。
+- Refineのadjust／extend／replaceの成功・拒否テスト。
+- Preview解析のみのレスポンスに、音声配列がないこと。
 
 ### Frontend
 
 - 無選択時に「プロジェクト全体」と表示される。
-- 待機stageが順番に更新され、周辺layoutが動かない。
-- タブ移動後もrequest stateが残る。
-- validation failure後もassistant textとplanが残る。
-- sticky actionsが狭いpanelでも到達可能。
+- 待機の段階が順番に更新され、周辺のレイアウトが動かない。
+- タブ移動の後も、リクエストの状態が残る。
+- validation failureの後も、アシスタントの文とplanが残る。
+- 固定表示されたアクションが、狭いパネルでも到達可能である。
 - action label／statusが日本語化される。
 - Command依存stepの選択制約。
-- Refine feedbackが空Batchではなく専用invokeへ渡る。
+- Refineのfeedbackが、空のBatchではなく専用のinvokeへ渡る。
 
-### Live inference（ignored／手動環境依存）
+### ライブ推論（ignoredテスト／手動の環境に依存）
 
-固定prompt setを用意し、各provider／modelで次を記録する。
+固定のprompt setを用意し、各プロバイダー／モデルで次を記録する。
 
 - route
 - context bytes
 - schema bytes
-- prompt tokens（providerが返す場合）
-- time to first text
-- time to tool call
+- prompt tokens（プロバイダーが返す場合）
+- 最初のテキストまでの時間
+- ツール呼び出しまでの時間
 - validation result
 - repair回数
-- Draft command count
+- Draftのcommand count
 - Preview result
 
-最低prompt set:
+最低限のprompt set:
 
-1. 一般質問
-2. tempo／Track数質問
+1. 一般的な質問
+2. テンポ／Track数の質問
 3. 選択Trackの説明
 4. Gain変更
 5. Reverb追加
-6. 4小節MIDI Track追加
+6. 4小節のMIDI Track追加
 7. 既存Leadに沿うcounter melody
-8. 16小節／4 Track制作
+8. 16小節／4 Trackの制作
 9. Refine adjust
-10. Cancel／Retry
+10. キャンセル／再試行
 
 ## 11. 再現時の注意
 
-- 元の`.floatproj`を直接使わず、一時コピーを使用する。
-- `session.lock`、autosave、残留headless processを確認する。
-- 同じLM Studio modelが実際にloadedであることを確認する。
-- `list_ai_models` に表示されることと、chat／tool calling可能であることを同一視しない。
-- Headless成功、Chromium UI成功、native WKWebView成功を別の証拠として扱う。
-- Draftは採用しない限り元projectへ反映されないが、検証後はruntimeをshutdownする。
-- 性能値はmodel、context length、GPU／CPU、schemaサイズと共に記録する。
+- 元の`.floatproj`を直接使わず、一時コピーを使う。
+- `session.lock`、autosave、残留しているヘッドレスプロセスを確認する。
+- 同じLM Studioのモデルが、実際に読み込まれていることを確認する。
+- `list_ai_models` に表示されることと、chat／tool callingが可能であることを同一視しない。
+- ヘッドレスの成功、Chromium UIの成功、ネイティブWKWebViewの成功を、別の証拠として扱う。
+- Draftは採用しない限り元のプロジェクトへ反映されないが、検証後は実行環境をshutdownする。
+- 性能値は、モデル、context length、GPU／CPU、schemaのサイズと共に記録する。
 
 ## 12. 修正時に確認すべき主なコード
 
 | 領域 | 主なファイル | 確認点 |
 | --- | --- | --- |
 | UI scope／chat／Draft | `apps/desktop/src/App.tsx` | `aiTargetTrack`、`submitAiPrompt`、Refine、Preview |
-| UI layout | `apps/desktop/src/styles.css` | Partner panel、proposal list、sticky actions |
-| Provider | `apps/desktop/src-tauri/src/ai_provider.rs` | model list、schema送信、streaming、error |
-| Routing | `apps/desktop/src-tauri/src/jev_router.rs` | generation fallback、normalize、route observation |
+| UIレイアウト | `apps/desktop/src/styles.css` | Partnerパネル、提案リスト、固定表示のアクション |
+| Provider | `apps/desktop/src-tauri/src/ai_provider.rs` | モデル一覧、schema送信、streaming、error |
+| Routing | `apps/desktop/src-tauri/src/jev_router.rs` | generationのfallback、normalize、route観測 |
 | Context／chat | `apps/desktop/src-tauri/src/commands.rs` | `build_ai_context`、`chat_ai_core`、finalize |
 | Desktop facade | `apps/desktop/src-tauri/src/facade.rs` | Refineでの`use_model`、Preview |
 | Tool API | `crates/float-tools/src/api.rs` | propose、refine、analysis、Draft store |
-| Command schema | `crates/float-core/src/command.rs` | route別schema／高水準tool設計 |
+| Command schema | `crates/float-core/src/command.rs` | route別のschema／高水準toolの設計 |
 | ML worker | `crates/float-ml`、`apps/ml-worker` | parameter／refine inference、degrade |
 
 ## 13. 完了判定
 
-「AIが一度Draftを生成できた」だけを完成条件にしない。少なくとも次を満たした時点で、
-対象機能が改善されたと判断する。
+「AIが一度Draftを生成できた」だけを完成条件にしない。少なくとも次を満たした時点で、対象機能が改善されたと判断する。
 
-- 同じ実プロジェクトと固定promptで再現前の失敗が消えている。
-- modelの説明ではなく、Command validation、project snapshot、render analysisで結果を確認している。
-- 失敗時も元プロジェクトが無変更である。
-- UIから送信、待機、タブ移動、Cancel、結果確認、Refine、A/B、Adopt／Rejectまで通る。
-- 狭いpanelと日本語UIで主要情報・操作が欠けない。
-- 対象範囲のRust test、frontend test、buildが成功する。
-- 実行したlive inferenceのmodel、所要時間、成功／失敗理由を報告へ残す。
-
+- 同じ実プロジェクトと固定のpromptで、再現前の失敗が消えている。
+- モデルの説明ではなく、Command validation、プロジェクトのスナップショット、レンダーの解析で結果を確認している。
+- 失敗時も元のプロジェクトが無変更である。
+- UIから送信、待機、タブ移動、キャンセル、結果確認、Refine、A/B、Adopt／Rejectまで通る。
+- 狭いパネルと日本語UIで、主要な情報と操作が欠けない。
+- 対象範囲のRustテスト、フロントエンドのテスト、ビルドが成功する。
+- 実行したライブ推論のモデル、所要時間、成功／失敗の理由を報告に残す。

@@ -1,65 +1,54 @@
-# 0018 Phase 4 VST3 SDK Adapter Report
+# 0018 Phase 4 VST3 SDK アダプタの報告
 
-Scope: put a real Steinberg VST3 SDK-backed processor on top of the 0017
-sandbox transport. Result: partial. The SDK-backed processor itself is not
-complete.
+対象: 0017 のサンドボックス転送の上に、実際の Steinberg VST3 SDK に基づくプロセッサを載せる。SDK に基づくプロセッサ自体は未完成であり、結果は部分達成である。
 
-## Status
+## 状況
 
-Partial / not acceptance-complete.
+部分達成であり、受け入れ条件は完了していない。
 
-Implemented:
+実装済みの内容:
 
-- `float-vst3` adapter crate boundary with SDK checkout discovery and typed
-  unavailable errors.
-- Locked sandbox transport mappings via `mlock` to reduce RT page-fault/writeback
-  risk.
-- Deterministic fixture namespace cleanup:
-  `builtin-test:dev.floatdaw.sandbox-gain` child tenant and
-  `dev.floatdaw.sandbox-gain-test` graph fixture id.
-- Backend-neutral RT plug-in parameter addresses:
-  `ClapParamId(u32)` and `Vst3ParamId(u32)`.
-- Live sample-offset `Vst3ParamId(0)` event coverage through the sandbox gain
-  fixture.
-- Real VST3 unavailable path: `plugin_unavailable` warning, degraded preview
-  through the existing warning pipeline, and no silent fake substitution.
-- Local deterministic fallback now applies the same fixed processor latency as
-  the child path, preserving PDC tests when no child is configured.
+- `float-vst3` のアダプタ crate の境界。SDK のチェックアウトの探索と、型付きの「利用不可」エラーを持つ。
+- `mlock` によるサンドボックス転送のマッピングのロック。RT でのページフォルトとページアウトのリスクを下げる。
+- 決定的なフィクスチャの名前空間の整理。子テナントは `builtin-test:dev.floatdaw.sandbox-gain`、グラフのフィクスチャ ID は `dev.floatdaw.sandbox-gain-test`。
+- バックエンドに依存しない RT のプラグインのパラメータアドレス: `ClapParamId(u32)` と `Vst3ParamId(u32)`。
+- サンドボックスのゲインのフィクスチャを通した、サンプルオフセット付きの `Vst3ParamId(0)` のライブのイベントの検証。
+- 実際の VST3 が利用できない経路: `plugin_unavailable` の警告、既存の警告パイプラインによる劣化プレビュー。無音の偽の代替は行わない。
+- ローカルの決定的フォールバックは、子プロセスの経路と同じ固定のプロセッサレイテンシを適用する。子プロセスが設定されていないときも、PDC のテストを維持する。
 
-Not implemented:
+未実装の内容:
 
-- Official Steinberg VST3 SDK CMake build integration.
-- AGain/adelay example build and load.
-- VST3 module factory, `IComponent`/`IEditController`, setupProcessing, stream
-  state, and process-replacing ABI calls.
-- VST3 `getState`/`setState` content-addressed blob roundtrip.
-- Real VST3 reported latency + transport PDC phase verification.
+- 公式 Steinberg VST3 SDK の CMake ビルドの統合。
+- AGain / adelay のサンプルのビルドと読み込み。
+- VST3 のモジュールファクトリ、`IComponent` / `IEditController`、setupProcessing、ストリームの状態、process-replacing の ABI 呼び出し。
+- VST3 の `getState` / `setState` による、内容アドレス方式の blob の往復。
+- 実際の VST3 が報告するレイテンシと、転送の PDC の位相の検証。
 
-## ADRs
+## ADR
 
-- ADR-0024: VST3 SDK adapter binding plan.
-- ADR-0025: locked sandbox transport mapping.
-- ADR-0026: backend-neutral plug-in parameter address.
-- ADR-0027: configurable sandbox slack.
-- ADR-0028: unavailable/degraded policy for real VST3.
+- ADR-0024: VST3 SDK アダプタのバインディング計画。
+- ADR-0025: ロックされたサンドボックス転送のマッピング。
+- ADR-0026: バックエンドに依存しないプラグインのパラメータアドレス。
+- ADR-0027: 設定可能なサンドボックスのスラック。
+- ADR-0028: 実際の VST3 の利用不可・劣化の方針。
 
-## Acceptance Matrix
+## 受け入れの対応表
 
-| # | Condition | Status | Evidence |
+| # | 条件 | 状態 | 根拠 |
 |---|---|---|---|
-| 1 | Official Steinberg VST3 SDK 3.8+ builds; example plug-in loads in child | Not achieved | `float-vst3` exists only as boundary/discovery. SDK CMake/ABI integration was not completed. |
-| 2 | AGain runs through 0017 shared-memory live `CompiledGraph` | Not achieved | Deterministic sandbox fixture still proves the transport; no AGain processing yet. |
-| 3 | VST3 state blob save/load/undo roundtrip | Not achieved | Existing `float-persist` blob path remains available, but VST3 get/set state is not implemented. |
-| 4 | Backend-neutral parameter address drives VST3 param live | Partial | `backend_neutral_vst3_param_id_drives_sandbox_gain_test_live` drives `Vst3ParamId(0)` through the sandbox fixture. Real VST3 param ids are not yet exercised. |
-| 5 | VST3 latency + 128 transport PDC phase verifies | Partial | `pdc_aligns_tracks_through_sandbox_gain_test_latency_exactly` verifies fixture latency + transport. Real VST3 latency query is not implemented. |
-| 6 | child/SDK unavailable -> Unavailable/Degraded, no silent fake | Achieved for compile path | `unavailable_sdk_vst3_is_bypassed_with_typed_degraded_warning` emits `plugin_unavailable` and renders bypassed audio. |
-| 7 | Transport mapping avoids RT page-fault path | Partial | `mlock` is applied during mapping setup on this platform. Named shm/Windows `VirtualLock` remains open. |
-| 8 | Deterministic fixture renamed; `vst3:` reserved for real SDK-backed tenants | Achieved in active code | Fixture tenant/id moved to `builtin-test:` / `sandbox-gain-test`; `dev.floatdaw.sandbox-gain` now warns unavailable. Older historical reports still mention the old name. |
-| 9 | Phase 0-3 and 0017 tests stay green | Partial verified | Targeted Rust package tests pass. Full workspace/desktop verification is listed below. |
+| 1 | 公式 Steinberg VST3 SDK 3.8 以降がビルドでき、サンプルプラグインが子プロセスで読み込める | 未達成 | `float-vst3` は境界と探索のみ。SDK の CMake と ABI の統合は未完了。 |
+| 2 | AGain が 0017 の共有メモリ転送を通って、ライブの `CompiledGraph` で動く | 未達成 | 決定的なサンドボックスのフィクスチャが転送を確認するのみ。AGain の処理は未実装。 |
+| 3 | VST3 の状態の blob の保存、読み込み、undo の往復 | 未達成 | 既存の `float-persist` の blob の経路は利用できるが、VST3 の get/set state は未実装。 |
+| 4 | バックエンドに依存しないパラメータアドレスで、ライブの VST3 のパラメータを操作する | 部分達成 | `backend_neutral_vst3_param_id_drives_sandbox_gain_test_live` が、サンドボックスのフィクスチャを通して `Vst3ParamId(0)` を操作する。実際の VST3 のパラメータ ID は未検証。 |
+| 5 | VST3 のレイテンシと 128 の転送の PDC の位相が一致する | 部分達成 | `pdc_aligns_tracks_through_sandbox_gain_test_latency_exactly` が、フィクスチャのレイテンシと転送を検証する。実際の VST3 のレイテンシの問い合わせは未実装。 |
+| 6 | 子プロセスまたは SDK が利用できない場合は、利用不可・劣化となり、無音の偽の代替はしない | コンパイル経路では達成 | `unavailable_sdk_vst3_is_bypassed_with_typed_degraded_warning` が `plugin_unavailable` を出し、バイパスされた音声を描画する。 |
+| 7 | 転送のマッピングが、RT のページフォルト経路を避ける | 部分達成 | 現在のプラットフォームでは、マッピングの設定時に `mlock` を適用する。名前付きの共有メモリと、Windows の `VirtualLock` は未対応。 |
+| 8 | 決定的なフィクスチャを改名し、`vst3:` は実際の SDK に基づくテナント用に予約する | 現行コードでは達成 | フィクスチャのテナントと ID を `builtin-test:` / `sandbox-gain-test` へ移した。`dev.floatdaw.sandbox-gain` は利用不可の警告を出す。0016・0017 の `vst3:dev.floatdaw.sandbox-gain` は当時の名称である。 |
+| 9 | Phase 0〜3 と 0017 のテストが通り続ける | 一部検証 | 対象の Rust パッケージのテストは合格。ワークスペースとデスクトップの検証は下記。 |
 
-## Verification
+## 検証
 
-Passed in this run:
+今回の実行で合格:
 
 - `cargo test -p float-vst3`
 - `cargo test -p float-plugin-sandbox`
@@ -70,57 +59,32 @@ Passed in this run:
 - `cd apps/desktop && npx tsc --noEmit`
 - `cd apps/desktop && npm run build`
 
-Clippy completed with warnings denied.
+clippy は、警告をエラーとして実行し、通過した。
 
-## Measurements and Caveats
+## 計測と留意点
 
-- Fixed transport latency remains 128 samples.
-- Sandbox ring depth remains 8 blocks.
-- PDC fixture peak alignment remains sample 160 for 32 samples processor delay +
-  128 samples transport delay.
-- NullBackend/synthetic tests are semantic correctness checks only. They do not
-  prove real device xrun behavior or heavy plug-in scheduling.
+- 固定の転送レイテンシは、引き続き 128 サンプル。
+- サンドボックスのリングの深さは、引き続き 8 ブロック。
+- PDC のフィクスチャのピークの整列は、引き続きサンプル 160（プロセッサの遅延 32 サンプル + 転送の遅延 128 サンプル）。
+- NullBackend と合成のテストは、意味の正しさの確認だけである。実デバイスの xrun の挙動や、重いプラグインのスケジューリングは示さない。
 
-## License and Trademark Notes
+## ライセンスと商標の注記
 
-The intended SDK source is the official Steinberg VST3 SDK 3.8+ under MIT.
-Example plug-ins such as AGain must be built from SDK source for reproducible CI.
-License notices and VST/VST3 trademark usage must be preserved when the SDK
-build is added.
+想定する SDK の元ソースは、MIT ライセンスの公式 Steinberg VST3 SDK 3.8 以降である。AGain などのサンプルプラグインは、再現可能な CI のために SDK のソースからビルドする必要がある。SDK のビルドを追加するときは、ライセンス表記と VST / VST3 の商標の使用を維持する。
 
-## Known Issues
+## 既知の問題
 
-- The largest task, C++ SDK build and ABI integration, remains open.
-- `mlock` can fail under OS memory-lock limits; current code treats that as a
-  setup error.
-- Windows needs named shared memory plus `VirtualLock` before RT-safety sign-off.
-- One-block slack is enough for the light deterministic fixture, but heavy real
-  plug-ins may need a larger configured read offset/ring policy.
-- Child RT priority remains deferred per ADR-0022.
+- 最も大きな作業である C++ の SDK のビルドと ABI の統合は、未完了である。
+- `mlock` は、OS のメモリロックの上限によって失敗することがある。現在のコードでは、これをセットアップのエラーとして扱う。
+- Windows では、RT の安全性を確認する前に、名前付きの共有メモリと `VirtualLock` が必要。
+- 1ブロックのスラックは、軽い決定的なフィクスチャには十分である。ただし、重い実プラグインでは、より大きな読み取りオフセットやリングの方針が必要になるかもしれない。
+- 子プロセスの RT 優先度は、ADR-0022 に従い延期している。
 
-## Changed Files
+## 残る作業の順序
 
-- `Cargo.toml`
-- `Cargo.lock`
-- `crates/float-vst3/Cargo.toml`
-- `crates/float-vst3/src/lib.rs`
-- `crates/float-plugin-sandbox/Cargo.toml`
-- `crates/float-plugin-sandbox/src/lib.rs`
-- `crates/float-plugin-sandbox/tests/sandbox.rs`
-- `crates/float-engine/src/event.rs`
-- `crates/float-engine/src/graph.rs`
-- `crates/float-engine/tests/playback_phase0.rs`
-- `docs/adr/0024-vst3-sdk-adapter-binding-plan.md`
-- `docs/adr/0025-locked-sandbox-transport-mapping.md`
-- `docs/adr/0026-backend-neutral-plugin-parameter-address.md`
-- `docs/adr/0027-configurable-sandbox-slack.md`
-- `docs/adr/0028-vst3-unavailable-degraded-policy.md`
-- `docs/reports/0018_phase4_vst3_sdk_adapter.md`
+1. VST3 SDK の取得と CMake ビルド。
+2. `float-plugin-host` での `float-vst3` の ABI 読み込みの実装。
+3. AGain の状態・パラメータ・レイテンシのテスト。
+4. 重いプラグイン向けのスラックと、子プロセスの RT 優先度の確認。
 
-## Handoff
-
-Next task 0019 should surface sandbox health/UI/API state. The VST3 follow-up
-must start at SDK acquisition/CMake build, then implement `float-vst3` ABI
-loading in `float-plugin-host`, AGain state/param/latency tests, and finally
-heavy plug-in slack plus child RT priority sign-off. AU and third-party CLAP
-sandbox migration remain later work.
+AU と、サードパーティの CLAP のサンドボックスへの移行は、さらに後の作業である。サンドボックスの健全性と UI / API の表示は、別の作業として扱う。

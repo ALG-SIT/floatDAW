@@ -1,65 +1,42 @@
-# Workspace UX refinement — 2026-10-03
+# ワークスペース UX の改善（2026-10-03）
 
-## Problem and behavior
+## 問題と挙動
 
-The arrangement and lower editor competed for vertical space, device pickers changed
-rack geometry, and ordinary vertical wheel input over regions was canceled. The
-transport stopped polling meters when stopped, leaving the last reading visible.
+アレンジメントと下部のエディタが縦方向のスペースを奪い合っていた。デバイスのピッカーを開くとラックの配置が変わった。リージョン上での通常の縦のホイール入力がキャンセルされていた。トランスポートは停止中にメーターのポーリングを止めるため、最後の値が表示されたままになっていた。
 
-- Lower editors start at 280px and retain the user-resized height between tabs.
-  The header has an explicit hide/show control and Cmd/Ctrl+J works from editor
-  inputs too. Collapsing closes anchored pickers and moves hidden focus to the toggle.
-- Device add controls follow the chain. Searchable plugin pickers render outside the
-  rack, preserving card dimensions. Escape restores trigger focus; outside pointer,
-  focus, anchor scrolling and window resizing dismiss the nonmodal picker. Scrolling
-  its own results does not dismiss it.
-- The synth exposes its nine knobs together. Ordinary effects use a compact three
-  column grid and header; large vendor parameter sets retain search, paging and an
-  internal scroll surface. Mixer pan, gain, mute/solo and inserts fit the normal dock;
-  sends are a disclosure, and insert count no longer pushes faders out of alignment.
-- Ordinary region wheel input reaches the shared vertical arrangement viewport.
-  Horizontal/Shift wheel pans and Ctrl/Meta wheel zooms. A native proportional
-  horizontal scroll surface replaces the range-slider scrollbar. Arrow, Page,
-  Home/End navigation stays inside that control. Scroll thumbs appear during use
-  and become transparent 800ms after activity ends.
-- Meters continue reading actual output while stopped, including previews and plugin
-  tails. Their peak-hold decay runs independently of incoming value changes. This
-  clears silence without concealing real stopped output.
-- Piano Roll uses a pencil cursor in Draw mode, supports D/V tool selection, and
-  previews the length while drawing by drag. Click reuses the last note length.
-  Double-click deletes the pointed note; empty double-click in Select mode adds one.
-  MIDI editing continues to commit through the existing batch commands and Undo.
-  Velocity and CC/Pitch Bend lanes start collapsed and open independently from the
-  toolbar. Closing both returns about 96px to the note grid without increasing the
-  dock height. Revealing a lane restores horizontal alignment; hiding controllers
-  clears hidden event selection and cancels an unfinished controller gesture.
-- The top toolbar uses named icon buttons with tooltips instead of repeated text.
-  Right-click timeline menus are portaled and constrained to the window, with Escape
-  and outside dismissal. Existing localized accessible names remain available.
+- 下部のエディタは280pxで開き、タブを切り替えても、ユーザーがリサイズした高さを保持する。
+- ヘッダーには、明示的な表示と非表示のコントロールがある。Cmd/Ctrl+J は、エディタの入力欄からも動作する。
+- 折りたたむと、アンカーされたピッカーは閉じ、非表示になったフォーカスはトグルへ移る。
+- デバイスの追加コントロールは、チェーンに沿って配置される。検索可能なプラグインのピッカーは、ラックの外に描画し、カードの寸法を保つ。
+- Escape でトリガーのフォーカスに戻る。ピッカーの外側のポインター、フォーカスの移動、アンカーのスクロール、ウィンドウのリサイズで、非モーダルのピッカーを閉じる。ピッカー自身の結果をスクロールしても閉じない。
+- シンセは9つのノブをまとめて表示する。通常のエフェクトは、コンパクトな3列のグリッドとヘッダーを使う。大きなベンダーのパラメータのセットは、検索、ページング、内部のスクロール領域を保持する。
+- ミキサーのパン、ゲイン、ミュート／ソロ、インサートは、通常のドックに収まる。センドは開閉式とした。インサートの数が増えてもフェーダーの配置がずれない。
+- 通常のリージョン上のホイール入力は、共有の縦方向のアレンジメントのビューポートに届く。Horizontal や Shift のホイールは横方向にパンし、Ctrl や Meta のホイールはズームする。範囲スライダーのスクロールバーは、ネイティブの比例の横スクロール面に置き換えた。矢印、Page、Home／End の操作は、そのコントロールの中にとどまる。
+- スクロールのつまみは、操作中に表示され、操作が終わって800ms後に透明になる。
+- メーターは、停止中もプレビューやプラグインの余韻を含め、実際の出力を読み続ける。ピークホールドの減衰は、入力される値の変化とは独立して進む。これにより、実際の停止中の出力を隠さずに無音を消せる。
+- ピアノロールは、描画モードでペンのカーソルを使う。D と V でツールを選択できる。ドラッグで描く間は長さをプレビューする。クリックは直前のノートの長さを再利用する。ダブルクリックでポイントしたノートを削除する。選択モードの空の領域でダブルクリックすると、ノートを追加する。
+- MIDI の編集は、既存のバッチコマンドと Undo を通してコミットされる。
+- ベロシティと CC／ピッチベンドのレーンは、最初は折りたたんでおく。ツールバーから独立して開く。両方を閉じると、ドックの高さを増やさずに、ノートグリッドに約96px が戻る。レーンを表示すると、横方向の整列が復元される。コントローラーを非表示にすると、非表示のイベントの選択を消し、未完了のコントローラーのジェスチャをキャンセルする。
+- 上部のツールバーは、繰り返しのテキストではなく、名前付きのアイコンボタンとツールチップを使う。
+- タイムラインの右クリックメニューは、ポータルで描画し、ウィンドウの内に収める。Escape と外側のクリックで閉じる。既存のローカライズされたアクセシブル名は残す。
 
-Gemini 3.8 Flash through `agy` supplied a read-only audit. Three GPT6Luna Workers
-worked on isolated MIDI, plugin and scroll branches. Their results were integrated
-and a follow-up Worker review identified the hidden-dock picker and focus-leave cases.
+## レイアウトの受け入れ
 
-## Layout acceptance
+Chromium、macOS、1280×800、既定の compose レイアウト、MIDI クリップを選択した状態。
 
-Chromium, macOS, 1280×800, default compose layout, selected MIDI clip:
-
-| Surface | Before | After |
+| 対象 | 変更前 | 変更後 |
 | --- | ---: | ---: |
-| Lower MIDI dock | 459px | 280px |
-| Arrangement section | 96px | 290px |
-| Top toolbar | 68px | 53px |
+| 下部の MIDI ドック | 459px | 280px |
+| アレンジメントのセクション | 96px | 290px |
+| 上部のツールバー | 68px | 53px |
 
-At 1280×720 the MIDI note workspace stays above 100px. At 960×720 the top toolbar
-stays below 65px. The regression suite also checks unchanged card bounds when opening
-the picker, zero ordinary card overflow, closed-picker focus after dock collapse,
-12-track vertical wheel scrolling, transient thumbs, and viewport-constrained menus.
+1280×720 では、MIDI のノートのワークスペースは100px 以上を保つ。960×720 では、上部のツールバーは65px 未満に収まる。
 
-## Verification
+回帰テストスイートは次も確認する。ピッカーを開いてもカードの範囲が変わらないこと。通常のカードのはみ出しがゼロであること。ドックを折りたたんだ後、閉じたピッカーのフォーカスが正しいこと。12トラックの縦のホイールのスクロール。一時的なつまみ。ビューポートに収まるメニュー。
 
-Frontend gates use this checkout's npm dependencies and an explicitly isolated Vite
-test port. No other worktree's process or build output was used as evidence.
+## 検証
+
+フロントエンドのゲートは、このチェックアウトの npm の依存関係と、明示的に分離した Vite のテストポートを使う。他の作業ツリーのプロセスやビルドの出力は、証拠として使っていない。
 
 ```sh
 cd apps/desktop
@@ -69,22 +46,13 @@ npm run build
 FLOAT_UI_TEST_PORT=1438 npx playwright test --reporter=line
 ```
 
-Results: 53 Vitest files / 532 tests plus nine sidecar script tests passed; production
-build passed; 55 Chromium UI tests passed. New interaction coverage is in
-`playwright/workspace-ux.spec.ts`, PianoRoll tests, Timeline interaction tests, picker
-tests and the independent meter-decay test.
+結果は次のとおり。Vitest の 53 files、532 tests と sidecar のスクリプトテスト9件が合格。本番ビルドは合格。Chromium の UI テスト55件が合格。新しい操作の確認は `playwright/workspace-ux.spec.ts`、PianoRoll のテスト、Timeline の操作のテスト、ピッカーのテスト、独立したメーターの減衰のテストに含まれる。
 
-`cargo fmt --all -- --check` and workspace Clippy with warnings denied passed.
-`cargo test --workspace` completed with 992 passed and 13 ignored tests; ignored
-device, live-service and performance gates were not counted as verified.
+`cargo fmt --all -- --check` と、警告をエラー扱いにした workspace の Clippy は合格。`cargo test --workspace` は、992 passed、13 ignored。ignore したデバイス、ライブサービス、パフォーマンスのゲートは、検証済みとして数えていない。
 
-The first Linux `agent-acceptance` run passed all 54 then-current browser tests but
-the real-backend layout gate detected geometry from closed mixer sends. Closed
-disclosure contents now explicitly leave layout; the gate itself was not relaxed.
-`scripts/ui_layout_check.sh --work "$PWD/tmp/ux-review/layout-gate" --keep` passed
-with zero containment violations, and all EQ/Reverb/Drums sliders remained reachable.
+最初の Linux の `agent-acceptance` の実行では、その時点のブラウザのテスト54件はすべて合格した。しかし、実バックエンドのレイアウトのゲートが、閉じたミキサーのセンドのジオメトリを検出した。閉じた開閉式の中身は、レイアウトから明示的に外すようにした。ゲートそのものは緩めていない。`scripts/ui_layout_check.sh --work "$PWD/tmp/ux-review/layout-gate" --keep` は、表示領域からのはみ出しゼロで合格した。EQ、Reverb、Drums のすべてのスライダーに到達できる。
 
-Real backend verification used a fresh build from this checkout:
+実バックエンドの検証は、このチェックアウトから新しくビルドしたものを使った。
 
 ```sh
 cargo build -p float-desktop -p float-tools -p float-plugin-sandbox -p float-plugin --bins
@@ -96,10 +64,7 @@ npm run floatui -- --project ../../tmp/ux-review/project --port 1437 open
 npm run floatui -- --project ../../tmp/ux-review/project --port 1437 snapshot
 ```
 
-The test project has 12 tracks, one 16-bar MIDI clip with 16 notes, Float Synth and
-Chorus. Backend revision and painted UI revision both reached 4. Both ordinary rack
-cards had matching client/scroll heights. UI Draw input added one note via CommandBus
-(revision 5, 17 notes), and keyboard Undo restored 16 notes (revision 6).
+テストプロジェクトは、12トラック、16小節の MIDI クリップ1つ（ノート16個）、Float Synth と Chorus を含む。バックエンドのリビジョンと描画された UI のリビジョンは、どちらも4に達した。通常のラックのカードは、どちらも、クライアントとスクロールの高さが一致した。UI の描画入力は、CommandBus を通してノートを1つ追加した（リビジョン5、ノート17個）。キーボードの Undo で、ノートは16個に戻った（リビジョン6）。
 
 ```sh
 target/debug/floatctl --project tmp/ux-review/project transport_control '{"action":{"action":"play"}}'
@@ -110,99 +75,51 @@ target/debug/float-audio-lab analyze --wav tmp/ux-review/real-output.wav \
   --report-json tmp/ux-review/real-analysis.json
 ```
 
-Capture: 48kHz stereo, 96,256 frames, dropped samples 0, peak 0.244044,
-RMS 0.067149, non-finite samples 0. Live piano meters read L 0.201578 / R 0.215860;
-after stop all 24 track meter bars and 12 hold markers returned to 0%. This null-backend
-debug run had scheduling xrun notices and is functional evidence, not an audio-device
-or real-time performance acceptance result.
+キャプチャは、48 kHz ステレオ、96,256 frames、dropped samples 0、peak 0.244044、RMS 0.067149、non-finite samples 0。ライブのピアノのメーターは、L 0.201578、R 0.215860 を読んだ。停止後、24個のトラックのメーターのバーと12個のホールドマーカーは、すべて 0% に戻った。このヌルバックエンドのデバッグ実行では、スケジューリングによる xrun の通知があった。これは機能の証拠であり、オーディオデバイスやリアルタイムのパフォーマンスの受け入れの結果ではない。
 
-Local screenshots and machine logs remain generated artifacts, not committed files:
+ローカルのスクリーンショットとマシンのログは、生成された成果物であり、コミットしていない。
 
-- `tmp/ux-review/real-midi.png` and `real-devices.png`: React with real backend.
-- `tmp/ux-review/after-midi.png`, `after-devices.png`, `after-mixer.png`, `after-scroll.png`:
-  reproducible browser layout cases.
-- `tmp/ux-review/after-midi-collapsed.png`: expression lanes closed by default.
-- `tmp/ux-review/unit-lanes2.log`, `build-lanes2.log`, `browser-lanes2.log`,
-  `fmt-final.log`, `clippy-final.log`, `rust-final.log`: gate output.
+- `tmp/ux-review/real-midi.png` と `real-devices.png`: 実バックエンドを使った React の画面
+- `tmp/ux-review/after-midi.png`、`after-devices.png`、`after-mixer.png`、`after-scroll.png`: 再現可能なブラウザのレイアウトの例
+- `tmp/ux-review/after-midi-collapsed.png`: 表現レーンが既定で閉じている状態
+- `tmp/ux-review/unit-lanes2.log`、`build-lanes2.log`、`browser-lanes2.log`、`fmt-final.log`、`clippy-final.log`、`rust-final.log`: ゲートの出力
 
-## Boundaries
+## 境界
 
-No Command/schema, persistence, DSP, RT callback or native menu code changed. Native
-macOS/Windows menu migration is separate; this change reduces text through icon controls.
-Native WKWebView/Windows visual acceptance, foreign vendor editor windows and real
-audio/MIDI devices were not exercised. Arbitrarily large plugin parameter collections
-and specialized sampler/drum editors can still require internal scrolling or a larger
-user-resized dock; controls remain reachable.
+Command、スキーマ、永続化、DSP、RT のコールバック、ネイティブのメニューのコードは変更していない。ネイティブの macOS と Windows のメニューへの移行は別作業である。今回の変更は、アイコンのコントロールでテキストを減らすもの。
+
+次の項目は検証していない。ネイティブの WKWebView と Windows での描画の受け入れ、ベンダーのエディタのウィンドウ、実際のオーディオと MIDI のデバイス。任意に大きなプラグインのパラメータの集合や、専用のサンプラーとドラムのエディタは、内部のスクロールや、ユーザーがリサイズした大きいドックを必要とする場合がある。コントロールには到達できる。
+
+## 追補: ライブラリ、インスペクター、リサイズ、トランスポート
+
+### 指摘事項と採用した構造
+
+- ミキサーは `height: max-content` とスタート揃えを使っており、小数のグリッド行と組み合わさっていた。交差軸のサイズを明示することで、フェーダーとメーターがリサイズされたドックを使うようにした。ストリップの最小サイズにより、非常に短いドックでもスクロールを保つ。
+- ブラウザのタブは反応せず、古い CSS によって隠されてもいた。現在は、Add、Project、Loops を選択できる。キーボードでも操作できる。インストゥルメントのピッカーはポータルで描画し、サイドバーを押しのけない。レンダリングのテストで、コンポーネントの CSS の import が、グローバルのスタイルより前に評価されていることを検出した。現在は、エントリポイントが上書きの順序を管理する。検索欄の枠線とフォーカスの表示は、1種類に統一した。
+- ソースのライブラリと、選択のインスペクターは、別々の役割を保つ。どちらかを削ると、有用なソースや選択の操作が隠れる。両方を1つにまとめると、同じペインを奪い合う。
+- 無効だった Favorites と Recent のショートカット、重複したインポートのフッター、インスペクターの Basic と Detail の説明タブを削除した。実際のプレビューのファイルは、Project に残す。ループのフォルダの選択は、フォルダが存在すれば引き続き使える。
+- インスペクターのトラックのゲインとパン、クリップのゲインは、既存のバッチコマンドを使い、直接編集できる。拒否された場合は、正の値に戻す。古い失敗が、別の選択を更新することはない。Undo とエフェクトの状態の変更では、音色のコントロールを更新する。音色のコントロールは、任意の開閉式になった。デバイスとクリップの完全な編集は、引き続きドックで行う。
+- ループは、録音のオプションの内側に隠れていた。現在は、ループと先頭に戻るが、直接のトランスポートのボタンになった。L と 0 のショートカットがあり、バックエンドの応答を確認する。範囲のないループは、その設定方法を示す。UI で範囲を勝手に作ることはしない。録音中、またはプラグインの状態をキャプチャ中は、シークは使えない。
+
+追加で確認された欠陥も修正した。
+
+- コマンドパレットには、キーボードで候補を選ぶ手段がなかった。
+- 書き出しには、フォーカスを閉じ込める仕組みと、復元する仕組みがなかった。
+- トラックのメニューは閉じられず、トラック名の変更中に Escape を押すと、入力した名前がコミットされていた。
+
+テンポは、blur でコミットする。20〜400 BPM を検証し、拒否された編集は元に戻す。新しいテキストはすべて、対応する16ロケールの辞書に翻訳している。
 
 
-## Follow-up: library, inspector, resizing and transport
+### 検証
 
-### Findings and adopted structure
+- `npm ci` と `npm run build` は合格。既存の Vite の dynamic import と chunk サイズの警告は残る。依存関係の audit の警告は、lockfile を変更して対処していない。
+- `npm test` は、55 Vitest files、560 tests と sidecar テスト9件が合格。
+- `FLOAT_UI_TEST_PORT=1442 npx playwright test --reporter=line` は、Chromium のテスト62件が合格。追補のテストは、ドックの拡張、ループとシークの契約、動作するブラウザのカテゴリ、メニューの安定したジオメトリ、検索のフレームが1つであること、620×440 のダイアログ、録音オプションの閉じる操作、テンポのコミット、パレットのキーボード実行、名前変更のキャンセルを扱う。標準のワークスペースのチェックは、960×720 と 1280×720 を含む。
+- `cargo fmt --all -- --check` と `cargo clippy --workspace --all-targets -- -D warnings` は合格。`PATH="$PWD/training_venv/bin:$PATH" cargo test --workspace` は、992 passed、13 ignored。ignore された理由は、デバイスとパフォーマンスの前提条件が有効化されていないため。
+- `scripts/ui_layout_check.sh --work "<作業ディレクトリ>/tmp/ux-followup/real-layout-absolute" --keep` は、実際のヘッドレスのバックエンドと React の UI を使い、違反0で合格。
+- `scripts/agent_accept.sh --work "<作業ディレクトリ>/tmp/ux-followup/agent-accept" --keep` は合格。ピーク 0.5、キャプチャ 49,152 frames、不連続0。これはヌルの音声による機能の検証であり、物理デバイスのリアルタイムのパフォーマンスの受け入れではない。
+- 実バックエンドの追補検証: `floatctl launch --project P --new-project --no-audio --http-port 0`、`add-track`、`apply_batch(set_loop_region)`、`seek 48000` の後、`floatui --project P --port 1445 open` を実行し、Loop と Return to start を UI でクリック。インスペクターのゲインをキーボードで1段階変更した。`floatctl state` で、リビジョン 4、loop_enabled=true、position_sample=0、gain_db=-0.5 を確認。UI とバックエンドは一致した。再現スクリプトは `tmp/ux-followup/live-verification.py`、測定結果は `tmp/ux-followup/live-result.json`。生成されたファイルはコミットしていない。
+- スクリーンショット: `tmp/ux-followup/mixer-compact.png`、`mixer-expanded.png`、`browser.png`、`template-short.png`、`real-inspector.png`、`real-browser.png`。ブラウザのテストのトレースと JSON のリサイズの測定は、`apps/desktop/test-results/` 配下に生成される。
+- Rust、バックエンドの IPC、プロジェクトのスキーマ、エンジンのグラフ、RT のコードは変更していない。ネイティブの WKWebView と Windows の描画、実際のオーディオと MIDI のデバイス、ベンダーのエディタのウィンドウは、未検証のまま。ブラウザと合成入力の成功は、これらを証明しない。
 
-- The mixer used `height: max-content` and start alignment alongside fractional
-  grid rows. Explicit cross-axis sizing makes faders/meters consume the resized
-  dock, while the minimum strip size preserves scrolling in very short docks.
-- Browser tabs were inert and also hidden by old CSS. They now select Add, Project
-  and Loops, with keyboard navigation. The instrument picker is portaled and does
-  not displace the sidebar. A rendered test detected that a component CSS import
-  was evaluated before global styles; the entry point now owns the override order,
-  and the search field has one border/focus treatment.
-- The source library and selection inspector retain distinct responsibilities.
-  Removing either would hide useful source/selection actions; combining both would
-  compete for the same pane. Removed inactive Favorites/Recent shortcuts, duplicate
-  import footer, and inspector Basic/Detail explanatory tabs. Actual preview files
-  remain in Project. Loop-folder selection remains available after folders exist.
-- Inspector track gain/pan and clip gain are directly editable using existing batch
-  commands. Refusal restores authoritative values and stale failures cannot update
-  a different selection. Undo/effect-state changes refresh sound-character controls,
-  which are now an optional disclosure. Full device/clip editing remains in the dock.
-- Loop was hidden inside recording options. Loop and Return to start are now direct
-  transport buttons, with L/0 shortcuts and backend acknowledgement. A loop without
-  a range reports how to set it; the UI does not invent a range. Seek is unavailable
-  while recording or capturing plug-in state.
-- Additional confirmed defects: command palette lacked keyboard candidate selection;
-  export lacked focus containment/restoration; track menus could not dismiss and
-  Escape during track renaming could commit the typed name. These are fixed. Tempo
-  also commits on blur, validates 20–400 BPM and restores a refused edit. All new
-  text is translated across the 16 supported locale dictionaries.
-
-Gemini 3.8 Flash (`agy --model gemini-3.8-flash-high`) independently audited the source
-and implemented the scoped TrackHeader fixes. Two GPT6Luna Workers handled browser /
-inspector and template / palette work. Per the user’s correction, all changes were
-integrated on the existing `codex/ux-workspace-refinement` branch and PR #21. Workers
-were assigned separate files/regions; only the coordinator commits and pushes.
-
-### Verification
-
-- `npm ci`, `npm run build`: passed. Existing Vite dynamic-import/chunk-size warnings
-  remain; dependency audit warnings were not addressed by changing the lockfile.
-- `npm test`: 55 Vitest files, 560 tests plus 9 sidecar tests passed.
-- `FLOAT_UI_TEST_PORT=1442 npx playwright test --reporter=line`: 62 Chromium tests
-  passed. Follow-up tests cover dock growth, loop/seek contract, working browser
-  categories and stable menu geometry, one search frame, dialogs at 620×440,
-  recording-options dismissal, tempo commit, palette keyboard execution, and rename
-  cancellation. Standard workspace checks include 960×720 and 1280×720.
-- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`:
-  passed. `PATH="$PWD/training_venv/bin:$PATH" cargo test --workspace`: 992 passed,
-  13 ignored because their device/performance prerequisites were not enabled.
-- `scripts/ui_layout_check.sh --work /Volumes/FastSSD02/dev/floatAIDAW/tmp/ux-followup/real-layout-absolute --keep`:
-  passed with 0 violations, using the real headless backend and React UI.
-- `scripts/agent_accept.sh --work /Volumes/FastSSD02/dev/floatAIDAW/tmp/ux-followup/agent-accept --keep`:
-  passed; peak 0.5, 49,152 captured frames, 0 discontinuities. This is functional
-  verification under null audio, not physical-device RT performance acceptance.
-- Real backend follow-up: `floatctl launch --project P --new-project --no-audio
-  --http-port 0`, `add-track`, `apply_batch(set_loop_region)`, `seek 48000`, then
-  `floatui --project P --port 1445 open` and UI clicks on Loop / Return to start plus
-  one inspector gain keyboard step. `floatctl state` confirmed revision 4,
-  loop_enabled=true, position_sample=0, gain_db=-0.5. UI and backend agree.
-  The local reproduction script is `tmp/ux-followup/live-verification.py` and its
-  measurement is `tmp/ux-followup/live-result.json`; generated files are not committed.
-- Screenshots: `tmp/ux-followup/mixer-compact.png`, `mixer-expanded.png`, `browser.png`,
-  `template-short.png`, `real-inspector.png`, `real-browser.png`. Browser test traces
-  and JSON resize measurements are generated under `apps/desktop/test-results/`.
-- No changes to Rust, backend IPC, project schema, engine graph or RT code. Native
-  WKWebView/Windows rendering, real audio/MIDI devices and vendor editor windows
-  remain unverified; browser and synthetic-input success does not establish them.
-
-GitHub Actions for the final pushed head must be checked separately from these local
-results. Prior runs of PR #21 do not verify this follow-up.
+この最終版の push 後の GitHub Actions は、ローカルの結果とは別に確認する必要がある。PR #21 の以前の実行は、この追補を検証していない。

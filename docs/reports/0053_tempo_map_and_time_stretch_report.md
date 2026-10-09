@@ -1,79 +1,77 @@
-# 0053: テンポマップとタイムストレッチ 実装レポート
+# 0053：テンポマップとタイムストレッチ 実装レポート
 
 ## 結果
 
-受け入れ条件をすべて実装・自動テスト化し、指定された Rust/desktop の検証コマンドはすべて成功した。
+受け入れ条件をすべて実装し、自動テストで検証した。指定された Rust と desktop の検証コマンドは、すべて成功した。
 
-## 実装差分
+## テンポマップ
 
-### テンポマップ
-
-- `TempoChangeId` を追加し、各 `TempoSegment` を編集可能な安定 ID 付きエンティティにした。
-- `TempoMap` に `add_change` / `move_change` / `set_change_bpm` / `delete_change` / `set_initial_bpm` を追加した。変更後は beat 順に並べ直し、先行区間の BPM から後続 `start_sample` を再計算する。
-- musical→sample と sample→musical は、beat/sample の各アンカーを二分探索する既存の区分線形経路を維持しつつ、編集後の連続性、ID/位置重複、位置 0 の必須アンカーを検証するようにした。
-- 従来の `SetTempo` は位置 0 の BPM だけを変更し、後続チェンジを保持して再アンカーする。
-- Command に以下を追加し、validate/apply/diff/history/policy/JSON Schema/MCP 公開を接続した。
+- `TempoChangeId` を追加した。各 `TempoSegment` は、編集可能な安定した ID を持つエンティティになった。
+- `TempoMap` に `add_change`、`move_change`、`set_change_bpm`、`delete_change`、`set_initial_bpm` を追加した。変更後は beat の順に並べ直し、先行する区間の BPM から後続の `start_sample` を再計算する。
+- musical と sample の相互変換は、beat と sample の各アンカーを二分探索する既存の区分線形の経路を維持する。編集後は、連続性、ID と位置の重複、位置0の必須アンカーを検証する。
+- 従来の `SetTempo` は位置0の BPM だけを変える。後続のチェンジは保持し、再アンカーする。
+- Command を次のとおり追加し、検証、適用、diff、履歴、権限ポリシー、JSON Schema、MCP 公開に接続した。
   - `AddTempoChange { id, position, bpm }`
   - `MoveTempoChange { id, position }`
   - `SetTempoChangeBpm { id, bpm }`
   - `DeleteTempoChange { id }`
-- テンポマップ diff は変更前後の完全な `TempoMap` を保持する。`DeleteTempoChange` は destructive command として分類した。
-- command schema version を 5 に更新した。
-- project schema version を 2 に更新した。schema v1 の `tempo_bpm`/`tempo` 単一値、および ID のない旧 `TempoSegment` を位置 0 のテンポマップへ移行する。
-- automation は graph compile 時に canonical `TempoMap` で sample 化され、musical clip extent、MIDI、メトロノームも同じ map を使用する。ループ再生は canonical sample 範囲を使用する既存経路を維持した。
-- desktop state に完全な `tempo_changes` を公開した。ルーラーの拍グリッド、musical clip/marker geometry は各区間の canonical beat/sample anchor で再計算する。
-- UI にテンポチェンジの表示、追加、BPM 編集、移動、削除を追加した。位置 0 は BPM 編集のみ許可する。
+- テンポマップの diff は、変更前後の完全な `TempoMap` を保持する。`DeleteTempoChange` は破壊的な command に分類する。
+- command schema の version を 5 に更新した。
+- project schema の version を 2 に更新した。schema v1 の単一の `tempo_bpm` / `tempo` の値と、ID のない旧い `TempoSegment` は、位置0のテンポマップへ移行する。
+- オートメーションは、graph のコンパイル時に正規化した `TempoMap` で sample へ変換する。musical な clip の範囲、MIDI、メトロノームも同じ map を使う。ループ再生は、正規化した sample の範囲を使う既存の経路を維持する。
+- desktop の state に完全な `tempo_changes` を公開した。ルーラーの拍のグリッド、musical な clip と marker の幾何は、各区間の正規化した beat と sample のアンカーから再計算する。
+- UI で、テンポチェンジの表示、追加、BPM の編集、移動、削除ができる。位置0は BPM の編集だけを許可する。
 
-### タイムストレッチ
+## タイムストレッチ
 
-- 外部依存を追加せず `float-dsp` に自前 WSOLA を実装した。
-- `WsolaQuality::Realtime` は 512-frame grain、`High` は 2048-frame grain とし、normalized cross-correlation で最良の解析位置を探索し、sin² window で overlap-add する。
-- `SetClipStretch { clip_id, mode, factor }` を Command/MCP/UI に追加した。明示 factor は出力時間/入力時間の比であり、0.5 は半分、2.0 は倍の長さになる。pitch は保持する。
-- `Rate(factor)` は clip extent を `source_len * factor` に更新する。`FitMusicalLength` は tempo map で解決した musical extent と source length の比を使用するため、テンポ変更後の長さへ追従する。
-- 解析、探索、合成、出力バッファ生成は graph compile 時に完了し、RT callback は immutable stretched buffer を直接読む。callback 中の allocation/lock/I/O は追加していない。
-- RT と offline export は同じ compiled graph を使用する。現在は RT callback 自体に WSOLA 計算がないため、両経路で High 設定の生成済みバッファを使用する。
+- 外部の依存を追加せず、`float-dsp` に自前の WSOLA を実装した。
+- `WsolaQuality::Realtime` は512 frame の grain、`High` は2048 frame の grain を使う。正規化相互相関で最良の解析位置を探索し、sin² の窓でオーバーラップ加算する。
+- `SetClipStretch { clip_id, mode, factor }` を Command、MCP、UI に追加した。明示の factor は、出力時間と入力時間の比である。0.5 は半分、2.0 は倍の長さになる。ピッチは保持する。
+- `Rate(factor)` は、clip の範囲を `source_len * factor` に更新する。`FitMusicalLength` は、テンポマップで解決した musical な範囲と source の長さの比を使う。そのため、テンポを変えた後の長さに追従する。
+- 解析、探索、合成、出力バッファの生成は、graph のコンパイル時に完了する。リアルタイムのコールバックは、変更されない伸縮済みのバッファを直接読む。コールバック内でメモリ確保、ロック、I/O は追加していない。
+- リアルタイム再生とオフラインの書き出しは、同じコンパイル済みの graph を使う。WSOLA の計算はリアルタイムのコールバックには含まれない。そのため、両方の経路で `High` の設定により生成済みのバッファを使う。
 
 ## 受け入れテストと計測
 
-- テンポ変換 property test: 各 512 cases。
-  - sample→musical の単調性
-  - sample→musical→sample の完全一致
-  - musical→sample→musical→sample の量子化後完全一致
-- 境界解析値: 48 kHz、120 BPM で 4 beats 後に 60 BPM。
-  - change boundary = 96,000 samples
-  - 5 beats の musical clip start = 144,000 samples
-  - 境界直前は無音、sample 144,000 から発音することを offline graph test で確認した。
-- WSOLA sine test: 48 kHz、440 Hz、1 秒入力。
-  - 0.5x: 24,000 frames、dominant frequency 440 Hz
-  - 2.0x: 96,000 frames、dominant frequency 440 Hz
-  - 許容差 ±2 Hz に対して誤差 0 Hz。
-- worker-pool RT test: tempo change + `FitMusicalLength` clip、2 workers、128-frame callback、128 callbacks。
-  - p99 = 100,917 ns (0.101 ms)
-  - 128 frames/48 kHz deadline = 2.667 ms
+- テンポ変換のプロパティテスト（各512ケース）
+  - sample から musical への単調性。
+  - sample から musical へ、さらに sample へ戻したとき、完全に一致すること。
+  - musical から sample へ、さらに musical へ戻し、もう一度 sample へ戻したとき、量子化の後で完全に一致すること。
+- 境界の解析値（48 kHz、120 BPM で4 beats の後に 60 BPM になる）
+  - テンポチェンジの境界は 96,000 samples。
+  - 5 beats の musical な clip の開始は 144,000 samples。
+  - 境界の直前は無音で、sample 144,000 から発音することを、オフラインの graph のテストで確認した。
+- WSOLA の sine テスト（48 kHz、440 Hz、1秒の入力）
+  - 0.5倍：24,000 frames、支配周波数 440 Hz。
+  - 2.0倍：96,000 frames、支配周波数 440 Hz。
+  - 許容差 ±2 Hz に対して、誤差は 0 Hz。
+- worker-pool のリアルタイムテスト（テンポ変更と `FitMusicalLength` の clip、2 workers、128 frame のコールバック、128 コールバック）
+  - p99 = 100,917 ns（0.101 ms）
+  - 128 frames / 48 kHz の締切は 2.667 ms
   - xrun = 0
-  - RT allocation violation = 0
-- 新 Command 全種は snapshot の完全一致で undo/redo を確認した。`SetClipStretch` は stretch mode と extent の双方が完全復元される。
-- schema v1 の単一 `tempo_bpm` project を schema v2 の位置 0 テンポマップへ移行する互換テストを追加した。
-- desktop は tempo boundary の beat/sample roundtrip と musical clip pixel geometry を固定した。
+  - リアルタイムのメモリ確保の違反は 0
+- 新しい Command は、すべての種類で、スナップショットの完全一致によって undo / redo を確認した。`SetClipStretch` は、stretch mode と範囲の両方が完全に復元される。
+- schema v1 の単一の `tempo_bpm` を持つ project を、schema v2 の位置0のテンポマップへ移行する互換テストを加えた。
+- desktop では、テンポの境界の beat と sample の往復変換、musical な clip のピクセル座標の幾何を固定した。
 
 ## 設計判断
 
-- テンポチェンジ位置は musical tick とした。テンポ自身の変更でチェンジ位置が動かず、sample anchor だけを決定論的に再計算できるためである。
-- 位置 0 のチェンジは必須かつ削除/移動不可とした。これにより全 non-negative beat/sample に必ず変換区間が存在する。
-- sample anchor は永続化するが、編集時には必ず先行区間から再生成する。読込時には連続性を検証し、不整合なファイルを拒否する。
-- WSOLA は graph compile 時に完全生成する方式を選んだ。再生中の CPU spike と allocation を callback から排除し、worker-pool の既存 static-track parallel path をそのまま利用できるためである。
-- 外部クレートを追加していないため、追加 ADR、ライセンス確認、プラットフォーム固有ビルド対応は不要である。
+- テンポチェンジの位置は musical の tick で表す。テンポ自身の変更によってチェンジの位置が動かないため、sample のアンカーだけを決定論的に再計算できる。
+- 位置0のチェンジは必須とし、削除と移動は不可とした。これにより、すべての非負の beat と sample に、必ず変換の区間が存在する。
+- sample のアンカーは永続化するが、編集時は必ず先行する区間から再生成する。読み込み時は連続性を検証し、不整合なファイルは拒否する。
+- WSOLA は、graph のコンパイル時にすべて生成する方式を選んだ。再生中の CPU の急増とメモリ確保をコールバックから排除するためである。また、worker-pool の既存の static-track の並列経路をそのまま利用できるからである。
+- 外部のクレートを追加していない。そのため、ADR の追加、ライセンスの確認、プラットフォーム固有のビルド対応は不要である。
 
-## 検証結果
+## 検証の結果
 
-- `cargo build`: 成功
-- `cargo clippy -- -D warnings`: 成功
-- `cargo fmt --check`: 成功
-- `cargo test`: 成功（既存の明示的 ignored ローカル/Release 専用ゲートを除き全件 pass）
-- `apps/desktop: npx tsc -b`: 成功
-- `apps/desktop: npm run build`: 成功（Vite production build、33 modules）
-- `apps/desktop: npx vitest run`: 成功（10 files、38 tests）
+- `cargo build`：成功
+- `cargo clippy -- -D warnings`：成功
+- `cargo fmt --check`：成功
+- `cargo test`：成功（既存の ignore されたローカル / Release 専用のゲートを除き、全件が通る）
+- `apps/desktop`：`npx tsc -b`：成功
+- `apps/desktop`：`npm run build`：成功（Vite の本番ビルド、33 modules）
+- `apps/desktop`：`npx vitest run`：成功（10ファイル、38テスト）
 
-## 未解決事項
+## 残課題
 
-本タスクの受け入れ条件に対する未解決事項はない。テンポランプはタスク記載どおり将来拡張であり、現在は step change のみを受理する。
+この作業の受け入れ条件に対する未解決事項はない。テンポのランプは、タスクの記載どおり将来の拡張である。現在はステップ変化だけを受け付ける。

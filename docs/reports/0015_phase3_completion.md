@@ -1,172 +1,128 @@
-# 0015 Phase 3 Software Completion Report
+# 0015 Phase 3 ソフトウェア完了の報告
 
-Date: 2026-06-15
-Scope: Task 0015, Phase 3 software closeout
+日付: 2026-06-15
+対象: Phase 3 ソフトウェアの締めくくり（タスク0015）
 
-## Executive Verdict
+## 全体判定
 
-**Phase 3 software completion is claimed.**
+Phase 3 のソフトウェア実装は完了している。範囲は次のとおりである。
 
-P3-5, P3-7, P3-13, P3-14, and P3-15 are Achieved. P3-12 is Achieved for
-the Phase 3 scope established by ADR-0013: isolated VST3 scanning and crash
-containment. SDK-backed VST3 instantiate/state is Phase 4 work.
+- P3-5, P3-7, P3-13, P3-14, P3-15 は達成である。
+- P3-12 は、ADR-0013 で定めた Phase 3 の範囲（分離された VST3 スキャンとクラッシュの封じ込め）について達成である。SDK を使った VST3 のインスタンス化と状態は、Phase 4 の範囲である。
 
-No known Phase 3 software implementation gap remains. The only remaining gate is
-maluyuu's hardware and third-party sign-off in
-`phase3_hardware_signoff_checklist.md`.
+既知の Phase 3 のソフトウェア実装の欠落はない。残る確認は、`phase3_hardware_signoff_checklist.md` にあるハードウェアとサードパーティの確認のみである。
 
-## Baseline Before Task 0015
+## 前回の基準
 
-The dirty Task 0014 worktree passed before edits:
+タスク0014の作業ツリー（未コミットの変更を含む）は、次が合格していた。
 
 - `cargo test --workspace`
 - `cargo clippy --workspace --all-targets -- -D warnings`
-- frontend test, TypeScript check, and production build
+- フロントエンドのテスト、TypeScript の型検査、本番ビルド
 - `scripts/test-self-clap.sh`
 
-Task 0014 reference:
+タスク0014の参照値:
 
-| Case | Median | p99 | Max | xrun | Allocation violations |
+| ケース | 中央値 | p99 | 最大 | xrun | 割り当て違反 |
 |---|---:|---:|---:|---:|---:|
-| 1 track, EQ+Comp, 10,000 blocks | 4,916 ns | 6,333 ns | 31,917 ns | 0 | 0 |
-| 64 tracks, EQ+Comp, 1,000 blocks | 266,458 ns | 552,750 ns | 2,369,333 ns | 0 | 0 |
+| トラック1本、EQ+Comp、10,000 ブロック | 4,916 ns | 6,333 ns | 31,917 ns | 0 | 0 |
+| 64 トラック、EQ+Comp、1,000 ブロック | 266,458 ns | 552,750 ns | 2,369,333 ns | 0 | 0 |
 
-## Retained CLAP Integration
+## 保持型の CLAP 統合
 
-`float-clap-host-adapter` now provides retained processors and chains. Each
-processor owns its dynamic entry, `clack-host` instance, started audio processor,
-audio ports, planar scratch, CLAP event buffers, and lifecycle state.
-`CompiledGraph` directly owns the retained chain; RT performs no Service
-registry lookup.
+`float-clap-host-adapter` が、保持型のプロセッサとチェーンを提供する。各プロセッサは、自身の動的エントリ、`clack-host` のインスタンス、開始済みの音声プロセッサ、音声ポート、プラナーのスクラッチ領域、CLAP のイベントバッファ、ライフサイクルの状態を所有する。`CompiledGraph` は保持型チェーンを直接所有する。RT は Service のレジストリを参照しない。
 
-Service-side graph compilation performs:
+Service 側のグラフのコンパイルでは、次の順に処理する。
 
-1. content-addressed state verification;
-2. descriptor lookup and instantiate;
-3. state load and initial parameter flush;
-4. latency-extension query;
-5. activate in stopped state; and
-6. graph publication.
+1. 内容アドレス方式による状態の検証
+2. descriptor の検索とインスタンス化
+3. 状態の読み込みと、初期パラメータの flush
+4. レイテンシ拡張の問い合わせ
+5. 停止状態でのアクティベート
+6. グラフの公開
 
-Preset/state changes reconstruct the hosted processor before publication. The
-old graph and processors remain alive until basedrop retirement. No state load,
-activation, deactivation, or dynamic loading occurs in the callback. The
-processing thread performs CLAP start before first process and stop before an
-old graph is released for retirement; Service later deactivates the stopped
-instance.
+プリセットや状態が変わると、公開の前にホスト側のプロセッサを再構築する。古いグラフとプロセッサは、basedrop による回収まで生存したままである。コールバック内では、状態の読み込み、アクティベート、非アクティベート、動的読み込みを行わない。処理スレッドは、最初の process の前に CLAP の start を行い、回収のために古いグラフを解放する前に stop を行う。その後、Service が停止済みのインスタンスを非アクティベートする。
 
-The shipped `FloatDSP.clap` now exports:
+出荷する `FloatDSP.clap` は、次をエクスポートする。
 
-- `dev.floatdaw.self-eq`: four parameters, state, latency, sample-offset events;
-- `dev.floatdaw.self-comp`: five parameters, state, latency, sample-offset events.
+- `dev.floatdaw.self-eq`: パラメータ4つ、状態、レイテンシ、サンプルオフセット付きのイベント
+- `dev.floatdaw.self-comp`: パラメータ5つ、状態、レイテンシ、サンプルオフセット付きのイベント
 
-The full non-flat EQ+Comp serial chain is tested against BuiltIn processing with
-Peak <= 1e-6 and RMS <= 1e-7. The hosted graph's offline and RT renders are
-bit-exact.
+非フラットな EQ+Comp の直列チェーン全体を、BuiltIn の処理と Peak <= 1e-6、RMS <= 1e-7 で比較してテストした。ホストで読み込んだグラフのオフラインと RT の描画は、ビット単位で一致する。
 
-## Events, Failure, and PDC
+## イベント、失敗、PDC
 
-`BlockEvent::SetPluginParam` is translated by the production graph path to a
-numeric CLAP parameter event with the original block-local sample offset.
-Boundary partitioning and same-sample insertion order remain covered.
+本番のグラフ経路は、`BlockEvent::SetPluginParam` を、元のブロック内のサンプルオフセットを保ったままの数値の CLAP パラメータイベントへ変換する。境界での分割と、同一サンプル内の挿入順序は、テストでカバーされている。
 
-The fixed SPSC overflow path now supports plug-in events as well as track events.
-When full, each target/parameter mailbox retains the latest value. Gesture/write
-mode is retained with the event.
+固定長の SPSC のオーバーフロー経路は、トラックのイベントに加えて、プラグインのイベントにも対応する。満杯のときは、対象とパラメータごとのメールボックスが最新の値を保持する。ジェスチャ / 書き込みのモードは、イベントとともに保持する。
 
-Retained chain latency is the sum of values queried through live CLAP latency
-extensions. PDC no longer uses persisted CLAP latency metadata as its source.
+保持型チェーンのレイテンシは、ライブの CLAP レイテンシ拡張で問い合わせた値の合計である。PDC は、保存された CLAP のレイテンシのメタデータを参照しない。
 
-Instantiate, state, or parameter-map failures bypass processing and emit typed
-warnings. Offline preview still opens and reports `PreviewFidelity::Degraded`.
+インスタンス化、状態、パラメータマップの失敗は、処理をバイパスし、型付きの警告を出す。オフラインのプレビューは開き、`PreviewFidelity::Degraded` を報告する。
 
-## RT Responsibility Boundary
+## RT の責任の境界
 
-Float-owned host glue and the shipped Float EQ/compressor perform no allocation,
-locking, file I/O, or explicit syscall in the callback. Buffers and event storage
-are allocated before publication, and non-reentrant single-callback access is
-asserted.
+Float が所有するホストの接続部分と、出荷する Float の EQ / コンプレッサは、コールバック内でヒープ割り当て、ロック、ファイル I/O、明示的なシステムコールを行わない。バッファとイベントの格納領域は公開の前に割り当て、単一コールバックの非再入アクセスをアサートする。
 
-Float DAW guarantees correct CLAP lifecycle and main-thread/audio-thread
-separation. It does **not** guarantee third-party CLAP RT behavior. Sandboxing
-and foreign-code containment remain Phase 4 work. ADR-0014 records this boundary.
+Float DAW が保証するのは、CLAP のライフサイクルの正しさと、メインスレッドとオーディオスレッドの分離である。サードパーティの CLAP の RT 挙動は保証しない。サンドボックス化と外部コードの封じ込めは、Phase 4 の範囲である。この境界は ADR-0014 に記録している。
 
-## Desktop Timing and HTTP
+## デスクトップのタイミングと HTTP
 
-The desktop audio-host polling loop now forwards every
-`BackendEvent::CallbackTiming` summary to the resident `EngineServiceThread`.
-The Service updates callback median, p99, worst interval, and xrun metrics.
-Physical-device values remain a hardware measurement.
+デスクトップの音声ホストのポーリングループは、`BackendEvent::CallbackTiming` の集計をすべて、常駐の `EngineServiceThread` へ転送する。Service は、コールバックの中央値、p99、最悪の間隔、xrun の指標を更新する。実デバイスの値は、実機での計測で確定する。
 
-Desktop setup now creates and retains a Tokio runtime plus
-`StreamableHttpHandle`. Trusted UI approval uses the same `HttpAuthRegistry`
-clone as server middleware. Every request revalidates its bearer token, so
-per-grant revoke takes effect immediately. The server's cancellation token also
-terminates the outer Axum accept loop, fixing shutdown join behavior.
+デスクトップの初期化は、Tokio のランタイムと `StreamableHttpHandle` を作成して保持する。信頼された UI での承認は、サーバのミドルウェアと同じ `HttpAuthRegistry` のクローンを使う。リクエストごとに bearer トークンを再検証するため、権限ごとの取り消しは即時に効く。サーバのキャンセルトークンは、外側の Axum の accept ループも終了させる。これにより、シャットダウン時の join の挙動を修正した。
 
-The desktop-resident E2E covers approval, reconnect, per-grant revoke, and
-disallowed Origin rejection.
+デスクトップ常駐の E2E は、承認、再接続、権限ごとの取り消し、許可されていない Origin の拒否を確認する。
 
-## VST3 Scope
+## VST3 の範囲
 
-ADR-0013 moves SDK-backed component/controller instantiate, processing,
-parameter, and state support to Phase 4. Phase 3's completed VST3 deliverable is
-the isolated scanner, structured IPC, and crash containment.
+ADR-0013 は、SDK を使ったコンポーネントとコントローラのインスタンス化、処理、パラメータ、状態のサポートを Phase 4 へ移す。Phase 3 で完了した VST3 の成果物は、分離されたスキャナ、構造化された IPC、クラッシュの封じ込めである。
 
-The existing in-process implementation is documented as a deterministic Float
-DSP feasibility stand-in. It is not SDK-backed and is not described as a VST3
-host.
+既存のプロセス内の実装は、決定的な Float DSP の実現可能性を確かめるための代替実装である。SDK を使っておらず、VST3 ホストとは説明しない。
 
-## RT Measurements
+## RT 計測
 
-Environment: release profile, synthetic NullBackend, 48 kHz, stereo, 128 frames.
-The reported xrun count is synthetic and remained zero. Allocation violations
-were zero.
+環境: release プロファイル、合成の NullBackend、48 kHz、ステレオ、128 フレーム。報告された xrun 数は合成値で、0 だった。割り当て違反は 0 だった。
 
-Final warm retained-CLAP run:
+最終の、ウォームアップ後の保持型 CLAP の実行:
 
-| Case | Average | Median | p99 | Max | xrun | Alloc |
+| ケース | 平均 | 中央値 | p99 | 最大 | xrun | 割り当て |
 |---|---:|---:|---:|---:|---:|---:|
-| 1 track, host-loaded EQ+Comp, 10,000 blocks | 4,877 ns | 4,625 ns | 6,458 ns | 23,166 ns | 0 | 0 |
-| 64 tracks, host-loaded EQ+Comp, 1,000 blocks | 280,245 ns | 271,625 ns | 323,333 ns | 415,875 ns | 0 | 0 |
+| トラック1本、ホスト読み込みの EQ+Comp、10,000 ブロック | 4,877 ns | 4,625 ns | 6,458 ns | 23,166 ns | 0 | 0 |
+| 64 トラック、ホスト読み込みの EQ+Comp、1,000 ブロック | 280,245 ns | 271,625 ns | 323,333 ns | 415,875 ns | 0 | 0 |
 
-Difference from Task 0014:
+タスク0014との差分:
 
-| Case | Median delta | p99 delta | Max delta |
+| ケース | 中央値の差 | p99 の差 | 最大の差 |
 |---|---:|---:|---:|
-| 1 track | -291 ns (-5.9%) | +125 ns (+2.0%) | -8,751 ns (-27.4%) |
-| 64 tracks | +5,167 ns (+1.9%) | -229,417 ns (-41.5%) | -1,953,458 ns (-82.4%) |
+| トラック1本 | -291 ns (-5.9%) | +125 ns (+2.0%) | -8,751 ns (-27.4%) |
+| 64 トラック | +5,167 ns (+1.9%) | -229,417 ns (-41.5%) | -1,953,458 ns (-82.4%) |
 
-As in 0014, NullBackend timing is sensitive to host scheduling and does not
-replace real CoreAudio/WASAPI sign-off. The mixed direction of the deltas is not
-treated as a device-performance claim.
+NullBackend の計測はホストのスケジューリングに左右されやすく、CoreAudio / WASAPI の実機での確認の代わりにはならない。差分の方向が混在しているため、デバイス性能の主張としては扱わない。
 
-## Codex-Closed Conditions
+## 実装で完了した条件
 
-- Retained dynamic `clack-host` processor ownership in `CompiledGraph`.
-- Self EQ and compressor CLAP descriptors and DSP wrappers.
-- Production BlockEvent adapter, boundary/order coverage, and full-queue
-  last-write-wins.
-- Host latency extension to PDC.
-- Off-RT state reconstruction, graph swap, and basedrop retirement.
-- Typed degraded bypass on instantiate/state/parameter failure.
-- Full EQ+Comp BuiltIn-versus-hosted tolerance regression.
-- Hosted offline/RT bit-exact regression.
-- Desktop callback-summary forwarding.
-- Resident desktop Streamable HTTP startup, lifetime, revoke revalidation, and
-  E2E.
-- VST3 Phase 4 scope transfer and stand-in clarification.
+- `CompiledGraph` における、動的に読み込んだ `clack-host` の保持型プロセッサの所有。
+- 自前の EQ と コンプレッサの CLAP descriptor と DSP ラッパー。
+- 本番の BlockEvent アダプタ、境界と順序のテスト、キュー満杯時の last-write-wins。
+- ホストのレイテンシ拡張から PDC への接続。
+- コールバック外での状態の再構築、グラフの差し替え、basedrop による回収。
+- インスタンス化、状態、パラメータの失敗に対する、型付きの劣化バイパス。
+- EQ+Comp の BuiltIn とホスト読み込みの、許容誤差内での一致の回帰テスト。
+- ホスト読み込みのオフラインと RT のビット単位の一致の回帰テスト。
+- デスクトップのコールバック集計の転送。
+- デスクトップ常駐の Streamable HTTP の起動、ライフタイム、取り消し時の再検証、E2E。
+- VST3 の Phase 4 への範囲の移管と、代替実装の明確化。
 
-## maluyuu Hardware Sign-Off
+## ハードウェアの確認
 
-Codex did not claim physical-device or third-party results. Required checks are
-separated in `docs/reports/phase3_hardware_signoff_checklist.md`:
+本報告には、実機およびサードパーティの結果を含まない。必要な確認は `docs/reports/phase3_hardware_signoff_checklist.md` に分けて記載している。
 
-- CoreAudio and WASAPI sustained 64-track load;
-- backend-native callback and DSP-duration measurements;
-- audible automation/state-swap checks;
-- non-zero-latency CLAP PDC;
-- packaged desktop HTTP flow;
-- cold-start and idle RSS;
-- third-party CLAP lifecycle/state/latency/main-thread behavior; and
-- malformed real VST3 scanner fixtures.
+- CoreAudio と WASAPI での、64 トラックの持続的な負荷
+- バックエンドネイティブのコールバックと DSP 実行時間の計測
+- オートメーションとグラフ差し替えの、音としての確認
+- 非ゼロのレイテンシを持つ CLAP での PDC
+- 配布版デスクトップの HTTP の流れ
+- コールドスタートとアイドル時の RSS
+- サードパーティ CLAP のライフサイクル、状態、レイテンシ、メインスレッドでの挙動
+- 不正な実際の VST3 のスキャナ用フィクスチャ

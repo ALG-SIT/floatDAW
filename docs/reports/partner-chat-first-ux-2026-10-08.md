@@ -2,48 +2,39 @@
 
 ## 背景
 
-Partnerパネルは提案/制作セクションを常時表示しており、チャット領域を圧迫していた。
-制作セクションは目標・制約・計画・記録の入力フォーム、Skills本文、revision番号、
-作業ブランチ作成ボタンなど内部の作業単位をそのまま露出していた。
-分析タブはタブ移動で結果が消え、数値の羅列だった。
+Partnerパネルは提案・制作セクションを常時表示しており、チャット領域を圧迫していた。制作セクションは、目標・制約・計画・記録の入力フォーム、Skills本文、revision番号、作業ブランチ作成ボタンなど、内部の作業単位をそのまま表示していた。分析タブは、タブを移動すると結果が消えた。また、表示は数値の羅列だった。
 
 ## 変更
 
-- Partnerは一つのチャットだけで完結する。提案（Draft）は生成した発話の中にカードとして表示し、
-  起点の発話がない提案（外部MCPなど）のみ会話末尾に「連携ツールからの提案」として並べる。
-  カードは採用/却下/A-B試聴だけを常時表示し、計画の部分選択・強さ・再調整・解析表は「詳細と調整」に畳む。
-  セッションID、snapshot revision、action_id、semantic spacing、生のfidelity statusは表示しない。
-- 制作session UI（`ProductionPanel`）を削除し、発話単位の`PartnerWorkCandidates`に置き換えた。
-  AIがリクエストから組み立てた目標・条件・進め方を読み取り専用で示し、work branchの候補を
-  依存関係込みで選択→結果確認→反映できる。入力フォーム・Skills閲覧・手動ブランチ作成は無い。
-- Partner agentの指示に、ユーザーの自然言語から目標・制約・計画を導出して
-  `update_production_session`で保存すること、ユーザーにフォーム入力や再記述を求めないことを追加した。
-- ルーティング詳細と生成ステージは用語設定が「technical」のときのみ表示する。
-- 空の会話には依頼例を表示し、クリックで入力欄に入る。provider未設定時は案内のみ表示する。
-- `.partner-panel`の`height: calc(100vh - 154px)`を廃止しpaneを埋めるflexにした。
-  浮動pane内のタブヘッダーの負マージンが閉じるボタンのフォーカスリングを切っていたのを修正した。
-- 分析タブ: 結果・範囲・実行中リクエスト・ピークホールドをモジュールstore（`analysisStore.ts`）に置き、
-  タブ移動後も保持する。概要チップ、LUFSゲージと配信ターゲット、トゥルーピーク、帯域バー、
-  ステレオ相関メーター、クリップ位置のタイムライン、トラック別ピークバーで視覚化した。
-- 全体監査による修正: Historyの内部ID/revision/操作種別をtooltipへ移し誰がいつ行ったかを表示、
-  clipをUUIDではなく「N小節目のクリップ」と表示、録音中ステータスを経過時間と音名で表示、
-  ミキサーのトラック種別を翻訳しリネームをキーボード（Enter/F2）で可能に、トップバーのアイコンボタンの
-  aria-label統一、ブラウザpaneのinline styleをテーマ対応クラス化（取り込みボタンを警告色から主色へ）、
-  context tabを11pxへ、センドのPRE/POST/On/Offを翻訳しOnトグルに`aria-pressed`、
-  AI provider切替時に以前のendpoint/modelをモーダル内で保持。
-- 新規文言は16言語すべてに追加した。
+- Partnerは一つのチャットだけで完結する。提案（Draft）は、生成した発話の中にカードとして表示する。起点の発話がない提案（外部MCPなど）だけは、会話の末尾に「連携ツールからの提案」として並べる。
+- カードは、採用・却下・A-B試聴だけを常時表示する。計画の部分選択、強さ、再調整、解析表は「詳細と調整」に畳む。セッションID、snapshot revision、action_id、semantic spacing、生のfidelity statusは表示しない。
+- 制作セッションのUI（`ProductionPanel`）を削除し、発話単位の`PartnerWorkCandidates`に置き換えた。AIがリクエストから組み立てた目標・条件・進め方を、読み取り専用で示す。work branchの候補を、依存関係を含めて選択し、結果を確認してから反映できる。入力フォーム、Skills閲覧、手動のブランチ作成は持たない。
+- Partner agentの指示に次の2点を加えた。ユーザーの自然言語から目標・制約・計画を導出し、`update_production_session`で保存すること。ユーザーにフォーム入力や再記述を求めないこと。
+- ルーティングの詳細と生成ステージは、用語設定が「technical」のときだけ表示する。
+- 空の会話には依頼例を表示する。クリックすると入力欄に入る。provider未設定時は案内だけを表示する。
+- `.partner-panel`の`height: calc(100vh - 154px)`を廃止し、paneを埋めるflexにした。浮動pane内のタブヘッダーの負マージンが、閉じるボタンのフォーカスリングを切っていた。この点を修正した。
 
-Command、schema、権限、CommandBusの変更はない。
+分析タブでは、次の変更を行った。結果、範囲、実行中のリクエスト、ピークホールドを、モジュールstore（`analysisStore.ts`）に置いた。これにより、タブを移動しても値が保持される。概要チップ、LUFSゲージと配信ターゲット、トゥルーピーク、帯域バー、ステレオ相関メーター、クリップ位置のタイムライン、トラック別のピークバーで視覚化した。
+
+全体のUXを見直して、次の修正を行った。
+- Historyの内部ID・revision・操作種別はtooltipへ移した。誰がいつ行ったかを表示する。
+- clipはUUIDではなく「N小節目のクリップ」と表示する。
+- 録音中のステータスは、経過時間と音名で表示する。
+- ミキサーのトラック種別を翻訳した。リネームはキーボード（Enter/F2）で可能にした。
+- トップバーのアイコンボタンのaria-labelを統一した。
+- ブラウザpaneのinline styleを、テーマ対応のクラスに置き換えた。取り込みボタンは、警告色から主色に変えた。
+- context tabの文字サイズを11pxにした。
+- センドのPRE/POST/On/Offを翻訳し、Onはトグルにして`aria-pressed`を付けた。
+- AI providerを切り替えたとき、以前のendpoint/modelをモーダル内で保持する。
+
+新規の文言は、16言語すべてに追加した。Command、schema、権限、CommandBusの変更はない。
 
 ## 検証
 
-- `npm run build`（`tsc -b`含む）: PASS。
-- `npm test`（vitest）: 69 files / 651 tests PASS。
-- Playwright（Chromium）: 全66件PASS。Partnerの単一チャット（提案カードの詳細内での計画部分選択、
-  発話内の制作候補の依存込み採用、History往復後の保持、通常回答に候補カードが出ないこと、依頼例）、
-  分析タブの視覚表示・横スクロールなし・タブ往復で再解析せず保持することを追加検証した。
-  録音ステータスの期待値をsample数から経過時間表示へ更新した。
-- `cargo fmt -p float-desktop -- --check`、`cargo clippy -p float-desktop --all-targets -- -D warnings`、
-  `cargo test -p float-desktop --lib partner_agent`（18 passed）: PASS。
-- スクリーンショットで、Partner発話内の目標/条件/計画と候補カード、畳まれた提案カードの詳細、
-  分析タブの概要チップとゲージを確認した。Linux Chromiumでの確認でありWKWebView/実LLMは未実行。
+- `npm run build`（`tsc -b`を含む）は成功した。
+- `npm test`（vitest）は、69ファイル・651テストが成功した。
+- Playwright（Chromium）は、全66件が成功した。次の項目を追加して検証した。Partnerの単一チャット（提案カードの詳細内での計画の部分選択、発話内の制作候補の依存関係を含めた採用、History往復後の保持、通常の回答に候補カードが出ないこと、依頼例）。分析タブの視覚表示、横スクロールがないこと、タブを往復しても再解析せず保持されること。録音ステータスの期待値は、sample数から経過時間の表示に更新した。
+- `cargo fmt -p float-desktop -- --check`、`cargo clippy -p float-desktop --all-targets -- -D warnings`、`cargo test -p float-desktop --lib partner_agent`（18 passed）は成功した。
+- スクリーンショットで、次の表示を確認した。Partner発話内の目標・条件・計画と候補カード。畳まれた提案カードの詳細。分析タブの概要チップとゲージ。
+
+この確認はLinux Chromiumで行った。WKWebViewと実LLMでの確認は行っていない。

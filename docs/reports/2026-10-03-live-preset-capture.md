@@ -1,129 +1,95 @@
-# Windows live VST3 preset capture, 2026-10-03
+# Windows でのライブ VST3 のプリセット取得（2026-10-03）
 
-## Reproduction and cause
+## 再現と原因
 
-Tested in `floatAIDAW-wt-livecap`, `codex61/live-preset-capture`, with the
-integrated capture-recovery, UI connection proxy and instrument-role changes.
-Standalone debug custom-protocol GUI, isolated configuration per project,
-48 kHz stereo / 256 frames paced NullBackend, 120 BPM, one MIDI track,
-two-bar held chord (MIDI 48/55/60, velocity 110). No physical audio device.
-Native windows belonged only to this worktree; no sibling windows were operated.
+統合済みの capture recovery、UI 接続のプロキシ、instrument role の変更を含む作業ツリーで検証した。条件は次のとおり。
 
-Selecting Bassy Circuit in Massive X's vendor browser produced sound, but Save
-left `state_ref: null`, capture incomplete and callback-derived overrides.
-Baseline RT: 195,072 frames, peak 0.389434904, RMS 0.126618415, dropped 0,
-non-finite 0. A later state query was revision 61 and still incomplete.
-The capture diagnostic was `active=2 uncertain=false pending=true close=false
-published=878 read=874 restores=0`. Close returned
-`plugin editor could not be closed`.
+- スタンドアロンのデバッグ版のカスタムプロトコル GUI。プロジェクトごとに独立した設定を使う。
+- 48 kHz ステレオ、256フレームのペース制御つきの Null バックエンド。120 BPM、MIDI トラック1本。
+- 2小節の保持したコード（MIDI 48／55／60、ベロシティ110）。
+- 物理オーディオデバイスは使わない。ネイティブのウィンドウは、この作業ツリーのものだけを操作した。
 
-The two open gestures were parameters 20/21 (Morpher X/Y), automatable flags 1.
-Massive X's Animator emitted explicit Begin and continuous Perform without End.
-The prior orphan/bare-value recovery did not classify them as vendor state.
-The consumer therefore treated animation as an unfinished user edit. Capture
-required gesture settlement forever. The sidecar logged editor_close success in
-9.520 ms, while the parent close batch reported dropped=2 and a pending close
-boundary. The old supervisor's early overflow-recovery branch also skipped
-WindowClosed; its external acknowledgement could not settle that boundary and
-the host reported close failure despite the vendor view having closed. The
-protected rollback/error paths were inspected, but a missing-override rollback
-was not independently established as this baseline close's cause.
-Spontaneous window disappearance was not independently reproduced in this run;
-the unsafe supervisor branch was inspected and covered with no-force-close tests.
+Massive X のベンダーのブラウザで Bassy Circuit を選ぶと音は鳴った。しかし保存すると `state_ref: null` になった。capture は不完全なままで、コールバック由来の override も残った。
 
-Post-fix diagnostics aggregate vendor notifications at up to 165 events/second
-in the final new-project run and 159/second in its reopened run. The persistent
-restart mask was 20 (SDK parameter values/titles); upper host handshake bits were
-excluded from SDK interpretation. Vendor activity continued through successful
-saves. Diagnostic output is opt-in and executed on the parent control side.
+- ベースラインの RT は、195,072 frames、peak 0.389434904、RMS 0.126618415、dropped 0、non-finite 0。
+- その後の state の問い合わせは revision 61 で、まだ不完全だった。capture の診断は `active=2 uncertain=false pending=true close=false published=878 read=874 restores=0`。
+- close は `plugin editor could not be closed` を返した。
 
-## Change and contract
+原因は次のとおり。
 
-See the 2026-10-03 amendment to ADR-0095; no new ADR number was allocated.
-Windows native input dispatch and held foreground UI input identify protected
-user gestures. A vendor restart fences the preset browser's input generation,
-so animation initiated by that click remains external. A later input can promote
-an animated parameter to a new protected gesture. An already protected Begin
-remains protected across restart until its End is committed or rolled back.
-Other platforms retain their previous input attribution.
+- 未完了の2つのジェスチャは、パラメータ20・21（Morpher X／Y）だった。どちらも automatable フラグは1。Massive X の Animator は、明示的な Begin と連続した Perform を出したが、End を出さなかった。
+- 以前の orphan や bare-value の回復処理は、これらをベンダーの状態として分類しなかった。そのため consumer は、アニメーションを未完了のユーザー操作とみなした。capture はジェスチャの確定を永遠に待った。
+- sidecar は editor_close の成功を 9.520 ms で記録していた。一方、親の close batch は dropped=2 と、保留中の close 境界を報告した。
+- 旧 supervisor の早期の overflow-recovery の分岐は、WindowClosed を飛ばしていた。そのため、外部からの応答では close 境界を確定できなかった。ホストは、ベンダーのビューが閉じていても close の失敗と報告した。
+- 保護された rollback とエラーの経路は確認した。ただし、override の不足による rollback が、このベースラインの close の原因だとは独立には確認できていない。
+- 窓が突然消える現象は、この実行では再現しなかった。危険な supervisor の分岐を確認し、強制 close しないテストで対応を確認した。
 
-The sandbox adds distinct vendor/protected sequences and an active-user counter.
-Vendor-only callbacks may continue while getState samples a full blob. Protected
-callbacks, restores, unacknowledged user values and malformed user boundaries
-still fence capture. Vendor-only ring loss does not discard a tracked user
-gesture or its End. Vendor callbacks after WindowClosed do not poison close.
-An old failed supervisor is reaped without returning its stale error on every
-subsequent open; uncertainty still protects unproven state.
+修正後の診断では、最後の新規プロジェクトの実行で、ベンダーの通知が最大165件／秒だった。その再オープンの実行では159件／秒。永続的な再起動マスクは20（SDK のパラメータの値とタイトル）。上位のホストのハンドシェイクのビットは、SDK の解釈から除外した。保存が成功した後も、ベンダーの活動は続いた。診断の出力は任意で、親の制御側で実行する。
 
-The existing CommandBus maintenance transaction stores the authoritative blob,
-atomically clears superseded overrides and preserves its history fencing.
-Captured vendor sequences are acknowledged so a settled stream does not keep
-requesting override removal. No schema, RPC, dependency or audio callback change.
-Both parent and sidecar must be rebuilt because the fixed mapping adds 24 bytes.
-The Windows FFI guard is thread bound with SAFETY comments in the existing
-allowed adapter; Windows input APIs run only on the controller's UI thread.
+## 変更と契約
 
-## Real plug-in results
+変更の決定は ADR-0095 の2026-10-03の追補に記録している。新しい ADR 番号は割り当てていない。
 
-All launches inherited the tool process's context via Start-Process, with a
-consistent isolated FLOAT_CONFIG_DIR across save/reopen. No Explorer-parent or
-breakaway launch and no Native Access configuration edits. The packaged
-LOCALAPPDATA redirection noted in the earlier investigation was not independently
-remeasured here; these results must not be generalized to a different parent.
+- Windows のネイティブ入力の dispatch と、フォアグラウンドで保持された UI 入力を、保護されたユーザー操作として扱う。
+- ベンダーの再起動は、プリセットのブラウザの入力の世代を区切る。そのクリックから始まったアニメーションは、外部のものとして残る。
+- その後の入力で、アニメーションされたパラメータを新しい保護されたジェスチャへ昇格させられる。
+- 既に保護された Begin は、End が commit または rollback されるまで、再起動をまたいで保護されたままである。
+- 他のプラットフォームは、従来の入力の帰属を保つ。
 
-| Measurement | Massive X Bassy Circuit | Kontakt 8 Grand Piano |
+サンドボックスには、ベンダー専用と保護済みの、別々のシーケンスと、アクティブなユーザー操作のカウンタを加えた。
+
+- ベンダーだけのコールバックは、getState が完全な blob を採取する間も続いてよい。
+- 保護されたコールバック、restore、確認されていないユーザーの値、不正なユーザー境界は capture を止める。
+- ベンダーだけのリングの欠落は、追跡中のユーザー操作やその End を捨てない。
+- WindowClosed の後のベンダーのコールバックは、close を壊さない。
+
+失敗した旧 supervisor は、再オープンのたびに古いエラーを返さないよう回収する。ただし、証明されていない状態の不確かさは、引き続き保護する。
+
+既存の CommandBus の maintenance transaction は、正とする状態blobを保存し、置き換えられた override を原子的に消し、履歴の隔離を保つ。取得済みのベンダーのシーケンスは確認応答を返すので、安定したストリームが override の削除を要求し続けることはない。スキーマ、RPC、依存関係、オーディオのコールバックは変えていない。
+
+固定のマッピングが24バイト増えるため、親と sidecar の両方をリビルドする必要がある。Windows の FFI のガードはスレッドに束縛する。既存の許可された adapter に SAFETY コメントを付けた。Windows の入力 API は、controller の UI スレッドでのみ実行する。
+
+## 実際のプラグインの結果
+
+すべての起動は、Start-Process によってツールのプロセスのコンテキストを引き継いだ。保存と再オープンの間は、分離した `FLOAT_CONFIG_DIR` を一貫して使った。Explorer を親にした起動や breakaway の起動はしていない。Native Access の設定も編集していない。
+
+以前の調査で見つかった、パッケージの LOCALAPPDATA の再指定は、ここでは独立には再測定していない。この結果を、別の親のプロセスに一般化してはならない。
+
+| 測定項目 | Massive X（Bassy Circuit） | Kontakt 8（Grand Piano） |
 | --- | ---: | ---: |
-| Initial post-fix RT peak / RMS | 0.390638441 / 0.133185416 | 0.551615655 / 0.057531826 |
-| Initial RT frames / dropped / non-finite | 195840 / 0 / 0 | 195072 / 0 / 0 |
-| Save duration / revision | 0.16 s / 2 | 0.16 s / 2 |
-| state_ref / capture incomplete / overrides | non-null / false / empty | non-null / false / empty |
-| Reopened RT peak / RMS | 0.387462884 / 0.116948105 | 0.551615655 / 0.057419341 |
-| Reopened frames / dropped / non-finite | 195840 / 0 / 0 | 195840 / 0 / 0 |
-| Close / subsequent open | 0.06 s / 0.03 s | 0.06 s / 0.05 s |
+| 修正後の初回の RT peak／RMS | 0.390638441／0.133185416 | 0.551615655／0.057531826 |
+| 初回の RT frames／dropped／non-finite | 195840／0／0 | 195072／0／0 |
+| 保存の所要時間／revision | 0.16 s／2 | 0.16 s／2 |
+| state_ref／capture incomplete／overrides | non-null／false／empty | non-null／false／empty |
+| 再オープン後の RT peak／RMS | 0.387462884／0.116948105 | 0.551615655／0.057419341 |
+| 再オープン後の frames／dropped／non-finite | 195840／0／0 | 195840／0／0 |
+| close／その後の open | 0.06 s／0.03 s | 0.06 s／0.05 s |
 
-Massive X's saved hash at revision 2 was
-`335cfd84b55a18e5614b50faabf953db205875b1ab8891d3f89e6f9c7156d622`.
-Its reopened editor showed `Bassy Circuit*` while Animator remained on. Selecting
-Bassy again in the newer binary also saved in 0.14 s with capture incomplete false,
-empty overrides and a non-null blob at revision 13. Later animations/autosaves
-change the blob/revision; the asterisk is vendor-modified state, not a default
-preset fallback. Runtime metrics for that session reported xrun_count 0,
-NullBackend 48 kHz/256, and plugin underruns 5 at the saved-state sample.
+- Massive X の revision 2 の保存ハッシュは `335cfd84b55a18e5614b50faabf953db205875b1ab8891d3f89e6f9c7156d622`。
+- 再オープンしたエディタには `Bassy Circuit*` と表示され、Animator はオンのままだった。
+- 新しいバイナリで Bassy を選び直した場合も、0.14 s で保存された。capture incomplete は false、overrides は空、revision 13 で blob は non-null。
+- 以降のアニメーションや自動保存は、blob と revision を変える。アスタリスクは、ベンダーによって変更された状態を示す。既定のプリセットへの fallback ではない。
+- この保存時点のセッションのランタイムの指標は、xrun_count 0、NullBackend 48 kHz／256、保存された状態のサンプル時点でのプラグインの underrun 5。
 
-Kontakt loaded the factory Grand Piano through its browser from
-`C:\Users\Public\Documents\Kontakt Factory Library 2 Library\Instruments\Band\2 - Acoustic Pianos\Grand Piano.nki`.
-Saved and reopened hash:
-`e53088f0c41b2abefbfc6304274b9c57c8967ab490216cae0744ddc4c8fb81fb`.
-Both screenshots show Grand Piano. Offline renders (192000 frames) were
--22.054177 and -21.998290 LUFS, both -5.477934 dBTP, no reported silence.
-The initial Kontakt load overlapped compilation and accumulated 431 plugin
-underruns; reopened state had 0. These are distinct from capture dropped=0 and
-are not a performance certification or a before/after optimization claim.
+Kontakt は、Kontakt Factory Library 2 の factory の Grand Piano（`Band / 2 - Acoustic Pianos / Grand Piano.nki`）をブラウザから読み込んだ。
 
-The final rebuilt binary was checked again after the atomic restart-fence review:
-Massive X restored Bassy Circuit*, saved revision 15 in 0.16 s with non-null blob,
-empty overrides and capture incomplete false, then produced 195072 RT frames,
-peak 0.480681002 / RMS 0.136617422 / dropped 0 / non-finite 0 / xrun 0.
-Kontakt restored Grand Piano, saved revision 3 in 0.17 s, and produced 195584
-frames, peak 0.551615655 / RMS 0.057456475 / dropped 0 / non-finite 0.
-Its preview was -22.054177 LUFS / -5.477934 dBTP with no silence regions.
-Both final sessions passed close/open/close (0.06–0.08 s) and shut down.
-The final Massive X preview remained completely silent, so that acceptance
-condition remains unmet. Final screenshots are `final-restored-editor.png` in
-each run directory. Later animated changes after the last explicit Save were
-discarded on test shutdown, as reported by the shutdown RPC; the saved blobs and
-previous autosave artifacts were retained.
+- 保存と再オープン後のハッシュは `e53088f0c41b2abefbfc6304274b9c57c8967ab490216cae0744ddc4c8fb81fb`。両方のスクリーンショットは Grand Piano を示す。
+- オフラインのレンダリング（192000 frames）は -22.054177 と -21.998290 LUFS。どちらも -5.477934 dBTP で、無音の区間の報告はない。
+- Kontakt の初回の読み込みはコンパイルと重なり、plugin underrun が431件積もった。再オープン後の状態では0だった。これらは capture の dropped=0 とは別の指標である。性能の認定や、改善前後の比較ではない。
 
-## Evidence and reproduction commands
+修正後のバイナリを、atomic な再起動の fence のレビューの後に、もう一度確認した。
 
-Ignored local artifacts are under `tmp/livecap/{before,verified-mx,final-mx,kontakt}`.
-Relevant screenshots: `final-mx/saved-editor.png`, `final-mx/latest-saved-editor.png`,
-`kontakt/saved-editor.png`, `kontakt/restored-editor.png`. Waveforms and numeric
-JSON are adjacent. Project data, images and logs are not committed.
+- Massive X は Bassy Circuit* を復元し、revision 15 を 0.16 s で保存した。blob は non-null、overrides は空、capture incomplete は false。その後、195072 の RT frames を得た。peak 0.480681002、RMS 0.136617422、dropped 0、non-finite 0、xrun 0。
+- Kontakt は Grand Piano を復元し、revision 3 を 0.17 s で保存した。195584 frames を得た。peak 0.551615655、RMS 0.057456475、dropped 0、non-finite 0。そのプレビューは -22.054177 LUFS、-5.477934 dBTP で、無音の区間はなかった。
+- 両方の最終セッションは、close、open、close（0.06〜0.08 s）を通過し、シャットダウンした。
 
-The allowed investigation driver was copied to `tmp/livecap/drive.py` and uses
-this worktree's floatctl via FLOAT_BIN. It applies one add_track / insert_effect /
-add_clip Batch with the two-bar chord. Equivalent steps:
+**Massive X の最終のプレビューは完全に無音だった。** このため、その受け入れ条件は満たしていない。最終のスクリーンショットは、各実行のディレクトリの `final-restored-editor.png`。最後の明示的な保存の後のアニメーションによる変更は、テストのシャットダウン時に破棄された（シャットダウンの RPC の報告による）。保存済みの blob と、以前の自動保存の成果物は残っている。
+
+## 証拠と再現手順
+
+ローカルの成果物（Git 管理外）は `tmp/livecap/{before,verified-mx,final-mx,kontakt}` にある。主なスクリーンショットは、`final-mx/saved-editor.png`、`final-mx/latest-saved-editor.png`、`kontakt/saved-editor.png`、`kontakt/restored-editor.png`。波形と数値の JSON は隣に置いた。プロジェクトのデータ、画像、ログはコミットしていない。
+
+検証の駆動スクリプトは `tmp/livecap/drive.py` にある。この作業ツリーの floatctl を、FLOAT_BIN 経由で使う。add_track、insert_effect、add_clip を1つの Batch で適用し、2小節のコードを置く。同等の手順は次のとおり。
 
 ```powershell
 # Set SDK, reference bundles, FLOAT_REQUIRE_VST3_SDK=1 and own FLOAT_PLUGIN_HOST.
@@ -146,46 +112,42 @@ floatctl --project P shutdown '{}'
 # Reopen, inspect preset name, repeat capture and render_preview 0..192000.
 ```
 
-## Validation and remaining limits
+## 検証と残りの制約
 
-Regression coverage: 5000 vendor Begin/Perform/End parameter transitions through
-the SDK handler; 3000 bare animated frames; restart during an open editor;
-user gestures during vendor streaming, same-parameter promotion, commit ack,
-ring overflow, close/reopen and authoritative blob commit/override clearing/reload.
-Two initial stream/protected-gesture tests failed before the fix.
-Final local gates passed with STEINBERG_VST3_SDK_DIR, all four SDK reference
-bundle variables, FLOAT_REQUIRE_VST3_SDK=1, and this worktree's debug sidecar:
+回帰テストのカバー範囲は次のとおり。
 
-| Gate | Result / local log |
+- SDK のハンドラを通した、5000回のベンダーの Begin／Perform／End の遷移
+- 3000フレームの bare なアニメーション
+- エディタを開いたまま行う再起動
+- ベンダーのストリーミング中のユーザー操作
+- 同じパラメータへの昇格
+- commit の ack のリング溢れ
+- close と reopen
+- 権威ある blob の commit、override の消去、再読み込み
+
+最初の2つのストリームと、保護されたジェスチャのテストは、修正の前に失敗していた。
+
+最終のローカルのゲートは、`STEINBERG_VST3_SDK_DIR`、SDK の4つの参照バンドル変数、`FLOAT_REQUIRE_VST3_SDK=1`、およびこの作業ツリーのデバッグ版の sidecar を使って通過した。
+
+| ゲート | 結果／ローカルのログ |
 | --- | --- |
-| cargo fmt --all -- --check | pass, `tmp/livecap/fmt-check.log` |
-| cargo clippy --workspace --all-targets -- -D warnings | pass, `tmp/livecap/final-clippy.log` |
-| cargo test --workspace -- --test-threads=1 | pass including doctests, `tmp/livecap/verified-workspace-tests.log` |
-| Desktop / engine / sandbox library tests | 128 / 101 / 65 passed; one hardware-dependent sandbox test ignored |
-| VST3 library / gesture-contract tests | 17 / 3 passed with SDK required; gesture probe includes the burst/stream cases |
-| cargo +nightly miri test -p float-engine --target-dir target/livecap-miri --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact | 1 passed, `tmp/livecap/miri.log` |
-| npm ci; npm run build; npm test (apps/desktop) | pass; 525 Vitest + 9 bundle tests, `tmp/livecap/npm-{build,test}.log` |
-| custom-protocol desktop, float-plugin and sandbox binaries | pass, `tmp/livecap/reviewed-build.log` |
+| cargo fmt --all -- --check | 合格（`tmp/livecap/fmt-check.log`） |
+| cargo clippy --workspace --all-targets -- -D warnings | 合格（`tmp/livecap/final-clippy.log`） |
+| cargo test --workspace -- --test-threads=1 | doctest を含めて合格（`tmp/livecap/verified-workspace-tests.log`） |
+| Desktop、engine、sandbox のライブラリテスト | 128、101、65 件合格。ハードウェア依存の1件の sandbox テストは ignore |
+| VST3 ライブラリと gesture-contract のテスト | SDK を必須にして 17、3 件合格。gesture probe には burst と stream のケースを含む |
+| cargo +nightly miri test -p float-engine --target-dir target/livecap-miri --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact | 1件合格（`tmp/livecap/miri.log`） |
+| npm ci、npm run build、npm test（apps/desktop） | 合格。Vitest 525件と bundle テスト9件（`tmp/livecap/npm-{build,test}.log`） |
+| custom-protocol の desktop、float-plugin、sandbox のバイナリ | 合格（`tmp/livecap/reviewed-build.log`） |
 
-Training requirements were installed into this worktree's training_venv and put
-on PATH for workspace ONNX fixture tests. An initial workspace run reached a
-doctest E0463 dependency-resolution failure while another Cargo build was active;
-serial reruns, including the final source, passed. Normal MSVC link builds emitted
-the existing localized linker-stdout warnings; Clippy passed with -D warnings.
-The frontend build retained its existing large-chunk warning. No lint suppression
-or test thresholds were added. Ignored tests were not counted as successes.
+学習用の依存関係は、この作業ツリーの `training_venv` にインストールし、PATH に通した。ワークスペースの ONNX fixture のテストに使う。
 
-Massive X offline readiness remains unresolved: final-run saved and reopened
-192000-frame previews were fully silent (-120 dBTP) even when RT was non-silent.
-An earlier post-fix retained-instance retry produced -17.960799 LUFS /
--8.946477 dBTP after an initial silent preview. Thus authoritative preset restore
-is verified; dependable cold offline sound is **not** verified. This result must
-not be hidden by only reporting the successful warm retry.
+最初のワークスペースの実行では、別の Cargo のビルドが動いている最中に、doctest で E0463（依存解決の失敗）が出た。直列に再実行すると、最終のソースを含めて合格した。通常の MSVC のリンクのビルドでは、既存のローカライズされたリンカの標準出力の警告が出た。Clippy は `-D warnings` で合格した。フロントエンドのビルドは、既存の大きな chunk の警告を残している。
 
-Real macro drag attempts did not yield an independently confirmed protected
-callback/Undo transaction; the deterministic SDK/sandbox/service tests are the
-evidence for that contract. Vendor asynchronous/accessibility changes without
-host-observed input remain opaque state without a promised parameter Undo entry.
-getState still has its existing 90-second vendor deadline. The standard Windows
-shared-cell Miri gate passed. No physical-device, release, macOS WKWebView,
-long-duration or hosted Actions validation was performed. No push was requested.
+lint の抑制や、テストのしきい値は追加していない。ignore されたテストは、成功としては数えていない。
+
+**Massive X のオフラインの準備は未解決である。** 最終の実行で保存し、再オープンした192000 frames のプレビューは、RT が無音でなかったにもかかわらず、完全に無音だった（-120 dBTP）。それより前の、修正後に保持したインスタンスで再試行したプレビューは、最初の無音の後に -17.960799 LUFS、-8.946477 dBTP を得た。したがって、権威あるプリセットの復元は検証済みだが、コールドのオフラインでの発音は**検証されていない**。この結果を、成功した温かい再試行の報告だけで隠してはならない。
+
+実際のマクロのドラッグによる試行では、保護されたコールバックと Undo のトランザクションを独立には確認できなかった。この contract の根拠は、決定的な SDK、sandbox、service のテストである。ホストが入力を観測していないベンダーの非同期やアクセシビリティの変更は、パラメータの Undo 項目を約束しない不透明な状態のままである。getState には、既存の90秒のベンダーの期限がある。Windows の共有セルの Miri のゲートは通過した。
+
+物理デバイス、リリースビルド、macOS の WKWebView、長時間の実行、ホストされた Actions による検証は行っていない。

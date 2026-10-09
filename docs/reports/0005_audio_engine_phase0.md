@@ -1,14 +1,14 @@
-# Audio Engine Phase 0 Implementation Report
+# Audio Engine Phase 0 実装レポート
 
-- Date: 2026-06-11
-- Scope: `AudioBackendAdapter`, WAV import/proxy, Phase 0 playback graph, Engine Service
-- Result: **Complete**
-- Platform: Apple Silicon (`arm64`), macOS 27.0 build 26A5353q
-- Toolchain: Rust/Cargo 1.90.0
+- 日付: 2026-06-11
+- 範囲: `AudioBackendAdapter`、WAV の取り込みとプロキシ、Phase 0 の再生グラフ、Engine Service
+- 結果: 完了
+- プラットフォーム: Apple Silicon（`arm64`）、macOS 27.0 build 26A5353q
+- ツールチェーン: Rust/Cargo 1.90.0
 
-## Result Summary
+## 結果の要約
 
-Phase 0 now has one end-to-end path:
+Phase 0 では、次の1本のエンドツーエンドの経路が動く。
 
 ```text
 WAV
@@ -22,31 +22,27 @@ WAV
   -> atomic save_project
 ```
 
-The automated workspace result is 52 passed, 0 failed, 1 ignored. The ignored test is the
-existing full 10,000-swap basedrop adoption gate; its CI-sized version remains enabled.
-The new product-path swap test performs 500 committed edits while the RT loop continues.
+ワークスペースの自動テストの結果は、52件成功、0件失敗、1件無視。無視されたテストは、既存の10,000回の basedrop 採用ゲートの全件版である。CI 向けの規模の版は有効のまま残す。新しいプロダクト経路の入れ替えテストは、RT ループが動き続けている間に、500回のコミット済みの編集を行う。
 
-First-party code added by this task contains no `unsafe` block or `unsafe impl`.
+今回追加した自前のコードには、`unsafe` のブロックも `unsafe impl` もない。
 
-## Explicit Phase 0 Boundaries
+## Phase 0 の明示的な範囲
 
-- Proxy playback is fully memory-resident as `Arc<[f32]>`.
-  mmap and read-ahead streaming are Phase 1 work.
-- Peak pyramid generation is not implemented.
-- WAV is the only accepted import format. The input must have a RIFF/RF64 WAVE header.
-- MP3/AAC/FLAC and other compressed/import formats remain later-phase work.
-- Graph topology is Audio Track only:
-  `ClipPlayer -> clip gain/fades -> Track gain/balance pan -> mute/solo -> Master sum`.
-- Buses, sends, plugins, PDC, recording, and export are not implemented.
-- `StretchMode::Rate` and `FitMusicalLength` are rejected at graph compilation.
-- The optional `original == proxy` optimization was not implemented.
-  Every import writes a copied original and a separate f32 WAV proxy, including same-SR f32 WAV.
+- プロキシの再生は、すべて `Arc<[f32]>` としてメモリに常駐させる。mmap と先読みのストリーミングは Phase 1 の作業である。
+- ピークのピラミッドは生成しない。
+- 受け付ける取り込み形式は WAV だけである。入力は RIFF/RF64 の WAVE ヘッダを持つ必要がある。
+- MP3、AAC、FLAC などの圧縮形式や、その他の取り込み形式は後のフェーズの作業である。
+- グラフの構成は Audio Track のみ。
+  `ClipPlayer -> clip gain/fades -> Track gain/balance pan -> mute/solo -> Master sum`
+- バス、センド、プラグイン、PDC、録音、書き出しは実装しない。
+- `StretchMode::Rate` と `FitMusicalLength` は、グラフのコンパイル時に拒否する。
+- 任意の最適化である `original == proxy` は実装しない。すべての取り込みで、コピーした原本と、別の f32 の WAV プロキシを書き出す。同じサンプルレートの f32 WAV の場合も同様である。
 
-## Module Structure and Public API
+## モジュールの構成と公開API
 
 ### float-core
 
-Added pure project-state support only:
+純粋なプロジェクト状態のサポートだけを追加した。
 
 - `CommandKind::AddMediaAsset`
 - `AddMediaAsset { asset: MediaAsset }`
@@ -55,35 +51,32 @@ Added pure project-state support only:
 - `DiffValue::MediaAsset`
 - `Project::media_asset`
 
-The command is `Available` and `Safe`. It validates duplicate IDs and required proxy/hash
-references, mutates only the immutable project draft, participates in structured diff/history,
-and remains I/O-free.
+このコマンドは `Available` かつ `Safe` である。ID の重複と、必須のプロキシおよびハッシュの参照を検証する。変更するのは不変のプロジェクトの下書きだけで、構造的な差分と履歴に参加し、I/O を含まない。
 
 ### float-media
 
-Public API:
+公開API:
 
 - `MediaImportService`
 - `ImportedMedia`
 - `MediaBuffer`
 - `MediaError`
 
-`MediaImportService::import_wav` performs:
+`MediaImportService::import_wav` は次を行う。
 
-1. WAV header rejection before project files are created.
-2. BLAKE3 over the exact source bytes.
-3. Copy to `media/original/{hash}.wav`.
-4. Symphonia 0.6 WAV/PCM decode to interleaved f32.
-5. Rubato 0.16.2 FFT SRC when source SR differs from project SR.
-6. PCM f32 WAV write to `media/proxy/{hash}-{project_sr}.wav`.
-7. `MediaAsset(storage_mode = CopiedOriginal)` plus memory-resident `MediaBuffer` return.
+1. プロジェクトのファイルを作る前に、WAV のヘッダを拒否する。
+2. 元のソースのバイト列そのものに対して BLAKE3 を計算する。
+3. `media/original/{hash}.wav` にコピーする。
+4. Symphonia 0.6 で WAV／PCM をデコードし、インターリーブした f32 にする。
+5. ソースのサンプルレートがプロジェクトのサンプルレートと異なる場合は、Rubato 0.16.2 の FFT によるサンプルレート変換を行う。
+6. PCM f32 の WAV を `media/proxy/{hash}-{project_sr}.wav` に書き出す。
+7. `MediaAsset(storage_mode = CopiedOriginal)` と、メモリに常駐する `MediaBuffer` を返す。
 
-All original/proxy file I/O is confined to `float-media`. The RT graph receives only cloned
-sample `Arc` handles.
+原本とプロキシのすべてのファイル I/O は `float-media` に閉じ込める。RT のグラフが受け取るのは、クローンしたサンプルの `Arc` のハンドルだけである。
 
 ### float-engine/backend
 
-Public backend-neutral API:
+バックエンドに依存しない公開API:
 
 - `AudioBackendAdapter`
 - `AudioOutputStream`
@@ -98,30 +91,26 @@ Public backend-neutral API:
 - `CpalBackend` / `CpalOutputStream`
 - `NullBackend` / `NullOutputStream`
 
-CPAL 0.18.1 imports are confined to `backend/cpal_backend.rs`.
+CPAL 0.18.1 の import は `backend/cpal_backend.rs` に閉じ込める。
 
-`NullBackend` enumerates no hardware devices and manually drives a fixed-size callback through
-caller-owned output buffers. CI and golden tests use only this backend.
+`NullBackend` はハードウェアのデバイスを列挙せず、呼び出し側が所有する出力バッファを通して、固定サイズのコールバックを手動で駆動する。CI とゴールデンテストは、このバックエンドだけを使う。
 
 ### float-engine/graph
 
-Public API:
+公開API:
 
 - `PlaybackMedia`
 - `GraphCompiler`
 - `CompiledGraph`
 - `GraphCompileError`
 
-`GraphCompiler` resolves all clip starts with `ClipPlacement::resolve_to_sample`. Compiled clips
-hold direct `Arc<[f32]>` sample references; RT performs no media registry or hash-map lookup.
+`GraphCompiler` は、すべてのクリップの開始位置を `ClipPlacement::resolve_to_sample` で解決する。コンパイル済みのクリップは、`Arc<[f32]>` のサンプルへの直接の参照を持つ。RT はメディアのレジストリもハッシュマップの検索も行わない。
 
-Center pan uses balance semantics (`L=1, R=1`) so stereo 0 dB pass-through remains bit-exact.
-Mono proxies are duplicated to stereo. For proxies with more than two channels, Phase 0 plays
-the first two channels; a channel-layout/downmix policy remains unresolved.
+中央のパンは、バランスの意味（`L=1, R=1`）を使う。そのため、ステレオで0 dB のパススルーはビット単位で一致する。モノラルのプロキシはステレオに複製する。3チャンネル以上のプロキシでは、Phase 0 は最初の2チャンネルを再生する。チャンネル配置とダウンミックスの方針は未解決のままである。
 
 ### float-engine/runtime
 
-Public API:
+公開API:
 
 - `PlaybackRuntime`
 - `RtProcessor`
@@ -133,13 +122,9 @@ Public API:
 - `RtEvent::SetParam`
 - `RtTrackParameter::{GainDb, Pan}`
 
-`SharedCell<CompiledGraph>` is used only for Service publish / RT read. Each retired graph has a
-drop audit. `PlaybackRuntime::shutdown` requires the backend-owned `RtProcessor` to be dropped,
-queues the final graph, runs the Service-owned Collector, asserts graph reclamation, then calls
-`Collector::try_cleanup`.
+`SharedCell<CompiledGraph>` は、Service からの公開と RT からの読み取りの間だけで使う。引退した各グラフには、drop の監査を付ける。`PlaybackRuntime::shutdown` は、バックエンドが所有する `RtProcessor` が drop されることを求める。そのうえで最後のグラフをキューに入れ、Service が所有する Collector を実行し、グラフの回収を assert し、`Collector::try_cleanup` を呼ぶ。
 
-There is no plugin control side in Phase 0. The implemented graph audit is the product-path
-foundation for the v3.2 sequence:
+Phase 0 には、プラグインの制御側はない。実装したグラフの監査が、v3.2 の手順のプロダクト経路の基盤になる。
 
 ```text
 publish new graph
@@ -148,23 +133,19 @@ publish new graph
   -> only then retire plan completes
 ```
 
-### RT Event Queue
+### RT のイベントキュー
 
-The primary event path is a preallocated `rtrb` SPSC queue.
+主要なイベントの経路は、あらかじめ確保した `rtrb` の SPSC キューである。
 
-When it is full, SetParam events are coalesced per `(TrackId, parameter)` into a fixed set of
-preallocated atomic mailboxes. Each mailbox uses a bounded seqlock read and retains only the
-latest value. RT merges queue head and mailbox events by `sample_offset`.
+キューが満杯のとき、SetParam のイベントは `(TrackId, parameter)` ごとに、あらかじめ確保した固定数のアトミックなメールボックスへ統合する。各メールボックスは有界の seqlock で読み取り、最新の値だけを保持する。RT は、キューの先頭とメールボックスのイベントを `sample_offset` で統合する。
 
-Offset `0`, middle, final sample (`block_len - 1`), and rejection of `offset == block_len` are
-tested. Queue-full last-write-wins is tested with capacity 1.
+オフセット `0`、中央、最後のサンプル（`block_len - 1`）、および `offset == block_len` の拒否をテストしている。容量1のキューが満杯のときの last-write-wins もテストしている。
 
 ### float-engine/service
 
-The integration layer is located in `float-engine`, because it owns graph compilation,
-publication, transport/event runtime, and backend-facing RT detachment. No app shell exists yet.
+統合の層は `float-engine` に置く。グラフのコンパイル、公開、トランスポートとイベントのランタイム、バックエンドに面した RT からの切り離しを所有するためである。まだアプリのシェルは存在しない。
 
-Public API:
+公開API:
 
 - `EngineService`
 - `EngineServiceThread`
@@ -172,75 +153,68 @@ Public API:
 - `EngineServiceThreadError`
 - `service_user_context`
 
-`EngineService::apply_batch` first obtains a Core proposal draft, compiles that draft, and only
-then calls `CommandBus::commit_draft`. An unsupported graph therefore cannot become committed
-project state through this Service path.
+`EngineService::apply_batch` は、まず Core の提案の下書きを取得し、その下書きをコンパイルしてから、`CommandBus::commit_draft` を呼ぶ。そのため、対応していないグラフが、この Service の経路を通じてコミット済みのプロジェクト状態になることはない。
 
-`EngineServiceThread` runs on the named `float-audio-service` thread. It exposes synchronous
-request/response operations for apply, import, event enqueue, save, collection, and shutdown.
-The `RtProcessor` is detached before the Service moves to that thread.
+`EngineServiceThread` は、名前を付けた `float-audio-service` のスレッドで動く。適用、取り込み、イベントの追加、保存、回収、シャットダウンのための、同期的なリクエストとレスポンスの操作を公開する。Service がそのスレッドへ移る前に、`RtProcessor` を切り離す。
 
-## CPAL Capability and Event Coverage
+## CPAL の能力とイベントの対応
 
-| Item | CPAL adapter result |
+| 項目 | CPAL アダプタの結果 |
 | --- | --- |
-| sample formats | Reported from all supported output configurations |
-| supported buffer sizes | Reported as distinct ranges or `Unknown` |
-| default sample rate | Reported from default output configuration |
-| exclusive mode | `Unknown`; CPAL has no portable pre-open query |
-| shared mode | `Unknown`; CPAL has no portable pre-open query |
-| realtime-priority availability | `Unknown` before open; runtime `RealtimeDenied` maps to a structured event |
-| permission denial | Mapped from `cpal::ErrorKind::PermissionDenied` |
-| device unavailable/busy | Mapped to structured errors/events |
-| xrun/stream invalidation | Mapped to structured stream events |
-| hotplug | CPAL has no portable push notification; adapter polling diffs device IDs |
-| default-device change | Adapter polling compares the current default ID |
+| サンプルフォーマット | 対応しているすべての出力構成から報告する |
+| 対応するバッファサイズ | 別々の範囲、または `Unknown` として報告する |
+| 既定のサンプルレート | 既定の出力構成から報告する |
+| 排他モード | `Unknown`。CPAL には、開く前に移植可能な形で問い合わせる方法がない |
+| 共有モード | `Unknown`。CPAL には、開く前に移植可能な形で問い合わせる方法がない |
+| リアルタイム優先度の利用可否 | 開く前は `Unknown`。実行時の `RealtimeDenied` は構造化されたイベントに対応づける |
+| 権限の拒否 | `cpal::ErrorKind::PermissionDenied` から対応づける |
+| デバイスが使えない、または使用中 | 構造化されたエラーとイベントに対応づける |
+| xrun とストリームの無効化 | 構造化されたストリームのイベントに対応づける |
+| ホットプラグ | CPAL には、移植可能なプッシュ通知がない。アダプタはデバイス ID をポーリングして差分を取る |
+| 既定デバイスの変更 | アダプタのポーリングが、現在の既定の ID と比較する |
 
-The first `poll_events` call establishes the baseline and emits no synthetic changes.
+最初の `poll_events` の呼び出しは基準線を確立する。合成された変更は出さない。
 
-The CPAL data callback preallocates its f32 conversion buffer at stream open. If a host callback
-exceeds `max_callback_frames`, that callback is silenced and
-`BackendEvent::CallbackBufferTooLarge` is exposed on the control side.
+CPAL のデータコールバックは、f32 への変換バッファをストリームを開くときに確保する。ホストのコールバックが `max_callback_frames` を超えた場合、そのコールバックは無音にし、`BackendEvent::CallbackBufferTooLarge` を制御側に公開する。
 
-ASIO is not implemented or claimed as supported. Cargo reserves:
+ASIO は実装しておらず、対応しているとも主張しない。Cargo は次の定義を予約している。
 
 ```toml
 asio = ["cpal/asio"]
 ```
 
-No ASIO driver, SDK, distribution, or runtime test was performed.
+ASIO のドライバ、SDK、配布、実行時のテストは行っていない。
 
-## Golden Audio Results
+## ゴールデンオーディオの結果
 
-All Exact cases compare `f32::to_bits()` sample-by-sample.
+すべての Exact のケースは、`f32::to_bits()` によってサンプルごとに比較する。
 
-| Case | Mode | Result |
+| ケース | モード | 結果 |
 | --- | --- | --- |
-| absolute placement crossing a 4-frame block boundary | Exact | pass |
-| seek into the middle of a clip/source range | Exact | pass |
-| multiple non-overlapping clips | Exact | pass |
-| stereo track gain 0 dB, center pan | Exact | pass |
-| muted track | Exact | pass |
-| one soloed track suppresses another | Exact | pass |
-| plugin-free offline/NullBackend render | Exact | pass |
+| 4フレームのブロック境界をまたぐ絶対配置 | Exact | 合格 |
+| クリップ／ソース範囲の途中へのシーク | Exact | 合格 |
+| 重ならない複数のクリップ | Exact | 合格 |
+| ステレオ、トラックのゲイン0 dB、中央のパン | Exact | 合格 |
+| ミュートされたトラック | Exact | 合格 |
+| 1つのトラックのソロが、別のトラックを抑える | Exact | 合格 |
+| プラグインなしのオフライン／NullBackend のレンダリング | Exact | 合格 |
 
-Rubato SRC is intentionally not tested as Exact. Its import test checks target frame count,
-sample rate, f32 proxy format, copied original, and BLAKE3 identity.
+Rubato のサンプルレート変換は、Exact としてはテストしない。そのインポートのテストは、目標のフレーム数、サンプルレート、f32 のプロキシの形式、コピーした原本、BLAKE3 の同一性を確かめる。
 
-## RT Measurement
+## RT の計測
 
-Fixture:
+計測の条件:
 
-- release and debug builds
-- 48 kHz, stereo output
-- 128 frames/block
-- 10,000 blocks
-- one continuously active mono clip covering all measured blocks
-- clip read, track gain/pan, mute/solo check, and master sum active
-- unpinned normal test thread
-- `assert_no_alloc` wraps every callback
+- release と debug のビルド
+- 48 kHz、ステレオ出力
+- 128 フレーム／ブロック
+- 10,000 ブロック
+- 計測するすべてのブロックにわたって、1つのモノラルのクリップが継続して有効
+- クリップの読み取り、トラックのゲインとパン、ミュート／ソロの確認、マスターの合算が有効
+- CPU に固定していない通常のテストスレッド
+- すべてのコールバックを `assert_no_alloc` で囲む
 
-Release result:
+Release の結果:
 
 ```text
 median:                 584 ns
@@ -249,7 +223,7 @@ max:                 12,583 ns
 allocation violations:    0
 ```
 
-Debug reference:
+Debug の参考値:
 
 ```text
 median:              12,458 ns
@@ -258,30 +232,29 @@ max:                 72,208 ns
 allocation violations:    0
 ```
 
-A 128-frame block at 48 kHz has a 2.667 ms period. These numbers are test-host references, not
-an xrun guarantee or a substitute for platform audio tracing.
+48 kHz の128フレームのブロックの周期は 2.667 ms である。これらの数値はテストしたホストの参考値であり、xrun を保証するものではない。プラットフォームのオーディオのトレースの代わりにもならない。
 
-## Playback Graph Swap Stress
+## 再生グラフの入れ替えの負荷試験
 
-Product-path test:
+プロダクト経路のテスト:
 
-- 500 `SetTrackParam(Pan)` edits
-- every edit goes through `EngineService` draft compile, CommandBus commit, and graph publish
-- NullBackend callback continues on another thread
-- RT callback is continuously wrapped by `assert_no_alloc`
-- result: crash 0, allocation violations 0, ordering assertion failures 0
+- `SetTrackParam(Pan)` の編集を500回行う。
+- 編集のたびに、`EngineService` のドラフトのコンパイル、CommandBus のコミット、グラフの公開を通す。
+- NullBackend のコールバックは、別のスレッドで動き続ける。
+- RT のコールバックは、継続して `assert_no_alloc` で囲む。
+- 結果: クラッシュ0件、メモリ確保の違反0件、順序の assert の失敗0件。
 - `graph_swaps = 500`
-- `graphs_retired = 501`, including ordered final shutdown retirement
+- `graphs_retired = 501`（最終シャットダウンの引退を順序どおりに含む）
 
-The separate basedrop gate remains:
+別の basedrop のゲートは次のとおり。
 
-- normal CI: 256 swaps
-- ignored manual gate: 10,000 swaps
-- Miri smoke: 32 swaps
+- 通常の CI: 256回の入れ替え
+- 無視されている手動のゲート: 10,000回の入れ替え
+- Miri のスモーク: 32回の入れ替え
 
-## Integrated Service Flow Test
+## 統合された Service の流れのテスト
 
-`engine_service_flow` verifies:
+`engine_service_flow` は次を確かめる。
 
 ```text
 generate f32 WAV
@@ -292,25 +265,24 @@ generate f32 WAV
   -> NullBackend playback
 ```
 
-It also verifies the dedicated Service thread can commit and publish before RT continues, then
-perform ordered shutdown.
+あわせて、専用の Service スレッドが、RT が処理を続ける前にコミットと公開を行えること、そして順序どおりにシャットダウンできることを確かめる。
 
-## AddMediaAsset Difference Table
+## AddMediaAsset の差分
 
-| Area | Before | After |
+| 領域 | 変更前 | 変更後 |
 | --- | --- | --- |
-| command catalog | no media registration command | `CommandKind::AddMediaAsset` |
-| command payload | none | complete pre-resolved `MediaAsset` |
-| availability | n/a | `Available` |
-| permission | n/a | `Safe` |
-| validation | project aggregate only | duplicate ID + non-empty proxy/hash |
-| structured diff | no media target/value | `DiffTarget::Media` / `DiffValue::MediaAsset` |
-| persistence schema | `MediaAsset` already persisted | unchanged |
-| I/O ownership | no import path | remains outside float-core |
+| コマンドのカタログ | メディアを登録するコマンドなし | `CommandKind::AddMediaAsset` |
+| コマンドのペイロード | なし | 解決済みの `MediaAsset` を完全に持つ |
+| 利用可否 | 該当なし | `Available` |
+| 権限 | 該当なし | `Safe` |
+| 検証 | プロジェクトの集約だけ | ID の重複と、プロキシ／ハッシュが空でないこと |
+| 構造的な差分 | メディアの対象と値がない | `DiffTarget::Media` / `DiffValue::MediaAsset` |
+| 永続化のスキーマ | `MediaAsset` は既に保存される | 変更なし |
+| I/O の所有 | 取り込みの経路がない | float-core の外に残す |
 
-## Manual CPAL Example
+## 手動の CPAL の例
 
-Procedure:
+手順:
 
 ```text
 ffmpeg -hide_banner -loglevel error \
@@ -322,7 +294,7 @@ cargo run -p float-engine --example play_timeline -- \
   /tmp/float-phase0-manual.floatproj
 ```
 
-Observed result:
+観測された結果:
 
 ```text
 played=14400 frames sample_rate=96000
@@ -331,72 +303,60 @@ project=/tmp/float-phase0-manual.floatproj
 graph_swaps=2 retired=3
 ```
 
-The 44.1 kHz source was resampled to the device/project rate of 96 kHz. The generated project
-contained `project.json`, `manifests/current.json`, copied original, and f32 proxy. Audio output
-completed without a structured backend error.
+44.1 kHz のソースは、デバイスとプロジェクトのレートである 96 kHz にリサンプルされた。生成されたプロジェクトには、`project.json`、`manifests/current.json`、コピーした原本、f32 のプロキシが含まれていた。オーディオの出力は、構造化されたバックエンドのエラーなしで完了した。
 
-## Unsafe Inventory
+## unsafe の棚卸し
 
-First-party changes: none.
+自前の変更: なし。
 
-Transitive unsafe remains inside dependencies that implement platform audio, deferred
-reclamation, lock-free queues, decoding, and resampling, including CPAL/CoreAudio, basedrop,
-rtrb, Symphonia, and Rubato.
+推移的に使う unsafe は、オーディオのプラットフォーム、遅延した回収、ロックフリーのキュー、デコード、リサンプルを実装する依存クレートの内部に残る。CPAL／CoreAudio、basedrop、rtrb、Symphonia、Rubato を含む。
 
-## ADR Candidates
+## ADR 候補
 
-1. **Compile-before-commit Service policy**:
-   EngineService compiles a proposal draft before committing it, preventing an unplayable
-   snapshot from being committed through the playback Service.
-2. **Phase 0 memory-resident proxy**:
-   `Arc<[f32]>` is the normative Phase 0 path; mmap/read-ahead replaces it in Phase 1 without
-   changing Core media records.
-3. **Backend capability tri-state**:
-   unsupported and unqueryable are distinct. CPAL-portable unknown values must not be presented
-   as supported or unsupported.
-4. **Polling backend topology events**:
-   device/default changes use snapshot polling until a portable or host-specific notification
-   layer is justified.
-5. **SetParam overflow coalescing**:
-   queue-full SetParam uses per-parameter preallocated atomic mailboxes; gesture/bypass reservation
-   remains a Phase 3 extension.
-6. **Balance pan for Phase 0 exactness**:
-   center preserves both channels exactly. A later constant-power pan law would be a deliberate,
-   tested behavioral change.
-7. **Explicit RT-detach shutdown**:
-   backend stream/RT processor must be dropped before Collector cleanup. Failure is structured,
-   not silently leaked or panicked.
+1. **コミットの前にコンパイルする Service の方針**:
+   EngineService は、提案の下書きをコミットする前にコンパイルする。再生できないスナップショットが、再生の Service を通じてコミットされるのを防ぐ。
+2. **Phase 0 のメモリ常駐のプロキシ**:
+   `Arc<[f32]>` を Phase 0 の正規の経路とする。mmap と先読みは、Core のメディアの記録を変えずに Phase 1 で置き換える。
+3. **バックエンドの能力の三値**:
+   非対応と、問い合わせ不能は区別する。CPAL で移植可能な形では分からない値を、対応している、または対応していないと示してはならない。
+4. **バックエンドのトポロジイベントのポーリング**:
+   デバイスと既定デバイスの変更は、移植可能な通知の層、またはホスト固有の通知の層が必要と判断されるまで、スナップショットのポーリングで扱う。
+5. **SetParam の溢れ時の統合**:
+   キューが満杯のとき、SetParam はパラメータごとにあらかじめ確保したアトミックなメールボックスを使う。ジェスチャーとバイパスの予約は Phase 3 の拡張として残す。
+6. **Phase 0 の正確さのためのバランスパン**:
+   中央では両チャンネルを正確に保つ。後で定電力のパンの法則に変える場合は、意図的に行い、テストを伴う動作の変更とする。
+7. **RT からの切り離しを明示したシャットダウン**:
+   Collector の後始末の前に、バックエンドのストリームと RT プロセッサを drop しなければならない。失敗は、黙って漏らしたり panic させたりせず、構造化して報告する。
 
-## Unresolved Issues
+## 未解決の課題
 
-- Phase 1 mmap/read-ahead proxy streaming and bounded memory policy.
-- Peak pyramid generation and invalidation.
-- Compressed import formats and richer WAV/channel-layout metadata.
-- `ExternalOriginalWithProxy` and `ProxyOnlyRecovered` Service workflows.
-- Same-SR f32 original/proxy dedup optimization.
-- Project-SR/device-SR negotiation when the device cannot open the project rate.
-- Multichannel downmix/layout policy; Phase 0 uses mono duplicate or first stereo pair.
-- Native push hotplug/default notifications where host APIs provide them.
-- Scheduled absolute-time events and cross-block distribution.
-- Gesture/bypass event reservation and plugin processor lifecycle.
-- Device-specific xrun and callback-duration instrumentation under real CPAL load.
-- Windows WASAPI shared runtime test and macOS/Windows CI device labs.
+- Phase 1 の mmap と先読みのプロキシのストリーミング、および有界なメモリの方針。
+- ピークのピラミッドの生成と無効化。
+- 圧縮された取り込み形式と、より詳しい WAV やチャンネル配置のメタデータ。
+- `ExternalOriginalWithProxy` と `ProxyOnlyRecovered` の Service のワークフロー。
+- 同じサンプルレートの f32 の原本とプロキシの重複を除く最適化。
+- デバイスがプロジェクトのレートを開けない場合の、プロジェクトのレートとデバイスのレートの調整。
+- マルチチャンネルのダウンミックスとチャンネル配置の方針。Phase 0 はモノラルの複製か、ステレオの最初のペアを使う。
+- ホスト API が提供する場合の、ネイティブのプッシュ型のホットプラグと既定デバイスの通知。
+- 絶対時刻でスケジュールされたイベントと、ブロックをまたぐ配分。
+- ジェスチャーとバイパスのイベントの予約、およびプラグインのプロセッサのライフサイクル。
+- 実際の CPAL の負荷での、デバイスごとの xrun とコールバック時間の計測。
+- Windows の WASAPI の共有ランタイムのテスト、および macOS と Windows の CI のデバイスラボ。
 
-## Next Task Handoff
+## 次のタスクへの引き継ぎ
 
-For the Tauri single-webview + minimal Tool API task:
+Tauri のシングルウェブビューと最小限の Tool API のタスクについて:
 
-- Keep `EngineServiceThread` in the Tauri Core process.
-- Give the webview only thin façade operations:
-  apply batch, query immutable state, transport control, and subscribe to backend/runtime events.
-- Do not expose CPAL types or `RtProcessor` through Tauri IPC.
-- `play`, `stop`, and `seek` call `TransportControl`; they are not project Commands.
-- Imported files must enter through `MediaImportService`, then `AddMediaAsset`.
-- UI/Tool API edits use the existing CommandBus path through `EngineServiceThread::apply_batch`.
-- Start with one webview and deny-by-default Tauri command permissions as required by v3.3.
-- Surface `BackendCapabilities` unknown values explicitly in the audio settings UI.
+- `EngineServiceThread` は Tauri の Core プロセスに置く。
+- ウェブビューには、薄いファサードの操作だけを渡す。バッチの適用、不変の状態の参照、トランスポートの制御、バックエンドとランタイムのイベントの購読。
+- CPAL の型と `RtProcessor` は、Tauri の IPC で公開しない。
+- `play`、`stop`、`seek` は `TransportControl` を呼ぶ。これらはプロジェクトの Command ではない。
+- 取り込むファイルは、`MediaImportService` を通してから `AddMediaAsset` に入れる。
+- UI と Tool API の編集は、`EngineServiceThread::apply_batch` を通して既存の CommandBus の経路を使う。
+- v3.3 の要件どおり、ウェブビューは1つから始め、Tauri のコマンドの権限は既定で拒否する。
+- オーディオ設定の UI では、`BackendCapabilities` の unknown の値を明示して表示する。
 
-## Commands and Output Summary
+## 実行したコマンドと出力の要約
 
 ```text
 cargo test --workspace --locked
@@ -432,7 +392,7 @@ cargo run -p float-engine --example play_timeline -- \
   CPAL playback and save passed at 96 kHz
 ```
 
-## Commits
+## コミット
 
 ```text
 de68418 feat: add wav import and media registration

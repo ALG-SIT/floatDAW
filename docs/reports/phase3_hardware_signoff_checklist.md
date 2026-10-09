@@ -1,43 +1,37 @@
-# Phase 3 Hardware Sign-Off Checklist
+# Phase 3 実機確認チェックリスト
 
-Date: 2026-06-15
-Owner: maluyuu
+日付: 2026-06-15
 
-Software acceptance is complete. These checks require physical devices,
-platform drivers, or third-party binaries and are not Codex-closeable.
+ソフトウェアの受け入れは完了している。以下の確認は、実機、プラットフォームのドライバ、またはサードパーティ製バイナリを必要とする。そのため、ソフトウェアの作業だけでは完了できない。
 
 ## Mac Studio / CoreAudio
 
-- [ ] 48 kHz / 128 frames, 64 host-loaded Float EQ+Comp tracks, 10 minutes.
-- [ ] Record callback interval median/p99/max/xrun and DSP duration statistics.
-- [ ] Audibly verify EQ and compressor automation at block boundaries.
-- [ ] Verify preset/state graph swaps while playback remains continuous.
-- [ ] Verify PDC impulse/null alignment with a CLAP reporting non-zero latency.
-- [ ] Approve, reconnect, revoke one HTTP grant, and reject a disallowed Origin
-      through the packaged desktop application.
-- [ ] Record cold-start time and idle RSS.
+- [ ] 48 kHz / 128フレームで、ホストに読み込んだFloat EQ+Compを64トラック、10分間動かす。
+- [ ] callbackの間隔の中央値・p99・最大値・xrun、およびDSPの処理時間の統計を記録する。
+- [ ] ブロック境界で、EQとコンプレッサーのオートメーションが聴感上正しく動くことを確認する。
+- [ ] 再生を続けたまま、プリセットと状態のgraph swapができることを確認する。
+- [ ] 0ではないlatencyを報告するCLAPで、PDCのimpulseとnullのalignmentを確認する。
+- [ ] パッケージ化されたデスクトップアプリで、HTTPのgrantを1件承認し、再接続し、取り消す。許可されていないOriginは拒否されることも確認する。
+- [ ] cold start時間とidle RSSを記録する。
 
 ## Windows Notebook / WASAPI
 
-- [ ] Repeat the 64-track 48 kHz / 128-frame run in shared mode.
-- [ ] Record callback interval median/p99/max/xrun and DSP duration statistics.
-- [ ] Verify isolated scanner crash containment with a malformed `.vst3` bundle.
-- [ ] Repeat packaged-desktop HTTP approval/reconnect/revoke/Origin checks.
-- [ ] Record cold-start time and idle RSS.
+- [ ] 64トラック、48 kHz / 128フレームの実行を、shared modeで繰り返す。
+- [ ] callbackの間隔の中央値・p99・最大値・xrun、およびDSPの処理時間の統計を記録する。
+- [ ] 不正な形式の`.vst3`バンドルを使い、隔離されたscannerがcrashを封じ込めることを確認する。
+- [ ] パッケージ化されたデスクトップアプリで、HTTPの承認・再接続・取り消し・Origin確認を繰り返す。
+- [ ] cold start時間とidle RSSを記録する。
 
-## Third-Party CLAP Contract Matrix
+## サードパーティCLAPの契約マトリクス
 
-- [ ] Parameter enumeration and inactive/active flush.
-- [ ] State round-trip and malformed-state rejection.
-- [ ] Static and dynamic latency reporting followed by PDC graph rebuild.
-- [ ] Main-thread callback request handling.
-- [ ] Remove/replace while the old graph is still referenced by RT.
-- [ ] Confirm that third-party RT violations are reported as unsupported risk;
-      Phase 3 does not claim sandboxing or foreign-code RT safety.
+- [ ] パラメータの列挙と、非アクティブ・アクティブ時のflush。
+- [ ] 状態のround-tripと、不正な形式の状態の拒否。
+- [ ] 静的・動的なlatencyの報告の後に、PDCのgraphを再構築すること。
+- [ ] メインスレッドでのcallbackの要求処理。
+- [ ] 古いgraphがRTからまだ参照されている間の、削除と置き換え。
+- [ ] サードパーティのRT違反を、未対応のリスクとして報告することを確認する。Phase 3は、サンドボックス化や外部コードのRT安全性を主張しない。
 
-## Phase 4 VST3 Handoff
+## Phase 4へのVST3の引き継ぎ
 
-- [ ] Replace the feasibility stand-in with SDK-backed component/controller
-      instantiate, processing, parameter, and state support.
-- [ ] Keep the Phase 3 isolated scanner and crash-containment boundary.
-
+- [ ] 実現可能性の検証用の代替を、SDKを使ったcomponent/controllerのinstantiate、processing、パラメータ、状態の対応に置き換える。
+- [ ] Phase 3の隔離されたscannerと、crashの封じ込めの境界を維持する。

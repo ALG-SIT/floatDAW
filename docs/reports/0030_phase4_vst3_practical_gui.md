@@ -1,23 +1,23 @@
-# タスク0030 Phase 4 VST3 実用化ハードニング + エディタ GUI(best-effort) 報告
+# タスク0030 Phase 4 VST3 実用化ハードニングとエディタ GUI（ベストエフォート） 報告
 
 日付: 2026-07-09
 
 ## ステータス
 
-- 核1 パラメータ実用化: 達成
-- 核2 preset/state 実用化: 達成
-- 核3 scan/robustness: 達成
-- best-effort 4 エディタ GUI: 部分達成
+- 中核1 パラメータの実用化: 達成
+- 中核2 プリセットと状態の実用化: 達成
+- 中核3 スキャンと堅牢性: 達成
+- ベストエフォートの4つのエディタ GUI: 部分達成
 
 ## 受け入れマトリクス
 
 | 条件 | 結果 | 根拠 |
 |---|---:|---|
-| VST3 パラメータ列挙 + set/get 往復 | 達成 | `SandboxParameterInfo` に id/name/range/default plain を通し、VST3 子プロセスで plain -> normalized 変換。desktop に汎用 effect parameter editor を追加。 |
-| VST3 component state / preset roundtrip(content-addressed) | 達成 | `Vst3Processor::state/set_state` と sandbox `save/load` IPC を維持し、既存 `StateBlobRef`/`float_persist::store_plugin_state` 経路で往復確認。 |
-| scan cache / instantiate 失敗構造化エラー / ブラックリスト提案 | 達成 | VST3 bundle が directory の場合も mtime/hash cache できる `hash_path` に補正。scanner crash は `Vst3ScanError::Crashed`、instantiate は `PluginError::InstantiateFailed { reason }`。 |
-| editor lifecycle API + handle 配線 | 部分達成 | `createView/getSize/onSize/attached/removed/drop(close)` を `float-vst3` -> sandbox IPC に配線。外向き API は raw pointer ではなく opaque `usize` handle。 |
-| workspace/desktop 検証 | 達成 | 下記コマンド PASS。 |
+| VST3 のパラメータ列挙と set / get の往復 | 達成 | `SandboxParameterInfo` に id、name、range、default の plain 値を通す。VST3 子プロセスで plain から normalized への変換を行う。デスクトップに汎用のエフェクトパラメータエディタを追加した。 |
+| VST3 の component state とプリセットの往復（content-addressed） | 達成 | `Vst3Processor::state` / `set_state` と sandbox の `save` / `load` IPC を維持する。既存の `StateBlobRef` / `float_persist::store_plugin_state` の経路で往復を確認した。 |
+| スキャンキャッシュ、instantiate 失敗の構造化エラー、ブラックリスト提案 | 達成 | VST3 のバンドルがディレクトリの場合も mtime / hash によるキャッシュができるよう、`hash_path` を補正した。スキャナのクラッシュは `Vst3ScanError::Crashed`、instantiate の失敗は `PluginError::InstantiateFailed { reason }` で表す。 |
+| エディタのライフサイクル API とハンドルの配線 | 部分達成 | `createView` / `getSize` / `onSize` / `attached` / `removed` / drop（close）を `float-vst3` から sandbox の IPC へ配線した。外向き API は生ポインタではなく、不透明な（opaque）`usize` のハンドルを使う。 |
+| workspace とデスクトップの検証 | 達成 | 下記のコマンドが合格する。 |
 
 ## 変更ファイル
 
@@ -33,17 +33,17 @@
 - `apps/desktop/src/types.ts`
 - `Cargo.lock`
 
-## テスト / 検証結果
+## テストと検証結果
 
-- `cargo fmt --all -- --check`: PASS
-- `TMPDIR=/private/tmp cargo clippy --workspace --all-targets -- -D warnings`: PASS
-- `TMPDIR=/private/tmp cargo test --workspace`: PASS
-- `TMPDIR=/private/tmp cargo build --workspace`: PASS
-- `cd apps/desktop && npm test`: PASS
-- `cd apps/desktop && npx tsc -b`: PASS
-- `cd apps/desktop && npm run build`: PASS
+- `cargo fmt --all -- --check`：合格
+- `TMPDIR=/private/tmp cargo clippy --workspace --all-targets -- -D warnings`：合格
+- `TMPDIR=/private/tmp cargo test --workspace`：合格
+- `TMPDIR=/private/tmp cargo build --workspace`：合格
+- `cd apps/desktop && npm test`：合格
+- `cd apps/desktop && npx tsc -b`：合格
+- `cd apps/desktop && npm run build`：合格
 
-追加/確認した主なテスト:
+追加・確認した主なテスト:
 
 - `float_plugin::tests::vst3_mock_parameter_metadata_set_get_and_range_validation`
 - `float_plugin_sandbox::tests::vst3_parameter_generalization`
@@ -51,26 +51,26 @@
 - `float_plugin_sandbox::tests::vst3_latency_clamp_surfacing`
 - `float_plugin_sandbox::tests::vst3_formal_teardown_does_not_crash`
 - `float_vst3::tests::sdk_backed_again_state_roundtrip_reproduces_output_when_bundle_is_configured`
-- desktop `VST3 parameter editor helpers`
+- デスクトップの `VST3 parameter editor helpers`
 
-## GUI 到達点
+## GUI の到達点
 
 達成:
 
-- `IEditController::createView(ViewType::kEditor)` から `IPlugView` を作成。
-- `getSize`, `onSize`, `attached`, `removed`, drop-time release を Rust API と sandbox IPC へ接続。
-- sandbox 親 API は raw pointer ではなく `usize` native handle を受ける形に整理。
-- desktop 側は VST3 effect parameter editor を追加し、スライダ/数値入力から `set_effect_param` を発行。
+- `IEditController::createView(ViewType::kEditor)` から `IPlugView` を作成する。
+- `getSize`、`onSize`、`attached`、`removed`、drop 時の解放を、Rust API と sandbox の IPC へ接続する。
+- sandbox の親 API は生ポインタではなく、`usize` のネイティブハンドルを受け取る形に整理した。
+- デスクトップ側では VST3 のエフェクトパラメータエディタを追加した。スライダと数値入力から `set_effect_param` を発行する。
 
-未達 / 研究課題:
+未達と研究課題:
 
-- sandbox 子プロセス内で作成したネイティブ editor view を、Tauri webview の中へクロスプロセス合成する実表示までは未達。
-- macOS では NSView の lifetime/thread affinity、Windows では HWND ownership、Linux では X11/Wayland 埋め込みの方針を個別に詰める必要がある。
-- VST3 editor の UI 操作で発生する parameter edit を host project state へ逆流させる完全同期は未実装。現時点は host 側 generic parameter editor が正。
+- sandbox の子プロセス内で作成したネイティブのエディタビューを、Tauri の webview の中へプロセス間で合成して実際に表示するところまでは未達である。
+- macOS では NSView のライフタイムとスレッドの親和性（thread affinity）、Windows では HWND の所有権、Linux では X11 / Wayland への埋め込みの方針を、それぞれ個別に詰める必要がある。
+- VST3 エディタの UI 操作で発生したパラメータ編集を、ホストのプロジェクト状態へ戻す完全な同期は未実装である。現時点では、ホスト側の汎用パラメータエディタを正とする。
 
 ## 引き継ぎ
 
-- 外部 VST3 は引き続き子プロセスのみ。RT callback/graph/ML/tools 意味層は変更していない。
-- `.vst3` が directory bundle の場合も scan cache hash が計算できるようになった。
-- desktop の parameter editor は metadata がある VST3 は instance-qualified metadata、metadata がない既存 params は fallback 表示する。
-- 完全な editor embedding は、まず platform ごとの native child window 方針を ADR 化してから実装するのがよい。
+- 外部の VST3 は引き続き子プロセスだけで動かす。RT のコールバック、グラフ、ML、tools の意味層は変更していない。
+- `.vst3` がディレクトリのバンドルの場合も、スキャンキャッシュのハッシュを計算できるようになった。
+- デスクトップのパラメータエディタは、メタデータがある VST3 にはインスタンス修飾付きのメタデータを使う。メタデータがない既存のパラメータはフォールバックで表示する。
+- エディタの完全な埋め込みは、まずプラットフォームごとのネイティブな子ウィンドウの方針を ADR に定めてから実装するのがよい。

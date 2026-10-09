@@ -1,24 +1,22 @@
-# Float Core CommandBus / Project / History Implementation Report
+# Float Core CommandBus / Project / History 実装レポート
 
-- Date: 2026-06-11
-- Scope: Float DAW Phase 0 pure project state, transactional CommandBus, policy, history, undo/redo
-- Design sources:
+- 日付: 2026-06-11
+- 範囲: Float DAW Phase 0 の純粋なプロジェクト状態、トランザクショナルな CommandBus、ポリシー、履歴、undo/redo
+- 設計の根拠:
   - `docs/float_daw_architecture_v3.md` §0, §3, §4, §11
-  - `docs/float_daw_architecture_v2.md` §3.2
+  - `docs/archive/float_daw_architecture_v2.md` §3.2
   - `docs/float_daw_v3_3_final_patch.md` §1-§3
 
-## ADR 0001 / 0002 Confirmation
+## 前提 ADR（0001 / 0002）の状態
 
-Both prerequisite ADRs already existed before this task:
+前提となる2件の ADR は、いずれも Accepted の状態で存在する。
 
-| ADR | Result |
+| ADR | 状態 |
 |---|---|
-| `docs/adr/0001-tempo-map-continuity-validation.md` | Existing, status Accepted |
-| `docs/adr/0002-quantize-error-sample-sign.md` | Existing, status Accepted |
+| `docs/adr/0001-tempo-map-continuity-validation.md` | Accepted |
+| `docs/adr/0002-quantize-error-sample-sign.md` | Accepted |
 
-No replacement or duplicate ADR was created.
-
-## Module Structure
+## モジュール構成
 
 ```text
 crates/float-core/src/
@@ -35,62 +33,52 @@ crates/float-core/tests/
   command_bus_properties.rs
 ```
 
-`lib.rs` re-exports all five model modules. `#![forbid(unsafe_code)]` and
-`#![deny(missing_docs)]` remain active.
+`lib.rs` は5つのモデルモジュールすべてを再エクスポートする。`#![forbid(unsafe_code)]` と `#![deny(missing_docs)]` は引き続き有効である。
 
-## Public API Summary
+## 公開APIの概要
 
 ### `project`
 
-- IDs: `ProjectId`, `TrackId`, `InstanceId`, `AutomationLaneId`
-- Metadata: `ProjectMeta`, `TimeSignature`
-- Track state: `Track`, `TrackKind`, `TrackMixState`, `Pan`
-- Placeholders: `EffectInstance`, `AutomationLane`
-- Mixer/media: `MixerState`, `MediaAsset`, `MediaStorageMode`
-- Aggregate: `Project`, `ProjectError`
-- Read API: `Project::meta/tracks/mixer/pool/track/clip/validate`
+- ID: `ProjectId`, `TrackId`, `InstanceId`, `AutomationLaneId`
+- メタデータ: `ProjectMeta`, `TimeSignature`
+- トラックの状態: `Track`, `TrackKind`, `TrackMixState`, `Pan`
+- プレースホルダ: `EffectInstance`, `AutomationLane`
+- ミキサーとメディア: `MixerState`, `MediaAsset`, `MediaStorageMode`
+- 集約: `Project`, `ProjectError`
+- 読み取りAPI: `Project::meta/tracks/mixer/pool/track/clip/validate`
 
-All `Project` and `Track` fields are private. Public APIs return immutable references or
-copied scalar values. Mutation helpers are `pub(crate)` and are used only by command
-application.
+`Project` と `Track` のフィールドはすべて非公開である。公開APIは不変の参照か、コピーしたスカラー値を返す。変更を行う補助関数は `pub(crate)` で、コマンドの適用からだけ使う。
 
 ### `command`
 
-- Command metadata: `CommandKind`, `COMMAND_KINDS`, `CommandCapability`,
-  `CommandAvailability`, `PermissionClass`, `command_capability`
-- Command interface: `CommandImpl::{validate, kind, describe}`
-- Transaction unit: `Batch` / `CommandBatch`
-- Available command payload types: `AddTrack`, `DeleteTrack`, `SetTrackParam`,
-  `AddClip`, `MoveClip`, `SplitClip`, `TrimClip`, `SetFade`, `SetClipGain`,
-  `SetClipTimebase`, `DeleteClip`
-- Planned payload types: `SetTempo`, `AddNotes`, `InsertEffect`, `SetEffectParam`,
-  `SetEffectEnabled`, `LoadPluginPreset`, `ReplacePluginChain`,
-  `AddAutomationPoint`, `SetAutomationCurve`, `ClearAutomation`
-- Diff: `StructuredDiff`, `DiffChange`, `DiffTarget`, `DiffOperation`, `DiffValue`,
-  `DiffImpact`, `ClipState`
-- Error: `CommandError`
+- コマンドのメタデータ: `CommandKind`, `COMMAND_KINDS`, `CommandCapability`, `CommandAvailability`, `PermissionClass`, `command_capability`
+- コマンドのインターフェース: `CommandImpl::{validate, kind, describe}`
+- トランザクションの単位: `Batch` / `CommandBatch`
+- 利用可能なコマンドのペイロード型: `AddTrack`, `DeleteTrack`, `SetTrackParam`, `AddClip`, `MoveClip`, `SplitClip`, `TrimClip`, `SetFade`, `SetClipGain`, `SetClipTimebase`, `DeleteClip`
+- 計画済みのペイロード型: `SetTempo`, `AddNotes`, `InsertEffect`, `SetEffectParam`, `SetEffectEnabled`, `LoadPluginPreset`, `ReplacePluginChain`, `AddAutomationPoint`, `SetAutomationCurve`, `ClearAutomation`
+- 差分: `StructuredDiff`, `DiffChange`, `DiffTarget`, `DiffOperation`, `DiffValue`, `DiffImpact`, `ClipState`
+- エラー: `CommandError`
 
-Every concrete command payload and the aggregate `Command` implement `CommandImpl`.
+個々のコマンドのペイロード型と、集約型の `Command` は、すべて `CommandImpl` を実装する。
 
 ### `command_bus`
 
-- Revision/policy: `ProjectRevision`, `PermissionLevel`, `CommandPolicy`
-- Apply context/results: `ApplyMode`, `ApplyContext`, `ApplyBatchResult`,
-  `CommitResult`, `Draft`
-- History navigation result: `HistoryMoveResult`
-- Bus: `CommandBus::{new, with_revision, apply_batch, commit_draft, undo, redo}`
-- Core policy enforcement: `check_permission`
+- リビジョンとポリシー: `ProjectRevision`, `PermissionLevel`, `CommandPolicy`
+- 適用の文脈と結果: `ApplyMode`, `ApplyContext`, `ApplyBatchResult`, `CommitResult`, `Draft`
+- 履歴の移動の結果: `HistoryMoveResult`
+- バス: `CommandBus::{new, with_revision, apply_batch, commit_draft, undo, redo}`
+- コアのポリシー適用: `check_permission`
 
 ### `history`
 
 - `HistoryEntryId`, `Timestamp`, `Actor`
 - `SnapshotRef`, `UndoStrategy`, `HistoryEntry`
 
-`Timestamp` is an externally supplied opaque `i64`; Float Core does not read a clock.
+`Timestamp` は外部から渡される不透明な `i64` である。Float Core は時計を読まない。
 
-## Project State and Structural Sharing
+## プロジェクトの状態と構造共有
 
-The implementation uses hierarchical `Arc` copy-on-write:
+実装は階層的な `Arc` によるコピーオンライト（CoW）を使う。
 
 ```text
 Project
@@ -104,141 +92,121 @@ Project
   Arc<Vec<MediaAsset>>
 ```
 
-`Project::clone` is cheap. Commands call `Arc::make_mut` only along the modified path.
-Editing one clip clones the track vector shallowly and the selected track's clip vector;
-metadata, media pool, mixer, unrelated clip vectors, and history snapshots remain shared.
+`Project::clone` は軽い処理である。コマンドは、変更するパスに沿ってだけ `Arc::make_mut` を呼ぶ。クリップを1つ編集すると、トラックのベクタは浅くコピーされ、選ばれたトラックのクリップのベクタがコピーされる。メタデータ、メディアプール、ミキサー、関係のないクリップのベクタ、履歴のスナップショットは共有されたままになる。
 
-### ADR Candidate: Arc CoW vs Persistent Collections
+### ADR 候補: Arc CoW と永続コレクション
 
-Selected: standard-library `Arc` with ordered `Vec` containers.
+採用: 標準ライブラリの `Arc` と、順序を持つ `Vec` のコンテナ。
 
-Reasons:
+理由:
 
-- no new dependency in the core data model;
-- track and clip order are naturally represented by `Vec`;
-- Phase 0 projects are small, while snapshots and unchanged subtrees remain shared;
-- ownership and mutation boundaries are explicit and easy to audit.
+- コアのデータモデルに新しい依存関係を加えない。
+- トラックとクリップの順序は `Vec` で自然に表せる。
+- Phase 0 のプロジェクトは小さく、スナップショットと変更のない部分木は共有される。
+- 所有権と変更の境界が明示的で、監査しやすい。
 
-Alternatives:
+代替案:
 
-- `im` persistent vectors/maps: better asymptotic path updates for large projects, but adds
-  a dependency and changes ordering/index semantics;
-- one `Arc<ProjectData>`: simpler, but the first edit deep-clones all tracks, clips, mixer,
-  and pool, reducing useful sharing.
+- `im` の永続ベクタ／マップ: 大きなプロジェクトでパスの更新が漸近的に速いが、依存関係が増え、順序とインデックスの意味が変わる。
+- 1つの `Arc<ProjectData>`: 単純だが、最初の編集ですべてのトラック、クリップ、ミキサー、プールを深くコピーするため、共有の利点が減る。
 
-Re-evaluate after real large-project clone/update benchmarks.
+大規模プロジェクトでの実際のクローンと更新のベンチマークを取った後に再評価する。
 
-## Command Availability
+## コマンドの利用可否
 
-| Command | Availability | Permission | Notes |
+| コマンド | 利用可否 | 権限 | 補足 |
 |---|---|---|---|
-| AddTrack | Available | Safe | caller supplies deterministic `TrackId` |
-| DeleteTrack | Available | Destructive | removes contained clips |
-| SetTrackParam | Available | Safe | typed volume/pan/mute/solo |
-| AddClip | Available | Safe | explicit placement/extent/content |
-| MoveClip | Available | Safe | placement plus optional destination track |
-| SplitClip | Available | Safe | relative typed offset plus caller-supplied right ID |
-| TrimClip | Available | Safe | result may be classified destructive by diff |
-| SetFade | Available | Safe | optional typed `Fade` |
-| SetClipGain | Available | Safe | finite `Db` |
-| SetClipTimebase | Available | Safe | diff always carries quantization residual |
-| DeleteClip | Available | Destructive | exact snapshot undo |
-| SetTempo | Planned phase 1 | Safe | see decision below |
-| AddNotes | Planned phase 4 | Safe | MIDI/piano-roll phase |
-| InsertEffect | Planned phase 3 | Safe | type only |
-| SetEffectParam | Planned phase 3 | Safe | type only |
-| SetEffectEnabled | Planned phase 3 | Safe | type only |
-| LoadPluginPreset | Planned phase 3 | Safe | type only |
-| ReplacePluginChain | Planned phase 3 | Destructive | type only |
-| AddAutomationPoint | Planned phase 3 | Safe | type only |
-| SetAutomationCurve | Planned phase 3 | Safe | type only |
-| ClearAutomation | Planned phase 3 | Destructive | type only |
+| AddTrack | 利用可能 | Safe | 呼び出し側が決定的な `TrackId` を渡す |
+| DeleteTrack | 利用可能 | Destructive | 含まれるクリップも削除する |
+| SetTrackParam | 利用可能 | Safe | 型付きの音量、パン、ミュート、ソロ |
+| AddClip | 利用可能 | Safe | 配置、長さ、内容を明示する |
+| MoveClip | 利用可能 | Safe | 配置と、任意で移動先のトラック |
+| SplitClip | 利用可能 | Safe | 相対的な型付きオフセットと、呼び出し側が渡す右側の ID |
+| TrimClip | 利用可能 | Safe | 差分によっては Destructive と分類される場合がある |
+| SetFade | 利用可能 | Safe | 任意の型付き `Fade` |
+| SetClipGain | 利用可能 | Safe | 有限の `Db` |
+| SetClipTimebase | 利用可能 | Safe | 差分には必ず量子化の残差を含める |
+| DeleteClip | 利用可能 | Destructive | スナップショットで正確に undo できる |
+| SetTempo | 計画済み（Phase 1） | Safe | 下の判断を参照 |
+| AddNotes | 計画済み（Phase 4） | Safe | MIDI／ピアノロールの段階 |
+| InsertEffect | 計画済み（Phase 3） | Safe | 型のみ |
+| SetEffectParam | 計画済み（Phase 3） | Safe | 型のみ |
+| SetEffectEnabled | 計画済み（Phase 3） | Safe | 型のみ |
+| LoadPluginPreset | 計画済み（Phase 3） | Safe | 型のみ |
+| ReplacePluginChain | 計画済み（Phase 3） | Destructive | 型のみ |
+| AddAutomationPoint | 計画済み（Phase 3） | Safe | 型のみ |
+| SetAutomationCurve | 計画済み（Phase 3） | Safe | 型のみ |
+| ClearAutomation | 計画済み（Phase 3） | Destructive | 型のみ |
 
-No current command is `ProposeOnly` or `Disabled`; both states are represented and
-queryable for later capability changes.
+現在のコマンドに `ProposeOnly` と `Disabled` の状態のものはない。両方の状態は表現されており、後で利用可否が変わったときに問い合わせられる。
 
-### SetTempo Decision
+### SetTempo の判断
 
-`SetTempo` remains `Planned { phase: 1 }`.
+`SetTempo` は `Planned { phase: 1 }` のままにする。
 
-The existing time/clip property suite already verifies Musical and Absolute behavior
-against different `TempoMap` values. Making tempo mutation Available now would require
-defining segment insertion, downstream persisted sample-anchor recomputation, and
-multi-segment edit semantics, none of which are fixed by this task. A partial constant-BPM
-implementation would create a misleading public contract.
+既存の時間・クリップのプロパティスイートは、異なる `TempoMap` の値に対して Musical と Absolute の動作をすでに検証している。今すぐテンポの変更を利用可能にするには、セグメントの挿入、後続の永続化されたサンプル起点の再計算、複数セグメントの編集の意味を定める必要がある。これらは今回の作業では確定していない。定数 BPM だけの部分的な実装は、誤解を招く公開契約になる。
 
-## v2 §3.2 Differences
+## v2 §3.2 との差分
 
-| v2 command/signature | Phase 0 implementation | Difference/reason |
+| v2 のコマンド／シグネチャ | Phase 0 の実装 | 差分と理由 |
 |---|---|---|
-| Play / Stop / Seek | not defined | transport/runtime operation, outside pure project editing scope |
-| SetTempo `{ bpm, at: Option<BeatTime> }` | typed, Planned phase 1; `at: Option<BeatTick>` | canonical v3 time type; mutation semantics deferred |
-| AddTrack `{ kind, name }` | adds caller-supplied `id` | deterministic pure core; no random ID allocation |
-| DeleteTrack `{ track }` | same target | destructive policy class added |
-| SetTrackParam `{ param, value: f64 }` | `TrackParam::{Volume(Db), Pan(Pan), Mute(bool), Solo(bool)}` | prevents bool/f64 and parameter/value mismatches |
-| no AddClip variant | `AddClip { track, clip, placement, extent, content }` | required for import-result placement |
-| MoveClip `{ to: BeatTime }` | `to: ClipPlacement` | supports Musical and Absolute without a Beat-only API |
-| SplitClip `{ at: BeatTime }` | `at: DurationValue`, plus `right_clip` | relative typed split and deterministic new ID |
-| TrimClip `{ edge, to: BeatTime }` | `new_length: DurationValue` | explicit resulting extent; no Beat-only API |
-| SetFade `{ length: BeatDuration, curve }` | `fade: Option<Fade>` | typed domain and clear operation in one command |
-| no SetClipGain variant | `SetClipGain { clip, gain: Db }` | required Phase 0 subset |
-| no SetClipTimebase variant in v2 | `SetClipTimebase { clip, timebase }` | v3.3 requirement |
-| DeleteClip `{ clip }` | same target | destructive policy class added |
-| AddNotes | typed, Planned phase 4 | MIDI implementation deferred |
-| effect commands | typed, Planned phase 3 | placeholder identifiers/strings only |
-| automation commands | typed, Planned phase 3 | time uses `ClipPlacement`/`DurationValue`; curve body remains placeholder |
-| `Command::Batch` enum variant | standalone `Batch` / `CommandBatch` | avoids recursive command nesting; one explicit transaction boundary |
+| Play / Stop / Seek | 定義しない | トランスポートと実行時の操作で、純粋なプロジェクト編集の範囲外 |
+| SetTempo `{ bpm, at: Option<BeatTime> }` | 型付き、Planned phase 1。`at: Option<BeatTick>` | v3 の正準時間型を使う。変更の意味は後に延期 |
+| AddTrack `{ kind, name }` | 呼び出し側が渡す `id` を追加 | 純粋なコアを決定的にする。ランダムな ID の割り当てをしない |
+| DeleteTrack `{ track }` | 同じ対象 | Destructive の権限分類を追加 |
+| SetTrackParam `{ param, value: f64 }` | `TrackParam::{Volume(Db), Pan(Pan), Mute(bool), Solo(bool)}` | bool と f64、パラメータと値の不一致を防ぐ |
+| AddClip のバリアントなし | `AddClip { track, clip, placement, extent, content }` | 取り込み結果の配置に必要 |
+| MoveClip `{ to: BeatTime }` | `to: ClipPlacement` | Beat だけの API にせず、Musical と Absolute の両方を扱う |
+| SplitClip `{ at: BeatTime }` | `at: DurationValue`、加えて `right_clip` | 相対的な型付きの分割と、決定的な新しい ID |
+| TrimClip `{ edge, to: BeatTime }` | `new_length: DurationValue` | 結果の長さを明示する。Beat だけの API にしない |
+| SetFade `{ length: BeatDuration, curve }` | `fade: Option<Fade>` | 1つのコマンドで型付きの領域と解除の操作を扱う |
+| SetClipGain のバリアントなし | `SetClipGain { clip, gain: Db }` | Phase 0 に必要な部分集合 |
+| v2 に SetClipTimebase のバリアントなし | `SetClipTimebase { clip, timebase }` | v3.3 の要件 |
+| DeleteClip `{ clip }` | 同じ対象 | Destructive の権限分類を追加 |
+| AddNotes | 型付き、Planned phase 4 | MIDI の実装は後に延期 |
+| エフェクトのコマンド | 型付き、Planned phase 3 | 識別子と文字列はプレースホルダのみ |
+| オートメーションのコマンド | 型付き、Planned phase 3 | 時間は `ClipPlacement`/`DurationValue` を使う。カーブの中身はプレースホルダのまま |
+| `Command::Batch` の列挙バリアント | 独立した `Batch` / `CommandBatch` | コマンドの再帰的な入れ子を避け、トランザクションの境界を1つ明示する |
 
-`AddClip` defaults fades to none and gain to unity. Subsequent `SetFade` and
-`SetClipGain` commands remain independently explainable and undoable.
+`AddClip` は、フェードを既定で「なし」、ゲインを既定で「単位」とする。その後の `SetFade` と `SetClipGain` は、それぞれ独立に説明でき、undo できる。
 
-## Transactional Pipeline
+## トランザクションのパイプライン
 
-`CommandBus::apply_batch` has the five v3 §4 stages as separate internal operations:
+`CommandBus::apply_batch` は、v3 §4 の5段階をそれぞれ独立した内部操作として持つ。
 
-1. `validate_all`: availability and command validation against the same base snapshot;
-2. `dry_run_apply`: sequentially re-validates and applies each command to a cloned draft;
-3. `build_structured_diff`: replays command descriptions and verifies the replayed draft
-   equals the dry-run draft;
-4. `check_permission`: checks command classes, confirmation kinds, command count, diff
-   impact, and result-level destructive effects;
-5. `commit_atomically`: replaces project/revision and appends one history entry, or returns
-   a non-committed `Draft`.
+1. `validate_all`: 同じ基準スナップショットに対して、利用可否とコマンドの検証を行う。
+2. `dry_run_apply`: 各コマンドを順に、クローンした下書きに対して再検証し、適用する。
+3. `build_structured_diff`: コマンドの説明を再生し、再生した下書きがドライランの下書きと一致することを確かめる。
+4. `check_permission`: コマンドの分類、確認の種類、コマンド数、差分の影響、結果レベルの Destructive な効果を確かめる。
+5. `commit_atomically`: プロジェクトとリビジョンを置き換え、履歴のエントリを1つ追加する。または、コミットされていない `Draft` を返す。
 
-The second validation in dry-run is intentional: it catches interactions created by prior
-commands while preserving the design's stage-one base-snapshot validation rule.
+ドライランでの2回目の検証は意図的に行う。設計の第1段階の基準スナップショットによる検証規則を保ちながら、先行するコマンドによって生じる相互作用を検出するためである。
 
-Proposal results contain `base_revision`, the original `Batch` (label and commands),
-`StructuredDiff`, and the immutable draft project. `commit_draft` rejects stale revisions
-and re-runs the complete pipeline.
+提案の結果には、`base_revision`、元の `Batch`（ラベルとコマンド）、`StructuredDiff`、不変の下書きプロジェクトを含める。`commit_draft` は古いリビジョンを拒否し、パイプライン全体を再実行する。
 
-### Diff-Based Permission
+### 差分に基づく権限
 
-`check_permission` independently checks:
+`check_permission` は次の項目を独立に確かめる。
 
-- command kind (`DeleteTrack`, `DeleteClip`, and planned destructive kinds);
-- resulting diff (`destructive_effects`, including trimming a clip to zero);
-- command count;
-- affected entity count.
+- コマンドの種類（`DeleteTrack`、`DeleteClip`、および計画済みの Destructive な種類）。
+- 結果の差分（`destructive_effects`。クリップを長さ0にするトリミングを含む）。
+- コマンドの数。
+- 影響を受けるエンティティの数。
 
-Deleting one track containing three clips has command count 1 and diff impact 4. It can
-therefore pass the batch-count limit and fail the result-impact limit.
+クリップを3つ含むトラックを1つ削除すると、コマンド数は1、差分の影響は4になる。そのため、バッチのコマンド数の上限は通るが、結果の影響の上限では失敗しうる。
 
-### ADR Candidate: Diff Budget
+### ADR 候補: 差分の予算
 
-The specified `CommandPolicy` has no separate `max_diff_impact` field. Phase 0 uses
-`max_batch_size` as both:
+仕様の `CommandPolicy` には、`max_diff_impact` という独立したフィールドがない。Phase 0 では `max_batch_size` を次の2つの上限として使う。
 
-- maximum submitted command count;
-- maximum resulting affected-entity count.
+- 送信されたコマンドの最大数。
+- 結果として影響を受けるエンティティの最大数。
 
-This provides the required independent diff gate without silently extending persisted
-policy schema. A later ADR should decide whether to add a separately configurable
-`max_diff_impact`.
+これにより、必要な差分の独立したゲートを、永続化されるポリシーのスキーマを黙って拡張せずに実現する。独立して設定できる `max_diff_impact` を追加するかどうかは、後の ADR で決める。
 
-## History / Undo
+## 履歴と undo
 
-Each direct commit appends:
+直接コミットのたびに、次の `HistoryEntry` を追加する。
 
 ```text
 HistoryEntry {
@@ -252,108 +220,85 @@ HistoryEntry {
 }
 ```
 
-All Phase 0 commits select:
+Phase 0 のコミットはすべて次を選ぶ。
 
 ```text
 UndoStrategy::Snapshot { before, after }
 ```
 
-`undo` and `redo` are methods on `CommandBus`, enforce execute permission, switch exact
-shared snapshots, move the history cursor, and increment `ProjectRevision`. A new commit
-after undo truncates the redo tail.
+`undo` と `redo` は `CommandBus` のメソッドである。実行の権限を確かめ、正確に共有されたスナップショットを切り替え、履歴のカーソルを動かし、`ProjectRevision` を増やす。undo の後に新しくコミットすると、redo の末尾は切り捨てられる。
 
-`InverseCommands` is defined for the v3 hybrid model but is not selected yet. Snapshot-only
-behavior is simpler and exact for deletes, split/trim source-range changes, and batches.
-Inverse selection can be added after command normalization and merge behavior are stable.
+`InverseCommands` は v3 のハイブリッドモデル用に定義するが、まだ選択しない。スナップショットだけの方式は単純で、削除、分割とトリミングによるソース範囲の変更、バッチについて正確である。コマンドの正規化とマージの動作が安定してから、逆コマンドの選択を追加できる。
 
-## Tests
+## テスト
 
-Final `float-core` result:
+`float-core` の最終結果:
 
-| Suite | Passed | Failed |
+| スイート | 成功 | 失敗 |
 |---|---:|---:|
-| unit tests (`time`) | 4 | 0 |
-| CommandBus integration | 11 | 0 |
-| existing time/clip integration | 11 | 0 |
-| total | 26 | 0 |
+| 単体テスト（`time`） | 4 | 0 |
+| CommandBus の integration | 11 | 0 |
+| 既存の時間・クリップの integration | 11 | 0 |
+| 合計 | 26 | 0 |
 
-Property tests:
+プロパティテスト:
 
-- existing time/clip: 8 properties × 256 cases = 2,048 cases;
-- transactional partial-apply: 1 property × 256 cases = 256 cases;
-- total: 9 properties, 2,304 generated cases.
+- 既存の時間・クリップ: 8 プロパティ × 256 ケース = 2,048 ケース。
+- トランザクショナルな部分適用: 1 プロパティ × 256 ケース = 256 ケース。
+- 合計: 9 プロパティ、2,304 件の生成ケース。
 
-The partial-apply property submits two `AddTrack` commands with the same new `TrackId`.
-Both pass stage-one validation against the base snapshot; the second fails during
-sequential dry-run. The assertion compares the entire `CommandBus`, covering project,
-revision, history, history cursor, and next history ID.
+部分適用のプロパティは、同じ新しい `TrackId` を持つ `AddTrack` を2つ送る。両方とも、基準スナップショットに対する第1段階の検証を通る。2つ目は、順次のドライランで失敗する。アサーションは `CommandBus` 全体を比較する。対象は、プロジェクト、リビジョン、履歴、履歴のカーソル、次の履歴 ID である。
 
-Required acceptance coverage:
+求められる受け入れ要件とその確認:
 
-1. no partial apply: property test, complete bus equality;
-2. snapshot undo/redo roundtrip: project equality and revision increments;
-3. destructive rejection/confirmation: `DeleteTrack`;
-4. planned command error: `SetTempo`, including `planned_phase = Some(1)`;
-5. command-count and diff-impact limits: independently tested;
-6. timebase diff residual: exact `quantize_error_samples = -1` case;
-7. User and AI actors: one chronological shared history;
-8. previous time/clip tests: all 11 tests pass.
+1. 部分適用をしないこと: プロパティテスト。バス全体の一致を確かめる。
+2. スナップショットによる undo／redo の往復: プロジェクトの一致と、リビジョンの増加を確かめる。
+3. Destructive の拒否と確認: `DeleteTrack` で確かめる。
+4. 計画済みコマンドのエラー: `SetTempo` で確かめる。`planned_phase = Some(1)` を含む。
+5. コマンド数と差分の影響の上限: 独立してテストする。
+6. 時間基準の差分の残差: 量子化誤差 `quantize_error_samples = -1` の場合を確かめる。
+7. User と AI の actor: 時系列順の共有された1つの履歴。
+8. 既存の時間・クリップのテスト: 11件すべてが成功する。
 
-Additional coverage includes proposal non-mutation, explicit AddClip domains, all
-Available clip edits, all track parameter variants, source-range updates, cross-track
-movement, and `DeleteClip`.
+追加で確かめた内容は次のとおり。提案は変更しないこと、AddClip の値域を明示すること、利用可能なすべてのクリップ編集、トラックパラメータのすべてのバリアント、ソース範囲の更新、トラックをまたぐ移動、`DeleteClip`。
 
-Workspace result:
+ワークスペースの結果:
 
-- 28 passed, 0 failed, 1 ignored in the normal workspace run;
-- the ignored full 10,000-swap basedrop gate was run separately and passed;
-- Clippy: 0 warnings with `-D warnings`;
-- rustdoc: 0 warnings with `RUSTDOCFLAGS=-D warnings`;
-- formatting check: passed.
+- 通常のワークスペースの実行で、28 件成功、0 件失敗、1 件無視。
+- 無視していた10,000回の basedrop の全件ゲートは、別に実行して成功した。
+- Clippy: `-D warnings` で警告0件。
+- rustdoc: `RUSTDOCFLAGS=-D warnings` で警告0件。
+- フォーマットの確認: 成功。
 
-## Design Interpretations / ADR Candidates
+## 設計上の解釈と ADR 候補
 
-1. **Hierarchical Arc CoW**: selected as described above; benchmark against `im` later.
-2. **Caller-supplied IDs**: commands that create entities carry IDs. This keeps Float Core
-   deterministic and avoids randomness/I/O hidden inside command application.
-3. **Base validation plus draft re-validation**: stage one follows v3 literally; stage two
-   catches inter-command conflicts. A batch cannot reference an entity created earlier in
-   the same batch because stage one validates all commands against the base snapshot.
-   Supporting such dependencies would require a design change to staged validation.
-4. **Diff budget**: `max_batch_size` also bounds affected entities until policy schema gains
-   a separate field.
-5. **Snapshot-only selection**: `InverseCommands` is typed but not selected in Phase 0.
-6. **Split/trim semantics**: split points are relative `DurationValue`; trim specifies the
-   resulting length. Audio source ranges are partitioned proportionally to timeline extent.
-   More detailed stretch-mode edit semantics should be fixed before persistence schema
-   stability.
-7. **Opaque timestamp**: Float Core stores caller-provided `i64` and does not prescribe an
-   epoch/unit yet.
-8. **Project/Command serde deferred**: existing leaf time/clip/media values are serializable,
-   but Arc-backed aggregate state and command/history envelopes intentionally await the Save
-   Transaction schema task.
+1. **階層的な Arc CoW**: 上記のとおり採用する。後で `im` と比較するベンチマークを取る。
+2. **呼び出し側が渡す ID**: エンティティを作るコマンドは ID を持つ。これにより Float Core を決定的に保ち、コマンドの適用の中に隠れた乱数や I/O が入ることを防ぐ。
+3. **基準による検証と下書きでの再検証**: 第1段階は v3 の文言どおりに行う。第2段階はコマンド間の衝突を検出する。第1段階はすべてのコマンドを基準スナップショットに対して検証するため、同じバッチの中で先に作ったエンティティを参照することはできない。そのような依存を支えるには、段階的な検証の設計を変える必要がある。
+4. **差分の予算**: `max_batch_size` は、ポリシーのスキーマに独立したフィールドが加わるまで、影響を受けるエンティティの数も制限する。
+5. **スナップショットだけの選択**: `InverseCommands` は型として定義するが、Phase 0 では選択しない。
+6. **分割とトリミングの意味**: 分割点は相対的な `DurationValue` である。トリミングでは結果の長さを指定する。オーディオのソース範囲は、タイムラインの長さに比例して分割する。より詳しいストレッチモードの編集の意味は、永続化のスキーマが安定する前に確定させる。
+7. **不透明なタイムスタンプ**: Float Core は呼び出し側が渡す `i64` を保存する。エポックと単位はまだ定めない。
+8. **プロジェクトとコマンドの serde は後に延期**: 既存の葉の値（時間、クリップ、メディア）はシリアライズできる。一方で、Arc を使う集約の状態と、コマンドと履歴のエンベロープは、保存トランザクションのスキーマのタスクを待つ。
 
-No audio, UI, MCP, file I/O, thread creation, clock access, or unsafe code was added.
+本実装では、オーディオ、UI、MCP、ファイル I/O、スレッドの生成、クロックへのアクセス、unsafe コードを追加していない。
 
-## Unresolved / Next Task Handoff
+## 未解決事項と次のタスクへの引き継ぎ
 
-For Save Transaction Phase 0 minimum:
+保存トランザクション Phase 0 の最小要件として次を行う。
 
-- define stable serde envelopes for `Project`, `Command`, `StructuredDiff`,
-  `ProjectRevision`, and current-state persistence;
-- serialize Arc-backed state by value without exposing mutable fields;
-- persist `schema_version` and validate/migrate on load;
-- include `project_revision` in the manifest/current-state relationship;
-- keep history as audit/undo support, not the sole recovery source;
-- define timestamp unit and ID allocation responsibility at the application boundary;
-- add project save/load roundtrip tests for tracks, mixer, media storage mode, clips, and
-  tempo map;
-- decide whether history snapshots are memory-only or receive persisted snapshot refs;
-- decide the separate diff-impact policy field before policy persistence freezes;
-- define dependent-command batch semantics before Tool API clients rely on
-  AddTrack-then-AddClip in one batch.
+- `Project`、`Command`、`StructuredDiff`、`ProjectRevision`、現在の状態の永続化について、安定した serde のエンベロープを定義する。
+- Arc を使う状態を、可変フィールドを公開せずに値としてシリアライズする。
+- `schema_version` を保存し、読み込み時に検証と移行を行う。
+- マニフェストと現在の状態の関係に `project_revision` を含める。
+- 履歴は監査と undo のための情報とし、唯一の復旧元にしない。
+- タイムスタンプの単位と、ID の割り当ての責任を、アプリケーションの境界で定める。
+- トラック、ミキサー、メディアの保存モード、クリップ、テンポマップについて、プロジェクトの保存と読み込みのラウンドトリップのテストを追加する。
+- 履歴のスナップショットをメモリ上だけに置くか、永続化されたスナップショットの参照を持たせるかを決める。
+- ポリシーの永続化が固まる前に、差分の影響を表す独立したポリシーのフィールドを決める。
+- Tool API のクライアントが、1つのバッチで AddTrack の後に AddClip を実行することに依存する前に、依存するコマンドのバッチの意味を定義する。
 
-## Commands Executed
+## 実行したコマンド
 
 ```text
 cargo check -p float-core
@@ -377,6 +322,3 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo test -p float-engine --test basedrop_adoption_gate --locked -- --ignored
   full 10,000-swap gate: 1 passed, 0 failed
 ```
-
-The workspace directory did not contain `.git`; Git status/diff metadata was therefore
-not available during this task.

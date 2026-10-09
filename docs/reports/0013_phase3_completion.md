@@ -1,164 +1,139 @@
-# 0013 Phase 3 Execution-Layer Completion Report
+# 0013 Phase 3 実行層の完了報告
 
-Date: 2026-06-13
-Scope: Task 0013, Phase 3 execution-layer connection
+日付: 2026-06-13
+対象: タスク0013、Phase 3 実行層の接続
 
-## Executive Status
+## 全体状況
 
-Phase 3 is **not complete**.
+Phase 3 は未完了である。残りの項目は機能が未実装であり、ドキュメントの不足ではない。
 
-This task closes the BuiltIn execution path, automation evaluation, state-load graph
-replacement, and live-path PDC. It also adds a distributable self CLAP and proves that
-`clack-host` can load and process that binary. The remaining external-host extensions,
-isolated VST3 scanner, backend-native timing aggregation, and HTTP revoke UI/client E2E
-are functional gaps, not documentation gaps.
+- 完了: P3-2, P3-3, P3-4, P3-6, P3-8, P3-9, P3-11, P3-13
+- 未完了または部分的: P3-1, P3-5, P3-7, P3-10, P3-12, P3-14, P3-15
 
-Closed in this task: P3-2, P3-3, P3-4, P3-6, P3-8, P3-9, P3-11, P3-13.
+P3-1, P3-7, P3-10, P3-12, P3-14, P3-15 は完了として扱わない。
 
-Still open or partial: P3-1, P3-5, P3-7, P3-10, P3-12, P3-14, P3-15.
+本タスクでは、BuiltIn の実行経路、オートメーションの評価、状態読み込みによるグラフの差し替え、ライブ経路の PDC（プラグイン遅延補償）を実装した。あわせて、配布可能な自前 CLAP を追加し、`clack-host` でそのバイナリを読み込んで処理できることを確認した。
 
-The requested P3-1, P3-7, P3-10, P3-12, P3-14, and P3-15 closure cannot be claimed.
+## 前回の基準
 
-## Baseline Before Task 0013 Edits
-
-The dirty Task 0012 worktree passed:
+前回（タスク0012）の作業ツリー（未コミットの変更を含む）は、次のすべてに合格していた。
 
 - `cargo test --workspace`
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `npm test`
 - `npx tsc --noEmit`
 - `npm run build`
-- Exact playback/golden and callback allocation tests
+- 厳密な再生・ゴールデンテストとコールバックの割り当てテスト
 
-Task 0012 recorded median 1,000 ns / p99 1,333 ns / max 6,709 ns / allocation
-violations 0. A fresh pre-edit run on 2026-06-13 measured median 1,000 ns /
-p99 2,333 ns / max 22,042 ns / allocation violations 0, showing expected
-single-host scheduling jitter. Comparisons below use the required Task 0012 p99.
+前回の記録は、中央値 1,000 ns / p99 1,333 ns / 最大 6,709 ns / 割り当て違反 0 だった。同日に再測定すると、中央値 1,000 ns / p99 2,333 ns / 最大 22,042 ns / 割り当て違反 0 だった。単一ホストのスケジューリングによる揺らぎと見られる。以下の比較では、要件どおり前回の p99（1,333 ns）を用いる。
 
-## Implemented
+## 実装内容
 
-### Shared BuiltIn Execution
+### BuiltIn 実行の共通化
 
-- `CompiledGraph::render_block_impl` now processes per-track BuiltIn EQ/Comp handles.
-- Offline preview and RT playback use the same processor path.
-- `CompiledGraph` owns lock-free `RtPluginProcessor` handles directly.
-- DSP parameters and history are held in atomics; callback processing allocates and locks
-  neither memory nor files.
-- BuiltIn-only preview returns `PreviewFidelity::Full`.
-- Effect and automation commands are `Available` and present in Tool/MCP schemas.
-- Existing plugin-free Exact cases remain bit-exact.
-- Added effect golden coverage proving offline and RT output are bit-exact to each other.
+- `CompiledGraph::render_block_impl` が、トラックごとの BuiltIn EQ / Comp ハンドルを処理する。
+- オフラインのプレビューと RT 再生は、同じ処理経路を使う。
+- `CompiledGraph` は、ロックフリーの `RtPluginProcessor` ハンドルを直接保持する。
+- DSP のパラメータと履歴はアトミックに保持する。コールバックの処理は、メモリもファイルも割り当てず、ロックもしない。
+- BuiltIn のみのプレビューは `PreviewFidelity::Full` を返す。
+- エフェクトとオートメーションのコマンドは `Available` になり、Tool/MCP のスキーマに含まれる。
+- プラグインを使わない Exact のケースは、従来どおりビット単位で一致する。
+- エフェクトのゴールデンテストを追加し、オフラインと RT の出力がビット単位で一致することを確認した。
 
-### Automation
+### オートメーション
 
-- Active lane points are converted through the canonical `TempoMap` at graph compile time.
-- RT performs allocation-free ordered linear interpolation.
-- Active lanes override persisted manual parameter values.
-- BlockEvent writes implement touch, latch, suspend, and resume behavior.
-- Reconnect priority 1 -> 2 -> 3 -> Orphaned remains covered.
+- 有効なレーンの点は、グラフのコンパイル時に正規の `TempoMap` で変換する。
+- RT では、割り当てを伴わない順序付きの線形補間を行う。
+- 有効なレーンは、保存された手動のパラメータ値より優先する。
+- BlockEvent の書き込みは、touch、latch、suspend、resume の動作を実装する。
+- 再接続の優先順位 1 → 2 → 3 → Orphaned は、テストで引き続き確認している。
 
-### State Load and Retirement
+### 状態の読み込みと破棄
 
-- Project-open uses a project-directory-aware `GraphCompiler`.
-- State blobs are read and BLAKE3-verified on the Service side.
-- A replacement processor is built before graph publication.
-- Existing `SharedCell` publication and basedrop retirement reclaim the old graph/processors.
-- `preset_load_graph_swaps_and_undo_restores_state_ref_audio` proves audible preset load,
-  state_ref round-trip, undo audio restoration, two swaps, and three graph retirements.
+- プロジェクトを開くときは、プロジェクトディレクトリを認識する `GraphCompiler` を使う。
+- 状態の blob は Service 側で読み込み、BLAKE3 で検証する。
+- 置き換え先のプロセッサは、グラフを公開する前に構築する。
+- 既存の `SharedCell` による公開と basedrop による回収で、古いグラフとプロセッサを回収する。
+- `preset_load_graph_swaps_and_undo_restores_state_ref_audio` で、プリセット読み込み後に音が変わること、state_ref の往復、undo による音声の復元、2回の差し替え、3回のグラフ回収を確認した。
 
 ### PDC
 
-- Compensation is now `maximum_chain_latency - track_chain_latency`.
-- `test.latency` is a real fixed-delay processor, not metadata-only alignment.
-- `pdc_aligns_tracks_through_a_live_latency_processor_exactly` verifies zero-sample phase
-  error through the live processor chain.
+- 補償量は `maximum_chain_latency - track_chain_latency` とした。
+- `test.latency` はメタデータだけでなく、実際の固定遅延プロセッサになった。
+- `pdc_aligns_tracks_through_a_live_latency_processor_exactly` で、ライブのプロセッサチェーンを通してもトラック間の位相誤差が 0 サンプルであることを確認した。
 
-### External Self CLAP
+### 自前 CLAP
 
-- Added `float-self-clap` as a `clack-plugin` cdylib.
-- Added `float-clap-host-adapter` as the isolated dynamic-loader boundary.
-- `scripts/build-self-clap.sh` produces `dist/FloatDSP.clap`.
-- `scripts/test-self-clap.sh` builds the binary, loads it with `clack-host`, runs the CLAP
-  lifecycle, processes stereo audio, and applies Peak <= 1e-6 / RMS <= 1e-7 tolerance.
+- `float-self-clap`（`clack-plugin` の cdylib）を追加した。
+- `float-clap-host-adapter` を、動的ローダの分離境界として追加した。
+- `scripts/build-self-clap.sh` が `dist/FloatDSP.clap` を生成する。
+- `scripts/test-self-clap.sh` はバイナリをビルドし、`clack-host` で読み込み、CLAP のライフサイクルを実行し、ステレオ音声を処理する。許容誤差は Peak <= 1e-6 / RMS <= 1e-7 とした。
 
-The shipped self CLAP currently exposes the default flat EQ audio path only. CLAP params,
-flush, state, latency extensions, and real CLAP parameter-event input remain open.
+配布する自前 CLAP が公開しているのは、既定のフラットな EQ の音声経路だけである。CLAP のパラメータ、flush、状態、レイテンシ拡張、CLAP パラメータイベント入力は未実装である。
 
-## Verification
+## 検証
 
-Final automated results:
+自動テストの結果:
 
-- `cargo test --workspace`: PASS.
-- `cargo clippy --workspace --all-targets -- -D warnings`: PASS.
-- `npm test`: PASS.
-- `npx tsc --noEmit`: PASS.
-- `npm run build`: PASS, JS 217.30 kB / gzip 68.56 kB.
-- `scripts/test-self-clap.sh`: PASS using an actual dynamically loaded binary.
-- Exact plugin-free playback cases: PASS.
-- BuiltIn effect offline/RT exact comparison: PASS.
-- Live-path PDC exact comparison: PASS.
-- Callback allocation checks, including EQ+Comp: 0 violations.
+- `cargo test --workspace`: 成功。
+- `cargo clippy --workspace --all-targets -- -D warnings`: 成功。
+- `npm test`: 成功。
+- `npx tsc --noEmit`: 成功。
+- `npm run build`: 成功。JS 217.30 kB / gzip 68.56 kB。
+- `scripts/test-self-clap.sh`: 成功。動的に読み込んだ実際のバイナリで確認。
+- プラグインを使わない Exact の再生ケース: 成功。
+- BuiltIn エフェクトのオフライン/RT の厳密比較: 成功。
+- ライブ経路の PDC の厳密比較: 成功。
+- EQ+Comp を含むコールバックの割り当て確認: 違反 0。
 
-## RT Measurement With Processing Connected
+## 処理を接続したときの RT 計測
 
-Configuration: release, 48 kHz, stereo, 128 frames, one audio track, BuiltIn EQ followed
-by BuiltIn compressor, 10,000 blocks.
+構成: release、48 kHz、ステレオ、128 フレーム、オーディオトラック 1 本、BuiltIn EQ の後に BuiltIn コンプレッサ、10,000 ブロック。
 
-- median: 4,500 ns
+- 中央値: 4,500 ns
 - p99: 8,208 ns
-- max: 30,875 ns
-- allocation violations: 0
-- synthetic xrun: 0
+- 最大: 30,875 ns
+- 割り当て違反: 0
+- 合成 xrun: 0
 
-Against Task 0012 p99 1,333 ns, p99 increased by 6,875 ns (+515.8%). This is the
-expected cost of running two stateful DSP processors and atomic DSP state rather than
-bypassing the chain. The p99 remains about 0.31% of the 2.667 ms callback period.
+前回の p99 1,333 ns と比べると、p99 は 6,875 ns 増加した（+515.8%）。チェーンを迂回せず、二つのステートフルな DSP プロセッサとアトミックな DSP 状態を動かすためのコストである。p99 は 2.667 ms のコールバック周期の約 0.31% である。
 
-This is a synthetic NullBackend result. P3-14 remains open because CPAL backend-native
-timestamps are not aggregated into Service p99/max/xrun metrics.
+この数値は NullBackend による合成の結果である。CPAL バックエンドがネイティブに出すタイムスタンプは Service の p99・最大・xrun の指標に集計していないため、P3-14 は未完了である。
 
-## 64-Track Measurement
+## 64 トラックの計測
 
-Configuration: release, 64 audio tracks, one EQ and one compressor per track, 128 frames,
-1,000 blocks.
+構成: release、オーディオトラック 64 本、トラックごとに EQ とコンプレッサ 1 つ、128 フレーム、1,000 ブロック。
 
-- elapsed: 275.165 ms
-- average callback: 275,164 ns
-- allocation violations: 0
-- average callback share of 2.667 ms period: about 10.3%
-- `/usr/bin/time -l` maximum RSS for the complete Cargo test process: 91,258,880 bytes
-  (about 87.0 MiB)
-- reported peak memory footprint: 74,482,240 bytes (about 71.0 MiB)
+- 経過時間: 275.165 ms
+- コールバック平均: 275,164 ns
+- 割り当て違反: 0
+- 2.667 ms の周期に占める平均コールバックの割合: 約 10.3%
+- Cargo テストプロセス全体の `/usr/bin/time -l` による最大 RSS: 91,258,880 バイト（約 87.0 MiB）
+- 報告されたピークメモリフットプリント: 74,482,240 バイト（約 71.0 MiB）
 
-RSS includes the Rust test harness and loaded test binary, so it is not a desktop idle-RAM
-measurement.
+RSS には Rust のテストハーネスと読み込んだテストバイナリが含まれるため、デスクトップのアイドル時メモリ使用量の計測ではない。
 
-## Remaining Functional Gaps
+## 残っている機能の欠落
 
-1. External CLAP host: params/flush, state, latency extensions and external processor
-   integration into `CompiledGraph`.
-2. BlockEvent conversion into a real CLAP input event buffer, including boundary,
-   same-sample ordering, and queue-full behavior.
-3. Self CLAP non-default EQ/Comp processing and extension round-trips.
-4. Isolated VST3 scanner process, IPC protocol, crash fixture, SDK-backed instantiate/state,
-   and final trademark review.
-5. CPAL backend-native callback timestamp to Service p99/max/xrun aggregation.
-6. Desktop HTTP grant listing/revoke UI and real Streamable HTTP client E2E.
-7. Convert BuiltIn instantiate/state-load failures into typed bypass/degraded preview
-   results instead of returning a render error.
-8. Real CoreAudio playback and third-party CLAP hardware/manual verification.
+1. 外部 CLAP ホスト: パラメータ / flush、状態、レイテンシ拡張、外部プロセッサの `CompiledGraph` への統合。
+2. BlockEvent を実際の CLAP 入力イベントバッファへ変換する処理。境界、同一サンプル内の順序、キューが満杯のときの動作を含む。
+3. 自前 CLAP の EQ/Comp 以外の処理、および拡張の往復。
+4. 分離された VST3 スキャナプロセス、IPC プロトコル、クラッシュのフィクスチャ、SDK を使ったインスタンス化と状態、最終的な商標確認。
+5. CPAL のバックエンドネイティブのコールバックタイムスタンプから、Service の p99/最大/xrun への集計。
+6. デスクトップの HTTP 権限の一覧表示と取り消し UI、実際の Streamable HTTP クライアントの E2E。
+7. BuiltIn のインスタンス化・状態読み込みの失敗を、レンダリングエラーとして返さず、型付きのバイパス / 劣化プレビュー結果に変換すること。
+8. 実際の CoreAudio 再生と、サードパーティ CLAP のハードウェア・手動確認。
 
 ## ADR
 
-- Added ADR-0012: isolate CLAP dynamic loading and generated CLAP C ABI entry code in
-  dedicated adapter/distribution crates.
-- ADR-0009, ADR-0010, and ADR-0011 remain unchanged.
+- ADR-0012 を追加: CLAP の動的読み込みと、生成された CLAP C ABI のエントリコードを、専用のアダプタ / 配布クレートに分離する。
+- ADR-0009、ADR-0010、ADR-0011 は変更していない。
 
-## Manual and Hardware Verification Remaining
+## 残っている手動・ハードウェア検証
 
-- CoreAudio playback with audible EQ, compressor, automation, preset swap, and PDC.
-- Third-party CLAP lifecycle, malformed state, latency change, parameter flush, and crash cases.
-- VST3 scanner crash isolation on macOS and Windows.
-- CPAL native timestamp/xrun behavior under real device load.
-- HTTP approval, reconnect, per-token revoke, Origin rejection, and desktop UI.
-- Desktop cold start and idle RAM.
+- CoreAudio 再生: EQ、コンプレッサ、オートメーション、プリセット差し替え、PDC が音として確認できること。
+- サードパーティ CLAP: ライフサイクル、不正な状態、レイテンシ変更、パラメータ flush、クラッシュの各ケース。
+- macOS と Windows での VST3 スキャナのクラッシュ分離。
+- 実デバイス負荷下での CPAL のネイティブタイムスタンプ / xrun の挙動。
+- HTTP の承認、再接続、トークンごとの取り消し、Origin の拒否、デスクトップ UI。
+- デスクトップのコールドスタートとアイドル時メモリ。

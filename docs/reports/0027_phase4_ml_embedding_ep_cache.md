@@ -1,24 +1,24 @@
-# タスク0027 Phase 4 ML embedding / EP fallback / cache 報告
+# タスク0027 Phase 4 ML の埋め込み、EP フォールバック、キャッシュ 報告
 
-ステータス: 達成
+ステータス：達成
 
-核3点:
+達成した3点は次のとおり。
 
-- ort 実行時 EP 検出: 達成。`apps/ml-worker` が ONNX Runtime の runtime probe を行い、macOS では CoreML 候補、全環境で CPU fallback を capability handshake に返す。`selected_execution_provider` も返却する。
-- 埋め込み IPC 往復: 達成。`EmbeddingJob` で PCM もしくは wav/proxy path を受け、テスト用 ONNX モデルで固定 4 次元 `f32` ベクトルを返す。
-- content-addressed cache: 達成。`float-ml` supervisor が `blake3(proxy_hash + model_id + model_version + ep_id)` 相当の順序付き入力で key を作り、同一 key は worker へ再送しない。
+- ort 実行時の EP 検出：達成。`apps/ml-worker` が ONNX Runtime の実行時プローブを行う。macOS では CoreML を候補にし、全環境で CPU へのフォールバックを capability のハンドシェイクに返す。選択された `selected_execution_provider` も返す。
+- 埋め込みの IPC 往復：達成。`EmbeddingJob` は PCM、または wav / proxy のパスを受け取る。テスト用の ONNX モデルで、固定4次元の `f32` ベクトルを返す。
+- 内容アドレス方式のキャッシュ（content-addressed cache）：達成。`float-ml` の supervisor は `blake3(proxy_hash + model_id + model_version + ep_id)` 相当の、順序を定めた入力から key を作る。同じ key は worker へ再送しない。
 
-## 受け入れマトリクス
+## 受け入れ条件の結果
 
-| 条件 | 状態 | 実証 |
-| --- | --- | --- |
-| 1. ort 実行時 EP 検出と capability 反映 | PASS | `runtime_ep_detection_reports_selected_provider` |
-| 2. 埋め込みジョブ IPC 往復、固定次元ベクトル返却 | PASS | `embedding_job_round_trips_over_ipc_with_fixture_model` |
-| 3. 同一 key cache hit で再計算なし | PASS | `embedding_cache_hit_does_not_recompute_same_key` |
-| 4. EP 初期化失敗時 CPU fallback、host 継続 | PASS | `ep_initialization_failure_falls_back_to_cpu` |
-| 5. RT 聖域不変 | PASS | `float-ml` は `float-engine` 非依存のまま。ML 出力は worker/supervisor 内に閉じる |
-| 6. 変更範囲 | PASS | 実装変更は `crates/float-ml` / `apps/ml-worker` / `Cargo.lock`。本報告書のみ成果物として `docs/reports` に追加 |
-| 7. build/test/clippy/fmt | PASS | 下記コマンド結果 |
+| 条件 | 結果 | 実証 |
+|---|---|---|
+| 1. ort 実行時の EP 検出と capability への反映 | 合格 | `runtime_ep_detection_reports_selected_provider` |
+| 2. 埋め込みジョブの IPC 往復で、固定次元のベクトルを返す | 合格 | `embedding_job_round_trips_over_ipc_with_fixture_model` |
+| 3. 同じ key のキャッシュヒットで再計算しない | 合格 | `embedding_cache_hit_does_not_recompute_same_key` |
+| 4. EP の初期化に失敗したら CPU へフォールバックし、host が動き続ける | 合格 | `ep_initialization_failure_falls_back_to_cpu` |
+| 5. RT の不変条件を保つ | 合格 | `float-ml` は `float-engine` に依存しない。ML の出力は worker と supervisor の内側に閉じている |
+| 6. 変更の範囲 | 合格 | 実装の変更は `crates/float-ml` / `apps/ml-worker` / `Cargo.lock`。この報告を `docs/reports` に加えた |
+| 7. build / test / clippy / fmt | 合格 | 下記のコマンド結果 |
 
 ## 変更ファイル
 
@@ -32,33 +32,35 @@
 - `Cargo.lock`
 - `docs/reports/0027_phase4_ml_embedding_ep_cache.md`
 
-## 実装メモ
+## 実装の要点
 
-- `ort = 2.0.0-rc.12` を `apps/ml-worker` のみに導入した。`float-ml` は ORT に依存せず、IPC 型、supervisor、cache のみを持つ。
-- macOS では CoreML session 作成を先に試し、失敗時は CPU session を明示的に構築する。`FLOAT_ML_WORKER_DEBUG_FAIL_ACCEL_EP=1` は fallback テスト用。
-- フィクスチャ ONNX は `[1,8]` の入力を `[1,4]` へ投影する最小モデル。実 CLAP モデル調達・統合は本タスク範囲外。
-- cache は意図的に非決定領域に置く。EP、ORT version、accelerator kernel により bit 一致は製品契約にしない。cache hit は同一 key の再計算を避けるためのもの。
+- `ort = 2.0.0-rc.12` は `apps/ml-worker` だけに入れた。`float-ml` は ORT（ONNX Runtime）に依存せず、IPC の型、supervisor、キャッシュだけを持つ。
+- macOS では、CoreML の session の作成を先に試す。失敗したら CPU の session を明示的に作る。`FLOAT_ML_WORKER_DEBUG_FAIL_ACCEL_EP=1` は、フォールバックのテストに使う。
+- フィクスチャの ONNX は、`[1,8]` の入力を `[1,4]` へ投影する最小のモデルである。実際の CLAP モデルの取得と統合は本タスクの範囲外。
+- キャッシュは、製品としてビット一致を保証するものではない。EP、ORT のバージョン、アクセラレータのカーネルによって出力は変わりうる。キャッシュヒットは、同じ key の再計算を避けるためだけに使う。
 
 ## 検証コマンド
 
-- `CARGO_HOME=/private/tmp/cargo-home RUSTUP_HOME=/Users/maluyuu/.rustup TMPDIR=/private/tmp HOME=/private/tmp/float-home XDG_CACHE_HOME=/private/tmp/float-cache cargo test -p float-ml-worker --tests` PASS
-- `CARGO_HOME=/private/tmp/cargo-home RUSTUP_HOME=/Users/maluyuu/.rustup TMPDIR=/private/tmp HOME=/private/tmp/float-home XDG_CACHE_HOME=/private/tmp/float-cache cargo clippy -p float-ml-worker --all-targets -- -D warnings` PASS
-- `CARGO_HOME=/private/tmp/cargo-home RUSTUP_HOME=/Users/maluyuu/.rustup TMPDIR=/private/tmp HOME=/private/tmp/float-home XDG_CACHE_HOME=/private/tmp/float-cache cargo build --workspace` PASS
-- `CARGO_HOME=/private/tmp/cargo-home RUSTUP_HOME=/Users/maluyuu/.rustup TMPDIR=/private/tmp HOME=/private/tmp/float-home XDG_CACHE_HOME=/private/tmp/float-cache cargo test --workspace` PASS
-- `CARGO_HOME=/private/tmp/cargo-home RUSTUP_HOME=/Users/maluyuu/.rustup TMPDIR=/private/tmp HOME=/private/tmp/float-home XDG_CACHE_HOME=/private/tmp/float-cache cargo clippy --workspace --all-targets -- -D warnings` PASS
-- `CARGO_HOME=/private/tmp/cargo-home RUSTUP_HOME=/Users/maluyuu/.rustup TMPDIR=/private/tmp HOME=/private/tmp/float-home XDG_CACHE_HOME=/private/tmp/float-cache cargo fmt --all --check` PASS
+検証では、Cargo と ORT のキャッシュ、TMPDIR、HOME、XDG_CACHE_HOME を `/private/tmp` 配下に向けた（`CARGO_HOME=/private/tmp/cargo-home`、`TMPDIR=/private/tmp`、`HOME=/private/tmp/float-home`、`XDG_CACHE_HOME=/private/tmp/float-cache`）。以下は、この設定で実行したコマンドと結果である。
 
-## 既知の限界・未達
+- `cargo test -p float-ml-worker --tests`：合格
+- `cargo clippy -p float-ml-worker --all-targets -- -D warnings`：合格
+- `cargo build --workspace`：合格
+- `cargo test --workspace`：合格
+- `cargo clippy --workspace --all-targets -- -D warnings`：合格
+- `cargo fmt --all --check`：合格
 
-- 実 CLAP 音声埋め込みモデルは未統合。モデル path/id/version を差し替え可能にしたところまで。
-- `proxy_hash` は呼び出し側が与える前提。0029 で Tool API / AnalysisKind と接続する際に、proxy 生成側の hash と接続する。
-- CoreML が ORT で available でも、個別モデルが CoreML 非対応なら CPU に fallback する。capability の選択 EP と個別 job の実 EP は分かれ得るため、job response に実 `ep_id` を含めている。
-- ORT の初回バイナリ取得/cache は環境依存。検証では Cargo/ORT cache を `/private/tmp` 側へ逃がした。
+## 既知の限界と未達
 
-## 0029 引き継ぎ
+- 実際の CLAP 音声埋め込みモデルは未統合である。モデルのパス、id、version を差し替えられるところまでを実装した。
+- `proxy_hash` は呼び出し側が与える前提である。0029 で Tool API / AnalysisKind と接続する際に、proxy 生成側の hash と接続する。
+- CoreML が ORT で利用可能でも、個別のモデルが CoreML に対応していなければ CPU へフォールバックする。capability で選んだ EP と、個別のジョブで実際に使われた EP は異なりうる。そのため、ジョブの応答には実際の `ep_id` を含める。
+- ORT の初回のバイナリ取得とキャッシュは、環境に依存する。
 
-- 実 CLAP モデル統合とモデル配布/設定。
-- `AnalysisKind::Embedding` と Tool API への露出。
-- desktop UI からの非同期 embedding job 起動と結果表示。
-- 類似/分散/意図ベクトルなど意味層の product-facing 利用。
-- proxy 生成側の content hash を `EmbeddingInput.proxy_hash` へ接続。
+## 0029 への引き継ぎ
+
+- 実際の CLAP モデルの統合と、モデルの配布・設定。
+- `AnalysisKind::Embedding` と Tool API への公開。
+- desktop UI からの非同期の埋め込みジョブの起動と、結果の表示。
+- 類似・分散・意図のベクトルなど、意味の層（セマンティック層）の製品での利用。
+- proxy 生成側の content hash を `EmbeddingInput.proxy_hash` に接続する。

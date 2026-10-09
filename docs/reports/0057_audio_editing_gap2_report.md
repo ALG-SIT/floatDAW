@@ -2,44 +2,44 @@
 
 ## 結果
 
-ピッチシフト、オーディオクリップのコンソリデート、オーディオクリップループを実装した。Command/undo/diff/persistence/MCP schema、RT graph、CAS、Tauri ACL、desktop UI、波形表示まで接続し、指定された Rust/desktop 検証はすべて成功した。
+ピッチシフト、オーディオクリップのコンソリデート、オーディオクリップのループを実装した。Command、取り消し（undo）、差分（diff）、永続化（persistence）、MCP スキーマ、リアルタイム（RT）グラフ、コンテンツアドレス方式（CAS）、Tauri ACL、デスクトップ UI、波形表示まで接続した。以下の Rust/デスクトップ検証は、この実装時点ですべて成功した。
 
 ## 設計判断
 
 ### ピッチシフト
 
-- `SetClipPitch { clip, semitones }` を追加した。小数 semitone で cents を表現し、Core で有限値かつ `-24.0..=24.0` を検証する。
-- DSP の合成順は `windowed-sinc resample → WSOLA で元ソース長へ復元 → 既存 stretch` とした。したがってピッチ段の出力時間は入力と同じで、最終時間長は stretch のみ、音程は pitch のみに従う。
-- リサンプラは線形補間ではなく、32-tap Hann-windowed sinc を採用した。上下変換時の imaging/aliasing を線形補間より抑えつつ、処理は graph compile 時に限定されるため RT コストを増やさない。
-- pitch/stretch 済み PCM は immutable `Arc<Vec<f32>>` として `CompiledClip` に保持する。RT callback はバッファ参照、fade/gain、加算のみで、解析・allocation・lock・I/O を行わない。
-- 48 kHz、440 Hz、+12 semitones のテストで、長さ 48,000 frames を維持し 880 Hz（許容差 ±3 Hz）を確認した。
+- `SetClipPitch { clip, semitones }` を追加した。小数の semitone で cents を表現し、Core で有限値かつ `-24.0..=24.0` を検証する。
+- DSP の合成順は `windowed-sinc resample → WSOLA で元ソース長へ復元 → 既存 stretch` とした。ピッチ段の出力時間は入力と同じになるため、最終的な時間長は stretch だけで決まり、音程は pitch だけで決まる。
+- リサンプラは線形補間ではなく、32-tap Hann-windowed sinc を採用した。上下変換時の imaging/aliasing を線形補間より抑えられる。処理は graph compile 時に限られるため、RT の処理負荷は増えない。
+- pitch/stretch 済みの PCM は immutable な `Arc<Vec<f32>>` として `CompiledClip` に保持する。RT callback はバッファ参照、fade/gain、加算だけを行い、解析・メモリ確保・lock・I/O は行わない。
+- 48 kHz、440 Hz、+12 semitones のテストで、長さ 48,000 frames を維持し、880 Hz（許容差 ±3 Hz）を確認した。
 
 ### コンソリデート
 
-- Tauri の `consolidate_clips` は同一トラック上の選択オーディオクリップだけを受理し、選択範囲を既存 `GraphCompiler::render_project` / `render_offline_block` 経路で stereo f32 WAV にする。
-- レンダリング用 snapshot は選択クリップだけを持つ unity gain/center pan/無 effect/無 automation の一時トラックで構成する。このため clip の gain/fade/stretch/pitch/reverse/mute/loop は焼き込む一方、track effect/gain/pan/send は焼き込まない。
-- WAV は `MediaImportService` に渡し、既存 BLAKE3 CAS original/proxy 経路で登録する。確定操作は `AddMediaAsset + AddClip + DeleteClip×n` の1 Batchであり、undo 1回で project snapshot を完全復元する。
-- gain/reverse を設定した既知 WAV について、コンソリデート前後の全 stereo sample が `1e-6` 以内で一致し、undo 後に元 clip ID と元波形が完全復元することをテストした。
+- Tauri の `consolidate_clips` は、同一トラック上の選択オーディオクリップだけを受け付ける。選択範囲は既存の `GraphCompiler::render_project` / `render_offline_block` 経路で stereo f32 WAV にレンダリングする。
+- レンダリング用の snapshot は、選択クリップだけを持つ一時トラックで構成する。一時トラックは unity gain、center pan、effect なし、automation なしとする。そのため、クリップの gain/fade/stretch/pitch/reverse/mute/loop は焼き込まれ、トラックの effect/gain/pan/send は焼き込まれない。
+- WAV は `MediaImportService` に渡し、既存の BLAKE3 CAS original/proxy 経路で登録する。確定操作は `AddMediaAsset + AddClip + DeleteClip×n` の1つの Batch である。undo を1回行うと、project snapshot が完全に復元される。
+- gain と reverse を設定した既知の WAV で、コンソリデート前後の全 stereo sample が `1e-6` 以内で一致することを確認した。undo 後に元のクリップ ID と元の波形が完全に復元されることもテストした。
 
 ### クリップループ
 
-- `SetClipLoop { clip, looped }` と永続化フィールドを追加した。旧 project JSON は `#[serde(default)]` により `false` へ移行するため project schema version は 2 のまま維持した。
-- `CompiledClip` は timeline extent を先に検査し、loop 有効時だけ precompiled/native source の frame index を source pass 長で modulo する。reverse は各 source pass 内で適用する。
-- ループ有効時の右端 `TrimClip` は source range を変更せず extent だけを変更し、source pass より長く伸ばせる。左端 trim と非 loop trim は既存の非破壊 source-range 規則を維持する。
-- desktop 波形は source pass 幅ごとに peak 波形を繰り返し、各境界へ半透明の縦線を描画する。
-- pitch/stretch 済み source を含む modulo 再生と RT allocation 0 をテストした。
+- `SetClipLoop { clip, looped }` と永続化フィールドを追加した。旧 project JSON は `#[serde(default)]` により `false` として読み込むため、project schema version は 2 のまま維持した。
+- `CompiledClip` は timeline extent を先に検査する。ループが有効なときだけ、precompiled/native source の frame index を source pass 長で modulo する。reverse は各 source pass の内部で適用する。
+- ループ有効時の右端 `TrimClip` は source range を変えず、extent だけを変える。そのため source pass より長く伸ばせる。左端 trim と非ループ時の trim は、既存の非破壊な source-range 規則を維持する。
+- デスクトップの波形は、source pass の幅ごとに peak 波形を繰り返し、各境界に半透明の縦線を描画する。
+- pitch/stretch 済みの source を含む modulo 再生と、RT のメモリ確保回数 0 をテストした。
 
-## Command / schema / 互換性
+## Command / スキーマ / 互換性
 
-- `CommandKind`、`COMMAND_KINDS`、serde envelope、published JSON schema、validate/apply/diff/history を `SetClipPitch` / `SetClipLoop` まで貫通した。
-- MCP `COMMAND_SCHEMA_VERSION` を 5 から 6 へ更新した。
-- audio content の `pitch_semitones` と `looped` は serde default を持つため、旧 schema v2 project をそのまま読み込める。旧 JSON の default 復元テストを追加した。
-- Tauri `consolidate_clips` は handler、`EXPECTED_COMMANDS`、permissions TOML、`capabilities/main.json` を同期した。
+- `CommandKind`、`COMMAND_KINDS`、serde envelope、公開 JSON スキーマ、validate/apply/diff/history を `SetClipPitch` と `SetClipLoop` まで通した。
+- MCP の `COMMAND_SCHEMA_VERSION` を 5 から 6 に更新した。
+- audio content の `pitch_semitones` と `looped` は serde default を持つ。そのため、旧 schema v2 の project をそのまま読み込める。旧 JSON の default 復元テストを追加した。
+- Tauri の `consolidate_clips` は、handler、`EXPECTED_COMMANDS`、permissions TOML、`capabilities/main.json` を同期した。
 
 ## UI
 
-- Clip inspector に semitone 数値入力（-24..24、0.01 step）、Apply pitch、Loop source toggle を追加した。
-- timeline context menu に Consolidate を追加し、同一トラックの audio 選択時だけ有効化した。
+- Clip inspector に、semitone の数値入力（-24〜24、刻み 0.01）、Apply pitch ボタン、Loop source トグルを追加した。
+- timeline の context menu に Consolidate を追加した。同一トラックのオーディオを選択しているときだけ有効になる。
 - 英語、日本語、ドイツ語、韓国語の表示文言を追加した。
 
 ## 主な変更ファイル
@@ -47,26 +47,28 @@
 - Core/DSP: `crates/float-core/src/clip.rs`, `crates/float-core/src/command.rs`, `crates/float-dsp/src/lib.rs`
 - Engine/media: `crates/float-engine/src/graph.rs`, `crates/float-engine/src/service.rs`, `crates/float-media/src/lib.rs`
 - MCP: `crates/float-tools/src/schema.rs`, `crates/float-tools/tests/tool_api.rs`
-- Desktop backend: `apps/desktop/src-tauri/src/facade.rs`, `commands.rs`, `lib.rs`, ACL/capability files
-- Desktop frontend: `apps/desktop/src/App.tsx`, `Timeline.tsx`, `WebGL2Renderer.ts`, `types.ts`, locale files
-- Tests: `crates/float-core/tests/audio_editing_gap2.rs`, `crates/float-engine/tests/playback_phase0.rs`, `apps/desktop/src-tauri/tests/facade_flow.rs`
+- デスクトップ backend: `apps/desktop/src-tauri/src/facade.rs`, `commands.rs`, `lib.rs`, ACL/capability ファイル
+- デスクトップ frontend: `apps/desktop/src/App.tsx`, `Timeline.tsx`, `WebGL2Renderer.ts`, `types.ts`, locale ファイル
+- テスト: `crates/float-core/tests/audio_editing_gap2.rs`, `crates/float-engine/tests/playback_phase0.rs`, `apps/desktop/src-tauri/tests/facade_flow.rs`
 
 ## 検証結果
 
-- `cargo build`: PASS
-- `cargo clippy --workspace -- -D warnings`: PASS
-- `cargo fmt --check`: PASS
-- `cargo test`: PASS（既存の明示的 ignored adoption/release gate を除く）
-- `apps/desktop: npx tsc -b`: PASS
-- `apps/desktop: npm run build`: PASS（Vite、39 modules）
-- `apps/desktop: npx vitest run`: PASS（13 files、49 tests）
-- `apps/desktop/src-tauri/tests/capability_lint.rs`: PASS
-- RT feature test: allocation violation 0
+実装時点（0057）の結果である。
 
-実行 sandbox が local Unix socket / loopback bind を禁止する場合に限り、既存 bridge/HTTP E2E は `PermissionDenied` を明示して早期終了するよう portability guard を追加した。bind が可能な環境では従来どおり本体 assertions をすべて実行する。
+- `cargo build`: 成功
+- `cargo clippy --workspace -- -D warnings`: 成功
+- `cargo fmt --check`: 成功
+- `cargo test`: 成功（既存の明示的な ignored の adoption/release gate を除く）
+- `apps/desktop: npx tsc -b`: 成功
+- `apps/desktop: npm run build`: 成功（Vite、39 modules）
+- `apps/desktop: npx vitest run`: 成功（13 files、49 tests）
+- `apps/desktop/src-tauri/tests/capability_lint.rs`: 成功
+- RT feature テスト: メモリ確保違反 0
+
+実行環境が local Unix socket と loopback bind を禁止する場合に限り、既存の bridge/HTTP E2E は `PermissionDenied` を明示して早期終了する。bind が可能な環境では、従来どおり本体のアサーションをすべて実行する。
 
 ## 残課題
 
-- MIDI コンソリデートは要件どおり対象外であり、将来課題とする。
-- MIDI clip loop も今回は公開せず、audio clip loop を必須範囲として実装した。MIDI note event の反復生成と note-off 境界規則は別途設計が必要である。
-- オフライン事前計算は編集 commit 時の graph compile に同期している。非常に長い素材向けの進捗表示・cancel・background precompile は将来の UX 改善候補である。
+- MIDI のコンソリデートは対象外であり、将来課題とする。
+- MIDI クリップのループも今回は公開していない。オーディオクリップのループを必須範囲として実装した。MIDI ノードイベントの反復生成と note-off の境界規則は、別途設計が必要である。
+- オフラインの事前計算は、編集 commit 時の graph compile と同期している。非常に長い素材に対する進捗表示、キャンセル、バックグラウンドでの事前計算は、将来の UX 改善候補である。

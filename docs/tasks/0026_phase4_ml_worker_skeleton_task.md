@@ -12,7 +12,7 @@ Phase 4 の意味層(埋め込み)を将来載せるための**土台=ml-worker 
 
 1. ml-worker を**独立した子プロセス**として起動・管理する host 側スーパーバイザ(遅延起動 / heartbeat 死活監視 / graceful shutdown / クラッシュ検出と再起動ポリシー)。
 2. host ↔ ml-worker の**非RT IPC**(長さ prefix 付き JSON 等、stdio またはローカルソケット)。往復する stub 解析ジョブ(capability handshake + no-op/echo ジョブ)で transport とライフサイクルを実証する。
-3. **RT 聖域の不変**: float-engine の RT callback 経路は一切変更しない。ml-worker はRT スレッドから決して呼ばれず、その出力は RT 経路・レンダ結果に混入しない。子プロセスの遅延・クラッシュが host の RT に波及しないことをテストで示す。
+3. **RTの制約の維持**: float-engine の RT callback 経路は一切変更しない。ml-worker はRT スレッドから決して呼ばれず、その出力は RT 経路・レンダ結果に混入しない。子プロセスの遅延・クラッシュが host の RT に波及しないことをテストで示す。
 
 3つの要件はすべて受け入れ条件とする。いずれかが未達なら、その状態を結果に明記する。
 
@@ -72,7 +72,7 @@ worker は起動時に自身の能力を確定し handshake で返す。**本タ
 3. no-op/echo ジョブが IPC を往復する。
 4. graceful shutdown(SIGTERM→timeout→kill)が動く。
 5. worker クラッシュを注入しても host が panic せず、再起動ポリシー(バックオフ/上限/恒久失敗時「不在」縮退)で縮退する。
-6. RT 聖域不変: float-engine の既存 allocation-gated テストが違反0のまま(テスト名を列挙)。ml-worker は RT スレッドから呼ばれない(構造的に担保)。
+6. RTの制約を維持: float-engine の既存 allocation-gated テストが違反0のまま(テスト名を列挙)。ml-worker は RT スレッドから呼ばれない(構造的に担保)。
 7. ml-worker 出力が golden/bit-exact/レンダ経路に混入しない(境界を明記)。
 8. `cargo build --workspace` / `cargo test --workspace` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all --check` が PASS。
 9. 対象外(§0)に手を出していない(AnalysisKind::Embedding 追加なし / Tool API・COMMAND_SCHEMA_VERSION 不変 / 埋め込み推論・キャッシュ・EP 実行連鎖なし)。

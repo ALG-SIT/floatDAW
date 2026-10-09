@@ -7,7 +7,7 @@
 
 ---
 
-この文書は設計時点の基本構想を記録する。現在の保存形式とAgent権限は[ADR-0107](adr/0107-single-file-project-container.md)、[ADR-0108](adr/0108-single-file-project-on-every-os.md)、[ADR-0109](adr/0109-shared-production-skills-api.md)を優先する。過去の`.floatproj`はフォルダ形式だったが、現在は単一ファイル形式である。また、当初の外部MCP接続に関する`ProposeOnly`の記述は接続方式ごとの旧設計であり、現在の権限は認証principalに付与されたgrantで決まる。各Phaseの記述は当時の計画を示し、現行実装の状態を示すものではない。
+Phase別要件の基準日: 2026-06-11。現行の保存形式は[ADR-0107](adr/0107-single-file-project-container.md)と[ADR-0108](adr/0108-single-file-project-on-every-os.md)、Agent権限は[ADR-0109](adr/0109-shared-production-skills-api.md)に従う。
 
 ## 0. 編集モデルと設計境界
 

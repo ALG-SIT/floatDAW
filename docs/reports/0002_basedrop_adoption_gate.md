@@ -1,41 +1,40 @@
-# basedrop Adoption Gate PoC Report
+# basedrop 採用ゲート PoC レポート
 
-- Date: 2026-06-11
-- Scope: Float DAW Phase 0 RT memory adoption gate
-- Result: **合格**
-- Platform: Apple Silicon (`arm64`), macOS 27.0 build 26A5353q
-- Stable toolchain: Rust/Cargo 1.90.0
-- Miri toolchain: Rust 1.98.0-nightly (2026-06-10), Miri 0.1.0
+- 日付: 2026-06-11
+- 範囲: Float DAW Phase 0 の RT メモリ採用ゲート
+- 結果: 合格
+- プラットフォーム: Apple Silicon（`arm64`）、macOS 27.0 build 26A5353q
+- 安定版ツールチェーン: Rust/Cargo 1.90.0
+- Miri 用ツールチェーン: Rust 1.98.0-nightly（2026-06-10）、Miri 0.1.0
 
-## Gate Result
+## ゲートの結果
 
-| Criterion | Result | Evidence |
+| 基準 | 結果 | 根拠 |
 | --- | --- | --- |
-| 1. Graph swap stress 10,000回 | 合格 | RT処理継続中に全10,000 generationを観測。10,001 processorを生成し、Collector後に10,001 Dropを確認。crash、leak、順序assert違反なし |
-| 2. RT loop alloc/deallocゼロ | 合格 | `assert_no_alloc`のthread-local guardで`SharedCell::get`、graph処理、`Shared` drop、計測記録を包含。debug/releaseとも違反0 |
-| 3. Miri検査 | 合格 | `SharedCell`/`Shared`と2スレッドswapを含む32回縮小テストが完走。Miri errorなし |
-| 4. 用途限定 | 合格 | `SharedCell`はcurrent graphの「RT read / Service replace」1箇所のみ。FIFO転送はPoCに存在せず、`rtrb`も不要なため追加していない |
+| 1. グラフ差し替えの負荷試験 10,000回 | 合格 | RT 処理の継続中に全10,000世代を観測した。10,001 個の processor を生成し、Collector の後に10,001 件の Drop を確認した。クラッシュ、リーク、順序の assert 違反はない |
+| 2. RT ループのメモリ確保・解放がゼロ | 合格 | `assert_no_alloc` の thread-local guard で、`SharedCell::get`、グラフ処理、`Shared` の drop、計測記録を囲んだ。debug と release の両方で違反は0件 |
+| 3. Miri による検査 | 合格 | `SharedCell`/`Shared` と2スレッドの差し替えを含む、32回に縮小したテストが完走した。Miri のエラーはない |
+| 4. 用途の限定 | 合格 | `SharedCell` は現在のグラフの「RT 読み取り／Service 差し替え」の1箇所だけで使う。PoC に FIFO 転送は存在せず、`rtrb` も不要なため追加していない |
 
-採用ゲートは合格と判定する。現時点でepoch fallbackへ移行する根拠はない。
+採用ゲートは合格と判定する。現時点で epoch 方式へ移行する根拠はない。
 
-## PoC Structure
+## PoC の構成
 
-PoCは製品APIに含めず、`crates/float-engine/tests/`のintegration testとして実装した。
+PoC は製品 API に含めず、`crates/float-engine/tests/` の integration test として実装した。
 
-- 固定128 sampleのスタックバッファを処理する専用擬似RTスレッド
-- `Vec<CompiledNode>`内のPlugin nodeが`Shared<RtPluginProcessor>`を直接保持
-- Serviceスレッドだけがgraph/processorを構築し`SharedCell::replace`を実行
-- 各generationをRTが処理してlocal `Shared`をdropした後にServiceがretireを開始
-- `RetirePlan`が旧graph、旧processor参照、controlを追跡
-- Collectorによるgraph/processor Drop marker確認後だけcontrolをdeactivate/drop
-- Graph/processor/controlのDrop threadがService threadであることもassert
+- 固定128サンプルのスタックバッファを処理する、専用の擬似 RT スレッド。
+- `Vec<CompiledNode>` 内の Plugin ノードが `Shared<RtPluginProcessor>` を直接保持する。
+- グラフと processor を構築し、`SharedCell::replace` を実行するのは Service スレッドだけである。
+- 各世代を RT 側が処理し、ローカルの `Shared` を drop した後に、Service 側が retire を開始する。
+- `RetirePlan` が旧グラフ、旧 processor の参照、control を追跡する。
+- Collector が graph と processor の Drop マーカーを確認した後にだけ、control を deactivate して drop する。
+- graph、processor、control の Drop を行うスレッドが Service スレッドであることも assert する。
 
-通常CIは256 swapを実行する。10,000回版はignored testとして明示実行し、Miri
-jobは32 swapだけを実行する。
+通常の CI は256回の差し替えを実行する。10,000回版は ignored テストとして明示的に実行する。Miri のジョブは32回の差し替えだけを実行する。
 
-## Measurements
+## 計測
 
-### Full gate, release
+### 全件ゲート、release
 
 ```text
 swaps:                         10,000
@@ -47,7 +46,7 @@ Collector delay (time):       median 8 us / p99 30 us / max 54 us
 allocation violations:        0
 ```
 
-### Full gate, debug
+### 全件ゲート、debug
 
 ```text
 swaps:                         10,000
@@ -59,31 +58,27 @@ Collector delay (time):       median 46 us / p99 116 us / max 154 us
 allocation violations:        0
 ```
 
-RT duration measures one loop in which a new graph generation was observed. It includes
-`SharedCell::get`, 128-sample dummy graph traversal, and RT-side `Shared` release.
-Collector is intentionally invoked every 16 swaps, so measured delay is bounded by 15 swaps
-in this PoC. Values are reference measurements from an unpinned test thread, not an audio
-deadline guarantee.
+RT の所要時間は、新しいグラフ世代を観測した1ループを計測したものである。`SharedCell::get`、128サンプルのダミーグラフの走査、RT 側の `Shared` の解放を含む。Collector は16回の差し替えごとに呼び出すため、この PoC では遅延は最大15回の差し替え分に収まる。値は CPU に固定していない試験スレッドでの参考計測であり、オーディオの締切を保証するものではない。
 
-## Miri Result
+## Miri の結果
 
-Command:
+実行コマンド:
 
 ```text
 cargo +nightly miri test -p float-engine --test basedrop_adoption_gate \
   shared_cell_miri_smoke -- --exact --nocapture
 ```
 
-Tested range:
+検査した範囲:
 
-- 32 Service-side graph replacements
-- Concurrent RT-side `SharedCell::get`
-- RT-side `Shared` clone/drop
-- Collector reclamation
-- Graph/processor/control retire ordering
-- Collector `try_cleanup`
+- Service 側のグラフ差し替え32回
+- RT 側の同時実行による `SharedCell::get`
+- RT 側の `Shared` の clone と drop
+- Collector による回収
+- graph、processor、control の retire の順序
+- Collector の `try_cleanup`
 
-Relevant original output:
+関連する出力:
 
 ```text
 running 1 test
@@ -91,29 +86,24 @@ test shared_cell_miri_smoke ... ok
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out
 ```
 
-No Miri diagnostic or error text was emitted. The run took approximately 11.45 seconds.
-The allocation hook is disabled under `cfg(miri)` because criterion 2 is independently
-tested with the real global allocator; Miri still executes all basedrop concurrency and
-retire paths.
+Miri の診断やエラーのテキストは出力されなかった。実行時間は約11.45秒。メモリ確保のフックは `cfg(miri)` の下で無効化している。基準2は、実際のグローバルアロケータを使って別に検証しているためである。Miri は basedrop の並行処理と retire の経路をすべて実行する。
 
-## Unsafe Inventory
+## unsafe の棚卸し
 
-First-party PoC code contains **no `unsafe` block or `unsafe impl`**.
-`float-engine/src/lib.rs` continues to use `#![forbid(unsafe_code)]`.
+PoC 自身のコードには、`unsafe` のブロックも `unsafe impl` もない。`float-engine/src/lib.rs` は引き続き `#![forbid(unsafe_code)]` を指定する。
 
-Unsafe used transitively by the two gate dependencies:
+2つのゲート用依存クレートが間接的に使う unsafe:
 
-| Location | Reason |
+| 場所 | 理由 |
 | --- | --- |
-| `basedrop` 0.1.3 internals | Raw collector nodes, atomic pointer publication, deferred `Box::from_raw`, and `Send`/`Sync` implementations for its handles and shared pointers |
-| `assert_no_alloc` 1.1.2 internals | Implements `GlobalAlloc` and delegates raw allocation/deallocation to `System` |
+| `basedrop` 0.1.3 の内部 | 生のコレクタのノード、アトミックなポインタの公開、遅延した `Box::from_raw`、ハンドルと共有ポインタに対する `Send`/`Sync` の実装 |
+| `assert_no_alloc` 1.1.2 の内部 | `GlobalAlloc` を実装し、生のメモリ確保と解放を `System` に委譲する |
 
-The PoC only registers `assert_no_alloc::AllocDisabler` as the integration-test global
-allocator; it does not implement a custom allocator locally.
+PoC は `assert_no_alloc::AllocDisabler` を integration test のグローバルアロケータとして登録するだけで、独自のアロケータは実装していない。
 
-## Dependencies
+## 依存関係
 
-Added to `crates/float-engine` as dev-dependencies only:
+`crates/float-engine` の dev-dependencies にのみ追加した。
 
 ```toml
 basedrop = "=0.1.3"
@@ -124,27 +114,23 @@ assert_no_alloc = {
 }
 ```
 
-`Cargo.lock` records `basedrop` 0.1.3 and `assert_no_alloc` 1.1.2. No runtime/product
-dependency was added to `float-engine`, and `float-core` was not modified.
+`Cargo.lock` には `basedrop` 0.1.3 と `assert_no_alloc` 1.1.2 が記録されている。`float-engine` に実行時（製品）の依存関係は追加しておらず、`float-core` も変更していない。
 
-## Fallback Recommendation
+## フォールバックの推奨
 
-Recommendation: **移行しない。設計を待機状態で保持する。**
+推奨: 移行しない。epoch 方式の設計は待機状態で保持する。
 
-`docs/rt-memory-fallback.md` contains the required `RetiredGraphQueue + epoch`
-alternative. Migration is estimated at 2-4 engineering days for the PoC plus 2-3 days
-for safety validation, with higher long-term risk because Float DAW would own raw pointer
-and epoch correctness.
+`docs/rt-memory-fallback.md` には、必要な `RetiredGraphQueue + epoch` の代替案が書かれている。移行には、PoC の作成に2〜4エンジニアリング日、安全性の検証に2〜3日を見込む。Float DAW が生ポインタと epoch の正しさを自ら保持することになるため、長期的なリスクは高くなる。
 
-Re-evaluate basedrop if:
+次の場合に basedrop を再評価する。
 
-- stress、allocation、Miri、sanitizer、または対象platformテストが失敗する
-- Rust更新でbasedropのmemory orderingまたはpointer modelに問題が出る
-- 未解決のsoundness/portability issueがある状態で依存保守が止まる
-- 複数RT reader、overlapping callback、callback外へgraph参照を持ち出す要件が出る
-- Collector queue growthまたはreclaim latencyが実運用で無制限になる
+- 負荷、メモリ確保、Miri、sanitizer、または対象プラットフォームのテストが失敗する。
+- Rust の更新により、basedrop のメモリオーダリングやポインタのモデルに問題が出る。
+- 未解決の soundness や移植性の問題があり、かつ依存クレートの保守が止まる。
+- 複数の RT 読み取り側、重なり合うコールバック、コールバックの外へのグラフ参照の受け渡しが必要になる。
+- Collector のキューの増加や、回収までの遅延が実運用で無制限に伸びる。
 
-## Commands and Output Summary
+## 実行したコマンドと出力の要約
 
 ```text
 cargo test -p float-engine --test basedrop_adoption_gate \
@@ -170,5 +156,4 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
   completed with 0 warnings
 ```
 
-The GitHub Actions workflow runs stable format/Clippy/workspace tests and a separate
-nightly Miri job for `shared_cell_miri_smoke`.
+GitHub Actions のワークフローは、安定版でフォーマット、Clippy、ワークスペースのテストを実行する。加えて、`shared_cell_miri_smoke` を対象に、nightly の Miri ジョブを別に実行する。

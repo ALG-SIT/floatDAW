@@ -1,41 +1,39 @@
-# 0047 リアルタイム・パラメータプレビュー／commit ポップ解消レポート
-
-実施日: 2026-07-10
+# リアルタイム・パラメータプレビューと commit のポップ解消レポート
 
 ## 結果
 
-Track volume / pan のドラッグ値を、CommandBus・diff・history・draft・revision・graph publish を経由せず active compiled graph の target atomic へ送る `preview_track_param` 経路を追加した。UI は 25 ms（最大 40 Hz）の leading + trailing throttle を使い、commit 前 preview flush、commit 完了後 cancel の順序を保証する。pointercancel / Escape では pending preview を cancel してから committed 値を送り戻す。
+track の volume と pan のドラッグ値を、CommandBus、diff、history、draft、revision、graph publish を経由せず、アクティブな compiled graph の target atomic へ直接送る `preview_track_param` の経路を追加した。UI は 25 ms（最大 40 Hz）の leading と trailing の throttle を使う。commit の前には preview を flush し、commit の完了後に cancel する順序を保証する。pointercancel と Escape では、保留中の preview を cancel してから、committed の値を送り戻す。
 
-callback 出力の隣接サンプル差を測る回帰テストを先に追加し、旧 5 ms 経路がクリック閾値を超える機序を再現した。修正後は大デルタ commit と preview 連打後 commit の双方で不連続・xrun・graph swap が 0 になった。
+callback の出力で隣接するサンプルの差を測る回帰テストを先に追加し、旧 5 ms の経路がクリックの閾値を超える仕組みを再現した。修正後は、大きな差の commit と、preview を連打した後の commit の両方で、不連続、xrun、graph swap がいずれも 0 になった。
 
-## Part 2: 計測とポップの機序
+## 第 2 部: 計測とポップの仕組み
 
-計測条件は 48 kHz、64 frames/callback、定常値 0.25 の mono source（stereo 出力）、クリック閾値 `abs(sample[n] - sample[n-1]) > 0.00075` とした。チャンネルごとに callback 境界をまたいで検出している。
+計測の条件は、48 kHz、64 frames/callback、定常値 0.25 の mono source（stereo 出力）、クリックの閾値 `abs(sample[n] - sample[n-1]) > 0.00075` とした。チャンネルごとに、callback の境界をまたいで検出している。
 
 ### 修正前
 
-旧 5 ms（240 samples）を再現する mechanistic regression の保守的な実振幅線形値:
+旧 5 ms（240 samples）を再現する、回帰テストの保守的な実振幅の線形値:
 
 ```text
 param_callback_baseline ramp_ms=5 threshold=0.0007500
 per_sample_delta=0.0010312 discontinuities=240
 ```
 
-計測ハーネス作成中、長さだけを暫定 15 ms にした従来の dB 線形補間でも次を実測した。
+計測ハーネスを作る途中で、長さだけを暫定的に 15 ms にした、従来の dB の線形補間でも次のように測定された。
 
 ```text
 threshold=0.0005000 discontinuities=1084 max_delta=0.0015939
 ```
 
-原因は commit が current を直接書くことではない。0046 の経路は target atomic を更新しておりランプ自体も動作していたが、`current_gain_db -> target_gain_db` を線形補間していた。dB の線形変化は実振幅では指数変化になるため、大デルタ時は終盤の隣接差が大きい。pan -1→+1 も 5 ms では片チャンネルの変化量が大きすぎた。
+原因は、commit が current を直接書くことではない。0046 の経路は target atomic を更新しており、ramp も動作していた。問題は、`current_gain_db -> target_gain_db` を線形に補間していたことである。dB の値を線形に変えると、実振幅では指数的な変化になる。そのため、差が大きいときは終盤の隣接サンプルの差が大きくなる。pan を -1 から +1 に変えるときも、5 ms では片方のチャンネルの変化量が大きすぎた。
 
 ### 修正
 
-- gain target/current の atomic 境界は維持し、RT 内の補間だけを実振幅の per-sample linear ramp に変更した。
-- ramp を 15 ms（48 kHz で 720 samples）へ変更した。実振幅の最大差を閾値以下にしつつ、25 ms の UI preview 周期より短く、操作追従を鈍らせない値である。
-- pan も同じ 15 ms target ramp を継続する。
-- RT callback に lock、allocation、I/O、syscall は追加していない。
-- mute/solo の既存即時切替は維持した。
+- gain の target と current の atomic の境界は維持する。RT 内の補間だけを、実振幅の per-sample linear ramp に変更した。
+- ramp を 15 ms（48 kHz で 720 samples）に変更した。実振幅の最大の差を閾値以下に抑えつつ、25 ms の UI preview の周期より短く、操作への追従を鈍らせない長さである。
+- pan も同じ 15 ms の target ramp を使う。
+- RT callback には、lock、allocation、I/O、syscall を追加していない。
+- mute と solo の既存の即時切り替えは維持する。
 
 ### 修正後
 
@@ -47,31 +45,31 @@ param_callback_measurement case=preview_then_commit threshold=0.0007500
 discontinuities=0 max_delta=0.0003438 xruns=0 graph_swaps=0
 ```
 
-大デルタケースは volume -40→0 dB と pan -1→+1 を再生継続中に commit した。preview ケースは -40→0 dB を20段階で runtime-only 更新し、その後通常 commit した。preview 前後の `EngineSnapshot` が完全一致することもテストし、project、revision、history、draft に影響しないことを確認した。
+大きな差のケースは、再生を続けたまま volume を -40 dB から 0 dB に、pan を -1 から +1 に変えて commit した。preview のケースは、-40 dB から 0 dB を 20 段階で runtime だけ更新し、その後に通常の commit を行った。preview の前後で `EngineSnapshot` が完全に一致することもテストし、project、revision、history、draft に影響しないことを確認した。
 
-## Part 1: 実装
+## 第 1 部: 実装
 
-### Backend
+### バックエンド
 
-- Tauri `preview_track_param { track, value }`、DesktopFacade、EngineServiceThread request、EngineService、PlaybackRuntime、CompiledGraph の軽量経路を追加した。
-- volume / pan は target atomic のみ更新して15 ms rampを開始する。current は RT callback だけが更新する。
-- mute は runtime atomic を直接更新できる。solo preview は全トラックの可聴集合を再計算する payload が必要なため、今回のUI対象外とし commit 経路を維持した。
-- command registration、custom permission、main capability の一致テストも更新した。
-- preview request は revision notification、busy、state reload、compile/publish を発生させない。
+- Tauri の `preview_track_param { track, value }`、DesktopFacade、EngineServiceThread の request、EngineService、PlaybackRuntime、CompiledGraph の、軽量な経路を追加した。
+- volume と pan は、target atomic だけを更新して 15 ms の ramp を開始する。current は RT callback だけが更新する。
+- mute は、runtime の atomic を直接更新できる。solo の preview は、全トラックの可聴集合を再計算する payload が必要になるため、今回の UI の対象外とし、commit の経路を維持する。
+- command の登録、custom permission、main capability の一致のテストも更新した。
+- preview の request は、revision の通知、busy、state の再読み込み、compile と publish を発生させない。
 
-### Frontend
+### フロントエンド
 
-- TrackHeader と Mixer の Gain / Pan に runtime preview を接続した。
-- `RealtimeParamPreview` は 25 ms の leading + trailing throttle。`commit()` は `await flush()` → `await commit()` → `cancel()` の順で実行する。
-- preview invoke は `run()` を通さないため UI busy と全状態 reload を発生させない。通常 commit は従来どおり `apply_batch` を1回だけ実行し、ドラッグ1回 = history 1 entry を維持する。
-- pointercancel / Escape は pending timer を先に破棄し、ローカル表示と runtime target を committed gain/pan に戻す。
-- 純粋ロジックの Vitest で throttle の trailing 値、flush-before-commit、commit後に残存送信なし、cancel-before-revert を検証した。
+- TrackHeader と Mixer の Gain と Pan に、runtime の preview を接続した。
+- `RealtimeParamPreview` は 25 ms の leading と trailing の throttle を使う。`commit()` は、`await flush()`、`await commit()`、`cancel()` の順で実行する。
+- preview の invoke は `run()` を通さないため、UI の busy と全状態の再読み込みは発生しない。通常の commit は従来どおり `apply_batch` を 1 回だけ実行し、ドラッグ 1 回につき history は 1 件を維持する。
+- pointercancel と Escape では、先に保留中の timer を破棄し、ローカルの表示と runtime の target を committed の gain と pan に戻す。
+- 純粋なロジックの Vitest で、throttle の trailing の値、commit の前の flush、commit 後に送信が残らないこと、revert の前の cancel を検証した。
 
 ## 設計判断と既知の制限
 
-- 今回は実機症状の必須範囲である track volume / pan を完了した。clip gain と effect param preview は次送りとした。両者は現在も pointer-up commit であり、effect は hosted/sandbox parameter event の寿命と frame offset、clip gain は専用 ramp state をそれぞれ設計する必要があるため、track 経路へ無理に同居させていない。
-- mute/solo は従来どおり即 commit、即時切替である。mute の backend preview primitive は存在するがUI drag対象ではない。
-- frontend の preview invoke error は commit 経路を妨げない。ただし継続的な IPC 障害をUIへ表示する診断は未実装である。
+- 今回は、実機の症状に必要な範囲である track の volume と pan を完了した。clip gain と effect param の preview は今後の作業とした。両者は現在も pointer-up で commit している。effect はホスト型とサンドボックス型のプラグインの parameter event の寿命と frame offset を、clip gain は専用の ramp の state を、それぞれ設計する必要がある。そのため、track の経路に無理に同居させていない。
+- mute と solo は、従来どおり即時に commit して即時に切り替える。mute の backend の preview の基盤は存在するが、UI のドラッグの対象ではない。
+- フロントエンドで preview の invoke が失敗しても、commit の経路は妨げられない。ただし、IPC の障害が続いていることを UI に表示する診断は未実装である。
 
 ## 検証
 
@@ -79,9 +77,8 @@ discontinuities=0 max_delta=0.0003438 xruns=0 graph_swaps=0
 - `cargo fmt --all -- --check`: PASS
 - `cargo check --workspace`: PASS
 - `cargo clippy --workspace --all-targets -- -D warnings`: PASS
-- callback discontinuity regression 3件: PASS
-- `cargo test --workspace`: コード由来のテストはPASS。既知のsandbox制約により `float-desktop --test facade_flow` の Unix socket bind と TCP bind の2件だけ `Operation not permitted` でFAIL（同テストの残り4件はPASS）。
+- callback の不連続の回帰テスト 3 件: PASS
+- `cargo test --workspace`: 変更由来のテストは PASS。既知の実行環境の制約により、`float-desktop --test facade_flow` のうち Unix socket の bind と TCP の bind の 2 件だけが `Operation not permitted` で FAIL した（同テストの残り 4 件は PASS）。
 - `npx tsc -b --pretty false`: PASS
 - `npm test`: PASS（8 files、28 tests）
-- `npm run build`: PASS（tsc + Vite production build）
-
+- `npm run build`: PASS（tsc と Vite の production build）

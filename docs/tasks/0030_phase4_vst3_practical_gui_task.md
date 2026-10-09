@@ -15,7 +15,7 @@ VST3 を「実用に足る」水準へ引き上げる。変更してよい crate
 ## 1. 不変制約
 
 - 変更範囲: float-vst3 / float-plugin-sandbox / float-plugin / apps/desktop のみ。**float-engine の RT callback / graph を変更しない**。float-ml/ml-worker/float-tools 意味層に触れない。
-- RT 聖域: 外部 VST3 コードは子プロセスでのみ実行。GUI/パラメータ/state 操作は非RT。RT callback に alloc/lock を持ち込まない。既存 allocation-gated テストを壊さない(engine 非変更なので自動的に維持されるはず。確認する)。
+- RTの制約: 外部 VST3 コードは子プロセスでのみ実行。GUI/パラメータ/state 操作は非RT。RT callback に alloc/lock を持ち込まない。既存 allocation-gated テストを壊さない(engine 非変更なので自動的に維持されるはず。確認する)。
 - `unsafe` は VST3 FFI 境界に限定し、workspace lint 方針に沿って float-ffi/float-vst3 の既存パターンに合わせる(新規 crate で無闇に unsafe を増やさない)。
 - desktop: `npm test` / `npx tsc -b` / `npm run build` を通す。
 

@@ -1,55 +1,66 @@
-# AUv2 and VST3 hosting verification (2026-09-28)
+# AUv2・VST3ホスティング検証（2026-09-28）
 
-## Scope and changes
+## 対象と変更点
 
-Tested installed AUv2 and VST3 effects and instruments on a Mac Studio with a Steinberg UR22C. The existing sandbox host already processed external audio and MIDI, saved opaque state, and isolated plug-in processes. This pass added a real AU instrument state/MIDI regression test, recognized VST3 plug-ins whose component and edit controller are the same object, preserved processor audio if an optional separate controller rejects restored component state, enabled stopped-transport audition of sandboxed instruments, and corrected callback timing telemetry that counted ordinary device arrival jitter as an xrun. The product bundle now includes the plug-in host and VST3 scanner. The load script checks external plug-in health and captured audio.
+Mac Studio上で、Steinberg UR22Cを使い、インストール済みのAUv2とVST3のエフェクトおよびインストゥルメントを試験した。既存のサンドボックスホストは、外部のオーディオとMIDIの処理、不透明な状態の保存、プラグインプロセスの隔離をすでに行っていた。今回は次の点を加えた。
 
-The VST3 controller outcome is deliberately visible as `plugin_controller_state_restore_failed`: audio state is restored and the instance stays available, while editor state is not claimed to match. A processor state failure remains unavailable.
+- 実際のAUインストゥルメントの状態とMIDIの回帰テストを追加した。
+- コンポーネントとエディットコントローラーが同一オブジェクトであるVST3プラグインを認識するようにした。
+- 任意の別個のコントローラーが復元されたコンポーネント状態を拒否した場合も、プロセッサのオーディオを維持するようにした。
+- サンドボックス化されたインストゥルメントを、停止中のトランスポートで試聴できるようにした。
+- 通常のデバイス到着のジッターをxrunとして数えていたコールバックのタイミングのテレメトリを修正した。
+- 製品バンドルにプラグインホストとVST3スキャナーを含めた。ロードスクリプトは、外部プラグインのヘルス状態と取得したオーディオを確認する。
 
-## Installed plug-in acceptance
+VST3コントローラーの結果は、意図的に `plugin_controller_state_restore_failed` として見えるようにしている。オーディオの状態は復元され、インスタンスは利用可能なままである。ただし、エディタの状態が一致するとは主張しない。プロセッサの状態の失敗は、利用不可のままになる。
 
-Each headless project was saved, reloaded, and checked for available health, finite nonzero offline/real-time output, and zero dropped capture samples and xruns. The reports and WAVs are under the ignored `tmp/` directories below; they are local evidence, not repository artifacts.
+## インストール済みプラグインの確認
 
-| Format and role | Installed plug-in | Reloaded real-time peak / RMS | Result |
+各ヘッドレスプロジェクトは保存と再読み込みを行い、利用可能なヘルス状態、有限かつ0ではないオフライン/リアルタイムの出力、キャプチャのサンプル欠落0とxrun 0を確認した。レポートとWAVは、下記の無視される `tmp/` ディレクトリにある。これらはローカルの証拠であり、リポジトリの成果物ではない。
+
+| 形式と役割 | インストール済みプラグイン | 再読み込み後のリアルタイムのピーク / RMS | 結果 |
 | --- | --- | ---: | --- |
-| AUv2 effect | Apple LowPass (`au:aufx:lpas:appl`) | 0.06739 / 0.01838 | Full state and audio pass |
-| AUv2 instrument | Apple DLSMusicDevice (`au:aumu:dls :appl`) | 0.04918 / 0.01135 | MIDI, state, and audio pass |
-| VST3 effect | Native Instruments Raum | 0.10545 / 0.02695 | Full state, 19 parameters, and audio pass |
-| VST3 instrument | Vital | 0.35834 / 0.12580 | MIDI, state, and audio pass |
+| AUv2 エフェクト | Apple LowPass（`au:aufx:lpas:appl`） | 0.06739 / 0.01838 | 状態とオーディオの全項目が成功 |
+| AUv2 インストゥルメント | Apple DLSMusicDevice（`au:aumu:dls :appl`） | 0.04918 / 0.01135 | MIDI、状態、オーディオが成功 |
+| VST3 エフェクト | Native Instruments Raum | 0.10545 / 0.02695 | 状態、19パラメータ、オーディオが成功 |
+| VST3 インストゥルメント | Vital | 0.35834 / 0.12580 | MIDI、状態、オーディオが成功 |
 
-Reports: `tmp/plugin-verify-au-lowpass-20260928/report.json`, `tmp/plugin-verify-au-dls-20260928/report.json`, `tmp/plugin-verify-raum-vst3-controller-20260928/report.json`, and `tmp/plugin-verify-vst3-vital-20260928/report.json`. The first Raum run, before the combined-controller fix (`tmp/plugin-verify-raum-vst3-20260928/`), had audio but degraded controller fidelity; the corrected run is full. A separate Raum Mix change (`vst3:7=0.75`) survived save/reload with available health and finite, nonzero audio (`tmp/plugin-verify-raum-vst3-mix-20260928/`). The stopped-transport Vital audition regression test also passed with its installed bundle.
+レポートは次のとおりである。`tmp/plugin-verify-au-lowpass-20260928/report.json`、`tmp/plugin-verify-au-dls-20260928/report.json`、`tmp/plugin-verify-raum-vst3-controller-20260928/report.json`、`tmp/plugin-verify-vst3-vital-20260928/report.json`。最初のRaum実行（`tmp/plugin-verify-raum-vst3-20260928/`）は、コントローラーを統合する修正の前に行われた。そのときはオーディオがあったが、コントローラーの忠実度は低下していた。修正後の実行では、忠実度は完全である。Raumの別のMixの変更（`vst3:7=0.75`）は、保存と再読み込みを経ても、利用可能なヘルス状態と有限かつ0ではないオーディオを保った（`tmp/plugin-verify-raum-vst3-mix-20260928/`）。停止中のトランスポートでのVital試聴の回帰テストも、インストール済みのバンドルで成功した。
 
-The production `.app` launched from `/tmp` as its working directory and spawned `Contents/MacOS/float-plugin-host`, proving it did not depend on the checkout's host binary. Its Raum device chain displayed 19 named parameters and the restored Mix value 0.75. Opening the editor selected the native plug-in path and initialized Raum's Qt view; the child window could not be captured by the app-bound accessibility tool, so its visual contents remain unverified. The real React UI was also exercised in Chromium against the AU LowPass project: the UI and backend both reported revision 2 and one track with no console errors (`tmp/plugin-ui-au-lowpass-20260928/`). Native WKWebView E2E passed 6 tests after making the empty-project selector independent of locale.
+製品版の `.app` は、作業ディレクトリを `/tmp` にして起動し、`Contents/MacOS/float-plugin-host` を生成した。このことから、チェックアウトのホストバイナリに依存していないことが確認できた。そのRaumのデバイスチェーンには、19個の名前付きパラメータが表示され、復元されたMix値は0.75だった。エディタを開くと、ネイティブのプラグイン経路が選ばれ、RaumのQtビューが初期化された。子ウィンドウはアプリに紐づいたアクセシビリティツールでは取得できなかったため、その視覚的な内容は未検証のままである。
 
-Changing Raum's Sync parameter to 1 in a separate test twice left its sandbox child crashed, and save then failed because live state could not be captured (`tmp/plugin-verify-raum-vst3-parameter-20260928/` and `tmp/plugin-verify-raum-vst3-sync-repeat-20260928/`). This is a repeatable plug-in/host interaction gap; Mix editing passed. Some 32-track Raum children also generated macOS crash reports in Raum's Qt `QApplication` destructor on process exit, after the measurement had passed health/audio gates. Shutdown stability is therefore not claimed.
+実際のReact UIは、AU LowPassのプロジェクトに対してChromiumでも動かした。UIとバックエンドはいずれもrevision 2とトラック1本を報告し、コンソールエラーはなかった（`tmp/plugin-ui-au-lowpass-20260928/`）。ネイティブWKWebViewのE2Eは、空プロジェクトのセレクタを言語設定に依存しないようにした後、6件成功した。
 
-## Performance observations
+別のテストでRaumのSyncパラメータを1に変更したところ、サンドボックスの子プロセスが2回ともクラッシュしたままになった。その結果、ライブ状態を取得できず保存が失敗した（`tmp/plugin-verify-raum-vst3-parameter-20260928/`、`tmp/plugin-verify-raum-vst3-sync-repeat-20260928/`）。これは再現可能なプラグインとホストの相互作用の不備である。Mixの編集は成功した。また、32トラックのRaumの子プロセスの一部は、測定がヘルスとオーディオのゲートを通過した後、プロセス終了時にRaumのQt `QApplication` デストラクタでmacOSのクラッシュレポートを生成した。したがって、シャットダウンの安定性は主張しない。
 
-Load runs used the release binaries, macOS arm64, 48 kHz project and NullBackend, 256 frames, 20 seconds per run. CPU percentage sums the main host and sandbox children; 100% is approximately one core. Track gain was normalized for external instruments with multiple tracks and external effects at 32 tracks to keep captured output within full scale. These measurements compare load at the stated settings, not plug-in quality or a universal capacity limit.
+## 性能の観察
 
-| Plug-in | Eight tracks: median CPU across three runs | Eight tracks: maximum RSS | Eight tracks: xruns / drops | 32 tracks: CPU / maximum RSS / xruns |
+負荷測定はリリースバイナリを使い、macOS arm64、48 kHzのプロジェクト、NullBackend、256フレーム、1回あたり20秒で実行した。CPU使用率は、本体ホストとサンドボックスの子プロセスの合計である。100%はおよそ1コア分に相当する。外部インストゥルメントの複数トラックと、32トラックの外部エフェクトでは、キャプチャした出力がフルスケールに収まるように、トラックのゲインを正規化した。これらの測定は、記載した設定での負荷を比較するものであり、プラグインの品質や一般的な容量の上限を示すものではない。
+
+| プラグイン | 8トラック: 3回実行のCPU中央値 | 8トラック: 最大RSS | 8トラック: xrun / 欠落 | 32トラック: CPU / 最大RSS / xrun |
 | --- | ---: | ---: | ---: | ---: |
-| Apple LowPass | 65.9% | 335.8 MiB | 0 / 0 in all runs | 1429% / 1278.6 MiB / 0 |
-| Apple DLSMusicDevice | 65.6% | 441.5 MiB | 0 / 0 in all runs | 1409% / 1708.9 MiB / 0 |
-| Raum (combined-controller fix) | 82.8% | 1629.0 MiB | 0 / 0 in all runs | 1433% / 6451.3 MiB / 0 |
-| Vital | 80.3% | 3413.1 MiB | 0 / 0 in all runs | 1416% / 13578.5 MiB / 0 |
+| Apple LowPass | 65.9% | 335.8 MiB | 全実行で 0 / 0 | 1429% / 1278.6 MiB / 0 |
+| Apple DLSMusicDevice | 65.6% | 441.5 MiB | 全実行で 0 / 0 | 1409% / 1708.9 MiB / 0 |
+| Raum（コントローラー統合の修正後） | 82.8% | 1629.0 MiB | 全実行で 0 / 0 | 1433% / 6451.3 MiB / 0 |
+| Vital | 80.3% | 3413.1 MiB | 全実行で 0 / 0 | 1416% / 13578.5 MiB / 0 |
 
-The 32-track values are one run per plug-in. They show substantial memory growth from one sandbox process per instance and should not be read as stable upper limits. The corrected Raum load reports are `tmp/perf-vst3-raum-8-combined-r{1,2,3}-20260928/` and `tmp/perf-vst3-raum-32-combined-20260928/`. A separate eight-track built-in-synth NullBackend baseline produced 9 xruns in a 20-second run even after the timing correction (worst callback 116 ms); that unexplained stall is still a performance issue. An initial unnormalized 32-track Raum mix exceeded full scale; the normalized rerun passed the audio gate.
+32トラックの値は、各プラグイン1回の実行による。インスタンスごとにサンドボックスプロセスが1つ立つため、メモリが大きく増える。安定した上限としては読まないこと。修正後のRaum負荷レポートは `tmp/perf-vst3-raum-8-combined-r{1,2,3}-20260928/` と `tmp/perf-vst3-raum-32-combined-20260928/` にある。
 
-One-track, 10-second UR22C output-device runs produced finite nonzero captures and zero dropped samples/xruns for all four plug-ins after the timing correction. The Apple LowPass run used actual 96 kHz / 256 frames. The other three negotiated actual 48 kHz while the project requested 96 kHz, so they verified the device/resampling path at 48 kHz, not native 96 kHz plug-in processing. No physical loopback recording or extended-duration soak test was performed. Device reports are in `tmp/perf-*-ur22c-96k*/report.json`.
+内蔵シンセを使った8トラックのNullBackendの基準測定では、タイミング補正後も20秒の実行で9回のxrunが出た（最悪のコールバックは116 ms）。原因の分からないこのstallは、依然として性能上の問題である。正規化しない32トラックのRaumミックスはフルスケールを超えた。正規化して再実行したところ、オーディオのゲートを通過した。
 
-## Gates
+タイミング補正後、1トラック・10秒のUR22C出力デバイスの実行では、4つのプラグインすべてで有限かつ0ではないキャプチャが得られ、サンプルとxrunの欠落は0だった。Apple LowPassの実行は、実際に96 kHz / 256フレームで動いた。他の3つは、プロジェクトが96 kHzを要求したのに対し、実際のネゴシエーション結果は48 kHzだった。そのため、これらはデバイスとリサンプリングの経路を48 kHzで検証したものであり、ネイティブの96 kHzでのプラグイン処理を検証したものではない。物理的なループバック録音と長時間のソークテストは実施していない。デバイスのレポートは `tmp/perf-*-ur22c-96k*/report.json` にある。
 
-- `cargo fmt --all -- --check`: pass.
-- `cargo clippy --workspace --all-targets -- -D warnings`: pass.
-- `cargo test --workspace --no-fail-fast`: 93 suites, 671 passed, 0 failed, 8 ignored.
-- `cargo +nightly miri test -p float-engine --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact`: pass.
-- `apps/desktop`: `npm ci`, `npm run build`, `npm test`: pass, 45 files and 425 tests.
-- `npm run e2e:build && npm run e2e`: pass, 2 files and 6 native tests.
-- `scripts/agent_accept.sh` and `scripts/plugin_degrade_matrix.sh`: pass; 15 degrade combinations.
-- Release CLI/host/scanner build and `npm run bundle`: pass. The product app used its bundled host for the Raum UI check.
-- GitHub Actions: jobs did not start. Each check was rejected before runner assignment with a GitHub Billing & plans payment/spending-limit annotation; remote CI remains unverified.
+## ゲート
 
-## Remaining limits
+- `cargo fmt --all -- --check`: 成功。
+- `cargo clippy --workspace --all-targets -- -D warnings`: 成功。
+- `cargo test --workspace --no-fail-fast`: 93スイート、671件成功、0件失敗、8件ignored。
+- `cargo +nightly miri test -p float-engine --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact`: 成功。
+- `apps/desktop` の `npm ci`、`npm run build`、`npm test`: 成功。45ファイル、425テスト。
+- `npm run e2e:build && npm run e2e`: 成功。2ファイル、ネイティブテスト6件。
+- `scripts/agent_accept.sh` と `scripts/plugin_degrade_matrix.sh`: 成功。degradeの組み合わせ15件。
+- リリース版のCLI/host/scannerのビルドと `npm run bundle`: 成功。製品アプリは、Raum UIの確認で同梱のホストを使った。
+- GitHub Actions: ジョブは開始しなかった。各checkは、ランナーが割り当てられる前に、GitHubの Billing & plans の支払いまたは利用上限の注記で拒否された。リモートのCIは未検証のままである。
 
-The Raum Sync crash and shutdown crash reports, the built-in NullBackend stall, 32-track memory growth, physical DAC output, native-editor visual contents, and long-running stability need separate follow-up evidence. The installed-plug-in checks cover the four named plug-ins and this Mac; they do not establish compatibility with every AUv2/VST3 plug-in or SDK/OS combination.
+## 残りの制約
+
+Raum Syncのクラッシュとシャットダウン時のクラッシュレポート、内蔵NullBackendのstall、32トラックのメモリ増加、物理DACの出力、ネイティブエディタの視覚的な内容、長時間の安定性は、別途の追加証拠が必要である。インストール済みプラグインの確認は、名前を挙げた4つのプラグインとこのMacを対象とする。すべてのAUv2/VST3プラグイン、SDK、OSの組み合わせとの互換性を示すものではない。

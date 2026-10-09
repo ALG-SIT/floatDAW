@@ -1,59 +1,59 @@
-# タスク0041 Phase 5 refine モデル統合
+# Phase 5 refine モデルの統合
 
-ステータス: 実装完了。refine 調整モデルの訓練 smoke、ml-worker refine 推論 IPC、`refine_draft(use_model=true)` の候補接続、degrade、RoutingViolation 維持を確認済み。
+ステータス: 実装完了。refine 調整モデルの学習 smoke、ml-worker の refine 推論 IPC、`refine_draft(use_model=true)` による候補の接続、縮退、RoutingViolation の維持を確認済み。
 
-## 受け入れマトリクス
+## 受け入れ条件
 
 | 要件 | 結果 | 検証 |
 | --- | --- | --- |
-| training 側 refine 契約が固定次元で ONNX を出力する | PASS | `training/refine_contract.py`: 22 入力、5 出力。`training/refine_smoke.py` PASS |
-| ml-worker が refine ONNX をロードし IPC 推論する | PASS | `refine_inference_job_round_trips_over_ipc` |
-| `refine_draft` がモデル候補を batch_delta に反映し compare_preview delta を返す | PASS | `test_refine_draft_with_model_success_and_degrade_and_routing_violation` |
-| モデル/worker 不在時に従来 refine へ degrade する | PASS | 同上 |
-| モデル候補も Core routing 検証を必ず通る | PASS | `float_core::validate_refine_routing` 呼び出し維持。Adjust 空 delta は RoutingViolation |
-| ProposeOnly を昇格しない | PASS | `refine_draft` は draft/preview 経路のまま。直接 commit なし |
-| §2.4 境界を維持する | PASS | モデル/座標を user-facing rationale に出さず、数値出力は候補コマンド化のみ |
-| 変更範囲制約 | PASS | training / ml-worker / float-ml / float-tools / desktop 最小に限定。engine RT・persist journal 型・datafactory 非改変 |
+| training 側の refine 契約が固定次元の ONNX を出力する | PASS | `training/refine_contract.py`: 入力 22 次元、出力 5 次元。`training/refine_smoke.py` が PASS |
+| ml-worker が refine ONNX を読み込み、IPC で推論する | PASS | `refine_inference_job_round_trips_over_ipc` |
+| `refine_draft` がモデル候補を batch_delta に反映し、compare_preview の差分を返す | PASS | `test_refine_draft_with_model_success_and_degrade_and_routing_violation` |
+| モデルまたは worker がないとき、従来の refine に縮退する | PASS | 同上 |
+| モデルの候補も Core の routing 検証を必ず通る | PASS | `float_core::validate_refine_routing` を呼び出す。`Adjust` で空の delta は RoutingViolation になる |
+| ProposeOnly から昇格しない | PASS | `refine_draft` は draft と preview の経路のままで、直接 commit はしない |
+| §2.4 の境界を保つ | PASS | モデルの値と座標は user-facing の根拠に出さない。数値出力はコマンド候補に変換するだけ |
+| 変更範囲の制約 | PASS | 変更は training、ml-worker、float-ml、float-tools、desktop の最小限に限る。engine の RT、persist の journal 型、datafactory は変更しない |
 
-## 修正内容
+## 実装の仕様
 
 - `crates/float-tools/src/api.rs`
-  - `Adjust` routing では呼び出し側 `batch_delta` の形状だけをモデル値で調整し、空 delta を親 batch で埋めて RoutingViolation を隠さないよう修正。
-  - `Replace` はモデル候補を置換 batch として生成し、`Extend` は親 prefix を維持した上で候補を追加。
-  - `float_core::validate_refine_routing` は迂回せず、モデル候補適用後に必ず実行。
+  - `Adjust` の routing では、呼び出し側の `batch_delta` の形状だけをモデルの値で調整する。空の delta を親 batch で埋めることはしない。空の delta で RoutingViolation を隠さないためである。
+  - `Replace` はモデル候補から置換用の batch を作る。`Extend` は親の prefix を保ち、候補を追加する。
+  - `float_core::validate_refine_routing` は迂回せず、モデル候補を適用した後に必ず実行する。
 - `crates/float-tools/tests/tool_api.rs`
-  - degrade / model success / RoutingViolation が別々の pending parent draft を使うよう修正。
-  - worker 実行ファイル名を実際の bin 名 `target/debug/ml-worker` に修正。
-  - モデル成功ケースは音声 fixture と実レンダー可能な `SampleRange { 0..2048 }` を使用。
+  - 縮退、モデル成功、RoutingViolation の各ケースは、それぞれ別の pending parent draft を使う。
+  - worker の実行ファイルは bin 名 `target/debug/ml-worker` を指定する。
+  - モデル成功のケースは、音声 fixture と、実際にレンダリングできる `SampleRange { 0..2048 }` を使う。
 - `apps/ml-worker/tests/supervisor.rs`
-  - refine ONNX の IPC 往復テスト `refine_inference_job_round_trips_over_ipc` を追加。
+  - refine ONNX の IPC 往復テスト `refine_inference_job_round_trips_over_ipc` を追加する。
 
 ## 検証結果
 
 - `cargo fmt --all`: PASS
 - `training_venv/bin/python training/refine_smoke.py`: PASS
-- `training_venv/bin/python -m pytest training/test_refine_smoke.py`: PASS, 1 passed
+- `training_venv/bin/python -m pytest training/test_refine_smoke.py`: PASS（1 件成功）
 - `cargo clippy --workspace --all-targets -- -D warnings`: PASS
 - `TMPDIR=/private/tmp cargo test --workspace`: PASS
-- Focused:
+- 個別テスト:
   - `TMPDIR=/private/tmp cargo test -p float-tools test_refine_draft_with_model_success_and_degrade_and_routing_violation -- --nocapture`: PASS
   - `TMPDIR=/private/tmp cargo test -p float-ml-worker refine_inference_job_round_trips_over_ipc -- --nocapture`: PASS
 
-## 境界維持
+## 境界の維持
 
-- §2.4: モデル推論値や座標は説明文として露出しない。外部入力はコマンド候補に変換され、既存 validation と preview を通る。
-- §4.3: refine は parent draft lineage を保ち、モデル出力は候補であって採用ではない。
-- §9.3: refine モデルは退路 b の実装として non-RT ml-worker 経由で利用。worker 不在・推論失敗時は従来 refine に縮退する。
-- ProposeOnly 昇格なし: `refine_draft` は提案 draft と compare_preview を返すだけで、権限を上げない。
-- RoutingViolation 維持: `Adjust` の空 delta はモデルで合法化せず、Core 検証で拒否される。
+- §2.4: モデルの推論値と座標は説明文に出さない。外部からの入力はコマンド候補に変換し、既存の検証と preview を通す。
+- §4.3: refine は親 draft の lineage を保つ。モデルの出力は候補であり、採用ではない。
+- §9.3: refine モデルは退路 b として、non-RT の ml-worker 経由で使う。worker がないとき、または推論に失敗したときは、従来の refine に縮退する。
+- ProposeOnly からの昇格はない。`refine_draft` は提案の draft と compare_preview を返すだけで、権限は上げない。
+- RoutingViolation の維持: `Adjust` で空の delta をモデルで正当化することはしない。Core の検証で拒否する。
 
 ## 未達
 
-- モデル品質は smoke/fixture レベル。実データでの精度評価、閾値設計、モデル versioning は次段階。
-- 推論失敗時は従来通り degrade するため、製品 UI で「モデル未使用理由」を詳細表示する機能は未実装。
+- モデルの品質は smoke と fixture の水準にとどまる。実データでの精度評価、閾値の設計、モデルのバージョン管理は次の段階で行う。
+- 推論に失敗したときは従来どおり縮退する。そのため、製品 UI で「モデルを使わなかった理由」を詳しく表示する機能は未実装である。
 
-## 引き継ぎ
+## 後続への引き継ぎ
 
-- 実運用時は `FLOAT_REFINE_MODEL` 等の設定経路で `training/out/.../refine_adjustment.onnx` を指定する。
-- ONNX 契約の正は `training/refine_contract.py`。Rust 側は 18 audio features + routing one-hot 3 + preference 1 = 22 入力、5 出力の順序を維持すること。
-- `Adjust` のモデル利用を拡張する場合も、呼び出し側 delta の command count/kind/structural identity を Core 検証で維持すること。
+- 実運用では、`FLOAT_REFINE_MODEL` などの設定経路で `training/out/.../refine_adjustment.onnx` を指定する。
+- ONNX の契約の正は `training/refine_contract.py` である。Rust 側は、audio features 18 次元、routing の one-hot 3 次元、preference 1 次元の合計 22 入力と、5 出力の順序を保つこと。
+- `Adjust` のモデル利用を広げる場合も、呼び出し側の delta について、コマンド数、種類、構造の同一性を Core の検証で保つこと。

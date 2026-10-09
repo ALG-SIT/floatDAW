@@ -1,159 +1,273 @@
-# Factory demo audio verification
+# ファクトリーデモの音声検証
 
-- Started: 2026-10-03; verification continued on 2026-10-04 JST.
-- Status: local delivery and acceptance completed. All five final masters, fresh factory replay/React UI, self-contained saved copies, actual signed-app full exports, and representative hardware captures are verified. Original external instruments are baked into portable STEMs; the current Drums source-render silence and offline source-STEM streaming defect are repaired. The numeric hardware comparison retains a small Pixel chorus residual. Human listening, Developer ID/notarization/Gatekeeper, mounted-DMG launch, and GitHub Actions are not claimed; the installed `/Applications` app is unchanged.
-- Checkout: `claude/demo-songs-0102`, based on `5e3e8d0`. Existing production changes were retained.
-- Local evidence: `tmp/demo-audit-20261003/` (ignored, not a distributable or committed artifact).
+検証の基準コミット: `5e3e8d0`（2026-10-03開始、10-04 JSTまで継続）
 
-## Acceptance scope
+## 状態と検証範囲
 
-Replace the factory songs with five portable demos. Kaleidoscope Caravan must preserve its original Kontakt instruments, bake external dependencies into STEMs, and use stock processing in the delivered project. Trailblazer Rush and Pixel Lanterns use stock instruments. Wild Fanfare and Midnight Runaway bake external instruments into STEMs and retain editable stock processing/instruments where applicable.
+- 検証済み: ローカルでの配布と受け入れ。最終の5曲のマスター、工場テンプレートからの再生（UI を含む）、自己完結した保存コピー、署名済みアプリでの全曲書き出し、代表セクションのハードウェアでのキャプチャ。外部の楽器はポータブルな STEM に焼き込んだ。Drums のソース書き出しの無音と、オフラインのソース STEM のストリーミングの欠陥は修正済み。数値によるハードウェア比較では、Pixel のコーラスに小さな残差が残る。
+- 未主張: 人による試聴、Developer ID、公証、Gatekeeper、マウント済み DMG からの起動、GitHub Actions。インストール済みの `/Applications` のアプリは変更していない。
+- ローカルの証拠は ignored の `tmp/demo-audit-20261003/` 配下にあり、配布物やコミットの対象ではない。
 
-Instantiate each actual factory template through `create_project_from_template`, reopen it with all external plugin backends disabled, export the complete project, and compare the result against its accepted master. Check media references, fresh instance identifiers, frontend/backend agreement, finite audio, clipping, band balance, independent EBU loudness and true peak, and actual device captures. Inspect the built application's resources after packaging.
+## 受け入れの範囲
 
-## Confirmed defects and repairs
+ファクトリーの曲を、ポータブルな5曲のデモに置き換える。
 
-### Long pitched media lost audio after reopening
+- Kaleidoscope Caravan は、元の Kontakt の楽器を保持する。外部の依存は STEM に焼き込む。納品するプロジェクトでは標準の処理を使う。
+- Trailblazer Rush と Pixel Lanterns は、標準の楽器を使う。
+- Wild Fanfare と Midnight Runaway は、外部の楽器を STEM に焼き込む。該当する箇所では、編集可能な標準の処理と楽器を残す。
 
-The immediate resident import rendered correctly, but graph pitch/stretch precompilation read a reopened streaming proxy through its finite RT read-ahead ring. Uncached pages returned silence and became permanent gaps in the compiled audio. Precompilation now reads the complete resident/mapped sample slice on the non-RT thread; out-of-range padding is preserved. There is no new unsafe code, dependency, schema, command, or RT callback operation.
+各工場テンプレートは `create_project_from_template` で実体化し、外部のプラグインのバックエンドをすべて無効にして開き直す。プロジェクト全体を書き出し、受け入れ済みのマスターと比較する。確認項目は次のとおり。メディアの参照、新しいインスタンスの ID、フロントエンドとバックエンドの一致、有限の音声、クリッピング、帯域のバランス、独立した EBU のラウドネスと真のピーク、実デバイスのキャプチャ。パッケージ後は、ビルドしたアプリのリソースも確認する。
 
-The regression `pitched_streaming_reload` failed before repair with a maximum sample difference of 0.38743827. After repair, four distant sections agree within 1e-6. A real 191-second persisted project also agrees with its resident rendering within 9.4662727e-7 after gain. See ADR-0101 and `pitch-reload-native-confirmation.json`.
+## 確認された欠陥と修正
 
-### Spectrum summaries could hide parts of the song
+### 1. 再オープン後に、長いピッチ付きメディアの音声が欠落
 
-The previous summary measured only the last window, combined stereo into mono, used unnormalized power, and omitted upper bins. Whole-file, channel-independent, Hann-normalized one-sided power now covers 20 Hz to Nyquist. Antiphase stereo remains visible. Six regression tests cover calibration, stereo, upper frequencies, and whole-file weighting. The independent frozen MixFeatures v2 contract is unchanged. See ADR-0100.
+即時の常駐インポートは正しく描画されていた。しかし、グラフのピッチとストレッチの事前コンパイルは、再オープンしたストリーミングのプロキシを、有限のリアルタイム read-ahead リングから読んでいた。キャッシュされていないページは無音を返し、コンパイル後の音声に永続的な欠落を生んだ。
 
-### Real-time comparison test ignored deadline fallback
+現在は、事前コンパイルが非 RT スレッドで、常駐またはマップ済みのサンプル全体を読む。範囲外のパディングは保持する。新しい unsafe コード、依存関係、スキーマ、コマンド、RT のコールバックの操作は追加していない。
 
-An existing test compared deadline-worker output to a newly rendered block even when the worker intentionally reused the previous block after a deadline miss. The test now separately verifies healthy output and the forced-miss previous-block behavior. The production fallback semantics are unchanged; 40 repeated test runs passed.
+- 修正前、回帰テスト `pitched_streaming_reload` は、最大サンプル差 0.38743827 で失敗した。
+- 修正後、離れた4区間が 1e-6 以内で一致した。
+- 実際の191秒の保存済みプロジェクトも、ゲイン適用後に常駐のレンダリングと 9.4662727e-7 以内で一致した。
+- 根拠は ADR-0101 と `pitch-reload-native-confirmation.json`。
 
-### Offline reset and settling require separate lifecycle and output alignment
+### 2. スペクトルの要約が、曲の一部を隠していた
 
-Repeated exports of an unchanged Kontakt Strings project accumulated a different final sustain/release envelope. The proposed full activation cycle must run on the child main/control thread: the VST3 SDK marks `IComponent::setActive` UI-thread-only. The new control path pauses processing, cycles activation through the editor-host handle, publishes latency, and resumes only on success. Failure marks the child unhealthy without resuming it. A reset precedes the bounded five-second settling phase and invalidates the prepared-processor cache. Readiness warnings remain. See ADR-0102.
+旧版の要約は、最後のウィンドウだけを測定していた。ステレオをモノにまとめ、正規化していないパワーを使い、上側のビンを省いていた。
 
-The first workspace gate after moving reset before settling failed the existing strict `multibus_graph_0089::offline_service_render_current_matches_render_offline_block` test. This was a production regression, not a deadline-fallback test failure. A 1024-frame warmup left cached output shape/sequence state in a path subsequently rendered in 128-frame blocks. Healthy plugin status and zero underruns did not detect the resulting delayed/silent output. Matching only the warmup frame count still left an extra 128-frame delay. The repair drains warmup output and rebases host transport/output alignment after settling without another plugin lifecycle reset. The existing strict multibus comparison now passes unchanged; an additional regression passes with a 1024-frame compiler capacity and 128-frame snapshot-render calls. Subsequent native-source and final demo acceptance are recorded below.
+現在は、ファイル全体を対象とし、チャンネルに依存せず、Hann 窓で正規化した片側パワーを使う。範囲は 20 Hz からナイキストまで。逆相のステレオは見えるままである。回帰テストは6件で、キャリブレーション、ステレオ、高域、ファイル全体の重み付けを扱う。独立して凍結された MixFeatures v2 の契約は変更していない（ADR-0100）。
 
-The earlier correct-thread native candidate prints were provisional: all measured attack windows contained energy, but a held Strings chord lost about 29 dB before its MIDI note-off in one take. Independent RT reference audio held that phrase through its note-off; a roughly 20 ms alignment uncertainty cannot explain a loss beginning about 1.81 seconds early. Attack-window activity alone is insufficient acceptance. No secondary latency-triggered activation was observed in two diagnostic exports, so that hypothesis has not been used to suppress SDK latency notifications.
+### 3. リアルタイムの比較テストが、締切りのフォールバックを無視していた
 
-### Fast exports did not select the vendor's native offline mode
+既存のテストは、締切りに間に合わなかった後にワーカーが前のブロックを意図的に再利用した場合でも、ワーカーの出力を新しく描画したブロックと比較していた。
 
-VST3 initialization and processing both hardcoded `kRealtime`; AU initialization did not request `kAudioUnitProperty_OfflineRender`. File-render graphs now start separate foreign children with native offline settings while live graphs retain realtime defaults. VST3 setup and processing modes agree. AU confirms the property with readback before initialization and reports unsupported or unconfirmed fallback explicitly. See ADR-0103. AU mode confirmation precedes preset state restore; preservation after vendor state restore is an assurance gap, not a demonstrated defect. Mode selection also does not prove sample-library readiness.
+現在は、正常な出力と、締切りミスを強制したときの前ブロックの動作を、別々に検証する。本番のフォールバックの仕様は変えていない。テストを40回繰り返し、すべて合格した。
 
-Fresh native offline Strings prints preserve the final held chord at -34.696 and -34.599 dBFS, compared with the realtime reference's -35.143 dBFS. The previous candidates measured -42.669 and -66.298 dBFS in that same source window (185.9377–187.3479 seconds). The complete 20 ms envelope correlation between the two fresh prints is 0.97552, so the held-window recovery alone is not treated as whole-song acceptance. Independent analysis found positive mixed attack-window energy for all 459 note onsets, no early loss during the final 5.11-second chord, retained expected partials, and no adjacent identical nonzero 128-frame blocks. These checks cannot prove each simultaneous voice independently. Both prints have 9,303,009 frames at 48 kHz/PCM24 and only the retained vendor readiness warning. The other 14 parts have two complete native-mode prints each, with additional third prints for Acoustic Guitar, Solo Violin, and Timpani; all 6,904 mixed onset windows are positive. The source project remains unchanged.
+### 4. オフラインのリセットと安定化には、ライフサイクルと出力の整列が別途必要だった
 
-### Offline processing failures could replay a previous block
+変更のない Kontakt Strings のプロジェクトを繰り返し書き出すと、最後の sustain と release のエンベロープが書き出しごとに異なっていた。
 
-The old offline graph used the realtime worker's previous-block fallback when a child became unhealthy or a wait failed. That could leave a nominally completed file export containing repeated audio. A checked offline result now distinguishes known pipeline priming from processing failure. Offline failures identify the instance, fail rendering, and delete the incomplete exported file; realtime deadline fallback is preserved. Regression coverage includes deliberate child loss after the first export block and partial-file removal, as well as priming and invalid output shape. The latest release has completed two full Kontakt Strings exports through this checked path. Independent analysis found each corresponding prior/checked take agrees within one PCM24 code, with full 20 ms envelope correlation above 0.999999999999. Latest checked take 2 is used in the demo. Take 1 versus take 2 retains the 0.97552 heuristic flag; note-on, held-note, partial-band, and active-repeat checks are recorded separately in `worker-final-audio-audit/checked/checked-strings-comparison.json`.
+VST3 SDK は `IComponent::setActive` を UI スレッド専用と定めている。そのため、完全なアクティベーションのサイクルは、子プロセスのメインまたはコントロールスレッドで実行する必要がある。新しい制御経路は次のとおり。処理を一時停止し、editor-host のハンドルでアクティベーションをサイクルさせ、レイテンシを公開する。成功した場合にのみ再開する。失敗した場合は、その子をunhealthyとしてマークし、再開しない。
 
-### Prior realtime stem cropping removed source attacks
+リセットは、上限5秒の安定化フェーズの前に行い、準備済みプロセッサのキャッシュを無効化する。準備完了の警告は残す（ADR-0102）。
 
-Wild Fanfare and Midnight Runaway's Kontakt source STEMs used a paced Null-backend RT callback capture, not hardware-device capture. The bounce helper cropped to a synchronization blip and unconditionally zeroed the first 40 ms. Three Wild Fanfare brass parts and Midnight Runaway Piano have MIDI notes starting at zero, so this processing also removed their source attack beginnings. Existing pass selection checked flanked exactly-zero gaps, but discarded the nested capture stdout and did not retain dropped-sample or per-plugin underrun counters. Portable replay and master-output device checks validate those printed files' playback; they do not repair or establish their original source completeness.
+リセットを安定化の前に移した後、最初の workspace のゲートで、既存の厳密なテスト `multibus_graph_0089::offline_service_render_current_matches_render_offline_block` が失敗した。これはデッドラインのフォールバックのテストの失敗ではなく、本番の回帰だった。
 
-Eight parts have now been reprinted twice on the exact offline timeline without a blip, arbitrary crop, or forced zeroing. Every measured source attack window is positive. Existing mix automation and stock chains are retained for the subsequent balance check. Previously delivered versions are preserved as provisional artifacts until these revised source parts pass final verification.
+- 1024フレームのウォームアップの後、キャッシュされた出力の形状とシーケンスの状態が、その後128フレームのブロックで描画された経路に残った。
+- プラグインの状態が正常でアンダーランが0でも、遅延したまたは無音になった出力は検出されなかった。
+- ウォームアップのフレーム数だけを合わせると、128フレームの余分な遅延が残った。
 
-### Midnight Runaway Drums was silent without AU main-loop servicing
+修正では、ウォームアップの出力を排出する。安定化の後、プラグインのライフサイクルを再度リセットせずに、ホストのトランスポートと出力の整列を再設定する。既存の厳密なマルチバス比較は、変更せずに合格した。追加の回帰テストは、コンパイラの容量1024フレーム、スナップショット描画の呼び出し128フレームで合格した。
 
-Two complete native-mode project exports and paced Null-backend realtime probes were silent for both the saved project preset and the original library preset. The realtime probes had zero xrun, drop, and per-plugin underrun deltas; healthy callback processing is therefore insufficient audio acceptance. Source mute, solo, clip gain, fader, sends, MIDI channel, and note placements are valid. The first note is key 36 on channel zero at 5.53846 seconds.
+以前のネイティブ候補の出力は暫定だった。測定したすべてのアタックウィンドウにはエネルギーがあった。しかし1回のテイクでは、保持された Strings のコードが、MIDI の note-off の前に約29 dB失われていた。独立したリアルタイムの参照音声は、そのフレーズを note-off まで保持していた。約20 ms の整列の不確かさでは、約1.81秒早く始まる損失は説明できない。したがって、アタックウィンドウの活動だけでは受け入れの根拠として不十分である。
 
-Direct native AU probes of the exact saved preset produce audible-range samples for keys 36 and 38. State loading and reset alone did not explain the failure. Immediate notes worked, but notes following silent processing could return successful MIDI/render calls with zero output. Moving MIDI into an AU PreRender callback did not repair the observed silence; output flags and buffer pointer checks also did not explain it. The cause was established by the controlled main-loop comparison below. MIDI offsets, sub-block scheduling, and the original instrument were preserved.
+2回の診断用の書き出しでは、レイテンシに起因する二次的なアクティベーションは観測されなかった。この仮説を理由に、SDK のレイテンシ通知を抑制していない。
 
-The retained old Drums WAV has positive 100 ms mixed activity windows for all 1,976 source notes and no one-second bin containing a source onset with RMS below -80 dBFS. The only long exact-zero interval is the leading rest, ending 2.83 ms after the first MIDI onset. There are no repeated active blocks at 128/256/512/1024 frames. Its few over-unity float values are not flat-topped clipping; the shipped AAC decoded as float peaks at 0.67034 with no over-unity samples. Mixed-track activity cannot establish individual simultaneous drum voices. See `worker-drums-old-audit/old-stem-audit.json`.
+### 5. 高速な書き出しが、ベンダーのネイティブなオフラインモードを選択していなかった
 
-### AU main-loop servicing stopped without an editor
+VST3 の初期化と処理は、どちらも `kRealtime` を直接指定していた。AU の初期化は `kAudioUnitProperty_OfflineRender` を要求していなかった。
 
-A continued-render worker plus a serviced main CFRunLoop restored the exact Drums preset; waiting or resetting alone did not. The production AU child serviced its main loop only while an editor was open, whereas the VST3 child serviced it on every control-loop iteration. A private child with only unconditional AU main-loop servicing restores both the saved project state and the original library preset. A clean current-child control gives zero over eight seconds; the patched child gives peak/RMS 0.78147/0.03392 and 0.66182/0.03346 respectively. All four clean runs have zero plugin-underrun/xrun/drop deltas and no backend events. This is paced Null-backend vendor evidence, not physical-device evidence. The permanent repair pumps the child's non-RT main/control loop; MIDI offsets, AU state semantics, and the audio worker are unchanged. The permanent binary also passed the same controlled comparison. See `2026-10-04-au-child-main-run-loop-pump.md`.
+現在は、ファイル描画のグラフで、外部の子プロセスをネイティブなオフライン設定で起動する。ライブのグラフは、リアルタイムの既定値を保持する。VST3 の setup と処理のモードは一致する。AU は、初期化の前にプロパティを読み戻して確認し、非対応または未確認の場合は、フォールバックを明示的に報告する（ADR-0103）。
 
-Two complete 240.5-second Float32 prints contain positive mixed onset windows for all 1,976 source notes, no internal long exact-zero intervals, and no qualifying repeated active callback blocks. Their overall RMS differs by 0.0046 dB; 20 ms envelope correlation is 0.99787. Float32 preserves transient headroom above unity; preliminary clipped PCM24 diagnostic prints were rejected. Take 6 was encoded as AAC with the existing -4 dB gain and no crop or shift. Its decoded peak is 0.67862 (-3.3675 dBFS), with no nonfinite or over-unity samples. All 1,976 mixed onset windows remain positive after AAC encoding; isolated probes also confirm rare keys 37, 46, and 48. Simultaneous voices are not individually identified by the mixed-window test. Evidence is `worker-native-other/midnight-drums-float32-quality-audit.json`, `midnight-drums-rare-key-float32-probes.json`, and `native-drums-assembly/final-aac-audit.json`. The original source-project SHA-256 remains `e71e0d3abe058fed38e6bebb672b3c07ac8880a2680f7c2a1a25f30f7d51bf73`.
+AU のモードの確認は、プリセット状態の復元より前に行う。ベンダーの状態を復元した後にモードが保持されるかは、保証の欠落であり、欠陥が示されたわけではない。また、モードの選択は、サンプルライブラリの準備完了を証明しない。
 
-### Bus STEM exports returned the complete mix
+修正後の Strings のネイティブなオフラインの書き出しでは、最後の保持されたコードが -34.696 dBFS と -34.599 dBFS だった。リアルタイムの参照は -35.143 dBFS。旧候補は、同じソースの区間（185.9377〜187.3479秒）で -42.669 dBFS と -66.298 dBFS だった。
 
-An independent stock-only Kaleidoscope solo export produced correct distinct source tracks, but its three bus exports were nearly identical to the complete master (correlations 0.999985–0.999994). The existing exporter soloed the selected bus while initial graph compilation only considered Audio/MIDI tracks when detecting source solo. This is a separate export defect, not a missing source-instrument STEM. The repair processes the normal upstream graph, selects the requested bus return at the master input, and retains the master chain. Selection is a per-call offline argument; realtime rendering keeps its normal sum. Source-track solo/send behavior is preserved. The regression failed before the repair (0.9999695 rather than the expected 0.25), then passed after it. Real stock-only demo bus exports are now distinct and nonzero: Drum Room peak/RMS 0.01749/0.001439, Chamber 0.03458/0.003092, Hall 0.09620/0.008230, without warnings or degraded status. Full master PCM remains identical to the accepted master.
+- 2つの新しい書き出し間の20 ms のエンベロープ相関は0.97552。保持されたコードの回復だけでは、曲全体の受け入れとは扱わない。
+- 独立した分析では、459個のノートのオンセットすべてで、混合したアタックウィンドウのエネルギーが正だった。最後の5.11秒のコードでは、早期の損失がなかった。想定どおりの部分音が残っていた。隣接する同一の非ゼロの128フレームブロックはなかった。
+- ただし、これらの確認は、同時に鳴る各ボイスを個別に証明するものではない。
+- 2つの書き出しは、48 kHz、PCM24 で各 9,303,009 フレーム。残る警告は、ベンダーの準備完了の警告のみ。
+- 他の14パートは、それぞれネイティブモードの書き出しを2回ずつ持つ。Acoustic Guitar、Solo Violin、Timpani は3回目の書き出しも持つ。6,904個の混合オンセットウィンドウは、すべて正だった。
+- ソースのプロジェクトは変更していない。
 
-### Fast unpitched source-STEM exports could miss the streaming ring
+### 6. オフラインの処理の失敗が、前のブロックを再生しうる
 
-Four source STEMs differed during their first ten seconds despite unchanged media hashes and exact full-master replay. A 256-frame read-ahead ring, prefilled far from a requested offline clip, reproduces 128 missed samples and an entirely silent block. The resident-media reference is nonzero. Offline clip rendering now reads the complete mapped/resident sample slice on the non-RT path; realtime playback retains its finite streaming-ring behavior. The regression has zero misses and exact PCM equality after repair. This is separate from pitched-media precompilation. There is no added RT I/O, allocation, synchronization, or unsafe code. See ADR-0104. Evidence is `worker-final-package-v2/offline-streaming-before.log` and `offline-streaming-after.log`; fresh real source-STEM repetition is recorded separately.
+旧版のオフラインのグラフは、子プロセスが異常になった場合や待機が失敗した場合に、リアルタイムワーカーの前ブロックのフォールバックを使っていた。そのため、完了したとされるファイルの書き出しに、同じ音声が繰り返し含まれうる。
 
-## Kontakt export observations
+現在は、チェック付きのオフライン結果が、既知のパイプラインのプライミングと、処理の失敗を区別する。オフラインの失敗はインスタンスを特定し、描画を失敗させ、不完全な書き出しファイルを削除する。リアルタイムの締切りフォールバックは維持する。
 
-The original Kaleidoscope project uses 15 Kontakt instruments. Its source SHA-256 remains `51a91445e12b4d584d913689b097ad4a8e3cccebbcde3a0528ab70e66ad60cc8`.
+回帰テストは次を扱う。最初の書き出しブロックの後に子を意図的に失わせ、部分的なファイルが削除されることを確認する。プライミングと不正な出力形状も含む。
 
-Root-note warmup alone was insufficient: some drum keys initially produced silence and subsequently sounded after repeated triggers. New prints warm every distinct source key, check positive attacks, capture a real source phrase, and compare independent full-length renders. Readiness warnings are retained; observed audio does not imply a vendor SDK readiness guarantee.
+最新のリリースでは、このチェック付きの経路で、Kontakt Strings の完全な書き出しを2回完了した。独立した分析では、対応する旧テイクとチェック付きのテイクは、どちらも PCM24 の1コード以内で一致した。20 ms の全エンベロープの相関は 0.999999999999 を超えた。デモでは、最新のチェック付きテイク2を使う。テイク1とテイク2の比較では、ヒューリスティックのフラグ 0.97552 が残る。ノートオン、保持ノート、部分的なバンド、アクティブな繰り返しの確認は、別途 `worker-final-audio-audit/checked/checked-strings-comparison.json` に記録した。
 
-Repeated key probes with positive controls found 63 Celesta notes, 35 Nylon Guitar notes, and one Harp note outside their loaded preset's playable range. Repairs use the same Kontakt presets one octave lower, then stock audio pitch of +12 semitones, original stock EQ/fader/pan, and overlays limited to the missing notes. Existing valid notes and the original project remain intact. No stock replacement instrument is shipped.
+### 7. 旧版のリアルタイム STEM の切り抜きが、ソースのアタックを消していた
 
-Health counters are read from each track's `plugin_health`, not a top-level field. Historical counters can include stopped graph initialization; acceptance requires observed available status and zero underrun delta during the capture, zero engine xrun delta, and zero dropped capture samples. Old reports that did not inspect per-track health are marked unverified.
+Wild Fanfare と Midnight Runaway の Kontakt のソース STEM は、ペースを制御した Null バックエンドのリアルタイムのコールバックによるキャプチャを使っていた。ハードウェアのデバイスのキャプチャではない。
 
-## Four factory replays before source STEM revision
+- バウンス用のヘルパーは、同期用のブリップに切り抜き、最初の 40 ms を無条件にゼロにしていた。
+- Wild Fanfare の金管パート3つと、Midnight Runaway の Piano は、MIDI のノートが0から始まる。そのため、この処理はそれらのソースのアタックの先頭も削除していた。
+- 既存のパス選択は、前後を挟まれた完全なゼロの区間を確認していた。しかし、ネストしたキャプチャの標準出力を破棄し、ドロップしたサンプルやプラグインごとのアンダーランのカウンタを保持していなかった。
 
-All four were recreated with `FLOAT_DISABLED_PLUGIN_BACKENDS=all`, exported without warnings or degraded status, and matched their accepted complete master sample-for-sample (maximum difference 0). React snapshots matched backend revision, track IDs, clip counts, and sample rate. Captured frontend console output contained no errors.
+ポータブルなリプレイとマスター出力のデバイス確認は、印刷されたファイルの再生を検証するものである。元のソースの完全性を修復することも、証明することもない。
 
-| Demo | Tracks / clips | Integrated LUFS | LRA | True peak dBTP |
-| --- | --- | ---: | ---: | ---: |
-| Trailblazer Rush | 18 / 134 | -12.2 | 3.1 | -1.5 |
-| Wild Fanfare | 15 / 12 | -11.3 | 2.9 | -1.6 |
-| Pixel Lanterns | 12 / 58 | -14.7 | 5.6 | -1.4 |
-| Midnight Runaway | 14 / 27 | -12.3 | 3.4 | -1.6 |
+現在は、8パートを、ブリップ、任意の切り抜き、強制的なゼロ化なしに、正確なオフラインのタイムラインで2回ずつ再印刷した。測定したすべてのソースのアタックウィンドウは正である。既存のミックスのオートメーションと標準のチェーンは、後続のバランスの確認のために残す。旧版の成果物は、改訂後のソースのパートが最終検証を通るまで、暫定の成果物として保持する。
 
-True peak/loudness use independent FFmpeg `ebur128=peak=true`. Wild Fanfare's relative 20–60 Hz energy decreased from approximately 60% to 35%, making the bass less dominant. Stock template files were regenerated from CommandBus-edited projects rather than patching project state directly.
+### 8. Midnight Runaway の Drums は、AU のメインループのサービスがないと無音だった
 
-Evidence includes `{id}-final.wav`, `{id}-final-metrics.json`, `{id}-final-loudness.log`, `{id}-final-state.json`, `{id}-final-ui.png`, and `four-demo-ui-confirmation.json`.
+ネイティブモードの完全なプロジェクト書き出し2回と、ペースを制御した Null バックエンドのリアルタイムのプローブは、保存済みのプロジェクトのプリセットと、元のライブラリのプリセットの両方で無音だった。リアルタイムのプローブでは、xrun、ドロップ、プラグインごとのアンダーランの差分はゼロだった。したがって、コールバックの処理が正常であることだけでは、音声の受け入れとして不十分である。
 
-All four also passed actual master-output capture at two representative sections each. Persisted and live project clocks were 48 kHz; the device ran at 96 kHz with the backend resampler and an observed 1024-frame callback. Eight approximately 8.05-second stereo captures had zero xrun/drop deltas and no exactly silent frames. Compared with the full offline masters, 100 ms RMS-dB envelope correlation was 0.980–0.998, maximum RMSE 0.43 dB, and mean RMS difference within 0.05 dB. All track-level external plugin health lists and media issues were empty. This is representative-section device evidence, not an assertion of complete-song device capture. See `worker-final-rt/rt-acceptance-final-four-valid.json`.
+ソースのミュート、ソロ、クリップのゲイン、フェーダー、センド、MIDI チャンネル、ノートの配置は有効である。最初のノートは、チャンネル0のキー36で、5.53846秒にある。
 
-## Revised external-instrument demo replays
+- 保存済みのプリセットを使った AU の直接のプローブは、キー36と38で、可聴範囲のサンプルを生成した。
+- 状態の読み込みとリセットだけでは、失敗を説明できなかった。
+- 即時のノートは動作した。しかし、無音の処理の後に続くノートは、出力がゼロでも、MIDI と描画の呼び出しが成功を返すことがあった。
+- MIDI を AU の PreRender コールバックに移しても、観測された無音は修正されなかった。出力フラグとバッファのポインタの確認でも、説明できなかった。
+- 原因は、下記の制御されたメインループの比較で確立された。MIDI のオフセット、サブブロックのスケジューリング、元の楽器は維持した。
 
-All three revised templates were instantiated in fresh projects with all external backends disabled. Their complete exports matched their accepted updated masters exactly (maximum sample difference 0), with no export warnings or degradation. React snapshots matched all track IDs, clip counts, 48 kHz sample rate, and revision zero; the console had no errors. The verified manifests/media were copied to the production factory resource tree. Evidence is under `accepted-v2/`.
+旧 Drums の WAV には、全1,976個のソースノートに対して、100 ms の混合アクティビティのウィンドウが正である。RMS が -80 dBFS を下回るソースのオンセットを含む1秒のビンはない。長い完全なゼロの区間は、冒頭の休符のみで、最初の MIDI オンセットの2.83 ms 後に終わる。128、256、512、1024 フレームで、繰り返しのアクティブなブロックはない。
 
-| Demo | Tracks / clips | Integrated LUFS | LRA | True peak dBTP |
-| --- | --- | ---: | ---: | ---: |
-| Kaleidoscope Caravan | 19 / 15 | -15.1 | 4.8 | -1.4 |
-| Wild Fanfare | 15 / 12 | -11.3 | 2.9 | -1.6 |
-| Midnight Runaway | 14 / 27 | -12.3 | 3.5 | -1.7 |
+少数のオーバーユニティの浮動小数点値は、フラットトップのクリッピングではない。出荷された AAC を浮動小数点でデコードすると、ピークは 0.67034 で、オーバーユニティのサンプルはない。混合トラックのアクティビティでは、同時に鳴る個々のドラムのボイスは確認できない（`worker-drums-old-audit/old-stem-audit.json`）。
 
-Independent source-track solo analysis found no unexpected silence or clipping in Kaleidoscope's 15 distinct parts. Its bus exports are excluded because of the defect above. Solo outputs include the master chain, so they are not a linear decomposition. The brass part's quieter chorus level agrees with its sparse supporting held chords; a global boost is not justified by the measured level alone. Low-frequency overlap remains a listening consideration, not a numerical proof of masking. See `worker-kaleido-mix-audit/review.md`.
+### 9. AU のメインループのサービスが、エディタがないと停止していた
 
-## Quality gates completed
+継続レンダリングのワーカーと、サービスされた CFRunLoop のメインループの組み合わせで、Drums の正確なプリセットが復元された。待機やリセットだけでは復元されなかった。
 
-Formatting, workspace Clippy, complete workspace tests, Miri, and the release build passed after the native-mode and checked-offline repairs. Logs are `fmt-final-failclosed.log`, `clippy-final-failclosed.log`, `workspace-tests-final-failclosed.log`, `miri-final-failclosed.log`, and `release-build-failclosed.log`. Agent acceptance also passed on that release (peak 0.5, 48,384 frames, discontinuities zero), and all 15 backend-absence combinations passed; logs are `agent-accept-failclosed.log` and `plugin-degrade-failclosed.log`. These historical gates preceded the bus-STEM, AU main-loop, and unpitched streaming repairs; the final source gates below supersede them. The bus repair has since passed float-engine tests, targeted Clippy/formatting, and release compilation (`release-build-bus.log`). The SDK bridge is compiled, but the AGain fixture test explicitly skipped because its example bundle is absent. Native Kontakt evidence is recorded separately.
+本番の AU の子プロセスは、エディタが開いているあいだだけメインループをサービスしていた。VST3 の子プロセスは、コントロールループの各反復でサービスしていた。
+
+無条件に AU のメインループをサービスするだけのプライベートな子プロセスで、保存済みのプロジェクトの状態と、元のライブラリのプリセットの両方が復元された。
+
+- クリーンな現在の子プロセスの対照では、8秒間ゼロだった。
+- 修正した子プロセスでは、ピーク／RMS がそれぞれ 0.78147／0.03392 と 0.66182／0.03346。
+- クリーンな4回の実行はすべて、プラグインのアンダーラン、xrun、ドロップの差分がゼロで、バックエンドのイベントもなかった。
+
+これはペースを制御した Null バックエンドによるベンダーの証拠であり、物理デバイスの証拠ではない。
+
+恒久的な修正では、子プロセスの非 RT のメインとコントロールのループをポンプする。MIDI のオフセット、AU の状態の意味、オーディオのワーカーは変更していない。恒久的なバイナリも、同じ制御された比較に合格した（`2026-10-04-au-child-main-run-loop-pump.md`）。
+
+最終の Drums の書き出しは次のとおり。
+
+- 2つの完全な240.5秒の Float32 の書き出しは、全1,976個のソースノートに対して、混合オンセットウィンドウが正である。内部の長い完全ゼロの区間はなく、適格な繰り返しのアクティブなコールバックブロックもない。
+- 全体の RMS の差は 0.0046 dB。20 ms のエンベロープ相関は 0.99787。
+- Float32 は、ユニティを超える過渡のヘッドルームを保持する。クリップされた PCM24 の暫定の診断書き出しは、採用しなかった。
+- テイク6は、既存の -4 dB のゲインで AAC にエンコードした。クロップやシフトはしていない。デコード後のピークは 0.67862（-3.3675 dBFS）。非有限またはオーバーユニティのサンプルはない。
+- AAC のエンコード後も、全1,976個の混合オンセットウィンドウは正のまま。個別のプローブでも、まれなキー37、46、48を確認した。
+- 同時に鳴るボイスは、混合ウィンドウのテストでは個別に特定できない。
+- 根拠は `worker-native-other/midnight-drums-float32-quality-audit.json`、`midnight-drums-rare-key-float32-probes.json`、`native-drums-assembly/final-aac-audit.json`。
+- 元のソースプロジェクトの SHA-256 は `e71e0d3abe058fed38e6bebb672b3c07ac8880a2680f7c2a1a25f30f7d51bf73` のまま。
+
+### 10. バスの STEM の書き出しが、全体のミックスを返していた
+
+独立した標準のみの Kaleidoscope のソロ書き出しは、正しく異なるソーストラックを生成した。しかし、3つのバスの書き出しは、完全なマスターとほぼ同一だった（相関 0.999985〜0.999994）。
+
+既存のエクスポーターは、選択したバスをソロにしていた。しかし、初期のグラフのコンパイルは、ソースのソロを検出する際に、Audio と MIDI のトラックだけを考慮していた。これは、ソースの楽器の STEM が欠けていたのとは別の、書き出しの欠陥である。
+
+修正では、通常の上流のグラフを処理し、要求されたバスのリターンをマスターの入力で選び、マスターのチェーンを保持する。選択は、オフラインの呼び出しごとの引数である。リアルタイムの描画は、通常の合計を維持する。ソーストラックのソロとセンドの挙動は維持する。
+
+回帰テストは、修正前に失敗した（期待値 0.25 に対して 0.9999695）。修正後は合格した。標準のみの実際のデモのバス書き出しは、異なり、かつ非ゼロになった。
+
+- Drum Room: ピーク／RMS は 0.01749／0.001439
+- Chamber: 0.03458／0.003092
+- Hall: 0.09620／0.008230
+
+警告も、劣化ステータスもない。マスターの全体の PCM は、受け入れ済みのマスターと同一のままである。
+
+### 11. 速いアンピッチのソース STEM の書き出しが、ストリーミングのリングを取り逃がした
+
+メディアのハッシュが変わらず、フルマスターのリプレイも完全に一致しているのに、4つのソース STEM は、最初の10秒間で異なっていた。
+
+要求されたオフラインのクリップから離れた位置で事前に満たされた256フレームの read-ahead リングは、128サンプルの取り逃しと、完全に無音のブロックを再現する。常駐メディアの参照は非ゼロだった。
+
+現在、オフラインのクリップ描画は、非 RT の経路で、マップ済みまたは常駐のサンプル全体を読む。リアルタイム再生は、有限のストリーミングリングの挙動を維持する。
+
+回帰テストは、修正後に取り逃しがゼロで、PCM が完全に一致した。これは、ピッチ付きメディアの事前コンパイルとは別の欠陥である。RT の I/O、アロケーション、同期、unsafe コードは追加していない（ADR-0104）。根拠は `worker-final-package-v2/offline-streaming-before.log` と `offline-streaming-after.log`。新しい実際のソース STEM の繰り返しは、別途記録する。
+
+## Kontakt の書き出しに関する観測
+
+- 元の Kaleidoscope のプロジェクトは、Kontakt の楽器を15使う。ソースの SHA-256 は `51a91445e12b4d584d913689b097ad4a8e3cccebbcde3a0528ab70e66ad60cc8`。
+- ルートノートのウォームアップだけでは、不十分だった。一部のドラムのキーは、最初は無音で、繰り返しのトリガーの後に鳴った。
+- 新しい書き出しでは、異なるソースのキーをすべて個別にウォームアップする。正のアタックを確認する。ソースのフレーズを実際にキャプチャする。独立した全長のレンダリングと比較する。準備完了の警告は残す。観測された音声は、ベンダーの SDK が準備完了を保証することを意味しない。
+- 正のコントロールを伴うキープローブを繰り返した結果、読み込んだプリセットの演奏可能な範囲の外に、次のノートが見つかった。Celesta が63個、Nylon Guitar が35個、Harp が1個。
+- 修正では、同じ Kontakt のプリセットを1オクターブ下げて使い、標準のオーディオのピッチを +12 セミトーン、元の標準の EQ、フェーダー、パンを使う。オーバーレイは、不足しているノートに限定する。既存の有効なノートと、元のプロジェクトは維持する。代替の標準の楽器は同梱していない。
+- 健全性のカウンタは、トップレベルのフィールドではなく、各トラックの `plugin_health` から読む。過去のカウンタには、停止したグラフの初期化が含まれることがある。
+- 受け入れには、キャプチャ中に利用可能なステータスが観測されること、プラグインのアンダーランの差分がゼロであること、エンジンの xrun の差分がゼロであること、キャプチャのドロップがゼロであることが必要。トラックごとの健全性を確認していない旧報告は、未検証として扱う。
+
+## 旧版の工場リプレイ（ソース STEM の改訂前）
+
+以下は改訂前の結果であり、最終版（v3）で置き換える。
+
+4つすべてを `FLOAT_DISABLED_PLUGIN_BACKENDS=all` で再作成した。警告も劣化ステータスもなく書き出し、受け入れ済みの完全なマスターとサンプル単位で一致した（最大差0）。React のスナップショットは、バックエンドのリビジョン、トラック ID、クリップ数、サンプルレートと一致した。フロントエンドのコンソール出力にエラーはなかった。
+
+| デモ | トラック／クリップ | 統合ラウドネス（LUFS） | LRA | 真のピーク（dBTP） |
+| --- | ---: | ---: | ---: | ---: |
+| Trailblazer Rush | 18／134 | -12.2 | 3.1 | -1.5 |
+| Wild Fanfare | 15／12 | -11.3 | 2.9 | -1.6 |
+| Pixel Lanterns | 12／58 | -14.7 | 5.6 | -1.4 |
+| Midnight Runaway | 14／27 | -12.3 | 3.4 | -1.6 |
+
+真のピークとラウドネスは、独立した FFmpeg の `ebur128=peak=true` で測定した。Wild Fanfare の20〜60 Hz の相対エネルギーは、約60%から35%に下がり、低音の主張が弱まった。標準テンプレートのファイルは、プロジェクトの状態を直接パッチせず、CommandBus で編集したプロジェクトから再生成した。
+
+実マスター出力のキャプチャも、4つそれぞれ2つの代表セクションで合格した。保存済みとライブのプロジェクトのクロックは 48 kHz。デバイスは 96 kHz で動作し、バックエンドのリサンプラーを介した。1024フレームのコールバックを観測した。約8.05秒のステレオのキャプチャ8件は、xrun とドロップの差分がゼロで、完全に無音のフレームはなかった。
+
+完全なオフラインのマスターと比較すると、100 ms の RMS dB エンベロープの相関は 0.980〜0.998、最大 RMSE は 0.43 dB、平均の RMS の差は 0.05 dB 以内だった。トラックごとの外部プラグインの健全性リストと、メディアの問題はすべて空だった。これは代表セクションのデバイスの証拠であり、曲全体のデバイスキャプチャを主張するものではない（`worker-final-rt/rt-acceptance-final-four-valid.json`）。
+
+## 外部の楽器を焼き込んだデモの再リプレイ（改訂版）
+
+改訂後の3つのテンプレートはすべて、外部のバックエンドを無効にした新しいプロジェクトで実体化した。完全な書き出しは、受け入れ済みの改訂マスターと正確に一致した（最大サンプル差0）。書き出しの警告も劣化もない。
+
+React のスナップショットは、すべてのトラック ID、クリップ数、48 kHz のサンプルレート、リビジョン0と一致した。コンソールにエラーはなかった。検証済みのマニフェストとメディアは、本番の工場リソースのツリーにコピーした（`accepted-v2/`）。
+
+| デモ | トラック／クリップ | 統合ラウドネス（LUFS） | LRA | 真のピーク（dBTP） |
+| --- | ---: | ---: | ---: | ---: |
+| Kaleidoscope Caravan | 19／15 | -15.1 | 4.8 | -1.4 |
+| Wild Fanfare | 15／12 | -11.3 | 2.9 | -1.6 |
+| Midnight Runaway | 14／27 | -12.3 | 3.5 | -1.7 |
+
+独立したソーストラックのソロ分析では、Kaleidoscope の15の別々のパートに、予期しない無音やクリッピングはなかった。バスの書き出しは、上記の欠陥のため除外している。ソロの出力にはマスターのチェーンが含まれるため、線形の分解にはならない。
+
+金管パートのコーラスが静かなのは、まばらな保持コードの支えと一致する。測定したレベルだけでは、全体のゲインの引き上げは正当化されない。低域の重なりは、リスニングでの検討事項である。数値的にマスキングを証明するものではない（`worker-kaleido-mix-audit/review.md`）。
+
+## 品質ゲート
+
+### 修正後の検証
+
+ネイティブモードとチェック付きのオフライン処理の修正の後、フォーマット、workspace の Clippy、workspace の全テスト、Miri、リリースビルドが合格した。このリリースでは、エージェントの受け入れも合格した（ピーク 0.5、48,384 フレーム、不連続なし）。プラグインのバックエンドの欠如の15の組み合わせもすべて合格した。
+
+これらの歴史的なゲートは、バス STEM、AU のメインループ、アンピッチのストリーミングの修正より前のものである。後述する最終のソースのゲートが、これらを置き換える。
+
+### バス STEM の修正後
+
+- float-engine のテスト、対象の Clippy とフォーマット、リリースのコンパイルは合格。
+- SDK のブリッジはコンパイルされる。ただし、AGain のフィクスチャのテストは、サンプルのバンドルがないため、明示的にスキップされた。
+- ネイティブの Kontakt の証拠は別に記録する。
+- 最新のバス修正のゲート: workspace のフォーマット、厳密な workspace の Clippy、workspace の全テスト、Miri、フロントエンドのテスト（55ファイル、560テスト、sidecar 9テスト）、エージェントの受け入れ（ピーク 0.5、48,128 フレーム、不連続なし）、プラグインの欠如の15の組み合わせ。
+
+### パッケージングと署名
+
+`APPLE_SIGNING_IDENTITY=- npm run bundle` で署名した。署名なしのビルドはヘッドレスでは起動できたが、バンドルのリソースの封印の検証に失敗した。アドホック署名のビルドは、`codesign --verify --deep --strict` に合格する。これは Developer ID や公証の受け入れではない。
+
+古い生成アプリのフォルダには、無関係な古い floatctl が含まれていた。そのため、最終のバンドルは、生成フォルダを一度クリアしてから作った。
+
+### 主なゲートのコマンド
 
 - `cargo fmt --all -- --check`
 - `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace -- --test-threads=1`, including golden renders and the media/exporter regressions
-- `npm ci`, `npm run build`, `npm test`: 55 Vitest files / 560 tests plus nine sidecar tests
-- Release desktop, tools, plugin sandbox, and plugin binaries rebuilt after repairs
-- `scripts/agent_accept.sh --bin-dir target/release --work tmp/demo-audit-20261003/agent-accept-final --keep`: passed
-- Plugin backend absence matrix: 15 combinations passed
-- `cargo +nightly miri test -p float-engine --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact`: passed
-- Existing 34 packaged AAC STEMs and corresponding source/selected RT WAVs: no nonzero repeated callback blocks detected at lags 128/256/512/1024 frames. The final independent audit now covers all 34 production AAC STEMs, including the revised Kaleidoscope material: full decoding, matching staged/production hashes, no nonfinite or clipped samples, no qualifying internal exact-zero gaps, and no qualifying adjacent repeated nonzero blocks at any of those four lags (`tmp/worker-final-aac-audit/summary.json`).
+- `cargo test --workspace -- --test-threads=1`（golden レンダリングと media／exporter の回帰を含む）
+- `npm ci`、`npm run build`、`npm test`: Vitest 55ファイル、560テスト、sidecar 9テスト
+- 修正後に、リリースの desktop、tools、plugin sandbox、plugin のバイナリを再ビルド
+- `scripts/agent_accept.sh --bin-dir target/release --work tmp/demo-audit-20261003/agent-accept-final --keep`: 合格
+- プラグインのバックエンド欠如のマトリックス: 15組み合わせ合格
+- `cargo +nightly miri test -p float-engine --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact`: 合格
+- 既存の34個のパッケージ済み AAC STEM と、対応するソースおよび選択済みの RT の WAV: 繰り返しのコールバックブロックは検出されなかった（ラグ 128、256、512、1024 フレーム）。最終の独立した監査は、改訂後の Kaleidoscope の素材を含む34個の本番 AAC STEM すべてを対象にした。完全なデコード、ステージングと本番のハッシュの一致、非有限またはクリップしたサンプルがないこと、適格な内部の完全ゼロの区間がないこと、4つのラグのいずれでも適格な隣接する繰り返しの非ゼロブロックがないことを確認した（`tmp/worker-final-aac-audit/summary.json`）。
 
-The shared-memory layout is unchanged; native mode selection uses the existing FFI boundary, and pitch preparation is non-RT. All five standalone projects in `~/Music/Float Demos/2026-10-04-verified/` now pass complete reopen/export comparison with all external backends disabled: frame counts match and maximum sample difference is zero. Every project.json is unchanged after the check. The earlier signed app bundle also instantiated all five templates and rendered complete masters with exact PCM equality. It predates the final AU/unpitched-streaming repairs and replacement Drums; final bundle and device checks are recorded separately. GitHub Actions have not been run for these unpublished local changes. Numeric/automatic evidence is not a claim of human listening review.
+### 補足
 
-Verified masters and standalone projects for the four completed demos were copied to `~/Music/Float Demos/2026-10-04/`. Discovery metadata, recovery locks, and derived caches were excluded. All referenced media are project-local. Each copied project was reopened with all external plugin backends disabled and its complete export matched the delivered master sample-for-sample (maximum difference 0).
+共有メモリのレイアウトは変わっていない。ネイティブモードの選択は既存の FFI の境界を使う。ピッチの準備は非 RT で行う。
 
-The latest bus-repair gates pass workspace formatting, strict workspace Clippy, all workspace tests, Miri, frontend tests (55 files / 560 tests plus nine sidecar tests), agent acceptance (peak 0.5, 48,128 frames, zero discontinuities), and all 15 plugin-absence combinations. Logs use the `*-final-bus.log`, `agent-accept-bus.log`, `plugin-degrade-bus.log`, and `frontend-tests-final.log` names. Local packaging uses `APPLE_SIGNING_IDENTITY=- npm run bundle`; a plain unsigned build could launch headless but failed bundle resource-seal verification. The ad-hoc signed build passes `codesign --verify --deep --strict`; this is not Developer ID or notarization acceptance. An old generated app directory contained an unrelated stale floatctl, so the final bundle is built from a freshly cleared generated app directory. The backup of the earlier generated package is retained under the audit directory.
+独立した5つのプロジェクトは、外部のバックエンドをすべて無効にした状態で、完全な再オープンと書き出しの比較に合格した。フレーム数は一致し、最大サンプル差はゼロ。チェックの後も、各 project.json は変わっていない。
 
-Live stock-only bus-STEM exports now produce three distinct nonzero returns with no export error/warning/degradation: Drum Room peak/RMS 0.01749/0.001439, Chamber 0.03458/0.003092, Hall 0.09620/0.008230. Full mix remains PCM-exact to the accepted master. Eleven source STEMs match the prior baseline exactly. Four had differing initial samples but exact matching PCM after ten seconds with identical media hashes. This was reproduced as an offline read-ahead-ring miss and repaired as described above; the final repeated source-STEM check is recorded separately.
+以前の署名済みアプリのバンドルも、5つのテンプレートを実体化し、完全なマスターをPCMで完全一致させて描画した。ただし、これは最終の AU と非ピッチのストリーミングの修正、および差し替えた Drums より前の結果である。最終のバンドルとデバイスの確認は、別途記録する。
 
+GitHub Actions は、これらの未公開のローカル変更に対しては実行していない。数値と自動の証拠は、人による試聴の確認ではない。
 
-## Final source and asset set (v3)
+## 最終のソースとアセット（v3）
 
-The final source passes `cargo fmt --all -- --check`, strict workspace Clippy,
-`cargo test --workspace`, the specified shared-cell Miri gate, release compilation,
-agent acceptance (peak 0.5, 48,128 frames, no discontinuities), and all 15
-plugin-absence combinations. Logs use `*-final-streaming-au.log`. The latest
-frontend gate remains 55 Vitest files / 560 tests plus nine sidecar tests;
-there were no subsequent UI source changes.
+最終のソースは、次のすべてに合格した。`cargo fmt --all -- --check`、厳密な workspace の Clippy、`cargo test --workspace`、指定の shared-cell の Miri ゲート、リリースのコンパイル、エージェントの受け入れ（ピーク 0.5、48,128 フレーム、不連続なし）、プラグインの欠如の15組み合わせ。ログは `*-final-streaming-au.log`。最新のフロントエンドのゲートは、55の Vitest ファイル、560テスト、sidecar 9テストで、その後に UI のソースは変更していない。
 
-All five v3 templates were created and reopened with every foreign backend
-disabled. Their complete 48 kHz/PCM24 exports match their accepted masters exactly.
-React/backend track IDs, clip IDs, revision zero, and sample rate agree; console
-errors are zero. Source masters have no clipped/nonfinite samples or unexpected
-internal silent gaps. The verified replacement Drums AAC is now in the production
-factory tree; all 39 demo manifest/media files match staging by SHA-256.
-Evidence: `accepted-v3/{id}-final-replay.json`, `five-ui-confirmation.json`,
-`production-assets-applied.json`, and `{id}-metrics.json`.
+v3 の5つのテンプレートはすべて、外部のバックエンドをすべて無効にして作成し、再オープンした。完全な48 kHz／PCM24 の書き出しは、受け入れ済みのマスターと正確に一致した。React とバックエンドのトラック ID、クリップ ID、リビジョン0、サンプルレートは一致した。コンソールのエラーは0。ソースのマスターに、クリップや非有限のサンプル、予期しない内部の無音はない。
 
-| Demo | Integrated LUFS | LRA | True peak dBTP |
+差し替えた Drums の AAC は、本番の工場ツリーに入った。デモのマニフェストとメディアの39ファイルは、すべてステージングと SHA-256 で一致する（`accepted-v3/{id}-final-replay.json`、`five-ui-confirmation.json`、`production-assets-applied.json`、`{id}-metrics.json`）。
+
+| デモ | 統合ラウドネス（LUFS） | LRA | 真のピーク（dBTP） |
 | --- | ---: | ---: | ---: |
 | Kaleidoscope Caravan | -15.1 | 4.8 | -1.4 |
 | Trailblazer Rush | -12.2 | 3.1 | -1.5 |
@@ -161,125 +275,69 @@ Evidence: `accepted-v3/{id}-final-replay.json`, `five-ui-confirmation.json`,
 | Pixel Lanterns | -14.7 | 5.6 | -1.4 |
 | Midnight Runaway | -12.3 | 3.4 | -1.7 |
 
-The first four complete v3 masters remain PCM-exact to v2. Midnight Runaway
-uses the newly printed original Drums, with overall RMS changing by +0.0073 dB.
-Independent FFmpeg loudness/true-peak results remain within the established mix
-headroom. Its source preset, MIDI placement, stock processing, and -4 dB STEM
-normalization are retained; round-robin source-render differences are not treated
-as an alignment error or removed by arbitrary trimming.
+- 最初の4つの v3 のマスターは、v2 と PCM で完全に一致する。
+- Midnight Runaway は、新しく印刷した元の Drums を使う。全体の RMS は +0.0073 dB 変わった。
+- 独立した FFmpeg のラウドネスと真のピークの結果は、確立されたミックスのヘッドルームの内に収まる。
+- 元のソースのプリセット、MIDI の配置、標準の処理、-4 dB の STEM の正規化は維持する。ラウンドロビンのソースのレンダリングの差は、整列の誤りとは扱わない。任意のトリミングで取り除くこともしない。
 
-No-SDK VST3 stub compilation now matches the process-mode argument of the SDK
-path. Eleven no-SDK tests and strict VST3 Clippy pass, as does a no-SDK Linux
-sandbox all-targets check. Optional sandbox builds with no child features,
-VST3-only, and AU-only compile and produce unit-test executables after feature
-guards were restored. Some optional feature configurations report unused-helper
-warnings; only the default-feature strict workspace Clippy gate is claimed.
+SDK なしの VST3 のスタブのコンパイルは、SDK の経路のプロセスモードの引数と一致するようになった。SDK なしのテスト11件と、厳密な VST3 の Clippy は合格した。SDK なしの Linux のサンドボックスの all-targets のチェックも合格した。任意のサンドボックスのビルド（子の機能なし、VST3 のみ、AU のみ）は、機能のガードを復元した後、コンパイルされ、ユニットテストの実行ファイルを生成する。一部の任意の機能の構成では、未使用のヘルパーの警告が出る。主張しているのは、既定の機能の厳密な workspace の Clippy のゲートのみである。
 
+最終の独立した書き出しは、`~/Music/Float Demos/2026-10-04-final/` に保存した。内容は、自己完結した5つのプロジェクト、48 kHz／PCM24 のマスター、検証のメタデータ。すべてのコピーは、外部のバックエンドをすべて無効にして再オープンし、完全に書き出した。5つすべてが、納品したマスターと PCM で完全一致した。書き出しのエラー、警告、劣化、プラグインの健全性の行はない。プロジェクトの JSON のハッシュは変わっていない。以前の配布のツリーも、SHA-256 のスナップショットの比較で変わっていないことを確認した（`worker-standalone-final/verification-summary.json`）。
 
-The final standalone set is saved under
-`~/Music/Float Demos/2026-10-04-final/`, including five self-contained projects,
-48 kHz PCM24 masters, and verification metadata. Every final copy was reopened
-with all foreign backends disabled and exported in full: all five are PCM-exact
-to the delivered masters, with no export errors/warnings/degradation or plugin
-health rows. Project JSON hashes remain unchanged. Runtime caches/discovery and
-session locks are excluded. Earlier `2026-10-04/` and `2026-10-04-verified/`
-delivery trees are unchanged by SHA-256 snapshot comparison. Evidence is
-`worker-standalone-final/verification-summary.json`.
+### 最終の AU のメインループとキーの範囲の再確認
 
+同じ保存済みの Kaleidoscope のプリセットで、AU のメインループを使ったホストのキー範囲を再確認した。
 
-A final AU-main-loop host key-range recheck keeps the same saved Kaleidoscope
-presets. Celesta 73–84 and Harp 95 remain digitally silent before the positive
-control, with positive controls afterward. Celesta's two plugin underruns arose
-in silent playback before the target notes and did not increase through their
-windows; Harp has zero delta. Nylon 80/81/83 remains silent while key 60 is
-positive, but one underrun occurred before its first note and another between
-that first note and capture completion. That later event is not attributed to a
-specific note. These are paced-Null probes, not physical-device measurements or
-a vendor sample-readiness guarantee. The same-preset octave rescue remains in
-the accepted STEMs. Evidence: `worker-native-keyrange/keyrange-audition-group-first-v2.json`
-and `nylon-health-timing-retry.json`. Counter names refer to plugin underruns,
-including AU, rather than a VST3-specific counter.
+- Celesta の 73〜84 と Harp の 95 は、正のコントロールの前には、デジタルの無音のままだった。正のコントロールの後には、音が出た。
+- Celesta のプラグインのアンダーラン2件は、ターゲットのノートの前、無音の再生中に起きた。その後、各区間を通じて増えなかった。Harp の差分はゼロ。
+- Nylon の 80、81、83 は無音のまま。一方、キー60は正だった。最初のノートの前に1件、最初のノートからキャプチャの完了までの間に1件のアンダーランが起きた。後者は、特定のノートには帰属させない。
+- これらはペースを制御した Null のプローブであり、物理デバイスの測定や、ベンダーのサンプルの準備完了の保証ではない。
+- 同じプリセットでのオクターブ下げの修正は、受け入れ済みの STEM に残っている。
+- 根拠は `worker-native-keyrange/keyrange-audition-group-first-v2.json` と `nylon-health-timing-retry.json`。カウンタの名前は、AU を含むプラグインのアンダーランを指し、VST3 固有のカウンタではない。
 
+### 非ピッチのストリーミングの修正後の再現性
 
-After the unpitched streaming repair, two independent fresh factory runtimes
-exported the 0–12-second loop range as 18 STEMs each. All 18 corresponding
-PCM payloads match exactly. The first range's Drum Room is expected to be silent:
-its first event is at 12.6743125 seconds. A fresh 12–24-second range confirms
-that return starts at range offset 0.6743125 seconds; all three bus returns are
-nonzero and pairwise PCM-distinct, with no clipping. These are stock-only
-release runtime exports with asynchronous completion checked. They establish
-repeatability for the tested ranges, separately from full-master PCM acceptance.
-Evidence: `tmp/demo-audit-20261004/worker-streaming-offline-repeat/bus-window-report.json`
-and `streaming-offline-repeat-report.json` in that directory.
+2つの独立した新しい工場のランタイムが、それぞれ0〜12秒のループの範囲を、18個の STEM として書き出した。対応する18個の PCM のペイロードは、すべて完全に一致した。
 
+最初の範囲の Drum Room が無音なのは想定どおり。最初のイベントは12.6743125秒にあるため。新しい12〜24秒の範囲では、そのリターンが範囲のオフセット0.6743125秒から始まることを確認した。3つのバスのリターンはすべて非ゼロで、互いに PCM が異なり、クリッピングもない。
 
-## Final signed bundle acceptance
+これらは、標準のみのリリースのランタイムの書き出しで、非同期の完了を確認している。テストした範囲の再現性を確立するもので、フルマスターの PCM の受け入れとは別である（`tmp/demo-audit-20261004/worker-streaming-offline-repeat/bus-window-report.json`、`streaming-offline-repeat-report.json`）。
 
-`APPLE_SIGNING_IDENTITY=- npm run bundle` completed from a fresh generated app
-directory after all source fixes and final factory assets. The previous generated
-app/DMG are preserved under `pre-v3-bundle-backup/`. Deep strict signature
-verification passes; this is an ad-hoc signature, without Developer ID,
-notarization, or Gatekeeper acceptance. The new DMG passes `hdiutil verify`.
-The earlier read-only DMG mount attempt was blocked by the host; no mounted-image
-launch acceptance is claimed. `/Applications` has not been overwritten.
+## 最終の署名済みバンドルの受け入れ
 
-The actual new app executable, launched directly without a factory override,
-enumerates and instantiates all five templates with all foreign backends disabled.
-Its complete 48 kHz PCM24 exports are bit-exact to all five v3 masters, with
-no export errors/warnings/degradation. All packaged factory paths and hashes
-match the product source tree. Evidence: `worker-final-package-v3/package-acceptance.json`,
-`codesign-v3.log`, `bundle-v3.log`, and `dmg-v3-verify.log`.
+すべてのソースの修正と最終の工場アセットの後、新しく生成したアプリのフォルダから `APPLE_SIGNING_IDENTITY=- npm run bundle` を実行した。以前に生成したアプリと DMG は、`pre-v3-bundle-backup/` に保存した。
 
-Signing changes complete Mach-O file hashes. Isolated copies normalized by
-removing signatures confirm that packaged CLI, bare host, and nested host payloads
-match the current release binaries. The packaged desktop's `__TEXT,__text`
-section is identical to the current release executable; complete-file differences
-are retained rather than reported as hash equality. Actual packaged execution
-and full audio comparison establish the demo acceptance independently.
-Evidence: `bundle-v3-normalized-check/report.json` and `desktop-sections.json`.
+- 深い厳密な署名の検証は合格した。これはアドホック署名で、Developer ID、公証、Gatekeeper の受け入れではない。
+- 新しい DMG は `hdiutil verify` に合格した。
+- 以前の読み取り専用の DMG のマウントは、ホストによってブロックされた。そのため、マウントしたイメージからの起動の受け入れは主張しない。
+- `/Applications` は上書きしていない。
 
-The final production AAC audit covers 34 assets: 33 are unchanged by SHA-256
-from the previous complete decode audit, and the replaced Drums uses its new
-decode audit. Finite/clipping/internal-gap/active-repeat failures are zero.
-The historical 14 candidate AAC comparisons have no matching final asset hashes
-and are not used to measure current shipping files. Evidence:
-`worker-final-aac-v3/summary.json` and `tmp/worker-final-aac-audit/checkpoint.json`.
+工場のオーバーライドなしで、実際の新しいアプリの実行ファイルを直接起動すると、5つのテンプレートを列挙して実体化する。外部のバックエンドはすべて無効。完全な48 kHz／PCM24 の書き出しは、5つの v3 のマスターとビット単位で一致した。書き出しのエラー、警告、劣化はない。パッケージ内の工場のパスとハッシュは、すべてソースツリーと一致した（`worker-final-package-v3/package-acceptance.json`、`codesign-v3.log`、`bundle-v3.log`、`dmg-v3-verify.log`）。
 
+署名により、Mach-O ファイル全体のハッシュは変わる。署名を取り除いて正規化した分離コピーで確認すると、パッケージ内の CLI、素のホスト、入れ子のホストのペイロードは、現在のリリースのバイナリと一致した。パッケージ済みのデスクトップの `__TEXT,__text` セクションは、現在のリリースの実行ファイルと同一である。ファイル全体の差は、そのまま残す。ハッシュの一致とは報告しない。デモの受け入れは、パッケージ済みの実際の実行と、音声の完全な比較によって独立に確立された（`bundle-v3-normalized-check/report.json`、`desktop-sections.json`）。
 
-## Final representative hardware acceptance
+最終の本番 AAC の監査は、34個のアセットを対象とした。33個は、前回の完全なデコード監査から SHA-256 が変わっていない。差し替えた Drums は、新しいデコードの監査を使う。有限性、クリッピング、内部の欠落、アクティブな繰り返しの失敗は0。過去の14個の候補の AAC の比較は、最終アセットのハッシュと一致しないため、現在の出荷ファイルの測定には使わない（`worker-final-aac-v3/summary.json`、`tmp/worker-final-aac-audit/checkpoint.json`）。
 
-All five final demos were created in fresh scratch projects and captured at two
-representative sections each with every foreign backend disabled. The actual
-system-default hardware backend is running at 96 kHz / 1024 frames, resampling
-saved/live 48 kHz project clocks. All ten roughly eight-second captures have
-finite stereo audio, zero exact-silent frames, zero full-scale/clipped samples,
-zero engine xrun delta, and zero capture drops. Media issues, foreign effects,
-and reported plugin health events are absent. Release fingerprints are unchanged
-before/after; only owned runtimes were started/shut down and isolated settings
-were used. Other users' no-audio sessions were left alone.
+## 最終の代表的なハードウェアの受け入れ
 
-The original 100 ms RMS-dB envelope search uses a 10 ms offset grid; correlations
-are 0.97388–0.99878, maximum RMSE 0.47214 dB, and mean level differences are
-within 0.035 dB. Pixel's chorus is the weakest coarse comparison. Rechecking
-that same captured WAV near the coarse optimum at single-sample offsets gives
-+77.75 ms alignment, correlation 0.978479 and RMSE 0.430622 dB, compared with
-+80 ms / 0.973881 / 0.472136 dB on the coarse grid. Mean RMS difference remains
-+0.008 dB. Finer alignment explains part of the difference, but a small residual
-remains; no threshold was relaxed and no missing-sample cause is inferred from
-this diagnostic. The earlier observed 0.980–0.998 range was a previous run's
-measurement, not a newly adopted acceptance limit.
+最終の5つのデモはすべて、新しいスクラッチのプロジェクトで作成し、外部のバックエンドをすべて無効にして、それぞれ2つの代表セクションでキャプチャした。実際のシステム既定のハードウェアのバックエンドは、96 kHz、1024フレームで動作し、保存済みとライブの48 kHz のプロジェクトのクロックをリサンプルした。
 
-These hardware checks are representative-section evidence, separately from
-complete-song deterministic offline exports and original-instrument onset/sustain
-checks. They do not constitute a complete-song hardware capture or human listening
-review. Evidence: `rt-updated-five/rt-acceptance-project48-v2-summary.json`,
-`rt-acceptance-project48-v2.json`, and `pixel-chorus-alignment-refinement.json`.
+約8秒のキャプチャ10件すべてで、有限のステレオ音声、完全に無音のフレームがゼロ、フルスケールまたはクリップしたサンプルがゼロ、エンジンの xrun の差分がゼロ、キャプチャのドロップがゼロだった。メディアの問題、外部のエフェクト、報告されたプラグインの健全性のイベントはない。リリースのフィンガープリントは、前後で変わっていない。起動と停止をしたのは、自分が所有するランタイムのみで、分離した設定を使った。
 
+元の100 ms の RMS dB エンベロープの探索は、10 ms のオフセットのグリッドを使った。相関は 0.97388〜0.99878、最大 RMSE は 0.47214 dB、平均のレベルの差は 0.035 dB 以内。Pixel のコーラスが、最も粗い比較で弱い。
 
-## 明示的96 kHz設定での起動不具合（2026-10-04追補）
+同じキャプチャした WAV を、粗い最適点の近くで1サンプル単位のオフセットで再確認すると、+77.75 ms の整列、相関 0.978479、RMSE 0.430622 dB になった。粗いグリッドでの +80 ms／0.973881／0.472136 dB と比べると改善している。平均の RMS の差は +0.008 dB のまま。より細かい整列で差の一部は説明できるが、小さな残差は残る。閾値は緩めていないし、この診断から欠落したサンプルの原因を推定してもいない。以前に観測した 0.980〜0.998 の範囲は、前回の実行の測定値であり、新たに採用した受け入れの基準ではない。
 
-上記の最終device確認はsample_rate=None / default device / callback1024の条件だった。ユーザーのUR22C / explicit96000 /512でUUID proxyをin-place変換する起動不具合を見落としていた。旧48k参照の保持・atomic公開・verified-original recoveryを修正し、実際の破損projectの復旧と更新済みinstalled appでのnative起動・再生を確認した。詳細と新しい5曲の96k起動・reopen/full-PCM一致は[専用レポート](2026-10-04-demo-rate-proxy-startup.md)に記録する。
+これらのハードウェアの確認は、代表セクションの証拠である。曲全体の決定的なオフラインの書き出し、元の楽器のオンセットとサステインの確認とは別に扱う。曲全体のハードウェアのキャプチャや、人による試聴の確認とはみなさない（`rt-updated-five/rt-acceptance-project48-v2-summary.json`、`rt-acceptance-project48-v2.json`、`pixel-chorus-alignment-refinement.json`）。
 
-## 96 kHzでの後半無音と波形ずれ（2026-10-04追補）
+## 明示的な96 kHz 設定での起動不具合（2026-10-04追補）
 
-前回追補のfull PCM一致は48 kHzで再openした条件であり、96 kHzのまま全曲が再生される証拠ではなかった。96 kHz起動時のCore source範囲変換漏れを修正し、5曲を96 kHz graphのまま全曲export・96 kHz保存再openで再検証する。実機全曲と波形coverageを含む結果は[専用レポート](2026-10-04-resample-source-window.md)を参照。
+上記の最終のデバイス確認は、`sample_rate=None`、既定のデバイス、コールバック1024 の条件で行った。利用者の環境（UR22C、明示的な 96000 Hz、バッファ 512）では、UUID のプロキシをその場で変換する起動不具合を見落としていた。
+
+旧 48k の参照の保持、atomic な公開、verified-original からの復旧を修正した。実際に壊れたプロジェクトの復旧と、更新済みのインストール済みアプリでのネイティブの起動と再生を確認した。詳細と、新しい5曲の 96k での起動、再オープン、full PCM の一致は、[専用レポート](2026-10-04-demo-rate-proxy-startup.md)に記録する。
+
+## 96 kHz での後半の無音と波形のずれ（2026-10-04追補）
+
+前節の full PCM の一致は、48 kHz で再オープンした条件での結果である。96 kHz のまま全曲が再生されたことを示すものではない。
+
+96 kHz での起動時に、Core 側の source 範囲の変換が漏れていた。この漏れを修正した。5曲を 96 kHz の graph のまま全曲書き出し、96 kHz で保存して再オープンする検証の結果は、実機の全曲と波形のカバレッジを含め、[専用レポート](2026-10-04-resample-source-window.md)を参照。
