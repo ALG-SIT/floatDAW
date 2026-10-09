@@ -1,10 +1,8 @@
-# タスク0037: Phase 5 意図ベクトル推定の本格化
-
-担当: **Codex**。設計書 §3.3(選好は言葉を介さない意図表明)/ §2.4(境界規律)。前提: 0027 埋め込み worker(`float-ml` / `apps/ml-worker`)、0029 の `estimate_intent_vector`(現状は read 集約で vector-ref を返すのみ)、`CreativeIntent.preference_log`(Adopted/Rejected/Refined/Abandoned)、`SetCreativeIntentVector`(0029)。
+# タスク0037: 意図ベクトル推定の本格化
 
 ## 0. スコープと境界(厳守)
 
-0029 の意図ベクトル推定を、**選好履歴(preference_log)から実際に意図ベクトルを推定する**ところまで本格化する。変更してよい crate: `crates/float-tools`(推定ロジック・API)、`crates/float-ml`(必要なら埋め込み集約ヘルパ。ただし ml-worker バイナリの推論経路は極力据え置き、既存 embedding job を再利用)。**`apps/ml-worker` の推論本体は変更しない(既存 embedding job を使う)。`crates/float-persist` / `crates/float-datafactory` に触れない**(0038 が並行で触る)。float-engine RT・desktop は最小(結果表示があれば可、無くても可)。
+0029 の意図ベクトル推定を、**選好履歴(preference_log)から実際に意図ベクトルを推定する**ところまで本格化する。変更してよい crate: `crates/float-tools`(推定ロジック・API)、`crates/float-ml`(必要なら埋め込み集約ヘルパ。ただし ml-worker バイナリの推論経路は極力据え置き、既存 embedding job を再利用)。**`apps/ml-worker` の推論本体は変更しない(既存 embedding job を使う)。`crates/float-persist` / `crates/float-datafactory` に触れない**。float-engine RT・desktop は最小(結果表示があれば可、無くても可)。
 
 **§2.4 境界規律(絶対)**: 埋め込み座標を説明に出さない。意図ベクトルは「方向の仮説」の内部データ。API 出力は候補・類似・方向・confidence まで。軸に意味を主張しない。
 
@@ -35,7 +33,3 @@
 4. worker 不在 degrade。注入境界で権限昇格しない。
 5. `cargo build/test/clippy/fmt --workspace` PASS(必要なら `TMPDIR=/private/tmp`)。desktop を触った場合は npm test/tsc/build PASS。
 6. ml-worker 推論本体/persist/datafactory 未変更(`git status`)。
-
-## 5. 報告書書式
-
-冒頭ステータス。受け入れマトリクス。追加/変更ファイル。推定アルゴリズムの説明。§2.4 境界維持。未達(実 CLAP モデル無しでの弁別能限界)。引き継ぎ。作業完了後コミットしないこと。報告書必須。web 調査可。

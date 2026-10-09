@@ -4,7 +4,7 @@
 現在 `apps/desktop/src/App.tsx` 内にある原始的な PianoRoll (グリッド行+ボタン操作) を、
 主要DAW水準のマウス編集可能な専用エディタに刷新する。
 
-## 背景 (Claude調査済みの現状)
+## 背景と実装確認項目
 - 既存実装: App.tsx 内 `function PianoRoll({ clip, busy, onApplyBatch })` (497行付近)。
   ノートは行リスト表示で、ドラッグ編集不可。
 - 使用可能な既存Command: `AddNotes` / `DeleteNotes` / `MoveNotes` / `ResizeNotes` /
@@ -35,8 +35,7 @@
 - `apps/desktop/src/App.tsx`: 既存 PianoRoll 関数の削除と新コンポーネント呼び出しへの
   置換、および import 修正のみ (他区画への変更禁止)
 - `apps/desktop/src/locales/*`, `styles.css`
-- **変更禁止**: `apps/desktop/src/Timeline.tsx`、`components/TrackHeader.tsx`
-  (並行タスク0062が編集中)、`crates/` 全域、`src-tauri/` 全域
+- **変更禁止**: `apps/desktop/src/Timeline.tsx`、`components/TrackHeader.tsx`、`crates/` 全域、`src-tauri/` 全域
 
 ## 受け入れ条件 (全て必須)
 1. マウスのみでノートの作成→移動→リサイズ→velocity調整→削除の一連の編集が完結
@@ -48,11 +47,10 @@
 
 ## 禁止事項
 - 勝手な commit / push / reset / clean
-- 既存の未コミット変更の破壊、無関係な変更
 - Command型の新設・変更 (既存語彙のみ使用)
 - Timeline.tsx / TrackHeader.tsx への変更 (0062と競合するため絶対禁止)
 
-## 終了時
-`docs/reports/0063_pianoroll_overhaul_report.md` に、使用モデル、実装内容、設計判断、
+## 検証記録
+`docs/reports/0063_pianoroll_overhaul_report.md` に、実装内容、設計判断、
 変更ファイル一覧、テスト結果、残課題、`git status --short` と `git diff --stat` の
 要約を記載すること。

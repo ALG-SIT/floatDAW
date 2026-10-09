@@ -1,42 +1,33 @@
-# ADR-0013: Defer SDK-Backed VST3 Runtime to Phase 4
+# ADR-0013: SDKを使うVST3 ランタイムをPhase 4へ延期する
 
-- Status: Accepted
-- Date: 2026-06-15
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 日付: 2026-06-15
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-Phase 3 implemented an isolated `float-vst3-scanner` child process, JSON IPC,
-bundle discovery, crash detection, and an aborting fixture. The remaining
-`Vst3Backend` instantiate/state code is a deterministic Float DSP feasibility
-stand-in. It does not load a VST3 component factory, component/controller pair,
-parameter queues, or SDK stream state.
+Phase 3では、独立した`float-vst3-scanner`子プロセス、JSON IPC、bundle検出、crash検出、異常終了fixtureを実装した。一方、既存の`Vst3Backend`は決定的なFloat DSPを使った実現可能性の確認用であり、VST3 component factory、component/controllerの組、パラメーター キュー、SDK stream 状態をロードしない。
 
-Completing an SDK-backed runtime safely requires a separate binary boundary,
-platform bundle loading, component/controller lifecycle policy, state stream
-compatibility, and a sandbox decision. Those concerns are the Phase 4 VST3
-practical-use scope, not a prerequisite for proving Phase 3 scanner isolation.
+SDKを使うランタイムを安全に完成させるには、別binaryとの境界、各OSのbundle loader、component/controllerのライフサイクル、状態 streamとの互換性、sandbox方針が必要である。これらはPhase 4のVST3実用化に属し、Phase 3のscanner隔離を確認する前提ではない。
 
-## Decision
+## 決定
 
-Phase 3's VST3 acceptance scope is:
+Phase 3で受け入れるVST3機能は、次に限定する。
 
-- candidate inspection in a separate scanner process;
-- structured IPC;
-- scanner crash containment;
-- clear identification of the existing runtime as a non-SDK feasibility
-  stand-in; and
-- nominative use of the VST3 format name without certification or affiliation
-  claims.
+- 別scanner processによる候補の検査
+- 構造化IPC
+- scanner crashの隔離
+- 現行ランタイムがSDKを使わない実現可能性確認用の代替実装であることの明示
+- 認証・提携を主張せず、VST3形式名を識別目的で使うこと
 
-SDK-backed instantiate, processing, parameter, and state support move to Phase 4.
-The stand-in must not be described as a VST3 host or SDK-backed implementation.
+SDKを使うinstantiate、processing、パラメーター、状態対応はPhase 4へ移す。代替実装をVST3 hostまたはSDK実装として説明しない。
 
-## Consequences
+## 理由
 
-- P3-12 is achieved for the explicitly narrowed Phase 3 scope.
-- Phase 4 must replace, not relabel, the stand-in before real VST3 playback is
-  accepted.
-- The scanner remains useful and required regardless of the later runtime
-  implementation.
+scanner隔離の実証とSDK実装の完成を別の段階に分け、未実装のSDK機能を利用者向けの対応機能と誤認させない。
 
+## 影響
+
+- 上記の限定されたPhase 3範囲ではP3-12を達成とする。
+- 実際のVST3再生を受け入れる前に、Phase 4で代替実装をSDK実装に置き換える。
+- 後続ランタイムの方式にかかわらず、scannerは必要である。

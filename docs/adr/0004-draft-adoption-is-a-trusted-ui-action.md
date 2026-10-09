@@ -1,49 +1,36 @@
-# ADR 0004: Draft Adoption Is a Trusted UI Action
+# ADR-0004: Draftの採用は信頼済みUIの操作とする
 
-- Status: Accepted
-- Date: 2026-06-11
+- 状態: 採用（権限方針はADR-0109で更新）
+- 日付: 2026-06-11
 
-## Context
+## 背景
 
-Report 0006 allowed a `ProposeOnly` MCP connection to call `adopt_draft` for a safe
-proposal. That made `propose_commands` followed by `adopt_draft` equivalent to direct
-execution and contradicted the meaning of `ProposeOnly`.
+レポート0006では、`ProposeOnly`のMCP接続から安全な提案を`adopt_draft`で採用できた。この設計では、`propose_commands`の後に`adopt_draft`を呼ぶと直接実行と同じ結果になり、`ProposeOnly`の意味を失う。
 
-Phase 0 now has a resident Tauri Core process and a human review surface. Pending
-drafts are process-wide so an MCP connection can propose while the trusted UI decides
-whether to adopt or reject.
+Phase 0では常駐Tauri Coreプロセスと人間によるレビュー画面を導入した。保留中のdraftをプロセス全体で共有すれば、MCP接続が提案し、信頼済みUIが採否を決められる。
 
-## Decision
+## 当時の決定
 
-- `ProposeOnly` connections may create and reject their own drafts but may not adopt.
-- The rejection error includes the hint: `Wait for a user to adopt the proposal in the Float DAW UI.`
-- `ExecuteSafe` connections may adopt their own non-destructive drafts.
-- Destructive drafts can only be adopted through the trusted desktop façade after a
-  Core-owned native dialog returns approval.
-- Trusted UI adoption preserves the proposing AI session as the committed history
-  actor. The human review decision is represented by the trusted adoption path rather
-  than by changing the command actor to `User`.
-- No MCP or WebView request contains a caller-controlled `confirmed` field.
+- `ProposeOnly`接続は自身のdraftを作成・却下できるが、採用できない。
+- 拒否エラーには次の案内を含める: `Wait for a user to adopt the proposal in the Float DAW UI.`
+- `ExecuteSafe`接続は、自身の非破壊draftを採用できる。
+- 破壊的draftは、Coreが管理するネイティブダイアログで承認を得た後、信頼済みdesktop façadeだけが採用できる。
+- UIで採用しても、確定履歴上のactorは提案したAI sessionのままにする。人間によるレビューは信頼済み採用経路で記録し、Command actorを`User`へ置き換えない。
+- MCPまたはWebViewの要求に、呼び出し側が指定できる`confirmed`フィールドを含めない。
 
-## Consequences
+## 理由
 
-- External default MCP access is genuinely propose-only.
-- Headless standalone users that intentionally select `ExecuteSafe` retain safe adopt.
-- Draft storage must be shared by Tool API connections in one resident process.
-- Future audit work may add a separate human-review record without changing the command
-  actor.
+当時の設計では、提案権限と実行権限を区別し、破壊的変更の承認をCoreが所有するUI操作に結び付ける必要があった。
 
-## Verification
+## 影響と後続決定
+
+このADRの「外部MCPは`ProposeOnly`」「採用は信頼済みFloat UIだけ」というトランスポート単位の権限方針は、[ADR-0109](0109-shared-production-skills-api.md)で更新された。現在はトランスポートではなく、認証済みの主体に付与された権限で操作を判定する。外部Agentにも`ExecuteSafe`を付与でき、許可された操作はCommandBusを通じてプロジェクトへ反映できる。
+
+現在もCommandBusによる検証、リビジョン確認、Batchの全件適用または全件拒否、認証済みの主体に結び付く権限が必要である。破壊的操作には、対象リビジョンと正確な内容に束縛した一回限りの明示承認を求める。このADRのテスト名と検証記録は当時の仕様を示し、現在の権限方針を定めない。
+
+## 当時の検証
 
 - `propose_only_connections_must_wait_for_trusted_ui_adoption`
 - `execute_safe_commits_but_propose_only_rejects_direct_execution`
 - `bridge_proposal_ui_adoption_and_mcp_history_share_one_command_bus`
-- MCP stdio process test checks the structured `permission_denied` response and UI hint.
-
-## Superseded policy
-
-このADRの「外部MCPはProposeOnly」「採用は信頼済みFloat UIだけ」という権限方針は、
-[ADR-0109](0109-shared-production-skills-api.md)で更新された。現在はtransportではなく
-認証済みprincipalに付与された権限を基準とし、外部Agentにも`ExecuteSafe`を付与できる。
-CommandBusによる検証・原子的commit・履歴は引き続き必須である。このADRの旧テスト名や
-当時の検証記録は、その時点の仕様を示すもので現在の権限方針を規定しない。
+- MCP stdioプロセステストで、構造化された`permission_denied`応答とUI向け案内を確認した。

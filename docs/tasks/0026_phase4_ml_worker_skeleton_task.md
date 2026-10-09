@@ -1,8 +1,6 @@
-# タスク0026: Phase 4 入口 — ml-worker 骨格 + 隔離プロセス管理
+# タスク0026: ml-worker 骨格 + 隔離プロセス管理
 
-担当エージェント: **Codex**(理由: 本タスクの核はプロセス隔離・ライフサイクル・IPC・RT 聖域不変というコアリスク/規律/検証重視の作業。breadth ではなく discipline が問われるため）
 対象フェーズ: Phase 4 の入口。設計書 `docs/float_daw_ai_partner_interaction_design.md` §5(AI 計算の配置ポリシー / CPU は RT の聖域)、§2.3(意味層=Phase 4)、§5.3(非決定性の規律)、および `float_daw_phase3_5_summary.md` §9「推奨着手順 (2)」に対応する。
-作業ブランチ: `main`(直前コミット `7ef1b85` = Phase 3.5 封の上に積む）
 
 -----
 
@@ -16,7 +14,7 @@ Phase 4 の意味層(埋め込み)を将来載せるための**土台=ml-worker 
 2. host ↔ ml-worker の**非RT IPC**(長さ prefix 付き JSON 等、stdio またはローカルソケット)。往復する stub 解析ジョブ(capability handshake + no-op/echo ジョブ)で transport とライフサイクルを実証する。
 3. **RT 聖域の不変**: float-engine の RT callback 経路は一切変更しない。ml-worker はRT スレッドから決して呼ばれず、その出力は RT 経路・レンダ結果に混入しない。子プロセスの遅延・クラッシュが host の RT に波及しないことをテストで示す。
 
-上記 3 点を「簡単なサブ作業と抱き合わせて後回しにする」ことを禁じる。**partial equals failure**: 上記 3 点のいずれかが未完なら、報告書に「本タスク未達」と明記すること(取り繕わない)。
+3つの要件はすべて受け入れ条件とする。いずれかが未達なら、その状態を結果に明記する。
 
 ### 対象外(0027 以降に切り出す。本タスクで実装しない)
 - `AnalysisKind::Embedding` の追加と Tool API / COMMAND_SCHEMA_VERSION への露出(製品面には一切出さない。骨格は内部配管のみ)
@@ -93,14 +91,3 @@ cargo fmt --all --check
 加えて、新規テストを個別に列挙(例: `cargo test -p float-ml`、`cargo test -p float-engine <allocation-gated テスト名>`)。
 
 -----
-
-## 7. 報告書の書式(厳守)
-
-- パス: `docs/reports/0026_phase4_ml_worker_skeleton.md`
-- 冒頭に「ステータス: 達成 / 部分達成 / 未達」を明記。部分達成・未達の場合は §0 の核 3 点それぞれの状態を書く。
-- 受け入れマトリクス(条件 / 状態 / テスト名 or 検証コマンド)。
-- 追加/変更ファイル一覧。
-- 0027 への引き継ぎ(EP フォールバック実行・埋め込み推論・AnalysisKind::Embedding・キャッシュ・Tool API 露出)。
-- 正直な未達・暫定措置・既知の限界。
-
-作業完了後、コミットはせず作業ツリーに差分を残すこと(コミット境界は呼び出し側=Claude が管理する)。報告書 md の保存は必須。

@@ -1,165 +1,86 @@
-# ADR-0092: The built-in sampler maps zones by nearest root, and is silent until one is loaded
+# ADR-0092: 内蔵サンプラーは最も近いルート音のゾーンを選び、サンプル未設定時は無音にする
 
-- Status: Accepted
-- Date: 2026-09-20
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 日付: 2026-09-20
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-ADR-0090 built the media-reference mechanism for `float.drums` and named "later a
-general sampler" as the next user of it. `float.sampler` is that instrument:
-eight key zones, each playing one pool asset transposed by how far the played
-note sits from the zone's root note, through a shared amplitude envelope and
-filter, with sixteen voices.
+ADR-0090では`float.drums`用のメディア参照機構を作り、次の利用先として汎用サンプラーを挙げた。`float.sampler`は8つの鍵域（ゾーン）を持つ楽器である。各ゾーンはメディアプール内の素材を一つ再生し、演奏音とルート音の差に応じて音高を変える。全発音で共通の振幅エンベロープとフィルターを使い、16音まで同時に発音する。
 
-Two questions had to be answered before writing it, and neither has a single
-obvious answer:
+実装前に二つの規則を決める必要があった。
 
-1. **Which zone answers a note?** A sampler needs a rule for mapping a key to a
-   zone. The obvious ones both fail the common case:
-   - *Lowest matching zone wins.* Every zone defaults to the full key range, so
-     the second sample a person loads would never be heard. "I loaded it and
-     nothing happened" is the worst possible first experience.
-   - *All matching zones layer.* Loading eight samples would play eight at once
-     at eight times the level, which nobody asked for.
-2. **What does an empty sampler sound like?** ADR-0090 §4 degrades a missing
-   pad to its synthetic voice, and observes that "silence remains the right
-   degrade for an instrument that has nothing to fall back to". A sampler is
-   exactly that instrument.
+1. **ノートにどのゾーンを割り当てるか:** 鍵盤上の音からゾーンを選ぶ規則が必要である。一般的な二つの方式には、初期状態で問題がある。
+   - *一致するゾーンのうち最小番号を選ぶ:* 各ゾーンの既定範囲は全鍵盤なので、最初のサンプルを読み込むと、二つ目以降は鳴らない。「読み込んだのに音が出ない」という体験は避けたい。
+   - *一致する全ゾーンを重ねる:* サンプルを8つ読み込むと、すべてが同時に鳴り、音量も8つ分になる。
+2. **サンプラーが空のとき何を鳴らすか:** ADR-0090 §4では、サンプルのないドラムパッドを合成音で補い、代替音を持たない楽器は無音にするとした。サンプラーは後者に当たる。
 
-The RT constraints are the existing ones: the callback allocates nothing, takes
-no locks, and every render is bit-exact, so whatever rule is chosen has to be
-evaluable from atomics in note-on and be deterministic.
+RTコールバックではメモリを確保せず、ロックも取得しない。レンダリング結果はビット単位で一致しなければならない。選択規則はノートオン時の状態だけで評価でき、常に同じ結果を返す必要がある。
 
-## Decision
+## 決定
 
-**Nearest root wins; a tie goes to the lower zone.** Among the zones that hold a
-sample and whose key range contains the played note, the sampler picks the one
-whose root note is closest. Exactly one zone sounds per note.
+### Zone選択
 
-This makes the useful default work with no editing at all: eight zones that all
-span the whole keyboard divide it by their root notes, so loading samples rooted
-at C2, C4 and C6 gives a three-way split whose boundaries fall halfway between
-the roots. One loaded sample plays across the whole keyboard, which is what a
-person who loaded one sample expects. Narrowing `low_note`/`high_note` then
-overrides the rule wherever a person wants an explicit map.
+**最も近いルート音を持つゾーンを選び、距離が同じなら番号の小さいゾーンを選ぶ。** サンプルが割り当てられ、演奏音がゾーンの鍵域に含まれるもののうち、ルート音との音程差が最小のゾーンだけを鳴らす。
 
-Tie-breaking on the lower index rather than, say, the most recently loaded zone
-is what keeps the choice deterministic, and therefore keeps offline renders
-bit-exact.
+すべてのゾーンが全鍵域を持つ初期状態では、ルート音を境に鍵盤の担当範囲が分かれる。そのため、C2、C4、C6をルート音とするサンプルを読み込むと、ルート音の中間で三つの範囲に分かれる。サンプルが一つだけなら、そのゾーンが全鍵盤を担当する。鍵域を明示する場合は`low_note`と`high_note`を狭める。
 
-**The sampler ships with instruments in it.** Eight CC0 instruments are bundled
-and loadable from the editor, on exactly the arrangement ADR-0090's drum kit
-established: files embedded in the binary, staged to a temporary directory and
-imported like any other, with `factory/instruments/PROVENANCE.md` recording
-where each came from. Loading one is a single batch — the assets, the zone
-assignments, the zones it empties and the controls it sets — and therefore a
-single undo.
+同距離時に「最近読み込みしたzone」ではなく低いindexを選ぶ。選択が決定的で、offline レンダリングもbit-exactにできる。
 
-Seven of them are multisampled across three zones, which is the first real
-exercise of the nearest-root rule: three recordings of one instrument two
-octaves apart divide the keyboard between them with no range editing, and the
-key map shows the division. They come from FreePats, whose banks are licensed
-individually, so only its CC0 banks were taken and each one's CC0 statement is
-recorded; its steel-string guitar is GPL and was left out for that reason.
+### 同梱する楽器
 
-Choosing them took more than reading their names. A sampler key has to be
-one note: a file holding a phrase or a chord arrives transposed as a phrase or a
-chord. The first set shipped two that were not — a guitar harmonics file with
-five separate attacks, and a piano whose fundamental sits at F1, in the same
-register as the bass beside it. Every candidate is now screened for attack count
-and for pitch held over time before it is admitted, and what the screening
-rejected is recorded next to what it kept.
+サンプラーには楽器素材を同梱し、エディターから読み込めるようにする。ADR-0090のドラムキットと同じ方式を使い、ファイルをバイナリへ埋め込み、一時ディレクトリへ展開した後、通常のメディア読み込み経路で取り込む。出典は`factory/instruments/PROVENANCE.md`へ記録する。
 
-Three corrections ride on the zone's own controls rather than on the audio, so
-they stay visible and adjustable: the library documents no root note, so each
-file's pitch was measured by autocorrelation and the remainder put in `tune`;
-five unrelated recordings arrive at five levels, so each one's peak was measured
-through the engine and levelled with `gain_db`; and each zone's range is reset
-so the instrument covers the keyboard however the zone was left. All of the
-measurements are in the provenance file.
+読み込み操作では、素材の登録、ゾーンへの割り当て、空にするゾーン、設定するコントロールを一つのBatchに含め、一度のUndoで取り消せるようにする。
 
-Rendering the starter sounds instead — synthesizing them at import time, with no
-files in the repository at all — was written first and then withdrawn. It
-avoided a licence and 800 KB, and it could multisample each instrument across
-three roots. It was dropped because it would have been a second mechanism for a
-solved problem: the drum kit already bundles CC0 audio, and two ways of shipping
-factory content is one more than the feature is worth.
+8種類の楽器のうち7種類は、3ゾーンのマルチサンプルである。これにより、最寄りのルート音を選ぶ規則を実際の素材で試せる。2オクターブ離れた同じ楽器の3音を、範囲を編集せず鍵盤へ割り当て、鍵域マップに分割を表示する。素材はバンクごとにライセンスが異なるFreePatsからCC0のバンクだけを使い、各CC0ライセンス表記を保存する。スチール弦ギターはGPLのため含めない。
 
-**An empty zone is silent, and the editor says so.** The sampler has no
-synthetic voice behind its zones. Because silence is indistinguishable from a
-bug, the interface carries the explanation instead of the DSP:
+ファイル名だけでは素材を選べない。サンプラーの各ゾーンは一つの音を再生するため、フレーズや和音を含むファイルでは、録音全体が移調されてしまう。最初の候補に含まれていた、立ち上がりが5回あるギターのハーモニクス音と、基音がF1にあり隣のベース音域と重なるピアノ音は除外した。各候補について立ち上がりの回数と、時間が経過しても音高が保たれるかを確認し、採用・除外の理由を出典ファイルに記録する。
 
-- The key map colours every key with the zone that would sound it, so coverage —
-  including a zone that no key reaches — is visible rather than inferred.
-- A sampler with nothing loaded shows one line over the key map saying that a
-  zone needs a sample.
-- The chain strip shows each zone's file name, or "Empty", without opening the
-  editor.
+三つの補正値は音声データを変更せず、ゾーンのコントロールに保存して表示・調整できるようにする。
 
-**The UI mirrors the rule rather than restating it.** `samplerZoneForNote` in
-`deviceMath.ts` is the same rule as `Sampler::zone_for_note`, tested on both
-sides against the same cases, on the repository's existing convention that
-display math mirrors the processor.
+- ライブラリにルート音の記録がないため、各ファイルの音高を自己相関で測定し、残差を`tune`に設定する。
+- 無関係な録音間でlevelが異なるため、engine経由で各peakを測定し、`gain_db`でlevelをそろえる。
+- ゾーンをどのように残しても楽器全体が鍵盤を覆うよう、ゾーン範囲を初期化する。
 
-**A media assignment carries only the parameters its own instrument needs.**
-`load_instrument_sample` used to apply the drum kit's neutral pad parameters to
-whatever instrument it addressed, keyed on the slot number alone. A sampler zone
-means the same thing loaded or empty, so it wants none; more importantly, a
-`kick_decay_ms` written onto a sampler would be accepted by the project (the
-command bus only range-checks ids it knows) and would then fail processor
-construction for the whole instance. The parameter set is now chosen from the
-instance's plug-in id inside the facade, which is the layer that already reads
-the project to do the assignment.
+測定結果はprovenance ファイルに記録する。
 
-## Consequences
+当初はファイルをrepositoryへ含めず、import時にstarter soundを合成する案を実装した。licenseと約800 KBを不要にでき、各instrumentを3 rootでmultisampleにできる利点があった。しかしdrum kitがCC0 audioを既に同梱しており、factory contentの配布機構を二つにする理由がないため採用を取り消した。
 
-Positive:
+### サンプルが空のZone
 
-- Multisampling works out of the box: load, set roots, play. The first-run path
-  needs no range editing and no manual.
-- The mapping rule is visible on the key map, so a surprising assignment is
-  diagnosable by looking rather than by reasoning about precedence.
-- One note plays one zone, so polyphony and level are predictable however many
-  zones are loaded.
-- Loading a sample into any future instrument no longer risks writing another
-  instrument's parameters onto it.
+空のゾーンは無音にし、UIでその理由を示す。サンプラーには合成音を持たせない。無音だけでは利用者が故障と区別できないため、DSPではなく画面上で説明する。
 
-Negative and follow-up:
+- 鍵域マップでは、各鍵を鳴らすゾーンを色で示す。どの鍵にも割り当てられないゾーンも確認できる。
+- すべてのゾーンが空なら、鍵域マップの上にサンプルが必要であることを一行で表示する。
+- エディターを開かなくても、チェーン表示に各ゾーンのファイル名または`Empty`を表示する。
 
-- **No velocity layers and no round-robin.** One note picks one zone by pitch
-  alone. Velocity switching would need a second axis on the same rule and is
-  deliberately deferred.
-- **No loop points.** `zoneN_loop` repeats the whole file while the key is held;
-  a sustain loop inside the sample needs start/end frames, which are per-asset
-  data rather than per-zone parameters and therefore a separate design.
-- **Eight zones is a fixed ceiling**, chosen to keep the parameter catalog at 64
-  entries. `MAX_PLUGIN_MEDIA_SLOTS` is 128, so raising it is a parameter-catalog
-  change rather than a model change.
-- **Three zones is a thin multisample.** Two octaves between roots means a key
-  can still be an octave from the sample it plays, and a piano an octave up from
-  its root does not sound like that piano. More zones cost repository size,
-  which is why the line was drawn here rather than at semitone sampling.
-- **No velocity layers**, so every starter instrument plays the same recording
-  however hard it is struck; the banks have the layers, the sampler has nowhere
-  to put them yet.
-- Interpolation is linear, as the drum pads' already is. Transposing far above a
-  zone's root will alias; a windowed-sinc reader is the fix if it matters.
+### UIとパラメーター設定
 
-## Alternatives Considered
+`deviceMath.ts`の`samplerZoneForNote`は`Sampler::zone_for_note`と同じ規則を使い、両者で同じケースをテストする。表示の計算にはプロセッサーと同じ規則を使うという既存方針に従う。
 
-**Fixed key bands per zone** (zone 1 owns the bottom octaves, and so on).
-Rejected: loading a single sample would make most of the keyboard silent, which
-is the same "nothing happened" failure by another route.
+`load_instrument_sample`は以前、スロット番号だけで楽器を判別し、ドラムキットの中立なパッド用パラメーターを対象の楽器へ適用していた。サンプラーのゾーンはサンプルの有無で意味が変わらず、専用パラメーターを必要としない。さらにサンプラーへ`kick_decay_ms`を書き込むと、Command busは認識済みのIDかどうかだけを範囲検査するため、一度はプロジェクトへ保存できるが、プロセッサー構築時にインスタンス全体が失敗する。Facadeは割り当て対象のプロジェクトとプラグインIDを既に読み込んでいるため、そこでインスタンスのプラグインIDに応じたパラメーター集合を選ぶ。
 
-**Layer every matching zone.** Rejected: eight full-range zones would sum to
-eight times the level, and no default would be safe.
+## 理由
 
-**Most recently assigned zone wins.** Rejected: assignment order is not part of
-the project model, so the rule would not survive a save/load round trip and
-could not be evaluated from the RT processor's own state.
+Nearest-root規則ならサンプル一つでもkeyboard全域で鳴らせ、multisampleではroot間を自然に分割できる。Tie-breakを決定的にすればRTとofflineの選択が一致する。空Samplerをsilenceにすると、存在しないサンプルを鳴らしたように装わず、UIから不足を説明できる。
 
-**A synthetic fallback voice, as `float.drums` has.** Rejected: a sampler that
-makes a sound the person never loaded misrepresents what it is. The honest
-answer to "no sample" is silence plus an interface that explains it — which
-ADR-0090 anticipated for exactly this case.
+## 影響
+
+- Multisamplingは読み込み、root設定、演奏で使える。最初にkey 範囲を編集する必要がない。
+- Key mapでzone選択を表示するため、予想外の割当を画面から確認できる。
+- 一つのnoteでは一つのzoneだけ鳴り、zone数にかかわらずpolyphonyとlevelが予測できる。
+- 将来のinstrumentへサンプルを読み込みしても、別instrument用パラメーターを書き込まない。
+- **ベロシティレイヤーとラウンドロビンはない。** ノートは音高だけで一つのゾーンを選ぶ。打鍵の強さで切り替えるには選択規則に別の軸が必要なため、ここでは扱わない。
+- **サンプル内のループ位置はない。** `zoneN_loop`は鍵を押している間、ファイル全体を繰り返す。サンプル内のサステインループには、ゾーンのパラメーターではなく素材単位の開始・終了フレームが必要なため、別に設計する。
+- Zone数の上限は8であり、パラメーター catalogを64 entryに抑えるために選んだ。`MAX_PLUGIN_MEDIA_SLOTS`は128なので、この値を増やすにはパラメーター catalog変更が必要である。
+- 3ゾーンのマルチサンプルでは、ルート音から1オクターブ離れた鍵を再生する場合がある。ピアノはルート音より1オクターブ高いと音色が異なる。半音ごとのサンプルはリポジトリの容量を増やすため、3ゾーンを採用した。
+- ベロシティレイヤーがないため、初期楽器は打鍵の強さにかかわらず同じ録音を鳴らす。バンクにレイヤーがあっても、サンプラーにはまだ格納先がない。
+- 補間にはドラムパッドと同じ線形方式を使う。ルート音から大きく音高を上げるとエイリアシングが起きる。必要性が確認された場合は窓関数付きsinc補間を検討する。
+
+## 検討した代替案
+
+- **ゾーンごとに固定の鍵域を割り当てる:** サンプルを一つ読み込むと鍵盤の大部分が無音になるため採用しない。
+- **一致する全ゾーンを重ねる:** 全鍵域のゾーンを8つ読み込むと音量が8倍になり、安全な既定値を設定できないため採用しない。
+- **最後に割り当てたゾーンを優先する:** 割り当て順はプロジェクトモデルに含まれず、保存と読み込みで規則が変わる。また、RTプロセッサーの状態だけでは計算できないため採用しない。
+- **`float.drums`のような合成代替処理を使う:** 利用者が読み込みしていない音を鳴らすことになる。サンプルがない場合は無音にし、UIで説明する。ADR-0090がこの場合を想定していた。

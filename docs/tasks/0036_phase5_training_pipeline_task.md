@@ -1,6 +1,4 @@
-# タスク0036: Phase 5 audio-to-parameter 訓練パイプライン → ONNX
-
-担当: **Codex**。設計書 §9.3 退路b(系統A合成データで audio-to-parameter モデルを訓練、LLM2Fx-Tools 型。データ工場が既にあるため着手障壁は低い)。前提: 系統A データセット = `crates/float-datafactory`(`SynthesisPair` JSONL, `persistence.rs`)。ml-worker 推論側 = 0027 の ort(`apps/ml-worker`)。
+# タスク0036: audio-to-parameter 訓練パイプライン → ONNX
 
 ## 0. スコープと境界(厳守)
 
@@ -13,7 +11,7 @@
 
 ## 1. 現実的な割り切り・技術選定
 
-- 軽量に保つ: 重い依存を避け、`scikit-learn` + `skl2onnx`、または最小 PyTorch MLP + `torch.onnx.export`、または numpy 線形回帰を `onnx` で直接構築、のいずれか(agy/Codex 判断、web 調査可)。`pip install --break-system-packages` 可。
+- 軽量な依存を選ぶ。`scikit-learn` + `skl2onnx`、小規模なPyTorch MLP + `torch.onnx.export`、またはnumpy線形回帰からのONNX生成を比較し、選定理由を記録する。
 - 依存・実行手順を `training/README.md` に明記。再現用に requirements を固定。決定的(seed 固定)。
 - モデル入出力の次元・特徴の順序を**仕様として文書化**(0039 が ml-worker で消費する契約)。
 - `apps/ml-worker` は 0027 の Ep/session 経路で任意 ONNX をロードできる設計。**本タスクでは ml-worker コードを変更しない**(0039 で接続)。ONNX が ort で読めることの確認は training 側の onnxruntime smoke で行う。
@@ -38,7 +36,3 @@
 4. seed 固定で決定的、smoke が短時間で PASS。
 5. 既存 Rust crate/ml-worker/Cargo 非改変(`git status`)。
 6. `cargo build/test/clippy/fmt --workspace` が引き続き PASS(training/ は Rust ビルドに影響しないこと)。
-
-## 5. 報告書書式
-
-冒頭ステータス。手順(セットアップ/実行)。モデル入出力仕様(0039 が読む契約)。検証結果。未達(品質・実データ量)。引き継ぎ(0039 で ml-worker へ接続)。作業完了後コミットしないこと。報告書必須。web 調査可。

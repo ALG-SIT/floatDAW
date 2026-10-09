@@ -1,10 +1,8 @@
-# タスク0035: Phase 5 系統B(refine journal)→ 統一訓練データセット化
-
-担当: **Codex**。設計書 `float_daw_ai_partner_interaction_design.md` §8(データエンジン / 二系統のデータ)。前提: 系統A = `crates/float-datafactory`(`SynthesisPair`, `persistence.rs`, SCHEMA_VERSION 1)、系統B = `crates/float-persist/src/journal.rs`(`JournalRecord`, `REFINE_JOURNAL_SCHEMA_VERSION 1`, `read_journal_log`)。
+# タスク0035: 系統B(refine journal)→ 統一訓練データセット化
 
 ## 0. スコープと境界(厳守)
 
-系統B(実軌跡 = refine journal)を機械学習向けデータセットへ変換し、**系統A と統一したスキーマ**でエクスポートする。変更してよい crate: `crates/float-datafactory`(統一スキーマ + 系統B ローダ/変換)。`crates/float-persist` の journal 型は**読み取り利用のみ・変更しない**(別エージェントが並行で他 crate を触る)。float-persist を dependency に追加するのは可、既存コード改変は不可。**float-ml / apps/ml-worker / float-tools / float-engine / desktop に触れない**。
+系統B(実軌跡 = refine journal)を機械学習向けデータセットへ変換し、**系統A と統一したスキーマ**でエクスポートする。変更してよい crate: `crates/float-datafactory`(統一スキーマ + 系統B ローダ/変換)。`crates/float-persist` の journal 型は**読み取り利用のみ・変更しない**。float-persist を dependency に追加するのは可、既存コード改変は不可。**float-ml / apps/ml-worker / float-tools / float-engine / desktop に触れない**。
 
 ## 1. 実装
 
@@ -33,7 +31,3 @@
 4. 決定的。
 5. 既存 crate 非改変(`git status`)。
 6. `cargo build/test/clippy/fmt --workspace` PASS(必要なら `TMPDIR=/private/tmp`)。
-
-## 5. 報告書書式
-
-冒頭ステータス。受け入れマトリクス。追加/変更ファイル。統一スキーマの定義(0036 が読む仕様)。未達・引き継ぎ。作業完了後コミットしないこと。報告書必須。

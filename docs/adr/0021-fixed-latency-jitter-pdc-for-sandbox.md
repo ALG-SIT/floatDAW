@@ -1,32 +1,26 @@
-# ADR-0021: Fixed-Latency Jitter PDC for Sandbox Transport
+# ADR-0021: Sandbox トランスポートに固定レイテンシーを設けてjitterを吸収する
 
-- Status: Accepted
-- Date: 2026-06-19
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 日付: 2026-06-19
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-Cross-process sandbox audio has scheduler jitter. A PDC value can only preserve
-phase if the audio graph observes a deterministic latency.
+process間sandbox audioにはscheduler jitterがある。PDCが位相を保つには、audio グラフから見えるレイテンシーが決定的でなければならない。
 
-## Decision
+## 決定
 
-Adopt fixed worst-case latency for Phase 4 sandbox transport. The host reads one
-fixed block behind the latest input sequence. Therefore sandbox-gain reports:
+Phase 4のsandbox トランスポートでは、固定の最悪時レイテンシーを使う。hostは最新の入力 シーケンスより固定block一つ分遅れて読み取る。したがってsandbox-gainの報告値は次のとおりである。
 
 `processor_latency_samples + 128 transport samples`
 
-When the expected output block is not available by callback time, the node emits
-silence for that block and increments the underrun counter. Explicit unhealthy
-state may bypass immediately. Adaptive latency compensation is rejected for this
-phase because it would make graph PDC time-varying.
+コールバック時点で対象出力 blockを読めない場合、そのblockは無音にし、underrun counterを増やす。明示的なunhealthy状態では即時bypassできる。この段階ではグラフのPDCが時間変動するadaptive レイテンシー compensationを使わない。
 
-## Consequences
+## 理由
 
-- Jitter cannot move successfully delivered blocks relative to the graph PDC
-  position.
-- The sandbox path adds one 128-sample transport block even for zero-latency
-  deterministic processors.
-- Late or killed children create bounded silence/underrun events rather than
-  phase drift or host xrun.
+固定レイテンシーにすると、配送できたblockの位置がjitterでグラフ上を移動しない。
 
+## 影響
+
+- deterministic プロセッサーのレイテンシーが0でも、sandbox経路は128 サンプルのトランスポート レイテンシーを加える。
+- childが遅延または終了した場合、位相ずれやhost xrunではなく、上限のある無音とunderrun イベントが発生する。

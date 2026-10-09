@@ -1,20 +1,17 @@
 # 0069 クリップ重なり自動クロスフェード (core/engine)
 
-担当: Codex (gpt-5.6-sol, high) / 設計責任: Fable
-前提: 0067 マージ済 (HEAD)。計画: docs/float_daw_phase6_5_plan.md
-
 ## 目的
 同一トラック上でオーディオクリップが時間的に重なったとき、重なり区間で等パワーの
 クロスフェード (先行クリップの fade-out ↔ 後続クリップの fade-in) を生成・再生し、
 つなぎ目のクリックノイズを排除する。全DAW標準機能。
 
-## 背景 (Fable 確認済みの現状)
+## 背景 (現状)
 - Fade 基盤は実装済: `Fade { len, curve: FadeCurve }`、`ClipFades { fade_in, fade_out }`
   (crates/float-core/src/clip.rs:243-282)、`SetFade { clip, edge, fade }`
   (command.rs:572)。エンジンのフェード適用は graph.rs:2241 `fade_gain`。
 - 現状、重なりに対する自動クロスフェードは無い (各クリップ独立にフェード適用のみ)。
 
-## 実装方針 (Fable 決定)
+## 実装方針 (設計方針)
 - **コマンド駆動**: 自動クロスフェードは Command 経由の明示操作とする (暗黙の副作用に
   しない=Command統一言語の原則)。新コマンド `SetCrossfade { track, left_clip,
   right_clip, len, curve }` を追加 (undo/diff/capability を既存 SetFade と同一クラス)。
@@ -48,7 +45,6 @@
 
 ## 実行すべき検証 / 運用ルール
 - cargo build/clippy -D warnings/fmt --check/test を自分で実行しログ報告。
-- 既存の未コミット変更を壊さない。無関係変更なし。commit/push/reset/clean しない。
 - 終了時 `docs/reports/0069_clip_crossfade_report.md` を規約形式で作成
-  (使用モデル/実施内容/設計判断/変更ファイル/コマンド/テスト結果/残課題/
+  (実装内容/設計判断/変更ファイル/検証コマンド/テスト結果/残課題/
   git status --short 要約/git diff --stat 要約)。

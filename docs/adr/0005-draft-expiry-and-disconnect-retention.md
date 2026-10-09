@@ -1,25 +1,25 @@
-# ADR-0005: Draft Expiry and Disconnect Retention
+# ADR-0005: Draftの有効期限と切断後の保持
 
-- Status: Accepted
-- Date: 2026-06-12
+- 状態: 採用
+- 日付: 2026-06-12
 
-## Context
+## 背景
 
-Drafts are process-wide so an external ProposeOnly connection can disconnect while the
-trusted desktop UI is still reviewing its proposal. Unlimited retention is a memory and
-staleness risk, while immediate deletion on disconnect makes review unreliable.
+外部の`ProposeOnly`接続が切断してもdesktop UIが提案をレビューできるよう、draftはプロセス全体で共有する。無期限に保持するとメモリ消費と古い提案の残留につながる一方、切断時に即時削除するとレビューを妨げる。
 
-## Decision
+## 決定
 
-- Pending drafts expire 30 minutes after creation.
-- The store is capped at 100 records.
-- Disconnect does not delete a draft. It remains reviewable until expiry.
-- Rejected and expired records remain visible until the UI invokes cleanup.
-- Adopted records are removed immediately.
-- Preview/adopt operations accept only Pending, unexpired records.
+- 保留中のdraftは作成から30分で期限切れになる。
+- 保存件数は100件までとする。
+- 接続が切れてもdraftを削除せず、期限まではレビュー可能にする。
+- 却下済み・期限切れの記録は、UIが後処理を呼び出すまで表示する。
+- 採用済みの記録は直ちに削除する。
+- プレビューと採用は、保留中かつ期限内の記録だけを受け付ける。
 
-## Consequences
+## 理由
 
-Disconnected proposals remain reviewable, but cannot live indefinitely. The lifecycle is
-explicit in `DraftStatus`; cleanup is a trusted UI operation. Persistence across process
-restart is intentionally not provided.
+切断後もレビュー可能にしつつ、draftが無期限に残ることを防ぐ。状態遷移は`DraftStatus`で明示する。
+
+## 影響
+
+後処理は信頼済みUIの操作とする。プロセス再起動後のdraft保持は行わない。

@@ -1,63 +1,37 @@
-# ADR-0035: 非ゼロ動的レイテンシと PDC 動的再解決
+# ADR-0035: 動的レイテンシーの変更時にPDCを再解決する
 
-- Status: Accepted
-- Date: 2026-06-19
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 日付: 2026-06-19
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-VST3 プラグイン（例: `host-checker`, `adelay` 等）の中には、再生中に動作状態やパラメータ変更に応じて、動的に自身のレイテンシ（処理遅延）を変更するものがあります。
-ホストはプラグインから報告されるレイテンシ変更の通知（`IComponentHandler::restartComponent(kLatencyChanged)`）を正しく受け取り、DAW全体のプラグイン遅延補正（PDC: Plugin Delay Compensation）を動的に再計算して適用しなければ、出力音声の位相がずれたり、再生の同期が崩れたりします。
+`host-checker`や`adelay`などのVST3 プラグインは、再生中の状態やパラメーター変更に応じてprocessing レイテンシーを変える場合がある。hostは`IComponentHandler::restartComponent(kLatencyChanged)`通知を受け取り、DAW全体のPDCを再計算・適用する必要がある。再計算しなければ、出力音声の位相や再生同期がずれる。
 
-## Decision
+## 決定
 
-以下の通り、動的レイテンシ変更の検知と PDC 再解決シーケンスを決定・実装しました。
+動的レイテンシー変更を検出し、次の順でPDCを再解決する。
 
-1. **C++ Bridge からの通知**:
-   - `FloatComponentHandler::restartComponent` において、引数 `flags` に `kLatencyChanged` (値 8, `1 << 3`) が渡された際、共有メモリ上のアトミック領域 `restart_component_flags` の対応するビットをセット。
-2. **子プロセスの再設定**:
-   - 子プロセスはメインループ内で `restart_component_flags` の `1 << 3` ビットをポーリング監視。
-   - 検知時、VST3 に対して `setActive(false)` -> `setActive(true)` などの再設定プロセスを実行し、最新のレイテンシサンプル数を `IAudioProcessor::getLatencySamples()` から取得。
-   - 取得した新しいレイテンシ値を共有メモリの `child_delay_samples` に書き込み、フラグをリセット。
-3. **ホスト側の PDC 再解決**:
-   - ホストは `dynamic_latency_samples()` を監視し、初期値からの変更を検出した際、`AudioGraph::resolve_pdc()` をトリガー。
-   - `resolve_pdc()` は各トラックの `compensated_delay` (AtomicU32) をアトミックに更新し、再生を停止したりグリッチを発生させたりすることなく、RT スレッドの補正ディレイラインの長さを動的に同期。
+1. C++ブリッジの`FloatComponentHandler::restartComponent`は、`flags`に`kLatencyChanged`（値8、`1 << 3`）が含まれると、共有メモリ上のアトミックな領域`restart_component_flags`に対応するビットを設定する。
+2. child processはmain loopで`restart_component_flags`の`1 << 3`をpollingする。検出時にVST3の`setActive(false)`から`setActive(true)`などの再設定を行い、`IAudioProcessor::getLatencySamples()`から最新サンプル数を得る。新しい値をshared メモリの`child_delay_samples`へ書き込み、flagをresetする。
+3. ホストは`dynamic_latency_samples()`を監視する。初期値からの変更を検出すると`AudioGraph::resolve_pdc()`を呼ぶ。`resolve_pdc()`は各トラックの`compensated_delay`（`AtomicU32`）を一括適用状態で更新し、再生を止めずにRTスレッドの補正遅延を同期する。
 
-## Consequences
+### 追補（2026-07-07）
 
-### Positive
-- `host-checker` やルックアヘッド型リミッターのような動的レイテンシ変動プラグインをロードした際、DAWが再生中に遅延補正を即座に再適用でき、位相ずれを自動的に解決できるようになった。
-- 再計算および適用処理がアトミックかつ非同期で行われるため、オーディオの瞬時遮断（ドロップアウト）や xrun を発生させない。
+Task 0021のcloseout review §6.4で、上記「delay バッファー lengthの頻繁なresize」という影響説明が広すぎると確認した。実装済みRT パスは、PDC再解決時にdelay lineをresizeしない。
 
-### Negative
-- レイテンシが頻繁に変更されると、PDCの再計算頻度が高くなり、ディレイバッファの長さの頻繁なリサイズによるノイズが発生する可能性がある（通常、レイテンシ変更は頻繁には発生しない想定）。
+- `resolve_pdc()`は`chain_latency`と`compensated_delay`（`AtomicU32`）をアトミックに保存する。
+- RTレンダリングでは`compensated_delay`をAcquireで読み込み、事前確保済みバッファーの読み出し位置を調整する。
+- RT レンダリング パスはdelay lineをresizeしない。
+- local 代替処理 delay arrayは左右それぞれ`[AtomicU32; 4096]`として事前確保する。
+- sandbox プラグインの報告レイテンシーは`MAX_SANDBOX_LATENCY_SAMPLES = 4096`でclampし、固定128-sample トランスポート レイテンシーを加えてPDCへ報告する。
 
-## Alternatives Considered
+## 理由
 
-- **固定最大レイテンシ割り当て**: 常にプラグインの最大想定レイテンシで固定ディレイを挿入する方法。しかし、リソースの無駄が多く、常に不必要な遅延が発生するため却下。
+レイテンシー変更をRT外で検出し、事前確保済みバッファーの参照位置だけを調整すれば、再生を止めずに補正を更新し、RT中のメモリ確保を避けられる。
 
-## Amended (2026-07-07)
+## 影響
 
-Task 0021 closeout review (§6.4) clarified that the Negative section above used
-too broad a phrase when it referred to frequent "delay buffer length resize".
-The implemented RT path does not resize delay lines during PDC re-resolution.
-
-The implementation reality is:
-
-- `resolve_pdc()` only performs atomic stores to `chain_latency` and
-  `compensated_delay` (`AtomicU32`).
-- RT render performs an Acquire load of `compensated_delay` and adjusts the
-  source index from the already allocated buffers.
-- No delayline resize is performed by the RT render path.
-- The local fallback delay arrays are preallocated as `[AtomicU32; 4096]` for
-  left and right.
-- Sandbox-reported plugin latency is clamped to
-  `MAX_SANDBOX_LATENCY_SAMPLES = 4096`, then the fixed 128-sample transport
-  latency is added before PDC reporting.
-
-The regression `pdc_resolve_during_callback_path_is_allocation_free` is the
-current guard for this behavior, alongside the 0021 report §6.4.
-
-The 4096-sample clamp is a known limitation. Surfacing clamp overflow detection
-is assigned to task 0023. Raising the cap dynamically must be handled by a
-future non-RT graph recompilation path, not by RT delayline resizing.
+- `host-checker`やlook-ahead limiterのような動的レイテンシー プラグインの変更を再生中に反映し、位相ずれを補正する。
+- 補正値はアトミックかつ非同期に更新する。`pdc_resolve_during_callback_path_is_allocation_free`回帰テストで、コールバック経路がメモリを確保しないことを確認する。Task 0021レポート§6.4も根拠とする。
+- レイテンシー変更が頻繁な場合でもRT delay lineはresizeしない。4096-sample clampは既知の制限であり、超過検出の表示はTask 0023に割り当てる。上限を動的に増やす場合はRT resizeではなく、将来の非RT グラフ再コンパイルで行う。

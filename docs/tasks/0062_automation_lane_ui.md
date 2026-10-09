@@ -4,14 +4,11 @@
 エンジン・Commandは対応済みなのにUIが存在しないオートメーション編集を実装し、
 人間がUIからトラック/エフェクトパラメータの時間変化を編集できるようにする。
 
-## 背景 (Claude調査済みの現状)
-- `crates/float-core/src/command.rs` に `AddAutomationPoint` / `SetAutomationCurve` /
-  `ClearAutomation` が実装済み。エンジン (`crates/float-engine/src/graph.rs`) は
-  CompiledAutomation として再生に反映済み。
-- フロントエンドは `apps/desktop/src/types.ts` の `TrackDetail.automation:
-  AutomationLane[]` でレーンを既に受信している。command kind は
-  `add_automation_point` のみ定義済みで、curve/clear の kind が未定義の可能性が高い。
-  Rust側 serde 表現を必ず確認して正確にミラーすること。
+## 実装前の確認
+- `crates/float-core/src/command.rs` と `crates/float-engine/src/graph.rs` を確認し、
+  `AddAutomationPoint` / `SetAutomationCurve` / `ClearAutomation` と再生時の反映状況を調べる。
+- `apps/desktop/src/types.ts` の `TrackDetail.automation: AutomationLane[]` と
+  command kind の定義を確認する。Rust側のserde表現を正確に反映する。
 - AutomationTarget の構造 (instance_id / stable_slot_id / plugin_id / param_id) と、
   トラックの volume/pan を対象にする方法を command.rs / project.rs で調査すること。
   トラックgain/pan用の特別なターゲット表現が無い場合は、既存エフェクト
@@ -46,15 +43,14 @@
    一連の操作が可能 (エフェクトパラメータで確認)
 2. ポイントのドラッグ移動・削除・レーンクリアが動作し、全操作がundo/redo可能
 3. `cd apps/desktop && npx tsc -b && npm run build && npx vitest run` 全緑
-   (cargo 系の検証は並行タスクがあるため実行不要。Claude が統合後に実施する)
+
 4. 新規UIロジック (座標⇔時間/値変換、スナップ) に vitest ユニットテストを追加
 
 ## 禁止事項
 - 勝手な commit / push / reset / clean
-- 既存の未コミット変更の破壊、無関係な変更
 - Command型の新設・変更 (既存語彙のみ使用)
 
-## 終了時
-`docs/reports/0062_automation_lane_ui_report.md` に、使用モデル、実装内容、
+## 検証記録
+`docs/reports/0062_automation_lane_ui_report.md` に、実装内容、
 設計判断 (特にAutomationTargetの扱い)、変更ファイル一覧、テスト結果、
 残課題、`git status --short` と `git diff --stat` の要約を記載すること。

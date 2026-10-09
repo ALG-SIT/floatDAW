@@ -1,17 +1,17 @@
 ---
 name: mixing
-description: Balance tracks and shape spectrum, dynamics, stereo placement, and depth while preserving musical roles and section contrast.
+description: 曲の役割と区間の対比を保ち、音量、周波数、強弱、定位、奥行きを調整する。
 ---
 
-# Mixing
+# ミックス
 
-Understand track roles before processing. Read the target, references, section map, routing, available effects, and protected elements.
+処理の前にトラックの役割を確認する。目標、参考資料、区間、ルーティング、利用可能なエフェクト、維持する素材を読む。
 
-1. Establish a safe balance and panning. Check the whole song and representative dense and sparse sections.
-2. Diagnose before processing. Consider source level, arrangement density, register/voicing, patch spectrum, envelope, routing, phase where measurable, and effect tails.
-3. Change one coherent set. Use level/pan when appropriate; use EQ, dynamics, saturation, delay, or reverb for a stated purpose. Preserve transients and intended movement.
-4. Compare before/after over identical ranges and render conditions. Loudness-match to judge tonal/dynamic changes, then check actual output level and peaks separately.
-5. Check mono/stereo behavior, low-frequency buildup, harshness, masking hypotheses, clipping, silence, and tails across the song.
-6. Route role/register causes to arrangement; unsuitable source character to sound-selection.
+1. 音量とpanを整え、全曲と、密な区間・疎な区間を確認する。
+2. 処理の前に原因を調べる。素材の音量、編曲の密度、音域とvoicing、patchのスペクトルとエンベロープ、ルーティング、測定できるphase、余韻を考慮する。
+3. 関連する変更をまとめて行う。目的に応じてlevel/pan、EQ、dynamics、saturation、delay、reverbを使い、transientと意図した動きを保つ。
+4. 同じ範囲とレンダー条件で前後を比較する。音色と強弱の判断ではラウドネスを合わせ、出力の音量とpeakは別に確認する。
+5. mono/stereo、低域の蓄積、耳障りな成分、マスキングの仮説、clipping、無音、余韻を全曲で確認する。
+6. 役割と音域の原因は編曲へ、素材の性格は音色選びへ戻す。
 
-Attach measurements to target, range, revision, processing location, and fidelity. Measurements establish level or spectral change, not pleasing tone or emotional impact. Label masking/phase diagnoses as hypotheses until evidence supports them. Treat delivery targets as constraints only when required. Route role/register causes to [arrangement](../arrangement/SKILL.md), source character to [sound selection](../sound-selection/SKILL.md), and whole-song verification to [delivery](../delivery/SKILL.md).
+測定値には対象、範囲、revision、処理位置、fidelityを付ける。値から音量とスペクトルの変化を判断し、心地よさや感情的な効果を断定しない。マスキングとphaseの診断は根拠が支えるまで仮説とし、納品目標は依頼された場合に制約として扱う。[編曲](../arrangement/SKILL.md)、[音色選び](../sound-selection/SKILL.md)、[納品](../delivery/SKILL.md)へ必要に応じて戻る。

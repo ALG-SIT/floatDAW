@@ -1,10 +1,8 @@
-# タスク0038: Phase 5 opt-in 共有(特徴量形式・粒度選択・local-first)
-
-担当: **Codex**。設計書 §8.3(原則: local-first、共有は「寄付」)/ §8.2(二系統のデータ)。前提: refine journal(`crates/float-persist/src/journal.rs`)、系統A/B 統一データセット(0035, `crates/float-datafactory` の `TrainingExample`)。
+# タスク0038: opt-in 共有(特徴量形式・粒度選択・local-first)
 
 ## 0. スコープと境界(厳守)
 
-自分の創作アーカイブ(refine journal / データセット)を、**本人が明示的に opt-in したときだけ**、**特徴量形式**で、**粒度を選んで**エクスポート/共有できる仕組みを作る。変更してよい crate: `crates/float-persist`(共有エクスポート)、`crates/float-datafactory`(特徴量形式・粒度選択)。**`crates/float-tools` / `crates/float-ml` / `apps/ml-worker` / `float-engine` / desktop には触れない**(0037 が並行で tools/ml を触る)。
+自分の創作アーカイブ(refine journal / データセット)を、**本人が明示的に opt-in したときだけ**、**特徴量形式**で、**粒度を選んで**エクスポート/共有できる仕組みを作る。変更してよい crate: `crates/float-persist`(共有エクスポート)、`crates/float-datafactory`(特徴量形式・粒度選択)。**`crates/float-tools` / `crates/float-ml` / `apps/ml-worker` / `float-engine` / desktop には触れない**。
 
 **原則(§8.3、絶対):**
 - **local-first**: 既定はローカル保存のみ。共有は明示 opt-in がある時だけ有効化される「寄付」。
@@ -37,7 +35,3 @@
 3. versioned 共有バンドル roundtrip・決定的。匿名化オプション。
 4. tools/ml/ml-worker/engine/desktop 未変更(`git status`)。
 5. `cargo build/test/clippy/fmt --workspace` PASS(必要なら `TMPDIR=/private/tmp`)。
-
-## 5. 報告書書式
-
-冒頭ステータス。受け入れマトリクス。追加/変更ファイル。§8.3(local-first/寄付/粒度/特徴量形式)の担保方法。未達・引き継ぎ(実共有チャネル・UI は将来)。作業完了後コミットしないこと。報告書必須。

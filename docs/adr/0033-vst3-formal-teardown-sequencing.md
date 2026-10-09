@@ -1,114 +1,58 @@
-# ADR-0033: VST3 正式 Teardown シーケンスの確立
+# ADR-0033: VST3のteardown順序を定める
 
-- Status: Accepted
-- Date: 2026-06-19
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 決定日: 2026-06-19
 
-## Context
+## 背景
 
-以前の外国プラグイン・サンドボックス設計では、終了時（Teardown時）に子プロセスをいきなり `SIGKILL` などで強制終了させていました。
-しかし、このアプローチでは、プラグイン（特にVST3やC++ブリッジリソース）の EditController や IComponent などの解放処理が安全かつ正しい順序で行われません。結果として、ファイル記述子のリーク、メモリリーク、場合によってはホストや子プロセスの終了時にクラッシュを引き起こすリスクがありました。
-VST3 規格では、各種インターフェースの無効化と終了シーケンスの順序が厳密に定められています。
+以前の外部プラグイン sandboxは、終了時にchild processを`SIGKILL`などで直ちに強制終了していた。この方法では、VST3やC++ ブリッジ resourceの`EditController`、`IComponent`などを安全な順序で解放できない。ファイル 記述子やメモリの漏れ、hostまたはchildの終了時crashにつながるおそれがある。VST3のinterfaceには、無効化と終了の順序が定められている。
 
-## Decision
+## 決定
 
-子プロセスの安全で決定論的な終了シーケンスを保証するため、以下の teardown 処理を実装・強制します。
+child processを安全かつ決定的に終了するため、次のteardownを行う。
 
-1. **穏やかな終了シグナル送信**: ホストが終了する際、共有メモリ上の health 状態を `IntentionallyClosed` に設定します。
-2. **自然な終了の待機**: 子プロセスのイベントループはこの health 状態の変化を検知し、自らイベントループを離脱します。
-3. **正しい C++ Bridge 解放順序の実行**: `FloatVst3Handle` のデストラクタ（`float_vst3_destroy`）において、以下の順序でリソースを破棄します：
-   - `IAudioProcessor::setProcessing(false)` (処理の停止)
-   - `IComponent::setActive(false)` (アクティブ化の解除)
-   - `IConnectionPoint` (コンポーネントとコントローラーの切断)
-   - `IEditController::terminate()` (コントローラーの終了処理 - 追加)
-   - `IComponent::terminate()` (コンポーネントの終了処理)
-   - 最後に、プラグインモジュールのアンロード (`LoadedModule` の解放)
+1. host終了時にshared メモリ上のhealth 状態を`IntentionallyClosed`へ設定する。
+2. child processのイベント loopはhealth 状態の変更を検出し、自らloopを終了する。
+3. `FloatVst3Handle`のdestructor（`float_vst3_destroy`）で、次の順にresourceを解放する。
+   1. `IAudioProcessor::setProcessing(false)`でprocessingを停止する。
+   2. `IComponent::setActive(false)`でactive状態を解除する。
+   3. componentとcontrollerの`IConnectionPoint`を切断する。
+   4. `IEditController::terminate()`でcontrollerを終了する。
+   5. `IComponent::terminate()`でcomponentを終了する。
+   6. 最後に`LoadedModule`を解放しプラグイン moduleをunloadする。
 
-## Consequences
+## 理由
 
-### Positive
-- teardown 時のメモリリーク、ファイル記述子リークを防止。
-- プラグイン終了時の不正メモリアクセスによるクラッシュを完全に排除。
+正常な停止通知とSDKの終了順を使えば、childの強制終了だけに頼らず、VST3 objectとmoduleを段階的に解放できる。childが応答しない場合に限り、タイムアウト後の`SIGKILL`を代替処理にする。
 
-### Negative
-- 子プロセスがフリーズしている場合、自然終了を待つためのタイムアウト時間（ホスト側の待機）がわずかに発生する（ハング時はフォールバックとして `SIGKILL` を送信）。
+## 影響
 
-## Alternatives Considered
+正常終了時はVST3のteardown順を守る。childがhangした場合はhost側で短時間待機した後に強制終了するため、終了にタイムアウト分の遅れが生じる場合がある。
 
-- **SIGKILL のみによる強制終了**: 簡潔であるが、メモリデバッグツールでの検出時に大量の偽陽性リーク警告が発生し、VST3 規格外の動作となるため却下。
+## 検討した代替案
 
-## 2026-10-02 amendment: UI-thread component/controller connection
+`SIGKILL`だけで終了する方式は実装が簡潔だが、VST3規定の順序を実行できず、メモリ debug toolで誤検出されるresource leak警告も発生するため採用しない。
 
-The SDK's `pluginterfaces/vst/ivstmessage.h` specifies **UI-thread & Connected**
-for `IConnectionPoint::notify`, and UI-thread contracts for connect/disconnect.
-Its `public.sdk/source/vst/hosting/connectionproxy.cpp` rejects notifications
-outside the thread that created the proxy with `kResultFalse`.
+## 追補: component/controller接続をUI スレッドに限定する（2026-10-02）
 
-Float now places one host proxy in each direction between separate components
-and controllers. The creating thread is the child main thread, including in
-headless mode. UI-thread messages are forwarded synchronously, in call order,
-and preserve the vendor's result. Any other thread receives `kResultFalse`
-before the proxy accesses mutable destination state or touches the message.
-The rejection path performs no allocation, reference-counting, lock, wait,
-logging, OS message posting, or vendor call. A combined component/controller
-continues to use its existing single-object lifecycle.
+SDKの`pluginterfaces/vst/ivstmessage.h`では`IConnectionPoint::notify`をUI スレッドかつConnected状態で呼ぶよう定めている。connect/disconnectにもUI スレッドの契約がある。`public.sdk/source/vst/hosting/connectionproxy.cpp`は、proxyを作成したスレッド以外からの通知を`kResultFalse`で拒否する。
 
-Both proxies are disabled before either vendor disconnect call. Reentrant
-notifications during disconnect and notifications from retained proxy references
-are rejected; vendor connection references and host endpoint references are
-released before controller/component termination and module unload. A failed
-connect is rolled back and reported as an instantiation failure. The sandbox's
-main-thread `Vst3EditorHost` retains the shared native owner until after worker
-join, even without an open editor, so final disconnect/termination happens on
-the creating thread. Response-pipe write/flush errors also pass through this
-cleanup instead of returning with a detached worker. The processing worker
-never destroys the final owner on these normal/error exits.
+Floatはcomponentとcontrollerの間に、それぞれ一つずつhost proxyを置く。作成スレッドはヘッドレス modeも含めchildのmain スレッドである。UI-thread messageは呼出し順を保って同期転送し、vendorの戻り値をそのまま返す。それ以外のスレッドからの要求は、proxyがmutableな宛先状態やmessageへ触れる前に`kResultFalse`を返す。拒否処理ではメモリ確保、reference count変更、ロック、wait、logging、OS message post、vendor callを行わない。combined component/controllerは、既存の単一object lifecycleを維持する。
 
-### Why reject rather than marshal
+vendorのdisconnectを呼ぶ前に両proxyを無効化する。disconnect中の再入通知と、保持されたproxy referenceからの通知を拒否する。controller/componentの終了とmodule unloadの前に、vendor connection referenceとhost エンドポイント referenceを解放する。connect失敗時はrollbackしてinstantiate失敗を報告する。sandboxのmain-thread `Vst3EditorHost`はエディターを開いていない場合も、ワーカー join後までshared ネイティブ ownerを保持するため、最終disconnect/terminateは作成スレッドで実行する。response pipeのwrite/flush エラーもこの後処理を通し、detached ワーカーを残したままreturnしない。通常・エラー終了時にprocessing ワーカーがfinal ownerを破棄することはない。
 
-Rejecting matches the reference host and avoids changing a synchronous vendor
-protocol into an asynchronous one. `IMessage` and its attributes are mutable:
-retaining a reference alone does not establish exclusive ownership of the
-contents. The SDK `HostMessage` allocates its ID, lazily allocates an attribute
-list, and `HostAttributeList` allocates map entries and string/binary storage.
-Cloning such messages on a processing thread is not RT-safe. Merely enqueueing
-the existing object would require an additional immutability/lifetime contract
-with vendors, plus bounded multi-producer admission and UI-thread reclamation.
-No connection-message queue is introduced, so overflow accounting/draining and
-queued-message release do not apply. Existing processing-to-main parameter
-queues and Win32/AppKit pumps remain in place.
+### Messageをキューせず拒否する理由
 
-The tradeoff is that a plug-in relying on out-of-contract processing-thread
-`notify` can lose those private messages, as it would in the SDK reference host.
-Do not interpret successful instantiation/state restore as proof that every
-vendor feature works. Regression coverage checks synchronous ordering/results,
-off-thread rejection concurrent with teardown without message access,
-bidirectional disconnect suppression, reference release, failed-connect rollback,
-SDK bundles, and opt-in headless real-plug-in processing/state recreation.
+拒否方式はreference hostに合わせ、同期vendor protocolを非同期へ変更しない。`IMessage`とそのattributeはmutableであり、referenceを保持するだけでは内容の排他的所有を保証できない。SDKの`HostMessage`はIDを割り当て、必要になった時点でattribute listを作成する。`HostAttributeList`もmap entryやstring/binary storageを確保するため、processing スレッドでmessageをcloneする処理はRT-safeではない。
 
-## 2026-10-04 amendment: isolated discovery and macOS module entry
+既存objectを単にキューへ入れる場合、vendorとの追加のimmutability/lifetime契約に加え、上限付きmulti-producer受付とUI-threadでの解放が必要になる。connection-message キューを導入しないため、キュー overflowの計数・排出やqueued messageの解放処理は発生しない。processingからmainへ渡す既存パラメーター キューとWin32/AppKit pumpは維持する。
 
-The scanner uses the same child-process exit boundary as the audio sandbox.
-Vendor C/OS stdout is redirected to stderr before loading a module; a preserved
-protocol pipe carries only the flushed JSON response. After scanner-owned
-module/factory objects are destroyed, the child exits without process-wide
-static destructors. Real NI bundles crashed in Qt/static teardown after emitting
-valid metadata, and Komplete Kontrol/Piapro additionally wrote vendor logs to the
-protocol stdout. These are separate failures; tolerating malformed JSON would
-hide the transport problem rather than fixing it.
+この方式では、processing スレッドから契約外の`notify`を必要とするプラグインの内部messageが失われる場合がある。これはSDK reference hostと同じ制約である。instantiateや状態 restoreの成功を、すべてのvendor機能が使える証拠として扱わない。回帰検証では、同期時の順序と戻り値、messageへ触れないoff-thread拒否とteardown競合、双方向disconnect抑止、reference解放、connect失敗時rollback、SDK bundle、ヘッドレスでの実プラグイン処理と状態再生成を確認する。
 
-On macOS, `bundleExit` now pairs a **successful** `bundleEntry` after factory
-release. Missing exports and rejected entry do not invoke cleanup. Modules remain
-mapped as before; this does not reintroduce `CFBundleUnloadExecutable`/`dlclose`.
-A native scanner fixture verifies vendor log isolation, skipped `atexit` handlers,
-and successful/rejected module-entry pairing. Existing version-2 failure
-blacklists are invalidated once because they can reflect the old scanner rather
-than a broken vendor bundle. Current crashes remain fingerprinted and blocked.
+## 追補: scanner隔離とmacOS module entry（2026-10-04）
 
-Distribution builds must verify the **staged executable's** SDK capability,
-not a cached Cargo build-script output. A release checkout fetches the pinned
-SDK recursively; SDK-less packaging fails unless explicitly requested as a
-local development stub. Cold catalogs may need multiple bounded passes:
-`floatctl scan-plugins` reuses scan cache and respects the existing singleton
-worker and per-pass deadlines. It never starts another worker merely because
-the reporting timeout expired.
+scannerはaudio sandboxと同じchild process終了境界を使う。vendorのC/OS stdoutはmodule 読み込み前にstderrへredirectし、専用protocol pipeにはflush済みJSON responseだけを流す。scannerが所有するmodule/factory objectを破棄した後、childはprocess-wide static destructorを実行せず終了する。実際のNI bundleでは有効なmetadataを出力した後、Qt/static teardownでcrashした。Komplete KontrolとPiaproはprotocol stdoutへvendor logも書いた。これらは別の失敗であり、不正JSONを許容してもトランスポートの問題は解決しない。
+
+macOSでは、`bundleEntry`が成功した場合に限り、factory解放後の`bundleExit`を対にして呼ぶ。export欠落またはentry拒否時には後処理を呼ばない。従来どおりmoduleはメモリへmapしたままとし、`CFBundleUnloadExecutable`や`dlclose`を再導入しない。ネイティブ scanner fixtureはvendor log分離、`atexit` handlerの非実行、成功/拒否されたmodule entryの対を検証する。旧scannerの不具合を反映している可能性があるversion-2 失敗 blacklistは一度無効化する。現在のcrashはfingerprintを付けて引き続きblockする。
+
+配布buildでは、cache済みCargo build-script 出力ではなく、stage済みexecutableのSDK capabilityを検証する。release checkoutはpinしたSDKをrecursive fetchする。SDKなしのpackage作成は、local開発用stubを明示的に要求した場合を除いて失敗させる。cold catalogのscanには上限付きの複数passが必要な場合がある。`floatctl scan-plugins`は既存cacheを再利用し、既存のsingleton ワーカーと各passの期限を守る。報告タイムアウトを超えたことだけを理由に別ワーカーを起動しない。

@@ -183,8 +183,13 @@ def main() -> int:
         require(isinstance(skills, list) and any(skill.get("id") == "production" for skill in skills),
                 "production root Skill was not discoverable")
         root_skill = agent_call(cli, project, "read_production_skill", {"skill_id": "production"}, env)
-        require(field(root_skill, "summary", "content_hash") and "# Music production" in root_skill.get("content", ""),
-                "production Skill document/hash was not returned")
+        indexed_root = next(skill for skill in skills if skill.get("id") == "production")
+        expected_content = (ROOT / "crates/float-tools/skills/production/SKILL.md").read_text(encoding="utf-8")
+        require(field(root_skill, "summary", "id") == "production"
+                and field(root_skill, "summary", "content_hash")
+                and field(root_skill, "summary", "content_hash") == indexed_root.get("content_hash")
+                and root_skill.get("content", "").replace("\r\n", "\n") == expected_content,
+                "production Skill document/hash disagrees with its bundled source or index")
         report["tool_count"] = len(catalog)
         report["skill_version"] = field(root_skill, "summary", "version")
         report["skill_hash"] = field(root_skill, "summary", "content_hash")

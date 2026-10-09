@@ -1,16 +1,14 @@
-# ADR-0091: A stopped transport renders the graph without the timeline
+# ADR-0091: 停止中もTimelineを除いたグラフをレンダリングする
 
-- Status: Accepted
-- Date: 2026-09-19
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 日付: 2026-09-19
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-Phase 0090 added pad auditioning: clicking a drum pad plays it, so a person can
-hear what they are editing without arranging a clip first. The command reached
-the instrument correctly and returned success — and nothing was audible.
+Phase 0090ではdrum padをclickすると音を試聴できる機能を追加した。Commandはinstrumentへ届き、成功を返したが、音は聞こえなかった。
 
-`RtProcessor::process` returned early while the transport was stopped:
+`RtProcessor::process`はトランスポート停止中に早期returnしていた。
 
 ```rust
 if !self.transport.playing() {
@@ -19,59 +17,32 @@ if !self.transport.playing() {
 }
 ```
 
-So nothing a person does outside the timeline could ever be heard unless they
-first started playback. That affects more than drum pads: live MIDI input, a
-held note from a controller, a parameter preview gesture and the tail of a note
-that was ringing when the transport stopped were all silenced the same way.
+そのためTimeline外で行う操作は、先に再生を始めない限り聞こえなかった。対象はdrum padだけでなく、live MIDI 入力、controllerで保持中のnote、パラメーター プレビュー 操作、トランスポート停止時に鳴っていたnoteの末尾も含む。
 
-The constraint is that the RT callback must stay allocation- and lock-free, and
-that a stopped transport must not advance position, sound clips, fire the
-metronome, or run note chase.
+RT コールバックはallocation-free、lock-freeを維持する。また、停止中にpositionを進めず、クリップを鳴らさず、metronomeを鳴らさず、note chaseを実行しない。
 
-## Decision
+## 決定
 
-While the transport is stopped the graph **still renders**, with the timeline's
-own contribution suppressed.
+トランスポート停止中もグラフをレンダリングし、Timeline由来の寄与だけを止める。
 
-`CompiledGraph` carries a `timeline_idle` flag, set by the runtime each callback
-in the same way `note_chase_enabled` already is. When it is set, each track's
-render path skips exactly two things — clip audio and timeline-driven MIDI
-dispatch — and runs everything else: instrument voices, the effect chain,
-automation at the parked playhead, and metering.
+`CompiledGraph`に`timeline_idle`フラグを持たせ、ランタイムは各コールバックで`note_chase_enabled`と同じ方法で設定する。このフラグが有効な場合、各トラックのレンダリング処理はクリップ音声とタイムライン起点のMIDI送信だけを省略し、楽器の発音、エフェクトチェーン、停止位置のオートメーション、レベル計測は実行する。
 
-The runtime's stopped path therefore activates the published graph as usual and
-renders one block at the current position, with no position advance, no loop
-handling, no metronome and no declick transition bookkeeping.
+ランタイムの停止経路も通常どおりpublished グラフをactivateして現在位置のblockをレンダリングする。ただしpositionを進めず、loop処理、metronome、declick transitionの記録を行わない。
 
-## Consequences
+## 理由
 
-Positive:
+試聴pad、live note、プレビュー 操作を通常のグラフ経路でレンダリングすれば、トラック gain/panとeffect chainを含む実際の音を再生できる。グラフを別経路で作らずRT制約を保てる。
 
-- A pad audition, a live note and a preview gesture are audible with the
-  transport parked, which is what every DAW does and what the feature needs.
-- A note ringing when the transport stops decays instead of being cut off.
-- Automation still positions parameters at the playhead while stopped, so what
-  is heard matches where the playhead is.
+## 影響
 
-Negative and follow-up:
+- 停止中もpad audition、live note、プレビュー 操作を聞ける。
+- トランスポート停止時に鳴っているnoteは途中で切られずdecayする。
+- 停止位置のautomationがパラメーターを設定するため、playhead位置に対応した音を確認できる。
+- グラフは再生中だけでなく連続して動くため、停止中も高負荷プロジェクトはCPUを使う。これはlive monitoringのために受け入れる。将来、一定時間音がなければsleepする仕組みを追加できる。
+- Offline レンダリングとワーカー poolは同じflagを読み、clear状態を維持するため、deterministic レンダリングの結果は変えない。
 
-- The audio graph now runs continuously rather than only during playback, so a
-  heavy project costs CPU while stopped. This is the standard trade-off for live
-  monitoring, but a future "sleep when nothing has sounded for N seconds" would
-  reclaim it.
-- Offline render and the worker pool paths read the same flag; they leave it
-  clear, so nothing about deterministic rendering changes.
+## 検討した代替案
 
-## Alternatives Considered
-
-**Require the transport to be rolling to audition.** Cheapest, and rejected: a
-drum machine you can only hear by arranging a clip first is not usable for sound
-design, which is the whole point of the pads.
-
-**Render the instrument outside the graph for auditions.** Rejected: the pad
-would be heard without its own effect chain, track gain or pan, so it would not
-sound like the instrument the person is editing.
-
-**Start and stop the graph around each audition.** Rejected: a graph swap per
-hit is exactly the kind of non-deterministic work the RT boundary exists to keep
-out, and tails would still be cut at the end of every audition.
+- **試聴時もトランスポートを再生する:** クリップを置いてからでないとdrum machineを聞けず、音色設計に使いにくいため採用しない。
+- **グラフ外でinstrumentをレンダリングする:** padのeffect chain、トラック gain、panを通らず、実際に編集しているinstrumentの音と異なるため採用しない。
+- **試聴ごとにグラフを開始・停止する:** hitごとのグラフ swapをRT境界外に保つ必要があり、試聴終了時に末尾も切れるため採用しない。

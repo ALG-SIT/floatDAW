@@ -49,6 +49,5 @@
 - `cd apps/desktop && npx tsc -b && npm run build && npx vitest run`
 
 ## 成果物
-- コミットはしない(レビューは呼び出し側)。
 - 作業結果まとめを `docs/reports/0058_builtin_instrument_report.md` に保存。
   内容: 設計判断(ボイス管理、ノート途中再生開始、フォールバック)、変更ファイル、検証結果、残課題。

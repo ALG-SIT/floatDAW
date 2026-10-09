@@ -1,7 +1,5 @@
 # 0051: 編集言語拡充バッチ — Duplicate/マーカー/MIDI関数/クリップ属性
 
-担当: Antigravity。**partial = failure。受け入れゲートは「新Command全種が undo/redo・persist・MCPスキーマ・UIまで貫通していること」であり、一部のCommandだけの実装は不合格。**
-
 ## 背景
 
 zrythm / openDAW との比較調査で、Float DAW の Command 語彙に以下の穴があることが確認された。
@@ -61,4 +59,4 @@ Command は人間とAIの共通編集言語であり、この語彙の欠落は�
 ## レポート
 
 `docs/reports/0051_command_vocabulary_expansion_report.md` に、実装差分の要約・設計判断
-(特に diff/inverse の表現とマーカーのスキーマ)・検証結果・未解決事項を Claude が読める形でまとめること。
+(特に diff/inverse の表現とマーカーのschema)・検証結果・未解決事項を第三者が確認できる形でまとめる。

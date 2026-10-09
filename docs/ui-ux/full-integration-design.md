@@ -1,160 +1,78 @@
-# Float DAW UI/UX Full Integration Design
+# UIの構造と共通の操作モデル
 
-## Purpose
+タイムラインを主な編集画面にし、選択した対象の詳しい操作をインスペクタと下部ドックに表示する。初心者向けの表示と専門的な表示は、同じプロジェクトと編集操作を使う。
 
-This document turns `float-daw-ui-ux-integration-guide.md` into implementation
-boundaries for the existing Float architecture. The timeline remains the primary
-workspace. Beginner-facing controls are projections of normal project commands,
-not a second project model.
+## 編集と履歴
 
-## Non-negotiable invariants
+`CommandBus`がプロジェクトの変更、revision、Undo/Redoを管理する。各編集は検証、dry-run、差分生成、権限確認を通して一括で反映する。UI、キーボード、MIDI、AI、MCP、macroは操作元を記録し、同じCommandを使う。
 
-- `CommandBus` remains the only owner of project mutation, revision, and undo/redo.
-- Every edit is validated, dry-run, diffed, permission-checked, and committed atomically.
-- Existing `Batch { label, commands }` and `Command` serialization stay compatible.
-- UI, keyboard, MIDI, AI, MCP, and macro entry points record their source while using
-  the same command transaction path.
-- Preconditions in the Action Registry are discovery hints. Command validation and
-  dry-run remain authoritative.
-- AI drafts are tied to a base revision. A newer committed revision makes pending
-  drafts outdated; outdated drafts cannot be adopted without a new validated draft.
-- Draft-only rendering never publishes a graph to the realtime audio path.
-- The existing revision-listener fencing and `drafts_changed` event behavior remain intact.
+Action Registryは、操作を見つけるための定義を保持する。前提条件の表示は案内に使い、実行時の可否はCommandの検証とdry-runで決める。`Batch { label, commands }`とCommandのserializationを維持する。
 
-## Shared Action model
+`float-core`はAction ID、操作元、risk、scope、discoverability、precondition、操作の定義を持つ。公開した`CommandKind`ごとに一つの定義を置き、複数のCommandを使うUI操作にも安定したAction IDを付ける。
 
-`float-core` owns the source, risk, scope, discoverability, precondition, definition,
-and stable Action ID types. The registry contains one definition for every published
-`CommandKind`; composite UI operations may use their own stable Action ID.
+`ApplyContext`は操作元と任意のAction IDを保持する。既存のconstructorはhuman actorを`ui`、AI actorを`ai`にし、呼び出し元がより正確に分かる場合は明示する。履歴には操作元、Action ID、Undoのラベル、変更前後のrevision、actor、Command、構造化差分、timestamp、Undo snapshotを記録する。公開する操作結果にも同じcommitの内容を加え、既存のcommit viewを維持する。
 
-`ApplyContext` adds source and optional Action ID metadata. Existing constructors infer
-`ui` for a human actor and `ai` for an AI actor, so old callers remain source-correct.
-Entry points with more precise knowledge override the source explicitly.
+## 編集候補の状態
 
-Each history entry records:
+Draftはbase revisionに結びつく。別の変更をcommitすると古い候補を`outdated`にし、再検証した新しい候補を作るまで採用を拒否する。候補だけのレンダーは、リアルタイム再生へグラフを公開しない。revision listenerと`drafts_changed`で表示を更新する。
 
-- source and Action ID;
-- named undo label;
-- base and resulting snapshot IDs (the corresponding project revisions);
-- the normal actor, commands, structured diff, timestamp, and undo snapshot.
+Draftの状態は`pending`、`adopted`、`rejected`、`expired`に加え、`outdated`、`failed`、`cancelled`を持つ。実行の進捗は別の状態として扱う。
 
-The public action result is an additive view of the same commit. Existing commit views
-remain supported.
+```text
+queued → preparing → processing → preview_available → applying → applied
+終了状態: failed / cancelled / outdated
+```
 
-## AI draft model
+候補は編集可能な手順、対象範囲、失敗理由、進捗を表示する。手順はCommandのindexに対応する。手順の除外、strengthの変更、retryは新しい候補を作って検証する。元のBatchをその場で書き換えず、cancelではcommitしない。制作APIと認証されたAgentの権限は[ADR-0109](../adr/0109-shared-production-skills-api.md)に従う。
 
-The existing string-valued draft lifecycle is extended, not reshaped. Pending,
-adopted, rejected, and expired remain wire-compatible; outdated, failed, and cancelled
-are additive. Execution progress is a separate nine-value status:
+## タイムラインと選択対象
 
-`queued → preparing → processing → preview_available → applying → applied`, with
-`failed`, `cancelled`, and `outdated` terminal states.
+構成マーカーを曲の区間として表示し、overviewには実際のクリップ範囲を示す。区間への移動は表示位置だけを変え、区間の追加は`add_marker`をCommandBusへ送る。空のプロジェクトに架空の区間を表示しない。テンポと拍子の共通変換から区間名と境界を計算し、同じ位置のマーカーも扱う。
 
-A draft exposes editable plan steps, scope summary, failure reason, and execution
-status. Plan steps refer to command indices. Disabling steps or changing strength
-creates and validates a new draft rather than mutating the command batch in place.
-Retry also creates a new draft. Cancellation never commits.
+ライブラリと支援パネルは必要なときに開き、タイムラインの幅を変えない。インスペクタは選択中のトラックとクリップを表示する。下部ドックにはクリップ、MIDI、ミキサー、Device Chainを置く。素材のプレビューには実際の波形peakと音符を使い、処理の操作は既存のCommandへ変換する。
 
-## UI projection
+下部ドックの初期高さは280 pxとし、タブを切り替えても変更した高さを保つ。見出しボタンまたはCmd/Ctrl+Jで折りたたむ。小さい画面でもタイムラインの領域を残す。Velocity、CC、Pitch Bendのレーンは初期状態で折りたたみ、個別のボタンから開く。
 
-- Initial empty projects show a purpose-based start surface and direct first-sound actions.
-- The left rail is an Add surface: recording, loops, instruments, files, and recents.
-- The right inspector follows the actual selection and offers Basic/Detail projections.
-- Brightness, presence, width, and space map to built-in effect parameters through a
-  normal atomic batch; detailed effect controls edit the same stored values.
-- The AI dock always shows its target. Expanded AI UI exposes editable plan, status,
-  before/after facts, warnings, preview, apply, retry, cancel, and Undo.
-- Friendly and technical terminology are two labels over the same data and actions.
+## ライブラリとインスペクタ
 
-## App-level data
+ライブラリは素材と追加操作、インスペクタは選択対象の編集を扱う。ライブラリのAdd、Project、Loopsには共通の検索を用意する。Projectには実際のトラックと最近プレビューしたファイルを表示する。実体のないFavorites、Recentのショートカットと重複するimport操作を置かない。
 
-Loop-library folders and terminology preference are application settings, not project
-schema. A public serializable `LoopEntry` represents indexed audio. Adding a loop uses
-the ordinary media import pipeline and project `MediaAsset` model.
+楽器catalogはportalの重ね表示を使い、ライブラリの寸法を変えない。ウィンドウのresizeで位置を調整し、Escape、外側へのfocus・pointer、anchorのscrollで閉じる。loop folderと用語の設定はアプリ設定に保存する。`LoopEntry`は索引した音声を表し、追加時は通常のmedia importと`MediaAsset`を使う。
 
-## Accessibility and motion
+トラックのgain/pan、クリップのgainはCommandBusへ送り、拒否された場合は確定した値へ戻す。Brightness、presence、width、spaceは内蔵effect parameterへBatchで変換し、詳しい操作と同じ値を編集する。音の特徴の操作は初期状態で折りたたみ、下部ドックへ詳しい操作を集約する。同じトラックのeffect変更とUndoでも表示を更新する。
 
-Transport, Add, track headers, timeline, inspector, device chain, mixer, AI dock, and
-AI plan/history are explicit focus regions. Custom knobs expose slider semantics and
-the full arrow/Page/Home/End keyboard contract. Tabs and dialogs follow ARIA patterns,
-including focus containment and restoration. State changes use meaningful live-region
-announcements.
+## 配色とパラメータ操作
 
-Motion uses the guide tokens (0/120/160/220 ms). Selection and transport state are
-instant; direct manipulation has no inertia or bounce. Reduced Motion replaces spatial
-movement with a 120 ms opacity transition or an instant change.
+`theme.css`でsurface、text、line、accent、状態の色を管理し、canvasも同じCSS propertyを使う。ピアノの鍵盤と利用者が選んだトラックの色は、それぞれの意味を維持する。
 
-## Acceptance
+gain/pan、effect、synth、clip gain、metronomeには、回転する表示と編集できる数値を使う。縦のdragとShiftによる細かい操作に対応し、wheelのscrollで値を変えない。操作を離したときに一つのCommandを送る。cancelは開始値へ戻し、確定したdraftがUndo後の値を隠さない。ミキサーのfaderは縦の形式を使い、ドックの高さに応じてfaderとmeterを伸ばす。
 
-1. Every `COMMAND_KINDS` item has exactly one registry definition.
-2. UI, keyboard, AI, and MCP paths produce history with the correct source.
-3. Action results identify base/result snapshots, changed entities, named undo, and warnings.
-4. A commit marks older pending drafts outdated and outdated adoption is rejected.
-5. Plan pruning/retry/cancel produces valid lifecycle transitions without partial apply.
-6. First sound is reachable directly from an empty project by record, import, or loop.
-7. Abstract controls and detail controls round-trip through the same effect state.
-8. Core, tools, desktop Rust tests, TypeScript tests/typecheck, and production build pass.
+## トランスポートとダイアログ
 
+Loopの切り替えと先頭へ戻る操作を常時表示する。Loop範囲がない場合はルーラーから設定する案内を表示する。seekはruntimeの応答に従い、録音中とplugin state取得中は無効にする。tempoはblurまたはEnterで検証して反映し、拒否時に戻す。
 
-## Song Map workspace
+設定、template保存、export、コマンドパレットはfocusを内部に保ち、閉じると呼び出し元へ戻す。ダイアログ内でアプリ全体のshortcutを発火させない。パレットは矢印とEnterに対応する。
 
-The default workspace projects real markers into navigable song sections, with clip
-extents in the overview and the arrangement as the primary editing surface. Section
-navigation only changes the viewport; adding a section uses `add_marker` through the
-existing CommandBus. An empty project has no fabricated sections. Shared tempo and
-meter projections define section labels and boundaries, including coincident markers.
+## キーボードと画面の動き
 
-Library and contextual assistance open on demand without resizing the arrangement.
-The lower dock exposes the selected clip, MIDI editor, mixer and device chain. Its
-read-only source-content preview uses actual peaks/notes; processing controls continue
-to issue existing commands. The lower editor starts at 280px, preserves its resized
-height across tabs, and collapses with its header button or Cmd/Ctrl+J. Small windows
-retain arrangement space instead of automatically maximizing Piano Roll.
-Velocity and CC/Pitch Bend lanes start collapsed, with independent toolbar toggles
-that return their space to the note grid. Device
-pickers open as anchored overlays; routine mixer controls remain visible while sends
-expand on demand. Arrangement scrolling uses native scrollbars with transient thumbs.
-See `docs/reports/2026-10-03-workspace-ux.md`,
-`docs/reports/2026-09-13-song-map-interface.md` and root `design-qa.md`
-for behavior, validation evidence and explicit platform limitations.
+Transport、Add、track header、timeline、inspector、device chain、mixer、AIの候補と履歴をfocus可能な領域にする。Knobはsliderの意味を公開し、Arrow、Page、Home、Endに対応する。状態の変化はlive regionで通知する。
 
-## Shared light theme and rotary controls (2026-09-13)
+選択とtransportは即時に表示する。直接操作に慣性や跳ね返りを付けない。動きは0/120/160/220 msのtokenを使い、Reduced Motionでは移動を120 ms以下の透明度変化か即時切り替えにする。[フォーカスと画面の動き](focus-and-motion-contract.md)に従う。
 
-`theme.css` owns surface, text, line, accent and semantic status colors across settings,
-menus, dialogs, inspectors and canvas analysis. Canvas renderers read the same CSS
-properties. Physical piano keys and user track colors retain their meaning.
+## 受け入れ条件
 
-Track gain/pan, effect/synth parameters, clip gain and metronome volume use native
-range semantics with a rotary face and editable numeric readout. Vertical drag and
-Shift precision keep compact controls useful; wheel scrolling never changes values.
-A release creates one command, cancellation restores the initial value, and finished
-track drafts stop masking authoritative state so Undo remains visible. Vertical mixer
-faders and timeline navigation retain their original forms for comparison/navigation.
-See `docs/reports/2026-09-13-theme-and-knob-audit.md` for coverage and limitations.
+1. `COMMAND_KINDS`の各項目に一つの操作定義がある。
+2. UI、keyboard、AI、MCPの履歴が正しい操作元を持つ。
+3. 操作結果に変更前後のsnapshot、変更対象、Undo名、警告を含める。
+4. commit後の古い候補は`outdated`になり、そのままの採用を拒否する。
+5. 手順の除外、retry、cancelで部分反映を残さない。
+6. 空のプロジェクトから録音、import、loopで最初の音を作れる。
+7. 簡略表示と詳細表示から同じeffect stateを往復して編集できる。
+8. Core、tools、desktopのRustテスト、TypeScriptテスト、型検査、production buildが成功する。
 
+## 検証資料
 
-## Library, inspector and transport refinement (2026-10-03 follow-up)
-
-The library and inspector remain separate, on-demand surfaces because they serve
-sources and selection respectively. The library has functional Add / Project / Loops
-tabs, a shared category search and one entry point for each add action. Project
-contains actual tracks and recently previewed files. Inactive Favorites and Recent
-shortcuts and the duplicate import footer are removed. The instrument catalog is a
-portal overlay: opening it cannot change the library geometry. It repositions when
-the window resizes and dismisses on Escape, outside focus/pointer or anchor scrolling.
-
-The inspector edits track gain/pan and clip gain through the existing CommandBus;
-failed edits restore the authoritative values. Sound-character controls are optional
-and collapsed, with one route to full device/clip editing in the lower dock. Its
-redundant Basic/Detail explanatory tabs are removed. Same-track effect edits and Undo
-refresh the sound-character projection. The mixer explicitly fills the lower dock,
-so increasing its height lengthens faders and meters instead of leaving blank space.
-
-Loop enable/disable and Return to start are always visible in the transport. An
-unset loop retains the actionable ruler-range hint. Seeking uses the runtime
-transport acknowledgement and is disabled during recording or plug-in state capture.
-Recording options dismiss with Escape/outside focus, and tempo commits on blur or
-Enter, with validation and rollback on command refusal. Template save, export and
-the command palette share keyboard focus containment/restoration; dialogs consume
-application shortcuts. The palette supports arrow navigation and Enter execution.
-No schema, DSP, RT or permission changes are introduced.
+- [Song Mapの画面と操作](../reports/2026-09-13-song-map-interface.md)
+- [画面比較](../reports/2026-09-13-song-map-visual-qa.md)
+- [テーマとKnob](../reports/2026-09-13-theme-and-knob-audit.md)
+- [ライブラリ・ドック・トランスポート](../reports/2026-10-03-workspace-ux.md)

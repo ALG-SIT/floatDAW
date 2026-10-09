@@ -1,274 +1,81 @@
-# ADR-0095: Keep live plug-in state capture out of user Undo
+# ADR-0095: 稼働中プラグインstateのcaptureをユーザーUndo履歴から分離する
 
 - Status: Accepted
 - Date: 2026-10-02
 - Extends: ADR-0094
 
-## Context
+## 背景
 
-Actual native GUI production with AU/VST3 instances reproduced a destructive Undo
-interaction: changing a fader from −5 to −4.5 dB, followed by state capture during
-save/autosave, made the next Undo undo the capture instead of the fader. The
-capture's ordinary `LoadPluginPreset` batch also discarded an existing redo tail.
-The loaded graph already contained that state; capture is persistence bookkeeping,
-not a user request to load another preset.
+AU/VST3を使う実機制作で、フェーダーを−5 dBから−4.5 dBへ変更後、保存／自動保存がplugin stateをcaptureすると、次のUndoがフェーダーではなくcaptureを戻す問題を再現した。通常の`LoadPluginPreset` batchとしてcaptureすると、既存のredo履歴も消えた。capture対象stateはロード済みgraphにすでに存在し、保存用の管理情報であってpreset読込要求ではない。
 
-## Decision
+## 決定
 
-State capture uses a dedicated CommandBus maintenance transaction restricted to
-`LoadPluginPreset` commands. Command validation, dry-run, structured diff and
-permission checks still apply atomically. Manual Save applies this maintenance to
-the live CommandBus, advances its revision and writes an audit entry to
-`history.jsonl` with a unique history identifier, but does not append a user Undo
-step or truncate redo. UI/AI/MCP do not gain a maintenance endpoint. Explicit
-preset commands retain their ordinary Undo behavior.
+### 保存とUndo履歴
 
-Periodic Autosave applies successfully captured refs to a detached CommandBus
-clone and serializes that projected project with the original live revision. It
-does not mutate the live project, revision, retained history/cursor, redo tail,
-or manual-save point, and it does not write the clone's maintenance audit entry
-to `history.jsonl`. This keeps opaque vendor state available for recovery without
-turning a recurring Autosave into a user-visible project edit. The clone uses
-CommandBus copy-on-write; its history can detach when maintenance rebases matching
-snapshots, while previously held live snapshots remain immutable.
+captureは`LoadPluginPreset` commandだけを許す専用CommandBus保守トランザクションで実施する。command validation、dry-run、structured diff、権限検査、一括適用を維持する。Manual Saveは稼働中のCommandBusへ適用してrevisionを進め、固有history ID付きaudit entryを`history.jsonl`へ書くが、ユーザーUndo entryを追加せずredo履歴も切り詰めない。UI／AI／MCPへ保守用endpointを公開しない。明示的preset commandは通常のUndo対象である。
 
-Within the current per-instance preset segment, stored Undo/Redo snapshots whose
-instance, old state reference, plug-in ID, stable slot, latency and media assignments
-match are rebased to the captured reference. Instance UUID alone is insufficient:
-ReplacePluginChain derives IDs from track/slot and may reuse one for a different
-plug-in.
-An explicit preset-load entry bounds the segment in either direction: its before
-and after states remain exact, including a deliberate same-reference preset load.
-Structural sharing is retained; older externally held snapshots stay immutable. CommandBus and EngineSnapshot share the retained history through an Arc. Clone and cursor-only Undo/Redo do not deep-copy the full history; commit and maintenance detach it on mutation.
-The matching loaded graph is not reconstructed or reloaded during capture.
+定期Autosaveは分離したCommandBus cloneへ成功したcapture referenceを適用し、元のlive revisionを持つprojectを直列化する。live project、revision、保持中のhistory／cursor、redo履歴、manual-save pointを変更せず、cloneの保守auditも`history.jsonl`へ書かない。cloneはcopy-on-write方式であり、保守処理が該当snapshotをrebaseすると履歴を切り離すが、すでに保持されたlive snapshotは不変である。CommandBusとEngineSnapshotは保持中の履歴をArc共有する。cloneやcursorだけを動かすUndo／Redoは全履歴をdeep copyせず、commit／保守処理による変更時に切り離す。
 
-Capture proceeds per instance. An unavailable or failed instance retains its last
-saved blob while arrangement and successful instances are persisted. Save status
-exposes deferred (playback) and incomplete capture instead of claiming everything
-is saved. Template creation and save-before-project-handoff require stopped,
-complete capture; failure keeps the current project available.
+現在のインスタンスpreset区間内では、インスタンス、旧state reference、plugin ID、stable slot、latency、media assignmentが一致する保存済みUndo／Redo snapshotをcapture済みreferenceへrebaseする。ReplacePluginChainはtrack／slot由来のinstance UUIDを別pluginへ再利用できるため、UUIDだけでは照合しない。明示的preset-load entryは区間の前後境界であり、同じreferenceを使う意図的preset loadも含め、その前後stateを厳密に維持する。構造共有を保ち、外部保持snapshotを変更しない。capture中に一致するloaded graphを再構築／再読込しない。
 
-Manual Save and Autosave return a capture outcome sequence assigned by the Service
-when persistence completes. The facade stores capture flags and the manual-save
-revision together under one lock, with separate sequence fences. An older reply
-cannot clear a newer capture failure or move the manual commit point back. An
-Autosave can only add deferred/incomplete warnings; a recovery-only capture that
-differs from the committed manifest marks the project unsaved even when the
-arrangement revision is unchanged. These warnings stay visible until a newer,
-complete Manual Save commits the captured state. Autosave never advances the
-manual commit point or clears a manual-save warning. Capture status is projected
-independently of project revision; resync and full snapshots retain newer status
-sequences even if replies arrive out of order.
+captureはinstance単位で行う。取得不能／失敗したinstanceは最後に保存したblobを保持し、編曲と取得に成功したinstanceは保存する。保存状態はplayback中の延期と不完全captureを示し、全て保存済みとは表示しない。template作成とproject引き継ぎ前の保存にはtransport停止とcapture完了を要し、失敗時は現在projectを維持する。
 
-Native parameter gestures use a Service-issued fence containing the parameter
-epoch, explicit preset epoch, plug-in ID and processor identity. Unrelated
-parameter/project edits remain valid; target edits, Undo/Redo ABA and processor
-replacement invalidate a gesture. Capture maintenance does not advance the
-explicit preset epoch.
+Manual Save／Autosaveは、保存処理完了時にServiceが採番するcapture outcome sequenceを返す。facadeはcapture flagとmanual-save revisionを単一lockのもとで保持し、sequence fenceを個別に適用する。古い応答で新しいcapture failureを消したり、manual commit pointを戻したりしない。Autosaveは延期／不完全warningを追加できるが、manual commit pointを進めず、manual-save warningも消さない。recovery専用captureがcommit済みmanifestと異なる場合、arrangement revisionが同じでも未保存として扱う。warningは新しいcomplete Manual Saveまで表示し、project revisionとは独立して反映する。応答順が前後しても、resync／full snapshotは新しいstatus sequenceを保持する。
 
-Native editor callbacks preserve whether a gesture was explicit or synthesized
-for a host that reports a bare value change. Explicit Begin/Perform/End gestures
-commit at End. Synthetic values for the same parameter and unchanged target
-fence coalesce with a 180 ms trailing window, capped at one second from the first
-value; the latest value becomes one Undo entry. The supervisor holds the native
-event-batch acknowledgement until each completed value is committed or safely
-discarded. A superseded target epoch discards its stale held value without
-restoring it over the newer processor. Queue overflow settles the oldest held
-value first; failed settlement marks capture uncertain rather than claiming the
-event was consumed.
+### Native editor gestureとcaptureの競合
 
-Undo, Redo, and Manual Save ask native editor supervisors to flush completed
-synthetic values before reading a history revision or capturing state. The
-bounded request waits without holding the editor registry lock. An active
-explicit gesture is not given a fabricated End: the GUI request is refused until
-the plug-in closes it. The serialized EngineService also rejects Undo/Redo while
-an editor event, active gesture, restore, or close boundary remains unsettled,
-covering automation and races after the GUI preflight. Thus a late synthetic
-commit cannot silently replace the history entry selected by an earlier Undo.
-These host-side mappings are guarded by AU/VST3 callback contract probes; plug-ins
-that emit no usable host callbacks remain opaque and are not assumed to expose
-every internal edit.
+native parameter gestureはService発行fence（parameter epoch、explicit preset epoch、plugin ID、processor identity）を使う。無関係な編集では有効のままにし、対象編集、Undo／Redo ABA、processor置換で無効にする。capture保守処理はexplicit preset epochを進めない。
 
-Autosave envelopes optionally carry the BLAKE3 digest of the exact committed
-manifest from which capture began. This recovery-only metadata is written in the
-same atomic envelope as the snapshot; ordinary project saves omit it. Identical
-recovery snapshots reuse the newest valid autosave generation when revision and
-serialized bytes match exactly, preserving older recovery points. An Autosave may
-therefore contain newer opaque plug-in state at the same arrangement revision.
-Startup recovery offers that equal-revision snapshot only when the current
-manifest is valid, ProjectId matches, decoded project differs, and the candidate's
-base-manifest digest matches the current manifest. Missing legacy lineage or a
-stale digest rejects equal-revision recovery, preventing a delayed capture from
-being presented as extending a later manual save. Newer-revision autosaves retain
-the existing recovery behavior. Lower revisions, different identities, and equal
-identical projects remain ineligible. Recovery copy explains that this is a
-project/plugin-state difference and does not advance the arrangement revision.
-Opaque vendor blob differences are retained; this does not equate different
-Kontakt state blobs or infer that a vendor has no internal edits.
+native editor callbackはgestureが明示操作か、値変更だけを報告するhost由来の合成操作かを保持する。明示的なBegin／Perform／EndはEndでcommitする。合成値は同じparameterでtarget fenceが不変なら180 msの後続待ち時間でまとめ、最初の値から最大1秒で確定し、最新値を単一Undo entryにする。supervisorは値をcommitするか安全に破棄するまでnative event-batch acknowledgementを保持する。target epochが置き換わった古い値は新processorへ戻さず破棄する。queue overflow時は最古値を先に確定し、失敗した場合はeventを消費済みとせずcapture uncertainにする。
 
-## Consequences and limits
+Undo／Redo／Manual Saveの前にnative editor supervisorへ完了済み合成値をflushする。history revision取得／captureの前に上限付きrequestで待ち、editor registry lockは保持しない。明示gesture中にEndを捏造せず、pluginが閉じるまでGUI要求を拒否する。serialized EngineServiceもeditor event、active gesture、restore、close boundaryが未確定の間はUndo／Redoを拒否し、GUI事前確認後のautomation／raceを防ぐ。host callbackを使えないpluginはopaqueとして扱い、内部編集全てを把握できるとはみなさない。
 
-- The project schema and ordinary `LoadPluginPreset` command do not change.
-- Audit history and interactive Undo history have different purposes. Manual Save
-  maintenance is visible in the durable audit log, not in the current Undo stack;
-  Autosave-only projection is recovery data and does not create a live audit event.
-- Undoing an explicit preset boundary restores the exact historical preset,
-  potentially replacing a live capture made after that preset. Ordinary fader,
-  clip and note Undo within a segment retains the captured plug-in state.
-- Failed capture does not prove that a vendor's internal edits were saved. Retry
-  while stopped; previously persisted state is the recovery fallback.
-- Recovery-only plugin blobs are recorded durably as GC candidates before their
-  content is stored, covering a crash or failed autosave between blob creation and
-  snapshot write. Startup GC runs only for a validated current project, after the
-  recovery choice and while the process still owns the exclusive session lease,
-  before engine/Undo construction. Candidates remain protected while referenced
-  by the current manifest, any autosave, or the project backup. Otherwise the
-  existing seven-day grace and a later committed revision are both required before
-  deletion; malformed metadata fails closed without preventing project startup.
-- Stopped AU/VST sandbox capture uses one bounded non-RT worker. It retains only
-  per-instance sandbox handles; in-process CLAP capture stays on the owning Service
-  thread with the same atomic capture reservation. Project queries and CommandBus edits can proceed while sandbox vendor state acquisition waits; native editor control requests still share the sandbox control lock and can wait for that vendor call.
-- Capture and Play atomically exclude each other. Recording/count-in refuses capture
-  overlap; a failed count-in start restores its metronome and transport position.
-  Recording holds its atomic reservation until the input stops, including before Play. A capture never resumes playback by itself. Up to eight compatible Save/Autosave
-  responders with the same current processor/descriptor set share one capture (including separate persistence destinations); changed processor sets or excess requests receive busy.
-- Completion persists the latest arrangement. A blob is adopted only by its original
-  descriptor and processor identity, with no intervening committed parameter/preset
-  changes (including edit/Undo ABA) or native editor events/preview restores.
-  Active, undrained, uncommitted, or uncertain native gestures make that instance incomplete. Draining the ring does not acknowledge an edit: the consumer acknowledges its publication sequence only after CommandBus commit or rollback. Host editor close publishes a WindowClosed boundary; the supervisor processes queued commits and rolls back incomplete gestures before acknowledging it. Ordinary close never rewrites all parameters from metadata defaults. Rollback uses explicit committed overrides only; missing prior values, overflow, malformed events, or events after the close boundary remain uncertain until the processor is recreated from persisted project/blob state. Closing or reopening that same processor cannot silently clear the uncertainty.
-  Vendor UI changes which emit no host editor events remain opaque to this check.
-- Shutdown cancels further instance acquisition and drains the accepted call before
-  runtime teardown, persisting any completed capture result and answering pending callers. An already executing vendor call can
-  still take its existing 90-second deadline; this change does not shorten it.
+### Autosaveとrecovery
 
-## Validation
+Autosave envelopeはcapture開始時のcommit済みmanifestのBLAKE3 digestを任意のrecovery metadataとして含められる。同metadataはsnapshotと同じatomic envelopeで保存し、通常のproject saveには含めない。revisionと直列化bytesが完全一致するrecovery snapshotは最新の有効autosave generationを再利用し、古いrecovery pointを保護する。このためautosaveは同一arrangement revisionでも新しいopaque plugin stateを含み得る。
 
-Core regression tests cover fader Undo, existing redo tails, exact preset boundaries,
-same-reference preset commands, permission rejection, and snapshot immutability.
-Engine tests cover processor identity, per-instance failure, durable capture audit,
-and missing-backend degradation. Barrier-based capture tests cover query/edit liveness,
-coalesced Save/Autosave of the latest arrangement, stale edit/Undo rejection, panic,
-transport exclusion, and bounded shutdown responders. Native GUI reproduction and recheck are recorded
-in `docs/reports/2026-10-02-gui-production-audit.md`.
+起動時、同revision snapshotはcurrent manifestが有効で、ProjectIdが一致し、decode後のprojectが異なり、base-manifest digestがcurrent manifestと一致する場合だけ候補にする。旧形式でlineageがない場合やdigestがstaleの場合は拒否し、遅延captureを後のmanual saveの延長として提示しない。新revision autosaveは既存recovery動作を維持する。低revision、異なるidentity、同一projectは対象外。recovery copyではproject／plugin-state差分を説明し、arrangement revisionを進めない。opaque vendor blob差分は保持するが、Kontakt blob同士を同一視したりvendor内部編集がないと推測したりしない。
 
+recovery専用plugin blobはcontent保存前に永続的なGC candidateとして記録する。blob作成からsnapshot書き込みまでにcrash／failureしても候補を追跡できる。起動時GCはcurrent project validation後、recovery選択後、exclusive session lease保持中、engine／Undo構築前に限る。current manifest、任意autosave、project backupから参照される候補は保護する。それ以外も7日間の猶予期間と後続commit済みrevisionの両方が成立してから削除する。不正metadataはfail closedとするがproject startupを止めない。
 
-### Warm-open edit and write admission
+### Capture worker、transport、shutdown
 
-A dirty check is insufficient while UI, native editor, or asynchronous work can
-submit a later edit. Warm open first closes admission to new native windows, waits
-for already admitted open operations, and closes/settles the registered sessions.
-It then acquires a serialized Service edit gate. The gate is ordered after earlier
-requests and rejects later project edits, Undo/Redo, previews, imports, plugin
-gestures and other mutating requests. Transport uses the same atomic activity
-reservation to stop playback and reject new play, seek, loop and recording actions;
-Stop remains available. Recording, pending capture or an active transport mutation
-prevents admission rather than being interrupted. Dirty-query failure aborts.
+停止中のAU/VST sandbox captureは上限付きnon-RT workerを1つ使い、インスタンスごとのsandbox handleだけを保持する。in-process CLAP captureは同じatomic reservationのもと、所有者であるService threadで行う。sandbox vendor-state取得中もproject query／CommandBus editは進められるが、native editor control requestはsandbox control lockで待つことがある。
 
-The edit gate permits the final explicit manual Save. Before session lock release,
-a second serialized seal refuses any pending save capture and rejects subsequent
-Save and Autosave as well. This prevents the old process from writing a manifest
-after losing its session lease. Import admission closes before the Service freeze and dirty check. Accepted
-asynchronous jobs are tracked from registration through handle attachment and
-cancelled/joined; synchronous media, instrument-zone, recorded-take and consolidation
-writers hold an RAII registration until their disk writes finish. Shutdown waits
-for both kinds before lease release and rejects duplicate active job identifiers.
-Cancel, recoverable failure and Save/seal failure release the gate with Service
-acknowledgement before import and native admission are reopened. An unsuccessful
-gate release keeps both admissions closed. Success and
-fatal session loss retain both gates through process exit; the RAII guard has an
-explicit retain-on-exit mode so its Drop cannot reopen admission.
-Temporary handoff pauses and terminal runtime shutdown share the writer-drain
-barrier but have distinct admission states. Terminal shutdown is irreversible:
-a late Cancel or failure callback cannot reopen import or native admission after
-teardown has drained accepted writers, even while the Service still answers thaw
-requests during background-worker joins. Ordinary handoff cancellation can resume
-admission only when terminal shutdown has not begun.
+CaptureとPlayは原子的に相互排他する。recording／count-in中は重複captureを拒否し、count-in開始失敗時はmetronomeとtransport位置を復元する。recordingはinput停止までreservationを保持し、Play開始前も同様である。capture自身はplaybackを再開しない。現在のprocessor／descriptor setが一致する最大8件のSave／Autosave要求は、保存先が別でも1回のcaptureを共有する。異なるsetや上限超過にはbusyを返す。
 
-These are non-RT admission boundaries. They do not bypass CommandBus, change the
-project schema or add a mutex/wait to the audio callback. Unit coverage includes
-late edit rejection, final-save/seal ordering, pending-capture refusal, thaw after
-cancel/failure, native in-flight open ordering and atomic transport admission.
+完了時は最新の編曲状態を保存する。blobは元descriptorとprocessor identityに限り採用し、途中にparameter／preset commit（edit／Undo ABAを含む）、native editor event、preview restoreがない場合だけ有効とする。active、未drain、未commit、不確実なnative gestureがあれば、そのインスタンスをincompleteとする。ringをdrainしただけでは編集のacknowledgementにならず、consumerはCommandBus commit／rollback後にpublication sequenceをacknowledgeする。host editor closeは`WindowClosed` boundaryを発行し、supervisorはqueued commitを処理して未完了gestureをrollbackしてからacknowledgeする。通常closeではmetadata defaultから全parameterを書き戻さない。rollbackには明示的にcommit済みのoverrideだけを使う。以前の値がない場合、overflow、不正event、close boundary後のeventはuncertainとし、保存済みproject／blobからprocessorを再生成するまで解消しない。同じprocessorを閉じ直してもuncertaintyは解消しない。host eventを出さないvendor UI変更は検出範囲外である。
 
-## Recoverable vendor-state callback bursts (amendment, 2026-10-02)
+shutdownは追加取得をcancelし、runtime teardown前に受理済みcallの完了を待つ。完了済みcapture結果を保存し、待機callerへ応答する。実行中vendor callには既存の90秒deadlineを使い、短縮しない。
 
-Callbacks published while no native-editor consumer is attached are not user
-gestures. The sandbox parent advances their bounded event stream without creating
-parameter Commands and records that an authoritative opaque-state capture is
-required. Attaching a consumer first absorbs this pre-session boundary; a cleanly
-acknowledged `WindowClosed` boundary detaches it again. Explicit Begin/Perform/End
-gestures observed while attached keep the commit, rollback, revision-fence, and
-single-Undo guarantees above.
+### Project warm-openと書込停止
 
-An event-ring overflow or a PerformEdit without a matching BeginEdit is treated as
-an opaque vendor state transition, as produced by vendor preset loading. The
-supervisor discards its incomplete parameter interpretation, does not restore
-project overrides over the processor, and does not force-close the editor. It
-acknowledges the drained stream as requiring authoritative capture. Other malformed
-explicit gesture boundaries and failed restores retain their protected rollback and
-close behavior.
+未保存変更の確認だけではUI、native editor、async workによる後続編集を防げない。warm-openはnative window admissionを閉じ、受理済みopen完了を待ち、sessionを閉じてsettleし、その後serialized Service edit gateを取得する。gateは先行requestの後に入り、後続project edit、Undo／Redo、preview、import、plugin gestureなどの変更を拒否する。transportは同じatomic activity reservationでplayback停止と新規play／seek／loop／recording拒否を行い、Stopは許可する。recording、pending capture、active transport mutationがある場合は中断せずadmissionしない。dirty-query failureも中断する。
 
-Uncertainty from an acknowledged opaque transition is recoverable. At a drained,
-gesture-free, restore-free boundary the parent may obtain a generation-fenced token,
-read the complete vendor blob, revalidate the token, store the blob, and commit its
-reference through the existing CommandBus maintenance transaction. That maintenance
-`LoadPluginPreset` command explicitly clears the instance's persisted parameter
-overrides in the same atomic draft and rebases the current Undo/Redo segment the
-same way as the state reference. Only after that commit may the matching sandbox
-token clear the recovery requirement; a later callback or restore keeps the save
-incomplete.
+edit gate中は最後の明示manual Saveのみ許可する。session lock解放前に2回目のserialized sealを行い、pending save captureがあれば拒否し、それ以後のSave/Autosaveも拒否する。session lease解放後に旧processがmanifestを書かないようにする。Service freeze/dirty checkより先にimport admissionを閉じる。非同期jobはregistrationからhandle attachmentまで追跡し、cancel/joinする。同期media、instrument-zone、recorded-take、consolidation writerはdisk write完了までRAII registrationを保持する。lease解放前に両種jobを待ち、active job ID重複を拒否する。
 
-This override removal is required by the verified load order: foreign processors
-restore the opaque blob and then apply `EffectInstance.params`. Keeping a partial
-callback-derived override would therefore overwrite the newly restored vendor
-state. Ordinary explicit preset loads do not set the maintenance-only clear flag
-and retain their previous behavior. The project schema is unchanged; older
-serialized Commands deserialize the additive flag as false.
+Cancel、recoverable failure、Save/seal failureではService acknowledgement後にgateを解放してimport/native admissionを再開する。gate解放失敗なら両方閉じたままにする。成功/fatal session lossではprocess終了まで両gateを維持し、RAII guardにretain-on-exitを明示する。handoff pauseとterminal runtime shutdownはwriter-drain barrierを共有するがadmission stateは別である。terminal shutdownは不可逆であり、teardown済みでもServiceがthaw要求に応答するworker join中に遅延Cancel/failure callbackがadmissionを再開してはならない。terminal shutdown開始前の通常handoff cancellationだけadmission再開を許す。
 
-## Live VST3 preset and animated callback capture (amendment, 2026-10-03)
+これらはnon-RT admission boundaryであり、CommandBusを迂回せず、project schemaを変えず、audio callbackにmutex/waitを追加しない。
 
-Massive X Bassy Circuit demonstrated that an explicit SDK Begin is not sufficient
-evidence of a user gesture: its Animator opens Morpher X/Y gestures and sends
-continuous Perform notifications without End. The old supervisor retained two
-active gestures forever, made every Save incomplete, and could fail Close while
-trying to roll back values with no committed override. A bare-value-only recovery
-rule cannot handle this stream.
+### VST3 animated callback
 
-On Windows, the child message pump gives the VST3 adapter a thread-bound input
-dispatch scope for real keyboard/pointer messages. Held physical input on the
-foreground child UI thread also covers deferred vendor UI callbacks after
-DispatchMessage returns; processing threads never call the Windows input APIs.
-Begin without either input signal is an opaque vendor notification.
-`restartComponent(kParamValuesChanged)` and
-`kReloadComponent` mark the current input generation as a vendor transition:
-Animator gestures started by that same preset-browser input are external too.
-A subsequent input can start a user gesture, including on the animated parameter.
-An already active user gesture stays protected across vendor restart/streaming
-and must receive its own End and CommandBus acknowledgement. Bare values during
-user input retain the existing synthetic coalescing/Undo path; bare vendor values
-are opaque. Other platforms retain their existing input attribution.
+Massive X Bassy Circuitでは、SDK Beginがあってもuser gestureとは限らないことが分かった。AnimatorはMorpher X/Y gestureを開き、EndなしでPerformを継続する。従来supervisorは2 gestureをactiveのまま保持して全Saveをincompleteにし、commit済みoverrideがない値をrollbackしようとしてCloseを失敗させた。bare-valueだけを回復する規則では扱えない。
 
-The fixed sandbox mapping publishes separate protected and vendor sequences and
-a bounded producer-side active-user count. Capture fences the protected sequence,
-processor/descriptor identity, committed parameter/preset epochs and restore
-revision. Vendor-only notifications can continue during `getState` and between
-acquisition and maintenance commit without discarding the blob. This saves one
-authoritative vendor snapshot, rather than requiring Animator to stop. The usual
-stopped transport reservation and bounded vendor-state deadline still apply.
-Later vendor changes remain eligible for the next capture. Protected event loss,
-an active user gesture, unacknowledged user values, restore failure and malformed
-user boundaries still block capture. Vendor-only ring loss is recoverable and does
-not erase an active user Begin. Vendor notifications following WindowClosed do
-not make Close fail; protected notifications still invalidate that boundary.
+Windows child message pumpはVST3 adapterへthread-bound input dispatch scopeを渡す。foreground child UI threadでの物理入力held状態は、`DispatchMessage`後に遅延するvendor callbackも識別する。processing threadからWindows input APIを呼ばない。input signalのないBeginはopaque vendor notificationとする。`restartComponent(kParamValuesChanged)`と`kReloadComponent`は現在input generationをvendor transitionとし、同preset-browser入力で開始したAnimator gestureも外部変更に分類する。その後の入力は同じanimated parameterでもuser gestureを開始できる。既存user gestureはvendor restart/streaming中も保護し、固有EndとCommandBus acknowledgementを要する。user input中bare valueは従来のsynthetic coalescing/Undo path、bare vendor valueはopaque扱いとする。他platformのattributionは変更しない。
 
-The existing CommandBus maintenance path commits the captured blob and clears
-superseded parameter overrides atomically. No project schema or automation RPC
-changes, direct state edits, audio-thread allocations/locks or new dependency are
-introduced. Parent and sidecar must use the same extended mapping layout.
+固定sandbox mappingはprotected sequence、vendor sequence、上限付きproducer-side active-user countを別々に公開する。captureはprotected sequence、processor/descriptor identity、commit済みparameter/preset epoch、restore revisionをfenceする。`getState`中やmaintenance commitまでvendor-only notificationが続いてもblobを破棄せず、Animator停止なしにauthoritative snapshotを保存する。stopped transport reservationとvendor-state deadlineは維持する。後続vendor変更は次capture候補となる。protected event loss、active user gesture、未acknowledged user value、restore failure、不正user boundaryはcaptureを阻止する。vendor-only ring lossは回復可能でactive user Beginを消さない。`WindowClosed`後vendor notificationはClose失敗にせず、protected通知はboundaryを無効化する。
 
-Input attribution is intentionally limited to host-observed native messages. An
-accessibility or vendor-asynchronous change without such a message is persisted
-as opaque state and is not promised a parameter Undo entry. The vendor's blob is
-a sampled snapshot; it does not promise that an animation will stop changing
-after Save. A vendor call can still use its existing 90-second deadline. Actual
-sample loading remains separate from blob restoration: the first Massive X
-offline pass was silent, while a later pass on the retained instance sounded.
+既存maintenance pathでblob commitと古いparameter override除去をatomicに行う。schema、automation RPC、直接state編集、audio-thread allocation/lock、新依存は追加しない。parent/sidecarは同一の拡張mapping layoutを使う。input attributionはhost観測可能なnative messageに限る。accessibilityや非同期vendor変更にはparameter Undo entryを保証しない。vendor blobはsampling snapshotであり、Save後にanimationが止まる保証はない。vendor callは既存90秒deadlineを使う。sample loadingとblob restorationは別であり、Massive X初回offline passは無音、保持instanceでの後続passは発音した。
+
+## 影響と制約
+
+project schemaと通常の`LoadPluginPreset` commandは変えない。audit historyとinteractive Undo historyは別用途になる。Manual Save maintenanceはdurable audit logに現れ、Autosave投影はlive audit eventを作らない。明示preset boundaryをUndoすると、その後にcaptureしたlive stateを置き換えても境界時点のpresetを正確に復元する。境界内の通常fader/clip/note Undoはcapture済みplugin stateを維持する。capture失敗はvendor内編集の保存を意味しないため停止中に再試行し、最後に保存済みblobをrecovery fallbackにする。
+
+AU/VST sandbox取得中もproject query/editは進むが、同一sandbox control lockを使うeditor requestは待つことがある。vendor callbackを出さないUI変更はopaqueである。Windowsのinput attributionはnative messageに限定される。vendor snapshot後にstateが変化し続ける可能性もある。VST3 resetとcapture中断のdeadlineは既存90秒条件を維持する。
+
+## 検証
+
+Core回帰はfader Undo、既存redo tail、exact preset boundary、same-reference preset command、permission rejection、snapshot immutabilityを検査する。Engine testはprocessor identity、instance単位failure、durable capture audit、backend不在時degradeを確認する。barrier-based capture testはquery/edit liveness、最新arrangementを使うSave/Autosave coalesce、stale edit/Undo拒否、panic、transport排他、bounded shutdown responderを確認する。
+
+native GUIの再現/再確認は`docs/reports/2026-10-02-gui-production-audit.md`に記録する。warm-open testは遅延edit拒否、final-save/seal順序、pending capture拒否、cancel/failure後thaw、native open in-flight順序、atomic transport admissionを確認する。VST3 callback contract probeはgesture境界を検査する。sandbox callback burstとanimated callbackの回復はgeneration-fenced capture token、override clearのatomicity、protected/vendor sequence分離を含めて検証する。Windows real-input経路の検証はSDK callbackとhost input dispatch scopeの対応を対象とし、SDK外変更をparameter Undoで捕捉できるとは主張しない。

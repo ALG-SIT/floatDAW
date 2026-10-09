@@ -1,27 +1,22 @@
-# ADR-0023: Per-Instance Sandbox Process Gate After Transport
+# ADR-0023: トランスポート実装後もインスタンス単位のSandboxを維持する
 
-- Status: Accepted
-- Date: 2026-06-19
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 日付: 2026-06-19
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-ADR-0015 selected one sandbox process per foreign plug-in instance. Task 0017 is
-the first implementation with real cross-process audio transport.
+ADR-0015は外部プラグインインスタンスごとにsandbox processを一つ使う方針を定めた。Task 0017では、実際にprocess間でaudioを送る最初の実装を行う。
 
-## Decision
+## 決定
 
-Keep the per-instance process model for the next task. The deterministic
-transport proves that a killed child is contained by the host callback and that
-PDC can remain fixed under transport jitter. The model is not yet approved for
-large real projects: NullBackend and synthetic runs are semantic tests, not
-device-performance evidence.
+次のtaskでもインスタンス単位のprocessモデルを維持する。deterministic トランスポートにより、childを終了させてもhost コールバックが動作を続けることと、トランスポート jitterの下でPDCを固定できることを確認する。ただしNullBackendや合成負荷での試験は意味的な確認であり、実機性能の証拠ではないため、大規模な実プロジェクトへの展開は承認しない。
 
-## Consequences
+## 理由
 
-- Task 0018 may proceed to the SDK-backed VST3 adapter on top of the same
-  transport contract.
-- Before static track parallelism, auto-freeze, or broad per-instance rollout,
-  real-device 64-track measurements must decide whether per-instance processes
-  remain viable or need pooling/batching.
+processを共有する判断には、実機での負荷計測が必要である。合成試験だけではインスタンス数に対する実行可能性を判断できない。
 
+## 影響
+
+- Task 0018では同じトランスポート契約の上にSDK-backed VST3 アダプターを実装できる。
+- fixed-track並列化、自動freeze、インスタンス単位sandboxの広範な展開を承認する前に、実機で64トラックを計測し、process単位を維持するかpooling/batchingへ移るかを決める。

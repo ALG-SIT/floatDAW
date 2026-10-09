@@ -1,39 +1,27 @@
-# ADR-0001: TempoMap Continuity Validation
+# ADR-0001: TempoMapの連続性を検証する
 
-- Status: Accepted
-- Date: 2026-06-11
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 日付: 2026-06-11
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-`TempoMap` persists a sample anchor for each tempo segment so conversion error remains
-local to that segment. Without constructor validation, an origin offset, gap, overlap, or
-ambiguous mapping can be represented even when every individual segment is otherwise
-valid.
+`TempoMap`は、各テンポ区間にサンプル位置の基準点を保存し、変換時の丸め誤差を区間内にとどめる。構築時に検証しなければ、各区間が個別には有効でも、原点のずれ、区間の隙間、重複、曖昧な対応関係を含むマップを作れてしまう。
 
-## Decision
+## 決定
 
-`TempoMap::new` requires the first segment to start at beat 0 and sample 0.
+`TempoMap::new`では、最初の区間が拍0・サンプル0から始まることを検証する。2番目以降の区間では、`start_sample`が、その区間の`start_beat`を直前の区間で正規のbeat-to-sample変換した値と一致することを検証する。比較には通常のタイムライン変換と同じRustの変換・丸め規則を使う。デシリアライズ時にも同じ検証を行う。
 
-For every later segment, `start_sample` must equal the previous segment's canonical
-beat-to-sample conversion evaluated at the later segment's `start_beat`. The comparison
-uses the same Rust conversion and rounding rules as normal timeline conversion.
+## 理由
 
-Deserialization applies the same validation.
+任意のサンプル基準点を受け入れると、保存済みデータに不連続が入り、後段の処理ごとに境界の解釈が変わりうる。拍位置だけを保存して全サンプル位置を再計算する方式は、区間ごとの丸め誤差を抑えるためにサンプル基準点も保存する設計と合わない。
 
-## Consequences
+## 影響
 
-- Every accepted tempo map has one continuous mapping from the project origin.
-- Persisted segment anchors cannot silently introduce gaps or overlaps.
-- Importers and editing commands must recompute downstream sample anchors after tempo
-  changes.
-- Intentionally discontinuous time maps require a different model rather than bypassing
-  this validation.
+- 有効なテンポマップは、プロジェクト原点から連続した対応関係を持つ。
+- インポーターと編集コマンドは、テンポ変更後に後続区間のサンプル基準点を再計算する。
+- 不連続な時間マップが必要になった場合は、この検証を迂回せず別のデータモデルを導入する。
 
-## Alternatives Considered
+## 検証
 
-- Accept arbitrary persisted anchors and trust callers. Rejected because invalid mappings
-  would fail later and different call sites could interpret boundaries differently.
-- Store only beat anchors and recompute all sample anchors. Rejected because the design
-  intentionally persists sample anchors to contain rounding error per segment.
-
+`TempoMap::new`とデシリアライズのテストで、原点のずれ、隙間、重複を拒否し、正規変換と一致する区間を受け入れる。

@@ -1,7 +1,7 @@
 # 0057: オーディオ編集ギャップ解消第2弾(ピッチシフト / コンソリデート / クリップループ)
 
 ## 背景
-0044〜0053 で split/trim/fade/crossfade/gain/reverse/stretch(WSOLA)/tempo map まで実装済み。
+split/trim/fade/crossfade/gain/reverse/stretch(WSOLA)/tempo mapとの互換性を確認し、既存機能を損なわない。
 残るオーディオ編集の主要ギャップとして以下3機能を実装する。
 
 ## 要件
@@ -48,6 +48,5 @@
 - `cd apps/desktop && npx tsc -b && npm run build && npx vitest run`
 
 ## 成果物
-- コミットはしない(レビューは呼び出し側)。
 - 作業結果まとめを `docs/reports/0057_audio_editing_gap2_report.md` に保存。
   内容: 設計判断(特にリサンプラ品質・ループとstretchの合成順)、変更ファイル、検証結果、残課題。

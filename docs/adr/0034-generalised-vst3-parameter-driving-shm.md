@@ -1,36 +1,31 @@
-# ADR-0034: 共有メモリ経由の汎用 VST3 パラメータ駆動
+# ADR-0034: Shared メモリで任意のVST3 パラメーターを駆動する
 
-- Status: Accepted
-- Date: 2026-06-19
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 日付: 2026-06-19
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-以前のサンドボックスの実装では、音量（Gain - パラメータ ID 0）のみがハードコードされて共有メモリの特定オフセットに格納され、子プロセス側で適用されていました。
-しかし、本物の VST3 プラグインを実用的にサポートするためには、プラグインが公開している任意のパラメータ（フィルター遮断周波数、ディレイタイムなど）を、リアルタイムスレッド（RT）からサンプル精度（Sample-accurate）で、ロックフリーに制御できなければなりません。
+従来のサンドボックス実装ではゲイン（パラメーターID 0）だけを固定し、共有メモリの決まった位置に格納して子プロセスで適用していた。実用的なVST3対応には、フィルターのカットオフ周波数やディレイ時間など、プラグインが公開する任意のパラメーターをRTからサンプル精度かつロックフリーで制御する必要がある。
 
-## Decision
+## 決定
 
-共有メモリの構造を拡張し、以下のように汎用的なパラメータ変更イベントを伝搬する仕組みを決定・実装しました。
+Shared-memory layoutを拡張し、audio blockごとに次のパラメーター イベント領域を設ける。
 
-1. **共有メモリレイアウトの拡張**:
-   - 各オーディオブロック領域に対して、`param_count` (AtomicU32) と、最大 16 個の `param_events` ([AtomicEvent; 16]) の配列を追加。
-   - 各イベント構造は `id` (ParamID), `offset` (サンプルオフセット), `value` (F64値のビット表現) を保持。
-2. **ホスト側からの書き込み**:
-   - ホスト側の RT-path である `push_parameter_event` は、これから処理するブロック（`next_sequence` に対応するブロック）に対して、アトミックな `compare_exchange_weak` を用いてイベントを追加。
-   - `begin_block` でのクリアは行わず、`process_block_rt` 内で次の次の処理のために **将来のブロック（`sequence + 1`）** の `param_count` を `0` に事前にクリアする（これにより、UIスレッド等から非同期に書き込まれたイベントが `begin_block` で上書きクリアされる問題を回避）。
-3. **子プロセス側での適用**:
-   - 子プロセスは `process` ループ内で `input_block` に該当する `param_count` を読み出し、C++ Bridge の `add_parameter_change` を介して VST3 プロセッサにサンプル精度で適用。
+- `param_count`（`AtomicU32`）
+- 最大16件の`param_events`（`[AtomicEvent; 16]`）
+- 各イベントの内容: `id`（ParamID）、`offset`（サンプル offset）、`value`（F64値のbit表現）
 
-## Consequences
+ホストのRTパスである`push_parameter_event`は、`next_sequence`に対応する次のブロックへ、`compare_exchange_weak`を使ってアトミックにイベントを追加する。`begin_block`では領域を消去しない。UIスレッドなどから非同期に追加されたイベントを消さないよう、`process_block_rt`内で次回処理する将来のブロック（`sequence + 1`）の`param_count`を事前に0へ戻す。
 
-### Positive
-- 任意の VST3 パラメータを、RT セーフ（ロックフリー、アロケーションフリー）かつサンプル精度で自動制御可能になった。
-- AIツールやUIから、`{instance_uuid}:vst3:{param_id}` のメタデータ形式を通じてすべてのパラメータを汎用的に指定・駆動可能になった。
+child processはprocess loop内で`input_block`に対応する`param_count`を読み、C++ ブリッジの`add_parameter_change`を通じてVST3 プロセッサーへサンプル精度で適用する。
 
-### Negative
-- ブロックごとの最大パラメータイベント数（現在は 16）に制限がある。これを大きく超える極端な高密度オートメーションの場合はイベントが間引かれる可能性がある。
+## 理由
 
-## Alternatives Considered
+IPC message passingでは、パラメーター変更のたびにsyscallやスレッド切替が発生し、RT スレッドの期限とjitter要件を満たせない。shared メモリの事前確保イベント領域ならコールバック中のロックとメモリ確保なしでパラメーターを渡せる。
 
-- **プロセス間通信（IPC）メッセージパッシング（Unix Domain Socket 等）**: パラメータ変更のたびにシステムコールやスレッド切り替えが発生し、RT スレッドのデッドライン（ジッター）要件を満たせないため却下。
+## 影響
+
+- 任意のVST3 パラメーターをRT-safe（lock-free、allocation-free）かつサンプル精度でautomationできる。
+- AI toolやUIは`{instance_uuid}:vst3:{param_id}`形式のmetadataでパラメーターを指定できる。
+- blockあたりのパラメーター イベントは現在最大16件である。極端に密度の高いautomationではイベントを間引く場合がある。

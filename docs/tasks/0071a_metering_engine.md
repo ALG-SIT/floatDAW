@@ -1,8 +1,5 @@
 # 0071a メータリング拡張 — LUFS / トゥルーピーク / GR / スペクトラム (engine + facade)
 
-担当: Codex (gpt-5.6-sol, high) / 設計責任: Fable
-前提: 0070 マージ済 HEAD。UI は別タスク 0071b。
-
 ## 目的
 ミックス判断に必要な計測をエンジンに追加し facade で公開する。現状は post-fader
 ピーク (peak_l/peak_r) のみ。LUFS・トゥルーピーク・ゲインリダクション・スペクトラムを足す。
@@ -25,7 +22,7 @@
    GR/スペクトラム取得 API を追加。既存 TrackMeterView は壊さない。
 
 ## 対象外 / 変更禁止
-- UI (apps/desktop の React) は変更しない (facade/tauri コマンド追加は可)。0071b が担当。
+- UI (apps/desktop の React) は変更しない (facade/Tauri command追加は可)。UI要件は[0071b](0071b_metering_ui.md)を参照。
 - 0067/0068/0069/0070 のロジック変更。RT スレッドでの重い計算 (FFT/対数)。
 
 ## 守るべき内部契約
@@ -43,6 +40,5 @@
 
 ## 運用ルール
 - cargo build/clippy -D warnings/fmt --check/test を自分で実行しログ報告。
-- 既存の未コミット変更を壊さない。無関係変更なし。commit/push/reset/clean しない。
 - 新規テストファイルを作った場合その存在を報告 (git status --short 要約に必ず含める)。
 - 終了時 docs/reports/0071a_metering_engine_report.md を規約形式で作成。

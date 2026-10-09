@@ -22,4 +22,4 @@
 - `npx tsc -b && npm run build && npx vitest run` + cargo 全suite 全緑
 
 ## 備考
-0063/0064/0065 マージ後に実施。担当は Claude 直接または Antigravity (判断は Claude)。
+0063/0064/0065 マージ後に実施。

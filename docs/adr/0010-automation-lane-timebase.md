@@ -1,31 +1,27 @@
-# ADR-0010: Automation Timebase Is Selected Per Lane
+# ADR-0010: Automation laneごとにtimebaseを選ぶ
 
-- Status: Accepted
-- Date: 2026-06-12
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 日付: 2026-06-12
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-Automation must support musical moves that follow tempo and sample-accurate effect changes
-that remain fixed on the audio timeline. Making every lane musical loses exact placement;
-making every lane absolute makes normal mix automation drift away from bars and beats.
+Automationには、tempoに追従するmusical editと、audio timeline上のサンプル位置に固定するeffect changeの両方が必要である。すべてのlaneをmusicalにするとサンプル精度の位置を保持できず、すべてをabsoluteにすると通常のmix automationがbar/beatからずれる。
 
-## Decision
+## 決定
 
-Every `AutomationLane` stores `AutomationTimebase::Musical` or
-`AutomationTimebase::AbsoluteSample`.
+各`AutomationLane`は`AutomationTimebase::Musical`または`AutomationTimebase::AbsoluteSample`を保存する。
 
-- Musical lanes store `ClipPlacement::Musical` points and resolve them through the canonical
-  `TempoMap` once when compiling RT events.
-- Absolute lanes store `ClipPlacement::Absolute` points and retain exact project samples.
-- A lane may not mix point domains.
-- Plug-in events reaching RT and CLAP always use block-local sample offsets regardless of the
-  persisted lane timebase.
-- An active lane controls its parameter. Manual touch is temporary; permanent manual changes
-  require writing an automation point or suspending the lane.
+- Musical laneは`ClipPlacement::Musical`のpointを保存し、RT イベント compile時にcanonical `TempoMap`を一度だけ使って解決する。
+- Absolute laneは`ClipPlacement::Absolute`のpointを保存し、プロジェクト内のサンプル位置を正確に維持する。
+- 一つのlaneに異なるpoint domainを混在させない。
+- RTへ届くプラグイン イベントとCLAP イベントは、保存laneのtimebaseにかかわらずblock内サンプル offsetで表す。
+- Active laneがパラメーター値を制御する。手動操作は一時的な変更とし、恒久変更はautomation pointの記録またはlaneのsuspendで行う。
 
-## Consequences
+## 理由
 
-Tempo edits have explicit, testable behavior per lane. Sample-accurate automation remains
-possible without duplicating beat/sample conversion outside `float-core`.
+編集目的に応じて時間表現を選べば、beat基準の操作とサンプル精度の操作を両立できる。Beat/sample変換を`float-core`の外で重複実装する必要もない。
 
+## 影響
+
+Tempo編集時の動作をlaneごとに明示し、テストで固定できる。

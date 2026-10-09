@@ -41,10 +41,9 @@
 
 ## 検証(全て PASS させること)
 - `cd apps/desktop && npx tsc -b && npm run build && npx vitest run`
-- `cargo test -p float-tauri 2>/dev/null || cargo test`(settings 関連)
+- `cargo test -p float-desktop`（設定関連）
 - `cargo clippy --workspace -- -D warnings && cargo fmt --check`
 
 ## 成果物
-- 実装一式のコミットはしない(レビューは呼び出し側が行う)。
 - 作業結果まとめを `docs/reports/0056_i18n_multilanguage_report.md` に保存すること。
   内容: 変更ファイル一覧、追加キー数、設計判断、検証結果、残課題。

@@ -1,7 +1,7 @@
 # Windows ビルドとインストーラー
 
 Float DAW を Windows 向けにビルドし、配布用インストーラー（NSIS 形式の `.exe` と MSI）を
-生成する手順。macOS 版の `.app` / `.dmg` も同じ設定・同じ workflow から作られる。
+生成する手順である。macOSの`.app`と`.dmg`は、Macで`npm run bundle`を実行して作る。
 
 ## 1. 前提条件
 
@@ -79,8 +79,7 @@ Actions の実行枠を節約するため、意図的に絞ってある。
 - PR やブランチ push では回さない。通常の CI（`.github/workflows/ci.yml`）の
   `platform-build (windows-latest)` ジョブが Windows 固有コードのコンパイルを
   既に見ているため、フルビルドを毎回走らせる必要がない。
-- macOS の `.app` / `.dmg` はこの workflow では作らない。macOS runner は課金
-  レートが 10 倍で、同じものを手元の Mac で `npm run bundle` を叩けば得られる。
+- macOS の `.app` / `.dmg` はこの workflow では作らない。macOSの配布物は手元のMacで`npm run bundle`を実行して作る。
   macOS 版を CI で配布したくなったら `runs-on: macos-latest` のジョブを足す。
 
 macOSのローカル梱包は、証明書なしでもアプリ全体のresource sealを作るため、
@@ -110,13 +109,13 @@ ad-hoc署名はnotarizationやGatekeeperの一般配布確認を代替しない�
 
 ### コード署名
 
-未設定。現状の成果物は署名されておらず、SmartScreen の警告が出る。署名する場合は
+署名設定: なし。署名のない成果物はSmartScreenの警告対象になる。署名する場合は
 `bundle.windows` に `certificateThumbprint` / `digestAlgorithm` / `timestampUrl` を
 追加し、証明書を runner に持ち込む。秘密鍵と thumbprint はリポジトリに入れない。
 
-## 5. 現時点の制約
+## 5. プラグインと実行環境
 
-Windows で動かないこと、および未検証の範囲。
+Windowsのプラグイン、梱包、音声backend、自動化を次の条件で扱う。
 
 - **VST3 は Windows (MSVC) で SDK ブリッジ経由でホストできる**。`crates/float-vst3`
   は `STEINBERG_VST3_SDK_DIR`（未設定時は `external/vst3sdk`）に Steinberg VST3 SDK
@@ -175,7 +174,7 @@ Windows で動かないこと、および未検証の範囲。
   UI は `npm run floatui -- --project P open` で実バックエンドへ接続する。
   詳細は [エージェント検証手順](ai/agent_verification_guide.md) を参照。
 
-## 6. 検証状況
+## 6. 実機検証の資料
 
 2026-10-02、Windows 11 Home でソースからの debug ビルド、ネイティブ WebView2、
 トラック追加、Undo/Redo、保存・再読み込み、48 kHz WASAPI 出力を実機確認した。

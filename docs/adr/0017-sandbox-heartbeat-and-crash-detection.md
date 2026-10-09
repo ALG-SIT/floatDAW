@@ -1,27 +1,23 @@
-# ADR-0017: Sandbox Heartbeat and Crash Detection
+# ADR-0017: Sandboxのheartbeatとcrash検出
 
-- Status: Accepted
-- Date: 2026-06-19
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 日付: 2026-06-19
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-Crash containment requires detecting process exit or heartbeat loss outside the
-RT path and surfacing plug-in health to UI and AI consumers.
+crashを隔離するには、RT経路外でprocessの終了やheartbeat欠落を検出し、プラグインの状態をUIとAI利用側へ伝える必要がある。
 
-## Decision
+## 決定
 
-Service-side `SandboxSupervisor` owns child process handles and polls health
-with `try_wait`. A child that exits or misses the configured heartbeat deadline
-is `PluginHealth::Unavailable`; RT nodes bypass when their health flag is
-cleared. Heartbeat and process polling are non-RT operations only.
+Service側の`SandboxSupervisor`がchild process handleを所有し、`try_wait`で状態を確認する。childが終了した場合、または設定したheartbeat期限を超えた場合は`PluginHealth::Unavailable`とする。RT nodeはhealth flagが解除されるとbypassする。heartbeatとprocessの確認はRT外でのみ行う。
 
-The minimal child process currently reports `ready` and supports clean
-teardown. Periodic heartbeat messages and graph-health propagation to the
-desktop state are deferred.
+現行の最小child processは`ready`を報告し、正常終了をサポートする。定期heartbeat messageとグラフ healthのdesktop 状態への伝播は後続作業とする。
 
-## Consequences
+## 理由
 
-- The host process does not crash when the child exits.
-- RT callback code has only an atomic health read.
-- UI/AI health surfacing is a required follow-up before full acceptance.
+プロセス監視をService側へ置けば、ホストは子プロセスの異常終了後も動作を続けられる。RTコールバックにはアトミックな健全性確認だけを残せる。
+
+## 影響
+
+完全な受け入れには、UIとAI利用側へのhealth表示を追加する必要がある。

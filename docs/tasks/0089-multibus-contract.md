@@ -1,9 +1,8 @@
-# 0089 multibus 実グラフ契約（オーケストレーター決定、2026-09-14）
+# 0089: multibus graph契約
 
-起点: `codex/host-contracts` @ 598c2b3。本契約は ADR-0089 の「Bus routing is explicit ...
-Extra output and sidechain paths participate in latency compensation」を実装する具体仕様。
+バス経路とレイテンシ補正を実装する契約を定める。
 
-## 0. 起点で確認した欠陥（すべて統合ブランチ上）
+## 0. 再現する問題
 
 - `GraphCompiler::compile_reusing` はポート付き send があると `UnsupportedPluginBusRouting` を返す。
 - 1トラック内で `sandbox_gain_chain()` が最初の外部インスタンスだけを返す。built-in と外部の混在、
@@ -77,7 +76,7 @@ pub fn process_buses_offline_block(&self, frames: usize, inputs: &[SandboxInputB
   - inactive バスや存在しない index、インスタンス未生成（degrade）のポート route は
     **グラフ全体を失敗させず** その route だけ無効化し、警告 `plugin_bus_route_unavailable`
     （instance_id = 該当ポートの instance）を出す。
-- PDC（2026-09-14 改訂。初版の「負なら遅延 0 と警告」は典型的な sidechain で1ブロックずれるため撤回）:
+- PDC:
   - lag = 信号がタイムラインから遅れているサンプル数。トラックのソースは `compensated_delay` だけ
     遅れて読まれ、非バイパスの各プロセッサーがレイテンシを足す。
   - ルーティング順に各トラックの入力 lag を「そのトラックへ入る全 route が挿入点に間に合う最小値」
@@ -98,7 +97,7 @@ pub fn process_buses_offline_block(&self, frames: usize, inputs: &[SandboxInputB
 - sandbox が `ready=false` を返したとき（未準備・不健康・検証失敗）、エンジンは main 出力に
   **前回呼び出しの main 入力（L だけ遅延した dry）** を流し、aux 出力はゼロにする。
   sandbox API の「ゼロ埋め」はバッファ上の規定であり、エンジンは従来の sandbox 経路が
-  不健康時に入力を素通ししていた挙動を、レイテンシを揃えたまま保つ（2026-09-14 レビュー指摘への判断）。
+  不健康時に入力を素通ししていた挙動を、レイテンシを揃えたまま保つ。
 - バイパス中の外部インスタンスは呼び出さず、plane を素通しし、そのバス出力（route のタップ）は
   ゼロにする。FIFO と sandbox の計数は「呼ばれた回数」単位なので崩れない。再有効化直後に
   バイパス前の出力が最大 2L サンプル出るのは、built-in のバイパスが DSP メモリを保持するのと

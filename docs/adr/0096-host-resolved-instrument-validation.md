@@ -1,67 +1,36 @@
-# ADR-0096: Host-resolved instrument validation and automation exit visibility
+# ADR-0096: Hostが解決した楽器の検証とAutomation終了時の変更表示
 
 - Status: Accepted
 - Date: 2026-10-02
 
-## Context
+## 背景
 
-Core recognizes built-in instrument IDs but cannot discover native plug-ins.
-RPC and AI could therefore insert a VST3 instrument after Float Synth even though
-the UI replaces the instrument slot. Native editor state also exposed the VST3
-class ID as its title. Automation shutdown discarded unsaved edits silently.
+Coreは内蔵楽器IDを認識するが、ネイティブプラグインを検出できない。このためRPCやAIは、UIでは既存スロットを置換する場面でもFloat Synthの後ろへVST3楽器を追加できた。また、ネイティブエディタのタイトルにVST3 class IDが表示され、Automation終了時には未保存変更が黙って破棄されていた。
 
-## Decision
+## 決定
 
-CommandBus retains host-supplied instrument identities as runtime validation
-metadata. Core has no scanner, filesystem access, or plug-in dependency. The
-Service records roles from verified current VST3 scan metadata and the compiled
-graph's sandbox READY `is_instrument`
-response (shared by VST3 and AU), including initial project compilation. MIDI
-acceptance alone is not instrument evidence: MIDI effects can accept MIDI too.
-After compiling a draft, Service registers newly resolved identities and asks
-Core to revalidate before either returning a proposal or committing/publishing.
-Insertion of a second instrument and replacement with multiple instruments are
-rejected with `MultipleInstruments`. Actors explicitly replace via an atomic
-remove/insert batch or `ReplacePluginChain`; the host never silently deletes an
-existing instrument. Enabled/bypassed instruments still occupy the slot.
+CommandBusは、ホストから渡された楽器識別情報を実行時の検証メタデータとして保持する。Coreにスキャナ、ファイルシステムアクセス、プラグイン依存を追加しない。Serviceは検証済みVST3スキャン情報と、VST3/AU共通のsandbox READY応答`is_instrument`から役割を登録する。初回プロジェクトのグラフ構築も対象とする。MIDIを受け取れることだけでは楽器の証拠にならない。MIDI effectもMIDIを受け取るためである。
 
-Resolution metadata is not accepted from command JSON or model output. Command,
-capability, Tool API and project schemas remain unchanged. ProposeOnly does not
-gain execution rights. Adoption revalidates the draft through CommandBus.
-Roles survive Undo/Redo in the running bus; history restores exact snapshots.
-Unknown/unavailable processors retain standalone degrade behavior; an absent
-processor cannot supply READY evidence. A structural edit leaving a known
-instrument alongside a native plug-in of unresolved role is rejected with
-`PluginRoleUnresolved`, unless verified catalog metadata proves its role. This
-prevents scanner/load failure from bypassing the instrument constraint. Effects
-and MIDI effects are also registered as host-resolved validation metadata.
-Recovery/retry may reveal a legacy
-conflict, which is reported rather than making the project unloadable.
+ドラフトのコンパイル後、Serviceは新たに解決した識別情報を登録し、提案を返す前または確定する前にCoreへ再検証を依頼する。2台目の楽器の挿入と、複数の楽器を含む置換は`MultipleInstruments`で拒否する。明示的な置換は、削除と挿入を含む一つのBatchまたは`ReplacePluginChain`で行う。ホストが既存の楽器を暗黙に削除することはない。有効かバイパス中かにかかわらず、楽器はスロットを占有する。
 
-Existing invalid chains are preserved on load and exposed through `load_notice`
-in desktop/RPC state. Unrelated edits and removing/replacing instruments remain
-possible; adding another known instrument is rejected. No schema migration or
-silent destructive repair is performed. These warnings depend on available
-host role evidence; unavailable plug-ins cannot be reliably classified.
+解決メタデータをCommand JSONやモデル出力から受け付けない。Command、capability、Tool API、プロジェクト スキーマは変更しない。ProposeOnlyに実行権限を与えず、採用時にもCommandBusでドラフトを再検証する。実行中のCommandBusではUndo/Redoを通じて役割情報を保持し、履歴は正確なスナップショットを復元する。
 
-User-visible native names use verified current scan-cache product metadata, then
-the bundle stem, then a backend label. Opaque IDs and raw paths are not editor
-titles. Metadata reads and draft compilation are control-side operations; no RT
-callback, processing-thread work, shared-memory layout, or unsafe code changes.
+既知楽器に未解決の役割を持つネイティブプラグインを加える構造変更は、検証済みカタログ情報で役割が判明しない限り`PluginRoleUnresolved`で拒否する。スキャンやロードの失敗で楽器数制約を迂回させない。effectとMIDI effectもホスト解決済みメタデータとして登録する。復旧や再試行で既存プロジェクトの競合が見つかった場合は、プロジェクトをロード不能にせず競合を報告する。
 
-Automation `shutdown` still exits without saving or prompting. Its additive
-response reports `unsaved_changes_discarded`, `recovery_location_kind` (currently
-`project_autosave`) and `autosave_available`, while retaining `shutting_down`.
-The dirty flag describes the snapshot at request time; pending/concurrent edits
-or vendor editor state not yet captured are not a durable recovery guarantee.
-`autosave_available` means a valid existing generation, not that it includes all
-discarded changes. Shutdown does not create a final autosave. A clean-exit marker
-does not automatically cause next boot to recover that generation.
+既存の不正なチェーンはロード時に保持し、desktop/RPC 状態の`load_notice`で示す。無関係な編集や楽器の削除・置換は可能とし、既知楽器の追加は拒否する。スキーマ migrationや暗黙の破壊的修復は行わない。警告の精度はホストで得られる役割情報に依存し、利用できないプラグインの分類は保証しない。
 
-## Validation
+ネイティブエディタの表示名は、検証済みの現行スキャンキャッシュにある製品名、bundle名、バックエンド labelの順で選ぶ。不透明なIDや生パスをタイトルにしない。メタデータ参照とドラフトコンパイルはcontrol側で実行し、RT コールバック、processing スレッド、共有メモリlayout、unsafe codeは変更しない。
 
-Pure Core regressions cover native backend identities, atomic rejection, proposal
-validation, late resolution, replacement, effects, Undo/Redo and legacy repair.
-Desktop automation tests cover SDK instrument insertion, editor names, legacy
-load, and clean/dirty shutdown responses. Installed plug-in headless checks and
-quality-gate results are recorded in the task verification report.
+Automationの`shutdown`は引き続き保存や確認を行わず終了する。追加応答として`unsaved_changes_discarded`、`recovery_location_kind`（現状は`project_autosave`）、`autosave_available`を返し、既存の`shutting_down`も維持する。未保存 flagは要求時点のスナップショットを表すだけで、未完了・並行中の編集や未取得のプラグインエディタ状態が復旧可能であることを保証しない。`autosave_available`は有効な既存世代があることを示し、破棄される変更を含む保証ではない。終了処理時に最終自動保存を作らず、clean-exit markerも次回起動時の自動復旧を開始しない。
+
+## 理由
+
+Coreをホスト固有の検出機構から分離したまま、CommandBusの検証を維持できる。役割の根拠をホストが検証した情報に限定することで、モデル出力や未ロードのプラグインを信頼せず、既存プロジェクトのロード可能性も保てる。
+
+## 影響
+
+実行時の検証情報、表示名の選択、終了処理応答が追加される。永続スキーマ、Command、RPC method、RT処理は変更しない。未解決プラグインを含む既存チェーンは修復を強制せず、警告を伴って維持する。
+
+## 検証
+
+Coreの回帰テストでは、ネイティブバックエンド識別子、操作の拒否、提案の検証、遅延解決、置換、エフェクト、Undo/Redo、既存データの修復を扱う。Desktopの自動テストでは、SDK楽器の挿入、エディター名、既存データの読み込み、変更の有無に応じた終了処理を扱う。インストール済みプラグインのヘッドレス確認と品質ゲートの結果は、taskの検証レポートに記録する。

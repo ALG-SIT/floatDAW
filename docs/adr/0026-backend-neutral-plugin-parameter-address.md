@@ -1,29 +1,23 @@
-# ADR-0026: Backend-Neutral Plug-in Parameter Address
+# ADR-0026: バックエンドに依存しないプラグインパラメーター address
 
-- Status: Accepted
-- Date: 2026-06-19
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 日付: 2026-06-19
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-0016 and 0017 left a known gap: RT plug-in events could address only built-in
-parameters by enum variants. VST3 and CLAP need backend-native numeric parameter
-ids without allocating on the callback path.
+0016と0017では、RT plug-in イベントがenum variantで表す内蔵パラメーターしか指定できなかった。VST3とCLAPは、コールバック経路でメモリ確保せずにバックエンド固有の数値パラメーター IDを指定する必要がある。
 
-## Decision
+## 決定
 
-Extend `RtPluginParameter` with numeric `ClapParamId(u32)` and
-`Vst3ParamId(u32)` variants while retaining existing built-in variants. Overflow
-mailboxes encode the address as a 64-bit value with a backend namespace in the
-high bits and the native parameter id in the low bits.
+既存の内蔵パラメーター variantを残したまま、`RtPluginParameter`へ数値型の`ClapParamId(u32)`と`Vst3ParamId(u32)`を追加する。overflow mailboxでは、上位bitにバックエンド namespace、下位bitにネイティブ パラメーター IDを格納した64-bit値でaddressを表す。
 
-`CompiledGraph` resolves built-in variants to existing string ids, sends
-`ClapParamId` to retained CLAP chains, and sends `Vst3ParamId` to the sandbox
-VST3 path.
+`CompiledGraph`は、内蔵variantを既存のstring IDへ解決し、`ClapParamId`を保持中のCLAP chainへ、`Vst3ParamId`をsandbox VST3経路へ送る。
 
-## Consequences
+## 理由
 
-- Sample-offset events can drive backend-native ids without heap allocation.
-- Existing built-in automation and overflow coalescing behavior is preserved.
-- Future SDK-backed VST3 can reuse the same event address form.
+バックエンドごとのパラメーター IDを共通イベント addressに保持すれば、既存の内蔵automationを維持しながら、コールバック内のheap メモリ確保なしにネイティブ パラメーターを指定できる。
 
+## 影響
+
+サンプル offset付きイベントからバックエンド固有IDを駆動できる。内蔵automationとoverflow時のcoalescing動作を維持し、将来のSDK-backed VST3も同じイベント address形式を使える。

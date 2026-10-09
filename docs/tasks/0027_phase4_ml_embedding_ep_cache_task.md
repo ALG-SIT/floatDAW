@@ -1,12 +1,10 @@
-# タスク0027: Phase 4 意味層基盤 — 埋め込み推論 + EP フォールバック実行 + content-addressed キャッシュ
-
-担当: **Codex**。対象フェーズ: Phase 4。前提: タスク0026(`crates/float-ml` + `apps/ml-worker` の骨格、コミット `2bae5cb`)の上に積む。設計書 `docs/float_daw_ai_partner_interaction_design.md` §2.3 / §5(EP 配置ポリシー)/ §5.3(非決定性の規律)に対応。
+# タスク0027: 埋め込み推論 + EP フォールバック実行 + content-addressed キャッシュ
 
 ## 0. スコープと境界(厳守)
 
 **本タスクは `crates/float-ml` と `apps/ml-worker` の内部に閉じる。** 製品面(Tool API / `AnalysisKind::Embedding` / desktop UI / `float-tools` / `float-core` / `float-dsp`)には一切触れない(それらは次タスク0029)。理由: 別エージェントが並行して他 crate を触るため、本タスクは float-ml/ml-worker 以外を変更禁止とする。
 
-**核(partial equals failure):**
+**必須要件:**
 1. `ort`(ONNX Runtime, Rust バインディング)を `apps/ml-worker` に導入し、**実行時 EP 検出**を実装する(0026 の `EpDetectionMode::StaticDeclaration` を実検出に昇格)。macOS では CoreML(利用可なら)→ CPU のフォールバック連鎖でセッションを構築。検出結果と実際に選択された EP を capability handshake で返す。
 2. worker に**埋め込み解析ジョブ**を追加: 入力(PCM もしくは wav/proxy パス)→ ort セッション推論 → 埋め込みベクトル(f32 配列)を返す IPC 往復。
 3. **content-addressed 埋め込みキャッシュ**: キー = `blake3(proxy_hash + model_id + model_version + ep_id)`。同一キーは再計算せずキャッシュ返却。キャッシュは非決定領域(§5.3)であり bit 一致を要求しない旨をコードコメント/報告書に明記。
@@ -43,9 +41,3 @@
 5. RT 聖域不変(float-engine allocation-gated テスト違反0、float-ml は engine 非依存のまま)。
 6. 変更が float-ml/apps/ml-worker/Cargo.lock に限定(`git status` で他 crate 無変更を示す)。
 7. `cargo build --workspace` / `cargo test --workspace` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all --check` PASS。cargo は必要なら `TMPDIR=/private/tmp` を付ける。
-
-## 5. 報告書書式
-
-冒頭にステータス(達成/部分達成/未達)。核3点それぞれの状態。受け入れマトリクス。追加/変更ファイル一覧。0029 引き継ぎ(実 CLAP モデル統合・AnalysisKind::Embedding・Tool API 露出・類似/分散/意図ベクトル)。正直な未達・既知の限界。
-
-作業完了後コミットしないこと(コミット境界は呼び出し側が管理)。報告書 md 保存必須。

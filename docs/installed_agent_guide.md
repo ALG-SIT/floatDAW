@@ -1,21 +1,17 @@
-# Float DAW: installed headless workflow for Codex and Claude Code
+# インストール済みFloat DAWのヘッドレス操作
 
-This guide is embedded in `floatctl guide`. No source checkout, Rust, Node.js,
-Python, DAW window, or agent-specific global configuration is required.
+このガイドは`floatctl guide`から表示できる。インストール済みアプリとCLIで起動・編集でき、ソース、Rust、Node.js、Pythonは不要である。
 
-## Locate the installed CLI
+## CLIの場所
 
-macOS (adjust the app path if it was installed elsewhere):
+macOSではアプリ内の`floatctl`を使う。別の場所へインストールした場合はパスを変更する。
 
 ```sh
 CTL="/Applications/Float DAW.app/Contents/MacOS/floatctl"
 "$CTL" guide
 ```
 
-Windows PowerShell: use `floatctl.exe` inside the Float DAW installation directory,
-alongside `float-desktop.exe`. The Start Menu shortcut's target identifies that
-directory; it may be a per-user or all-users installation. For a per-user NSIS
-installation, read its registered location:
+Windowsでは、インストール先の`float-desktop.exe`と同じフォルダにある`floatctl.exe`を使う。スタートメニューのショートカットの参照先からインストール先を確認できる。ユーザー単位のNSISインストールでは、登録された場所を取得する。
 
 ```powershell
 $installation = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Float DAW'
@@ -23,21 +19,13 @@ $ctl = Join-Path $installation.InstallLocation.Trim('"') 'floatctl.exe'
 & $ctl guide
 ```
 
-For an all-users installation, use the same uninstall key under `HKLM:` instead.
-The NSIS `both` mode uses MultiUser initialization; do not assume `/D=...` is
-the final installation location. Per-user installs normally use
-`$env:LOCALAPPDATA\Programs\Float DAW`.
+全ユーザー向けの場合は同じキーを`HKLM:`から読む。NSISの`both`モードはMultiUser初期化を使うため、`/D=...`だけで最終インストール先を決めない。ユーザー単位の既定は`$env:LOCALAPPDATA\Programs\Float DAW`である。
 
-The CLI locates the sibling runtime automatically. `FLOAT_DESKTOP_BIN` is an
-optional explicit override, useful if the CLI has been copied elsewhere.
-Adding the installation directory to PATH is optional.
+CLIは同じフォルダのruntimeを探す。CLIを別の場所へコピーした場合は`FLOAT_DESKTOP_BIN`でruntimeを指定する。PATHへの追加は任意である。
 
-## Start and discover the editing language
+## 起動と操作の取得
 
-Use a new absolute project path. In the examples, replace `P` with that path.
-`--no-audio` uses a paced audio backend so plugins can process without a sound
-device. Omit it to use the configured device. GUI and headless share settings;
-set `FLOAT_CONFIG_DIR` only when a separate settings directory is intended.
+例の`P`をプロジェクトの絶対パスへ置き換える。`--no-audio`は実デバイスの代わりに一定の速度で動作するバックエンドを使う。実デバイスを使う場合は省略する。GUIとヘッドレスは設定を共有し、設定を分ける場合は`FLOAT_CONFIG_DIR`を指定する。
 
 ```sh
 "$CTL" launch --project P --new-project --no-audio --http-port 0
@@ -47,53 +35,29 @@ set `FLOAT_CONFIG_DIR` only when a separate settings directory is intended.
 "$CTL" --project P get_command_schema '{"kind":"add_clip"}'
 ```
 
-`describe` publishes methods, parameter names, command availability and schema
-version. `get_command_schema` returns the actual tagged Command JSON schema,
-including MIDI content definitions. Discover UUIDs and revisions from `state`;
-generate fresh UUIDs for new tracks, clips and plugin instances. Apply edits with
-`apply_batch`, using its `batch.commands` array and `base_revision` fence.
-Batch validation is atomic. Do not edit `project.json` directly.
+`describe`は操作名、引数、利用可能なCommand、schema versionを返す。`get_command_schema`はMIDIを含むCommandのJSON schemaを返す。既存のUUIDとrevisionは`state`から取得し、新しいトラック、クリップ、音源instanceには新しいUUIDを使う。
 
-For PowerShell or complicated JSON, write UTF-8 JSON-lines to a file and use
-`floatctl --project P script FILE`. Each line is `{"method":"…","params":{…}}`.
-The file runs sequential requests; all-or-nothing edits belong in one
-`apply_batch` request. UTF-8 with or without an initial BOM is accepted,
-including files written by Windows PowerShell 5. Pass Windows paths as Windows paths.
+編集は`apply_batch`の`batch.commands`と`base_revision`で送る。Batchは一括で検証・反映し、`project.json`を直接書き換えない。共通制作APIの操作と権限は[共通制作Agentガイド](ai/shared_production_guide.md)を参照する。
 
-## Choose, play and preserve external plugins
+PowerShellや長いJSONでは、UTF-8のJSON-linesをファイルへ保存し、`floatctl --project P script FILE`で実行する。各行は`{"method":"…","params":{…}}`とする。行ごとの要求は順に実行するため、全体を一括反映する編集は一つの`apply_batch`へまとめる。先頭BOMの有無はどちらも受け付ける。WindowsのパスはWindowsの形式で渡す。
+
+## 外部プラグインの選択
 
 ```sh
 "$CTL" --project P scan-plugins --seconds 120
 ```
 
-The CLI repeats bounded discovery passes using the cache until scanning
-finishes; it waits for the existing worker rather than starting overlapping
-workers. Large cold installations may require several passes. A failed scan
-can still contain usable entries; inspect availability and reasons for each
-candidate. Individual RPCs are `start_plugin_scan`, `get_plugin_scan_status`,
-and `get_plugin_catalog`. Select an enabled,
-available `instrument` entry for a MIDI track or `effect` entry for processing.
-Use the catalog's exact `id` with `insert_effect`; VST3 class IDs distinguish
-products in a Waves shell. Add MIDI clips with musical ticks (960,000 ticks per
-quarter note) or the timebase given by the schema. One chain has one instrument.
+CLIはキャッシュを使ってスキャンを繰り返し、既存workerの完了を待つ。大きなインストールでは複数回のスキャンが必要になる。スキャンが失敗しても個別に利用できる項目が含まれるため、各候補の状態と理由を確認する。個別RPCは`start_plugin_scan`、`get_plugin_scan_status`、`get_plugin_catalog`である。
 
-An existing VST3 project also needs the class-ID scan cache on this installation.
-With a fresh configuration, scan before opening it. If it was already opened
-with unresolved plugins, scan, then shut down without saving and relaunch the
-project to rebuild its graph against the populated cache. Check plugin health
-and preview fidelity: audible built-in fallback does not prove the requested
-external instrument loaded.
+MIDIトラックには利用可能な`instrument`、処理には`effect`を選ぶ。`insert_effect`にはcatalogの正確な`id`を渡す。Waves shell内の製品はVST3 class IDで区別する。MIDIクリップの拍位置は4分音符あたり960,000 ticks、または取得したschemaのtimebaseで指定する。一つのchainには一つのinstrumentを置く。
 
-Use `get_plugin_editor_state` to discover parameter IDs and ranges, then
-`set_plugin_editor_parameters` with `instance_id`, `parameters` and
-`base_revision` to change a preset's exposed controls atomically. Native editor
-windows require GUI mode. A newly inserted sample instrument can have an empty
-program: available health alone does not establish audible sound. Reopen a saved
-project with its preserved plugin state for vendor presets not exposed as host
-parameters. Vendor-specific `.nki`/`.nksf` files are not generic plugin states.
-Plugin licensing, libraries and CPU architecture must match the installation.
-The current external formats are VST3, AU on macOS, and CLAP. Legacy VST2
-`.vst` bundles and cross-architecture bridges are not supported.
+既存VST3プロジェクトを開く前に、その環境でclass IDのscan cacheを作る。音源を解決できないまま開いた場合は、スキャン後に保存せず終了し、再起動する。plugin healthとpreview fidelityを確認する。内蔵音源の代替出力が鳴ったことだけで、指定した外部音源のロードを判定しない。
+
+## パラメータと音声
+
+`get_plugin_editor_state`からパラメータIDと範囲を取得し、`set_plugin_editor_parameters`へ`instance_id`、`parameters`、`base_revision`を渡す。ネイティブエディタはGUIで使う。
+
+サンプル音源は、起動していてもprogramが空なら音を出さない。ホストのパラメータで扱えないvendor presetは、状態を保存したプロジェクトから復元する。`.nki`と`.nksf`は汎用のplugin stateではない。プラグインのライセンス、ライブラリ、CPU architectureをインストール先と一致させる。対応形式はVST3、macOSのAU、CLAPである。VST2の`.vst`とCPU architectureをまたぐbridgeは対象外である。
 
 ```sh
 "$CTL" --project P play
@@ -103,22 +67,12 @@ The current external formats are VST3, AU on macOS, and CLAP. Legacy VST2
 "$CTL" --project P save_project '{}'
 ```
 
-Check finite nonzero peak/RMS, zero dropped samples, runtime xrun deltas and
-`tracks[].plugin_health` status/underrun deltas. `render_preview` and
-`export_audio` provide file rendering; `analyze_project` (read-only) returns
-whole-mix loudness, spectrum, clipping and stereo metrics; use `describe` for their parameter names.
-Preview `fidelity` and export-progress `warnings` identify degraded processing
-and unverified plugin loading readiness. A successful export request starts a
-job: wait for its terminal progress event, then inspect the output audio.
+peakとRMSが有限でゼロでないこと、dropped samples、xrunの増分、`tracks[].plugin_health`とunderrunの増分を確認する。`render_preview`と`export_audio`はファイルへレンダリングし、`analyze_project`は全体のラウドネス、スペクトル、クリッピング、ステレオ指標を返す。引数は`describe`で取得する。
 
-After saving, verify `has_unsaved_changes=false`,
-`plugin_state_capture_incomplete=false`, and external effects' `state_ref`.
-`shutdown` does not save. Wait for shutdown to finish and the project session
-lock to be released; retry launch if it reports a busy session lock. Reopen with `launch --project P --no-audio` (without
-`--new-project`) and verify the saved state and audio again.
+プレビューの`fidelity`と書き出し進捗の`warnings`を確認する。書き出し要求はジョブを開始するため、終端の進捗イベントを待ってから出力音声を検査する。
 
-Automation is authenticated local access with the trusted UI's edit policy.
-Protect `P/.floatdaw/automation.json`: it contains a per-launch token, which
-must not be copied into reports, source control or messages. External MCP keeps
-its separate proposal-only policy. Nothing in this workflow grants a cloud
-upload or modifies Codex/Claude Code global configuration.
+## 保存と再起動
+
+保存後は`has_unsaved_changes=false`、`plugin_state_capture_incomplete=false`と外部エフェクトの`state_ref`を確認する。`shutdown`は保存しない。終了とsession lockの解放を待ち、`launch --project P --no-audio`で再起動する。再起動時は`--new-project`を付けず、保存した状態と音声を再確認する。
+
+Automationは認証付きのローカルアクセスであり、trusted UIの編集ポリシーを使う。`P/.floatdaw/automation.json`は起動ごとのtokenを含むため、レポート、Git、メッセージへコピーしない。外部MCPの権限は認証principalのgrantに従う。クラウドへの送信は各経路の同意設定に従う。

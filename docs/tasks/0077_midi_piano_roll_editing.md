@@ -42,4 +42,3 @@
 - Frontend 全 test、typecheck、production build。
 - `cargo fmt --check`、desktop test、clippy `-D warnings`。
 - macOS 実画面で MIDI track / clip 作成、1 click note input、内部 scroll、scroll 後 input、two-axis drag、note-only delete を確認する。
-

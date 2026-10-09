@@ -1,14 +1,12 @@
 # 0067 設計 — トラック gain/pan オートメーション + カーブ形状
 
-作成: Claude (主任開発者, Fable 自身の設計)。対象 HEAD=fbe2e93。
-本書は Fable が最終設計責任を持つ。Codex は本設計を忠実に実装する。
 
 ## 1. 問題
 
 Phase 6 完了時点で以下2つの語彙欠落が残る。
 
 1. `AutomationTarget` (project.rs:761) は `instance_id / stable_slot_id / plugin_id /
-   param_id` の**プラグインパラメータ専用**。トラックの gain(フェーダー)/pan を指す
+   param_id` のプラグインパラメータ専用。トラックの gain(フェーダー)/pan を指す
    表現が構造的に無い。エンジンも automation を processor param にのみバインドする
    (graph.rs:376-417)。→ ミックスの音量/定位の時間変化を人間もAIも書けない。
 2. `AutomationPoint` は `at / value` のみ。`SetAutomationCurve` は `point_count` の
@@ -40,7 +38,7 @@ pub enum AutomationTarget {
 }
 ```
 
-**後方互換**: 旧プロジェクトの `AutomationTarget` は tag 無しのフラット構造で保存
+後方互換: 旧プロジェクトの `AutomationTarget` は tag 無しのフラット構造で保存
 されている。`#[serde(tag = "kind")]` へ変更すると旧データが読めなくなる。→ カスタム
 `Deserialize` (または `#[serde(untagged)]` + 中間表現) を実装し、`kind` フィールドが
 無い旧 JSON は `Plugin` バリアントとして読む。schema_version の bump と移行テストで担保。
@@ -68,7 +66,7 @@ pub struct AutomationPoint {
 }
 ```
 
-`CurveShape` の意味論は「**その点から次の点への区間**の補間方法」。最終点の curve は
+`CurveShape` の意味論は「その点から次の点への区間の補間方法」。最終点の curve は
 無視 (右点が無いため)。`Default for CurveShape = Linear`。
 
 ### 2.3 SetAutomationCurve の実体化
@@ -90,7 +88,7 @@ undo は旧 `curve` 値の復元。`point_count` を参照している箇所 (MC
 
 - `AddAutomationPoint` は `curve: Option<CurveShape>` (default Linear) を任意追加。
   既存呼出し互換のため省略時 Linear。
-- **target 文字列の解決**: 既存は `resolve_*` (command.rs:3321-3389) が
+- target 文字列の解決: 既存は `resolve_*` (command.rs:3321-3389) が
   provider-defined `target: String` を `AutomationTarget(Plugin)` へ解決する。
   トラックネイティブ target 用に文字列規約を追加:
   - `"track:<uuid>:fader"` → `AutomationTarget::TrackFader { track }`
@@ -132,17 +130,17 @@ let v = match left.curve {
 現状 compile (graph.rs:376) は lane を processor param にのみ結ぶ。enum 対応で分岐:
 
 - `AutomationTarget::Plugin{..}` → 現行どおり processor param に `CompiledAutomation`。
-- `AutomationTarget::TrackFader{track}` / `TrackPan{track}` → **新しい束縛先**
+- `AutomationTarget::TrackFader{track}` / `TrackPan{track}` → 新しい束縛先
   `CompiledTrackParam { kind: Fader|Pan, points, write_state, manual_value }` を
   当該 CompiledTrack に格納。ミキサーのフェーダー/パン適用点 (graph.rs:1752
   `apply_gain(*left, gain*left_pan)` / `apply_gain(*right, gain*right_pan)`) で、
-  静的 gain/pan の代わりに **サンプル位置の rendered_value を用いる**。
+  静的 gain/pan の代わりに サンプル位置の rendered_value を用いる。
   - Fader は dB→gain 変換 (`db_to_gain`) をパン適用前に行う。
   - Pan は等パワー則 (既存のパン計算則に一致させる。現行 left_pan/right_pan 算出を再利用)。
   - automation 非設定トラックは従来の静的値 (ゼロ alloc, 追加コスト無し)。
 
 RT 制約: 既存 automation と同じ atomic (write_state/manual_value) 機構を踏襲。
-per-sample の値取得は既存 `rendered_value(sample)` と同形。**alloc 0 を維持**。
+per-sample の値取得は既存 `rendered_value(sample)` と同形。alloc 0 を維持。
 
 ### 4.3 タッチ/ラッチ書込み
 
@@ -166,20 +164,18 @@ write は既存機構の配線のみ (UI 側 write トリガは 0067 UI 範囲�
 (Linear/Hold/Bezier) を選択し `SetAutomationCurve` を発行。描画は区間ごとに
 選択カーブでポリラインを近似 (Bezier は数点サンプルした折れ線で可)。
 
-※ 0067 の core/engine は Codex Sol、UI 追加は Codex 完了・マージ後に Fable が判断
-(小さければ Fable 直接、量が出れば Antigravity へ分離)。
 
 ## 7. 受け入れ条件 (acceptance)
 
-**中核(必須, これが閉じないと partial=失敗):**
+中核(必須, これが閉じないと partial=失敗):
 1. トラックの Volume と Pan に対しオートメーション点を追加でき、**エンジン再生で実際に
    音量/定位が時間変化する**こと (数値/レンダリングテストで検証)。
 2. カーブ形状 Linear/Hold/Bezier が `value_at` に反映され、区間補間が形状どおりに
    変わること (単調性・端点・Hold のステップを数値テスト)。
-3. 旧プロジェクト (curve 無し・旧 AutomationTarget) が **後方互換でロード**でき、
+3. 旧プロジェクト (curve 無し・旧 AutomationTarget) が 後方互換でロードでき、
    Linear/Plugin として正しく解釈される移行テストが緑。
 
-**周辺(必須):**
+周辺(必須):
 4. `cargo build / clippy --workspace -D warnings / fmt --check / test` 全緑、RT alloc 0 維持。
 5. `tsc -b / npm run build / vitest` 全緑。
 6. MCP COMMAND_SCHEMA_VERSION=9、schema 回帰テスト更新済み。
@@ -191,9 +187,9 @@ write は既存機構の配線のみ (UI 側 write トリガは 0067 UI 範囲�
 - write automation の UI トリガ整備は任意 (read 再生が必須)。
 - App.tsx の大規模分割は行わない (最小限の追加のみ)。
 
-## 9. 想定リスクと Fable の判断
+## 9. リスクと対策
 
 - enum 化の serde 後方互換が最大リスク → カスタム Deserialize + 移行テスト必須。
-  Codex が untagged で楽をして旧データを壊す事故を防ぐため、移行テストを acceptance に固定。
+  旧データの読み込みを保つため、移行テストを受け入れ条件に含める。
 - Bezier の RT 安全性 (割算/NaN) → 実装を smoothstep ブレンドに限定し数値テストで担保。
-- パン則の二重定義 → 既存ミキサーのパン算出を**再利用**し新規則を作らない。
+- パン則の二重定義 → 既存ミキサーのパン算出を再利用し新規則を作らない。

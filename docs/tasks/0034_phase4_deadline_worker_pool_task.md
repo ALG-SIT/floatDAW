@@ -1,50 +1,42 @@
-# タスク0034: Phase 4 deadline-aware worker pool(静的トラック並列化)
-
-担当: **Codex**(RT 規律・allocation-gated 不変が核)。設計図: `docs/phase2_static_track_parallelism_design.md`(preallocated stereo scratch / seqlock generation / missed-deadline は前回完了バッファへ fallback + xrun カウンタ)。設計書 v3 §「Phase 2: 静的トラック分割 + preallocated job buffer(RT安定確認後のみ)/ Phase 3+: deadline-aware worker pool」。
+# タスク0034: 締切を考慮したワーカープール（トラックの静的並列化）
 
 ## 0. スコープと境界(厳守)
 
-`crates/float-engine` の RT グラフ処理を、単一コールバックスレッド逐次から **deadline-aware worker pool による静的トラック並列レンダ**へ拡張する。変更してよいのは `crates/float-engine`(+必要最小限で `crates/float-core` のスケジューリング関連型があれば。ただし極力 engine 内に閉じる)。**float-ml / apps/ml-worker / float-tools / apps/desktop / float-vst3 / float-plugin-sandbox には触れない**(別エージェントが並行で触る)。
+`crates/float-engine`のRTグラフ処理を、単一のコールバックスレッドで逐次処理する方式から、**締切を考慮してワーカー間でトラックを静的に分割し、並列レンダリングする方式**へ拡張する。変更範囲は`crates/float-engine`と、必要最小限の`crates/float-core`のスケジューリング型に限る。可能な限りエンジン内に閉じる。**float-ml / apps/ml-worker / float-tools / apps/desktop / float-vst3 / float-plugin-sandboxには触れない**。
 
-**RT 不変(絶対・partial equals failure):**
-1. RT コールバック内で alloc / lock / file I/O / syscall を行わない。既存の allocation-gated テスト(`builtin_effect_callback_path_is_allocation_free` / `pdc_resolve_during_callback_path_is_allocation_free` / `pdc_resolve_with_clamped_sandbox_plugin_is_allocation_free` / `null_backend_callback_loop_is_allocation_free` / `graph_swap_stress_remains_allocation_free_on_rt_thread` / `full_event_queue_coalesces_to_latest_set_param_without_allocating` / `block_events_reach_retained_clap_in_order_without_callback_allocations`)を**違反0のまま維持**し、worker pool 経路にも allocation-gated テストを**追加**する。
-2. worker は preallocated job buffer/scratch のみ使用(最大コールバックフレーム数でサイズ確定)。ジョブ配布・集約に RT スレッドで確保・ロックを持ち込まない(seqlock/lock-free 構造)。
-3. **xrun ゼロ最優先**: worker の deadline miss 時は前回完了バッファへ fallback し xrun カウンタを増やす(音を止めない)。出力は逐次版とビット一致(golden)を保つ(並列化は順序非依存の加算構造で、決定性を壊さない)。
+**受け入れ条件: RT不変を必須とする。**
+1. RTコールバック内でメモリ確保、ロック、ファイルI/O、システムコールを行わない。既存のallocation-gatedテスト（`builtin_effect_callback_path_is_allocation_free` / `pdc_resolve_during_callback_path_is_allocation_free` / `pdc_resolve_with_clamped_sandbox_plugin_is_allocation_free` / `null_backend_callback_loop_is_allocation_free` / `graph_swap_stress_remains_allocation_free_on_rt_thread` / `full_event_queue_coalesces_to_latest_set_param_without_allocating` / `block_events_reach_retained_clap_in_order_without_callback_allocations`）を**違反0のまま維持**し、ワーカー経路のallocation-gatedテストも**追加**する。
+2. ワーカーは事前確保したジョブバッファーと作業領域だけを使い、最大コールバックフレーム数に合わせて容量を決める。RTスレッドでのジョブ配布・集約にメモリ確保やロックを持ち込まない（seqlockやロックフリー構造を使う）。
+3. **xrunを防ぐことを最優先する。** ワーカーが締切に間に合わない場合は前回完了したバッファーへ切り替え、xrunカウンターを増やす。音声出力は止めない。並列版の出力は逐次版とビット単位で一致させる（ゴールデンテスト）。順序に依存しない加算構造を使い、決定性を保つ。
 
 ## 1. 実装方針(設計図に沿う)
 
-- 静的トラック分割: 各トラック(またはグラフノード群)を独立ジョブとし、preallocated stereo scratch へレンダ。最終ミックスは決定的な加算。
-- worker pool: 起動時にスレッドを preallocate(コールバック内で spawn しない)。ジョブ記述子と generation を seqlock 等で publish。RT コールバックはジョブを投げて deadline まで待ち、揃わなければ前回バッファ fallback。
-- graph swap(既存の graph 差し替え)と整合。既存の swap stress テストを維持。
-- 逐次版と並列版の出力一致(golden / bit-exact)をテストで固定。
-- worker 数・deadline は設定可能。1 worker(=実質逐次)でも成立。
+- トラックを静的に分割し、各トラック（またはグラフノード群）を独立したジョブとして、事前確保したステレオ作業領域へレンダリングする。最終ミックスは決定的に加算する。
+- ワーカーのスレッドは起動時に作成し、コールバック内では生成しない。ジョブ記述子と世代番号はseqlockなどで公開する。RTコールバックはジョブを配布し、締切まで待つ。締切までに揃わなければ前回のバッファーへ切り替える。
+- グラフ交換と整合させる。既存の`graph_swap_stress_remains_allocation_free_on_rt_thread`テストを維持する。
+- 逐次版と並列版の出力がゴールデンテストでビット単位に一致することを確認する。
+- ワーカー数と締切時間を設定できる。ワーカーが1つの場合も（実質的に逐次処理となるが）動作する。
 
 ## 2. 不変制約
 
-- 変更範囲: float-engine 中心。`unsafe` は極力避け、必要なら最小・正当化しコメント(ただし workspace は `unsafe_code = "forbid"`。lock-free は atomics で実装し unsafe を書かないこと)。
-- allocation-gated 違反0を維持し、worker pool 経路のテストを追加。
+- 変更範囲はfloat-engineを中心とする。`unsafe`は使わない（workspaceでは`unsafe_code = "forbid"`）。ロックフリー処理にはatomicを使う。
+- allocation-gatedテスト違反0を維持し、ワーカープール経路のテストを追加する。
 - NullBackend の合成タイミングは run-to-run 2倍程度のばらつきがあり、性能値をデバイス性能主張に使わない(報告書に明記)。性能改善の主張はしない。実機サインオフは別。
 - 決定性: 並列出力 == 逐次出力(bit-exact)。
 
 ## 3. 成果物
 
-- worker pool 実装(preallocated / seqlock / deadline fallback / xrun カウンタ)。
-- テスト: 並列==逐次の bit-exact / deadline miss 時 fallback + xrun 加算 / allocation-gated(worker 経路)/ graph swap 整合 / 1..N worker で成立。
+- ワーカープールを実装する（事前確保、seqlock、締切超過時の切り替え、xrunカウンター）。
+- テストでは並列版と逐次版のビット単位の一致、締切超過時の切り替えとxrun加算、ワーカー経路のallocation-gated、グラフ交換との整合、1〜N個のワーカーでの動作を確認する。
 - 報告書 `docs/reports/0034_phase4_deadline_worker_pool.md`(ステータス・受け入れマトリクス・テスト名・検証結果・未達正直列挙・性能は実機委ねの明記)。
-- 必要なら ADR(worker pool 構造・deadline/xrun ポリシー・決定性保証)。
+- 必要に応じて、ワーカープールの構造、締切超過時のxrun処理、決定性の保証をADRに記録する。
 
 ## 4. 受け入れ条件(テスト名付き)
 
 1. 並列レンダ出力が逐次と bit-exact。
-2. deadline miss で前回バッファ fallback し xrun カウンタ増加(音は継続)。
+2. 締切を超えたとき前回のバッファーへ切り替わり、xrunカウンターが増える（音声出力は続く）。
 3. allocation-gated 違反0(既存 + worker 経路の新規テスト)。
-4. graph swap stress 維持。
-5. 1..N worker で成立(worker=1 は逐次同等)。
+4. `graph_swap_stress_remains_allocation_free_on_rt_thread`テストを維持する。
+5. 1〜N個のワーカーで動作する（1個の場合は逐次処理と同等）。
 6. `cargo build/test/clippy/fmt --workspace` PASS(必要なら `TMPDIR=/private/tmp`)。
 7. 変更が float-engine(+最小 core)に限定(`git status`)。
-
-## 5. 報告書書式
-
-冒頭ステータス。受け入れマトリクス。追加/変更ファイル。RT 不変の担保方法。性能は実機サインオフに委ねる旨。未達・既知の限界。
-
-作業完了後コミットしないこと。報告書必須。web 調査可。

@@ -1,22 +1,20 @@
-# ADR-0007: Phase 2 Continues with a Single Webview
+# ADR-0007: Phase 2も単一WebViewを使う
 
-- Status: Accepted
-- Date: 2026-06-12
+- 状態: 採用
+- 日付: 2026-06-12
 
-## Context
+## 背景
 
-v3.3 requires reconsidering main-editor/AI-panel webview separation in Phase 2. The security
-root is Core policy, native destructive confirmation, deny-by-default command ACLs, and
-untrusted input validation. Splitting webviews would add focus, event routing, and A/B audio
-ownership complexity without changing those Core guarantees.
+設計書v3.3は、Phase 2でメイン画面とAIパネルを別WebViewに分ける案を再検討するよう求めている。セキュリティの基盤はCoreの権限ポリシー、ネイティブな破壊的操作の確認、初期拒否のCommand ACL、入力検証である。WebViewを分けるとフォーカス、イベント配送、A/B音声の所有関係が複雑になるが、Coreの保証は変わらない。
 
-## Decision
+## 決定
 
-Continue with one exact-label `main` webview through Phase 2. Keep the AI panel as a React pane.
-Do not expose MCP tokens, confirmation flags, filesystem access, or raw engine handles to it.
-All new preview and analysis IPC commands receive explicit ACL entries and capability linting.
+Phase 2でも、ラベルが厳密に`main`である単一WebViewを使い、AIパネルはReact paneとして表示する。AIパネルへMCP トークン、確認フラグ、ファイルシステムアクセス、engineの生ハンドルを公開しない。新しいプレビュー・解析IPC Commandには、明示的なACL項目とcapability lintを追加する。
 
-## Consequences
+## 理由
 
-The frontend is not treated as a privilege boundary. Multi-webview separation will be
-reconsidered when plugin GUIs or remote content create an independent renderer trust domain.
+WebViewを分離しても権限境界は強化されず、画面間の連携だけが複雑になる。権限はCore側で強制する。
+
+## 影響
+
+フロントエンドを権限境界として扱わない。プラグインGUIまたはリモートコンテンツが独立したrenderer信頼領域を作る場合に、複数WebViewを再検討する。

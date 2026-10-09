@@ -1,27 +1,22 @@
-# ADR-0012: Isolate the CLAP Dynamic-Loading Unsafe Boundary
+# ADR-0012: CLAPの動的ロードに伴うunsafe境界を隔離する
 
-- Status: Accepted
-- Date: 2026-06-13
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 日付: 2026-06-13
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-`clack-host` provides safe lifecycle and processing wrappers, but loading a foreign
-dynamic library requires the caller to trust its exported CLAP entry point and is
-therefore an `unsafe` operation. Float workspace crates otherwise forbid unsafe code.
+`clack-host`は安全なライフサイクル・処理wrapperを提供するが、外部の動的ライブラリをロードするには、公開されたCLAP entry pointを信頼する必要があり、呼び出し側に`unsafe`操作が発生する。Floatのworkspace crateでは、それ以外のunsafeコードを禁止している。
 
-## Decision
+## 決定
 
-Permit unsafe code only in `float-clap-host-adapter` and `float-self-clap`. The adapter's
-single loading function owns the library entry for the complete instantiate, activate,
-process, stop, deactivate, and destroy sequence. The self CLAP contains no handwritten
-unsafe block; its `clack_export_entry!` macro generates the required C ABI entry.
-Core, engine, DSP, plug-in model, persistence, Tool, and desktop crates continue to
-forbid unsafe code.
+unsafeコードは`float-clap-host-adapter`と`float-self-clap`だけに許可する。アダプター内の単一ロード関数が、instantiateからactivate、process、stop、deactivate、destroyまでライブラリのentry pointを保持する。`float-self-clap`には手書きのunsafe blockを追加しない。必要なC ABI entry pointは`clack_export_entry!` macroで生成する。Core、engine、DSP、プラグインモデル、persistence、Tool、desktop crateでは引き続きunsafeを禁止する。
 
-## Consequences
+## 理由
 
-- Dynamic-loader review is confined to one small adapter.
-- CLAP processing and lifecycle use `clack-host` safe wrappers after entry loading.
-- Arbitrary third-party binaries still require the isolated scanner and future
-  sandbox policy before normal project acceptance.
+動的ロードに必要なunsafe操作を小さなアダプターに限定し、その後の処理には`clack-host`の安全なwrapperを使う。
+
+## 影響
+
+- 動的loaderのレビュー対象を一つの小さなアダプターへ限定する。
+- 任意の第三者binaryを通常のプロジェクトで受け入れるには、独立scannerと後続のsandbox方針が必要である。

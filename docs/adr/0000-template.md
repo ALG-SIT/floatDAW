@@ -1,22 +1,25 @@
-# ADR-NNNN: Title
+# ADR-NNNN: 決定の題名
 
-- Status: Proposed
-- Date: YYYY-MM-DD
-- Owners: Float DAW maintainers
+- 状態: 提案中
+- 日付: YYYY-MM-DD
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-Describe the design pressure, constraints, and relevant alternatives.
+設計上の課題、制約、検討対象を記す。
 
-## Decision
+## 決定
 
-State the decision and the scope where it applies.
+採用する方式と適用範囲を記す。
 
-## Consequences
+## 理由
 
-List the positive, negative, and follow-up consequences.
+採用理由と、代替案を選ばなかった理由を記す。
 
-## Alternatives Considered
+## 影響
 
-Record viable alternatives and why they were not selected.
+利点、欠点、後続作業を記す。
 
+## 検証
+
+決定を確認するテスト、コマンド、または運用上の確認方法を記す。

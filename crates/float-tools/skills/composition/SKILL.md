@@ -1,17 +1,17 @@
 ---
 name: composition
-description: Create or revise musical ideas, harmony, motifs, rhythm, and form while respecting the brief and preserved material.
+description: 制作条件と維持する素材に従い、旋律、和声、モチーフ、リズム、形式を作る。
 ---
 
-# Composition
+# 作曲
 
-Use for melody, harmony, bass movement, motifs, rhythm, and form. Read the brief and project state. Identify what must remain fixed, what may change, and the role and emotional direction of each section.
+旋律、和声、ベース、モチーフ、リズム、形式を扱う。依頼とプロジェクト状態を読み、維持する内容と変えてよい内容、各区間の役割と感情の方向を確認する。
 
-1. Map existing sections and locate the requested change. If form is absent, propose a clear section map and explain its contrast.
-2. Define musical anchors: tonal center or harmonic language where relevant, motif, rhythmic identity, and tension/release. Do not force conventional tonality when the brief suggests otherwise.
-3. Compose in the DAW beat/time model. Check phrase lengths, pickups, cadences, repetition, variation, and transitions.
-4. Distinguish lead, bass, and harmonic support. Leave room for arrangement and sound selection instead of filling every gap with notes.
-5. Render representative sections and transitions. Evaluate motif identity, arc, phrase endings, and connection between sections.
-6. Revisit arrangement if an idea requires excessive doubling, register crowding, or constant density.
+1. 既存の区間と変更対象を確認する。構成がない場合は区間の構成と対比を提案する。
+2. 必要に応じて調性と和声、モチーフ、リズム、緊張と解決を定める。依頼に合わない伝統的な調性を強制しない。
+3. DAWの拍と時間のモデルで作曲する。フレーズの長さ、アウフタクト、終止、反復、変化、区間のつながりを確認する。
+4. 主旋律、ベース、和声の伴奏を分け、音を詰め込まず編曲と音色選びの余地を残す。
+5. 代表的な区間と転換をレンダリングし、モチーフ、展開、終止、区間のつながりを評価する。
+6. 過剰な重複、音域の競合、一定の密度が必要になる場合は編曲を見直す。
 
-Ground claims in bars/beats, pitches, durations, rhythm, or rendered listening evidence. MIDI register and audible spectrum are different evidence. Preserve protected melodies exactly. Label alternatives by intent and retain enough structure for selective adoption. Route role/register/density questions to [arrangement](../arrangement/SKILL.md), phrase/transition questions to [evaluation](../evaluation/SKILL.md), and timbre/articulation questions to [sound selection](../sound-selection/SKILL.md).
+説明の根拠は小節と拍、音高、長さ、リズム、レンダーを聴取した結果に置く。MIDI音域と音声スペクトルを区別し、保護された旋律は正確に維持する。候補は意図で名付け、一部採用に必要な構造を保つ。役割・音域・密度は[編曲](../arrangement/SKILL.md)、フレーズと転換の確認は[評価](../evaluation/SKILL.md)、音色と奏法は[音色選び](../sound-selection/SKILL.md)を使う。

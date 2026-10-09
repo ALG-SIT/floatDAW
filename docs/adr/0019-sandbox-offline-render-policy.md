@@ -1,32 +1,25 @@
-# ADR-0019: Sandbox Offline Render Policy
+# ADR-0019: Sandboxのoffline レンダリング方針
 
-- Status: Accepted
-- Date: 2026-06-19
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 日付: 2026-06-19
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-Offline preview, compare preview, and A/B rendering share `CompiledGraph`
-semantics today. Plug-in sandboxing breaks the old assumption that offline and
-RT are automatically identical unless the sandbox has an explicit offline drive
-mode.
+現在、offline プレビュー、compare プレビュー、A/B レンダリングは`CompiledGraph`の意味を共有する。sandboxを導入すると、child processの実時間に依存しないoffline駆動方式を定義しない限り、offlineとRTの結果が一致するという前提を使えない。
 
-## Decision
+## 決定
 
-Offline rendering may drive a sandbox tenant synchronously only when that tenant
-has deterministic fixed-block semantics and no dependency on wall-clock child
-process timing. Otherwise the preview must be marked
-`PreviewFidelity::Degraded` with an explicit warning.
+offline レンダリングでsandbox tenantを同期駆動できるのは、そのtenantが決定的な固定block処理を行い、wall-clock上のchild process timingに依存しない場合に限る。それ以外のプレビューは`PreviewFidelity::Degraded`とし、警告を明示する。
 
-The task 0016 sandbox-gain tenant is deterministic and is rendered through the
-same graph path offline and RT. Real SDK-backed VST3 offline driving remains
-deferred until the adapter can run process-replacing blocks synchronously in the
-sandbox.
+Task 0016のsandbox-gain tenantは決定的であり、offlineとRTで同じグラフ経路を使う。SDKを使う実VST3のoffline駆動は、sandbox内でblockを同期的に処理できるようになるまで延期する。
 
-## Consequences
+## 理由
 
-- The no-plugin and deterministic sandbox-gain paths remain offline/RT
-  bit-exact.
-- Arbitrary third-party VST3 offline rendering is not claimed.
-- `render_preview` and `compare_preview` must receive degradation warnings for
-  unsupported sandbox tenants in a follow-up.
+wall-clock timingに依存するprocessを同期的に再現できると仮定せず、再現性を確認できないプレビューの精度を利用者へ明示する。
+
+## 影響
+
+- プラグインなしと決定的sandbox-gain経路では、offline/RTのbit-exact性を維持する。
+- 任意の第三者VST3に対するoffline レンダリングの対応は主張しない。
+- 非対応sandbox tenantを使った場合、後続変更で`render_preview`と`compare_preview`がdegradation 警告を返す必要がある。

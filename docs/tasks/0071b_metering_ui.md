@@ -1,8 +1,5 @@
 # 0071b メーター UI — LUFS / トゥルーピーク / GR / スペクトラム表示 (UI)
 
-担当: Antigravity (agy, Gemini) / 設計責任: Fable
-前提: 0071a マージ済 (HEAD)。engine 計測と facade/tauri コマンドは実装済。
-
 ## 目的
 0071a が公開した計測を UI に表示する。ミックス判断の材料を人間に提供する。
 
@@ -34,8 +31,7 @@
 4. `npx tsc -b && npm run build && npx vitest run` 全緑。追加ロジックに最小テスト。
 
 ## 運用ルール (重要)
-- すべて絶対パスで扱う。プロジェクトルート /Volumes/FastSSD02/dev/floatAIDAW。
 - tsc -b / npm run build / vitest run を実際に実行し結果(PASS/FAIL)をレポートに貼る
   (自己申告のみ不可)。未実装は正直に記載。
-- crates/ と src-tauri を触らない。無関係変更なし。git commit/push/reset/clean はするな。
+- backendのcrateと`src-tauri`は変更対象外とする。UI実現に必要なAPIが不足する場合は、その要件を記録する。
 - 終了時 docs/reports/0071b_metering_ui_report.md を作成。

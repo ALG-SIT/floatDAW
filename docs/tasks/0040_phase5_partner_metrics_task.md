@@ -1,12 +1,8 @@
-# タスク0040: Phase 5 評価指標(§7 パートナー検証メトリクス)の実装
-
-担当: **Antigravity(ドラフト)→ Claude 検証・clippy 修正**。設計書 `float_daw_ai_partner_interaction_design.md` §7(評価指標 — パートナーであることの検証)。前提: refine journal(`crates/float-persist/src/journal.rs` の `JournalRecord` / `read_journal_log`)、Phase 3.5 で「収束長分布 / routing 分布 / 言い直し頻度が journal から導出可能」と実証済み(`refine_journal_records_schema_version_and_derives_metrics`)。0035 の `TrainingExample`(参考)。
+# タスク0040: 評価指標(§7 パートナー検証メトリクス)の実装
 
 ## 0. スコープと境界(厳守)
 
-refine journal から**パートナー検証メトリクス**を算出し、Tool API の read として露出する。変更してよい crate: `crates/float-tools`(メトリクス算出 + Tool API read)、必要なら `crates/float-datafactory` か `crates/float-persist`(journal からの集計ヘルパ、ただし persist の既存 journal 型は読み取り利用)。**`crates/float-ml` / `apps/ml-worker` / `crates/float-engine` RT・`training/` には触れない**(0041 が並行で ml-worker/training を触る可能性)。desktop は最小表示があれば可、無くても可。
-
-**重要な運用注意**: このエージェント(agy)は作業ディレクトリに関わらずメインリポジトリ `/Volumes/FastSSD02/dev/floatAIDAW` に書き込む。**変更は上記スコープの crate に限定し、他タスク領域(float-ml / ml-worker / training)を absolutely 触らないこと。**
+refine journal から**パートナー検証メトリクス**を算出し、Tool API の read として露出する。変更してよい crate: `crates/float-tools`(メトリクス算出 + Tool API read)、必要なら `crates/float-datafactory` か `crates/float-persist`(journal からの集計ヘルパ、ただし persist の既存 journal 型は読み取り利用)。**`crates/float-ml` / `apps/ml-worker` / `crates/float-engine` RT・`training/` には触れない**。desktop は最小表示があれば可、無くても可。
 
 ## 1. 実装(§7 のメトリクス)
 
@@ -40,7 +36,3 @@ refine journal(intent → draft 系譜 → 選好)から以下を算出する `P
 3. 決定的・空 journal で degrade。注入境界維持。
 4. `cargo build/test/clippy/fmt --workspace` PASS(必要なら `TMPDIR=/private/tmp`)。
 5. float-ml / ml-worker / engine RT / training 非改変(`git status`)。
-
-## 5. 報告書書式
-
-冒頭ステータス。受け入れマトリクス。追加/変更ファイル。§7 思想(目標値は実運用後、採用率単独を成功指標にしない)の明記。未達・引き継ぎ。作業完了後コミットしないこと。報告書必須。**clippy/fmt を必ず通してから完了とすること。**

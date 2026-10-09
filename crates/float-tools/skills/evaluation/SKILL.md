@@ -1,19 +1,20 @@
 ---
 name: evaluation
-description: Gather and interpret musical-structure, rendered-audio, and listening evidence for a defined question.
+description: 定めた問いに対して、曲の構造、レンダーした信号、聴取の根拠を集めて評価する。
 ---
 
-# Musical and audio evaluation
+# 曲と音声の評価
 
-State the question first, such as whether the lead remains clear in a chorus. Select a range containing the relevant phrase and context; include neighboring sections when transitions matter.
+「サビで主旋律を明瞭に聴けるか」のように、評価する問いを先に定める。対象フレーズと文脈を含む範囲を選び、転換を扱う場合は隣の区間も含める。
 
-Evidence layers:
-- Project structure: section/track roles, MIDI pitches, register, density, timing, simultaneous activity, routing, instrument/effect state.
-- Rendered signal: loudness, peaks, spectrum/band energy, dynamics, stereo measures, silence, clipping, and effect tails. Name analysis target and tap point.
-- Listening judgment: prominence, timbral fit, groove, harmony, space, coherence, emotional arc. Report this only when a listening-capable path was used; metrics alone do not establish it.
+## 根拠の種類
 
-Record revision, branch, target track/group/master, pre/post-processing tap, sample rate, range, expected duration, render fidelity, missing plugins, truncation, and RT drop/xrun status where relevant. Keep isolated-track and full-mix observations distinct. State facts with units and scope; label inference separately: overlapping low-mid energy is an observation, masking is a hypothesis. Change one coherent factor, compare under identical conditions, and reevaluate.
+- プロジェクトの構造: 区間とトラックの役割、MIDI音高、音域、密度、タイミング、同時発音、ルーティング、音源とエフェクトの状態。
+- レンダーした信号: ラウドネス、peak、スペクトルと帯域energy、dynamics、stereo指標、無音、clipping、余韻。対象とtap pointを記録する。
+- 聴取判断: 聞こえ方の優先度、音色の適合、グルーヴ、和声、空間、一貫性、感情の展開。聴取できる経路を使った場合だけ報告する。
 
-Compute integrated song measures over the intended duration; do not average window loudness values. MIDI pitch range is not an audio spectrum. A full mix rendered over a clip's time range is not track-isolated analysis. Digital capture does not observe speaker/room output; only microphone measurement includes that path.
+revision、branch、対象track/group/マスター、処理前後のtap、サンプルレート、範囲、期待する長さ、fidelity、欠落音源、truncation、RT drop/xrunを記録する。soloと全体のミックスの観測を分け、値は単位と範囲を付ける。低中域のenergyの重なりは測定事実、マスキングは原因の仮説とする。関連する一つの要因を変え、同じ条件で比較して再評価する。
 
-Route likely causes to [arrangement](../arrangement/SKILL.md), [sound selection](../sound-selection/SKILL.md), [mixing](../mixing/SKILL.md), or [composition](../composition/SKILL.md). For whole-song final checks see [delivery](../delivery/SKILL.md).
+全曲のintegrated指標は意図した長さを対象に計算し、各窓のラウドネスを単純平均しない。MIDI音域はスペクトルではなく、クリップ範囲の全体のミックスはsolo解析ではない。デジタルcaptureでスピーカーと室内の出力を測定したとしない。その範囲にはマイク測定を使う。
+
+原因に応じて[編曲](../arrangement/SKILL.md)、[音色選び](../sound-selection/SKILL.md)、[ミックス](../mixing/SKILL.md)、[作曲](../composition/SKILL.md)へ戻る。全曲の最終確認は[納品](../delivery/SKILL.md)を参照する。

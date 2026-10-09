@@ -1,8 +1,5 @@
 # 0068b ピアノロール CC/ピッチベンド レーン (UI)
 
-担当: Antigravity (agy, Gemini) / 設計責任: Fable
-前提: 0068a マージ済 (HEAD)。設計: docs/design/0068_midi_cc_pitchbend.md §7。
-
 ## 目的
 0068a で追加した MIDI CC / PitchBend / ChannelPressure を、ピアノロールから
 マウスで編集できるレーンを追加する。人間側の道具を 0068a の語彙に追いつかせる。
@@ -34,9 +31,6 @@
 3. `npx tsc -b && npm run build && npx vitest run` 全緑。追加ロジックに最小テスト。
 
 ## 運用ルール (重要)
-- すべて絶対パスで扱う。プロジェクトルート /Volumes/FastSSD02/dev/floatAIDAW。
 - tsc -b / npm run build / vitest run を実際に実行し結果(PASS/FAIL)をレポートに貼る
   (自己申告のみ不可)。未実装は正直に記載。
-- 既存の未コミット変更を壊さない。crates/ を触らない。無関係変更なし。
-  git commit/push/reset/clean はするな。
 - 終了時 docs/reports/0068b_pianoroll_cc_pitchbend_lane_report.md を作成。

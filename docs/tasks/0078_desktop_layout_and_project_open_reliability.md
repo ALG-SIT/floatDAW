@@ -1,4 +1,4 @@
-# 0078 Desktop layout and project-open reliability
+# 0078 デスクトップのレイアウトとプロジェクトを開く動作の安定化
 
 ## 目的
 

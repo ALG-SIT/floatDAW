@@ -1,23 +1,12 @@
-# Float Kit — factory drum samples
+# Float Kitの同梱ドラム素材
 
-Seven samples bundled with Float DAW and loadable into `float.drums` from the
-drum device's **Factory kit** button.
+Float DAWに同梱する7つのサンプルである。ドラムデバイスの「Factory kit」から`float.drums`へロードする。
 
-## Licence
+## ライセンスと出典
 
-All seven files are **CC0 1.0 (public domain dedication)**:
-<https://creativecommons.org/publicdomain/zero/1.0/>. No attribution is
-required; the provenance below is recorded because knowing where a file came
-from is worth more than the licence obliges.
+7ファイルは[CC0 1.0（public domain dedication）](https://creativecommons.org/publicdomain/zero/1.0/)で公開され、帰属表示を要求しない。
 
-## Source
-
-Taken from the Sonic Pi sample library
-(<https://github.com/sonic-pi-net/sonic-pi>, `etc/samples`), whose
-`etc/samples/README.md` places the samples in the public domain under CC0.
-
-The files are the unmodified originals, renamed to the pad they load into.
-No conversion or processing was applied.
+出典は[Sonic Pi](https://github.com/sonic-pi-net/sonic-pi)の`etc/samples`である。同ディレクトリの`README.md`にCC0の宣言がある。元のファイルをパッド名へ変更して同梱し、変換や加工は行っていない。
 
 | Pad | File | Original |
 | --- | --- | --- |
@@ -29,6 +18,5 @@ No conversion or processing was applied.
 | Mid Tom | `mid_tom.flac` | `drum_tom_mid_hard.flac` |
 | High Tom | `high_tom.flac` | `drum_tom_hi_hard.flac` |
 
-The Clap pad has no sample: the library has no CC0 clap, so that pad keeps its
-synthetic voice. A kit that mixes samples and synthesis is exactly what
-`float.drums` is built to do, so this is a demonstration rather than a gap.
+
+Clapはサンプルを持たず、合成音を使う。`float.drums`はサンプルと合成音を同じキットで扱う。
