@@ -1,58 +1,54 @@
-# ADR-0040: desktop startup off main thread
+# ADR-0040: Desktopの起動処理をmain スレッド外で行う
 
-- Status: Accepted
-- Date: 2026-07-09
-- Owners: Float DAW maintainers
+- 状態: 採用（window表示要件はADR-0089で更新）
+- 日付: 2026-07-09
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-Tauri v2 runs the `.setup()` closure on the application main thread. Float DAW desktop previously performed the full project startup sequence inside `.setup()`: selecting a project directory, acquiring the session guard, offering autosave recovery, approving backup or recovery load plans, opening the engine service, and starting resident audio, HTTP, and bridge runtime state.
+Tauri v2はapplication main スレッドで`.setup()` closureを実行する。以前のFloat DAW desktopは、プロジェクト ディレクトリ選択、session guard取得、自動保存復旧の提案、backup/recovery 読み込み planの承認、engine service開始、audio・HTTP・ブリッジ ランタイム開始をすべて`.setup()`内で行っていた。
 
-That sequence used Tauri blocking native dialog APIs for project selection, autosave recovery, and load-plan approval. Calling those blocking dialogs from the main thread can deadlock because the native panel requires the same run loop that the blocking call is holding. The visible symptom was an interactive launch without `--project` showing the folder picker and then hanging.
+このシーケンスではプロジェクト選択、自動保存 復旧、読み込み plan承認にTauri blocking ネイティブ dialogを使っていた。blocking callがmain スレッドのrun loopを止めると、そのrun loopを必要とするネイティブ panelが応答できずdeadlockする。`--project`なしで起動するとfolder picker表示後にhangする症状があった。
 
-The frontend also invoked runtime-dependent commands immediately on mount. Moving native startup off `.setup()` means the webview can exist before `DesktopRuntime` has been managed, so initial frontend commands need an explicit readiness boundary.
+またfrontendはmount直後にランタイム依存Commandを呼ぶ。startupを`.setup()`外へ移すと、`DesktopRuntime`がmanageされる前にWebViewが存在するため、初期invokeにreadiness境界が必要となる。
 
-## Decision
+## 決定
 
-Desktop startup work that can show dialogs or construct runtime state must run outside `.setup()` on a named worker thread. `.setup()` is limited to cloning the `AppHandle`, spawning `float-desktop-startup`, and returning so the Tauri event loop can start immediately.
+Dialog表示またはランタイム構築を伴うdesktop startupは、名前付きワーカー スレッドで`.setup()`外に置く。`.setup()`の責務は`AppHandle`をcloneし、`float-desktop-startup`をspawnし、Tauri イベント loopを直ちに開始できるようreturnすることに限る。
 
-The startup worker owns this sequence:
+startup ワーカーは次の順序で処理する。
 
-1. Resolve the project path from `--project` or the folder picker.
-2. Acquire `SessionGuard` and inspect clean or unclean session state.
-3. Offer autosave recovery when the previous session was unclean.
-4. Approve backup or recovery load plans.
-5. Open the project service and start audio, HTTP, bridge, autosave, and UI event runtime.
-6. Manage `DesktopRuntime`.
-7. Show the initially hidden main window.
+1. `--project`またはfolder pickerからプロジェクト パスを解決する。
+2. `SessionGuard`を取得し、clean/unclean session状態を確認する。
+3. 前sessionがuncleanの場合、自動保存 復旧を提案する。
+4. backupまたは復旧 読み込み planを承認する。
+5. プロジェクト serviceを開き、audio、HTTP、ブリッジ、自動保存、UI イベント ランタイムを開始する。
+6. `DesktopRuntime`をmanageする。
+7. main windowを表示する。
 
-The main window is configured with `"visible": false` and is only shown after `DesktopRuntime` is managed. The frontend must call the pull-style `wait_until_ready` command before its initial `query_state`, `list_drafts`, `semantic_summary`, `get_parameter_metadata`, `list_http_grants`, or event subscription setup. `wait_until_ready` is idempotent and waits for managed runtime state, avoiding any event-listener race.
+当時はmain windowを`"visible": false`にし、`DesktopRuntime`のmanage後にだけ表示していた。frontendは初期`query_state`、`list_drafts`、`semantic_summary`、`get_parameter_metadata`、`list_http_grants`、イベント subscriptionより前にpull式の`wait_until_ready`を呼ぶ。このCommandはidempotentでランタイム 状態がmanageされるまで待ち、イベント listenerのraceを避ける。
 
-Blocking native dialogs remain permitted in Tauri command handlers that run on command worker threads, such as import and relink dialogs. They must not be introduced into `.setup()` or other synchronous main-thread startup paths.
+importやrelink dialogなど、Command ワーカー スレッドで実行されるTauri Command handler内のblocking ネイティブ dialogは許可する。`.setup()`や同期main-thread startup パスには追加しない。
 
-## Consequences
+## 後続決定
 
-Positive:
+ADR-0089は、projectless homeをすぐ表示し、プロジェクト選択のキャンセルや読み込み失敗後もhomeを使えるようにするため、「プロジェクト ランタイムがreadyになるまでmain windowを隠す」という表示要件を更新した。startup処理をmain スレッド外へ置く規則、main スレッドからblocking dialogを呼ばない規則は引き続き有効である。
 
-- Native startup dialogs are no longer invoked from the Tauri main thread.
-- The event loop starts before the project picker is shown, so the native panel can be driven by the main run loop.
-- The first visible UI frame happens after resident runtime state is ready.
-- The frontend has a bounded, race-safe readiness handshake instead of relying on event timing.
-- `--project <path>` remains a no-dialog path through the same startup worker.
+## 理由
 
-Negative:
+Tauri イベント loopをblocking dialogより先に開始し、frontend初期処理をランタイム readinessと同期させる。
 
-- Startup failures now occur after `.setup()` has returned, so they must be logged and followed by app exit from the worker.
-- Frontend startup depends on one more native command.
-- Native GUI deadlock prevention cannot be fully covered by automated tests in headless CI; source-contract tests and manual macOS verification are still required.
+## 影響
 
-## Alternatives Considered
+- ネイティブ startup dialogをTauri main スレッドから呼び出さない。
+- プロジェクト pickerがネイティブ run loopから駆動される。
+- `--project <path>`は同じstartup ワーカーを通るdialogなしの起動を維持する。
+- `.setup()`がreturnした後に起動失敗が起きるため、ワーカーが記録してapplicationを終了させる。
+- frontend startupにreadiness Commandが一つ増える。
+- ヘッドレスCIだけではネイティブGUIのデッドロックを完全に検査できないため、起動元の契約テストとmacOS実機での確認を行う。
 
-- **Use Tauri async dialog APIs in `.setup()`**:
-  This still leaves the broader runtime construction in `.setup()` and complicates preserving the existing synchronous startup semantics. It also does not address frontend commands racing managed state.
+## 検討した代替案
 
-- **Emit a native ready event only**:
-  A pure event signal can be missed if the frontend listener is installed after the event is emitted. The chosen command-based readiness gate is pull-style and repeatable.
-
-- **Show the webview immediately with loading UI**:
-  This permits runtime-dependent invokes to race unless every call site is independently guarded. Keeping the window hidden until native readiness and adding a mount-level gate keeps the bootstrap boundary centralized.
+- **`.setup()`内でTauri async dialog APIを使う:** ランタイム構築が`.setup()`内に残り、既存の同期startup意味論の維持が複雑になる。frontend Commandとmanaged 状態のraceも解決しない。
+- **ready イベントだけを送る:** listener登録前にイベントが発行されるとfrontendが取りこぼす。pull式Commandなら繰り返し呼べる。
+- **loading UI付きでWebViewをすぐ表示する:** ランタイム依存invokeを各call siteで個別にguardしないとraceする。readiness gateをmount時に一元化する。

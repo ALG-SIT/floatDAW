@@ -1,31 +1,25 @@
-# ADR-0015: Foreign Plug-in Sandbox Process Model
+# ADR-0015: 外部プラグインのsandbox processモデル
 
-- Status: Accepted
-- Date: 2026-06-19
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 日付: 2026-06-19
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-ADR-0014 states that Float DAW cannot guarantee arbitrary third-party CLAP or
-VST3 real-time behavior when foreign C++ runs in the host audio callback. Phase
-4 therefore needs a process boundary before SDK-backed VST3 becomes a supported
-runtime tenant.
+ADR-0014で定めたとおり、第三者CLAPまたはVST3のC++コードがhostのaudio コールバックで動く場合、そのRT動作をFloat DAWは保証できない。SDKを使うVST3をPhase 4の対応ランタイムにする前に、process境界を設ける必要がある。
 
-## Decision
+## 決定
 
-Use one sandbox process per foreign plug-in instance as the default Phase 4
-model. The host owns a Service-side supervisor that spawns, polls, and tears
-down `float-plugin-host`. Host RT code never waits for process state.
+Phase 4では、外部プラグインの各インスタンスにsandbox processを一つ割り当てる方式を既定とする。host側のService supervisorが`float-plugin-host`を起動し、状態を確認して終了させる。hostのRT codeはprocess状態を待たない。
 
-The first implementation adds `float-plugin-sandbox` and a minimal
-`float-plugin-host` child binary. The live graph tenant currently wired for
-tests is `vst3:dev.floatdaw.sandbox-gain`; it proves graph integration and
-deadline/bypass semantics, but it is not yet a Steinberg SDK-backed processor.
+最初の実装では`float-plugin-sandbox`と最小の`float-plugin-host` child binaryを追加する。テストでグラフへ接続するtenantは`vst3:dev.floatdaw.sandbox-gain`であり、グラフ統合とdeadline/bypass動作を確認する。このtenantはSteinberg SDKを使うプロセッサーではない。
 
-## Consequences
+## 理由
 
-- Crashes and hangs are isolated to one plug-in instance.
-- Per-instance process overhead is accepted until real-device numbers justify a
-  shared-process model.
-- Third-party CLAP sandbox migration can reuse the same supervisor contract.
-- In-process foreign plug-in execution is rejected as a supported path.
+インスタンスごとにprocessを分けると、プラグインのcrashやhangを他のインスタンスから隔離できる。
+
+## 影響
+
+- 実機計測で共有processの利点が示されるまでは、インスタンスごとのprocess overheadを受け入れる。
+- 第三者CLAPのsandbox移行にも同じsupervisor契約を使える。
+- 外部プラグインをhost内で直接実行する方式は、対応経路として採用しない。

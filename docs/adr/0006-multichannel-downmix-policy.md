@@ -1,26 +1,27 @@
-# ADR-0006: Multichannel Proxy Downmix Policy
+# ADR-0006: マルチチャンネル素材のproxy変換
 
-- Status: Accepted
-- Date: 2026-06-12
+- 状態: 採用
+- 日付: 2026-06-12
 
-## Context
+## 背景
 
-The current engine output is stereo. Phase 0 duplicated mono proxies and used the first two
-channels of wider proxies, but this behavior was not a formal project contract.
+現行エンジンの出力はステレオである。Phase 0ではモノラルproxyを左右へ複製し、チャンネル数が2を超えるproxyでは先頭2チャンネルを使っていたが、プロジェクトの契約として定めていなかった。
 
-## Decision
+## 決定
 
-For Phase 2:
+Phase 2では次の変換を行う。
 
-- mono is duplicated to left and right;
-- stereo is passed through;
-- media with more than two channels uses channels 1 and 2 only;
-- no implicit surround coefficient matrix is applied.
+- モノラルは左右へ複製する。
+- ステレオはそのまま通す。
+- 2チャンネルを超える素材はチャンネル1と2だけを使う。
+- サラウンド係数行列を暗黙に適用しない。
 
-The policy is deterministic and preserves the existing golden audio path. A future explicit
-`DownmixMatrix` project field is required before introducing center/LFE/surround coefficients.
+規則は決定的であり、既存のgolden音声経路を維持する。センター、LFE、サラウンド係数を導入するには、プロジェクトに明示的な`DownmixMatrix`フィールドを追加する。
 
-## Consequences
+## 理由
 
-Existing projects remain bit-exact. Multichannel imports can omit meaningful channels, so the
-UI and Tool API must not claim standards-based surround downmixing.
+係数を暗黙に選ぶと、入力素材ごとに変換結果が変わり、既存の音声結果との互換性も保てない。
+
+## 影響
+
+既存プロジェクトの出力はbit-exactで維持される。マルチチャンネル素材では重要なチャンネルが欠落する場合があるため、UIとTool APIは規格準拠のサラウンドdownmixを行うと説明しない。

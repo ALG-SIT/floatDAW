@@ -1,6 +1,4 @@
-# タスク0041: Phase 5 refine モデル訓練(§9.3 退路の完全昇格)
-
-担当: **Codex**。設計書 §9.3(退路: リスク1 → 退路b「系統A合成データで audio-to-parameter モデルを訓練(LLM2Fx-Tools 型)」の完全昇格。今回は**系統B 実軌跡**を主に使う)/ §4(Draft Lineage と Refine)/ §2.4 境界規律。前提: 0035 統一データセット(`TrainingExample`、provenance=RealTrajectoryB、preference ラベル)、0036 訓練ハーネス(`training/`)、0039 の ml-worker param 推論 + propose 接続、refine journal(`float-persist`)、`refine_draft`(`float-tools`)。
+# タスク0041: refine モデル訓練(§9.3 退路の完全昇格)
 
 ## 0. スコープと境界(厳守)
 
@@ -32,7 +30,3 @@
 3. refine_draft がモデル候補を ProposeOnly + routing 整合 Core 検証込みで扱い、compare_preview delta を返す。
 4. モデル/worker 不在で従来 refine に degrade。RoutingViolation・注入境界・§2.4 境界維持。
 5. `cargo build/test/clippy/fmt --workspace` PASS。engine/persist journal 型/datafactory 非改変(`git status`)。allocation-gated 違反0維持。
-
-## 4. 報告書書式
-
-冒頭ステータス。受け入れマトリクス。追加/変更ファイル。§2.4/§4.3/§9.3 境界維持。未達(モデル品質・系統B データ量)。引き継ぎ。作業完了後コミットしないこと。報告書必須。**clippy/fmt を必ず通してから完了とすること。**

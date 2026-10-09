@@ -110,7 +110,7 @@
 - 既存の WebGL2 タイムライン描画・ピーク取得 (query_peaks) の仕組みは維持。
 - Rust側は cargo fmt / clippy / 既存テストを通すこと。フロントは tsc + vitest を通すこと。
 
-## 完了時の作業
+## 検証記録
 
 - `cargo check` / 関連crateのテスト / `npm run build` (apps/desktop) / vitest を実行し結果を記録。
 - 作業結果 (実装内容、設計判断、既知の制限、テスト結果) を **docs/reports/0043_ui_overhaul_report.md** にまとめて保存すること。

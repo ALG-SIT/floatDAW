@@ -1,33 +1,31 @@
-# ADR 0041: Core-owned time and meter projection contract
+# ADR-0041: 時間と拍子の投影はCoreの契約に従う
 
-Status: Accepted
-Date: 2026-09-07
+- 状態: 採用
+- 日付: 2026-09-07
 
-## Decision
+## 背景
 
-`float-core` remains the authority for persisted and command-side `BeatTick`/`SampleTime`, tempo,
-and meter behavior. Desktop state projects the complete anchored tempo and meter segments to the UI.
-TypeScript may perform pure display and pointer projection only from those anchors; it must not invent
-a second tempo/meter source or assume 4/4.
+Desktop UIはtempo、メーター、クリップ位置を表示・編集するが、`float-core`が保存形式とCommand処理における時間モデルの権威である。TypeScriptに別のtempo/meter計算規則を持たせたり、常に4/4と仮定したりすると、Core状態と表示が食い違う。
 
-The desktop projection follows these Core rules:
+## 決定
 
-- `TICKS_PER_QUARTER` is 960,000 and is covered by a cross-language boundary test.
-- Tempo segments use their Core-provided `start_beat` and `start_sample`; conversion is piecewise
-  constant and boundary-roundtrips to the sample/tick precision represented by JSON numbers.
-- Meter denominator defines beat ticks as `TPQ * 4 / denominator`; numerator defines a bar.
-- Every meter-change anchor starts a new bar, including when it interrupts a nominal prior bar.
-- Musical clip duration resolves its end from `start_beat + len`, never by converting `len` at zero.
-- Absolute clip-local display first converts the absolute clip start through the same tempo anchors.
+`float-core`が保存形式とCommandに使う`BeatTick`、`SampleTime`、テンポ、拍子の規則を管理する。Desktopの状態は、開始位置を持つテンポ・拍子区間をUIへ投影する。TypeScriptはその開始位置を使って表示とポインター位置を計算し、テンポや拍子の別の定義元を作らない。
 
-Core command validation and offline export never consume a UI-computed time as an authority without
-normal Command validation. `renderer.test.ts` contains 3/4, 6/8, tempo-boundary, and roundtrip
-fixtures; Core owns the corresponding model tests. New curves or non-integral meter divisions require
-updating both fixture sets in the same change.
+Desktop側はCoreの次の規則に従う。
 
-## Consequences
+- `TICKS_PER_QUARTER`は960,000であり、言語間境界 テストで固定する。
+- tempo 区間はCore提供の`start_beat`と`start_sample`を使う。変換は区分定数であり、境界の往復誤差はJSON numberが表すsample/tick精度まで許容する。
+- メーター denominatorからbeat tickを`TPQ * 4 / denominator`で求め、numeratorをbarの長さに使う。
+- メーター変更anchorは、直前のbar途中であっても新しいbarを開始する。
+- musical クリップ durationの終端は`start_beat + len`から求める。`len`を0位置から変換して終端を推定しない。
+- absolute clip-local表示では、同じtempo anchorを使ってabsolute クリップ startを先に変換する。
 
-Timeline and piano-roll grid code receives `meter_segments` in `DesktopStateView`. Ad-hoc constants
-such as four quarter notes per bar are invalid outside explicit 4/4 fallback display. If a future UI
-needs precision beyond the projection contract, add a bounded Core query rather than extending an
-independent formula.
+Core Command 検証とoffline exportは、通常のCommand 検証を通さずにUI計算時刻を権威として使わない。`renderer.test.ts`に3/4、6/8、tempo境界、往復変換fixtureを置き、対応するmodel テストをCoreが持つ。新しいtempo curveや整数で割り切れないメーター divisionを追加する場合は両fixture群を同じ変更で更新する。
+
+## 理由
+
+時間モデルの計算をCoreに集約すれば、UIは明示されたanchorから投影でき、別実装とのずれを避けられる。
+
+## 影響
+
+TimelineとPiano Roll gridは`DesktopStateView`から`meter_segments`を受け取る。明示的な4/4 代替処理表示以外で「barは四分音符4つ」とするad hoc定数を使わない。UIにこの投影契約を超える精度が必要になった場合は、独立した計算式を足さず、範囲を限定したCore 問い合わせを追加する。

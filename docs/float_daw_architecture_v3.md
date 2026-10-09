@@ -1,26 +1,28 @@
-# Float DAW 技術選定・アーキテクチャ設計書 v3
+# Float DAW 編集モデルとアーキテクチャ
 
 作成日: 2026-06-11
-対象: Float DAW(AI共同制作前提のDAW)の再設計
-前提資料: `float_daw_concept_brief.md` / v1レビュー(8.0) / v2レビュー(8.8)
-v2からの主な変更: Batch transaction化、Hybrid undo、source of truth明確化、media storage mode、plugin state blobのcontent-addressed化、BuiltIn/CLAP関係の整理(案A)、Tool API versioning、未実装Command公開制御、Prompt injection boundary、依存隔離(Adapter)3点、atomic saveのOS差分、各Phase受け入れ条件の厳密化
+対象: AIと人間の共同制作を前提としたFloat DAWの再設計
+設計範囲: 共通Command、保存、音声処理、外部連携
+主な設計項目: Batchの一括適用、Hybrid Undo、正本の明確化、メディア保存方式、プラグインstate blobのcontent-addressed化、BuiltInとCLAPの関係整理、Tool APIの版管理、未実装Commandの公開制御、Prompt Injection Boundary、3つの依存境界の分離、OSごとのatomic save、各Phaseの受け入れ条件
 
 ---
 
-## 0. 中心命題と不変条件
+この文書は設計時点の基本構想を記録する。現在の保存形式とAgent権限は[ADR-0107](adr/0107-single-file-project-container.md)、[ADR-0108](adr/0108-single-file-project-on-every-os.md)、[ADR-0109](adr/0109-shared-production-skills-api.md)を優先する。過去の`.floatproj`はフォルダ形式だったが、現在は単一ファイル形式である。また、当初の外部MCP接続に関する`ProposeOnly`の記述は接続方式ごとの旧設計であり、現在の権限は認証principalに付与されたgrantで決まる。各Phaseの記述は当時の計画を示し、現行実装の状態を示すものではない。
 
-> **Float DAW は「AIが操作できるDAW」ではなく、「人間とAIが同じ編集言語を使うDAW」である。**
+## 0. 編集モデルと設計境界
+
+> Float DAW は「AIが操作できるDAW」ではなく、「人間とAIが同じ編集言語を使うDAW」である。
 
 編集言語 = `Command`。UI操作もAI操作も同一の `Command` に正規化され、`CommandBus` を通る。
 
-**絶対規律:**
+絶対規律:
 
 1. UIは状態を直接変更しない。UI操作は必ず `Command` に変換する
 2. AI操作も同じ `Command` を発行する。AI専用の操作経路を作らない
 3. `CommandBus` を通らない状態変更は存在しない
-4. undo / redo / history / preview / explanation / permission は `Command` を基準にする
+4. undo／redo／履歴／preview／説明／権限は `Command` を基準にする
 
-**Source of truth(v3で明確化):**
+保存状態の役割:
 
 ```text
 - project.json                    = 現在状態の正(canonical current state)
@@ -33,27 +35,27 @@ v2からの主な変更: Batch transaction化、Hybrid undo、source of truth明
 
 ---
 
-## 1. 技術スタック(結論一覧)
+## 1. 技術構成
 
-| レイヤ | 採用 | 補足(v3で表現修正) |
+| レイヤ | 採用 | 責務と条件 |
 |---|---|---|
-| オーディオエンジン | **Rust** | RT安全性・メモリ安全 |
-| デスクトップシェル | **Tauri 2** | OS提供WebView(Win: WebView2 / mac: WKWebView)を使うため**配布サイズを抑えやすい**。**RAM使用量は実装依存のため断定せず、Phaseごとの計測項目として固定する** |
+| オーディオエンジン | Rust | RT安全性・メモリ安全 |
+| デスクトップシェル | Tauri 2 | OS提供WebView(Win: WebView2 / mac: WKWebView)を使うため配布サイズを抑えやすい。RAM使用量は実装依存のため断定せず、Phaseごとの計測項目として固定する |
 | UI | React + TypeScript | DOM側は文書的UI専用 |
-| タイムライン描画 | **Renderer abstraction: Baseline = WebGL2 / Optional = WebGPU(実行時feature detectionでのみ有効化)** | Phase 0–2でWebGPUを必須にしない。「Safari 26ならWKWebViewでも必ず同挙動」とは仮定しない |
-| オーディオI/O | cpal — ただし **`AudioBackendAdapter` の背後に隔離** | cpalのバージョン差分・backend差分をアプリ全体に漏らさない(§5.1) |
+| タイムライン描画 | Renderer abstraction: Baseline = WebGL2 / Optional = WebGPU(実行時feature detectionでのみ有効化) | Phase 0–2でWebGPUを必須にしない。「Safari 26ならWKWebViewでも必ず同挙動」とは仮定しない |
+| オーディオI/O | cpal — ただし `AudioBackendAdapter` の背後に隔離 | cpalのバージョン差分・backend差分をアプリ全体に漏らさない(§5.1) |
 | デコード | Symphonia(import時のproxy生成専用) | 再生経路にデコーダを置かない |
 | リサンプリング | rubato | proxy生成・SRC変換 |
 | FFT / 解析 | realfft / rustfft | |
 | タイムストレッチ | Signalsmith Stretch(FFI、`float-ffi` に隔離) | |
-| プラグイン | **PluginBackend抽象(backend_kind必須)+ BuiltIn(native)→ CLAP → VST3 → AU** | 内蔵エフェクトは**案A: 初期はBuiltIn nativeで直接ロード、Phase 3で同一DSPをCLAP wrapperとしても提供**(§9.1) |
+| プラグイン | PluginBackend抽象(backend_kind必須)+ BuiltIn(native)→ CLAP → VST3 → AU | 内蔵エフェクトは案A: 初期はBuiltIn nativeで直接ロード、Phase 3で同一DSPをCLAP wrapperとしても提供(§9.1) |
 | 状態管理 | イミュータブルスナップショット + transactionalなCommandBus | |
 | AI接続 | Tool API(単一実装)+ MCP stdio / Streamable HTTP / 内部パネル(Tauri IPC) | versioning・権限・injection境界を§6で規定 |
 | ML推論 | ONNX Runtime(ort)別プロセス | |
-| プロジェクト形式 | ディレクトリ型 + schema_version / migration / autosave / atomic save(OS差分込み) | §8 |
+| プロジェクト形式 | 単一ファイルのコンテナと編集用の作業コピー、schema_version、migration、autosave | [ADR-0107](adr/0107-single-file-project-container.md)、[ADR-0108](adr/0108-single-file-project-on-every-os.md) |
 | ビルド/配布 | cargo workspace + Tauri bundler / GitHub Actions | |
 
-**依存隔離の原則(v3追加)**: 外部依存のうち交換可能性が必要な3箇所——audio I/O(cpal)、plugin backend、renderer backend——は、それぞれAdapter trait 1枚の背後に閉じ込める。アプリコードはAdapterにのみ依存する。
+依存関係の分離: 外部依存のうち交換可能性が必要な3箇所——音声入出力(cpal)、プラグインbackend、描画backend——は、それぞれ1つのAdapter traitの背後に閉じ込める。アプリコードはAdapterだけに依存する。
 
 ---
 
@@ -77,10 +79,10 @@ Float DAW
 ├─ WebView Process: React/TS UI + Renderer(WebGL2 baseline)。状態を持たない
 ├─ ML Worker Process: ONNX推論。隔離・遅延起動
 ├─ Plugin Scanner Process: スキャン専用の短命隔離プロセス(Phase 3〜)
-└─ (将来) Plugin Sandbox Process(Phase 4+)
+└─ Plugin Sandbox Process: 外部音源とエフェクトの子ホスト
 ```
 
-RTスレッド規律(変更なし・維持): callback内でヒープ確保/ロック/ファイルI/O/syscallなし。Service↔RTはlock-free ring buffer。グラフはService構築・RT差し替えのみ。旧グラフ回収はService側。
+RTスレッドの制約: callback内ではヒープ確保、ロック、ファイルI/O、syscallを行わない。ServiceとRT間はlock-free ring bufferを使う。グラフの構築とRT側での差し替えはServiceが担い、旧グラフもService側で回収する。
 
 ---
 
@@ -132,7 +134,7 @@ struct MediaAsset {
 
 ### 3.2 Command
 
-v2の体系を維持(トランスポート / プロジェクト / トラック / クリップ / MIDI / エフェクト / オートメーション / Batch)。各Commandの実装義務:
+トランスポート、プロジェクト、トラック、クリップ、MIDI、エフェクト、オートメーション、Batchの体系を扱う。各Commandの実装義務:
 
 ```rust
 trait CommandImpl {
@@ -142,7 +144,7 @@ trait CommandImpl {
 }
 ```
 
-### 3.3 CommandCapability(v3追加: 未実装Commandの公開制御)
+### 3.3 CommandCapability: 未実装Commandの公開制御
 
 ```rust
 struct CommandCapability {
@@ -159,13 +161,13 @@ enum CommandAvailability {
 }
 ```
 
-- Tool APIは **`Available` / `ProposeOnly` のCommand schemaだけをLLMに公開**する(`Planned` はschemaから隠す)
-- 未公開Commandが発行された場合は構造化エラー(`CommandError::NotAvailable { kind, planned_phase }`)で返し、AIが代替手段に自己修正できるようにする
-- 公開schemaが変わったとき(機能実装・権限変更)、MCP接続には `notifications/tools/list_changed` を送出する。ただしこの通知への対応はクライアント実装によりばらつきがあるため、**ツールの増減で表現せず、`execute_commands`/`propose_commands` の2ツールは固定し、その入力schemaと `get_capabilities` の応答で表現する**(progressive enhancement)
+- Tool APIは `Available`／`ProposeOnly` のCommand schemaだけをLLMに公開し、`Planned`はschemaに含めない。
+- 未公開Commandが発行された場合は構造化エラー(`CommandError::NotAvailable { kind, planned_phase }`)を返し、AIが代替手段を選べるようにする。
+- 公開schemaが変わったとき（機能実装・権限変更）は、MCP接続へ`notifications/tools/list_changed`を送る。ただし、この通知への対応はクライアントによって異なる。ツールの増減で変更を表現せず、`execute_commands`と`propose_commands`の2ツールを固定し、入力schemaと`get_capabilities`の応答で変更を表現する。
 
-### 3.4 History / Undo(v3: Hybrid方式)
+### 3.4 History / Undo: Hybrid方式
 
-逆Commandだけのundoは plugin preset load / plugin内部状態変化 / automationカーブ置換 / media import / destructive delete / 大きなBatch で破綻する。undoは戦略選択式にする。
+逆Commandだけのundoは、プラグインpresetの読み込みや内部状態の変化、automationカーブの置換、メディアの読み込み、破壊的な削除、大きなBatchで破綻する。そのためundoでは戦略を選択できるようにする。
 
 ```rust
 struct HistoryEntry {
@@ -189,9 +191,9 @@ enum UndoStrategy {
 
 ---
 
-## 4. CommandBus: Transactional Batch(v3追加・最重要修正)
+## 4. CommandBus: 一括適用トランザクション
 
-AIが発行した複数Commandが途中まで適用される状態を構造的に禁止する。**Batchはall-or-nothing**。
+AIが発行した複数Commandが途中まで適用される状態を構造的に禁止する。Batchはall-or-nothing。
 
 ```rust
 fn apply_batch(batch: CommandBatch, ctx: ApplyContext) -> Result<CommitResult, CommandError> {
@@ -208,7 +210,7 @@ fn apply_batch(batch: CommandBatch, ctx: ApplyContext) -> Result<CommitResult, C
 }
 ```
 
-- どの段で失敗しても**状態は1ビットも変わらない**
+- どの段で失敗しても状態は1ビットも変わらない
 - `execute_commands` も `propose_commands` も同じパイプラインを通る(proposeは5でコミットせずドラフトとして保持)
 - dry-run結果はそのままA/Bプレビューのドラフトブランチとして再利用できる(検証と提案で同じ機構)
 - 権限チェックを「Command種」と「結果diff」の両方で行う点が重要: 例えば一見安全な `TrimClip` の連発が実質的な全削除になるケースを `max_batch_size` とdiff規模で抑止する
@@ -217,7 +219,7 @@ fn apply_batch(batch: CommandBatch, ctx: ApplyContext) -> Result<CommitResult, C
 
 ## 5. オーディオエンジン
 
-### 5.1 AudioBackendAdapter(v3追加)
+### 5.1 AudioBackendAdapter
 
 ```rust
 trait AudioBackendAdapter {
@@ -228,9 +230,9 @@ trait AudioBackendAdapter {
 ```
 
 - cpal依存はこのAdapter実装1ファイルに閉じる。cpalのバージョン差・backend差(CoreAudio/WASAPI/ASIO)をエンジン本体に漏らさない
-- **ASIOは「対応」と書かない**: feature有効ビルド + ドライバ存在時に動作する**オプション**として扱う(SDK・配布・テスト環境依存のため)
+- ASIOは「対応」と書かない: feature有効ビルド + ドライバ存在時に動作するオプションとして扱う(SDK・配布・テスト環境依存のため)
 
-**Audio backend受け入れ条件(v3追加):**
+Audio backendの受け入れ条件:
 
 ```text
 - CoreAudio出力が動く(mac)
@@ -240,7 +242,7 @@ trait AudioBackendAdapter {
   (silent failure・panicは不合格)
 ```
 
-### 5.2 RT並列化の段階導入(v2を維持)
+### 5.2 RT並列化の段階導入
 
 ```text
 Phase 0–1: 単一callbackスレッド + prebuilt graph。xrunゼロ最優先
@@ -252,9 +254,9 @@ PDCは `EffectInstance.latency_samples` をグラフコンパイル時に集計�
 
 ---
 
-## 6. AI操作レイヤ
+## 6. AI操作レイヤー
 
-### 6.1 Tool API(単一実装・versioned)
+### 6.1 Tool API（単一実装・版管理）
 
 ```text
 Tool API
@@ -263,7 +265,7 @@ Tool API
 ├─ MCP Server (Streamable HTTP): 127.0.0.1バインド
 └─ (optional) WebSocket bridge : 標準外。必要時のみ
 
-versioning(v3追加):
+版管理:
   - mcp_protocol_version     : 対応するMCP仕様版を明示保存・negotiation
   - tool_api_version         : Tool API自体のsemver
   - command_schema_version   : Command型のschema版
@@ -274,16 +276,16 @@ versioning(v3追加):
 
 外部MCPクライアントを壊さないための互換規律: Command schemaの変更はadditive優先。breaking changeは `command_schema_version` をインクリメントし、旧版schemaのCommandは1版分の読み替えレイヤで受ける。
 
-### 6.2 ツール一覧(v2から変更なし)
+### 6.2 ツール一覧
 
 Read: `get_project_overview` / `get_track_detail` / `get_mixer_state` / `get_selection` / `get_history`
 Analyze: `analyze_audio`(MLワーカー併用、数値要約 = AIの「耳」)
-Write: `propose_commands` / `execute_commands`(**両方とも§4のtransactionalパイプラインを通る。execute_commandsも必ずdry-run validationを経由する**)
+Write: `propose_commands` / `execute_commands`(両方とも§4のtransactionalパイプラインを通る。execute_commandsも必ずdry-run validationを経由する)
 Preview: `render_preview` / `compare_preview`
 Explain: `explain_last_change` / `explain_command_batch`
-Meta: `get_capabilities`(v3追加)
+Meta: `get_capabilities`
 
-### 6.3 接続セキュリティ(v3強化)
+### 6.3 接続セキュリティ
 
 ```text
 - Streamable HTTP: 127.0.0.1バインド(既定)
@@ -291,7 +293,7 @@ Meta: `get_capabilities`(v3追加)
   (プロジェクト単位トークンにしない。プロジェクトを跨いだ流用・残存を防ぐ)
 - Originチェック(ブラウザ経由CSRF対策)
 - 初回接続UIに表示する3点: 「接続元」「要求権限レベル」「対象プロジェクト」
-- 接続単位でread-only / propose-onlyを強制可能
+- 当時は接続単位でread-only／propose-onlyを強制する案だった。現在は認証principalへのgrantで権限を定める（[ADR-0109](adr/0109-shared-production-skills-api.md)）。
 - AI発行の全Commandに session_id を付与し、HistoryEntry(actor=AI{session})として記録
 ```
 
@@ -315,20 +317,22 @@ Renderer側  : タイムライン、波形、メーター、ピアノロール�
 
 ---
 
-## 8. Project Persistence
+## 8. プロジェクトの保存
 
 ### 8.1 形式
+
+以下はこの設計時点で想定したフォルダ形式の内部構成である。現在の`.floatproj`は[ADR-0107](adr/0107-single-file-project-container.md)と[ADR-0108](adr/0108-single-file-project-on-every-os.md)に基づく単一ファイル形式であり、このツリーを現行のファイル配置として扱わない。
 
 ```text
 MySong.floatproj/
 ├── project.json        # 現在状態の正。schema_version必須
-├── project.json.bak    # 直前1世代(v3追加)
+├── project.json.bak    # 直前1世代
 ├── history.jsonl       # 監査・履歴・説明・undo補助(行単位CRC)
 ├── media/
 │   ├── original/       # CopiedOriginalの実体
 │   └── proxy/          # ← cacheではなくproject asset(§10)
 ├── blobs/
-│   └── plugin_state/   # content-addressed(BLAKE3 hash名)plugin state実体(v3追加)
+│   └── plugin_state/   # content-addressed(BLAKE3 hash名)のplugin state実体
 ├── cache/
 │   ├── peaks/          # いつ消えてもよい(再生成可能の不変条件はcache/にのみ適用)
 │   └── freeze/
@@ -336,7 +340,7 @@ MySong.floatproj/
 └── recovery/
 ```
 
-### 8.2 Atomic save(v3: OS差分を明示)
+### 8.2 原子的な保存
 
 ```text
 共通手順:
@@ -361,7 +365,7 @@ OS差分(float-persistにOS別実装を閉じ込める):
 
 設計姿勢: rename原子性「だけ」に頼らない。多層(tmp+rename / .bak / autosave世代 / recovery)で、どの1層が裏切られてもユーザーのプロジェクトは失われない構造にする。
 
-### 8.3 Plugin state blob管理(v3追加)
+### 8.3 Plugin state blobの管理
 
 ```text
 Plugin state policy:
@@ -373,17 +377,17 @@ Plugin state policy:
   → 同一stateの重複保存なし、履歴肥大化を抑止、GCは参照カウントで安全に
 ```
 
-### 8.4 その他(v2から維持)
+### 8.4 その他
 
 migration(schema_version純関数チェーン+事前バックアップ)/ recovery(ロック+クリーン終了マーカー→autosave+history末尾から復旧提案)/ history.jsonl行単位CRC・破損行以降切り捨て / media hash(BLAKE3)/ missing file resolver。
 
 ---
 
-## 9. Plugin Model
+## 9. Pluginモデル
 
-### 9.1 BuiltInとCLAPの関係整理(v3: 案Aを採用)
+### 9.1 BuiltInとCLAPの関係
 
-v2の「内蔵もCLAPで実装」はCLAP host完成(Phase 3)まで内蔵エフェクトが使えないことを意味し、Phase 1–2の音声編集・AI体験検証を遅らせる。整理する:
+内蔵エフェクトをCLAPだけで実装すると、CLAP hostが完成するPhase 3まで利用できず、Phase 1–2の音声編集・AI体験の検証が遅れる。そのため、実装を段階化する:
 
 ```text
 Phase 0–2: BuiltIn backend
@@ -408,7 +412,7 @@ trait PluginBackend {
 }
 ```
 
-### 9.3 CLAP minimal host の対応範囲(v3: Phase 3受け入れ条件として明文化)
+### 9.3 CLAP minimal host の対応範囲
 
 ```text
 Phase 3で実装する(must):
@@ -424,19 +428,19 @@ Phase 3で実装する(must):
 
 ### 9.4 VST3 / AU
 
-- VST3 SDK 3.8以降のMIT化により**法的・配布上の障壁は下がった**。ただし**「VST」の名称・ロゴは商標であり使用ガイドラインに従う**(UIや宣伝文での表記に注意)。また、SDKのライセンスとホスト実装の難易度は別問題: scan / instantiate / state保存 / クラッシュ隔離 / GUI埋め込みは個別に設計・実装する
-- VST3はPhase 3で **scan / instantiate / state保存の実験**から入り、Phase 4で実用化
+- VST3 SDK 3.8以降のMIT化により法的・配布上の障壁は下がった。ただし「VST」の名称・ロゴは商標であり使用ガイドラインに従う(UIや宣伝文での表記に注意)。また、SDKのライセンスとホスト実装の難易度は別問題: scan / instantiate / state保存 / クラッシュ隔離 / GUI埋め込みは個別に設計・実装する
+- VST3はPhase 3で scan / instantiate / state保存の実験から入り、Phase 4で実用化
 - AUはPhase 4(macOSのみ)。`BackendKind::Au` は最初から型に存在する
 
-### 9.5 運用(v2から維持)
+### 9.5 運用
 
 scan cache(descriptor + mtime/hash、差分スキャン)/ スキャナ隔離プロセス / missing plugin プレースホルダ(state_ref保持・バイパス)/ instantiate失敗の構造化エラー / クラッシュ時の自動ブラックリスト提案 / Phase 4でsandboxプロセス。
 
 ---
 
-## 10. Media Import Model
+## 10. メディアの読み込み
 
-### 10.1 storage mode(v3追加)
+### 10.1 保存方式
 
 ```rust
 enum MediaStorageMode {
@@ -446,7 +450,7 @@ enum MediaStorageMode {
 }
 ```
 
-### 10.2 asset / cache の境界(v3: 明確化)
+### 10.2 assetとcacheの境界
 
 ```text
 - cache/(peaks, freeze)          : いつ消えてもよい。media/から完全再生成可能が不変条件
@@ -458,13 +462,13 @@ enum MediaStorageMode {
   missing file resolverで(1)再リンク (2)proxy継続 (3)無音プレースホルダ を提示
 ```
 
-import時パイプライン(v2から維持): original保存or参照+hash → PCM f32 WAVプロキシ生成(rubato SRC)→ peak pyramid生成 → project.jsonに記録。再生・編集はproxyのみ(mmap+先読み、再生経路にデコードなし)。
+読み込み時は、originalを保存または参照してhashを記録し、rubato SRCでPCM f32 WAVプロキシとpeak pyramidを生成してproject.jsonに記録する。再生・編集にはproxyだけを使い、mmapと先読みを使う。再生経路ではデコードしない。
 
 ---
 
-## 11. AI Permission Model
+## 11. AIの権限モデル
 
-### 11.1 CommandPolicy(v2から維持)
+### 11.1 CommandPolicy
 
 ```rust
 struct CommandPolicy {
@@ -476,15 +480,15 @@ struct CommandPolicy {
 // PermissionLevel: ReadOnly / ProposeOnly / ExecuteSafe / ExecuteDestructiveRequiresConfirm
 ```
 
-既定: 内部パネル = ExecuteSafe、外部MCP接続 = ProposeOnly。destructive分類は v2 §14 を踏襲。
+権限は認証principalに付与されたgrantで決める。内部Partner、外部MCP、headlessは共通APIを使い、外部Agentにも`ExecuteSafe`を付与できる。破壊的変更には、対象revisionと内容に結び付いた一回限りの明示承認を要する。[ADR-0109](adr/0109-shared-production-skills-api.md)に従う。
 
 ### 11.2 権限の実施点
 
-権限はLLM側プロンプトでなく、**Core側の `check_permission`(§4の第4段)で強制**する。プロンプトは「行儀」を整えるだけで、安全性の根拠にしない。
+権限はLLM側プロンプトでなく、Core側の `check_permission`(§4の第4段)で強制する。プロンプトは「行儀」を整えるだけで、安全性の根拠にしない。
 
-### 11.3 Prompt Injection Boundary(v3追加)
+### 11.3 Prompt Injection Boundary
 
-プロジェクト内容(トラック名、クリップ名、プラグイン名、読み込んだ歌詞・テキスト、ファイル名、プロジェクト名)はすべて**untrusted data**である。これらがLLMのコンテキストに入る以上、注入は起こる前提で設計する。
+プロジェクト内容(トラック名、クリップ名、プラグイン名、読み込んだ歌詞・テキスト、ファイル名、プロジェクト名)はすべてuntrusted dataである。これらがLLMのコンテキストに入る以上、注入は起こる前提で設計する。
 
 ```text
 Prompt-injection boundary:
@@ -501,15 +505,15 @@ Prompt-injection boundary:
 
 ---
 
-## 12. Automation Model
+## 12. Automationモデル
 
-v2の設計を維持: データモデルとCommand(`AddAutomationPoint` / `SetAutomationCurve` / `ClearAutomation`)はPhase 0のcoreに置き、RT評価とレーンUIはPhase 3で実装。
+データモデルとCommand（`AddAutomationPoint`／`SetAutomationCurve`／`ClearAutomation`）はPhase 0のcoreに置き、RT評価とレーンUIはPhase 3で実装する。
 
-v3での接続: Phase 0–2の間、Automation系Commandの `CommandAvailability` は `Planned { phase: 3 }` であり、**Tool APIのschemaに現れない**(§3.3)。AIが発行した場合は `NotAvailable` エラーで代替(静的 `SetTrackParam` 等)へ誘導する。laneと手動操作の優先関係(lane支配、手動はポイント追加 or lane無効化)も維持。
+v3での接続: Phase 0–2の間、Automation系Commandの `CommandAvailability` は `Planned { phase: 3 }` であり、Tool APIのschemaに現れない(§3.3)。AIが発行した場合は `NotAvailable` エラーで代替(静的 `SetTrackParam` 等)へ誘導する。laneと手動操作の優先関係(lane支配、手動はポイント追加 or lane無効化)も維持。
 
 ---
 
-## 13. 開発フェーズと受け入れ条件(v3: 厳密化)
+## 13. 開発フェーズと受け入れ条件
 
 ### Phase 0: AI操作可能な音声タイムライン
 
@@ -546,7 +550,7 @@ v3での接続: Phase 0–2の間、Automation系Commandの `CommandAvailability
 ```text
 受け入れ条件:
 - prompt injection boundaryが実装されている(トラック名にツール風指示を入れる注入テストを通す)
-- 外部MCP接続の既定がProposeOnlyである
+- 外部MCPの認証principalに付与された権限を検査し、権限外の編集を拒否する（ADR-0109）
 - 起動セッション+接続単位のauth tokenが必須である
 - destructive commandはCore側がUI確認を強制する(LLM出力では昇格しない)
 - AIの全Commandにsession_idが付与され履歴に残る
@@ -570,7 +574,7 @@ v3での接続: Phase 0–2の間、Automation系Commandの `CommandAvailability
 
 VST3実用化 / AU / MIDI・ピアノロール / ソース分離・ノイズ除去 / ローカルLLM / plugin sandboxプロセス / deadline-aware worker pool
 
-固定計測(全Phase末): コールドスタート / アイドルRAM / 64trプロジェクトCPU・RAM / callback最悪処理時間 / xrun率 / 保存→強制終了→復旧成功率。**TauriのRAMは「軽い」と仮定せず、この計測で管理する。**
+固定計測(全Phase末): コールドスタート / アイドルRAM / 64trプロジェクトCPU・RAM / callback最悪処理時間 / xrun率 / 保存→強制終了→復旧成功率。TauriのRAMは「軽い」と仮定せず、この計測で管理する。
 
 ---
 
@@ -594,22 +598,3 @@ float/
 ```
 
 ---
-
-## 15. 受け入れ条件対応表(v2レビュー§4への対応)
-
-| 修正指示 | 対応箇所 |
-|---|---|
-| 1. Tauri軽量性表現を弱める | §1(配布サイズ/RAM計測項目)/ §13計測 |
-| 2. MCP接続・権限・versioning強化 | §6.1 / §6.3 |
-| 3. Batchのtransactional化 | §4 |
-| 4. Hybrid undo | §3.4 |
-| 5. history.jsonlの位置づけ修正 | §0 Source of truth / §8.1 |
-| 6. media proxyのasset/cache境界 | §10.2 |
-| 7. plugin state blobのcontent-addressed化 | §3.1 / §8.3 |
-| 8. BuiltIn/CLAP関係整理(案A) | §9.1 |
-| 9. 未実装Commandの公開制御 | §3.3 / §12 |
-| 10. Prompt injection boundary | §11.3 |
-| (優先8) cpal/plugin/renderer依存隔離 | §1原則 / §5.1 / §7 / §9.2 |
-| (追加) atomic saveのOS差分 | §8.2 |
-| (追加) CLAP minimal範囲 / VST3商標注意 | §9.3 / §9.4 |
-| (追加) Phase別受け入れ条件 | §13 |

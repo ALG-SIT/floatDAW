@@ -1,22 +1,26 @@
-# ADR-0031: VST3 IBStream State Blobs
+# ADR-0031: VST3 IBStream 状態をblobとして保存する
 
-## Status
+- 状態: 採用
 
-Accepted
+## 背景
 
-## Context
+Phase 3のCLAP 状態は`blobs/plugin_state`以下のcontent-addressed blobとして保存する。VST3 状態は`IBStream`で受け渡す。
 
-Phase 3 CLAP state uses content-addressed blobs under `blobs/plugin_state`. VST3 state is exposed as `IBStream`.
+## 決定
 
-## Decision
+`IComponent::getState`が返す内容を、追加envelopeなしで既存の`float-persist::store_plugin_state` BLAKE3 blobへ保存する。復元時は検証済みblobのbyte列を読み込み、`IComponent::setState`へ渡す。controllerがある場合は同じstreamを巻き戻し、`IEditController::setComponentState`も呼ぶ。
 
-Map `IComponent::getState` output to the existing `float-persist::store_plugin_state` BLAKE3 blob mechanism without an additional envelope. Restore by loading the verified blob bytes and passing them to `IComponent::setState`; when a controller exists, rewind the same stream and call `IEditController::setComponentState`.
+### 復元時にcontrollerが拒否する場合（2026-09-28）
 
-## Controller rejection during restore (2026-09-28)
+VST3ではcomponentとedit controllerを一つのobjectで実装できる。hostはまずcomponent上で`IEditController`を問い合わせし、combined objectを一度だけ初期化する。該当しない場合は別controller class IDを使う。検証したMac上のRaumはcombined形式であり、これを認識することでパラメーターとネイティブ エディターへアクセスでき、状態全体を復元できた。
 
-VST3 permits a combined component/edit-controller implementation. The host first queries `IEditController` on the component, initializes that combined object only once, and falls back to a separate controller class ID when needed. Raum on the tested Mac uses the combined form; recognizing it restored parameter and native-editor access and allowed complete state restore. If another plug-in restores the processor state but its separate controller rejects `IEditController::setComponentState`, the sandbox reports `ControllerStateRejected` separately. Graph compilation retains playable audio with an available health state and a `plugin_controller_state_restore_failed` warning. A processor `setState` failure still makes the plug-in unavailable. The warning means controller/UI state may differ from the restored processor until synchronization; the host does not claim a complete restore in that case.
+別controllerを持つプラグインがプロセッサー 状態を復元しても、`IEditController::setComponentState`を拒否する場合がある。その場合sandboxは`ControllerStateRejected`を別状態として報告する。グラフ compileは再生可能なaudioと利用可能health 状態を維持し、`plugin_controller_state_restore_failed` 警告を出す。プロセッサーの`setState`が失敗した場合はプラグインをunavailableにする。この警告はcontroller/UI 状態がプロセッサーと異なる可能性を示す。同期が取れるまでは完全な復元を主張しない。
 
-## Consequences
+## 理由
 
-- VST3 state blobs share the same content-addressed storage and undo/load semantics as CLAP state.
-- The bridge test verifies AGain gain state: set gain, capture state, store/load BLAKE3 blob, restore into a new instance, and reproduce identical output.
+CLAPと同じcontent-addressed保存方式を使うことで、プラグイン 状態 blobの保存、Undo、読み込みの規則を共通化する。controllerの拒否をプロセッサーの復元失敗と区別すれば、再生可能な状態を保ちながらUI同期の問題を表示できる。
+
+## 影響
+
+- VST3 状態 blobはCLAPと同じcontent-addressed storageとUndo/load意味論を使う。
+- ブリッジのテストでは、AGainのゲインを設定して状態を保存し、BLAKE3 blobを読み込んで新しいインスタンスへ復元する。復元後の出力が一致することを確認する。

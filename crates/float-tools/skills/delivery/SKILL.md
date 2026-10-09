@@ -1,16 +1,16 @@
 ---
 name: delivery
-description: Verify the complete project and prepare the requested saved project, render, or handoff with evidence and limitations.
+description: 保存したプロジェクトと全曲のレンダーを確認し、指定された形式と保存先へ渡す。
 ---
 
-# Delivery
+# 納品
 
-Follow the requested format and destination. Keep saved state, render, and verification evidence tied to the same revision.
+指定された形式と保存先に従う。保存状態、レンダー、検証の根拠を同じrevisionへ結びつける。
 
-1. Confirm revision, sample rate, tempo/meter, song end, media, instruments/plugins, routing, and output format.
-2. Render the intended full song including relevant reverb/delay tails. Check duration, finite samples, peaks, loudness, silence/clipping, channels, and fidelity.
-3. Listen through an available listening-capable path; inspect transitions and ending. If unavailable, report listening as unverified.
-4. Reopen/reload the saved project and confirm intended state. Link project and render revision in the handoff.
-5. Summarize deliverables, verification conditions, unresolved issues, and unavailable device/plugin or human checks.
+1. revision、サンプルレート、テンポと拍子、曲の終端、メディア、音源、ルーティング、出力形式を確認する。
+2. 必要なreverb/delayの余韻を含めて全曲をレンダーする。長さ、有限なサンプル、peak、ラウドネス、無音、clipping、channel、fidelityを確認する。
+3. 利用可能な聴取経路で曲を聴き、転換と終端を調べる。聴取できない場合は、報告の検証範囲にまとめる。
+4. 保存したプロジェクトを開き直し、意図した状態を確認する。納品時にプロジェクトとレンダーのrevisionを対応づける。
+5. 納品物、検証条件、残る問題、利用できない機器・音源・人による確認を報告する。
 
-Route quality issues through [evaluation](../evaluation/SKILL.md) to the appropriate upstream skill. Numeric checks do not prove musical quality; saving does not prove output on physical speakers. Return to the [production workflow](../production/SKILL.md) when scope or constraints change.
+品質の問題は[評価](../evaluation/SKILL.md)から対応する前段へ戻す。数値の確認だけで音楽的な品質を決めず、保存したことだけで実スピーカーの出力を確認したとしない。範囲と制約が変わった場合は[制作全体](../production/SKILL.md)へ戻る。

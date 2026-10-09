@@ -1,51 +1,47 @@
-# ADR-0032: Sandbox Plug-in Health Surfacing
+# ADR-0032: Sandbox プラグインのhealth状態を表示する
 
-- Status: Accepted
-- Date: 2026-06-19
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 日付: 2026-06-19
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-Phase 4 VST3 sandboxing can keep playback alive after a child process fails, but the health state was not visible to the desktop UI or Tool API. ADR-0017 only covered initial readiness and process exit, so a child that remains alive but stops making progress was not classified. ADR-0028 covered unavailable VST3 degradation, but did not define live crash surfacing or recovery policy.
+Phase 4のVST3 sandboxはchild processの失敗後も再生を続けられるが、health状態をdesktop UIやTool APIに表示していなかった。ADR-0017は初回readyとprocess終了を扱うだけで、processが生きたまま処理を停止した場合の分類を定めていない。ADR-0028はVST3が利用できない場合のdegradationを定めるが、稼働中のcrash表示や復旧方針は扱わない。
 
-The RT callback must remain alloc-free and lock-free. Heartbeat reads, process polling, UI propagation, and AI/API serialization must stay outside the RT path. A user-initiated plug-in removal or graph teardown must not be reported as a crash.
+RT コールバックはallocation-freeかつlock-freeのままとする。heartbeatの読取、process polling、UIへの伝播、AI/APIへのシリアライズはRT外で行う。ユーザーがプラグインを削除した場合やグラフをteardownした場合はcrashとして扱わない。
 
-## Decision
+## 決定
 
-Sandbox plug-in health is classified as:
+Sandbox プラグインのhealthを次のように分類する。
 
-- `Available`: child heartbeat is fresh and no recent Service-observed deadline bypass exists.
-- `BypassedUnhealthy`: RT has bypassed the child after output deadline misses; the child may recover.
-- `Crashed`: child process exited unexpectedly or stopped heartbeating before the deadline.
-- `Unavailable`: instantiate failed or required SDK/bundle/plug-in material is unavailable.
-- `IntentionallyClosed`: the engine deliberately closed the sandbox during graph teardown or explicit shutdown.
+- `Available`: child heartbeatが新しく、Serviceが最近の期限 bypassを観測していない。
+- `BypassedUnhealthy`: 出力 期限 miss後にRTがchildをbypassした状態。childは復帰する可能性がある。
+- `Crashed`: child processが予期せず終了したか、期限までheartbeatが進まなかった。
+- `Unavailable`: instantiateに失敗したか、必要なSDK、bundle、プラグイン資材がない。
+- `IntentionallyClosed`: グラフ teardownまたは明示的終了処理のためengineがsandboxを終了した。
 
-Sandbox audio children increment a shared-memory heartbeat every 100 ms. Service-side polling treats a heartbeat that has not advanced for 500 ms as `Crashed`. These values are intentionally conservative relative to the current 128-frame sandbox quantum and are not used by RT scheduling.
+Sandbox audio childは100 msごとにshared-memory heartbeatを増加させる。Service側pollingはheartbeatが500 ms進まない場合に`Crashed`とする。これらの値は現行の128-frame sandbox quantumに対して保守的に設定し、RT schedulingには使わない。
 
-Graph teardown marks sandbox instances `IntentionallyClosed` before terminating the child process. An unmarked child exit or heartbeat deadline miss is classified as `Crashed`.
+グラフ teardown時はchild終了前にインスタンスを`IntentionallyClosed`へ設定する。これが設定されていないchildの終了やheartbeat 期限超過は`Crashed`とする。
 
-Health is surfaced as typed data through `EngineSnapshot`, Tool API `get_project_overview`, `get_track_detail`, and `get_capabilities`, then through `DesktopStateView` and React state. Project-provided strings are not interpolated into health status values.
+healthは`EngineSnapshot`、Tool APIの`get_project_overview`、`get_track_detail`、`get_capabilities`を通じて型付きdataとして公開し、さらに`DesktopStateView`とReact 状態へ渡す。プロジェクト由来のstringをhealth 状態へ埋め込まない。
 
-`PreviewFidelity::Degraded` includes live health warnings when any current plug-in is `Crashed`, `Unavailable`, or `BypassedUnhealthy`.
+現在のプラグインのいずれかが`Crashed`、`Unavailable`、`BypassedUnhealthy`の場合、`PreviewFidelity::Degraded`に稼働中health 警告を含める。
 
-Recovery is manual. The desktop exposes a retry action for `Crashed` and `Unavailable` that republishes a freshly compiled graph for the current project. Automatic respawn is not used because a crashing plug-in could otherwise loop in the background.
+復旧は手動とする。desktopは`Crashed`と`Unavailable`にretry操作を表示し、現在のプロジェクト用に新しくcompileしたグラフを再公開する。crashを繰り返すプラグインがバックグラウンドで再起動し続けないよう、自動respawnは行わない。
 
-## Consequences
+## 理由
 
-Users can distinguish a crashed or missing sandbox plug-in from a silent mix disappearance.
+process終了、期限 miss、利用不能、意図的な終了を区別すれば、UIとAI利用側が再生状態と復旧方法を判断できる。監視と復旧処理をRT外に保てる。
 
-AI clients can state that a plug-in is currently unavailable and that preview fidelity is degraded using structured fields.
+## 影響
 
-The RT path still only reads atomic health and shared-memory ring state. Heartbeat evaluation, process polling, child termination, graph republish, and UI events remain non-RT.
+- 利用者はsandbox プラグインのcrash・欠落と、単なるmix上の無音を区別できる。
+- AI clientは構造化fieldを使い、プラグインが利用不能でプレビュー fidelityがdegradedであることを説明できる。
+- RTパスではアトミックな健全性フラグと共有メモリリングの状態だけを読む。heartbeatの評価、プロセスのポーリング、子プロセスの終了処理、グラフの再公開、UIイベントはRT外で行う。
+- 100 ms/500 msのheartbeat方針は合成試験に基づくため、target hardwareで実プラグインのhangを調べて再評価する。
+- VST3の正式なterminate順序はここでは扱わず、Task 0021に割り当てる。
 
-The 100 ms / 500 ms heartbeat policy is synthetic and should be revisited with real plug-in hangs on target hardware.
+## 検討した代替案
 
-Formal VST3 terminate sequencing remains out of scope and is still assigned to task 0021.
-
-## Alternatives Considered
-
-Automatic respawn after crash was rejected because repeated crashes could create a respawn loop and obscure the failure from the user.
-
-Polling from the React UI was rejected. Health travels through the existing desktop state/event path.
-
-Classifying all child exits as `Crashed` was rejected because graph teardown and user-driven removal would become false crash reports.
+crash後の自動respawnは、再起動loopを起こして利用者から失敗を隠すおそれがあるため採用しない。React UIからのpollingは行わず、既存desktop state/event経路でhealthを伝える。child終了をすべて`Crashed`にすると、グラフ teardownやユーザー操作による削除を誤報するため採用しない。

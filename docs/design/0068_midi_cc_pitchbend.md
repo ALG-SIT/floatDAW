@@ -1,7 +1,5 @@
 # 0068 設計 — MIDI CC / ピッチベンド編集・再生 (語彙拡張)
 
-作成: Claude (主任開発者, Fable 自身の設計)。対象 HEAD (0067/0069/0072 マージ後)。
-本書が正典。Codex は core+engine+synth+plugin を、Antigravity は UI を実装する。
 
 ## 1. 問題
 `MidiClipContent` (clip.rs) は `notes: Vec<Note>` のみで、ピッチベンド/CC/チャンネル
@@ -56,26 +54,26 @@ undo/diff/capability は Notes 系と同一クラス。値域外は既存の検�
   - CLAP/VST3/AU 向け `*_external(...)` (0064 の note_on_external と同じSHM/配送経路を拡張)。
 - clip 再生ループ (graph.rs の queue_midi_events / queue_external_midi_events 付近) で
   notes と同様に events を時刻順にディスパッチ。0064 のチェイス機構と整合させ、seek/開始/
-  ループ折返し時は**直近のCC/PB状態を再送**(ノートチェイスと同型の「コントローラチェイス」)。
+  ループ折返し時は直近のCC/PB状態を再送(ノートチェイスと同型の「コントローラチェイス」)。
 - RT 制約: alloc 0、既存 SPSC event queue に載せる。値は typed 範囲で clamp。
 
 ## 5. 内蔵シンセ float.synth の応答 (dsp/plugin)
-- **PitchBend**: 全発音中ボイスのピッチに ±2半音 (既定レンジ) を適用。ベンドレンジは
+- PitchBend: 全発音中ボイスのピッチに ±2半音 (既定レンジ) を適用。ベンドレンジは
   定数でよい (RPN 対応は将来)。
-- **CC**: 最低限 CC64(sustain) と CC1(modwheel→ビブラート or フィルタ) を実装。未対応 CC は
+- CC: 最低限 CC64(sustain) と CC1(modwheel→ビブラート or フィルタ) を実装。未対応 CC は
   無害に無視。ChannelPressure は任意 (無害無視可)。
-- 目的は「PB/CC が実際に音に効く」ことの検証点を最低1つ以上作ること (PB 必須)。
+- 目的は「PB/CCが実際の音を変える」ことの検証点を最低1つ以上作ること (PB 必須)。
 
 ## 6. schema / MCP
 - persist SCHEMA_VERSION +1 (events 無し→空の移行 + 回帰テスト)。
 - MCP COMMAND_SCHEMA_VERSION を現行 +1。新コマンド4種の schema を公開・回帰テスト追加。
 
-## 7. UI (0068b, Antigravity, 別タスク・core着地後)
+## 7. UI（0068b）
 - PianoRoll.tsx 下部に CC/PB レーン (0062 オートメーションレーンの描画機構を流用)。
   レーン種別選択 (PitchBend / CC番号)、点の追加/ドラッグ/削除、既存 command batch 経由。
 
 ## 8. 受け入れ条件 (中核が閉じないと partial=失敗)
-1. クリップに PitchBend/CC イベントを追加でき、**再生で内蔵シンセの音に PB が実際に効く**
+1. クリップに PitchBend/CC イベントを追加でき、再生で内蔵シンセの音に PBで音高が変わる
    (数値/レンダリングテストで音高変化を検証)。CC64/CC1 の効果も1つ以上テスト。
 2. seek/ループ折返しで直近 PB/CC 状態が再送される (コントローラチェイス) 数値テスト。
 3. 旧プロジェクト (events 無し) の後方互換ロード移行テストが緑。
@@ -87,7 +85,7 @@ undo/diff/capability は Notes 系と同一クラス。値域外は既存の検�
 - UI (0068b は別タスク)。0067 automation・0069 crossfade・0064 cycle のロジック変更。
 - RPN/NRPN、MPE、ベンドレンジ可変 (将来)。App.tsx 大規模分割。
 
-## 10. リスクと Fable 判断
+## 10. リスクと対策
 - external MIDI (VST3 SHM) の PB/CC 追加が最リスク → 0064 の note event ブロック配送を
   そのまま拡張し新規経路を作らない。契約テストで配送を固定。
 - 内蔵シンセの PB 適用がボイス管理と絡む → 「全ボイスにベンド適用」の最小実装に限定し

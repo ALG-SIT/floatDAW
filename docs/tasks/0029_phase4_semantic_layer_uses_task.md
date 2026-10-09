@@ -1,10 +1,8 @@
-# タスク0029: Phase 4 意味層の用途接続 — 埋め込みの product-facing 利用
-
-担当: **Codex**。前提: 0027(`crates/float-ml` の embedding worker + EP + cache、コミット `5093f9e`)。設計書 §2.3 / §2.4(境界規律)/ §3.3(選好からの意図推定)/ §9.1。
+# タスク0029: 埋め込みの product-facing 利用
 
 ## 0. スコープと境界(厳守)
 
-0027 で作った ml-worker 埋め込み基盤を**製品面へ接続**する。変更してよい crate: `crates/float-dsp`(AnalysisKind 追加)・`crates/float-core`(必要な型/Command)・`crates/float-tools`(Tool API・float-ml 統合)・`apps/desktop`(最小の UI 表示)。**`crates/float-ml` / `apps/ml-worker` は変更しない**(別エージェントが並行で触る)。float-engine の RT callback も触らない。
+0027 で作った ml-worker 埋め込み基盤を**製品面へ接続**する。変更してよい crate: `crates/float-dsp`(AnalysisKind 追加)・`crates/float-core`(必要な型/Command)・`crates/float-tools`(Tool API・float-ml 統合)・`apps/desktop`(最小の UI 表示)。**`crates/float-ml` / `apps/ml-worker` は変更しない**。float-engine の RT callback も触らない。
 
 **§2.4 境界規律(絶対)**: ユーザー/AI への「説明」に埋め込み座標を直接使わない。説明は常に実測層(解釈可能な軸)+ StructuredDiff。埋め込みは「候補・類似・方向の仮説」の内部データとしてのみ。軸に意味を主張しない(意味は方向と距離のみ)。
 
@@ -43,9 +41,3 @@
 6. `COMMAND_SCHEMA_VERSION` / `get_capabilities` が整合。
 7. `cargo build/test/clippy/fmt --workspace` PASS(必要なら `TMPDIR=/private/tmp`)。desktop は `cd apps/desktop && npm test && npx tsc -b && npm run build` PASS。
 8. float-ml/apps/ml-worker/float-engine RT 未変更(`git status` と allocation-gated 違反0)。
-
-## 5. 報告書書式
-
-冒頭ステータス。受け入れマトリクス。追加/変更ファイル。§2.4 境界維持の明示。未達・既知の限界(実 CLAP モデル未統合なら意味層の弁別能は限定的、の明記)。引き継ぎ。
-
-作業完了後コミットしないこと。報告書必須。web 調査可。

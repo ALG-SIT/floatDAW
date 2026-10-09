@@ -1,17 +1,17 @@
 ---
 name: arrangement
-description: Assign track roles and shape register, density, groove, and contrast across song sections.
+description: トラックの役割を割り当て、区間ごとの音域、密度、グルーヴ、対比を作る。
 ---
 
-# Arrangement
+# 編曲
 
-Use when deciding what each track contributes and how the ensemble develops. Start from the section map, musical anchors, and constraints. For each track record role (lead, bass foundation, pulse, harmonic support, texture, transition, or other), active sections, register, rhythmic density, and prominence.
+各トラックの役割と曲全体の展開を決めるときに使う。区間の構成、作曲の中心となる素材、制約から始める。各トラックの役割（主旋律、ベース、拍の基礎、和声の伴奏、質感、転換など）、活動する区間、音域、リズムの密度、目立ち方を記録する。
 
-1. Inspect tracks and MIDI/audio content. Build a section-by-track map before adding material.
-2. Find role conflicts and gaps. Compare pitch/register and simultaneous activity; MIDI ranges do not predict a patch's actual spectrum.
-3. Shape contrast through entrances/exits, octave, voicing, rhythm, density, articulation, and dynamics. Leave intentional space around the lead.
-4. Group edits by section and role. Record dependencies when a part relies on another track.
-5. Render target sections and neighboring transitions. Check isolated parts and the full ensemble.
-6. If roles and registers work but a part disappears, route to sound-selection or mixing; if the idea conflicts, route to composition.
+1. トラックとMIDI・音声を調べ、素材を加える前に区間ごとのトラック構成を作る。
+2. 役割の競合と不足を調べる。音高、音域、同時発音を比較し、MIDIの音域だけで音色のスペクトルを推定しない。
+3. 出入り、オクターブ、ボイシング、リズム、密度、奏法、強弱で対比を作り、主旋律の余白を残す。
+4. 区間と役割ごとに編集をまとめ、別のトラックへ依存する変更を記録する。
+5. 対象区間と隣の転換をレンダーし、個別のパートと全体を確認する。
+6. 役割と音域が適切でも音が聞こえない場合は、音色選びかミックスへ戻る。素材自体が競合する場合は作曲へ戻る。
 
-Report measured overlap as an observation and masking as a hypothesis until listening or a mute/solo comparison supports it. Evaluate audible spectrum as well as MIDI. A chorus may gain density and width; every track need not become louder or busier. For unclear musical material return to [composition](../composition/SKILL.md); for timbre see [sound selection](../sound-selection/SKILL.md), for balance see [mixing](../mixing/SKILL.md), and for evidence methods see [evaluation](../evaluation/SKILL.md).
+測定した重なりは事実として報告し、マスキングは聴取またはミュート・ソロの比較が支えるまで仮説とする。MIDIと実際の音声スペクトルを評価する。サビで密度と幅を増やす場合も、全トラックの音量や活動を増やす必要はない。素材は[作曲](../composition/SKILL.md)、音色は[音色選び](../sound-selection/SKILL.md)、バランスは[ミックス](../mixing/SKILL.md)、根拠の集め方は[評価](../evaluation/SKILL.md)を参照する。

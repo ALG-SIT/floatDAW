@@ -1,60 +1,43 @@
-# 0089: Project hub, preferences and practical AU/VST3 hosting
+# 0089: プロジェクトホーム、設定画面、AU/VST3ホスティング
 
-## Delivery order
+## 実装領域
 
-1. Projectless startup state and Web home; settings without a project.
-2. Factory samples/templates and self-contained user templates; recent projects.
-3. General VST3 resolution, AU parameters/state, foreign instruments and catalog.
-4. Multiple outputs, sidechains, routing persistence and latency compensation.
-5. Isolated native plugin windows and built-in editors; bidirectional state.
-6. Integration, real-device/plugin matrix, performance regression fixes and CI.
+1. プロジェクトを開く前のホーム画面と設定。
+2. 内蔵サンプル、ユーザーテンプレート、最近使ったプロジェクト。
+3. VST3の解決、AUのパラメーターと状態、外部楽器の一覧。
+4. 複数出力、サイドチェーン、経路設定の保存、遅延補正。
+5. 独立したネイティブプラグインウィンドウと内蔵エディター、双方向の状態連携。
+6. 統合、実機とプラグインの組み合わせ検証、性能回帰、CI。
 
-Each slice has its own branch/worktree, logical commits and verification record.
-Orchestrator integrates shared contracts. Gemini 3.8 Flash owns UI implementation,
-Claude Opus plugin internals, GPT-5.6 Luna startup/contracts and regression tests.
-Muse Spark 1.3 joins independent review after its unavailable billing is restored;
-the other three models cover it meanwhile. See ADR-0089 for boundaries.
+領域間で共有する境界は、対応するADRを参照する。個別に検証できる領域ごとに、実装要件と受け入れ条件をまとめる。
 
-## Acceptance gates (record measured results, not predictions)
+## 受け入れ条件
 
-- `cargo fmt --all -- --check` -> exit 0.
-- `cargo clippy --workspace --all-targets -- -D warnings` -> exit 0.
-- `cargo test --workspace` with training dependencies installed -> 0 failures.
-- `cd apps/desktop && npm run build && npm test` -> exit 0.
-- `cargo +nightly miri test -p float-engine --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact` -> exit 0 after RT transport changes.
-- No-project native launch -> visible home, no New/Open message dialog, settings
-  usable before project creation; cancel/invalid path leaves the home usable.
-- Explicit-project/headless launch -> existing readiness, lock and shutdown tests pass.
-- Template creation -> new valid destination, original unchanged, required media
-  and states present, no session/automation secrets copied; conflicting destination
-  rejected without modifying it. Factory samples render non-silent finite audio.
-- Plugin insert/route/parameter/Undo -> expected state/revision through CommandBus;
-  rejected batch -> unchanged state; old-schema load/save -> preserved audio routing.
-- Native AUv2/VST3 effect/instrument -> scan, instantiate, signal/MIDI, parameters,
-  state roundtrip and actual editor lifecycle results recorded by product/version.
-- Multi-output routing and sidechain -> expected isolated output/trigger signals,
-  compensated timing, no unintended duplicate mix or feedback cycle.
-- `scripts/agent_accept.sh`, `scripts/plugin_degrade_matrix.sh`, golden render and
-  native E2E -> exit 0; fixtures/degrade are not counted as commercial-plugin tests.
-- `floatui snapshot` -> backend/frontend state agrees; `errors == []`; screenshots
-  at normal and small window sizes; focus and reduced-motion checks recorded.
-- Standard release runs at 48 kHz/256 frames, 1/8/32 tracks, windows closed/open:
-  3 repetitions, 10 minutes standard load and 30 minutes stability. Record parent
-  and child CPU/RSS, callback median/p99/worst, xrun, capture peak/RMS/non-finite/drop.
-  Standard scenario requires xrun/drop/non-finite zero and callback p99 below its
-  block deadline. Stress saturation is reported separately. Existing signal/golden
-  tolerances remain unchanged. Supported rate/buffer and actual device variants are
-  recorded separately, including absent physical loopback/MIDI hardware.
-- Every pushed PR -> Actions inspected; failures repaired before completion.
-
-## Progress
-
-- 2026-09-13: baseline d068ae4, clean main; initial read-only investigations complete.
-  Implementation started on isolated startup-runtime, startup-hub and plugin-runtime
-  worktrees. No completed feature or live-plugin validation is claimed yet.
-
-- 2026-09-13 停止時点: ユーザー指示により実装を中断。起動画面・設定・AU/VST3基盤は統合済み、マルチバス実グラフと最終実機/性能/CIは未完。[再開用引き継ぎ](../reports/0089-handoff-2026-09-13.md)を最新の状態とする。
-
-- 2026-09-14: マルチバス実グラフ（ステージ実行、ポート route、route PDC、device buffer 配線）を `codex/multibus-engine-0089` に実装。workspace fmt/clippy/test（554 passed）、ゴールデン、Miri 成功。実機・UI・性能・PR は未実施。[進捗](../reports/0089-multibus-engine-progress.md)
-
-- 2026-09-28: インストール済みAUv2/VST3の各エフェクト・楽器を保存再読込、実音声キャプチャ、UI、負荷測定で確認。単一オブジェクトのVST3編集コントローラ、製品バンドルへのホスト同梱、外部楽器の試聴、callback xrun計測を修正。Raumの特定パラメータ変更時のクラッシュ、内蔵音源のNullBackend xrun、長時間安定性など残課題は[実測レポート](../reports/2026-09-28-au-vst3-hosting-verification.md)を参照。
+- `cargo fmt --all -- --check` → 終了コード0。
+- `cargo clippy --workspace --all-targets -- -D warnings` → 終了コード0。
+- `cargo test --workspace`（training依存を導入済み）→ 失敗0件。
+- `cd apps/desktop && npm run build && npm test` → 終了コード0。
+- RT transport変更時は`cargo +nightly miri test -p float-engine --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact` → 終了コード0。
+- プロジェクトを指定しないネイティブ起動ではホーム画面を表示し、新規作成・開くための
+  メッセージダイアログを表示しない。プロジェクト作成前から設定画面を利用でき、キャンセルや
+  無効なパスの後もホーム画面を操作できる。
+- プロジェクト指定起動とheadless起動では、既存の準備完了・ロック・終了テストが通る。
+- テンプレート作成では有効な新規保存先を作り、元テンプレートを変更しない。必要なメディアと
+  stateを含め、session／automationの秘密情報を複製しない。保存先が競合する場合は変更せず拒否する。
+  Factory sampleは有限値を含む無音でない音声を出力する。
+- プラグインの挿入・経路設定・パラメーター変更・Undoは、CommandBusを通じて期待する状態とrevisionを
+ 反映する。拒否されたBatchは状態を変更せず、旧schemaの読み込みと保存後も音声経路を保つ。
+- ネイティブAUv2／VST3のエフェクトと音源について、製品名と版ごとに検出、生成、信号／MIDI、
+  パラメーター、状態の保存・復元、エディターのライフサイクルを記録する。
+- 複数出力とsidechainは、期待する分離出力・トリガー信号と補正後のタイミングを満たし、
+  意図しない二重ミックスやフィードバック経路を生じない。
+- `scripts/agent_accept.sh`、`scripts/plugin_degrade_matrix.sh`、ゴールデンレンダリング、ネイティブE2Eが
+  終了コード0となる。fixture／degradeの検証を市販プラグインのテスト結果として扱わない。
+- `floatui snapshot`でバックエンドとフロントエンドの状態が一致し、`errors == []`となる。通常・小型ウィンドウの
+  スクリーンショットを記録し、フォーカスとreduced-motionも確認する。
+- 標準負荷試験はリリースビルドを使い、48 kHz／256フレーム、1／8／32トラック、ウィンドウの開閉を
+  組み合わせて各3回実施する。標準負荷試験を10分、安定性試験を30分行い、親・子プロセスのCPU使用率／RSS、
+  コールバック処理時間の中央値／p99／最大値、xrun、音声キャプチャのpeak／RMS／非有限値／dropを記録する。
+  標準条件ではxrun、drop、非有限値が0で、コールバック処理時間のp99がブロックの締切時間を下回ること。
+  負荷飽和時の結果は分けて記録する。既存の信号・golden許容差は変更しない。
+  対応するサンプルレート／バッファーサイズと実機の種類を記録し、物理ループバックやMIDI機器がない場合も明記する。

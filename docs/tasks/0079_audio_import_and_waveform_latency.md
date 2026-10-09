@@ -1,4 +1,4 @@
-# 0079 Audio import and waveform latency
+# 0079 音声の読み込みと波形表示の遅延
 
 ## 目的
 
@@ -42,4 +42,3 @@
 
 - コード・テスト・計測結果
 - `docs/reports/0079_audio_import_and_waveform_latency_report.md`
-

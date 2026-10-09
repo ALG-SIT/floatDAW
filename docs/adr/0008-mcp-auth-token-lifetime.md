@@ -1,31 +1,30 @@
-# ADR-0008: MCP Authentication Token Lifetime
+# ADR-0008: MCP認証トークンの有効期間
 
-- Status: Accepted
-- Date: 2026-06-12
+- 状態: 採用
+- 日付: 2026-06-12
 
-## Context
+## 背景
 
-Streamable HTTP needs a launch-scoped revocation boundary and a separate credential for every
-approved connection. Session IDs identify MCP conversations and must not act as authorization.
+Streamable HTTPには、起動単位で失効する境界と、承認済み接続ごとの認証情報が必要である。MCP session IDは会話を識別するものであり、認可情報として使わない。
 
-## Decision
+## 決定
 
-- Generate a random launch secret in Core memory at startup.
-- After Core-owned connection approval, issue a random connection token namespaced by that
-  launch secret.
-- Record every issued token in a Core-owned in-memory registry. Merely matching the launch
-  secret's token format is not authorization.
-- Carry it only in `Authorization: Bearer ...`.
-- Do not persist HTTP tokens to the project, webview storage, logs, or command history.
-- Revoke the connection token on disconnect or explicit user action.
-- Process exit invalidates the launch secret and every connection token.
-- MCP session IDs remain transport identifiers and grant no permission.
-- HTTP binds only to `127.0.0.1`; Host and configured Origin validation remain enabled.
+- 起動時にCoreのメモリ内でランダムなlaunch secretを生成する。
+- Coreが接続を承認した後、launch secretに名前空間を結び付けたランダムなconnection トークンを発行する。
+- 発行したトークンをCore所有のメモリ内registryへ記録する。launch secretの形式に一致するだけでは認可しない。
+- トークンは`Authorization: Bearer ...`だけで送る。
+- HTTP トークンをプロジェクト、WebView storage、ログ、Command 履歴へ保存しない。
+- 切断またはユーザーの明示操作でconnection トークンを失効させる。
+- プロセス終了時にlaunch secretと全connection トークンを無効にする。
+- MCP session IDはトランスポート識別子として扱い、権限を与えない。
+- HTTPは`127.0.0.1`だけにbindし、Hostと設定済みOriginの検証を続ける。
 
-The legacy UDS launch token remains for compatibility until peer-credential hardening is
-complete.
+peer credentialによる検証を強化するまでは、既存のUDS launch トークンを互換性のために残す。
 
-## Consequences
+## 理由
 
-Copied tokens cannot survive restart. Clients must reconnect and receive a newly approved
-token. The in-memory registry permits per-token revocation before process exit.
+接続ごとのregistryをCoreが保持すれば、プロセス終了前でもトークン単位で失効できる。トークンを永続化しないことで、再起動後の認証情報の再利用を防ぐ。
+
+## 影響
+
+クライアントは再起動後に再接続し、新たに承認されたトークンを受け取る。launch secretのトークン形式だけを知るクライアントには権限を与えない。

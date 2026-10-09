@@ -1,6 +1,5 @@
 # 0067 トラック gain/pan オートメーション + カーブ形状 (core/engine/persist/schema/MCP)
 
-担当: Codex (gpt-5.x-sol, high) / 設計責任: Fable
 設計書: `docs/design/0067_gain_pan_automation_curve.md` (本タスクの正典。忠実に実装せよ)
 
 ## 目的
@@ -8,7 +7,7 @@
 拡張し、点ごとのカーブ形状 (Linear/Hold/Bezier) をデータモデルとエンジンに実装する。
 「人間とAIが同じ編集言語を共有する」理念の中核となる語彙拡張。
 
-## 背景 (Fable 確認済みの現状)
+## 背景 (現状)
 - `AutomationTarget` (crates/float-core/src/project.rs:761) はプラグイン専用構造。
 - `AutomationPoint` は `at/value` のみ。`SetAutomationCurve` は `point_count` の
   Phase 0 プレースホルダ (command.rs:806)。
@@ -56,8 +55,6 @@
 - 追加した数値テスト (カーブ補間・トラック automation 再生・移行) の結果を明示。
 
 ## 運用ルール
-- 既存の未コミット変更を壊さない。無関係な変更をしない。
-- 勝手に commit/push/reset/clean しない (コミットは Fable が実施)。
 - 終了時に `docs/reports/0067_gain_pan_automation_curve_report.md` を作成
-  (使用モデル/実施内容/設計判断/変更ファイル/実行コマンド/テスト結果/残課題/
+  (実装内容/設計判断/変更ファイル/検証コマンド/テスト結果/残課題/
   git status --short 要約/git diff --stat 要約)。

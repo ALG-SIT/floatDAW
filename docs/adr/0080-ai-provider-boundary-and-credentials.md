@@ -1,86 +1,41 @@
-# ADR 0080: AI provider boundary, proposal routing, and credentials
+# ADR-0080: AI provider、提案経路、認証情報の境界
 
-## Status
+- 状態: Task 0080の範囲で採用
 
-Accepted for task 0080.
+## 背景
 
-## Context
+当時のdesktopは、一部のkeywordから固定の`Batch`を作っていた。一方、AIが利用する編集経路として、Action Registry、プロジェクト スナップショット 問い合わせ、スキーマ検証済み`Batch`、process内共有draft、プレビュー、履歴、Undoが既にあった。同じTool APIはMCP stdio、常駐ブリッジ、認証済みloopback HTTP経由で外部Agentにも公開されている。
 
-The desktop currently turns a few keywords into a hard-coded `Batch`. The product
-already has the authoritative pieces an AI must use: the Action Registry, project
-snapshot queries, schema-validated `Batch` values, process-wide drafts, preview,
-trusted-UI adoption, history, and Undo. The same Tool API is also exposed to external
-agents over MCP stdio, the resident bridge, and authenticated loopback HTTP.
+model providerを追加しても別の編集経路を作らず、credentialをプロジェクト、settings JSON、履歴、prompt、log、WebViewの永続storageへ保存しない。
 
-Adding model providers must not create another editing path or place credentials in a
-project, settings JSON, history, prompts, logs, or the WebView's persistent storage.
+## 決定
 
-## Decision
+1. **Provider接続を非RT層へ置く。** HTTP clientは交換可能な`AiProvider`境界の内側にdesktopのnon-RT layerで実装する。OllamaとLM StudioはOpenAI互換アダプターを共有し、Geminiは`generateContent` API アダプターを使う。
+2. **Providerの出力を提案として検証する。** Providerは説明文とスキーマ制約付きproposal tool callを返せる。提案`Batch`はデシリアライズ後、`ActionSource::Ai`を付けて既存の同一プロセス内 `ToolApi`へ渡す。Provider response自体はコミットしない。プレビュー、計画の部分編集、採用、却下、古い base処理、Undoは既存の採用経路を使う。
+3. **回答前に要求種別と必要contextを選ぶ。** 型付きrouterはconversation、project-aware answer、editable proposal、clarificationのいずれかを選び、必要最小限のcontext sliceも選択する。利用者がkeyを設定し明示的に同意した場合はTypeSafe Jevを優先する。それ以外では選択されたanswer providerがJSON-only routing passを行う。通常会話とclarificationではプロジェクト contextや編集能力を読み込まない。routing結果の信頼度が低いか無効なら、編集能力なしのproject-aware answerへ縮退する。
+4. **Provider contextを必要な範囲に制限する。** contextには、routerが選んだ範囲に限り、engine生成プロジェクト summary、選択対象の詳細、timeline構造、プラグイン catalog、Action Registry、Batch スキーマを含められる。audio byteと任意のプロジェクト ファイルは含めない。Batch スキーマを渡すのはeditable proposalの場合だけとし、provider出力は既存のproposal境界を通す。
+5. **Provider別に通信先とcredentialを制御する。** local エンドポイントの既定値はOllama `127.0.0.1:11434`またはLM Studio `127.0.0.1:1234`とする。HTTPを許すのはloopback hostだけで、redirectは無効にする。GeminiはHTTPSを使う。Authorization headerは該当providerだけが作成し、redirect先や別provider種別へ転送しない。
+6. **Credentialをsecret storeに保持する。** productionではOS credential storeを使う。session-only値を明示的に選んだ場合はprocess メモリだけに保持する。settingsにはprovider種別、エンドポイント、model、consent flagを保存し、secretは保存しない。secret wrapperは`Debug`/`Display`で値を伏せ、UIに見せるエラーもsanitiseする。debug buildは、ignore対象の`apps/desktop/.env`から`FLOAT_GEMINI_API_KEY`と`FLOAT_JEV_API_KEY`を読む開発用代替処理を使えるが、release buildでは使わない。
+7. **会話履歴とプロジェクト 状態を分ける。** 会話履歴はapplication 状態として扱い、プロジェクト 状態には保存しない。requestはキャンセル可能でタイムアウト上限を持つ。provider不在、credential無効、レート limit、不正JSON、スキーマ違反ではAI requestだけを無効にし、通常のプロジェクト編集、audio、MCPを止めない。OpenAI互換providerは利用者向けのtext deltaを会話へstreamする。tool call名と引数はresponse全体を検証するまで非公開とする。
+8. **MCP接続情報の表示と権限を分ける。** External MCPは既存トランスポートと起動単位付与権限を使う。desktopはエンドポイント表示、トークン発行/revoke、client設定のコピーを提供できるが、別applicationの設定を書き換えない。配布desktop executableは`--mcp-stdio --project PATH`を開発用`float-daw` binaryと同じstdio launcherへ渡し、Claude Desktopへコピーする設定が実際に同梱されるexecutableを指すようにする。
 
-1. Provider HTTP clients live in the desktop's non-RT layer behind one replaceable
-   `AiProvider` boundary. Ollama and LM Studio share an OpenAI-compatible adapter;
-   Gemini uses its current `generateContent` API adapter.
-2. A provider may return explanatory text and a schema-constrained proposal tool call.
-   A proposed `Batch` is deserialized and submitted to the existing in-process
-   `ToolApi` with `ActionSource::Ai`. It is never committed by the provider response.
-   Preview, partial-plan editing, adoption, rejection, stale-base handling, and Undo
-   remain the existing trusted UI flow.
-3. Before answer generation, a typed router selects conversation, project-aware answer,
-   editable proposal, or clarification and independently selects the minimum context
-   slices required. TypeSafe Jev is preferred when the user configured a key and
-   explicitly consented; otherwise the selected answer provider performs a JSON-only
-   routing pass. General conversation and clarification cannot load project context or
-   editing capabilities. A low-confidence or invalid routing result degrades to a
-   project-aware answer with no editing capability.
-4. Provider context can contain the current engine-generated project summary,
-   selected-target detail, timeline structure, plug-in catalog, Action Registry, and
-   Batch schema, but only the slices chosen by the router. Audio bytes and arbitrary
-   project files are excluded. The Batch schema is exposed only for an editable
-   proposal, and provider output still crosses the existing proposal boundary.
-5. Local endpoints default to Ollama `127.0.0.1:11434` or LM Studio
-   `127.0.0.1:1234`. Plain HTTP is accepted only for loopback hosts. Redirects are
-   disabled. Gemini uses HTTPS. Authorization headers are created only by the matching
-   provider and are never forwarded across redirects or provider kinds.
-6. API credentials are held by a secret-store interface. Production uses the OS
-   credential store; an explicitly selected session-only value is kept only in
-   process memory. Settings persist provider kind, endpoint, model, and consent flags,
-   but never a secret. Secret wrappers redact `Debug`/`Display`, and errors presented to
-   the UI are sanitized. Debug builds may also load `FLOAT_GEMINI_API_KEY` and
-   `FLOAT_JEV_API_KEY` from the ignored `apps/desktop/.env`; release builds never use
-   this development fallback.
-7. Conversation history is application state, not project state. Requests are
-   cancellable and bounded by timeouts. Provider absence, invalid credentials, rate
-   limits, malformed JSON, and schema violations disable only the AI request, never
-   project editing, audio, or MCP. OpenAI-compatible providers stream user-facing text
-   deltas to the conversation while tool-call names and arguments remain private until
-   the complete response is validated.
-8. External MCP reuses the existing transports and launch-scoped grants. The desktop
-   may display the bound endpoint, issue/revoke a token, and generate copyable client
-   configuration, but it does not rewrite another application's configuration.
-   The packaged desktop executable delegates `--mcp-stdio --project PATH` to the same
-   stdio launcher as the development `float-daw` binary, so a copied Claude Desktop
-   configuration refers to an executable that actually ships with the application.
-   **Superseded:** the former `ProposeOnly`-only external default and UI-only adoption
-   rule are updated by [ADR-0109](0109-shared-production-skills-api.md). An external
-   principal may be granted `ExecuteSafe`; edits still go through CommandBus and the
-   shared revision, validation, and atomicity boundaries.
+## 現行の権限契約（ADR-0109による更新）
 
-## Minimum vertical slice
+Task 0080当時の「外部MCPは`ProposeOnly`」「採用はtrusted UIだけ」という規則は、[ADR-0109](0109-shared-production-skills-api.md)で更新された。現在はトランスポートではなく、認証済みの主体に付与された権限で認可する。外部の主体にも`ExecuteSafe`を付与でき、許可された編集はCommandBus経由でプロジェクト本体へ反映できる。`ReadOnly`と`ProposeOnly`では編集をコミットできない。
 
-Task 0080 is complete only when one OpenAI-compatible local provider and Gemini both
-perform real provider calls through the same boundary, a schema-valid result becomes
-an existing draft, the user can adopt it and Undo it, and the MCP connection screen
-provides usable endpoint/stdio configuration plus grant revocation. Settings-only or
-chat-only work is not completion.
+Providerの応答が編集を直接コミットしないという規則を維持する。編集は`ToolApi`とCommandBusによる検証、リビジョン検査、権限判定を経て、アトミックにコミットし、履歴とUndoに記録する。破壊的な操作には、対象リビジョンと正確な内容に結び付いた一回限りの明示的な承認が必要である。モデル出力内のbooleanや`confirmed`値は承認として扱わない。詳細はADR-0109を参照する。
 
-## Verification consequences
+## 最小実装範囲
 
-- Provider adapters are tested with a local mock server for models, success, timeout,
-  cancellation, 429/5xx, malformed output, schema rejection, and redaction.
-- Historical task-0080 verification checked that the provider could not bypass
-  `ProposeOnly`; current authorization behavior is specified by ADR-0109. Base-revision
-  checks, CommandBus validation, draft adoption, and Undo remain applicable.
-- MCP integration proves external proposal visibility and trusted adoption without
-  exposing a bearer token in committed documentation or logs.
-- Local-provider failure and missing Gemini credentials must leave normal DAW startup,
-  save/reopen, and editing tests green.
+Task 0080の完了には、OpenAI互換local provider一つとGeminiが同じ境界で実provider callを実行し、スキーマ検証済みresponseを既存draftへ変換し、採用とUndoを行えることが必要だった。さらにMCP接続画面から利用可能なendpoint/stdio設定を取得し、付与権限をrevokeできることを求めた。settingsだけ、またはchatだけの実装では完了としない。
+
+## 理由
+
+provider追加を既存の編集APIとproposal経路に接続し、credentialやmodel出力にプロジェクトを書き換える権限を持たせない。通信障害がDAWの通常機能へ波及しない境界を保つ。
+
+## 影響と検証
+
+- local mock serverでmodel一覧、成功、タイムアウト、キャンセル、429/5xx、不正出力、スキーマ拒否、secret redactionを検証する。
+- Task 0080当時の検証は、providerが`ProposeOnly`を迂回できないことを確認した。現在の認可動作はADR-0109に従う。base revision検査、CommandBus 検証、draft処理、Undoは引き続き適用する。
+- MCP統合は外部proposalの可視性と、Bearer トークンをコミット済み文書・logへ出さないことを検証する。
+- local providerの失敗やGemini credentialの欠落時も、通常のDAW起動、save/reopen、編集テストを通す。

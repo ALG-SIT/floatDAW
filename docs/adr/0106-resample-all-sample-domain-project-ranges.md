@@ -1,21 +1,34 @@
-# ADR-0106: レート変換時に音声の参照範囲と絶対時間を更新する
+# ADR-0106: レート変換時に音源範囲と絶対時刻を更新する
 
-Status: Accepted (2026-10-04)
+- 状態: 採用
+- 日付: 2026-10-04
 
 ## 背景
 
-48 kHzのデモを96 kHzで開いた際、proxyとtimeline extentは新rateへ変換されたが、AudioClipContentのsource_start/source_lenが旧rateのまま残った。約193.8秒のSTEMのsource_len=9,303,009を96 kHzで読むと約96.9秒で停止する。波形も同じ短いsource範囲をクリップ全幅へ描くため、音と表示がずれる。ADR-0105はファイル参照とmmap安全性を修正したが、このsample-domain変換不足は扱っていなかった。
+48 kHzのデモを96 kHzで開くと、プロキシとタイムラインの長さは新しいレートへ変換されるが、`AudioClipContent`の`source_start`と`source_len`は旧レートのまま残る。約193.8秒のSTEMを表す`source_len=9,303,009`は、96 kHzで読むと約96.9秒で終わる。波形も短い音源範囲をクリップ全体に描くため、音と表示がずれる。ADR-0105はファイル参照とmmapの安全性を修正したが、サンプル単位の範囲変換は扱っていない。
 
 ## 決定
 
-`Project::resample`でsource_startとsource_lenをproxyの変換倍率と同じ倍率で丸める。AudioClipContentのstretch/pitch/loop、clip flags、IDsを維持する。timeline placement/extent/fadesとsource範囲はそれぞれの意味を保持したまま変換し、source_lenをtimeline_lenへ強制一致させない。
+`Project::resample`では、`source_start`と`source_len`をプロキシと同じ倍率で丸める。`AudioClipContent`の伸縮・音高・ループ、クリップのフラグとIDを維持する。タイムライン上の配置・長さ・フェードと音源範囲は、それぞれの意味を保って変換する。`source_len`を`timeline_len`に無理に合わせない。
 
-同じProject snapshotに属する絶対サンプル位置のmarker、AbsoluteSample automation point、Creative IntentのSection sample rangeも変換する。musical tick、MIDIのbeat-domain内容、automation値/curve/target、intentの他scopeは維持する。時間変換はCore内に集約し、UIやengineへ別実装を追加しない。project loopとtempoの既存変換を維持する。
+同じプロジェクト スナップショットに属する次のabsolute サンプル位置も変換する。
 
-変換はi128/u128の整数比で計算し、半端は0から遠い側へ丸める。i64/u64へのchecked conversionが表現不能なら既存のArithmeticOverflow errorを返し、f64の大きな値での精度損失や範囲外castを避ける。
+- Marker
+- `AbsoluteSample` automation point
+- Creative IntentのSection サンプル 範囲
 
-## 影響と検証
+Musical tick、MIDIのbeat-domain内容、automation value/curve/target、intentの他範囲は維持する。時間変換はCoreに集約し、UIやengineへ別実装を追加しない。プロジェクト loopとtempoの既存変換も維持する。
 
-schema変更はない。48 kHzの保存済みprojectは読み込み時に正しく変換され、96 kHzで保存した場合もsource範囲が新rateで保存される。すでに旧実装で96 kHzへ保存した不正なsource範囲は、合法的なtrimと識別できないため推測で伸長しない。
+変換はi128/u128の整数比で計算し、端数は0から遠い側へ丸める。i64/u64へのchecked conversionで表現できない場合は既存の`ArithmeticOverflow` エラーを返し、大きなf64値による精度損失や範囲外castを避ける。
 
-前半だけのRT captureや、96 kHz起動後に48 kHzで再openしてから行うPCM比較では、この不具合を検出できない。新rate graphのまま全曲を書き出し、後半・曲末尾、保存再open、waveform source coverageを確認する。[検証レポート](../reports/2026-10-04-resample-source-window.md)を参照。
+## 理由
+
+サンプル単位で保存した音源範囲と絶対位置は、レート変更後も同じ時間と範囲を指すよう倍率変換する。拍などの音楽的な値とオートメーションの意味を保ち、整数演算で変換結果を再現可能にする。
+
+## 影響と制約
+
+スキーマは変更しない。48 kHzで保存したプロジェクトは読み込み時に正しく変換し、96 kHzで保存した場合も音源範囲を新しいレートで保持する。旧実装で96 kHz保存済みの不正な音源範囲は、意図的なトリミングと区別できないため、推測で延長しない。
+
+## 検証
+
+音声キャプチャの冒頭だけを確認する試験や、96 kHzで起動した後に48 kHzで再度開いてPCMを比較する試験では、この不具合を検出できない。新しいレートのグラフのまま全曲を書き出し、後半と末尾、保存後の再読み込み、波形が音源範囲を覆うことを確認する。[検証レポート](../reports/2026-10-04-resample-source-window.md)を参照する。

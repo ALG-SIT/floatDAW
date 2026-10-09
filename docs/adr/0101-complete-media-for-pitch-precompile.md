@@ -1,29 +1,20 @@
-# ADR-0101: Read complete media when precompiling pitch and stretch
+# ADR-0101: 音高変更・伸縮の事前計算でメディア全体を読む
 
 - Status: Accepted
 - Date: 2026-10-03
 
-## Context
+## 背景
 
-An audio clip with a pitch offset rendered correctly immediately after import,
-but lost most of its sound after the saved project was reopened. Import used a
-resident media buffer; reopen used a streaming proxy. Graph compilation read
-the complete clip through `MediaBuffer::sample_at`, an RT accessor whose bounded
-read-ahead ring returns silence for uncached pages. Those temporary cache misses
-became permanent silence in the precompiled pitched buffer.
+音高を変えたクリップは読み込み直後には正しく再生したが、保存したプロジェクトを再び開くと大半が無音になった。読み込み時には常駐バッファーを使い、再度開いたときにはストリーミングプロキシを使う。グラフのコンパイル時は`MediaBuffer::sample_at`でクリップ全体を読むが、このRT用アクセサーは有限の先読みリングに未キャッシュのページがない場合、無音を返す。一時的なキャッシュミスが、事前計算した音高変更後のバッファーに恒久的な無音を生んでいた。
 
-## Decision
+## 決定と理由
 
-Pitch/stretch precompilation reads `MediaBuffer::samples()` on the non-RT graph
-compilation thread. This exposes the complete resident or mapped proxy. Frames
-outside the source buffer retain the existing zero-padding behavior. The RT
-streaming path continues to use its bounded read-ahead mechanism.
+音高変更と伸縮の事前計算では、非RTのグラフコンパイルスレッドで`MediaBuffer::samples()`を読み、常駐バッファーまたはメモリマップしたプロキシの全サンプルを参照する。音源範囲外のフレームは従来どおりゼロで埋める。RTのストリーミング処理では有限の先読み方式を維持する。メモリマップしたページのフォールトはグラフのコンパイル中に許容するが、RTコールバックでは発生させない。
 
-## Validation and consequences
+## 影響
 
-`pitched_streaming_reload` compares resident and proxy-backed versions of a
-stereo source in four distant timeline sections. Before the fix the maximum
-sample difference was 0.38743827; after the fix all sections agree within 1e-6.
-The real 191-second persisted project reproduction is also checked through the
-desktop export command. No schema, commands, dependencies, or unsafe code change.
-Mapped pages may fault during graph compilation, which is intentionally non-RT.
+スキーマ、Command、依存、unsafe codeは変更しない。全media参照によって非RTのグラフ compilation時にpage faultが起き得る。
+
+## 検証
+
+`pitched_streaming_reload`はステレオ音源の常駐版とプロキシ版を、時間を離した4区間で比較する。修正前の最大サンプル差は0.38743827、修正後は全区間で1e-6以内だった。実データを使った191秒のプロジェクトでも、デスクトップの書き出しCommandで再現を確認する。

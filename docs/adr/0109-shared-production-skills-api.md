@@ -1,76 +1,64 @@
-# ADR-0109: 共通Production SkillsとAgent API
+# ADR-0109: 共通の制作SkillsとAgent API
 
-- Status: Accepted
-- Date: 2026-10-08
+- 状態: 採用
+- 日付: 2026-10-08
 
-## Context
+## 背景
 
-内部Partner、GUI、MCP、bridge、headlessの各経路が別々の操作能力や制作知識を持つと、
-同じAgentでも起動方法によりできることや結果が変わる。作曲だけでなく、編曲、音色選択、
-実レンダーの評価、Mix、納品確認を測定と根拠に基づいて往復する共通の制作手順が必要である。
-また、候補全体ではなく一部の変更だけを選んで採用できること、長い制作の目標・判断・測定を
-会話コンテキストから分離して保持できることが必要である。
+内部Partner、GUI、MCP、ブリッジ、ヘッドレスで操作能力や制作知識を分けると、同じAgentでも起動方法によって結果が変わる。作曲、編曲、音色選び、音声評価、ミックス、納品確認を、共通の操作と測定の根拠に基づいて進める。
 
-一方で、既存のTauriコマンド、MCPツールその他すべての旧操作が共通APIへ移行したわけではない。
-このADRは共通APIとPartner経路の設計を定め、未移行の操作まで統合済みとは扱わない。
+制作中の候補は変更ごとに選んで採用できるようにする。長い制作の目標、判断、測定は、会話から分けて保持する。
 
-## Decision
+## 決定
 
-1. **同一の共有操作面を使う。** `float-tools`の`ToolApi::agent_call`と
-   `get_agent_tools`を、内部PartnerとMCP/bridgeなどから呼び出す共通契約とする。
-   操作名・JSON Schema・結果はtransportに依存させない。GUIはこの操作面を利用する制作UIを提供する。
-   `floatctl`など別transportが同じ契約を公開する場合も同じToolApiを呼ぶ。
-2. **Skillsは静的パッケージとして同梱する。** `production`を入口とし、
-   `composition`、`arrangement`、`sound-selection`、`evaluation`、`mixing`、`delivery`へ案内する。
-   Markdown本文はバイナリへコンパイル時に同梱し、安定ID、パッケージversion、子Skill ID、
-   本文のBLAKE3 hashを共通APIから返す。外部Agentも通常のSKILL.mdとして読み、リンクに従える。
-   Skillsは作業手順と判断指針であり、権限やプロジェクト状態の事実を与えるものではない。
-3. **測定値・推論・聴感判断を区別する。** Agentは、構造化プロジェクト情報と指定範囲の
-   レンダー分析を取得し、対象、revision、範囲、fidelity、truncation、欠落plugin等の条件とともに評価する。
-   MIDI音域とレンダーの周波数分布を混同せず、エネルギーの重なりなど測定事実からmasking等を
-   仮説として扱う。測定だけで音楽的な良否や聴感を断定しない。原因に応じて作曲、編曲、音色、Mixへ戻り、
-   同じ条件で再レンダー・比較する。
-4. **制作状態と候補を分ける。** Production sessionは目標、制約、計画、利用Skill version、
-   revisionを持つboundedな判断・測定記録を保持する。Work branchは明示したbase project revisionから始まり、
-   purposeごとの変更群、依存関係、参照・生成entityを保持する。選択した変更のレンダーとmergeは依存閉包を
-   適用するため、一部採用を支援する。branchのcommitは最新project revisionとbranch revisionを要求し、
-   staleなら拒否する。通常のCommand Batchは引き続きall-or-nothingである。
-5. **権限はtransportでなくprincipal/grantに結びつける。** 外部MCPを一律`ProposeOnly`に固定しない。
-   ユーザーが起動時に認証principalへ付与した`ExecuteSafe`等の権限により、内部Partner、外部Agent、
-   GUI/headlessの操作を認可する。`ExecuteSafe`は許可された編集をプロジェクト本体へ反映できる。
-   これは全principalに無制限権限を与える意味ではない。ReadOnly/ProposeOnlyでは編集commitは拒否する。
-   すべての編集はCommandBusのvalidation、revision検査、権限、atomic commit、history/Undoを通す。
-6. **破壊的操作は正確な一回限りreceiptを使う。** 実行権限を持つprincipalが対象draftと差分を
-   `request_draft_confirmation`で確認し、対象revisionと内容hashに束縛された期限付きreceiptを取得する。
-   `confirm_draft`はreceiptの一回消費、runtime scope、期限、revision、内容hashを検証してその正確な編集をcommitする。
-   receiptは人間のクリックの証明ではなく、認証済みprincipalによる明示的な承認操作である。
-   model出力中のbooleanや任意の`confirmed`値は承認として扱わない。historyのundo/redoにも同等のrevision-bound
-   confirmationを用いる。
-7. **Jev routingは任意のcontext最適化とする。** 内部Partnerは、利用者がJevを有効化しcloud consentを
-   設定した場合に限り、ユーザーpromptと共有production Skill本文・候補Skill文書をJevへ送り、次のSkillを選ばせられる。
-   不在、失敗、サイズ超過、低信頼度なら回答LLMが同じSkill indexを読み自ら分岐する。
-   このSkill選択経路ではプロジェクト状態や制作sessionをJevへ送らない。ほかのJev routing経路が送信するcontextは
-   その経路の個別契約とconsentに従い、ここで拡張しない。
+### 共通の操作API
 
-## Consequences
+`float-tools`の`ToolApi::agent_call`と`get_agent_tools`を、内部Partner、MCP、ブリッジの共通契約とする。操作名、JSONスキーマ、結果を通信方式に依存させない。GUIはこのAPIを使う制作画面を提供する。`floatctl`などが同じ契約を公開する場合も、同じToolApiを呼ぶ。
 
-- 内部Partnerと外部/headless Agentは同じ操作catalog、Skill本文、measurement API、CommandBusを利用できる。
-- 違いがある場合は能力の別実装でなくprincipalのgrant、起動可能性、利用可能なdevice/plugin等のruntime条件として
-  発見・報告する。
-- Work branchは試聴・測定・部分採用を支援するが、自動的に全ての変更が独立merge可能になるわけではない。
-  依存閉包とCore validationが採用範囲を制限する。
-- Skillsのversion/hashは再現可能な制作手順の識別子であり、外部Agentが従ったことや出力品質を保証しない。
-- 従来の個別コマンド・MCP wrapperの共通化は段階的に行う。各移行でschema、permission、revision、result parityを検証する。
+従来の個別コマンドとMCPのラッパーは、各移行でスキーマ、権限、revision、結果の一致を検証する。このADRの適用範囲は共通APIとPartner経路であり、各旧入口の移行状況は個別の実装で確認する。
 
-## Implementation evidence
+### 制作Skillsの同梱
 
-本ADR作成時点で、静的Skill registry、`agent_call`/tool catalog、production session/work branch操作、
-内部Partner経路とMCP/bridge呼び出しの実装が存在する。共有APIの存在は旧すべての入口が同じAPIへ移行済みであることを
-示さない。ビルド・テスト結果は実行ログまたはCIで別途確認し、本ADRはテスト成功を宣言しない。
+Skillsを静的なパッケージとしてバイナリへ同梱する。`production`から`composition`、`arrangement`、`sound-selection`、`evaluation`、`mixing`、`delivery`へ案内する。
 
-## Supersedes
+共通APIは安定ID、パッケージのバージョン、子SkillのID、Markdown本文のBLAKE3ハッシュを返す。外部Agentも通常の`SKILL.md`として本文と相対リンクを読める。Skillsは手順と判断指針を示し、権限やプロジェクト状態の根拠にはしない。バージョンとハッシュは手順の識別に使い、Agentが手順に従ったか、出力が適切かは結果から評価する。
 
-このADRは、外部MCPが常に`ProposeOnly`でなければならないという
-[ADR-0004](0004-draft-adoption-is-a-trusted-ui-action.md)および
-[ADR-0080](0080-ai-provider-boundary-and-credentials.md)の旧権限方針を更新する。
-両ADRのCommandBus・安全性・credential境界に関する無関係な決定は引き続き有効である。
+### 測定と判断
+
+Agentは構造化したプロジェクト情報と、指定範囲の音声をレンダリングした分析結果を取得する。測定値には対象、revision、範囲、再現度、解析の打ち切り、欠落プラグインなどの条件を付ける。
+
+MIDIの音域と音声の周波数分布を区別する。エネルギーの重なりは測定事実として示し、マスキングなどの原因は仮説として扱う。聴感判断には実際の聴取を要する。原因に応じて作曲、編曲、音色、ミックスへ戻り、同じ条件でレンダリングして比較する。
+
+### 制作記録と編集候補
+
+制作セッションは目標、制約、計画、利用Skillのバージョン、revision付きの判断と測定を、件数に上限のある記録として保持する。
+
+制作ブランチは、指定したプロジェクトのrevisionから始める。目的ごとの変更群、依存関係、参照する要素と生成する要素を保持する。選択した変更のレンダリングと採用には、その変更が依存する変更も含める。
+
+採用時はプロジェクトと制作ブランチの両方の最新revisionを要求し、古い状態を拒否する。選んだ変更が独立して適用できるかは、依存関係とCoreの検証で決まる。通常のCommand Batchと同じく、すべての検証を通過した場合に一括で反映する。
+
+### 認証と権限
+
+権限を通信方式で固定せず、認証主体（principal）へ付与した権限（grant）に結びつける。内部Partner、外部Agent、GUI、ヘッドレスの操作を、利用者が起動時に付与した権限で認可する。外部MCPを一律に`ProposeOnly`へ固定しない。
+
+`ExecuteSafe`は、許可された編集をCommandBus経由でプロジェクト本体へ反映できる。`ReadOnly`と`ProposeOnly`では編集のコミットを拒否する。権限は各主体に付与し、全主体へ無制限に許可しない。すべての編集でCommandBusの検証、revision検査、権限確認、一括反映、履歴、Undoを維持する。
+
+### 一回限りの承認
+
+破壊的な変更には、正確な内容に結びついた一回限りの承認証票（receipt）を使う。実行権限を持つ認証主体が`request_draft_confirmation`でDraftと差分を確認し、対象revisionと内容ハッシュに束縛された期限付き証票を取得する。
+
+`confirm_draft`は証票の一回消費、実行環境、有効期限、revision、内容ハッシュを検証し、その変更だけをコミットする。証票は認証主体による明示的な承認操作に用いる。人間のクリックを証明するものではないため、利用者の承認を要する経路ではその操作を別途満たす。モデル出力中の真偽値や任意の`confirmed`を承認として扱わない。UndoとRedoにも、対象revisionに結びついた確認を使う。
+
+### JevによるSkill選択
+
+内部Partnerは、利用者がJevとクラウド送信への同意を有効にした場合、ユーザーの依頼と共通Skill・候補Skillの本文をJevへ送り、次のSkillを選べる。Jevが使えない場合、呼び出し失敗、サイズ超過、低信頼度の場合は、回答を生成するLLMが同じSkill一覧から選ぶ。
+
+この選択APIへプロジェクト状態と制作セッションを送らない。他のJev呼び出しで送る情報は、それぞれの契約と同意設定に従う。
+
+## 影響
+
+内部Partner、外部Agent、ヘッドレスAgentは、同じ操作一覧、Skill本文、測定API、CommandBusを使う。実行できる操作の差は、付与権限、起動条件、デバイスやプラグインの有無として取得し、結果に記録する。
+
+## 更新する旧方針
+
+外部MCPを常に`ProposeOnly`にする[ADR-0004](0004-draft-adoption-is-a-trusted-ui-action.md)と[ADR-0080](0080-ai-provider-boundary-and-credentials.md)の権限方針を更新する。両ADRのCommandBus、安全性、認証情報の境界に関する他の決定は維持する。

@@ -1,114 +1,53 @@
-# ADR-0090: Sample-playing instruments reference media through the project model, not their state blob
+# ADR-0090: Samplerのmedia参照をプロジェクト modelで管理する
 
-- Status: Accepted
-- Date: 2026-09-19
-- Implemented: 2026-09-19 (phase 0090)
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 日付: 2026-09-19
+- 実装日: 2026-09-19（Phase 0090）
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-Phase 0090 adds `float.drums`, a fully synthetic drum kit whose whole state is
-scalar parameters. The next instrument in the backlog — a sample-playing drum
-machine, and later a general sampler — is the first built-in that must name
-audio the project owns. That raises a question the existing plug-in model has
-never had to answer: **where does a plug-in's reference to a media asset live?**
+Phase 0090で、scalar パラメーターだけを状態として持つ合成drum kit `float.drums`を追加した。次に追加するinstrumentはサンプルを再生するdrum machineで、その後に汎用samplerが続く。これらは、プロジェクト所有audioへの参照を必要とする最初のbuilt-in instrumentである。既存プラグイン modelでは、そのmedia参照をどこに置くか定義していなかった。
 
-The relevant constraints today:
+関係する制約は次のとおり。
 
-- `project.json` is the authority for current state (v3 §2). `Project::validate`
-  already rejects an audio clip whose `media_id` is absent from the pool
-  (`crates/float-core/src/project.rs`), so dangling media references are a
-  modelled error, not a runtime surprise.
-- A plug-in's persisted state is an opaque blob addressed by a BLAKE3 hash
-  (`PluginInstance::state_ref` → `StateBlobRef`). `float-core` never looks
-  inside it; `float-persist` only hashes and verifies it.
-- Delayed GC (`crates/float-persist/src/gc.rs`) computes liveness from two
-  sources: every `MediaAsset::proxy_ref` in the pool, and every plug-in
-  `state_ref` hash. **Nothing prunes the pool**, so an asset in the pool is
-  never collected — but equally, nothing can see a media id that is hidden
-  inside a blob.
-- The graph compiler already receives `PlaybackMedia`
-  (`HashMap<MediaId, MediaBuffer>`) for audio clip playback, so the buffers a
-  sampler needs are already resolved on the non-RT side at compile time.
-- UI, AI and MCP may not mutate project state except through a `Command`
-  (v3 §4), and a batch is all-or-nothing.
+- 現在状態の正は`project.json`である（v3 §2）。`Project::validate`は、audio クリップの`media_id`がpoolに存在しない場合に既に拒否する（`crates/float-core/src/project.rs`）。参照切れはランタイムで初めて現れる問題ではなく、プロジェクト modelの検証 エラーである。
+- プラグインの保存状態はBLAKE3 ハッシュで参照する内部が観測できない blobである（`PluginInstance::state_ref`から`StateBlobRef`）。`float-core`はblobの中を調べず、`float-persist`はハッシュ検証だけを行う。
+- 遅延GC（`crates/float-persist/src/gc.rs`）はmedia pool内の各`MediaAsset::proxy_ref`とプラグインの`state_ref` ハッシュからlivenessを判定する。現状、pool内assetを削除する処理はないため、pool内assetは回収されない一方、blobに隠れたmedia IDも検出できない。
+- グラフ compilerはaudio クリップ再生用の`PlaybackMedia`（`HashMap<MediaId, MediaBuffer>`）を既に受け取る。Sampler用バッファーも非RT側でcompile時に解決できる。
+- UI、AI、MCPはCommand経由以外でプロジェクト 状態を変更しない（v3 §4）。Batchはall-or-nothingである。
 
-## Decision
+## 決定
 
-A built-in instrument's media references are **typed fields of the project
-model**, carried on the plug-in instance, and are assigned by a dedicated
-`Command`. The opaque state blob continues to carry only what `float-core` has
-no reason to understand — scalar parameters and DSP state.
+Built-in instrumentが参照するmediaは、プラグイン インスタンスに属するプロジェクト modelの型付きfieldとして保存し、専用Commandで設定する。内部が観測できない 状態 blobには、`float-core`が理解する必要のないscalar パラメーターとDSP 状態だけを保存する。
 
-Concretely, for the sampling instruments:
+1. `PluginInstance`に順序付きで検証可能なmedia reference一覧を追加する。各padまたはzoneは既存`MediaId`を一つ参照する。この一覧をプロジェクトへシリアライズし、`schema_version`の管理対象にする。
+2. `Project::validate`は、audio クリップと同様に、プラグイン media referenceがpool内にない場合に拒否する。
+3. referenceの設定・解除Commandを追加する。他のCommandと同じく検証、diff、権限、Undoを備え、pad assignmentを書き換える別経路を設けない。
+4. `GraphCompiler`は既に受け取っている`PlaybackMedia`から各referenceを解決し、compiled プロセッサーを公開する前にバッファーを設定する。mapで解決できない場合は`plugin_media_missing`の`GraphCompileWarning`を出し、そのpadを合成voiceで鳴らす。グラフ全体を失敗させない。
 
-1. `PluginInstance` gains an ordered, validated list of media references
-   (one entry per pad or zone, each an existing `MediaId`). It is part of the
-   serialized project and therefore of `schema_version`.
-2. `Project::validate` rejects a plug-in media reference that is not in the
-   pool, exactly as it already does for an audio clip.
-3. A new command assigns and clears those references. It validates, diffs,
-   requires permission and undoes like every other command; nothing writes a
-   pad assignment by any other route.
-4. `GraphCompiler` resolves each reference against the `PlaybackMedia` it is
-   already given and installs the resulting buffers in the compiled processor
-   before publication. A reference the map cannot satisfy raises a
-   `plugin_media_missing` `GraphCompileWarning` and **leaves that pad on its
-   synthetic voice**; it never fails the whole graph.
+   実装では、当初の「padをsilenceへ機能制限する」という記述より改善した。`float.drums`は全padに合成voiceを持つため、mediaなしでプロジェクトを開いてもkitを鳴らせる。代替処理を持たないinstrumentではsilenceが適切な機能制限である。
+5. メディアバッファーは非RT側で作った変更不可の共有データとしてRTプロセッサーへ渡す。サンプラーのパッドにはメモリへ読み込み済みのバッファーを使う。アンダーランが起こり得るストリーミングプロキシは使わない（`MediaBuffer::is_resident`）。
+6. Media pool assetにはimport元のファイル名`MediaAsset::display_name`を保存する。二つの参照先はいずれもcontent ハッシュであるため、表示名がなければslotにハッシュしか表示できない。
 
-   Implementation note: this was written as "degrades that pad to silence", and
-   the implementation deliberately does better. `float.drums` always has a
-   synthetic voice behind every pad, so a project opened without its media still
-   plays a kit instead of a gap. Silence remains the right degrade for an
-   instrument that has nothing to fall back to.
-5. Media buffers reach the RT processor as immutable shared data built on the
-   non-RT side. A sampler pad reads a fully resident buffer — streaming proxies,
-   which can under-run, are not eligible (`MediaBuffer::is_resident`).
-6. A pool asset records the name of the file it was imported from
-   (`MediaAsset::display_name`). Both of its stored references are content
-   hashes, so without this the only name a slot could show a person is a hash.
+## 理由
 
-## Consequences
+プロジェクト modelに参照を置けば、既存の`Project::validate`とGCが参照を認識できる。内部が観測できない プラグイン 状態を解析する別機構や、パスでmediaを直接参照する仕組みを増やさずに済む。
 
-Positive:
+## 影響
 
-- Dangling references become a validation error at the same layer that already
-  catches them for clips, instead of a silent missing sound at render time.
-- Pad assignment is addressable by the AI and the Tool API as a first-class
-  command with a schema, rather than as an opaque blob rewrite.
-- GC liveness stays correct without teaching `float-persist` to parse instrument
-  state: the reference is visible in the project model it already walks.
-- The same mechanism serves the later general sampler without a second design.
+- dangling referenceをレンダリング時の無音として残さず、クリップと同じmodel層で検証 エラーにできる。
+- Pad assignmentはスキーマ付きのfirst-class CommandとしてAIとTool APIから扱える。内部が観測できない blobを書き換える必要がない。
+- `float-persist`にinstrument 状態のparserを追加せず、既存のプロジェクト model走査でGC livenessを保てる。
+- 汎用samplerも同じmedia reference機構を使う。
+- `schema_version`を上げ、referenceなしの旧プロジェクトを読み込むmigrationとsave/load round-trip テストを追加する。
+- `RtPluginProcessor::builtin`はID、サンプル レート、パラメーターしか受け取らないため、resolved バッファーを渡す別構築経路が必要である。プロセッサー poolのadoption判定ではmedia referenceの変更もプロセッサー変更として扱う。
+- Kitのバッファーでcompiled グラフ メモリが増えるため、プラグイン インスタンスはバッファーをコピーせずshared 所有権する。
+- `MediaAsset::display_name`も同じスキーマ更新に含める。更新前にimportしたassetは短いハッシュ prefixを表示する。
+- Import形式はWAVに限らない。`MediaImportService`はWAV、AIFF、FLAC、MP3、M4A familyをdecodeする。したがって同梱kitはCC0のFLAC原本を加工せず含める（WAVなのはproxyだけ）。以前の「WAVのみ」という説明は誤りだった。
 
-Negative and follow-up:
+## 検討した代替案
 
-- `schema_version` must be bumped, with a migration that reads older projects
-  (no references) and a save/load round-trip test, per the repository's schema
-  rule.
-- `RtPluginProcessor::builtin` cannot construct a sampler: it takes only an id,
-  a sample rate and parameters. A separate construction path that also takes
-  resolved buffers is required, and the processor pool's adoption check must
-  treat a changed media reference as "not the same processor".
-- The engine's compiled-graph memory grows with the kit; the plug-in instance
-  therefore owns shared buffers rather than copies.
-- `MediaAsset` grows a `display_name`, which rides the same schema bump.
-  Assets imported before it show a short hash prefix instead.
-- Import is not in fact WAV-only: `MediaImportService` decodes WAV, AIFF, FLAC,
-  MP3 and the M4A family, so the bundled kit ships as its unmodified CC0 FLAC
-  originals. (The earlier claim here was wrong; only the proxy is WAV.)
-
-## Alternatives Considered
-
-**Media ids inside the opaque state blob.** Cheapest to implement — no schema
-change, no new command — and rejected because it hides a project-level
-reference from the only layer allowed to validate it. Core could not reject a
-dangling id, GC could not see the reference, and the AI could only change a pad
-by rewriting a blob it is not allowed to author.
-
-**A pad's sample as a file path rather than a pool asset.** Rejected because it
-bypasses the media pool's hashing, proxy conversion and relink machinery, and
-would make a project non-portable in exactly the way the pool exists to prevent.
-
-**A dedicated "sample pool" separate from the media pool.** Rejected as a second
-mechanism for a solved problem: the media pool already models ownership,
-hashing, proxies, storage mode and relinking.
+- **内部が観測できない 状態 blob内にmedia IDを保存する:** スキーマ変更や新Commandが不要で実装は簡単だが、Coreが参照切れを拒否できず、GCも参照を認識できない。AIも許可されていないblob編集を必要とするため採用しない。
+- **Pool assetでなくファイル パスをサンプルに使う:** media poolのハッシュ、proxy変換、relink機能を迂回し、poolが防ぐプロジェクト非portable状態を作るため採用しない。
+- **Media poolとは別にサンプル poolを設ける:** 所有権、ハッシュ、proxy、storage mode、relinkを既に扱うmedia poolと同じ機構を重複させるため採用しない。

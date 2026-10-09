@@ -1,27 +1,23 @@
-# ADR-0027: Configurable Sandbox Slack
+# ADR-0027: Sandbox トランスポートのslackを設定可能にする
 
-- Status: Accepted
-- Date: 2026-06-19
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 日付: 2026-06-19
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-ADR-0021 fixed sandbox latency at one 128-frame block. This works for the
-deterministic gain fixture and AGain-class light processors, but heavier real
-plug-ins plus deferred child RT priority can miss a one-block deadline.
+ADR-0021はsandbox レイテンシーを128-frame block一つに固定した。この設定はdeterministic gain fixtureやAGain級の軽いプロセッサーには適するが、重い実プラグインではchild RT priorityを延期した状況下で期限を逃す可能性がある。
 
-## Decision
+## 決定
 
-Keep the default at one block for current tests, and represent transport slack as
-`SANDBOX_TRANSPORT_LATENCY_BLOCKS` rather than baking the value into graph logic.
-The ring remains eight blocks, leaving room for a later runtime/configured read
-offset.
+現行テストでは既定値を1 blockに保ち、トランスポート slackを`SANDBOX_TRANSPORT_LATENCY_BLOCKS`として表現する。ringは8 blockのままにし、将来ランタイムまたは設定からread offsetを指定できる余地を残す。
 
-## Consequences
+## 理由
 
-- Current PDC remains `processor_latency + 128` samples.
-- Reports must state that synthetic/NullBackend tests do not prove heavy
-  plug-in or real-device behavior.
-- Follow-up work should make read offset/ring depth user or engine configurable
-  before approving third-party VST3 loads broadly.
+レイテンシーをグラフ logicへ直接埋め込まず定数として表現すれば、現在の挙動を保ちながらread offsetを変更できる。
 
+## 影響
+
+- 現行PDCは`processor_latency + 128` samplesのままである。
+- 合成試験やNullBackend試験だけでは、重いプラグインや実機での動作を実証できないとレポートに記載する。
+- 第三者VST3の広範な読み込みを承認する前に、read offsetとring depthを利用者またはengineから設定できるようにする。

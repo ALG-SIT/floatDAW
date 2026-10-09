@@ -1,10 +1,10 @@
-# エージェントのローカル動作検証
+# エージェントのローカル動作確認
 
 実プロジェクト・個人設定を使わず、生成物は ignored の `tmp/` または OS の一時領域へ置く。
 認証用 discovery の token を報告書・コミットへ転記しない。製品ビルドに `e2e` を有効化しない。
 
 内部Partner・GUI・MCP・headlessで共通の制作SkillsとAgent API、権限、production session、
-部分採用可能なwork branch、Jevの任意ルーティングについては
+変更を一部ずつ採用できるwork branch、Jevによる任意の振り分けについては
 [共通制作Agentガイド](shared_production_guide.md)を参照する。共有API経由の新しい操作面を説明する文書であり、
 既存の全Tauri/MCPコマンドがすでに統合済みという意味ではない。
 
@@ -19,10 +19,10 @@ npm run build
 cd ../..
 ```
 
-Windows は MSVC Build Tools と WebView2 が必要。別 worktree のバイナリや server を使用しない。
-Windows では起動中の exe を再ビルドできないので、Rust のビルド／テスト前に検証用アプリを終了する。
-`float-plugin-host` と `float-vst3-scanner` も同じビルドから用意しないと、外部プラグインは
-別ビルドの補助バイナリで動くか degrade する。
+WindowsではMSVC Build ToolsとWebView2が必要。別worktreeの実行ファイルやサーバーを使用しない。
+Windowsでは起動中のexeを再ビルドできないため、Rustのビルド／テスト前に検証用アプリを終了する。
+`float-plugin-host`と`float-vst3-scanner`も同じビルドから用意する。そうしないと外部プラグインが
+別ビルドの補助バイナリで動作するか、機能縮退する。
 
 ## インストール済み配布物からの操作（ソース不要）
 
@@ -30,9 +30,9 @@ Windows では起動中の exe を再ビルドできないので、Rust のビ�
 ソースcheckoutを必要としない操作手順で、`describe`／`get_command_schema`による
 実際のCommandスキーマ取得とプラグインを使うMIDI制作を含む。
 
-`npm run bundle` で作ったインストーラーを入れたマシンでは、ソースcheckout・cargo・npmなしで
-Codex や Claude Code が headless 操作できる。同梱の `floatctl` を使う。以降の `state` / `capture` /
-`record-*` / `shutdown` 等の使い方はソースcheckout時と同じ。
+`npm run bundle`で作ったインストーラーを導入したマシンでは、ソースcheckout・cargo・npmなしで
+CodexやClaude Codeからheadless操作できる。同梱の`floatctl`を使う。以降の`state`／`capture`／
+`record-*`／`shutdown`などの使い方はソースcheckout時と同じ。
 
 ```bash
 # macOS（例: .dmg から /Applications へ配置した場合。バンドル内配置は実 .app で確認済み）

@@ -1,6 +1,4 @@
-# タスク0039: Phase 5 訓練モデル → propose/refine 統合(§9.3 退路の昇格)
-
-担当: **Antigravity(ドラフト)→ Codex/Claude 検証**。設計書 §9.3 退路b(系統A合成データで audio-to-parameter モデルを訓練。データ工場が既にあるため着手障壁は低い)/ §2.4 境界規律。前提: 0027 ml-worker ort セッション基盤(`apps/ml-worker` / `crates/float-ml`)、0036 の audio-to-parameter ONNX(入力 `audio_features` / 出力 `fx_parameters` 固定2Dテンソル、`training/` の contract 参照)、0024/0029 の `propose_fx_chain` / `get_fx_proposal_context`。
+# タスク0039: 訓練モデル → propose/refine 統合(§9.3 退路の昇格)
 
 ## 0. スコープと境界(厳守)
 
@@ -33,7 +31,3 @@
 3. モデル/worker 不在で従来 propose に degrade。
 4. §2.4 境界(座標非露出)・注入境界・ProposeOnly 昇格なし。
 5. `cargo build/test/clippy/fmt --workspace` PASS。engine/persist/datafactory 非改変(`git status`)。allocation-gated 違反0維持。
-
-## 4. 報告書書式
-
-冒頭ステータス。受け入れマトリクス。追加/変更ファイル。§2.4/§9.3 の境界維持。未達(実モデル品質は将来)。引き継ぎ。作業完了後コミットしないこと。報告書必須。web 調査可。**clippy/fmt を必ず通してから完了とすること。**

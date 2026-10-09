@@ -1,31 +1,29 @@
-# ADR-0011: Defer Static Track Parallelism and Worker Pools
+# ADR-0011: 固定トラック並列化とワーカー poolを延期する
 
-- Status: Accepted
-- Date: 2026-06-12
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 日付: 2026-06-12
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-Phase 2 measured a 128-frame callback p99 of 917 ns with no allocation violations. Phase 3
-adds stateful plug-in processors, PDC, sends, and automation. Parallel execution would require
-exclusive processor ownership, preallocated jobs and scratch, deadline cancellation, and a
-defined fallback when a worker misses the callback deadline.
+Phase 2の計測では、128フレームのコールバック処理時間はp99で917 nsであり、メモリ確保違反はなかった。Phase 3では状態を持つプラグインプロセッサー、PDC、send、automationを追加する。並列化には、プロセッサーの排他的所有、事前確保したjobとscratch、期限を超えたjobの取消、コールバック期限内にワーカーが完了しない場合の代替処理が必要になる。
 
-## Decision
+## 決定
 
-Keep the single RT callback execution model in Phase 3. Do not introduce the Phase 2 static
-split or a deadline-aware worker pool yet.
+Phase 3では単一のRT コールバック実行方式を維持する。Phase 2で検討した固定分割方式と期限対応ワーカー poolは導入しない。
 
-Reconsider in Phase 4 together with automatic freeze. The entry criteria are:
+自動freezeと合わせてPhase 4で再検討する。再検討の条件は次のとおり。
 
-- a representative 64-track plug-in project exceeds the callback budget;
-- processor ownership and CLAP thread-pool interaction are specified;
-- jobs, queues, and scratch are fully preallocated;
-- a missed worker deadline produces bounded silence/bypass behavior without blocking RT;
-- freeze can remove expensive static tracks before adding scheduler complexity.
+- 代表的な64トラックのプラグインプロジェクトでコールバック予算を超える。
+- プロセッサーの所有権とCLAP スレッド poolとの連携を定義する。
+- job、キュー、scratchをすべて事前確保する。
+- ワーカーが期限を超えた場合、RTを停止せず、上限のある無音またはbypassへ移行する。
+- schedulerを複雑にする前に、freezeで高負荷の固定トラックを減らせる。
 
-## Consequences
+## 理由
 
-Phase 3 preserves the proven allocation-free callback path and avoids concurrency around
-mutable plug-in state. Large projects may use more of one core until Phase 4 measurement
-justifies parallel scheduling.
+実測で必要性が示されるまでは、実証済みのallocation-free コールバック経路を保ち、可変なプラグイン状態に並行アクセスする複雑さを加えない。
+
+## 影響
+
+Phase 3では大規模プロジェクトの処理が単一coreへ集中する場合がある。Phase 4の計測で必要性が確認された後に並列schedulerを導入する。

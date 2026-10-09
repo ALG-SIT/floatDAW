@@ -1,355 +1,158 @@
-# ADR-0094: Preserve loaded plug-in instances during song production
+# ADR-0094: 楽曲制作中に読み込み済みプラグインのインスタンスを保持する
 
-- Status: Accepted
-- Date: 2026-10-01
+- 状態: 採用
+- 日付: 2026-10-01
 
-## Context
+## 背景
 
-A 15-Kontakt AU/VST3 song exposed a shared persistence/runtime failure. Autosave
-stopped the transport, captured each instrument, then applied those captured
-blobs through the normal preset-load path. That rebuilt every instrument. A
-90-second CPAL capture reached only 73.488 seconds of project time, while xrun
-remained zero and sandbox children temporarily doubled from 15 to 30. Collection
-of retired graphs also required another explicit control-side operation.
+Kontakt AU/VST3を15台使う楽曲で、保存と実行時処理に共通する問題が見つかった。Autosaveがtransportを停止し、音源ごとの状態を取得した後、通常のpreset load経路でそのblobを適用していたため、全音源が再構築されていた。CPALで90秒captureしてもproject時間は73.488秒までしか進まず、xrunは0のままだった。Sandbox childは一時的に15から30へ倍増した。退役済みgraphの回収にも、別の制御操作を明示的に呼ぶ必要があった。
 
-## Decision
+## 決定
 
-Captured live state still commits through CommandBus, but its internal persistence
-path does not reload the same state into the running graph. Normal preset loading
-continues to validate/compile before committing. Background saves during playback
-retain the latest saved plug-in blobs and defer expensive state capture; MIDI,
-arrangement, and mixer edits are still persisted. Save again while stopped to
-capture edits made inside a vendor editor. Save failure of one unavailable
-instrument preserves its last saved blob without blocking the entire project.
+### 保存とプラグインstate
 
-Retry accepts an optional instance ID and preserves healthy instances. The Service
-collects retired graphs periodically off the audio callback, including when there
-are no new commands. Child processes exit after parent loss; their AppKit activation
-policy is Accessory before vendor initialization and remains so throughout their
-lifetime. Accessory policy alone did not prevent Codex identity inheritance when a raw
-helper was launched. Distributed helpers additionally need their own agent app
-bundle, as specified below, while retaining child-owned native windows.
+稼働中状態のcaptureは引き続きCommandBus経由でcommitする。ただし内部保存経路では、取得した同じ状態を稼働中graphへ再読込しない。通常のpreset loadはcommit前にvalidation／compileを続ける。
 
-Offline rendering owns a separate serialized graph, never sharing its processors
-with real-time playback. Loaded foreign instances can be retained for subsequent
-renders. Each pass rebuilds graph-local staging/FIFOs while retaining foreign
-processors; render-local DSP/MIDI state must be reset before rendering a new
-range. Unhealthy startup has a bounded wait and explicit failure. A fresh heartbeat
-alone does not prove a proprietary library has finished loading samples; installed
-instrument audio verification remains a separate acceptance condition.
+再生中のバックグラウンド保存では、最後に保存したplugin blobを保持して高コストなstate captureを延期する。MIDI、編曲、ミキサーの編集は引き続き保存する。Vendor editor内の編集をcaptureするには、停止中に再度保存する。利用不能なinstrument一台の保存に失敗しても最後に保存したblobを保持し、project全体を停止させない。
 
-The 2026-10-03 [ADR-0098 amendment](0098-offline-foreign-plugin-preparation.md)
-adds bounded wall-time preparation for cold foreign processors and explicit
-loading uncertainty warnings. VST3 per-render resets keep component activation
-and state, cycling only processing; actual component restart requests retain
-their lifecycle path.
+Retryではinstance IDを任意指定でき、正常なinstanceを保持する。Serviceはaudio callback外で退役済みgraphを定期回収し、新しいcommandがない場合も回収する。親processが終了した場合はchild processも終了する。Vendor初期化前にAppKit activation policyをAccessoryへ設定し、childの寿命中そのまま維持する。ただしAccessoryだけでは、raw helper起動時にCodex identityを引き継ぐ問題を防げなかった。後述のとおり、配布helperはchildが所有するnative windowを維持しつつ、独自のagent app bundleを持つ必要がある。
 
-Notes and controller events carry zero-based MIDI channels, defaulting to zero for
-existing files. Schema 10 adds Program Change (values 0 through 127) and per-event
-channels; schema 9 and older supported files migrate with channel zero. Host musical
-time is derived from the canonical TempoMap/MeterMap and published per block, with
-playing cleared when stopped. AU host callbacks and sandbox ring payloads use
-bounded atomic snapshots, without locks or allocation on the processing path.
+### オフラインrender
 
-## Consequences and limits
+オフラインrenderはRT playbackとprocessorを共有せず、独立した直列化済みgraphを所有する。読み込み済み外部インスタンスは次のrenderでも保持できる。各passではgraph固有のstaging／FIFOを再構築しつつ外部processorを保持する。新しいrangeをrenderする前にrender固有のDSP／MIDI状態をresetする。
 
-- Foreign instances remain isolated in per-instance processes (ADR-0015).
-- First-time instrument loading still has a cost; startup concurrency is bounded.
-- Saved projects upgrade to schema 10. Older application versions must reject
-  them rather than misread Program Change. Preserve an original project copy
-  before upgrading; channel-less schema-9 files remain readable by this version.
-- The current sandbox transport ABI conveys cycling state but not cycle bounds.
-  Plug-in cycle-range callbacks remain a known limitation.
-- macOS access consent depends on app code identity. An ad-hoc signature uses a
-  build-specific cdhash requirement; rebuilding can require consent again. A
-  complete consistently signed app and its sidecars must be distributed together.
-  Replacing a binary inside a signed app invalidates its resource seal.
-- A slow-startup message names drive consent and sample loading as possible causes;
-  it does not claim to have detected TCC denial.
+Unhealthyな起動は上限時間付きで待ち、失敗を明示する。新しいheartbeatだけでは、proprietary libraryがsample loadを完了した証拠にならない。インストール済みinstrumentのaudio確認は別の受け入れ条件とする。
 
-## Validation
+2026-10-03付の[ADR-0098追補](0098-offline-foreign-plugin-preparation.md)は、cold foreign processorへ上限付きwall-time準備を追加し、load中の不確実性をwarningとして表示する。VST3はcomponent activation/stateを保ったままrenderごとにprocessingだけをresetする。実際のcomponent restart requestは従来のlifecycle経路を使う。
 
-Evidence and unverified limitations are recorded in
-`docs/reports/2026-10-01-plugin-song-production-issues.md`. Actual native window
-behavior, installed Kontakt audio, child cleanup, and wall-clock/transport agreement
-must be checked independently of compilation and unit tests.
+### MIDIとtransport
 
-## Output-ring validity correction
+Noteとcontroller eventはzero-based MIDI channelを持ち、既存fileではchannel 0を既定値とする。Schema 10でProgram Change（0〜127）とeventごとのchannelを追加した。Schema 9以前の対応fileはchannel 0へmigrationする。Hostのmusical timeはcanonical TempoMap/MeterMapから計算してblockごとに公開し、停止時にはplayingをclearする。
 
-A completed global output sequence does not prove that every earlier ring slot
-was generated: native workers can skip intermediate input sequences when late.
-Each output slot therefore publishes its exact generation only after all payload
-writes, and invalidates the tag before reuse. Readers verify the generation before
-and after copying with bounded atomic ordering and discard stale/mixed output.
-The tag uses unused transport-slot bytes; parent and sidecar must be updated
-together. A helper from an older build does not publish the tag and its output
-is rejected rather than read as valid.
+AU host callbackとsandbox ring payloadは、processing pathでlockやallocationを行わず、上限付きatomic snapshotを使う。
 
-Sandbox underrun counts are surfaced separately from device xruns. Neither a
-healthy process nor zero device xruns proves that plug-in output met its deadline.
-Song delivery uses the offline path, which waits for generated output; RT captures
-require a separate output-continuity check.
+## 影響と制約
 
-## Input-event recovery for skipped blocks
+- 外部instanceはADR-0015に従い、引き続きinstanceごとのprocessで隔離する。
+- 初回instrument loadには処理時間がかかる。Startup concurrencyに上限を設ける。
+- 保存済みprojectはSchema 10へ更新される。旧applicationがProgram Changeを誤読しないよう、新Schemaを拒否する必要がある。Upgrade前に元projectをcopyする。ChannelなしのSchema 9 fileは現versionで読み込める。
+- 現在のsandbox transport ABIはcycle stateを伝えるがcycle boundsは持たない。Plugin cycle-range callbackは既知の制限である。
+- macOSのaccess consentはapp code identityに依存する。Ad-hoc signatureはbuildごとのcdhash requirementを使うため、rebuild後に再同意が必要になる場合がある。完全に署名したappとsidecarをまとめて配布する。署名済みapp内のbinaryを置換するとresource sealが無効になる。
+- Startupが遅い場合のmessageは、drive consentやsample loadingを原因候補として挙げる。TCC denialを検出したとは説明しない。
 
-Native workers (VST3, AU) process only the latest published input block. The
-parameter and MIDI events of the blocks they skip used to be lost, and a lost
-note-off leaves a voice sounding forever. Reading a skipped slot without a
-generation check is worse than skipping it: the slot may already be emptied,
-half-rewritten for the next lap, or hold a later generation that would then be
-delivered twice.
+## 検証
 
-Decision:
+証拠と未確認事項は`docs/reports/2026-10-01-plugin-song-production-issues.md`に記録する。Native windowの動作、インストール済みKontaktのaudio、child cleanup、wall-clockとtransportの一致は、compileやunit testとは別に確認する。
 
-- Each input event slot carries its generation (shared layout, after the
-  transport-info slots). Publishing sequence `s` invalidates the slot `s + 1`
-  will use — generation 0, then counts emptied — *before* the parent's local
-  sequence advances, and tags slot `s` only after its payload is written.
-  Children validate the generation before and after copying, like the output
-  ring, and discard a stale or mixed copy.
-- A child replays the events of skipped blocks that are still intact (at most
-  six behind the latest) at offset 0 in order, then the latest block's events at
-  their offsets. Skipped parameter changes collapse to the last value per id.
-  Skipped audio is not processed: an already late child must not take on more.
-- Each child tracks the notes and sustain it has delivered. If any skipped block
-  cannot be recovered, it releases all of them with explicit note-offs and
-  sustain-off. CC 120/123 alone is insufficient because VST3 plug-ins receive
-  CCs only through their controller mapping; incoming CC 120/123 also produce
-  explicit note-offs for that channel. Releasing notes that were legitimately
-  still held is accepted over leaving any voice stuck.
-- Per block the bridge holds at most 256 MIDI events (the VST3 event list size).
-  Releases are never dropped; one that does not fit is owed and sent first in
-  the next block. Non-release events from skipped blocks yield room to the
-  latest block; whatever still does not fit is dropped and counted.
-- Recovered, lost and dropped counts are exposed through
-  `SandboxGainChain::input_event_diagnostics`.
+## Output ringの有効性を検証する
 
-The layout grows, so parent and sidecar must again come from the same build. A
-child refuses a shared-memory file shorter than its layout instead of faulting.
-The deterministic tenant `builtin-test:dev.floatdaw.sandbox-midi-probe` consumes
-events through the same collector and reports sounding voices as its output, so
-the recovery is tested across a real process boundary with a stalled child.
+Global output sequenceの完了だけでは、それ以前の全ring slotが生成済みとは限らない。Native workerは遅れた場合、中間input sequenceを飛ばすことがある。各output slotはpayload書き込み完了後に正確なgenerationを公開し、再利用前にtagを無効化する。Readerはcopyの前後でbounded atomic orderingによりgenerationを確認し、古いdataや混在dataを破棄する。
 
+Tagにはtransport slotの未使用byteを使うため、parentとsidecarを同時に更新する。古いbuildのhelperはtagを公開しない。出力を有効と誤認せず拒否する。
 
-## Deadline health, owned shutdown, and distributed helper identity
+Sandbox underrun数はdevice xrunとは別に表示する。Healthyなprocessやdevice xrunが0であることだけでは、plugin outputがdeadline内に届いた証拠にならない。Song deliveryは生成済みoutputを待つoffline pathを使い、RT captureではoutput continuityを別途確認する。
 
-A cumulative underrun is diagnostic evidence of a missed deadline, not evidence
-that a process stopped making progress. A fresh heartbeat keeps a live process
-available after an isolated underrun; only process failure or heartbeat timeout
-latches the unhealthy bypass. This removes the extra monitoring-period silence
-that amplified a short miss. It does not claim that all native plug-ins meet every
-RT deadline, and lifetime underrun counts remain visible.
+## Skipped blockの入力eventを回復する
 
-Explicit runtime shutdown is serialized across callers. It stops imports and
-owned periodic workers, stops/drops the audio backend, then joins the Service so
-RT graphs, the separate offline graph/pool, and their children are released before
-shutdown completes. The automation RPC acknowledges the shutdown request; process
-exit and child inventory are checked separately. The session guard is closed only on successful shutdown. Drop
-still releases resources, but deliberately leaves unclean-session recovery
-semantics. A service shutdown failure remains a failure on later attempts.
-The existing handoff rollback path still closes its session before spawning the
-replacement; making handoff quiesce/restart transactional is separate work.
+Native worker（VST3、AU）は最新公開input blockだけを処理する。以前は飛ばしたblockのparameter/MIDI eventが失われ、note-offを一つ失うとvoiceが鳴り続ける場合があった。Generation検証せずに飛ばしたslotを読む方法はさらに危険である。slotは既にempty、次周回用に書き換え途中、または後のgenerationを保持し、それを二重配送する場合がある。
 
-macOS distribution places a separately signed `FloatPluginHost.app` in
-`Contents/Helpers`, with `com.floatdaw.plugin-host` and `LSUIElement=true`.
-The helper has its own library-validation entitlement to load installed vendor
-plug-ins. Tauri's outer app signature seals the already signed helper. The bundled
-main executable chooses this helper automatically; explicit environment overrides
-remain supported, while development executables use their matching Cargo profile
-to avoid launching a stale release helper during debug tests.
+- 各input event slotはgenerationを持つ（shared layoutのtransport-info slot後方）。Sequence `s`を公開するとき、親のlocal sequenceを進める前に、次に使うslot `s + 1`を無効化する（generationを0にし、その後countをemptyにする）。Payload書き込み後にslot `s`へtagを付ける。Childはoutput ringと同様、copyの前後でgenerationを検証し、古い/混在dataを破棄する。
+- Childは最新blockから最大6 block後方まで、まだ有効なskipped blockのeventを順にoffset 0で再生し、その後latest blockのeventを指定offsetで再生する。Skipped parameter changeはIDごとの最後の値へまとめる。遅れたchildがさらに遅れないよう、skipped audioは処理しない。
+- Skipped blockを一つでも回復できない場合、childは自分が配送したnoteとsustainを追跡し、全てに明示的note-offとsustain-offを送る。VST3ではCCはcontroller mapping経由でのみ届くため、CC 120/123だけでは不十分である。入力CC 120/123も同channelの明示note-offへ変換する。正当に保持中のnoteをreleaseすることは、voiceをstuckさせるより安全として許容する。
+- 一blockあたりbridgeが保持するMIDI eventは最大256件（VST3 event list上限）である。Release eventはdropしない。現在blockに収まらないeventは次blockへ繰り越し、先に送る。Skipped block由来のrelease以外のeventはlatest block用の余地を作り、残りはdropして件数を記録する。
+- 回復、喪失、drop数は`SandboxGainChain::input_event_diagnostics`で公開する。
 
-Generated external binaries and the helper are referenced only by the generated
-bundle configuration consumed by `npm run bundle`. Ordinary Cargo/CI builds do
-not require generated packaging inputs in a fresh checkout. Ad-hoc packaging does
-not establish notarization, Gatekeeper acceptance, or durable TCC consent.
+Layoutが拡大するため、parentとsidecarは同じbuildから作る。Childはshared-memory fileが自身のlayoutより短い場合にfaultせず拒否する。Deterministic tenant `builtin-test:dev.floatdaw.sandbox-midi-probe`は同じcollector経由でeventを受け取り、鳴っているvoiceをoutputとして報告する。実際のprocess境界と停止childを含めてevent回復をtestする。
 
+## Deadline health、所有権付きshutdown、配布helper（2026-10-02）
 
-Callback timing reports additionally identify `ArrivalInterval` versus
-`ProcessingDuration`. The former measures backend scheduling gaps; it is not the
-CPU cost of the callback. Backend summary publication uses a lifetime measurement
-sequence, not the retained ring size, so monitoring continues after 4096 samples.
-The total xrun metric still combines the relevant backend/processing/worker/media
-failure counters; it is not a hardware-only diagnosis.
+累積underrunはdeadline missの診断値であり、processが進行しなくなった証拠ではない。Heartbeatが新しいlive processは、一度のunderrun後もavailableを維持する。Process終了またはheartbeat timeoutだけがunhealthy bypassを固定する。これにより短いmissを拡大していた監視period分の無音を取り除く。ただし全native pluginがすべてのRT deadlineを守ると保証せず、累積underrunは表示し続ける。
 
+明示的runtime shutdownは複数caller間で直列化する。Importと所有するperiodic workerを停止し、audio backendを停止/dropし、その後Serviceをjoinする。これによりRT graph、独立offline graph/poolとchildはshutdown完了前に解放される。Automation RPCはshutdown要求を受領したことを応答し、process終了とchild一覧は別途確認する。Session guardはshutdown成功時だけ閉じる。Dropもresourceを解放するが、unclean session recoveryの意味を維持するためclean markerを付けない。Service shutdown失敗は後続attemptでもfailureとして扱う。既存handoff rollback経路はreplacement起動前にsessionを閉じる。Handoffのquiesce/restartをtransaction化する作業は別である。
 
-## GUI Service waits and editor polling (2026-10-01)
+macOS配布では、`Contents/Helpers`内に独立署名した`FloatPluginHost.app`を置き、`com.floatdaw.plugin-host`と`LSUIElement=true`を設定する。Helperにはインストール済みvendor pluginをloadする独自library-validation entitlementを付ける。Tauri outer appのsignatureは署名済みhelperをsealする。Bundled main executableはこのhelperを自動選択する。明示的な環境変数overrideも維持する。開発executableは対応するCargo profileのhelperを選び、debug testで古いrelease helperを起動しない。
 
-Tauri async commands must yield while waiting synchronously on the serialized
-Service. Save, retry, edit, Undo/Redo and instance editor calls dispatch their
-Facade operation to a blocking worker; authorization stays before dispatch and
-CommandBus/revision fences stay inside the transaction. This frees the async
-executor, not the Service itself: a long vendor state capture still serializes
-subsequent Service requests.
+生成した外部binaryとhelperは、`npm run bundle`が使う生成bundle設定からだけ参照する。通常のCargo/CI buildはfresh checkoutに生成済みpackage入力を要求しない。Ad-hoc packagingだけではnotarization、Gatekeeper受け入れ、TCC consentの継続性を確認できない。
 
-Editor lifetime/meter checks use instance existence/revision queries without
-copying all foreign metadata or polling every child's health. Editor state may
-be omitted when both project revision and published graph generation match.
-Graph generation invalidates a cache after retry even when project revision is
-unchanged. It is runtime data, not a persisted schema change.
+Callback timing reportは`ArrivalInterval`と`ProcessingDuration`を区別する。前者はbackendからcallbackが届く間隔であり、callback CPU costではない。Backend summaryは保持ringの長さではなくlifetime measurement sequenceを使うため、4096 sampleを超えても監視する。総xrun metricはbackend、processing、worker、mediaの関連failure counterを組み合わせ、hardwareだけの診断とはしない。
 
-Proposal validation adopts only unchanged foreign processors; mutable built-in
-processors are excluded so rejected drafts cannot change live DSP. The Service
-regression checks processor identity and absence of a project commit.
+## GUI Service waitとeditor polling（2026-10-01）
 
-macOS development GUI launches also need independent main/helper bundles. The
-local launcher embeds frontend assets with `custom-protocol`, builds matching
-sidecars, and signs the helper before the outer app. Profile helper discovery
-validates a SHA-256 stamp of its pre-sign source against the current raw helper;
-byte changes from codesign do not imply a stale build. Exact binary matching
-remains a fallback for legacy unstamped copies. Neither ad-hoc local packaging
-nor the stamp establishes notarization or durable TCC consent.
+Tauri async commandは、serialized Serviceを同期的に待つ間にyieldする必要がある。Save、retry、edit、Undo/Redo、instance editor callはFacade操作をblocking workerへdispatchする。Authorizationはdispatch前に行い、CommandBus/revision fenceはtransaction内に保つ。これでasync executorは空くがService自体は空かない。Vendor state captureが長い間、後続Service requestは直列待ちになる。
 
-A scan reporting deadline does not cancel AU/CLAP discovery. Keep a single scan
-worker and explain wait/restart when it times out; never reclaim its slot merely
-by changing a scan ID, which would permit unbounded abandoned threads.
+Editor lifetime/meter確認では、全foreign metadataをcopyしたりchild healthを頻繁にpollingしたりせず、instance存在/revision queryを使う。Project revisionとpublished graph generationが両方一致すればeditor stateを省略できる。Project revisionが同じでもretry後のcacheを無効化するためgraph generationを使う。これはruntime dataでありschema変更ではない。
 
-Validation: `docs/reports/2026-10-01-gui-plugin-performance-ux.md`.
+Proposal validationでadoptするforeign processorは変更のないものだけとする。Mutable built-in processorは除外し、却下draftがlive DSPを変えないようにする。Service regression testはprocessor identityが保たれ、project commitがないことを確認する。
 
-## Committed foreign processor reuse (2026-10-02)
+macOS開発GUI起動にも独立したmain/helper bundleが必要である。Local launcherは`custom-protocol`でfrontend assetを埋め込み、対応sidecarをbuildし、outer appより先にhelperへ署名する。Profile helper discoveryは現在のraw helperと署名前sourceのSHA-256 stampを照合する。Codesignによるbyte差分だけではstale buildと判断しない。Stampのない古いcopyには完全binary一致をfallbackとして使う。Ad-hoc local packagingでもnotarizationやTCC consent継続性は確認できない。
 
-Pure proposal compilation may reuse only unchanged foreign processors and never
-apply mutable parameters. A committed edit, Undo or Redo may additionally reuse a
-foreign instance with the same plug-in ID, stable slot, state blob, latency, media,
-sample rate, block size and parameter key set. Parameter values are applied only
-after publication; enabled state belongs to the new graph. Active foreign
-automation alone does not invalidate an unchanged instance. Mutable built-in
-processors keep their stricter adoption rules.
+Scanの報告deadlineはAU/CLAP discoveryをcancelしない。単一scan workerを維持し、timeout時は待機または再開の方法を説明する。Scan IDだけを変えてslotを回収すると無制限のabandoned threadが生じるため行わない。
 
-If a foreign parameter queue refuses a committed update, omit only those failed
-instances from the pool and rebuild them from committed state. Do not relabel an
-old chain with new project metadata, and retain unaffected instance identity.
-Regression tests fill all 256 queue slots and verify both the fallback and
-unaffected processors. This avoids silent committed-value loss while preserving
-the sandbox failure boundary.
+Validation: `docs/reports/2026-10-01-gui-plugin-performance-ux.md`。
 
-## Park VST3 editor windows between opens (2026-10-02)
+## Commit済みforeign processorの再利用（2026-10-02）
 
-On macOS, each VST3 sandbox child retains at most one editor view and its
-window after first open. A user close, titlebar close, or Cmd-W is a logical
-close: titlebar requests are deferred to the child loop, which orders the window
-out, marks the editor hidden, and publishes the normal synchronous
-`WindowClosed` gesture boundary. Reopening shows the same attached view. The
-child calls `IPlugView::removed()` only during shutdown, before dropping the
-window and view. This avoids repeatedly destroying vendor GPU renderers on
-close, which reproduced a renderer teardown hang with installed Vital even
-after correcting the host's view/window destruction order.
+Pure proposal compileでは変更のないforeign processorだけを再利用し、mutable parameterを適用しない。Commit済みedit、Undo、Redoでは、plugin ID、stable slot、state blob、latency、media、sample rate、block size、parameter key setが同じforeign instanceも再利用できる。Parameter値はpublication後に適用し、enabled stateは新graphの値を使う。Foreign automationがactiveであるだけでは変更のないinstanceを無効化しない。Mutable built-in processorにはより厳しいadoption規則を適用する。
 
-The VST3 host lifecycle is: create the `IPlugView`; create and install the
-child-owned, window-backed content view; install `IPlugFrame` with `setFrame`;
-then call `attached`. On final teardown, call `removed()` while the parent
-window remains alive; deactivate the host resize callback context; call
-`setFrame(nullptr)` and release the host frame; then drop the native window and
-view. Failed attach/show paths also remove the view and clear the frame before
-releasing their window. Frame callbacks verify the originating view and reject
-invalid dimensions before resizing. These steps keep the callback context and
-parent window valid for the plug-in's lifecycle callbacks.
+Foreign parameter queueがcommit済み更新を拒否した場合、失敗したinstanceだけをpoolから外し、commit済みstateから再構築する。古いchainへ新project metadataを付け替えず、影響のないinstance identityは維持する。Regression testはqueueを256 slot全て埋め、fallbackと他processor identityの維持を確認する。Commit済み値が黙って失われることを避け、sandbox failure境界を維持する。
 
-The sandbox health transition to `IntentionallyClosed` is terminal for that
-shutdown. A concurrent worker/main-loop failure may change health from
-`Available` to `Crashed`, but must not overwrite an already intentional close.
-This preserves the distinction between an owned shutdown and an unexpected
-helper failure.
+## VST3 editor windowをclose後も保持する（2026-10-02）
 
-Parking avoids the reproduced per-close teardown path, but retains the vendor
-editor's memory while hidden. In the installed Vital resource sample, the
-parked helper retained 407,344 KiB RSS versus 201,632 KiB before opening, a
-difference of 205,712 KiB (about 201 MiB, or 211 MB decimal). Over separate
-10-second idle samples, helper CPU time was 0.49 s parked-hidden versus 0.40 s
-never-open; the visible phase used 2.95 s. These are CPU-time and RSS samples,
-not GPU measurements, and do not establish memory impact for other plug-ins.
-No-delay installed-Vital open/close stress passed twice for 30 cycles, and
-three fresh-child immediate close/shutdown checks exited normally. The
-successful run's raw console and `ps` logs were not retained; the measurements
-are recorded in `docs/reports/2026-10-02-gui-production-audit.md` and should not
-be treated as independently reproduced here. A periodic approximately 490 ms
-close-latency cluster remains unexplained. Fresh bundled-GUI validation is
-still required.
+macOSでは各VST3 sandbox childが、初回open後にeditor viewとwindowを最大一つ保持する。利用者、titlebar、Cmd-Wによるcloseは論理closeとする。Titlebar requestをchild loopへ送り、windowをorder outし、editorをhiddenとして、通常の同期`WindowClosed` gesture境界を公開する。再open時は同じattached viewを表示する。Childはshutdown時だけ`IPlugView::removed()`を呼び、その後windowとviewを解放する。
 
-References: Steinberg's [`IPlugView::removed()` contract](https://github.com/steinbergmedia/vst3_pluginterfaces/blob/master/gui/iplugview.h#L1016-L1020)
-and JUCE's [`setFrame` / `removed` / `setFrame(nullptr)` order](https://github.com/juce-framework/JUCE/blob/master/modules/juce_audio_processors/format_types/juce_VST3PluginFormat.cpp#L1856-L1918).
+この方針は、host側のview/window解放順を修正しても、インストール済みVitalでclose時のvendor GPU renderer teardownがhangした再現問題を避ける。
 
+VST3 host lifecycleは次の順序とする。`IPlugView`を生成し、child-owned window-backed content viewを作ってinstallし、`IPlugFrame`を設定してから`attached`を呼ぶ。最終teardownでは親windowが有効な間に`removed()`を呼び、host resize callback contextを無効化し、`setFrame(nullptr)`を呼んでhost frameを解放してからnative window/viewをdropする。Attach/show失敗時もwindow解放前にviewをremoveしてframeをclearする。Frame callbackは元viewを確認し、無効寸法をrejectする。これによりplugin lifecycle callback中のcallback contextと親windowを有効に保つ。
 
-## Preview render scheduling and device buffers (2026-10-02)
+Sandbox healthの`IntentionallyClosed`はshutdown中の終端状態とする。並行worker/main loop failureは`Available`を`Crashed`に変えてよいが、意図的なcloseを上書きしない。
 
-Preview renders capture immutable project/media/compiler snapshots on Service and
-run on a single bounded offline worker. One queued job is allowed; further jobs
-return structured busy. Draft validation remains on Service. The worker owns its
-snapshots and uses the existing independent offline graph/cache; it never borrows
-RT processors. Accepted jobs drain before Service teardown, and worker failure
-responds explicitly. This releases edit/query scheduling while preserving render
-isolation. Vendor live-state capture still serializes on Service.
+### 計測と制約
 
-Before constructing output callbacks and sandbox block storage, the CPAL adapter
-selects the same device/rate/channel/sample format as stream creation and bounds
-the requested frames to its reported range. Desktop status exposes the adjusted
-nominal size; user preferences retain the requested value for other devices.
-Input configuration also respects the selected range. Actual host callback sizes
-may differ, so existing preallocated conversion/chunking guards remain necessary.
+Windowを保持することで再現したclose時teardown経路を避けるが、hidden時もvendor editorのmemoryを保持する。Installed Vitalのresource sampleでは、hidden状態のhelper RSSは407,344 KiB、open前は201,632 KiBであり、差は205,712 KiB（約201 MiB、10進で211 MB）だった。別々の10秒idle sampleではhelper CPU timeはhidden 0.49 s、未open 0.40 s、visible時2.95 sだった。これはCPU timeとRSSの測定であり、GPU計測ではなく、他pluginのmemory影響も示さない。
 
-## AU document state の契約追補（2026-10-02）
+DelayなしでInstalled Vitalをopen/closeするstress testは30 cycleを2回通過した。Fresh childを使った即時close/shutdownも3回正常終了した。成功runのraw consoleと`ps` logは保存されていない。計測値は`docs/reports/2026-10-02-gui-production-audit.md`に記録されており、このADRで独立に再現した結果として扱わない。約490 msに集中する周期的close latencyは原因不明のままである。新しいbundled GUIでの検証が必要である。
 
-AU の `state` / `set_state` はproject snapshotの保存・復元に使うため、
-`kAudioUnitProperty_ClassInfoFromDocument` (50) を先に試し、未実装/エラー時は
-従来の `ClassInfo` (0) へfallbackする。取得成功時のみ返されたCFPropertyListの
-所有権を扱う。設定時は一個のparse済みproperty listを両試行で利用し、最終的に一度releaseする。
-成功したdocument取得がnullのときもlegacyへfallbackし、legacyの空state扱いは維持する。
+参考: Steinbergの[`IPlugView::removed()`契約](https://github.com/steinbergmedia/vst3_pluginterfaces/blob/master/gui/iplugview.h#L1016-L1020)と、JUCEの[`setFrame`/`removed`/`setFrame(nullptr)`順序](https://github.com/juce-framework/JUCE/blob/master/modules/juce_audio_processors/format_types/juce_VST3PluginFormat.cpp#L1856-L1918)。
 
-明示的な `.aupreset` ファイル読み込みを将来追加する場合は、project復元とは区別し、
-preset-scoped `ClassInfo` を選ぶ必要がある。現状のsandbox loadはproject state blobの復元。
-blob形式/schemaは変更せず、既存blobも読み込む。これはRaum停止の原因確定や解決宣言ではない。
+## Preview renderのscheduleとdevice buffer（2026-10-02）
+
+Preview renderはService側でimmutableなproject/media/compiler snapshotを取得し、単一の上限付きoffline workerで処理する。Queueは一件だけ許可し、それ以上は構造化busy responseを返す。Draft validationはService側に残す。Workerはsnapshotを所有し、既存の独立offline graph/cacheを使う。RT processorを借用しない。受理済みjobはService teardown前にdrainし、worker failureは明示応答する。Vendor live-state captureは引き続きServiceを直列化する。
+
+Output callbackとsandbox block storageを作る前に、CPAL adapterがstream作成時と同じdevice/rate/channel/sample formatを選び、報告された範囲へ要求frame数を制限する。Desktop statusは調整後のnominal sizeを表示し、user preferenceには他deviceでも使える要求値を保持する。Input configurationも選択範囲に従う。Host callbackの実際のframe数は異なる場合があるため、既存の事前確保conversion/chunking guardを維持する。
+
+## AU document state契約の追補（2026-10-02）
+
+AUの`state`/`set_state`はproject snapshotの保存・復元に使う。そのため`kAudioUnitProperty_ClassInfoFromDocument`（50）を先に試し、未実装またはerror時に従来の`ClassInfo`（0）へfallbackする。取得成功時だけ返されたCFPropertyListのownershipを扱う。設定時には一つのparse済みproperty listを両試行で使い、最後に一度releaseする。
+
+Document state取得が成功してもnullを返した場合はlegacyへfallbackする。Legacyのempty state扱いは維持する。将来、明示的な`.aupreset`読み込みを追加する場合、project復元とは区別し、preset-scoped `ClassInfo`を使う。現状のsandbox loadはproject state blobを復元する。Blob形式/schemaは変更せず、既存blobも読み込む。この追補はRaum停止の原因を確定したり解決したと宣言したりするものではない。
 
 根拠: [Apple ClassInfoFromDocument](https://developer.apple.com/documentation/audiotoolbox/kaudiounitproperty_classinfofromdocument)。
 
-## Primary API references checked during the GUI audit
+## GUI監査時に確認したPrimary API reference
 
-- Apple documents [ClassInfoFromDocument](https://developer.apple.com/documentation/audiotoolbox/kaudiounitproperty_classinfofromdocument)
-  as the preferred document restore property, falling back to ClassInfo on unsupported/error.
-  [fullStateForDocument](https://developer.apple.com/documentation/audiotoolbox/auaudiounit/fullstatefordocument)
-  describes the corresponding document snapshot and its AUv2 bridge. This supports the
-  document-state preference; it does not establish the cause of a vendor state-save hang.
-- CPAL's [BufferSize contract](https://docs.rs/cpal/latest/cpal/enum.BufferSize.html)
-  treats Fixed as a request and permits host/device callback variation. This audit
-  measures frames at the callback and projects them through the existing adapter;
-  it does not infer actual size from the requested configuration.
+- Appleは[ClassInfoFromDocument](https://developer.apple.com/documentation/audiotoolbox/kaudiounitproperty_classinfofromdocument)を優先document restore propertyとして説明し、非対応/error時にClassInfoへfallbackする。[fullStateForDocument](https://developer.apple.com/documentation/audiotoolbox/auaudiounit/fullstatefordocument)は対応するdocument snapshotとAUv2 bridgeを説明する。これはdocument stateを優先する根拠であり、vendor state-save hangの原因を特定する根拠ではない。
+- CPALの[BufferSize契約](https://docs.rs/cpal/latest/cpal/enum.BufferSize.html)ではFixedは要求値であり、host/device callback sizeが変わる場合がある。この監査ではcallback実frame数を測り、既存adapter経由で公開する。要求値から実際のcallback sizeを推定しない。
 
-## AU render clock and retained MIDI ownership (2026-10-02)
+## AU render clockと保持MIDI ownership（2026-10-02）
 
-The AU render timestamp and project transport position have different lifetimes.
-The project position may stop or seek backwards; the AU render clock advances by
-the processed frame count on every callback, including stopped tail/audition
-processing. All output buses in one render cycle receive the same timestamp,
-then the render clock advances once. Vendor transport callbacks continue to
-receive the actual project position and playing state. This follows Apple's
-[AudioUnitRender contract](https://developer.apple.com/documentation/audiotoolbox/audiounitrender%28_%3A_%3A_%3A_%3A_%3A_%3A%29?language=objc).
-Resetting the render timestamp to a parked transport position caused a fresh
-22-instance production project to repeat an identical 512-frame buffer after
-Stop. With separate clocks, the same native project decayed to exact silence;
-the before/after audio and measurement conditions are in the GUI audit report.
+AU render timestampとproject transport positionは別々の寿命を持つ。Project positionは停止や逆方向seekがある一方、AU render clockはstopped tail/auditionを含む各callbackの処理frame数だけ進む。同じrender cycle内の全output busは同じtimestampを受け取り、その後clockを一度だけ進める。Vendor transport callbackには実際のproject positionとplaying stateを渡す。
 
-Timeline note/sustain ownership also follows a retained foreign processor,
-rather than a compiled graph generation. The compiler pool adopts a fixed-size
-atomic MIDI ledger together with the processor. Otherwise deleting a held note
-could remove its key from the new graph before its voice was released. Stop and
-discontinuity release explicit channel/key NoteOffs and sustain-off; queue
-rejection retains ownership and retries. External timeline dispatch remains
-gated while discontinuity releases are pending, then chases the current timeline
-once. Live audition is not added to the timeline-owned ledger.
+停止中のtransport positionへrender timestampを戻すと、22 instanceのfresh production projectでStop後に512-frame bufferが完全一致して繰り返された。Clockを分けると同じnative projectはexact silenceまでdecayした。比較音声と測定条件はGUI audit reportに記録する。
 
-The VST3 native frame exported C ABI uses `(view, context, callback)` on both
-sides. The boundary contract test creates a frame through the exported function
-and verifies view identity and callback context, so a reversed pointer order
-cannot pass solely through a direct C++ constructor test.
+Timeline note/sustain ownershipもcompiled graph generationではなく、保持したforeign processorに結び付ける。Compiler poolはprocessorと共に固定長atomic MIDI ledgerをadoptする。そうしないとheld noteを削除した際、新graphでkeyが失われvoiceをreleaseできない。Stopとdiscontinuityでは明示的channel/key NoteOffとsustain-offを送る。Queueが拒否した場合はownershipを保持してretryする。Discontinuity releaseが残っている間は外部timeline dispatchを止め、解放後に現在timelineを一度chaseする。Live auditionはtimeline所有ledgerへ追加しない。
 
-## AU callback ABI and explicit transport relocation (2026-10-02)
+VST3 native frameがexportするC ABIは両側で`(view, context, callback)`順を使う。Boundary contract testはexport関数からframeを作りview identityとcallback contextを検証するため、C++ constructorだけのtestでpointer順の逆転を見逃さない。
 
-HostCallbackInfo field order and transport v1/v2 signatures follow the installed Apple SDK, verified by an Objective-C++ offsetof/sizeof and actual SDK callback invocation probe. Version 1 has no recording output. Callback readers use bounded atomic snapshots; a writer overlap returns CannotDoInCurrentContext (-10863), without inventing tempo/position values or consuming a pending transport change.
+## AU callback ABIと明示的transport relocation（2026-10-02）
 
-The sandbox transport block carries cycle start/end in quarter-note beats and an engine-owned timeline epoch. The engine increments the epoch for explicit seek, a stop edge (including Stop→Play between callbacks), and each loop wrap. A child skipping stale audio blocks does not increment it. AU transport changed compares this epoch and playback/record/cycle state rather than inferring relocation from a missing sample block. The AU render timestamp still advances independently of the parked project timeline.
+HostCallbackInfoのfield順とtransport v1/v2 signatureは、インストール済みApple SDKに合わせる。Objective-C++のoffsetof/sizeof testと実SDK callback呼び出しprobeで検証する。Version 1にはrecording outputがない。Callback readerは上限付きatomic snapshotを読む。Writerと競合した場合は`CannotDoInCurrentContext`（-10863）を返し、tempo/positionを捏造したり、pending transport changeを消費したりしない。
 
-This internal shared-memory layout grows from64 to88 bytes; parent and all plugin helpers must be rebuilt and deployed together. The GUI launcher’s four-binary source fingerprint check enforces the matching build for development launches. Native acceptance must use that matching build rather than reusing a helper from an earlier app.
+Shared transport blockにはquarter-note beat単位のcycle start/endとengine所有のtimeline epochを含める。Engineは明示seek、stop edge（callback間にStop→Playが完了した場合も含む）、loop wrapごとにepochを増やす。Childがstale audio blockをskipしただけでは増やさない。AUのtransport changed判定は、sample blockの欠落から推測せず、このepochとplayback/record/cycle stateを比較する。AU render timestampは停止中のproject timelineとは独立して進める。
 
-### Transport snapshot contention and editor state capture
+Internal shared-memory layoutは64 byteから88 byteへ拡張される。Parentと全plugin helperを同時にrebuild/deployする。GUI launcherの4 binary source fingerprint checkはdevelopment起動でbuild一致を確認する。Native acceptanceは古いapp helperを使わず、この一致buildで行う。
 
-The shared transport snapshot is optional when its bounded seqlock read overlaps a writer. AU/VST3 child workers skip publication for that block rather than sending invented tempo, beat, loop bounds, or timeline epoch to a vendor. This retains the existing parent underrun path. The normal snapshot remains allocation-free and bounded.
+### Snapshot競合とEditor state capture
 
-Inline stopped graph capture follows the same editor boundary as the asynchronous capture worker: acquire a settled-editor token before vendor state retrieval, and verify that the token is current afterward. An unsettled or changed editor boundary preserves the old blob and reports incomplete capture. A Play-to-Stop transition between save dispatch and capture cannot bypass this check.
+Bounded seqlock read中にwriterと競合した場合、shared transport snapshotはoptionalである。AU/VST3 child workerはそのblockのpublicationをskipし、捏造したtempo、beat、loop bound、timeline epochをvendorへ送らない。既存のparent underrun経路へ渡す。通常時のsnapshot処理はallocation-freeかつ上限付きである。
+
+停止graphからinline captureする場合も、asynchronous capture workerと同じeditor boundaryを守る。Vendor state取得前にsettled-editor tokenを得て、取得後にtokenが有効か確認する。Editorがsettleしていないか途中で変わった場合、古いblobを維持しcapture未完了を報告する。Save dispatchとcaptureの間にPlay→Stopが起きても、この確認を迂回しない。

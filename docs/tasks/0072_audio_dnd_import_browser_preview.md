@@ -1,14 +1,11 @@
 # 0072 オーディオ D&D インポート + ブラウザ試聴 (UI / tauri)
 
-担当: Antigravity (agy --print, Gemini 3.5 Flash) / 設計責任: Fable
-前提: 0067 マージ済 (HEAD)。計画: docs/float_daw_phase6_5_plan.md
-
 ## 目的
 (1) OS のファイルをタイムラインへドラッグ&ドロップしてオーディオを取り込めるようにする。
 (2) 取り込み前/ライブラリのファイルをブラウザパネルで試聴 (プレビュー再生) できるようにする。
 全DAW標準のワークフロー。現状はボタン→ファイルダイアログの import のみ。
 
-## 背景 (Fable 確認済みの現状)
+## 背景 (現状)
 - バックエンドの取り込みは既存: tauri コマンド `import_media`
   (apps/desktop/src-tauri/src/commands.rs:123) が内部で `import_media_path(&path)` を呼ぶ。
 - UI 側は App.tsx:1398/1446 で `invoke("import_media")` をボタンから呼ぶのみ
@@ -26,7 +23,7 @@
 3. i18n: 追加 UI 文言を en/ja/ko/de 全ロケールに追加 (既存 locales 規約に従う)。
 
 ## 対象外 / 変更禁止
-- crates/ の DSP/エンジンのオーディオ合成ロジック変更 (0069 と並行のため衝突回避)。
+- crates/ の DSP/エンジンのオーディオ合成ロジック変更。
   必要な tauri/facade の薄い追加は可だが、graph.rs 等の RT 経路は触らない。
 - 0067/0068/0070/0071 の領域。App.tsx の大規模分割はしない。
 
@@ -43,6 +40,5 @@
 ## 実行すべき検証 / 運用ルール
 - tsc -b / npm run build / vitest run を自分で実行しログ報告 (PASS 自己申告のみ不可、
   実行結果を貼ること)。
-- 既存の未コミット変更を壊さない。無関係変更なし。commit/push/reset/clean しない。
 - 終了時 `docs/reports/0072_audio_dnd_import_browser_preview_report.md` を規約形式で作成。
 - **重要**: 実装した内容と報告が乖離しないこと。未実装項目は正直に「未実装」と記載。

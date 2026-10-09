@@ -1,8 +1,6 @@
 # 0068a MIDI CC / ピッチベンド — core/engine/synth/plugin (UI除く)
 
-担当: Codex (gpt-5.6-sol, high) / 設計責任: Fable
 設計書: `docs/design/0068_midi_cc_pitchbend.md` (正典。忠実に実装せよ)
-前提: 0067/0069/0072 マージ済 HEAD。UI (PianoRoll レーン) は別タスク 0068b。
 
 ## 目的
 MIDI クリップに CC / ピッチベンド / チャンネルプレッシャの語彙を追加し、編集(コマンド)・
@@ -45,7 +43,6 @@ MIDI クリップに CC / ピッチベンド / チャンネルプレッシャの
 
 ## 運用ルール
 - cargo build/clippy -D warnings/fmt --check/test を自分で実行しログ報告。
-- 既存の未コミット変更を壊さない。無関係変更なし。commit/push/reset/clean しない。
 - 終了時 `docs/reports/0068a_midi_cc_pitchbend_core_report.md` を規約形式で作成
-  (使用モデル/実施内容/設計判断/変更ファイル/コマンド/テスト結果/残課題/
+  (実装内容/設計判断/変更ファイル/検証コマンド/テスト結果/残課題/
   git status --short 要約/git diff --stat 要約)。

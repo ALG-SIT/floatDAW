@@ -1,43 +1,40 @@
-# 受け入れ条件テンプレート（エージェント自己検証用）
+# 受け入れ条件のテンプレート
 
-`docs/tasks/<id>_<name>.md` を書くとき、以下のブロックをそのまま埋める。人間が見て判断する項目を残さない。
-各行は「コマンド → 期待値」の形にし、期待値は数値・構造・ファイルの存在で表す。
-閾値の根拠は `docs/ai/agent_verification_guide.md` §7。
+タスク文書には、実装結果をコマンドや構造で判定できる条件を書く。手作業で「問題なさそう」と判断する条件だけを受け入れ基準にしない。閾値の根拠は[エージェント検証ガイド](../ai/agent_verification_guide.md)の「数値判定」を参照する。
 
 ```markdown
-## 受け入れ条件（機械判定）
+## 受け入れ条件
 
-### A. ビルド・静的チェック
-- `cargo fmt --all -- --check` → exit 0
-- `cargo clippy -p <crate> --all-targets -- -D warnings` → exit 0（完了前は `--workspace`）
-- `cargo test -p <crate>` → 0 failed（新規テスト名: …）
-- フロント変更時: `cd apps/desktop && npm run build && npm test` → exit 0
+### A. ビルドと静的検査
+- `cargo fmt --all -- --check` → 終了コード0
+- `cargo clippy -p <crate> --all-targets -- -D warnings` → 終了コード0（完了時はworkspace全体）
+- `cargo test -p <crate>` → 失敗0件（新規テスト名を記載）
+- フロントエンド変更時: `cd apps/desktop && npm run build && npm test` → 終了コード0
 
-### B. ヘッドレス機能検証（`scripts/agent_accept.sh` と同じ流儀）
-- `floatctl launch --project $P --new-project --no-audio --http-port 0` → discovery JSON、`.floatdaw/automation.json` 生成
-- `floatctl --project $P <操作1>` → `result` に … が含まれる／`state.tracks.len == N`／`revision == M`
-- `floatctl --project $P wait_revision '{"min_revision":M}'` → 5 秒以内
-- 失敗系: `floatctl --project $P <不正操作>` → `error.message` に "…" を含み、`revision` が変わらない
-- Undo: `floatctl --project $P undo` → `revision` が戻り、`state` が操作前と等しい
+### B. 画面を使わない機能検証
+- `floatctl launch --project "$P" --new-project --no-audio --http-port 0` → discovery JSONと`.floatdaw/automation.json`を生成
+- `floatctl --project "$P" <operation>` → `result`に期待値を含み、track数・revisionが指定値になる
+- `floatctl --project "$P" wait_revision '{"min_revision":M}'` → 5秒以内に完了
+- 拒否系: 不正な操作で`error.message`に期待文字列を含み、revisionが変わらない
+- Undo: `floatctl --project "$P" undo` → revisionが戻り、stateが操作前と一致
 
-### C. 音の検証
-- 決定的: `render_preview` / golden（`cargo test -p float-engine --test golden_render_0082`）→ 差分 ≤ 2e-4、
-  意図した変更なら `FLOAT_UPDATE_GOLDEN=1` で更新し WAV 差分を PR に添付
-- RT: `seek 0 → play → capture out.wav --seconds N → stop` →
-  `dropped_samples == 0`、`non_finite == 0`、`peak ∈ [下限, 上限]`、`max_adjacent_step ≤ …`
-- `float-audio-lab analyze --wav out.wav --kind full` → `discontinuities == 0`、`true_peak_dbtp ≤ 0`、
-  `integrated_lufs ∈ [..]`（音量に意味がある変更のみ）
-- 比較: `float-audio-lab compare --wav out.wav --reference expected.wav --tolerance 1e-4` → exit 0
+### C. 音声検証
+- 決定的な検証: `render_preview`または`cargo test -p float-engine --test golden_render_0082` → 差分2e-4以下。意図した変更では`FLOAT_UPDATE_GOLDEN=1`で基準WAVを更新し、差分をレビュー資料に添付
+- 実時間検証: `seek 0 → play → capture out.wav --seconds N → stop` → `dropped_samples == 0`、`non_finite == 0`、`peak`が指定範囲内、`max_adjacent_step`が指定上限以下
+- `float-audio-lab analyze --wav out.wav --kind full` → `discontinuities == 0`、`true_peak_dbtp <= 0`。音量を変える機能では`integrated_lufs`も指定範囲内
+- 比較: `float-audio-lab compare --wav out.wav --reference expected.wav --tolerance 1e-4` → 終了コード0
 
-### D. UI の検証（UI に触れた変更のみ）
-- `floatui --project $P open` → ready
-- `floatui snapshot` → `openPanels.<…>`／`tracks[i].clips[j]` が期待値、`errors == []`
-- `floatui click <testid>` → `snapshot` と `floatctl state` の `revision`/`tracks` が一致
-- `floatui screenshot before.png` / `after.png` を handoff に添付（差分の説明を 1 行）
-- `floatui console` → `console.error` が 0 件（既知の例外は列挙）
+### D. UI検証（画面を変更した場合）
+- `floatui --project "$P" open` → ready
+- `floatui snapshot` → panel/clipの状態が期待どおりで、`errors == []`
+- `floatui click <testid>`後、snapshotと`floatctl state`のrevision/track状態が一致
+- `floatui screenshot before.png`と`after.png`を保存し、差分を一文で説明
+- `floatui console` → `console.error`が0件。既知の例外があれば列挙
 
-### E. degrade・境界
-- `FLOAT_DISABLED_PLUGIN_BACKENDS=all` で B と C が通る（`scripts/plugin_degrade_matrix.sh`）
-- 入力注入: `record-audio` / `record-midi`（該当機能のみ）→ クリップ生成、`peak > 0` または note 数 ≥ 1
-- `shutdown` 後に `.floatdaw/automation.json` が消えている（クラッシュ検出）
+### E. 縮退動作と境界
+- `FLOAT_DISABLED_PLUGIN_BACKENDS=all`でBとCを実行し、plugin backend不在時も確認（`scripts/plugin_degrade_matrix.sh`）
+- 録音機能では`record-audio`または`record-midi`へ入力を与え、clip生成とpeakまたはnote数を確認
+- `shutdown`後に`.floatdaw/automation.json`が削除される
 ```
+
+例の`$P`は検証用プロジェクトの絶対パスを設定するshell変数である。`<operation>`と`<testid>`、`M`、各閾値は対象機能に合わせて置き換える。

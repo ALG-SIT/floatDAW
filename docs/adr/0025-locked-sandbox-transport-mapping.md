@@ -1,31 +1,25 @@
-# ADR-0025: Locked Sandbox Transport Mapping
+# ADR-0025: Sandbox トランスポート マッピングをメモリ ロックする
 
-- Status: Accepted
-- Date: 2026-06-19
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 日付: 2026-06-19
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-ADR-0020 used file-backed `memmap2` mappings for the sandbox audio ring. Mapping
-creation is non-RT, but a file-backed mapping can still incur major page faults
-or dirty-page writeback under memory pressure.
+ADR-0020ではsandbox audio ringにfile-backed `memmap2` マッピングを使った。マッピング作成はRT外だが、メモリ pressure下ではfile-backed マッピングにmajor page faultやdirty-page writebackが起きる可能性がある。
 
-## Decision
+## 決定
 
-Keep the current path-based mapping protocol for this step, but call `mlock` on
-the full mapping immediately after creation/open. Mapping and locking happen
-outside the audio callback. RT access remains fixed atomic loads/stores.
+この段階ではパスを使うマッピングプロトコルを維持し、作成またはオープン直後にマッピング全体へ`mlock`をかける。マッピングとメモリロックはオーディオコールバック外で行う。RTアクセスはアトミックな読み書きに限る。
 
-Named shared memory remains the preferred portable end state: `shm_open` on
-macOS/Linux and `CreateFileMapping` on Windows. The path-backed mapping survives
-for now because child handoff already exists and the locked pages close the
-immediate RT page-fault/writeback gap on the tested macOS path.
+最終的な移植可能方式にはnamed shared メモリを推奨する。macOS/Linuxでは`shm_open`、Windowsでは`CreateFileMapping`を使う。childへの引き渡しに既存パスが使え、検証したmacOS経路でpage fault/writebackの懸念を抑えられるため、当面はpath-backed マッピングを維持する。
 
-## Consequences
+## 理由
 
-- RT callbacks do not intentionally touch pageable transport memory.
-- Mapping setup can fail if the OS refuses the lock; this is a non-RT
-  instantiate failure and must surface as unavailable/degraded for real plug-ins.
-- Windows still needs a `VirtualLock`/named-handle implementation before
-  platform sign-off.
+マッピングしたpageをメモリに固定すれば、OSがトランスポート メモリをpage outすることによるRT処理中の遅延を抑えられる。
 
+## 影響
+
+- RT コールバックはpageableなトランスポート メモリに意図せず触れない。
+- OSがメモリ ロックを拒否した場合は、RT外のinstantiate失敗として扱い、実プラグインをunavailable/degradedにする。
+- Windowsのplatform sign-offには`VirtualLock`またはnamed handleの実装が必要である。

@@ -1,31 +1,25 @@
-# ADR-0100: Calibrate whole-file spectrum summaries
+# ADR-0100: 全ファイルのスペクトル要約を較正する
 
 - Status: Accepted
 - Date: 2026-10-03
 - Owners: Float DAW maintainers
 
-## Decision
+## 背景
 
-`analyze_interleaved` spectrum summaries process the complete input in bounded,
-non-overlapping windows. A radix-2 FFT with Hann-window power normalization
-produces one-sided band power; each channel's mean-square contribution is
-averaged across channels, then reported as dBFS. The centroid uses normalized
-magnitude weights across the same windows. Bins cover 20 Hz through Nyquist,
-including frequencies above 12 kHz at 48 kHz sample rate. Stereo channels are
-analyzed independently so antiphase audio cannot cancel.
+`analyze_interleaved`のスペクトル要約が入力末尾のwindowだけを使い、powerも正規化していなかった。この値はaudio analysisとtraining recordで使われる。
 
-This corrects `SpectrumSummary` values consumed by audio analysis and training
-records. Existing schema-v1 records may contain values from the former
-last-window, unnormalized calculation; do not mix old and new measurements in
-a training set without regenerating or otherwise versioning those measurements.
-The short-window calibration check uses a 1 kHz, 0.25-amplitude tone followed
-by an equal silent tail at active lengths from 128 to 4096 frames. The maximum
-observed band-power deviation from whole-file mean-square energy was 0.67 dB
-at 128 active frames; all longer cases were within 0.16 dB. Very short or
-strongly non-stationary fragments therefore retain finite-window estimation
-error.
+## 決定と理由
 
-The `mix_features` v2 contract remains independent and unchanged. It extracts
-its own seven relative-energy bands and spectral-center feature, and its
-contract explicitly freezes feature values for existing training records and
-models (`crates/float-dsp/src/mix_features.rs`).
+入力全体を上限付きの重複しないwindowに分ける。radix-2 FFTとHann window power normalizationで片側band powerを求め、各channelのmean-square寄与をchannel間で平均してdBFSで報告する。centroidは同じwindow群の正規化magnitude weightから求める。binは20 HzからNyquistまでとし、48 kHz時に12 kHz超も含める。stereoはchannel別に解析し、逆相音声が相殺しないようにする。
+
+これにより`SpectrumSummary`の値を全入力の代表値へ修正する。schema-v1 recordには旧last-window/未正規化計算の値が含まれる可能性があるため、再生成または別version管理なしに新測定と同じtraining setへ混在させない。短window較正では1 kHz、amplitude 0.25のtoneと同じ長さのsilent 末尾を使い、active lengthを128–4096 frameで測った。全体mean-square energyに対するband-power最大偏差はactive 128 frameで0.67 dB、より長い全条件で0.16 dB以内だった。極短または非定常な断片にはfinite-window推定誤差が残る。
+
+`mix_features` v2は独立した契約で変更しない。7つのrelative-energy bandとspectral-centerを別計算し、既存record/modelのfeature値を固定する（`crates/float-dsp/src/mix_features.rs`）。
+
+## 影響
+
+新旧`SpectrumSummary`値の意味が異なるため、training data作成時に測定versionを揃える必要がある。mix featureとその既存契約は影響を受けない。
+
+## 検証
+
+記載したtone/silent-tail条件でwindow長ごとの偏差を測定する。既存`mix_features`契約テストで値が不変であることを確認する。

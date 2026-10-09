@@ -1,10 +1,8 @@
-# タスク0031: Phase 4 AU(Audio Unit)バックエンド(macOS)
-
-担当: **Codex**(macOS システムフレームワーク ABI・sandbox 規律が核)。設計書 v3 §9「AU は Phase 4(macOS のみ)。`BackendKind::Au` は最初から型に存在」/ PluginBackend 抽象。前提: 既存 `crates/float-plugin`(PluginBackend 抽象 + backend_kind)、`crates/float-plugin-sandbox`(子プロセス隔離)、`crates/float-vst3`(FFI パターンの参考)。
+# タスク0031: AU(Audio Unit)バックエンド(macOS)
 
 ## 0. スコープと境界(厳守)
 
-macOS の Audio Unit(AUv2/AudioComponent)をホストする**バックエンドを PluginBackend 抽象に載せる**。変更してよい crate: 新規 `crates/float-au`(AU FFI + backend)、`crates/float-plugin`(`BackendKind::Au` の登録・ディスパッチ)、必要なら `crates/float-plugin-sandbox`(AU 子プロセスホスト)。**`crates/float-engine` RT callback/graph・`crates/float-ml`・`apps/ml-worker`・`crates/float-tools` 意味層・`apps/desktop` には触れない**(0032 が並行で core/engine/desktop を触る)。
+macOS の Audio Unit(AUv2/AudioComponent)をホストする**バックエンドを PluginBackend 抽象に載せる**。変更してよい crate: 新規 `crates/float-au`(AU FFI + backend)、`crates/float-plugin`(`BackendKind::Au` の登録・ディスパッチ)、必要なら `crates/float-plugin-sandbox`(AU 子プロセスホスト)。**`crates/float-engine` RT callback/graph・`crates/float-ml`・`apps/ml-worker`・`crates/float-tools` 意味層・`apps/desktop` には触れない**。
 
 **核(必達):**
 1. **AU コンポーネント発見(scan)**: `AudioComponentFindNext` 等でシステムの AU(kAudioUnitType_Effect 中心)を列挙し、descriptor(type/subtype/manufacturer/name)を返す。
@@ -37,9 +35,3 @@ macOS の Audio Unit(AUv2/AudioComponent)をホストする**バックエンド�
 3. `BackendKind::Au` が PluginBackend 抽象に載る。instantiate 失敗の構造化エラー。
 4. `cargo build/test/clippy/fmt --workspace` PASS(必要なら `TMPDIR=/private/tmp`)。
 5. engine/ml/tools/desktop 未変更(`git status`)。allocation-gated 違反0維持。
-
-## 5. 報告書書式
-
-冒頭ステータス。受け入れマトリクス。追加/変更ファイル。到達点と未達(AUv3/GUI/実 AU 検証範囲)を正直に。引き継ぎ。
-
-作業完了後コミットしないこと。報告書必須。web 調査可(AudioComponent / AudioUnitRender / coreaudio-sys)。

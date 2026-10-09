@@ -1,8 +1,8 @@
-# 0080 AI Partner provider integration and external MCP usability
+# 0080 AI Partnerのプロバイダー連携と外部MCPの利用性
 
 ## 目的
 
-現在のキーワードベース疑似AI入力を、実際のLLMと対話できるAI Partnerへ置き換える。ローカルモデル（Ollama、LM Studio等）とクラウドモデル（最初の正式対応はGemini）を選択でき、同時にClaude Desktop等の外部エージェントは既存MCP Tool API経由で同じDAWを操作できる状態にする。
+キーワードベースの疑似AI入力を、実際のLLMと対話するAI Partnerへ置き換える。ローカルモデル（Ollama、LM Studio等）とクラウドモデルを交換可能なprovider境界から利用できるようにし、Claude Desktop等の外部エージェントも既存MCP Tool API経由で同じDAWを操作できるようにする。
 
 設計判断は `docs/adr/0080-ai-provider-boundary-and-credentials.md` を正典とする。
 
@@ -38,7 +38,7 @@
 
 - Claude Desktop等が接続するための実際の設定例をOS別に文書化する。秘密値そのものは文書やログへ出さない。
 - 外部MCPから `get_capabilities` / state query / proposal作成ができ、UIへproposalが現れ、人間が採用でき、履歴とUndoへ同じ粒度で残る。
-- 外部MCPは既定で直接commitできず、ProposeOnlyを維持する。
+- 外部MCPの操作はtransport名ではなく、認証済みprincipalに付与されたgrantで認可する。`ReadOnly`/`ProposeOnly`は編集をcommitできず、`ExecuteSafe`は許可された編集をCommandBus経由で反映できる。破壊的操作は対象revisionと内容に束縛した一回限りの明示承認を要する。詳細は[ADR-0109](../adr/0109-shared-production-skills-api.md)に従う。
 
 ## テスト
 

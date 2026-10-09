@@ -1,158 +1,101 @@
-# ADR-0093: Mix Predictor v2 learns to restore a perturbed track
+# ADR-0093: Mix Predictor v2は攪乱されたトラックを基準状態へ戻す
 
-- Status: Accepted
-- Date: 2026-09-28
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 日付: 2026-09-28
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-The Mix Predictor behind `propose_fx_chain(use_model: true)` (task 0039) maps
-18 analysis features to five absolute values: clip gain, track volume, pan, EQ
-low and EQ mid. Task 0093 measured it and found that it cannot learn anything:
+Task 0039で`propose_fx_chain(use_model: true)`に接続したMix Predictorは、18個のanalysis featureからクリップ gain、トラック volume、pan、EQ low、EQ midの絶対値を出力していた。Task 0093で測定したところ、学習できていないことが分かった。
 
-- Each training label is the value of a Command that the data factory chose at
-  random, independently of the audio. The features describe the audio *before*
-  that Command, so the label is not a function of the input. On 2000 pairs the
-  holdout MAE was 1.00–1.10× the train-mean baseline on every output.
-- Nine of the 18 features are constant or duplicated. The source is a 43 ms sine
-  wave, shorter than the 400 ms LUFS gate, so both LUFS features are always
-  -120. `generator_frequency_hz` exists only at training time; the runtime
-  always sends 0.
-- Analysis downmixes to mono, so no feature can observe pan.
-- At runtime the features come from the whole mix, but the outputs are applied
-  to one track as absolute values. The input and the output describe different
-  things.
-- Clip gain and track volume scale the signal identically, so audio cannot tell
-  them apart.
+- 学習labelはdata factoryがaudioと独立にランダム選択したCommand値であり、featureはCommand適用前のaudioを表す。したがってlabelは入力から決まらない。2,000 pairの検証用データ MAEは全出力でtrain mean ベースラインの1.00〜1.10倍だった。
+- 18 feature中9つが定数または重複である。音源はLUFS gateの400 msより短い43 msのsine waveで、LUFS featureは両方とも常に-120だった。`generator_frequency_hz`はtraining時にだけあり、ランタイムは常に0を送っていた。
+- Analysisはmonoへdownmixするため、panを観測するfeatureがない。
+- ランタイムはmix全体のfeatureから一つのトラックに絶対値を適用していた。入力と出力が別の対象を表している。
+- クリップ gainとトラック volumeはsignalを同じようにscaleするため、audioから両者を区別できない。
 
-## Decision
+## 決定
 
-Mix Predictor v2 replaces v1 on the `propose_fx_chain` model path. The contract
-changes in four ways.
+`propose_fx_chain`のmodel経路でv1をMix Predictor v2に置き換える。契約を次のように変更する。
 
-**Task.** The input is the target track rendered alone (solo, via a dry-run
-render; nothing is committed). The output is the correction that brings the
-track back to a reference setting, expressed as deltas to apply on top of the
-current values:
+### 対象と出力
 
-| index | name | unit |
+入力には対象トラックだけをsoloにしたdry-run レンダリングを使う。プロジェクトへコミットしない。出力はトラックを基準設定へ戻す補正値であり、現在値へのdeltaとして表す。
+
+| index | name | 単位 |
 | --- | --- | --- |
 | 0 | `track_volume_db_delta` | dB |
-| 1 | `track_pan_delta` | pan units, [-1, 1] scale |
-| 2 | `eq_low_gain_db_delta` | dB, `float.eq` `low_gain_db` |
-| 3 | `eq_mid_gain_db_delta` | dB, `float.eq` `mid_gain_db` |
+| 1 | `track_pan_delta` | pan 単位（[-1, 1] scale） |
+| 2 | `eq_low_gain_db_delta` | dB、`float.eq`の`low_gain_db` |
+| 3 | `eq_mid_gain_db_delta` | dB、`float.eq`の`mid_gain_db` |
 
-Clip gain is not an output. A clip-gain offset shows up in the audio as a
-level change, and the model corrects it through track volume.
+クリップ gainは出力に含めない。クリップ gainのoffsetはlevel変化としてaudioに現れ、modelはトラック volume補正で扱う。
 
-The runtime applies only the volume and pan deltas, relative to the track's
-current values, and drops corrections smaller than 0.5 dB or 0.05 pan. The EQ
-outputs stay in the contract so every training run reports how learnable they
-are, but they are not turned into commands (see *EQ is not identifiable* below).
+ランタイムはトラックの現在値にvolume/pan deltaだけを加える。0.5 dB未満のvolume補正と0.05未満のpan補正は捨てる。EQ 出力は学習可能性を各training runで報告するため契約に残すが、Commandには変換しない（「EQは一つのトラックから識別できない」を参照）。
 
-**Features.** `float_dsp::mix_features` extracts 14 features from interleaved
-stereo. The data factory and the runtime both call this function, so the
-features cannot diverge between training and inference.
+### Feature
 
-| index | name | meaning |
+`float_dsp::mix_features`はinterleaved stereoから14 featureを抽出する。Data factoryとランタイムは同じ関数を使うため、trainingとinferenceのfeature計算は一致する。
+
+| index | name | 意味 |
 | --- | --- | --- |
-| 0 | `loudness_lufs` | gated integrated loudness, channel powers summed (BS.1770) |
-| 1 | `true_peak_dbtp` | max over channels |
-| 2 | `crest_factor_db` | peak / RMS over both channels |
-| 3–9 | `band_*_rel_db` | energy of 7 bands relative to total energy |
-| 10 | `spectral_center_log2_khz` | energy-weighted log2 band center, 0 = 1 kHz |
-| 11 | `lr_balance_db` | 10·log10(P_L / P_R), clamped to ±30 |
+| 0 | `loudness_lufs` | channel powerを合算したgated integrated loudness（BS.1770） |
+| 1 | `true_peak_dbtp` | channel間の最大値 |
+| 2 | `crest_factor_db` | 両channelのpeak/RMS |
+| 3–9 | `band_*_rel_db` | 7 bandそれぞれのtotal energyに対するenergy |
+| 10 | `spectral_center_log2_khz` | energy-weighted log2 band center。0は1 kHz |
+| 11 | `lr_balance_db` | `10·log10(P_L / P_R)`、±30でclamp |
 | 12 | `lr_correlation` | normalized L·R correlation |
-| 13 | `side_to_mid_db` | 10·log10(P_S / P_M), clamped to [-40, 20] |
+| 13 | `side_to_mid_db` | `10·log10(P_S / P_M)`、[-40, 20]でclamp |
 
-The 7 bands come from a cascade of one-pole low-pass splits at 90, 180, 450,
-1000, 2500 and 6000 Hz; the 180 Hz and 1 kHz splits sit at the `float.eq`
-crossovers. When the loudness is below -60 LUFS there is
-nothing to restore, so the extractor returns `None` and the runtime degrades to
-the caller's batch.
+7 bandは90、180、450、1000、2500、6000 Hzのone-pole low-pass splitをcascadeして作る。180 Hzと1 kHzのsplitは`float.eq` crossoverに一致する。Loudnessが-60 LUFS未満なら補正対象となる音がないため、extractorは`None`を返し、ランタイムは呼び出し側のBatchへ縮退する。
 
-**Data.** The data factory synthesizes 4-second mono sources in seven classes
-(bass, kick, snare, hats, pad, lead, pluck). Each source is normalized to a
-reference loudness for its class, with ±1.5 dB of jitter. The reference setting
-is unity volume, centered pan and flat EQ. A perturbation (volume ±6 dB, pan
-±0.7, EQ low/mid ±4 dB each; about 10% of rows are unperturbed) is applied as a
-Command batch and rendered through `EngineService::render_draft`. The label is
-the negated perturbation. One source yields several perturbed rows, so training
-splits by source seed. Records are the JSONL type `MixRestorePair`, schema
-version 1.
+### Data
 
-**Model file.** The ONNX input is `mix_features` `[N, 14]` float32 and the
-output is `mix_correction` `[N, 4]` float32. Input standardization is inside
-the graph. `FLOAT_PARAM_MODEL` now names a v2 model. The worker validates the
-feature length against the input shape of the loaded session, not against a
-hard-coded 18.
+データ生成器はベース、キック、スネア、ハイハット、パッド、リード、プラックの7種類について、4秒のモノラル音源を合成する。種類ごとの基準音量に正規化し、±1.5 dBの揺らぎを加える。基準設定は音量0 dB、パン中央、EQフラットとする。
 
-## Measured result
+音量に±6 dB、パンに±0.7、低域と中域のEQにそれぞれ±4 dBの変化を加える。約10%の行には変化を加えない。変更はCommand Batchとして`EngineService::render_draft`でレンダリングする。ラベルには加えた変化の符号を反転した値を使う。同じ音源から複数の行を作るため、音源の乱数種ごとに訓練用と保留用のデータを分ける。記録形式はスキーマversion 1のJSONL `MixRestorePair`とする。
 
-5000 sources × 4 rows (20 000 rows), holdout split by source seed (4000 rows).
-MAE ÷ train-mean-baseline MAE, lower is better; v1 was 1.00–1.10 on every
-output:
+### Model ファイル
+
+ONNX 入力は`mix_features` `[N, 14]` float32、出力は`mix_correction` `[N, 4]` float32である。入力標準化はグラフ内で行う。`FLOAT_PARAM_MODEL`はv2 modelを指す。ワーカーは18の固定値ではなく、読み込みしたsessionの入力 shapeとfeature lengthを照合する。
+
+## 計測結果
+
+5,000音源から各4行、計20,000行を生成し、音源の乱数種単位で4,000行を検証用データにした。値は`MAE / train-mean baseline MAE`であり、小さいほどよい。V1は全出力で1.00〜1.10だった。
 
 | model | volume | pan | EQ low | EQ mid |
 | --- | --- | --- | --- | --- |
-| ridge (numpy) | 0.51 | 0.12 | 0.98 | 0.98 |
-| MLP 14→64→64→4 | 0.40 (1.08 dB) | 0.03 (0.008) | 0.94 | 0.93 |
+| ridge（numpy） | 0.51 | 0.12 | 0.98 | 0.98 |
+| MLP 14→64→64→4 | 0.40（1.08 dB） | 0.03（0.008） | 0.94 | 0.93 |
 
-PyTorch and ONNX Runtime agree within 2.4e-6. The Rust worker reproduces the
-Python prediction of the smoke model (`mix_restore_model_matches_python_and_rejects_wrong_width`).
+PyTorchとONNX ランタイムの出力差は2.4e-6以内だった。Rust ワーカーはsmoke modelのPython予測を再現する（`mix_restore_model_matches_python_and_rejects_wrong_width`）。
 
-## EQ is not identifiable from one track
+## EQは一つのトラックから識別できない
 
-`float.eq` splits with one-pole filters, so a band gain acts as a broad shelf:
-+6 dB on the low band moved the rendered energy below 180 Hz by only about
-1.2 dB on a pad source. Within one source class, the natural timbre (harmonic
-roll-off, pitch) varies far more than a ±4 dB EQ offset changes it, so the
-audio alone cannot tell a dark sound from a darkened one. Two alternatives were
-tried and rejected:
+`float.eq`は一次フィルターで帯域を分けるため、帯域ゲインは広いシェルフとして作用する。パッド音源では低域を+6 dBにしても、180 Hz未満のレンダリングエネルギーは約1.2 dBしか変化しなかった。同じ音源種の自然な音色差（倍音の減衰や音高）は、EQを±4 dB変えた差より大きい。そのため、一つのトラックの音声だけでは、元から暗い音とEQで暗くした音を区別できない。
 
-- **Reference EQ = the class's median timbre.** The EQ needed to reach it hit
-  the ±9 dB bound for about 60% of sources, because the gentle EQ cannot move
-  a source that far; EQ ratios stayed at 0.89 and volume worsened to 0.60.
-- **Larger EQ perturbation (±12 dB).** EQ ratios improved to about 0.69, but
-  with 3.6 dB MAE, and volume worsened to 0.61 because large EQ changes also
-  change loudness.
+次の案を試したが採用しなかった。
 
-EQ correction needs information a single-track render does not contain, such
-as the other tracks of the mix or engineer-balanced stems as references. Until
-then the EQ perturbation stays at ±4 dB as a nuisance the volume and pan
-estimates must be robust to.
+- **種類ごとの中央値の音色を基準EQにする:** 緩やかなEQでは音源を十分に変えられず、約60%の音源でEQが±9 dBの上限に達した。EQ比は0.89で、音量の比は0.60に悪化した。
+- **EQ perturbationを±12 dBへ広げる:** EQ ratioは約0.69へ改善したが、MAEは3.6 dBだった。大きなEQ変更がloudnessも変えるためvolumeは0.61へ悪化した。
 
-## Consequences
+EQ補正には、mix内の他トラックやengineerがbalanceしたstemなど、一つのトラック レンダリングに含まれない情報が必要である。それまではEQ perturbationを±4 dBに保ち、volume/pan推定がその差に過剰反応しないようにする。
 
-- A v1 `audio_to_parameters.onnx` no longer fits `propose_fx_chain`; the worker
-  rejects it with a dimension error, and the tool degrades to the caller's
-  batch. The v1 training harness (`training/train.py` and siblings) stays only
-  as the fixture source for the worker IPC tests and is marked legacy.
-- Refine (22 inputs, ADR-0039) is unaffected and still uses the v1 18-feature
-  extraction.
-- A preview range shorter than the 400 ms loudness gate yields no features, so
-  the model path degrades to the caller's batch.
-- The reference is a single canonical setting. The model therefore estimates
-  the *expected* correction for a track of a given sound, not the unique right
-  mix. Pan is observable only because the sources are mono; a stereo source
-  with its own width makes the pan estimate less reliable.
-- Procedural sources are a stand-in. Replacing them with licensed stems changes
-  the data, but not this contract.
+## 理由
 
-## Numerical compatibility after the stereo analyzer correction (2026-10-01)
+基準設定から意図的に攪乱した対象トラックを入力し、元の値との差分を教師labelとすれば、入力と出力が同じ対象を記述する。Mix全体と単一トラックの違い、絶対値と相対補正の混同をなくす。
 
-The public audio analyzer now uses per-channel energy, the BS.1770 K-weighting
-transfer functions, complete loudness windows, and a four-phase FIR true-peak
-estimate. Those corrected measurements are independent of the frozen
-`mix-restore-v2` feature extractor. Existing v2 datasets and ONNX models were
-created using the previous RBJ filters and linear peak estimate; changing their
-inference inputs while keeping the same contract ID would silently change the
-model's input distribution.
+## 影響
 
-Consequently, v2 retains its original numerical filters and peak estimate in
-private compatibility helpers. Its feature named `true_peak_dbtp` is a legacy
-peak feature, not the corrected analyzer's true-peak measurement. Use the public
-analyzer for mastering decisions. Adopting the corrected measurements in Mix
-Predictor requires a new contract ID, regenerated data, a newly trained model,
-and a separately validated training/inference contract. This change does not
-upgrade or retrain existing models.
+- V1の`audio_to_parameters.onnx`は`propose_fx_chain`に使えない。ワーカーは次元エラーで拒否し、Toolは呼び出し元のBatchを使う。V1の`training/train.py`と関連ファイルは、ワーカーIPCテスト用のfixtureとしてのみ残し、旧版扱いとする。
+- Refine（22 入力、ADR-0039）は影響を受けず、V1の18-feature extractionを引き続き使う。
+- プレビュー範囲が400 ms loudness gateより短いとfeatureを得られず、model経路は呼び出し側Batchへ縮退する。
+- 基準は一つの標準設定である。モデルは特定の音に対する「期待される」補正を推定し、唯一の正解となるミックスを決めるものではない。音源はモノラルなのでパンを観測できる。固有のステレオ幅を持つ音源では、パン推定の信頼性が下がる。
+- 手続き型の音源は代替素材である。ライセンス済みのステムへ変更するとデータは変わるが、この契約は変えない。
+
+## Stereo analyzer修正後の数値互換性（2026-10-01）
+
+公開audio analyzerは現在、channelごとのenergy、BS.1770 K-weighting transfer function、完全なloudness window、4-phase FIR true-peak estimateを使う。この修正済み計測は、固定済み`mix-restore-v2` feature extractorとは独立している。既存v2 datasetとONNX modelは旧RBJ filterとlinear peak estimateで作られた。契約IDを変えずinference 入力だけ更新すると、modelの入力 distributionが黙って変わる。
+
+そのためv2はprivate compatibility helper内に元の数値filterとpeak estimateを残す。Feature名`true_peak_dbtp`はlegacy peak featureであり、修正後のpublic analyzerが測るtrue peakではない。Mastering判断にはpublic analyzerを使う。修正済み計測をMix Predictorで使うには、新しい契約 ID、data再生成、新model学習、独立したtraining/inference契約検証が必要である。今回の変更では既存modelをupgradeもretrainもしない。

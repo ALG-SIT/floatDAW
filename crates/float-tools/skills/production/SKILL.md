@@ -1,29 +1,29 @@
 ---
 name: production
-description: Plan a full production and route focused work to composition, arrangement, sound selection, evaluation, mixing, and delivery.
+description: 制作全体を計画し、作曲、編曲、音色選び、評価、ミックス、納品の手順へ案内する。
 ---
 
-# Music production
+# 音楽制作
 
-Use this entry skill for work spanning stages. Keep the user's goals and constraints visible. Read current state through the shared DAW API; conversation memory is not authoritative for project state.
+制作の複数段階を扱うときに使う。利用者の目標と制約を確認し、共通DAW APIから現在の状態を読む。会話の記憶をプロジェクト状態の根拠にしない。
 
-1. Inspect project structure, tempo, meter, sections, tracks, MIDI/audio, instruments, effects, routing, media availability, and revision.
-2. Record a plan: section map; track roles; lead/support hierarchy; register and density; sound palette; dynamics and space; invariants; open assumptions.
-3. Route focused work to composition, arrangement, sound-selection, evaluation, mixing, and delivery. Read relevant documents and follow their routing when evidence points elsewhere.
-4. Edit through the shared DAW Command API. Group related edits by musical purpose. Use branches/drafts for alternatives or selective adoption; otherwise make authorized project edits and retain revision/history references.
-5. Render and evaluate the relevant section, then the whole song after material changes. Compare alternatives at the same range, state, render fidelity, and playback conditions.
-6. Separate measured observations from diagnosis hypotheses. Choose the layer that can solve the cause: composition, arrangement, sound choice, or mix. Re-render and check side effects.
-7. Report completed work, evidence, unresolved issues, and assumptions. Never claim a listening judgment that was not assessed.
+1. 構成、テンポ、拍子、区間、トラック、MIDIと音声、音源、エフェクト、ルーティング、メディアの状態、revisionを取得する。
+2. 区間の構成、トラックの役割、主旋律と伴奏の優先度、音域と密度、音色、強弱と空間、維持する条件、未定事項を記録する。
+3. 作曲、編曲、音色選び、評価、ミックス、納品のうち、対象に合うSkillを読む。根拠が別の段階の問題を示す場合は、そのSkillへ戻る。
+4. 共通Command APIで編集し、音楽上の目的ごとに関連操作をまとめる。比較候補や一部採用にはbranchとdraftを使う。直接編集は付与された権限に従い、revisionと履歴を記録する。
+5. 対象区間をレンダリングし、大きな変更の後は全曲も評価する。比較する範囲、状態、fidelity、再生条件をそろえる。
+6. 測定した事実と原因の仮説を分ける。原因に応じて作曲、編曲、音色、ミックスを直し、再レンダーで副作用を確認する。
+7. 行った変更、根拠、残る問題、仮定を報告する。聴取していない印象を聴取結果として述べない。
 
-The flow is iterative. A mix concern may send work back to arrangement if the lead is crowded. Metrics inform decisions; they are not aesthetic verdicts. Spectral overlap is an observation, masking is a hypothesis until checked in context. Evaluate isolated sources and the full mix. Record target, revision, range, sample rate, fidelity, truncation, and missing-device conditions.
+制作は各段階を往復する。主旋律と伴奏の競合は、ミックスから編曲へ戻して解決することもある。数値は判断の資料であり、美的評価そのものではない。スペクトルの重なりは測定事実、マスキングは文脈内で確かめる原因の仮説として扱う。soloと全体の両方を評価し、対象、revision、範囲、サンプルレート、fidelity、truncation、欠落した機器を記録する。
 
-Use the same shared capabilities whether running as Partner, GUI, or external/headless Agent: query state/capabilities/schemas; render, capture, analyze, compare; apply commands through CommandBus; inspect history/revision; undo or correct. Do not infer unavailable operations from prose. If evidence is inaccessible, state the gap.
+Partner、GUI、外部Agent、headlessとも同じ能力を使う。状態、capability、schemaを取得し、render、capture、analyze、compareを行い、CommandBusで編集する。履歴、revision、Undoも確認する。文章から利用できない操作を推測せず、取得できない根拠は報告する。
 
-## Focused skills
+## 個別の手順
 
-- [Composition](../composition/SKILL.md)
-- [Arrangement](../arrangement/SKILL.md)
-- [Sound selection](../sound-selection/SKILL.md)
-- [Evaluation](../evaluation/SKILL.md)
-- [Mixing](../mixing/SKILL.md)
-- [Delivery](../delivery/SKILL.md)
+- [作曲](../composition/SKILL.md)
+- [編曲](../arrangement/SKILL.md)
+- [音色選び](../sound-selection/SKILL.md)
+- [評価](../evaluation/SKILL.md)
+- [ミックス](../mixing/SKILL.md)
+- [納品](../delivery/SKILL.md)

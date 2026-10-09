@@ -1,30 +1,28 @@
-# ADR-0103: Select native offline processing before foreign plugin activation
+# ADR-0103: 外部プラグインを有効化する前にネイティブ offline modeを選ぶ
 
 - Status: Accepted design; native audio acceptance in progress
 - Date: 2026-10-04
 
-## Context
+## 背景
 
-The host renders file exports faster than the audio device clock, but its VST3 adapter previously used `kRealtime` in both `ProcessSetup` and `ProcessData`. The Audio Unit adapter did not request `kAudioUnitProperty_OfflineRender`. A streaming instrument may therefore run disk loading according to realtime assumptions during a fast export. Successful sandbox callbacks and active note attacks cannot demonstrate that the instrument sustained every voice until its MIDI note-off.
+ファイル書き出しはオーディオデバイスのクロックより速くレンダリングする。一方、VST3アダプターは`ProcessSetup`と`ProcessData`の両方で`kRealtime`を指定し、Audio Unitアダプターは`kAudioUnitProperty_OfflineRender`を要求していなかった。そのため、ストリーミング音源が高速書き出し中もリアルタイム処理を前提にディスクから読み込む可能性がある。サンドボックスのコールバック成功やノートオン直後の発音だけでは、MIDIのノートオフまで全発音が続いた証拠にならない。
 
-Kontakt Strings exports showed substantial loss during the final held chord even after the control-thread reset and warmup alignment corrections in ADR-0102. Incorrect processing mode is a confirmed host contract error; whether it explains that audio loss requires separate vendor rendering evidence.
+ADR-0102のcontrol-thread resetとwarmup整列後もKontakt Stringsの最後のheld chordが大きく欠落した。processing modeの誤りはhost契約上の問題として確認済みだが、音声欠落との因果はvendor レンダリング evidenceで別に検証する。
 
-## Decision
+## 決定
 
-Create file-render graphs with an offline-only compiler and pool. Live playback retains its realtime defaults. Pass the requested native mode through sandbox child startup options rather than changing an active realtime component in place.
+ファイル レンダリング グラフをoffline専用compiler/poolで構築する。live playbackのrealtime既定値を維持し、active realtime componentの途中変更ではなくsandbox child起動optionでネイティブ modeを指定する。
 
-For VST3, configure `kOffline` during `setupProcessing` before component activation and pass that same mode in every `ProcessData`. Keep the existing public realtime loading path compatible. Do not use `kPrefetch` or change mode without a new setup operation.
+VST3はcomponent activation前の`setupProcessing`で`kOffline`を設定し、全`ProcessData`でも同じmodeを渡す。既存のpublic realtime loading パスとの互換性を保ち、`kPrefetch`を使わず、新しいsetup operationなしにmodeを変更しない。
 
-For AU, request `kAudioUnitProperty_OfflineRender` on global scope, element zero, as a writable `UInt32(1)` before `AudioUnitInitialize`. Confirm the requested value with a readback. Preserve explicit outcomes for realtime, confirmed offline, and unsupported or unconfirmed offline. An unconfirmed readback requests realtime again; unexpected property query or setting failures fail initialization. Unsupported or unconfirmed offline mode is visible in graph warnings rather than being treated as confirmed offline support.
+AUは`AudioUnitInitialize`前にglobal 範囲、element 0へwritable `UInt32(1)`として`kAudioUnitProperty_OfflineRender`を要求し、readbackで確認する。realtime、offline確認済み、unsupported/unconfirmed offlineを明確に区別する。readback未確認ならrealtimeを再要求し、予期しないproperty query/set 失敗では初期化に失敗する。unsupportedまたは未確認をグラフ 警告に示し、offline対応済みとは扱わない。
 
-Keep the reset-before-settling protocol in ADR-0102. These operations run in non-RT initialization or control code; they do not add device callback waits, allocation, locks, or file access. Plugin state, instruments, project schema, and the shared-memory layout are unchanged.
+ADR-0102の「リセット後に安定するまで待つ」手順を維持する。処理は非RTの初期化・制御コードで行い、デバイスコールバックの待機、メモリ確保、ロック、ファイルアクセスを追加しない。プラグインの状態、楽器、プロジェクトスキーマ、共有メモリ配置は変更しない。
 
-## Consequences
+## 影響と制約
 
-A vendor that rejects offline processing may fail preparation or report an explicit AU fallback warning. Realtime fallback is not evidence that fast file export is safe. Production must verify the resulting source audio, including held-note windows and independent prints; otherwise use a separately verified realtime rendering workflow.
+オフライン処理を拒否するベンダーでは、準備に失敗するか、Audio Unitの代替処理警告が発生する。リアルタイム処理への代替は、高速なファイル書き出しの安全性を保証しない。ノートを保持する区間を含む音源の音声と独立したレンダリング結果を確認する。確認できない場合は、別途検証済みのリアルタイムレンダリングを使う。ネイティブ処理モードの確認とサンプルライブラリの準備は別の問題である。モードの読み戻しや、一定速度で行う無音のウォームアップでは非同期読み込みの完了を証明できないため、`plugin_load_readiness_unverified`を維持する。
 
-Native mode acceptance is distinct from sample-library readiness. Retain `plugin_load_readiness_unverified` because neither a mode readback nor a paced silent warmup proves completion of a vendor's asynchronous sample loading.
+## 検証
 
-## Validation
-
-Adapter tests cover VST3 setup/data mode parity, child argument parsing, realtime defaults, compiler isolation, and explicit AU property outcomes and warning propagation. The actual Kontakt AU component accepted and read back the offline property at 48 kHz with a 128-frame capacity; that initialization probe did not load a preset or render notes. Native source rendering comparisons and final demo acceptance are recorded separately in `docs/reports/2026-10-03-demo-audio-verification.md`.
+アダプターのテストでは、VST3のsetupとdataのモード一致、子プロセス引数の解析、リアルタイム処理の既定値、コンパイラーの分離、Audio Unitのプロパティ結果と警告の伝播を確認する。実機のKontakt Audio Unitコンポーネントは48 kHz、128フレームの容量でオフライン処理プロパティを受け入れ、読み戻しにも成功した。この初期化試験ではプリセットを読み込まず、ノートもレンダリングしていない。ネイティブ音源のレンダリング比較とデモの最終受け入れは`docs/reports/2026-10-03-demo-audio-verification.md`に記録する。

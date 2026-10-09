@@ -1,10 +1,8 @@
-# タスク0032: Phase 4 MIDI + ピアノロール
-
-担当: **Antigravity(agy)ドラフト → Codex 仕上げ**。設計書 v3 Phase 4「MIDI・ピアノロール」。前提: 既存 `crates/float-core`(Command/CommandBus/Project/Clip モデル)、`crates/float-engine`(RT グラフ・イベント)、`apps/desktop`(WebGL2 タイムライン UI)。
+# タスク0032: MIDI + ピアノロール
 
 ## 0. スコープと境界(厳守)
 
-MIDI ノートの**データモデル・編集 Command・エンジンのノートイベント配線・ピアノロール UI** を追加する。変更してよい crate: `crates/float-core`(MIDI データ + Command)、`crates/float-engine`(ノートイベント → インストゥルメント/内蔵シンセへの配線)、`apps/desktop`(ピアノロール UI)、`crates/float-tools`(**MIDI Command を Tool API/published schema に載せる登録部分と `COMMAND_SCHEMA_VERSION` bump のみ**。0029 が入れた semantic/embedding 経路のロジックは変更しない)。**`crates/float-au`・`crates/float-plugin`・`crates/float-plugin-sandbox`・`crates/float-ml`・`apps/ml-worker` には触れない**(0031 が並行で plugin 系を触る)。
+MIDI ノートの**データモデル・編集 Command・エンジンのノートイベント配線・ピアノロール UI** を追加する。変更してよい crate: `crates/float-core`(MIDI データ + Command)、`crates/float-engine`(ノートイベント → インストゥルメント/内蔵シンセへの配線)、`apps/desktop`(ピアノロール UI)、`crates/float-tools`(**MIDI Command を Tool API/published schema に載せる登録部分と `COMMAND_SCHEMA_VERSION` bump のみ**。0029 が入れた semantic/embedding 経路のロジックは変更しない)。**`crates/float-au`・`crates/float-plugin`・`crates/float-plugin-sandbox`・`crates/float-ml`・`apps/ml-worker` には触れない**。
 
 **核:**
 1. **MIDI データモデル**: MIDI クリップ / ノート(pitch/velocity/start/duration、musical time)を `float-core` の Project モデルに追加。既存の clip/time モデル(sample/musical)と整合。
@@ -36,9 +34,3 @@ MIDI ノートの**データモデル・編集 Command・エンジンのノー�
 5. ピアノロール UI が Command 発行で編集できる(desktop npm test)。
 6. `cargo build/test/clippy/fmt --workspace` PASS(必要なら `TMPDIR=/private/tmp`)。desktop `npm test`/`tsc -b`/`build` PASS。
 7. plugin 系/意味層/ml 未変更(`git status`)。
-
-## 4. 報告書書式
-
-冒頭ステータス。受け入れマトリクス。追加/変更ファイル。RT 不変・Command 同型の担保方法。未達・既知の限界(内蔵シンセの簡素さ等)。引き継ぎ。
-
-作業完了後コミットしないこと。報告書必須。web 調査可。

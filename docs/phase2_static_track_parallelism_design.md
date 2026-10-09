@@ -1,30 +1,17 @@
-# Phase 2 Static Track Parallelism Design Memo
+# トラック並列処理の採用条件
 
-Date: 2026-06-12
+設計日: 2026-06-12。128 framesの単一スレッド処理で測定したcallback p99は750 nsだった。追加の同期処理を導入する必要がなく、トラックの静的並列処理は採用しなかった。[ADR-0011](adr/0011-defer-static-track-parallelism.md)に判断を記録する。
 
-Implementation is deferred because the measured single-thread callback p99 at 128 frames is
-750 ns and does not justify additional synchronization risk.
+## ジョブの分割
 
-## Proposed Split
+並列化する場合は、連続するAudioトラックを独立したジョブへ分割する。各ジョブは事前確保したstereo scratch bufferへ出力し、callbackがトラック順を保って加算する。Bus、send、sidechain、共有plugin instanceは分割の境界にする。
 
-- Compile contiguous audio-track groups into independent jobs.
-- Each job renders into a preallocated stereo scratch buffer.
-- The callback sums completed scratch buffers in stable track order for deterministic output.
-- Buses, sends, sidechains, and shared plugin instances form graph cut barriers.
+## 通知とメモリ
 
-## Notification
+Serviceはseqlockで世代番号と事前確保したjob descriptorを公開する。workerは世代を読み、割り当てられた範囲を処理して完了counterを更新する。callbackではメモリ確保、ロック、OSの待機、動的なジョブ登録を行わない。期限に間に合わない場合は前回完了したbufferを使い、xrunを記録する。
 
-- Service publishes a generation and preallocated job descriptors through a seqlock.
-- Workers observe the generation, render one assigned range, and publish completion counters.
-- The callback never allocates, locks, waits on an OS primitive, or submits dynamic work.
-- A missed deadline falls back to the previous completed buffer and increments an xrun counter.
+グラフ構築時に固定長のjob descriptor配列、最大callback frames分のworker別stereo buffer、世代と完了のatomic counterを用意する。callback内にVec、channel、mutex、ファイル操作を置かない。
 
-## Preallocated State
+## 再評価の条件
 
-- fixed job descriptor array sized at graph compile;
-- per-worker stereo scratch buffers sized to maximum callback frames;
-- atomic generation/completion counters;
-- no callback-side vectors, channels, mutexes, or filesystem access.
-
-Implementation requires a benchmark showing sustained callback budget pressure and must retain
-the existing single-thread path as the deterministic fallback.
+callbackの処理予算を継続的に圧迫するbenchmarkが、並列化の採用条件である。導入時も単一スレッドの決定的な処理を代替経路として維持する。

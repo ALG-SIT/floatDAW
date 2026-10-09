@@ -1,10 +1,8 @@
-# タスク0030: Phase 4 VST3 実用化ハードニング + エディタ GUI(best-effort)
-
-担当: **Codex**。設計書 v3 §9.3 / §「VST3 は Phase 3 で scan/instantiate/state 実験 → Phase 4 で実用化」/ §9.1「VST3 実用化の残(GUI 埋め込み等)」。前提: 既存 `crates/float-vst3`(audio component + state、build.rs で SDK バインド)、`crates/float-plugin-sandbox`(子プロセス隔離・RT ブリッジ)。
+# タスク0030: VST3 実用化ハードニング + エディタ GUI(best-effort)
 
 ## 0. スコープと境界(厳守)
 
-VST3 を「実用に足る」水準へ引き上げる。変更してよい crate: `crates/float-vst3` / `crates/float-plugin-sandbox` / `crates/float-plugin` / `apps/desktop`。**`crates/float-engine`(RT callback / graph)・`crates/float-ml` / `apps/ml-worker` / `crates/float-tools` の意味層には触れない**(別エージェントが engine を並行で触る。float-engine を変更しないこと)。
+VST3 を「実用に足る」水準へ引き上げる。変更してよい crate: `crates/float-vst3` / `crates/float-plugin-sandbox` / `crates/float-plugin` / `apps/desktop`。**`crates/float-engine`(RT callback / graph)・`crates/float-ml` / `apps/ml-worker` / `crates/float-tools` の意味層には触れない**。
 
 **核(必達 = これが未達なら失敗):VST3 実用化ハードニング(GUI 以外)**
 1. **パラメータ実用化**: VST3 パラメータの列挙(id/name/range/normalized↔plain/step)を安定化し、desktop の**汎用パラメータ編集 UI**(スライダ/数値)から set/get できる(既存の parameter enumeration/health 経路と整合)。
@@ -35,9 +33,3 @@ VST3 を「実用に足る」水準へ引き上げる。変更してよい crate
 4. (best-effort)エディタライフサイクル API とハンドル配線の達成範囲を実証。未達部分を明記。
 5. `cargo build/test/clippy/fmt --workspace` PASS(必要なら `TMPDIR=/private/tmp`)。desktop `npm test`/`tsc -b`/`build` PASS。
 6. float-engine RT / float-ml / float-tools 意味層 未変更(`git status`)。allocation-gated 違反0維持。
-
-## 4. 報告書書式
-
-冒頭ステータス(核1〜3=達成想定 / GUI=部分達成の別記)。受け入れマトリクス。追加/変更ファイル。GUI クロスプロセス埋め込みの到達点と残課題(研究課題として正直に)。引き継ぎ。
-
-作業完了後コミットしないこと。報告書必須。web 調査可(VST3 SDK IPlugView / IEditController / .vstpreset 仕様等)。

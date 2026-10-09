@@ -1,8 +1,7 @@
-# Headless audio lab
+# 画面を使わない音声検証
 
-`float-audio-lab` drives the same CommandBus, Engine Service thread, compiled graph, and RT
-processor as the desktop app without opening a window. Its JSON output is intended for coding
-agents and CI diagnostics.
+`float-audio-lab`は画面を開かずに、desktopと同じ`CommandBus`、エンジンサービススレッド、
+コンパイル済みグラフ、RTプロセッサーを動かす。JSON出力は自動検証とCIの診断に使う。
 
 ```bash
 cargo run -p float-tools --bin float-audio-lab -- create --project /tmp/check.floatproj
@@ -14,7 +13,7 @@ cargo run --release -p float-tools --bin float-audio-lab -- run \
   --output-wav /tmp/check-output.wav --report-json /tmp/check-report.json --fail-on-xrun
 ```
 
-The report includes callback processing percentiles and deadline misses, command latency,
-non-finite output, RMS/peak, adjacent-sample discontinuities, and graph publication counters.
-Use a release build for performance conclusions. The null backend is paced in real time but does
-not require an audio device, so the output WAV is the exact stream produced by the RT callback.
+レポートには、callback処理時間のpercentileとdeadline miss、Command latency、非有限出力、
+RMS／peak、隣接sampleの不連続、グラフ公開回数を含む。性能評価にはrelease buildを使う。
+null backendは実時間に合わせて進行するが、audio deviceを必要としない。そのため出力WAVには
+RT callbackが生成した音声列がそのまま記録される。

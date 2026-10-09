@@ -1,40 +1,34 @@
-# ADR-0039: refine_draft を独立した Write 操作として切り出す設計決定
+# ADR-0039: refine_draftを独立したWrite操作にする
 
-- Status: Accepted
-- Date: 2026-07-09
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 日付: 2026-07-09
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-AI による提案は「一発の実行」ではなく、系譜を持つ反復精錬（refinement）として進化させる必要があります。
-既存の `propose_commands` のような単なる新規提案とは異なり、直前の提案を「親」として受け取り、親のコマンド内容に対する追加・調整・置換といった特定の精錬ルーティング（Replace / Extend / Adjust）を指定し、Core 側で Policy 検証を厳密に行う必要があります。
+AI提案を一度だけ実行するのではなく、系譜を持つ反復的なrefinementとして扱う必要がある。`propose_commands`のような新規提案とは異なり、直前の提案を親として指定し、親のCommandへ追加・調整・置換を行うrouting（Replace/Extend/Adjust）を指定する。Coreで方針を厳密に検証する必要がある。
 
-このとき、既存の `propose_commands` のオプションパラメータとして親ドラフトへのリンクとルーティングルールを追加するのか、それとも独立した専用の Write 操作 API (`refine_draft`) を定義するのかが設計の課題となりました。
+親draftへのlinkとrouting ruleを`propose_commands`のoptional パラメーターに追加するか、専用のWrite API `refine_draft`を設けるかを検討した。
 
-## Decision
+## 決定
 
-`refine_draft` を独立した専用の Write 操作 API として切り出す設計決定を行いました。
+`refine_draft`を独立したWrite APIとする。
 
-具体的には以下の設計を適用します：
-1. **検証責務の明確な分離**:
-   - 親ドラフトとのコマンドの差分（Extend / Adjust / Replace）の Core 側 Policy 検証は、単なる「新規提案の検証」とは本質的に異なります。独立した API とすることで、この精錬検証ロジックを境界レベルで明確に分離します。
-2. **セキュリティ境界と権限昇格防止**:
-   - 精錬操作では、親ドラフトのコマンド構造を基準にして新しいコマンドバッチが妥当かを Core 側で検証します（例えば `Adjust` なら構造コマンドが不変であること）。独立した Write 操作として保護することで、親ドラフトからルーティング制約をバイパスするような悪意ある調整コマンドの混入や、意図しない権限昇格を API 境界レベルで防ぐことができます。
-3. **選好履歴（Preference Log）の自動遷移・監査配線**:
-   - `refine_draft` が呼び出されると、親ドラフトは自動的に `Refined` 状態に遷移し、インメモリの `preference_log` およびアペンドログ `refine_journal.jsonl` に対する `Refined(routing)` の記録・配線が行われます。この一連のステートライフサイクルは、単純な「提案（Propose）」とは明確に異なるため、独立したエンドポイントとして表現するのが最も適切です。
+- 親draftに対するCommand差分（Extend/Adjust/Replace）のCore 方針検証は、新規提案の検証とは異なる責務である。専用APIでrefinement検証を境界上も分離する。
+- たとえば`Adjust`では構造Commandを不変にするなど、親draftのCommand構造に応じて新しいBatchをCoreが検証する。routing制約を迂回するCommandや意図しない権限昇格をAPI境界で防ぐ。
+- `refine_draft`呼び出し時に、親draftを`Refined`状態へ移す。in-memory `preference_log`とappend log `refine_journal.jsonl`へ`Refined(routing)`を記録する。
 
-## Consequences
+## 理由
 
-### Positive
-- **責務の明確化**: 単なる新規提案の受付と、既存ドラフトを親とした精錬受付の責務が分離され、コードの可読性と保守性が向上します。
-- **検証の堅牢性**: 精錬に特化した Core 側の検証関数（`validate_refine_routing`）が API 境界で必ず実行されるため、ルーティング違反による不正なコマンドの作成を確実に防止できます。
-- **監査可能性**: 精錬ごとの選好ログ記録が API 呼び出しと密結合しているため、軌跡の記録漏れが発生しません。
+新規提案と、既存draftを親とするrefinementでは検証と状態遷移が異なる。専用APIに分けると、optional パラメーターの有無によって一つのmethodの処理が分岐し続けることを防げる。
 
-### Negative
-- MCP（Model Context Protocol）および Tauri などの API 境界層において、新規のエンドポイントおよび入力構造体を追加で定義する手順が発生します。
+## 影響
 
-## Alternatives Considered
+- 新規提案の受付と親draftを使ったrefinementの責務を分ける。
+- `validate_refine_routing`をAPI境界で実行する。
+- refineごとのpreference記録をAPI呼び出しに結び付ける。
+- MCPとTauriなどのAPI境界にエンドポイントと入力structが追加される。
 
-- **`propose_commands` の拡張（オプションパラメータ化）**:
-   - `propose_commands` に `parent_draft_id` と `routing` をオプショナルフィールドとして追加する案。
-   - この場合、引数の有無によって検証ロジックや状態遷移（親ドラフトの状態変更や `Refined` 選好ログの配線など）が大きく分岐し、1つの API メソッドが肥大化・複雑化してバグの温床になりやすいため却下しました。
+## 検討した代替案
+
+`propose_commands`に`parent_draft_id`と`routing`をoptional fieldとして追加する案は採用しない。引数の有無で検証、親draft状態、`Refined` preference記録の処理が大きく分岐し、一つのAPIが肥大化するためである。

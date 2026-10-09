@@ -1,13 +1,11 @@
 # 0050: 実機バグ: 分割後の右クリップ非表示 / クリップ移動が音に反映されない
 
-担当: Codex。**思い込みで直さず、必ず再現テストで根本原因を特定してから修正すること (red→green 記録必須)。**
-
-## 症状 (ユーザー実機報告、0048/0049 実装後のビルド)
+## 再現する問題
 
 1. 再生ヘッド位置でクリップを分割すると、後半 (右) クリップがアレンジメントに表示されない。
 2. クリップ (トラック上のリージョン) の位置を動かしても、再生音声に反映されない。
 
-## 事前調査で確認済みの事実 (再確認不要)
+## 切り分けの基準（現在の実装と照合する）
 
 - エンジン単体: split/move/trim/fade/gain/delete は offline レンダーと
   `take_rt_processor()` (ワーカープール無し) の RT 経路で正しく反映される
@@ -16,7 +14,7 @@
 - `apply_split_clip` は右クリップを track.clips に insert しており、
   `get_track_detail` は全クリップをそのまま返す。
 
-## 有力容疑 (優先順に検証)
+## 調査する原因候補
 
 ### 容疑1: 0049 の resolveOverlaps がクリップ移動バッチに delete_clip を混ぜ、
 ### App.onApplyBatch が batch 全体を confirm_destructive に回して失敗/無視される
@@ -24,7 +22,7 @@
 `Timeline.tsx` の move 確定は `[...primaryCmds, ...overlapCmds]` を1バッチで送る。
 overlapCmds に delete_clip が含まれると `App.tsx` の
 `hasDelete → invoke("confirm_destructive")` 経路に入る。実機でダイアログが出ない /
-拒否扱いになると **移動そのものが未コミット** になる (症状2と整合)。
+この経路が拒否されると、移動処理全体が適用されない可能性がある。
 `commands.rs` の confirm_destructive 実装 (ダイアログスレッド/ACL) を検証すること。
 
 ### 容疑2: resolveOverlaps の境界判定が split 直後の隣接クリップを誤爆する
@@ -53,7 +51,7 @@ WebGL2Renderer.deletePeaks の誤削除を疑う。
 **App/Timeline のコンポーネントテスト (vitest + mock invoke)** で
 「split 適用 → 2 クリップの region が描画される」を再現すること。
 
-## 手順
+## 原因の特定と修正
 
 1. まず容疑1/2 を純関数テスト + コンポーネントテストで再現 (red)。
 2. 次に容疑3 のワーカープール有効 RT テストを追加。
@@ -61,7 +59,7 @@ WebGL2Renderer.deletePeaks の誤削除を疑う。
    「非表示の右クリップが鳴り続ける」ことが症状2の聴感原因かもしれない)。
 4. 修正後、split 直後の隣接クリップが移動・再分割・undo/redo でも壊れないことをテストで固定。
 
-## 受け入れ条件 (ゲート: partial = failure)
+## 受け入れ条件 (必須条件)
 
 - 症状1・2 それぞれの根本原因が再現テストで特定され、レポートに red→green 記録がある。
 - 隣接クリップ (end == start) は重なり扱いされないことがテストで固定されている。
@@ -82,4 +80,4 @@ WebGL2Renderer.deletePeaks の誤削除を疑う。
 
 - 修正コード + テスト
 - `docs/reports/0050_split_right_clip_missing_and_move_audio_report.md` (日本語):
-  両症状の根本原因、修正内容、UX 方針の判断理由、テスト一覧、検証結果、残課題。
+  両方の症状の根本原因、修正内容、UX 方針の判断理由、テスト一覧、検証結果、残課題。

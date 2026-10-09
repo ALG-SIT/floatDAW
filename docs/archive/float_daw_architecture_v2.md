@@ -2,18 +2,16 @@
 
 作成日: 2026-06-11
 対象: Float DAW(AI共同制作前提のDAW)の再設計
-前提資料: `float_daw_concept_brief.md` / `float_daw_design_review_for_agent.md`(v1評価: 8/10)
-v1からの主な変更: プロセスモデル修正、MCP標準Transport準拠、Plugin Model追加、Automation Model追加、Persistence強化、Media Proxy方式、AI Permission Model追加、Worker Pool後退
+前提資料: `float_daw_concept_brief.md`
+v1からの主な変更: プロセスモデル修正、MCP標準Transport準拠、プラグインモデル・オートメーションモデル・権限モデルの追加、保存方式の強化、Media Proxy方式、Worker Pool導入時期の後退
 
 ---
 
 ## 0. 中心命題
 
-> **Float DAW は「AIが操作できるDAW」ではなく、「人間とAIが同じ編集言語を使うDAW」である。**
-
 その編集言語が `Command` である。UIのドラッグも、AIの提案も、オートメーションの追加も、プラグインのプリセット読込も、すべて同一の `Command` 型に正規化されて `CommandBus` を通る。
 
-**絶対規律(違反する実装はレビューで弾く):**
+絶対規律(違反する実装はレビューで弾く):
 
 1. UIは状態を直接変更しない。UI操作は必ず `Command` に変換する
 2. AI操作も同じ `Command` を発行する。AI専用の操作経路を作らない
@@ -36,30 +34,30 @@ v1からの主な変更: プロセスモデル修正、MCP標準Transport準拠�
 
 | レイヤ | 採用 | 補足 |
 |---|---|---|
-| オーディオエンジン | **Rust** | RT安全性・メモリ安全・モダンエコシステム |
-| デスクトップシェル | **Tauri 2** | Core(Rust)/WebViewのプロセス分離。Electron比でRAM・配布サイズが大幅に軽い |
-| UI | **React + TypeScript** | DOM側は文書的UI専用(§6) |
-| タイムライン描画 | **WebGL2 自前レンダラ**(WebGPUへ段階移行) | WebGPUはSafari 26.0(2025/9)で標準化済みだが、旧macOSのWKWebViewでは使えないためWebGL2をベースラインとする |
-| オーディオI/O | **cpal**(CoreAudio / WASAPI / ASIO) | 活発に保守。WASAPI/ALSAのRT優先度設定、ASIO int24等が近年追加 |
-| デコード | **Symphonia** | wav/flac/mp3/aac/ogg。**import時のproxy生成にのみ使用**(§13) |
+| オーディオエンジン | Rust | RT安全性・メモリ安全・モダンエコシステム |
+| デスクトップシェル | Tauri 2 | Core(Rust)/WebViewのプロセス分離。Electron比でRAM・配布サイズが大幅に軽い |
+| UI | React + TypeScript | DOM側は文書的UI専用(§6) |
+| タイムライン描画 | WebGL2 自前レンダラ(WebGPUへ段階移行) | WebGPUはSafari 26.0(2025/9)で標準化済みだが、旧macOSのWKWebViewでは使えないためWebGL2をベースラインとする |
+| オーディオI/O | cpal(CoreAudio / WASAPI / ASIO) | 活発に保守。WASAPI/ALSAのRT優先度設定、ASIO int24等が近年追加 |
+| デコード | Symphonia | wav/flac/mp3/aac/ogg。import時のproxy生成にのみ使用(§13) |
 | リサンプリング | rubato | proxy生成・SRC変換用 |
 | FFT / 解析 | realfft / rustfft | |
 | タイムストレッチ | Signalsmith Stretch(C++/FFI) | `float-ffi` にunsafeを隔離 |
-| プラグイン | **抽象化レイヤ + BuiltIn / CLAP(clack-host)→ VST3 → AU** | VST3 SDKは3.8(2025/10)で**MITライセンス化**。退路コストが大幅に低下(§12) |
+| プラグイン | 抽象化レイヤ + BuiltIn / CLAP(clack-host)→ VST3 → AU | VST3 SDKは3.8(2025/10)でMITライセンス化。退路コストが大幅に低下(§12) |
 | 内蔵エフェクト | CLAPプラグインとして自作 | ドッグフーディング |
 | 状態管理 | コマンドソーシング + イミュータブルスナップショット(arc-swap) | |
-| AI接続 | **Tool API を中核に、MCP stdio / MCP Streamable HTTP / 内部パネル(Tauri IPC)の3面**で公開 | MCP仕様(2025-11-25)の標準Transportはstdio + Streamable HTTPの2つ。WebSocketは標準ではないため不採用(必要時のみoptional bridge) |
+| AI接続 | Tool API を中核に、MCP stdio / MCP Streamable HTTP / 内部パネル(Tauri IPC)の3面で公開 | MCP仕様(2025-11-25)の標準Transportはstdio + Streamable HTTPの2つ。WebSocketは標準ではないため不採用(必要時のみoptional bridge) |
 | ML推論 | ONNX Runtime(ort)別プロセス | クラッシュ・RAM隔離 |
-| プロジェクト形式 | ディレクトリ型 + **schema_version / migration / autosave / atomic save**(§11) | |
+| プロジェクト形式 | ディレクトリ型 + schema_version / migration / autosave / atomic save(§11) | |
 | ビルド/配布 | cargo workspace + Tauri bundler / GitHub Actions | mac universal / Windows |
 
 v1からの選定変更点: MCP Transport(WebSocket→標準準拠)、VST3の位置づけ(ライセンス事情の好転により前倒し可能)、Symphoniaの役割(再生時デコード→import時proxy生成)。
 
 ---
 
-## 2. プロセスモデル(v1の「単一プロセス」を修正)
+## 2. プロセスモデル（v1の「単一プロセス」を修正）
 
-Tauriは Core Process と WebView Process が分離している。オーディオエンジンは必ず **Core Process(Rust)側** に置く。
+Tauriは Core Process と WebView Process が分離している。オーディオエンジンは必ず Core Process(Rust)側 に置く。
 
 ```text
 Float DAW
@@ -105,7 +103,7 @@ Float DAW
 
 ## 3. データモデル
 
-### 3.1 Project(automationとplugin stateを追加)
+### 3.1 プロジェクト（オートメーションとプラグイン状態を追加）
 
 ```rust
 struct Project {
@@ -141,7 +139,7 @@ struct EffectInstance {           // ← v2でplugin state対応(§12)
 }
 ```
 
-### 3.2 Command(automation・plugin state操作を追加)
+### 3.2 Command（オートメーションとプラグイン状態の操作を追加）
 
 ```rust
 enum Command {
@@ -192,9 +190,9 @@ enum Command {
 
 ## 4. AI操作レイヤ
 
-### 4.1 Tool API(単一の意味論、3つの入口)
+### 4.1 Tool API（単一の意味論と3つの入口）
 
-AI操作の意味論(ツールの定義・入出力・権限チェック)は Core Process 内の **Tool API** として一度だけ実装し、3つの入口から同じものを公開する:
+AI操作の意味論(ツールの定義・入出力・権限チェック)は Core Process 内の Tool API として一度だけ実装し、3つの入口から同じものを公開する:
 
 ```text
 Tool API(単一実装)
@@ -242,7 +240,7 @@ Explain:
 
 ---
 
-## 5. リアルタイムオーディオ(Worker Pool後退版)
+## 5. リアルタイムオーディオ（Worker Poolの段階導入）
 
 「速い」より先に「落ちない・途切れない」。並列化は段階導入する。
 
@@ -380,20 +378,20 @@ float/
 
 ---
 
-## 10. Process Model(章として明示)
+## 10. プロセスモデル
 
 §2の通り。要点の再掲:
 
-- **Tauri Core Process**: Engine Core / Audio Service Thread / RT Callback Thread / CommandBus / Project State / History / Tool API・MCP / ML Worker Manager
-- **WebView Process**: UIのみ。状態を持たず、Commandを発行しStateDiffを購読する
-- **ML Worker Process**: ONNX推論。隔離・遅延起動・未使用時RAMゼロ
-- **(将来)Plugin Sandbox Process**: 外部プラグイン隔離
+- Tauri Core Process: Engine Core / Audio Service Thread / RT Callback Thread / CommandBus / Project State / History / Tool API・MCP / ML Worker Manager
+- WebView Process: UIのみ。状態を持たず、Commandを発行しStateDiffを購読する
+- ML Worker Process: ONNX推論。隔離・遅延起動・未使用時RAMゼロ
+- (将来)Plugin Sandbox Process: 外部プラグイン隔離
 
 オーディオエンジンをWebView側に置くことは、いかなる理由でも行わない。
 
 ---
 
-## 11. Project Persistence
+## 11. プロジェクトの保存と復旧
 
 ### 11.1 形式
 
@@ -425,20 +423,20 @@ MySong.floatproj/
 
 ### 11.2 保存・復旧の規律
 
-- **Atomic save**: `project.json.tmp` に書く → `fsync` → `rename`。途中クラッシュで旧版が必ず残る
-- **Autosave**: 編集アイドル時 + 周期。メインの `project.json` は触らず `autosave/` に世代保存
-- **Recovery**: 起動時にロックファイル/クリーン終了マーカーを確認し、異常終了なら `autosave/` + `history.jsonl` 末尾から復旧を提案
-- **history.jsonl破損検出**: 行単位CRC。破損行を検出したらそこまでで切り捨てて読み込み、警告を出す
-- **Migration**: `schema_version` 不一致時はマイグレータ(v1→v2→…の純関数チェーン)を順に適用。マイグレーション前に元ファイルをバックアップ
-- **Media hash**: 取り込み時にBLAKE3等でハッシュを記録。再リンク・重複検出・改変検出に使う
-- **Missing file resolver**: 起動時に欠損メディアを列挙し、(1)再リンクUI (2)proxyが残っていればproxyで継続 (3)無音プレースホルダ、の順で提示
-- **Cache rebuild**: `cache/` はいつ消えても `media/` から完全再生成できることを不変条件とする
+- Atomic save: `project.json.tmp` に書く → `fsync` → `rename`。途中クラッシュで旧版が必ず残る
+- Autosave: 編集アイドル時 + 周期。メインの `project.json` は触らず `autosave/` に世代保存
+- Recovery: 起動時にロックファイル/クリーン終了マーカーを確認し、異常終了なら `autosave/` + `history.jsonl` 末尾から復旧を提案
+- history.jsonl破損検出: 行単位CRC。破損行を検出したらそこまでで切り捨てて読み込み、警告を出す
+- Migration: `schema_version` 不一致時はマイグレータ(v1→v2→…の純関数チェーン)を順に適用。マイグレーション前に元ファイルをバックアップ
+- Media hash: 取り込み時にBLAKE3等でハッシュを記録。再リンク・重複検出・改変検出に使う
+- Missing file resolver: 起動時に欠損メディアを列挙し、(1)再リンクUI (2)proxyが残っていればproxyで継続 (3)無音プレースホルダ、の順で提示
+- Cache rebuild: `cache/` はいつ消えても `media/` から完全再生成できることを不変条件とする
 
 Phase 1までに autosave / recovery / atomic save を必ず入れる。DAWは保存と復旧が弱いと信用を失う。
 
 ---
 
-## 12. Plugin Model
+## 12. プラグインモデル
 
 ### 12.1 Backend抽象
 
@@ -458,7 +456,7 @@ trait PluginInstance {
 }
 ```
 
-Backend実装順: **BuiltIn(Phase 0〜)→ CLAP(Phase 3, clack-host)→ VST3(Phase 3着手〜4)→ AU(Phase 4, macOSのみ)**。
+Backend実装順: BuiltIn(Phase 0〜)→ CLAP(Phase 3, clack-host)→ VST3(Phase 3着手〜4)→ AU(Phase 4, macOSのみ)。
 
 VST3 SDKは3.8でMITライセンスへ移行したため、v1で想定していたライセンス上の障壁(GPL/proprietaryデュアル)は消えた。CLAP第一級の方針は維持しつつ、VST3対応の優先度を1フェーズ前倒しする。ユーザーの手持ちプラグイン資産は依然VST3が大半であり、実用DAWとしてはVST3が実質Mustである。
 
@@ -470,10 +468,10 @@ VST3 SDKは3.8でMITライセンスへ移行したため、v1で想定してい�
 
 ### 12.3 運用設計
 
-- **Scan cache**: スキャン結果(descriptor + ファイルmtime/hash)を永続化し、起動時は差分スキャンのみ。スキャナは隔離プロセスで実行(壊れたプラグインのスキャンクラッシュで本体を巻き込まない)
-- **Missing plugin**: 読込時に該当backend/pluginが見つからない場合、チェーン内にプレースホルダ(state_blob保持・バイパス)として保持。後で同プラグインが見つかれば完全復元
-- **Crash / load failure**: instantiate失敗は構造化エラーでUI/AIに返す。プロセス内ホスティング中のクラッシュ対策はPhase 4のsandboxで対応し、それまでは「クラッシュレポート + 該当プラグインの自動ブラックリスト提案」で運用
-- **PDC**: `latency_samples` をグラフコンパイル時に集計し補償
+- Scan cache: スキャン結果(descriptor + ファイルmtime/hash)を永続化し、起動時は差分スキャンのみ。スキャナは隔離プロセスで実行(壊れたプラグインのスキャンクラッシュで本体を巻き込まない)
+- Missing plugin: 読込時に該当backend/pluginが見つからない場合、チェーン内にプレースホルダ(state_blob保持・バイパス)として保持。後で同プラグインが見つかれば完全復元
+- Crash / load failure: instantiate失敗は構造化エラーでUI/AIに返す。プロセス内ホスティング中のクラッシュ対策はPhase 4のsandboxで対応し、それまでは「クラッシュレポート + 該当プラグインの自動ブラックリスト提案」で運用
+- PDC: `latency_samples` をグラフコンパイル時に集計し補償
 
 ### 12.4 AIとの接続
 
@@ -482,7 +480,7 @@ VST3 SDKは3.8でMITライセンスへ移行したため、v1で想定してい�
 
 ---
 
-## 13. Media Import Model(proxy方式)
+## 13. メディアの読み込み（proxy方式）
 
 圧縮音源(MP3/AAC等)を直接編集素材として扱わない。シーク精度・ギャップレス性・RT負荷の観点で危険なため、import時にPCM proxyへ正規化する。
 
@@ -496,7 +494,7 @@ import時パイプライン:
 4. project.json に original / proxy / hash / 生成パラメータを記録
 ```
 
-- **再生・編集はproxyのみ**を使う(mmap + 先読みストリーミング、デコードなし)
+- 再生・編集はproxyのみを使う(mmap + 先読みストリーミング、デコードなし)
 - originalは再リンク・最終書き出し時の参照・メタデータ用に保持
 - WAV/AIFF等の非圧縮importはproxy生成をスキップ可(SR一致時はoriginal=proxy扱い)
 - `cache/` 同様、proxyとpeakは originalから再生成可能であることを不変条件とする
@@ -504,7 +502,7 @@ import時パイプライン:
 
 ---
 
-## 14. AI Permission Model
+## 14. AIの権限モデル
 
 ### 14.1 CommandPolicy
 
@@ -528,7 +526,7 @@ destructive分類(初期): `DeleteTrack` / `DeleteClip` / `ClearAutomation(全�
 
 運用原則:
 
-- AI操作は**原則 `propose_commands` に倒す**。`execute_commands` が通るのは安全な小変更のみ
+- AI操作は原則 `propose_commands` に倒す。`execute_commands` が通るのは安全な小変更のみ
 - 権限は接続単位(内部パネル / MCP接続ごと)+ プロジェクト単位で設定
 - 内部パネルの既定は `ExecuteSafe`、外部MCP接続の既定は `ProposeOnly`
 
@@ -548,7 +546,7 @@ destructive分類(初期): `DeleteTrack` / `DeleteClip` / `ClearAutomation(全�
 
 ---
 
-## 15. Automation Model
+## 15. オートメーションモデル
 
 ### 15.1 データモデル(coreにはPhase 0から置く。実装はPhase 3)
 
@@ -573,7 +571,7 @@ struct AutomationPoint {
 
 ### 15.2 設計上の位置づけ
 
-- 「サビでボーカルを少し前に出して」のようなAI指示の最終着地点はautomationになることが多い。**AIの表現力の上限はautomation対応で決まる**ため、Command(`AddAutomationPoint` 等)とデータモデルはPhase 0のcoreに最初から含め、再生時評価(RTでの補間)とUI(レーン描画)をPhase 3で実装する
+- 「サビでボーカルを少し前に出して」のようなAI指示の最終着地点はautomationになることが多い。AIの表現力の上限はautomation対応で決まるため、Command(`AddAutomationPoint` 等)とデータモデルはPhase 0のcoreに最初から含め、再生時評価(RTでの補間)とUI(レーン描画)をPhase 3で実装する
 - RT評価: グラフコンパイル時にautomationをサンプル位置つきパラメータイベント列へ展開し、RT側は補間のみ(検索・確保なし)
 - 静的な `SetTrackParam` とautomationの優先関係: laneが存在するパラメータはlaneが支配し、手動変更はポイント追加(latch的)かlane無効化を選ばせる——「手動とAIの結果が食い違う」事故をここでも防ぐ
 

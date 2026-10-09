@@ -1,7 +1,5 @@
 # 0081 エージェント自律検証基盤（Headless / Automation RPC / UI観測 / 出力タップ）
 
-作成: Fable（Cowork）2026-09-02。本書は Phase 0081 の正式設計。後続の handoff 報告書
-（`docs/ai/handoffs/0081/`）は本書に従う。
 
 ## 目的
 
@@ -12,13 +10,13 @@ Float DAW のすべての機能を、人間の目・耳・手を介さずにコ�
 2. UI ありの場合も、画面内容の取得・操作・問題発見を CLI から行う。
 3. UI の有無にかかわらず、実際に出力される音を取得し数値で確認する。
 
-## 現状（Fable による調査結果）
+## 設計時の実装と不足
 
 | 既存資産 | 内容 | 不足 |
 | --- | --- | --- |
 | `float-audio-lab` | ヘッドレスで CommandBus/Service/RT を駆動し NullBackend 出力 WAV とレポートを出す | create/import/run のみ。全機能ではない |
 | `float-daw --mcp-stdio` / Resident HTTP MCP | Tool API（overview, execute_commands, transport, analyze, preview 等） | export, recording, metering, settings, import 等 UI 専用機能がない。外部は `ProposeOnly` |
-| `DesktopFacade` + `commands.rs` | Tauri IPC の約 60 コマンド＝**全機能の正** | Tauri `State`/`AppHandle` 経由でしか呼べない |
+| `DesktopFacade` + `commands.rs` | Tauri IPC の約 60 コマンド＝全機能の正 | Tauri `State`/`AppHandle` 経由でしか呼べない |
 | wdio E2E（`e2e` feature） | ネイティブ WKWebView を WebDriver で操作 | 起動が重く、スクリーンショットは可能だが構造化状態がない |
 | Playwright（`playwright/`） | Chromium で React UI を動かすが IPC はモック | 実バックエンドに繋がっていない |
 
@@ -45,7 +43,7 @@ Float DAW のすべての機能を、人間の目・耳・手を介さずにコ�
   レスポンス `{"id":<any>,"result":…}` または `{"id":<any>,"error":{"message":"…"}}`。
   `{"method":"subscribe"}` を送った接続には以後 `{"event":"<name>","payload":…}` が push される
   （`float://event`, `float://import-progress`, `float://export-progress`）。
-* メソッド名は Tauri コマンド名と**同一**（`apply_batch`, `query_state`, `transport_control` …）。
+* メソッド名は Tauri コマンド名と同一（`apply_batch`, `query_state`, `transport_control` …）。
   params は Tauri と同じ snake_case キー（Tauri 側は camelCase 変換を受けるが RPC は snake_case 固定）。
   契約テスト `automation_contract.rs` が `base_invoke_handler` の全コマンド名を RPC ディスパッチが
   カバーすることを検証する（追加漏れを CI で検出）。
@@ -91,13 +89,13 @@ Float DAW のすべての機能を、人間の目・耳・手を介さずにコ�
 
 ## 却下した案
 
-* **screencapture / WKWebView snapshot による GUI スクリーンショット**: objc unsafe 境界の拡大と
+* screencapture / WKWebView snapshot による GUI スクリーンショット: objc unsafe 境界の拡大と
   Screen Recording 権限が必要。ブラウザ（Playwright）で同じ React コードを実バックエンドに繋ぐ方が
   情報量（DOM/console/構造化状態）が多く、権限も不要。
-* **MCP Tool API を拡張して全機能を載せる**: MCP は AI パートナー向け語彙（提案・ドラフト）であり、
+* MCP Tool API を拡張して全機能を載せる: MCP は AI パートナー向け語彙（提案・ドラフト）であり、
   export/recording/settings のような UI 運用機能を載せると `ProposeOnly` 境界が曖昧になる。
   RPC は「UI と同じ立場」で Facade を呼ぶ別経路として分離する。
-* **BlackHole 等の仮想オーディオデバイス**: 外部依存。タップの方がデバイス非依存で bit-exact。
+* BlackHole 等の仮想オーディオデバイス: 外部依存。タップの方がデバイス非依存で bit-exact。
 
 ## 受け入れ条件
 

@@ -1,26 +1,21 @@
-# Float DAW v3.2 実装開始前修正
+# Float DAW v3.2 時間・実行境界の補足
 
 作成日: 2026-06-11
-位置づけ: v3本体・v3.1補遺(A〜J章)への**修正パッチ**。中心設計(Command中心 / transactional Batch / Hybrid Undo / ProjectState-RuntimeGraph分離 / media proxy asset / plugin state blob / Prompt Injection Boundary / Tauri・MCP権限制御)は一切変更しない。
-前提: v3.1レビュー(9.4/10)の必須修正10項目+§1の個別修正指示に対応する。
+位置づけ: v3基本設計とv3.1補遺の境界条件を明確にする設計パッチ。中心となるCommand、Batch、Undo、ProjectStateとRuntimeGraphの分離、メディアproxy、プラグインstate blob、Prompt Injection Boundary、Tauri／MCP権限制御を引き継ぐ。
 
-修正の優先順:
-
-1. Time Model(§1)——サンプル精度が成立しない唯一の致命的欠陥
-2. Plugin Runtime Ownership(§2)——RT安全性が型で保証されない曖昧さ
-3. それ以外(§3〜§13)——実装開始前に文面で確定しておくべき境界仕様
+この文書は当時の実装開始前要求を記録する。現在の保存形式とAgent権限は[ADR-0107](adr/0107-single-file-project-container.md)、[ADR-0108](adr/0108-single-file-project-on-every-os.md)、[ADR-0109](adr/0109-shared-production-skills-api.md)を優先する。過去の`.floatproj`はフォルダ形式だったが、現在は単一ファイル形式である。当初の外部MCPに関する`ProposeOnly`の記述は接続方式ごとの旧設計であり、現在の権限は認証principalに付与されたgrantで決まる。各Phaseは当時の計画を示し、実装済みとは限らない。
 
 ---
 
-## 1. Time Model修正(v3.1 A章を置換)
+## 1. 時間モデル
 
 ### 1.1 問題の確認
 
-v3.1の `PPQ=960` + `clip位置=BeatTickのみ保存` では、120BPM/48kHzで1 tick ≒ 25 samplesとなり、音声クリップの自由配置がサンプル精度にならない。波形編集・トランジェント合わせ・位相合わせ・ループ継ぎ目・PDC検証のすべてで破綻する。
+v3.1の`PPQ=960`と「clip位置をBeatTickだけで保存する」方式では、120BPM／48kHzで1 tickは約25 samplesとなり、音声クリップを任意のサンプル位置へ配置できない。波形編集、トランジェント合わせ、位相合わせ、ループの継ぎ目、PDC検証で問題になる。
 
-### 1.2 修正: 二正系 + ClipPlacement timebase
+### 1.2 二つの時間基準とClipPlacement
 
-既存DAWの確立された慣行に合わせる(REAPERのitem timebase「Time / Beats」、Pro Toolsのsample-based / tick-basedトラックに相当)。**音楽的編集とサンプル精度編集は、単一の時間表現では両立しない**ことを設計の前提に置く。
+既存DAWの慣行に合わせる（REAPERのitem timebase「Time／Beats」、Pro Toolsのsample-based／tick-based trackに相当）。音楽的な編集とサンプル精度の編集は、単一の時間表現では両立しないことを設計の前提とする。
 
 ```rust
 const TICKS_PER_QUARTER: i64 = 960_000;   // 960から変更
@@ -68,9 +63,9 @@ impl ClipPlacement {
     AbsoluteSample → サンプル位置不変(小節グリッドとの相対位置が変わる)
 ```
 
-PPQは `960_000` に引き上げる(MIDIノート等のMusical系の分解能向上)。ただし**任意tempoでサンプル位置を整数tickで完全表現できる保証はない**ため、音声自由配置の正は常に `AbsoluteSample` とする。PPQ引き上げはMusical系の品質改善であって、Absolute anchorの代替ではない。
+PPQは`960_000`へ引き上げ、MIDIノートなど音楽時間を使う項目の分解能を高める。ただし、任意のtempoでサンプル位置を整数tickに完全変換できる保証はないため、音声の自由配置では常に`AbsoluteSample`を正とする。PPQの引き上げは音楽時間の精度を改善するものであり、Absolute anchorの代わりにはならない。
 
-### 1.4 変換・丸めの規律(v3.1 A.2を補強)
+### 1.4 変換と丸め
 
 ```text
 - beat↔sample変換の実装は float-core のRust実装のみを「正」とする
@@ -94,13 +89,13 @@ PPQは `960_000` に引き上げる(MIDIノート等のMusical系の分解能向
 
 ---
 
-## 2. Plugin Runtime Ownership修正(v3.1 C章を補強)
+## 2. Plugin実行時所有権
 
 ### 2.1 問題の確認
 
-「CompiledGraphはplugin instanceを所有しない」(意図: グラフdrop時にdeactivateを走らせない)は正しいが、RT threadが**Service所有のregistryをlookupして**instanceに触る形は、RT pathへのlookup/lock混入・mutable aliasing・retire競合の温床になる。
+「CompiledGraphはplugin instanceを所有しない」という方針は、グラフ破棄時にdeactivateを実行させない点で正しい。一方、RT threadがService所有のregistryを検索してinstanceへ触れる設計では、RT pathに検索やlockが入り、可変参照の競合やretire競合を招く。
 
-### 2.2 修正: control側とRT側の分離 + 直接参照
+### 2.2 制御側とRT側の分離および直接参照
 
 ```rust
 struct RuntimeInstanceRegistry {
@@ -126,9 +121,9 @@ enum CompiledNode {
 }
 ```
 
-- **グラフコンパイル時**(Service側)に `Shared<RtPluginProcessor>` のcloneをノードへ埋め込む。RT pathにはmutex・registry・hashmap lookupが一切入らない
+- グラフコンパイル時(Service側)に `Shared<RtPluginProcessor>` のcloneをノードへ埋め込む。RT pathにはmutex・registry・hashmap lookupが一切入らない
 - `RtPluginProcessor` のmutable処理状態は「同時にRT処理を行うグラフは1つ」というエンジン不変条件で保護する(新旧グラフのswap境界はコールバック単位。旧グラフの最終コールバック完了後にのみ新グラフが同一processorを呼ぶ)
-- **retireシーケンス**: (1) Serviceが新グラフをswap → (2) 旧グラフ(Shared)への参照がRT側から消える → (3) basedrop Collectorが回収 → (4) **回収完了後にのみ** Serviceが該当instanceの `control.deactivate()` → drop。`RetirePlan { retired_graph, retired_processors }` で追跡する
+- retireシーケンス: (1) Serviceが新グラフをswap → (2) 旧グラフ(Shared)への参照がRT側から消える → (3) basedrop Collectorが回収 → (4) 回収完了後にのみ Serviceが該当instanceの `control.deactivate()` → drop。`RetirePlan { retired_graph, retired_processors }` で追跡する
 
 ### 2.3 受け入れ条件(Phase 0/3に追加)
 
@@ -138,7 +133,7 @@ enum CompiledNode {
 - collector通過後にのみcontrol sideをdeactivate/dropする(順序をassertで強制)
 ```
 
-### 2.4 CLAP instance lifecycle state machine(v3.1 C章へ追加)
+### 2.4 CLAPインスタンスのライフサイクル状態機械
 
 ```text
 Discovered → Loaded → Instantiated → Activated → Processing
@@ -159,9 +154,9 @@ Discovered → Loaded → Instantiated → Activated → Processing
 
 ---
 
-## 3. basedrop採用ゲート(v3.1 B章へ追加)
+## 3. basedrop採用ゲート
 
-basedropは用途適合だが0.1系の小規模crateであり、RT安全の中核に無条件で置かない。
+basedropは用途に合う一方、0.1系の小規模crateであるため、RT安全の中核として無条件に採用しない。
 
 ```text
 basedrop adoption gate(Phase 0で実施):
@@ -176,9 +171,9 @@ basedrop adoption gate(Phase 0で実施):
 
 ---
 
-## 4. Save Transaction: load rule と crash point matrix(v3.1 F章へ追加)
+## 4. 保存トランザクション: 読み込み規則とクラッシュ地点の検証表
 
-manifestをコミット印とする方針は維持。crash timingごとの読み込み規則を確定する。
+manifestをcommitの基準とし、クラッシュが各段階で起きた場合の読み込み規則を定める。
 
 ```rust
 enum LoadDecision {
@@ -204,7 +199,7 @@ Load rule(優先順):
    recovery UIで「この操作が未保存でした」の提示に使う
 ```
 
-受け入れ条件(Phase 1に追加):
+受け入れ条件（Phase 1）:
 
 ```text
 - crash point matrix を作成する: save手順(tmp書込→fsync→rename→manifest書込→…)の
@@ -214,9 +209,9 @@ Load rule(優先順):
 
 ---
 
-## 5. Command Schema取得: Phase 0–2はtoolに固定(v3.1 D章を確定)
+## 5. Command schemaの取得
 
-MCP Resourceとtoolの二案あったものを確定する。**Phase 0–2はtool**。
+Command schemaはPhase 0–2ではtoolとして取得する。
 
 ```text
 get_command_schema(kind) -> JSON Schema        # Command種ごとの詳細schema
@@ -227,11 +222,11 @@ get_capabilities() -> {
 }
 ```
 
-理由: MCP clientごとのResource対応・UI・利用性のばらつきを避け、tool responseとして返すのが最も確実。MCP Resourcesへの移行はPhase 3以降に再検討(移行時もtoolは残す)。
+理由: MCP clientごとにResource対応、UI、使いやすさが異なるため、tool responseで返す方法が最も確実である。Phase 3以降にMCP Resourcesを導入する場合も、toolは残す。
 
 ---
 
-## 6. Preview cache lifecycle(v3.1 E章へ追加)
+## 6. Preview cacheのライフサイクル
 
 ```rust
 struct PreviewRenderCache {
@@ -255,7 +250,7 @@ budget:
 
 ---
 
-## 7. Automation target stability(v3.1 G章へ追加)
+## 7. Automation対象の安定性
 
 `EffectParam { instance, param }` の `instance` はchain編集で変わるため、laneの復帰に安定識別子を導入する。
 
@@ -286,7 +281,7 @@ struct AutomationTargetRef {
 
 ---
 
-## 8. Golden audio test: bit-exact / tolerance の分類(v3.1 J章へ追加)
+## 8. Golden audio test: bit-exactと許容差の分類
 
 ```text
 Bit-exact要求(サンプル完全一致):
@@ -315,7 +310,7 @@ Phase 3受け入れ条件の「自家製CLAPがBuiltIn時と同一出力」(v3 �
 
 ---
 
-## 9. License Compliance拡張(v3.1 H章へ追加)
+## 9. ライセンス遵守の対象拡張
 
 Rust依存(cargo-deny / cargo-about)に加え、配布物全体を対象にする。
 
@@ -336,9 +331,9 @@ Symphonia(MPL-2.0、ファイル単位コピーレフト):
 
 ---
 
-## 10. Tauri command exposure制御の具体化(v3.1 I章へ追加)
+## 10. Tauri commandの公開制御
 
-Tauriのcapabilitiesはwindow/webview単位でIPCアクセスを制御するが、**登録済みcustom commandは既定で全window/webviewから呼べる**点に注意し、明示的に絞る。
+Tauriのcapabilitiesはwindow/webview単位でIPCアクセスを制御するが、登録済みcustom commandは既定で全window/webviewから呼べる点に注意し、明示的に絞る。
 
 ```text
 1. invoke_handler登録commandの最小化:
@@ -414,24 +409,3 @@ Phase 3(追加):
 ```
 
 ---
-
-## 14. 対応表(v3.1レビュー§4への対応)
-
-| 必須修正 | 対応箇所 |
-|---|---|
-| 1. Time Model(PPQ / TimeBase / ClipPlacement) | §1 |
-| 2. Plugin runtime ownership(registry分離 / Shared直接参照) | §2.1–2.3 |
-| 3. basedrop採用gate + fallback | §3 |
-| 4. Save Transaction load rule / crash matrix / history隔離 | §4 |
-| 5. Command schema取得をPhase 0ではtoolに固定 | §5 |
-| 6. Preview cache lifecycle | §6 |
-| 7. Automation target stability | §7 |
-| 8. Golden audioのbit-exact/tolerance分類 | §8 |
-| 9. License ComplianceのRust外拡張 | §9 |
-| 10. Tauri command exposure具体化 | §10 |
-| (§1.2) MCP-Protocol-Version / MCP-Session-Id / auth token区別 | §11 |
-| (§1.4) cpal表記・backend capability query | §12 |
-| (§1.5) CLAP lifecycle state machine / main-thread queue | §2.4 |
-| (§1.6) Symphonia非改変原則・patch追跡 | §9 |
-| (§3.2) 丸めのRust単一実装・負時間禁止 | §1.4 |
-| (§3.9) CLAP wrapper回帰テストの閾値判定 | §8 |

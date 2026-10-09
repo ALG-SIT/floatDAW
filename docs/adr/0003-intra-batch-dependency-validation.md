@@ -1,61 +1,34 @@
-# ADR-0003: Intra-Batch Dependency Validation
+# ADR-0003: Batch内の依存関係を順次検証する
 
-- Status: Accepted
-- Date: 2026-06-11
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 日付: 2026-06-11
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-v3 §4 describes `validate_all` against one base snapshot followed by sequential
-`dry_run_apply`. Taken literally, complete reference validation in `validate_all` rejects
-a later command that refers to an entity created by an earlier command in the same
-batch. The common AI operation `AddTrack` followed by `AddClip` therefore cannot be
-expressed as one transaction and one undo unit.
+設計書v3 §4の「単一の基準スナップショットに対する`validate_all`」を文字どおり適用すると、同じBatch内の先行コマンドが作成する対象を後続コマンドが参照できない。たとえば`AddTrack`の直後にそのトラックを参照する`AddClip`を実行できず、AI編集の基本単位を一つのトランザクションとUndo単位にするv2 §3.2の意図に反する。操作を複数Batchに分けると、途中状態が見え、Undoも複数回必要になる。
 
-This conflicts with the v2 §3.2 design intent that a batch is the basic unit of AI
-editing. Splitting dependent operations into separate batches would expose partial state,
-weaken one-step undo, and complicate proposal explanations.
+## 決定
 
-## Decision
+`validate_all`の第1段階では、適用モードでのコマンド利用可否、空でないBatchとコマンドラベル、有限数値・非負の型付きduration・内部的に有効なクリップ内容など、各コマンド単体の構造を検証する。プロジェクト状態に対する参照先の存在や一意性は、この段階では検証しない。
 
-Stage 1 `validate_all` validates:
+`dry_run_apply`はコマンドを順番に処理する。各`Command[i]`を`Command[0..i]`まで適用したdraftに対して完全に検証し、検証が成功した場合だけ適用する。
 
-- command availability for the requested apply mode;
-- non-empty batch and command labels;
-- command-local structural validity, including finite numeric values, non-negative typed
-  durations, and internally valid clip content.
+失敗時のall-or-nothing保証は変えない。draftは確定済み`Project`から分離されているため、検証または適用エラーが起きたらdraft全体を破棄する。プロジェクト、revision、履歴、履歴 カーソル、次の履歴 IDは変更しない。
 
-Stage 1 does not validate references to project entities or uniqueness against project
-state.
+## 理由
 
-During `dry_run_apply`, commands are processed in order. `Command[i]` is fully validated
-against the draft produced by `Command[0..i]` and is applied only after that validation
-succeeds.
+先行コマンドが作った状態に対して後続コマンドを検証すれば、依存する編集を単一Batchのまま扱える。失敗時はdraftを破棄できるため、確定状態を直接更新してロールバックする必要もない。
 
-The all-or-nothing guarantee is unchanged. The draft is structurally shared but detached
-from the committed `Project`; any validation or apply error discards it without changing
-the project, revision, history, history cursor, or next history identifier.
+## 影響
 
-## Consequences
+- `AddTrack`に続けてそのトラックへ`AddClip`を追加でき、Undoも一度で戻せる。
+- 後続コマンドは、先行コマンドが成立させた有効な状態を参照できる。
+- 重複IDや存在しない参照は、失敗する順次コマンドの位置で報告する。
+- 利用可否と自己完結した値の構造検証はdraft構築前に行う。
+- `CommandImpl::validate`は、渡されたスナップショットに対する完全な検証を続ける。狭い構造検証を使うのはCommandBusの第1段階だけである。
+- 部分適用テストは、順次処理で失敗した後のCommandBus全体が失敗前と一致することを確認する。
 
-- `AddTrack` followed by `AddClip` targeting that track works as one batch and one undo
-  unit.
-- Later commands can depend on any valid state established by earlier commands.
-- Duplicate IDs and missing references are reported at the exact sequential command that
-  fails.
-- Availability and malformed self-contained values still fail before draft construction.
-- `CommandImpl::validate` continues to perform complete validation against a supplied
-  project snapshot; only CommandBus stage 1 uses the narrower structural validator.
-- Tests for partial application must assert complete bus equality after a failure under
-  the sequential semantics.
+## 検証
 
-## Alternatives Considered
-
-- Keep complete base-snapshot validation and require callers to split dependent work into
-  multiple batches. Rejected because it breaks the basic AI transaction and undo model.
-- Predeclare all entities created by a batch and resolve references in a separate symbol
-  table. Rejected because it duplicates project semantics and becomes complex for delete,
-  move, split, and future plugin-chain commands.
-- Apply commands directly and roll back on failure. Rejected because exact rollback is
-  more fragile than discarding an immutable draft and would weaken the existing
-  all-or-nothing proof.
+テストで、依存する追加コマンドを一つのBatchとして適用できること、失敗時にrevision・履歴を含む状態全体が変化しないことを確認する。

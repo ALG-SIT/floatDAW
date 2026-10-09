@@ -4,12 +4,10 @@
 現状センドは Track→Bus の1段のみで、Bus から別 Bus へのセンドができない。
 また全センドがポストフェーダー固定である。これを一般化する。
 
-## 背景 (Claude調査済みの現状)
-- 0061 で「センド合算→Bus processors→mix」の正順化と Master チェーン適用が実装済み
-  (コミット da8068 付近、docs/reports/0061_engine_audit_fixes_report.md 参照)。
+## 背景
+- Bus routingを複数段へ拡張し、pre/post faderを選択できるようにする。
 - センド定義は `crates/float-core/src/project.rs`、コマンドは `UpsertSend` /
   `RemoveSend`。エンジン側コンパイルは `crates/float-engine/src/graph.rs`。
-- pre_fader フィールドは存在しない (grep 済み)。
 
 ## 実装対象
 1. **Bus→Bus センド対応**: トラック/バスの依存関係をトポロジカルソートして処理順を
@@ -28,7 +26,7 @@
 ## 変更可能範囲
 - `crates/float-core/`, `crates/float-engine/`, `crates/float-tools/` (schema),
   `apps/desktop/src-tauri/src/facade.rs` (露出のみ)
-- **変更禁止**: `apps/desktop/src/` 全域 (並行タスク0062が編集中)。UI変更は後続タスク。
+- **変更禁止**: `apps/desktop/src/` 全域。UI変更は後続タスク。
 
 ## 受け入れ条件 (全て必須)
 1. Track→BusA→BusB→Master の多段構成で音声が正しく流れる音声パステスト
@@ -41,11 +39,10 @@
    cargo test` 全緑
 
 ## 禁止事項
-- 勝手な commit / push / reset / clean
-- `apps/desktop/src/` への変更 (絶対禁止、並行エージェントが作業中)
-- 既存の未コミット変更 (docs/ 配下の新規ファイル等) の削除・変更
+- Gitのcommitや履歴操作は、この仕様の受け入れ条件に含めない。
+- `apps/desktop/src/` への変更
 
-## 終了時
-`docs/reports/0065_routing_generalization_report.md` に、使用モデル、実装内容、
+## 検証記録
+`docs/reports/0065_routing_generalization_report.md` に、実装内容、
 設計判断 (トポロジカルソートの実装位置、スキーマ移行方針)、変更ファイル一覧、
 テスト結果、残課題、`git status --short` と `git diff --stat` の要約を記載すること。

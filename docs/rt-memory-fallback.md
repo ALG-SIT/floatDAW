@@ -1,20 +1,10 @@
-# RT Memory Fallback: RetiredGraphQueue + Epoch Reclamation
+# RTグラフのepochによるメモリ回収
 
-- Status: Design sketch
-- Date: 2026-06-11
-- Scope: `basedrop` adoption gate failure or later replacement
+設計日: 2026-06-11。採用条件: `basedrop`が採用ゲートを満たせない、または継続利用できない場合。切り替えは失敗条件を再現した後の別の設計判断とする。
 
-## Purpose
+## 所有するデータ
 
-This document defines the fallback boundary if `basedrop` cannot remain the RT memory
-management mechanism. It is not approval to implement the fallback. Switching requires a
-separate decision after reproducing the failing adoption criterion.
-
-The design assumes one RT graph reader and one Service-side graph publisher. Supporting
-multiple RT readers or multiple concurrent publishers requires a new proof and is outside
-this sketch.
-
-## Data Structures
+RT側の読者とService側の公開者を各一つに限定する。複数の読者や公開者を使う場合は、別の安全性証明が必要になる。
 
 ```rust
 struct PublishedGraph {
@@ -47,16 +37,13 @@ struct RuntimePluginEntry {
 }
 ```
 
-`CompiledNode::Plugin` stores a direct `NonNull<RtPluginProcessor>`. The Service registry
-owns each processor allocation. `processor_ids` is the Service-side ownership ledger for
-the raw pointers embedded in a graph; the RT thread never performs a registry lookup.
+`CompiledNode::Plugin`は`NonNull<RtPluginProcessor>`を持ち、Serviceのregistryがprocessorのallocationを所有する。`processor_ids`はグラフに含まれるpointerの所有をService側で管理するために使う。RT側はregistryを検索しない。
 
-The queue is deliberately not used for FIFO event or recording-data transfer. Those paths
-remain preallocated SPSC ring buffers such as `rtrb`.
+このqueueをイベントや録音のFIFOに使わない。その用途には`rtrb`など事前確保したSPSC ring bufferを使う。
 
-## Publish and Reclaim Protocol
+## 公開と回収
 
-The RT epoch is even while quiescent and odd while a callback is using graph pointers.
+RT epochはcallbackがpointerを使っている間を奇数、休止中を偶数で表す。次の順序とmemory orderingを使う。
 
 ```text
 RT callback:
@@ -72,83 +59,57 @@ Service publish:
 4. Never free the old graph or its processors in the publish operation.
 ```
 
-A retired graph becomes reclaimable only after a grace period:
+古いグラフは猶予期間を経て回収する。`retire_epoch`が奇数なら、それより後の偶数を待つ。偶数なら、二回以上のincrementを経た偶数を待つ。Serviceがepochを読んでからpointerのswapが見えるまでに始まったcallbackも、この二つ目の条件で扱う。
 
-- If `retire_epoch` is odd, observe a later even epoch.
-- If `retire_epoch` is even, observe an even epoch at least two increments later.
+epochのwraparoundはwrapping comparisonで扱うか、shutdownとrestartの境界にする。整数の`>=`だけで判定しない。
 
-The second rule covers an RT callback that starts between the Service's epoch observation
-and pointer swap visibility. Epoch wraparound must use wrapping comparison or be treated as
-a shutdown/restart boundary; direct integer `>=` comparison is not sufficient.
+Serviceの定期処理とRT終了後に`collect_quiescent()`を呼ぶ。回収できるentryは次の順で解放する。
 
-The Service thread calls `collect_quiescent()` from its regular maintenance loop and after
-RT shutdown. For each reclaimable entry it:
+1. Service側で`Box<PublishedGraph>`を復元してdropする。
+2. 参照していたprocessorの`published_graph_refs`を減らす。
+3. `removal_requested && published_graph_refs == 0`のinstanceのRT processorをdropする。
+4. processorのdrop完了後に`control.deactivate()`を呼び、controlをdropする。
 
-1. Reconstructs and drops the `Box<PublishedGraph>` on the Service thread.
-2. Decrements `published_graph_refs` for its processor IDs.
-3. For an instance with `removal_requested && published_graph_refs == 0`, drops the RT
-   processor on the Service thread.
-4. Only after processor drop completes, calls `control.deactivate()` and drops control.
+## 回収の契機
 
-## Reclamation Triggers
+Serviceの定期処理、グラフを続けて交換した後、RT threadのjoin後、保留したグラフが非RT側の閾値を超えた場合に回収する。定期処理の間隔は、例えば1〜16回の交換を上限として決める。
 
-- Periodic Service maintenance, with a bounded target interval such as 1-16 graph swaps.
-- Explicit collection after a graph swap burst.
-- Mandatory drain after the RT thread has joined during engine shutdown.
-- Backpressure when pending retired graph bytes exceed a configured non-RT threshold.
+backpressureはServiceの新しいグラフ公開を遅らせられるが、RTを待たせたりRT側で回収したりしない。
 
-Backpressure may delay new Service-side graph publication, but it must never block or make
-the RT callback collect memory.
+## RT側の制約
 
-## RT Invariants
+- allocation、deallocation、lock、syscall、registry検索、queueの拡張を行わない。
+- グラフを参照するactive callbackは一つだけとする。
+- グラフとprocessorのpointerをcallback epochの外へ持ち出さない。
+- RT側で`Box`、`Vec`、`Arc`、Serviceの所有tokenを構築・dropしない。
+- RT稼働中のグラフpointerはnon-nullにする。
+- processorを参照した全グラフの猶予期間と回収が終わるまでcontrolをdeactivateしない。
 
-- No allocation, deallocation, lock, syscall, registry lookup, or queue growth.
-- Exactly one active callback may dereference the published graph.
-- Graph and processor pointers do not escape the callback epoch.
-- RT never constructs or drops `Box`, `Vec`, `Arc`, or a Service ownership token.
-- The current graph pointer is non-null while RT is running.
-- Processor removal cannot deactivate control until every graph that referenced the
-  processor has passed a grace period and been reclaimed.
+`AtomicPtr`と`NonNull<RtPluginProcessor>`の参照、Serviceでの`Box::from_raw`には局所的なunsafeが必要になる。既存の許可された境界に限定し、安全条件とMiriテストを持つ小さなmoduleで扱う。
 
-The fallback necessarily contains localized `unsafe` for `AtomicPtr` dereference,
-`NonNull<RtPluginProcessor>` dereference, and `Box::from_raw` during Service reclamation.
-Those operations belong in one small module with Miri tests and explicit safety comments.
+## basedropとの違い
 
-## API Differences from `basedrop`
-
-| `basedrop` PoC | Epoch fallback |
+| basedrop | epoch方式 |
 | --- | --- |
-| `Shared<CompiledGraph>` | Service-owned `Box<PublishedGraph>` plus raw published pointer |
-| `Shared<RtPluginProcessor>` in each node | `NonNull<RtPluginProcessor>` plus Service refcount ledger |
-| `SharedCell::get()` | `RtGraphGuard::enter()` / guard drop advances the epoch |
-| `SharedCell::replace()` | `publish(Box<PublishedGraph>)` enqueues the old raw pointer |
+| `Shared<CompiledGraph>` | Serviceが所有する`Box<PublishedGraph>`と公開pointer |
+| nodeの`Shared<RtPluginProcessor>` | `NonNull<RtPluginProcessor>`とServiceの参照数管理 |
+| `SharedCell::get()` | `RtGraphGuard::enter()`とdropによるepoch更新 |
+| `SharedCell::replace()` | `publish(Box<PublishedGraph>)`と古いpointerのqueue登録 |
 | `Collector::collect()` | `RetiredGraphQueue::collect_quiescent(rt_epoch)` |
-| Lifetime safety mostly supplied by crate | Lifetime proof and unsafe boundary owned by Float DAW |
+| crateが担うlifetimeの安全性 | Float DAWが担う証明とunsafe境界 |
 
-Unlike `Shared`, processor sharing across graph versions is not automatic. The graph
-compiler must deduplicate `processor_ids`, increment references before publication, and
-decrement them exactly once when the retired graph is reclaimed.
+グラフをまたぐprocessorの共有は自動ではない。compilerが`processor_ids`を重複排除し、公開前に参照数を増やし、古いグラフの回収時に一度だけ減らす。
 
-## Migration Cost from the PoC
+## 切り替えの費用と再評価
 
-Estimated PoC migration: 2-4 engineering days and roughly 300-500 lines for the exchange,
-epoch guard, retire queue, ownership ledger, and tests. Another 2-3 days should be reserved
-for Miri, stress, allocation-hook, shutdown, epoch-wrap, and intentionally stalled-RT
-tests. Product hardening would require additional review beyond this PoC estimate.
+PoCの切り替え見積もりは2〜4日、約300〜500行で、pointer交換、epoch guard、回収queue、所有管理、テストを含む。Miri、stress、allocation hook、shutdown、wraparound、停止したRTのテストに別途2〜3日を見込む。製品への採用には追加のレビューが必要になる。
 
-The graph traversal and lifecycle audit can be reused. The `SharedCell` exchange,
-`Shared`-based node fields, Collector calls, and retire-plan completion checks must be
-replaced. Risk is materially higher than the line count suggests because Float DAW would
-own the raw-pointer safety proof and future concurrency changes could invalidate it.
+グラフ走査と寿命の監査は再利用できる。`SharedCell`、nodeの`Shared`、Collector、回収計画の完了判定を置き換える。生pointerの安全性証明を製品側が持つため、後の並行処理変更もその証明を点検する。
 
-## Re-evaluation Signals
+次の条件で代替方式を再評価する。
 
-Reconsider this fallback if any of the following occurs:
-
-- `basedrop` fails stress, allocation, Miri, sanitizer, or target-platform testing.
-- A Rust release exposes undefined behavior or unsupported memory-order assumptions.
-- Dependency maintenance stops while unresolved soundness or portability issues remain.
-- Float DAW needs multiple simultaneous RT readers, overlapping callbacks, or graph
-  pointers that outlive one callback.
-- Collector latency or queue growth becomes operationally unbounded.
-
+- basedropがstress、allocation、Miri、sanitizer、対象OSのテストに失敗する。
+- Rustの更新で未定義動作またはmemory orderingの問題が分かる。
+- 安全性や移植性の問題を残したまま依存の保守が止まる。
+- 複数のRT読者、重なるcallback、callback外に残るpointerが必要になる。
+- Collectorの遅延やqueue増加に上限を設けられなくなる。

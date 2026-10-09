@@ -1,30 +1,32 @@
-# ADR-0030: VST3 ABI Child Process Bridge
+# ADR-0030: VST3 ABIをchild process ブリッジへ隔離する
 
-## Status
+- 状態: 採用
 
-Accepted
+## 背景
 
-## Context
+VST3はC++ COM形式のABIを使う。unsafe境界をmain audio engine processに持ち込まない。
 
-VST3 uses a C++ COM-style ABI. The unsafe boundary must not enter the main audio engine process.
+## 決定
 
-## Decision
+C++ ブリッジを`float-vst3`内に実装し、`float-plugin-host`が`float-plugin-sandbox/vst3-child` featureを有効にしてbuildされた場合だけ呼び出す。
 
-Implement a C++ bridge inside `float-vst3` and call it only from `float-plugin-host` when that binary is built with `float-plugin-sandbox/vst3-child`.
+ブリッジが担当する処理は次のとおり。
 
-The bridge owns:
+- macOS bundleを`CFBundle`で読み込みし、`GetPluginFactory`を呼ぶ。
+- factory classを列挙し、`IComponent`をinstantiateする。
+- `IEditController`を作成し、利用可能ならcomponent/controller間を`IConnectionPoint`で接続する。
+- `IAudioProcessor::setupProcessing`を`sampleRate=48000`、`maxSamplesPerBlock=128`で呼ぶ。
+- `IComponent::setActive`と、`AudioBusBuffers.channelBuffers32`を使う`IAudioProcessor::process`を実行する。
+- AGainのgain パラメーター ID `0`に対する最小パラメーター キューを配送する。
 
-- macOS bundle loading through `CFBundle` and `GetPluginFactory`;
-- factory class enumeration and `IComponent` instantiation;
-- `IEditController` creation and component/controller `IConnectionPoint` connection when available;
-- `IAudioProcessor::setupProcessing` with `sampleRate=48000` and `maxSamplesPerBlock=128`;
-- `IComponent::setActive` and `IAudioProcessor::process` with `AudioBusBuffers.channelBuffers32`;
-- minimal parameter queue delivery for AGain gain parameter id `0`.
+host processは`float-plugin-host`を起動し、既存shared-memory トランスポートでaudioを交換する。
 
-The host process only spawns `float-plugin-host` and exchanges audio through the existing shared-memory transport.
+## 理由
 
-## Consequences
+C++ ABIとunsafe処理をchild processだけに置くことで、main audio engineを外部SDKから隔離する。
 
-- `float-vst3` is the only crate allowed to override the workspace `unsafe_code = forbid` lint.
-- `float-plugin-sandbox` keeps the VST3 child dependency behind the `vst3-child` feature.
-- VST3 object/module reclamation is currently process-lifetime scoped in the child bridge to avoid SDK example teardown crashes in a minimal host.
+## 影響
+
+- workspaceの`unsafe_code = forbid` lintを上書きできるcrateは`float-vst3`だけとする。
+- `float-plugin-sandbox`では`vst3-child` featureの内側にVST3 child依存を置く。
+- 最小hostでSDK exampleのteardown時にcrashする問題を避けるため、現行ブリッジはVST3 object/moduleをchild processの寿命まで保持する。

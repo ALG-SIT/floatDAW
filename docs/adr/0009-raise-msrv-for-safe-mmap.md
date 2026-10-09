@@ -1,40 +1,30 @@
-# ADR-0009: Raise the Workspace MSRV to Rust 1.89
+# ADR-0009: WorkspaceのMSRVをRust 1.89へ上げる
 
-- Status: Accepted
-- Date: 2026-06-12
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 日付: 2026-06-12
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-Phase 2 adopted `mmap-guard 0.2.0` for read-only proxy mapping. That release requires
-Rust 1.89, while the workspace still declared Rust 1.85. The project therefore advertised
-an MSRV at which its resolved dependency graph could not build.
+Phase 2で読み取り専用 proxy マッピング用に`mmap-guard 0.2.0`を採用した。このversionはRust 1.89を必要とする一方、workspaceはRust 1.85を宣言していた。そのためマニフェスト上のMSRVでは解決済みdependency グラフをbuildできなかった。
 
-Phase 3 must either raise the workspace MSRV or replace `mmap-guard` with another safe
-mapping abstraction. Float DAW forbids unsafe code in workspace crates, so an in-tree mmap
-wrapper would require a separately audited unsafe dependency or duplicate an existing
-abstraction.
+Phase 3ではworkspace MSRVを上げるか、別のsafe マッピング abstractionへ置き換える必要があった。Float DAWのworkspace crateではunsafe codeを禁止しているため、独自mmap wrapperを追加するには別途監査済みunsafe dependencyが必要になるか、既存abstractionを重複実装することになる。
 
-## Decision
+## 決定
 
-Raise `workspace.package.rust-version` from 1.85 to 1.89.
+`workspace.package.rust-version`を1.85から1.89へ上げる。隔離されたsafe マッピング abstractionとして`mmap-guard 0.2.0`を維持する。CIとrelease builderはRust 1.89以降を使う。
 
-Keep `mmap-guard 0.2.0` as the isolated safe mapping abstraction. CI and release builders
-must use Rust 1.89 or newer.
+## 理由
 
-## Consequences
+宣言するMSRVをproduction dependency グラフの最低要件に合わせ、検証済みmmap streaming実装とRT動作を維持する。
 
-- The manifest now matches the minimum version required by the resolved production
-  dependency graph.
-- Float DAW retains the existing mmap streaming implementation and its RT behavior.
-- Rust 1.85 through 1.88 are no longer supported.
-- A future MSRV reduction requires replacing or downgrading every dependency that exceeds
-  the target and proving the full workspace on that toolchain.
+## 影響
 
-## Alternatives Considered
+- マニフェストと解決済みproduction dependency グラフの最低versionが一致する。
+- Rust 1.85〜1.88はworkspaceの対象外となる。
+- 将来MSRVを下げるには、対象versionを超える全dependencyを置換またはdowngradeし、そのtoolchainでworkspace全体を検証する。
 
-- Replace `mmap-guard` with a custom safe wrapper. Rejected because the workspace forbids
-  unsafe code and a new wrapper would increase security and portability review scope.
-- Pin an older mapping crate release. Rejected because no already-validated replacement
-  was present in the repository, and changing the Phase 2 streaming implementation solely
-  to preserve an inaccurate manifest declaration adds regression risk without user value.
+## 検討した代替案
+
+- **独自safe wrapperへ置換する:** workspaceがunsafeを禁止しており、新しいwrapperがsecurityと移植性のreview範囲を広げるため採用しない。
+- **古いマッピング crateへ固定する:** 検証済みの置換候補がrepositoryになく、不正確なマニフェスト宣言を維持するためだけにPhase 2 streaming実装を変えると回帰リスクが増えるため採用しない。

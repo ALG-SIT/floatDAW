@@ -1,30 +1,25 @@
-# ADR-0018: VST3 SDK Binding Choice
+# ADR-0018: VST3 SDK bindingの選択
 
-- Status: Accepted
-- Date: 2026-06-19
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 日付: 2026-06-19
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-Steinberg VST 3 SDK 3.8 is now MIT licensed, removing the earlier license
-barrier. Phase 4 still needs a binding strategy that keeps unsafe and C++ ABI
-surface out of the Float host process.
+Steinberg VST 3 SDK 3.8がMIT licenseになり、以前のlicense上の障壁がなくなった。Phase 4では、unsafe codeとC++ ABIをFloat host processの外に保つbinding方針が必要である。
 
-## Decision
+## 決定
 
-Use the official Steinberg VST 3 SDK 3.8+ inside the sandbox process, behind a
-dedicated adapter crate, rather than treating the Phase 3 feasibility stand-in
-as real VST3 support. Community `vst3-sys` bindings may be evaluated as an
-implementation aid, but the compatibility target is the official SDK ABI and
-sample plug-ins.
+Phase 3の実現可能性確認用代替実装をVST3対応として扱わず、sandbox process内の専用アダプター crateから公式Steinberg VST 3 SDK 3.8以降を使う。community版の`vst3-sys` bindingは実装補助として評価できるが、互換性の基準は公式SDKのABIとサンプル plug-inに置く。
 
-Task 0016 does not complete the SDK adapter. It only wires the first VST3
-backend tenant name into the sandbox graph path.
+Task 0016はSDK アダプターを完成させず、最初のVST3 バックエンド tenant名をsandbox グラフ経路へ接続する範囲に限る。
 
-## Consequences
+## 理由
 
-- MIT licensing permits integration, subject to preserving license terms and
-  respecting Steinberg trademark rules.
-- Unsafe FFI remains quarantined in a future adapter crate.
-- No SDK-backed VST3 acceptance is claimed until component/controller,
-  processor setup, state streams, and sample plug-in processing are implemented.
+公式SDKのABIとサンプル plug-inを互換性の基準にすれば、実際のVST3 componentとの適合を評価できる。SDK境界をsandbox内に置くことで、unsafe FFIをhost processへ持ち込まない。
+
+## 影響
+
+- MIT licenseの条件を守り、Steinbergの商標規則に従ってSDKを利用する。
+- unsafe FFIは後続のアダプター crate内に隔離する。
+- component/controller、プロセッサー setup、状態 stream、サンプル plug-in処理を実装するまで、SDK対応VST3として受け入れない。

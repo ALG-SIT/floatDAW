@@ -1,17 +1,19 @@
 # Float DAW v3.1 実装仕様補遺
 
 作成日: 2026-06-11
-位置づけ: v3設計書(評価9.2)への**補遺**。v3のアーキテクチャは変更しない。実装時に事故る低レベル境界を10章で明文化する。v3と矛盾する記述がある場合、本補遺が優先する。
+位置づけ: v3基本設計の低レベル境界を補う設計文書。基本構成を維持しつつ、各章で実装時に守る条件を定義する。v3と矛盾する場合は本補遺を優先する。
 
-構成: A. Time Model / B. RT Resource Lifetime / C. Project State–Runtime Graph分離とA/B Preview / D. Command Schema Strategy / E. Frontend Security Boundary / F. Project Save Transaction / G. Automation Orphan Policy / H. License Compliance / I. Testing Strategy / J. Phase別追加受け入れ条件
+構成: A. 時間モデル / B. RTリソースの寿命 / C. Project StateとRuntime Graphの分離・A/B preview / D. Command schema方針 / E. Frontendのセキュリティ境界 / F. Project保存トランザクション / G. Automationの孤立状態方針 / H. ライセンス遵守 / I. テスト方針 / J. Phase別の追加受け入れ条件
+
+この文書は設計時点の補遺であり、現在の保存形式とAgent権限は[ADR-0107](adr/0107-single-file-project-container.md)、[ADR-0108](adr/0108-single-file-project-on-every-os.md)、[ADR-0109](adr/0109-shared-production-skills-api.md)を優先する。過去の`.floatproj`はフォルダ形式だったが、現在は単一ファイル形式である。当初の外部MCPに関する`ProposeOnly`の記述は接続方式ごとの旧設計であり、現在の権限は認証principalに付与されたgrantで決まる。Phaseの記述は当時の計画で、実装済みであることを示さない。
 
 ---
 
-## A. Time Model
+## A. 時間モデル
 
 ### A.1 内部表現
 
-時間の内部正は2つの整数型のみ。f64を時間の正にしない。
+時間の内部正には2つの整数型だけを使い、f64を正本にしない。
 
 ```rust
 /// 音楽時間。PPQ(ticks per quarter note)基準の整数tick
@@ -22,13 +24,13 @@ struct BeatTick(i64);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct SampleTime(i64);
 
-/// UI表示・解析専用。内部正にしない(保存もしない)
+/// UI表示・解析専用。内部正として使わず、保存もしない。
 struct Seconds(f64);
 
 const TICKS_PER_QUARTER: i64 = 960;
 ```
 
-PPQ=960の根拠: 2^6×3×5の合成数で、64分音符・3連符・5連符までを整数tickで正確に表せる(960/3=320, 960/5=192)。7連符は割り切れない(960/7≒137.14)が、必要になった時点で**PPQ定数の変更ではなくschema migrationとして扱う**(全BeatTickの一括スケール変換。だからこそ生のi64をAPIに露出させず、newtype越しにのみ操作する)。
+PPQ=960の根拠: 2^6×3×5の合成数で、64分音符・3連符・5連符まで整数tickで正確に表せる（960/3=320、960/5=192）。7連符は割り切れない（960/7≒137.14）が、必要になった時点でPPQ定数を変更するのではなくschema migrationとして扱う。全BeatTickを一括でスケール変換するため、生のi64はAPIへ公開せず、newtypeを介して操作する。
 
 ### A.2 TempoMap
 
@@ -48,7 +50,7 @@ struct TempoSegment {
 enum TempoCurve { Constant /*, LinearRamp(将来) */ }
 ```
 
-**誤差封じ込めの原則**: 各セグメントのアンカー(`start_sample`)は厳密なi64で保持し、セグメント内の変換だけをf64で行う。これにより丸め誤差はセグメント内に閉じ、セグメント境界を越えて累積しない。
+誤差を閉じ込める原則: 各セグメントのアンカー(`start_sample`)は厳密なi64で保持し、セグメント内の変換だけをf64で行う。丸め誤差はそのセグメント内にとどまり、境界を越えて累積しない。
 
 ```rust
 fn beat_to_sample(t: BeatTick, map: &TempoMap) -> SampleTime {
@@ -68,13 +70,13 @@ fn sample_to_beat(s: SampleTime, map: &TempoMap) -> BeatTick {
 }
 ```
 
-規律: **この2関数がプロジェクト内で唯一の変換実装**である(float-coreに置く)。UI・エンジン・export・Tool APIのどこでも変換式を再実装しない。
+規律: この2関数をプロジェクト内で唯一の変換実装とし、float-coreに置く。UI、エンジン、export、Tool APIで変換式を再実装しない。
 
 ### A.3 丸め規則
 
-- 丸めは**round-half-away-from-zero**(`.round()`)に統一。floorとroundの混在を禁止
-- clip境界・automation point・MIDIノートはBeatTickで保存。再生・export時に `beat_to_sample` で1回だけサンプル化
-- 移動・分割等の編集は**BeatTick上の整数演算のみ**で行う(サンプル経由の往復をしない)→ 「1000回moveしても累積誤差ゼロ」は構造的に成立する
+- 丸めはround-half-away-from-zero（`.round()`）に統一し、floorとroundを混在させない。
+- clip境界、automation point、MIDIノートはBeatTickで保存する。再生・export時に`beat_to_sample`で一度だけサンプル化する。
+- 移動・分割等の編集はBeatTick上の整数演算のみで行う(サンプル経由の往復をしない)→ 「1000回moveしても累積誤差ゼロ」は構造的に成立する
 
 ### A.4 時間ドメインの帰属
 
@@ -86,13 +88,13 @@ fn sample_to_beat(s: SampleTime, map: &TempoMap) -> BeatTick {
 | automation point | BeatTick | 拍へ追従。RT評価時にsample-accurateイベントへ展開 |
 | fade長 | BeatTick(既定)| 将来「絶対時間固定fade」が必要ならClip属性で切替 |
 
-### A.5 export時のalignment
+### A.5 export時の位置合わせ
 
 オフラインレンダリングは再生と同じ `beat_to_sample` ・同じグラフコンパイル経路を通す(export専用の時間計算を作らない)。export → 再import時に、クリップ開始サンプルが元プロジェクトの `beat_to_sample` 結果と一致することを受け入れ条件とする。
 
 ---
 
-## B. RT Resource Lifetime
+## B. RTリソースの寿命
 
 ### B.1 原則
 
@@ -121,9 +123,9 @@ struct RtGraphHandle {
 //   collector.collect();   // Serviceスレッドのみ
 ```
 
-### B.3 plugin instanceの分離所有
+### B.3 プラグインインスタンスの分離所有
 
-`CompiledGraph` はplugin instanceを**所有しない**。instanceはService側の `RuntimeInstanceRegistry` が所有し、グラフはhandle(index)で参照する。これにより:
+`CompiledGraph` はplugin instanceを所有しない。instanceはService側の `RuntimeInstanceRegistry` が所有し、グラフはhandle(index)で参照する。これにより:
 
 ```text
 instance削除手順:
@@ -141,7 +143,7 @@ instance削除手順:
 
 ---
 
-## C. Project State / Runtime Graph 分離と A/B Preview
+## C. Project StateとRuntime Graphの分離およびA/B preview
 
 ### C.1 二層の定義
 
@@ -158,11 +160,11 @@ struct RuntimeGraph {
 }
 ```
 
-CommandBusのdry-run(v3 §4)が触るのは**ProjectStateのみ**。RuntimeGraphはコミット後にGraphCompilerが差分更新する(`compiled_from` 不一致を検出して再コンパイル。instanceはcreate/keep/retire計画で再利用)。
+CommandBusのdry-runが扱うのはProjectStateだけである。commit後、GraphCompilerは差分に応じてRuntimeGraphを更新する（`compiled_from`の不一致を検出して再コンパイルし、instanceはcreate／keep／retire計画に従って再利用する）。
 
-### C.2 A/B Preview: offline preview graph方式(Phase 2の標準)
+### C.2 A/B preview: offline preview graph方式
 
-plugin instanceはcloneできない(内部乱数・キャッシュ・GUI紐付け・生成コスト)。よってドラフトの試聴は本再生グラフを複製せず、**別系統のオフライングラフ**で行う。
+プラグインinstanceはcloneできない（内部乱数、キャッシュ、GUIとの結び付き、生成コストがある）。そのためドラフトの試聴では本再生グラフを複製せず、独立したオフライングラフを使う。
 
 ```text
 1. draft ProjectState(dry-run結果)から OfflineRenderGraph を構築
@@ -173,13 +175,13 @@ plugin instanceはcloneできない(内部乱数・キャッシュ・GUI紐付�
 4. 採用 → commit → 本RuntimeGraphを差分更新。却下 → preview資源をService側で破棄
 ```
 
-制約の明示: B側はオフラインレンダリング結果なので、プレビュー中にBへさらに手動編集を重ねることはできない(その場合は再レンダリング)。Phase 2ではこの制約を受け入れる。リアルタイムA/B(二重グラフ同時駆動)はCPU・instance二重化コストが大きく、必要性が実証されてから検討する。
+制約: B側はオフラインrenderの結果であり、プレビュー中にBへ手動編集を重ねることはできない。編集するには再renderする。Phase 2ではこの制約を受け入れる。リアルタイムA/B（2つのグラフを同時に動かす方式）はCPU負荷とinstance数が倍増するため、必要性が確認されてから検討する。
 
-受け入れ条件: A/B previewが本再生グラフを破壊しない / draft破棄で本状態・本グラフに副作用がない / clone不能プラグインでもpreviewできる。
+受け入れ条件: A/B previewが本再生グラフを破壊しないこと、draft破棄で本状態・本グラフに副作用がないこと、cloneできないプラグインもpreviewできること。
 
 ---
 
-## D. Command Schema Strategy
+## D. Command schema方針
 
 ### D.1 構造
 
@@ -200,7 +202,7 @@ struct CommandBatchEnvelope {
 }
 ```
 
-LLMコンテキストの肥大化対策: ツールdescriptionには全Commandの詳細を書かず、「kind一覧 + 1行説明」までに留める。エージェントは必要なkindだけ `get_command_schema` で引く。
+LLMコンテキストの肥大化を防ぐため、ツールdescriptionには全Commandの詳細を書かず、「kind一覧と1行説明」だけを載せる。エージェントは必要なkindのschemaだけを`get_command_schema`で取得する。
 
 ### D.2 検証エラーの設計(AIの自己修正可能性)
 
@@ -215,24 +217,24 @@ struct CommandValidationError {
 }
 ```
 
-エラーは**バッチ全体を検証してから全件まとめて返す**(1件目で打ち切らない)。LLMが1往復で修正できる。
+エラーはバッチ全体を検証してからまとめて返し、最初の1件で打ち切らない。LLMが1往復で修正できる粒度にする。
 
 ### D.3 互換性規律
 
-- Command追加 = additive(既存clientは壊れない)
-- フィールド追加 = optionalのみ
-- breaking change = `command_schema_version` major上げ + 旧版envelope読み替えレイヤを1 major分保持
-- 受け入れ条件: Command追加時に既存MCP clientが壊れない / 未実装Commandはschemaに出ない / validation errorはLLMが自己修正できる粒度で返る
+- Commandの追加は後方互換とし、既存clientを壊さない。
+- フィールド追加はoptionalに限る。
+- 互換性を壊す変更では`command_schema_version`をmajor更新し、旧版envelopeの読み替えレイヤを1 major分保持する。
+- 受け入れ条件: Command追加後も既存MCP clientが動作すること、未実装Commandがschemaに含まれないこと、validation errorがLLM自身で修正できる粒度で返ること。
 
 ---
 
-## E. Frontend Security Boundary
+## E. Frontendのセキュリティ境界
 
-WebView(React UI)はXSS・依存ライブラリ汚染で乗っ取られ得る前提で設計する。**WebView由来のCommandもuntrusted input**であり、Prompt Injection Boundary(v3 §11.3)と対になるフロント側境界を定義する。
+WebView（React UI）はXSSや依存ライブラリの汚染によって乗っ取られ得る前提で設計する。WebView由来のCommandも信頼できない入力として扱い、Prompt Injection Boundary（v3 §11.3）に対応する画面側の境界を定める。
 
 ### E.1 Tauri Capability設計
 
-Tauri 2のCapabilityはwindow/webview単位でIPC層へのアクセスを制御し、どのcapabilityにも一致しないwebviewはIPCに一切アクセスできない。これをFloat DAWの権限モデルに接続する:
+Tauri 2のCapabilityはwindow／webview単位でIPCへのアクセスを制御する。どのcapabilityにも一致しないwebviewはIPCへアクセスできない。この仕組みをFloat DAWの権限モデルに組み込む。
 
 ```text
 capabilities/
@@ -257,17 +259,19 @@ capabilities/
 
 ### E.2 Core側の再検証
 
-Tauri IPCで届いたCommandは、**MCP経由と同じ `apply_batch` パイプライン(validate→dry-run→diff→permission→commit)を通す**。「UIから来たから信頼する」経路を作らない。destructive操作のUI確認ダイアログはCore側がwindow生成して表示する(乗っ取られたWebView自身に確認UIを描かせない)。
+Tauri IPCで届いたCommandは、MCP経由と同じ`apply_batch`手順（validate→dry-run→diff→permission→commit）を通す。「UIから来たから信頼する」という経路は設けない。破壊的操作の確認ダイアログはCore側がwindowを生成して表示し、乗っ取られたWebView自身には確認画面を描かせない。
 
-受け入れ条件: WebViewから任意ファイル読み書きができない / AI panel webviewは最小IPCのみ / XSS想定テストでdestructive commandがCore側確認なしに通らない。
+受け入れ条件: WebViewから任意のファイルを読み書きできないこと、AI panel webviewが最小限のIPCだけを使うこと、XSS想定テストで破壊的CommandがCore側の確認なしに通らないこと。
 
 ---
 
-## F. Project Save Transaction
+## F. Project保存トランザクション
 
 保存対象はproject.jsonだけではない(blob / proxy / history / autosave / marker)。部分更新による「project.jsonはあるが参照先blobがない」状態を禁止する。
 
 ### F.1 ディレクトリ追加
+
+以下のツリーはv3で提案したフォルダ形式に対する保存トランザクションの追加案であり、現在の`.floatproj`の実ファイル配置ではない。現在の保存形式は[ADR-0107](adr/0107-single-file-project-container.md)と[ADR-0108](adr/0108-single-file-project-on-every-os.md)を参照する。
 
 ```text
 MySong.floatproj/
@@ -277,7 +281,7 @@ MySong.floatproj/
 └── gc/                  # 削除予定(猶予期間つき)
 ```
 
-### F.2 save transaction手順
+### F.2 保存トランザクションの手順
 
 ```text
 1. 新規blob(plugin state)・新規proxyを staging/ にcontent-addressedで書く → fsync
@@ -299,17 +303,17 @@ struct ProjectManifest {
 }
 ```
 
-### F.3 整合性チェックとGC
+### F.3 整合性検査とGC
 
-- **load時**: manifestの `required_media` / `required_blobs` の実体存在を検証。欠損があれば「破損として開かない」のではなく、recovery分岐(autosave世代へのフォールバック / missing file resolver)へ
-- **GC**: gc/ 台帳のエントリは猶予期間(既定7日)+ 次の正常保存後にのみ削除。**autosave世代・undo履歴(HistoryEntryのSnapshotRef/StateBlobRef)が参照するblobは削除対象にしない**(参照カウントにautosave/historyを含める)
+- load時: manifestの `required_media` / `required_blobs` の実体存在を検証。欠損があれば「破損として開かない」のではなく、recovery分岐(autosave世代へのフォールバック / missing file resolver)へ
+- GC: gc/ 台帳のエントリは猶予期間(既定7日)+ 次の正常保存後にのみ削除。autosave世代・undo履歴(HistoryEntryのSnapshotRef/StateBlobRef)が参照するblobは削除対象にしない(参照カウントにautosave/historyを含める)
 - Phase 0は手順5–6(tmp→rename+manifest)まででよい。staging/GCはPhase 1までに実装
 
 受け入れ条件: blob書き込み直後の任意時点でクラッシュしてもprojectが壊れない(crash injectionテスト)/ project.jsonが参照するblob実体の欠損を検出できる / autosave復旧時にblob/proxy参照も整合する。
 
 ---
 
-## G. Automation Orphan Policy
+## G. Automationの孤立状態に関する方針
 
 ### G.1 laneの状態機械
 
@@ -355,7 +359,7 @@ laneのあるparamへの手動変更(v3 §12の優先関係の具体化):
 
 ---
 
-## H. License Compliance
+## H. ライセンス遵守
 
 ### H.1 CI組み込み
 
@@ -369,15 +373,15 @@ laneのあるparamへの手動変更(v3 §12の優先関係の具体化):
 
 | 依存 | ライセンス | 注意 |
 |---|---|---|
-| Symphonia | MPL-2.0 | **ファイル単位コピーレフト**: Symphonia自体のソースを改変した場合、その改変ファイルの公開義務。改変有無をforkポリシーとして管理(原則改変しない) |
+| Symphonia | MPL-2.0 | ファイル単位コピーレフト: Symphonia自体のソースを改変した場合、その改変ファイルの公開義務。改変有無をforkポリシーとして管理(原則改変しない) |
 | clack / clack-host | MIT OR Apache-2.0 | 問題なし |
 | Signalsmith Stretch | MIT | float-ffi内のvendor分もNOTICEに含める |
-| VST3 SDK(3.8+) | MIT | **「VST」名称・ロゴは商標**。UI・サイト・宣伝でのロゴ使用はSteinbergのガイドラインに従う(ロゴ不使用なら表記義務は軽い) |
+| VST3 SDK(3.8+) | MIT | 「VST」名称・ロゴは商標。UI・サイト・宣伝でのロゴ使用はSteinbergのガイドラインに従う(ロゴ不使用なら表記義務は軽い) |
 | ONNX Runtime / rubato / rustfft / basedrop 等 | MIT/Apache系 | NOTICE収載 |
 
 ---
 
-## I. Testing Strategy
+## I. テスト方針
 
 ### I.1 テスト分類
 

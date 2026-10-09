@@ -1,40 +1,32 @@
-# ADR-0002: Quantize Error Sample Sign
+# ADR-0002: 量子化誤差の符号
 
-- Status: Accepted
-- Date: 2026-06-11
-- Owners: Float DAW maintainers
+- 状態: 採用
+- 日付: 2026-06-11
+- 担当: Float DAWの保守担当者
 
-## Context
+## 背景
 
-Converting an absolute sample placement to a musical placement can quantize the resolved
-sample. The signed residual is exposed as `quantize_error_samples`, but its sign must be
-stable for callers, tests, UI display, and future persistence.
+サンプル位置を拍位置へ変換すると、量子化後のサンプル位置に残差が生じる。この残差は`quantize_error_samples`として公開するため、呼び出し側、テスト、UI表示、将来の保存形式で符号の意味を統一する必要がある。
 
-## Decision
+## 決定
 
-The sign convention is:
+残差は次の式で定義する。
 
 ```text
 original_sample = quantized_sample + quantize_error_samples
 quantize_error_samples = original_sample - quantized_sample
 ```
 
-A positive error means the original position was later than the quantized position. A
-negative error means it was earlier.
+正の値は元の位置が量子化後より後だったことを示し、負の値は元の位置が前だったことを示す。
 
-## Consequences
+## 理由
 
-- Adding the reported error to the quantized sample reconstructs the original sample
-  exactly.
-- Callers can display or apply the residual without guessing its direction.
-- Any future serialized or FFI representation must preserve the signed integer value and
-  this equation.
+この定義なら、量子化後の位置に残差を加えて元のサンプル位置を復元できる。符号付き残差は、誤差の向きも保持する。
 
-## Alternatives Considered
+## 影響
 
-- Define the residual as `quantized - original`. Rejected because reconstruction would
-  require subtraction and conflicts with the convention already exercised by
-  `float-core`.
-- Expose only an unsigned magnitude. Rejected because it loses the direction needed for
-  exact reconstruction and diagnostics.
+将来のシリアライズ形式やFFI表現でも、符号付き整数とこの式を維持する。符号を反転した`quantized - original`や符号なしの絶対値は採用しない。
 
+## 検証
+
+`float-core`の変換テストで、残差を量子化後の位置に加えると元の位置を正確に復元できることを確認する。

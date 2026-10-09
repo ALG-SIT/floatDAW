@@ -38,17 +38,8 @@ engineのlibテストもClippy直後に実行する。sandboxのロックメモ�
 同じ段階でVST3 scannerのIPCテストも先に実行する。fixtureの早期終了などを
 全workspaceのビルド前に検出し、タイムアウト・不完全応答・crashの判定は維持する。
 
-2026-10-03にGitHub APIで確認したキャッシュは16件 / 5,285,109,928 bytes。
-既存PRのログでもmainのRustキャッシュを復元していた。容量上限に迫っていないため
-既存キャッシュの削除やキー変更は行わない。追加の節約策はPRでのPlaywright保存抑制と
-失敗検知の前倒しで、正常実行時の時間短縮率は未測定。
-
-変更後のworkflowはactionlint v1.7.12で検証成功。差分判定の既存unittestは
-Windows上で6件中1件が、ファイル名に改行を含むfixtureを作れず失敗した。
-判定スクリプトとそのテストは変更せず、Linuxの`changes`ジョブで全6件を検証する。
-
 ジョブの上限はchanges 5分、platform-build 30分、test 60分、Miri 30分、agent-acceptance 45分、Release 60分。これらは無制限な継続を防ぐ上限であり、測定済みの最適値ではない。正常なcold buildが上限に達する場合はログと所要時間を確認して調整する。PRの古い実行をキャンセルする既存設定、artifactの保持期間7日/14日は維持する。
 
-2026-10-01時点で、最新の既存CI実行はアカウントの支払いまたは利用上限により、ステップ開始前に拒否されていた。キャッシュ使用量も0件/0 bytesだった。今回の設定変更でアカウント側の制限は解除されない。復旧後の最初のコード変更CIで全ゲートの結果とcache restore/saveログを確認する。費用削減率とキャッシュ命中率は実行後に測定する。
+## 測定資料
 
-今回のローカル検証: 差分判定のunittest 6件、actionlint v1.7.12による両workflowの構文検証、固定toolchainでのMiriゲート1件が成功した。Miriは既存targetの成果物との混在を避け、`CARGO_TARGET_DIR=target/miri-ci-pin cargo +nightly-2026-06-11 miri test -p float-engine --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact`で確認した。GitHub上の全ジョブとcache restore/saveは未検証。
+当時のキャッシュ量と検証結果は[2026年10月のCI測定](archive/ci-measurements-2026-10.md)を参照する。

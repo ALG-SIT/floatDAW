@@ -46,6 +46,5 @@ DAW としての基本 UX に改善余地がある。
 - `cargo clippy --workspace -- -D warnings && cargo test`(バックエンド変更があれば)
 
 ## 成果物
-- コミットはしない(レビューは呼び出し側)。
 - 作業結果まとめを `docs/reports/0060_ux_batch_report.md` に保存。
   内容: 実装したショートカット一覧、スナップ設計、変更ファイル、検証結果、残課題。

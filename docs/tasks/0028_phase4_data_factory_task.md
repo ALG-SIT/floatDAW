@@ -1,6 +1,4 @@
-# タスク0028: Phase 4 系統A データ工場 — オフライン合成ペア生成ジョブ基盤
-
-担当: **Antigravity(agy)**。対象フェーズ: Phase 4。設計書 `docs/float_daw_ai_partner_interaction_design.md` §8(データエンジンとしての Float)/ §9.1(系統A データ工場ジョブ)に対応。
+# タスク0028: オフライン合成ペア生成ジョブ基盤
 
 ## 0. スコープと境界(厳守)
 
@@ -38,9 +36,3 @@ Float の「系統A データ = 権利クリア素材 × Command batch サンプ
 4. シード固定で決定的。
 5. 既存 crate 非改変(`git status` で新規 crate + Cargo.toml/lock のみ)。
 6. `cargo build --workspace` / `cargo test --workspace` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all --check` PASS(必要なら `TMPDIR=/private/tmp`)。
-
-## 5. 報告書書式
-
-冒頭ステータス。受け入れマトリクス。追加ファイル一覧。既知の限界(実コーパス未投入・render 経路の制約等)。将来引き継ぎ(実素材投入・系統B 実軌跡 refine journal 連携)。
-
-作業完了後コミットしないこと。報告書 md 保存必須。不明点は既存コード(`crates/float-tools/src/api.rs` の compare_preview / `crates/float-dsp/src/lib.rs` の analyze / `crates/float-core`)を読んで判断。必要なら web 調査可。

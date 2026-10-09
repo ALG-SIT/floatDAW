@@ -42,6 +42,6 @@
 - cargo fmt/check/clippy、tsc、vitest、`npm run build` を全て通すこと。
 - 計測用の恒久ログは適切なログレベル (debug/trace) に落とすこと。
 
-## 完了時の作業
+## 検証記録
 
 - 作業レポートを **docs/reports/0045_waveform_latency_report.md** に保存: 根本原因 (0044で直らなかった理由を含む)、計測数値 (再生遅延の内訳)、実装内容、設計判断、既知の制限、テスト結果。

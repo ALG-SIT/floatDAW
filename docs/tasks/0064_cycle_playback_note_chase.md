@@ -4,12 +4,12 @@
 全DAW標準のサイクル再生 (ルーラー上のループ範囲での反復再生) と、途中再生開始時に
 鳴っているべきMIDIノートを発音するノートチェイスを実装する。
 
-## 背景 (Claude調査済みの現状)
+## 背景と実装確認項目
 - ループ範囲・サイクル再生は未実装 (0057 の SetClipLoop はクリップ単位ループで別物)。
 - 0058 の float.synth は「途中再生開始時はノートを発音しない」仕様のまま
   (docs/reports/0058_builtin_instrument_report.md 参照)。
 - トランスポートは `crates/float-engine/src/backend.rs` / `apps/desktop/src-tauri/src/`
-  の facade/commands 経由。UI は本タスクでは変更しない (後続でClaudeが配線)。
+  の facade/commands 経由。UI は本タスクでは変更しない (後続のUI変更で配線)。
 
 ## 実装対象
 1. **ループ範囲のプロジェクト保存**: loop_start / loop_end / loop_enabled。
@@ -28,7 +28,7 @@
 ## 変更可能範囲
 - `crates/` 全域、`apps/desktop/src-tauri/src/`
 - **変更禁止**: `apps/desktop/src/` 全域 (並行エージェントが編集中の可能性、および
-  UI配線は後続タスクでClaudeが実施)
+  UI配線は別の実装範囲とする)
 
 ## 受け入れ条件 (全て必須)
 1. ループ折返しのサンプル精度テスト (折返し位置の誤差 0 サンプル)
@@ -43,9 +43,8 @@
 ## 禁止事項
 - 勝手な commit / push / reset / clean
 - `apps/desktop/src/` への変更
-- 既存の未コミット変更の破壊、無関係な変更
 
-## 終了時
-`docs/reports/0064_cycle_playback_note_chase_report.md` に、使用モデル、実装内容、
+## 検証記録
+`docs/reports/0064_cycle_playback_note_chase_report.md` に、実装内容、
 設計判断 (Command設計、折返しとPDC/レイテンシの相互作用の扱い)、変更ファイル一覧、
 テスト結果、残課題、`git status --short` と `git diff --stat` の要約を記載すること。
