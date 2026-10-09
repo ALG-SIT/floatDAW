@@ -45,7 +45,7 @@ Massive X のベンダーのブラウザで Bassy Circuit を選ぶと音は鳴�
 
 失敗した旧 supervisor は、再オープンのたびに古いエラーを返さないよう回収する。ただし、証明されていない状態の不確かさは、引き続き保護する。
 
-既存の CommandBus の maintenance transaction は、権威ある blob を保存し、置き換えられた override を原子的に消し、履歴の封じ込めを保つ。取得済みのベンダーのシーケンスは確認応答を返すので、安定したストリームが override の削除を要求し続けることはない。スキーマ、RPC、依存関係、オーディオのコールバックは変えていない。
+既存の CommandBus の maintenance transaction は、正とする状態blobを保存し、置き換えられた override を原子的に消し、履歴の隔離を保つ。取得済みのベンダーのシーケンスは確認応答を返すので、安定したストリームが override の削除を要求し続けることはない。スキーマ、RPC、依存関係、オーディオのコールバックは変えていない。
 
 固定のマッピングが24バイト増えるため、親と sidecar の両方をリビルドする必要がある。Windows の FFI のガードはスレッドに束縛する。既存の許可された adapter に SAFETY コメントを付けた。Windows の入力 API は、controller の UI スレッドでのみ実行する。
 

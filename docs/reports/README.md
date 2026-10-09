@@ -28,7 +28,7 @@
 | [0022 Phase 4 規律の確定作業の報告](0022_phase4_discipline.md) | `0022_phase4_discipline.md` |
 | [報告: 0023 サンドボックスのレイテンシ clamp 超過の検知と表示（engine → Tool API → デスクトップ）](0023_phase4_latency_clamp_surfacing.md) | `0023_phase4_latency_clamp_surfacing.md` |
 | [0024 Phase 3.5 CreativeIntent と LLM2Fx 提案の報告](0024_phase3_5_creative_intent_llm2fx_propose.md) | `0024_phase3_5_creative_intent_llm2fx_propose.md` |
-| [0025 完了報告：Phase 3.5 Refine ワークストリームの封じ込め](0025_closeout_phase3_5_refine_seal.md) | `0025_closeout_phase3_5_refine_seal.md` |
+| [Draftの精錬と権限境界の検証](0025_closeout_phase3_5_refine_seal.md) | `0025_closeout_phase3_5_refine_seal.md` |
 | [報告書: タスク 0025 Phase 3.5 Refine の系譜、ジャーナル、提案カード](0025_phase3_5_refine_lineage_journal_cards.md) | `0025_phase3_5_refine_lineage_journal_cards.md` |
 | [タスク0026 Phase 4 ml-worker の骨格と隔離プロセス管理](0026_phase4_ml_worker_skeleton.md) | `0026_phase4_ml_worker_skeleton.md` |
 | [タスク0027 Phase 4 ML の埋め込み、EP フォールバック、キャッシュ 報告](0027_phase4_ml_embedding_ep_cache.md) | `0027_phase4_ml_embedding_ep_cache.md` |

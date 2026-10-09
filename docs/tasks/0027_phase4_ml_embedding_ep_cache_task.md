@@ -20,7 +20,7 @@
 
 - 変更範囲は `crates/float-ml`・`apps/ml-worker`・それらの `Cargo.toml`・ルート `Cargo.lock` のみ。他ファイルを変更しない。
 - workspace lint 尊重。`unsafe_code = "forbid"`(ort が unsafe を内部で使うのは依存内なので可、こちら側コードで unsafe を書かない)。
-- **RT 聖域不変**: float-ml は RT スレッドから呼ばれない。ml-worker 出力は RT/レンダ/golden 経路に混入しない。埋め込みは非決定・非同期・キャッシュ前提。
+- **RTの制約を維持**: float-ml は RT スレッドから呼ばれない。ml-worker 出力は RT/レンダ/golden 経路に混入しない。埋め込みは非決定・非同期・キャッシュ前提。
 - 遅延起動・graceful degradation(worker 不在/クラッシュ時も host 継続)を 0026 から維持。
 - EP 検出/初期化が環境要因で失敗した場合、CPU へフォールバックし「遅いが動く」を保証。全 EP 失敗時も static 宣言へ縮退して host は壊れない。
 
@@ -38,6 +38,6 @@
 2. 埋め込みジョブが IPC 往復し、固定次元ベクトルを返す(フィクスチャモデル)。
 3. content-addressed キャッシュが同一キーで再計算しない。
 4. EP 初期化失敗時に CPU フォールバックし host が壊れない。
-5. RT 聖域不変(float-engine allocation-gated テスト違反0、float-ml は engine 非依存のまま)。
+5. RTの制約を維持(float-engine allocation-gated テスト違反0、float-ml は engine 非依存のまま)。
 6. 変更が float-ml/apps/ml-worker/Cargo.lock に限定(`git status` で他 crate 無変更を示す)。
 7. `cargo build --workspace` / `cargo test --workspace` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all --check` PASS。cargo は必要なら `TMPDIR=/private/tmp` を付ける。

@@ -50,7 +50,7 @@ FLOAT_UI_TEST_PORT=1438 npx playwright test --reporter=line
 
 `cargo fmt --all -- --check` と、警告をエラー扱いにした workspace の Clippy は合格。`cargo test --workspace` は、992 passed、13 ignored。ignore したデバイス、ライブサービス、パフォーマンスのゲートは、検証済みとして数えていない。
 
-最初の Linux の `agent-acceptance` の実行では、その時点のブラウザのテスト54件はすべて合格した。しかし、実バックエンドのレイアウトのゲートが、閉じたミキサーのセンドのジオメトリを検出した。閉じた開閉式の中身は、レイアウトから明示的に外すようにした。ゲートそのものは緩めていない。`scripts/ui_layout_check.sh --work "$PWD/tmp/ux-review/layout-gate" --keep` は、封じ込めの違反ゼロで合格した。EQ、Reverb、Drums のすべてのスライダーに到達できる。
+最初の Linux の `agent-acceptance` の実行では、その時点のブラウザのテスト54件はすべて合格した。しかし、実バックエンドのレイアウトのゲートが、閉じたミキサーのセンドのジオメトリを検出した。閉じた開閉式の中身は、レイアウトから明示的に外すようにした。ゲートそのものは緩めていない。`scripts/ui_layout_check.sh --work "$PWD/tmp/ux-review/layout-gate" --keep` は、表示領域からのはみ出しゼロで合格した。EQ、Reverb、Drums のすべてのスライダーに到達できる。
 
 実バックエンドの検証は、このチェックアウトから新しくビルドしたものを使った。
 

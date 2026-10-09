@@ -18,7 +18,7 @@ macOS の Audio Unit(AUv2/AudioComponent)をホストする**バックエンド�
 ## 2. 不変制約
 
 - 変更範囲: float-au(新規)/ float-plugin / float-plugin-sandbox のみ。engine/ml/tools/desktop 非変更。
-- RT 聖域: 外部 AU は子プロセスのみ。ホスト RT callback を変更しない。allocation-gated を壊さない(engine 非変更で維持)。
+- RTの制約: 外部 AU は子プロセスのみ。ホスト RT callback を変更しない。allocation-gated を壊さない(engine 非変更で維持)。
 - workspace lint 尊重。`cargo fmt`/`clippy --workspace --all-targets -- -D warnings` 通過。
 - ルート `Cargo.toml` に新 crate member 追加。
 

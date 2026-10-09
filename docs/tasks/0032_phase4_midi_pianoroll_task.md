@@ -13,7 +13,7 @@ MIDI ノートの**データモデル・編集 Command・エンジンのノー�
 ## 1. 不変制約(絶対)
 
 - 変更範囲: float-core / float-engine / apps/desktop のみ。plugin 系・意味層・ml に触れない。
-- **RT 聖域**: ノートイベントのRT配線で callback 内 alloc/lock/syscall 禁止。既存 allocation-gated テスト(`builtin_effect_callback_path_is_allocation_free` 等)を違反0で維持し、MIDI note イベント経路にも allocation-gated テストを追加。
+- **RTの制約**: ノートイベントのRT配線で callback 内 alloc/lock/syscall 禁止。既存 allocation-gated テスト(`builtin_effect_callback_path_is_allocation_free` 等)を違反0で維持し、MIDI note イベント経路にも allocation-gated テストを追加。
 - **Command 同型規律**: MIDI Command も UI/AI 同一経路・undo・履歴・注入境界(トラック/ノート名にツール風指示を入れても権限昇格しない)を満たす。
 - `unsafe` を書かない。workspace lint 尊重。`cargo fmt`/`clippy --workspace --all-targets -- -D warnings` 通過。desktop `npm test`/`tsc -b`/`build` 通過。
 - 決定性: 同一 MIDI + 同一グラフで bit-exact レンダ(内蔵シンセが決定的であること)。

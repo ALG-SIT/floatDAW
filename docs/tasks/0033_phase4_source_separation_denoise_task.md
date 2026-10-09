@@ -36,6 +36,6 @@ ml-worker に**オフライン(非RT)のソース分離 / ノイズ除去ジョ�
 2. separation ジョブが IPC 往復し、複数ステムを返す。
 3. worker 不在/クラッシュで host が壊れない(degrade)。
 4. 0026-0027 の既存テストが回帰しない。
-5. RT 聖域不変(float-ml は engine 非依存のまま、出力は worker 内)。
+5. RTの制約を維持(float-ml は engine 非依存のまま、出力は worker 内)。
 6. 変更が float-ml/apps/ml-worker/Cargo.lock に限定(`git status`)。
 7. `cargo build/test/clippy/fmt --workspace` PASS(必要なら `TMPDIR=/private/tmp`)。
