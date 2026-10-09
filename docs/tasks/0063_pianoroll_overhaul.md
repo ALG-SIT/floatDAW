@@ -35,8 +35,7 @@
 - `apps/desktop/src/App.tsx`: 既存 PianoRoll 関数の削除と新コンポーネント呼び出しへの
   置換、および import 修正のみ (他区画への変更禁止)
 - `apps/desktop/src/locales/*`, `styles.css`
-- **変更禁止**: `apps/desktop/src/Timeline.tsx`、`components/TrackHeader.tsx`
-、`crates/` 全域、`src-tauri/` 全域
+- **変更禁止**: `apps/desktop/src/Timeline.tsx`、`components/TrackHeader.tsx`、`crates/` 全域、`src-tauri/` 全域
 
 ## 受け入れ条件 (全て必須)
 1. マウスのみでノートの作成→移動→リサイズ→velocity調整→削除の一連の編集が完結
