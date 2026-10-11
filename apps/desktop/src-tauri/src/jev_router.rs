@@ -203,6 +203,40 @@ pub fn deterministic_route(
             "したほうがいい",
         ],
     );
+    let asks_for_advice = contains_any(
+        &prompt,
+        &[
+            "アドバイスしてください",
+            "アドバイスください",
+            "アドバイスをください",
+            "助言してください",
+            "助言ください",
+            "助言をください",
+            "アドバイスをお願いします",
+            "アドバイスをもらえますか",
+            "相談してください",
+            "相談に乗って",
+            "相談したい",
+            "意見を聞かせて",
+            "どう思いますか",
+            "どう思う？",
+            "give me advice",
+            "could you give me advice",
+            "give advice",
+            "advise me",
+            "please advise",
+            "could you advise",
+            "can you advise",
+            "any advice",
+            "i'd like advice",
+            "what would you recommend",
+            "what do you recommend",
+            "could you recommend",
+            "please recommend",
+            "what do you think",
+            "could you share your thoughts",
+        ],
+    );
     let asks_for_edit = contains_any(
         &prompt,
         &[
@@ -377,7 +411,7 @@ pub fn deterministic_route(
         ],
     );
 
-    if is_instructional_question && !explicit_current_project_reference {
+    if (is_instructional_question || asks_for_advice) && !explicit_current_project_reference {
         return Some(RoutePlan {
             mode: ResponseMode::AnswerOnly,
             project_summary: false,
@@ -392,7 +426,7 @@ pub fn deterministic_route(
         });
     }
 
-    if asks_for_edit && !is_instructional_question && !explicitly_forbids_edit {
+    if asks_for_edit && !is_instructional_question && !asks_for_advice && !explicitly_forbids_edit {
         let plan = if has_project {
             RoutePlan {
                 mode: ResponseMode::ProposeProjectEdit,
@@ -503,8 +537,50 @@ fn english_mix_imperative(prompt: &str) -> bool {
     .iter()
     .any(|verb_phrase| {
         prompt.strip_prefix(verb_phrase).is_some_and(|rest| {
-            let rest = rest.trim().trim_matches(['.', ',', '!', '?']).trim();
-            rest.is_empty() || matches!(rest, "please" | "now" | "together" | "please now")
+            let rest = rest.trim().trim_matches(['.', ',', '!']).trim();
+            if rest.is_empty() || matches!(rest, "please" | "now" | "together" | "please now") {
+                return true;
+            }
+
+            let objective = ["for ", "at ", "to ", "using ", "with "]
+                .iter()
+                .find_map(|prefix| rest.strip_prefix(prefix));
+            objective.is_some_and(|objective| {
+                let words: Vec<_> = objective.split_whitespace().collect();
+                !words.is_empty()
+                    && !words.iter().any(|word| {
+                        matches!(
+                            word.trim_matches(|ch: char| !ch.is_ascii_alphanumeric()),
+                            "is" | "are"
+                                | "means"
+                                | "mean"
+                                | "was"
+                                | "were"
+                                | "does"
+                                | "do"
+                                | "did"
+                                | "should"
+                                | "would"
+                                | "could"
+                                | "can"
+                                | "will"
+                                | "has"
+                                | "have"
+                                | "sounds"
+                                | "works"
+                                | "refers"
+                                | "explains"
+                                | "don't"
+                                | "dont"
+                                | "without"
+                        )
+                    })
+                    && words.iter().all(|word| {
+                        !word
+                            .chars()
+                            .any(|ch| matches!(ch, '?' | '？' | ';' | '；' | '!' | '！'))
+                    })
+            })
         })
     })
 }
@@ -862,12 +938,152 @@ mod tests {
                 true,
                 ResponseMode::AnswerWithProjectContext,
             ),
+            (
+                "この曲のミックスを調整したいので、アドバイスしてください。",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "この曲をミックスしたいです。助言をください。",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "この曲のミックスを調整したいのですが、どう思いますか？",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "この曲をミックスしたいので、相談に乗ってください。",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "この曲のミックスを調整したいです。アドバイスください。",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "I want to adjust this song's mix. Could you advise?",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "I want to mix this song; any advice?",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "この曲のミックスを調整したいです。参考記事のアドバイスを踏まえて進めてください。",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "この曲のミックスを調整したいので、どうすればよいか教えてください。",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
             ("Mix the tracks", true, ResponseMode::ProposeProjectEdit),
             ("Mix this song", true, ResponseMode::ProposeProjectEdit),
             (
                 "Please mix this song.",
                 true,
                 ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "Mix this song for streaming",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "Mix the tracks with more vocal clarity",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "Mix the tracks with more space around the lead vocal",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "Mix the tracks with clear vocals and warm bass",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "Mix this song for streaming and radio",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "Mix this song with Vocal/日本語 reference",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "Mix this song with the singer's reference",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "Mix this song for streaming at -14 LUFS",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "Mix this song to -14 LUFS",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "Mix the tracks at -14 LUFS",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "Mix the tracks using parallel compression",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "Mix the tracks with vocal clarity",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "Mix this song for streaming?",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "Mix this song for streaming？",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "Mix this song for streaming is a common request.",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "Mix the tracks with more vocal clarity means emphasizing the vocal.",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "Mix the tracks with more vocal clarity sounds better.",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "Mix this song for streaming, but don't change anything.",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "Mix this song for streaming and do not change anything.",
+                true,
+                ResponseMode::AnswerWithProjectContext,
             ),
             (
                 "How should I mix this song?",

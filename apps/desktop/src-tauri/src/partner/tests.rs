@@ -892,8 +892,24 @@ fn a_simple_adjustment_does_not_require_a_plan() {
         "Lower Bass by 2 dB, but tell me your plan before you make changes.",
         true
     ));
+    assert!(requires_plan_for_request(
+        "Lower Bass by 2 dB, but give me your plan before you make changes.",
+        true
+    ));
+    assert!(requires_plan_for_request(
+        "ベースを2 dB下げて、計画を教えてから変更してください。",
+        true
+    ));
     assert!(!requires_plan_for_request(
         "Lower Bass by 2 dB; don't tell me your plan, just do it.",
+        true
+    ));
+    assert!(!requires_plan_for_request(
+        "Lower Bass by 2 dB; don't give me your plan, just do it.",
+        true
+    ));
+    assert!(!requires_plan_for_request(
+        "ベースを2 dB下げて、計画は教えなくていいので変更してください。",
         true
     ));
     assert!(!requires_plan_for_request(
