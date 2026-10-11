@@ -202,8 +202,20 @@ fn edit_route() -> RoutePlan {
         remember_preference: false,
         requires_new_track: false,
         requires_new_clip: false,
+        no_change_guard: crate::jev_router::NoChangeGuard::Unconditional,
         response_language: "en".into(),
         plan_kind: crate::jev_router::RoutePlanKind::Mix,
+    }
+}
+
+fn track_exists_guard(name: &str, expected: bool) -> crate::jev_router::NoChangeGuard {
+    use crate::jev_router::{GuardExpr, GuardOperator, GuardValue, NoChangeGuard, ProjectFact};
+    NoChangeGuard::Conditional {
+        condition: GuardExpr::Compare {
+            fact: ProjectFact::TrackExists { name: name.into() },
+            operator: GuardOperator::Eq,
+            value: GuardValue::Bool(expected),
+        },
     }
 }
 
@@ -2177,17 +2189,18 @@ fn an_inspected_conditional_noop_can_finish_without_edit_repair() {
             json!({
                 "message":"The project has no Lead track, so I made no changes.",
                 "outcome":"no_change",
-                "reason":"Project inspection showed that the existing Lead track is already present."
             }),
         ),
     ]);
     let result = run_scripted_with_route(
         &booted.facade,
         &provider,
-        "If a Lead track exists, make no changes; otherwise create a new MIDI track.",
+        "Lead トラックがあれば変更しない。なければ MIDI トラックを作る。",
         RoutePlan {
             requires_new_track: true,
             plan_kind: crate::jev_router::RoutePlanKind::MidiTrack,
+            no_change_guard: track_exists_guard("Lead", true),
+            response_language: "ja-JP".into(),
             ..edit_route()
         },
     );
@@ -2196,6 +2209,18 @@ fn an_inspected_conditional_noop_can_finish_without_edit_repair() {
     assert_eq!(provider.requests.lock().unwrap().len(), 2);
     assert!(
         result
+            .response
+            .text
+            .contains("プロジェクトは変更していません。")
+    );
+    assert!(
+        result
+            .response
+            .text
+            .contains("理由: 指定された変更禁止条件が現在の状態で成立しています。")
+    );
+    assert!(
+        !result
             .response
             .text
             .contains("The project was not changed.")
@@ -2210,11 +2235,228 @@ fn an_inspected_conditional_noop_can_finish_without_edit_repair() {
         run_artifact(&result).content["completion_outcome"],
         "no_change"
     );
+    let proof = &run_artifact(&result).content["no_change_guard_proof"];
+    assert_eq!(proof["initial_evaluation"], true);
+    assert_eq!(proof["current_evaluation"], true);
+    assert_eq!(proof["evaluated_revision"], before);
+    assert_eq!(proof["current_revision"], before);
+    assert_eq!(proof["guard"]["kind"], "conditional");
+    assert_eq!(proof["guard"]["condition"]["fact"]["fact"], "track_exists");
+    assert_eq!(proof["guard"]["condition"]["fact"]["name"], "Lead");
     booted.runtime.close_session().unwrap();
 }
 
 #[test]
-fn a_conditional_noop_is_rejected_after_the_inspected_revision_changes() {
+fn a_no_change_guard_blocks_edits_and_accepts_only_the_verified_true_branch() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    add_midi_track(&booted.facade, "Lead");
+    let provider = ScriptedProvider::new(vec![calls(vec![
+        ("project_summary", json!({})),
+        ("set_track_mix", json!({"track":"Lead", "gain_db":-2.0})),
+        (
+            "finish",
+            json!({"outcome":"no_change", "message":"No change."}),
+        ),
+    ])]);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "guarded request",
+        RoutePlan {
+            no_change_guard: track_exists_guard("Lead", true),
+            ..edit_route()
+        },
+    );
+    assert_eq!(run_artifact(&result).status, "completed");
+    assert_eq!(
+        run_artifact(&result).content["completion_outcome"],
+        "no_change"
+    );
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn a_true_no_change_guard_never_repairs_a_complete_finish_into_an_edit() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    add_midi_track(&booted.facade, "Lead");
+    let before = booted.facade.revision().unwrap();
+    let provider = ScriptedProvider::new(vec![
+        finish("Done."),
+        calls(vec![
+            ("project_summary", json!({})),
+            (
+                "finish",
+                json!({"outcome":"no_change", "message":"No change."}),
+            ),
+        ]),
+    ]);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "guarded request",
+        RoutePlan {
+            no_change_guard: track_exists_guard("Lead", true),
+            ..edit_route()
+        },
+    );
+    assert_eq!(run_artifact(&result).status, "completed");
+    assert_eq!(
+        run_artifact(&result).content["completion_outcome"],
+        "no_change"
+    );
+    assert_eq!(booted.facade.revision().unwrap(), before);
+    let requests = provider.requests.lock().unwrap();
+    assert!(requests[1].1.iter().any(|message| matches!(
+        message,
+        HarnessMessage::User { content }
+            if content.contains("Do not edit") && content.contains("finish with no_change")
+    )));
+    assert!(
+        !run_artifact(&result).content["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|edit| !edit.is_null())
+    );
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn a_true_guard_takes_precedence_over_plan_required_and_allows_no_change_finish() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    add_midi_track(&booted.facade, "Lead");
+    let before = booted.facade.revision().unwrap();
+    let provider = ScriptedProvider::new(vec![
+        calls(vec![
+            ("set_track_mix", json!({"track":"Lead","gain_db":-3.0})),
+            ("finish", json!({"outcome":"complete","message":"Done."})),
+        ]),
+        calls(vec![
+            ("project_summary", json!({})),
+            (
+                "finish",
+                json!({"outcome":"no_change","message":"No change."}),
+            ),
+        ]),
+    ]);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "guarded request",
+        RoutePlan {
+            plan_required: true,
+            no_change_guard: track_exists_guard("Lead", true),
+            ..edit_route()
+        },
+    );
+
+    assert_eq!(run_artifact(&result).status, "completed");
+    assert_eq!(
+        run_artifact(&result).content["completion_outcome"],
+        "no_change"
+    );
+    assert_eq!(booted.facade.revision().unwrap(), before);
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let repair_text = requests[1]
+        .1
+        .iter()
+        .filter_map(|message| match message {
+            HarnessMessage::User { content } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(repair_text.contains("finish with no_change"));
+    assert!(repair_text.contains("Do not edit"));
+    assert!(!repair_text.contains("retry all requested edits"));
+    assert!(!repair_text.contains("plan before edits"));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn no_change_is_rejected_when_the_typed_guard_is_false_or_unconditional() {
+    for guard in [
+        track_exists_guard("Vocal", true),
+        crate::jev_router::NoChangeGuard::Unconditional,
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot_for_test(directory.path());
+        add_midi_track(&booted.facade, "Lead");
+        let provider = ScriptedProvider::new(vec![
+            call(
+                "finish",
+                json!({"outcome":"no_change", "message":"No change."}),
+            ),
+            call("ask_user", json!({"question":"Please clarify."})),
+        ]);
+        let result = run_scripted_with_route(
+            &booted.facade,
+            &provider,
+            "guarded request",
+            RoutePlan {
+                no_change_guard: guard,
+                ..edit_route()
+            },
+        );
+        assert_ne!(run_artifact(&result).status, "completed");
+        assert_eq!(booted.facade.revision().unwrap(), 1);
+        booted.runtime.close_session().unwrap();
+    }
+}
+
+#[test]
+fn unsupported_no_change_guard_stops_without_editing_or_repairing() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let provider = ScriptedProvider::new(vec![finish("Done.")]);
+    let revision = booted.facade.revision().unwrap();
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "guarded request",
+        RoutePlan {
+            no_change_guard: crate::jev_router::NoChangeGuard::Unsupported,
+            ..edit_route()
+        },
+    );
+    assert_eq!(run_artifact(&result).status, "needsinput");
+    assert!(provider.requests.lock().unwrap().is_empty());
+    assert_eq!(booted.facade.revision().unwrap(), revision);
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn an_unowned_external_track_does_not_satisfy_a_run_creation_obligation() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let facade = booted.facade.clone();
+    let provider = ScriptedProvider::new(vec![
+        call("project_summary", json!({})),
+        finish("Created the requested track."),
+    ])
+    .before_request(1, move || {
+        add_midi_track(&facade, "External track");
+    });
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Create a new track",
+        RoutePlan {
+            requires_new_track: true,
+            ..edit_route()
+        },
+    );
+    assert_ne!(run_artifact(&result).status, "completed");
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn a_no_change_guard_cannot_become_true_after_an_external_revision_change() {
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());
     let facade = booted.facade.clone();
@@ -2225,7 +2467,6 @@ fn a_conditional_noop_is_rejected_after_the_inspected_revision_changes() {
             json!({
                 "message":"No change needed.",
                 "outcome":"no_change",
-                "reason":"The inspected project had no Lead track."
             }),
         ),
         call(
@@ -2234,20 +2475,23 @@ fn a_conditional_noop_is_rejected_after_the_inspected_revision_changes() {
         ),
     ])
     .before_request(1, move || {
-        add_midi_track(&facade, "External track");
+        add_midi_track(&facade, "Vocal");
     });
     let result = run_scripted_with_route(
         &booted.facade,
         &provider,
-        "If a Lead track exists, lower it; otherwise make no changes.",
-        edit_route(),
+        "guarded request",
+        RoutePlan {
+            no_change_guard: track_exists_guard("Vocal", true),
+            ..edit_route()
+        },
     );
     assert_eq!(run_artifact(&result).status, "needsinput");
     let requests = provider.requests.lock().unwrap();
     assert!(requests[2].1.iter().any(|message| matches!(
         message,
         HarnessMessage::ToolResult { name, is_error: true, content, .. }
-            if name == "finish" && content.contains("current revision")
+            if name == "finish" && content.contains("conditional guard")
     )));
     booted.runtime.close_session().unwrap();
 }
@@ -2363,6 +2607,46 @@ fn a_preference_only_route_has_no_project_edit_capabilities() {
     assert!(result.plan_artifacts.iter().any(|artifact| {
         artifact.stage == "preference_candidate" && artifact.status == "pending_approval"
     }));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn immediate_preference_finish_gets_one_capture_repair_before_completion() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let prompt = "今後はリバーブを控えめにしてほしい";
+    let provider = ScriptedProvider::new(vec![
+        finish("覚えておきます。"),
+        call(
+            "remember_preference",
+            json!({"text":"Use less reverb", "scope":"global", "evidence":prompt}),
+        ),
+        finish("候補を保存しました。"),
+    ]);
+    let result = run_scripted_messages_with_route_and_config(
+        &booted.facade,
+        &provider,
+        vec![AiChatRole {
+            role: "user".into(),
+            content: prompt.into(),
+        }],
+        RoutePlan {
+            remember_preference: true,
+            ..read_only_route()
+        },
+        Some(directory.path()),
+    );
+    assert_eq!(run_artifact(&result).status, "completed");
+    let requests = provider.requests.lock().unwrap();
+    assert!(requests[1].1.iter().any(|message| matches!(
+        message,
+        HarnessMessage::ToolResult { name, content, .. }
+            if name == "finish" && content.contains("remember_preference")
+    )));
+    assert!(!requests[0].0.contains(&"set_track_mix".to_owned()));
+    let store = memory::load(&memory::memory_path(directory.path()));
+    assert_eq!(store.items.len(), 1);
+    assert_eq!(store.items[0].status, memory::PreferenceStatus::Candidate);
     booted.runtime.close_session().unwrap();
 }
 

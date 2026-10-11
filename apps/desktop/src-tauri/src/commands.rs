@@ -2990,29 +2990,21 @@ fn should_run_partner_harness(route: &crate::jev_router::RoutePlan) -> bool {
 }
 
 fn local_router_fallback(route: crate::jev_router::RoutePlan) -> Option<ChatAiResult> {
-    if route.source != crate::jev_router::RouteSource::Fallback {
+    let missing_project = route.mode == crate::jev_router::ResponseMode::AskClarifyingQuestion
+        && route.reason == "clarify_missing_project";
+    if route.source != crate::jev_router::RouteSource::Fallback && !missing_project {
         return None;
     }
-    let is_japanese = route
-        .response_language
-        .split('-')
-        .next()
-        .is_some_and(|language| language.eq_ignore_ascii_case("ja"));
     let context_limit = route.reason == "clarification_router_context_limit";
     let missing_user_message = route.reason == "clarification_missing_user_message";
-    let text = match (is_japanese, context_limit, missing_user_message) {
-        (true, true, _) => "会話が長くなりました。新しいチャットで依頼してください。",
-        (false, true, _) => {
-            "This conversation is too long to classify safely. Please start a new chat and try again."
-        }
-        (true, false, true) => "依頼内容を入力してください。",
-        (false, false, true) => "Please enter a request.",
-        (true, false, false) => {
-            "依頼を分類できませんでした。モデルの接続を確認して再試行してください。"
-        }
-        (false, false, false) => {
-            "I couldn't classify this request safely. Check the model connection and try again."
-        }
+    let text = if missing_project {
+        "Open or create a project, then ask me to make the edit. / プロジェクトを開くか作成してから、編集を依頼してください。"
+    } else if context_limit {
+        "This conversation is too long to classify safely. Please start a new chat and try again. / 会話が長くなりました。新しいチャットで依頼してください。"
+    } else if missing_user_message {
+        "Please enter a request. / 依頼内容を入力してください。"
+    } else {
+        "I couldn't classify this request safely. Check the model connection and try again. / 依頼を安全に分類できませんでした。モデルの接続を確認して再試行してください。"
     };
     Some(ChatAiResult {
         response: crate::ai_provider::AiResponse {
@@ -3446,6 +3438,12 @@ mod tests {
         route.reason = "clarification_router_context_limit".to_owned();
         let result = local_router_fallback(route).expect("fallback should be answered locally");
 
+        assert!(
+            result
+                .response
+                .text
+                .contains("This conversation is too long")
+        );
         assert!(result.response.text.contains("新しいチャット"));
         assert!(result.response.proposed_batch.is_none());
         assert!(result.draft_id.is_none());
@@ -3455,16 +3453,38 @@ mod tests {
         classified.source = crate::jev_router::RouteSource::Llm;
         assert!(local_router_fallback(classified).is_none());
 
+        let mut missing_project = crate::jev_router::RoutePlan::conservative();
+        missing_project.source = crate::jev_router::RouteSource::Llm;
+        missing_project.mode = crate::jev_router::ResponseMode::AskClarifyingQuestion;
+        missing_project.reason = "clarify_missing_project".to_owned();
+        let result = local_router_fallback(missing_project)
+            .expect("missing-project clarification should be local");
+        assert!(result.response.text.contains("Open or create a project"));
+        assert!(
+            result
+                .response
+                .text
+                .contains("プロジェクトを開くか作成してから")
+        );
+        assert!(result.response.proposed_batch.is_none());
+
         let mut unavailable = crate::jev_router::RoutePlan::conservative();
         unavailable.response_language = "JA".to_owned();
         unavailable.reason = "clarification_router_unavailable".to_owned();
         let result = local_router_fallback(unavailable).expect("fallback should be local");
+        assert!(result.response.text.contains("I couldn't classify"));
         assert!(result.response.text.contains("モデルの接続"));
 
         let mut missing = crate::jev_router::RoutePlan::conservative();
         missing.reason = "clarification_missing_user_message".to_owned();
         let result = local_router_fallback(missing).expect("fallback should be local");
-        assert_eq!(result.response.text, "Please enter a request.");
+        assert!(result.response.text.contains("Please enter a request."));
+        assert!(
+            result
+                .response
+                .text
+                .contains("依頼内容を入力してください。")
+        );
     }
 
     #[test]
@@ -3564,6 +3584,7 @@ mod tests {
                 remember_preference: false,
                 requires_new_track: false,
                 requires_new_clip: false,
+                no_change_guard: crate::jev_router::NoChangeGuard::Unconditional,
                 source: crate::jev_router::RouteSource::Llm,
                 reason: "test".to_owned(),
                 confidence: None,

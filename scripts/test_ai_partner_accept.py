@@ -189,12 +189,14 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertEqual(rejected["verdict"], "fail")
         self.assertEqual(rejected["outcome"], "unverified_no_change")
 
+        guard = {"kind": "conditional", "condition": {"op": "compare", "fact": {"fact": "project_track_count"}, "operator": "gt", "value": {"type": "number", "value": 0}}}
+        proof = {"guard": guard, "initial_evaluation": True, "current_evaluation": True, "evaluated_revision": 7, "current_revision": 7}
         result = {
             "response": {"text": "The project was not changed."},
-            "telemetry": {"route_plan": {"mode": "propose_project_edit", "source": "llm"}},
+            "telemetry": {"route_plan": {"mode": "propose_project_edit", "source": "llm", "no_change_guard": guard}},
             "plan_artifacts": [{
                 "stage": "partner_run", "status": "completed",
-                "content": {"completion_outcome": "no_change"},
+                "content": {"completion_outcome": "no_change", "no_change_guard_proof": proof},
             }],
         }
         valid_record = accept.build_record(
@@ -205,6 +207,10 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertEqual(valid_record["completion_outcome"], "no_change")
         accepted = accept.validate_conditional_no_change_evidence(fixture, valid_record, evaluation)
         self.assertEqual(accepted["verdict"], "pass")
+
+        for invalid_proof in (None, {**proof, "current_evaluation": False}, {**proof, "current_revision": 8}, {**proof, "guard": {"kind": "unconditional"}}):
+            rejected = accept.validate_conditional_no_change_evidence(fixture, {**valid_record, "no_change_guard_proof": invalid_proof}, evaluation)
+            self.assertEqual(rejected["verdict"], "fail")
 
         missing_artifact = {**valid_record, "completion_outcome": None}
         self.assertEqual(

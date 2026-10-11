@@ -18,7 +18,7 @@ mod verify;
 use crate::ai_planning::{AiPlanArtifact, ChatAiResult, ProposalStatus};
 use crate::ai_provider::{AiChatRole, AiProvider, AiProviderKind};
 use crate::ai_tools::{HarnessMessage, ToolCall, ToolChatRequest, ToolSpec};
-use crate::jev_router::RoutePlan;
+use crate::jev_router::{GuardExpr, GuardOperator, NoChangeGuard, RoutePlan};
 use crate::secrets::RedactedSecret;
 use context::{ContextBudget, ObservationStore};
 use serde_json::{Value, json};
@@ -163,6 +163,7 @@ struct Run<'a> {
     plan_required: bool,
     /// The router model selected preference capture for this request.
     remember_preference: bool,
+    preference_repair_sent: bool,
     /// Whether this route may make project or file changes.
     project_edit_allowed: bool,
     /// Require a successful rendered mix measurement before any project edit.
@@ -178,6 +179,13 @@ struct Run<'a> {
     requires_new_track: bool,
     requires_new_clip: bool,
     route_plan_kind: crate::jev_router::RoutePlanKind,
+    no_change_guard: NoChangeGuard,
+    no_change_guard_result: Option<bool>,
+    no_change_guard_initial: Option<bool>,
+    no_change_guard_revision: Option<u64>,
+    guard_finish_repair_sent: bool,
+    run_created_tracks: HashSet<uuid::Uuid>,
+    run_created_clips: HashSet<uuid::Uuid>,
     /// A single repair turn is allowed when the model tries to edit first.
     plan_repair_sent: bool,
     current_revision: Option<u64>,
@@ -327,6 +335,7 @@ pub(crate) async fn run(
         requires_edit,
         plan_required,
         remember_preference,
+        preference_repair_sent: false,
         project_edit_allowed,
         audio_analysis_required: route.audio_analysis,
         audio_analysis_satisfied: false,
@@ -338,6 +347,13 @@ pub(crate) async fn run(
         requires_new_track: route.requires_new_track,
         requires_new_clip: route.requires_new_clip,
         route_plan_kind: route.plan_kind,
+        no_change_guard: route.no_change_guard.clone(),
+        no_change_guard_result: None,
+        no_change_guard_initial: None,
+        no_change_guard_revision: None,
+        guard_finish_repair_sent: false,
+        run_created_tracks: HashSet::new(),
+        run_created_clips: HashSet::new(),
         plan_repair_sent: false,
         current_revision: None,
         verification_snapshot: None,
@@ -468,12 +484,25 @@ impl Run<'_> {
         scope_clip_id: Option<String>,
     ) -> Result<(), String> {
         self.progress("partner_skills");
-        self.start_revision = self
-            .current_project()
-            .await
-            .map_or(0, |(_, revision)| revision);
-        self.verification_snapshot = self.current_project().await.map(|(project, _)| project);
+        let initial_project = self.current_project().await;
+        self.start_revision = initial_project
+            .as_ref()
+            .map_or(0, |(_, revision)| *revision);
+        self.verification_snapshot = initial_project.as_ref().map(|(project, _)| project.clone());
         self.request_project = self.verification_snapshot.clone();
+        if let Some((snapshot, revision)) = initial_project {
+            match evaluate_no_change_guard(&self.no_change_guard, &snapshot) {
+                Ok(value) => {
+                    self.no_change_guard_result = value;
+                    self.no_change_guard_initial = value;
+                    self.no_change_guard_revision = Some(revision);
+                }
+                Err(error) => {
+                    self.no_change_guard_result = None;
+                    self.warnings.push(error);
+                }
+            }
+        }
         if let Some(project) = &self.verification_snapshot {
             let id = project.meta().project_id().as_uuid();
             self.project_key = Some(id.to_string());
@@ -704,7 +733,7 @@ impl Run<'_> {
 2. Inspect before editing: project_summary and inspect_track; use read_notes when existing MIDI pitches are needed. Never invent track, clip, or effect IDs; use names or the short ids (t:xxxx, fx:xxxx) the tools return.\n\
 3. Edit with the music tools. create_midi_part makes a MIDI track with its instrument, clip, and notes in one step.\n\
 4. Use measure_mix when you need a measurement to diagnose or choose an edit. Do not survey unchanged tracks for a simple parameter adjustment: the harness automatically checks the whole mix and every changed track after finish. Measurements are facts about the rendered signal; do not claim you listened, and keep hypotheses (for example masking) separate from measured facts.\n\
-5. Call finish with a short reply in the user's language. For a conditional request that requires no edit, use outcome no_change and give a concise reason only after successful project-state inspection. Otherwise use outcome complete. The harness verifies edits; if it reports a problem, fix it or explain it.\n\
+5. Call finish with a short reply in the user's language. Use outcome no_change only when the router's conditional guard is true; the harness checks it against the current project. Otherwise use outcome complete. The harness verifies edits; if it reports a problem, fix it or explain it.\n\
 If information that blocks the work is missing, call ask_user. Use find_tools for anything the visible tools do not cover (automation, tempo, clips, recording, raw commands).\n\n\
 ## Edits\n{mode}\n\n\
 ## Route constraints\n{route_capability}\n{audio_analysis_policy}\n\n\
@@ -718,7 +747,7 @@ Example:\n1:1 C4 1 96\n1:2.5 E4 1/2 80\n\n\
 - When the user explicitly says to ask if an edit target cannot be identified, a plausible guess is not enough. Use a target identified from project facts; otherwise call ask_user. Choosing defaults applies to unspecified nonblocking details, never to a required prerequisite or an explicit condition.\n\
 - Apply numerical parameter changes exactly as requested. A warning about possible clipping does not authorize clamping a gain or making additional adjustments. Preserve the requested delta and report the warning; use actual verification results to distinguish a warning from a measured failure.\n\
 - Audio, Bus and Master tracks have no MIDI notes to read. Do not retry read_notes after it reports that a track is not MIDI. For an independent new MIDI part, compose original notes using the project tempo and meter; existing audio notes are not a prerequisite. For a counter-melody explicitly tied to an existing Lead, require readable pitch data and explain or ask when it is absent.\n\
-- Honor every condition in the request. If an inspected condition means no edit is needed, call finish with outcome no_change and state the relevant project fact in reason. This result is valid only after successful project-state inspection at the current revision.\n\
+- Honor every condition in the request. A conditional no-change guard is evaluated by the router and harness; never invent a condition in finish. If a guard cannot be represented or verified, ask_user without editing.\n\
 - Reply in the language of the user's request.\n\n\
 ## Production Skill (workflow guidance)\n{}\n\n\
 ## Other Skills (read_skill)\n{skill_index}\n",
@@ -870,6 +899,16 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
     }
 
     async fn iterate(&mut self) -> Terminal {
+        if matches!(self.no_change_guard, NoChangeGuard::Unsupported)
+            || matches!(self.no_change_guard, NoChangeGuard::Conditional { .. })
+                && self.no_change_guard_result.is_none()
+        {
+            self.note((
+                "指定された条件をプロジェクト状態から安全に判定できないため、変更せずに停止しました。",
+                "I stopped without changing the project because the requested condition could not be verified safely.",
+            ));
+            return Terminal::NeedsInput;
+        }
         loop {
             if let Err(terminal) = self.live() {
                 self.note(match terminal {
@@ -1014,6 +1053,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 // tool. Keep the prose in the conversation for diagnosis, but
                 // never expose that claim as the final answer when no edit exists.
                 if self.tool_calls > 0
+                    && self.no_change_guard_initial != Some(true)
                     && self.needs_edit_repair()
                     && self.edit_repairs < MAX_EDIT_REPAIRS
                 {
@@ -1083,9 +1123,12 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             let plan_repair_without_plan_call = self.plan_repair_sent
                 && self.plan_required
                 && self.plan.is_empty()
+                && self.no_change_guard_initial != Some(true)
                 && !calls.iter().any(|call| call.name == "update_plan");
             let mut terminal = None;
             let mut edit_repair_requested = false;
+            let mut preference_repair_requested = false;
+            let mut guard_finish_repair_requested = false;
             let mut plan_blocked_in_batch = false;
             let mut audio_analysis_blocked_in_batch = false;
             for call in &calls {
@@ -1117,6 +1160,39 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     );
                     terminal = Some(stop);
                     continue;
+                }
+                // A satisfied no-change guard is a stronger boundary than
+                // planning or audio-analysis requirements: those gates must
+                // never turn a no-edit branch into pressure to mutate state.
+                if self.no_change_guard_initial == Some(true) {
+                    if project_changing_tool(&call.name) {
+                        self.push_result(call, "Not run: the condition was true at the start of this request, so project changes are blocked. Finish with no_change or ask_user; do not edit.".into(), true, true);
+                        continue;
+                    }
+                    if call.name == "finish"
+                        && call.arguments.get("outcome").and_then(Value::as_str)
+                            != Some("no_change")
+                    {
+                        if self.guard_finish_repair_sent {
+                            self.push_result(
+                                call,
+                                "Not run: the project condition required no changes, but you did not finish with a verified no_change result. Ask the user; do not edit the project.".into(),
+                                true,
+                                true,
+                            );
+                            terminal = Some(Terminal::NeedsInput);
+                        } else {
+                            self.guard_finish_repair_sent = true;
+                            self.push_result(
+                                call,
+                                "Not run: the project condition was true at the start of this request. Re-inspect the current project; if the condition still holds, finish with no_change. If it is false or cannot be verified, ask_user. Do not edit.".into(),
+                                true,
+                                true,
+                            );
+                            guard_finish_repair_requested = true;
+                        }
+                        continue;
+                    }
                 }
                 if plan_repair_without_plan_call {
                     if call.name == "ask_user" && terminal.is_none() {
@@ -1159,7 +1235,10 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 }
                 self.tool_calls += 1;
                 self.progress(&format!("partner_tool:{}", call.name));
-                if self.plan_required && self.plan.is_empty() && requires_recorded_plan(&call.name)
+                if self.no_change_guard_initial != Some(true)
+                    && self.plan_required
+                    && self.plan.is_empty()
+                    && requires_recorded_plan(&call.name)
                 {
                     self.trace.event(
                         "plan_required",
@@ -1183,6 +1262,57 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                         true,
                         true,
                     );
+                    continue;
+                }
+                if matches!(self.no_change_guard, NoChangeGuard::Conditional { .. })
+                    && project_changing_tool(&call.name)
+                    && self.no_change_guard_revision != self.facade.revision().ok()
+                {
+                    self.push_result(call, "Not run: the project changed outside this run after the condition was checked. No project change was made; retry against the current project in a new request.".into(), true, true);
+                    terminal = Some(Terminal::NeedsInput);
+                    continue;
+                }
+                if call.name == "finish"
+                    && call.arguments.get("outcome").and_then(Value::as_str) == Some("no_change")
+                    && matches!(self.no_change_guard, NoChangeGuard::Conditional { .. })
+                {
+                    match self.current_project().await {
+                        Some((project, revision)) => {
+                            match evaluate_no_change_guard(&self.no_change_guard, &project) {
+                                Ok(Some(value)) => {
+                                    self.no_change_guard_result = Some(value);
+                                    self.no_change_guard_revision = Some(revision);
+                                }
+                                _ => {
+                                    self.no_change_guard_result = None;
+                                }
+                            }
+                        }
+                        None => self.no_change_guard_result = None,
+                    }
+                }
+                if call.name == "finish"
+                    && self.remember_preference
+                    && self.memory_candidate.is_none()
+                {
+                    if !self.preference_repair_sent {
+                        self.preference_repair_sent = true;
+                        self.push_result(
+                            call,
+                            "A preference-capture request is not complete until remember_preference creates a candidate from the user's exact words. Record the candidate if possible; otherwise ask_user. Do not edit the project.".into(),
+                            false,
+                            false,
+                        );
+                        preference_repair_requested = true;
+                    } else {
+                        terminal = Some(Terminal::NeedsInput);
+                        self.push_result(
+                            call,
+                            "Not run: no preference candidate was recorded; the request cannot be completed.".into(),
+                            true,
+                            true,
+                        );
+                    }
                     continue;
                 }
                 if self.audio_analysis_required
@@ -1279,6 +1409,18 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 });
                 continue;
             }
+            if preference_repair_requested {
+                self.messages.push(HarnessMessage::User {
+                    content: "[Harness] This request is preference capture only. Call remember_preference with an exact excerpt from the user's own message, or call ask_user if you cannot identify one. Do not edit the project.".into(),
+                });
+                continue;
+            }
+            if guard_finish_repair_requested && terminal.is_none() {
+                self.messages.push(HarnessMessage::User {
+                    content: "[Harness] The project condition was true at request start. Do not edit. Re-inspect the current project state. If the condition is still true and the inspection is current, finish with no_change; otherwise call ask_user. This is the only no-change repair turn.".into(),
+                });
+                continue;
+            }
             if let Some(terminal) = terminal {
                 return match terminal {
                     Terminal::Cancelled => {
@@ -1313,18 +1455,15 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
     }
 
     fn finish_declares_valid_noop(&self, call: &ToolCall) -> bool {
-        let reason = call.arguments.get("reason").and_then(Value::as_str);
         call.name == "finish"
             && call.arguments.get("outcome").and_then(Value::as_str) == Some("no_change")
-            && reason.is_some_and(|reason| {
-                let reason = reason.trim();
-                !reason.is_empty() && reason.chars().count() <= 300
-            })
-            && self.requires_edit
+            && matches!(self.no_change_guard, NoChangeGuard::Conditional { .. })
+            && self.no_change_guard_result == Some(true)
+            && self.no_change_guard_initial == Some(true)
             && self.project_state_inspected
-            && self
-                .project_inspection_revision
-                .is_some_and(|revision| self.facade.revision().ok() == Some(revision))
+            && self.project_inspection_revision == self.facade.revision().ok()
+            && self.no_change_guard_revision == self.facade.revision().ok()
+            && self.requires_edit
             && self.edits.is_empty()
             && self.draft.commands.is_empty()
             && self.approvals.is_empty()
@@ -1939,6 +2078,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
     /// or commit through the run's API (its Undo group). A destructive change
     /// becomes a separate Draft that waits for the user's approval.
     async fn apply_edit(&mut self, batch: float_core::Batch, edit: PendingEdit) -> Outcome {
+        let (created_tracks, created_clips) = created_ids(&batch);
         if self.mode == Mode::Direct
             && let Some(base) = edit.base_revision
             && self.current_project().await.map(|(_, revision)| revision) != Some(base)
@@ -1984,6 +2124,9 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     part_name: edit.part_name.clone(),
                     bars: edit.bars.clone(),
                 });
+                self.run_created_tracks.extend(created_tracks);
+                self.run_created_clips.extend(created_clips);
+                self.no_change_guard_revision = new_revision.or(self.no_change_guard_revision);
                 self.records.push(session::SessionRecord::new(
                     "event",
                     &edit.summary,
@@ -2018,6 +2161,13 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     part_name: edit.part_name.clone(),
                     bars: edit.bars.clone(),
                 });
+                self.run_created_tracks.extend(created_tracks);
+                self.run_created_clips.extend(created_clips);
+                self.no_change_guard_revision = error
+                    .details()
+                    .get("after_revision")
+                    .and_then(Value::as_u64)
+                    .or(self.no_change_guard_revision);
                 Outcome::Protected(save_failed_result(&label, &error))
             }
             Err(error)
@@ -2180,6 +2330,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
     }
 
     async fn stage_batch(&mut self, batch: float_core::Batch, edit: PendingEdit) -> Outcome {
+        let (created_tracks, created_clips) = created_ids(&batch);
         if let Err(error) = self.ensure_draft_base().await {
             return Outcome::Protected(json!({"text": error}));
         }
@@ -2211,6 +2362,8 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             part_name: edit.part_name.clone(),
             bars: edit.bars.clone(),
         });
+        self.run_created_tracks.extend(created_tracks);
+        self.run_created_clips.extend(created_clips);
         Outcome::Result(json!({
             "outcome": "staged",
             "summary": edit.summary,
@@ -2451,16 +2604,16 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             "complete" => {}
             "no_change" if self.finish_declares_valid_noop(call) => {
                 self.explicit_noop = true;
-                self.explicit_noop_reason = call
-                    .arguments
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .map(str::to_owned);
+                self.explicit_noop_reason = Some(if self.japanese {
+                    "指定された変更禁止条件が現在の状態で成立しています。".into()
+                } else {
+                    "The specified no-change condition is true for the current project state."
+                        .into()
+                });
             }
             "no_change" => {
                 return Outcome::Error(
-                    "A no_change finish requires a successful project-state inspection at the current revision, a 1-300 character reason, no attempted or staged edits, and no unmet structural or audio-analysis obligation. Inspect the project again and retry, or use another outcome.".into(),
+                    "A no_change finish is valid only when the router supplied a conditional guard that is true for the unchanged current project revision, with no edit attempts, staged edits, pending approvals, or unmet analysis obligation. Do not infer or write a condition here.".into(),
                 );
             }
             _ => return Outcome::Error("finish outcome must be complete or no_change.".into()),
@@ -2981,10 +3134,10 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 (&self.request_project, &self.verification_snapshot)
         {
             let missing_track = self.requires_new_track
-                && !after
-                    .tracks()
-                    .iter()
-                    .any(|track| !before.tracks().iter().any(|old| old.id() == track.id()));
+                && !after.tracks().iter().any(|track| {
+                    self.run_created_tracks.contains(&track.id().as_uuid())
+                        && !before.tracks().iter().any(|old| old.id() == track.id())
+                });
             let missing_clip = self.requires_new_clip
                 && !after.tracks().iter().any(|track| {
                     track.clips().iter().any(|clip| {
@@ -2998,6 +3151,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                             _ => true,
                         };
                         content_matches
+                            && self.run_created_clips.contains(&clip.id.as_uuid())
                             && !before.tracks().iter().any(|old_track| {
                                 old_track
                                     .clips()
@@ -3324,6 +3478,13 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 "plan": self.plan,
                 "completion_outcome": if self.explicit_noop { "no_change" } else { "complete" },
                 "no_change_reason": self.explicit_noop_reason,
+                "no_change_guard_proof": self.explicit_noop.then(|| json!({
+                    "guard": &self.no_change_guard,
+                    "initial_evaluation": self.no_change_guard_initial,
+                    "current_evaluation": self.no_change_guard_result,
+                    "evaluated_revision": self.no_change_guard_revision,
+                    "current_revision": self.facade.revision().ok(),
+                })),
                 "verification": self.verification.as_ref().map(Verification::to_value),
                 "model_calls": self.model_calls,
                 "tool_calls": self.tool_calls,
@@ -3887,6 +4048,166 @@ fn outcome_value(outcome: &Outcome) -> Option<&Value> {
 
 fn request_requires_edit(route: &RoutePlan) -> bool {
     route.mode == crate::jev_router::ResponseMode::ProposeProjectEdit
+}
+
+fn created_ids(batch: &float_core::Batch) -> (HashSet<uuid::Uuid>, HashSet<uuid::Uuid>) {
+    let mut tracks = HashSet::new();
+    let mut clips = HashSet::new();
+    for command in &batch.commands {
+        match command {
+            float_core::Command::AddTrack(command) => {
+                tracks.insert(command.id.as_uuid());
+            }
+            float_core::Command::AddClip(command) => {
+                clips.insert(command.clip.as_uuid());
+            }
+            float_core::Command::SplitClip(command) => {
+                clips.insert(command.right_clip.as_uuid());
+            }
+            float_core::Command::DuplicateClip(command) => {
+                clips.insert(command.new_clip_id.as_uuid());
+            }
+            _ => {}
+        }
+    }
+    (tracks, clips)
+}
+
+fn evaluate_no_change_guard(
+    guard: &NoChangeGuard,
+    project: &float_core::Project,
+) -> Result<Option<bool>, String> {
+    match guard {
+        NoChangeGuard::Unconditional => Ok(None),
+        NoChangeGuard::Unsupported => Err("The no-change condition is unsupported".into()),
+        NoChangeGuard::Conditional { condition } => evaluate_guard_expr(condition, project),
+    }
+}
+
+fn evaluate_guard_expr(
+    expr: &GuardExpr,
+    project: &float_core::Project,
+) -> Result<Option<bool>, String> {
+    match expr {
+        GuardExpr::All { conditions } => {
+            let values = conditions
+                .iter()
+                .map(|item| evaluate_guard_expr(item, project))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(if values.contains(&Some(false)) {
+                Some(false)
+            } else if values.iter().all(Option::is_some) {
+                Some(true)
+            } else {
+                None
+            })
+        }
+        GuardExpr::Any { conditions } => {
+            let values = conditions
+                .iter()
+                .map(|item| evaluate_guard_expr(item, project))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(if values.contains(&Some(true)) {
+                Some(true)
+            } else if values.iter().all(Option::is_some) {
+                Some(false)
+            } else {
+                None
+            })
+        }
+        GuardExpr::Not { condition } => Ok(evaluate_guard_expr(condition, project)?.map(|v| !v)),
+        GuardExpr::Compare {
+            fact,
+            operator,
+            value,
+        } => {
+            use crate::jev_router::{GuardValue as V, ProjectFact as F};
+            let expected = match value {
+                V::Bool(value) => GuardScalar::Bool(*value),
+                V::Number(value) if value.is_finite() => GuardScalar::Number(*value),
+                V::String(_) => return Ok(None),
+                _ => return Ok(None),
+            };
+            let actual = match fact {
+                F::ProjectTrackCount => GuardScalar::Number(project.tracks().len() as f64),
+                F::ProjectClipCount => GuardScalar::Number(
+                    project
+                        .tracks()
+                        .iter()
+                        .map(|t| t.clips().len())
+                        .sum::<usize>() as f64,
+                ),
+                F::TempoBpm => GuardScalar::Number(project.meta().tempo_map().segments()[0].bpm()),
+                F::TrackExists { name } => match unique_track(project, name) {
+                    Some(track) => GuardScalar::Bool(track.is_some()),
+                    None => return Ok(None),
+                },
+                F::TrackClipCount { name } => match unique_track(project, name) {
+                    Some(Some(track)) => GuardScalar::Number(track.clips().len() as f64),
+                    Some(None) => GuardScalar::Number(0.0),
+                    None => return Ok(None),
+                },
+                F::TrackGainDb { name } => match unique_track(project, name) {
+                    Some(Some(track)) => GuardScalar::Number(track.volume().get()),
+                    _ => return Ok(None),
+                },
+                F::EffectExists {
+                    track_name,
+                    plugin_id,
+                } => match unique_track(project, track_name) {
+                    Some(Some(track)) => GuardScalar::Bool(
+                        track
+                            .chain()
+                            .iter()
+                            .any(|effect| effect.plugin_id().id == *plugin_id),
+                    ),
+                    _ => return Ok(None),
+                },
+            };
+            compare_guard(actual, expected, *operator).map(Some)
+        }
+    }
+}
+
+enum GuardScalar {
+    Bool(bool),
+    Number(f64),
+}
+
+fn unique_track<'a>(
+    project: &'a float_core::Project,
+    name: &str,
+) -> Option<Option<&'a float_core::Track>> {
+    let mut matches = project.tracks().iter().filter(|track| track.name() == name);
+    let first = matches.next();
+    if matches.next().is_some() {
+        None
+    } else {
+        Some(first)
+    }
+}
+
+fn compare_guard(
+    actual: GuardScalar,
+    expected: GuardScalar,
+    operator: GuardOperator,
+) -> Result<bool, String> {
+    match (actual, expected) {
+        (GuardScalar::Bool(a), GuardScalar::Bool(b)) => match operator {
+            GuardOperator::Eq => Ok(a == b),
+            GuardOperator::Ne => Ok(a != b),
+            _ => Err("Boolean project facts only support equality comparisons".into()),
+        },
+        (GuardScalar::Number(a), GuardScalar::Number(b)) => Ok(match operator {
+            GuardOperator::Eq => a == b,
+            GuardOperator::Ne => a != b,
+            GuardOperator::Gt => a > b,
+            GuardOperator::Gte => a >= b,
+            GuardOperator::Lt => a < b,
+            GuardOperator::Lte => a <= b,
+        }),
+        _ => Err("The no-change condition used incompatible project facts".into()),
+    }
 }
 
 fn response_language_is_japanese(language: &str) -> bool {

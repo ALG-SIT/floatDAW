@@ -129,8 +129,7 @@ pub(crate) fn harness_tool_specs(include_memory: bool) -> Vec<ToolSpec> {
             "End the request. Call it when the work is done or cannot continue. The harness verifies edits before reporting, so describe what you did and anything you could not do.",
             json!({"type":"object","properties":{
                 "message":{"type":"string","description":"Final reply to the user, in the user's language."},
-                "outcome":{"type":"string","enum":["complete","no_change"],"description":"Use no_change only when successful project-state inspection shows that a conditional request requires no edit."},
-                "reason":{"type":"string","minLength":1,"maxLength":300,"description":"Required only for outcome no_change: briefly state the inspected project fact that made an edit unnecessary."}
+                "outcome":{"type":"string","enum":["complete","no_change"],"description":"Use no_change only when the harness-verified conditional project-state guard is true. The harness supplies the explanation."}
             },"required":["message"]}),
         ),
         spec(

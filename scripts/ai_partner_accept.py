@@ -479,6 +479,7 @@ def build_record(
         ],
         "partner_run_status": partner_run_status,
         "completion_outcome": completion_outcome,
+        "no_change_guard_proof": partner_run_content.get("no_change_guard_proof") if isinstance(partner_run_content, dict) else None,
         "proposal_status": result.get("proposal_status") if isinstance(result, dict) else None,
         "validation_error_codes": [
             e.get("code") for e in (validation_errors if isinstance(validation_errors, list) else []) if isinstance(e, dict)
@@ -674,11 +675,25 @@ def validate_conditional_no_change_evidence(
     route_mode = route.get("mode")
     completion_outcome = record.get("completion_outcome")
     partner_run_status = record.get("partner_run_status")
+    proof = record.get("no_change_guard_proof")
+    proof = proof if isinstance(proof, dict) else {}
+    guard = proof.get("guard")
+    guard = guard if isinstance(guard, dict) else {}
+    revision = proof.get("evaluated_revision")
+    verified_guard = (
+        guard.get("kind") == "conditional"
+        and guard == route.get("no_change_guard")
+        and proof.get("initial_evaluation") is True
+        and proof.get("current_evaluation") is True
+        and isinstance(revision, int) and not isinstance(revision, bool) and revision >= 0
+        and revision == proof.get("current_revision")
+    )
     if (
         route_source not in ("llm", "jev")
         or route_mode != fixture.get("expected_route")
         or partner_run_status != "completed"
         or completion_outcome != "no_change"
+        or not verified_guard
     ):
         return checks.result(
             checks.FAIL,
