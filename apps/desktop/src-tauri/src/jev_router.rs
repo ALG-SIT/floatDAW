@@ -288,7 +288,8 @@ pub fn deterministic_route(
             "insert ",
             "place ",
         ],
-    ) || english_mix_imperative(&prompt);
+    ) || english_mix_imperative(&prompt)
+        || has_explicit_edit_clause(&prompt);
     let conditional_existing_project_guard = contains_any(
         &prompt,
         &[
@@ -299,6 +300,7 @@ pub fn deterministic_route(
             "if the project already has a song, do not change",
         ],
     );
+    let has_explicit_edit_clause = has_explicit_edit_clause(&prompt);
     let explicitly_forbids_edit = !conditional_existing_project_guard
         && contains_any(
             &prompt,
@@ -407,7 +409,9 @@ pub fn deterministic_route(
         ],
     );
 
-    if (is_instructional_question || asks_for_advice) && !explicit_current_project_reference {
+    if ((is_instructional_question || asks_for_advice) && !has_explicit_edit_clause)
+        && !explicit_current_project_reference
+    {
         return Some(RoutePlan {
             mode: ResponseMode::AnswerOnly,
             project_summary: false,
@@ -422,7 +426,11 @@ pub fn deterministic_route(
         });
     }
 
-    if asks_for_edit && !is_instructional_question && !asks_for_advice && !explicitly_forbids_edit {
+    if asks_for_edit
+        && (!is_instructional_question || has_explicit_edit_clause)
+        && (!asks_for_advice || has_explicit_edit_clause)
+        && !explicitly_forbids_edit
+    {
         let plan = if has_project {
             RoutePlan {
                 mode: ResponseMode::ProposeProjectEdit,
@@ -515,6 +523,164 @@ pub fn deterministic_route(
 
 fn contains_any(text: &str, terms: &[&str]) -> bool {
     terms.iter().any(|term| text.contains(term))
+}
+
+fn has_explicit_edit_clause(text: &str) -> bool {
+    const EDIT_MARKERS: &[&str] = &[
+        "追加して",
+        "追加してください",
+        "加えて",
+        "作って",
+        "作成して",
+        "作成してください",
+        "変更して",
+        "変更してください",
+        "調整して",
+        "調整してください",
+        "整えて",
+        "整えてください",
+        "バランスを取って",
+        "バランスを整えて",
+        "下げて",
+        "上げて",
+        "削除して",
+        "消して",
+        "移動して",
+        "並べ替えて",
+        "編集して",
+        "生成して",
+        "配置して",
+        "please add",
+        "add a ",
+        "add the ",
+        "create ",
+        "change ",
+        "modify ",
+        "adjust ",
+        "set the ",
+        "lower ",
+        "raise ",
+        "remove ",
+        "delete ",
+        "move ",
+        "arrange ",
+        "compose ",
+        "generate ",
+        "insert ",
+        "place ",
+        "apply ",
+    ];
+    const DESIRE_MARKERS: &[&str] = &[
+        "したい",
+        "たいです",
+        "たいのですが",
+        "したく",
+        "i want to ",
+        "i'd like to ",
+        "i would like to ",
+        "i hope to ",
+    ];
+    const INSTRUCTIONAL_MARKERS: &[&str] = &[
+        "how do i ",
+        "how can i ",
+        "how to ",
+        "how should i ",
+        "what should i ",
+        "どうやって",
+        "どうすれば",
+        "どうしたら",
+        "すればいいですか",
+        "するには",
+        "方法を",
+        "方法は",
+        "したほうがいい",
+    ];
+
+    text.split_inclusive(['.', ';', '?', '!', '。', '；', '？', '！'])
+        .any(|clause| {
+            let is_question = clause.ends_with(['?', '？']);
+            let clause = clause.trim_end_matches(['.', ';', '?', '!', '。', '；', '？', '！']);
+            let normalized = clause.trim().to_lowercase();
+            let advice_clause = english_advice_request(&normalized)
+                || contains_any(
+                    clause,
+                    &["アドバイス", "助言", "相談", "どう思う", "意見をください"],
+                ) && contains_any(
+                    clause,
+                    &[
+                        "ください",
+                        "お願いします",
+                        "してください",
+                        "乗って",
+                        "したい",
+                        "もらえますか",
+                        "いただけますか",
+                    ],
+                );
+            (contains_any(clause, EDIT_MARKERS)
+                && !contains_any(clause, DESIRE_MARKERS)
+                && !contains_any(clause, INSTRUCTIONAL_MARKERS)
+                && !advice_clause
+                && (has_anchored_english_edit(&normalized)
+                    || contains_any(
+                        clause,
+                        &[
+                            "追加して",
+                            "追加してください",
+                            "加えて",
+                            "作って",
+                            "作成して",
+                            "作成してください",
+                            "変更して",
+                            "変更してください",
+                            "調整して",
+                            "調整してください",
+                            "整えて",
+                            "整えてください",
+                            "バランスを取って",
+                            "バランスを整えて",
+                            "下げて",
+                            "上げて",
+                            "削除して",
+                            "消して",
+                            "移動して",
+                            "並べ替えて",
+                            "編集して",
+                            "生成して",
+                            "配置して",
+                        ],
+                    )))
+                || (!is_question && english_mix_imperative(clause))
+        })
+}
+
+fn has_anchored_english_edit(clause: &str) -> bool {
+    const ENGLISH_EDIT_VERBS: &[&str] = &[
+        "please add ",
+        "add a ",
+        "add the ",
+        "create ",
+        "change ",
+        "modify ",
+        "adjust ",
+        "set the ",
+        "lower ",
+        "raise ",
+        "remove ",
+        "delete ",
+        "move ",
+        "arrange ",
+        "compose ",
+        "generate ",
+        "insert ",
+        "place ",
+        "apply ",
+    ];
+    let clause = clause.trim();
+    let clause = clause.strip_prefix("then ").unwrap_or(clause).trim();
+    ENGLISH_EDIT_VERBS
+        .iter()
+        .any(|verb| clause.starts_with(verb))
 }
 
 fn english_advice_request(text: &str) -> bool {
@@ -977,6 +1143,21 @@ mod tests {
                 ResponseMode::AnswerWithProjectContext,
             ),
             (
+                "How can I adjust this song's mix?",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "How should I improve this song? Then apply your changes.",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "この曲をどうすればいいですか？その後、この曲の音量を下げてください。",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
                 "この曲のミックスを調整したいのですが、どうすればいいですか？",
                 true,
                 ResponseMode::AnswerWithProjectContext,
@@ -985,6 +1166,41 @@ mod tests {
                 "この曲のミックスを調整したいので、アドバイスしてください。",
                 true,
                 ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "Adjust this song's mix. Give me feedback after the change.",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "Give me advice before I lower Bass in this song.",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "Please advise me whether to lower Bass in this song.",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "この曲の音量を下げていいかアドバイスをください。",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "How should I improve this song? Then lower Bass by 2 dB.",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "調整方法を教えてください。その後、音量を下げてください。",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "この曲のミックスを調整してください。変更後にアドバイスをください。",
+                true,
+                ResponseMode::ProposeProjectEdit,
             ),
             (
                 "この曲をミックスしたいです。助言をください。",

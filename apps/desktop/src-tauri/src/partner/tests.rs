@@ -885,6 +885,19 @@ fn a_simple_adjustment_does_not_require_a_plan() {
     assert!(requires_plan_for_request(prompt, true));
     assert!(!explicitly_requests_plan("作業計画とは何ですか？"));
     assert!(!requires_plan_for_request("作業計画とは何ですか？", false));
+    assert!(explicitly_requests_plan(
+        "What is a work plan? Then lower Bass by 2 dB, and show me the plan before making changes."
+    ));
+    assert!(explicitly_requests_plan(
+        "No plan needed for the summary. Then lower Bass and show me the plan before making changes."
+    ));
+    assert!(!explicitly_requests_plan(
+        "What does 'show me the plan' mean?"
+    ));
+    assert!(!explicitly_requests_plan("What is a work plan?"));
+    assert!(!explicitly_requests_plan(
+        "Don't make a plan; lower Bass by 2 dB."
+    ));
     assert!(!explicitly_requests_plan(
         "この曲を調整して。「作業計画を示して」の意味を説明してください。"
     ));
@@ -943,6 +956,41 @@ fn a_plan_request_in_a_compound_edit_is_gated_even_when_the_prompt_starts_with_d
     );
     assert!(!request_requires_edit(prompt, &route));
     assert!(requires_plan_for_request(prompt, true));
+}
+
+#[test]
+fn a_single_plan_repair_stops_after_prose_or_read_only_retry_without_more_calls() {
+    let retries = [
+        prose("I will inspect the project first.", None),
+        call("project_summary", json!({})),
+    ];
+    for (index, retry) in retries.into_iter().enumerate() {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot_for_test(directory.path());
+        let before = booted.facade.query_state().unwrap();
+        let provider = ScriptedProvider::new(vec![
+            call("set_track_mix", json!({"track": "Bass", "gain_db": -2.0})),
+            retry,
+        ]);
+        let result = run_scripted(
+            &booted.facade,
+            &provider,
+            "Lower Bass by 2 dB. Show me the plan before making changes.",
+            None,
+            CancellationToken::new(),
+        );
+
+        assert_eq!(run_artifact(&result).status, "needsinput");
+        assert!(result.response.text.contains("without changes"));
+        assert_eq!(
+            booted.facade.query_state().unwrap().revision,
+            before.revision
+        );
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "retry case {index}");
+        drop(requests);
+        booted.runtime.close_session().unwrap();
+    }
 }
 
 #[test]

@@ -48,7 +48,7 @@ Geminiは同じスクリプトのproviderとmodelを変え、P04とP06を実行�
 
 ## 自動チェック
 
-- `npm ci`、`npm run build`、`npm test`が成功した。Vitestは72ファイル・684件、sidecarは11件が成功した。
+- `npm ci`、`npm run build`、`npm test`が成功した。Vitestは72ファイル・685件、sidecarは11件が成功した。
 - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`が成功した。ONNX fixtureには`training_venv`を使った。
 - `scripts/agent_accept.sh --work tmp/partner-magic-ux/agent --keep`が成功した。音声は48 kHz、48,384フレーム、peak 0.5、discontinuities 0だった。
 - ChromiumのUI全体72件と、Partnerの待機、長文、失敗と再試行、計画、IME、候補カード、サイドバーの専用チェックが成功した。960×800、1280×800、1920×1200で編集画面とサイドバーの境界を測り、重なりがないことを確認した。

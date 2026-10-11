@@ -233,12 +233,26 @@ test("clamps the stored context width to the viewport and restores it on a wider
 
   await page.setViewportSize({ width: 960, height: 800 });
   await expect(separator).toHaveAttribute("aria-valuenow", "432");
+  await expect(separator).toHaveAttribute("aria-valuemax", "432");
   const [narrowPane, narrowEditor] = await Promise.all([pane.boundingBox(), editor.boundingBox()]);
   expect(narrowPane).not.toBeNull();
   expect(narrowEditor).not.toBeNull();
   expect(narrowPane!.width).toBeLessThanOrEqual(432);
   expect(narrowEditor!.width).toBeGreaterThanOrEqual(520);
   expect(narrowEditor!.x + narrowEditor!.width).toBeLessThanOrEqual(narrowPane!.x);
+
+  await separator.focus();
+  await separator.press("ArrowLeft");
+  await expect(separator).toHaveAttribute("aria-valuenow", "432");
+  expect(await page.evaluate(() => localStorage.getItem("float-context-width"))).toBe("600");
+  const narrowSeparatorBox = await separator.boundingBox();
+  expect(narrowSeparatorBox).not.toBeNull();
+  await page.mouse.move(narrowSeparatorBox!.x + narrowSeparatorBox!.width / 2, narrowSeparatorBox!.y + 100);
+  await page.mouse.down();
+  await page.mouse.move(narrowSeparatorBox!.x - 10, narrowSeparatorBox!.y + 100);
+  await page.mouse.up();
+  await expect(separator).toHaveAttribute("aria-valuenow", "432");
+  expect(await page.evaluate(() => localStorage.getItem("float-context-width"))).toBe("600");
 
   await toggle.click();
   await expect(pane).toBeHidden();
@@ -248,7 +262,18 @@ test("clamps the stored context width to the viewport and restores it on a wider
 
   await page.setViewportSize({ width: 1920, height: 1000 });
   await expect(separator).toHaveAttribute("aria-valuenow", "600");
+  await expect(separator).toHaveAttribute("aria-valuemax", "600");
   await expect.poll(async () => (await pane.boundingBox())!.width).toBeGreaterThan(590);
+
+  await page.setViewportSize({ width: 960, height: 800 });
+  await expect(separator).toHaveAttribute("aria-valuenow", "432");
+  await expect(separator).toHaveAttribute("aria-valuemax", "432");
+  await separator.focus();
+  await separator.press("ArrowRight");
+  await expect(separator).toHaveAttribute("aria-valuenow", "422");
+  expect(await page.evaluate(() => localStorage.getItem("float-context-width"))).toBe("422");
+  await page.setViewportSize({ width: 1920, height: 1000 });
+  await expect(separator).toHaveAttribute("aria-valuenow", "422");
 });
 
 test("command-palette Library opens without reserving the hidden context dock at compact widths", async ({ page }) => {

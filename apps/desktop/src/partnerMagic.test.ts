@@ -27,12 +27,15 @@ function entry(overrides: Partial<HistoryEntry> = {}): HistoryEntry {
   };
 }
 
-function project(history: HistoryEntry[], revision = 2, effectIds: string[] = []): DesktopState {
+function project(history: HistoryEntry[], revision = 2, effectIds: string[] = [], notes: Array<{ start: number; len: number; key: number; velocity: number; channel?: number }> = [
+  { start: 0, len: 100, key: 60, velocity: 90 },
+  { start: 100, len: 100, key: 64, velocity: 96 },
+]): DesktopState {
   return {
     project_path: "/test/project.float",
     revision,
     history,
-    tracks: [{ track_id: "track-1", effects: effectIds.map((id) => ({ id })), clips: [{ clip_id: "midi-1", content: { type: "midi" } }] }],
+    tracks: [{ track_id: "track-1", effects: effectIds.map((id) => ({ id })), clips: [{ clip_id: "midi-1", content: { type: "midi", value: { notes } } }] }],
   } as unknown as DesktopState;
 }
 
@@ -57,6 +60,43 @@ describe("Partner edit magic", () => {
     const first = entry();
     const second = entry({ history_entry_id: 3, base_snapshot_id: "2", resulting_snapshot_id: "3" });
     expect(partnerMagicSignal(project([first, second], 3), baseline)?.runId).toBe("run-1:3");
+  });
+
+  it("confirms coalesced note additions against the final projected MIDI state", () => {
+    const original = { start: 0, len: 100, key: 60, velocity: 90 };
+    const added = { start: 100, len: 100, key: 64, velocity: 96 };
+    const edited = { ...added, key: 67 };
+    const first = entry({
+      history_entry_id: 2, base_snapshot_id: "1", resulting_snapshot_id: "2",
+      diff: { ...entry().diff, changes: [{
+        target: { type: "clip", id: "midi-1" }, operation: "set",
+        before: { type: "notes", value: [original] }, after: { type: "notes", value: [original, added] }, quantize_error_samples: null,
+      }] },
+    });
+    const later = (id: number, before: unknown[], after: unknown[]) => entry({
+      history_entry_id: id, base_snapshot_id: String(id - 1), resulting_snapshot_id: String(id),
+      diff: { ...entry().diff, changes: [{
+        target: { type: "clip", id: "midi-1" }, operation: "set",
+        before: { type: "notes", value: before }, after: { type: "notes", value: after }, quantize_error_samples: null,
+      }] },
+    });
+    const addThenEdit = later(3, [original, added], [original, edited]);
+    const addThenDelete = later(3, [original, added], [original]);
+    const editAndAdd = later(3, [original, added], [original, edited, { start: 300, len: 100, key: 69, velocity: 88 }]);
+    const addAgain = later(3, [original, added], [original, added, { start: 300, len: 100, key: 69, velocity: 88 }]);
+    const burstSignal = (second: HistoryEntry, finalNotes: typeof original[]) =>
+      partnerMagicSignal(project([first, second], 3, [], finalNotes), baseline);
+
+    expect(burstSignal(addThenEdit, [original, edited])?.midiNoteIds).toEqual({});
+    expect(selectMagicChimeNotes(burstSignal(addThenEdit, [original, edited])!, false)).toEqual([]);
+    expect(burstSignal(addThenDelete, [original])?.midiNoteIds).toEqual({});
+    expect(selectMagicChimeNotes(burstSignal(addThenDelete, [original])!, false)).toEqual([]);
+    expect(burstSignal(editAndAdd, [original, edited, { start: 300, len: 100, key: 69, velocity: 88 }])?.midiNoteIds).toEqual({});
+    expect(selectMagicChimeNotes(burstSignal(editAndAdd, [original, edited, { start: 300, len: 100, key: 69, velocity: 88 }])!, false)).toEqual([]);
+
+    const stillPresent = burstSignal(addAgain, [original, added, { start: 300, len: 100, key: 69, velocity: 88 }]);
+    expect(stillPresent?.midiNoteIds).toEqual({ "midi-1": ["100-100-64-96-0:0", "300-100-69-88-0:0"] });
+    expect(selectMagicChimeNotes(stillPresent!, false)).toEqual(["100-100-64-96-0:0", "300-100-69-88-0:0"]);
   });
 
   it("accepts a contiguous fresh AI burst when the projected history view omitted its prefix", () => {

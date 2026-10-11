@@ -498,9 +498,10 @@ export function calculateContextWidth(
   clientX: number,
   browserWidth: number,
   windowWidth: number,
-  minCenterWidth: number = 520
+  minCenterWidth: number = 520,
+  separatorWidth: number = 8,
 ): number {
-  const maxAllowed = windowWidth - minCenterWidth - browserWidth;
+  const maxAllowed = windowWidth - minCenterWidth - browserWidth - separatorWidth;
   const desiredWidth = windowWidth - clientX;
   return Math.max(200, Math.min(600, maxAllowed, desiredWidth));
 }
@@ -1757,8 +1758,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         localStorage.setItem("float-browser-width", String(newWidth));
       } else if (rightResizingRef.current) {
         const newWidth = calculateContextWidth(e.clientX, (bOpen && !narrow) ? bWidth : 0, window.innerWidth);
-        setContextWidth(newWidth);
-        localStorage.setItem("float-context-width", String(newWidth));
+        if (newWidth !== constrainContextWidth(cWidth, window.innerWidth)) {
+          setContextWidth(newWidth);
+          localStorage.setItem("float-context-width", String(newWidth));
+        }
       } else if (bottomResizingRef.current) {
         const newHeight = window.innerHeight - e.clientY;
         const editorPane = document.querySelector(".editor-pane");
@@ -1820,6 +1823,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       return;
     }
     e.preventDefault();
+    if (nextWidth === currentWidth) return;
     setContextWidth(nextWidth);
     localStorage.setItem("float-context-width", String(nextWidth));
   }, [contextWidth, browserOpen, browserWidth, isNarrow]);
@@ -3934,6 +3938,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
 
   const contextDockVisible = contextOpen && !(browserOpen && isNarrow);
   const displayedContextWidth = constrainContextWidth(contextWidth, windowWidth);
+  const displayedContextMaxWidth = constrainContextWidth(600, windowWidth);
   const columns = contextDockVisible ? `minmax(0, 1fr) 8px ${displayedContextWidth}px` : "minmax(0, 1fr)";
   const showLeftResizer = false;
   const showRightResizer = contextDockVisible;
@@ -4782,7 +4787,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         role="separator"
         aria-orientation="vertical"
         aria-valuemin={200}
-        aria-valuemax={600}
+        aria-valuemax={displayedContextMaxWidth}
         aria-valuenow={displayedContextWidth}
         className="resizer-right"
         style={{ display: showRightResizer ? "block" : "none" }}

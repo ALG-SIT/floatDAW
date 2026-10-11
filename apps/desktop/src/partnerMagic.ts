@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { DesktopState, HistoryEntry } from "./types";
+import type { DesktopState, HistoryEntry, MidiNote } from "./types";
 
 /** A signal emitted only after an AI-authored project revision is projected. */
 export interface MagicCommitSignal {
@@ -161,6 +161,30 @@ export function partnerMagicSignal(
   const uniqueClipIds = [...new Set(clipIds)];
   const uniqueTrackIds = [...new Set(trackIds)];
   const uniqueMidiClipIds = [...new Set(midiClipIds)];
+  const finalNotesByClip = new Map<string, MidiNote[]>();
+  for (const track of project.tracks) for (const clip of track.clips) {
+    if (clip.content.type === "midi") finalNotesByClip.set(clip.clip_id, clip.content.value.notes);
+  }
+  for (const [clipId, candidates] of Object.entries(midiNoteIds)) {
+    const finalNotes = finalNotesByClip.get(clipId);
+    if (!finalNotes) {
+      delete midiNoteIds[clipId];
+      continue;
+    }
+    const finalIds = new Set<string>();
+    const ordinals = new Map<string, number>();
+    for (const note of finalNotes) {
+      const identity = noteIdentity(note);
+      if (!identity) continue;
+      const ordinal = ordinals.get(identity) ?? 0;
+      ordinals.set(identity, ordinal + 1);
+      finalIds.add(`${identity}:${ordinal}`);
+    }
+    // A later coalesced commit may edit or remove an earlier addition. Only
+    // confirm candidate identities that still exist in the final projection.
+    midiNoteIds[clipId] = [...new Set(candidates.filter((candidate) => finalIds.has(candidate)))];
+    if (midiNoteIds[clipId].length === 0) delete midiNoteIds[clipId];
+  }
   if (uniqueClipIds.length === 0 && uniqueTrackIds.length === 0) return null;
   return {
     runId: `${latestAi.undo_group?.id ?? "ai"}:${latestAi.history_entry_id}`,

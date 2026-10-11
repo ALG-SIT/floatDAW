@@ -516,8 +516,8 @@ describe("Side Panel Resizing calculations", () => {
     expect(calculateContextWidth(1100, 238, 1200)).toBe(200);
     // Max width limit (window is wide enough: 1500px)
     expect(calculateContextWidth(700, 238, 1500)).toBe(600);
-    // Keep center panel width limit (window 1000px, browser 200px -> max context is 280px)
-    expect(calculateContextWidth(600, 200, 1000)).toBe(280);
+    // Keep editor and separator width (window 1000px, browser 200px -> max context is 272px)
+    expect(calculateContextWidth(600, 200, 1000)).toBe(272);
   });
 
   it("calculates grid columns under narrow width constraints", () => {
