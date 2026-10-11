@@ -61,12 +61,10 @@ fn description<T: JsonSchema>(method: &str, description: &str) -> AgentToolDescr
 }
 
 fn decode<T: serde::de::DeserializeOwned>(params: Value) -> ToolResult<T> {
-    serde_json::from_value(params).map_err(|_| {
-        ToolError::new(
-            ToolErrorCode::Validation,
-            "Invalid runtime operation arguments; consult get_agent_tools.",
-        )
-    })
+    float_tools::decode_operation_arguments(
+        params,
+        "Invalid runtime operation arguments; consult get_agent_tools.",
+    )
 }
 
 fn encode<T: Serialize>(value: T) -> ToolResult<Value> {

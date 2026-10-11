@@ -395,6 +395,12 @@ pub struct ToolApi {
     preference_embeddings: Arc<Mutex<HashMap<(float_core::CreativeIntentId, i64), Vec<f32>>>>,
     estimated_vectors: Arc<Mutex<HashMap<String, Vec<f32>>>>,
     action_source: ActionSource,
+    /// Undo group joined by every commit made through this API (one agent run).
+    undo_group: Option<float_core::UndoGroup>,
+    /// Session that owns the Drafts this API creates. An agent run keeps the
+    /// owner of the API it was forked from, so the user can review, refine,
+    /// and adopt the run's Drafts, while audit records name the run itself.
+    draft_owner: String,
 }
 
 impl ToolApi {
@@ -416,6 +422,51 @@ impl ToolApi {
     pub(crate) fn agent_apply_context(&self) -> float_core::ApplyContext {
         float_core::ApplyContext::execute(self.actor(), now_timestamp(), self.policy.clone())
             .with_source(self.action_source)
+            .with_undo_group(self.undo_group.clone())
+    }
+
+    /// Creates the API used by one agent run.
+    ///
+    /// It shares the service, DraftStore, persistence, and model runtimes with
+    /// `self`, but audits as `session_id` and places every commit in
+    /// `undo_group`, so the run's edits undo as one unit and can be told apart
+    /// from GUI and other agents' edits.
+    pub fn for_agent_run(
+        &self,
+        session_id: impl Into<String>,
+        undo_group: Option<float_core::UndoGroup>,
+    ) -> Self {
+        Self {
+            service: Arc::clone(&self.service),
+            session_id: session_id.into(),
+            policy: self.policy.clone(),
+            drafts: self.drafts.clone(),
+            persistence: self.persistence.clone(),
+            production_init_error: self.production_init_error.clone(),
+            semantic: self.semantic.clone(),
+            param_model: self.param_model.clone(),
+            refine_model: self.refine_model.clone(),
+            preference_embeddings: Arc::clone(&self.preference_embeddings),
+            estimated_vectors: Arc::clone(&self.estimated_vectors),
+            action_source: self.action_source,
+            undo_group,
+            draft_owner: self.draft_owner.clone(),
+        }
+    }
+
+    /// Returns the committed project and its revision.
+    pub fn current_project(&self) -> ToolResult<(Project, u64)> {
+        let snapshot = self.snapshot()?;
+        Ok((snapshot.project().clone(), snapshot.revision().get()))
+    }
+
+    /// Returns the project that `batch` would produce on the current revision,
+    /// without committing or storing a Draft. Validation is the same as for a
+    /// proposal.
+    pub fn preview_project(&self, batch: Batch) -> ToolResult<(Project, u64)> {
+        let snapshot = self.snapshot()?;
+        let project = self.draft_project_from_snapshot(&snapshot, batch, self.policy.clone())?;
+        Ok((project, snapshot.revision().get()))
     }
 
     /// Maps the engine's narrow runtime health snapshot into the stable Tool/UI view.
@@ -459,9 +510,10 @@ impl ToolApi {
                 .configure_persistence(target.project_dir.clone())
                 .err()
         });
+        let session_id = session_id.into();
         Self {
             service,
-            session_id: session_id.into(),
+            session_id: session_id.clone(),
             policy: CommandPolicy::for_level(permission_level, DEFAULT_MAX_BATCH_SIZE),
             drafts,
             persistence,
@@ -472,6 +524,8 @@ impl ToolApi {
             preference_embeddings: Arc::new(Mutex::new(HashMap::new())),
             estimated_vectors: Arc::new(Mutex::new(HashMap::new())),
             action_source: ActionSource::Mcp,
+            undo_group: None,
+            draft_owner: session_id.clone(),
         }
     }
 
@@ -539,10 +593,15 @@ impl ToolApi {
                 batch,
                 ProjectRevision::new(expected_revision),
                 float_core::ApplyContext::execute(self.actor(), timestamp, self.policy.clone())
-                    .with_source(self.action_source),
+                    .with_source(self.action_source)
+                    .with_undo_group(self.undo_group.clone()),
             )
             .map_err(map_service_thread_error)?;
-        self.persist_after_commit()?;
+        self.persist_after_commit_with_commit(
+            result.history_entry().get(),
+            result.base_revision().get(),
+            result.revision().get(),
+        )?;
         let _ = self.drafts.mark_outdated(result.revision());
         Ok(CommitView::from(result))
     }
@@ -949,18 +1008,83 @@ impl ToolApi {
         target: AnalysisTarget,
         kind: AnalysisKind,
     ) -> ToolResult<AnalyzeAudioResult> {
+        self.analyze_audio_in_range(target, kind, None)
+    }
+
+    /// Like `analyze_audio`, but a track or clip target may be limited to `range`.
+    /// The range must be ordered and inside the project; a `Range` target already
+    /// carries its own range, so combining the two is rejected.
+    pub fn analyze_audio_in_range(
+        &self,
+        target: AnalysisTarget,
+        kind: AnalysisKind,
+        requested: Option<SampleRange>,
+    ) -> ToolResult<AnalyzeAudioResult> {
         let snapshot = self.snapshot()?;
-        let range = resolve_analysis_range(snapshot.project(), target)?;
-        let (render, isolated_track) = match target {
+        let range = match requested {
+            None => resolve_analysis_range(snapshot.project(), target)?,
+            Some(range) => {
+                if matches!(target, AnalysisTarget::Range { .. }) {
+                    return Err(range_error(
+                        "A range target already carries its range; omit `range`.",
+                    ));
+                }
+                // Resolve the target first so an unknown track or clip is reported as such.
+                resolve_analysis_range(snapshot.project(), target)?;
+                let project_end = project_end_sample(snapshot.project());
+                if range.start_sample >= range.end_sample {
+                    return Err(range_error(
+                        "`range` must end after it starts (start_sample < end_sample).",
+                    ));
+                }
+                if range.start_sample >= project_end || range.end_sample > project_end {
+                    return Err(range_error(format!(
+                        "`range` must lie inside the project, which ends at sample {project_end}."
+                    )));
+                }
+                validate_range(range).map_err(|e| range_error(e.message().to_owned()))?;
+                range
+            }
+        };
+        let (render, isolated_track, render_scope) = match target {
             AnalysisTarget::Track { track_id } => {
-                let batch = track_isolation_batch(snapshot.project(), track_id)?;
-                let project =
-                    self.draft_project_from_snapshot(&snapshot, batch, self.policy.clone())?;
-                let render = self
-                    .service
-                    .render_project(project, range.start_sample, range.end_sample)
-                    .map_err(map_service_thread_error)?;
-                (render, Some(track_id))
+                let track = snapshot
+                    .project()
+                    .track(track_id)
+                    .ok_or_else(|| not_found("track", json!(track_id)))?;
+                if matches!(
+                    track.kind(),
+                    float_core::TrackKind::Bus | float_core::TrackKind::Master
+                ) {
+                    let is_master = track.kind() == float_core::TrackKind::Master;
+                    let render = self
+                        .service
+                        .render_project_target(
+                            snapshot.project().clone(),
+                            range.start_sample,
+                            range.end_sample,
+                            (!is_master).then_some(track_id),
+                        )
+                        .map_err(map_service_thread_error)?;
+                    (
+                        render,
+                        (!is_master).then_some(track_id),
+                        if is_master {
+                            AnalysisRenderScope::ProjectMix
+                        } else {
+                            AnalysisRenderScope::IsolatedTrack
+                        },
+                    )
+                } else {
+                    let batch = track_isolation_batch(snapshot.project(), track_id)?;
+                    let project =
+                        self.draft_project_from_snapshot(&snapshot, batch, self.policy.clone())?;
+                    let render = self
+                        .service
+                        .render_project(project, range.start_sample, range.end_sample)
+                        .map_err(map_service_thread_error)?;
+                    (render, Some(track_id), AnalysisRenderScope::IsolatedTrack)
+                }
             }
             AnalysisTarget::Clip { clip_id } => {
                 let (track_id, _) = snapshot
@@ -980,7 +1104,7 @@ impl ToolApi {
                     .service
                     .render_project(project, range.start_sample, range.end_sample)
                     .map_err(map_service_thread_error)?;
-                (render, Some(track_id))
+                (render, Some(track_id), AnalysisRenderScope::IsolatedClip)
             }
             AnalysisTarget::Range { .. } => (
                 self.service
@@ -991,6 +1115,7 @@ impl ToolApi {
                     )
                     .map_err(map_service_thread_error)?,
                 None,
+                AnalysisRenderScope::ProjectMix,
             ),
         };
         let fidelity = preview_fidelity_with_health(&render.warnings, snapshot.plugin_health());
@@ -1001,7 +1126,7 @@ impl ToolApi {
                 revision: snapshot.revision().get(),
                 range,
                 isolated_track,
-                render_scope: analysis_render_scope(target),
+                render_scope,
                 fidelity,
                 analysis: AnalysisSummary {
                     kind,
@@ -1020,7 +1145,7 @@ impl ToolApi {
             revision: snapshot.revision().get(),
             range,
             isolated_track,
-            render_scope: analysis_render_scope(target),
+            render_scope,
             fidelity,
             analysis: float_dsp::analyze_interleaved(&render.samples, 2, render.sample_rate, kind),
         })
@@ -1134,6 +1259,76 @@ impl ToolApi {
         ))
     }
 
+    /// Renders only a stored draft's proposed output from one revision-fenced snapshot.
+    /// Track targets isolate Audio/MIDI tracks, render Bus returns directly, and use
+    /// the full mix for Master tracks. This does not write analysis into the draft.
+    pub fn render_draft_preview(
+        &self,
+        draft_id: Uuid,
+        range: SampleRange,
+        target: Option<AnalysisTarget>,
+        expected_revision: u64,
+    ) -> ToolResult<PreviewResult> {
+        validate_range(range)?;
+        if target.is_some_and(|target| !matches!(target, AnalysisTarget::Track { .. })) {
+            return Err(ToolError::new(
+                ToolErrorCode::Validation,
+                "A draft preview target must identify a track.",
+            ));
+        }
+        let snapshot = self.snapshot()?;
+        let current_revision = snapshot.revision().get();
+        if current_revision != expected_revision {
+            return Err(production_stale(expected_revision, current_revision));
+        }
+        let draft = self.drafts.get(draft_id)?;
+        if draft.base_revision.get() != expected_revision {
+            return Err(production_stale(
+                draft.base_revision.get(),
+                expected_revision,
+            ));
+        }
+
+        let mut batch = draft.batch;
+        let initial_project =
+            self.draft_project_from_snapshot(&snapshot, batch.clone(), self.policy.clone())?;
+        let render_target = if let Some(AnalysisTarget::Track { track_id }) = target {
+            let track = initial_project
+                .track(track_id)
+                .ok_or_else(|| not_found("track", json!(track_id)))?;
+            match track.kind() {
+                TrackKind::Audio | TrackKind::Midi => {
+                    batch
+                        .commands
+                        .extend(track_isolation_batch(&initial_project, track_id)?.commands);
+                    None
+                }
+                TrackKind::Bus => Some(track_id),
+                TrackKind::Master => None,
+            }
+        } else {
+            None
+        };
+        let proposed_project =
+            self.draft_project_from_snapshot(&snapshot, batch, self.policy.clone())?;
+        let render = self
+            .service
+            .render_project_target(
+                proposed_project,
+                range.start_sample,
+                range.end_sample,
+                render_target,
+            )
+            .map_err(map_service_thread_error)?;
+        let fidelity = preview_fidelity(&render.warnings);
+        Ok(preview_result(
+            range,
+            render,
+            fidelity,
+            Some(current_revision),
+        ))
+    }
+
     /// Compares the current state with a stored draft. The draft is rendered from
     /// its dry-run Project snapshot and is never committed or published to RT.
     pub fn compare_preview(
@@ -1141,22 +1336,127 @@ impl ToolApi {
         draft_id: Uuid,
         range: SampleRange,
     ) -> ToolResult<ComparePreviewResult> {
+        self.compare_preview_inner(draft_id, range, None, None)
+    }
+
+    /// Compares a stored draft only when it and the current project match the observed revision.
+    pub fn compare_preview_at_revision(
+        &self,
+        draft_id: Uuid,
+        range: SampleRange,
+        expected_revision: u64,
+    ) -> ToolResult<ComparePreviewResult> {
+        self.compare_preview_inner(draft_id, range, Some(expected_revision), None)
+    }
+
+    /// Compares a draft while rendering a specific track output, including Bus returns.
+    /// The same target and captured project revision are used for both renders.
+    pub fn compare_preview_with_target(
+        &self,
+        draft_id: Uuid,
+        range: SampleRange,
+        target: AnalysisTarget,
+        expected_revision: Option<u64>,
+    ) -> ToolResult<ComparePreviewResult> {
+        if !matches!(target, AnalysisTarget::Track { .. }) {
+            return Err(ToolError::new(
+                ToolErrorCode::Validation,
+                "A compare target must identify a track.",
+            ));
+        }
+        self.compare_preview_inner(draft_id, range, expected_revision, Some(target))
+    }
+
+    fn compare_preview_inner(
+        &self,
+        draft_id: Uuid,
+        range: SampleRange,
+        expected_revision: Option<u64>,
+        target: Option<AnalysisTarget>,
+    ) -> ToolResult<ComparePreviewResult> {
         validate_range(range)?;
         let draft = self.drafts.get(draft_id)?;
         let snapshot = self.snapshot()?;
-        let base = self
-            .service
-            .render_project(
-                snapshot.project().clone(),
-                range.start_sample,
-                range.end_sample,
-            )
-            .map_err(map_service_thread_error)?;
+        let current = snapshot.revision().get();
+        if let Some(expected) = expected_revision {
+            if current != expected {
+                return Err(production_stale(expected, current));
+            }
+            if draft.base_revision.get() != expected {
+                return Err(production_stale(draft.base_revision.get(), expected));
+            }
+        }
+        let mut proposed_batch = draft.batch;
+        let initial_proposed_project = self.draft_project_from_snapshot(
+            &snapshot,
+            proposed_batch.clone(),
+            self.policy.clone(),
+        )?;
+        let (base, proposed_target) = if let Some(AnalysisTarget::Track { track_id }) = target {
+            let proposed_track = initial_proposed_project
+                .track(track_id)
+                .ok_or_else(|| not_found("track", json!(track_id)))?;
+            let target_kind = proposed_track.kind();
+            let base_track = snapshot.project().track(track_id);
+            let baseline_matches = base_track.is_some_and(|track| track.kind() == target_kind);
+            let proposed_target =
+                (target_kind == float_core::TrackKind::Bus).then_some(proposed_track.id());
+            let base_target = (target_kind == float_core::TrackKind::Bus && baseline_matches)
+                .then_some(proposed_track.id());
+            let base = if baseline_matches {
+                let base_project = if matches!(
+                    target_kind,
+                    float_core::TrackKind::Audio | float_core::TrackKind::Midi
+                ) {
+                    self.draft_project_from_snapshot(
+                        &snapshot,
+                        track_isolation_batch(snapshot.project(), track_id)?,
+                        self.policy.clone(),
+                    )?
+                } else {
+                    snapshot.project().clone()
+                };
+                self.service
+                    .render_project_target(
+                        base_project,
+                        range.start_sample,
+                        range.end_sample,
+                        base_target,
+                    )
+                    .map_err(map_service_thread_error)?
+            } else {
+                empty_analysis_render(snapshot.project(), range)
+            };
+            if matches!(
+                target_kind,
+                float_core::TrackKind::Audio | float_core::TrackKind::Midi
+            ) {
+                proposed_batch
+                    .commands
+                    .extend(track_isolation_batch(&initial_proposed_project, track_id)?.commands);
+            }
+            (base, proposed_target)
+        } else {
+            let base = self
+                .service
+                .render_project(
+                    snapshot.project().clone(),
+                    range.start_sample,
+                    range.end_sample,
+                )
+                .map_err(map_service_thread_error)?;
+            (base, None)
+        };
         let proposed_project =
-            self.draft_project_from_snapshot(&snapshot, draft.batch, self.policy.clone())?;
+            self.draft_project_from_snapshot(&snapshot, proposed_batch, self.policy.clone())?;
         let proposed = self
             .service
-            .render_project(proposed_project, range.start_sample, range.end_sample)
+            .render_project_target(
+                proposed_project,
+                range.start_sample,
+                range.end_sample,
+                proposed_target,
+            )
             .map_err(map_service_thread_error)?;
         let base_fidelity = preview_fidelity_with_health(&base.warnings, snapshot.plugin_health());
         let proposed_fidelity = preview_fidelity(&proposed.warnings);
@@ -1171,7 +1471,8 @@ impl ToolApi {
         let base_analysis = base.analysis.clone();
         let proposed_analysis = proposed.analysis.clone();
 
-        if let Ok(mut store) = self.drafts.lock()
+        if target.is_none()
+            && let Ok(mut store) = self.drafts.lock()
             && let Some(d) = store.get_mut(&draft_id)
         {
             d.analysis_before = Some(base_analysis);
@@ -1921,18 +2222,37 @@ impl ToolApi {
         batch: Batch,
         intent_ref: Option<float_core::CreativeIntentId>,
     ) -> ToolResult<ProposalResult> {
-        let draft = self
-            .service
-            .propose_batch(
+        self.propose_commands_inner(batch, intent_ref, None)
+    }
+
+    /// Proposes a batch only if the compiled draft is rooted at the observed revision.
+    pub fn propose_commands_at_revision(
+        &self,
+        batch: Batch,
+        intent_ref: Option<float_core::CreativeIntentId>,
+        expected_revision: u64,
+    ) -> ToolResult<ProposalResult> {
+        self.propose_commands_inner(batch, intent_ref, Some(expected_revision))
+    }
+
+    fn propose_commands_inner(
+        &self,
+        batch: Batch,
+        intent_ref: Option<float_core::CreativeIntentId>,
+        expected_revision: Option<u64>,
+    ) -> ToolResult<ProposalResult> {
+        let context =
+            float_core::ApplyContext::propose(self.actor(), now_timestamp(), self.policy.clone())
+                .with_source(self.action_source);
+        let draft = match expected_revision {
+            Some(expected_revision) => self.service.propose_batch_at_revision(
                 batch.clone(),
-                float_core::ApplyContext::propose(
-                    self.actor(),
-                    now_timestamp(),
-                    self.policy.clone(),
-                )
-                .with_source(self.action_source),
-            )
-            .map_err(map_service_thread_error)?;
+                ProjectRevision::new(expected_revision),
+                context,
+            ),
+            None => self.service.propose_batch(batch.clone(), context),
+        }
+        .map_err(map_service_thread_error)?;
         let destructive = batch_is_destructive(&batch)
             || draft.structured_diff().impact().destructive_effects() > 0;
         let draft_id = Uuid::new_v4();
@@ -1941,7 +2261,7 @@ impl ToolApi {
         self.drafts.insert(
             draft_id,
             StoredDraft {
-                session_id: self.session_id.clone(),
+                session_id: self.draft_owner.clone(),
                 batch,
                 base_revision: draft.base_revision(),
                 destructive,
@@ -1980,7 +2300,7 @@ impl ToolApi {
         preview_range: Option<SampleRange>,
     ) -> ToolResult<FxProposalResult> {
         let parent_draft = self.drafts.get(parent_draft_id)?;
-        if parent_draft.session_id != self.session_id {
+        if parent_draft.session_id != self.draft_owner {
             return Err(not_found("draft", json!(parent_draft_id)));
         }
 
@@ -2392,7 +2712,7 @@ impl ToolApi {
         self.drafts.insert(
             draft_id,
             StoredDraft {
-                session_id: self.session_id.clone(),
+                session_id: self.draft_owner.clone(),
                 batch: batch_delta.clone(),
                 base_revision: draft.base_revision(),
                 destructive,
@@ -2445,7 +2765,7 @@ impl ToolApi {
             ));
         }
         let parent = self.drafts.get(parent_draft_id)?;
-        if parent.session_id != self.session_id && self.session_id != "desktop-ui" {
+        if parent.session_id != self.draft_owner && self.draft_owner != "desktop-ui" {
             return Err(not_found("draft", json!(parent_draft_id)));
         }
         let commands = parent
@@ -2477,11 +2797,16 @@ impl ToolApi {
                     now_timestamp(),
                     self.policy.clone(),
                 )
-                .with_source(self.action_source),
+                .with_source(self.action_source)
+                .with_undo_group(self.undo_group.clone()),
             )
             .map_err(map_service_thread_error)?;
         let revision = result.revision();
-        self.persist_after_commit()?;
+        self.persist_after_commit_with_commit(
+            result.history_entry().get(),
+            result.base_revision().get(),
+            revision.get(),
+        )?;
         let _ = self.drafts.mark_outdated(revision);
         Ok(CommitView::from(result))
     }
@@ -2543,7 +2868,7 @@ impl ToolApi {
             .with_hint("Use a principal granted project execution permission."));
         }
         let draft = self.drafts.get(draft_id)?;
-        if draft.session_id != self.session_id {
+        if draft.session_id != self.draft_owner {
             return Err(not_found("draft", json!(draft_id)));
         }
         if draft.destructive {
@@ -2597,7 +2922,8 @@ impl ToolApi {
                 CommandPolicy::for_level(PermissionLevel::ExecuteSafe, DEFAULT_MAX_BATCH_SIZE),
             )
             .with_source(draft.action_source)
-            .with_lineage_summary(Some(lineage)),
+            .with_lineage_summary(Some(lineage))
+            .with_undo_group(self.undo_group.clone()),
         );
         let result = match result {
             Ok(result) => result,
@@ -2626,7 +2952,11 @@ impl ToolApi {
         let revision = result.revision();
         self.drafts.lock()?.remove(&draft_id);
         self.drafts.notify();
-        self.persist_after_commit()?;
+        self.persist_after_commit_with_commit(
+            result.history_entry().get(),
+            result.base_revision().get(),
+            revision.get(),
+        )?;
         let _ = self.drafts.mark_outdated(revision);
         Ok(CommitView::from(result))
     }
@@ -2698,6 +3028,7 @@ impl ToolApi {
                 CommandPolicy::for_level(policy_level, DEFAULT_MAX_BATCH_SIZE),
             )
             .with_source(draft.action_source)
+            .with_undo_group(self.undo_group.clone())
             .with_confirmation(confirmed)
             .with_lineage_summary(Some(lineage)),
         );
@@ -2728,7 +3059,11 @@ impl ToolApi {
         let revision = result.revision();
         self.drafts.lock()?.remove(&draft_id);
         self.drafts.notify();
-        self.persist_after_commit()?;
+        self.persist_after_commit_with_commit(
+            result.history_entry().get(),
+            result.base_revision().get(),
+            revision.get(),
+        )?;
         let _ = self.drafts.mark_outdated(revision);
         Ok(CommitView::from(result))
     }
@@ -2802,7 +3137,7 @@ impl ToolApi {
     /// exact parent commands before normal refine routing validation runs.
     pub fn draft_source_batch(&self, draft_id: Uuid) -> ToolResult<Batch> {
         let draft = self.drafts.get(draft_id)?;
-        if draft.session_id != self.session_id && self.session_id != "desktop-ui" {
+        if draft.session_id != self.draft_owner && self.draft_owner != "desktop-ui" {
             return Err(not_found("draft", json!(draft_id)));
         }
         Ok(draft.batch)
@@ -2816,7 +3151,7 @@ impl ToolApi {
         strength: f32,
     ) -> ToolResult<ProposalResult> {
         let parent = self.drafts.get(draft_id)?;
-        if parent.session_id != self.session_id && self.session_id != "desktop-ui" {
+        if parent.session_id != self.draft_owner && self.draft_owner != "desktop-ui" {
             return Err(not_found("draft", json!(draft_id)));
         }
         let current_revision = self.snapshot()?.revision();
@@ -2908,7 +3243,7 @@ impl ToolApi {
                 .cloned()
                 .ok_or_else(|| not_found("draft", json!(draft_id)))?
         };
-        if parent.session_id != self.session_id && self.session_id != "desktop-ui" {
+        if parent.session_id != self.draft_owner && self.draft_owner != "desktop-ui" {
             return Err(not_found("draft", json!(draft_id)));
         }
         let proposal = self.propose_commands(parent.batch.clone(), parent.intent_ref)?;
@@ -2929,7 +3264,7 @@ impl ToolApi {
         let draft = drafts
             .get_mut(&draft_id)
             .ok_or_else(|| not_found("draft", json!(draft_id)))?;
-        if draft.session_id != self.session_id && self.session_id != "desktop-ui" {
+        if draft.session_id != self.draft_owner && self.draft_owner != "desktop-ui" {
             return Err(not_found("draft", json!(draft_id)));
         }
         if draft.status != DraftStatus::Pending {
@@ -2954,7 +3289,7 @@ impl ToolApi {
         let draft = drafts
             .get_mut(&draft_id)
             .ok_or_else(|| not_found("draft", json!(draft_id)))?;
-        if draft.session_id != self.session_id {
+        if draft.session_id != self.draft_owner {
             return Err(not_found("draft", json!(draft_id)));
         }
         draft.status = DraftStatus::Rejected;
@@ -3164,6 +3499,26 @@ impl ToolApi {
     }
 
     fn persist_after_commit(&self) -> ToolResult<()> {
+        self.persist_after_commit_with_commit_details(None)
+    }
+
+    fn persist_after_commit_with_commit(
+        &self,
+        history_entry_id: u64,
+        before_revision: u64,
+        after_revision: u64,
+    ) -> ToolResult<()> {
+        self.persist_after_commit_with_commit_details(Some((
+            history_entry_id,
+            before_revision,
+            after_revision,
+        )))
+    }
+
+    fn persist_after_commit_with_commit_details(
+        &self,
+        commit: Option<(u64, u64, u64)>,
+    ) -> ToolResult<()> {
         let Some(persistence) = &self.persistence else {
             return Ok(());
         };
@@ -3174,13 +3529,19 @@ impl ToolApi {
             )
             .map(|_| ())
             .map_err(|error| {
-                ToolError::new(
+                let mut tool_error = ToolError::new(
                     ToolErrorCode::PersistenceFailed,
                     "The command committed, but the project save failed.",
                 )
                 .with_detail("commit_applied", json!(true))
-                .with_detail("reason", json!(error.to_string()))
-                .with_hint("Retry after resolving project storage access.")
+                .with_detail("reason", json!(error.to_string()));
+                if let Some((entry_id, before, after)) = commit {
+                    tool_error = tool_error
+                        .with_detail("history_entry_id", json!(entry_id))
+                        .with_detail("before_revision", json!(before))
+                        .with_detail("after_revision", json!(after));
+                }
+                tool_error.with_hint("Retry save_project after resolving project storage access; do not repeat the edit.")
             })
     }
 }
@@ -3360,6 +3721,9 @@ pub struct HistoryEntryView {
     pub action_id: ActionId,
     /// Concrete label shown by Undo.
     pub undo_label: String,
+    /// Agent run whose edits undo together with this entry, when any.
+    #[serde(default)]
+    pub undo_group: Option<float_core::UndoGroup>,
     /// Revision snapshot validated before the transaction.
     pub base_snapshot_id: String,
     /// Revision snapshot produced by the transaction.
@@ -4131,6 +4495,7 @@ fn history_views(history: &[HistoryEntry], n: usize) -> Vec<HistoryEntryView> {
                 source: entry.source(),
                 action_id: entry.action_id().clone(),
                 undo_label: entry.undo_label().to_owned(),
+                undo_group: entry.undo_group().cloned(),
                 base_snapshot_id: entry.base_revision().get().to_string(),
                 resulting_snapshot_id: entry.resulting_revision().get().to_string(),
             }
@@ -4208,6 +4573,10 @@ fn plugin_health_for_effects(
 /// At 48 kHz this is 250 seconds and bounds the PCM allocation to 96 MB.
 pub const MAX_TOOL_RENDER_FRAMES: u64 = 12_000_000;
 
+fn range_error(message: impl Into<String>) -> ToolError {
+    ToolError::new(ToolErrorCode::Validation, message).with_detail("field", json!("range"))
+}
+
 fn validate_range(range: SampleRange) -> ToolResult<()> {
     if range.start_sample >= range.end_sample {
         return Err(ToolError::new(
@@ -4270,6 +4639,15 @@ fn resolve_analysis_range(project: &Project, target: AnalysisTarget) -> ToolResu
                 })
                 .max()
                 .unwrap_or(start);
+            let (start, end) = if start == end
+                && matches!(
+                    track.kind(),
+                    float_core::TrackKind::Bus | float_core::TrackKind::Master
+                ) {
+                (0, project_end_sample(project))
+            } else {
+                (start, end)
+            };
             SampleRange {
                 start_sample: start,
                 end_sample: end,
@@ -4300,6 +4678,15 @@ fn project_length_for_clip(project: &Project, clip: &float_core::Clip) -> u64 {
                 })
                 .unwrap_or(0)
         }
+    }
+}
+
+fn empty_analysis_render(project: &Project, range: SampleRange) -> float_engine::OfflineRender {
+    float_engine::OfflineRender {
+        start_sample: range.start_sample,
+        sample_rate: project.meta().sample_rate(),
+        samples: vec![0.0; (range.end_sample - range.start_sample) as usize * 2],
+        warnings: Vec::new(),
     }
 }
 
@@ -5012,21 +5399,11 @@ fn clip_isolation_batch(
     Ok(Batch::new("Isolated clip audio analysis", commands))
 }
 
-fn analysis_render_scope(target: AnalysisTarget) -> AnalysisRenderScope {
-    match target {
-        AnalysisTarget::Track { .. } => AnalysisRenderScope::IsolatedTrack,
-        AnalysisTarget::Clip { .. } => AnalysisRenderScope::IsolatedClip,
-        AnalysisTarget::Range { .. } => AnalysisRenderScope::ProjectMix,
-    }
-}
-
 fn parse_production_params<T: for<'de> Deserialize<'de>>(params: Value) -> ToolResult<T> {
-    serde_json::from_value(params).map_err(|_| {
-        ToolError::new(
-            ToolErrorCode::Validation,
-            "The production request does not match the operation schema.",
-        )
-    })
+    crate::decode_operation_arguments(
+        params,
+        "The production request does not match the operation schema.",
+    )
 }
 
 fn param_uuid(params: &Value, key: &str) -> ToolResult<Uuid> {
@@ -5609,6 +5986,125 @@ mod tests {
         assert_eq!(result.isolated_track, Some(track));
         assert_eq!(result.revision, 1);
         assert!(result.analysis.frames > 0);
+
+        // A track target can be limited to a sub-range; bad ranges name the field.
+        let whole = api
+            .analyze_audio(
+                AnalysisTarget::Track { track_id: track },
+                AnalysisKind::Full,
+            )
+            .unwrap();
+        let end = whole.range.end_sample;
+        assert!(end >= 2);
+        let part = api
+            .analyze_audio_in_range(
+                AnalysisTarget::Track { track_id: track },
+                AnalysisKind::Full,
+                Some(SampleRange {
+                    start_sample: 0,
+                    end_sample: end / 2,
+                }),
+            )
+            .unwrap();
+        assert_eq!(part.range.end_sample, end / 2);
+        assert_eq!(part.isolated_track, Some(track));
+        let revision = api.get_project_overview().unwrap().revision;
+        let proposal = api
+            .propose_commands_at_revision(
+                Batch::new(
+                    "Adjust MIDI track",
+                    vec![Command::SetTrackParam(SetTrackParam {
+                        track,
+                        value: TrackParam::Volume(Db::new(-3.0).unwrap()),
+                    })],
+                ),
+                None,
+                revision,
+            )
+            .unwrap();
+        let range = SampleRange {
+            start_sample: 0,
+            end_sample: end,
+        };
+        let compared = api
+            .compare_preview_with_target(
+                proposal.draft_id,
+                range,
+                AnalysisTarget::Track { track_id: track },
+                Some(revision),
+            )
+            .unwrap();
+        let rendered = api
+            .render_draft_preview(
+                proposal.draft_id,
+                range,
+                Some(AnalysisTarget::Track { track_id: track }),
+                revision,
+            )
+            .unwrap();
+        assert_eq!(rendered.analysis, compared.proposed.analysis);
+        assert_eq!(rendered.audio, compared.proposed.audio);
+        assert_eq!(rendered.source_revision, compared.proposed.source_revision);
+        for bad in [
+            SampleRange {
+                start_sample: 4,
+                end_sample: 4,
+            },
+            SampleRange {
+                start_sample: 4,
+                end_sample: 2,
+            },
+            SampleRange {
+                start_sample: 0,
+                end_sample: u64::MAX / 2,
+            },
+            SampleRange {
+                start_sample: u64::MAX / 4,
+                end_sample: u64::MAX / 2,
+            },
+        ] {
+            let error = api
+                .analyze_audio_in_range(
+                    AnalysisTarget::Track { track_id: track },
+                    AnalysisKind::Full,
+                    Some(bad),
+                )
+                .unwrap_err();
+            assert_eq!(error.code(), ToolErrorCode::Validation);
+            assert_eq!(error.details()["field"], json!("range"));
+        }
+        let both = api
+            .analyze_audio_in_range(
+                AnalysisTarget::Range {
+                    range: SampleRange {
+                        start_sample: 0,
+                        end_sample: 2,
+                    },
+                },
+                AnalysisKind::Full,
+                Some(SampleRange {
+                    start_sample: 0,
+                    end_sample: 1,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(both.details()["field"], json!("range"));
+        // Through the shared operation, `range` is accepted and unknown fields still are not.
+        let via_agent = api
+            .agent_call(
+                "analyze_audio",
+                json!({"target": {"type": "track", "track_id": track}, "kind": "full",
+                       "range": {"start_sample": 0, "end_sample": end / 2}}),
+            )
+            .unwrap();
+        assert_eq!(via_agent["range"]["end_sample"], json!(end / 2));
+        assert!(
+            api.agent_call(
+                "analyze_audio",
+                json!({"target": {"type": "track", "track_id": track}, "kind": "full", "extra": 1}),
+            )
+            .is_err()
+        );
     }
 
     #[test]

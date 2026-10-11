@@ -354,7 +354,134 @@ fn save_failure_returns_applied_commit_state_instead_of_retrying_the_edit() {
         .unwrap_err();
     assert_eq!(result.code(), ToolErrorCode::PersistenceFailed);
     assert_eq!(result.details().get("commit_applied"), Some(&json!(true)));
+    assert!(result.details()["history_entry_id"].is_u64());
+    assert_eq!(
+        result.details().get("before_revision"),
+        Some(&json!(revision))
+    );
+    assert_eq!(
+        result.details().get("after_revision"),
+        Some(&json!(revision + 1))
+    );
     let after = api.get_project_overview().unwrap();
     assert!(after.revision > revision);
     assert_eq!(after.tracks.len(), 1);
+
+    std::fs::remove_file(&blocked).unwrap();
+    std::fs::create_dir(&blocked).unwrap();
+    api.agent_call("save_project", json!({})).unwrap();
+    let after_save_retry = api.get_project_overview().unwrap();
+    assert_eq!(after_save_retry.revision, after.revision);
+    assert_eq!(after_save_retry.tracks.len(), 1);
+}
+
+#[test]
+fn proposal_and_preview_revision_fences_are_published_and_enforced() {
+    let (service, _, _) = api();
+    let api = ToolApi::new(
+        service,
+        "revision-fence",
+        PermissionLevel::ExecuteSafe,
+        None,
+    );
+    let revision = api.get_project_overview().unwrap().revision;
+    let stale = api
+        .agent_call(
+            "propose_commands",
+            json!({
+                "batch": track(TrackId::from_uuid(Uuid::new_v4())),
+                "expected_revision": revision + 1
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(stale.code(), ToolErrorCode::StaleDraft);
+
+    let preview_track = TrackId::from_uuid(Uuid::new_v4());
+    let proposal = api.propose_commands(track(preview_track), None).unwrap();
+    let rendered = api
+        .agent_call(
+            "render_preview",
+            json!({
+                "draft_id": proposal.draft_id,
+                "range": {"start_sample": 0, "end_sample": 480},
+                "expected_revision": revision,
+                "target": {"type":"track", "track_id": preview_track}
+            }),
+        )
+        .unwrap();
+    assert_eq!(rendered["source_revision"], json!(revision));
+    assert_eq!(rendered["audio_frames"], json!(480));
+    assert!(rendered.get("audio").is_none());
+    let rejected_without_draft = api
+        .agent_call(
+            "render_preview",
+            json!({
+                "range": {"start_sample": 0, "end_sample": 480},
+                "expected_revision": revision
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(rejected_without_draft.code(), ToolErrorCode::Validation);
+    let rejected_stale = api
+        .agent_call(
+            "render_preview",
+            json!({
+                "draft_id": proposal.draft_id,
+                "range": {"start_sample": 0, "end_sample": 480},
+                "expected_revision": revision + 1
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(rejected_stale.code(), ToolErrorCode::StaleDraft);
+    let stale = api
+        .agent_call(
+            "compare_preview",
+            json!({
+                "draft_id": proposal.draft_id,
+                "range": {"start_sample": 0, "end_sample": 480},
+                "expected_revision": revision + 1
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(stale.code(), ToolErrorCode::StaleDraft);
+
+    let schema = api
+        .agent_call(
+            "get_agent_tool_schema",
+            json!({"method":"propose_commands"}),
+        )
+        .unwrap();
+    assert!(schema.to_string().contains("expected_revision"));
+    let schema = api
+        .agent_call("get_agent_tool_schema", json!({"method":"compare_preview"}))
+        .unwrap();
+    assert!(schema.to_string().contains("expected_revision"));
+    let preview_schema = api
+        .agent_call("get_agent_tool_schema", json!({"method":"render_preview"}))
+        .unwrap();
+    let properties = preview_schema["parameters"]["properties"]
+        .as_object()
+        .unwrap();
+    for field in ["draft_id", "target", "expected_revision"] {
+        assert!(
+            properties.contains_key(field),
+            "missing schema property {field}"
+        );
+    }
+    let required = preview_schema["parameters"]["required"].as_array().unwrap();
+    assert_eq!(required, &[json!("range")]);
+    let legacy = api
+        .agent_call(
+            "render_preview",
+            json!({"range":{"start_sample":0,"end_sample":480}}),
+        )
+        .unwrap();
+    assert_eq!(legacy["source_revision"], json!(revision));
+    let invalid = api
+        .agent_call(
+            "render_preview",
+            json!({"range":{"start_sample":0,"end_sample":480},"target":{"type":"track","track_id":Uuid::new_v4()}}),
+        )
+        .unwrap_err();
+    assert_eq!(invalid.code(), ToolErrorCode::Validation);
 }

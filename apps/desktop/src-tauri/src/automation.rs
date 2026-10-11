@@ -246,6 +246,8 @@ pub const METHODS: &[&str] = &[
     "wait_until_ready",
     "get_startup_state",
     "list_project_templates",
+    "list_partner_memory",
+    "review_partner_memory",
     "create_startup_from_template",
     "create_project_from_template",
     "save_project_template",
@@ -413,6 +415,11 @@ fn method_params() -> Value {
     let object = params
         .as_object_mut()
         .expect("method params must be an object");
+    object.insert("list_partner_memory".to_owned(), json!([]));
+    object.insert(
+        "review_partner_memory".to_owned(),
+        json!(["id", "approve", "text?"]),
+    );
     object.insert("get_project_storage".to_owned(), json!([]));
     object.insert("convert_project_to_single_file".to_owned(), json!(["path"]));
     object.insert("ai_secret_source".to_owned(), json!(["provider"]));
@@ -578,6 +585,18 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             param(params, "base_revision")?,
         )?),
         "list_project_templates" => ok(float_tools::list_project_templates(&ctx.config_dir)?),
+        "list_partner_memory" => ok(crate::commands::list_partner_memory_in(&ctx.config_dir)),
+        "review_partner_memory" => {
+            let id: String = param(params, "id")?;
+            let approve: bool = param(params, "approve")?;
+            let text: Option<String> = param_opt(params, "text")?;
+            ok(crate::commands::review_partner_memory_in(
+                &ctx.config_dir,
+                &id,
+                approve,
+                text.as_deref(),
+            )?)
+        }
         "create_startup_from_template" => Err(RpcError::new(
             "startup hub is not active; use create_project_from_template to create a separate project copy",
         )),
@@ -1149,6 +1168,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                 .map(|message| message.content.clone())
                 .unwrap_or_default();
             let provider_endpoint = endpoint.clone().unwrap_or_default();
+            let config_dir = ctx.config_dir.clone();
             let result = ctx.block_on_ai(async move {
                 let (generation, cancellation_token) = registry.register(request_id.clone());
                 let _guard = crate::commands::UnregisterGuard {
@@ -1198,11 +1218,14 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                     scope_track_id,
                     scope_clip_id,
                     None,
-                    jev_secret.map(|secret| crate::partner_agent::JevSkillConfig {
+                    jev_secret.map(|secret| crate::partner::JevSkillConfig {
                         endpoint: settings.ai.jev_endpoint.clone(),
                         model: settings.ai.jev_model.clone(),
                         secret,
                     }),
+                    crate::partner::PartnerEnvironment {
+                        config_dir: Some(config_dir),
+                    },
                 )
                 .await
             })??;

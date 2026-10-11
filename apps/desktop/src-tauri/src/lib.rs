@@ -6,11 +6,14 @@
 //! Tauri single-webview shell for Float DAW Phase 0.
 
 mod agent_adapter;
+mod agent_music_operations;
 mod agent_runtime_operations;
 mod agent_sound_recording;
 mod ai_planning;
 /// AI provider clients and types.
 pub mod ai_provider;
+mod ai_reply_style;
+pub mod ai_tools;
 mod appearance;
 /// Automation RPC server (headless mode, or the GUI shell with `--automation`).
 pub mod automation;
@@ -28,7 +31,7 @@ pub mod jev_router;
 /// Launch argument parsing.
 pub mod launch;
 mod native_plugin_editors;
-mod partner_agent;
+mod partner;
 /// Projectless plug-in catalog and discovery lifecycle.
 pub mod plugin_catalog;
 mod plugin_editors;
@@ -1198,6 +1201,8 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::get_recent_projects,
         commands::remove_recent_project,
         commands::list_project_templates,
+        commands::list_partner_memory,
+        commands::review_partner_memory,
         commands::create_startup_from_template,
         commands::create_project_from_template,
         commands::save_project_template,
@@ -1307,6 +1312,8 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::get_recent_projects,
         commands::remove_recent_project,
         commands::list_project_templates,
+        commands::list_partner_memory,
+        commands::review_partner_memory,
         commands::create_startup_from_template,
         commands::create_project_from_template,
         commands::save_project_template,

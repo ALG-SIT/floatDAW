@@ -7,6 +7,7 @@ import type { Language } from "../i18n";
 import { PluginsSettingsSection } from "./PluginsSettingsSection";
 import { McpIntegrationsSection } from "./McpIntegrationsSection";
 import { CloseButton } from "./CloseButton";
+import PartnerMemorySettings from "./PartnerMemorySettings";
 import { parseThemePreference } from "../theme";
 import type { ThemePreference } from "../theme";
 
@@ -98,6 +99,8 @@ export default function SettingsModal({
   const [modelsLoading, setModelsLoading] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
+  // Only local servers have a user-chosen address; Gemini always uses Google's official endpoint.
+  const usesLocalEndpoint = ai.provider === "ollama" || ai.provider === "lm_studio";
 
   const checkSecret = async (provider: string | null) => {
     if (!provider) {
@@ -184,7 +187,7 @@ export default function SettingsModal({
     try {
       const list = await invoke<{ id: string }[]>("list_ai_models", {
         provider: ai.provider,
-        endpoint: ai.endpoint || null,
+        endpoint: usesLocalEndpoint ? ai.endpoint || null : null,
         timeoutSeconds: ai.timeout_seconds || null,
       });
       const ids = list.map((m) => m.id);
@@ -207,7 +210,7 @@ export default function SettingsModal({
     try {
       await invoke<string>("test_ai_provider", {
         provider: ai.provider,
-        endpoint: ai.endpoint || null,
+        endpoint: usesLocalEndpoint ? ai.endpoint || null : null,
         model: ai.model || null,
         timeoutSeconds: ai.timeout_seconds || null,
       });
@@ -527,7 +530,7 @@ export default function SettingsModal({
                     provider: val,
                     endpoint: remembered
                       ? remembered.endpoint
-                      : (val === "gemini" ? "" : (val === "ollama" ? "http://127.0.0.1:11434" : (val === "lm_studio" ? "http://127.0.0.1:1234" : ""))),
+                      : (val === "ollama" ? "http://127.0.0.1:11434" : (val === "lm_studio" ? "http://127.0.0.1:1234" : null)),
                     model: remembered ? remembered.model : "",
                   });
                 }}
@@ -541,17 +544,21 @@ export default function SettingsModal({
 
             {ai.provider && (
               <>
-                <div className="export-field">
-                  <label htmlFor="settings-ai-endpoint">{t("aiSettings.endpoint")}</label>
-                  <input
-                    id="settings-ai-endpoint"
-                    type="text"
-                    value={ai.endpoint ?? ""}
-                    onChange={(e) => onChangeAi({ ...ai, endpoint: e.target.value })}
-                    placeholder={ai.provider === "ollama" ? "http://127.0.0.1:11434" : (ai.provider === "lm_studio" ? "http://127.0.0.1:1234" : "https://generativelanguage.googleapis.com")}
-                  />
-                </div>
+                {usesLocalEndpoint && (
+                  <div className="export-field">
+                    <label htmlFor="settings-ai-endpoint">{t("aiSettings.endpoint")}</label>
+                    <input
+                      id="settings-ai-endpoint"
+                      type="text"
+                      value={ai.endpoint ?? ""}
+                      onChange={(e) => onChangeAi({ ...ai, endpoint: e.target.value })}
+                      placeholder={ai.provider === "ollama" ? "http://127.0.0.1:11434" : "http://127.0.0.1:1234"}
+                    />
+                  </div>
+                )}
 
+                {/* A local Ollama server has no API authentication, so it needs no credential. */}
+                {ai.provider !== "ollama" && (
                 <div className="export-field">
                   <label htmlFor="settings-ai-secret">
                     {ai.provider === "gemini" ? t("aiSettings.apiKey") : t("aiSettings.bearerToken")}
@@ -582,6 +589,7 @@ export default function SettingsModal({
                     )}
                   </div>
                 </div>
+                )}
 
                 <div className="export-field">
                   <label htmlFor="settings-ai-model">{t("aiSettings.model")}</label>
@@ -656,15 +664,6 @@ export default function SettingsModal({
                   {ai.jev_enabled && (
                     <>
                       <div className="export-field">
-                        <label htmlFor="settings-jev-endpoint">Jev {t("aiSettings.endpoint")}</label>
-                        <input
-                          id="settings-jev-endpoint"
-                          type="url"
-                          value={ai.jev_endpoint}
-                          readOnly
-                        />
-                      </div>
-                      <div className="export-field">
                         <label htmlFor="settings-jev-model">Jev {t("aiSettings.model")}</label>
                         <input
                           id="settings-jev-model"
@@ -722,6 +721,7 @@ export default function SettingsModal({
                 </div>
               </>
             )}
+            <PartnerMemorySettings />
           </div>
         )}
 

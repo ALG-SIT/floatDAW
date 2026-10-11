@@ -20,6 +20,115 @@ use std::sync::{Arc, Mutex};
 #[serde(deny_unknown_fields)]
 struct EmptyArgs {}
 
+/// Default and maximum page sizes for the agent plug-in catalog. A full
+/// catalog of several hundred plug-ins does not fit an agent's context.
+const DEFAULT_PLUGIN_CATALOG_LIMIT: usize = 50;
+const MAX_PLUGIN_CATALOG_LIMIT: usize = 200;
+
+/// Plug-in role filter for `get_plugin_catalog`.
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum PluginRoleFilter {
+    Effect,
+    Instrument,
+    MidiEffect,
+}
+
+/// Filters and paging for the agent plug-in catalog.
+#[derive(Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PluginCatalogArgs {
+    /// Case-insensitive text matched against plug-in names and IDs.
+    #[serde(default)]
+    query: Option<String>,
+    /// Return only plug-ins with this role.
+    #[serde(default)]
+    role: Option<PluginRoleFilter>,
+    /// Return only plug-ins that are available and enabled.
+    #[serde(default)]
+    usable_only: bool,
+    /// Maximum entries to return (1-200, default 50).
+    #[serde(default)]
+    limit: Option<usize>,
+    /// Number of matching entries to skip, for paging.
+    #[serde(default)]
+    offset: usize,
+}
+
+/// Returns one filtered page of the catalog for agents. Bundle paths are
+/// omitted: plug-ins are loaded by ID, and agent results may be sent to cloud
+/// model providers.
+fn plugin_catalog_page(
+    snapshot: crate::plugin_catalog::PluginCatalogSnapshot,
+    args: &PluginCatalogArgs,
+) -> Value {
+    let query = args
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|query| !query.is_empty())
+        .map(str::to_lowercase);
+    let total = snapshot.plugins.len();
+    let matching = snapshot
+        .plugins
+        .into_iter()
+        .filter(|plugin| {
+            query.as_ref().is_none_or(|query| {
+                plugin.name.to_lowercase().contains(query)
+                    || plugin.id.to_lowercase().contains(query)
+            })
+        })
+        .filter(|plugin| {
+            args.role.is_none_or(|role| {
+                matches!(
+                    (role, plugin.role),
+                    (
+                        PluginRoleFilter::Effect,
+                        float_plugin::PluginCapability::Effect
+                    ) | (
+                        PluginRoleFilter::Instrument,
+                        float_plugin::PluginCapability::Instrument
+                    ) | (
+                        PluginRoleFilter::MidiEffect,
+                        float_plugin::PluginCapability::MidiEffect
+                    )
+                )
+            })
+        })
+        .filter(|plugin| !args.usable_only || (plugin.available && plugin.enabled))
+        .collect::<Vec<_>>();
+    let limit = args
+        .limit
+        .unwrap_or(DEFAULT_PLUGIN_CATALOG_LIMIT)
+        .clamp(1, MAX_PLUGIN_CATALOG_LIMIT);
+    let total_matching = matching.len();
+    let plugins = matching
+        .into_iter()
+        .skip(args.offset)
+        .take(limit)
+        .map(|plugin| {
+            json!({
+                "id": plugin.id,
+                "backend": plugin.backend,
+                "name": plugin.name,
+                "role": plugin.role,
+                "available": plugin.available,
+                "availability_reason": plugin.availability_reason,
+                "enabled": plugin.enabled,
+            })
+        })
+        .collect::<Vec<_>>();
+    let next_offset = args.offset.saturating_add(plugins.len());
+    json!({
+        "plugins": plugins,
+        "status": snapshot.status,
+        "total": total,
+        "total_matching": total_matching,
+        "offset": args.offset,
+        "next_offset": (next_offset < total_matching).then_some(next_offset),
+    })
+}
+
 #[derive(Clone, Default)]
 struct AdapterEventSink(Option<Arc<dyn DynEventSink>>);
 
@@ -61,6 +170,7 @@ impl EventSink for ImportWaitSink {
                 "status": status,
                 "stage": stage,
                 "progress": payload.get("progress").and_then(Value::as_f64),
+                "completion": payload.get("completion").filter(|value| !value.is_null()),
                 "error": (status == "failed").then_some("Import failed; inspect runtime event details."),
             }));
         }
@@ -293,12 +403,10 @@ fn description<T: JsonSchema>(method: &str, summary: &str) -> AgentToolDescripti
 }
 
 fn decode<T: serde::de::DeserializeOwned>(params: Value) -> ToolResult<T> {
-    serde_json::from_value(params).map_err(|_| {
-        ToolError::new(
-            ToolErrorCode::Validation,
-            "Invalid desktop operation arguments; consult get_agent_tools.",
-        )
-    })
+    float_tools::decode_operation_arguments(
+        params,
+        "Invalid desktop operation arguments; consult get_agent_tools.",
+    )
 }
 
 fn desktop_error(_error: impl std::fmt::Display) -> ToolError {
@@ -372,9 +480,9 @@ impl DesktopAgentAdapter {
 impl SharedAgentAdapter for DesktopAgentAdapter {
     fn descriptions(&self) -> Vec<AgentToolDescription> {
         let mut descriptions = vec![
-            description::<EmptyArgs>(
+            description::<PluginCatalogArgs>(
                 "get_plugin_catalog",
-                "Read installed plug-ins and current scan status.",
+                "Read installed plug-ins and scan status. Filter by query, role, or usable_only; results are paged (default 50, use next_offset for more).",
             ),
             description::<EmptyArgs>("get_plugin_scan_status", "Read plug-in discovery progress."),
             description::<EmptyArgs>(
@@ -421,12 +529,16 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
             ),
         ];
         descriptions.extend(crate::agent_runtime_operations::descriptions());
+        descriptions.extend(crate::agent_music_operations::descriptions());
         descriptions.extend(crate::agent_sound_recording::descriptions());
         descriptions
     }
 
     fn requires_execution(&self, method: &str) -> bool {
         if let Some(required) = crate::agent_runtime_operations::requires_execution(method) {
+            return required;
+        }
+        if let Some(required) = crate::agent_music_operations::requires_execution(method) {
             return required;
         }
         if let Some(required) = crate::agent_sound_recording::requires_execution(method) {
@@ -493,6 +605,25 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                     ))
                 });
         }
+        if crate::agent_music_operations::requires_execution(method).is_some() {
+            // A failed settings read only hides third-party plug-ins from the catalog.
+            let _ = self.plugin_settings();
+            let sounds =
+                crate::agent_music_operations::SoundCatalog::new(&self.catalog.snapshot().plugins);
+            return crate::agent_music_operations::call(
+                &self.facade,
+                &sounds,
+                method,
+                params,
+                context,
+            )
+            .unwrap_or_else(|| {
+                Err(ToolError::new(
+                    ToolErrorCode::NotAvailable,
+                    "Music operation is unavailable.",
+                ))
+            });
+        }
         if crate::agent_runtime_operations::requires_execution(method).is_some() {
             return crate::agent_runtime_operations::call(&self.facade, method, params)
                 .unwrap_or_else(|| {
@@ -509,9 +640,9 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                     .map_err(desktop_error)
             }
             "get_plugin_catalog" => {
-                let _: EmptyArgs = decode(params)?;
+                let args: PluginCatalogArgs = decode(params)?;
                 self.plugin_settings()?;
-                serde_json::to_value(self.catalog.snapshot()).map_err(desktop_error)
+                Ok(plugin_catalog_page(self.catalog.snapshot(), &args))
             }
             "get_plugin_scan_status" => {
                 let _: EmptyArgs = decode(params)?;
@@ -772,5 +903,145 @@ mod audio_file_tests {
         writer.finalize().unwrap();
         let error = analyze_audio_file(&path, AnalysisKind::Diagnostics, None).unwrap_err();
         assert!(error.to_string().contains("non-finite"));
+    }
+}
+
+#[cfg(test)]
+mod plugin_catalog_page_tests {
+    use super::*;
+    use crate::plugin_catalog::{
+        PluginCatalogEntry, PluginCatalogSnapshot, PluginScanPhase, PluginScanStatus,
+    };
+
+    fn large_catalog() -> PluginCatalogSnapshot {
+        let plugins = (0..320)
+            .map(|index| PluginCatalogEntry {
+                id: format!("vst3:vendor.plugin.{index}"),
+                backend: float_plugin::BackendKind::Vst3,
+                name: if index % 40 == 0 {
+                    format!("Grand Piano {index}")
+                } else {
+                    format!("Effect {index}")
+                },
+                role: if index % 40 == 0 {
+                    float_plugin::PluginCapability::Instrument
+                } else {
+                    float_plugin::PluginCapability::Effect
+                },
+                available: index % 80 != 0,
+                availability_reason: None,
+                enabled: true,
+                bundle_path: Some(PathBuf::from(format!(
+                    "/Library/Audio/Plug-Ins/VST3/Vendor {index}.vst3"
+                ))),
+            })
+            .collect();
+        PluginCatalogSnapshot {
+            plugins,
+            status: PluginScanStatus {
+                phase: PluginScanPhase::Ready,
+                scan_id: 3,
+                discovered: 320,
+                error: None,
+            },
+        }
+    }
+
+    #[test]
+    fn default_page_is_bounded_and_omits_local_bundle_paths() {
+        let full_bytes = serde_json::to_vec(&large_catalog()).unwrap().len();
+        let page = plugin_catalog_page(large_catalog(), &PluginCatalogArgs::default());
+        let text = page.to_string();
+        assert_eq!(page["plugins"].as_array().unwrap().len(), 50);
+        assert_eq!(page["total"], json!(320));
+        assert_eq!(page["total_matching"], json!(320));
+        assert_eq!(page["next_offset"], json!(50));
+        assert!(!text.contains("bundle_path"));
+        assert!(!text.contains("/Library"));
+        assert!(
+            text.len() * 4 < full_bytes,
+            "{} vs {full_bytes}",
+            text.len()
+        );
+    }
+
+    #[test]
+    fn filters_and_paging_select_only_the_requested_plugins() {
+        let args: PluginCatalogArgs = decode(json!({
+            "query": "PIANO",
+            "role": "instrument",
+            "usable_only": true,
+            "limit": 3,
+        }))
+        .unwrap();
+        let page = plugin_catalog_page(large_catalog(), &args);
+        let names = page["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|plugin| plugin["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        // Indices 40, 120, 200 and 280 are usable pianos; 0, 80, 160 and 240 are unavailable.
+        assert_eq!(
+            names,
+            ["Grand Piano 40", "Grand Piano 120", "Grand Piano 200"]
+        );
+        assert_eq!(page["total_matching"], json!(4));
+        assert_eq!(page["next_offset"], json!(3));
+
+        let last: PluginCatalogArgs =
+            decode(json!({"query": "piano", "usable_only": true, "offset": 3})).unwrap();
+        let page = plugin_catalog_page(large_catalog(), &last);
+        assert_eq!(page["plugins"][0]["name"], json!("Grand Piano 280"));
+        assert_eq!(page["next_offset"], Value::Null);
+
+        let oversized: PluginCatalogArgs = decode(json!({"limit": 100_000})).unwrap();
+        let page = plugin_catalog_page(large_catalog(), &oversized);
+        assert_eq!(
+            page["plugins"].as_array().unwrap().len(),
+            MAX_PLUGIN_CATALOG_LIMIT
+        );
+    }
+}
+
+#[cfg(test)]
+mod import_completion_tests {
+    use super::*;
+
+    #[test]
+    fn completed_import_status_keeps_commit_undo_metadata() {
+        let jobs = Arc::new(Mutex::new(AgentJobState::default()));
+        let sink = ImportWaitSink {
+            forward: AdapterEventSink::default(),
+            job_id: "import-1".into(),
+            jobs: jobs.clone(),
+        };
+        sink.emit_json(
+            "float://import-progress",
+            json!({
+                "job_id": "import-1",
+                "stage": "done",
+                "progress": 1.0,
+                "completion": {
+                    "history_entry_id": 42,
+                    "before_revision": 8,
+                    "after_revision": 9
+                }
+            }),
+        );
+        let jobs = jobs.lock().unwrap();
+        assert_eq!(jobs.imports["import-1"]["status"], json!("completed"));
+        assert_eq!(
+            jobs.imports["import-1"]["completion"]["history_entry_id"],
+            json!(42)
+        );
+        assert_eq!(
+            jobs.imports["import-1"]["completion"]["before_revision"],
+            json!(8)
+        );
+        assert_eq!(
+            jobs.imports["import-1"]["completion"]["after_revision"],
+            json!(9)
+        );
     }
 }

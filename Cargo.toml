@@ -91,3 +91,7 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.float-plugin-sandbox]
 opt-level = 3
+
+# Built-in EQ, compressor and other callback processors live in float-plugin.
+[profile.dev.package.float-plugin]
+opt-level = 3

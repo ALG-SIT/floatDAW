@@ -2992,3 +2992,19 @@ button:has(> .ui-icon):focus-visible { outline: 2px solid var(--mint); outline-o
 .partner-panel .section-heading { min-width: 0; gap: 6px; }
 .partner-panel .section-heading > div { min-width: 0; margin-right: auto; }
 .notice .notice-action { margin-left: 8px; }
+
+/* Partner memory, run summary, grouped history (ADR-0110) */
+.partner-memory-card, .partner-run-summary { margin-top:8px; padding:8px; border:1px solid var(--border, currentColor); border-radius:var(--radius-sm); background:var(--surface-1); font-size:0.9em; }
+.partner-memory-card textarea { width:100%; box-sizing:border-box; }
+.partner-memory-text { margin:4px 0; }
+.partner-memory-evidence { display:block; opacity:0.8; }
+.partner-memory-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
+.partner-run-summary ul { margin:4px 0; padding-left:20px; }
+.partner-run-summary small { display:block; opacity:0.8; }
+.partner-run-checks li.partner-check-fail { color:var(--danger, #c0392b); font-weight:600; }
+.partner-run-checks li.partner-check-unavailable { color:var(--warning, #b7791f); font-weight:600; }
+.partner-memory-settings ul { list-style:none; margin:6px 0; padding:0; }
+.partner-memory-settings li { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:4px 0; }
+.partner-memory-settings li small { display:block; opacity:0.8; }
+.history-group > summary { cursor:pointer; display:flex; flex-direction:column; gap:2px; padding:6px 0; }
+.history-group > article { margin-left:12px; }

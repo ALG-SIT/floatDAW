@@ -157,6 +157,7 @@ fn autosave_then_kill_then_recovery_succeeds() {
             label: "unsaved edit".to_owned(),
             command_kinds: vec!["set_track_param".to_owned()],
             timestamp: 200,
+            undo_group: None,
         },
     )
     .unwrap();
@@ -244,6 +245,7 @@ fn history_log_crc_detects_corruption_and_truncates_suffix() {
                 label: format!("entry {index}"),
                 command_kinds: vec!["add_track".to_owned()],
                 timestamp: index as i64,
+                undo_group: None,
             },
         )
         .unwrap();
@@ -276,6 +278,7 @@ fn history_log_crc_detects_corruption_and_truncates_suffix() {
             label: "after repair".to_owned(),
             command_kinds: vec![],
             timestamp: 9,
+            undo_group: None,
         },
     )
     .unwrap();

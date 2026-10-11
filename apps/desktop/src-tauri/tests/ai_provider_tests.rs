@@ -4,6 +4,7 @@ use float_desktop::ai_provider::{
     AiChatRole, AiProvider, AiProviderKind, AiRequestRegistry, GenerationControl,
     GenerationUseCase, RealAiProvider, ReasoningMode, validate_endpoint,
 };
+use float_desktop::ai_tools::{HarnessMessage, ToolCall, ToolChatRequest, ToolSpec};
 use float_desktop::secrets::{RedactedSecret, SecretStore, SessionSecretStore};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -191,15 +192,120 @@ async fn gemini_streams_only_natural_language_deltas() {
     assert!(response.proposed_batch.is_none());
 }
 
+#[tokio::test]
+async fn gemini_3_signature_parts_and_thoughts_are_not_answer_text() {
+    let server = MockServer::start(|_request| {
+        let body = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {"text": "internal plan", "thought": true},
+                        {
+                            "functionCall": {"name": "propose_commands", "args": {"commands": []}},
+                            "thoughtSignature": "c2lnbmF0dXJl"
+                        },
+                        {"text": "Done.", "thoughtSignature": "c2lnbmF0dXJl"},
+                        {"thoughtSignature": "c2lnbmF0dXJl"}
+                    ]
+                },
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 12,
+                "candidatesTokenCount": 5,
+                "thoughtsTokenCount": 30,
+                "totalTokenCount": 47
+            }
+        });
+        ("HTTP/1.1 200 OK".to_string(), body.to_string())
+    });
+
+    let response = RealAiProvider
+        .chat(
+            &AiProviderKind::Gemini,
+            &server.endpoint(),
+            "gemini-3.8-flash",
+            None,
+            &[AiChatRole {
+                role: "user".to_owned(),
+                content: "set tempo".to_owned(),
+            }],
+            None,
+            Some(serde_json::json!({"type": "object"})),
+            None,
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.text, "Done.");
+    assert_eq!(
+        response.proposed_batch,
+        Some(serde_json::json!({"commands": []}))
+    );
+    let telemetry = response.telemetry.unwrap();
+    assert_eq!(telemetry.input_tokens, Some(12));
+    assert_eq!(telemetry.output_tokens, Some(5));
+    assert_eq!(telemetry.reasoning_tokens, Some(30));
+}
+
+#[tokio::test]
+async fn gemini_reports_blocked_prompts_and_empty_abnormal_finishes() {
+    for (body, expected) in [
+        (
+            serde_json::json!({"promptFeedback": {"blockReason": "SAFETY"}}),
+            "SAFETY",
+        ),
+        (
+            serde_json::json!({"candidates": [{"finishReason": "MALFORMED_FUNCTION_CALL"}]}),
+            "MALFORMED_FUNCTION_CALL",
+        ),
+    ] {
+        let server =
+            MockServer::start(move |_request| ("HTTP/1.1 200 OK".to_string(), body.to_string()));
+        let error = RealAiProvider
+            .chat(
+                &AiProviderKind::Gemini,
+                &server.endpoint(),
+                "gemini-3.8-flash",
+                None,
+                &[AiChatRole {
+                    role: "user".to_owned(),
+                    content: "hello".to_owned(),
+                }],
+                None,
+                None,
+                None,
+                Duration::from_secs(5),
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
 impl MockServer {
     fn start<F>(handler: F) -> Self
+    where
+        F: Fn(String) -> (String, String) + Send + 'static,
+    {
+        Self::start_many(1, handler)
+    }
+
+    fn start_many<F>(request_count: usize, handler: F) -> Self
     where
         F: Fn(String) -> (String, String) + Send + 'static,
     {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
+            for _ in 0..request_count {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
                 let mut buf = [0; 8192];
                 if let Ok(n) = stream.read(&mut buf) {
                     let request = String::from_utf8_lossy(&buf[..n]).to_string();
@@ -339,7 +445,13 @@ async fn test_list_models_excludes_embedding_models_from_chat_picker() {
 #[tokio::test]
 async fn test_list_models_gemini_success() {
     let server = MockServer::start(|_req| {
-        let body = r#"{"models": [{"name": "models/gemini-1.5-flash", "displayName": "Flash"}]}"#;
+        let body = r#"{"models": [
+            {"name": "models/gemini-3.8-flash", "displayName": "Flash", "supportedGenerationMethods": ["generateContent", "countTokens"]},
+            {"name": "models/gemini-3.8-flash-tts", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-3.1-flash-image", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-embedding-2", "supportedGenerationMethods": ["embedContent"]},
+            {"name": "models/gemini-3.8-live", "supportedGenerationMethods": ["bidiGenerateContent"]}
+        ]}"#;
         ("HTTP/1.1 200 OK".to_string(), body.to_string())
     });
 
@@ -357,7 +469,7 @@ async fn test_list_models_gemini_success() {
         .unwrap();
 
     assert_eq!(models.len(), 1);
-    assert_eq!(models[0].id, "gemini-1.5-flash");
+    assert_eq!(models[0].id, "gemini-3.8-flash");
     assert_eq!(models[0].name, "Flash");
 }
 
@@ -722,6 +834,9 @@ async fn test_gemini_request_payload_json_schema() {
         // Assert that the request contains "parametersJsonSchema" and type "object"
         assert!(req.contains("parametersJsonSchema"));
         assert!(req.contains("\"type\":\"object\""));
+        // Gemini ignores `const`, so tags must arrive as one-value enums.
+        assert!(!req.contains("\"const\""));
+        assert!(req.contains("\"enum\":[\"add_track\"]"));
 
         let body = serde_json::json!({
             "candidates": [{
@@ -738,7 +853,8 @@ async fn test_gemini_request_payload_json_schema() {
     let schema = serde_json::json!({
         "type": "object",
         "properties": {
-            "test": {"type": "string"}
+            "test": {"type": "string"},
+            "kind": {"const": "add_track", "type": "string"}
         }
     });
 
@@ -970,6 +1086,685 @@ async fn live_lm_studio_generates_valid_float_batch() {
 }
 
 #[tokio::test]
+#[ignore = "requires FLOAT_GEMINI_API_KEY and a billed Gemini API project"]
+async fn live_gemini_generates_valid_float_batch_and_streams_text() {
+    let secret = RedactedSecret(
+        std::env::var("FLOAT_GEMINI_API_KEY").expect("FLOAT_GEMINI_API_KEY must be set"),
+    );
+    let model =
+        std::env::var("FLOAT_LIVE_GEMINI_MODEL").unwrap_or_else(|_| "gemini-3.8-flash".to_string());
+    let provider = RealAiProvider;
+
+    // An empty endpoint means the official Gemini origin, as in production.
+    let models = provider
+        .list_models(
+            &AiProviderKind::Gemini,
+            "",
+            Some(&secret),
+            Duration::from_secs(30),
+            false,
+        )
+        .await
+        .expect("live Gemini model listing must succeed");
+    assert!(
+        models.iter().any(|candidate| candidate.id == model),
+        "{model:?} was not advertised; advertised: {:?}",
+        models
+            .iter()
+            .map(|candidate| &candidate.id)
+            .collect::<Vec<_>>()
+    );
+
+    let schema = serde_json::to_value(schemars::schema_for!(float_core::Batch)).unwrap();
+    let response = provider
+        .chat(
+            &AiProviderKind::Gemini,
+            "",
+            &model,
+            Some(&secret),
+            &[AiChatRole {
+                role: "user".to_string(),
+                content: "Use propose_commands to propose exactly one new audio track named Live Provider Test. Do not merely describe the change.".to_string(),
+            }],
+            Some("You are the Float DAW editing partner. Always use the requested tool and return a valid command Batch."),
+            Some(schema),
+            None,
+            Duration::from_secs(300),
+            false,
+        )
+        .await
+        .expect("live Gemini tool generation must succeed through RealAiProvider");
+    let proposed = response
+        .proposed_batch
+        .expect("live model must return a propose_commands tool call");
+    let batch: float_core::Batch = serde_json::from_value(proposed)
+        .expect("live propose_commands arguments must deserialize as a Float Batch");
+    assert_eq!(batch.commands.len(), 1);
+    assert!(matches!(
+        batch.commands[0],
+        float_core::Command::AddTrack(_)
+    ));
+    let telemetry = response.telemetry.expect("Gemini reports usage metadata");
+    assert!(telemetry.input_tokens.is_some_and(|tokens| tokens > 0));
+
+    let streamed = Arc::new(Mutex::new(String::new()));
+    let sink = Arc::clone(&streamed);
+    let response = provider
+        .chat(
+            &AiProviderKind::Gemini,
+            "",
+            &model,
+            Some(&secret),
+            &[AiChatRole {
+                role: "user".to_string(),
+                content: "In one short sentence, what is a DAW?".to_string(),
+            }],
+            None,
+            None,
+            Some(Arc::new(move |delta| sink.lock().unwrap().push_str(&delta))),
+            Duration::from_secs(120),
+            false,
+        )
+        .await
+        .expect("live Gemini streaming must succeed");
+    assert!(!response.text.trim().is_empty());
+    assert_eq!(*streamed.lock().unwrap(), response.text);
+    assert!(response.proposed_batch.is_none());
+}
+
+fn tool_request<'a>(messages: &'a [HarnessMessage], tools: &'a [ToolSpec]) -> ToolChatRequest<'a> {
+    ToolChatRequest {
+        system: "system",
+        messages,
+        tools,
+        require_tool: true,
+    }
+}
+
+fn tool_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "finish".into(),
+            description: "Finish the task".into(),
+            parameters: serde_json::json!({"type":"object","properties":{"message":{"type":"string"}}}),
+        },
+        ToolSpec {
+            name: "ask_user".into(),
+            description: "Ask the user".into(),
+            parameters: serde_json::json!({"type":"object","properties":{"question":{"type":"string"}}}),
+        },
+    ]
+}
+
+fn prior_messages() -> Vec<HarnessMessage> {
+    vec![
+        HarnessMessage::User {
+            content: "start".into(),
+        },
+        HarnessMessage::Assistant {
+            text: "working".into(),
+            tool_calls: vec![ToolCall {
+                id: "call-7".into(),
+                name: "finish".into(),
+                arguments: serde_json::json!({"message":"ok"}),
+                provider_echo: Some(serde_json::json!({"thoughtSignature":"signature"})),
+            }],
+            provider_echo: None,
+        },
+        HarnessMessage::ToolResult {
+            call_id: "call-7".into(),
+            name: "finish".into(),
+            content: "done".into(),
+            is_error: false,
+        },
+    ]
+}
+
+fn request_body(request: &str) -> serde_json::Value {
+    serde_json::from_str(request.split("\r\n\r\n").nth(1).expect("request has body"))
+        .expect("body is JSON")
+}
+
+#[tokio::test]
+async fn gemini_native_tools_round_trip_calls_and_signature() {
+    let server = MockServer::start(|request| {
+        let body = request_body(&request);
+        assert_eq!(body["toolConfig"]["functionCallingConfig"]["mode"], "ANY");
+        assert_eq!(
+            body["tools"][0]["functionDeclarations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(body["contents"][1]["role"], "model");
+        assert_eq!(body["contents"][1]["parts"][0]["text"], "working");
+        assert_eq!(
+            body["contents"][1]["parts"][1]["thoughtSignature"],
+            "signature"
+        );
+        assert_eq!(
+            body["contents"][2]["parts"][0]["functionResponse"]["name"],
+            "finish"
+        );
+        assert_eq!(body["generationConfig"]["maxOutputTokens"], 8192);
+        // "call-7" was not issued by Gemini, so it is not echoed as an ID.
+        assert!(
+            body["contents"][2]["parts"][0]["functionResponse"]
+                .get("id")
+                .is_none()
+        );
+        let response = serde_json::json!({"candidates":[{"finishReason":"STOP","content":{"parts":[
+            {"functionCall":{"id":"g-1","name":"finish","args":{"message":"one"}},"thoughtSignature":"sig-1"},
+            {"functionCall":{"id":"g-2","name":"ask_user","args":{"question":"two"}}}
+        ]}}]});
+        ("HTTP/1.1 200 OK".into(), response.to_string())
+    });
+    let tools = tool_specs();
+    let result = RealAiProvider
+        .chat_tools(
+            &AiProviderKind::Gemini,
+            &server.endpoint(),
+            "gemini-test",
+            None,
+            tool_request(&prior_messages(), &tools),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.tool_calls.len(), 2);
+    assert_eq!(result.tool_calls[0].id, "g-1");
+    assert_eq!(result.tool_calls[1].id, "g-2");
+    assert_eq!(
+        result.tool_calls[0].provider_echo.as_ref().unwrap()["_gemini_provider_parts"][0]["functionCall"]
+            ["id"],
+        "g-1"
+    );
+    assert!(!result.recovered_from_text);
+}
+
+#[tokio::test]
+async fn gemini_keeps_first_candidate_parts_call_ids_and_same_name_call_results() {
+    let source_parts = serde_json::json!([
+        {"text":"Question queued","thoughtSignature":"text-signature"},
+        {"functionCall":{"id":"same-a","name":"ask_user","args":{"question":"first"}},"thoughtSignature":"call-signature"},
+        {"functionCall":{"id":"same-b","name":"ask_user","args":{"question":"second"}}}
+    ]);
+    let first_server = MockServer::start({
+        let source_parts = source_parts.clone();
+        move |_request| {
+            let response = serde_json::json!({"candidates":[
+                {"finishReason":"STOP","content":{"parts":source_parts}},
+                {"finishReason":"STOP","content":{"parts":[{"functionCall":{"id":"ignored","name":"finish","args":{"message":"wrong candidate"}}}]}}
+            ]});
+            ("HTTP/1.1 200 OK".into(), response.to_string())
+        }
+    });
+    let tools = tool_specs();
+    let first = RealAiProvider
+        .chat_tools(
+            &AiProviderKind::Gemini,
+            &first_server.endpoint(),
+            "gemini-test",
+            None,
+            tool_request(&[], &tools),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.text, "Question queued");
+    assert_eq!(first.tool_calls.len(), 2);
+    assert!(first.tool_calls.iter().all(|call| call.name == "ask_user"));
+    assert_eq!(first.tool_calls[0].id, "same-a");
+    assert_eq!(first.tool_calls[1].id, "same-b");
+
+    let result_server = MockServer::start(move |request| {
+        let body = request_body(&request);
+        // The conversation starts with the model turn, so its parts come first.
+        assert_eq!(body["contents"][0]["parts"], source_parts);
+        assert_eq!(
+            body["contents"][1]["parts"][0]["functionResponse"]["id"],
+            "same-a"
+        );
+        assert_eq!(
+            body["contents"][1]["parts"][1]["functionResponse"]["id"],
+            "same-b"
+        );
+        let response = serde_json::json!({"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"continued"}]}}]});
+        ("HTTP/1.1 200 OK".into(), response.to_string())
+    });
+    let messages = vec![
+        HarnessMessage::Assistant {
+            text: first.text,
+            tool_calls: first.tool_calls,
+            provider_echo: first.provider_echo,
+        },
+        HarnessMessage::ToolResult {
+            call_id: "same-a".into(),
+            name: "ask_user".into(),
+            content: "answer one".into(),
+            is_error: false,
+        },
+        HarnessMessage::ToolResult {
+            call_id: "same-b".into(),
+            name: "ask_user".into(),
+            content: "answer two".into(),
+            is_error: false,
+        },
+    ];
+    let continued = RealAiProvider
+        .chat_tools(
+            &AiProviderKind::Gemini,
+            &result_server.endpoint(),
+            "gemini-test",
+            None,
+            tool_request(&messages, &tools),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(continued.text, "continued");
+}
+
+#[tokio::test]
+async fn gemini_text_only_turn_preserves_signed_parts_for_the_next_request() {
+    let signed_parts = serde_json::json!([
+        {"text":"I checked the session.","thoughtSignature":"signed-text"}
+    ]);
+    let first_server = MockServer::start({
+        let signed_parts = signed_parts.clone();
+        move |_| {
+            let response = serde_json::json!({"candidates":[{"finishReason":"STOP","content":{"parts":signed_parts}}]});
+            ("HTTP/1.1 200 OK".into(), response.to_string())
+        }
+    });
+    let tools = tool_specs();
+    let first = RealAiProvider
+        .chat_tools(
+            &AiProviderKind::Gemini,
+            &first_server.endpoint(),
+            "gemini-test",
+            None,
+            tool_request(&[], &tools),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert!(first.tool_calls.is_empty());
+    assert_eq!(
+        first.provider_echo.as_ref().unwrap()["_gemini_provider_parts"],
+        signed_parts
+    );
+
+    let second_server = MockServer::start(move |request| {
+        let body = request_body(&request);
+        assert_eq!(body["contents"][0]["parts"], signed_parts);
+        let response = serde_json::json!({"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"continued"}]}}]});
+        ("HTTP/1.1 200 OK".into(), response.to_string())
+    });
+    let messages = vec![HarnessMessage::Assistant {
+        text: first.text,
+        tool_calls: first.tool_calls,
+        provider_echo: first.provider_echo,
+    }];
+    let continued = RealAiProvider
+        .chat_tools(
+            &AiProviderKind::Gemini,
+            &second_server.endpoint(),
+            "gemini-test",
+            None,
+            tool_request(&messages, &tools),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(continued.text, "continued");
+}
+
+#[tokio::test]
+async fn gemini_reuses_a_real_call_id_across_turns_without_losing_either_round_trip() {
+    let tools = tool_specs();
+    let messages = vec![
+        HarnessMessage::Assistant {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "local-first".into(),
+                name: "ask_user".into(),
+                arguments: serde_json::json!({"question":"first"}),
+                provider_echo: Some(
+                    serde_json::json!({"_gemini_provider_parts":[{"functionCall":{"id":"same-real-id","name":"ask_user","args":{"question":"first"}}}]}),
+                ),
+            }],
+            provider_echo: Some(
+                serde_json::json!({"_gemini_provider_parts":[{"functionCall":{"id":"same-real-id","name":"ask_user","args":{"question":"first"}}}]}),
+            ),
+        },
+        HarnessMessage::ToolResult {
+            call_id: "local-first".into(),
+            name: "ask_user".into(),
+            content: "first answer".into(),
+            is_error: false,
+        },
+        HarnessMessage::Assistant {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "local-second".into(),
+                name: "ask_user".into(),
+                arguments: serde_json::json!({"question":"second"}),
+                provider_echo: Some(
+                    serde_json::json!({"_gemini_provider_parts":[{"functionCall":{"id":"same-real-id","name":"ask_user","args":{"question":"second"}}}]}),
+                ),
+            }],
+            provider_echo: Some(
+                serde_json::json!({"_gemini_provider_parts":[{"functionCall":{"id":"same-real-id","name":"ask_user","args":{"question":"second"}}}]}),
+            ),
+        },
+        HarnessMessage::ToolResult {
+            call_id: "local-second".into(),
+            name: "ask_user".into(),
+            content: "second answer".into(),
+            is_error: false,
+        },
+    ];
+    let server = MockServer::start(|request| {
+        let body = request_body(&request);
+        assert_eq!(
+            body["contents"][0]["parts"][0]["functionCall"]["args"]["question"],
+            "first"
+        );
+        assert_eq!(
+            body["contents"][1]["parts"][0]["functionResponse"]["id"],
+            "same-real-id"
+        );
+        assert_eq!(
+            body["contents"][2]["parts"][0]["functionCall"]["args"]["question"],
+            "second"
+        );
+        assert_eq!(
+            body["contents"][3]["parts"][0]["functionResponse"]["id"],
+            "same-real-id"
+        );
+        let response = serde_json::json!({"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"continued"}]}}]});
+        ("HTTP/1.1 200 OK".into(), response.to_string())
+    });
+    let continued = RealAiProvider
+        .chat_tools(
+            &AiProviderKind::Gemini,
+            &server.endpoint(),
+            "gemini-test",
+            None,
+            tool_request(&messages, &tools),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(continued.text, "continued");
+}
+
+#[tokio::test]
+async fn lm_studio_responses_native_tools_round_trip_and_decode_string_arguments() {
+    let server = MockServer::start(|request| {
+        let body = request_body(&request);
+        assert_eq!(body["tool_choice"], "required");
+        assert_eq!(body["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(body["input"][1]["role"], "assistant");
+        assert_eq!(body["input"][2]["type"], "function_call");
+        assert_eq!(body["input"][3]["type"], "function_call_output");
+        let response = serde_json::json!({"status":"completed","output":[
+            {"type":"function_call","call_id":"r1","name":"finish","arguments":"{\"message\":\"one\"}"},
+            {"type":"function_call","call_id":"r2","name":"ask_user","arguments":"{\"question\":\"two\"}"}
+        ]});
+        ("HTTP/1.1 200 OK".into(), response.to_string())
+    });
+    let tools = tool_specs();
+    let result = RealAiProvider
+        .chat_tools(
+            &AiProviderKind::LmStudio,
+            &server.endpoint(),
+            "model",
+            None,
+            tool_request(&prior_messages(), &tools),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.tool_calls.len(), 2);
+    assert_eq!(result.tool_calls[0].arguments["message"], "one");
+}
+
+#[tokio::test]
+async fn lm_studio_retries_the_known_malformed_tool_xml_error_once() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    let server = MockServer::start_many(2, move |request| {
+        let body = request_body(&request);
+        assert_eq!(body["input"].as_array().unwrap().len(), 1);
+        assert_eq!(body["input"][0]["role"], "user");
+        assert!(
+            body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item.get("type").is_none())
+        );
+        seen.lock().unwrap().push(body);
+        if seen.lock().unwrap().len() == 1 {
+            (
+                "HTTP/1.1 500 Internal Server Error".into(),
+                serde_json::json!({
+                    "error":{"message":"Engine protocol predict stream returned an error: {\"message\":\"model returned malformed tool XML\",\"type\":\"server_error\",\"code\":\"invalid_model_output\"}"},
+                    "output":[{"type":"function_call","call_id":"pending","name":"finish","arguments":"{\\\"message\\\":\\\"unsafe\\\"}"}]
+                })
+                .to_string(),
+            )
+        } else {
+            (
+                "HTTP/1.1 200 OK".into(),
+                serde_json::json!({
+                    "status":"completed",
+                    "output":[{"type":"message","content":[{"type":"output_text","text":"retry completed"}]}]
+                })
+                .to_string(),
+            )
+        }
+    });
+    let tools = tool_specs();
+    let result = RealAiProvider
+        .chat_tools(
+            &AiProviderKind::LmStudio,
+            &server.endpoint(),
+            "local-model",
+            None,
+            tool_request(
+                &[HarnessMessage::User {
+                    content: "inspect".into(),
+                }],
+                &tools,
+            ),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.text, "retry completed");
+    assert!(
+        result.tool_calls.is_empty(),
+        "failed response call leaked into retry result"
+    );
+    let seen = requests.lock().unwrap();
+    assert_eq!(
+        seen.len(),
+        2,
+        "the explicit error should trigger exactly one retry"
+    );
+    assert_eq!(
+        seen[0], seen[1],
+        "retry must replay the model-only request unchanged"
+    );
+}
+
+#[tokio::test]
+async fn lm_studio_does_not_retry_generic_500_and_retries_tool_continuation_once() {
+    let generic_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&generic_count);
+    let generic_server = MockServer::start(move |_| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        (
+            "HTTP/1.1 500 Internal Server Error".into(),
+            serde_json::json!({"error":{"message":"opaque secret-token"}}).to_string(),
+        )
+    });
+    let tools = tool_specs();
+    let secret = RedactedSecret("secret-token".into());
+    let generic_err = RealAiProvider
+        .chat_tools(
+            &AiProviderKind::LmStudio,
+            &generic_server.endpoint(),
+            "local-model",
+            Some(&secret),
+            tool_request(
+                &[HarnessMessage::User {
+                    content: "inspect".into(),
+                }],
+                &tools,
+            ),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert!(generic_err.contains("500"));
+    assert!(!generic_err.contains("secret-token"));
+    assert_eq!(generic_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let continuation_requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&continuation_requests);
+    let continuation_server = MockServer::start_many(2, move |request| {
+        let body = request_body(&request);
+        assert_eq!(body["input"][0]["type"], "function_call");
+        assert_eq!(body["input"][1]["type"], "function_call_output");
+        seen.lock().unwrap().push(body);
+        if seen.lock().unwrap().len() == 1 {
+            (
+                "HTTP/1.1 500 Internal Server Error".into(),
+                serde_json::json!({"error":{"message":"Engine protocol predict stream returned an error: {\"message\":\"model returned malformed tool XML\",\"type\":\"server_error\",\"code\":\"invalid_model_output\"}"}}).to_string(),
+            )
+        } else {
+            (
+                "HTTP/1.1 200 OK".into(),
+                serde_json::json!({
+                    "status":"completed",
+                    "output":[{"type":"message","content":[{"type":"output_text","text":"continuation retry completed"}]}]
+                })
+                .to_string(),
+            )
+        }
+    });
+    let continuation = vec![
+        HarnessMessage::Assistant {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "prior-call".into(),
+                name: "ask_user".into(),
+                arguments: serde_json::json!({"question":"continue?"}),
+                provider_echo: None,
+            }],
+            provider_echo: None,
+        },
+        HarnessMessage::ToolResult {
+            call_id: "prior-call".into(),
+            name: "ask_user".into(),
+            content: "yes".into(),
+            is_error: false,
+        },
+    ];
+    let continuation_result = RealAiProvider
+        .chat_tools(
+            &AiProviderKind::LmStudio,
+            &continuation_server.endpoint(),
+            "local-model",
+            None,
+            tool_request(&continuation, &tools),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(continuation_result.text, "continuation retry completed");
+    assert!(continuation_result.tool_calls.is_empty());
+    let seen = continuation_requests.lock().unwrap();
+    assert_eq!(
+        seen.len(),
+        2,
+        "continuation request should retry exactly once"
+    );
+    assert_eq!(
+        seen[0], seen[1],
+        "continuation retry must replay history unchanged"
+    );
+}
+
+#[tokio::test]
+async fn ollama_native_tools_round_trip_and_decode_string_arguments() {
+    let server = MockServer::start(|request| {
+        assert!(request.starts_with("POST /api/chat "));
+        let body = request_body(&request);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(body["options"]["num_predict"], 8192);
+        assert_eq!(body["messages"][2]["role"], "assistant");
+        assert_eq!(
+            body["messages"][2]["tool_calls"][0]["function"]["arguments"]["message"],
+            "ok"
+        );
+        assert_eq!(body["messages"][3]["role"], "tool");
+        let response = serde_json::json!({"done":true,"prompt_eval_count":17,"eval_count":9,"message":{"content":"","tool_calls":[
+            {"function":{"name":"finish","arguments":{"message":"one"}}},
+            {"id":"ollama-2","function":{"name":"ask_user","arguments":"{\"question\":\"two\"}"}}
+        ]}});
+        ("HTTP/1.1 200 OK".into(), response.to_string())
+    });
+    let tools = tool_specs();
+    let result = RealAiProvider
+        .chat_tools(
+            &AiProviderKind::Ollama,
+            &server.endpoint(),
+            "model",
+            None,
+            tool_request(&prior_messages(), &tools),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.tool_calls.len(), 2);
+    assert_eq!(result.tool_calls[0].id, "call-1");
+    assert_eq!(result.tool_calls[1].arguments["question"], "two");
+    let telemetry = result.telemetry.unwrap();
+    assert_eq!(telemetry.input_tokens, Some(17));
+    assert_eq!(telemetry.output_tokens, Some(9));
+    assert_eq!(telemetry.max_output_tokens, Some(8192));
+}
+
+#[tokio::test]
+async fn native_provider_errors_do_not_include_secret() {
+    let server = MockServer::start(|_request| {
+        (
+            "HTTP/1.1 401 Unauthorized".into(),
+            "invalid key SECRET-TO-HIDE".into(),
+        )
+    });
+    let tools = tool_specs();
+    let secret = RedactedSecret("SECRET-TO-HIDE".into());
+    let error = RealAiProvider
+        .chat_tools(
+            &AiProviderKind::LmStudio,
+            &server.endpoint(),
+            "model",
+            Some(&secret),
+            tool_request(&[], &tools),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert!(!error.contains("SECRET-TO-HIDE"));
+}
+#[tokio::test]
 async fn test_chat_timeout_message_is_classifiable() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1115,4 +1910,210 @@ async fn test_default_ai_timeout_allows_local_model_generation() {
         Some(configured),
         "settings default drifted from DEFAULT_AI_TIMEOUT_SECONDS"
     );
+}
+
+#[tokio::test]
+async fn lm_studio_incomplete_responses_run_nothing_and_prose_is_not_promoted_over_native_calls() {
+    let server = MockServer::start(|_request| {
+        let response = serde_json::json!({
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [{"type":"function_call","call_id":"c1","name":"finish","arguments":"{\"message\":\"cut"}]
+        });
+        ("HTTP/1.1 200 OK".into(), response.to_string())
+    });
+    let tools = tool_specs();
+    let result = RealAiProvider
+        .chat_tools(
+            &AiProviderKind::LmStudio,
+            &server.endpoint(),
+            "model",
+            None,
+            tool_request(&prior_messages(), &tools),
+            Duration::from_secs(5),
+        )
+        .await;
+    // The truncated arguments are not valid JSON either; neither path runs a call.
+    let result = result.expect("invalid provider envelopes remain repairable responses");
+    assert!(result.tool_calls.is_empty());
+    assert!(result.incomplete_reason.is_some());
+
+    let server = MockServer::start(|_request| {
+        let response = serde_json::json!({
+            "status": "completed",
+            "output": [
+                {"type":"message","content":[{"type":"output_text","text":"{\"name\":\"ask_user\",\"arguments\":{\"question\":\"from prose\"}}"}]},
+                {"type":"function_call","call_id":"c2","name":"finish","arguments":"{\"message\":\"native\"}"}
+            ]
+        });
+        ("HTTP/1.1 200 OK".into(), response.to_string())
+    });
+    let result = RealAiProvider
+        .chat_tools(
+            &AiProviderKind::LmStudio,
+            &server.endpoint(),
+            "model",
+            None,
+            tool_request(&prior_messages(), &tools),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.tool_calls.len(), 1);
+    assert_eq!(result.tool_calls[0].name, "finish");
+    assert!(!result.recovered_from_text);
+}
+
+#[tokio::test]
+async fn lm_studio_requires_completed_status_and_rejects_malformed_call_arguments_without_error() {
+    for status in [Some("failed"), Some("cancelled"), Some("in_progress"), None] {
+        let server = MockServer::start(move |_request| {
+            let mut response = serde_json::json!({"output":[{"type":"function_call","call_id":"c1","name":"finish","arguments":{"message":"must not run"}}]});
+            if let Some(status) = status {
+                response["status"] = serde_json::Value::String(status.to_owned());
+            }
+            ("HTTP/1.1 200 OK".into(), response.to_string())
+        });
+        let tools = tool_specs();
+        let result = RealAiProvider
+            .chat_tools(
+                &AiProviderKind::LmStudio,
+                &server.endpoint(),
+                "model",
+                None,
+                tool_request(&[], &tools),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(result.tool_calls.is_empty());
+        assert!(result.incomplete_reason.is_some());
+    }
+
+    let server = MockServer::start(|_request| {
+        let response = serde_json::json!({"status":"completed","output":[{"type":"function_call","name":"finish","arguments":"not-json"}]});
+        ("HTTP/1.1 200 OK".into(), response.to_string())
+    });
+    let tools = tool_specs();
+    let result = RealAiProvider
+        .chat_tools(
+            &AiProviderKind::LmStudio,
+            &server.endpoint(),
+            "model",
+            None,
+            tool_request(&[], &tools),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert!(result.tool_calls.is_empty());
+    assert!(
+        result
+            .incomplete_reason
+            .unwrap()
+            .contains("invalid tool arguments")
+    );
+}
+
+#[tokio::test]
+async fn ollama_requires_done_and_returns_malformed_arguments_as_incomplete() {
+    for done in [None, Some(false)] {
+        let server = MockServer::start(move |_request| {
+            let mut response = serde_json::json!({"message":{"tool_calls":[{"function":{"name":"finish","arguments":{"message":"must not run"}}}]}});
+            if let Some(done) = done {
+                response["done"] = serde_json::Value::Bool(done);
+            }
+            ("HTTP/1.1 200 OK".into(), response.to_string())
+        });
+        let tools = tool_specs();
+        let result = RealAiProvider
+            .chat_tools(
+                &AiProviderKind::Ollama,
+                &server.endpoint(),
+                "model",
+                None,
+                tool_request(&[], &tools),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(result.tool_calls.is_empty());
+        assert!(result.incomplete_reason.is_some());
+    }
+
+    let server = MockServer::start(|_request| {
+        let response = serde_json::json!({"done":true,"message":{"tool_calls":[{"function":{"name":"finish","arguments":"[]"}}]}});
+        ("HTTP/1.1 200 OK".into(), response.to_string())
+    });
+    let tools = tool_specs();
+    let result = RealAiProvider
+        .chat_tools(
+            &AiProviderKind::Ollama,
+            &server.endpoint(),
+            "model",
+            None,
+            tool_request(&[], &tools),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert!(result.tool_calls.is_empty());
+    assert!(
+        result
+            .incomplete_reason
+            .unwrap()
+            .contains("invalid tool arguments")
+    );
+}
+
+#[tokio::test]
+async fn gemini_calls_from_a_response_stopped_early_are_not_returned() {
+    let server = MockServer::start(|_request| {
+        let response = serde_json::json!({"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[
+            {"functionCall":{"name":"finish","args":{"message":"partial"}}}
+        ]}}]});
+        ("HTTP/1.1 200 OK".into(), response.to_string())
+    });
+    let tools = tool_specs();
+    let result = RealAiProvider
+        .chat_tools(
+            &AiProviderKind::Gemini,
+            &server.endpoint(),
+            "gemini-test",
+            None,
+            tool_request(&prior_messages(), &tools),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert!(result.tool_calls.is_empty());
+    assert_eq!(
+        result.incomplete_reason.as_deref(),
+        Some("Gemini stopped with MAX_TOKENS")
+    );
+}
+
+#[tokio::test]
+async fn gemini_missing_finish_reason_and_invalid_arguments_are_incomplete() {
+    for response in [
+        serde_json::json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"finish","args":{"message":"partial"}}}]}}]}),
+        serde_json::json!({"candidates":[{"finishReason":"STOP","content":{"parts":[{"functionCall":{"name":"finish","args":[]}}]}}]}),
+    ] {
+        let server =
+            MockServer::start(move |_request| ("HTTP/1.1 200 OK".into(), response.to_string()));
+        let tools = tool_specs();
+        let result = RealAiProvider
+            .chat_tools(
+                &AiProviderKind::Gemini,
+                &server.endpoint(),
+                "gemini-test",
+                None,
+                tool_request(&[], &tools),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(result.tool_calls.is_empty());
+        assert!(result.incomplete_reason.is_some());
+    }
 }

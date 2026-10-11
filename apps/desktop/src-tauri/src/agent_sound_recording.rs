@@ -275,12 +275,7 @@ fn call_inner(
 }
 
 fn decode<T: for<'de> Deserialize<'de>>(value: Value) -> ToolResult<T> {
-    serde_json::from_value(value).map_err(|_| {
-        ToolError::new(
-            ToolErrorCode::Validation,
-            "Operation parameters are invalid.",
-        )
-    })
+    float_tools::decode_operation_arguments(value, "Operation parameters are invalid.")
 }
 
 fn map_error(error: DesktopError) -> ToolError {

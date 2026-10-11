@@ -4,9 +4,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use float_core::{
-    AudioClipContent, Clip, ClipContent, ClipExtent, ClipFades, ClipPlacement, Db, MediaAsset,
-    MediaId, MediaStorageMode, MixerState, Pan, Project, ProjectId, ProjectMeta, SampleTime,
-    StretchMode, TempoMap, TimeSignature, Track, TrackId, TrackKind, TrackMixState,
+    AddTrack, AudioClipContent, Batch, Clip, ClipContent, ClipExtent, ClipFades, ClipPlacement,
+    Command, Db, MediaAsset, MediaId, MediaStorageMode, MixerState, Pan, Project, ProjectId,
+    ProjectMeta, SampleTime, SendRoute, SetTrackParam, StretchMode, TempoMap, TimeSignature, Track,
+    TrackId, TrackKind, TrackMixState, TrackParam,
 };
 use float_dsp::AnalysisKind;
 use float_engine::{EngineService, EngineServiceThread};
@@ -182,6 +183,288 @@ fn track_analysis_isolated_from_other_tracks_while_mix_contains_both() {
         "the low band is dominated by the same low sine: isolated={track_low_band:.2} dBFS, mix={mix_low_band:.2} dBFS"
     );
     assert_eq!(api.get_project_overview().unwrap().revision, revision);
+}
+
+#[test]
+fn bus_analysis_measures_its_routed_return_instead_of_the_full_mix() {
+    let source_id = TrackId::from_uuid(uid(70));
+    let unrelated_id = TrackId::from_uuid(uid(71));
+    let bus_id = TrackId::from_uuid(uid(72));
+    let source_media = media_id(73);
+    let unrelated_media = media_id(74);
+    let project = Project::new(
+        ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(uid(1)),
+            SAMPLE_RATE,
+            TempoMap::constant(SAMPLE_RATE, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap(),
+        vec![
+            Track::with_clips(
+                source_id,
+                TrackKind::Audio,
+                "Bus source",
+                vec![clip(75, source_media, FRAMES)],
+                TrackMixState::default(),
+            ),
+            Track::with_clips(
+                unrelated_id,
+                TrackKind::Audio,
+                "Unrelated track",
+                vec![clip(76, unrelated_media, FRAMES)],
+                TrackMixState::default(),
+            ),
+            Track::new(bus_id, TrackKind::Bus, "Submix"),
+        ],
+        MixerState::with_sends(
+            None,
+            vec![SendRoute {
+                source: source_id,
+                destination: bus_id,
+                gain: Db::UNITY,
+                enabled: true,
+                pre_fader: false,
+                source_output: None,
+                destination_input: None,
+            }],
+        ),
+        vec![
+            asset(source_media, "bus-source"),
+            asset(unrelated_media, "other"),
+        ],
+    )
+    .unwrap();
+    let mut media = HashMap::new();
+    media.insert(source_media, sine(110.0, 0.05, FRAMES));
+    media.insert(unrelated_media, sine(1_600.0, 0.30, FRAMES));
+    let api = api(project, media);
+    let revision = api.get_project_overview().unwrap().revision;
+    let bus = api
+        .analyze_audio_in_range(
+            AnalysisTarget::Track { track_id: bus_id },
+            AnalysisKind::Full,
+            Some(float_tools::SampleRange {
+                start_sample: 0,
+                end_sample: FRAMES as u64,
+            }),
+        )
+        .unwrap();
+    let mix = api
+        .analyze_audio(
+            AnalysisTarget::Range {
+                range: float_tools::SampleRange {
+                    start_sample: 0,
+                    end_sample: FRAMES as u64,
+                },
+            },
+            AnalysisKind::Full,
+        )
+        .unwrap();
+    assert_full_result(&bus, revision);
+    assert_full_result(&mix, revision);
+    assert_eq!(bus.isolated_track, Some(bus_id));
+    let bus_peak = bus.analysis.loudness.unwrap().true_peak_dbtp;
+    let mix_peak = mix.analysis.loudness.unwrap().true_peak_dbtp;
+    assert!(
+        mix_peak > bus_peak + 5.0,
+        "bus measurement included unrelated mix audio: bus={bus_peak:.2} dBTP, mix={mix_peak:.2} dBTP"
+    );
+    let proposal = api
+        .propose_commands_at_revision(
+            Batch::new(
+                "Adjust unrelated track",
+                vec![Command::SetTrackParam(SetTrackParam {
+                    track: unrelated_id,
+                    value: TrackParam::Volume(Db::new(-6.0).unwrap()),
+                })],
+            ),
+            None,
+            revision,
+        )
+        .unwrap();
+    let range = float_tools::SampleRange {
+        start_sample: 0,
+        end_sample: FRAMES as u64,
+    };
+    let compared = api
+        .compare_preview_with_target(
+            proposal.draft_id,
+            range,
+            AnalysisTarget::Track { track_id: bus_id },
+            Some(revision),
+        )
+        .unwrap();
+    let rendered = api
+        .render_draft_preview(
+            proposal.draft_id,
+            range,
+            Some(AnalysisTarget::Track { track_id: bus_id }),
+            revision,
+        )
+        .unwrap();
+    assert_eq!(rendered.analysis, compared.proposed.analysis);
+    assert_eq!(rendered.audio, compared.proposed.audio);
+    assert_eq!(rendered.source_revision, Some(revision));
+}
+
+#[test]
+fn compare_preview_track_target_isolates_audio_for_both_revisions() {
+    let target_id = TrackId::from_uuid(uid(80));
+    let other_id = TrackId::from_uuid(uid(81));
+    let target_media = media_id(82);
+    let other_media = media_id(83);
+    let mut media = HashMap::new();
+    media.insert(target_media, sine(110.0, 0.08, FRAMES));
+    media.insert(other_media, sine(1_600.0, 0.30, FRAMES));
+    let api = api(
+        project(
+            vec![
+                Track::with_clips(
+                    target_id,
+                    TrackKind::Audio,
+                    "Target",
+                    vec![clip(84, target_media, FRAMES)],
+                    TrackMixState::default(),
+                ),
+                Track::with_clips(
+                    other_id,
+                    TrackKind::Audio,
+                    "Other",
+                    vec![clip(85, other_media, FRAMES)],
+                    TrackMixState::default(),
+                ),
+            ],
+            vec![
+                asset(target_media, "compare-target"),
+                asset(other_media, "compare-other"),
+            ],
+        ),
+        media,
+    );
+    let revision = api.get_project_overview().unwrap().revision;
+    let proposal = api
+        .propose_commands(
+            Batch::new(
+                "Change unrelated track",
+                vec![Command::SetTrackParam(SetTrackParam {
+                    track: other_id,
+                    value: TrackParam::Volume(Db::new(-12.0).unwrap()),
+                })],
+            ),
+            None,
+        )
+        .unwrap();
+    let range = float_tools::SampleRange {
+        start_sample: 0,
+        end_sample: FRAMES as u64,
+    };
+    let mix_comparison = api.compare_preview(proposal.draft_id, range).unwrap();
+    let mix_before = mix_comparison.base.analysis;
+    let mix_after = mix_comparison.proposed.analysis;
+    let compared = api
+        .compare_preview_with_target(
+            proposal.draft_id,
+            range,
+            AnalysisTarget::Track {
+                track_id: target_id,
+            },
+            Some(revision),
+        )
+        .unwrap();
+    let rendered = api
+        .render_draft_preview(
+            proposal.draft_id,
+            range,
+            Some(AnalysisTarget::Track {
+                track_id: target_id,
+            }),
+            revision,
+        )
+        .unwrap();
+    assert_eq!(rendered.analysis, compared.proposed.analysis);
+    assert_eq!(rendered.audio.len(), compared.proposed.audio.len());
+    assert_eq!(rendered.source_revision, compared.proposed.source_revision);
+    assert_eq!(compared.base.source_revision, Some(revision));
+    assert_eq!(compared.proposed.source_revision, Some(revision));
+    assert!(
+        (compared.base.analysis.loudness.unwrap().true_peak_dbtp
+            - compared.proposed.analysis.loudness.unwrap().true_peak_dbtp)
+            .abs()
+            < 0.05,
+        "unrelated-track changes must not contaminate targeted Audio comparison"
+    );
+    let draft = api
+        .list_drafts()
+        .unwrap()
+        .into_iter()
+        .find(|draft| draft.draft_id == proposal.draft_id)
+        .unwrap();
+    assert_eq!(draft.analysis_before, Some(mix_before));
+    assert_eq!(draft.analysis_after, Some(mix_after));
+}
+
+#[test]
+fn compare_preview_track_target_handles_a_track_added_by_the_draft() {
+    let added_id = TrackId::from_uuid(uid(90));
+    let api = api(project(vec![], vec![]), HashMap::new());
+    let revision = api.get_project_overview().unwrap().revision;
+    let proposal = api
+        .propose_commands(
+            Batch::new(
+                "Add analysis target",
+                vec![Command::AddTrack(AddTrack {
+                    id: added_id,
+                    kind: TrackKind::Audio,
+                    name: "New target".into(),
+                })],
+            ),
+            None,
+        )
+        .unwrap();
+    let compared = api
+        .compare_preview_with_target(
+            proposal.draft_id,
+            float_tools::SampleRange {
+                start_sample: 0,
+                end_sample: 512,
+            },
+            AnalysisTarget::Track { track_id: added_id },
+            Some(revision),
+        )
+        .unwrap();
+    let rendered = api
+        .render_draft_preview(
+            proposal.draft_id,
+            float_tools::SampleRange {
+                start_sample: 0,
+                end_sample: 512,
+            },
+            Some(AnalysisTarget::Track { track_id: added_id }),
+            revision,
+        )
+        .unwrap();
+    assert_eq!(rendered.analysis, compared.proposed.analysis);
+    assert_eq!(rendered.audio, compared.proposed.audio);
+    assert_eq!(compared.base.source_revision, Some(revision));
+    assert_eq!(compared.proposed.source_revision, Some(revision));
+    assert_eq!(
+        compared.base.analysis.loudness.unwrap().true_peak_dbtp,
+        -120.0
+    );
+    assert_eq!(
+        compared.proposed.analysis.loudness.unwrap().true_peak_dbtp,
+        -120.0
+    );
+    let draft = api
+        .list_drafts()
+        .unwrap()
+        .into_iter()
+        .find(|draft| draft.draft_id == proposal.draft_id)
+        .unwrap();
+    assert!(draft.analysis_before.is_none());
+    assert!(draft.analysis_after.is_none());
 }
 
 #[test]

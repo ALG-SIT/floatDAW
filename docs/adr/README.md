@@ -69,3 +69,4 @@
 | [ADR-0107: Windows/Linuxで`.floatproj`を単一ファイル形式にする](0107-single-file-project-container.md) | `0107-single-file-project-container.md` |
 | [ADR-0108: 新規プロジェクトは全OSで単一ファイルの`.floatproj`にする](0108-single-file-project-on-every-os.md) | `0108-single-file-project-on-every-os.md` |
 | [ADR-0109: 共通の制作SkillsとAgent API](0109-shared-production-skills-api.md) | `0109-shared-production-skills-api.md` |
+| [ADR-0110: AIパートナーのハーネス](0110-partner-harness.md) | `0110-partner-harness.md` |

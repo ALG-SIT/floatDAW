@@ -1740,6 +1740,15 @@ impl StructuredDiff {
         self.impact
     }
 
+    /// Concatenates diffs in order: changes are chained and impacts are summed.
+    pub fn concat(diffs: impl IntoIterator<Item = Self>) -> Self {
+        let mut combined = Self::empty();
+        for diff in diffs {
+            combined.append(diff);
+        }
+        combined
+    }
+
     pub(crate) fn append(&mut self, mut other: Self) {
         self.changes.append(&mut other.changes);
         self.impact.affected_entities = self

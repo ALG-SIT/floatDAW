@@ -44,6 +44,15 @@ pub enum HistoryActorLog {
     },
 }
 
+/// Agent-run Undo group recorded with a history line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryUndoGroupLog {
+    /// Stable run identifier (UUID text).
+    pub id: String,
+    /// Label shown by Undo for the whole group.
+    pub label: String,
+}
+
 /// One persisted history line. This mirrors the in-memory `HistoryEntry` summary
 /// without embedding full snapshots.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +69,9 @@ pub struct HistoryLogRecord {
     pub command_kinds: Vec<String>,
     /// Caller-supplied timestamp.
     pub timestamp: i64,
+    /// Undo group of the committing agent run. Absent on lines written before groups existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_group: Option<HistoryUndoGroupLog>,
 }
 
 /// Result of reading the log: the valid prefix plus corruption information.
@@ -358,7 +370,10 @@ fn crc32(bytes: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{HistoryActorLog, HistoryLogRecord, HistoryLogWriter, crc32, read_history_log};
+    use super::{
+        HistoryActorLog, HistoryLogRecord, HistoryLogWriter, HistoryUndoGroupLog, crc32,
+        read_history_log,
+    };
 
     #[test]
     fn crc32_matches_known_vector() {
@@ -374,6 +389,7 @@ mod tests {
             label: format!("Space: {entry_id}%"),
             command_kinds: vec!["set_effect_param".to_owned()],
             timestamp: entry_id as i64,
+            undo_group: None,
         }
     }
 
@@ -424,5 +440,27 @@ mod tests {
             read.records.iter().map(|r| r.entry_id).collect::<Vec<_>>(),
             vec![1, 2]
         );
+    }
+
+    #[test]
+    fn lines_without_an_undo_group_still_read_and_groups_roundtrip() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let legacy = r#"{"entry_id":3,"revision":4,"actor":{"type":"user"},"label":"old","command_kinds":["set_track_param"],"timestamp":9}"#;
+        let line = format!("{:08x} {legacy}\n", crc32(legacy.as_bytes()));
+        std::fs::write(dir.path().join(super::HISTORY_LOG), line).expect("write legacy line");
+        let mut grouped = record(4);
+        grouped.undo_group = Some(HistoryUndoGroupLog {
+            id: "00000000-0000-0000-0000-000000000007".to_owned(),
+            label: "AI: lower the lead".to_owned(),
+        });
+        super::append_history_record(dir.path(), &grouped).expect("append grouped");
+        let read = read_history_log(dir.path());
+        assert!(!read.truncated);
+        assert_eq!(read.records.len(), 2);
+        assert_eq!(read.records[0].entry_id, 3);
+        assert_eq!(read.records[0].undo_group, None);
+        assert_eq!(read.records[1], grouped);
+        let plain = serde_json::to_string(&record(1)).unwrap();
+        assert!(!plain.contains("undo_group"));
     }
 }
