@@ -75,12 +75,22 @@ export interface ChatMessage {
   planArtifacts?: { stage: string; status: string; content: unknown }[];
 }
 
+export function localizedRouterFallback(
+  route: AiRouteSummary,
+  t: (key: MessageKey) => string,
+): string | null {
+  if (route.source !== "fallback") return null;
+  if (route.reason === "clarification_router_context_limit") return t("partner.fallbackContextLimit");
+  if (route.reason === "clarification_missing_user_message") return t("partner.fallbackMissingRequest");
+  return t("partner.fallbackRouterUnavailable");
+}
+
 interface AiProgressPlanStep {
   text: string;
   status: "pending" | "in_progress" | "done" | "blocked";
 }
 
-interface AiRouteSummary {
+export interface AiRouteSummary {
   mode: "answer_only" | "answer_with_project_context" | "propose_project_edit" | "ask_clarifying_question";
   project_summary: boolean;
   selection_detail: boolean;
@@ -3811,7 +3821,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       const modelMsg: ChatMessage = {
         id: `assistant-${reqId}`,
         role: "model",
-        content: res.response.text,
+        content: localizedRouterFallback(res.route, t) ?? res.response.text,
         provider,
         scope: scopeStr,
         draftId: res.draft_id,

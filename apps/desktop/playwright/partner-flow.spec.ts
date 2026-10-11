@@ -49,7 +49,7 @@ test("keeps the one-screen conversation and composer reachable through waiting, 
         if (attempt === 1) throw new Error("timeout");
         return {
           response: { text: "## Mix notes\n\n" + "Detailed explanation.\n\n".repeat(50) + "Final recommendation.", proposed_batch: null },
-          route: { mode: "answer_only", project_summary: false, selection_detail: false, timeline_structure: false, plugin_catalog: false, action_catalog: false, command_schema: false, source: "fallback", reason: "Fixture route", confidence: null },
+          route: { mode: "answer_only", project_summary: false, selection_detail: false, timeline_structure: false, plugin_catalog: false, action_catalog: false, command_schema: false, source: "llm", reason: "Fixture route", confidence: null },
           proposal_status: "not_requested",
           validation_errors: [],
           plan_artifacts: [],
@@ -442,7 +442,7 @@ test("each Partner turn shows the brief it derived and its alternatives inline, 
     };
     const result = (text: string, sessionId?: string) => ({
       response: { text, proposed_batch: null },
-      route: { mode: "answer_only", project_summary: false, selection_detail: false, timeline_structure: false, plugin_catalog: false, action_catalog: false, command_schema: false, source: "fallback", reason: "Fixture route", confidence: null },
+      route: { mode: "answer_only", project_summary: false, selection_detail: false, timeline_structure: false, plugin_catalog: false, action_catalog: false, command_schema: false, source: "llm", reason: "Fixture route", confidence: null },
       proposal_status: "not_requested",
       validation_errors: [],
       plan_artifacts: sessionId ? [{ stage: "production_session", status: "completed", content: { session_id: sessionId } }] : [],
@@ -511,4 +511,50 @@ test("each Partner turn shows the brief it derived and its alternatives inline, 
   await prompt.press("Enter");
   await expect(pane.locator(".role-model").last()).toContainText("It is in A minor.");
   await expect(pane.locator(".role-model").last().getByTestId("partner-work")).toHaveCount(0);
+});
+
+test("shows a Japanese UI fallback message when the classifier has no response language", async ({ page }) => {
+  await installTauriFixture(page);
+  await page.addInitScript(() => {
+    const internals = window.__TAURI_INTERNALS__!;
+    const original = internals.invoke.bind(internals);
+    internals.invoke = async (command, args = {}) => {
+      if (command === "get_app_settings") {
+        const settings = await original(command, args) as { general: object; ai: object };
+        return { ...settings, general: { ...settings.general, language: "ja" }, ai: { ...settings.ai, provider: "ollama", model: "fixture" } };
+      }
+      if (command === "chat_ai") {
+        return {
+          response: { text: "I couldn't classify this request safely. Check the model connection and try again.", proposed_batch: null },
+          route: {
+            mode: "ask_clarifying_question",
+            project_summary: false,
+            selection_detail: false,
+            timeline_structure: false,
+            plugin_catalog: false,
+            action_catalog: false,
+            command_schema: false,
+            source: "fallback",
+            reason: "clarification_router_context_limit",
+            confidence: null,
+          },
+          proposal_status: "not_requested",
+          validation_errors: [],
+          plan_artifacts: [],
+        };
+      }
+      return original(command, args);
+    };
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: /^空のプロジェクト/ }).click();
+  await page.getByRole("button", { name: "AI パートナー", exact: true }).click();
+  const input = page.locator(".ai-chat-composer textarea");
+  await input.fill("続けてください");
+  await input.press("Enter");
+
+  const answer = page.locator(".role-model").last();
+  await expect(answer).toContainText("会話が長くなりました。新しいチャットで依頼してください。");
+  await expect(answer).not.toContainText("Check the model connection");
 });

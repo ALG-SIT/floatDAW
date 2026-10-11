@@ -12,17 +12,16 @@ AI編集の演出は、投影されたrevisionと連続する履歴の差分を�
 
 ローカルモデルを優先し、LM Studioの`qwen3.6-35b-a3b-splash`で検証した。Geminiは`gemini-3.8-flash`を使った。モデルに渡したプロジェクトは同梱デモの複製で、元のプロジェクトは維持した。
 
-表1に`ai_partner_accept.py`の結果を示す。音量とMIDIのケースはDraftへまとめ、キャンセルのケースは変更を残さない。
+表1に、モデルで意図を判定する構成の`ai_partner_accept.py`の結果を示す。成功した変更はDraftへまとめ、取り消し後に元の状態へ戻した。
 
 | モデル | ケース | 結果 |
 | --- | --- | --- |
 | Qwen | P04_gain_change | Trumpetを9 dBから7 dBへ変更し、他の設定を維持 |
-| Qwen | P06_four_bar_midi_track | FloatSynthのMIDIトラックを1本、16ノート、3.88小節で作成 |
-| Qwen | P10_cancel_retry | キャンセル後の再試行でテンポ76 BPMを返し、編集なし |
+| Qwen | P06_four_bar_midi_track | 編集として分類し、配置する区間の確認で停止。変更なし |
 | Gemini | P04_gain_change | Trumpetを9 dBから7 dBへ変更し、他の設定を維持 |
 | Gemini | P06_four_bar_midi_track | FloatSynthのMIDIトラックを1本、13ノート、3.75小節で作成 |
 
-両モデルで品質条件、プロジェクトの整合性、元ファイルの維持を満たした。GeminiのMIDI生成では、作成したパートの信号を全範囲で測定し、−13.3 LUFS、−4.0 dBTPを得た。実行中には計画と日本語の判断要約を含むイベントが届いた。
+成功した3件では品質条件、プロジェクトの整合性、元ファイルの維持を満たした。QwenのMIDI作成は、配置を明示した追加検証でも音源検索の反復で停止した。モデルによる実行の安定性にはこの制約が残る。手順と操作記録は[ハーネスの検証](partner-harness-2026-10-11.md)にまとめた。
 
 Qwenへ「この曲のミックスを調整したい。音量バランスを整えてください」と依頼した直接編集では、revisionが37から52へ進み、14トラックのゲインまたはパンが変わった。クリップとノートは維持した。全曲のトゥルーピークは−1.2 dBTPで、変更をUndo1回で戻せる記録が残った。実行時間は287.26秒だった。この結果は操作と信号の確認であり、音楽的な好みの評価は含まない。
 
@@ -48,7 +47,7 @@ Geminiは同じスクリプトのproviderとmodelを変え、P04とP06を実行�
 
 ## 自動チェック
 
-- `npm ci`、`npm run build`、`npm test`が成功した。Vitestは72ファイル・685件、sidecarは11件が成功した。
+- `npm ci`、`npm run build`、`npm test`が成功した。Vitestは72ファイル・686件、sidecarは11件が成功した。
 - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`が成功した。ONNX fixtureには`training_venv`を使った。
 - `scripts/agent_accept.sh --work tmp/partner-magic-ux/agent --keep`が成功した。音声は48 kHz、48,384フレーム、peak 0.5、discontinuities 0だった。
 - ChromiumのUI全体72件と、Partnerの待機、長文、失敗と再試行、計画、IME、候補カード、サイドバーの専用チェックが成功した。960×800、1280×800、1920×1200で編集画面とサイドバーの境界を測り、重なりがないことを確認した。
@@ -83,4 +82,6 @@ Geminiは同じスクリプトのproviderとmodelを変え、P04とP06を実行�
 
 7件の合計はQwen 48.63秒、Gemini 36.90秒だった。Qwenの最初の分類は37.70秒、その後の分類は1.62〜2.31秒だった。これは分類だけの計測で、プロジェクト編集の時間を含まない。分類に失敗した場合は質問へ切り替え、文章ルールで再判定しない。
 
-ローカルのworkspace検証は1,300件成功、失敗0件、16件ignored。最終のdesktop lib検証は278件成功、1件ignored。実モデル用のignoredテストは上記のとおり両モデルで明示実行した。Clippyはwarning 0、fmtとproduction buildも成功した。フロントエンドの685件とsidecarの11件、ChromiumのUI操作72件が成功した。
+バックエンドの品質ゲートは[ハーネスの検証](partner-harness-2026-10-11.md)に記録する。フロントエンドのproduction build、686件のテスト、sidecarの11件、ChromiumのUI操作73件が成功した。
+
+分類が失敗した時の案内は、会話の長さ・入力の欠落・接続失敗の構造化された理由とUI言語に合わせる。成功応答はそのまま表示する。日本語設定で英語のfallback本文を受け取るブラウザー回帰を含め、Chromium全73件が成功した。
