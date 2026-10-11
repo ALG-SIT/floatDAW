@@ -109,13 +109,20 @@ fn redact_paths(value: &mut Value) {
             let chars = text.chars().collect::<Vec<_>>();
             let has_path = text.contains("~/")
                 || text
-                    .split(|c: char| c.is_whitespace() || "\"'=:([]{`,}".contains(c))
+                    .split(|c: char| "\"'=:([]{`,};\n\r".contains(c))
                     .any(|word| {
-                        let normalized = word.replace('\\', "/");
+                        let normalized = word
+                            .trim()
+                            .trim_end_matches(['.', '!', '?'])
+                            .replace('\\', "/");
                         let Some((_, file)) = normalized.rsplit_once('/') else {
                             return false;
                         };
-                        normalized.starts_with("./")
+                        (normalized.matches('/').count() >= 2
+                            && normalized
+                                .split_whitespace()
+                                .any(|part| part.ends_with('/')))
+                            || normalized.starts_with("./")
                             || normalized.starts_with("../")
                             || file.rsplit_once('.').is_some_and(|(stem, extension)| {
                                 !stem.is_empty()
@@ -200,7 +207,7 @@ mod tests {
         let payload = json!({"call_id":"call-1", "revision_before":3,
             "arguments":{"path":"/Users/private/Music/a song.wav", "notes":"C4 1/3"},
             "output_path":"mix.wav",
-            "relative":["exports/mix.wav", "samples/kick.wav", r"samples\kick.wav", "failed to open samples/kick.wav"],
+            "relative":["exports/mix.wav", "samples/kick.wav", r"samples\kick.wav", "failed to open samples/kick.wav", "failed to open exports/my mix.wav", "exports/stems/", "failed to open exports/stems/ for rendering"],
             "notation":"audio/MIDI and/or C/E C4 1/3",
             "nested":[r"C:\Users\private\song.wav", r"\\server\private\song.wav"],
             "result":r#"{"output_path":"/private/folder/export.wav"}"#});
@@ -209,6 +216,8 @@ mod tests {
         assert!(!written.contains("private"));
         assert!(!written.contains("mix.wav"));
         assert!(!written.contains("kick.wav"));
+        assert!(!written.contains("my mix.wav"));
+        assert!(!written.contains("stems"));
         let event: Value = serde_json::from_str(written.trim()).unwrap();
         assert_eq!(event["call_id"], "call-1");
         assert_eq!(event["revision_before"], 3);
