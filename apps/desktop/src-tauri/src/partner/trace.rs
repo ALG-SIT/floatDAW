@@ -1,8 +1,8 @@
 //! Per-run JSONL traces for diagnosis and evaluation (ADR-0110 "記録と評価").
 //!
 //! Traces stay on this machine in the app configuration directory. They never
-//! contain credentials; tool arguments and model text are recorded because the
-//! user's own project and requests are already local.
+//! contain credentials. Path-bearing text is replaced before serialization; the
+//! live observations and tool arguments used by the run are unchanged.
 
 use serde_json::{Value, json};
 use std::io::Write;
@@ -68,6 +68,7 @@ impl TraceWriter {
         let Some(file) = self.file.as_mut() else {
             return;
         };
+        redact_paths(&mut payload);
         bound_strings(&mut payload);
         let line = json!({
             "elapsed_ms": self.started.elapsed().as_millis() as u64,
@@ -88,6 +89,31 @@ impl TraceWriter {
         } else {
             self.file = None;
         }
+    }
+}
+
+/// Redacts the complete string when it contains a local path, including paths
+/// embedded in JSON observations or errors. Avoid retaining partial directories.
+fn redact_paths(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            let chars = text.chars().collect::<Vec<_>>();
+            let has_path = text.contains("~/")
+                || chars.iter().enumerate().any(|(index, c)| {
+                    (*c == '/'
+                        && (index == 0
+                            || chars[index - 1].is_whitespace()
+                            || "\"'=:([]{`".contains(chars[index - 1])))
+                        || (*c == '\\'
+                            && (index == 0 || chars[index - 1] == ':' || chars[index - 1] == '\\'))
+                });
+            if has_path {
+                *text = "[redacted local path]".to_owned();
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_paths),
+        Value::Object(map) => map.values_mut().for_each(redact_paths),
+        _ => {}
     }
 }
 
@@ -132,6 +158,27 @@ fn prune(directory: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_redacts_nested_paths_and_embedded_observations_without_mutating_inputs() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut writer = TraceWriter::open(directory.path(), uuid::Uuid::new_v4());
+        let payload = json!({"call_id":"call-1", "revision_before":3,
+            "arguments":{"path":"/Users/private/Music/a song.wav", "notes":"C4 1/3"},
+            "nested":[r"C:\Users\private\song.wav", r"\\server\private\song.wav"],
+            "result":r#"{"output_path":"/private/folder/export.wav"}"#});
+        writer.event("tool", payload.clone());
+        let written = std::fs::read_to_string(writer.path().unwrap()).unwrap();
+        assert!(!written.contains("private"));
+        let event: Value = serde_json::from_str(written.trim()).unwrap();
+        assert_eq!(event["call_id"], "call-1");
+        assert_eq!(event["revision_before"], 3);
+        assert_eq!(event["data"]["arguments"]["notes"], "C4 1/3");
+        assert_eq!(
+            payload["arguments"]["path"],
+            "/Users/private/Music/a song.wav"
+        );
+    }
 
     #[test]
     fn traces_are_bounded_and_pruned() {

@@ -631,10 +631,14 @@ def restore_baseline(ctx: SimpleNamespace, state_start: Any, drafts_start: list[
         except (RuntimeError, subprocess.TimeoutExpired, KeyError):
             pass
     undone = 0
+    baseline = checks.project_signature(checks.normalize_state(state_start))
     for _ in range(checks.history_entries_added(state_start, state_now)):
+        if checks.project_signature(checks.normalize_state(state_now)) == baseline:
+            break
         try:
             call_floatctl(ctx.floatctl, ctx.target, "undo", {"approve": True}, ctx.env, ctx.secrets, timeout=30)
             undone += 1
+            _drafts, state_now = ctx.capture_snapshot()
         except (RuntimeError, subprocess.TimeoutExpired):
             break
     _drafts, state_end = ctx.capture_snapshot()
@@ -962,6 +966,8 @@ def run(args: argparse.Namespace) -> int:
                         "verdict": evaluation["verdict"], "reason": evaluation["reason"],
                     })
                     print(f"{fixture['id']} #{trial}: {evaluation['verdict']} {evaluation['reason']}", file=sys.stderr)
+                    if ctx.baseline_drift:
+                        raise RuntimeError("trial cleanup did not restore the baseline; further trials were stopped")
 
             final_state = call_floatctl(floatctl, rpc_target, "query_state", {}, env, secrets)
             summary["project_revision_after"] = final_state.get("revision") if isinstance(final_state, dict) else None

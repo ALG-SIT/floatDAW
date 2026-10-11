@@ -158,6 +158,8 @@ pub trait AiProvider: Send + Sync {
     ) -> BoxFuture<'a, Result<AiResponse, String>>;
 
     /// Sends a chat request with multiple native function tools.
+    /// The loopback override is for injected mock callers; production always passes false.
+    #[allow(clippy::too_many_arguments)]
     fn chat_tools<'a>(
         &'a self,
         _kind: &'a AiProviderKind,
@@ -166,6 +168,7 @@ pub trait AiProvider: Send + Sync {
         _secret: Option<&'a RedactedSecret>,
         _request: crate::ai_tools::ToolChatRequest<'a>,
         _timeout: Duration,
+        _allow_loopback_http_for_https: bool,
     ) -> BoxFuture<'a, Result<crate::ai_tools::ToolChatResponse, String>> {
         Box::pin(async { Err("tool calling is not supported by this provider".to_owned()) })
     }
@@ -1189,12 +1192,21 @@ impl AiProvider for RealAiProvider {
         secret: Option<&'a RedactedSecret>,
         request: crate::ai_tools::ToolChatRequest<'a>,
         timeout: Duration,
+        allow_loopback_http_for_https: bool,
     ) -> BoxFuture<'a, Result<crate::ai_tools::ToolChatResponse, String>> {
         Box::pin(async move {
             let client = build_client(timeout)?;
             match kind {
                 AiProviderKind::Gemini => {
-                    chat_tools_gemini(&client, endpoint, model, secret, request).await
+                    chat_tools_gemini(
+                        &client,
+                        endpoint,
+                        model,
+                        secret,
+                        request,
+                        allow_loopback_http_for_https,
+                    )
+                    .await
                 }
                 AiProviderKind::LmStudio => {
                     chat_tools_lm_studio(&client, endpoint, model, secret, request).await
@@ -1213,20 +1225,12 @@ async fn chat_tools_gemini(
     model: &str,
     secret: Option<&RedactedSecret>,
     request: crate::ai_tools::ToolChatRequest<'_>,
+    allow_loopback_http_for_https: bool,
 ) -> Result<crate::ai_tools::ToolChatResponse, String> {
     use crate::ai_tools::{
         HarnessMessage, ToolCall, ToolChatResponse, normalized_tool, parse_arguments,
     };
-    let allow_mock_endpoint = reqwest::Url::parse(endpoint).ok().is_some_and(|url| {
-        url.scheme() == "http"
-            && url.host_str().is_some_and(|host| {
-                host == "localhost"
-                    || host
-                        .parse::<std::net::IpAddr>()
-                        .is_ok_and(|ip| ip.is_loopback())
-            })
-    });
-    let base = gemini_base_url(endpoint, allow_mock_endpoint)?;
+    let base = gemini_base_url(endpoint, allow_loopback_http_for_https)?;
     let model = model.strip_prefix("models/").unwrap_or(model);
     let url = format!("{base}/v1beta/models/{model}:generateContent");
     let tools = request

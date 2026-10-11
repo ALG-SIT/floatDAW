@@ -1997,3 +1997,55 @@ fn explicit_plugin_input_can_target_an_audio_track_without_allowing_implicit_aud
     });
     assert!(send.validate(bus.project()).is_err());
 }
+
+#[test]
+fn grouped_history_moves_enforce_the_combined_affected_entity_budget() {
+    let mut bus = CommandBus::new(project(vec![audio_track(2, vec![audio_clip(20, 0, 100)])]));
+    let group = float_core::UndoGroup {
+        id: Uuid::new_v4(),
+        label: "Split twice".into(),
+    };
+    for (timestamp, clip, right_clip) in [(1, 20, 21), (2, 21, 22)] {
+        bus.apply_batch(
+            Batch::new(
+                "split",
+                vec![Command::SplitClip(SplitClip {
+                    clip: clip_id(clip),
+                    right_clip: clip_id(right_clip),
+                    at: DurationValue::Samples(20),
+                })],
+            ),
+            user_context(timestamp, permissive_policy(8)).with_undo_group(Some(group.clone())),
+        )
+        .unwrap();
+    }
+    let committed = bus.project().clone();
+    let revision = bus.revision();
+    let limited = permissive_policy(2);
+    assert!(matches!(
+        bus.undo(&limited, true),
+        Err(CommandError::DiffTooLarge {
+            actual: 4,
+            maximum: 2
+        })
+    ));
+    assert_eq!(bus.project(), &committed);
+    assert_eq!(bus.revision(), revision);
+    assert_eq!(bus.history_cursor(), 2);
+    let authorized = permissive_policy(4);
+    bus.undo(&authorized, true).unwrap();
+    let baseline = bus.project().clone();
+    let revision = bus.revision();
+    assert!(matches!(
+        bus.redo(&limited, true),
+        Err(CommandError::DiffTooLarge {
+            actual: 4,
+            maximum: 2
+        })
+    ));
+    assert_eq!(bus.project(), &baseline);
+    assert_eq!(bus.revision(), revision);
+    assert_eq!(bus.history_cursor(), 0);
+    bus.redo(&authorized, true).unwrap();
+    assert_eq!(bus.project(), &committed);
+}

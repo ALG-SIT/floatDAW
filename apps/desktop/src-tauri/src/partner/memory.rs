@@ -154,10 +154,15 @@ pub(crate) fn save(path: &Path, store: &PreferenceStore) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(store)
         .map_err(|_| "Could not encode the preference memory".to_owned())?;
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    std::fs::write(&temporary, bytes)
-        .map_err(|_| "Could not write the preference memory".to_owned())?;
-    std::fs::rename(&temporary, path)
-        .map_err(|_| "Could not replace the preference memory".to_owned())
+    if std::fs::write(&temporary, bytes).is_err() {
+        let _ = std::fs::remove_file(&temporary);
+        return Err("Could not write the preference memory".to_owned());
+    }
+    if std::fs::rename(&temporary, path).is_err() {
+        let _ = std::fs::remove_file(&temporary);
+        return Err("Could not replace the preference memory".to_owned());
+    }
+    Ok(())
 }
 
 fn applies(item: &PreferenceItem, project_key: Option<&str>) -> bool {
@@ -344,6 +349,15 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_replacement_removes_the_temporary_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("memory.json");
+        std::fs::create_dir(&path).unwrap();
+        assert!(save(&path, &PreferenceStore::default()).is_err());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn project_identity_survives_a_move_and_migrates_location_keys() {

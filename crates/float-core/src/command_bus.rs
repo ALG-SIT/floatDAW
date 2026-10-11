@@ -850,27 +850,32 @@ impl CommandBus {
     ) -> Result<HistoryMoveResult, CommandError> {
         let span = self.undo_span().ok_or(CommandError::NothingToUndo)?;
         let entries = self.history[span.clone()].to_vec();
-        let mut diffs = Vec::with_capacity(entries.len());
-        for entry in entries.iter().rev() {
-            let reverse_diff = entry.structured_diff().reversed();
-            let forward_kinds = entry
-                .forward_commands()
+        let reverse_diff = StructuredDiff::concat(
+            entries
                 .iter()
-                .map(Command::kind)
-                .collect::<Vec<_>>();
-            let history_kinds =
-                inverse_history_kinds(entry.forward_commands(), entry.structured_diff());
-            check_permission_for_kinds(
-                &history_kinds,
-                &history_kinds,
-                &forward_kinds,
-                &reverse_diff,
-                policy,
-                ApplyMode::Execute,
-                confirmed,
-            )?;
-            diffs.push(reverse_diff);
-        }
+                .rev()
+                .map(|entry| entry.structured_diff().reversed()),
+        );
+        let forward_kinds = entries
+            .iter()
+            .flat_map(|entry| entry.forward_commands().iter().map(Command::kind))
+            .collect::<Vec<_>>();
+        let history_kinds = entries
+            .iter()
+            .rev()
+            .flat_map(|entry| {
+                inverse_history_kinds(entry.forward_commands(), entry.structured_diff())
+            })
+            .collect::<Vec<_>>();
+        check_permission_for_kinds(
+            &history_kinds,
+            &history_kinds,
+            &forward_kinds,
+            &reverse_diff,
+            policy,
+            ApplyMode::Execute,
+            confirmed,
+        )?;
         if entries
             .iter()
             .any(|entry| !matches!(entry.undo_strategy(), UndoStrategy::Snapshot { .. }))
@@ -886,7 +891,7 @@ impl CommandBus {
         self.history_cursor = span.start;
         Ok(HistoryMoveResult {
             revision,
-            structured_diff: StructuredDiff::concat(diffs),
+            structured_diff: reverse_diff,
         })
     }
 
@@ -900,24 +905,21 @@ impl CommandBus {
     ) -> Result<HistoryMoveResult, CommandError> {
         let span = self.redo_span().ok_or(CommandError::NothingToRedo)?;
         let entries = self.history[span.clone()].to_vec();
-        let mut diffs = Vec::with_capacity(entries.len());
-        for entry in &entries {
-            let forward_kinds = entry
-                .forward_commands()
-                .iter()
-                .map(Command::kind)
-                .collect::<Vec<_>>();
-            check_permission_for_kinds(
-                &forward_kinds,
-                &forward_kinds,
-                &[],
-                entry.structured_diff(),
-                policy,
-                ApplyMode::Execute,
-                confirmed,
-            )?;
-            diffs.push(entry.structured_diff().clone());
-        }
+        let forward_diff =
+            StructuredDiff::concat(entries.iter().map(|entry| entry.structured_diff().clone()));
+        let forward_kinds = entries
+            .iter()
+            .flat_map(|entry| entry.forward_commands().iter().map(Command::kind))
+            .collect::<Vec<_>>();
+        check_permission_for_kinds(
+            &forward_kinds,
+            &forward_kinds,
+            &[],
+            &forward_diff,
+            policy,
+            ApplyMode::Execute,
+            confirmed,
+        )?;
         if entries
             .iter()
             .any(|entry| !matches!(entry.undo_strategy(), UndoStrategy::Snapshot { .. }))
@@ -934,7 +936,7 @@ impl CommandBus {
         self.history_cursor = span.end;
         Ok(HistoryMoveResult {
             revision,
-            structured_diff: StructuredDiff::concat(diffs),
+            structured_diff: forward_diff,
         })
     }
 
@@ -2385,7 +2387,7 @@ mod plugin_capture_history_tests {
     }
 
     #[test]
-    fn grouped_batches_beyond_the_batch_limit_undo_and_redo_as_one_step() {
+    fn grouped_history_moves_enforce_the_combined_command_budget() {
         let (project, track, _) = fixture();
         let mut bus = CommandBus::new(project);
         let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 64);
@@ -2402,7 +2404,18 @@ mod plugin_capture_history_tests {
         assert_eq!(bus.undo_span(), Some(0..2));
         assert_eq!(bus.redo_span(), None);
 
-        let undo = bus.undo(&policy, false).unwrap();
+        assert!(matches!(
+            bus.undo(&policy, false),
+            Err(CommandError::BatchTooLarge {
+                actual: 80,
+                maximum: 64
+            })
+        ));
+        assert_eq!(bus.revision(), committed_revision);
+        assert_eq!(bus.history_cursor(), 2);
+        assert_eq!(bus.project().tracks()[0].volume(), committed_volume);
+        let authorized = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 128);
+        let undo = bus.undo(&authorized, false).unwrap();
         assert_eq!(bus.project().tracks()[0].volume(), Db::UNITY);
         assert_eq!(bus.history_cursor(), 0);
         assert_eq!(undo.revision, committed_revision.next().unwrap());
@@ -2414,7 +2427,17 @@ mod plugin_capture_history_tests {
             Err(CommandError::NothingToUndo)
         ));
 
-        let redo = bus.redo(&policy, false).unwrap();
+        assert!(matches!(
+            bus.redo(&policy, false),
+            Err(CommandError::BatchTooLarge {
+                actual: 80,
+                maximum: 64
+            })
+        ));
+        assert_eq!(bus.revision(), undo.revision);
+        assert_eq!(bus.history_cursor(), 0);
+        assert_eq!(bus.project().tracks()[0].volume(), Db::UNITY);
+        let redo = bus.redo(&authorized, false).unwrap();
         assert_eq!(bus.project().tracks()[0].volume(), committed_volume);
         assert_eq!(bus.history_cursor(), 2);
         assert_eq!(redo.revision, undo.revision.next().unwrap());

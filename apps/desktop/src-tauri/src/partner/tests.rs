@@ -72,7 +72,12 @@ impl AiProvider for ScriptedProvider {
         _secret: Option<&'a RedactedSecret>,
         request: ToolChatRequest<'a>,
         _timeout: Duration,
+        allow_loopback_http_for_https: bool,
     ) -> BoxFuture<'a, Result<ToolChatResponse, String>> {
+        assert!(
+            !allow_loopback_http_for_https,
+            "production must not enable mock endpoints"
+        );
         self.system_instructions
             .lock()
             .unwrap()
@@ -1902,4 +1907,80 @@ fn creation_object_is_distinguished_from_an_existing_track_target() {
         "track",
         &["トラックを"]
     ));
+}
+
+#[test]
+fn negated_proposals_do_not_override_direct_requests() {
+    for prompt in [
+        "don't suggest a draft; apply this change",
+        "提案ではなく実行して",
+        "ドラフトではなく適用して",
+        "do not propose a draft; execute the edit",
+    ] {
+        assert!(!wants_draft(prompt), "{prompt}");
+    }
+    for prompt in [
+        "do not apply; suggest a draft",
+        "実行ではなく提案して",
+        "don't suggest a draft; propose two alternatives",
+    ] {
+        assert!(wants_draft(prompt), "{prompt}");
+    }
+}
+
+#[test]
+fn partner_cannot_discover_or_reject_a_draft_from_another_run() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let first = ScriptedProvider::new(vec![
+        call(
+            "create_midi_part",
+            json!({"name":"Counter", "instrument":"Float Synth", "bars":"1-1", "notes":MELODY}),
+        ),
+        finish("Here is a proposal."),
+    ]);
+    let result = run_scripted(
+        &booted.facade,
+        &first,
+        "Suggest a draft melody",
+        None,
+        CancellationToken::new(),
+    );
+    let draft_id = result.draft_id.unwrap();
+    let before = booted
+        .facade
+        .agent_call("list_drafts".into(), json!({}))
+        .unwrap();
+    let second = ScriptedProvider::new(vec![
+        call("find_tools", json!({"query":"reject draft"})),
+        call("reject_draft", json!({"draft_id":draft_id})),
+        finish("No changes."),
+    ]);
+    run_scripted(
+        &booted.facade,
+        &second,
+        "Show pending work",
+        None,
+        CancellationToken::new(),
+    );
+    let after = booted
+        .facade
+        .agent_call("list_drafts".into(), json!({}))
+        .unwrap();
+    assert_eq!(before, after);
+    let requests = second.requests.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|(names, _)| !names.contains(&"reject_draft".to_owned()))
+    );
+    assert!(
+        requests
+            .last()
+            .unwrap()
+            .1
+            .iter()
+            .any(|message| matches!(message,
+        HarnessMessage::ToolResult { name, is_error:true, .. } if name == "reject_draft"))
+    );
 }
