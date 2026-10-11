@@ -434,6 +434,7 @@ pub async fn route_prompt(
         return clarification_route("clarification_router_context_limit");
     }
 
+    let mut jev_route = None;
     if let Some(config) = jev {
         let jev_timeout = deadline
             .saturating_duration_since(tokio::time::Instant::now())
@@ -451,16 +452,13 @@ pub async fn route_prompt(
         )
         .await
         {
-            return route.normalize(has_project, has_track_selection, has_clip_selection);
+            jev_route = Some(route);
         }
     }
 
     let provider_timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if provider_timeout.is_zero() {
-        return clarification_route("clarification_router_timeout");
-    }
-
-    match route_with_provider(
+    route_after_jev_or_provider(
+        jev_route,
         messages,
         RouteContext {
             has_project,
@@ -477,10 +475,39 @@ pub async fn route_prompt(
         provider_timeout,
     )
     .await
+}
+
+async fn route_after_jev_or_provider(
+    jev_route: Option<RoutePlan>,
+    messages: &[AiChatRole],
+    context: RouteContext,
+    provider: RouteProviderConfig<'_>,
+    provider_timeout: Duration,
+) -> RoutePlan {
+    if let Some(route) = jev_route
+        && !jev_route_requires_provider_fallback(&route)
     {
-        Ok(route) => route.normalize(has_project, has_track_selection, has_clip_selection),
+        return route.normalize(
+            context.has_project,
+            context.has_track_selection,
+            context.has_clip_selection,
+        );
+    }
+    if provider_timeout.is_zero() {
+        return clarification_route("clarification_router_timeout");
+    }
+    match route_with_provider(messages, context, provider, provider_timeout).await {
+        Ok(route) => route.normalize(
+            context.has_project,
+            context.has_track_selection,
+            context.has_clip_selection,
+        ),
         Err(_) => clarification_route("clarification_router_unavailable"),
     }
+}
+
+fn jev_route_requires_provider_fallback(route: &RoutePlan) -> bool {
+    matches!(route.no_change_guard, NoChangeGuard::Unsupported)
 }
 
 fn clarification_route(reason: &str) -> RoutePlan {
@@ -1532,6 +1559,85 @@ mod tests {
             serde_json::to_value(RouteSource::Fallback).unwrap(),
             json!("fallback")
         );
+    }
+
+    #[tokio::test]
+    async fn unsupported_jev_guard_uses_selected_provider_but_supported_route_does_not() {
+        let messages = history();
+        let context = RouteContext {
+            has_project: true,
+            has_track_selection: true,
+            has_clip_selection: false,
+        };
+
+        let mut jev_route = RoutePlan::conservative();
+        jev_route.mode = ResponseMode::ProposeProjectEdit;
+        jev_route.command_schema = true;
+        jev_route.source = RouteSource::Jev;
+        jev_route.no_change_guard = NoChangeGuard::Unsupported;
+
+        let mut provider_args = valid_route_args("propose_project_edit");
+        provider_args["no_change_guard"] = json!({
+            "kind":"conditional",
+            "condition":{
+                "op":"compare",
+                "fact":{"fact":"project_track_count"},
+                "operator":"eq",
+                "value":{"type":"number","value":0}
+            }
+        });
+        let provider = MockRouteProvider::new(Ok(provider_args));
+        let route = route_after_jev_or_provider(
+            Some(jev_route),
+            &messages,
+            context,
+            RouteProviderConfig {
+                provider: &provider,
+                kind: &AiProviderKind::LmStudio,
+                endpoint: "http://127.0.0.1:1234/v1",
+                model: "qwen-local",
+                secret: None,
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(route.source, RouteSource::Llm);
+        assert_eq!(provider.calls.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            route.no_change_guard,
+            NoChangeGuard::Conditional { .. }
+        ));
+
+        let provider = MockRouteProvider::new(Err("must not be called".into()));
+        let mut supported_jev_route = RoutePlan::conservative();
+        supported_jev_route.source = RouteSource::Jev;
+        supported_jev_route.no_change_guard = NoChangeGuard::Conditional {
+            condition: GuardExpr::Compare {
+                fact: ProjectFact::ProjectTrackCount,
+                operator: GuardOperator::Eq,
+                value: GuardValue::Number(0.0),
+            },
+        };
+        let route = route_after_jev_or_provider(
+            Some(supported_jev_route),
+            &messages,
+            context,
+            RouteProviderConfig {
+                provider: &provider,
+                kind: &AiProviderKind::LmStudio,
+                endpoint: "http://127.0.0.1:1234/v1",
+                model: "qwen-local",
+                secret: None,
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(route.source, RouteSource::Jev);
+        assert_eq!(provider.calls.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            route.no_change_guard,
+            NoChangeGuard::Conditional { .. }
+        ));
     }
 
     #[test]

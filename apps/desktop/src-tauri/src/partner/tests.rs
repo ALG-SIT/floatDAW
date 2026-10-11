@@ -332,6 +332,47 @@ fn track_guard_name_matching_uses_trimmed_case_insensitive_unambiguous_names() {
     booted.runtime.close_session().unwrap();
 }
 
+#[test]
+fn track_guard_name_matching_uses_the_edit_resolvers_unicode_lowercase_rule() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    add_midi_track(&booted.facade, "Δelta Трек");
+    let project = project_snapshot(&booted.facade);
+    assert_eq!(
+        evaluate_no_change_guard(&track_exists_guard("δELTA трек", true), &project).unwrap(),
+        Some(true)
+    );
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn effect_guard_reports_absent_track_false_but_ambiguous_track_unknown() {
+    use crate::jev_router::{GuardExpr, GuardOperator, GuardValue, NoChangeGuard, ProjectFact};
+    let guard = |track_name: &str| NoChangeGuard::Conditional {
+        condition: GuardExpr::Compare {
+            fact: ProjectFact::EffectExists {
+                track_name: track_name.into(),
+                plugin_id: "missing-plugin".into(),
+            },
+            operator: GuardOperator::Eq,
+            value: GuardValue::Bool(false),
+        },
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    assert_eq!(
+        evaluate_no_change_guard(&guard("Absent"), &project_snapshot(&booted.facade)).unwrap(),
+        Some(true)
+    );
+    add_midi_track(&booted.facade, "Bass");
+    add_midi_track(&booted.facade, "bass");
+    assert_eq!(
+        evaluate_no_change_guard(&guard("BASS"), &project_snapshot(&booted.facade)).unwrap(),
+        None
+    );
+    booted.runtime.close_session().unwrap();
+}
+
 fn project_has_content_guard(expected: bool) -> crate::jev_router::NoChangeGuard {
     use crate::jev_router::{GuardExpr, GuardOperator, GuardValue, NoChangeGuard, ProjectFact};
     NoChangeGuard::Conditional {
@@ -2791,6 +2832,110 @@ fn a_preference_only_route_has_no_project_edit_capabilities() {
     assert!(result.plan_artifacts.iter().any(|artifact| {
         artifact.stage == "preference_candidate" && artifact.status == "pending_approval"
     }));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn readonly_preference_and_audio_route_keeps_measurement_and_gates_finish() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../crates/float-engine/tests/golden/dry_fader_pan.wav");
+    booted.facade.import_media_path(&wav).unwrap();
+    let prompt = "今後はリバーブを控えめにしてほしい";
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "remember_preference",
+            json!({"text":"Use less reverb", "scope":"global", "evidence":prompt}),
+        ),
+        finish("All done."),
+        call("measure_mix", json!({})),
+        finish("Measured and saved the preference."),
+    ]);
+    let result = run_scripted_messages_with_route_and_config(
+        &booted.facade,
+        &provider,
+        vec![AiChatRole {
+            role: "user".into(),
+            content: prompt.into(),
+        }],
+        RoutePlan {
+            mode: crate::jev_router::ResponseMode::AnswerWithProjectContext,
+            remember_preference: true,
+            audio_analysis: true,
+            ..edit_route()
+        },
+        Some(directory.path()),
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(
+        run_artifact(&result).status,
+        "completed",
+        "{}\n{:#?}",
+        result.response.text,
+        *requests
+    );
+    assert!(requests[0].0.contains(&"measure_mix".to_owned()));
+    assert!(!requests[0].0.contains(&"edit_commands".to_owned()));
+    assert!(!requests[0].0.contains(&"create_midi_part".to_owned()));
+    assert!(requests[2].1.iter().any(|message| matches!(
+        message,
+        HarnessMessage::ToolResult { name, is_error: true, content, .. }
+            if name == "finish" && content.contains("measure_mix")
+    )));
+    let store = memory::load(&memory::memory_path(directory.path()));
+    assert_eq!(store.items.len(), 1);
+    assert_eq!(store.items[0].status, memory::PreferenceStatus::Candidate);
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn readonly_preference_and_audio_route_does_not_complete_from_prose_without_measurement() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../crates/float-engine/tests/golden/dry_fader_pan.wav");
+    booted.facade.import_media_path(&wav).unwrap();
+    let prompt = "今後はリバーブを控えめにしてほしい";
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "remember_preference",
+            json!({"text":"Use less reverb", "scope":"global", "evidence":prompt}),
+        ),
+        prose("I saved the preference.", None),
+        call("measure_mix", json!({})),
+        prose("The measurement is complete.", None),
+    ]);
+    let result = run_scripted_messages_with_route_and_config(
+        &booted.facade,
+        &provider,
+        vec![AiChatRole {
+            role: "user".into(),
+            content: prompt.into(),
+        }],
+        RoutePlan {
+            mode: crate::jev_router::ResponseMode::AnswerWithProjectContext,
+            remember_preference: true,
+            audio_analysis: true,
+            ..edit_route()
+        },
+        Some(directory.path()),
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(
+        run_artifact(&result).status,
+        "completed",
+        "{}\n{:#?}",
+        result.response.text,
+        *requests
+    );
+    assert!(requests[2].1.iter().any(|message| matches!(
+        message,
+        HarnessMessage::User { content } if content.contains("successful measure_mix")
+    )));
+    let store = memory::load(&memory::memory_path(directory.path()));
+    assert_eq!(store.items.len(), 1);
+    assert_eq!(store.items[0].status, memory::PreferenceStatus::Candidate);
     booted.runtime.close_session().unwrap();
 }
 

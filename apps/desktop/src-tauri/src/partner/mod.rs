@@ -542,7 +542,7 @@ impl Run<'_> {
                 matches!(
                     spec.name.as_str(),
                     "finish" | "ask_user" | "remember_preference"
-                )
+                ) || (self.audio_analysis_required && spec.name == "measure_mix")
             });
         }
         for name in tools::INITIAL_SHARED_TOOLS {
@@ -720,7 +720,7 @@ impl Run<'_> {
         let route_capability = if self.project_edit_allowed {
             ""
         } else if self.remember_preference {
-            "This route allows preference capture only. Do not edit the project. You may call remember_preference with an exact excerpt from the user's own message; it creates a candidate for later approval."
+            "This route allows preference capture and read-only analysis only. Do not edit the project. You may call remember_preference with an exact excerpt from the user's own message; it creates a candidate for later approval."
         } else {
             "This route is read-only. Do not make project or file changes."
         };
@@ -937,6 +937,13 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 return Terminal::Partial;
             }
             self.current_revision = self.current_project().await.map(|(_, revision)| revision);
+            if self.audio_analysis_required
+                && self.audio_analysis_satisfied
+                && self.audio_analysis_revision != self.current_revision
+            {
+                self.audio_analysis_satisfied = false;
+                self.audio_analysis_revision = None;
+            }
             let fixed = self.fixed_tokens();
             let threshold = self.budget.elide_threshold();
             let elided = self
@@ -1072,6 +1079,27 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     });
                     continue;
                 }
+                if self.audio_analysis_required && !self.audio_analysis_satisfied {
+                    if self.audio_analysis_repair_sent {
+                        self.note((
+                            "必要な音声測定を完了できなかったため、依頼を完了扱いにしませんでした。",
+                            "I could not complete the required audio measurement, so I did not mark the request complete.",
+                        ));
+                        return Terminal::NeedsInput;
+                    }
+                    self.audio_analysis_repair_sent = true;
+                    if !response.text.trim().is_empty() || response.provider_echo.is_some() {
+                        self.messages.push(HarnessMessage::Assistant {
+                            text: response.text.clone(),
+                            tool_calls: Vec::new(),
+                            provider_echo: response.provider_echo.clone(),
+                        });
+                    }
+                    self.messages.push(HarnessMessage::User {
+                        content: "[Harness] This request requires a successful measure_mix result before completion. Call measure_mix and wait for a successful, full measurement; if it cannot complete, call ask_user. Do not make project changes before the required measurement succeeds. Afterward, continue only the work allowed by this route; a read-only route still forbids project changes.".into(),
+                    });
+                    continue;
+                }
                 // If an edit was requested but the model only describes a
                 // completed edit, give it one explicit chance to call an edit
                 // tool. Keep the prose in the conversation for diagnosis, but
@@ -1153,6 +1181,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             let mut edit_repair_requested = false;
             let mut preference_repair_requested = false;
             let mut guard_finish_repair_requested = false;
+            let mut audio_analysis_completion_repair_requested = false;
             let mut plan_blocked_in_batch = false;
             let mut audio_analysis_blocked_in_batch = false;
             for call in &calls {
@@ -1316,6 +1345,19 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     }
                 }
                 if call.name == "finish"
+                    && self.audio_analysis_required
+                    && !self.audio_analysis_satisfied
+                {
+                    self.push_result(
+                        call,
+                        "Not run: this request requires a successful measure_mix result before completion. Call measure_mix; if measurement cannot complete, call ask_user. No project change was made.".into(),
+                        true,
+                        true,
+                    );
+                    audio_analysis_completion_repair_requested = true;
+                    continue;
+                }
+                if call.name == "finish"
                     && self.remember_preference
                     && self.memory_candidate.is_none()
                 {
@@ -1443,6 +1485,12 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             if preference_repair_requested {
                 self.messages.push(HarnessMessage::User {
                     content: "[Harness] This request is preference capture only. Call remember_preference with an exact excerpt from the user's own message, or call ask_user if you cannot identify one. Do not edit the project.".into(),
+                });
+                continue;
+            }
+            if audio_analysis_completion_repair_requested && terminal.is_none() {
+                self.messages.push(HarnessMessage::User {
+                    content: "[Harness] This request requires a successful measure_mix result before completion. Call measure_mix and wait for a successful, full measurement; if it cannot complete, call ask_user. Do not make project changes before the required measurement succeeds. Afterward, continue only the work allowed by this route; a read-only route still forbids project changes.".into(),
                 });
                 continue;
             }
@@ -4318,6 +4366,7 @@ fn evaluate_guard_expr(
                             .iter()
                             .any(|effect| effect.plugin_id().id == *plugin_id),
                     ),
+                    Some(None) => GuardScalar::Bool(false),
                     _ => return Ok(None),
                 },
             };
@@ -4344,10 +4393,11 @@ fn unique_track<'a>(
     name: &str,
 ) -> Option<Option<&'a float_core::Track>> {
     let name = name.trim();
+    let normalized_name = name.to_lowercase();
     let mut matches = project
         .tracks()
         .iter()
-        .filter(|track| track.name().trim().eq_ignore_ascii_case(name));
+        .filter(|track| track.name().trim().to_lowercase() == normalized_name);
     let first = matches.next();
     if matches.next().is_some() {
         None

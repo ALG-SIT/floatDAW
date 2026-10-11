@@ -146,4 +146,27 @@ async fn semantic_routes_use_the_selected_model() {
         route.plan_required,
         "persistent instruction must be interpreted from conversation"
     );
+    let consultation = [AiChatRole {
+        role: "user".into(),
+        content: "Measure the project's current loudness and remember that I prefer -14 LUFS. Do not change the project.".into(),
+    }];
+    let route = route_prompt(
+        &consultation,
+        true,
+        false,
+        false,
+        None,
+        &RealAiProvider,
+        &kind,
+        endpoint,
+        &model,
+        secret.as_ref(),
+        Duration::from_secs(120),
+    )
+    .await;
+    assert_eq!(route.source, RouteSource::Llm);
+    assert_eq!(route.mode, ResponseMode::AnswerWithProjectContext);
+    assert!(!route.command_schema);
+    assert!(route.audio_analysis);
+    assert!(route.remember_preference);
 }
