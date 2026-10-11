@@ -64,3 +64,23 @@ Geminiは同じスクリプトのproviderとmodelを変え、P04とP06を実行�
 ![図1　Partnerの進捗と入力欄](../images/partner/docked-progress.png)
 
 設計と調査資料は[AI Partnerの制作体験とハーネス](../design/0111_partner_experience.md)にまとめた。
+
+## モデルによる意図判定
+
+依頼の意図はJevまたは選択中のLLMが会話履歴から判断する。編集・相談、直接反映・Draft、作業種別、編集前の計画、音声分析、返答の言語、好みの候補、新規トラック・クリップの要否を構造化して受け取る。キーワード表、文型、引用・否定の文章処理、相対ゲインの自然文からの直接実行を削除した。
+
+`cargo test -p float-desktop --test partner_model_routing_live -- --ignored --nocapture`で、実際のLM Studio QwenとGeminiを検証した。モデルは`qwen3.6-35b-a3b-splash`と`gemini-3.8-flash`である。Geminiは`FLOAT_ROUTE_LIVE_PROVIDER=gemini`を指定し、同じテスト実行ファイルを使う。認証情報は既存のSecretManagerから取得し、ログへ出さない。
+
+各モデルで次の7件が成功した。
+
+- 日本語のミックス調整：編集
+- 英語の操作前の相談：読み取り回答
+- スペイン語のミックス調整：編集
+- フランス語の説明依頼：読み取り回答
+- 日本語の未反映の変更案：Draft
+- 計画の提示を条件にした編集：計画を必須にする
+- 会話履歴の継続する計画指示：後の編集にも適用する
+
+7件の合計はQwen 48.63秒、Gemini 36.90秒だった。Qwenの最初の分類は37.70秒、その後の分類は1.62〜2.31秒だった。これは分類だけの計測で、プロジェクト編集の時間を含まない。分類に失敗した場合は質問へ切り替え、文章ルールで再判定しない。
+
+ローカルのworkspace検証は1,300件成功、失敗0件、16件ignored。最終のdesktop lib検証は278件成功、1件ignored。実モデル用のignoredテストは上記のとおり両モデルで明示実行した。Clippyはwarning 0、fmtとproduction buildも成功した。フロントエンドの685件とsidecarの11件、ChromiumのUI操作72件が成功した。

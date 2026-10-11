@@ -88,7 +88,15 @@ interface AiRouteSummary {
   plugin_catalog: boolean;
   action_catalog: boolean;
   command_schema: boolean;
-  source: "deterministic" | "jev" | "fallback";
+  source: "llm" | "jev" | "fallback";
+  plan_required: boolean;
+  audio_analysis: boolean;
+  draft_only: boolean;
+  response_language: string;
+  remember_preference: boolean;
+  requires_new_track: boolean;
+  requires_new_clip: boolean;
+  plan_kind: "mix" | "midi_track" | "effect" | "audio_clip" | "song_structure" | "song_part";
   reason: string;
   confidence: number | null;
 }
