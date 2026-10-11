@@ -1406,9 +1406,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     );
                 }
                 self.plan = plan;
-                if let Some(summary) = summary {
-                    self.plan_summary = Some(summary.to_owned());
-                }
+                self.plan_summary = summary.map(str::to_owned);
                 self.progress_plan();
                 Outcome::Result(json!({"text": "Plan recorded."}))
             }
@@ -3710,6 +3708,10 @@ fn explicitly_requests_plan(prompt: &str) -> bool {
         "do not need a plan",
         "no plan needed",
         "without a plan",
+        "don't tell me your plan",
+        "do not tell me your plan",
+        "no need to show me the plan",
+        "without telling me the plan",
     ]
     .iter()
     .any(|phrase| lower.contains(phrase))
@@ -3743,6 +3745,7 @@ fn explicitly_requests_plan(prompt: &str) -> bool {
         "手順を説明",
         "段取りを",
         "show me the plan",
+        "tell me your plan",
         "include a plan",
         "make a plan",
         "plan your work",
