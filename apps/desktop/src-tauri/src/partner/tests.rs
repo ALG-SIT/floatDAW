@@ -1011,6 +1011,9 @@ fn a_simple_adjustment_does_not_require_a_plan() {
         "What is a work plan? Then lower Bass by 2 dB, and show me the plan before making changes."
     ));
     assert!(explicitly_requests_plan(
+        "What is a work plan and show me the plan before editing? Lower Bass by 2 dB."
+    ));
+    assert!(explicitly_requests_plan(
         "No plan needed for the summary. Then lower Bass and show me the plan before making changes."
     ));
     assert!(explicitly_requests_plan(
@@ -1069,6 +1072,31 @@ fn a_simple_adjustment_does_not_require_a_plan() {
     ));
     assert!(!requires_plan_for_request(
         "Lower Bass by 2 dB; don't give me your plan, just do it.",
+        true
+    ));
+    assert!(!requires_plan_for_request(
+        "Lower Bass by 2 dB, but do not show me the plan before making changes.",
+        true
+    ));
+    assert!(!requires_plan_for_request(
+        "Lower Bass by 2 dB, but don't show me your plan before editing.",
+        true
+    ));
+    for prompt in [
+        "Lower Bass, but don't include a plan.",
+        "Lower Bass, but do not plan your work.",
+        "Lower Bass, but don't explain the plan.",
+        "Lower Bass, but no need to outline the steps.",
+        "Lower Bass、計画を立てずに進めてください。",
+        "Lower Bass、計画を説明しないでください。",
+    ] {
+        assert!(
+            !requires_plan_for_request(prompt, true),
+            "negative plan cue unexpectedly gated edits: {prompt}"
+        );
+    }
+    assert!(!requires_plan_for_request(
+        "Bassを下げてください。計画は示さず、そのまま進めてください。",
         true
     ));
     assert!(!requires_plan_for_request(

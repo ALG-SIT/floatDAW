@@ -301,6 +301,8 @@ pub fn deterministic_route(
         ],
     );
     let has_explicit_edit_clause = has_explicit_edit_clause(&prompt);
+    let asks_for_edit = asks_for_edit
+        && (!(prompt.contains('?') || prompt.contains('？')) || has_explicit_edit_clause);
     let explicitly_forbids_edit = !conditional_existing_project_guard
         && contains_any(
             &prompt,
@@ -616,7 +618,8 @@ fn has_explicit_edit_clause(text: &str) -> bool {
                     "いただけますか",
                 ],
             );
-        (contains_any(clause, EDIT_MARKERS)
+        (!is_question
+            && contains_any(clause, EDIT_MARKERS)
             && !contains_any(clause, DESIRE_MARKERS)
             && !contains_any(clause, INSTRUCTIONAL_MARKERS)
             && !contains_any(clause, &["いいか", "かどうか"])
@@ -662,6 +665,7 @@ pub(crate) fn split_request_clauses(text: &str) -> Vec<String> {
         let mut parts = sentence
             .split([',', '，', '、'])
             .flat_map(|part| part.split(" and then "))
+            .flat_map(|part| part.split(" and "))
             .flat_map(|part| part.split(" then "))
             .flat_map(|part| {
                 part.split("その後")
@@ -670,8 +674,27 @@ pub(crate) fn split_request_clauses(text: &str) -> Vec<String> {
             })
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        if question && let Some(last) = parts.last_mut() {
-            last.push('?');
+        if question {
+            let last_is_advice = parts.last().is_some_and(|last| {
+                let last = last
+                    .trim()
+                    .strip_prefix("then ")
+                    .unwrap_or(last.trim())
+                    .trim();
+                (english_advice_request(last)
+                    || (contains_any(last, &["アドバイス", "助言", "feedback", "advice"])
+                        && contains_any(last, &["ください", "お願いします", "offer", "give"])))
+                    && !contains_any(last, &["whether", "should i", "いいか", "かどうか"])
+            });
+            if last_is_advice {
+                if let Some(last) = parts.last_mut() {
+                    last.push('?');
+                }
+            } else {
+                for part in &mut parts {
+                    part.push('?');
+                }
+            }
         }
         clauses.extend(parts);
     }
@@ -1195,6 +1218,41 @@ mod tests {
                 "Adjust this song's mix. Give me feedback after the change.",
                 true,
                 ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "Adjust this song's mix, then give me feedback?",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "Lower Bass, then give me feedback.",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "Lower Bass and then give me feedback.",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "Lower Bass, could you advise me whether I should?",
+                true,
+                ResponseMode::AnswerOnly,
+            ),
+            (
+                "Could you advise me whether I should lower Bass in this song?",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "Mix this song, if possible?",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "Can you add a bass track, adjust the kick, and export?",
+                true,
+                ResponseMode::AnswerWithProjectContext,
             ),
             (
                 "Give me advice before I lower Bass in this song.",
