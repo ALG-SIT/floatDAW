@@ -365,13 +365,6 @@ pub(crate) fn strip_degenerate_repetition(text: &str) -> String {
     text.to_owned()
 }
 
-/// True when the text is mostly Japanese, used to pick the language of the
-/// harness's own short notes.
-pub(crate) fn prefers_japanese(text: &str) -> bool {
-    text.chars()
-        .any(|character| matches!(character as u32, 0x3040..=0x30ff | 0x4e00..=0x9fff))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

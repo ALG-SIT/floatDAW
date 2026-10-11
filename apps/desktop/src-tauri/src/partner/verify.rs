@@ -111,6 +111,24 @@ impl Levels {
     }
 }
 
+/// Returns whether a measurement contains usable, full-fidelity audio data.
+///
+/// `compare_preview` must contain reliable measurements for both sides of the
+/// comparison. Call this with the original tool result before compacting it;
+/// compact summaries omit the frame count needed to establish reliability.
+pub(crate) fn measurement_completed(result: &Value) -> bool {
+    if result.get("base").is_some() || result.get("proposed").is_some() {
+        return result
+            .get("base")
+            .is_some_and(|base| Levels::from_result(base).reliable)
+            && result
+                .get("proposed")
+                .is_some_and(|proposed| Levels::from_result(proposed).reliable);
+    }
+
+    Levels::from_result(result).reliable
+}
+
 /// Checks that an edited or new part is audible when rendered alone.
 pub(crate) fn check_part_audible(name: &str, part: Option<Levels>) -> Check {
     match part {
@@ -292,6 +310,61 @@ mod tests {
         assert!(!Levels::from_result(&degraded).reliable);
         let compare = json!({"proposed": result});
         assert!(Levels::from_proposed(&compare).reliable);
+    }
+
+    #[test]
+    fn measurement_completion_requires_full_nonempty_untruncated_audio() {
+        let full = json!({
+            "truncated": false,
+            "fidelity": {"status": "full"},
+            "analysis": {
+                "frames": 48000,
+                "loudness": {"integrated_lufs": -14.0, "true_peak_dbtp": -1.0}
+            }
+        });
+        assert!(measurement_completed(&full));
+
+        let mut truncated = full.clone();
+        truncated["truncated"] = json!(true);
+        assert!(!measurement_completed(&truncated));
+
+        let mut degraded = full.clone();
+        degraded["fidelity"]["status"] = json!("degraded");
+        assert!(!measurement_completed(&degraded));
+
+        let mut empty = full.clone();
+        empty["analysis"]["frames"] = json!(0);
+        assert!(!measurement_completed(&empty));
+
+        // LUFS is undefined for digital silence; that alone does not mean the
+        // analysis failed when frames and peak data are present.
+        let mut undefined_lufs = full;
+        undefined_lufs["analysis"]["loudness"]["integrated_lufs"] = Value::Null;
+        assert!(measurement_completed(&undefined_lufs));
+    }
+
+    #[test]
+    fn compare_measurement_requires_reliable_base_and_proposed_results() {
+        let full = json!({
+            "truncated": false,
+            "fidelity": {"status": "full"},
+            "analysis": {
+                "frames": 48000,
+                "loudness": {"integrated_lufs": -14.0, "true_peak_dbtp": -1.0}
+            }
+        });
+        assert!(measurement_completed(&json!({
+            "base": full,
+            "proposed": full
+        })));
+
+        let mut degraded = full.clone();
+        degraded["fidelity"]["status"] = json!("degraded");
+        assert!(!measurement_completed(&json!({
+            "base": full,
+            "proposed": degraded
+        })));
+        assert!(!measurement_completed(&json!({"proposed": full})));
     }
 
     #[test]

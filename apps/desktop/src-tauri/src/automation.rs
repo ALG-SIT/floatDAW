@@ -1161,12 +1161,6 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             } else {
                 None
             };
-            let prompt = messages
-                .iter()
-                .rev()
-                .find(|message| message.role == "user")
-                .map(|message| message.content.clone())
-                .unwrap_or_default();
             let provider_endpoint = endpoint.clone().unwrap_or_default();
             let config_dir = ctx.config_dir.clone();
             let event_sink = ctx.progress_sink();
@@ -1180,15 +1174,17 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                 let timeout = Duration::from_secs(u64::from(
                     timeout_seconds.unwrap_or(crate::ai_provider::DEFAULT_AI_TIMEOUT_SECONDS),
                 ));
+                let deadline = tokio::time::Instant::now() + timeout;
                 registry.with_current_request(&request_id, generation, || {
                     event_sink.emit_event(
                         "float://ai-progress",
                         json!({"request_id": request_id, "stage":"routing"}),
                     );
                 });
+                let route_timeout = crate::commands::remaining_ai_timeout(deadline)?;
                 let route = tokio::select! {
                     route = crate::jev_router::route_prompt(
-                        &prompt,
+                        &messages,
                         facade.query_state().is_ok(),
                         scope_track_id.is_some(),
                         scope_clip_id.is_some(),
@@ -1204,7 +1200,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                         &provider_endpoint,
                         &model,
                         provider_secret.as_ref(),
-                        timeout,
+                        route_timeout,
                     ) => route,
                     _ = cancellation_token.cancelled() => {
                         return Err("AI request was cancelled by user".to_owned());
@@ -1236,7 +1232,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                     messages,
                     route,
                     Some(on_text_delta),
-                    timeout_seconds,
+                    deadline,
                     scope_track_id,
                     scope_clip_id,
                     Some(on_progress),
