@@ -1532,6 +1532,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             && self.draft.commands.is_empty()
             && self.approvals.is_empty()
             && self.settle.pending_imports.is_empty()
+            && self.settle.recording_session_id.is_none()
     }
 
     fn finish_declares_valid_noop(&self, call: &ToolCall) -> bool {
@@ -1992,6 +1993,16 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
     /// Binds recording ownership and asynchronous import revision to this run.
     /// The model cannot replace either boundary with its own values.
     fn bind_owned_ids(&self, name: &str, mut args: Value) -> Value {
+        if name == "start_recording" {
+            let revision = if matches!(self.no_change_guard, NoChangeGuard::Conditional { .. }) {
+                self.no_change_guard_revision
+            } else if self.audio_analysis_required {
+                self.audio_analysis_revision
+            } else {
+                self.facade.revision().ok()
+            };
+            args["expected_revision"] = json!(revision);
+        }
         if name == "stop_recording"
             && let Some(owned) = &self.settle.recording_session_id
         {
@@ -2018,7 +2029,18 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     .and_then(Value::as_str)
                     .map(str::to_owned);
             }
-            "stop_recording" => self.settle.recording_session_id = None,
+            "stop_recording" => {
+                let stopped_owned_recording = self
+                    .settle
+                    .recording_session_id
+                    .as_deref()
+                    .zip(args.get("recording_session_id").and_then(Value::as_str))
+                    .is_some_and(|(owned, requested)| owned == requested);
+                if stopped_owned_recording {
+                    self.credit_recording_created_clips(result);
+                    self.settle.recording_session_id = None;
+                }
+            }
             "import_media_to_track" | "import_media_new_track" => {
                 if let Some(id) = result.get("job_id").and_then(Value::as_str) {
                     self.settle.pending_imports.insert(id.to_owned());
@@ -2153,6 +2175,38 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         }
     }
 
+    /// Credits MIDI/audio clips only from the exact history entry for this run's take.
+    fn credit_recording_created_clips(&mut self, result: &Value) {
+        let Some(entry_id) = result.get("history_entry_id").and_then(Value::as_u64) else {
+            return;
+        };
+        let Some(before_revision) = result.get("base_revision").and_then(Value::as_u64) else {
+            return;
+        };
+        let Some(after_revision) = result.get("revision").and_then(Value::as_u64) else {
+            return;
+        };
+        let Ok(state) = self.facade.query_state() else {
+            return;
+        };
+        let Some(entry) = state.history.iter().find(|entry| {
+            entry.history_entry_id.get() == entry_id
+                && entry.base_snapshot_id.parse::<u64>().ok() == Some(before_revision)
+                && entry.resulting_snapshot_id.parse::<u64>().ok() == Some(after_revision)
+        }) else {
+            return;
+        };
+        self.run_created_clips
+            .extend(entry.diff.changes().iter().filter_map(|change| {
+                (change.operation == float_core::DiffOperation::Add)
+                    .then_some(change.target)
+                    .and_then(|target| match target {
+                        float_core::DiffTarget::Clip(id) => Some(id.as_uuid()),
+                        _ => None,
+                    })
+            }));
+    }
+
     // ----- edits -----
 
     async fn sound_catalog(&self) -> crate::agent_music_operations::SoundCatalog {
@@ -2171,7 +2225,10 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             self.take_baseline().await;
         }
         let project = match self.mode {
-            Mode::Draft => self.draft_project().await.map(|project| (project, None)),
+            Mode::Draft => self
+                .draft_project()
+                .await
+                .map(|project| (project, Some(self.start_revision))),
             Mode::Direct => self
                 .current_project()
                 .await
@@ -3417,6 +3474,9 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             let result = self
                 .call_api("stop_recording", json!({"recording_session_id": recording}))
                 .await;
+            if let Ok(value) = &result {
+                self.credit_recording_created_clips(value);
+            }
             match &result {
                 Ok(value) => self.edits.push(EditRecord {
                     tool: "recording_cleanup".into(),
@@ -4360,12 +4420,25 @@ fn evaluate_guard_expr(
                     track_name,
                     plugin_id,
                 } => match unique_track(project, track_name) {
-                    Some(Some(track)) => GuardScalar::Bool(
-                        track
+                    Some(Some(track)) => {
+                        let matches = track
                             .chain()
                             .iter()
-                            .any(|effect| effect.plugin_id().id == *plugin_id),
-                    ),
+                            .filter_map(|effect| {
+                                let id = effect.plugin_id();
+                                let qualified = crate::agent_music_operations::qualified_id(id);
+                                if plugin_id.contains(':') {
+                                    (qualified == *plugin_id).then_some(qualified)
+                                } else {
+                                    (id.id == *plugin_id).then_some(qualified)
+                                }
+                            })
+                            .collect::<std::collections::BTreeSet<_>>();
+                        if !plugin_id.contains(':') && matches.len() > 1 {
+                            return Ok(None);
+                        }
+                        GuardScalar::Bool(!matches.is_empty())
+                    }
                     Some(None) => GuardScalar::Bool(false),
                     _ => return Ok(None),
                 },

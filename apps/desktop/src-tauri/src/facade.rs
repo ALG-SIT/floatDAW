@@ -809,7 +809,22 @@ struct RecordingController {
     active: Option<ActiveRecording>,
     transport_guard: Option<float_engine::RecordingGuard>,
     pending: Option<PendingRecordingTake>,
+    recording_start_revision: Option<ProjectRevision>,
     take_number: u32,
+}
+
+/// Completion identity for a session-owned recording take.
+#[derive(Clone, Debug, Serialize)]
+pub struct RecordingSessionCommitView {
+    /// Current recording state after the take was committed.
+    #[serde(flatten)]
+    pub status: RecordingStatus,
+    /// Project revision captured when this recording session started.
+    pub base_revision: u64,
+    /// Project revision produced by the recording take.
+    pub revision: u64,
+    /// Exact history entry created by the recording take.
+    pub history_entry_id: u64,
 }
 
 fn audio_input_device_id(input_source: Option<&str>) -> Option<String> {
@@ -1262,6 +1277,21 @@ impl DesktopFacade {
 
     /// Starts capture at the exact current transport sample.
     pub fn start_recording(&self) -> Result<RecordingStatus, DesktopError> {
+        self.start_recording_with_revision(None)
+    }
+
+    /// Starts capture only if the project still matches the caller's authorized revision.
+    pub(crate) fn start_recording_at_revision(
+        &self,
+        expected_revision: u64,
+    ) -> Result<RecordingStatus, DesktopError> {
+        self.start_recording_with_revision(Some(ProjectRevision::new(expected_revision)))
+    }
+
+    fn start_recording_with_revision(
+        &self,
+        expected_revision: Option<ProjectRevision>,
+    ) -> Result<RecordingStatus, DesktopError> {
         let _operation = self
             .recording_operation
             .lock()
@@ -1281,6 +1311,12 @@ impl DesktopFacade {
             ),
         )?;
         let snapshot = self.service.snapshot()?;
+        if expected_revision.is_some_and(|expected| snapshot.revision() != expected) {
+            return Err(RecordingError::InvalidConfiguration(
+                "the project changed after recording was authorized; inspect again before starting",
+            )
+            .into());
+        }
         let mut controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
         let track = controller
             .status
@@ -1438,6 +1474,8 @@ impl DesktopFacade {
         };
         controller.status.recording = true;
         controller.status.recording_session_id = Some(Uuid::new_v4().to_string());
+        controller.recording_start_revision =
+            Some(expected_revision.unwrap_or(snapshot.revision()));
         controller.transport_guard = Some(transport_guard);
         if let Some(rollback) = &mut count_in_rollback {
             rollback.armed = false;
@@ -1478,7 +1516,8 @@ impl DesktopFacade {
             .recording_operation
             .lock()
             .map_err(|_| DesktopError::StateLock)?;
-        self.stop_recording_locked(context)
+        self.stop_recording_locked(context, None)
+            .map(|(status, _)| status)
     }
 
     /// Stops capture only when `recording_session_id` still owns the active or retryable take.
@@ -1486,12 +1525,12 @@ impl DesktopFacade {
         &self,
         recording_session_id: &str,
         context: ApplyContext,
-    ) -> Result<RecordingStatus, DesktopError> {
+    ) -> Result<RecordingSessionCommitView, DesktopError> {
         let _operation = self
             .recording_operation
             .lock()
             .map_err(|_| DesktopError::StateLock)?;
-        {
+        let expected_revision = {
             let controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
             if controller.status.recording_session_id.as_deref() != Some(recording_session_id)
                 || (controller.active.is_none() && controller.pending.is_none())
@@ -1501,14 +1540,26 @@ impl DesktopFacade {
                 )
                 .into());
             }
-        }
-        self.stop_recording_locked(context)
+            controller
+                .recording_start_revision
+                .ok_or(RecordingError::InvalidConfiguration(
+                    "recording session has no authorized start revision",
+                ))?
+        };
+        let (status, commit) = self.stop_recording_locked(context, Some(expected_revision))?;
+        Ok(RecordingSessionCommitView {
+            status,
+            base_revision: expected_revision.get(),
+            revision: commit.revision,
+            history_entry_id: commit.history_entry_id.get(),
+        })
     }
 
     fn stop_recording_locked(
         &self,
         context: ApplyContext,
-    ) -> Result<RecordingStatus, DesktopError> {
+        expected_revision: Option<ProjectRevision>,
+    ) -> Result<(RecordingStatus, CommitView), DesktopError> {
         if self
             .recording
             .lock()
@@ -1516,7 +1567,7 @@ impl DesktopFacade {
             .pending
             .is_some()
         {
-            return self.commit_pending_recording_take(context);
+            return self.commit_pending_recording_take(context, expected_revision);
         }
         // Obtain the immutable project before removing the only recoverable capture
         // owner. A failed Service query must leave the recording active.
@@ -1635,13 +1686,14 @@ impl DesktopFacade {
             controller.status.recording = false;
             controller.transport_guard = None;
         }
-        self.commit_pending_recording_take(context)
+        self.commit_pending_recording_take(context, expected_revision)
     }
 
     fn commit_pending_recording_take(
         &self,
         context: ApplyContext,
-    ) -> Result<RecordingStatus, DesktopError> {
+        expected_revision: Option<ProjectRevision>,
+    ) -> Result<(RecordingStatus, CommitView), DesktopError> {
         let _import_permit = self.admit_inline_import("Record take")?;
         let mut pending = self
             .recording
@@ -1701,29 +1753,40 @@ impl DesktopFacade {
                 .map_err(|_| DesktopError::StateLock)?
                 .pending = Some(pending.clone());
         }
-        match &pending {
+        let committed = match &pending {
             PendingRecordingTake::RawAudio { .. } => unreachable!("raw take was finalized above"),
             PendingRecordingTake::Audio {
                 imported, batch, ..
-            } => {
-                self.service.apply_imported_media(
+            } => match expected_revision {
+                Some(revision) => self.service.apply_imported_media_many_at_revision(
+                    vec![imported.as_ref().clone()],
+                    batch.clone(),
+                    revision,
+                    context.clone(),
+                )?,
+                None => self.service.apply_imported_media(
                     imported.as_ref().clone(),
                     batch.clone(),
                     context.clone(),
-                )?;
-            }
+                )?,
+            },
             PendingRecordingTake::Midi { batch, .. } => {
                 let context = if matches!(context.actor(), Actor::User) {
                     context.with_source(ActionSource::Midi)
                 } else {
                     context
                 };
-                self.service.apply_batch(
-                    batch.clone(),
-                    context.clone().with_action_id("recording.midi_take"),
-                )?;
+                let context = context.with_action_id("recording.midi_take");
+                match expected_revision {
+                    Some(revision) => {
+                        self.service
+                            .apply_batch_at_revision(batch.clone(), revision, context)?
+                    }
+                    None => self.service.apply_batch(batch.clone(), context)?,
+                }
             }
-        }
+        };
+        let committed = CommitView::from(committed);
         let mut controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
         if let PendingRecordingTake::Audio { temporary_path, .. } = &pending
             && let Err(error) = std::fs::remove_file(temporary_path)
@@ -1739,7 +1802,8 @@ impl DesktopFacade {
         controller.pending = None;
         controller.status.recording = false;
         controller.status.recording_session_id = None;
-        Ok(controller.status.clone())
+        controller.recording_start_revision = None;
+        Ok((controller.status.clone(), committed))
     }
 
     fn media_issues_for(&self, project: &float_core::Project) -> Vec<MediaIssueView> {

@@ -50,6 +50,12 @@ struct StopRecordingArgs {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct StartRecordingArgs {
+    expected_revision: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ArmRecordingArgs {
     track_id: Option<TrackId>,
     input_source: Option<String>,
@@ -100,7 +106,10 @@ pub(crate) fn descriptions() -> Vec<AgentToolDescription> {
             "Load a bundled multisampled instrument in one revision-guarded edit.",
         ),
         description::<ArmRecordingArgs>("arm_recording", "Arm an audio or MIDI track for capture."),
-        description::<EmptyArgs>("start_recording", "Start recording on the armed track."),
+        description::<StartRecordingArgs>(
+            "start_recording",
+            "Start recording on the armed track if the project still matches expected_revision.",
+        ),
         description::<StopRecordingArgs>(
             "stop_recording",
             "Stop the take owned by recording_session_id and commit it as one undoable edit.",
@@ -229,9 +238,13 @@ fn call_inner(
             .map_err(desktop_error)
         }
         "start_recording" => {
-            let _: EmptyArgs = decode(params)?;
-            serde_json::to_value(facade.start_recording().map_err(map_error)?)
-                .map_err(desktop_error)
+            let args: StartRecordingArgs = decode(params)?;
+            let result = match args.expected_revision {
+                Some(revision) => facade.start_recording_at_revision(revision),
+                None => facade.start_recording(),
+            }
+            .map_err(map_error)?;
+            serde_json::to_value(result).map_err(desktop_error)
         }
         "stop_recording" => {
             let args: StopRecordingArgs = decode(params)?;
@@ -310,8 +323,8 @@ fn desktop_error(_: impl std::fmt::Display) -> ToolError {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClearSampleArgs, FactoryInstrumentArgs, StopRecordingArgs, call_inner, decode,
-        descriptions, requires_execution,
+        ClearSampleArgs, FactoryInstrumentArgs, StartRecordingArgs, StopRecordingArgs, call_inner,
+        decode, descriptions, requires_execution,
     };
     use crate::boot::{BootOptions, NonInteractivePrompter, boot_runtime};
     use crate::runtime::AudioMode;
@@ -387,6 +400,18 @@ mod tests {
                 .iter()
                 .any(|field| field == "recording_session_id")
         );
+        let start_description = catalog
+            .iter()
+            .find(|entry| entry.method == "start_recording")
+            .unwrap();
+        assert!(
+            start_description.parameters["properties"]
+                .get("expected_revision")
+                .is_some()
+        );
+        assert!(decode::<StartRecordingArgs>(json!({})).is_ok());
+        assert!(decode::<StartRecordingArgs>(json!({"expected_revision":7})).is_ok());
+        assert!(decode::<StartRecordingArgs>(json!({"unexpected":true})).is_err());
         assert_eq!(requires_execution("unregistered"), None);
         assert!(
             decode::<ClearSampleArgs>(json!({
@@ -440,12 +465,18 @@ mod tests {
             ])
             .unwrap();
         let before_stop = booted.facade.revision().unwrap();
-        booted
+        let committed = booted
             .facade
             .stop_recording_session_with_context(&first_session_id, ai_context())
             .unwrap();
         let state = booted.facade.query_state().unwrap();
         assert_eq!(state.revision, before_stop + 1);
+        assert_eq!(committed.base_revision, before_stop);
+        assert_eq!(committed.revision, state.revision);
+        assert_eq!(
+            committed.history_entry_id,
+            state.history[0].history_entry_id.get()
+        );
         assert_eq!(state.tracks[0].clips.len(), 1);
         assert!(matches!(state.history[0].actor, Actor::AI { .. }));
         assert_eq!(state.history[0].source, ActionSource::Ai);
@@ -485,6 +516,228 @@ mod tests {
         let finished = booted.facade.query_state().unwrap();
         assert_eq!(finished.tracks[0].clips.len(), 2);
         assert!(finished.recording.recording_session_id.is_none());
+        booted.runtime.close_session().unwrap();
+    }
+
+    #[test]
+    fn stale_authorized_revision_prevents_recording_from_starting() {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot(directory.path());
+        let track = TrackId::from_uuid(Uuid::new_v4());
+        booted
+            .facade
+            .apply_batch(Batch::new(
+                "Create MIDI track",
+                vec![Command::AddTrack(AddTrack {
+                    id: track,
+                    kind: TrackKind::Midi,
+                    name: "Recorded MIDI".into(),
+                })],
+            ))
+            .unwrap();
+        booted
+            .facade
+            .arm_recording(Some(track), Some("midi-inject".into()), 0)
+            .unwrap();
+        let authorized_revision = booted.facade.revision().unwrap();
+        booted
+            .facade
+            .apply_batch(Batch::new(
+                "External project edit",
+                vec![Command::AddTrack(AddTrack {
+                    id: TrackId::from_uuid(Uuid::new_v4()),
+                    kind: TrackKind::Midi,
+                    name: "External".into(),
+                })],
+            ))
+            .unwrap();
+        assert!(
+            booted
+                .facade
+                .start_recording_at_revision(authorized_revision)
+                .is_err()
+        );
+        let state = booted.facade.query_state().unwrap();
+        assert!(!state.recording.recording);
+        assert!(state.recording.recording_session_id.is_none());
+        assert!(
+            state
+                .tracks
+                .iter()
+                .find(|item| item.track_id == track)
+                .unwrap()
+                .clips
+                .is_empty()
+        );
+        booted.runtime.close_session().unwrap();
+    }
+
+    #[test]
+    fn external_revision_during_midi_recording_prevents_agent_take_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot(directory.path());
+        let track = TrackId::from_uuid(Uuid::new_v4());
+        booted
+            .facade
+            .apply_batch(Batch::new(
+                "Create MIDI track",
+                vec![Command::AddTrack(AddTrack {
+                    id: track,
+                    kind: TrackKind::Midi,
+                    name: "Recorded MIDI".into(),
+                })],
+            ))
+            .unwrap();
+        booted
+            .facade
+            .arm_recording(Some(track), Some("midi-inject".into()), 0)
+            .unwrap();
+        let status = booted.facade.start_recording().unwrap();
+        let session_id = status.recording_session_id.unwrap();
+        booted
+            .facade
+            .inject_midi(vec![
+                InjectedMidiEvent::note_on(0, 60, 100, 0.0),
+                InjectedMidiEvent::note_off(0, 60, 50.0),
+            ])
+            .unwrap();
+        booted
+            .facade
+            .apply_batch(Batch::new(
+                "External project edit",
+                vec![Command::AddTrack(AddTrack {
+                    id: TrackId::from_uuid(Uuid::new_v4()),
+                    kind: TrackKind::Midi,
+                    name: "External".into(),
+                })],
+            ))
+            .unwrap();
+        let external_revision = booted.facade.revision().unwrap();
+        assert!(
+            booted
+                .facade
+                .stop_recording_session_with_context(&session_id, ai_context())
+                .is_err()
+        );
+        let rejected = booted.facade.query_state().unwrap();
+        assert_eq!(rejected.revision, external_revision);
+        assert!(
+            rejected
+                .tracks
+                .iter()
+                .find(|item| item.track_id == track)
+                .unwrap()
+                .clips
+                .is_empty()
+        );
+        assert_eq!(
+            rejected.recording.recording_session_id.as_deref(),
+            Some(session_id.as_str())
+        );
+
+        // An explicit user stop keeps the legacy unguarded recovery path available.
+        booted.facade.stop_recording().unwrap();
+        let recovered = booted.facade.query_state().unwrap();
+        assert_eq!(
+            recovered
+                .tracks
+                .iter()
+                .find(|item| item.track_id == track)
+                .unwrap()
+                .clips
+                .len(),
+            1
+        );
+        booted.runtime.close_session().unwrap();
+    }
+
+    #[test]
+    fn external_revision_during_audio_recording_prevents_agent_take_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot(directory.path());
+        let track = TrackId::from_uuid(Uuid::new_v4());
+        booted
+            .facade
+            .apply_batch(Batch::new(
+                "Create audio track",
+                vec![Command::AddTrack(AddTrack {
+                    id: track,
+                    kind: TrackKind::Audio,
+                    name: "Recorded audio".into(),
+                })],
+            ))
+            .unwrap();
+        let wav = directory.path().join("recording-input.wav");
+        let mut writer = hound::WavWriter::create(
+            &wav,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for sample in 0..48_000 {
+            writer
+                .write_sample((sample as i16).wrapping_mul(17))
+                .unwrap();
+        }
+        writer.finalize().unwrap();
+        booted
+            .facade
+            .arm_recording(Some(track), Some(format!("file:{}", wav.display())), 0)
+            .unwrap();
+        let status = booted.facade.start_recording().unwrap();
+        let session_id = status.recording_session_id.unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        booted
+            .facade
+            .apply_batch(Batch::new(
+                "External project edit",
+                vec![Command::AddTrack(AddTrack {
+                    id: TrackId::from_uuid(Uuid::new_v4()),
+                    kind: TrackKind::Audio,
+                    name: "External".into(),
+                })],
+            ))
+            .unwrap();
+        let external_revision = booted.facade.revision().unwrap();
+        assert!(
+            booted
+                .facade
+                .stop_recording_session_with_context(&session_id, ai_context())
+                .is_err()
+        );
+        let rejected = booted.facade.query_state().unwrap();
+        assert_eq!(rejected.revision, external_revision);
+        assert!(
+            rejected
+                .tracks
+                .iter()
+                .find(|item| item.track_id == track)
+                .unwrap()
+                .clips
+                .is_empty()
+        );
+        assert_eq!(
+            rejected.recording.recording_session_id.as_deref(),
+            Some(session_id.as_str())
+        );
+
+        // The UI path remains available for an intentional user-owned recovery commit.
+        booted.facade.stop_recording().unwrap();
+        let recovered = booted.facade.query_state().unwrap();
+        assert_eq!(
+            recovered
+                .tracks
+                .iter()
+                .find(|item| item.track_id == track)
+                .unwrap()
+                .clips
+                .len(),
+            1
+        );
         booted.runtime.close_session().unwrap();
     }
 

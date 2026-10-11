@@ -373,6 +373,117 @@ fn effect_guard_reports_absent_track_false_but_ambiguous_track_unknown() {
     booted.runtime.close_session().unwrap();
 }
 
+#[test]
+fn effect_guard_matches_backend_qualified_plugin_ids() {
+    use crate::jev_router::{GuardExpr, GuardOperator, GuardValue, NoChangeGuard, ProjectFact};
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    booted
+        .facade
+        .agent_call(
+            "create_midi_part".into(),
+            json!({
+                "name": "Bass", "instrument": "Float Synth", "bars": "1-1", "notes": "1:1 C2 4 100"
+            }),
+        )
+        .unwrap();
+    booted
+        .facade
+        .agent_call(
+            "add_effect".into(),
+            json!({"track": "Bass", "effect": "reverb"}),
+        )
+        .unwrap();
+    booted
+        .facade
+        .agent_call(
+            "add_effect".into(),
+            json!({"track": "Bass", "effect": "reverb"}),
+        )
+        .unwrap();
+    let guard = |plugin_id: &str| NoChangeGuard::Conditional {
+        condition: GuardExpr::Compare {
+            fact: ProjectFact::EffectExists {
+                track_name: "Bass".into(),
+                plugin_id: plugin_id.into(),
+            },
+            operator: GuardOperator::Eq,
+            value: GuardValue::Bool(true),
+        },
+    };
+    let project = project_snapshot(&booted.facade);
+    assert_eq!(
+        evaluate_no_change_guard(&guard("builtin:float.reverb"), &project).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        evaluate_no_change_guard(&guard("clap:float.reverb"), &project).unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        evaluate_no_change_guard(&guard("float.reverb"), &project).unwrap(),
+        Some(true)
+    );
+    // Keep this a pure evaluator fixture: inserting an unavailable CLAP effect
+    // through CommandBus correctly fails plug-in role validation.
+    let tracks = project
+        .tracks()
+        .iter()
+        .map(|track| {
+            let mut chain = track.chain().to_vec();
+            if track.name() == "Bass" {
+                chain.push(float_core::EffectInstance::new(
+                    float_core::InstanceId::from_uuid(uuid::Uuid::new_v4()),
+                    float_core::PluginId {
+                        backend: float_core::PluginBackendKind::Clap,
+                        id: "float.reverb".into(),
+                    },
+                    "test-clap-reverb",
+                    0,
+                ));
+            }
+            float_core::Track::from_parts(
+                track.id(),
+                track.kind(),
+                track.name(),
+                track.clips().to_vec(),
+                chain,
+                track.automation().to_vec(),
+                float_core::TrackMixState {
+                    volume: track.volume(),
+                    pan: track.pan(),
+                    mute: track.mute(),
+                    solo: track.solo(),
+                },
+            )
+        })
+        .collect();
+    let project = float_core::Project::with_project_state(
+        project.meta().clone(),
+        tracks,
+        project.mixer().clone(),
+        project.pool().to_vec(),
+        project.markers().to_vec(),
+        project.creative_intents().to_vec(),
+        project.loop_region(),
+    )
+    .unwrap();
+    assert_eq!(
+        evaluate_no_change_guard(&guard("builtin:float.reverb"), &project).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        evaluate_no_change_guard(&guard("clap:float.reverb"), &project).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        evaluate_no_change_guard(&guard("float.reverb"), &project).unwrap(),
+        None,
+        "a bare identifier is ambiguous when multiple backends provide it"
+    );
+    booted.runtime.close_session().unwrap();
+}
+
 fn project_has_content_guard(expected: bool) -> crate::jev_router::NoChangeGuard {
     use crate::jev_router::{GuardExpr, GuardOperator, GuardValue, NoChangeGuard, ProjectFact};
     NoChangeGuard::Conditional {
@@ -1865,7 +1976,7 @@ fn an_owned_recording_is_stopped_when_the_run_settles() {
             "arm_recording",
             json!({"track_id": track, "input_source": "midi-inject", "count_in_bars": 0}),
         ),
-        call("start_recording", json!({})),
+        call("start_recording", json!({"expected_revision":999_999})),
         // The model gives up without stopping; the provider then fails.
         Err("provider went away".into()),
     ]);
@@ -2791,6 +2902,127 @@ fn external_revision_after_analysis_requires_remeasurement_but_own_edits_advance
 }
 
 #[test]
+fn audio_analysis_draft_edits_use_the_draft_start_revision() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../crates/float-engine/tests/golden/dry_fader_pan.wav");
+    booted.facade.import_media_path(&wav).unwrap();
+    let track_name = project_snapshot(&booted.facade).tracks()[0]
+        .name()
+        .to_owned();
+    let revision = booted.facade.revision().unwrap();
+    let provider = ScriptedProvider::new(vec![
+        call("measure_mix", json!({})),
+        call("set_track_mix", json!({"track":track_name,"gain_db":-2.0})),
+        call("measure_mix", json!({"bars":"1-1"})),
+        finish("Measured the mix and prepared the requested Draft."),
+    ]);
+
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Measure the mix and prepare a Draft with the track lowered by 2 dB",
+        RoutePlan {
+            audio_analysis: true,
+            draft_only: true,
+            ..edit_route()
+        },
+    );
+
+    assert_eq!(
+        run_artifact(&result).status,
+        "completed",
+        "{}",
+        result.response.text
+    );
+    assert!(result.draft_id.is_some());
+    assert_eq!(booted.facade.revision().unwrap(), revision);
+    let requests = provider.requests.lock().unwrap();
+    assert!(requests[1].1.iter().any(|message| matches!(
+        message,
+        HarnessMessage::ToolResult { name, is_error: false, content, .. }
+            if name == "measure_mix" && content.contains("measurement_completed")
+    )));
+    assert!(requests[2].1.iter().any(|message| matches!(
+        message,
+        HarnessMessage::ToolResult { name, is_error: false, .. }
+            if name == "set_track_mix"
+    )));
+    assert!(requests[3].1.iter().any(|message| matches!(
+        message,
+        HarnessMessage::ToolResult { name, is_error: false, content, .. }
+            if name == "measure_mix" && content.contains("measurement_completed")
+    )));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn external_revision_after_draft_analysis_prevents_staging() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../crates/float-engine/tests/golden/dry_fader_pan.wav");
+    booted.facade.import_media_path(&wav).unwrap();
+    let project = project_snapshot(&booted.facade);
+    let track = project.tracks()[0].id();
+    let track_name = project.tracks()[0].name().to_owned();
+    let facade = booted.facade.clone();
+    let provider = ScriptedProvider::new(vec![
+        call("measure_mix", json!({})),
+        call("set_track_mix", json!({"track":track_name,"gain_db":-2.0})),
+        call(
+            "ask_user",
+            json!({"question":"The measured project changed; should I measure again?"}),
+        ),
+    ])
+    .before_request(1, move || {
+        facade
+            .apply_batch(float_core::Batch::new(
+                "External edit after analysis",
+                vec![float_core::Command::SetTrackParam(
+                    float_core::SetTrackParam {
+                        track,
+                        value: float_core::TrackParam::Volume(float_core::Db::new(-7.0).unwrap()),
+                    },
+                )],
+            ))
+            .unwrap();
+    });
+
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Measure the mix and prepare a Draft with this track lowered by 2 dB",
+        RoutePlan {
+            audio_analysis: true,
+            draft_only: true,
+            ..edit_route()
+        },
+    );
+
+    assert_eq!(run_artifact(&result).status, "needsinput");
+    assert!(result.draft_id.is_none());
+    assert!(
+        run_artifact(&result).content["edits"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        provider.requests.lock().unwrap()[2]
+            .1
+            .iter()
+            .any(|message| matches!(
+                message,
+                HarnessMessage::ToolResult { name, is_error: true, content, .. }
+                    if name == "set_track_mix" && content.contains("measure_mix")
+            ))
+    );
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
 fn a_preference_only_route_has_no_project_edit_capabilities() {
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());
@@ -3412,6 +3644,231 @@ fn completed_audio_import_creates_run_owned_track_and_clip_ids() {
                 .iter()
                 .any(|clip| matches!(&clip.content, float_core::ClipContent::Audio(_)))
     }));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn run_owned_midi_recording_clip_satisfies_new_clip_obligation() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    booted
+        .facade
+        .agent_call(
+            "create_midi_part".into(),
+            json!({"name":"Recorded lead","instrument":"Float Synth","bars":"1-1","notes":""}),
+        )
+        .unwrap();
+    let track = project_snapshot(&booted.facade)
+        .tracks()
+        .iter()
+        .find(|candidate| candidate.name() == "Recorded lead")
+        .unwrap()
+        .id();
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "find_tools",
+            json!({"query":"arm_recording start_recording inject_midi stop_recording"}),
+        ),
+        call(
+            "arm_recording",
+            json!({"track_id":track,"input_source":"midi-inject","count_in_bars":0}),
+        ),
+        call("start_recording", json!({"expected_revision":999_999})),
+        call(
+            "inject_midi",
+            json!({"events":[
+                {"sample_offset":0,"status":144,"data1":60,"data2":100},
+                {"sample_offset":2205,"status":128,"data1":60,"data2":0}
+            ]}),
+        ),
+        call(
+            "stop_recording",
+            json!({"recording_session_id":"model-value-is-overridden"}),
+        ),
+        finish("Recorded a new MIDI clip."),
+    ]);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Record a MIDI clip on the selected lead track",
+        RoutePlan {
+            requires_new_clip: true,
+            plan_kind: crate::jev_router::RoutePlanKind::MidiTrack,
+            ..edit_route()
+        },
+    );
+    assert_eq!(
+        run_artifact(&result).status,
+        "completed",
+        "{}",
+        result.response.text
+    );
+    let project = project_snapshot(&booted.facade);
+    let track = project
+        .tracks()
+        .iter()
+        .find(|candidate| candidate.id() == track)
+        .unwrap();
+    let recorded = track
+        .clips()
+        .iter()
+        .filter_map(|clip| match &clip.content {
+            float_core::ClipContent::Midi(midi) => Some(midi),
+            _ => None,
+        })
+        .any(|midi| !midi.notes.is_empty());
+    assert!(recorded, "the run-owned recording committed MIDI note data");
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn finish_settles_an_owned_midi_recording_and_satisfies_new_clip_obligation() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    booted
+        .facade
+        .agent_call(
+            "create_midi_part".into(),
+            json!({"name":"Recorded lead","instrument":"Float Synth","bars":"1-1","notes":""}),
+        )
+        .unwrap();
+    let track = project_snapshot(&booted.facade)
+        .tracks()
+        .iter()
+        .find(|candidate| candidate.name() == "Recorded lead")
+        .unwrap()
+        .id();
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "find_tools",
+            json!({"query":"arm_recording start_recording inject_midi"}),
+        ),
+        call(
+            "arm_recording",
+            json!({"track_id":track,"input_source":"midi-inject","count_in_bars":0}),
+        ),
+        call("start_recording", json!({})),
+        call(
+            "inject_midi",
+            json!({"events":[
+                {"sample_offset":0,"status":144,"data1":64,"data2":100},
+                {"sample_offset":2205,"status":128,"data1":64,"data2":0}
+            ]}),
+        ),
+        finish("Recorded a new MIDI clip."),
+    ]);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Record a MIDI clip on the selected lead track",
+        RoutePlan {
+            requires_new_clip: true,
+            plan_kind: crate::jev_router::RoutePlanKind::MidiTrack,
+            ..edit_route()
+        },
+    );
+    assert_eq!(
+        run_artifact(&result).status,
+        "completed",
+        "{}",
+        result.response.text
+    );
+    assert!(
+        result
+            .plan_artifacts
+            .iter()
+            .any(|artifact| artifact.stage == "recording_cleanup" && artifact.status == "stopped")
+    );
+    let project = project_snapshot(&booted.facade);
+    let track = project
+        .tracks()
+        .iter()
+        .find(|candidate| candidate.id() == track)
+        .unwrap();
+    assert!(track.clips().iter().any(|clip| matches!(
+        &clip.content,
+        float_core::ClipContent::Midi(midi) if !midi.notes.is_empty()
+    )));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn finish_settles_an_owned_audio_recording_and_satisfies_new_clip_obligation() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let track = float_core::TrackId::from_uuid(uuid::Uuid::new_v4());
+    booted
+        .facade
+        .apply_batch(float_core::Batch::new(
+            "Create recording track",
+            vec![float_core::Command::AddTrack(float_core::AddTrack {
+                id: track,
+                kind: float_core::TrackKind::Audio,
+                name: "Recorded audio".into(),
+            })],
+        ))
+        .unwrap();
+    let sample_rate = project_snapshot(&booted.facade).meta().sample_rate();
+    let wav = directory.path().join("recording-input.wav");
+    let mut writer = hound::WavWriter::create(
+        &wav,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .unwrap();
+    for sample in 0..sample_rate / 2 {
+        let value = ((sample as f32 * 0.07).sin() * 20_000.0) as i16;
+        writer.write_sample(value).unwrap();
+    }
+    writer.finalize().unwrap();
+    let provider = ScriptedProvider::new(vec![
+        call("find_tools", json!({"query":"arm_recording start_recording"})),
+        call(
+            "arm_recording",
+            json!({"track_id":track,"input_source":format!("file:{}",wav.display()),"count_in_bars":0}),
+        ),
+        call("start_recording", json!({"expected_revision":999_999})),
+        finish("Recorded a new audio clip."),
+    ])
+    .before_request(3, || std::thread::sleep(std::time::Duration::from_millis(100)));
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Record an audio clip on the selected track",
+        RoutePlan {
+            requires_new_clip: true,
+            plan_kind: crate::jev_router::RoutePlanKind::AudioClip,
+            ..edit_route()
+        },
+    );
+    assert_eq!(
+        run_artifact(&result).status,
+        "completed",
+        "{}",
+        result.response.text
+    );
+    assert!(
+        result
+            .plan_artifacts
+            .iter()
+            .any(|artifact| artifact.stage == "recording_cleanup" && artifact.status == "stopped")
+    );
+    let project = project_snapshot(&booted.facade);
+    let track = project
+        .tracks()
+        .iter()
+        .find(|candidate| candidate.id() == track)
+        .unwrap();
+    assert!(
+        track
+            .clips()
+            .iter()
+            .any(|clip| matches!(&clip.content, float_core::ClipContent::Audio(_)))
+    );
     booted.runtime.close_session().unwrap();
 }
 
