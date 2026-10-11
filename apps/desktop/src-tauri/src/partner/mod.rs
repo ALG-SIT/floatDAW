@@ -987,6 +987,22 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 }),
             );
             self.telemetry = response.telemetry.clone().or(self.telemetry.take());
+            if self.plan_repair_sent
+                && self.plan_required
+                && self.plan.is_empty()
+                && response.tool_calls.is_empty()
+            {
+                if let Err(terminal) = self.live() {
+                    return terminal;
+                }
+                self.trace
+                    .event("plan_repair_missing", json!({"response": "prose"}));
+                self.note((
+                    "計画を記録できなかったため、変更せずに停止しました。",
+                    "I stopped without changes because no plan was recorded.",
+                ));
+                return Terminal::NeedsInput;
+            }
             if let Some(reason) = response.incomplete_reason {
                 if self.format_repairs >= MAX_FORMAT_REPAIRS {
                     self.text
@@ -1077,6 +1093,10 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 tool_calls: calls.clone(),
                 provider_echo: response.provider_echo.clone(),
             });
+            let plan_repair_without_plan_call = self.plan_repair_sent
+                && self.plan_required
+                && self.plan.is_empty()
+                && !calls.iter().any(|call| call.name == "update_plan");
             let mut terminal = None;
             let mut edit_repair_requested = false;
             let mut plan_blocked_in_batch = false;
@@ -1108,6 +1128,19 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                         false,
                     );
                     terminal = Some(stop);
+                    continue;
+                }
+                if plan_repair_without_plan_call {
+                    if call.name == "ask_user" && terminal.is_none() {
+                        terminal = self.dispatch(call).await;
+                    } else {
+                        self.push_result(
+                            call,
+                            "Not run: the requested plan was not recorded after the repair attempt; no project change was made.".into(),
+                            true,
+                            false,
+                        );
+                    }
                     continue;
                 }
                 if self.tool_calls >= MAX_TOOL_CALLS {
@@ -1170,6 +1203,19 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     content: "[Harness] The user explicitly requested a plan before edits. The preceding project-changing calls were not run and made no changes. First call update_plan with concise steps in the user's language and a short public musical rationale; then continue the requested work. This is the one plan repair turn.".into(),
                 });
                 continue;
+            }
+            if self.plan_repair_sent
+                && self.plan_required
+                && self.plan.is_empty()
+                && terminal.is_none()
+            {
+                self.trace
+                    .event("plan_repair_missing", json!({"response": "invalid_plan"}));
+                self.note((
+                    "有効な計画を記録できなかったため、変更せずに停止しました。",
+                    "I stopped without changes because no valid plan was recorded.",
+                ));
+                return Terminal::NeedsInput;
             }
             if edit_repair_requested {
                 // Complete the assistant's entire tool-call batch before
@@ -3700,74 +3746,78 @@ fn request_requires_edit(prompt: &str, route: &RoutePlan) -> bool {
 
 fn explicitly_requests_plan(prompt: &str) -> bool {
     let lower = crate::jev_router::strip_quoted_spans(&prompt.to_lowercase());
-    if [
-        "計画はいらない",
-        "計画は不要",
-        "計画なしで",
-        "計画を立てなくていい",
-        "計画を立てなくて",
-        "計画を示さず",
-        "計画を作らず",
-        "計画を教えなくていい",
-        "計画を教えなくてよい",
-        "計画は教えなくていい",
-        "don't make a plan",
-        "do not make a plan",
-        "don't need a plan",
-        "do not need a plan",
-        "no plan needed",
-        "without a plan",
-        "don't tell me your plan",
-        "do not tell me your plan",
-        "don't give me your plan",
-        "do not give me your plan",
-        "no need to give me your plan",
-        "no need to show me the plan",
-        "without telling me the plan",
-    ]
-    .iter()
-    .any(|phrase| lower.contains(phrase))
-    {
-        return false;
-    }
-    if [
-        "とは何",
-        "とはどういう意味",
-        "どういう意味",
-        "方法は",
-        "方法を教えて",
-        "どうやって",
-        "what is ",
-        "what does ",
-        "what do you mean",
-        "how do i ",
-        "how can i ",
-    ]
-    .iter()
-    .any(|phrase| lower.contains(phrase))
-    {
-        return false;
-    }
-    [
-        "計画を立て",
-        "計画を示",
-        "計画を説明",
-        "計画を教えて",
-        "計画と判断",
-        "作業の計画を",
-        "手順を説明",
-        "段取りを",
-        "show me the plan",
-        "tell me your plan",
-        "give me your plan",
-        "include a plan",
-        "make a plan",
-        "plan your work",
-        "outline the steps",
-        "explain the steps",
-    ]
-    .iter()
-    .any(|phrase| lower.contains(phrase))
+    lower
+        .split(['.', ';', '?', '!', '。', '；', '？', '！'])
+        .any(|clause| {
+            if [
+                "計画はいらない",
+                "計画は不要",
+                "計画なしで",
+                "計画を立てなくていい",
+                "計画を立てなくて",
+                "計画を示さず",
+                "計画を作らず",
+                "計画を教えなくていい",
+                "計画を教えなくてよい",
+                "計画は教えなくていい",
+                "don't make a plan",
+                "do not make a plan",
+                "don't need a plan",
+                "do not need a plan",
+                "no plan needed",
+                "without a plan",
+                "don't tell me your plan",
+                "do not tell me your plan",
+                "don't give me your plan",
+                "do not give me your plan",
+                "no need to give me your plan",
+                "no need to show me the plan",
+                "without telling me the plan",
+            ]
+            .iter()
+            .any(|phrase| clause.contains(phrase))
+            {
+                return false;
+            }
+            if [
+                "とは何",
+                "とはどういう意味",
+                "どういう意味",
+                "方法は",
+                "方法を教えて",
+                "どうやって",
+                "what is ",
+                "what does ",
+                "what do you mean",
+                "how do i ",
+                "how can i ",
+            ]
+            .iter()
+            .any(|phrase| clause.contains(phrase))
+            {
+                return false;
+            }
+            [
+                "計画を立て",
+                "計画を示",
+                "計画を説明",
+                "計画を教えて",
+                "計画と判断",
+                "作業の計画を",
+                "手順を説明",
+                "段取りを",
+                "show me the plan",
+                "tell me your plan",
+                "give me your plan",
+                "include a plan",
+                "make a plan",
+                "plan your work",
+                "outline the steps",
+                "explain the steps",
+            ]
+            .iter()
+            .any(|phrase| clause.contains(phrase))
+        })
 }
 
 fn requires_plan_for_request(prompt: &str, requires_edit: bool) -> bool {
