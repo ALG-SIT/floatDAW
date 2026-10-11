@@ -35,7 +35,7 @@ use uuid::Uuid;
 
 const MAX_UI_BATCH_SIZE: usize = 64;
 
-fn advance_musical_bars(
+pub(crate) fn advance_musical_bars(
     meter_map: &float_core::MeterMap,
     start: BeatTick,
     bars: u32,
@@ -931,7 +931,7 @@ impl DesktopFacade {
         Ok(core_unsaved || saved.as_ref() != Some(&current))
     }
 
-    /// Requests cancellation of a running import job and returns immediately.
+    /// Requests cancellation; if the project commit has already begun, waits for it to finish.
     pub fn cancel_import(&self, job_id: &str) {
         self.imports.cancel(job_id);
     }
@@ -1845,6 +1845,27 @@ impl DesktopFacade {
         self.tool_api.draft_store().subscribe()
     }
 
+    /// Returns the committed project and its revision from one atomic snapshot.
+    pub(crate) fn project_snapshot(&self) -> Result<(Project, ProjectRevision), DesktopError> {
+        let snapshot = self.service.snapshot()?;
+        Ok((snapshot.project().clone(), snapshot.revision()))
+    }
+
+    /// Commits `batch` under the caller's authenticated context, only while the
+    /// project is still at `expected_revision`. Permission and destructive-action
+    /// checks stay in the CommandBus; nothing is saved here.
+    pub(crate) fn apply_batch_with_context(
+        &self,
+        batch: Batch,
+        expected_revision: ProjectRevision,
+        context: ApplyContext,
+    ) -> Result<CommitView, DesktopError> {
+        let result = self
+            .service
+            .apply_batch_at_revision(batch, expected_revision, context)?;
+        Ok(CommitView::from(result))
+    }
+
     /// Applies a safe untrusted WebView batch through the normal Service pipeline.
     pub fn apply_batch(&self, batch: Batch) -> Result<CommitView, DesktopError> {
         self.apply_batch_with_metadata(batch, ActionSource::Ui, None, None)
@@ -2293,6 +2314,10 @@ impl DesktopFacade {
         let project_dir = self.project_dir.clone();
         let source_path = source.to_path_buf();
         let thread_job_id = job_id.clone();
+        let Some(commit_control) = self.imports.commit_control(&job_id) else {
+            self.imports.abandon_pending(&job_id);
+            return Err(DesktopError::StateLock);
+        };
         let handle = std::thread::Builder::new()
             .name(format!("import-job-{job_id}"))
             .spawn(move || {
@@ -2304,6 +2329,7 @@ impl DesktopFacade {
                     thread_job_id,
                     context,
                     cancel,
+                    commit_control,
                     finished,
                     build_batch,
                 );
@@ -2822,6 +2848,20 @@ impl DesktopFacade {
         Ok(self.tool_api.agent_call(&method, params)?)
     }
 
+    /// Returns the Tool API for one Partner run. Its commits join one Undo
+    /// group labelled `label`, and it audits as a run-specific AI session.
+    pub(crate) fn agent_run_api(&self, run_id: Uuid, label: String) -> ToolApi {
+        self.tool_api.for_agent_run(
+            format!("partner-run-{run_id}"),
+            Some(float_core::UndoGroup { id: run_id, label }),
+        )
+    }
+
+    /// Project directory, used only to derive opaque per-project keys.
+    pub(crate) fn project_location(&self) -> &std::path::Path {
+        self.container.as_deref().unwrap_or(&self.project_dir)
+    }
+
     /// Returns the shared production tool catalog.
     pub fn get_agent_tools(&self) -> Vec<float_tools::AgentToolDescription> {
         self.tool_api.shared_agent_tool_descriptions()
@@ -3272,6 +3312,19 @@ pub struct ImportProgress {
     pub progress: f32,
     /// Error message, if the import failed.
     pub error: Option<String>,
+    /// Undo/revision identity when the import committed successfully.
+    pub completion: Option<ImportCompletionMetadata>,
+}
+
+/// Identifies the exact edit made by a completed import job.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ImportCompletionMetadata {
+    /// History entry that can be undone.
+    pub history_entry_id: u64,
+    /// Project revision before the import.
+    pub before_revision: u64,
+    /// Project revision after the import.
+    pub after_revision: u64,
 }
 
 /// Bookkeeping for one import worker.
@@ -3284,9 +3337,37 @@ struct ImportJobRecord {
     #[allow(dead_code)]
     file_name: String,
     cancel: Arc<AtomicBool>,
+    commit_gate: Arc<Mutex<()>>,
     /// Set by the worker as its very last action, so the manager can reap without joining.
     finished: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+}
+
+#[derive(Clone)]
+struct ImportCommitControl {
+    cancel: Arc<AtomicBool>,
+    gate: Arc<Mutex<()>>,
+}
+
+impl ImportCommitControl {
+    fn run_commit<T>(
+        &self,
+        commit: impl FnOnce() -> Result<T, DesktopError>,
+    ) -> Result<T, DesktopError> {
+        let _gate = self.gate.lock().map_err(|_| DesktopError::StateLock)?;
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(DesktopError::Cancelled);
+        }
+        commit()
+    }
+
+    fn request_cancel(&self) {
+        let _gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.cancel.store(true, Ordering::SeqCst);
+    }
 }
 
 #[derive(Default)]
@@ -3356,6 +3437,7 @@ impl ImportManager {
             ImportJobRecord {
                 file_name,
                 cancel,
+                commit_gate: Arc::new(Mutex::new(())),
                 finished,
                 handle: None,
             },
@@ -3388,18 +3470,31 @@ impl ImportManager {
         }
     }
 
-    /// Requests cancellation of one job and returns immediately.
+    /// Requests cancellation of one job.
     ///
-    /// This must never join: the caller is a Tauri command thread, and the worker can be inside
-    /// a multi-second decode. The worker observes the flag at its next chunk boundary and exits;
-    /// the manager reaps the thread later.
+    /// This never joins the worker. It may wait for the short commit section so cancellation
+    /// and the project commit have one ordering: either cancellation wins before commit, or the
+    /// caller observes that the commit has completed and can use its history metadata.
     pub fn cancel(&self, job_id: &str) {
         if let Ok(mut state) = self.state.lock() {
             if let Some(record) = state.jobs.get(job_id) {
-                record.cancel.store(true, Ordering::SeqCst);
+                ImportCommitControl {
+                    cancel: Arc::clone(&record.cancel),
+                    gate: Arc::clone(&record.commit_gate),
+                }
+                .request_cancel();
             }
             Self::reap_locked(&mut state);
         }
+    }
+
+    fn commit_control(&self, job_id: &str) -> Option<ImportCommitControl> {
+        let state = self.state.lock().ok()?;
+        let record = state.jobs.get(job_id)?;
+        Some(ImportCommitControl {
+            cancel: Arc::clone(&record.cancel),
+            gate: Arc::clone(&record.commit_gate),
+        })
     }
 
     /// Returns the number of jobs the manager is still tracking (test/diagnostic hook).
@@ -3454,7 +3549,11 @@ impl ImportManager {
             state.shutting_down = true;
             state.terminal_shutdown |= terminal;
             for record in state.jobs.values() {
-                record.cancel.store(true, Ordering::SeqCst);
+                ImportCommitControl {
+                    cancel: Arc::clone(&record.cancel),
+                    gate: Arc::clone(&record.commit_gate),
+                }
+                .request_cancel();
             }
         }
         loop {
@@ -3581,6 +3680,75 @@ mod import_handoff_tests {
     }
 
     #[test]
+    fn import_cancel_and_commit_share_one_linearization_gate() {
+        let manager = Arc::new(ImportManager::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert!(manager.register_pending(
+            "commit-race".into(),
+            "fixture.wav".into(),
+            cancel.clone(),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let control = manager.commit_control("commit-race").unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let committed = Arc::new(AtomicBool::new(false));
+        let committed_by_worker = committed.clone();
+        let worker = std::thread::spawn(move || {
+            control.run_commit(|| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                committed_by_worker.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let cancel_manager = manager.clone();
+        let (cancel_started_tx, cancel_started_rx) = std::sync::mpsc::channel();
+        let (cancelled_tx, cancelled_rx) = std::sync::mpsc::channel();
+        let canceller = std::thread::spawn(move || {
+            cancel_started_tx.send(()).unwrap();
+            cancel_manager.cancel("commit-race");
+            cancelled_tx.send(()).unwrap();
+        });
+        cancel_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(
+            cancelled_rx
+                .recv_timeout(Duration::from_millis(30))
+                .is_err()
+        );
+        release_tx.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        cancelled_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        canceller.join().unwrap();
+        assert!(committed.load(Ordering::SeqCst));
+        assert!(cancel.load(Ordering::SeqCst));
+
+        manager.abandon_pending("commit-race");
+        assert!(manager.register_pending(
+            "cancel-first".into(),
+            "fixture.wav".into(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        manager.cancel("cancel-first");
+        let control = manager.commit_control("cancel-first").unwrap();
+        let committed = AtomicBool::new(false);
+        assert!(matches!(
+            control.run_commit(|| {
+                committed.store(true, Ordering::SeqCst);
+                Ok(())
+            }),
+            Err(DesktopError::Cancelled)
+        ));
+        assert!(!committed.load(Ordering::SeqCst));
+        manager.abandon_pending("cancel-first");
+    }
+
+    #[test]
     fn shutdown_waits_for_accepted_registration_before_handle_attachment() {
         let manager = Arc::new(ImportManager::new());
         let cancel = Arc::new(AtomicBool::new(false));
@@ -3694,6 +3862,7 @@ fn run_import_job<S, F>(
     job_id: String,
     context: ApplyContext,
     cancel: Arc<AtomicBool>,
+    commit_control: ImportCommitControl,
     finished: Arc<AtomicBool>,
     build_batch: F,
 ) where
@@ -3710,7 +3879,10 @@ fn run_import_job<S, F>(
         let app = app.clone();
         let job_id = job_id.clone();
         let file_name = file_name.clone();
-        move |stage: &str, progress: f32, error: Option<String>| {
+        move |stage: &str,
+              progress: f32,
+              error: Option<String>,
+              completion: Option<ImportCompletionMetadata>| {
             app.emit_event(
                 "float://import-progress",
                 ImportProgress {
@@ -3719,6 +3891,7 @@ fn run_import_job<S, F>(
                     stage: stage.to_owned(),
                     progress,
                     error,
+                    completion,
                 },
             );
         }
@@ -3732,12 +3905,12 @@ fn run_import_job<S, F>(
     let mut proxy_reused = false;
     let mut peaks_installed = false;
 
-    let result = (|| -> Result<(), DesktopError> {
+    let result = (|| -> Result<ImportCompletionMetadata, DesktopError> {
         if cancel.load(Ordering::SeqCst) {
             return Err(DesktopError::Cancelled);
         }
 
-        emit_progress("validate", 0.0, None);
+        emit_progress("validate", 0.0, None, None);
 
         let snapshot = service.snapshot()?;
         let sample_rate = snapshot.project().meta().sample_rate();
@@ -3748,7 +3921,7 @@ fn run_import_job<S, F>(
             cancel: Arc::clone(&cancel),
             emit: {
                 let emit_progress = emit_progress.clone();
-                move |stage: &str, progress: f32| emit_progress(stage, progress, None)
+                move |stage: &str, progress: f32| emit_progress(stage, progress, None, None)
             },
         };
 
@@ -3775,26 +3948,35 @@ fn run_import_job<S, F>(
         let frames =
             i64::try_from(imported.buffer().frames()).map_err(|_| DesktopError::MediaTooLong)?;
 
-        // Last cancellation point. Past the commit the clip is a real, undoable part of the
-        // project and cancelling can no longer roll it back — the user undoes instead.
+        // Avoid building the batch when cancellation is already known. The commit gate below
+        // repeats this check while holding the same lock used by cancel_import.
         if cancel.load(Ordering::SeqCst) {
             return Err(DesktopError::Cancelled);
         }
 
-        emit_progress("publish", 0.80, None);
+        emit_progress("publish", 0.80, None, None);
         let batch = build_batch(&imported, frames)?;
         let publish_start = std::time::Instant::now();
         // A failed commit must stop the job: building and installing peaks for media that was
         // never added to the project publishes waveforms for a clip that does not exist.
-        service.apply_imported_media(imported.clone(), batch, context)?;
+        let committed = commit_control.run_commit(|| {
+            service
+                .apply_imported_media(imported.clone(), batch, context)
+                .map_err(DesktopError::from)
+        })?;
+        let completion = ImportCompletionMetadata {
+            history_entry_id: committed.history_entry().get(),
+            before_revision: committed.base_revision().get(),
+            after_revision: committed.revision().get(),
+        };
         timing_publish = publish_start.elapsed();
 
         // Peak generation is best-effort refinement of an already-committed clip. A cancel
         // here only skips the refinement; it does not undo the commit.
         if imported.peaks().is_none() {
-            emit_progress("peaks", 0.90, None);
+            emit_progress("peaks", 0.90, None, None);
             if cancel.load(Ordering::SeqCst) {
-                return Ok(());
+                return Ok(completion);
             }
 
             let peaks_start = std::time::Instant::now();
@@ -3804,7 +3986,7 @@ fn run_import_job<S, F>(
             timing_peaks = peaks_start.elapsed();
 
             if cancel.load(Ordering::SeqCst) {
-                return Ok(());
+                return Ok(completion);
             }
 
             // The engine rejects the install if the user undid the import or closed the
@@ -3814,7 +3996,7 @@ fn run_import_job<S, F>(
             peaks_installed = true;
         }
 
-        Ok(())
+        Ok(completion)
     })();
 
     if timing_enabled {
@@ -3825,9 +4007,9 @@ fn run_import_job<S, F>(
     }
 
     match result {
-        Ok(()) => emit_progress("done", 1.0, None),
-        Err(DesktopError::Cancelled) => emit_progress("cancelled", 1.0, None),
-        Err(e) => emit_progress("failed", 1.0, Some(e.to_string())),
+        Ok(completion) => emit_progress("done", 1.0, None, Some(completion)),
+        Err(DesktopError::Cancelled) => emit_progress("cancelled", 1.0, None, None),
+        Err(e) => emit_progress("failed", 1.0, Some(e.to_string()), None),
     }
 
     // Must be the last statement: the manager reaps and joins this thread once the flag is set.

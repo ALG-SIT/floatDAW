@@ -1,0 +1,165 @@
+# AIパートナーのハーネスの作り直し（検証日 2026-10-11）
+
+設計は[ADR-0110](../adr/0110-partner-harness.md)、利用方法は[共通制作Agentガイド](../ai/shared_production_guide.md)の「内部Partnerの実行と完了判定」にまとめている。このレポートには、作り直しの前に観測した失敗、実装の検証方法、実際のモデルでの受け入れ結果、既知の制約を記録する。
+
+## 作り直しの前に観測した失敗
+
+旧ループ（`partner_agent.rs`）では、Gemini 3.8 FlashとLM Studio Qwen 3.6 35B A3Bの両方で、編集の依頼がDraftまで届かない失敗が重なっていた。
+
+- **擬似ツール**: 全操作を1つの擬似ツールで呼ばせ、引数をJSONの文字列として二重にエンコードさせていた。各操作の引数スキーマはモデルに見えなかった。
+- **制作sessionのrevision**: ループがツールを呼ぶたびに制作sessionへ記録を追記し、revisionを進めていた。そのため、モデル自身の `update_production_session` が常に古いrevisionになった。
+- **文脈の上限**: 文脈が120 KBに達すると止まった。プラグイン一覧の取得の後などに起きた。
+- **受け入れの判定**: 判定はDraftができたかどうかだけで、変更の中身を見ていなかった。旧ループのQwenはP08（「既存曲なら変更しない」）でもDraftを作ったが、合格と数えられていた。
+
+## 実装した内容
+
+- **ループ**（`apps/desktop/src-tauri/src/partner/`）: プロバイダのネイティブなツール呼び出しで動く。作業状態の再提示、観測結果の置き換え、トークン予算、同じ呼び出しの繰り返しの検出、後片付けと検証を経る終端の決定を、ハーネスが持つ。
+- **Undoグループ**（`float-core`、`float-engine`、`float-persist`）: runのコミットをUndo1回で戻せる。
+- **runの識別**（`float-tools` の `ToolApi::for_agent_run`）: 監査のactorとUndoグループをrunに結びつけ、Draftの所有者はアプリのUIにする。
+- **ネイティブのツール呼び出し**（`ai_tools.rs`、`ai_provider.rs`）: Gemini、LM StudioのResponses API、Ollamaに対応する。
+- **音楽の意図ツール10個**（`agent_music_operations/`）: 共通operationなので、外部のMCP Agentも使える。ノートは短い記法で読み書きする。
+- **好みの記憶**（`partner/memory.rs`）: 承認UI、設定画面の一覧、履歴のUndoグループ表示を含む。
+- **受け入れスクリプト**（`scripts/ai_partner_accept.py`、`scripts/ai_partner_checks.py`）: 実行前後の状態から変更の中身を判定し、pass^kを集計する。
+
+設計は、GPT 6.1 Sol（Codex）に設計レビュー1回とコードレビュー3回を受け、指摘を反映した。
+
+## 単体テストと品質ゲート
+
+| 対象 | 結果 |
+| --- | --- |
+| `cargo test -p float-desktop --lib` | 270件成功、1件ignored（LM Studioの実機テスト） |
+| `cargo test -p float-desktop --test ai_provider_tests` | 45件成功、3件ignored |
+| `cargo test -p float-desktop --test automation_contract --test capability_lint` | 成功 |
+| `cargo test -p float-core`、`-p float-persist` | 成功 |
+| `cargo test -p float-engine` | 成功 |
+| `cargo test -p float-tools` | 成功 |
+| `cargo clippy`（float-desktop、float-tools、float-core、float-engine、float-persist、`--all-targets -D warnings`） | 警告なし |
+| `cargo fmt --all -- --check` | 差分なし |
+| Python受け入れ判定器・実行スクリプトのunit test | 33件成功 |
+| `apps/desktop` の `npm run build` と `npx vitest run` | 成功（663件） |
+
+このチェックアウトにはVST3 SDKとPythonのONNX生成環境がある。`float-plugin-host`を再ビルドし、`FLOAT_PLUGIN_HOST_PATH`の指定なしでengineのテストを実行した。以前の環境依存の2件も成功した。
+
+## レビュー指摘への対応
+
+- 編集を求める依頼で、読み取りだけの応答を完了にしない。編集を試みずに文章だけで終えた応答には、ツールで編集する機会を1回だけ与える。拒否済み編集は再試行しない。新しいトラック・クリップの作成を求める文では、編集前後のIDも照合する。条件付きの依頼で不足を説明した応答や確認質問は、入力待ちとして扱う。
+- 音源、エフェクト、生のCommand、録音、読み込みを含め、Projectの差分から変更したトラックと範囲を集める。長い範囲は分割し、Draftでは元の曲の末尾より後に追加した音も測る。削除したトラックは構造で確認する。Draftの単独測定は`render_preview`へDraft・期待revision・Track targetを渡し、提案後だけを測る。Draftに記録したミックス全体の測定値を上書きしない。
+- 共通APIの提案・比較に省略可能な`expected_revision`を加えた。提案はサービス内部でrevisionを検査し、比較は検査済みの同じsnapshotから基底とDraftをレンダリングする。
+- 選択トラックの削除に伴う送りの削除を範囲内として扱う。削除は承認待ちのDraftへ進め、Masterの削除は拒否する。
+- コミット後の保存失敗に履歴IDと前後のrevisionを返す。保存の再試行は編集を繰り返さない。
+- Geminiのassistant単位のpartsを不透明な継続情報として戻す。ターンごとにローカルcall IDと実IDを対応させ、実IDの再利用に対応する。
+- Geminiのモデル情報とOllamaの`/api/show`から文脈長を取得する。ツールのschemaとprovider echoも文脈予算に含める。
+- schemaのunionを保ち、公開ツールの参照先とunion分岐までfixtureで比較する。
+- 好みの承認画面に本文・根拠・スコープを表示する。プロジェクトの識別には`ProjectMeta.project_id`を使い、旧パスキーを移行する。
+- 作業状態に現在のrevisionを示し、traceにcall ID、履歴ID、前後のrevisionを構造化して残す。
+- 読み込みの取り消しとコミットを同じゲートで順序付ける。完了した読み込みの状態にもUndoの履歴IDとrevisionを残す。
+
+最終コードでworkspace全テスト1,289件が成功した。15件は各テストの実機・live service・release計測などの条件を要するためignoredとした。workspace Clippy、fmt check、バイナリのbuildも成功した。最初のworkspace実行ではML Workerの起動タイムアウト検査1件がNotStartedとCrashedの期待値の差で失敗した。単独再実行とworkspace全体の再実行は成功した。
+
+## レビュー修正後の受け入れ
+
+最終コードでP01〜P10を実行した。Qwenは各2回、Geminiは各1回である。表に合格数と試行数を示す。
+
+| シナリオ | Qwen 3.6 35B A3B | Gemini 3.8 Flash |
+| --- | ---: | ---: |
+| `P01_general_question` | 0/2 | 0/1 |
+| `P02_project_tempo_tracks` | 2/2 | 1/1 |
+| `P03_selected_track_explanation` | 2/2 | 1/1 |
+| `P04_gain_change` | 2/2 | 1/1 |
+| `P05_reverb_addition` | 2/2 | 1/1 |
+| `P06_four_bar_midi_track` | 2/2 | 1/1 |
+| `P07_lead_counter_melody` | 2/2 | 1/1 |
+| `P08_sixteen_bar_song` | 2/2 | 1/1 |
+| `P09_refine_adjust` | 2/2 | 1/1 |
+| `P10_cancel_retry` | 2/2 | 1/1 |
+
+P04〜P09はQwenが12/12、Geminiが6/6で、すべてのシナリオがpass^kを満たした。前任のQwen 11/12、Gemini 6/6を下回る退行はない。全体はQwen 18/20、Gemini 9/10で、不合格はP01だけである。P01は期待`answer_only`に対して`answer_with_project_context`を返す前段の経路判定である。このためスクリプトの終了コードは両方3、`quality_ok`はfalseである。
+
+P09は対象トラックを正確に-1 dB変えたDraftを作り、Refineは親Draftを基準にした子Draftになった。Qwenの1回目とGeminiはMasterを含む19トラック、Qwenの2回目はMasterを除く18トラックを変えた。既存の判定器は両方の全トラック解釈を認める。変更したすべてのトラックの単独測定と全体mixが成功し、検査数はそれぞれ20・19・20である。範囲は48 kHzの0〜9,303,009 samples、測定revisionは37、全体true peakはMasterを含む場合-2.2 dBTP、除く場合-1.2 dBTPである。DraftのためUndoエントリは増えず、採用前の変更を本体へ適用していない。
+
+| P09 | Draft作成とハーネス検証 | 後続Refine |
+| --- | ---: | ---: |
+| qwen #1 | 328.706秒 | 50.795秒 |
+| qwen #2 | 272.960秒 | 23.794秒 |
+| gemini #1 | 466.706秒 | 2.690秒 |
+
+両実行とも元の`project.json`のSHA-256は前後で一致し、revision 37とProject状態を復元した。runtimeは終了し、残留プロセスとsession lockはない。`integrity_ok`はtrueである。
+
+受け入れ記録は`tmp/harness-0110/codex-qwen-verified.jsonl`と`codex-gemini-verified.jsonl`、traceは`qwen-verified-traces/`と`gemini-verified-traces/`に保存した。実行コマンドは`tmp/harness-0110/codex-handoff-report.md`に記載した。
+
+## 前任の受け入れ結果
+
+条件は次のとおりである。
+
+- プロジェクト: `tmp/demo0102/song1.floatproj`（141小節、19トラック、テンポと拍子の変化あり）を、実行ごとに一時コピーして使う。
+- 実行環境: headlessのruntime（`floatctl`）。
+- 判定: `scripts/ai_partner_checks.py`。
+
+| モデル | 構成 | P04 | P05 | P06 | P07 | P08 | P09 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Qwen 3.6 35B A3B（LM Studio） | 旧ループ（Draftの有無だけで判定） | Draft | Draft | なし | Draft | Draft（指示違反） | Draft |
+| Qwen 3.6 35B A3B（LM Studio） | 前任の新ループ、各2回 | 2/2 | 2/2 | 1/2 | 2/2 | 2/2 | 2/2 |
+| Gemini 3.8 Flash | 前任の新ループ、1回 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
+
+シナリオごとの結果は次のとおりである。
+
+- **P04**: 最も大きいゲインのトラック（Trumpet、+9.0 dB）を正確に-2.0 dB下げ、ほかは変えなかった。
+- **P05**: 主旋律の候補が複数あるため、確認の質問を返した。
+- **P06**: 4小節のMIDIトラックをFloat Synthで作るDraftを作った。不合格の1回は、配置する区間をユーザーに質問した。この結果を受けて、Draftモードでは細部をモデルが選んで明示するよう、プロンプトに加えた。
+- **P07**: song1にはLeadと呼べるMIDIの旋律がない。そのため、推測で書かずに理由を説明した。
+- **P08**: 既存曲なので変更しなかった。
+- **P09**: 全トラックを一様に-1 dB下げるDraftを作り、その後の自然言語のRefineも成功した。
+
+前任のビルドでは、Qwenで固定シナリオP01〜P10を1回ずつ実行した。10件中8件が合格した。不合格は次の2件である。
+
+- **P01**: 経路の判定（`answer_only` の期待に対し `answer_with_project_context`）。経路の判定はPartnerのループより前の段階で、今回は変えていない。
+- **P05**: 編集も確認の質問もせずに終わった。
+
+新しいループでのDraftには、検証の結果が付く。書いたパートを単独でレンダリングした値と、ミックス全体の値である。例えばP06では、Counter Melodyの単独が-10.2 LUFS、-1.2 dBTPだった。
+
+## 実モデルで見つかった問題への対応
+
+追加の受け入れでは、QwenのP05でLM Studioのmalformed tool XMLによる500、P06でオーディオからMIDIノートを読もうとする失敗、P09で警告を理由に依頼されたゲイン差を変える応答があった。既知の推論500だけを1回再試行し、独立MIDIの作成には既存音高を要求しないことと、数値の変更幅を守ることを指示した。
+
+GeminiのP04では、実測音量が大きいAcoustic Guitarを選んだが、判定器はゲイン値が最大のTrumpetを期待していた。P04の依頼文を「ゲイン値が最も大きい既存トラック」にそろえた。判定器の対象・差分量・余計な変更の拒否は変えていない。単純なパラメータ変更では、変更しない全トラックの測定をモデルに要求せず、編集後の検証はハーネスが行う。
+
+修正前の診断実行はoptimized、complete、acceptedのJSONLに残した。Geminiのcomplete実行はP04〜P08が合格したが、P09が600秒でtimeoutになった。CPU sampleでは、previewの音声配列を巨大なJSONへ変換し、後から削除する処理に時間を使っていた。Agent APIでは音声配列をJSON化する前に外し、分析値とフレーム数を保つよう修正した。途中で止めた診断実行は最終の合格率に含めない。
+
+検証結果は、測定前後のProject・revision・Draft内容・プラグインhealthが一致するときだけ再利用する。Directでは各測定revisionも照合し、変化があれば測り直す。キャンセル時は結果を破棄する。
+
+## devビルドの音声処理時間
+
+`float-plugin`の内蔵EQ・コンプレッサーがdevの最適化対象から漏れていた。実行中のstack sampleでは、offline renderの処理がこのcrateの`process_frame`へ集中していた。既存のDSP・engineと同じく、このcrateのdev最適化を`opt-level = 3`にした。releaseの設定は変わらない。
+
+条件は、このMacのdevビルド、headless・no-audio、song1の19トラック、48 kHz、`analyze_project`の範囲0〜9,303,009 samplesである。前後それぞれ3回測った。
+
+| devの設定 | 1回目 | 2回目 | 3回目 | 中央値 |
+| --- | ---: | ---: | ---: | ---: |
+| float-plugin最適化前 | 43.156秒 | 44.544秒 | 39.813秒 | 43.156秒 |
+| float-plugin最適化後 | 13.017秒 | 13.173秒 | 13.008秒 | 13.017秒 |
+
+測定の中央値は約3.3倍速くなった。6回の応答のanalysis、stereo、fidelity、range、revision、truncatedは完全に一致した。音声回帰はworkspaceのgolden renderテスト3件で確認した。手順と数値は`tmp/harness-0110/benchmark_plugin_profile.py`、`plugin-profile-benchmark.json`に保存した。
+
+## previewの返却と単独測定の時間
+
+条件は同じMacのdevビルド、headless・no-audio、song1、48 kHz、TrumpetのDraft、範囲0〜9,303,009 samplesである。Agent APIを通る比較を前後3回、提案後だけの単独測定を3回実行した。
+
+| 経路 | 1回目 | 2回目 | 3回目 | 中央値 |
+| --- | ---: | ---: | ---: | ---: |
+| PCMをJSON化してから除く比較 | 26.978秒 | 32.724秒 | 30.283秒 | 30.283秒 |
+| PCMをJSON化する前に除く比較 | 25.466秒 | 25.610秒 | 25.519秒 | 25.519秒 |
+| 提案後だけの単独測定 | 12.968秒 | 12.807秒 | 12.926秒 | 12.926秒 |
+
+比較の6応答は完全に一致した。提案後だけの3応答も、比較のproposed側と分析値・fidelity・revision・フレーム数を含めて一致した。単独測定の中央値は元の比較の約2.3倍速い。ミックス全体の基底との比較は維持する。
+
+手順は`tmp/harness-0110/benchmark_pcm_transport.py`、結果は`pcm-transport-{before,after,proposed-only}.json`に保存した。release設定とDSP処理は変えていない。
+
+## 既知の制約
+
+- 依頼との照合は、編集の有無、新しいトラック・クリップ、変更パートの無音などを検査する。任意の自然言語で指定した音楽的な内容や、ノート数の一致を網羅して判定する仕組みではない。
+- 音声の検査はデジタル信号の測定であり、音楽的な質を判定しない。プラグインを再現できない結果、範囲の不足、revisionの変化は未測定として残す。
+- 好みの本文と根拠の意味の一致は自動判定しない。共通語の一致を必須にすると、言い換えや翻訳を誤って拒否するため、本人が本文・根拠・スコープを並べて承認する。曲内の条件が明示された根拠をglobalへ昇格させる候補は拒否する。
+- 旧パスキーからproject IDへの移行は、旧パスでプロジェクトを開いた時に行う。移行前にフォルダを動かした記憶のキーは、自動で対応付けられない。
+- 文脈長の問い合わせが失敗した場合は、保守的な既定値32,768を使う。provider echoのトークン数は文字数からの見積もりである。
+- 読み込みのコミットが取り消しより先なら、そのコミットを残してUndo情報を示す。書き出しの終端を確認できない場合、後からファイルの書き込みが終わる可能性を結果に残す。
+- P01の一般質問の経路判定は、Partnerループの前段にある。今回の変更に含めない。

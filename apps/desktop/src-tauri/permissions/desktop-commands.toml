@@ -524,3 +524,13 @@ commands.allow = ["agent_call"]
 identifier = "allow-get-agent-tools"
 description = "Discover the shared production operations."
 commands.allow = ["get_agent_tools"]
+
+[[permission]]
+identifier = "allow-list-partner-memory"
+description = "Lists the AI Partner's remembered preferences and candidates."
+commands.allow = ["list_partner_memory"]
+
+[[permission]]
+identifier = "allow-review-partner-memory"
+description = "Approves, edits, or removes one AI Partner preference."
+commands.allow = ["review_partner_memory"]

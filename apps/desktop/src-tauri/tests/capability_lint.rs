@@ -50,6 +50,8 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "set_plugin_editor_parameter",
     "set_plugin_editor_parameters",
     "get_plugin_catalog",
+    "list_partner_memory",
+    "review_partner_memory",
     "start_plugin_scan",
     "get_plugin_scan_status",
     "set_plugin_preferences",

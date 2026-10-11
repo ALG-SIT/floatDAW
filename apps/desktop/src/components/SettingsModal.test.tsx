@@ -283,9 +283,21 @@ describe("SettingsModal", () => {
       },
     });
     expect(html).toContain("Use Jev for ambiguous requests");
-    expect(html).toContain("settings-jev-endpoint");
+    expect(html).not.toContain("settings-jev-endpoint");
     expect(html).toContain("settings-jev-secret");
+    // Gemini always talks to Google's official endpoint, so there is no address to configure.
+    expect(html).not.toContain("settings-ai-endpoint");
+    expect(html).toContain("settings-ai-secret");
     expect(html).toContain("Audio, files, and project contents are not sent.");
+  });
+
+  it("shows an endpoint but no credential for a local Ollama server", () => {
+    const html = renderServerString("en", {
+      initialTab: "ai",
+      settings: { ...settings, ai: { ...settings.ai!, provider: "ollama", endpoint: "http://127.0.0.1:11434" } },
+    });
+    expect(html).toContain("settings-ai-endpoint");
+    expect(html).not.toContain("settings-ai-secret");
   });
 
   it("remembers each AI provider's endpoint and model within the session when switching providers", async () => {
@@ -326,7 +338,7 @@ describe("SettingsModal", () => {
     await render({ ...base, provider: "ollama", endpoint: "http://gpu-box:11434", model: "llama3" });
 
     // Leaving ollama for an unseen provider uses that provider's default endpoint and an empty model.
-    expect(await selectProvider("gemini")).toMatchObject({ provider: "gemini", endpoint: "", model: "" });
+    expect(await selectProvider("gemini")).toMatchObject({ provider: "gemini", endpoint: null, model: "" });
     await render({ ...base, provider: "gemini", endpoint: "", model: "gemini-test" });
 
     // Switching back restores the ollama endpoint and model that were in use.

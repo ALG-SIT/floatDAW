@@ -218,6 +218,10 @@ import type {
 } from "./types";
 import { formatMusicalTick, clipStartSample, meterPosition, sampleToBeatTick, type Viewport } from "./renderer";
 import { noteName } from "./components/devices/deviceMath";
+import PartnerRunSummary from "./components/PartnerRunSummary";
+import PreferenceCandidateCard from "./components/PreferenceCandidateCard";
+import { partnerRun, preferenceCandidate } from "./partnerArtifacts";
+import { groupHistory } from "./historyGroups";
 
 type TranslateFn = (key: MessageKey, vars?: Record<string, string | number>) => string;
 const defaultT: TranslateFn = (key, vars) => formatMessage("en", key, vars);
@@ -447,6 +451,8 @@ function aiStageLabel(stage: string, t: (key: MessageKey, params?: Record<string
     validation: "partner.stageValidation",
     partner_skills: "partner.stageSkills",
     partner_thinking: "partner.stageGeneration",
+    partner_verifying: "partner.stageVerifying",
+    partner_settling: "partner.stageSettling",
   };
   if (stage.startsWith("partner_tool:")) return t("partner.stageTool", { method: stage.slice("partner_tool:".length) });
   return t(keys[stage] ?? "partner.stageGeneration");
@@ -1518,6 +1524,20 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const currentTracks = useRef(tracks);
   currentTracks.current = tracks;
   const history = ui.project?.history ?? [];
+  const renderHistoryEntry = (entry: DesktopState["history"][number]) => {
+    const clock = historyClock(entry.timestamp);
+    return (
+      <article key={entry.history_entry_id} title={`${entry.source} · ${entry.diff_summary.operations.join(", ")} · ${t("history.snapshotArrow", { from: entry.base_snapshot_id, to: entry.resulting_snapshot_id })}`}>
+        <div>
+          <strong>{entry.label}</strong>
+          <span title={entry.actor.type === "ai" ? entry.actor.session_id : undefined}>{actorLabel(entry, t)}{clock ? ` · ${clock}` : ""}</span>
+        </div>
+        <small>
+          {t("history.changesCount", { count: entry.diff_summary.change_count })} · {t("history.revertsLabel", { label: entry.undo_label })}
+        </small>
+      </article>
+    );
+  };
   const priorHistory = ui.project?.prior_history ?? [];
   const backend = ui.backend ?? ui.project?.backend;
   const [mixDraft, setMixDraft] = useState<Record<string, Partial<{ gain: number; pan: number }>>>({});
@@ -4801,13 +4821,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                       ) : (
                         <>
                           <div className={`chat-message-text${msg.streaming ? " is-streaming" : ""}`}><MarkdownMessage>{msg.content}</MarkdownMessage></div>
-                          {msg.role === "model" && /\[(CONFIRMED FACTS|INFERENCES|GENERAL ADVICE)\]/.test(msg.content) && (
-                            <div className="grounding-legend" aria-label={t("partner.evidenceLabel")}>
-                              <span className="grounding-badge fact">{t("partner.evidenceFact")}</span>
-                              <span className="grounding-badge inference">{t("partner.evidenceInference")}</span>
-                              <span className="grounding-badge advice">{t("partner.evidenceAdvice")}</span>
-                            </div>
-                          )}
                         </>
                       )}
                       {msg.draftId && (() => {
@@ -4839,6 +4852,14 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                           </button>
                         </div>
                       )}
+                      {(() => {
+                        const run = partnerRun(msg.planArtifacts);
+                        return run ? <PartnerRunSummary run={run} /> : null;
+                      })()}
+                      {(() => {
+                        const candidate = preferenceCandidate(msg.planArtifacts);
+                        return candidate ? <PreferenceCandidateCard key={candidate.id} candidate={candidate} /> : null;
+                      })()}
                       {showTechnicalDetails && !!msg.planArtifacts?.length && (
                         <details className="ai-plan-artifacts">
                           <summary>{t("partner.generationStages", { count: msg.planArtifacts.length })}</summary>
@@ -4982,20 +5003,15 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             {history.length === 0 && priorHistory.length === 0 && (
               <p className="history-empty">{t("history.empty")}</p>
             )}
-            {history.map((entry) => {
-              const clock = historyClock(entry.timestamp);
-              return (
-              <article key={entry.history_entry_id} title={`${entry.source} · ${entry.diff_summary.operations.join(", ")} · ${t("history.snapshotArrow", { from: entry.base_snapshot_id, to: entry.resulting_snapshot_id })}`}>
-                <div>
-                  <strong>{entry.label}</strong>
-                  <span title={entry.actor.type === "ai" ? entry.actor.session_id : undefined}>{actorLabel(entry, t)}{clock ? ` · ${clock}` : ""}</span>
-                </div>
-                <small>
-                  {t("history.changesCount", { count: entry.diff_summary.change_count })} · {t("history.revertsLabel", { label: entry.undo_label })}
-                </small>
-              </article>
-              );
-            })}
+            {groupHistory(history).map((row) => row.kind === "single" ? renderHistoryEntry(row.entry) : (
+              <details key={`group-${row.id}-${row.entries[0].history_entry_id}`} className="history-group" data-testid="history-group">
+                <summary>
+                  <strong>{row.label}</strong>
+                  <small>{t("history.groupSummary", { count: row.entries.length })}</small>
+                </summary>
+                {row.entries.map(renderHistoryEntry)}
+              </details>
+            ))}
           </div>
           {priorHistory.length > 0 && <>
             {/* history.jsonl stores labels and command kinds only, so entries from

@@ -1382,6 +1382,7 @@ name = "float-desktop"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "blake3",
  "dotenvy",
  "float-core",
  "float-dsp",
@@ -1572,6 +1573,7 @@ dependencies = [
  "schemars 1.2.1",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",

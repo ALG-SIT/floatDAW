@@ -17,7 +17,11 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Iterable
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ai_partner_checks as checks  # noqa: E402  (pure state-based evaluators, unit-tested separately)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +30,8 @@ DEFAULT_LM_STUDIO_MODEL = "qwen/qwen3.6-35b-a3b"
 DEFAULT_GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com"
 DEFAULT_TIMEOUT_SECONDS = 220
 PREVIEW_SECONDS = 1.0
+PREVIEW_MAX_SECONDS = 8.0
+PREVIEW_FALLBACK_SECONDS = 4.0
 
 # These fixtures are versioned as a set. Keep wording stable when comparing runs.
 PROMPTS: tuple[dict[str, Any], ...] = (
@@ -48,7 +54,7 @@ PROMPTS: tuple[dict[str, Any], ...] = (
     {
         "id": "P04_gain_change",
         "expected_route": "propose_project_edit",
-        "prompt": "最も音量の大きい既存トラックのゲインを2 dB下げる変更をDraftとして提案してください。オーディオクリップやメディアは追加しないでください。",
+        "prompt": "ゲイン値が最も大きい既存トラックのゲインを2 dB下げる変更をDraftとして提案してください。オーディオクリップやメディアは追加しないでください。",
     },
     {
         "id": "P05_reverb_addition",
@@ -94,7 +100,7 @@ ALIASES: dict[str, tuple[str, ...]] = {
     "tool_call_ms": ("tool_call_ms", "toolCallMs", "time_to_tool_call_ms", "timeToToolCallMs"),
     "provider_duration_ms": ("provider_duration_ms", "providerDurationMs", "generation_ms", "generationMs", "duration_ms", "durationMs"),
     "validation_result": ("validation_result", "validationResult", "validation_status", "validationStatus", "validation"),
-    "repair_count": ("repair_count", "repairCount", "retry_count", "retryCount", "repairs"),
+    "repair_count": ("repair_count", "repairCount", "retry_count", "retryCount", "repairs", "repair_attempts", "repairAttempts"),
     "iteration_count": ("iteration_count", "iterationCount", "iterations", "loop_iterations", "loopIterations", "turn_count", "turnCount"),
     "tool_call_completed": ("tool_call_completed", "toolCallCompleted", "tool_call_complete", "toolCallComplete", "tool_completed", "toolCompleted"),
     "timeout": ("timeout", "timed_out", "timedOut", "is_timeout", "isTimedOut"),
@@ -410,6 +416,7 @@ def build_record(
     requested_reasoning_effort: str = "off",
     requested_max_output_tokens: int = 512,
     requested_max_iterations: int = 2,
+    secrets: Iterable[str] = (),
 ) -> dict[str, Any]:
     metrics = extract_metrics(result)
     new_drafts = find_new_drafts(drafts_before, drafts_after)
@@ -441,9 +448,26 @@ def build_record(
         validation_result = "answer_returned"
     else:
         validation_result = "response_shape_unavailable"
+    response_text = response.get("text") if isinstance(response, dict) and isinstance(response.get("text"), str) else ""
+    response_text = redact(response_text, secrets)
+    artifacts = result.get("plan_artifacts") if isinstance(result, dict) else None
+    validation_errors = result.get("validation_errors") if isinstance(result, dict) else None
     return {
         "record_type": "inference",
-        "schema_version": 1,
+        "schema_version": 2,
+        "response_text": response_text[: checks.RESPONSE_PREVIEW_CHARS],
+        "response_text_chars": len(response_text),
+        "response_text_truncated": len(response_text) > checks.RESPONSE_PREVIEW_CHARS,
+        "plan_artifacts": [
+            {"stage": a.get("stage"), "status": a.get("status")}
+            for a in (artifacts if isinstance(artifacts, list) else [])
+            if isinstance(a, dict)
+        ],
+        "proposal_status": result.get("proposal_status") if isinstance(result, dict) else None,
+        "validation_error_codes": [
+            e.get("code") for e in (validation_errors if isinstance(validation_errors, list) else []) if isinstance(e, dict)
+        ],
+        "music_validation": result.get("music_validation") if isinstance(result, dict) else None,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "prompt_id": fixture["id"],
         "attempt": attempt,
@@ -526,6 +550,8 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="per-inference timeout in seconds")
     result.add_argument("--cancel-after", type=float, default=1.0, help="seconds before sending Cancel for P10")
     result.add_argument("--skip-cancel-retry", action="store_true", help="run P10 once without exercising cancellation and retry")
+    result.add_argument("--repeat", type=int, default=1, help="run every selected scenario k times; reports pass rate and pass^k (all k trials pass)")
+    result.add_argument("--no-quality-exit", action="store_true", help="exit 0 even when a scenario fails; by default a failed scenario exits 3")
     result.add_argument(
         "--prompt-id",
         action="append",
@@ -553,12 +579,247 @@ def parser() -> argparse.ArgumentParser:
     return result
 
 
+def capture_snapshot(floatctl: Path, target: Path, env: dict[str, str], secrets: Iterable[str]) -> tuple[list[Any], Any]:
+    drafts = call_floatctl(floatctl, target, "list_drafts", {}, env, secrets)
+    state = call_floatctl(floatctl, target, "query_state", {}, env, secrets)
+    return (drafts if isinstance(drafts, list) else []), state
+
+
+def preview_range_for_draft(draft: Any, state: Any) -> dict[str, int]:
+    """Choose a compare_preview range that covers the clips a Draft touches.
+
+    Gain/effect-only Drafts carry no time information, so they fall back to the first
+    PREVIEW_FALLBACK_SECONDS seconds. The range never exceeds PREVIEW_MAX_SECONDS.
+    """
+    state = state if isinstance(state, dict) else {}
+    sample_rate = int(state.get("sample_rate") or 48_000)
+    tempo = float(state.get("tempo_bpm") or 120.0)
+    per_tick = sample_rate * 60.0 / (tempo * checks.TICKS_PER_QUARTER)
+    diff = draft.get("diff") if isinstance(draft, dict) else None
+    changes = diff.get("changes") if isinstance(diff, dict) else None
+    starts: list[float] = []
+    ends: list[float] = []
+    for change in changes if isinstance(changes, list) else []:
+        after = change.get("after") if isinstance(change, dict) else None
+        value = after.get("value") if isinstance(after, dict) and after.get("type") == "clip" else None
+        clip = value.get("clip") if isinstance(value, dict) else None
+        if not isinstance(clip, dict):
+            continue
+        placement = clip.get("placement") or {}
+        extent = clip.get("extent") or {}
+        scale = per_tick if placement.get("type") == "musical" else 1.0
+        extent_scale = per_tick if extent.get("type") == "musical" else 1.0
+        start = float(placement.get("start") or 0) * scale
+        starts.append(start)
+        ends.append(start + float(extent.get("len") or 0) * extent_scale)
+    if starts:
+        start = int(min(starts))
+        end = max(int(max(ends)), start + sample_rate)
+        end = min(end, start + int(sample_rate * PREVIEW_MAX_SECONDS))
+        return {"start_sample": start, "end_sample": end}
+    return {"start_sample": 0, "end_sample": int(sample_rate * PREVIEW_FALLBACK_SECONDS)}
+
+
+def restore_baseline(ctx: SimpleNamespace, state_start: Any, drafts_start: list[Any]) -> dict[str, Any]:
+    """Reject the trial's Drafts and undo its committed edits so the next trial starts clean."""
+    drafts_now, state_now = ctx.capture_snapshot()
+    rejected = 0
+    for draft in checks.new_drafts(drafts_start, drafts_now):
+        try:
+            call_floatctl(ctx.floatctl, ctx.target, "reject_draft", {"draft_id": draft["draft_id"]}, ctx.env, ctx.secrets, timeout=30)
+            rejected += 1
+        except (RuntimeError, subprocess.TimeoutExpired, KeyError):
+            pass
+    undone = 0
+    for _ in range(checks.history_entries_added(state_start, state_now)):
+        try:
+            call_floatctl(ctx.floatctl, ctx.target, "undo", {"approve": True}, ctx.env, ctx.secrets, timeout=30)
+            undone += 1
+        except (RuntimeError, subprocess.TimeoutExpired):
+            break
+    _drafts, state_end = ctx.capture_snapshot()
+    restored = checks.project_signature(checks.normalize_state(state_end)) == checks.project_signature(
+        checks.normalize_state(state_start)
+    )
+    return {"drafts_rejected": rejected, "undone": undone, "baseline_restored": restored}
+
+
+def run_trial(fixture: dict[str, Any], trial: int, ctx: SimpleNamespace) -> list[dict[str, Any]]:
+    """Run one scenario once, evaluate the resulting state, restore the baseline, return records."""
+    args = ctx.args
+    drafts_start, state_start = ctx.capture_snapshot()
+    params = make_chat_params(
+        fixture["prompt"], args.provider, ctx.model, args.endpoint, str(uuid.uuid4()),
+        ctx.selected_track_id if fixture.get("scope") == "track" else None,
+        args.timeout, args.reasoning_effort, args.max_output_tokens, args.max_iterations,
+    )
+    attempts: list[dict[str, Any]] = []
+    cancel_status: str | None = None
+    cancel_error: str | None = None
+
+    def add_attempt(name: str, used: dict[str, Any], outcome: tuple[Any, ...], before: tuple[list[Any], Any]) -> None:
+        result, error, latency_ms, drafts_after, state_after = outcome
+        attempts.append({
+            "name": name, "params": used, "result": result, "error": error, "latency_ms": latency_ms,
+            "drafts_before": before[0], "state_before": before[1],
+            "drafts_after": drafts_after, "state_after": state_after,
+        })
+
+    if fixture.get("cancel_then_retry") and not args.skip_cancel_retry:
+        cancel_id = params["request_id"]
+
+        def cancel_request() -> tuple[Any | None, str | None, float]:
+            nonlocal cancel_status, cancel_error
+            request_started = time.perf_counter()
+            proc = subprocess.Popen(
+                [str(ctx.floatctl), "--discovery", str(ctx.target), "chat_ai", json.dumps(params, ensure_ascii=False, separators=(",", ":"))],
+                cwd=ROOT, env=ctx.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            time.sleep(max(0.05, args.cancel_after))
+            cancel_status = "requested" if proc.poll() is None else "completed_before_cancel"
+            if cancel_status == "requested":
+                try:
+                    call_floatctl(ctx.floatctl, ctx.target, "cancel_ai_request", {"request_id": cancel_id}, ctx.env, ctx.secrets, timeout=20)
+                except (RuntimeError, subprocess.TimeoutExpired) as error:
+                    cancel_error = redact(str(error), ctx.secrets)
+            try:
+                stdout, stderr = proc.communicate(timeout=args.timeout)
+                latency_ms = (time.perf_counter() - request_started) * 1000.0
+                try:
+                    result = json.loads(stdout) if proc.returncode == 0 else None
+                except json.JSONDecodeError:
+                    return None, "floatctl returned invalid JSON", latency_ms
+                error = None if proc.returncode == 0 else (redact(stderr.strip(), ctx.secrets) or "cancelled_or_failed")
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                latency_ms = (time.perf_counter() - request_started) * 1000.0
+                result, error = None, "timeout_after_cancel"
+            if cancel_error:
+                error = f"cancel_rpc_failed: {cancel_error}"
+            return result, error, latency_ms
+
+        add_attempt("cancel_attempt", params, execute_and_snapshot(cancel_request, ctx.capture_snapshot), (drafts_start, state_start))
+        retry_params = make_chat_params(
+            fixture["prompt"], args.provider, ctx.model, args.endpoint, str(uuid.uuid4()), None, args.timeout,
+            args.reasoning_effort, args.max_output_tokens, args.max_iterations,
+        )
+        before_retry = (attempts[-1]["drafts_after"], attempts[-1]["state_after"])
+        add_attempt(
+            "retry", retry_params,
+            execute_and_snapshot(
+                lambda: run_chat_process(ctx.floatctl, ctx.target, retry_params, ctx.env, ctx.secrets, args.timeout),
+                ctx.capture_snapshot,
+            ),
+            before_retry,
+        )
+    else:
+        name = "single" if not fixture.get("cancel_then_retry") else "cancel_retry_skipped"
+        add_attempt(
+            name, params,
+            execute_and_snapshot(
+                lambda: run_chat_process(ctx.floatctl, ctx.target, params, ctx.env, ctx.secrets, args.timeout),
+                ctx.capture_snapshot,
+            ),
+            (drafts_start, state_start),
+        )
+
+    records: list[dict[str, Any]] = []
+    for attempt in attempts:
+        record = build_record(
+            fixture, args.provider, ctx.model, attempt["state_after"], attempt["result"], attempt["error"],
+            attempt["latency_ms"], attempt["drafts_before"], attempt["drafts_after"], attempt["name"],
+            attempt["params"]["request_id"], args.reasoning_effort, args.max_output_tokens, args.max_iterations,
+            ctx.secrets,
+        )
+        record["trial"] = trial
+        record["scope_track_id"] = attempt["params"].get("scope_track_id")
+        record["evaluation"] = None
+        if attempt["name"] == "cancel_attempt":
+            record["cancel_status"] = cancel_status
+            record["cancel_rpc_error"] = cancel_error
+        draft_list = checks.new_drafts(attempt["drafts_before"], attempt["drafts_after"])
+        if draft_list:
+            draft = draft_list[-1]
+            preview_range = preview_range_for_draft(draft, attempt["state_after"])
+            record["preview_range"] = preview_range
+            try:
+                preview = call_floatctl(
+                    ctx.floatctl, ctx.target, "compare_preview",
+                    {"draft_id": draft["draft_id"], "range": preview_range},
+                    ctx.env, ctx.secrets, timeout=args.timeout,
+                )
+                record["preview_result"] = summarize_preview(preview)
+            except (RuntimeError, subprocess.TimeoutExpired) as preview_error:
+                record["preview_result"] = {"status": "error", "error": redact(str(preview_error), ctx.secrets)}
+            if fixture["id"] == "P09_refine_adjust" and attempt["error"] is None:
+                try:
+                    refine_started = time.perf_counter()
+                    refined = call_floatctl(
+                        ctx.floatctl, ctx.target, "refine_ai_draft",
+                        {
+                            "parent_draft_id": draft["draft_id"], "routing": "adjust", "feedback": "もう少し控えめにして",
+                            "request_id": str(uuid.uuid4()), "provider": args.provider,
+                            "endpoint": args.endpoint or (DEFAULT_LM_STUDIO_ENDPOINT if args.provider == "lm_studio" else DEFAULT_GEMINI_ENDPOINT),
+                            "model": ctx.model,
+                        },
+                        ctx.env, ctx.secrets, timeout=args.timeout,
+                    )
+                    record["refine_result"] = {
+                        "status": "accepted_as_child_draft", "draft_id": refined.get("draft_id"),
+                        "base_revision": refined.get("base_revision"), "model_route": refined.get("model_route"),
+                        "latency_ms": round((time.perf_counter() - refine_started) * 1000.0, 2),
+                    }
+                except (RuntimeError, subprocess.TimeoutExpired) as refine_error:
+                    record["refine_result"] = {"status": "error", "error": redact(str(refine_error), ctx.secrets)}
+        else:
+            record["preview_result"] = {"status": "not_available_without_draft"}
+        records.append(record)
+
+    final = attempts[-1]
+    case: dict[str, Any] = {
+        "scenario": fixture["id"],
+        "before": final["state_before"],
+        "after": final["state_after"],
+        "drafts_before": final["drafts_before"],
+        "drafts_after": final["drafts_after"],
+        "response_text": records[-1]["response_text"],
+        "error": final["error"],
+        "route": records[-1]["route"],
+        "scope_track_id": final["params"].get("scope_track_id") or (ctx.selected_track_id if fixture.get("scope") == "track" else None),
+        "refine": records[-1].get("refine_result"),
+    }
+    if len(attempts) == 2 and attempts[0]["name"] == "cancel_attempt":
+        first = attempts[0]
+        case["cancel"] = {
+            "before": first["state_before"], "after": first["state_after"],
+            "drafts_before": first["drafts_before"], "drafts_after": first["drafts_after"], "error": first["error"],
+        }
+    evaluation = checks.evaluate(case)
+    mode = checks.route_mode(case["route"])
+    records[-1]["route_matches_expected"] = None if mode is None else mode == fixture["expected_route"]
+    restore = restore_baseline(ctx, state_start, drafts_start)
+    evaluation["detail"]["restore"] = restore
+    if not restore["baseline_restored"]:
+        ctx.baseline_drift = True
+        evaluation["detail"]["baseline_drift"] = True
+    records[-1]["evaluation"] = evaluation
+    return records
+
+
+def print_report(rows: list[dict[str, Any]]) -> None:
+    if rows:
+        print(checks.format_table(rows))
+
+
 def run(args: argparse.Namespace) -> int:
     model = args.model or (DEFAULT_LM_STUDIO_MODEL if args.provider == "lm_studio" else None)
     if not model:
         raise RuntimeError("--model is required for Gemini")
     if args.timeout < 1:
         raise RuntimeError("--timeout must be positive")
+    if args.repeat < 1:
+        raise RuntimeError("--repeat must be at least 1")
     if args.max_output_tokens < 1 or args.max_iterations < 1:
         raise RuntimeError("--max-output-tokens and --max-iterations must be positive")
     floatctl = args.floatctl.expanduser().resolve()
@@ -600,10 +861,13 @@ def run(args: argparse.Namespace) -> int:
         "project_revision_before": None,
         "project_revision_after": None,
         "project_revision_unchanged": None,
+        "project_state_restored": None,
+        "quality_ok": None,
         "residual_runtime": None,
         "error": None,
     }
     runtime_pid: int | None = None
+    trial_rows: list[dict[str, Any]] = []
     work = tempfile.TemporaryDirectory(prefix="float-ai-partner-accept-")
     work_dir = Path(work.name)
     project_copy = work_dir / source.name
@@ -675,201 +939,42 @@ def run(args: argparse.Namespace) -> int:
         initial_state = call_floatctl(floatctl, rpc_target, "query_state", {}, env, secrets)
         summary["project_revision_before"] = initial_state.get("revision") if isinstance(initial_state, dict) else None
         selected_track_id = state_track_id(initial_state)
-        initial_drafts = call_floatctl(floatctl, rpc_target, "list_drafts", {}, env, secrets)
-        initial_drafts = initial_drafts if isinstance(initial_drafts, list) else []
         all_records: list[dict[str, Any]] = []
+        ctx = SimpleNamespace(
+            args=args, floatctl=floatctl, target=rpc_target, env=env, secrets=secrets, model=model,
+            selected_track_id=selected_track_id, baseline_drift=False,
+            capture_snapshot=lambda: capture_snapshot(floatctl, rpc_target, env, secrets),
+        )
         with output.open("w", encoding="utf-8") as records_file:
             selected_prompts = tuple(
                 fixture for fixture in PROMPTS if not args.prompt_id or fixture["id"] in args.prompt_id
             )
             for fixture in selected_prompts:
-                params = make_chat_params(
-                    fixture["prompt"],
-                    args.provider,
-                    model,
-                    args.endpoint,
-                    str(uuid.uuid4()),
-                    selected_track_id if fixture.get("scope") == "track" else None,
-                    args.timeout,
-                    args.reasoning_effort,
-                    args.max_output_tokens,
-                    args.max_iterations,
-                )
-                attempts: list[tuple[str, dict[str, Any], Any | None, str | None, float, list[Any], Any]] = []
-                cancel_status: str | None = None
-                cancel_error: str | None = None
-
-                def capture_snapshot() -> tuple[list[Any], Any]:
-                    drafts = call_floatctl(floatctl, rpc_target, "list_drafts", {}, env, secrets)
-                    state = call_floatctl(floatctl, rpc_target, "query_state", {}, env, secrets)
-                    return (drafts if isinstance(drafts, list) else []), state
-
-                if fixture.get("cancel_then_retry") and not args.skip_cancel_retry:
-                    cancel_id = params["request_id"]
-                    def cancel_request() -> tuple[Any | None, str | None, float]:
-                        nonlocal cancel_status, cancel_error
-                        request_started = time.perf_counter()
-                        proc = subprocess.Popen(
-                            [str(floatctl), "--discovery", str(rpc_target), "chat_ai", json.dumps(params, ensure_ascii=False, separators=(",", ":"))],
-                            cwd=ROOT,
-                            env=env,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE,
-                            text=True,
-                        )
-                        time.sleep(max(0.05, args.cancel_after))
-                        cancel_status = "requested" if proc.poll() is None else "completed_before_cancel"
-                        if cancel_status == "requested":
-                            try:
-                                call_floatctl(
-                                    floatctl,
-                                    rpc_target,
-                                    "cancel_ai_request",
-                                    {"request_id": cancel_id},
-                                    env,
-                                    secrets,
-                                    timeout=20,
-                                )
-                            except (RuntimeError, subprocess.TimeoutExpired) as error:
-                                cancel_error = redact(str(error), secrets)
-                        try:
-                            stdout, stderr = proc.communicate(timeout=args.timeout)
-                            latency_ms = (time.perf_counter() - request_started) * 1000.0
-                            try:
-                                result = json.loads(stdout) if proc.returncode == 0 else None
-                            except json.JSONDecodeError:
-                                return None, "floatctl returned invalid JSON", latency_ms
-                            if proc.returncode != 0:
-                                error = redact(stderr.strip(), secrets) or "cancelled_or_failed"
-                            else:
-                                error = None
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                            proc.communicate()
-                            latency_ms = (time.perf_counter() - request_started) * 1000.0
-                            result, error = None, "timeout_after_cancel"
-                        if cancel_error:
-                            error = f"cancel_rpc_failed: {cancel_error}"
-                        return result, error, latency_ms
-
-                    attempts.append((
-                        "cancel_attempt",
-                        params,
-                        *execute_and_snapshot(cancel_request, capture_snapshot),
-                    ))
-                    retry_params = make_chat_params(
-                        fixture["prompt"], args.provider, model, args.endpoint, str(uuid.uuid4()), None, args.timeout,
-                        args.reasoning_effort, args.max_output_tokens, args.max_iterations,
-                    )
-                    attempts.append((
-                        "retry",
-                        retry_params,
-                        *execute_and_snapshot(
-                            lambda: run_chat_process(
-                                floatctl, rpc_target, retry_params, env, secrets, args.timeout
-                            ),
-                            capture_snapshot,
-                        ),
-                    ))
-                else:
-                    attempt_name = "single" if not fixture.get("cancel_then_retry") else "cancel_retry_skipped"
-                    attempts.append((
-                        attempt_name,
-                        params,
-                        *execute_and_snapshot(
-                            lambda: run_chat_process(floatctl, rpc_target, params, env, secrets, args.timeout),
-                            capture_snapshot,
-                        ),
-                    ))
-
-                for attempt, used_params, result, error, latency_ms, after_drafts, state in attempts:
-                    record = build_record(
-                        fixture,
-                        args.provider,
-                        model,
-                        state,
-                        result,
-                        error,
-                        latency_ms,
-                        initial_drafts,
-                        after_drafts,
-                        attempt,
-                        used_params["request_id"],
-                        args.reasoning_effort,
-                        args.max_output_tokens,
-                        args.max_iterations,
-                    )
-                    record["scope_track_id"] = used_params.get("scope_track_id")
-                    if attempt == "cancel_attempt":
-                        record["cancel_status"] = cancel_status
-                        record["cancel_rpc_error"] = cancel_error
-                    new_drafts = find_new_drafts(initial_drafts, after_drafts)
-                    if new_drafts:
-                        draft = new_drafts[-1]
-                        try:
-                            sample_rate = int(state.get("sample_rate", 48_000))
-                            preview = call_floatctl(
-                                floatctl,
-                                rpc_target,
-                                "compare_preview",
-                                {
-                                    "draft_id": draft["draft_id"],
-                                    "range": {
-                                        "start_sample": 0,
-                                        "end_sample": max(1, int(sample_rate * PREVIEW_SECONDS)),
-                                    },
-                                },
-                                env,
-                                secrets,
-                                timeout=args.timeout,
-                            )
-                            record["preview_result"] = summarize_preview(preview)
-                        except (RuntimeError, subprocess.TimeoutExpired) as preview_error:
-                            record["preview_result"] = {"status": "error", "error": redact(str(preview_error), secrets)}
-                        if fixture["id"] == "P09_refine_adjust" and error is None:
-                            try:
-                                refine_started = time.perf_counter()
-                                refined = call_floatctl(
-                                    floatctl,
-                                    rpc_target,
-                                    "refine_ai_draft",
-                                    {
-                                        "parent_draft_id": draft["draft_id"],
-                                        "routing": "adjust",
-                                        "feedback": "もう少し控えめにして",
-                                        "request_id": str(uuid.uuid4()),
-                                        "provider": args.provider,
-                                        "endpoint": args.endpoint or (DEFAULT_LM_STUDIO_ENDPOINT if args.provider == "lm_studio" else DEFAULT_GEMINI_ENDPOINT),
-                                        "model": model,
-                                    },
-                                    env,
-                                    secrets,
-                                    timeout=args.timeout,
-                                )
-                                record["refine_result"] = {
-                                    "status": "accepted_as_child_draft",
-                                    "draft_id": refined.get("draft_id"),
-                                    "base_revision": refined.get("base_revision"),
-                                    "model_route": refined.get("model_route"),
-                                    "latency_ms": round((time.perf_counter() - refine_started) * 1000.0, 2),
-                                }
-                                after_drafts = call_floatctl(floatctl, rpc_target, "list_drafts", {}, env, secrets)
-                            except (RuntimeError, subprocess.TimeoutExpired) as refine_error:
-                                record["refine_result"] = {
-                                    "status": "error",
-                                    "error": redact(str(refine_error), secrets),
-                                }
-                    else:
-                        record["preview_result"] = {"status": "not_available_without_draft"}
-                    records_file.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
-                    records_file.flush()
-                    all_records.append(record)
-                    initial_drafts = after_drafts
-                    print(f"{fixture['id']} ({attempt}) complete: {record['validation_result']}", file=sys.stderr)
+                for trial in range(1, args.repeat + 1):
+                    records = run_trial(fixture, trial, ctx)
+                    for record in records:
+                        records_file.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+                        records_file.flush()
+                        all_records.append(record)
+                    evaluation = records[-1]["evaluation"]
+                    trial_rows.append({
+                        "scenario": fixture["id"], "trial": trial,
+                        "verdict": evaluation["verdict"], "reason": evaluation["reason"],
+                    })
+                    print(f"{fixture['id']} #{trial}: {evaluation['verdict']} {evaluation['reason']}", file=sys.stderr)
 
             final_state = call_floatctl(floatctl, rpc_target, "query_state", {}, env, secrets)
             summary["project_revision_after"] = final_state.get("revision") if isinstance(final_state, dict) else None
             summary["project_revision_unchanged"] = summary["project_revision_before"] == summary["project_revision_after"]
+            # Trials undo their own edits, so the revision number advances; compare content instead.
+            summary["project_state_restored"] = (
+                checks.project_signature(checks.normalize_state(final_state))
+                == checks.project_signature(checks.normalize_state(initial_state))
+            )
+            summary["baseline_drift"] = ctx.baseline_drift
+            summary["repeat"] = args.repeat
+            summary["scenario_summary"] = checks.summarize_trials(trial_rows)
+            summary["quality_ok"] = bool(trial_rows) and all(row["verdict"] != checks.FAIL for row in trial_rows)
             summary["draft_records"] = sum(int(row.get("draft_count") or 0) for row in all_records)
             summary["inference_records"] = len(all_records)
             call_floatctl(floatctl, rpc_target, "shutdown", {}, env, secrets, timeout=20)
@@ -889,7 +994,7 @@ def run(args: argparse.Namespace) -> int:
                 and not summary["residual_runtime"]
                 and summary["source_unchanged_after_copy"]
                 and summary["source_unchanged"]
-                and summary["project_revision_unchanged"]
+                and summary["project_state_restored"]
             )
             records_file.write(json.dumps(summary, ensure_ascii=False, separators=(",", ":")) + "\n")
     except Exception as error:  # noqa: BLE001 - preserve a safe summary and always shut down.
@@ -929,7 +1034,12 @@ def run(args: argparse.Namespace) -> int:
                     records_file.write(json.dumps(summary, ensure_ascii=False, separators=(",", ":")) + "\n")
         work.cleanup()
     print(f"JSONL: {output}", file=sys.stderr)
-    return 0 if summary.get("integrity_ok") is True else 1
+    print_report(trial_rows)
+    if summary.get("integrity_ok") is not True:
+        return 1
+    if summary.get("quality_ok") is False and not args.no_quality_exit:
+        return 3
+    return 0
 
 
 def main() -> int:

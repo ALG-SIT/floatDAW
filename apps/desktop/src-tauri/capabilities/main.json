@@ -109,6 +109,8 @@
     "allow-set-plugin-editor-parameter",
     "allow-set-plugin-editor-parameters",
     "allow-get-plugin-catalog",
+    "allow-list-partner-memory",
+    "allow-review-partner-memory",
     "allow-start-plugin-scan",
     "allow-get-plugin-scan-status",
     "allow-set-plugin-preferences",

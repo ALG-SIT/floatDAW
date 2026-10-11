@@ -103,15 +103,33 @@ fn commands_are_mix_only(commands: &[Command]) -> bool {
             .all(|command| matches!(command, Command::SetTrackParam(_) | Command::SetClipGain(_)))
 }
 
-fn history_move_is_mix_only(bus: &CommandBus, undo: bool) -> bool {
-    let entry_index = if undo {
-        bus.history_cursor().checked_sub(1)
+/// Forward commands of every history entry the next undo or redo would move.
+fn history_move_commands(bus: &CommandBus, undo: bool) -> Vec<Command> {
+    let span = if undo {
+        bus.undo_span()
     } else {
-        (bus.history_cursor() < bus.history().len()).then_some(bus.history_cursor())
+        bus.redo_span()
     };
-    entry_index
-        .and_then(|index| bus.history().get(index))
-        .is_some_and(|entry| commands_are_mix_only(entry.forward_commands()))
+    span.map(|span| {
+        bus.history()[span]
+            .iter()
+            .flat_map(|entry| entry.forward_commands().iter().cloned())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn history_move_is_mix_only(bus: &CommandBus, undo: bool) -> bool {
+    let span = if undo {
+        bus.undo_span()
+    } else {
+        bus.redo_span()
+    };
+    span.is_some_and(|span| {
+        bus.history()[span]
+            .iter()
+            .all(|entry| commands_are_mix_only(entry.forward_commands()))
+    })
 }
 
 fn projects_differ_only_in_mix(before: &Project, after: &Project) -> bool {
@@ -928,6 +946,7 @@ struct OfflineRenderJob {
     generation: u64,
     start_sample: u64,
     end_sample: u64,
+    master_sum_target: Option<TrackId>,
     started: Option<mpsc::SyncSender<()>>,
     response: OfflineRenderResponse,
 }
@@ -957,6 +976,7 @@ impl OfflineRenderJob {
                 self.generation,
                 self.start_sample,
                 self.end_sample,
+                self.master_sum_target,
             )
         }))
         .unwrap_or(Err(EngineServiceError::OfflineRenderWorkerUnavailable));
@@ -977,12 +997,16 @@ fn offline_render_worker(requests: mpsc::Receiver<OfflineRenderJob>) {
     }
 }
 
+// This worker boundary keeps render inputs explicit; the optional output target
+// is passed alongside the bounded interval without allocating a request wrapper.
+#[allow(clippy::too_many_arguments)]
 fn enqueue_offline_render(
     service: &EngineService,
     requests: &mpsc::SyncSender<OfflineRenderJob>,
     project: Project,
     start_sample: u64,
     end_sample: u64,
+    master_sum_target: Option<TrackId>,
     started: Option<mpsc::SyncSender<()>>,
     response: OfflineRenderResponse,
 ) {
@@ -994,6 +1018,7 @@ fn enqueue_offline_render(
         generation: service.next_generation,
         start_sample,
         end_sample,
+        master_sum_target,
         started,
         response,
     };
@@ -1008,6 +1033,8 @@ fn enqueue_offline_render(
     }
 }
 
+// Mirrors the graph compiler inputs and the requested output selection.
+#[allow(clippy::too_many_arguments)]
 fn render_project_snapshot(
     offline_graph: &Mutex<Option<OfflineGraphCache>>,
     compiler: &GraphCompiler,
@@ -1016,6 +1043,7 @@ fn render_project_snapshot(
     generation: u64,
     start_sample: u64,
     end_sample: u64,
+    master_sum_target: Option<TrackId>,
 ) -> Result<OfflineRender, EngineServiceError> {
     let frames = end_sample.saturating_sub(start_sample);
     let frame_count =
@@ -1028,6 +1056,13 @@ fn render_project_snapshot(
         media,
         generation,
         |graph| {
+            let master_sum_target = master_sum_target
+                .map(|track_id| {
+                    graph
+                        .output_index_for_track(track_id)
+                        .ok_or(EngineServiceError::OfflineRenderTargetMissing(track_id))
+                })
+                .transpose()?;
             let warnings = graph.warnings().to_vec();
             graph.start_processing();
             let render_result: Result<(), EngineServiceError> = (|| {
@@ -1038,7 +1073,11 @@ fn render_project_snapshot(
                     let block_start = start_sample
                         .saturating_add((block_index * OFFLINE_RENDER_BLOCK_FRAMES) as u64);
                     graph
-                        .render_offline_block_checked(block_start, block)
+                        .render_offline_block_checked_with_target(
+                            block_start,
+                            block,
+                            master_sum_target,
+                        )
                         .map_err(EngineServiceError::OfflinePluginProcessingFailed)?;
                 }
                 Ok(())
@@ -1259,6 +1298,12 @@ impl EngineService {
                 .map(|command| kind_to_snake_case(command.kind()))
                 .collect(),
             timestamp: entry.timestamp().get(),
+            undo_group: entry
+                .undo_group()
+                .map(|group| float_persist::HistoryUndoGroupLog {
+                    id: group.id.to_string(),
+                    label: group.label.clone(),
+                }),
         };
         // Queued rather than written here: an `fsync` per committed command used to
         // block this thread for milliseconds, stalling every UI query behind it.
@@ -2017,6 +2062,17 @@ impl EngineService {
         start_sample: u64,
         end_sample: u64,
     ) -> Result<OfflineRender, EngineServiceError> {
+        self.render_project_target(project, start_sample, end_sample, None)
+    }
+
+    /// Renders a project snapshot, optionally selecting a routed track output as the master sum.
+    pub fn render_project_target(
+        &self,
+        project: &Project,
+        start_sample: u64,
+        end_sample: u64,
+        master_sum_target: Option<TrackId>,
+    ) -> Result<OfflineRender, EngineServiceError> {
         render_project_snapshot(
             &self.offline_graph,
             &self.compiler,
@@ -2025,6 +2081,7 @@ impl EngineService {
             self.next_generation,
             start_sample,
             end_sample,
+            master_sum_target,
         )
     }
 
@@ -2224,6 +2281,7 @@ impl EngineService {
                                 .as_millis() as i64,
                         )
                         .get(),
+                        undo_group: None,
                     };
                     if let Err(error) = float_persist::append_history_record(project_dir, &record) {
                         eprintln!(
@@ -2507,12 +2565,7 @@ impl EngineService {
         confirmed: bool,
     ) -> Result<HistoryMoveResult, EngineServiceError> {
         self.ensure_no_unsettled_native_editor_gestures()?;
-        let epoch_commands = self
-            .bus
-            .history()
-            .get(self.bus.history_cursor().saturating_sub(1))
-            .map(|entry| entry.forward_commands().to_vec())
-            .unwrap_or_default();
+        let epoch_commands = history_move_commands(&self.bus, true);
         let mix_only = history_move_is_mix_only(&self.bus, true);
         let mut candidate = self.bus.clone();
         let result = candidate.undo(policy, confirmed)?;
@@ -2578,12 +2631,7 @@ impl EngineService {
         confirmed: bool,
     ) -> Result<HistoryMoveResult, EngineServiceError> {
         self.ensure_no_unsettled_native_editor_gestures()?;
-        let epoch_commands = self
-            .bus
-            .history()
-            .get(self.bus.history_cursor())
-            .map(|entry| entry.forward_commands().to_vec())
-            .unwrap_or_default();
+        let epoch_commands = history_move_commands(&self.bus, false);
         let mix_only = history_move_is_mix_only(&self.bus, false);
         let mut candidate = self.bus.clone();
         let result = candidate.redo(policy, confirmed)?;
@@ -3415,7 +3463,7 @@ mod offline_graph_cache_tests {
         }));
 
         let render =
-            render_project_snapshot(&cache, &compiler, &project, &media, 2, 0, 8192).unwrap();
+            render_project_snapshot(&cache, &compiler, &project, &media, 2, 0, 8192, None).unwrap();
         assert_eq!(render.samples.len(), expected.len());
         assert!(expected.iter().any(|sample| *sample != 0.0));
         assert_eq!(expected, render.samples);
@@ -3456,6 +3504,7 @@ mod offline_graph_cache_tests {
             2,
             0,
             8192,
+            None,
         )
         .unwrap();
         loader.join().unwrap();
@@ -3484,6 +3533,7 @@ mod offline_graph_cache_tests {
             3,
             0,
             8192,
+            None,
         )
         .unwrap();
         assert_eq!(second.samples, render.samples);
@@ -3551,6 +3601,7 @@ mod offline_graph_cache_tests {
             2,
             0,
             8192,
+            None,
         )
         .unwrap();
         loader.join().unwrap();
@@ -3795,6 +3846,70 @@ mod offline_graph_cache_tests {
         let snapshot = service.snapshot().unwrap();
         assert_eq!(snapshot.project().tracks().len(), 3);
         assert_eq!(snapshot.history().len(), 3);
+
+        drop(runtime);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn grouped_entries_undo_and_redo_as_one_revision_step_with_approval() {
+        let (project, track) = project_with_track();
+        let service =
+            EngineService::new(CommandBus::new(project), PlaybackMedia::new(), 16).unwrap();
+        let (service, runtime) = EngineServiceThread::spawn(service).unwrap();
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+        let group = float_core::UndoGroup {
+            id: uuid::Uuid::from_u128(0x9_201),
+            label: "AI: tidy the mix".to_owned(),
+        };
+        let param = |label: &str, value: float_core::TrackParam| {
+            Batch::new(
+                label,
+                vec![Command::SetTrackParam(float_core::SetTrackParam {
+                    track,
+                    value,
+                })],
+            )
+        };
+        for (timestamp, value) in [
+            (
+                1,
+                float_core::TrackParam::Volume(float_core::Db::new(-3.0).unwrap()),
+            ),
+            (2, float_core::TrackParam::Mute(true)),
+        ] {
+            service
+                .apply_batch(
+                    param("Edit", value),
+                    service_user_context(timestamp, policy.clone())
+                        .with_undo_group(Some(group.clone())),
+                )
+                .unwrap();
+        }
+        let committed = service.snapshot().unwrap();
+        let revision = committed.revision().get();
+        assert_eq!(committed.history().len(), 2);
+
+        assert!(matches!(
+            service.undo_at_revision(revision - 1, policy.clone(), false),
+            Err(EngineServiceThreadError::Service(
+                EngineServiceError::Command(CommandError::StaleHistoryMove { .. })
+            ))
+        ));
+        service
+            .undo_at_revision(revision, policy.clone(), false)
+            .unwrap();
+        let undone = service.snapshot().unwrap();
+        assert_eq!(undone.revision().get(), revision + 1);
+        assert_eq!(undone.project().tracks()[0].volume(), float_core::Db::UNITY);
+        assert!(!undone.project().tracks()[0].mute());
+
+        service
+            .redo_at_revision(revision + 1, policy, false)
+            .unwrap();
+        let redone = service.snapshot().unwrap();
+        assert_eq!(redone.revision().get(), revision + 2);
+        assert_eq!(redone.project(), committed.project());
 
         drop(runtime);
         service.shutdown().unwrap();
@@ -5004,6 +5119,12 @@ enum ServiceRequest {
         context: ApplyContext,
         response: mpsc::SyncSender<Result<Draft, EngineServiceError>>,
     },
+    ProposeAtRevision {
+        batch: Batch,
+        expected_revision: ProjectRevision,
+        context: ApplyContext,
+        response: mpsc::SyncSender<Result<Draft, EngineServiceError>>,
+    },
     Apply {
         batch: Batch,
         context: ApplyContext,
@@ -5134,6 +5255,7 @@ enum ServiceRequest {
         project: Project,
         start_sample: u64,
         end_sample: u64,
+        master_sum_target: Option<TrackId>,
         response: mpsc::SyncSender<Result<OfflineRender, EngineServiceError>>,
     },
     RenderDraft {
@@ -5476,6 +5598,27 @@ impl EngineServiceThread {
         self.requests
             .send(ServiceRequest::Propose {
                 batch,
+                context,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??)
+    }
+
+    /// Produces a compiled draft only if the project still has the observed revision.
+    pub fn propose_batch_at_revision(
+        &self,
+        batch: Batch,
+        expected_revision: ProjectRevision,
+        context: ApplyContext,
+    ) -> Result<Draft, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::ProposeAtRevision {
+                batch,
+                expected_revision,
                 context,
                 response,
             })
@@ -6007,6 +6150,30 @@ impl EngineServiceThread {
                 project,
                 start_sample,
                 end_sample,
+                master_sum_target: None,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??)
+    }
+
+    /// Renders a caller-built project snapshot and optionally selects a routed track output.
+    pub fn render_project_target(
+        &self,
+        project: Project,
+        start_sample: u64,
+        end_sample: u64,
+        master_sum_target: Option<TrackId>,
+    ) -> Result<OfflineRender, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::RenderProject {
+                project,
+                start_sample,
+                end_sample,
+                master_sum_target,
                 response,
             })
             .map_err(|_| EngineServiceThreadError::Disconnected)?;
@@ -6596,6 +6763,27 @@ fn service_thread_loop(
                 };
                 let _ = response.send(result);
             }
+            ServiceRequest::ProposeAtRevision {
+                batch,
+                expected_revision,
+                context,
+                response,
+            } => {
+                let current = service.revision();
+                let result = if project_edits_frozen {
+                    Err(EngineServiceError::ProjectEditsFrozen)
+                } else if current != expected_revision {
+                    Err(crate::EngineServiceError::from(
+                        float_core::CommandError::StaleDraft {
+                            base: expected_revision.get(),
+                            current: current.get(),
+                        },
+                    ))
+                } else {
+                    service.propose_batch(batch, context)
+                };
+                let _ = response.send(result);
+            }
             ServiceRequest::Apply {
                 batch,
                 context,
@@ -6869,6 +7057,7 @@ fn service_thread_loop(
                     service.project().clone(),
                     start_sample,
                     end_sample,
+                    None,
                     started,
                     OfflineRenderResponse::Render(response),
                 );
@@ -6877,6 +7066,7 @@ fn service_thread_loop(
                 project,
                 start_sample,
                 end_sample,
+                master_sum_target,
                 response,
             } => {
                 enqueue_offline_render(
@@ -6885,6 +7075,7 @@ fn service_thread_loop(
                     project,
                     start_sample,
                     end_sample,
+                    master_sum_target,
                     None,
                     OfflineRenderResponse::Render(response),
                 );
@@ -6902,6 +7093,7 @@ fn service_thread_loop(
                     draft.project().clone(),
                     start_sample,
                     end_sample,
+                    None,
                     None,
                     OfflineRenderResponse::Draft(response, draft),
                 ),

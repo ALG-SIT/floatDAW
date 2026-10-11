@@ -91,7 +91,10 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertEqual(record["prompt_tokens"], 141)
         self.assertEqual(record["iteration_count"], 2)
         self.assertTrue(record["tool_call_completed"])
-        self.assertNotIn("hidden reasoning", json.dumps(record, ensure_ascii=False))
+        # The response text is recorded (truncated) so failures can be diagnosed afterwards.
+        self.assertEqual(record["response_text"], "hidden reasoning and answer")
+        self.assertFalse(record["response_text_truncated"])
+        self.assertEqual(record["plan_artifacts"], [])
 
     def test_legacy_rpc_records_unavailable_fields_as_null(self) -> None:
         fixture = accept.PROMPTS[1]
@@ -182,6 +185,37 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIsNone(cancel_record["draft_id"])
         self.assertEqual(retry_record["draft_count"], 1)
         self.assertEqual(retry_record["draft_id"], "retry-draft")
+
+    def test_response_text_is_truncated_redacted_and_artifacts_summarized(self) -> None:
+        long_text = "secret-key " + "あ" * (accept.checks.RESPONSE_PREVIEW_CHARS + 50)
+        result = {
+            "response": {"text": long_text},
+            "plan_artifacts": [{"stage": "song_structure", "status": "valid", "content": {"large": "payload"}}],
+            "proposal_status": "ready",
+            "validation_errors": [{"code": "note_out_of_range", "message": "x"}],
+        }
+        record = accept.build_record(
+            accept.PROMPTS[0], "lm_studio", "qwen/test", {}, result, None, 1.0, [], [], "single", "r1",
+            secrets=["secret-key"],
+        )
+        self.assertTrue(record["response_text_truncated"])
+        self.assertEqual(len(record["response_text"]), accept.checks.RESPONSE_PREVIEW_CHARS)
+        self.assertNotIn("secret-key", record["response_text"])
+        self.assertEqual(record["plan_artifacts"], [{"stage": "song_structure", "status": "valid"}])
+        self.assertEqual(record["validation_error_codes"], ["note_out_of_range"])
+        self.assertNotIn("payload", json.dumps(record))
+
+    def test_preview_range_covers_the_clip_a_draft_adds(self) -> None:
+        state = {"sample_rate": 48_000, "tempo_bpm": 120.0}
+        draft = {"diff": {"changes": [{"after": {"type": "clip", "value": {"clip": {
+            "placement": {"type": "musical", "start": 4 * 960_000},
+            "extent": {"type": "musical", "len": 8 * 960_000},
+        }}}}]}}
+        window = accept.preview_range_for_draft(draft, state)
+        self.assertEqual(window["start_sample"], 2 * 48_000)  # 4 quarters at 120 BPM = 2 s
+        self.assertEqual(window["end_sample"], 6 * 48_000)  # 8 quarters = 4 s
+        fallback = accept.preview_range_for_draft({"diff": {"changes": []}}, state)
+        self.assertEqual(fallback, {"start_sample": 0, "end_sample": int(accept.PREVIEW_FALLBACK_SECONDS * 48_000)})
 
     def test_secret_redaction_is_longest_first(self) -> None:
         self.assertEqual(accept.redact("prefix abcdef suffix", ["abc", "abcdef"]), "prefix [REDACTED] suffix")

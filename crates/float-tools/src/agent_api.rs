@@ -1,6 +1,9 @@
 //! One production/agent operation surface used by IPC, MCP and in-process Partner.
 
-use crate::{AnalysisTarget, SampleRange, ToolApi, ToolError, ToolErrorCode, ToolResult};
+use crate::{
+    AnalysisTarget, ComparePreviewResult, PreviewResult, SampleRange, ToolApi, ToolError,
+    ToolErrorCode, ToolResult,
+};
 use float_core::{Batch, CommandKind, TrackId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -54,15 +57,23 @@ arguments!(RefineArgs { parent_draft_id: Uuid, routing: float_core::RefineRoutin
 arguments!(CommandArgs { kind: CommandKind });
 arguments!(AnalysisArgs {
     target: AnalysisTarget,
-    kind: float_dsp::AnalysisKind
+    kind: float_dsp::AnalysisKind,
+    range: Option<SampleRange>
 });
 arguments!(ProjectAnalysisArgs { range: Option<SampleRange> });
-arguments!(PreviewArgs { range: SampleRange });
+arguments!(PreviewArgs {
+    range: SampleRange,
+    draft_id: Option<Uuid>,
+    target: Option<AnalysisTarget>,
+    expected_revision: Option<u64>
+});
 arguments!(CompareArgs {
     draft_id: Uuid,
-    range: SampleRange
+    range: SampleRange,
+    expected_revision: Option<u64>,
+    target: Option<AnalysisTarget>
 });
-arguments!(ProposeArgs { batch: Batch, intent_ref: Option<float_core::CreativeIntentId> });
+arguments!(ProposeArgs { batch: Batch, intent_ref: Option<float_core::CreativeIntentId>, expected_revision: Option<u64> });
 arguments!(ExecuteArgs {
     batch: Batch,
     expected_revision: u64
@@ -85,12 +96,114 @@ arguments!(LoopArgs {
 });
 
 fn decode<T: serde::de::DeserializeOwned>(params: Value) -> ToolResult<T> {
-    serde_json::from_value(params).map_err(|_| {
-        ToolError::new(
-            ToolErrorCode::Validation,
-            "Invalid shared operation arguments; consult get_agent_tools.",
-        )
+    decode_operation_arguments(
+        params,
+        "Invalid shared operation arguments; consult get_agent_tools.",
+    )
+}
+
+/// Upper bound for the argument-error text placed in error details.
+const MAX_ARGUMENT_ERROR_CHARS: usize = 300;
+
+/// Decodes operation arguments and, on failure, reports which field was
+/// rejected and why so an agent can repair the call instead of guessing.
+///
+/// `details.field` holds the JSON path of the rejected field and
+/// `details.reason` the decoder's explanation. Caller-supplied string values
+/// are replaced by `<value>`, and tokens that look like file paths by
+/// `<redacted>`, because these errors may be sent to cloud model providers.
+pub fn decode_operation_arguments<T: serde::de::DeserializeOwned>(
+    params: Value,
+    message: &str,
+) -> ToolResult<T> {
+    serde_path_to_error::deserialize(params).map_err(|error| {
+        let path = error.path().to_string();
+        let reason = redact_argument_error(&error.inner().to_string());
+        let mut tool_error = ToolError::new(ToolErrorCode::Validation, message)
+            .with_detail("reason", reason)
+            .with_hint(
+                "Call get_agent_tool_schema with this method for the exact parameter schema, fix the named field, and retry.",
+            );
+        if path != "." {
+            tool_error = tool_error.with_detail("field", redact_argument_error(&path));
+        }
+        tool_error
     })
+}
+
+fn redact_argument_error(text: &str) -> String {
+    let mut redacted = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(character) = chars.next() {
+        match character {
+            '"' => {
+                // Quoted text is a caller-supplied value; never echo it.
+                for inner in chars.by_ref() {
+                    if inner == '"' {
+                        break;
+                    }
+                }
+                redacted.push_str("<value>");
+            }
+            '`' => {
+                let token: String = chars.by_ref().take_while(|inner| *inner != '`').collect();
+                if looks_like_path(&token) || token.chars().count() > 64 {
+                    redacted.push_str("`<redacted>`");
+                } else {
+                    redacted.push('`');
+                    redacted.push_str(&token);
+                    redacted.push('`');
+                }
+            }
+            _ => redacted.push(character),
+        }
+    }
+    let mut bounded: String = redacted
+        .split(' ')
+        .map(|word| {
+            if looks_like_path(word) {
+                "<redacted>"
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some((cut, _)) = bounded.char_indices().nth(MAX_ARGUMENT_ERROR_CHARS) {
+        bounded.truncate(cut);
+        bounded.push('\u{2026}');
+    }
+    bounded
+}
+
+fn encode_preview_without_pcm(mut result: PreviewResult) -> ToolResult<Value> {
+    let audio_frames = (!result.audio.is_empty()).then_some(result.audio.len() / 2);
+    result.audio.clear();
+    let mut value = encode(result)?;
+    if let Some(frames) = audio_frames {
+        value["audio_frames"] = json!(frames);
+    }
+    Ok(value)
+}
+
+fn encode_compare_preview_without_pcm(mut result: ComparePreviewResult) -> ToolResult<Value> {
+    let base_frames = (!result.base.audio.is_empty()).then_some(result.base.audio.len() / 2);
+    let proposed_frames =
+        (!result.proposed.audio.is_empty()).then_some(result.proposed.audio.len() / 2);
+    result.base.audio.clear();
+    result.proposed.audio.clear();
+    let mut value = encode(result)?;
+    if let Some(frames) = base_frames {
+        value["base"]["audio_frames"] = json!(frames);
+    }
+    if let Some(frames) = proposed_frames {
+        value["proposed"]["audio_frames"] = json!(frames);
+    }
+    Ok(value)
+}
+
+fn looks_like_path(token: &str) -> bool {
+    token.contains('/') || token.contains('\\') || token.starts_with('~')
 }
 fn encode(value: impl Serialize) -> ToolResult<Value> {
     serde_json::to_value(value)
@@ -157,7 +270,7 @@ pub fn agent_tool_descriptions() -> Vec<AgentToolDescription> {
         ),
         entry::<PreviewArgs>(
             "render_preview",
-            "Render a bounded interval without changing the project.",
+            "Render a bounded interval, or render one revision-fenced draft output.",
         ),
         entry::<CompareArgs>(
             "compare_preview",
@@ -392,7 +505,7 @@ impl ToolApi {
             }
             "analyze_audio" => {
                 let p: AnalysisArgs = decode(params)?;
-                encode(self.analyze_audio(p.target, p.kind)?)
+                encode(self.analyze_audio_in_range(p.target, p.kind, p.range)?)
             }
             "analyze_project" => {
                 let p: ProjectAnalysisArgs = decode(params)?;
@@ -400,15 +513,47 @@ impl ToolApi {
             }
             "render_preview" => {
                 let p: PreviewArgs = decode(params)?;
-                encode(self.render_preview(p.range)?)
+                let result = match (p.draft_id, p.expected_revision) {
+                    (None, None) if p.target.is_none() => self.render_preview(p.range)?,
+                    (Some(draft_id), Some(revision)) => {
+                        self.render_draft_preview(draft_id, p.range, p.target, revision)?
+                    }
+                    _ => {
+                        return Err(ToolError::new(
+                            ToolErrorCode::Validation,
+                            "Draft preview requires both draft_id and expected_revision; target cannot be used without a draft.",
+                        ));
+                    }
+                };
+                encode_preview_without_pcm(result)
             }
             "compare_preview" => {
                 let p: CompareArgs = decode(params)?;
-                encode(self.compare_preview(p.draft_id, p.range)?)
+                let compared = if let Some(target) = p.target {
+                    self.compare_preview_with_target(
+                        p.draft_id,
+                        p.range,
+                        target,
+                        p.expected_revision,
+                    )?
+                } else {
+                    match p.expected_revision {
+                        Some(revision) => {
+                            self.compare_preview_at_revision(p.draft_id, p.range, revision)?
+                        }
+                        None => self.compare_preview(p.draft_id, p.range)?,
+                    }
+                };
+                encode_compare_preview_without_pcm(compared)
             }
             "propose_commands" => {
                 let p: ProposeArgs = decode(params)?;
-                encode(self.propose_commands(p.batch, p.intent_ref)?)
+                encode(match p.expected_revision {
+                    Some(revision) => {
+                        self.propose_commands_at_revision(p.batch, p.intent_ref, revision)?
+                    }
+                    None => self.propose_commands(p.batch, p.intent_ref)?,
+                })
             }
             "execute_commands" => {
                 let p: ExecuteArgs = decode(params)?;
@@ -536,5 +681,99 @@ fn omit_inline_pcm(value: &mut Value) {
         }
         Value::Array(items) => items.iter_mut().for_each(omit_inline_pcm),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod argument_error_tests {
+    use super::*;
+
+    fn preview(audio: Vec<f32>) -> PreviewResult {
+        PreviewResult {
+            range: SampleRange {
+                start_sample: 12,
+                end_sample: 14,
+            },
+            source_revision: Some(37),
+            fidelity: crate::PreviewFidelity::Full,
+            analysis: float_dsp::AnalysisSummary {
+                kind: float_dsp::AnalysisKind::Full,
+                sample_rate: 48_000,
+                channels: 2,
+                frames: (audio.len() / 2) as u64,
+                loudness: None,
+                spectrum: None,
+                diagnostics: None,
+                embedding: None,
+            },
+            audio,
+        }
+    }
+
+    fn legacy_agent_encoding(value: impl Serialize) -> Value {
+        let mut value = encode(value).unwrap();
+        omit_inline_pcm(&mut value);
+        value
+    }
+
+    #[test]
+    fn preview_pcm_is_dropped_before_encoding_without_changing_agent_json() {
+        for audio in [vec![0.25, -0.5, 0.75, -1.0], Vec::new()] {
+            let expected = legacy_agent_encoding(preview(audio.clone()));
+            let actual = encode_preview_without_pcm(preview(audio)).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn compare_preview_pcm_is_dropped_before_encoding_without_changing_agent_json() {
+        for (base_audio, proposed_audio) in [
+            (vec![0.25, -0.5, 0.75, -1.0], vec![-0.2, 0.3]),
+            (Vec::new(), Vec::new()),
+        ] {
+            let comparison = ComparePreviewResult {
+                fidelity: crate::PreviewFidelity::Full,
+                delta: crate::AnalysisDelta {
+                    integrated_lufs: None,
+                    true_peak_dbtp: Some(0.25),
+                    band_energy_db: None,
+                    centroid_hz: None,
+                },
+                base: preview(base_audio),
+                proposed: preview(proposed_audio),
+            };
+            let expected = legacy_agent_encoding(comparison.clone());
+            let actual = encode_compare_preview_without_pcm(comparison).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn argument_errors_redact_values_and_path_like_tokens() {
+        assert_eq!(
+            redact_argument_error(r#"invalid type: string "/Users/a/b.wav", expected u64"#),
+            "invalid type: string <value>, expected u64"
+        );
+        assert_eq!(
+            redact_argument_error("unknown variant `C:\\Music\\x`, expected `audio`"),
+            "unknown variant `<redacted>`, expected `audio`"
+        );
+        assert_eq!(
+            redact_argument_error("missing field `track_id`"),
+            "missing field `track_id`"
+        );
+        let long = redact_argument_error(&"x ".repeat(400));
+        assert!(long.chars().count() <= MAX_ARGUMENT_ERROR_CHARS + 1);
+    }
+
+    #[test]
+    fn decode_reports_the_nested_field_path() {
+        let error = decode::<BatchArgs>(json!({"batch": {"label": "x", "commands": [{"kind": "add_track", "payload": {"id": 5}}]}}))
+            .err()
+            .unwrap();
+        assert_eq!(error.code(), ToolErrorCode::Validation);
+        let field = error.details()["field"].as_str().unwrap();
+        assert!(field.starts_with("batch.commands"), "{field}");
+        assert!(error.hint().unwrap().contains("get_agent_tool_schema"));
     }
 }

@@ -185,6 +185,55 @@ pub async fn remove_recent_project(app: tauri::AppHandle, path: String) -> Resul
     .await
 }
 
+/// Lists every remembered Partner preference, candidates and approved items.
+pub(crate) fn list_partner_memory_in(
+    config_dir: &std::path::Path,
+) -> Vec<crate::partner::memory::PreferenceItem> {
+    crate::partner::memory::load(&crate::partner::memory::memory_path(config_dir)).items
+}
+
+/// Approves (optionally with edited text) or removes one Partner preference and
+/// returns the remaining items.
+pub(crate) fn review_partner_memory_in(
+    config_dir: &std::path::Path,
+    id: &str,
+    approve: bool,
+    text: Option<&str>,
+) -> Result<Vec<crate::partner::memory::PreferenceItem>, String> {
+    let id = uuid::Uuid::parse_str(id).map_err(|_| "Invalid preference id".to_owned())?;
+    crate::partner::memory::review(
+        &crate::partner::memory::memory_path(config_dir),
+        id,
+        approve,
+        text,
+    )
+    .map(|store| store.items)
+}
+
+/// Lists the preferences the AI Partner remembers (candidates and approved).
+#[tauri::command]
+pub async fn list_partner_memory(
+    app: tauri::AppHandle,
+) -> Result<Vec<crate::partner::memory::PreferenceItem>, String> {
+    Ok(list_partner_memory_in(&crate::config_dir_for_app(&app)?))
+}
+
+/// Approves a preference candidate (optionally editing its text) or forgets it.
+#[tauri::command]
+pub async fn review_partner_memory(
+    app: tauri::AppHandle,
+    id: String,
+    approve: bool,
+    text: Option<String>,
+) -> Result<Vec<crate::partner::memory::PreferenceItem>, String> {
+    review_partner_memory_in(
+        &crate::config_dir_for_app(&app)?,
+        &id,
+        approve,
+        text.as_deref(),
+    )
+}
+
 /// Lists immutable factory starting points and the user's saved templates.
 #[tauri::command]
 pub async fn list_project_templates(
@@ -1384,7 +1433,7 @@ fn error_string(error: impl std::fmt::Display) -> String {
 /// batch reaches the UI as a bare "The command batch failed validation." The
 /// `reason` and `hint` fields are the only parts that say which command was
 /// wrong, so the proposal boundary expands them.
-fn proposal_error_string(error: &crate::facade::DesktopError) -> String {
+pub(crate) fn proposal_error_string(error: &crate::facade::DesktopError) -> String {
     let crate::facade::DesktopError::Tool(tool_error) = error else {
         return error.to_string();
     };
@@ -2394,7 +2443,8 @@ pub(crate) async fn chat_ai_core(
     scope_track_id: Option<String>,
     scope_clip_id: Option<String>,
     on_progress: Option<AiProgressCallback>,
-    jev_skill_config: Option<crate::partner_agent::JevSkillConfig>,
+    jev_skill_config: Option<crate::partner::JevSkillConfig>,
+    partner_environment: crate::partner::PartnerEnvironment,
 ) -> Result<ChatAiResult, String> {
     let facade = facade.clone();
     let redacted = raw_secret.map(crate::secrets::RedactedSecret);
@@ -2411,7 +2461,7 @@ pub(crate) async fn chat_ai_core(
         .map(|message| message.content.as_str())
         .unwrap_or_default();
     if route.allows_proposal() {
-        return crate::partner_agent::run(
+        return crate::partner::run(
             &facade,
             provider_boundary,
             provider,
@@ -2422,11 +2472,11 @@ pub(crate) async fn chat_ai_core(
             to,
             cancellation_token,
             route,
-            on_text_delta,
             on_progress,
             jev_skill_config,
             scope_track_id,
             scope_clip_id,
+            partner_environment,
         )
         .await;
     }
@@ -2577,9 +2627,11 @@ pub(crate) async fn chat_ai_core(
         },
         crate::jev_router::ResponseMode::AskClarifyingQuestion => "Ask one concise clarifying question. Do not propose or apply a project edit.".to_owned(),
         crate::jev_router::ResponseMode::AnswerOnly => "Answer conversationally using your general knowledge. Project context is intentionally not supplied. Do not propose or apply a project edit.".to_owned(),
-        crate::jev_router::ResponseMode::AnswerWithProjectContext => "Answer using the supplied project context and your general knowledge. Separate the response into [CONFIRMED FACTS], [INFERENCES], and [GENERAL ADVICE]. A confirmed fact must be directly present in project metadata or measured audio analysis; never promote a model inference to a confirmed fact. Do not propose or apply a project edit.".to_owned(),
+        crate::jev_router::ResponseMode::AnswerWithProjectContext => "Answer using the supplied project context and your general knowledge. A factual claim about the project must be directly present in project metadata or measured audio analysis; never promote a model inference to a measured fact. Do not propose or apply a project edit.".to_owned(),
     };
     let mut full_instruction = route_instruction;
+    full_instruction.push_str("\n\n");
+    full_instruction.push_str(crate::ai_reply_style::INSTRUCTION);
     full_instruction.push_str("\n\n");
     full_instruction.push_str(&context_text);
 
@@ -3095,11 +3147,14 @@ pub async fn chat_ai(
         scope_track_id,
         scope_clip_id,
         Some(on_progress),
-        jev_secret.map(|secret| crate::partner_agent::JevSkillConfig {
+        jev_secret.map(|secret| crate::partner::JevSkillConfig {
             endpoint: settings.ai.jev_endpoint.clone(),
             model: settings.ai.jev_model.clone(),
             secret,
         }),
+        crate::partner::PartnerEnvironment {
+            config_dir: Some(config_dir),
+        },
     )
     .await
 }
@@ -3692,4 +3747,63 @@ pub async fn set_plugin_editor_parameters(
         facade.set_plugin_editor_parameters(instance_id, parameters, base_revision)
     })
     .await
+}
+
+#[cfg(test)]
+mod partner_memory_ipc_tests {
+    use super::{list_partner_memory_in, review_partner_memory_in};
+    use crate::partner::memory::{self, PreferenceItem, PreferenceScope, PreferenceStatus};
+
+    fn candidate(text: &str) -> PreferenceItem {
+        PreferenceItem {
+            id: uuid::Uuid::new_v4(),
+            text: text.to_owned(),
+            scope: PreferenceScope::Global,
+            evidence: "いつもこうして".to_owned(),
+            run_id: None,
+            created_at_ms: 1,
+            status: PreferenceStatus::Candidate,
+        }
+    }
+
+    fn seed(dir: &std::path::Path, items: Vec<PreferenceItem>) {
+        let store = memory::PreferenceStore { version: 1, items };
+        memory::save(&memory::memory_path(dir), &store).unwrap();
+    }
+
+    #[test]
+    fn lists_approves_edits_and_forgets() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(list_partner_memory_in(dir.path()).is_empty());
+        let (a, b, c) = (candidate("A"), candidate("B"), candidate("C"));
+        seed(dir.path(), vec![a.clone(), b.clone(), c.clone()]);
+        assert_eq!(list_partner_memory_in(dir.path()).len(), 3);
+
+        let items = review_partner_memory_in(dir.path(), &a.id.to_string(), true, None).unwrap();
+        assert_eq!(items[0].status, PreferenceStatus::Approved);
+        let items =
+            review_partner_memory_in(dir.path(), &b.id.to_string(), true, Some(" B2 ")).unwrap();
+        assert_eq!(items[1].text, "B2");
+        assert_eq!(items[1].status, PreferenceStatus::Approved);
+        let items = review_partner_memory_in(dir.path(), &c.id.to_string(), false, None).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(list_partner_memory_in(dir.path()).len(), 2);
+    }
+
+    #[test]
+    fn rejects_bad_ids_unknown_items_and_invalid_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = candidate("A");
+        seed(dir.path(), vec![a.clone()]);
+        assert!(review_partner_memory_in(dir.path(), "nope", true, None).is_err());
+        assert!(
+            review_partner_memory_in(dir.path(), &uuid::Uuid::new_v4().to_string(), true, None)
+                .is_err()
+        );
+        assert!(review_partner_memory_in(dir.path(), &a.id.to_string(), true, Some("  ")).is_err());
+        assert_eq!(
+            list_partner_memory_in(dir.path())[0].status,
+            PreferenceStatus::Candidate
+        );
+    }
 }

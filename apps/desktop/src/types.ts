@@ -67,6 +67,8 @@ export interface HistoryEntry {
   source: ActionSource;
   action_id: string;
   undo_label: string;
+  /** Agent run whose edits undo together; absent for ordinary edits. */
+  undo_group?: { id: string; label: string } | null;
   base_snapshot_id: string;
   resulting_snapshot_id: string;
 }

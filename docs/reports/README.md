@@ -149,3 +149,4 @@
 | [Phase 3 受け入れマトリクス](phase3_acceptance_matrix.md) | `phase3_acceptance_matrix.md` |
 | [Phase 3 実機確認チェックリスト](phase3_hardware_signoff_checklist.md) | `phase3_hardware_signoff_checklist.md` |
 | [共通Production Skills/APIの開発検証（検証日 2026-10-08）](shared-production-skills-2026-10-08.md) | `shared-production-skills-2026-10-08.md` |
+| [AIパートナーのハーネスの作り直し（検証日 2026-10-11）](partner-harness-2026-10-11.md) | `partner-harness-2026-10-11.md` |

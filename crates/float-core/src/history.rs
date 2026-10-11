@@ -175,6 +175,15 @@ pub struct LineageSummary {
     pub intent_ref: Option<crate::CreativeIntentId>,
 }
 
+/// Identifies the edits of one agent run that undo and redo as one unit.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct UndoGroup {
+    /// Stable run identifier.
+    pub id: uuid::Uuid,
+    /// Label shown by Undo for the whole group (for example "AI: lower the lead by 2 dB").
+    pub label: String,
+}
+
 /// v3 §3.4: one committed human or AI editing transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HistoryEntry {
@@ -191,6 +200,7 @@ pub struct HistoryEntry {
     undo_label: String,
     base_revision: ProjectRevision,
     resulting_revision: ProjectRevision,
+    undo_group: Option<UndoGroup>,
 }
 
 impl HistoryEntry {
@@ -210,6 +220,7 @@ impl HistoryEntry {
         undo_label: String,
         base_revision: ProjectRevision,
         resulting_revision: ProjectRevision,
+        undo_group: Option<UndoGroup>,
     ) -> Self {
         Self {
             id,
@@ -225,6 +236,7 @@ impl HistoryEntry {
             undo_label,
             base_revision,
             resulting_revision,
+            undo_group,
         }
     }
 
@@ -291,6 +303,11 @@ impl HistoryEntry {
     /// Returns the revision snapshot produced by the transaction.
     pub const fn resulting_revision(&self) -> ProjectRevision {
         self.resulting_revision
+    }
+
+    /// Returns the agent-run group whose entries undo and redo together, if any.
+    pub const fn undo_group(&self) -> Option<&UndoGroup> {
+        self.undo_group.as_ref()
     }
 
     pub(crate) fn rebase_plugin_state_ref(

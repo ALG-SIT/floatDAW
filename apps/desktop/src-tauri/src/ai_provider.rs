@@ -1,8 +1,10 @@
-//! AI Provider Boundary with configurable endpoints, redirection prevention, loopback policies,
-//! secure credential containment, strict schema tool calling, and replaceable Trait interface.
+//! AI Provider Boundary with configurable local endpoints, a fixed official Gemini endpoint,
+//! redirection prevention, loopback policies, secure credential containment, strict schema
+//! tool calling, and replaceable Trait interface.
 
 use crate::secrets::RedactedSecret;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -154,6 +156,19 @@ pub trait AiProvider: Send + Sync {
         timeout: Duration,
         allow_loopback_http_for_https: bool,
     ) -> BoxFuture<'a, Result<AiResponse, String>>;
+
+    /// Sends a chat request with multiple native function tools.
+    fn chat_tools<'a>(
+        &'a self,
+        _kind: &'a AiProviderKind,
+        _endpoint: &'a str,
+        _model: &'a str,
+        _secret: Option<&'a RedactedSecret>,
+        _request: crate::ai_tools::ToolChatRequest<'a>,
+        _timeout: Duration,
+    ) -> BoxFuture<'a, Result<crate::ai_tools::ToolChatResponse, String>> {
+        Box::pin(async { Err("tool calling is not supported by this provider".to_owned()) })
+    }
 }
 
 /// Helper to validate local and cloud endpoints.
@@ -234,6 +249,91 @@ fn join_lm_studio_path(base: &str, path: &str) -> Result<String, String> {
     Ok(url.to_string())
 }
 
+/// Official Gemini API origin. The Gemini API key is only ever sent here in production.
+pub const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com";
+
+/// Resolves the Gemini origin for a request.
+///
+/// Users cannot redirect the Gemini API key to another host: a stored or
+/// supplied endpoint is ignored unless the loopback test hook is enabled, which
+/// only the in-process mock servers of the provider tests do.
+fn gemini_base_url(endpoint: &str, allow_loopback_http_for_https: bool) -> Result<&str, String> {
+    if allow_loopback_http_for_https && !endpoint.trim().is_empty() {
+        validate_endpoint(endpoint, true, true, true)?;
+        Ok(endpoint.trim_end_matches('/'))
+    } else {
+        Ok(GEMINI_API_BASE)
+    }
+}
+
+/// Rewrites a JSON Schema into the subset Gemini enforces for `parametersJsonSchema`.
+///
+/// Gemini ignores `const`, so schemars' tagged enums (`{"const": "add_track"}`)
+/// left the model free to invent tags such as `AddTrack`. A one-value `enum`
+/// expresses the same constraint in a form Gemini enforces.
+fn gemini_parameters_schema(mut schema: serde_json::Value) -> serde_json::Value {
+    /// Rewrites one schema object. Keys of a `properties` map are field names,
+    /// not keywords, so only their values are visited as schemas.
+    fn rewrite_schema(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                map.remove("$schema");
+                if !map.contains_key("enum")
+                    && let Some(constant) = map.remove("const")
+                {
+                    map.insert("enum".to_owned(), serde_json::Value::Array(vec![constant]));
+                }
+                // Gemini's Schema supports `anyOf` but not JSON Schema's
+                // `oneOf`; retain every alternative in its accepted union form.
+                if !map.contains_key("anyOf")
+                    && let Some(variants) = map.remove("oneOf")
+                {
+                    map.insert("anyOf".to_owned(), variants);
+                }
+                for (key, child) in map.iter_mut() {
+                    if matches!(key.as_str(), "properties" | "$defs" | "definitions") {
+                        if let serde_json::Value::Object(fields) = child {
+                            fields.values_mut().for_each(rewrite_schema);
+                        }
+                    } else {
+                        rewrite_schema(child);
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(rewrite_schema),
+            _ => {}
+        }
+    }
+    rewrite_schema(&mut schema);
+    schema
+}
+
+/// Keeps Gemini models that cannot answer a text chat out of the model picker.
+///
+/// `supportedGenerationMethods` alone is not enough: TTS, image, music, and
+/// agent-preview models also advertise `generateContent`.
+fn is_gemini_chat_model(name: &str, methods: &[String]) -> bool {
+    let name = name.to_ascii_lowercase();
+    methods.iter().any(|method| method == "generateContent")
+        && is_generation_model_candidate(&name)
+        && ![
+            "-tts",
+            "image",
+            "banana",
+            "lyria",
+            "transcribe",
+            "robotics",
+            "computer-use",
+            "deep-research",
+            "antigravity",
+            "omni",
+            "customtools",
+            "aqa",
+        ]
+        .iter()
+        .any(|marker| name.contains(marker))
+}
+
 /// Helper to sanitize error messages so credentials don't leak.
 pub fn sanitize_error(err_msg: &str, secret: Option<&RedactedSecret>) -> String {
     if let Some(sec) = secret {
@@ -281,9 +381,16 @@ fn describe_transport_error(err: &reqwest::Error, secret: Option<&RedactedSecret
 /// the raw response body, so opaque upstream text cannot reach the UI or logs.
 async fn describe_http_error(resp: reqwest::Response, secret: Option<&RedactedSecret>) -> String {
     let status = resp.status();
-    let detail = resp
-        .json::<serde_json::Value>()
-        .await
+    let body = resp.bytes().await.unwrap_or_default();
+    describe_http_error_body(status, &body, secret)
+}
+
+fn describe_http_error_body(
+    status: reqwest::StatusCode,
+    body: &[u8],
+    secret: Option<&RedactedSecret>,
+) -> String {
+    let detail = serde_json::from_slice::<serde_json::Value>(body)
         .ok()
         .and_then(|body| {
             body.get("error")
@@ -309,6 +416,41 @@ async fn describe_http_error(resp: reqwest::Response, secret: Option<&RedactedSe
         }
         None => format!("HTTP error: status {}", status),
     }
+}
+
+fn is_malformed_tool_xml_error(status: reqwest::StatusCode, body: &[u8]) -> bool {
+    if status != reqwest::StatusCode::INTERNAL_SERVER_ERROR {
+        return false;
+    }
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let Some(message) = body
+        .get("error")
+        .and_then(|error| error.get("message").or(Some(error)))
+        .and_then(serde_json::Value::as_str)
+    else {
+        return false;
+    };
+    if message.trim() == "model returned malformed tool XML" {
+        return true;
+    }
+    let Some(nested_json) = message
+        .trim()
+        .strip_prefix("Engine protocol predict stream returned an error: ")
+    else {
+        return false;
+    };
+    let Ok(nested_error) = serde_json::from_str::<serde_json::Value>(nested_json) else {
+        return false;
+    };
+    nested_error
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        == Some("model returned malformed tool XML")
+        && nested_error.get("type").and_then(serde_json::Value::as_str) == Some("server_error")
+        && nested_error.get("code").and_then(serde_json::Value::as_str)
+            == Some("invalid_model_output")
 }
 
 /// Production implementation of the AiProvider trait.
@@ -365,14 +507,8 @@ impl AiProvider for RealAiProvider {
                         .collect())
                 }
                 AiProviderKind::Gemini => {
-                    let base_url = if endpoint.trim().is_empty() {
-                        "https://generativelanguage.googleapis.com"
-                    } else {
-                        endpoint
-                    };
-                    validate_endpoint(base_url, true, allow_loopback_http_for_https, false)?;
-
-                    let url = format!("{}/v1beta/models", base_url.trim_end_matches('/'));
+                    let base_url = gemini_base_url(endpoint, allow_loopback_http_for_https)?;
+                    let url = format!("{base_url}/v1beta/models?pageSize=1000");
                     let mut req = client.get(&url);
                     if let Some(sec) = secret.filter(|s| !s.as_str().is_empty()) {
                         req = req.header("x-goog-api-key", sec.as_str());
@@ -395,6 +531,8 @@ impl AiProvider for RealAiProvider {
                         name: String,
                         #[serde(rename = "displayName")]
                         display_name: Option<String>,
+                        #[serde(rename = "supportedGenerationMethods", default)]
+                        supported_generation_methods: Vec<String>,
                     }
 
                     let body: GeminiModelsResponse = resp
@@ -404,7 +542,9 @@ impl AiProvider for RealAiProvider {
                     Ok(body
                         .models
                         .into_iter()
-                        .filter(|model| is_generation_model_candidate(&model.name))
+                        .filter(|model| {
+                            is_gemini_chat_model(&model.name, &model.supported_generation_methods)
+                        })
                         .map(|m| {
                             let short_id = m
                                 .name
@@ -739,13 +879,7 @@ impl AiProvider for RealAiProvider {
                     })
                 }
                 AiProviderKind::Gemini => {
-                    let base_url = if endpoint.trim().is_empty() {
-                        "https://generativelanguage.googleapis.com"
-                    } else {
-                        endpoint
-                    };
-                    validate_endpoint(base_url, true, allow_loopback_http_for_https, false)?;
-
+                    let base_url = gemini_base_url(endpoint, allow_loopback_http_for_https)?;
                     let model_prefix = if model.starts_with("models/") {
                         model.to_string()
                     } else {
@@ -756,12 +890,7 @@ impl AiProvider for RealAiProvider {
                     } else {
                         "generateContent"
                     };
-                    let url = format!(
-                        "{}/v1beta/{}:{}",
-                        base_url.trim_end_matches('/'),
-                        model_prefix,
-                        operation
-                    );
+                    let url = format!("{base_url}/v1beta/{model_prefix}:{operation}");
 
                     #[derive(Serialize)]
                     struct GeminiRequest {
@@ -813,32 +942,53 @@ impl AiProvider for RealAiProvider {
                         #[serde(rename = "allowedFunctionNames")]
                         allowed_function_names: Vec<String>,
                     }
+                    // Gemini 3 models attach `thoughtSignature` metadata to parts, may
+                    // send a part that holds only that signature, and omit `content`
+                    // on a blocked or truncated candidate, so every field is optional.
                     #[derive(Deserialize)]
+                    #[serde(rename_all = "camelCase")]
                     struct GeminiResponse {
+                        #[serde(default)]
                         candidates: Vec<GeminiCandidate>,
+                        prompt_feedback: Option<GeminiPromptFeedback>,
+                        usage_metadata: Option<GeminiUsageMetadata>,
                     }
                     #[derive(Deserialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct GeminiPromptFeedback {
+                        block_reason: Option<String>,
+                    }
+                    #[derive(Deserialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct GeminiUsageMetadata {
+                        prompt_token_count: Option<u64>,
+                        candidates_token_count: Option<u64>,
+                        thoughts_token_count: Option<u64>,
+                    }
+                    #[derive(Deserialize)]
+                    #[serde(rename_all = "camelCase")]
                     struct GeminiCandidate {
-                        content: GeminiCandidateContent,
+                        content: Option<GeminiCandidateContent>,
+                        finish_reason: Option<String>,
                     }
                     #[derive(Deserialize)]
                     struct GeminiCandidateContent {
+                        #[serde(default)]
                         parts: Vec<GeminiCandidatePart>,
                     }
                     #[derive(Deserialize)]
-                    #[serde(untagged)]
-                    enum GeminiCandidatePart {
-                        Text {
-                            text: String,
-                        },
-                        FunctionCall {
-                            #[serde(rename = "functionCall")]
-                            function_call: GeminiFunctionCallResponse,
-                        },
+                    #[serde(rename_all = "camelCase")]
+                    struct GeminiCandidatePart {
+                        text: Option<String>,
+                        /// Thought summaries are internal reasoning, never the answer.
+                        #[serde(default)]
+                        thought: bool,
+                        function_call: Option<GeminiFunctionCallResponse>,
                     }
                     #[derive(Deserialize)]
                     struct GeminiFunctionCallResponse {
                         name: String,
+                        #[serde(default)]
                         args: serde_json::Value,
                     }
 
@@ -864,7 +1014,7 @@ impl AiProvider for RealAiProvider {
                             function_declarations: vec![GeminiFunctionDecl {
                                 name: "propose_commands".to_string(),
                                 description: "Proposes a batch of editing commands to modify the DAW timeline/project.".to_string(),
-                                parameters_json_schema: sch,
+                                parameters_json_schema: gemini_parameters_schema(sch),
                             }],
                         };
                         let cfg = GeminiToolConfig {
@@ -885,6 +1035,7 @@ impl AiProvider for RealAiProvider {
                         tool_config,
                     };
 
+                    let started = std::time::Instant::now();
                     let mut req = client.post(&url);
                     if let Some(sec) = secret.filter(|s| !s.as_str().is_empty()) {
                         req = req.header("x-goog-api-key", sec.as_str());
@@ -902,31 +1053,46 @@ impl AiProvider for RealAiProvider {
                     let mut text = String::new();
                     let mut proposed_batch = None;
                     let mut function_calls_count = 0;
+                    let mut finish_reason: Option<String> = None;
+                    let mut usage: Option<GeminiUsageMetadata> = None;
 
                     let mut consume = |body: GeminiResponse| -> Result<(), String> {
+                        if let Some(reason) = body
+                            .prompt_feedback
+                            .and_then(|feedback| feedback.block_reason)
+                        {
+                            return Err(format!("Gemini blocked the prompt ({reason})"));
+                        }
+                        // Streaming chunks report cumulative usage; the last one wins.
+                        if body.usage_metadata.is_some() {
+                            usage = body.usage_metadata;
+                        }
                         for candidate in body.candidates {
-                            for part in candidate.content.parts {
-                                match part {
-                                    GeminiCandidatePart::Text { text: delta } => {
-                                        text.push_str(&delta);
-                                        if let Some(callback) = &on_text_delta {
-                                            callback(delta);
-                                        }
+                            if candidate.finish_reason.is_some() {
+                                finish_reason = candidate.finish_reason;
+                            }
+                            let parts = candidate.content.map(|c| c.parts).unwrap_or_default();
+                            for part in parts {
+                                if let Some(function_call) = part.function_call {
+                                    function_calls_count += 1;
+                                    if function_calls_count > 1 {
+                                        return Err(
+                                            "Multiple tool calls are not allowed".to_string()
+                                        );
                                     }
-                                    GeminiCandidatePart::FunctionCall { function_call } => {
-                                        function_calls_count += 1;
-                                        if function_calls_count > 1 {
-                                            return Err(
-                                                "Multiple tool calls are not allowed".to_string()
-                                            );
-                                        }
-                                        if function_call.name != "propose_commands" {
-                                            return Err(format!(
-                                                "Unsupported tool name: {}",
-                                                function_call.name
-                                            ));
-                                        }
-                                        proposed_batch = Some(function_call.args);
+                                    if function_call.name != "propose_commands" {
+                                        return Err(format!(
+                                            "Unsupported tool name: {}",
+                                            function_call.name
+                                        ));
+                                    }
+                                    proposed_batch = Some(function_call.args);
+                                } else if let Some(delta) =
+                                    part.text.filter(|delta| !part.thought && !delta.is_empty())
+                                {
+                                    text.push_str(&delta);
+                                    if let Some(callback) = &on_text_delta {
+                                        callback(delta);
                                     }
                                 }
                             }
@@ -982,17 +1148,623 @@ impl AiProvider for RealAiProvider {
                         }
                     }
 
+                    // An empty answer is only legitimate when the model stopped normally.
+                    // Otherwise surface why, e.g. SAFETY or MALFORMED_FUNCTION_CALL.
+                    if text.is_empty()
+                        && proposed_batch.is_none()
+                        && let Some(reason) =
+                            finish_reason.as_deref().filter(|reason| *reason != "STOP")
+                    {
+                        return Err(format!(
+                            "Gemini returned no answer (finish reason: {reason})"
+                        ));
+                    }
+
+                    let telemetry = AiGenerationTelemetry {
+                        input_tokens: usage.as_ref().and_then(|u| u.prompt_token_count),
+                        output_tokens: usage.as_ref().and_then(|u| u.candidates_token_count),
+                        reasoning_tokens: usage.as_ref().and_then(|u| u.thoughts_token_count),
+                        duration_ms: Some(
+                            started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+                        ),
+                        reasoning_mode: None,
+                        max_output_tokens: None,
+                        cap_applied: false,
+                    };
                     Ok(AiResponse {
                         text,
                         proposed_batch,
-                        telemetry: None,
+                        telemetry: Some(telemetry),
                     })
+                }
+            }
+        })
+    }
+
+    fn chat_tools<'a>(
+        &'a self,
+        kind: &'a AiProviderKind,
+        endpoint: &'a str,
+        model: &'a str,
+        secret: Option<&'a RedactedSecret>,
+        request: crate::ai_tools::ToolChatRequest<'a>,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<crate::ai_tools::ToolChatResponse, String>> {
+        Box::pin(async move {
+            let client = build_client(timeout)?;
+            match kind {
+                AiProviderKind::Gemini => {
+                    chat_tools_gemini(&client, endpoint, model, secret, request).await
+                }
+                AiProviderKind::LmStudio => {
+                    chat_tools_lm_studio(&client, endpoint, model, secret, request).await
+                }
+                AiProviderKind::Ollama => {
+                    chat_tools_ollama(&client, endpoint, model, secret, request).await
                 }
             }
         })
     }
 }
 
+async fn chat_tools_gemini(
+    client: &reqwest::Client,
+    endpoint: &str,
+    model: &str,
+    secret: Option<&RedactedSecret>,
+    request: crate::ai_tools::ToolChatRequest<'_>,
+) -> Result<crate::ai_tools::ToolChatResponse, String> {
+    use crate::ai_tools::{
+        HarnessMessage, ToolCall, ToolChatResponse, normalized_tool, parse_arguments,
+    };
+    let allow_mock_endpoint = reqwest::Url::parse(endpoint).ok().is_some_and(|url| {
+        url.scheme() == "http"
+            && url.host_str().is_some_and(|host| {
+                host == "localhost"
+                    || host
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            })
+    });
+    let base = gemini_base_url(endpoint, allow_mock_endpoint)?;
+    let model = model.strip_prefix("models/").unwrap_or(model);
+    let url = format!("{base}/v1beta/models/{model}:generateContent");
+    let tools = request
+        .tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "name": tool.name,
+                "description": tool.description,
+                "parametersJsonSchema": gemini_parameters_schema(normalized_tool(tool))
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut contents: Vec<serde_json::Value> = Vec::new();
+    // Maps harness-unique IDs back to Gemini IDs for this assistant turn.
+    // Gemini may reuse a real ID in a later turn, while the harness must keep
+    // local IDs unique to pair each ToolResult with its own call.
+    let mut gemini_ids = std::collections::HashMap::new();
+    for message in request.messages {
+        match message {
+            HarnessMessage::User { content } => {
+                contents.push(json!({"role":"user","parts":[{"text":content}]}))
+            }
+            HarnessMessage::Assistant {
+                text,
+                tool_calls,
+                provider_echo,
+            } => {
+                gemini_ids.clear();
+                let original_parts = provider_echo
+                    .as_ref()
+                    .and_then(|echo| echo.get("_gemini_provider_parts"))
+                    .cloned()
+                    .or_else(|| {
+                        tool_calls.first().and_then(|call| {
+                            call.provider_echo
+                                .as_ref()
+                                .and_then(|echo| echo.get("_gemini_provider_parts"))
+                                .cloned()
+                        })
+                    });
+                if let Some(parts) = original_parts {
+                    for (call, original_call) in tool_calls.iter().zip(
+                        parts
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|part| part.get("functionCall")),
+                    ) {
+                        if let Some(id) =
+                            original_call.get("id").and_then(serde_json::Value::as_str)
+                        {
+                            gemini_ids.insert(call.id.clone(), id.to_owned());
+                        }
+                    }
+                    contents.push(json!({"role":"model","parts":parts}));
+                    continue;
+                }
+                let mut parts = Vec::new();
+                if !text.is_empty() {
+                    parts.push(json!({"text":text}));
+                }
+                for call in tool_calls {
+                    let mut part = json!({"functionCall":{"name":call.name,"args":call.arguments}});
+                    if let Some(echo) = &call.provider_echo {
+                        let signature = echo
+                            .get("thoughtSignature")
+                            .cloned()
+                            .unwrap_or_else(|| echo.clone());
+                        part["thoughtSignature"] = signature;
+                    }
+                    parts.push(part);
+                }
+                contents.push(json!({"role":"model","parts":parts}));
+            }
+            HarnessMessage::ToolResult {
+                call_id,
+                name,
+                content,
+                is_error,
+                ..
+            } => {
+                let mut response = json!({"functionResponse":{"name":name,"response":{"content":content,"is_error":is_error}}});
+                if let Some(gemini_id) = gemini_ids.get(call_id) {
+                    response["functionResponse"]["id"] = json!(gemini_id);
+                }
+                if let Some(last) = contents.last_mut().filter(|last| last["role"] == "user") {
+                    last["parts"]
+                        .as_array_mut()
+                        .expect("user parts are arrays")
+                        .push(response);
+                } else {
+                    contents.push(json!({"role":"user","parts":[response]}));
+                }
+            }
+        }
+    }
+    let body = json!({
+        "systemInstruction":{"parts":[{"text":request.system}]},
+        "contents":contents,
+        "tools":[{"functionDeclarations":tools}],
+        "toolConfig":{"functionCallingConfig":{"mode":if request.require_tool {"ANY"} else {"AUTO"}}},
+        "generationConfig":{"maxOutputTokens":8192}
+    });
+    let started = std::time::Instant::now();
+    let mut builder = client.post(url).json(&body);
+    if let Some(secret) = secret.filter(|secret| !secret.as_str().is_empty()) {
+        builder = builder.header("x-goog-api-key", secret.as_str());
+    }
+    let response = builder
+        .send()
+        .await
+        .map_err(|e| describe_transport_error(&e, secret))?;
+    if !response.status().is_success() {
+        return Err(describe_http_error(response, secret).await);
+    }
+    let value: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|e| describe_transport_error(&e, secret))?;
+    let usage = value.get("usageMetadata");
+    if let Some(reason) = value
+        .pointer("/promptFeedback/blockReason")
+        .and_then(serde_json::Value::as_str)
+    {
+        return Err(format!("Gemini blocked the prompt ({reason})"));
+    }
+    let mut text = String::new();
+    let mut calls = Vec::new();
+    let mut incomplete_reason = None;
+    let finish_reason = value
+        .pointer("/candidates/0/finishReason")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    if finish_reason.as_deref() != Some("STOP") {
+        incomplete_reason = Some(match finish_reason.as_deref() {
+            Some(reason) => format!("Gemini stopped with {reason}"),
+            None => "Gemini response has no successful finishReason".to_owned(),
+        });
+    }
+    let first_candidate = value.pointer("/candidates/0");
+    let provider_parts = first_candidate
+        .and_then(|candidate| candidate.pointer("/content/parts"))
+        .and_then(serde_json::Value::as_array)
+        .cloned();
+    if first_candidate.is_none() {
+        incomplete_reason = Some("Gemini response has no first candidate".to_owned());
+    }
+    for part in provider_parts.iter().flatten() {
+        if part.get("thought").and_then(serde_json::Value::as_bool) != Some(true)
+            && let Some(delta) = part.get("text").and_then(serde_json::Value::as_str)
+        {
+            text.push_str(delta);
+        }
+        if let Some(function) = part.get("functionCall") {
+            let Some(name) = function.get("name").and_then(serde_json::Value::as_str) else {
+                incomplete_reason = Some("Gemini returned a tool call without a name".to_owned());
+                break;
+            };
+            let arguments =
+                match parse_arguments(function.get("args").unwrap_or(&serde_json::Value::Null)) {
+                    Ok(arguments) => arguments,
+                    Err(reason) => {
+                        incomplete_reason =
+                            Some(format!("Gemini returned invalid tool arguments: {reason}"));
+                        break;
+                    }
+                };
+            let id = function
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("gemini-{}", calls.len() + 1));
+            calls.push(ToolCall {
+                id,
+                name: name.to_owned(),
+                arguments,
+                provider_echo: None,
+            });
+        }
+    }
+    let provider_echo = if incomplete_reason.is_none() {
+        provider_parts
+            .as_ref()
+            .map(|parts| json!({"_gemini_provider_parts":parts}))
+    } else {
+        None
+    };
+    if let Some(echo) = &provider_echo {
+        for call in &mut calls {
+            call.provider_echo = Some(echo.clone());
+        }
+    }
+    // Gemini returns native calls only; text is never promoted to an edit.
+    if incomplete_reason.is_some() {
+        calls.clear();
+    }
+    Ok(ToolChatResponse {
+        text,
+        tool_calls: calls,
+        provider_echo,
+        recovered_from_text: false,
+        incomplete_reason,
+        telemetry: Some(AiGenerationTelemetry {
+            input_tokens: usage
+                .and_then(|u| u.get("promptTokenCount"))
+                .and_then(serde_json::Value::as_u64),
+            output_tokens: usage
+                .and_then(|u| u.get("candidatesTokenCount"))
+                .and_then(serde_json::Value::as_u64),
+            reasoning_tokens: usage
+                .and_then(|u| u.get("thoughtsTokenCount"))
+                .and_then(serde_json::Value::as_u64),
+            duration_ms: Some(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64),
+            reasoning_mode: None,
+            max_output_tokens: Some(8_192),
+            cap_applied: true,
+        }),
+    })
+}
+
+async fn chat_tools_lm_studio(
+    client: &reqwest::Client,
+    endpoint: &str,
+    model: &str,
+    secret: Option<&RedactedSecret>,
+    request: crate::ai_tools::ToolChatRequest<'_>,
+) -> Result<crate::ai_tools::ToolChatResponse, String> {
+    use crate::ai_tools::{
+        HarnessMessage, ToolCall, ToolChatResponse, normalized_tool, parse_arguments,
+    };
+    validate_endpoint(endpoint, false, false, true)?;
+    let url = join_lm_studio_path(endpoint, "responses")?;
+    let control =
+        GenerationControl::for_provider(&AiProviderKind::LmStudio, GenerationUseCase::ToolPlanner)
+            .expect("LM Studio has a generation control");
+    let mut input = Vec::new();
+    for message in request.messages {
+        match message {
+            HarnessMessage::User { content } => {
+                input.push(json!({"role":"user","content":content}))
+            }
+            HarnessMessage::Assistant {
+                text, tool_calls, ..
+            } => {
+                if !text.is_empty() {
+                    input.push(json!({"role":"assistant","content":text}));
+                }
+                for call in tool_calls {
+                    input.push(json!({"type":"function_call","call_id":call.id,"name":call.name,"arguments":call.arguments.to_string()}));
+                }
+            }
+            HarnessMessage::ToolResult {
+                call_id, content, ..
+            } => input
+                .push(json!({"type":"function_call_output","call_id":call_id,"output":content})),
+        }
+    }
+    let tools = request.tools.iter().map(|tool| json!({"type":"function","name":tool.name,"description":tool.description,"parameters":normalized_tool(tool)})).collect::<Vec<_>>();
+    let started = std::time::Instant::now();
+    let body = json!({"model":model,"input":input,"instructions":request.system,"reasoning":{"effort":"none"},"max_output_tokens":control.max_output_tokens,"temperature":0.7,"top_p":0.8,"top_k":20,"min_p":0.0,"presence_penalty":1.5,"repeat_penalty":1.0,"tools":tools,"tool_choice":if request.require_tool {"required"} else {"auto"},"stream":false});
+    let mut retried_malformed_tool_xml = false;
+    let value: serde_json::Value = loop {
+        let mut builder = client.post(&url).json(&body);
+        if let Some(secret) = secret.filter(|secret| !secret.as_str().is_empty()) {
+            builder = builder.bearer_auth(secret.as_str());
+        }
+        let response = builder
+            .send()
+            .await
+            .map_err(|e| describe_transport_error(&e, secret))?;
+        if response.status().is_success() {
+            break response
+                .json()
+                .await
+                .map_err(|e| describe_transport_error(&e, secret))?;
+        }
+        let status = response.status();
+        let error_body = response.bytes().await.unwrap_or_default();
+        if !retried_malformed_tool_xml && is_malformed_tool_xml_error(status, &error_body) {
+            retried_malformed_tool_xml = true;
+            continue;
+        }
+        return Err(describe_http_error_body(status, &error_body, secret));
+    };
+    let mut text = String::new();
+    let mut calls = Vec::new();
+    let mut malformed_reason = None;
+    for item in value
+        .get("output")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        match item.get("type").and_then(serde_json::Value::as_str) {
+            Some("message") => {
+                for part in item
+                    .get("content")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(s) = part.get("text").and_then(serde_json::Value::as_str) {
+                        text.push_str(s);
+                    }
+                }
+            }
+            Some("function_call") => {
+                let Some(name) = item
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|name| !name.is_empty())
+                else {
+                    malformed_reason =
+                        Some("LM Studio returned a tool call without a name".to_owned());
+                    break;
+                };
+                let arguments = match parse_arguments(
+                    item.get("arguments").unwrap_or(&serde_json::Value::Null),
+                ) {
+                    Ok(arguments) => arguments,
+                    Err(reason) => {
+                        malformed_reason = Some(format!(
+                            "LM Studio returned invalid tool arguments: {reason}"
+                        ));
+                        break;
+                    }
+                };
+                let id = item
+                    .get("call_id")
+                    .or_else(|| item.get("id"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                calls.push(ToolCall {
+                    id: if id.is_empty() {
+                        format!("responses-{}", calls.len() + 1)
+                    } else {
+                        id
+                    },
+                    name: name.to_owned(),
+                    arguments,
+                    provider_echo: None,
+                });
+            }
+            _ => {}
+        }
+    }
+    let status = value.get("status").and_then(serde_json::Value::as_str);
+    let incomplete_reason = malformed_reason.or_else(|| {
+        (status != Some("completed")).then(|| {
+            format!(
+                "LM Studio response did not complete (status: {})",
+                status.unwrap_or("missing")
+            )
+        })
+    });
+    let (calls, recovered_from_text) = finish_local_tool_calls(
+        &mut text,
+        calls,
+        incomplete_reason.as_deref(),
+        request.tools,
+    );
+    let usage = value.get("usage");
+    let telemetry = AiGenerationTelemetry {
+        input_tokens: usage
+            .and_then(|u| u.get("input_tokens"))
+            .and_then(serde_json::Value::as_u64),
+        output_tokens: usage
+            .and_then(|u| u.get("output_tokens"))
+            .and_then(serde_json::Value::as_u64),
+        reasoning_tokens: usage
+            .and_then(|u| u.pointer("/output_tokens_details/reasoning_tokens"))
+            .and_then(serde_json::Value::as_u64),
+        duration_ms: Some(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64),
+        reasoning_mode: Some(ReasoningMode::Off),
+        max_output_tokens: Some(control.max_output_tokens),
+        cap_applied: true,
+    };
+    Ok(ToolChatResponse {
+        text,
+        tool_calls: calls,
+        provider_echo: None,
+        telemetry: Some(telemetry),
+        recovered_from_text,
+        incomplete_reason,
+    })
+}
+
+/// Applies the local-model completion rules: an incomplete response executes
+/// nothing, and text is recovered as a call only when no native call exists.
+fn finish_local_tool_calls(
+    text: &mut String,
+    calls: Vec<crate::ai_tools::ToolCall>,
+    incomplete_reason: Option<&str>,
+    tools: &[crate::ai_tools::ToolSpec],
+) -> (Vec<crate::ai_tools::ToolCall>, bool) {
+    if incomplete_reason.is_some() {
+        return (Vec::new(), false);
+    }
+    if !calls.is_empty() {
+        return (calls, false);
+    }
+    match crate::ai_tools::recover_single_tool_call(text, tools) {
+        Some(call) => {
+            text.clear();
+            (vec![call], true)
+        }
+        None => (Vec::new(), false),
+    }
+}
+
+async fn chat_tools_ollama(
+    client: &reqwest::Client,
+    endpoint: &str,
+    model: &str,
+    secret: Option<&RedactedSecret>,
+    request: crate::ai_tools::ToolChatRequest<'_>,
+) -> Result<crate::ai_tools::ToolChatResponse, String> {
+    use crate::ai_tools::{
+        HarnessMessage, ToolCall, ToolChatResponse, normalized_tool, parse_arguments,
+    };
+    validate_endpoint(endpoint, false, false, true)?;
+    let mut url =
+        reqwest::Url::parse(endpoint).map_err(|_| "Invalid Ollama endpoint".to_owned())?;
+    url.set_path("/api/chat");
+    let mut messages = vec![json!({"role":"system","content":request.system})];
+    for message in request.messages {
+        match message {
+            HarnessMessage::User { content } => messages.push(json!({"role":"user","content":content})),
+            HarnessMessage::Assistant { text, tool_calls, .. } => messages.push(json!({"role":"assistant","content":text,"tool_calls":tool_calls.iter().map(|call| json!({"function":{"name":call.name,"arguments":call.arguments}})).collect::<Vec<_>>()})),
+            HarnessMessage::ToolResult { name, content, .. } => messages.push(json!({"role":"tool","content":content,"tool_name":name})),
+        }
+    }
+    let tools = request.tools.iter().map(|tool| json!({"type":"function","function":{"name":tool.name,"description":tool.description,"parameters":normalized_tool(tool)}})).collect::<Vec<_>>();
+    let body = json!({"model":model,"messages":messages,"tools":tools,"stream":false,"options":{"num_predict":8192}});
+    let started = std::time::Instant::now();
+    let mut builder = client.post(url).json(&body);
+    if let Some(secret) = secret.filter(|secret| !secret.as_str().is_empty()) {
+        builder = builder.bearer_auth(secret.as_str());
+    }
+    let response = builder
+        .send()
+        .await
+        .map_err(|e| describe_transport_error(&e, secret))?;
+    if !response.status().is_success() {
+        return Err(describe_http_error(response, secret).await);
+    }
+    let value: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|e| describe_transport_error(&e, secret))?;
+    let message = value.get("message").unwrap_or(&serde_json::Value::Null);
+    let mut text = message
+        .get("content")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let mut calls = Vec::new();
+    let mut malformed_reason = None;
+    for item in message
+        .get("tool_calls")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let function = item.get("function").unwrap_or(item);
+        let Some(name) = function
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .filter(|name| !name.is_empty())
+        else {
+            malformed_reason = Some("Ollama returned a tool call without a name".to_owned());
+            break;
+        };
+        let arguments = match parse_arguments(
+            function
+                .get("arguments")
+                .unwrap_or(&serde_json::Value::Null),
+        ) {
+            Ok(arguments) => arguments,
+            Err(reason) => {
+                malformed_reason =
+                    Some(format!("Ollama returned invalid tool arguments: {reason}"));
+                break;
+            }
+        };
+        let id = item
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        calls.push(ToolCall {
+            id: if id.is_empty() {
+                format!("call-{}", calls.len() + 1)
+            } else {
+                id
+            },
+            name: name.to_owned(),
+            arguments,
+            provider_echo: None,
+        });
+    }
+    let incomplete_reason = malformed_reason.or_else(|| {
+        if value.get("done").and_then(serde_json::Value::as_bool) != Some(true) {
+            Some("Ollama response did not complete (done was not true)".to_owned())
+        } else if value.get("done_reason").and_then(serde_json::Value::as_str) == Some("length") {
+            Some("Ollama stopped at the output length limit".to_owned())
+        } else {
+            None
+        }
+    });
+    let (calls, recovered_from_text) = finish_local_tool_calls(
+        &mut text,
+        calls,
+        incomplete_reason.as_deref(),
+        request.tools,
+    );
+    Ok(ToolChatResponse {
+        text,
+        tool_calls: calls,
+        provider_echo: None,
+        telemetry: Some(AiGenerationTelemetry {
+            input_tokens: value
+                .get("prompt_eval_count")
+                .and_then(serde_json::Value::as_u64),
+            output_tokens: value.get("eval_count").and_then(serde_json::Value::as_u64),
+            reasoning_tokens: None,
+            duration_ms: Some(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64),
+            reasoning_mode: None,
+            max_output_tokens: Some(8_192),
+            cap_applied: true,
+        }),
+        recovered_from_text,
+        incomplete_reason,
+    })
+}
 /// Calls LM Studio's OpenAI-compatible Responses API. Unlike its Chat
 /// Completions endpoint, Responses honors Qwen's typed `reasoning.effort`
 /// control while still accepting inline function tools.
@@ -1257,5 +2029,82 @@ impl AiRequestRegistry {
         for (_, (_, token)) in reqs.drain() {
             token.cancel();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retries_only_the_exact_lm_studio_malformed_xml_error() {
+        let wrapped = serde_json::json!({
+            "error": {"message": "Engine protocol predict stream returned an error: {\"message\":\"model returned malformed tool XML\",\"type\":\"server_error\",\"code\":\"invalid_model_output\"}"}
+        });
+        assert!(is_malformed_tool_xml_error(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            &serde_json::to_vec(&wrapped).unwrap()
+        ));
+
+        for body in [
+            serde_json::json!({"error":{"message":"another error mentioning malformed tool XML"}}),
+            serde_json::json!({"error":{"message":"Engine protocol predict stream returned an error: {\"message\":\"model returned malformed tool XML\",\"type\":\"server_error\",\"code\":\"other_code\"}"}}),
+        ] {
+            assert!(!is_malformed_tool_xml_error(
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                &serde_json::to_vec(&body).unwrap()
+            ));
+        }
+        assert!(!is_malformed_tool_xml_error(
+            reqwest::StatusCode::BAD_GATEWAY,
+            &serde_json::to_vec(&wrapped).unwrap()
+        ));
+    }
+
+    #[test]
+    fn gemini_endpoint_cannot_be_redirected_outside_the_test_hook() {
+        assert_eq!(
+            gemini_base_url("https://attacker.example", false).unwrap(),
+            GEMINI_API_BASE
+        );
+        assert_eq!(
+            gemini_base_url("http://127.0.0.1:9", false).unwrap(),
+            GEMINI_API_BASE
+        );
+        assert_eq!(gemini_base_url("", true).unwrap(), GEMINI_API_BASE);
+        assert_eq!(
+            gemini_base_url("http://127.0.0.1:9/", true).unwrap(),
+            "http://127.0.0.1:9"
+        );
+        assert!(gemini_base_url("https://attacker.example", true).is_err());
+    }
+
+    #[test]
+    fn gemini_schema_rewrites_const_keywords_but_not_field_names() {
+        let schema = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "kind": {"const": "add_track", "type": "string"},
+                "const": {"type": "boolean"},
+                "enum": {"type": "string"},
+                "$schema": {"type": "string"}
+            },
+            "$defs": {"Tag": {"oneOf": [{"const": "audio"}, {"const": "midi"}]}}
+        });
+        let rewritten = gemini_parameters_schema(schema);
+        assert_eq!(
+            rewritten,
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "kind": {"enum": ["add_track"], "type": "string"},
+                    "const": {"type": "boolean"},
+                    "enum": {"type": "string"},
+                    "$schema": {"type": "string"}
+                },
+                "$defs": {"Tag": {"anyOf": [{"enum": ["audio"]}, {"enum": ["midi"]}]}}
+            })
+        );
     }
 }

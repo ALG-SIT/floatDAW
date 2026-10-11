@@ -3,8 +3,8 @@
 use crate::{
     ActionId, ActionSource, Actor, Batch, Command, CommandCapability, CommandError, CommandImpl,
     CommandKind, HistoryEntry, HistoryEntryId, PermissionClass, PluginStateIdentity, Project,
-    SnapshotRef, StructuredDiff, Timestamp, UndoStrategy, apply_command, command_capability,
-    ensure_available, validate_batch_structure,
+    SnapshotRef, StructuredDiff, Timestamp, UndoGroup, UndoStrategy, apply_command,
+    command_capability, ensure_available, validate_batch_structure,
 };
 use std::sync::Arc;
 
@@ -162,6 +162,7 @@ pub struct ApplyContext {
     pub lineage_summary: Option<crate::LineageSummary>,
     source: ActionSource,
     action_id: Option<ActionId>,
+    undo_group: Option<UndoGroup>,
 }
 
 impl ApplyContext {
@@ -177,6 +178,7 @@ impl ApplyContext {
             lineage_summary: None,
             source,
             action_id: None,
+            undo_group: None,
         }
     }
 
@@ -192,6 +194,7 @@ impl ApplyContext {
             lineage_summary: None,
             source,
             action_id: None,
+            undo_group: None,
         }
     }
 
@@ -217,6 +220,17 @@ impl ApplyContext {
     pub fn with_action_id(mut self, action_id: impl Into<ActionId>) -> Self {
         self.action_id = Some(action_id.into());
         self
+    }
+
+    /// Places the committed entry in an agent-run Undo group.
+    pub fn with_undo_group(mut self, group: Option<UndoGroup>) -> Self {
+        self.undo_group = group;
+        self
+    }
+
+    /// Returns the Undo group the committed entry joins, if any.
+    pub const fn undo_group(&self) -> Option<&UndoGroup> {
+        self.undo_group.as_ref()
     }
 
     /// Returns the transaction actor.
@@ -693,6 +707,7 @@ impl CommandBus {
             undo_label,
             base_revision,
             revision,
+            None,
         );
 
         for (instance, identity, old_hash, new_hash, clear_parameter_overrides) in changes {
@@ -793,80 +808,133 @@ impl CommandBus {
         }
     }
 
+    /// History indexes that the next undo would revert, oldest first.
+    pub fn undo_span(&self) -> Option<std::ops::Range<usize>> {
+        if self.history_cursor == 0 {
+            return None;
+        }
+        let last = self.history_cursor - 1;
+        let Some(group) = self.history[last].undo_group() else {
+            return Some(last..self.history_cursor);
+        };
+        let start = self.history[..last]
+            .iter()
+            .rposition(|entry| entry.undo_group().is_none_or(|other| other.id != group.id))
+            .map_or(0, |index| index + 1);
+        Some(start..self.history_cursor)
+    }
+
+    /// History indexes that the next redo would reapply, oldest first.
+    pub fn redo_span(&self) -> Option<std::ops::Range<usize>> {
+        if self.history_cursor >= self.history.len() {
+            return None;
+        }
+        let first = self.history_cursor;
+        let Some(group) = self.history[first].undo_group() else {
+            return Some(first..first + 1);
+        };
+        let end = self.history[first + 1..]
+            .iter()
+            .position(|entry| entry.undo_group().is_none_or(|other| other.id != group.id))
+            .map_or(self.history.len(), |offset| first + 1 + offset);
+        Some(first..end)
+    }
+
     /// v3 §3.4: switches to the previous exact snapshot through CommandBus policy.
+    ///
+    /// Entries of one Undo group revert together as a single revision step.
     pub fn undo(
         &mut self,
         policy: &CommandPolicy,
         confirmed: bool,
     ) -> Result<HistoryMoveResult, CommandError> {
-        if self.history_cursor == 0 {
+        let span = self.undo_span().ok_or(CommandError::NothingToUndo)?;
+        let entries = self.history[span.clone()].to_vec();
+        let mut diffs = Vec::with_capacity(entries.len());
+        for entry in entries.iter().rev() {
+            let reverse_diff = entry.structured_diff().reversed();
+            let forward_kinds = entry
+                .forward_commands()
+                .iter()
+                .map(Command::kind)
+                .collect::<Vec<_>>();
+            let history_kinds =
+                inverse_history_kinds(entry.forward_commands(), entry.structured_diff());
+            check_permission_for_kinds(
+                &history_kinds,
+                &history_kinds,
+                &forward_kinds,
+                &reverse_diff,
+                policy,
+                ApplyMode::Execute,
+                confirmed,
+            )?;
+            diffs.push(reverse_diff);
+        }
+        if entries
+            .iter()
+            .any(|entry| !matches!(entry.undo_strategy(), UndoStrategy::Snapshot { .. }))
+        {
             return Err(CommandError::NothingToUndo);
         }
-        let entry = self.history[self.history_cursor - 1].clone();
-        let reverse_diff = entry.structured_diff().reversed();
-        let forward_kinds = entry
-            .forward_commands()
-            .iter()
-            .map(Command::kind)
-            .collect::<Vec<_>>();
-        let history_kinds =
-            inverse_history_kinds(entry.forward_commands(), entry.structured_diff());
-        check_permission_for_kinds(
-            &history_kinds,
-            &history_kinds,
-            &forward_kinds,
-            &reverse_diff,
-            policy,
-            ApplyMode::Execute,
-            confirmed,
-        )?;
-        let UndoStrategy::Snapshot { before, .. } = entry.undo_strategy() else {
+        let UndoStrategy::Snapshot { before, .. } = entries[0].undo_strategy() else {
             return Err(CommandError::NothingToUndo);
         };
         let revision = self.revision.next()?;
         self.project = before.project().clone();
         self.revision = revision;
-        self.history_cursor -= 1;
+        self.history_cursor = span.start;
         Ok(HistoryMoveResult {
             revision,
-            structured_diff: reverse_diff,
+            structured_diff: StructuredDiff::concat(diffs),
         })
     }
 
     /// v3 §3.4: switches to the next exact snapshot through CommandBus policy.
+    ///
+    /// Entries of one Undo group reapply together as a single revision step.
     pub fn redo(
         &mut self,
         policy: &CommandPolicy,
         confirmed: bool,
     ) -> Result<HistoryMoveResult, CommandError> {
-        if self.history_cursor >= self.history.len() {
+        let span = self.redo_span().ok_or(CommandError::NothingToRedo)?;
+        let entries = self.history[span.clone()].to_vec();
+        let mut diffs = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            let forward_kinds = entry
+                .forward_commands()
+                .iter()
+                .map(Command::kind)
+                .collect::<Vec<_>>();
+            check_permission_for_kinds(
+                &forward_kinds,
+                &forward_kinds,
+                &[],
+                entry.structured_diff(),
+                policy,
+                ApplyMode::Execute,
+                confirmed,
+            )?;
+            diffs.push(entry.structured_diff().clone());
+        }
+        if entries
+            .iter()
+            .any(|entry| !matches!(entry.undo_strategy(), UndoStrategy::Snapshot { .. }))
+        {
             return Err(CommandError::NothingToRedo);
         }
-        let entry = self.history[self.history_cursor].clone();
-        let forward_kinds = entry
-            .forward_commands()
-            .iter()
-            .map(Command::kind)
-            .collect::<Vec<_>>();
-        check_permission_for_kinds(
-            &forward_kinds,
-            &forward_kinds,
-            &[],
-            entry.structured_diff(),
-            policy,
-            ApplyMode::Execute,
-            confirmed,
-        )?;
-        let UndoStrategy::Snapshot { after, .. } = entry.undo_strategy() else {
+        let UndoStrategy::Snapshot { after, .. } = entries[entries.len() - 1].undo_strategy()
+        else {
             return Err(CommandError::NothingToRedo);
         };
         let revision = self.revision.next()?;
         self.project = after.project().clone();
         self.revision = revision;
-        self.history_cursor += 1;
+        self.history_cursor = span.end;
         Ok(HistoryMoveResult {
             revision,
-            structured_diff: entry.structured_diff().clone(),
+            structured_diff: StructuredDiff::concat(diffs),
         })
     }
 
@@ -923,6 +991,7 @@ impl CommandBus {
             undo_label.clone(),
             base_revision,
             revision,
+            context.undo_group,
         );
 
         let history = Arc::make_mut(&mut self.history);
@@ -2273,5 +2342,242 @@ mod plugin_capture_history_tests {
         let effect = &bus.project().tracks()[0].chain()[0];
         assert!(effect.params().is_empty());
         assert_eq!(effect.state_ref().unwrap().hash, "vendor-state");
+    }
+
+    fn group(id: u128) -> UndoGroup {
+        UndoGroup {
+            id: Uuid::from_u128(id),
+            label: format!("AI: group {id}"),
+        }
+    }
+
+    fn grouped(timestamp: i64, group: Option<UndoGroup>) -> ApplyContext {
+        ApplyContext::execute(
+            Actor::User,
+            Timestamp::new(timestamp),
+            CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 64),
+        )
+        .with_undo_group(group)
+    }
+
+    fn volume_batch(label: &str, track: TrackId, count: usize, base: f64) -> Batch {
+        Batch::new(
+            label,
+            (0..count)
+                .map(|index| {
+                    Command::SetTrackParam(crate::SetTrackParam {
+                        track,
+                        value: TrackParam::Volume(Db::new(base - index as f64 * 0.01).unwrap()),
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    fn mute_batch(track: TrackId, mute: bool) -> Batch {
+        Batch::new(
+            "Mute",
+            vec![Command::SetTrackParam(crate::SetTrackParam {
+                track,
+                value: TrackParam::Mute(mute),
+            })],
+        )
+    }
+
+    #[test]
+    fn grouped_batches_beyond_the_batch_limit_undo_and_redo_as_one_step() {
+        let (project, track, _) = fixture();
+        let mut bus = CommandBus::new(project);
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 64);
+        let g = group(1);
+        bus.apply_batch(
+            volume_batch("First", track, 40, -1.0),
+            grouped(1, Some(g.clone())),
+        )
+        .unwrap();
+        bus.apply_batch(volume_batch("Second", track, 40, -3.0), grouped(2, Some(g)))
+            .unwrap();
+        let committed_volume = bus.project().tracks()[0].volume();
+        let committed_revision = bus.revision();
+        assert_eq!(bus.undo_span(), Some(0..2));
+        assert_eq!(bus.redo_span(), None);
+
+        let undo = bus.undo(&policy, false).unwrap();
+        assert_eq!(bus.project().tracks()[0].volume(), Db::UNITY);
+        assert_eq!(bus.history_cursor(), 0);
+        assert_eq!(undo.revision, committed_revision.next().unwrap());
+        assert_eq!(undo.structured_diff.changes().len(), 80);
+        assert_eq!(bus.undo_span(), None);
+        assert_eq!(bus.redo_span(), Some(0..2));
+        assert!(matches!(
+            bus.undo(&policy, false),
+            Err(CommandError::NothingToUndo)
+        ));
+
+        let redo = bus.redo(&policy, false).unwrap();
+        assert_eq!(bus.project().tracks()[0].volume(), committed_volume);
+        assert_eq!(bus.history_cursor(), 2);
+        assert_eq!(redo.revision, undo.revision.next().unwrap());
+        assert_eq!(redo.structured_diff.changes().len(), 80);
+        assert!(matches!(
+            bus.redo(&policy, false),
+            Err(CommandError::NothingToRedo)
+        ));
+    }
+
+    #[test]
+    fn ungrouped_edit_between_grouped_entries_splits_the_undo_spans() {
+        let (project, track, _) = fixture();
+        let mut bus = CommandBus::new(project);
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8);
+        let g = group(2);
+        bus.apply_batch(mute_batch(track, true), grouped(1, Some(g.clone())))
+            .unwrap();
+        bus.apply_batch(volume_batch("GUI", track, 1, -2.0), grouped(2, None))
+            .unwrap();
+        bus.apply_batch(volume_batch("Again", track, 1, -4.0), grouped(3, Some(g)))
+            .unwrap();
+        assert_eq!(bus.undo_span(), Some(2..3));
+        bus.undo(&policy, false).unwrap();
+        assert_eq!(bus.project().tracks()[0].volume(), Db::new(-2.0).unwrap());
+        assert_eq!(bus.undo_span(), Some(1..2));
+        assert_eq!(bus.redo_span(), Some(2..3));
+        bus.undo(&policy, false).unwrap();
+        assert_eq!(bus.project().tracks()[0].volume(), Db::UNITY);
+        assert!(bus.project().tracks()[0].mute());
+        assert_eq!(bus.undo_span(), Some(0..1));
+        bus.undo(&policy, false).unwrap();
+        assert!(!bus.project().tracks()[0].mute());
+    }
+
+    #[test]
+    fn adjacent_distinct_groups_undo_separately() {
+        let (project, track, _) = fixture();
+        let mut bus = CommandBus::new(project);
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8);
+        for (index, id) in [(0, 10_u128), (1, 10), (2, 11), (3, 11)] {
+            bus.apply_batch(
+                volume_batch("Step", track, 1, -1.0 - index as f64),
+                grouped(index, Some(group(id))),
+            )
+            .unwrap();
+        }
+        assert_eq!(bus.undo_span(), Some(2..4));
+        bus.undo(&policy, false).unwrap();
+        assert_eq!(bus.project().tracks()[0].volume(), Db::new(-2.0).unwrap());
+        assert_eq!(bus.undo_span(), Some(0..2));
+        bus.undo(&policy, false).unwrap();
+        assert_eq!(bus.project().tracks()[0].volume(), Db::UNITY);
+        assert_eq!(bus.redo_span(), Some(0..2));
+        bus.redo(&policy, false).unwrap();
+        assert_eq!(bus.redo_span(), Some(2..4));
+    }
+
+    #[test]
+    fn preset_boundary_inside_a_group_keeps_captured_state_through_undo_and_redo() {
+        let (project, track, instance) = fixture();
+        let mut bus = CommandBus::new(project);
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8);
+        let load = |preset: &str| {
+            Batch::new(
+                "Load preset",
+                vec![Command::LoadPluginPreset(crate::LoadPluginPreset {
+                    instance,
+                    preset_ref: preset.into(),
+                    clear_parameter_overrides: false,
+                })],
+            )
+        };
+        let g = group(3);
+        bus.apply_batch(load("preset-a"), grouped(1, None)).unwrap();
+        bus.apply_batch(
+            volume_batch("Fader", track, 1, -2.0),
+            grouped(2, Some(g.clone())),
+        )
+        .unwrap();
+        bus.apply_batch(load("preset-p"), grouped(3, Some(g.clone())))
+            .unwrap();
+        bus.apply_batch(mute_batch(track, true), grouped(4, Some(g)))
+            .unwrap();
+        bus.apply_plugin_state_maintenance(load("capture-q"), user_context(5))
+            .unwrap();
+        let hash = |bus: &CommandBus| {
+            bus.project().tracks()[0].chain()[0]
+                .state_ref()
+                .unwrap()
+                .hash
+                .clone()
+        };
+        assert_eq!(hash(&bus), "capture-q");
+
+        assert_eq!(bus.undo_span(), Some(1..4));
+        bus.undo(&policy, false).unwrap();
+        assert_eq!(bus.project().tracks()[0].volume(), Db::UNITY);
+        assert_eq!(hash(&bus), "preset-a");
+        bus.redo(&policy, false).unwrap();
+        assert!(bus.project().tracks()[0].mute());
+        assert_eq!(hash(&bus), "capture-q");
+    }
+
+    #[test]
+    fn denied_entry_inside_a_group_leaves_project_revision_and_cursor_unchanged() {
+        let (project, track, _) = fixture();
+        let mut bus = CommandBus::new(project);
+        let safe = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8);
+        let g = group(4);
+        bus.apply_batch(
+            Batch::new(
+                "Add track",
+                vec![Command::AddTrack(crate::AddTrack {
+                    id: TrackId::from_uuid(Uuid::from_u128(0x9_7f0)),
+                    kind: TrackKind::Audio,
+                    name: "Added".to_owned(),
+                })],
+            ),
+            grouped(1, Some(g.clone())),
+        )
+        .unwrap();
+        bus.apply_batch(mute_batch(track, true), grouped(2, Some(g)))
+            .unwrap();
+        let project_before = bus.project().clone();
+        let revision = bus.revision();
+        let cursor = bus.history_cursor();
+        assert!(bus.undo(&safe, false).is_err());
+        assert_eq!(bus.project(), &project_before);
+        assert_eq!(bus.revision(), revision);
+        assert_eq!(bus.history_cursor(), cursor);
+
+        let confirm =
+            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 8);
+        bus.undo(&confirm, true).unwrap();
+        assert_eq!(bus.project().tracks().len(), 1);
+        // Redo of the Add track entry is safe, so only the cursor and project move.
+        let after_undo = bus.project().clone();
+        let redo_revision = bus.revision();
+        bus.redo(&safe, false).unwrap();
+        assert_ne!(bus.project(), &after_undo);
+        assert_eq!(bus.revision(), redo_revision.next().unwrap());
+    }
+
+    #[test]
+    fn commit_after_undoing_a_group_drops_its_redo_span() {
+        let (project, track, _) = fixture();
+        let mut bus = CommandBus::new(project);
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8);
+        let g = group(5);
+        bus.apply_batch(mute_batch(track, true), grouped(1, Some(g.clone())))
+            .unwrap();
+        bus.apply_batch(volume_batch("Fader", track, 1, -2.0), grouped(2, Some(g)))
+            .unwrap();
+        bus.undo(&policy, false).unwrap();
+        assert_eq!(bus.redo_span(), Some(0..2));
+        bus.apply_batch(volume_batch("New", track, 1, -6.0), grouped(3, None))
+            .unwrap();
+        assert_eq!(bus.redo_span(), None);
+        assert_eq!(bus.history().len(), 1);
+        assert!(matches!(
+            bus.redo(&policy, false),
+            Err(CommandError::NothingToRedo)
+        ));
     }
 }
