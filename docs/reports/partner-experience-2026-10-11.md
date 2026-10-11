@@ -96,3 +96,8 @@ Geminiは同じスクリプトのproviderとmodelを変え、P04とP06を実行�
 右ドックの表示とポインター・キーボードのサイズ変更は同じ幅制約を使う。幅1400px、Libraryの保存幅400px、右ドック600pxで拡大を試しても、ドックと保存幅は600pxを保つ。Libraryの保存幅を右ドックの制約へ重ねて差し引かない。
 
 `npm run build`、`npm test`が成功した。Vitestは72ファイル687件、Nodeは11件、Chromiumは74件成功した。複数のノート追加と、キーボード・ポインターで拡大した時の幅・保存値を回帰テストに含める。
+## 後続の編集と演出の解除
+
+AIの変更後にUndo、Redo、利用者の編集でrevisionが進んだ場合、古い演出と予約した効果音を直ちに停止する。TimelineとPiano Rollは現在のrevisionに対応する演出だけを描画する。AIの到着演出中にUndoを実行し、250ms以内に演出が消えることを画面テストで確認した。
+
+この変更を含む`npm run build`、Vitest 687件、sidecar 11件、Chromium全74件が成功した。Chromium全体の実行時間は49.2秒である。

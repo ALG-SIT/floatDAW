@@ -172,12 +172,11 @@ test("animates only new AI MIDI edits, then settles and captures the rendered en
   await expect(region).toHaveCSS("animation-name", "partner-region-arrival");
   await expect(newNote).toHaveCSS("animation-name", "partner-note-arrival");
   await page.screenshot({ path: testInfo.outputPath("partner-magic-arrival.png"), animations: "allow" });
-  await expect(region).not.toHaveClass(/partner-magic-arrival/, { timeout: 2_500 });
-  await expect(page.locator(".grid-note.partner-magic-note")).toHaveCount(0);
-
+  // A later revision supersedes the active animation immediately, even when Undo removes it.
   await emitCommit("undo");
+  await expect(region).not.toHaveClass(/partner-magic-arrival/, { timeout: 250 });
+  await expect(page.locator(".grid-note.partner-magic-note")).toHaveCount(0);
   await expect(newNote).toHaveCount(0);
-  await expect(region).not.toHaveClass(/partner-magic-arrival/);
   const followup = page.locator(".grid-note").filter({ hasText: "G4" });
   await emitCommit("ai");
   await expect(followup).toHaveClass(/partner-magic-note/);

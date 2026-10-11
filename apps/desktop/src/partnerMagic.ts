@@ -247,17 +247,29 @@ export function usePartnerMagic(project: DesktopState | null | undefined, transp
   transportBusyRef.current = transportBusy;
 
   useEffect(() => {
-    if (!project) return;
+    if (!project) {
+      if (signal) {
+        setSignal(null);
+        cancelMagicSound(timers.current, activeOscillators.current, audioContext.current, (timer) => window.clearTimeout(timer));
+      }
+      return;
+    }
     if (!baseline.current || baseline.current.projectPath !== project.project_path) {
       baseline.current = advanceMagicBaseline(project, baseline.current);
       setSignal(null);
+      cancelMagicSound(timers.current, activeOscillators.current, audioContext.current, (timer) => window.clearTimeout(timer));
       return;
     }
     const previous = baseline.current;
     const next = partnerMagicSignal(project, previous);
     baseline.current = advanceMagicBaseline(project, previous);
     if (next) setSignal(next);
-  }, [project]);
+    else if (signal && signal.revision !== project.revision) {
+      // A newer projected revision supersedes the one-shot arrival, regardless of its author.
+      setSignal(null);
+      cancelMagicSound(timers.current, activeOscillators.current, audioContext.current, (timer) => window.clearTimeout(timer));
+    }
+  }, [project, signal]);
 
   useEffect(() => {
     const unlock = () => {
@@ -369,6 +381,11 @@ export function useMagicArrival(
     return () => window.clearTimeout(timeout);
   }, [arrival?.runId]);
 
-  if (!arrival || Date.now() - (signal?.emittedAtMs ?? 0) > MAGIC_LIFETIME_MS) return new Map();
+  useEffect(() => {
+    if (arrival && (!signal || signal.runId !== arrival.runId || signal.revision !== currentRevision)) setArrival(null);
+  }, [arrival, signal, currentRevision]);
+
+  if (!arrival || !signal || arrival.runId !== signal.runId || signal.revision !== currentRevision
+    || Date.now() - signal.emittedAtMs > MAGIC_LIFETIME_MS) return new Map();
   return arrival.delays;
 }
