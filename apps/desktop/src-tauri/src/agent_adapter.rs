@@ -220,6 +220,8 @@ struct ImportTrackArgs {
     track_id: TrackId,
     start_sample: i64,
     job_id: String,
+    /// Project revision the requesting agent planned this import against.
+    expected_revision: Option<u64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -228,6 +230,8 @@ struct ImportNewTrackArgs {
     path: PathBuf,
     start_sample: i64,
     job_id: String,
+    /// Project revision the requesting agent planned this import against.
+    expected_revision: Option<u64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -657,6 +661,11 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
             }
             "import_media_to_track" => {
                 let args: ImportTrackArgs = decode(params)?;
+                let snapshot_revision = self.facade.project_snapshot().map_err(desktop_error)?.1;
+                let expected_revision = args
+                    .expected_revision
+                    .map(float_core::ProjectRevision::new)
+                    .unwrap_or(snapshot_revision);
                 self.register_import(&args.job_id)?;
                 let sink = ImportWaitSink {
                     forward: self.sink(),
@@ -671,7 +680,10 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                         args.track_id,
                         args.start_sample,
                         args.job_id.clone(),
-                        context.clone(),
+                        crate::facade::ImportCommitFence {
+                            context: context.clone(),
+                            expected_revision: Some(expected_revision),
+                        },
                     )
                     .map_err(|error| {
                         if let Ok(mut jobs) = self.jobs.lock() {
@@ -683,6 +695,11 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
             }
             "import_media_new_track" => {
                 let args: ImportNewTrackArgs = decode(params)?;
+                let snapshot_revision = self.facade.project_snapshot().map_err(desktop_error)?.1;
+                let expected_revision = args
+                    .expected_revision
+                    .map(float_core::ProjectRevision::new)
+                    .unwrap_or(snapshot_revision);
                 self.register_import(&args.job_id)?;
                 let sink = ImportWaitSink {
                     forward: self.sink(),
@@ -696,7 +713,10 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                         &args.path,
                         args.start_sample,
                         args.job_id.clone(),
-                        context.clone(),
+                        crate::facade::ImportCommitFence {
+                            context: context.clone(),
+                            expected_revision: Some(expected_revision),
+                        },
                     )
                     .map_err(|error| {
                         if let Ok(mut jobs) = self.jobs.lock() {

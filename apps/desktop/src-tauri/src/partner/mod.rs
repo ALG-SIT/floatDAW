@@ -169,6 +169,8 @@ struct Run<'a> {
     /// Require a successful rendered mix measurement before any project edit.
     audio_analysis_required: bool,
     audio_analysis_satisfied: bool,
+    /// Source revision of the completed analysis, advanced only by this run's commits.
+    audio_analysis_revision: Option<u64>,
     audio_analysis_repair_sent: bool,
     /// A model-declared no-change result backed by project-state inspection.
     explicit_noop: bool,
@@ -339,6 +341,7 @@ pub(crate) async fn run(
         project_edit_allowed,
         audio_analysis_required: route.audio_analysis,
         audio_analysis_satisfied: false,
+        audio_analysis_revision: None,
         audio_analysis_repair_sent: false,
         explicit_noop: false,
         explicit_noop_reason: None,
@@ -1048,6 +1051,27 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 continue;
             }
             if response.tool_calls.is_empty() {
+                if self.remember_preference && self.memory_candidate.is_none() {
+                    if self.preference_repair_sent {
+                        self.note((
+                            "設定候補を保存できなかったため、完了として扱いませんでした。",
+                            "I could not record a preference candidate, so I did not mark the request complete.",
+                        ));
+                        return Terminal::NeedsInput;
+                    }
+                    self.preference_repair_sent = true;
+                    if !response.text.trim().is_empty() || response.provider_echo.is_some() {
+                        self.messages.push(HarnessMessage::Assistant {
+                            text: response.text.clone(),
+                            tool_calls: Vec::new(),
+                            provider_echo: response.provider_echo.clone(),
+                        });
+                    }
+                    self.messages.push(HarnessMessage::User {
+                        content: "[Harness] A preference-capture request is not complete until remember_preference creates a candidate from the user's exact words. Call remember_preference, or ask_user if you cannot identify an exact excerpt. Do not edit the project.".into(),
+                    });
+                    continue;
+                }
                 // If an edit was requested but the model only describes a
                 // completed edit, give it one explicit chance to call an edit
                 // tool. Keep the prose in the conversation for diagnosis, but
@@ -1316,6 +1340,13 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     continue;
                 }
                 if self.audio_analysis_required
+                    && self.audio_analysis_satisfied
+                    && self.audio_analysis_revision != self.facade.revision().ok()
+                {
+                    self.audio_analysis_satisfied = false;
+                    self.audio_analysis_revision = None;
+                }
+                if self.audio_analysis_required
                     && !self.audio_analysis_satisfied
                     && project_changing_tool(&call.name)
                 {
@@ -1452,6 +1483,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             && self.edits.is_empty()
             && self.draft.commands.is_empty()
             && self.approvals.is_empty()
+            && self.settle.pending_imports.is_empty()
     }
 
     fn finish_declares_valid_noop(&self, call: &ToolCall) -> bool {
@@ -1468,7 +1500,9 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             && self.draft.commands.is_empty()
             && self.approvals.is_empty()
             && self.failed_edit_attempts == 0
-            && (!self.audio_analysis_required || self.audio_analysis_satisfied)
+            && (!self.audio_analysis_required
+                || (self.audio_analysis_satisfied
+                    && self.audio_analysis_revision == self.facade.revision().ok()))
     }
 
     fn note(&mut self, (japanese, english): (&str, &str)) {
@@ -1529,6 +1563,8 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         let inspected_revision_before = project_state_inspection_tool(&call.name)
             .then(|| self.facade.revision().ok())
             .flatten();
+        let revision_before_dispatch = self.facade.revision().ok();
+        let analysis_revision_before = self.audio_analysis_revision;
         let previous_edits = self.edits.len();
         let outcome = self.execute(call).await;
         if matches!(&outcome, Outcome::Result(_))
@@ -1539,6 +1575,33 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             self.project_state_inspected = true;
         }
         if self.edits.len() != previous_edits {
+            if self.audio_analysis_required && self.audio_analysis_satisfied {
+                let outcome_value = outcome_value(&outcome);
+                let committed_from = outcome_value
+                    .and_then(|value| {
+                        value
+                            .get("base_revision")
+                            .or_else(|| value.get("before_revision"))
+                    })
+                    .and_then(Value::as_u64)
+                    .or(revision_before_dispatch);
+                let committed_revision = outcome_value
+                    .and_then(|value| {
+                        value
+                            .get("revision")
+                            .or_else(|| value.get("after_revision"))
+                    })
+                    .and_then(Value::as_u64);
+                if committed_from == analysis_revision_before
+                    && committed_revision.is_some()
+                    && self.facade.revision().ok() == committed_revision
+                {
+                    self.audio_analysis_revision = committed_revision;
+                } else {
+                    self.audio_analysis_satisfied = false;
+                    self.audio_analysis_revision = None;
+                }
+            }
             self.collect_changed_tracks().await;
         }
         let (text, is_error, protect) = match &outcome {
@@ -1878,13 +1941,23 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         }
     }
 
-    /// Binds a stop request to the recording this run started; the model's own
-    /// ID is untrusted.
+    /// Binds recording ownership and asynchronous import revision to this run.
+    /// The model cannot replace either boundary with its own values.
     fn bind_owned_ids(&self, name: &str, mut args: Value) -> Value {
         if name == "stop_recording"
             && let Some(owned) = &self.settle.recording_session_id
         {
             args["recording_session_id"] = json!(owned);
+        }
+        if matches!(name, "import_media_to_track" | "import_media_new_track") {
+            let revision = if matches!(self.no_change_guard, NoChangeGuard::Conditional { .. }) {
+                self.no_change_guard_revision
+            } else if self.audio_analysis_required {
+                self.audio_analysis_revision
+            } else {
+                self.facade.revision().ok()
+            };
+            args["expected_revision"] = json!(revision);
         }
         args
     }
@@ -1946,6 +2019,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             return;
         }
         if status == Some("completed") {
+            self.credit_import_created_ids(result);
             self.trace.event(
                 "import_commit",
                 json!({
@@ -1974,6 +2048,60 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         } else {
             self.failed_effects
                 .push(format!("import {job_id} {}", status.unwrap_or("failed")));
+        }
+    }
+
+    /// Credits entity IDs only from this completed import's exact structured history entry.
+    fn credit_import_created_ids(&mut self, result: &Value) {
+        let Some(completion) = result.get("completion") else {
+            return;
+        };
+        let Some(entry_id) = completion.get("history_entry_id").and_then(Value::as_u64) else {
+            return;
+        };
+        let Some(before_revision) = completion.get("before_revision").and_then(Value::as_u64)
+        else {
+            return;
+        };
+        let Some(after_revision) = completion.get("after_revision").and_then(Value::as_u64) else {
+            return;
+        };
+        let Ok(state) = self.facade.query_state() else {
+            return;
+        };
+        let Some(entry) = state.history.iter().find(|entry| {
+            entry.history_entry_id.get() == entry_id
+                && entry.base_snapshot_id.parse::<u64>().ok() == Some(before_revision)
+                && entry.resulting_snapshot_id.parse::<u64>().ok() == Some(after_revision)
+        }) else {
+            return;
+        };
+        let mut created_tracks = HashSet::new();
+        let mut created_clips = HashSet::new();
+        for change in entry.diff.changes() {
+            if change.operation != float_core::DiffOperation::Add {
+                continue;
+            }
+            match change.target {
+                float_core::DiffTarget::Track(id) => {
+                    created_tracks.insert(id.as_uuid());
+                }
+                float_core::DiffTarget::Clip(id) => {
+                    created_clips.insert(id.as_uuid());
+                }
+                _ => {}
+            }
+        }
+        self.run_created_tracks.extend(created_tracks);
+        self.run_created_clips.extend(created_clips);
+        if self.no_change_guard_revision == Some(before_revision) {
+            self.no_change_guard_revision = Some(after_revision);
+        }
+        if self.audio_analysis_required
+            && self.audio_analysis_satisfied
+            && self.audio_analysis_revision == Some(before_revision)
+        {
+            self.audio_analysis_revision = Some(after_revision);
         }
     }
 
@@ -2079,6 +2207,23 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
     /// becomes a separate Draft that waits for the user's approval.
     async fn apply_edit(&mut self, batch: float_core::Batch, edit: PendingEdit) -> Outcome {
         let (created_tracks, created_clips) = created_ids(&batch);
+        if matches!(self.no_change_guard, NoChangeGuard::Conditional { .. })
+            && edit.base_revision != self.no_change_guard_revision
+        {
+            return Outcome::Error(
+                "The edit was prepared against a different revision from the checked condition. Nothing was applied; start a new request against the current project.".into(),
+            );
+        }
+        if self.audio_analysis_required
+            && (!self.audio_analysis_satisfied
+                || edit.base_revision != self.audio_analysis_revision)
+        {
+            self.audio_analysis_satisfied = false;
+            self.audio_analysis_revision = None;
+            return Outcome::Error(
+                "The edit base revision does not match the measured audio. Nothing was applied; measure the current project again before editing.".into(),
+            );
+        }
         if self.mode == Mode::Direct
             && let Some(base) = edit.base_revision
             && self.current_project().await.map(|(_, revision)| revision) != Some(base)
@@ -2490,8 +2635,11 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 Err(error) => return Outcome::Error(error),
             };
             let check = self.draft_part_check(&project, track, bars).await;
-            let completed = check.status != verify::CheckStatus::Unavailable;
-            self.audio_analysis_satisfied |= completed;
+            let revision = self.facade.revision().ok();
+            let completed = check.status != verify::CheckStatus::Unavailable
+                && revision == Some(self.start_revision);
+            self.audio_analysis_satisfied = completed;
+            self.audio_analysis_revision = completed.then_some(self.start_revision);
             return Outcome::Result(json!({
                 "measurement_completed": completed,
                 "track": track,
@@ -2562,10 +2710,13 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
     }
 
     fn record_measurement_completion(&mut self, result: &Value) -> Value {
-        let completed = verify::measurement_completed(result);
-        self.audio_analysis_satisfied |= completed;
+        let revision = measurement_source_revision(result);
+        let completed = verify::measurement_completed(result) && revision.is_some();
+        self.audio_analysis_satisfied = completed;
+        self.audio_analysis_revision = if completed { revision } else { None };
         let mut compact = compact_measurement(result);
         compact["measurement_completed"] = json!(completed);
+        compact["source_revision"] = json!(self.audio_analysis_revision);
         compact
     }
 
@@ -4138,6 +4289,12 @@ fn evaluate_guard_expr(
                         .sum::<usize>() as f64,
                 ),
                 F::TempoBpm => GuardScalar::Number(project.meta().tempo_map().segments()[0].bpm()),
+                F::ProjectHasContent => GuardScalar::Bool(project.tracks().iter().any(|track| {
+                    track.clips().iter().any(|clip| match &clip.content {
+                        float_core::ClipContent::Audio(_) => true,
+                        float_core::ClipContent::Midi(midi) => !midi.notes.is_empty(),
+                    })
+                })),
                 F::TrackExists { name } => match unique_track(project, name) {
                     Some(track) => GuardScalar::Bool(track.is_some()),
                     None => return Ok(None),
@@ -4169,6 +4326,14 @@ fn evaluate_guard_expr(
     }
 }
 
+fn measurement_source_revision(result: &Value) -> Option<u64> {
+    result.get("revision").and_then(Value::as_u64).or_else(|| {
+        result
+            .pointer("/base/source_revision")
+            .and_then(Value::as_u64)
+    })
+}
+
 enum GuardScalar {
     Bool(bool),
     Number(f64),
@@ -4178,7 +4343,11 @@ fn unique_track<'a>(
     project: &'a float_core::Project,
     name: &str,
 ) -> Option<Option<&'a float_core::Track>> {
-    let mut matches = project.tracks().iter().filter(|track| track.name() == name);
+    let name = name.trim();
+    let mut matches = project
+        .tracks()
+        .iter()
+        .filter(|track| track.name().trim().eq_ignore_ascii_case(name));
     let first = matches.next();
     if matches.next().is_some() {
         None
