@@ -1,0 +1,322 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { DesktopState, HistoryEntry } from "./types";
+
+/** A signal emitted only after an AI-authored project revision is projected. */
+export interface MagicCommitSignal {
+  runId: string;
+  revision: number;
+  clipIds: string[];
+  trackIds: string[];
+  midiClipIds: string[];
+  midiNoteIds: Record<string, string[]>;
+  emittedAtMs: number;
+}
+
+export const MAGIC_STAGGER_STEP_MS = 28;
+export const MAGIC_MAX_STAGGERED_ITEMS = 12;
+export const MAGIC_MAX_CHIME_NOTES = 8;
+const MAGIC_LIFETIME_MS = 900;
+const isUndoRedoAction = (actionId: string) => /(?:^|[._-])(undo|redo)(?:$|[._-])/i.test(actionId);
+
+export function selectMagicChimeNotes(signal: MagicCommitSignal, blocked: boolean): string[] {
+  return blocked ? [] : Object.values(signal.midiNoteIds).flat().slice(0, MAGIC_MAX_CHIME_NOTES);
+}
+
+/** Cancels every scheduled chime and active oscillator when sound becomes unsafe or disabled. */
+export function cancelMagicSound<T extends { stop: () => void; disconnect: () => void }>(
+  timers: number[],
+  oscillators: Set<T>,
+  context: { state: string; suspend: () => Promise<void> } | null,
+  clearTimer: (timer: number) => void,
+): void {
+  for (const timer of timers.splice(0)) clearTimer(timer);
+  for (const oscillator of oscillators) {
+    try { oscillator.stop(); } catch { /* The oscillator may already have ended. */ }
+    oscillator.disconnect();
+  }
+  oscillators.clear();
+  if (context?.state === "running") void context.suspend().catch(() => undefined);
+}
+
+/** Keeps entrances sparse, bounded, and deterministic for a given item order. */
+export function createMagicStagger(itemIds: readonly string[], reducedMotion = false): Map<string, number> {
+  if (reducedMotion) return new Map();
+  return new Map(itemIds.slice(0, MAGIC_MAX_STAGGERED_ITEMS).map((id, index) => [id, index * MAGIC_STAGGER_STEP_MS]));
+}
+
+export function isMagicCommitReady(
+  signal: MagicCommitSignal | null | undefined,
+  currentRevision: number,
+  lastRunId: string | null,
+): signal is MagicCommitSignal {
+  return Boolean(signal && signal.runId && signal.runId !== lastRunId && signal.revision > 0
+    && currentRevision === signal.revision && Date.now() - signal.emittedAtMs <= MAGIC_LIFETIME_MS);
+}
+
+function record(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+export function midiNoteMagicId(note: { start: number; len: number; key: number; velocity: number; channel?: number }, ordinal: number): string {
+  return `${note.start}-${note.len}-${note.key}-${note.velocity}-${note.channel ?? 0}:${ordinal}`;
+}
+
+function noteIdentity(note: unknown): string | null {
+  const value = record(note);
+  if (!value || typeof value.start !== "number" || typeof value.len !== "number" || typeof value.key !== "number" || typeof value.velocity !== "number") return null;
+  return `${value.start}-${value.len}-${value.key}-${value.velocity}-${typeof value.channel === "number" ? value.channel : 0}`;
+}
+
+function notesFromDiffValue(diffValue: unknown): unknown[] | null {
+  const value = record(diffValue);
+  if (!value) return null;
+  if (value.type === "notes") return Array.isArray(value.value) ? value.value : null;
+  if (value.type !== "clip") return null;
+  const clipState = record(value.value);
+  const clip = record(clipState?.clip);
+  const content = record(clip?.content);
+  const midi = content?.type === "midi" ? record(content.value) : null;
+  return Array.isArray(midi?.notes) ? midi.notes : null;
+}
+
+export function changedClipIds(entry: HistoryEntry, project: DesktopState): { clipIds: string[]; trackIds: string[]; midiClipIds: string[]; midiNoteIds: Record<string, string[]> } {
+  const changed = new Set(entry.diff.changes.flatMap((change) =>
+    change.target.type === "clip" && change.target.id ? [change.target.id] : [],
+  ));
+  const trackIds = [...new Set(entry.diff.changes.flatMap((change) =>
+    change.target.type === "track" && change.target.id ? [change.target.id] : [],
+  ))];
+  const midiNoteIds: Record<string, string[]> = {};
+  for (const change of entry.diff.changes) {
+    if (change.target.type !== "clip" || !change.target.id) continue;
+    const before = notesFromDiffValue(change.before);
+    const after = notesFromDiffValue(change.after);
+    if (!Array.isArray(after)) continue;
+    const priorCounts = new Map<string, number>();
+    if (Array.isArray(before)) for (const note of before) {
+      const id = noteIdentity(note);
+      if (id) priorCounts.set(id, (priorCounts.get(id) ?? 0) + 1);
+    }
+    const seen = new Map<string, number>();
+    const additions: string[] = [];
+    for (const note of after) {
+      const id = noteIdentity(note);
+      if (!id) continue;
+      const ordinal = seen.get(id) ?? 0;
+      seen.set(id, ordinal + 1);
+      const remaining = priorCounts.get(id) ?? 0;
+      if (remaining > 0) priorCounts.set(id, remaining - 1);
+      else additions.push(`${id}:${ordinal}`);
+    }
+    if (additions.length) midiNoteIds[change.target.id] = additions;
+  }
+  const midiClipIds = new Set(project.tracks.flatMap((track) => track.clips
+    .filter((clip) => clip.content.type === "midi" && changed.has(clip.clip_id))
+    .map((clip) => clip.clip_id)));
+  return { clipIds: [...changed], trackIds, midiClipIds: [...midiClipIds], midiNoteIds };
+}
+
+/** Derives a one-shot signal from a newly projected AI history entry. */
+export function partnerMagicSignal(
+  project: DesktopState,
+  baseline: { projectPath: string; revision: number; historyCursor: number; snapshotId: string | null } | null,
+): MagicCommitSignal | null {
+  if (!baseline || baseline.projectPath !== project.project_path || project.revision <= baseline.revision) return null;
+  const entries = [...project.history].sort((a, b) => a.history_entry_id - b.history_entry_id);
+  const nextEntries = entries.filter((entry) => entry.history_entry_id > baseline.historyCursor);
+  if (nextEntries.length === 0) return null;
+  if (baseline.snapshotId !== null && nextEntries[0].base_snapshot_id !== baseline.snapshotId) return null;
+  let expectedSnapshot: string | null = null;
+  for (const entry of nextEntries) {
+    if (expectedSnapshot && entry.base_snapshot_id !== expectedSnapshot) return null;
+    expectedSnapshot = entry.resulting_snapshot_id;
+  }
+  if (nextEntries.some((entry) => isUndoRedoAction(entry.action_id))) return null;
+  const relevantEntries = nextEntries.filter((entry) => entry.actor.type === "ai" && entry.source === "ai"
+    && entry.base_snapshot_id !== entry.resulting_snapshot_id);
+  if (relevantEntries.length === 0) return null;
+  const latestAi = relevantEntries.at(-1)!;
+  const { clipIds, trackIds, midiClipIds, midiNoteIds } = relevantEntries.reduce((all, entry) => {
+    const current = changedClipIds(entry, project);
+    all.clipIds.push(...current.clipIds);
+    all.trackIds.push(...current.trackIds);
+    all.midiClipIds.push(...current.midiClipIds);
+    for (const [clipId, noteIds] of Object.entries(current.midiNoteIds)) all.midiNoteIds[clipId] = [...(all.midiNoteIds[clipId] ?? []), ...noteIds];
+    return all;
+  }, { clipIds: [] as string[], trackIds: [] as string[], midiClipIds: [] as string[], midiNoteIds: {} as Record<string, string[]> });
+  const uniqueClipIds = [...new Set(clipIds)];
+  const uniqueTrackIds = [...new Set(trackIds)];
+  const uniqueMidiClipIds = [...new Set(midiClipIds)];
+  if (uniqueClipIds.length === 0 && uniqueTrackIds.length === 0) return null;
+  return {
+    runId: `${latestAi.undo_group?.id ?? "ai"}:${latestAi.history_entry_id}`,
+    revision: project.revision,
+    clipIds: uniqueClipIds,
+    trackIds: uniqueTrackIds,
+    midiClipIds: uniqueMidiClipIds,
+    midiNoteIds,
+    emittedAtMs: Date.now(),
+  };
+}
+
+/** Ignores initial load and emits only history entries created by AI commits. */
+export function usePartnerMagic(project: DesktopState | null | undefined, transportBusy = false): {
+  signal: MagicCommitSignal | null;
+  soundEnabled: boolean;
+  setSoundEnabled: (enabled: boolean) => void;
+} {
+  const baseline = useRef<{ projectPath: string; revision: number; historyCursor: number; snapshotId: string | null } | null>(null);
+  const [signal, setSignal] = useState<MagicCommitSignal | null>(null);
+  const [soundEnabled, setSoundEnabledState] = useState(() => {
+    if (typeof window === "undefined") return true;
+    try { return window.localStorage.getItem("floatdaw.partnerMagicSound") !== "false"; }
+    catch { return true; }
+  });
+  const setSoundEnabled = useCallback((enabled: boolean) => {
+    setSoundEnabledState(enabled);
+    try { window.localStorage.setItem("floatdaw.partnerMagicSound", String(enabled)); }
+    catch { /* The preference remains active for this session. */ }
+  }, []);
+  const audioContext = useRef<AudioContext | null>(null);
+  const activeOscillators = useRef(new Set<OscillatorNode>());
+  const timers = useRef<number[]>([]);
+  const lastSoundRunId = useRef<string | null>(null);
+  const transportBusyRef = useRef(transportBusy);
+  transportBusyRef.current = transportBusy;
+
+  useEffect(() => {
+    if (!project) return;
+    if (!baseline.current || baseline.current.projectPath !== project.project_path) {
+      baseline.current = {
+        projectPath: project.project_path,
+        revision: project.revision,
+        historyCursor: Math.max(0, ...project.history.map((entry) => entry.history_entry_id)),
+        snapshotId: [...project.history].sort((a, b) => a.history_entry_id - b.history_entry_id).at(-1)?.resulting_snapshot_id ?? null,
+      };
+      setSignal(null);
+      return;
+    }
+    const previous = baseline.current;
+    const next = partnerMagicSignal(project, previous);
+    baseline.current = {
+      projectPath: project.project_path,
+      revision: project.revision,
+      historyCursor: Math.max(previous.historyCursor, ...project.history.map((entry) => entry.history_entry_id)),
+      snapshotId: [...project.history].sort((a, b) => a.history_entry_id - b.history_entry_id).at(-1)?.resulting_snapshot_id ?? previous.snapshotId,
+    };
+    if (next) setSignal(next);
+  }, [project]);
+
+  useEffect(() => {
+    const unlock = () => {
+      if (!audioContext.current) {
+        const AudioContextConstructor = window.AudioContext;
+        if (!AudioContextConstructor) return;
+        audioContext.current = new AudioContextConstructor();
+      }
+      if (audioContext.current.state === "suspended") void audioContext.current.resume().catch(() => undefined);
+    };
+    document.addEventListener("pointerdown", unlock, { passive: true });
+    document.addEventListener("keydown", unlock);
+    return () => {
+      document.removeEventListener("pointerdown", unlock);
+      document.removeEventListener("keydown", unlock);
+      const context = audioContext.current;
+      cancelMagicSound(timers.current, activeOscillators.current, context, (timer) => window.clearTimeout(timer));
+      audioContext.current = null;
+      if (context && context.state !== "closed") void context.close().catch(() => undefined);
+    };
+  }, []);
+
+  useEffect(() => {
+    const stopSound = () => {
+      cancelMagicSound(timers.current, activeOscillators.current, audioContext.current, (timer) => window.clearTimeout(timer));
+    };
+    const onVisibilityChange = () => { if (document.hidden) stopSound(); };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, []);
+
+  useEffect(() => {
+    if (!signal || signal.runId === lastSoundRunId.current) return;
+    lastSoundRunId.current = signal.runId;
+    const context = audioContext.current;
+    const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+    const noteIds = selectMagicChimeNotes(signal, transportBusy || reducedMotion || document.hidden);
+    if (!soundEnabled || noteIds.length === 0 || !context || context.state !== "running") return;
+    const playNote = (noteId: string) => {
+      const motionReduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+      if (transportBusyRef.current || document.hidden || motionReduced || context.state !== "running") return;
+      const suffix = noteId.split(":")[0];
+      const key = Number(suffix.split("-")[2]);
+      if (!Number.isFinite(key)) return;
+      const oscillator = context.createOscillator();
+      const envelope = context.createGain();
+      const start = context.currentTime + 0.012;
+      const frequency = 440 * 2 ** ((key - 69) / 12);
+      oscillator.type = "sine";
+      oscillator.frequency.setValueAtTime(frequency * 1.55, start);
+      oscillator.frequency.exponentialRampToValueAtTime(frequency, start + 0.028);
+      envelope.gain.setValueAtTime(0.0001, start);
+      envelope.gain.exponentialRampToValueAtTime(0.024, start + 0.008);
+      envelope.gain.exponentialRampToValueAtTime(0.0001, start + 0.105);
+      oscillator.connect(envelope);
+      envelope.connect(context.destination);
+      activeOscillators.current.add(oscillator);
+      oscillator.addEventListener("ended", () => {
+        activeOscillators.current.delete(oscillator);
+        oscillator.disconnect();
+        envelope.disconnect();
+      }, { once: true });
+      oscillator.start(start);
+      oscillator.stop(start + 0.11);
+    };
+    noteIds.forEach((noteId, index) => {
+      timers.current.push(window.setTimeout(() => playNote(noteId), index * 58));
+    });
+    return () => {
+      cancelMagicSound(timers.current, activeOscillators.current, null, (timer) => window.clearTimeout(timer));
+    };
+  }, [signal?.runId, transportBusy, soundEnabled]);
+
+  useEffect(() => {
+    if (!transportBusy) return;
+    const context = audioContext.current;
+    cancelMagicSound(timers.current, activeOscillators.current, context, (timer) => window.clearTimeout(timer));
+  }, [transportBusy]);
+
+  return { signal, soundEnabled, setSoundEnabled };
+}
+
+/** Plays a short arrival only for a fresh AI commit after its project revision is visible. */
+export function useMagicArrival(
+  signal: MagicCommitSignal | null | undefined,
+  currentRevision: number,
+  targetClipId: string | null,
+  itemIds: readonly string[],
+  itemKind: "clip" | "track" = "clip",
+): ReadonlyMap<string, number> {
+  const [arrival, setArrival] = useState<{ runId: string; delays: Map<string, number> } | null>(null);
+  const lastRunId = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!isMagicCommitReady(signal, currentRevision, lastRunId.current)) return;
+    const allowedItems = itemKind === "track"
+      ? signal.trackIds
+      : targetClipId === null ? signal.clipIds : signal.midiNoteIds[targetClipId] ?? [];
+    const eligibleItems = itemIds.filter((id) => allowedItems.includes(id));
+    if (eligibleItems.length === 0) return;
+    lastRunId.current = signal.runId;
+    const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+    setArrival({ runId: signal.runId, delays: createMagicStagger(eligibleItems, reducedMotion) });
+  }, [signal, currentRevision, targetClipId, itemIds]);
+
+  useEffect(() => {
+    if (!arrival) return;
+    const timeout = window.setTimeout(() => setArrival((current) => current?.runId === arrival.runId ? null : current), MAGIC_LIFETIME_MS);
+    return () => window.clearTimeout(timeout);
+  }, [arrival?.runId]);
+
+  if (!arrival || Date.now() - (signal?.emittedAtMs ?? 0) > MAGIC_LIFETIME_MS) return new Map();
+  return arrival.delays;
+}

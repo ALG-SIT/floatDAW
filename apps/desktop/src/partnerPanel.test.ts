@@ -10,6 +10,12 @@ const css = readFileSync(resolve(__dirname, "styles.css"), "utf8");
 const keys = [
   "partner.evidenceLabel", "partner.evidenceFact", "partner.evidenceInference", "partner.evidenceAdvice",
   "partner.repairTitle", "partner.repairRetry", "partner.generationStages", "partner.snapshot", "partner.clipWarning",
+  "partner.activityPlanning", "partner.activityWorking", "partner.activityReviewing",
+  "partner.activityInspectProject", "partner.activityReadNotes", "partner.activityFindSound",
+  "partner.activityMeasureMix", "partner.activityWriteMusic", "partner.activityAdjustMix",
+  "partner.activityChooseInstrument", "partner.activityAddEffect", "partner.activityAdjustEffect",
+  "partner.activityFindTools", "partner.activityReadGuide", "partner.activityReviewFindings",
+  "partner.activityPrepareEdit", "partner.activitySavePreference",
 ];
 
 describe("AI partner panel layout regressions", () => {
@@ -33,5 +39,27 @@ describe("AI partner panel layout regressions", () => {
 
   it("insets the partner panel so focus rings are not clipped", () => {
     expect(css).toMatch(/\.partner-panel \{[^}]*padding: 3px/s);
+  });
+
+  it("keeps the composer outside a single bounded conversation scroller", () => {
+    expect(css).toContain(".partner-panel .partner-content-scroll { overflow: hidden; }");
+    expect(css).toContain(".partner-panel .chat-messages-list { flex: 1 1 0; min-height: 0; height: auto; overflow-x: hidden; overflow-y: auto; }");
+  });
+
+  it("does not submit Enter used to confirm Japanese IME composition", () => {
+    expect(appSource).toContain("imeComposingRef.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229");
+    expect(appSource).toContain("Date.now() - imeCompositionEndedAtRef.current < 120");
+  });
+
+  it("keeps live announcements short and excludes elapsed timers and plan changes", () => {
+    expect(appSource).toContain('role="status" aria-live="polite" aria-atomic="true">{aiStageLabel(aiStage, t)}');
+    expect(appSource).toContain('className="partner-live-plan" role="group" aria-labelledby="partner-live-plan-heading"');
+    expect(appSource).toContain('<small aria-hidden="true">{t("partner.elapsed"');
+    expect(appSource).not.toContain('className="ai-magic-wait" role="status" aria-live="polite"');
+  });
+
+  it("keeps route internals and generation-stage artifacts out of chat messages", () => {
+    expect(appSource).not.toContain("partner.routeDetails");
+    expect(appSource).not.toContain("partner.generationStages");
   });
 });

@@ -1,10 +1,12 @@
 import { Icon } from "./components/Icon";
 import { useState, useEffect, useLayoutEffect, useId, useRef, useMemo, useCallback } from "react";
 import type { KeyboardEvent, MouseEvent } from "react";
+import type { CSSProperties } from "react";
 import type { Batch, ClipDetail, MidiNote, TempoChange, MeterSegment, Command, MidiEvent, MidiEventKind } from "./types";
 import { type SnapMode } from "./arrangementEditing";
 import { meterPosition, nearestBarTick, sampleToBeatTick } from "./renderer";
 import { useI18n } from "./i18n";
+import { midiNoteMagicId, useMagicArrival, type MagicCommitSignal } from "./partnerMagic";
 
 // Constants
 export const TICKS_PER_QUARTER = 960_000;
@@ -235,6 +237,8 @@ export function getKeyName(key: number): string {
 
 export interface PianoRollProps {
   clip: ClipDetail;
+  revision?: number;
+  magicCommit?: MagicCommitSignal | null;
   busy: boolean;
   onApplyBatch: (batch: Batch) => void;
   playheadSample: number;
@@ -249,6 +253,8 @@ export interface PianoRollProps {
 
 export function PianoRoll({
   clip,
+  revision = 0,
+  magicCommit,
   busy,
   onApplyBatch,
   playheadSample,
@@ -1351,6 +1357,17 @@ export function PianoRoll({
   };
 
   const activeNotes = draggedNotes ?? notes;
+  const magicNoteIds = useMemo(() => magicCommit?.midiNoteIds[clip.clip_id] ?? [], [magicCommit, clip.clip_id]);
+  const magicArrival = useMagicArrival(magicCommit, revision, clip.clip_id, magicNoteIds);
+  const magicNoteIdsByIndex = useMemo(() => {
+    const seen = new Map<string, number>();
+    return activeNotes.map((note) => {
+      const identity = `${note.start}-${note.len}-${note.key}-${note.velocity}-${note.channel ?? 0}`;
+      const ordinal = seen.get(identity) ?? 0;
+      seen.set(identity, ordinal + 1);
+      return midiNoteMagicId(note, ordinal);
+    });
+  }, [activeNotes]);
 
   return (
     <section className="piano-roll-container" onKeyDown={handleKeyDown}>
@@ -1682,17 +1699,20 @@ export function PianoRoll({
               const noteW = Math.max(4, tickToX(note.len, zoomX));
               const noteY = keyToY(note.key, zoomY);
               const isSelected = isNoteSelected(note, selectedNotes);
+              const magicId = magicNoteIdsByIndex[index];
+              const magicDelay = magicArrival.get(magicId);
               return (
                 <div
                   key={`${note.start}-${note.key}-${index}`}
-                  className={`grid-note ${isSelected ? "selected" : ""}`}
+                  className={`grid-note ${isSelected ? "selected" : ""}${magicDelay !== undefined ? " partner-magic-note" : ""}`}
                   style={{
                     left: `${noteX}px`,
                     width: `${noteW}px`,
                     top: `${noteY}px`,
                     height: `${zoomY - 1}px`,
                     position: "absolute",
-                  }}
+                    ...(magicDelay !== undefined ? { "--partner-magic-delay": `${magicDelay}ms` } : {}),
+                  } as CSSProperties}
                   title={`${t("piano.noteTitle", { key: note.key, velocity: note.velocity })} · ${t("piano.deleteNoteHint")}`}
                 >
                   <span className="note-text-label">{getKeyName(note.key)}</span>

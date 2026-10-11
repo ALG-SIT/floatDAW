@@ -1,0 +1,61 @@
+# Partnerの進捗、入力、配置、編集演出の検証
+
+## 変更と確認範囲
+
+Partnerを右側の専用列へ組み込み、編集画面に重ならない配置にした。会話だけをスクロールし、入力欄を下部に固定する。計画、判断要約、現在の操作、中断ボタンは、返答の送信中も表示する。ルーティングの詳細と生成ステージは会話から取り除く。
+
+日本語IMEの確定キーはcomposition状態、キーコード229、composition終了直後の時間で判定する。ChromiumではSafariと同じ順序でcompositionendとEnterを送るケースを再現した。ネイティブWKWebViewと実際の日本語IMEによる操作は確認範囲に含めない。
+
+AI編集の演出は、投影されたrevisionと連続する履歴の差分を使う。リージョンとミックス対象トラックの光の波、ノートの跳ね返りを表示し、既存ノート、手編集、初回読み込み、Undo、Redoには出さない。効果音は短く少数に限り、再生・録音、非表示、オフへの切り替えで停止する。DAWの音声出力とは独立している。
+
+## 実モデルでの確認
+
+ローカルモデルを優先し、LM Studioの`qwen3.6-35b-a3b-splash`で検証した。Geminiは`gemini-3.8-flash`を使った。モデルに渡したプロジェクトは同梱デモの複製で、元のプロジェクトは維持した。
+
+表1に`ai_partner_accept.py`の結果を示す。音量とMIDIのケースはDraftへまとめ、キャンセルのケースは変更を残さない。
+
+| モデル | ケース | 結果 |
+| --- | --- | --- |
+| Qwen | P04_gain_change | Trumpetを9 dBから7 dBへ変更し、他の設定を維持 |
+| Qwen | P06_four_bar_midi_track | FloatSynthのMIDIトラックを1本、16ノート、3.88小節で作成 |
+| Qwen | P10_cancel_retry | キャンセル後の再試行でテンポ76 BPMを返し、編集なし |
+| Gemini | P04_gain_change | Trumpetを9 dBから7 dBへ変更し、他の設定を維持 |
+| Gemini | P06_four_bar_midi_track | FloatSynthのMIDIトラックを1本、13ノート、3.75小節で作成 |
+
+両モデルで品質条件、プロジェクトの整合性、元ファイルの維持を満たした。GeminiのMIDI生成では、作成したパートの信号を全範囲で測定し、−13.3 LUFS、−4.0 dBTPを得た。実行中には計画と日本語の判断要約を含むイベントが届いた。
+
+Qwenへ「この曲のミックスを調整したい。音量バランスを整えてください」と依頼した直接編集では、revisionが37から52へ進み、14トラックのゲインまたはパンが変わった。クリップとノートは維持した。全曲のトゥルーピークは−1.2 dBTPで、変更をUndo1回で戻せる記録が残った。実行時間は287.26秒だった。この結果は操作と信号の確認であり、音楽的な好みの評価は含まない。
+
+この実行では、明示的に求めた計画をQwenが省いた。ハーネスへ計画を先に記録する条件を追加した。条件は編集前の計画を求めた依頼だけに適用し、説明の質問や単純な音量変更は従来どおり実行する。計画がない変更呼び出しは実行せずに結果を返す。再試行のテストでは、計画登録後に一度だけ編集した。
+
+改善後のQwenで同じ依頼を再実行した。計画のイベントが3回届き、11トラックのゲインまたはパンが変わった。revisionは37から52へ進み、実行時間は288.46秒だった。クリップ、ノート、音色、エフェクト、センドは維持した。実際に`undo`を1回実行し、全トラックが編集前と一致した。
+
+## 再現手順
+
+```bash
+python3 -B scripts/ai_partner_accept.py \
+  --project tmp/demo0102/song1.floatproj \
+  --provider lm_studio --model qwen3.6-35b-a3b-splash --no-jev \
+  --prompt-id P04_gain_change --prompt-id P06_four_bar_midi_track \
+  --prompt-id P10_cancel_retry --timeout 600 \
+  --max-output-tokens 2048 --max-iterations 24 \
+  --output tmp/partner-magic-ux/qwen-accept.jsonl
+```
+
+Geminiは同じスクリプトのproviderとmodelを変え、P04とP06を実行する。APIキーは環境変数で渡す。出力や引数へキーを含めない。
+
+直接ミックスは`floatctl launch --project P --no-audio --http-port 0`で起動した複製へ`chat_ai`を送り、`query_state`の前後と`events`を比較した。プロバイダはLM Studio、モデルは上表のQwen、タイムアウトは600秒とした。テスト後は`shutdown`で終了した。
+
+## 自動チェック
+
+- `npm ci`、`npm run build`、`npm test`が成功した。Vitestは72ファイル・676件、sidecarは11件が成功した。
+- `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`が成功した。ONNX fixtureには`training_venv`を使った。
+- `scripts/agent_accept.sh --work tmp/partner-magic-ux/agent --keep`が成功した。音声は48 kHz、48,384フレーム、peak 0.5、discontinuities 0だった。
+- ChromiumのUI全体69件と、Partnerの待機、長文、失敗と再試行、計画、IME、候補カード、サイドバーの専用チェックが成功した。1280×800と1920×1200で編集画面とサイドバーの境界を測り、重なりがないことを確認した。
+- 演出の描画チェックでは、AIが追加したノートとリージョンだけに演出が付くこと、終了後に消えること、動きを減らす設定で新しいAI編集にもアニメーションが付かないことを確認した。
+
+図1に、チャットの進捗と下部に固定した入力欄を示す。画面はChromiumの固定テストデータで描画した。
+
+![図1　Partnerの進捗と入力欄](../images/partner/docked-progress.png)
+
+設計と調査資料は[AI Partnerの制作体験とハーネス](../design/0111_partner_experience.md)にまとめた。

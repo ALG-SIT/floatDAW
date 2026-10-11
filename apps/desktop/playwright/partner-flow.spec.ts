@@ -6,12 +6,41 @@ test.use({ launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-s
 test("keeps the one-screen conversation and composer reachable through waiting, retry, and long replies", async ({ page }, testInfo) => {
   await installTauriFixture(page);
   await page.addInitScript(() => {
-    const original = window.__TAURI_INTERNALS__!.invoke;
+    const internals = window.__TAURI_INTERNALS__! as unknown as {
+      invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown>;
+      transformCallback: (callback: (message: unknown) => void) => number;
+    };
+    const original = internals.invoke.bind(internals);
+    const callbacks = new Map<number, (message: unknown) => void>();
+    const eventHandlers = new Map<string, (message: unknown) => void>();
+    const originalTransformCallback = internals.transformCallback.bind(internals);
+    internals.transformCallback = (callback) => {
+      const id = originalTransformCallback(callback);
+      callbacks.set(id, callback);
+      return id;
+    };
     let attempt = 0;
-    window.__TAURI_INTERNALS__!.invoke = async (command, args) => {
+    internals.invoke = async (command, args = {}) => {
       if (command === "get_app_settings") return { ...await original(command, args) as object, ai: { provider: "ollama", model: "fixture", cloud_consent: false, jev_enabled: false } };
+      if (command === "plugin:event|listen") {
+        const event = String(args.event);
+        const handler = Number(args.handler);
+        const callback = callbacks.get(handler);
+        if (callback) eventHandlers.set(event, callback);
+        return handler;
+      }
       if (command === "chat_ai") {
         attempt++;
+        const requestId = String(args.requestId);
+        eventHandlers.get("float://ai-progress")?.({ event: "float://ai-progress", id: 1, payload: {
+          request_id: requestId,
+          stage: "partner_plan_updated",
+          plan: [
+            { text: "Measure kick and bass overlap", status: "in_progress" },
+            { text: "Adjust the low end", status: "pending" },
+          ],
+          summary: "Check the frequency balance before changing levels.",
+        } });
         await new Promise<void>(resolve => window.addEventListener("finish-test-reply", () => resolve(), { once: true }));
         if (attempt === 1) throw new Error("timeout");
         return {
@@ -49,10 +78,23 @@ test("keeps the one-screen conversation and composer reachable through waiting, 
     expect(composerBox!.y).toBeGreaterThanOrEqual(paneBox!.y);
     expect(composerBox!.y + composerBox!.height).toBeLessThanOrEqual(paneBox!.y + paneBox!.height);
   };
+  await input.fill("IME composition");
+  await input.evaluate((textarea) => {
+    textarea.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    textarea.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "確定" }));
+    textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 13, bubbles: true }));
+  });
+  await expect(page.locator(".ai-magic-wait")).toHaveCount(0);
+  await expect(page.locator(".role-user")).toHaveCount(0);
+  await input.evaluate((textarea) => textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true })));
+  await expect(page.locator(".ai-magic-wait")).toHaveCount(0);
+  await page.waitForTimeout(130);
   await input.fill("Explain the mix");
   await input.press("Enter");
   await expect(page.locator(".ai-magic-wait")).toBeVisible();
   await expect(page.locator(".ai-magic-wave span")).toHaveCount(7);
+  await expect(page.locator(".partner-live-plan")).toContainText("Measure kick and bass overlap");
+  await expect(page.locator(".partner-decision-summary")).toContainText("Check the frequency balance");
   await expectComposerInsidePane();
   await page.screenshot({ path: testInfo.outputPath("partner-wait.png") });
 
@@ -64,10 +106,11 @@ test("keeps the one-screen conversation and composer reachable through waiting, 
   await expect(page.locator(".role-user")).toHaveCount(1);
   await page.evaluate(() => window.dispatchEvent(new Event("finish-test-reply")));
   await expect(page.locator(".role-model")).toContainText("Final recommendation.");
+  await expect(pane.locator(".ai-route-details, .ai-plan-artifacts")).toHaveCount(0);
   await input.fill("Follow up");
   await input.press("Enter");
   await expect(page.locator(".ai-magic-wait")).toBeVisible();
-  const scroll = pane.locator(".partner-content-scroll");
+  const scroll = pane.locator(".chat-messages-list");
   await scroll.evaluate(node => { node.scrollTop = 50; node.dispatchEvent(new Event("scroll")); });
   await page.locator(".context-tabs").getByRole("tab", { name: "History", exact: true }).click();
   await expect(page.locator(".ai-pane")).toBeVisible();
@@ -83,6 +126,48 @@ test("keeps the one-screen conversation and composer reachable through waiting, 
   await scroll.evaluate(node => { node.scrollTop = node.scrollHeight; });
   await expect(composer).toBeInViewport();
   await page.screenshot({ path: testInfo.outputPath("partner-long-reply.png") });
+});
+
+test("docks the context sidebar beside the editor at compact and wide desktop sizes", async ({ page }, testInfo) => {
+  await installTauriFixture(page);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/");
+  await page.getByRole("button", { name: /^Empty project/ }).click();
+
+  const toggle = page.getByRole("button", { name: "AI Partner", exact: true });
+  const pane = page.locator(".ai-pane");
+  const editor = page.locator(".editor-pane");
+  const assertNoOverlap = async (width: number, height: number, screenshot: string) => {
+    await page.setViewportSize({ width, height });
+    if (!(await pane.isVisible())) await toggle.click();
+    await pane.getByRole("tab", { name: "Partner", exact: true }).click();
+    const [paneBox, editorBox, timelineBox, composerBox] = await Promise.all([
+      pane.boundingBox(), editor.boundingBox(), editor.locator(".timeline-section").boundingBox(), pane.locator(".ai-chat-composer").boundingBox(),
+    ]);
+    expect(paneBox).not.toBeNull();
+    expect(editorBox).not.toBeNull();
+    expect(timelineBox).not.toBeNull();
+    expect(composerBox).not.toBeNull();
+    expect(editorBox!.x + editorBox!.width).toBeLessThanOrEqual(paneBox!.x);
+    expect(timelineBox!.x + timelineBox!.width).toBeLessThanOrEqual(paneBox!.x);
+    expect(composerBox!.y).toBeGreaterThanOrEqual(paneBox!.y);
+    expect(composerBox!.y + composerBox!.height).toBeLessThanOrEqual(paneBox!.y + paneBox!.height);
+
+    const resize = page.locator(".resizer-right");
+    const previousWidth = Number(await resize.getAttribute("aria-valuenow"));
+    await resize.focus();
+    await resize.press("ArrowLeft");
+    await expect(resize).toHaveAttribute("aria-valuenow", String(previousWidth + 10));
+    await expect.poll(async () => (await pane.boundingBox())!.width).toBeGreaterThan(paneBox!.width);
+    await resize.evaluate(element => element.blur());
+    await page.screenshot({ path: testInfo.outputPath(screenshot) });
+  };
+
+  await assertNoOverlap(1280, 800, "partner-sidebar-1280x800.png");
+  await toggle.click();
+  await expect(pane).toBeHidden();
+  await expect(editor).toHaveCSS("width", "1280px");
+  await assertNoOverlap(1920, 1200, "partner-sidebar-1920x1200.png");
 });
 
 test("lists external proposals compactly with no production forms and keeps the composer reachable without an AI provider", async ({ page }, testInfo) => {

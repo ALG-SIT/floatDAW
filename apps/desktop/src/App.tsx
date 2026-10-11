@@ -54,6 +54,7 @@ import {
 } from "./components/PluginCatalogBrowser";
 import { InstrumentCatalogPicker } from "./components/InstrumentCatalogPicker";
 import { SYNTH_PRESETS } from "./components/SynthDevice";
+import { usePartnerMagic } from "./partnerMagic";
 export { SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 import { formatMessage, resolveLanguage, useI18n } from "./i18n";
 import type { MessageKey } from "./locales/en";
@@ -72,6 +73,11 @@ export interface ChatMessage {
   proposalStatus?: "not_requested" | "ready" | "needs_repair";
   validationErrors?: { code: string; message: string }[];
   planArtifacts?: { stage: string; status: string; content: unknown }[];
+}
+
+interface AiProgressPlanStep {
+  text: string;
+  status: "pending" | "in_progress" | "done" | "blocked";
 }
 
 interface AiRouteSummary {
@@ -409,53 +415,61 @@ function planStepLabel(step: AiPlanStep, t: (key: MessageKey) => string): string
   return keys[step.action_id] ? t(keys[step.action_id]) : step.label;
 }
 
-function routeSourceLabel(source: AiRouteSummary["source"], t: (key: MessageKey) => string): string {
-  const keys: Record<AiRouteSummary["source"], MessageKey> = {
-    deterministic: "partner.routeSourceDeterministic",
-    jev: "partner.routeSourceJev",
-    fallback: "partner.routeSourceFallback",
-  };
-  return t(keys[source]);
-}
-
-function routeModeLabel(mode: AiRouteSummary["mode"], t: (key: MessageKey) => string): string {
-  const keys: Record<AiRouteSummary["mode"], MessageKey> = {
-    answer_only: "partner.routeModeAnswerOnly",
-    answer_with_project_context: "partner.routeModeProject",
-    propose_project_edit: "partner.routeModeEdit",
-    ask_clarifying_question: "partner.routeModeClarify",
-  };
-  return t(keys[mode]);
-}
-
-function routeReasonLabel(reason: string, t: (key: MessageKey) => string): string {
-  const keys: Record<string, MessageKey> = {
-    explicit_edit_request: "partner.routeReasonExplicitEdit",
-    skill_guided_partner_loop: "partner.routeReasonSkills",
-    explicit_project_reference: "partner.routeReasonProjectReference",
-    no_active_project: "partner.routeReasonNoProject",
-    jev_classified_ambiguous_request: "partner.routeReasonJevAmbiguous",
-    fallback_project_context: "partner.routeReasonFallbackProject",
-    fallback_no_project: "partner.routeReasonFallbackNoProject",
-    fallback_jev_low_confidence: "partner.routeReasonFallbackLowConfidence",
-    fallback_jev_unavailable: "partner.routeReasonFallbackUnavailable",
-  };
-  return t(keys[reason] ?? "partner.routeReasonFallbackProject");
-}
-
 function aiStageLabel(stage: string, t: (key: MessageKey, params?: Record<string, string | number>) => string): string {
-  const keys: Record<string, MessageKey> = {
-    routing: "partner.stageRouting",
-    context_preparation: "partner.stageContext",
-    generation: "partner.stageGeneration",
-    validation: "partner.stageValidation",
-    partner_skills: "partner.stageSkills",
-    partner_thinking: "partner.stageGeneration",
-    partner_verifying: "partner.stageVerifying",
-    partner_settling: "partner.stageSettling",
+  if (stage.startsWith("partner_tool:")) {
+    const tool = stage.slice("partner_tool:".length);
+    const toolLabels: Record<string, MessageKey> = {
+      project_summary: "partner.activityInspectProject",
+      inspect_track: "partner.activityInspectProject",
+      read_notes: "partner.activityReadNotes",
+      list_sounds: "partner.activityFindSound",
+      measure_mix: "partner.activityMeasureMix",
+      create_midi_part: "partner.activityWriteMusic",
+      write_notes: "partner.activityWriteMusic",
+      set_track_mix: "partner.activityAdjustMix",
+      set_instrument: "partner.activityChooseInstrument",
+      add_effect: "partner.activityAddEffect",
+      set_effect_params: "partner.activityAdjustEffect",
+      find_tools: "partner.activityFindTools",
+      read_skill: "partner.activityReadGuide",
+      read_observation: "partner.activityReviewFindings",
+      edit_commands: "partner.activityPrepareEdit",
+      remember_preference: "partner.activitySavePreference",
+      update_plan: "partner.activityPlanning",
+    };
+    return t(toolLabels[tool] ?? "partner.activityWorking");
+  }
+  if (["validation", "partner_verifying", "partner_settling"].includes(stage)) return t("partner.activityReviewing");
+  if (["routing", "context_preparation", "partner_skills"].includes(stage)) return t("partner.activityPlanning");
+  return t("partner.activityWorking");
+}
+
+function LivePartnerPlan({ plan, t }: {
+  plan: AiProgressPlanStep[];
+  t: (key: MessageKey, params?: Record<string, string | number>) => string;
+}) {
+  const complete = plan.filter((step) => step.status === "done").length;
+  const statusKeys: Record<AiProgressPlanStep["status"], MessageKey> = {
+    pending: "partner.planPending",
+    in_progress: "partner.planCurrent",
+    done: "partner.planDone",
+    blocked: "partner.planBlocked",
   };
-  if (stage.startsWith("partner_tool:")) return t("partner.stageTool", { method: stage.slice("partner_tool:".length) });
-  return t(keys[stage] ?? "partner.stageGeneration");
+  return <div className="partner-live-plan" role="group" aria-labelledby="partner-live-plan-heading">
+    <div className="partner-live-plan-heading" id="partner-live-plan-heading">{t("partner.planProgress", { complete, total: plan.length })}</div>
+    <ol>{plan.map((step, index) => <li key={`${index}-${step.text}`} className={`plan-${step.status}`}>
+      <span className="partner-plan-mark" aria-hidden="true">{step.status === "done" ? "✓" : step.status === "in_progress" ? "•" : "○"}</span>
+      <span>{step.text}</span>
+      <small>{t(statusKeys[step.status])}</small>
+    </li>)}</ol>
+  </div>;
+}
+
+function PartnerDecisionSummary({ summary, t }: {
+  summary: string;
+  t: (key: MessageKey) => string;
+}) {
+  return <p className="partner-decision-summary"><strong>{t("partner.decisionSummary")}</strong><span>{summary}</span></p>;
 }
 
 function canRetryPlugin(status: PluginHealthStatus): boolean {
@@ -1411,6 +1425,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const [loopEntries, setLoopEntries] = useState<LoopEntry[]>([]);
   const [aiPrompt, setAiPrompt] = useState("");
   const aiPromptRef = useRef<HTMLTextAreaElement>(null);
+  const imeComposingRef = useRef(false);
+  const imeCompositionEndedAtRef = useRef(0);
   const [aiAnnouncement, setAiAnnouncement] = useState("");
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const chatViewportRef = useRef<HTMLDivElement | null>(null);
@@ -1426,6 +1442,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   }, [chatMessages]);
   const [aiGenerating, setAiGenerating] = useState(false);
   const [aiStage, setAiStage] = useState<string>("routing");
+  const [aiProgressPlan, setAiProgressPlan] = useState<AiProgressPlanStep[]>([]);
+  const [aiProgressSummary, setAiProgressSummary] = useState("");
   const [aiScopeMode, setAiScopeMode] = useState<AiScopeMode>("project");
   const [refiningDraftIds, setRefiningDraftIds] = useState<Set<string>>(() => new Set());
   const [previewingDraftIds, setPreviewingDraftIds] = useState<Set<string>>(() => new Set());
@@ -1478,9 +1496,12 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void listen<{ request_id: string; stage: string }>("float://ai-progress", (event) => {
-      const { request_id: requestId, stage } = event.payload;
-      if (aiRequestGateRef.current.isCurrent(requestId)) setAiStage(stage);
+    void listen<{ request_id: string; stage: string; plan?: AiProgressPlanStep[]; summary?: string }>("float://ai-progress", (event) => {
+      const { request_id: requestId, stage, plan, summary } = event.payload;
+      if (!aiRequestGateRef.current.isCurrent(requestId)) return;
+      if (stage !== "partner_plan_updated") setAiStage(stage);
+      if (plan) setAiProgressPlan(plan);
+      if (summary) setAiProgressSummary(summary);
     }).then((stop) => {
       if (disposed) stop();
       else unlisten = stop;
@@ -1510,6 +1531,11 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   }, []);
 
   const transport = ui.transport ?? ui.project?.transport;
+  const {
+    signal: partnerMagic,
+    soundEnabled: partnerMagicSoundEnabled,
+    setSoundEnabled: setPartnerMagicSoundEnabled,
+  } = usePartnerMagic(ui.project, Boolean(transport?.playing || transport?.plugin_state_capture_active || ui.project?.recording.recording));
   const isCaptureActive = Boolean(transport?.plugin_state_capture_active);
   const tracks = ui.project?.tracks ?? [];
   const pluginHealthAttentionTargets = tracks.flatMap((track) => track.effects.flatMap((effect, index) => {
@@ -3709,6 +3735,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     chatScrollRef.current.follow = true;
     setAiGenerating(true);
     setAiStage("routing");
+    setAiProgressPlan([]);
+    setAiProgressSummary("");
     setAiError(null);
 
     const reqId = crypto.randomUUID();
@@ -3887,9 +3915,9 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     );
   }
 
-  const columns = "minmax(0, 1fr)";
+  const columns = contextOpen ? `minmax(0, 1fr) 8px ${contextWidth}px` : "minmax(0, 1fr)";
   const showLeftResizer = false;
-  const showRightResizer = false;
+  const showRightResizer = contextOpen;
   const sections = songMap(ui.project).sections;
   const visibleSectionId = sections.some(section => section.id === selectedSectionId) ? selectedSectionId : null;
   const selectSection = (section: SongSection | null) => {
@@ -4466,6 +4494,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               tempoChanges={ui.project.tempo_changes}
               meterSegments={ui.project.meter_segments}
               revision={ui.project.revision}
+              magicCommit={partnerMagic}
               expandedTrackIds={expandedTrackIds}
               parameterMetadata={parameterMetadata}
               onDroppedFiles={handleDroppedFiles}
@@ -4713,6 +4742,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               playheadSample={transport?.position_sample ?? 0}
               playing={transport?.playing ?? false}
               sampleRate={ui.project.sample_rate}
+              revision={ui.project.revision}
+              magicCommit={partnerMagic}
               tempoBpm={ui.project.tempo_bpm}
               tempoChanges={ui.project.tempo_changes || []}
               meterSegments={ui.project.meter_segments || []}
@@ -4770,22 +4801,29 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               <h2>{t("partner.title")}</h2>
               <span>{appSettings?.ai?.provider ? `${appSettings.ai.provider} (${appSettings.ai.model || t("ai.noModel")})` : t("partner.notConfigured")}</span>
             </div>
+            <button
+              type="button"
+              className={`secondary icon-button partner-magic-sound${partnerMagicSoundEnabled ? " active" : ""}`}
+              aria-label={t("partner.magicSound")}
+              aria-pressed={partnerMagicSoundEnabled}
+              title={t("partner.magicSound")}
+              onClick={() => setPartnerMagicSoundEnabled(!partnerMagicSoundEnabled)}
+            ><Icon name="audio" /></button>
             <button className="secondary icon-button partner-settings-button" aria-label={t("partner.settings")} title={t("partner.settings")} onClick={() => setShowSettings(true)}>
               <Icon name="settings" />
             </button>
           </div>
 
-          <div className="partner-content-scroll" ref={attachChatViewport} onScroll={(event) => {
-            const node = event.currentTarget;
-            chatScrollRef.current = { top: node.scrollTop, follow: node.scrollHeight - node.clientHeight - node.scrollTop < 24 };
-          }}>
+          <div className="partner-content-scroll">
             {!appSettings?.ai?.provider && <div className="ai-not-configured">
               <p>{t("partner.notConfigured")}</p>
               <button className="btn-confirm" onClick={() => setShowSettings(true)}>{t("partner.btnConfigure")}</button>
             </div>}
             <>
-              <div className="chat-messages-list" tabIndex={0}
-              >
+              <div className="chat-messages-list" hidden={!appSettings?.ai?.provider && chatMessages.length === 0 && !aiGenerating && !aiError && orphanPendingDrafts.length === 0 && inactiveDrafts.length === 0} ref={attachChatViewport} tabIndex={0} onScroll={(event) => {
+                const node = event.currentTarget;
+                chatScrollRef.current = { top: node.scrollTop, follow: node.scrollHeight - node.clientHeight - node.scrollTop < 24 };
+              }}>
               {chatMessages.length === 0 && !aiGenerating && !aiError ? (
                 appSettings?.ai?.provider ? (
                   <div className="chat-empty-note">
@@ -4808,18 +4846,28 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                         <span>{msg.role === "user" ? t("partner.roleYou") : t("partner.rolePartner")}</span>
                       </div>
                       {msg.streaming && !msg.content ? (
-                        <div className="ai-magic-wait" role="status" aria-live="polite">
+                        <div className="ai-magic-wait">
                           <div className="ai-magic-wave" aria-hidden="true">
                             <span /><span /><span /><span /><span /><span /><span />
                           </div>
                           <div className="ai-magic-copy">
-                            <strong>{aiStageLabel(aiStage, t)}</strong>
-                            <small>{t("partner.elapsed", { seconds: aiElapsedSeconds })}</small>
+                            <strong role="status" aria-live="polite" aria-atomic="true">{aiStageLabel(aiStage, t)}</strong>
+                            <small aria-hidden="true">{t("partner.elapsed", { seconds: aiElapsedSeconds })}</small>
                           </div>
+                          {aiProgressPlan.length > 0 && <LivePartnerPlan plan={aiProgressPlan} t={t} />}
+                          {aiProgressSummary && <PartnerDecisionSummary summary={aiProgressSummary} t={t} />}
                           <button className="secondary icon-button ai-wait-cancel" aria-label={t("partner.stop")} title={t("partner.stop")} onClick={cancelActiveAiRequest}><Icon name="stop" /></button>
                         </div>
                       ) : (
                         <>
+                          {msg.streaming && <div className="partner-progress">
+                            <span className="partner-progress-dot" aria-hidden="true" />
+                            <span role="status" aria-live="polite" aria-atomic="true">{aiStageLabel(aiStage, t)}</span>
+                            <small aria-hidden="true">{t("partner.elapsed", { seconds: aiElapsedSeconds })}</small>
+                            <button className="secondary icon-button ai-wait-cancel" aria-label={t("partner.stop")} title={t("partner.stop")} onClick={cancelActiveAiRequest}><Icon name="stop" /></button>
+                          </div>}
+                          {msg.streaming && aiProgressPlan.length > 0 && <LivePartnerPlan plan={aiProgressPlan} t={t} />}
+                          {msg.streaming && aiProgressSummary && <PartnerDecisionSummary summary={aiProgressSummary} t={t} />}
                           <div className={`chat-message-text${msg.streaming ? " is-streaming" : ""}`}><MarkdownMessage>{msg.content}</MarkdownMessage></div>
                         </>
                       )}
@@ -4831,17 +4879,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                       })()}
                       {msg.role === "model" && msg.productionSessionId && !msg.streaming && (
                         <PartnerWorkCandidates sessionId={msg.productionSessionId} revision={ui.project?.revision ?? 0} disabled={aiGenerating} refreshToken={productionRefreshToken} onStateChanged={refreshProductionSnapshot} />
-                      )}
-                      {showTechnicalDetails && msg.route && (
-                        <details className="ai-route-details">
-                          <summary>{t("partner.routeDetails")} · {routeSourceLabel(msg.route.source, t)} · {routeModeLabel(msg.route.mode, t)}</summary>
-                          <p>{routeReasonLabel(msg.route.reason, t)}</p>
-                          {msg.route.confidence !== null && <small>{t("partner.routeConfidence", { value: Math.round(msg.route.confidence * 100) })}</small>}
-                          <div className="ai-route-context">
-                            <strong>{t("partner.routeContext")}</strong>
-                            {[msg.route.project_summary && t("partner.routeContextProject"), msg.route.selection_detail && t("partner.routeContextSelection"), msg.route.timeline_structure && t("partner.routeContextTimeline"), msg.route.plugin_catalog && t("partner.routeContextPlugins"), msg.route.action_catalog && t("partner.routeContextActions"), msg.route.command_schema && t("partner.routeContextSchema")].filter(Boolean).join(" · ") || t("common.na")}
-                          </div>
-                        </details>
                       )}
                       {msg.proposalStatus === "needs_repair" && (
                         <div className="ai-repair-card" role="status">
@@ -4860,12 +4897,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                         const candidate = preferenceCandidate(msg.planArtifacts);
                         return candidate ? <PreferenceCandidateCard key={candidate.id} candidate={candidate} /> : null;
                       })()}
-                      {showTechnicalDetails && !!msg.planArtifacts?.length && (
-                        <details className="ai-plan-artifacts">
-                          <summary>{t("partner.generationStages", { count: msg.planArtifacts.length })}</summary>
-                          <ol>{msg.planArtifacts.map((artifact) => <li key={artifact.stage}><b>{artifact.stage}</b> · {artifact.status}</li>)}</ol>
-                        </details>
-                      )}
                     </div>
                   ))}
                 </>
@@ -4943,13 +4974,20 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                       ref={aiPromptRef}
                       value={aiPrompt}
                       rows={2}
+                      onCompositionStart={() => { imeComposingRef.current = true; }}
+                      onCompositionEnd={() => {
+                        imeComposingRef.current = false;
+                        imeCompositionEndedAtRef.current = Date.now();
+                      }}
                       onChange={(event) => {
                         setAiPrompt(event.target.value);
                         event.currentTarget.style.height = "auto";
                         event.currentTarget.style.height = `${Math.min(event.currentTarget.scrollHeight, 132)}px`;
                       }}
                       onKeyDown={(event) => {
-                        if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && !aiGenerating) {
+                        const composing = imeComposingRef.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229
+                          || Date.now() - imeCompositionEndedAtRef.current < 120;
+                        if (event.key === "Enter" && !event.shiftKey && !composing && !aiGenerating) {
                           event.preventDefault();
                           void submitAiPrompt();
                         }
