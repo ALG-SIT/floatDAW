@@ -109,26 +109,10 @@ fn redact_paths(value: &mut Value) {
             let chars = text.chars().collect::<Vec<_>>();
             let has_path = text.contains("~/")
                 || text
-                    .split(|c: char| "\"'=:([]{`,};\n\r".contains(c))
+                    .split(|c: char| c.is_whitespace() || "\"'=:([]{`,};".contains(c))
                     .any(|word| {
-                        let normalized = word
-                            .trim()
-                            .trim_end_matches(['.', '!', '?'])
-                            .replace('\\', "/");
-                        let Some((_, file)) = normalized.rsplit_once('/') else {
-                            return false;
-                        };
-                        (normalized.matches('/').count() >= 2
-                            && normalized
-                                .split_whitespace()
-                                .any(|part| part.ends_with('/')))
-                            || normalized.starts_with("./")
-                            || normalized.starts_with("../")
-                            || file.rsplit_once('.').is_some_and(|(stem, extension)| {
-                                !stem.is_empty()
-                                    && !extension.is_empty()
-                                    && extension.chars().all(char::is_alphanumeric)
-                            })
+                        let token = word.trim_end_matches(['.', '!', '?']).replace('\\', "/");
+                        token.contains('/') && !is_slash_notation(&token)
                     })
                 || chars.iter().enumerate().any(|(index, c)| {
                     (*c == '/'
@@ -156,6 +140,44 @@ fn redact_paths(value: &mut Value) {
         }
         _ => {}
     }
+}
+
+/// Common prose and musical notation use slash without naming a local asset.
+/// Path-valued fields are redacted regardless of these textual exceptions.
+fn is_slash_notation(token: &str) -> bool {
+    if matches!(
+        token.to_ascii_lowercase().as_str(),
+        "audio/midi"
+            | "and/or"
+            | "i/o"
+            | "input/output"
+            | "read/write"
+            | "on/off"
+            | "true/false"
+            | "yes/no"
+    ) {
+        return true;
+    }
+    let Some((left, right)) = token.split_once('/') else {
+        return false;
+    };
+    if !left.is_empty()
+        && !right.is_empty()
+        && left.chars().all(|c| c.is_ascii_digit())
+        && right.chars().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    let is_root = |text: &str| text.starts_with(['A', 'B', 'C', 'D', 'E', 'F', 'G']);
+    is_root(left)
+        && left
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "#()+-".contains(c))
+        && is_root(right)
+        && right
+            .chars()
+            .skip(1)
+            .all(|c| c == '#' || c == 'b' || c.is_ascii_digit())
 }
 
 fn bound_strings(value: &mut Value) {
@@ -207,8 +229,10 @@ mod tests {
         let payload = json!({"call_id":"call-1", "revision_before":3,
             "arguments":{"path":"/Users/private/Music/a song.wav", "notes":"C4 1/3"},
             "output_path":"mix.wav",
-            "relative":["exports/mix.wav", "samples/kick.wav", r"samples\kick.wav", "failed to open samples/kick.wav", "failed to open exports/my mix.wav", "exports/stems/", "failed to open exports/stems/ for rendering"],
+            "relative":["exports/mix.wav", "samples/kick.wav", r"samples\kick.wav", "failed to open samples/kick.wav", "failed to open exports/my mix.wav", "exports/stems/", "failed to open exports/stems/ for rendering", "failed to open samples/kick", "assets/drums", "123/456.wav"],
             "notation":"audio/MIDI and/or C/E C4 1/3",
+            "chords":"Cmaj7/E F#m/C# G/Bb",
+            "path":"audio/MIDI",
             "nested":[r"C:\Users\private\song.wav", r"\\server\private\song.wav"],
             "result":r#"{"output_path":"/private/folder/export.wav"}"#});
         writer.event("tool", payload.clone());
@@ -218,11 +242,16 @@ mod tests {
         assert!(!written.contains("kick.wav"));
         assert!(!written.contains("my mix.wav"));
         assert!(!written.contains("stems"));
+        assert!(!written.contains("samples/kick"));
+        assert!(!written.contains("assets/drums"));
+        assert!(!written.contains("123/456.wav"));
         let event: Value = serde_json::from_str(written.trim()).unwrap();
         assert_eq!(event["call_id"], "call-1");
         assert_eq!(event["revision_before"], 3);
         assert_eq!(event["data"]["arguments"]["notes"], "C4 1/3");
         assert_eq!(event["data"]["notation"], "audio/MIDI and/or C/E C4 1/3");
+        assert_eq!(event["data"]["chords"], "Cmaj7/E F#m/C# G/Bb");
+        assert_eq!(event["data"]["path"], "[redacted local path]");
         assert_eq!(
             payload["arguments"]["path"],
             "/Users/private/Music/a song.wav"
