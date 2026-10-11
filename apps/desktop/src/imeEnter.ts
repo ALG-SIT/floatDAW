@@ -5,7 +5,8 @@ export type ImeEnterState =
   | "confirm-held-before-end"
   | "confirm-released-before-end"
   | "awaiting-confirm"
-  | "confirm-held-after-end";
+  | "confirm-held-after-end"
+  | "composition-interrupted";
 
 export function imeCompositionStarted(): ImeEnterState {
   return "composing";
@@ -14,7 +15,20 @@ export function imeCompositionStarted(): ImeEnterState {
 export function imeCompositionEnded(state: ImeEnterState): ImeEnterState {
   if (state === "confirm-held-before-end") return "confirm-held-after-end";
   if (state === "confirm-released-before-end") return "idle";
+  if (state === "composition-interrupted") return "idle";
   return "awaiting-confirm";
+}
+
+/** Disarms the Safari fallback when a non-Enter action ended or dismissed composition. */
+export function imeCompositionInterrupted(state: ImeEnterState): ImeEnterState {
+  if (state === "composing") return "composition-interrupted";
+  if (state === "awaiting-confirm") return "idle";
+  return state;
+}
+
+/** Clears Safari's compositionend fallback after the current event-processing turn. */
+export function imeConfirmationTaskEnded(state: ImeEnterState): ImeEnterState {
+  return state === "awaiting-confirm" ? "idle" : state;
 }
 
 export function handleImeEnterKeyDown(

@@ -119,6 +119,18 @@ describe("Partner edit magic", () => {
     expect(partnerMagicSignal(project([userEdit], 4), baseline)).toBeNull();
   });
 
+  it("rejects a stale AI history tail when Undo advanced the projected revision", () => {
+    const earlierAi = entry({
+      history_entry_id: 2,
+      base_snapshot_id: "1",
+      resulting_snapshot_id: "2",
+    });
+    expect(partnerMagicSignal(project([earlierAi], 2), baseline)?.runId).toBe("run-1:2");
+    // The newest AI group was undone before projection, leaving this older tail
+    // while the live revision has advanced past its resulting snapshot.
+    expect(partnerMagicSignal(project([earlierAi], 4), baseline)).toBeNull();
+  });
+
   it("confirms coalesced note additions against the final projected MIDI state", () => {
     const original = { start: 0, len: 100, key: 60, velocity: 90 };
     const added = { start: 100, len: 100, key: 64, velocity: 96 };

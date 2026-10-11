@@ -152,6 +152,10 @@ export function partnerMagicSignal(
     expectedSnapshot = entry.resulting_snapshot_id;
     expectedHistoryId = entry.history_entry_id;
   }
+  // Project revisions and history snapshot IDs share the same monotonic value.
+  // A removed/undone tail can leave an old AI entry at history's end after the
+  // project revision has advanced; that stale entry must never animate again.
+  if (expectedSnapshot !== String(project.revision)) return null;
   // A coalesced projection can contain AI work followed by a user edit/undo.
   // Only the final uninterrupted AI run may produce an arrival signal.
   let trailingStart = nextEntries.length;

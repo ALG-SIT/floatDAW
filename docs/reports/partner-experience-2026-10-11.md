@@ -110,3 +110,12 @@ AI編集と利用者の編集が一度に投影された場合、末尾に続く
 IMEはcompositionとEnterの押下・離上を状態として追う。時間窓で複数のキーを抑止しない。確定キーを押し続けても送信せず、キーを離した後の次のEnterは待機なしで送信する。compositionendが先に届く順序とキーコード229の順序、キーのrepeatを回帰テストで確認した。
 
 `npm run build`、Vitest 73ファイル695件、sidecar 11件、Chromium全74件が成功した。Chromiumは4 workers、52.9秒で実行した。最初のIME fixtureは確定キーのkeyupを送っていなかったため、実際のキーサイクルに合わせてkeyupを追加した。期待値とタイムアウトは緩めていない。
+
+
+## Undo後の履歴と候補選択
+
+演出の判定は、履歴末尾のsnapshotと表示中のrevisionの一致まで確認する。複数のAI編集をまとめて投影する前にUndoし、古いAI履歴が残った場合も演出しない。
+
+Enter以外のキーや候補ウィンドウで変換を確定しても、次のEnterで送信できる。compositionend後の保護は同じイベント処理内だけ保持し、未使用ならmicrotaskで解除する。キーコード229は保護状態が解除された後も直接抑止する。WKWebViewがcompositionendとキーコード13のkeydownの間にmicrotaskを実行する場合の確認は、実際の日本語IMEによる操作が必要である。
+
+`npm run build`、Vitest 73ファイル699件、sidecar 11件、Chromium全74件が成功した。Chromiumは4 workers、52.1秒で実行した。候補の数字選択とpointer操作、Undo後に残るAI履歴の回帰を含む。

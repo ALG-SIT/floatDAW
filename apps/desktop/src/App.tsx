@@ -55,7 +55,7 @@ import {
 import { InstrumentCatalogPicker } from "./components/InstrumentCatalogPicker";
 import { SYNTH_PRESETS } from "./components/SynthDevice";
 import { isPartnerMagicAudioBusy, usePartnerMagic } from "./partnerMagic";
-import { handleImeEnterKeyDown, imeCompositionEnded, imeCompositionStarted, imeEnterKeyUp, type ImeEnterState } from "./imeEnter";
+import { handleImeEnterKeyDown, imeCompositionEnded, imeCompositionInterrupted, imeCompositionStarted, imeConfirmationTaskEnded, imeEnterKeyUp, type ImeEnterState } from "./imeEnter";
 export { SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 import { formatMessage, resolveLanguage, useI18n } from "./i18n";
 import type { MessageKey } from "./locales/en";
@@ -1461,7 +1461,19 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const aiPromptRef = useRef<HTMLTextAreaElement>(null);
   const imeComposingRef = useRef(false);
   const imeEnterStateRef = useRef<ImeEnterState>("idle");
+  const imePromptFocusedRef = useRef(false);
+  const imeConfirmationEpochRef = useRef(0);
   const [playingPreview, setPlayingPreview] = useState<string | null>(null);
+  useEffect(() => {
+    const onPointerDown = (event: PointerEvent) => {
+      const prompt = aiPromptRef.current;
+      if (prompt && event.target instanceof Node && !prompt.contains(event.target)) {
+        imeEnterStateRef.current = imeCompositionInterrupted(imeEnterStateRef.current);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => document.removeEventListener("pointerdown", onPointerDown, true);
+  }, []);
   const [aiAnnouncement, setAiAnnouncement] = useState("");
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const chatViewportRef = useRef<HTMLDivElement | null>(null);
@@ -5038,15 +5050,29 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                       ref={aiPromptRef}
                       value={aiPrompt}
                       rows={2}
+                      onFocus={() => { imePromptFocusedRef.current = true; }}
                       onCompositionStart={() => {
+                        imeConfirmationEpochRef.current += 1;
                         imeComposingRef.current = true;
                         imeEnterStateRef.current = imeCompositionStarted();
                       }}
                       onCompositionEnd={() => {
                         imeComposingRef.current = false;
-                        imeEnterStateRef.current = imeCompositionEnded(imeEnterStateRef.current);
+                        imeEnterStateRef.current = imePromptFocusedRef.current
+                          ? imeCompositionEnded(imeEnterStateRef.current)
+                          : "idle";
+                        if (imeEnterStateRef.current === "awaiting-confirm") {
+                          const epoch = ++imeConfirmationEpochRef.current;
+                          queueMicrotask(() => {
+                            if (epoch === imeConfirmationEpochRef.current) {
+                              imeEnterStateRef.current = imeConfirmationTaskEnded(imeEnterStateRef.current);
+                            }
+                          });
+                        }
                       }}
                       onBlur={() => {
+                        imeConfirmationEpochRef.current += 1;
+                        imePromptFocusedRef.current = false;
                         imeComposingRef.current = false;
                         imeEnterStateRef.current = "idle";
                       }}
@@ -5056,6 +5082,11 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                         event.currentTarget.style.height = `${Math.min(event.currentTarget.scrollHeight, 132)}px`;
                       }}
                       onKeyDown={(event) => {
+                        if (imeComposingRef.current && event.key !== "Enter"
+                          && (/^[0-9]$/.test(event.key) || event.key === " " || event.key === "ArrowDown"
+                            || event.key === "ArrowUp" || event.key === "Escape" || !event.nativeEvent.isComposing)) {
+                          imeEnterStateRef.current = imeCompositionInterrupted(imeEnterStateRef.current);
+                        }
                         const result = handleImeEnterKeyDown(
                           imeEnterStateRef.current,
                           event.key,

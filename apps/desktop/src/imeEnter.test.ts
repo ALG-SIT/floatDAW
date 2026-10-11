@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { handleImeEnterKeyDown, imeCompositionEnded, imeCompositionStarted, imeEnterKeyUp } from "./imeEnter";
+import { handleImeEnterKeyDown, imeCompositionEnded, imeCompositionInterrupted, imeCompositionStarted, imeConfirmationTaskEnded, imeEnterKeyUp } from "./imeEnter";
 
 describe("IME Enter submission guard", () => {
   it("suppresses only the confirming Enter and allows the next physical Enter", () => {
@@ -27,6 +27,24 @@ describe("IME Enter submission guard", () => {
     expect(confirm.suppress).toBe(true);
     state = imeEnterKeyUp(confirm.state, "Enter");
     expect(handleImeEnterKeyDown(state, "Enter", false, false, 13).suppress).toBe(false);
+  });
+
+  it("does not leave a guard armed when a number key selected an IME candidate", () => {
+    const ended = imeCompositionEnded(imeCompositionInterrupted(imeCompositionStarted()));
+    expect(ended).toBe("idle");
+    expect(handleImeEnterKeyDown(ended, "Enter", false, false, 13).suppress).toBe(false);
+  });
+
+  it("disarms a pending compositionend after candidate-window pointer selection", () => {
+    const ended = imeCompositionEnded(imeCompositionStarted());
+    const afterPointer = imeCompositionInterrupted(ended);
+    expect(handleImeEnterKeyDown(afterPointer, "Enter", false, false, 13).suppress).toBe(false);
+  });
+
+  it("expires an unmatched Safari compositionend fallback after the current event turn", () => {
+    const ended = imeCompositionEnded(imeCompositionStarted());
+    const expired = imeConfirmationTaskEnded(ended);
+    expect(handleImeEnterKeyDown(expired, "Enter", false, false, 13).suppress).toBe(false);
   });
 
   it("suppresses repeated keydowns from the confirming key until its keyup", () => {
