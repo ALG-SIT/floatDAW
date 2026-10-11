@@ -231,3 +231,14 @@ Qwenは条件を「変更を許す状態」として逆に出力したため、�
 最終のworkspace検査は1,337件成功、失敗0件、16件ignored、desktop libは315件成功、1件ignoredである。fmt、workspace Clippyのwarning 0、バイナリbuildも成功した。ヘッドレス受け入れは48 kHz、48,896 frames、peak 0.5、discontinuities 0で成功し、Pythonの判定器37件も成功した。
 
 実モデルの分類検査には「現在のラウドネスを測り、−14 LUFSの好みを記憶し、プロジェクトは変更しない」という依頼を追加した。Qwenは8件を59.51秒、Geminiは8件を39.20秒で成功した。測定と記憶候補を必要とする読み取り専用の分類を両方で確認した。
+
+
+## 録音、測定後のDraft、エフェクトの条件
+
+エフェクトの条件にはカタログと同じbackend付きIDを使う。同じエフェクトの複数インスタンスは存在すると評価し、backendを省略したIDが異なるbackendにまたがる場合だけ評価不能にする。
+
+測定後のDraft編集を開始時のrevisionに束縛した。測定、Draft編集、Draftの再測定、完了まで進み、プロジェクト本体のrevisionを変えない回帰テストが成功した。測定後の外部編集では、Draftを残さず停止する。
+
+Agent録音は、条件や測定で許可したrevisionを開始前に確認し、音声・MIDIの停止時のコミットでも検査する。モデルが指定したrevisionで基準を上書きできない。録音結果の履歴IDと前後のrevisionから、そのrunが作ったクリップを数える。明示的な停止と実行終了時の自動停止の両方を検証した。外部編集で拒否したテイクは保持し、本人の通常の停止操作で回復できる。
+
+最終のdesktop libは324件成功、1件ignored、workspaceは1,346件成功、失敗0件、16件ignoredである。fmt、workspace Clippyのwarning 0、バイナリbuild、Pythonの判定器37件も成功した。ヘッドレス受け入れは48 kHz、49,408 frames、peak 0.5、discontinuities 0で成功した。バイナリbuildはディスク不足で一度停止したため、このcheckoutの古いテスト実行ファイルと再生成可能なキャッシュを整理し、再実行した。

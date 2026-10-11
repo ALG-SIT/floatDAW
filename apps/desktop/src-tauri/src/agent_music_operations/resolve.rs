@@ -579,7 +579,7 @@ impl SoundCatalog {
 }
 
 /// `builtin:float.synth`, `clap:...`: the form `InsertEffect` takes.
-pub(super) fn qualified_id(plugin: &PluginId) -> String {
+pub(crate) fn qualified_id(plugin: &PluginId) -> String {
     let backend = match plugin.backend {
         PluginBackendKind::BuiltIn => "builtin",
         PluginBackendKind::Clap => "clap",
