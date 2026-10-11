@@ -1323,9 +1323,30 @@ fn a_simple_adjustment_does_not_require_a_plan() {
     assert!(explicitly_requests_plan(
         "Lower Bass by 2 dB, and show me the plan before making changes."
     ));
+    for prompt in [
+        "Before any edits, always show me a plan.",
+        "Before any edits, always show me our plan.",
+        "Before any edits, always show me the project plan.",
+        "Lower Bass by 2 dB, then tell me my plan before editing.",
+    ] {
+        assert!(
+            explicitly_requests_plan(prompt),
+            "plan cue missed: {prompt}"
+        );
+    }
     assert!(explicitly_requests_plan(
         "Lower Bass by 2 dB. Afterwards, tell me your plan before edits."
     ));
+    for prompt in [
+        "Lower Bass now, then make a plan afterward.",
+        "Lower Bass now, then make a plan later.",
+        "Lower Bass now, then make a plan post-edit.",
+    ] {
+        assert!(
+            !explicitly_requests_plan(prompt),
+            "retrospective plan should not gate edits: {prompt}"
+        );
+    }
     assert!(explicitly_requests_plan(
         "Lower Bass by 2 dB. Explain the steps before you make changes."
     ));
@@ -1336,6 +1357,8 @@ fn a_simple_adjustment_does_not_require_a_plan() {
         "What does 'show me the plan' mean?"
     ));
     assert!(!explicitly_requests_plan("What is a work plan?"));
+    assert!(!explicitly_requests_plan("Show me what a plan is."));
+    assert!(!explicitly_requests_plan("Explain how to make a plan."));
     assert!(!explicitly_requests_plan(
         "Don't make a plan; lower Bass by 2 dB."
     ));
@@ -1375,6 +1398,35 @@ fn a_simple_adjustment_does_not_require_a_plan() {
         "Lower Bass by 2 dB; don't give me your plan, just do it.",
         true
     ));
+    for prompt in [
+        "Lower Bass by 2 dB; don't show me my plan, just do it.",
+        "Lower Bass by 2 dB; do not tell me a plan, just do it.",
+        "Lower Bass by 2 dB; I don't need a plan for this one.",
+    ] {
+        assert!(
+            !requires_plan_for_request(prompt, true),
+            "plan opt-out should be recognized: {prompt}"
+        );
+    }
+    for prompt in [
+        "Lower Bass by 2 dB, but never proceed without a plan.",
+        "Lower Bass by 2 dB, but do not proceed without a plan.",
+        "Lower Bass by 2 dB, but don't make changes without a plan.",
+        "I can't make changes unless you show me a plan first.",
+    ] {
+        assert!(
+            english_plan_prerequisite(prompt),
+            "not recognized as prerequisite: {prompt}"
+        );
+        assert!(
+            requires_plan_for_request(prompt, true),
+            "plan prerequisite should gate edits: {prompt}"
+        );
+        assert!(
+            !explicitly_declines_plan(prompt),
+            "double negative was mistaken for an opt-out: {prompt}"
+        );
+    }
     assert!(!requires_plan_for_request(
         "Lower Bass by 2 dB, but do not show me the plan before making changes.",
         true
@@ -1436,6 +1488,59 @@ fn a_simple_adjustment_does_not_require_a_plan() {
         role: "user".into(),
         content: "Show me the plan before making this change.".into(),
     }]));
+    for content in [
+        "Always show me the plan for this edit.",
+        "Always show me a plan this time.",
+        "From now on, use headphones, but show me the plan for this edit.",
+    ] {
+        assert!(
+            !persistent_plan_requirement(&[AiChatRole {
+                role: "user".into(),
+                content: content.into(),
+            }]),
+            "one-time plan request persisted: {content}"
+        );
+    }
+    assert!(persistent_plan_requirement(&[
+        AiChatRole {
+            role: "user".into(),
+            content: "Before any edits, always show me a plan.".into(),
+        },
+        AiChatRole {
+            role: "user".into(),
+            content: "I don't need a plan for this one.".into(),
+        },
+    ]));
+    for content in [
+        "Always show me the plan for this edit.",
+        "Always show me a plan for this task.",
+        "From now on, use headphones, but show me the plan for this edit.",
+    ] {
+        assert!(!persistent_plan_requirement(&[AiChatRole {
+            role: "user".into(),
+            content: content.into(),
+        }]));
+    }
+    assert!(persistent_plan_requirement(&[
+        AiChatRole {
+            role: "user".into(),
+            content: "Before any edits, always show me the plan.".into(),
+        },
+        AiChatRole {
+            role: "user".into(),
+            content: "I don't need a plan for this one.".into(),
+        },
+    ]));
+    assert!(!persistent_plan_requirement(&[
+        AiChatRole {
+            role: "user".into(),
+            content: "Show me a plan for this edit.".into(),
+        },
+        AiChatRole {
+            role: "user".into(),
+            content: "Lower Bass by 2 dB.".into(),
+        },
+    ]));
     for (content, expected) in [
         ("Every time, show me the plan before edits.", true),
         ("Every time show me the plan before edits.", true),

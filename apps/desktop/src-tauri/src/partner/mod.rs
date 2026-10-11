@@ -3846,9 +3846,12 @@ fn explicitly_declines_plan(prompt: &str) -> bool {
     crate::jev_router::split_request_clauses(&normalized)
         .iter()
         .any(|clause| {
-            PLAN_DECLINE_CUES
-                .iter()
-                .any(|phrase| clause.contains(phrase))
+            !english_plan_prerequisite(clause)
+                && (PLAN_DECLINE_CUES
+                    .iter()
+                    .any(|phrase| clause.contains(phrase))
+                    || english_plan_action_is_negated(clause)
+                    || clause.contains("without a plan"))
         })
 }
 
@@ -3904,14 +3907,14 @@ fn persistent_plan_requirement(messages: &[AiChatRole]) -> bool {
                     continue;
                 }
                 if (sentence_scope || pending_scope) && explicitly_declines_plan(&clause) {
-                    let is_one_time_exception =
-                        ["for this edit", "this time", "今回", "この編集では"]
-                            .iter()
-                            .any(|marker| normalized.contains(marker));
+                    let is_one_time_exception = is_one_time_plan_scope(&normalized);
                     if !is_one_time_exception {
                         required = false;
                     }
-                } else if (sentence_scope || pending_scope) && explicitly_requests_plan(&clause) {
+                } else if (sentence_scope || pending_scope)
+                    && explicitly_requests_plan(&clause)
+                    && !is_one_time_plan_scope(&normalized)
+                {
                     required = true;
                 }
                 pending_scope = false;
@@ -3919,6 +3922,23 @@ fn persistent_plan_requirement(messages: &[AiChatRole]) -> bool {
         }
     }
     required
+}
+
+fn is_one_time_plan_scope(normalized_clause: &str) -> bool {
+    [
+        "for this edit",
+        "this edit only",
+        "for this one",
+        "for this task",
+        "for this operation",
+        "this time",
+        "今回",
+        "この編集では",
+        "この作業では",
+        "この操作では",
+    ]
+    .iter()
+    .any(|marker| normalized_clause.contains(marker))
 }
 
 fn plan_directive_clauses(prompt: &str) -> Vec<Vec<String>> {
@@ -3956,16 +3976,183 @@ fn latest_plan_directive(prompt: &str) -> Option<bool> {
     directive
 }
 
+fn english_plan_tokens(clause: &str) -> Vec<&str> {
+    clause
+        .split_whitespace()
+        .map(|token| {
+            token.trim_matches(|character: char| {
+                !character.is_ascii_alphanumeric() && character != '\''
+            })
+        })
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+fn english_plan_object_after<'a>(tokens: &[&'a str], verb_index: usize) -> Option<&'a str> {
+    const BRIDGES: &[&str] = &[
+        "me", "us", "you", "a", "an", "the", "my", "your", "our", "this", "that", "its", "their",
+        "some", "any", "short", "brief", "concise", "detailed", "clear", "complete", "simple",
+        "project", "work", "written",
+    ];
+    for token in tokens.iter().skip(verb_index + 1).take(8) {
+        if matches!(*token, "plan" | "plans" | "step" | "steps") {
+            return Some(token);
+        }
+        if !BRIDGES.contains(token) {
+            return None;
+        }
+    }
+    None
+}
+
+fn english_plan_action_is_negated(clause: &str) -> bool {
+    let tokens = english_plan_tokens(clause);
+    const ACTIONS: &[&str] = &[
+        "show", "tell", "give", "include", "make", "outline", "explain", "share", "offer",
+        "provide", "need", "plan",
+    ];
+    for (index, token) in tokens.iter().enumerate() {
+        let work_plan_verb = *token == "plan"
+            && tokens.get(index + 1..).is_some_and(|tail| {
+                tail.iter()
+                    .take(3)
+                    .any(|item| matches!(*item, "work" | "your"))
+            });
+        if !ACTIONS.contains(token)
+            || (english_plan_object_after(&tokens, index).is_none() && !work_plan_verb)
+        {
+            continue;
+        }
+        let preceding = &tokens[index.saturating_sub(5)..index];
+        if preceding.iter().any(|word| {
+            matches!(
+                *word,
+                "don't" | "never" | "not" | "without" | "no" | "cannot" | "can't"
+            )
+        }) || preceding.windows(2).any(|pair| pair == ["do", "not"])
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn english_plan_action_requested(clause: &str) -> bool {
+    let tokens = english_plan_tokens(clause);
+    const ACTIONS: &[&str] = &[
+        "show", "tell", "give", "include", "make", "outline", "explain", "share", "offer",
+        "provide", "need",
+    ];
+    let action_requests_plan = tokens.iter().enumerate().any(|(index, token)| {
+        ACTIONS.contains(token)
+            && english_plan_object_after(&tokens, index)
+                .is_some_and(|object| matches!(object, "plan" | "plans"))
+    });
+    let action_requests_pre_edit_steps = tokens.iter().enumerate().any(|(index, token)| {
+        ACTIONS.contains(token)
+            && english_plan_object_after(&tokens, index)
+                .is_some_and(|object| matches!(object, "step" | "steps"))
+            && [
+                "before making",
+                "before editing",
+                "before changes",
+                "before you edit",
+                "before you make changes",
+                "編集する前",
+                "編集前に",
+                "変更する前",
+                "変更前に",
+                "する前に",
+            ]
+            .iter()
+            .any(|phrase| clause.contains(phrase))
+    });
+    action_requests_plan
+        || action_requests_pre_edit_steps
+        || (tokens.contains(&"plan")
+            && tokens.iter().enumerate().any(|(index, token)| {
+                *token == "plan"
+                    && tokens
+                        .get(index + 1..)
+                        .is_some_and(|tail| tail.iter().take(3).any(|item| *item == "work"))
+            }))
+}
+
+fn english_plan_prerequisite(clause: &str) -> bool {
+    let tokens = english_plan_tokens(clause);
+    for (index, token) in tokens.iter().enumerate() {
+        if *token == "without" {
+            let has_plan = tokens.get(index + 1..).is_some_and(|tail| {
+                tail.iter()
+                    .take(4)
+                    .any(|item| matches!(*item, "plan" | "steps"))
+            });
+            let preceding = &tokens[index.saturating_sub(5)..index];
+            let refuses_to_proceed = preceding.iter().any(|word| {
+                matches!(
+                    *word,
+                    "can't" | "cannot" | "never" | "don't" | "not" | "won't"
+                )
+            }) && preceding.iter().any(|word| {
+                matches!(
+                    *word,
+                    "proceed"
+                        | "continue"
+                        | "edit"
+                        | "editing"
+                        | "change"
+                        | "changes"
+                        | "make"
+                        | "start"
+                )
+            });
+            if has_plan && refuses_to_proceed {
+                return true;
+            }
+        }
+        if *token == "unless" {
+            let has_plan_action = tokens.get(index + 1..).is_some_and(|tail| {
+                tail.iter().enumerate().any(|(offset, item)| {
+                    matches!(*item, "show" | "tell" | "give" | "make" | "provide")
+                        && english_plan_object_after(tail, offset).is_some()
+                })
+            });
+            let preceding = &tokens[..index];
+            if has_plan_action
+                && preceding
+                    .iter()
+                    .any(|word| matches!(*word, "can't" | "cannot" | "won't" | "mustn't"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn explicitly_requests_plan(prompt: &str) -> bool {
     let unquoted = crate::jev_router::strip_quoted_spans(&prompt.to_lowercase());
     let lower = crate::jev_router::normalize_english_apostrophes(&unquoted);
     let clauses = crate::jev_router::split_request_clauses(&lower);
     clauses.into_iter().any(|clause| {
+        if english_plan_prerequisite(&clause) {
+            return true;
+        }
         if [
             "after making the change",
             "after making changes",
             "after the change",
             "afterwards, explain",
+            "afterward",
+            "afterwards",
+            "later",
+            "post-edit",
+            "after the edit",
+            "after editing",
+            "after the edits",
+            "after edits",
+            "once the edit is done",
+            "once the edits are done",
             "once you have made the change",
             "変更後に",
             "変更した後",
@@ -3977,10 +4164,7 @@ fn explicitly_requests_plan(prompt: &str) -> bool {
         {
             return false;
         }
-        if PLAN_DECLINE_CUES
-            .iter()
-            .any(|phrase| clause.contains(phrase))
-        {
+        if explicitly_declines_plan(&clause) {
             return false;
         }
         if [
@@ -3995,6 +4179,12 @@ fn explicitly_requests_plan(prompt: &str) -> bool {
             "what do you mean",
             "how do i ",
             "how can i ",
+            "how to ",
+            "explain how to ",
+            "what a plan is",
+            "what the plan is",
+            "what the plan means",
+            "what a work plan",
         ]
         .iter()
         .any(|phrase| clause.contains(phrase))
@@ -4018,6 +4208,7 @@ fn explicitly_requests_plan(prompt: &str) -> bool {
         ]
         .iter()
         .any(|phrase| clause.contains(phrase))
+            || english_plan_action_requested(&clause)
             || (["outline the steps", "explain the steps", "手順を説明"]
                 .iter()
                 .any(|phrase| clause.contains(phrase))

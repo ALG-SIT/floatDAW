@@ -214,6 +214,10 @@ pub fn deterministic_route(
             "not sure whether",
             "wondering whether",
             "considering whether",
+            "not sure",
+            "unsure",
+            "uncertain",
+            "undecided",
         ],
     );
     let asks_for_advice = english_advice_request(&prompt)
@@ -1327,7 +1331,17 @@ mod tests {
                 ResponseMode::AnswerWithProjectContext,
             ),
             (
+                "I want to adjust this song's mix, but I'm not sure.",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
                 "この曲のミックスを調整したいかどうか迷っています。その後、Bassを2 dB下げてください。",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "I want to adjust this song's mix, but I'm not sure. Then lower Bass by 2 dB.",
                 true,
                 ResponseMode::ProposeProjectEdit,
             ),
