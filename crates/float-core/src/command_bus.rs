@@ -782,6 +782,50 @@ impl CommandBus {
                 project: draft_project,
             }));
         }
+        // A committed group must remain movable with the policy that accepts it.
+        // Check the combined forward and inverse budgets before publishing state.
+        if let Some(group) = context.undo_group.as_ref() {
+            let prior = self.undo_span().filter(|span| {
+                self.history[span.end - 1]
+                    .undo_group()
+                    .is_some_and(|previous| previous.id == group.id)
+            });
+            if let Some(span) = prior {
+                let entries = &self.history[span];
+                let forward_count = entries
+                    .iter()
+                    .map(|entry| entry.forward_commands().len())
+                    .sum::<usize>()
+                    + batch.commands.len();
+                let inverse_count = entries
+                    .iter()
+                    .map(|entry| {
+                        inverse_history_kinds(entry.forward_commands(), entry.structured_diff())
+                            .len()
+                    })
+                    .sum::<usize>()
+                    + inverse_history_kinds(&batch.commands, &structured_diff).len();
+                let count = forward_count.max(inverse_count);
+                if count > context.policy.max_batch_size() {
+                    return Err(CommandError::BatchTooLarge {
+                        actual: count,
+                        maximum: context.policy.max_batch_size(),
+                    });
+                }
+                let combined = StructuredDiff::concat(
+                    entries
+                        .iter()
+                        .map(|entry| entry.structured_diff().clone())
+                        .chain(std::iter::once(structured_diff.clone())),
+                );
+                if combined.impact().affected_entities() > context.policy.max_batch_size() {
+                    return Err(CommandError::DiffTooLarge {
+                        actual: combined.impact().affected_entities(),
+                        maximum: context.policy.max_batch_size(),
+                    });
+                }
+            }
+        }
         self.validate_resolved_chains(&batch, &draft_project)?;
         self.commit_atomically(batch, draft_project, structured_diff, context)
             .map(ApplyBatchResult::Committed)
@@ -2397,8 +2441,16 @@ mod plugin_capture_history_tests {
             grouped(1, Some(g.clone())),
         )
         .unwrap();
-        bus.apply_batch(volume_batch("Second", track, 40, -3.0), grouped(2, Some(g)))
-            .unwrap();
+        bus.apply_batch(
+            volume_batch("Second", track, 40, -3.0),
+            ApplyContext::execute(
+                Actor::User,
+                Timestamp::new(2),
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 128),
+            )
+            .with_undo_group(Some(g)),
+        )
+        .unwrap();
         let committed_volume = bus.project().tracks()[0].volume();
         let committed_revision = bus.revision();
         assert_eq!(bus.undo_span(), Some(0..2));
@@ -2446,6 +2498,36 @@ mod plugin_capture_history_tests {
             bus.redo(&policy, false),
             Err(CommandError::NothingToRedo)
         ));
+    }
+
+    #[test]
+    fn grouped_commit_rejects_an_append_that_exceeds_the_undo_budget() {
+        let (project, track, _) = fixture();
+        let mut bus = CommandBus::new(project);
+        let g = group(100);
+        bus.apply_batch(
+            volume_batch("First", track, 40, -1.0),
+            grouped(1, Some(g.clone())),
+        )
+        .unwrap();
+        let before = bus.project().clone();
+        let revision = bus.revision();
+        assert!(matches!(
+            bus.apply_batch(volume_batch("Second", track, 40, -3.0), grouped(2, Some(g))),
+            Err(CommandError::BatchTooLarge {
+                actual: 80,
+                maximum: 64
+            })
+        ));
+        assert_eq!(bus.project(), &before);
+        assert_eq!(bus.revision(), revision);
+        assert_eq!(bus.history_cursor(), 1);
+        bus.undo(
+            &CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 64),
+            false,
+        )
+        .unwrap();
+        assert_eq!(bus.project().tracks()[0].volume(), Db::UNITY);
     }
 
     #[test]

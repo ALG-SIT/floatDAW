@@ -1912,6 +1912,9 @@ fn creation_object_is_distinguished_from_an_existing_track_target() {
 #[test]
 fn negated_proposals_do_not_override_direct_requests() {
     for prompt in [
+        "No draft proposal; apply directly",
+        "Use an applied edit rather than a draft proposal",
+        "do not suggest a draft proposal; execute",
         "don't suggest a draft; apply this change",
         "提案ではなく実行して",
         "ドラフトではなく適用して",

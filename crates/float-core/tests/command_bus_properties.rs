@@ -2049,3 +2049,43 @@ fn grouped_history_moves_enforce_the_combined_affected_entity_budget() {
     bus.redo(&authorized, true).unwrap();
     assert_eq!(bus.project(), &committed);
 }
+
+#[test]
+fn grouped_commit_rejects_the_combined_affected_entity_budget() {
+    let mut bus = CommandBus::new(project(vec![audio_track(2, vec![audio_clip(20, 0, 100)])]));
+    let group = float_core::UndoGroup {
+        id: Uuid::new_v4(),
+        label: "Split twice".into(),
+    };
+    let split = |clip, right_clip| {
+        Batch::new(
+            "split",
+            vec![Command::SplitClip(SplitClip {
+                clip: clip_id(clip),
+                right_clip: clip_id(right_clip),
+                at: DurationValue::Samples(20),
+            })],
+        )
+    };
+    bus.apply_batch(
+        split(20, 21),
+        user_context(1, permissive_policy(2)).with_undo_group(Some(group.clone())),
+    )
+    .unwrap();
+    let before = bus.project().clone();
+    let revision = bus.revision();
+    assert!(matches!(
+        bus.apply_batch(
+            split(21, 22),
+            user_context(2, permissive_policy(2)).with_undo_group(Some(group))
+        ),
+        Err(CommandError::DiffTooLarge {
+            actual: 4,
+            maximum: 2
+        })
+    ));
+    assert_eq!(bus.project(), &before);
+    assert_eq!(bus.revision(), revision);
+    assert_eq!(bus.history_cursor(), 1);
+    bus.undo(&permissive_policy(2), true).unwrap();
+}

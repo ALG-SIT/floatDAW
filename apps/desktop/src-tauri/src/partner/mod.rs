@@ -97,6 +97,14 @@ fn wants_draft(prompt: &str) -> bool {
     // Remove only explicit negations of a proposal. Positive proposal wording
     // elsewhere still wins, including "do not apply; suggest a draft".
     for negated in [
+        "no draft proposal",
+        "not a draft proposal",
+        "rather than a draft proposal",
+        "instead of a draft proposal",
+        "don't suggest a draft proposal",
+        "do not suggest a draft proposal",
+        "don't propose a draft proposal",
+        "do not propose a draft proposal",
         "don't suggest a draft",
         "do not suggest a draft",
         "don't propose a draft",

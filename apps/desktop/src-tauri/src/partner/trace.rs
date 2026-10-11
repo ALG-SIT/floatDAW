@@ -99,6 +99,9 @@ fn redact_paths(value: &mut Value) {
         Value::String(text) => {
             let chars = text.chars().collect::<Vec<_>>();
             let has_path = text.contains("~/")
+                || text
+                    .split(|c: char| c.is_whitespace() || "\"'=:([]{`,}".contains(c))
+                    .any(|word| word.contains('/') && word.chars().any(char::is_alphabetic))
                 || chars.iter().enumerate().any(|(index, c)| {
                     (*c == '/'
                         && (index == 0
@@ -112,7 +115,17 @@ fn redact_paths(value: &mut Value) {
             }
         }
         Value::Array(items) => items.iter_mut().for_each(redact_paths),
-        Value::Object(map) => map.values_mut().for_each(redact_paths),
+        Value::Object(map) => {
+            for (key, value) in map {
+                if (key == "path" || key.ends_with("_path") || key == "directory")
+                    && value.is_string()
+                {
+                    *value = Value::String("[redacted local path]".to_owned());
+                } else {
+                    redact_paths(value);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -165,11 +178,15 @@ mod tests {
         let mut writer = TraceWriter::open(directory.path(), uuid::Uuid::new_v4());
         let payload = json!({"call_id":"call-1", "revision_before":3,
             "arguments":{"path":"/Users/private/Music/a song.wav", "notes":"C4 1/3"},
+            "output_path":"mix.wav",
+            "relative":["exports/mix.wav", "samples/kick.wav", "failed to open samples/kick.wav"],
             "nested":[r"C:\Users\private\song.wav", r"\\server\private\song.wav"],
             "result":r#"{"output_path":"/private/folder/export.wav"}"#});
         writer.event("tool", payload.clone());
         let written = std::fs::read_to_string(writer.path().unwrap()).unwrap();
         assert!(!written.contains("private"));
+        assert!(!written.contains("mix.wav"));
+        assert!(!written.contains("kick.wav"));
         let event: Value = serde_json::from_str(written.trim()).unwrap();
         assert_eq!(event["call_id"], "call-1");
         assert_eq!(event["revision_before"], 3);
