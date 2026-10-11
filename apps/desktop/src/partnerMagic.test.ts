@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cancelMagicSound, changedClipIds, createMagicStagger, isMagicCommitReady, partnerMagicSignal, selectMagicChimeNotes } from "./partnerMagic";
+import { advanceMagicBaseline, cancelMagicSound, changedClipIds, createMagicStagger, isMagicCommitReady, partnerMagicSignal, selectMagicChimeNotes } from "./partnerMagic";
 import type { DesktopState, HistoryEntry } from "./types";
 
 function entry(overrides: Partial<HistoryEntry> = {}): HistoryEntry {
@@ -21,8 +21,8 @@ function entry(overrides: Partial<HistoryEntry> = {}): HistoryEntry {
     action_id: "partner.write_notes",
     undo_label: "Undo AI note edit",
     undo_group: { id: "run-1", label: "AI edit" },
-    base_snapshot_id: "snapshot-1",
-    resulting_snapshot_id: "snapshot-2",
+    base_snapshot_id: "1",
+    resulting_snapshot_id: "2",
     ...overrides,
   };
 }
@@ -36,7 +36,7 @@ function project(history: HistoryEntry[], revision = 2, effectIds: string[] = []
   } as unknown as DesktopState;
 }
 
-const baseline = { projectPath: "/test/project.float", revision: 1, historyCursor: 1, snapshotId: "snapshot-1" };
+const baseline = { projectPath: "/test/project.float", revision: 1, historyCursor: 1, snapshotId: "1" };
 
 describe("Partner edit magic", () => {
   it("animates only notes added by the AI diff and marks the changed region", () => {
@@ -55,7 +55,7 @@ describe("Partner edit magic", () => {
 
   it("collects a contiguous burst of AI commits from one projected revision", () => {
     const first = entry();
-    const second = entry({ history_entry_id: 3, base_snapshot_id: "snapshot-2", resulting_snapshot_id: "snapshot-3" });
+    const second = entry({ history_entry_id: 3, base_snapshot_id: "2", resulting_snapshot_id: "3" });
     expect(partnerMagicSignal(project([first, second], 3), baseline)?.runId).toBe("run-1:3");
   });
 
@@ -64,8 +64,8 @@ describe("Partner edit magic", () => {
       const id = index + 8;
       return entry({
         history_entry_id: id,
-        base_snapshot_id: `snapshot-${id - 1}`,
-        resulting_snapshot_id: `snapshot-${id}`,
+        base_snapshot_id: String(id - 1),
+        resulting_snapshot_id: String(id),
       });
     });
     expect(partnerMagicSignal(project(tail, 17), baseline)?.runId).toBe("run-1:17");
@@ -74,10 +74,57 @@ describe("Partner edit magic", () => {
   });
 
   it("rejects history gaps between the projected baseline and the first new entry", () => {
-    const gap = entry({ base_snapshot_id: "older-snapshot", resulting_snapshot_id: "snapshot-2" });
+    const gap = entry({ base_snapshot_id: "0", resulting_snapshot_id: "2" });
     expect(partnerMagicSignal(project([gap]), baseline)).toBeNull();
     const connected = entry();
     expect(partnerMagicSignal(project([connected]), baseline)?.runId).toBe("run-1:2");
+  });
+
+  it("does not treat an edit to any note field as an addition, including mixed edit plus add", () => {
+    const note = { start: 120, len: 240, key: 60, velocity: 90, channel: 0 };
+    const changes = [
+      { ...note, start: 121 },
+      { ...note, len: 241 },
+      { ...note, key: 61 },
+      { ...note, velocity: 91 },
+      { ...note, channel: 1 },
+    ];
+    for (const changed of changes) {
+      const modified = entry({ diff: { ...entry().diff, changes: [{
+        target: { type: "clip", id: "midi-1" }, operation: "set",
+        before: { type: "notes", value: [note] }, after: { type: "notes", value: [changed] }, quantize_error_samples: null,
+      }] } });
+      expect(changedClipIds(modified, project([])).clipIds).toEqual(["midi-1"]);
+      expect(changedClipIds(modified, project([])).midiNoteIds).toEqual({});
+    }
+    const mixed = entry({ diff: { ...entry().diff, changes: [{
+      target: { type: "clip", id: "midi-1" }, operation: "set",
+      before: { type: "notes", value: [note] },
+      after: { type: "notes", value: [{ ...note, velocity: 91 }, { start: 500, len: 240, key: 67, velocity: 90, channel: 0 }] },
+      quantize_error_samples: null,
+    }] } });
+    expect(changedClipIds(mixed, project([])).midiNoteIds).toEqual({});
+  });
+
+  it("rebases to the current revision after Undo and Redo without lowering the history cursor", () => {
+    const originalAI = entry({ history_entry_id: 2, base_snapshot_id: "1", resulting_snapshot_id: "2" });
+    const seed = entry({ history_entry_id: 1, actor: { type: "user" }, source: "ui", base_snapshot_id: "0", resulting_snapshot_id: "1" });
+    const afterAI = advanceMagicBaseline(project([seed, originalAI], 2), baseline);
+    const undoState = project([seed], 3);
+    expect(partnerMagicSignal(undoState, afterAI)).toBeNull();
+    const afterUndo = advanceMagicBaseline(undoState, afterAI);
+    expect(afterUndo.historyCursor).toBe(2);
+    expect(afterUndo.snapshotId).toBe("3");
+    const aiAfterUndo = entry({ history_entry_id: 3, base_snapshot_id: "3", resulting_snapshot_id: "4" });
+    expect(partnerMagicSignal(project([seed, aiAfterUndo], 4), afterUndo)?.runId).toBe("run-1:3");
+
+    const redoState = project([seed, originalAI], 5);
+    expect(partnerMagicSignal(redoState, afterAI)).toBeNull();
+    const afterRedo = advanceMagicBaseline(redoState, afterAI);
+    expect(afterRedo.historyCursor).toBe(2);
+    expect(afterRedo.snapshotId).toBe("5");
+    const aiAfterRedo = entry({ history_entry_id: 3, base_snapshot_id: "5", resulting_snapshot_id: "6" });
+    expect(partnerMagicSignal(project([seed, originalAI, aiAfterRedo], 6), afterRedo)?.runId).toBe("run-1:3");
   });
 
   it("emits track-target magic for AI mix edits without generating chime notes", () => {

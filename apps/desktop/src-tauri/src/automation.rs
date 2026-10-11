@@ -1180,10 +1180,12 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                 let timeout = Duration::from_secs(u64::from(
                     timeout_seconds.unwrap_or(crate::ai_provider::DEFAULT_AI_TIMEOUT_SECONDS),
                 ));
-                event_sink.emit_event(
-                    "float://ai-progress",
-                    json!({"request_id": request_id, "stage":"routing"}),
-                );
+                registry.with_current_request(&request_id, generation, || {
+                    event_sink.emit_event(
+                        "float://ai-progress",
+                        json!({"request_id": request_id, "stage":"routing"}),
+                    );
+                });
                 let route = tokio::select! {
                     route = crate::jev_router::route_prompt(
                         &prompt,
@@ -1212,11 +1214,15 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                 let on_text_delta = automation_text_delta_callback(
                     event_sink.clone(),
                     request_id.clone(),
+                    registry.clone(),
+                    generation,
                     callback_cancellation_token.clone(),
                 );
                 let on_progress = automation_ai_progress_callback(
                     event_sink,
                     request_id.clone(),
+                    registry.clone(),
+                    generation,
                     callback_cancellation_token,
                 );
                 crate::commands::chat_ai_core(
@@ -1319,6 +1325,8 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
 fn automation_ai_progress_callback(
     sink: FanOutSink<EventBroadcaster>,
     request_id: String,
+    registry: crate::ai_provider::AiRequestRegistry,
+    generation: u64,
     cancellation_token: tokio_util::sync::CancellationToken,
 ) -> crate::commands::AiProgressCallback {
     Arc::new(move |update| {
@@ -1329,23 +1337,29 @@ fn automation_ai_progress_callback(
         if let Some(object) = payload.as_object_mut() {
             object.insert("request_id".into(), json!(request_id));
         }
-        sink.emit_json("float://ai-progress", payload);
+        registry.with_current_request(&request_id, generation, || {
+            sink.emit_json("float://ai-progress", payload);
+        });
     })
 }
 
 fn automation_text_delta_callback(
     sink: FanOutSink<EventBroadcaster>,
     request_id: String,
+    registry: crate::ai_provider::AiRequestRegistry,
+    generation: u64,
     cancellation_token: tokio_util::sync::CancellationToken,
 ) -> crate::ai_provider::TextDeltaCallback {
     Arc::new(move |delta| {
         if cancellation_token.is_cancelled() {
             return;
         }
-        sink.emit_event(
-            "float://ai-text-delta",
-            json!({"request_id": request_id, "delta": delta}),
-        );
+        registry.with_current_request(&request_id, generation, || {
+            sink.emit_event(
+                "float://ai-text-delta",
+                json!({"request_id": request_id, "delta": delta}),
+            );
+        });
     })
 }
 
@@ -1358,9 +1372,13 @@ mod ai_progress_tests {
         let broadcaster = EventBroadcaster::default();
         let events = broadcaster.subscribe();
         let sink = FanOutSink::new(broadcaster, None);
+        let registry = crate::ai_provider::AiRequestRegistry::default();
+        let (generation, _token) = registry.register("request-1".into());
         let progress = automation_ai_progress_callback(
             sink.clone(),
             "request-1".into(),
+            registry.clone(),
+            generation,
             tokio_util::sync::CancellationToken::new(),
         );
         progress(crate::commands::AiProgressUpdate {
@@ -1381,6 +1399,8 @@ mod ai_progress_tests {
         let text = automation_text_delta_callback(
             sink,
             "request-1".into(),
+            registry,
+            generation,
             tokio_util::sync::CancellationToken::new(),
         );
         text("A streamed answer".into());
@@ -1396,13 +1416,27 @@ mod ai_progress_tests {
         let events = broadcaster.subscribe();
         let sink = FanOutSink::new(broadcaster, None);
         let registry = crate::ai_provider::AiRequestRegistry::default();
-        let (_old_generation, old_token) = registry.register("reused-id".into());
-        let old_token_observer = old_token.clone();
-        let old_progress =
-            automation_ai_progress_callback(sink.clone(), "reused-id".into(), old_token.clone());
-        let old_text = automation_text_delta_callback(sink.clone(), "reused-id".into(), old_token);
+        let (old_generation, old_registered_token) = registry.register("reused-id".into());
+        let old_token_observer = old_registered_token.clone();
+        // Keep the callbacks' cancellation check clear so this test proves that the
+        // registry generation rejects stale events even during token cancellation races.
+        let old_token = tokio_util::sync::CancellationToken::new();
+        let old_progress = automation_ai_progress_callback(
+            sink.clone(),
+            "reused-id".into(),
+            registry.clone(),
+            old_generation,
+            old_token.clone(),
+        );
+        let old_text = automation_text_delta_callback(
+            sink.clone(),
+            "reused-id".into(),
+            registry.clone(),
+            old_generation,
+            old_token,
+        );
 
-        let (_new_generation, new_token) = registry.register("reused-id".into());
+        let (new_generation, new_token) = registry.register("reused-id".into());
         assert!(old_token_observer.is_cancelled());
         old_progress(crate::commands::AiProgressUpdate {
             stage: "stale".into(),
@@ -1412,7 +1446,13 @@ mod ai_progress_tests {
         old_text("stale text".into());
         assert!(events.try_recv().is_err());
 
-        let new_progress = automation_ai_progress_callback(sink, "reused-id".into(), new_token);
+        let new_progress = automation_ai_progress_callback(
+            sink,
+            "reused-id".into(),
+            registry,
+            new_generation,
+            new_token,
+        );
         new_progress(crate::commands::AiProgressUpdate {
             stage: "current".into(),
             plan: None,

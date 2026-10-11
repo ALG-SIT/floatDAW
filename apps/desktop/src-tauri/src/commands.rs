@@ -3107,10 +3107,12 @@ pub async fn chat_ai(
         request_id: &request_id,
         generation,
     };
-    let _ = app.emit(
-        "float://ai-progress",
-        serde_json::json!({ "request_id": request_id, "stage": "routing" }),
-    );
+    registry.with_current_request(&request_id, generation, || {
+        let _ = app.emit(
+            "float://ai-progress",
+            serde_json::json!({ "request_id": request_id, "stage": "routing" }),
+        );
+    });
     let route = tokio::select! {
         route = crate::jev_router::route_prompt(
             prompt,
@@ -3138,18 +3140,22 @@ pub async fn chat_ai(
     let stream_request_id = request_id.clone();
     let stream_app = app.clone();
     let stream_cancellation_token = cancellation_token.clone();
+    let stream_registry = (*registry).clone();
     let on_text_delta: crate::ai_provider::TextDeltaCallback = Arc::new(move |delta| {
         if stream_cancellation_token.is_cancelled() {
             return;
         }
-        let _ = stream_app.emit(
-            "float://ai-text-delta",
-            serde_json::json!({ "request_id": stream_request_id, "delta": delta }),
-        );
+        stream_registry.with_current_request(&stream_request_id, generation, || {
+            let _ = stream_app.emit(
+                "float://ai-text-delta",
+                serde_json::json!({ "request_id": stream_request_id, "delta": delta }),
+            );
+        });
     });
     let progress_app = app.clone();
     let progress_request_id = request_id.clone();
     let progress_cancellation_token = cancellation_token.clone();
+    let progress_registry = (*registry).clone();
     let on_progress: AiProgressCallback = Arc::new(move |update| {
         if progress_cancellation_token.is_cancelled() {
             return;
@@ -3158,7 +3164,9 @@ pub async fn chat_ai(
         if let Some(object) = payload.as_object_mut() {
             object.insert("request_id".into(), serde_json::json!(progress_request_id));
         }
-        let _ = progress_app.emit("float://ai-progress", payload);
+        progress_registry.with_current_request(&progress_request_id, generation, || {
+            let _ = progress_app.emit("float://ai-progress", payload);
+        });
     });
     chat_ai_core(
         &state.facade,

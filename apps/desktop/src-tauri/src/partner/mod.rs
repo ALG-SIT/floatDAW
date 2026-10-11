@@ -338,7 +338,13 @@ pub(crate) async fn run(
         .map(|message| message.content.clone())
         .collect::<Vec<_>>();
     let requires_edit = request_requires_edit(&prompt, &route);
-    let plan_required = requires_plan_for_request(&prompt, requires_edit);
+    // A compound request can start with a read-only verb and still contain an
+    // explicit project edit; plan gating follows the selected edit route while
+    // `requires_edit` remains reserved for completion/verification behavior.
+    let plan_required = requires_plan_for_request(
+        &prompt,
+        route.mode == crate::jev_router::ResponseMode::ProposeProjectEdit,
+    );
     let mut run = Run {
         facade,
         api,
@@ -3702,6 +3708,9 @@ fn explicitly_requests_plan(prompt: &str) -> bool {
         "計画を立てなくて",
         "計画を示さず",
         "計画を作らず",
+        "計画を教えなくていい",
+        "計画を教えなくてよい",
+        "計画は教えなくていい",
         "don't make a plan",
         "do not make a plan",
         "don't need a plan",
@@ -3710,6 +3719,9 @@ fn explicitly_requests_plan(prompt: &str) -> bool {
         "without a plan",
         "don't tell me your plan",
         "do not tell me your plan",
+        "don't give me your plan",
+        "do not give me your plan",
+        "no need to give me your plan",
         "no need to show me the plan",
         "without telling me the plan",
     ]
@@ -3740,12 +3752,14 @@ fn explicitly_requests_plan(prompt: &str) -> bool {
         "計画を立て",
         "計画を示",
         "計画を説明",
+        "計画を教えて",
         "計画と判断",
         "作業の計画を",
         "手順を説明",
         "段取りを",
         "show me the plan",
         "tell me your plan",
+        "give me your plan",
         "include a plan",
         "make a plan",
         "plan your work",

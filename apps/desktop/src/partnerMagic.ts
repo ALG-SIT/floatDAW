@@ -103,8 +103,8 @@ export function changedClipIds(entry: HistoryEntry, project: DesktopState): { cl
       const id = noteIdentity(note);
       if (id) priorCounts.set(id, (priorCounts.get(id) ?? 0) + 1);
     }
-    const seen = new Map<string, number>();
     const additions: string[] = [];
+    const seen = new Map<string, number>();
     for (const note of after) {
       const id = noteIdentity(note);
       if (!id) continue;
@@ -114,6 +114,9 @@ export function changedClipIds(entry: HistoryEntry, project: DesktopState): { cl
       if (remaining > 0) priorCounts.set(id, remaining - 1);
       else additions.push(`${id}:${ordinal}`);
     }
+    // Without note IDs the diff cannot distinguish an edit from a delete+add pair.
+    // Only animate additions when every prior note survives byte-for-byte in the new list.
+    if ([...priorCounts.values()].some((count) => count > 0)) continue;
     if (additions.length) midiNoteIds[change.target.id] = additions;
   }
   const midiClipIds = new Set(project.tracks.flatMap((track) => track.clips
@@ -170,13 +173,35 @@ export function partnerMagicSignal(
   };
 }
 
+export interface PartnerMagicBaseline {
+  projectPath: string;
+  revision: number;
+  historyCursor: number;
+  snapshotId: string;
+}
+
+/** Rebases snapshot continuity to the current revision while never lowering the history cursor. */
+export function advanceMagicBaseline(project: DesktopState, previous: PartnerMagicBaseline | null): PartnerMagicBaseline {
+  const projectPath = project.project_path;
+  const cursor = Math.max(0, ...(project.history.map((entry) => entry.history_entry_id)));
+  if (!previous || previous.projectPath !== projectPath) {
+    return { projectPath, revision: project.revision, historyCursor: cursor, snapshotId: String(project.revision) };
+  }
+  return {
+    projectPath,
+    revision: project.revision,
+    historyCursor: Math.max(previous.historyCursor, cursor),
+    snapshotId: String(project.revision),
+  };
+}
+
 /** Ignores initial load and emits only history entries created by AI commits. */
 export function usePartnerMagic(project: DesktopState | null | undefined, transportBusy = false): {
   signal: MagicCommitSignal | null;
   soundEnabled: boolean;
   setSoundEnabled: (enabled: boolean) => void;
 } {
-  const baseline = useRef<{ projectPath: string; revision: number; historyCursor: number; snapshotId: string | null } | null>(null);
+  const baseline = useRef<PartnerMagicBaseline | null>(null);
   const [signal, setSignal] = useState<MagicCommitSignal | null>(null);
   const [soundEnabled, setSoundEnabledState] = useState(() => {
     if (typeof window === "undefined") return true;
@@ -198,23 +223,13 @@ export function usePartnerMagic(project: DesktopState | null | undefined, transp
   useEffect(() => {
     if (!project) return;
     if (!baseline.current || baseline.current.projectPath !== project.project_path) {
-      baseline.current = {
-        projectPath: project.project_path,
-        revision: project.revision,
-        historyCursor: Math.max(0, ...project.history.map((entry) => entry.history_entry_id)),
-        snapshotId: [...project.history].sort((a, b) => a.history_entry_id - b.history_entry_id).at(-1)?.resulting_snapshot_id ?? null,
-      };
+      baseline.current = advanceMagicBaseline(project, baseline.current);
       setSignal(null);
       return;
     }
     const previous = baseline.current;
     const next = partnerMagicSignal(project, previous);
-    baseline.current = {
-      projectPath: project.project_path,
-      revision: project.revision,
-      historyCursor: Math.max(previous.historyCursor, ...project.history.map((entry) => entry.history_entry_id)),
-      snapshotId: [...project.history].sort((a, b) => a.history_entry_id - b.history_entry_id).at(-1)?.resulting_snapshot_id ?? previous.snapshotId,
-    };
+    baseline.current = advanceMagicBaseline(project, previous);
     if (next) setSignal(next);
   }, [project]);
 

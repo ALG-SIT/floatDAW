@@ -1661,6 +1661,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     },
     [windowWidth],
   );
+  const setLibraryOpen = useCallback((open: boolean) => {
+    setBrowserOpen(open);
+    if (open && windowWidth <= 1366) setContextOpen(false);
+  }, [windowWidth]);
 
   useEffect(() => {
     const handleResize = () => {
@@ -2365,9 +2369,9 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       setBrowserOpen(false);
       revealContextPanel("partner");
     } else {
-      setBrowserOpen(true);
+      setLibraryOpen(true);
     }
-  }, [revealContextPanel]);
+  }, [revealContextPanel, setLibraryOpen]);
 
   const addMidiTrack = useCallback(async (instrumentPluginId: string = "float.synth") => {
     const id = crypto.randomUUID();
@@ -2881,7 +2885,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       const isCmdOrCtrl = event.metaKey || event.ctrlKey;
       if (!event.isComposing && isPrimaryShortcut(event, "f")) {
         event.preventDefault();
-        setBrowserOpen(true);
+        setLibraryOpen(true);
         window.requestAnimationFrame(() => browserSearchRef.current?.focus());
         return;
       }
@@ -3021,7 +3025,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [controlTransport, run, saveProject, ui.transport, ui.project?.transport, toggleRecording, selectedTrackId, tracks, applyBatch, toggleLoop, refresh, isExporting, isCaptureActive, openSettings, browserOpen]);
+  }, [controlTransport, run, saveProject, ui.transport, ui.project?.transport, toggleRecording, selectedTrackId, tracks, applyBatch, toggleLoop, refresh, isExporting, isCaptureActive, openSettings, browserOpen, setLibraryOpen]);
 
   const pendingDrafts = ui.drafts.filter((draft) => draft.status === "pending");
   const visiblePendingDrafts = useMemo(
@@ -3888,7 +3892,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     ...(selectedTrack?.kind === "midi" ? [paletteItem("edit", "cmd.createMidiClip", "instrument", () => void createMidiClip(selectedTrack.track_id, transport?.position_sample ?? 0))] : []),
     paletteItem("view", "shortcuts.fit", "expand", () => timelineRef.current?.fit(), { shortcut: shortcutHint("fit") }),
     paletteItem("view", "shortcuts.toggleEditor", "collapse", () => setBottomOpen(open => !open), { shortcut: shortcutHint("editor") }),
-    paletteItem("view", browserOpen ? "cmd.hideLibraryBrowser" : "cmd.showLibraryBrowser", "sidebar", () => setBrowserOpen(!browserOpen), { shortcut: shortcutHint("browser") }),
+    paletteItem("view", browserOpen ? "cmd.hideLibraryBrowser" : "cmd.showLibraryBrowser", "sidebar", () => setLibraryOpen(!browserOpen), { shortcut: shortcutHint("browser") }),
     paletteItem("view", "shortcuts.title", "keyboard", () => setShowShortcutsHelp(true), { shortcut: shortcutHint("help") }),
     paletteItem("app", "cmd.saveProject", "save", () => void saveProject(), { shortcut: shortcutHint("save") }),
     ...(projectIsDirectory ? [paletteItem("app", "cmd.convertToSingleFile", "save", () => void convertToSingleFile())] : []),
@@ -3928,10 +3932,11 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     );
   }
 
+  const contextDockVisible = contextOpen && !(browserOpen && isNarrow);
   const displayedContextWidth = constrainContextWidth(contextWidth, windowWidth);
-  const columns = contextOpen ? `minmax(0, 1fr) 8px ${displayedContextWidth}px` : "minmax(0, 1fr)";
+  const columns = contextDockVisible ? `minmax(0, 1fr) 8px ${displayedContextWidth}px` : "minmax(0, 1fr)";
   const showLeftResizer = false;
-  const showRightResizer = contextOpen;
+  const showRightResizer = contextDockVisible;
   const sections = songMap(ui.project).sections;
   const visibleSectionId = sections.some(section => section.id === selectedSectionId) ? selectedSectionId : null;
   const selectSection = (section: SongSection | null) => {
@@ -3949,7 +3954,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
 
   return (
     <main
-      className={`app-shell song-map-shell detail-${bottomOpen && activeBottomTab ? activeBottomTab : "hidden"} profile-${layoutProfile}${contextOpen ? " context-open" : " context-closed"}${browserOpen ? " browser-open" : " browser-closed"}`}
+      className={`app-shell song-map-shell detail-${bottomOpen && activeBottomTab ? activeBottomTab : "hidden"} profile-${layoutProfile}${contextDockVisible ? " context-open" : " context-closed"}${browserOpen ? " browser-open" : " browser-closed"}`}
       style={{ gridTemplateColumns: columns }}
     >
       {showProjectStart && tracks.length === 0 && (
@@ -4184,9 +4189,9 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             <div className="brand-row"><h1>Float</h1><span role="status" title={isCaptureActive ? t("topbar.pluginStateCapturingHelp") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncompleteHelp") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePendingHelp") : undefined} className={`project-state${ui.project.has_unsaved_changes || ui.project.plugin_state_capture_incomplete || ui.project.plugin_state_capture_deferred ? " project-state-unsaved" : ""}`}>{isSaving || isCaptureActive ? t("app.saving") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncomplete") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePending") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
           </div>
           <div className="topbar-actions">
-            <button ref={browserToggleRef} className="library-toggle" title={t("browser.title")} aria-label={t("browser.title")} aria-expanded={browserOpen} onClick={() => { setBrowserOpen(!browserOpen); setContextOpen(false); }}><Icon name="sidebar" /><span className="sr-only">{t("browser.title")}</span></button>
-            <button className="assist-toggle" title={t("partner.title")} aria-label={t("partner.title")} aria-expanded={contextOpen && contextTab === "partner"} onClick={() => contextOpen && contextTab === "partner" ? closeContext() : revealContextPanel("partner")}><Icon name="partner" /><span className="sr-only">{t("partner.title")}</span></button>
-            <button className="details-toggle" title={t("song.details")} aria-label={t("song.details")} aria-expanded={contextOpen && contextTab === "inspector"} onClick={() => contextOpen && contextTab === "inspector" ? closeContext() : revealContextPanel("inspector")}><Icon name="mix" /></button>
+            <button ref={browserToggleRef} className="library-toggle" title={t("browser.title")} aria-label={t("browser.title")} aria-expanded={browserOpen} onClick={() => setLibraryOpen(!browserOpen)}><Icon name="sidebar" /><span className="sr-only">{t("browser.title")}</span></button>
+            <button className="assist-toggle" title={t("partner.title")} aria-label={t("partner.title")} aria-expanded={contextDockVisible && contextTab === "partner"} onClick={() => contextDockVisible && contextTab === "partner" ? closeContext() : revealContextPanel("partner")}><Icon name="partner" /><span className="sr-only">{t("partner.title")}</span></button>
+            <button className="details-toggle" title={t("song.details")} aria-label={t("song.details")} aria-expanded={contextDockVisible && contextTab === "inspector"} onClick={() => contextDockVisible && contextTab === "inspector" ? closeContext() : revealContextPanel("inspector")}><Icon name="mix" /></button>
             <button
               disabled={ui.busy || !!importActivity}
               onClick={() => void chooseAndImportAudio()}
@@ -4786,7 +4791,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         onKeyDown={handleRightKeyDown}
       />
 
-      <aside className="ai-pane" aria-label={t("layout.contextPanels")} hidden={!contextOpen}>
+      <aside className="ai-pane" aria-label={t("layout.contextPanels")} hidden={!contextDockVisible}>
         <div className="context-header">
           <h2 className="sr-only">{t(`context.tab${contextTab[0].toUpperCase()}${contextTab.slice(1)}` as "context.tabInspector" | "context.tabPartner" | "context.tabHistory" | "context.tabAnalysis")}</h2>
           <nav className="context-tabs" role="tablist" aria-label={t("layout.contextPanels")} onKeyDown={(event) => {

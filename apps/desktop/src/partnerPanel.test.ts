@@ -51,6 +51,13 @@ describe("AI partner panel layout regressions", () => {
     expect(appSource).toContain("Math.max(200, windowWidth - minCenterWidth - separatorWidth)");
   });
 
+  it("uses the same responsive visibility for the dock, grid column and resizer", () => {
+    expect(appSource).toContain("const contextDockVisible = contextOpen && !(browserOpen && isNarrow)");
+    expect(appSource).toContain("const columns = contextDockVisible ?");
+    expect(appSource).toContain("const showRightResizer = contextDockVisible");
+    expect(appSource).toContain("if (open && windowWidth <= 1366) setContextOpen(false)");
+  });
+
   it("keeps non-Partner context tabs independently scrollable", () => {
     const songMapCss = readFileSync(resolve(__dirname, "song-map.css"), "utf8");
     expect(songMapCss).toContain('.song-map-shell > .ai-pane > [role="tabpanel"]:not(.partner-panel)');

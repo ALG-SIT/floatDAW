@@ -2020,6 +2020,30 @@ impl AiRequestRegistry {
         }
     }
 
+    /// Runs an event emission while the request generation still owns its ID.
+    ///
+    /// The registry lock remains held for the callback so replacement, cancellation,
+    /// and unregistration cannot race between the ownership check and the emission.
+    /// Callbacks must only emit local events: they must not re-enter this registry,
+    /// wait, or perform network or other blocking work.
+    pub fn with_current_request(
+        &self,
+        request_id: &str,
+        generation: u64,
+        emit: impl FnOnce(),
+    ) -> bool {
+        let requests = self.requests.lock().unwrap();
+        if requests
+            .get(request_id)
+            .is_some_and(|(active_generation, _)| *active_generation == generation)
+        {
+            emit();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Triggers cancellation on the request token associated with the given ID.
     pub fn cancel(&self, request_id: &str) {
         if let Some((_, token)) = self.requests.lock().unwrap().remove(request_id) {
@@ -2039,6 +2063,64 @@ impl AiRequestRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_replacement_is_linearized_with_event_emission() {
+        use std::sync::{Arc, Barrier, Mutex};
+        use std::thread;
+
+        let registry = AiRequestRegistry::new();
+        let (old_generation, _old_token) = registry.register("reused-id".into());
+        let callback_entered = Arc::new(Barrier::new(2));
+        let allow_callback_to_finish = Arc::new(Barrier::new(2));
+        let replacement_started = Arc::new(Barrier::new(2));
+        let events = Arc::new(Mutex::new(Vec::new()));
+
+        let callback_registry = registry.clone();
+        let callback_entered_thread = Arc::clone(&callback_entered);
+        let allow_callback_thread = Arc::clone(&allow_callback_to_finish);
+        let callback_events = Arc::clone(&events);
+        let callback = thread::spawn(move || {
+            callback_registry.with_current_request("reused-id", old_generation, || {
+                callback_entered_thread.wait();
+                allow_callback_thread.wait();
+                callback_events.lock().unwrap().push("old-emitted");
+            })
+        });
+
+        callback_entered.wait();
+        let replacement_registry = registry.clone();
+        let replacement_started_thread = Arc::clone(&replacement_started);
+        let replacement_events = Arc::clone(&events);
+        let replacement = thread::spawn(move || {
+            replacement_started_thread.wait();
+            let (new_generation, _new_token) = replacement_registry.register("reused-id".into());
+            replacement_events
+                .lock()
+                .unwrap()
+                .push("replacement-registered");
+            new_generation
+        });
+
+        replacement_started.wait();
+        allow_callback_to_finish.wait();
+        assert!(callback.join().unwrap());
+        let new_generation = replacement.join().unwrap();
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["old-emitted", "replacement-registered"]
+        );
+        let stale_was_emitted = registry.with_current_request("reused-id", old_generation, || {
+            events.lock().unwrap().push("stale-emitted");
+        });
+        assert!(!stale_was_emitted);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["old-emitted", "replacement-registered"]
+        );
+        assert!(registry.with_current_request("reused-id", new_generation, || {}));
+    }
 
     #[test]
     fn retries_only_the_exact_lm_studio_malformed_xml_error() {

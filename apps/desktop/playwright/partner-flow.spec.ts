@@ -251,6 +251,40 @@ test("clamps the stored context width to the viewport and restores it on a wider
   await expect.poll(async () => (await pane.boundingBox())!.width).toBeGreaterThan(590);
 });
 
+test("command-palette Library opens without reserving the hidden context dock at compact widths", async ({ page }) => {
+  await installTauriFixture(page);
+  await page.setViewportSize({ width: 960, height: 800 });
+  await page.goto("/");
+  const emptyProjectButton = page.getByRole("button", { name: /^Empty project/ });
+  if (await emptyProjectButton.count()) await emptyProjectButton.click();
+
+  const partnerToggle = page.getByRole("button", { name: "AI Partner", exact: true });
+  const contextPane = page.locator(".ai-pane");
+  if (!(await contextPane.isVisible())) await partnerToggle.click();
+  await expect(contextPane).toBeVisible();
+  const editor = page.locator(".editor-pane");
+  const editorBeforeLibrary = (await editor.boundingBox())!.width;
+
+  await page.getByRole("button", { name: "Commands", exact: true }).click();
+  const palette = page.locator(".command-palette");
+  await palette.getByRole("combobox").fill("Show Library Browser");
+  await palette.getByRole("option", { name: /Show Library Browser/ }).click();
+
+  await expect(contextPane).toBeHidden();
+  await expect(page.locator(".resizer-right")).toBeHidden();
+  await expect(page.locator(".browser-pane")).toBeVisible();
+  await expect.poll(async () => (await editor.boundingBox())!.width).toBeGreaterThan(editorBeforeLibrary);
+  const editorBox = await editor.boundingBox();
+  expect(editorBox).not.toBeNull();
+  expect(editorBox!.width).toBeGreaterThanOrEqual(520);
+
+  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  await expect(page.locator(".browser-pane")).toBeHidden();
+  await partnerToggle.click();
+  await expect(contextPane).toBeVisible();
+  await expect(page.locator(".resizer-right")).toBeVisible();
+});
+
 test("keeps History and Analysis content scrollable inside the context dock", async ({ page }) => {
   const tracks = Array.from({ length: 36 }, (_, index) => ({
     track_id: `track-${index}`,

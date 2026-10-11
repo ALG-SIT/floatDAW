@@ -815,14 +815,16 @@ fn draft_mode_refuses_tools_that_change_files_or_the_project() {
 fn requested_plan_blocks_early_edit_then_allows_exactly_one_commit_after_plan() {
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());
-    let create_part = || {
-        call(
-            "create_midi_part",
-            json!({"name":"Lead","instrument":"Float Synth","bars":"1-4","notes":MELODY}),
+    booted
+        .facade
+        .agent_call(
+            "create_midi_part".into(),
+            json!({"name":"Bass","instrument":"Float Synth","bars":"1-4","notes":MELODY}),
         )
-    };
+        .unwrap();
+    let edit_mix = || call("set_track_mix", json!({"track": "Bass", "gain_db": -2.0}));
     let provider = ScriptedProvider::new(vec![
-        create_part(),
+        edit_mix(),
         call(
             "update_plan",
             json!({"steps":[
@@ -830,17 +832,23 @@ fn requested_plan_blocks_early_edit_then_allows_exactly_one_commit_after_plan() 
                 {"text":"必要な調整を検証する", "status":"pending"}
             ],"summary":"既存素材を保ち、測定結果に沿って調整します。"}),
         ),
-        create_part(),
-        finish("Created the four-bar part."),
+        edit_mix(),
+        finish("Lowered Bass by 2 dB."),
     ]);
+    let before = booted.facade.query_state().unwrap();
     let result = run_scripted(
         &booted.facade,
         &provider,
-        "Create a four-bar MIDI track. Show me the plan before making changes.",
+        "Describe this mix, then lower Bass by 2 dB, but tell me your plan before making changes.",
         None,
         CancellationToken::new(),
     );
-    assert_eq!(run_artifact(&result).status, "completed");
+    assert_eq!(
+        run_artifact(&result).status,
+        "completed",
+        "{}",
+        run_artifact(&result).content
+    );
     assert_eq!(
         run_artifact(&result).content["edits"]
             .as_array()
@@ -848,6 +856,8 @@ fn requested_plan_blocks_early_edit_then_allows_exactly_one_commit_after_plan() 
             .len(),
         1
     );
+    let after = booted.facade.query_state().unwrap();
+    assert_eq!(after.revision, before.revision + 1);
     let requests = provider.requests.lock().unwrap();
     assert_eq!(requests.len(), 4);
     assert!(requests[1].1.iter().any(|message| matches!(
@@ -892,8 +902,24 @@ fn a_simple_adjustment_does_not_require_a_plan() {
         "Lower Bass by 2 dB, but tell me your plan before you make changes.",
         true
     ));
+    assert!(requires_plan_for_request(
+        "Lower Bass by 2 dB, but give me your plan before you make changes.",
+        true
+    ));
+    assert!(requires_plan_for_request(
+        "ベースを2 dB下げて、計画を教えてから変更してください。",
+        true
+    ));
     assert!(!requires_plan_for_request(
         "Lower Bass by 2 dB; don't tell me your plan, just do it.",
+        true
+    ));
+    assert!(!requires_plan_for_request(
+        "Lower Bass by 2 dB; don't give me your plan, just do it.",
+        true
+    ));
+    assert!(!requires_plan_for_request(
+        "ベースを2 dB下げて、計画は教えなくていいので変更してください。",
         true
     ));
     assert!(!requires_plan_for_request(
@@ -904,6 +930,19 @@ fn a_simple_adjustment_does_not_require_a_plan() {
     assert!(!explicitly_requests_plan(
         "計画なしで、選択中の音量を下げて。"
     ));
+}
+
+#[test]
+fn a_plan_request_in_a_compound_edit_is_gated_even_when_the_prompt_starts_with_describe() {
+    let prompt =
+        "Describe this mix, then lower Bass by 2 dB, but tell me your plan before making changes.";
+    let route = crate::jev_router::deterministic_route(prompt, true, false, false).unwrap();
+    assert_eq!(
+        route.mode,
+        crate::jev_router::ResponseMode::ProposeProjectEdit
+    );
+    assert!(!request_requires_edit(prompt, &route));
+    assert!(requires_plan_for_request(prompt, true));
 }
 
 #[test]
