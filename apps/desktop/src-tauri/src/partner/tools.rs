@@ -140,10 +140,11 @@ pub(crate) fn harness_tool_specs(include_memory: bool) -> Vec<ToolSpec> {
         ),
         spec(
             "update_plan",
-            "Record the step plan for this request and each step's status. Keep 2-8 short steps. The plan is shown back to you every turn.",
+            "Record a concise 1-12 step plan in the user's language and the status of each step. Include an optional short user-facing summary in the user's language explaining the musical decision or next action; never include private reasoning or hidden thoughts. The plan is shown back to you every turn.",
             json!({"type":"object","properties":{
-                "steps":{"type":"array","items":{"type":"object","properties":{
-                    "text":{"type":"string"},
+                "summary":{"type":"string","minLength":1,"maxLength":300,"description":"Optional public-facing decision/action summary in the user's language. Never private reasoning."},
+                "steps":{"type":"array","minItems":1,"maxItems":12,"items":{"type":"object","properties":{
+                    "text":{"type":"string","minLength":1,"maxLength":200},
                     "status":{"type":"string","enum":["pending","in_progress","done","blocked"]}
                 },"required":["text","status"]}}
             },"required":["steps"]}),

@@ -184,7 +184,7 @@ pub fn deterministic_route(
     has_track_selection: bool,
     has_clip_selection: bool,
 ) -> Option<RoutePlan> {
-    let prompt = prompt.to_lowercase();
+    let prompt = strip_quoted_spans(&prompt.to_lowercase());
     let is_instructional_question = contains_any(
         &prompt,
         &[
@@ -215,6 +215,13 @@ pub fn deterministic_route(
             "変更してください",
             "調整して",
             "調整してください",
+            "調整したい",
+            "整えて",
+            "整えてください",
+            "整えたい",
+            "バランスを取って",
+            "バランスを整えて",
+            "バランスを調整して",
             "下げて",
             "上げて",
             "削除して",
@@ -474,6 +481,43 @@ pub fn deterministic_route(
 
 fn contains_any(text: &str, terms: &[&str]) -> bool {
     terms.iter().any(|term| text.contains(term))
+}
+
+pub(crate) fn strip_quoted_spans(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut closing = None;
+    let mut previous = None;
+    let chars: Vec<_> = text.chars().collect();
+    for (index, ch) in chars.iter().copied().enumerate() {
+        if let Some(end) = closing {
+            if ch == end {
+                closing = None;
+                output.push(' ');
+            }
+            previous = Some(ch);
+            continue;
+        }
+        let next = chars.get(index + 1).copied();
+        let single_quote = ch == '\''
+            && !previous.is_some_and(char::is_alphanumeric)
+            && next.is_some_and(char::is_alphanumeric);
+        let end = match ch {
+            '"' | '`' => Some(ch),
+            '“' => Some('”'),
+            '「' => Some('」'),
+            '『' => Some('』'),
+            '\'' if single_quote => Some('\''),
+            _ => None,
+        };
+        if let Some(end) = end {
+            closing = Some(end);
+            output.push(' ');
+        } else {
+            output.push(ch);
+        }
+        previous = Some(ch);
+    }
+    output
 }
 
 fn fallback_for(
@@ -772,6 +816,41 @@ mod tests {
                 ResponseMode::ProposeProjectEdit,
             ),
             (
+                "この曲のミックスを調整したい",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "選択中のトラックの音量バランスを整えてください",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "この曲のミックスを調整する方法を教えてください",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "How do I balance the selected track?",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "Why should I mix the tracks this way?",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "Don't mix the tracks; explain their balance.",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "この曲のミックスを調整して。編集はしないで、結果を説明してください。",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
                 "Add a bass track",
                 false,
                 ResponseMode::AskClarifyingQuestion,
@@ -858,6 +937,28 @@ mod tests {
         assert!(plan.action_catalog);
         assert!(plan.plugin_catalog);
         assert_eq!(plan.reason, "explicit_edit_request");
+    }
+
+    #[test]
+    fn quoted_edit_language_does_not_become_an_edit_request() {
+        assert!(
+            deterministic_route(
+                "『ミックスを調整したい』という依頼の意味を説明してください",
+                true,
+                false,
+                false
+            )
+            .is_none()
+        );
+        assert!(
+            deterministic_route(
+                "'mix the tracks' is a phrase from a tutorial; what does it mean?",
+                true,
+                false,
+                false
+            )
+            .is_none()
+        );
     }
 
     #[test]

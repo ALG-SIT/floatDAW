@@ -214,6 +214,10 @@ struct Run<'a> {
     user_messages: Vec<String>,
     start_revision: u64,
     requires_edit: bool,
+    /// The user explicitly asked for a plan before project changes.
+    plan_required: bool,
+    /// A single repair turn is allowed when the model tries to edit first.
+    plan_repair_sent: bool,
     current_revision: Option<u64>,
     verification_snapshot: Option<float_core::Project>,
     request_project: Option<float_core::Project>,
@@ -233,6 +237,7 @@ struct Run<'a> {
     measured_input: Option<(usize, usize)>,
 
     plan: Vec<(String, String)>,
+    plan_summary: Option<String>,
     model_calls: usize,
     tool_calls: usize,
     format_repairs: usize,
@@ -333,6 +338,7 @@ pub(crate) async fn run(
         .map(|message| message.content.clone())
         .collect::<Vec<_>>();
     let requires_edit = request_requires_edit(&prompt, &route);
+    let plan_required = requires_plan_for_request(&prompt, requires_edit);
     let mut run = Run {
         facade,
         api,
@@ -351,6 +357,8 @@ pub(crate) async fn run(
         user_messages,
         start_revision: 0,
         requires_edit,
+        plan_required,
+        plan_repair_sent: false,
         current_revision: None,
         verification_snapshot: None,
         request_project: None,
@@ -366,6 +374,7 @@ pub(crate) async fn run(
         last_input_tokens: None,
         measured_input: None,
         plan: Vec::new(),
+        plan_summary: None,
         model_calls: 0,
         tool_calls: 0,
         format_repairs: 0,
@@ -409,7 +418,29 @@ pub(crate) async fn run(
 impl Run<'_> {
     fn progress(&self, stage: &str) {
         if let Some(callback) = &self.on_progress {
-            callback(stage);
+            callback(crate::commands::AiProgressUpdate {
+                stage: stage.to_owned(),
+                plan: None,
+                summary: None,
+            });
+        }
+    }
+
+    fn progress_plan(&self) {
+        if let Some(callback) = &self.on_progress {
+            callback(crate::commands::AiProgressUpdate {
+                stage: "partner_plan_updated".to_owned(),
+                plan: Some(
+                    self.plan
+                        .iter()
+                        .map(|(text, status)| crate::commands::AiProgressPlanStep {
+                            text: text.clone(),
+                            status: status.clone(),
+                        })
+                        .collect(),
+                ),
+                summary: self.plan_summary.clone(),
+            });
         }
     }
 
@@ -678,7 +709,7 @@ impl Run<'_> {
         let mut prompt = format!(
             "You are Float DAW's production Partner. You work inside the user's DAW project through tools.\n\n\
 ## How to work\n\
-1. Understand the request. For multi-step work, call update_plan with short steps and keep their status current.\n\
+1. Understand the request. For multi-step work, call update_plan with 1-12 short steps in the user's language and keep their status current. Include a concise public-facing summary of the musical decision or next action in the user's language when useful; never expose private reasoning or hidden thoughts.\n\
 2. Inspect before editing: project_summary and inspect_track; use read_notes when existing MIDI pitches are needed. Never invent track, clip, or effect IDs; use names or the short ids (t:xxxx, fx:xxxx) the tools return.\n\
 3. Edit with the music tools. create_midi_part makes a MIDI track with its instrument, clip, and notes in one step.\n\
 4. Use measure_mix when you need a measurement to diagnose or choose an edit. Do not survey unchanged tracks for a simple parameter adjustment: the harness automatically checks the whole mix and every changed track after finish. Measurements are facts about the rendered signal; do not claim you listened, and keep hypotheses (for example masking) separate from measured facts.\n\
@@ -701,6 +732,9 @@ Example:\n1:1 C4 1 96\n1:2.5 E4 1/2 80\n\n\
 ## Other Skills (read_skill)\n{skill_index}\n",
             skill_body(root)
         );
+        if self.plan_required {
+            prompt.push_str("\n## Requested plan\nThe user explicitly requested a work plan. Before any project-changing tool or finish, call update_plan with concise steps in the user's language and a short public musical rationale. The harness will prevent project changes until a valid plan is recorded.\n");
+        }
         if let Some(child) = child {
             prompt.push_str(&format!("\n## Selected Skill\n{}\n", skill_body(child)));
         }
@@ -768,6 +802,7 @@ Request: {}\n\
 Mode: {}\n\
 Edit scope: {scope}{approvals}\n\
 Plan:\n{plan}\n\
+Plan summary: {}\n\
 Edits so far: {edits}\n\
 Budget: {} model calls left, about {used}% of context used, {} s left.",
             self.prompt.chars().take(400).collect::<String>(),
@@ -775,6 +810,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 Mode::Direct => "direct (edits apply now; the request undoes as one step)",
                 Mode::Draft => "draft (edits build one Draft; the project does not change)",
             },
+            self.plan_summary.as_deref().unwrap_or("(none)"),
             MAX_MODEL_CALLS.saturating_sub(self.model_calls),
             remaining.as_secs()
         );
@@ -1037,6 +1073,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             });
             let mut terminal = None;
             let mut edit_repair_requested = false;
+            let mut plan_blocked_in_batch = false;
             for call in &calls {
                 if edit_repair_requested {
                     self.push_result(
@@ -1083,6 +1120,21 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 }
                 self.tool_calls += 1;
                 self.progress(&format!("partner_tool:{}", call.name));
+                if self.plan_required && self.plan.is_empty() && requires_recorded_plan(&call.name)
+                {
+                    self.trace.event(
+                        "plan_required",
+                        json!({"call_id": call.id, "name": call.name, "not_run": true}),
+                    );
+                    self.push_result(
+                        call,
+                        "Not run: the user requested a plan before changes. Record a valid plan with update_plan first; this call made no project change.".into(),
+                        true,
+                        true,
+                    );
+                    plan_blocked_in_batch = true;
+                    continue;
+                }
                 if call.name == "finish"
                     && self.edit_repairs < MAX_EDIT_REPAIRS
                     && self.needs_edit_repair(call.arguments.get("message").and_then(Value::as_str))
@@ -1098,6 +1150,20 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     continue;
                 }
                 terminal = self.dispatch(call).await;
+            }
+            if plan_blocked_in_batch && self.plan.is_empty() && terminal.is_none() {
+                if self.plan_repair_sent {
+                    self.note((
+                        "計画を記録する前に編集しようとしたため、変更せずに停止しました。計画を示してから再度依頼してください。",
+                        "I stopped without making changes because a plan was not recorded. Please request a plan before continuing.",
+                    ));
+                    return Terminal::NeedsInput;
+                }
+                self.plan_repair_sent = true;
+                self.messages.push(HarnessMessage::User {
+                    content: "[Harness] The user explicitly requested a plan before edits. The preceding project-changing calls were not run and made no changes. First call update_plan with concise steps in the user's language and a short public musical rationale; then continue the requested work. This is the one plan repair turn.".into(),
+                });
+                continue;
             }
             if edit_repair_requested {
                 // Complete the assistant's entire tool-call batch before
@@ -1306,18 +1372,44 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 if steps.is_empty() || steps.len() > 12 {
                     return Outcome::Error("update_plan needs 1-12 steps.".into());
                 }
-                self.plan = steps
-                    .iter()
-                    .filter_map(|step| {
-                        Some((
-                            step.get("text")?.as_str()?.chars().take(200).collect(),
-                            step.get("status")
-                                .and_then(Value::as_str)
-                                .unwrap_or("pending")
-                                .to_owned(),
-                        ))
-                    })
-                    .collect();
+                let mut plan = Vec::with_capacity(steps.len());
+                for step in &steps {
+                    let Some(text) = step.get("text").and_then(Value::as_str) else {
+                        return Outcome::Error("Each plan step needs text.".into());
+                    };
+                    let text = text.trim();
+                    if text.is_empty() || text.chars().count() > 200 {
+                        return Outcome::Error(
+                            "Plan step text must contain 1-200 characters.".into(),
+                        );
+                    }
+                    let Some(status) = step.get("status").and_then(Value::as_str) else {
+                        return Outcome::Error("Each plan step needs a status.".into());
+                    };
+                    if !matches!(status, "pending" | "in_progress" | "done" | "blocked") {
+                        return Outcome::Error("Plan step has an invalid status.".into());
+                    }
+                    plan.push((text.to_owned(), status.to_owned()));
+                }
+                let summary = match args.get("summary") {
+                    Some(Value::String(summary)) => Some(summary.trim()),
+                    Some(_) => {
+                        return Outcome::Error("Plan summary must be a string.".into());
+                    }
+                    None => None,
+                };
+                if summary
+                    .is_some_and(|summary| summary.is_empty() || summary.chars().count() > 300)
+                {
+                    return Outcome::Error(
+                        "Plan summary must contain 1-300 characters when provided.".into(),
+                    );
+                }
+                self.plan = plan;
+                if let Some(summary) = summary {
+                    self.plan_summary = Some(summary.to_owned());
+                }
+                self.progress_plan();
                 Outcome::Result(json!({"text": "Plan recorded."}))
             }
             "find_tools" => self.find_tools(&args),
@@ -2937,19 +3029,14 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             None => {}
         }
         if let Some(verification) = &self.verification {
-            let lines = verification
-                .checks
-                .iter()
-                .map(|check| format!("- {}", check.detail))
-                .collect::<Vec<_>>()
-                .join("\n");
-            if !lines.is_empty() {
+            let summary = verification_summary(verification, self.japanese);
+            if !summary.is_empty() {
                 self.text.push_str(if self.japanese {
                     "\n\n測定結果（デジタルの信号の数値で、聴感の評価ではありません）:\n"
                 } else {
                     "\n\nMeasurements (digital signal values, not a listening judgement):\n"
                 });
-                self.text.push_str(&lines);
+                self.text.push_str(&summary);
             }
         }
         if let Some(candidate) = &self.memory_candidate {
@@ -3323,6 +3410,269 @@ fn explained_non_edit(prompt: &str, response: &str) -> bool {
         .any(|word| response.contains(word))
 }
 
+fn verification_summary(verification: &verify::Verification, japanese: bool) -> String {
+    let mut lines = Vec::new();
+    let part_checks = verification
+        .checks
+        .iter()
+        .filter(|check| check.name.starts_with("part_audible:"))
+        .collect::<Vec<_>>();
+    if !part_checks.is_empty() {
+        let audible = part_checks
+            .iter()
+            .filter(|check| check.status == verify::CheckStatus::Pass)
+            .count();
+        let silent = part_checks
+            .iter()
+            .filter(|check| check.status == verify::CheckStatus::Fail)
+            .count();
+        let unavailable = part_checks
+            .iter()
+            .filter(|check| check.status == verify::CheckStatus::Unavailable)
+            .count();
+        lines.push(if japanese {
+            format!("変更したパートの音声チェック: 合計{}、確認{}、無音{}、測定不可{}。", part_checks.len(), audible, silent, unavailable)
+        } else {
+            format!("Edited-part audio checks: {} checked, {audible} audible, {silent} silent, {unavailable} unavailable.", part_checks.len())
+        });
+        for check in part_checks.iter().filter(|check| {
+            check.status == verify::CheckStatus::Fail
+                || check.status == verify::CheckStatus::Unavailable
+        }) {
+            let label = verification_track_label(&check.name);
+            let status = if japanese {
+                if check.status == verify::CheckStatus::Fail {
+                    "無音"
+                } else {
+                    "測定不可"
+                }
+            } else if check.status == verify::CheckStatus::Fail {
+                "silent"
+            } else {
+                "unavailable"
+            };
+            lines.push(if japanese {
+                format!("{label}: {status}。")
+            } else {
+                format!("{label}: {status}.")
+            });
+        }
+    }
+
+    let peak_checks = verification
+        .checks
+        .iter()
+        .filter(|check| is_named_check_or_range(&check.name, "mix_peak"))
+        .collect::<Vec<_>>();
+    if !peak_checks.is_empty() {
+        let max_peak = peak_checks
+            .iter()
+            .filter_map(|check| reported_true_peak(&check.detail))
+            .reduce(f64::max);
+        let failed = peak_checks
+            .iter()
+            .filter(|check| check.status == verify::CheckStatus::Fail)
+            .count();
+        let unavailable = peak_checks
+            .iter()
+            .filter(|check| check.status == verify::CheckStatus::Unavailable)
+            .count();
+        let preexisting_clip = peak_checks
+            .iter()
+            .any(|check| check.detail.contains("already clipped"));
+        let line = match (japanese, max_peak) {
+            (true, Some(peak)) => format!("ミックスの最大true peak: {peak:.1} dBTP。"),
+            (true, None) => "ミックスのtrue peak: 測定不可。".into(),
+            (false, Some(peak)) => format!("Maximum mix true peak: {peak:.1} dBTP."),
+            (false, None) => "Mix true peak: unavailable.".into(),
+        };
+        lines.push(line);
+        if preexisting_clip {
+            lines.push(if japanese {
+                "編集前からクリッピングがありました。".into()
+            } else {
+                "Clipping was already present before editing.".into()
+            });
+        }
+        if failed > 0 {
+            lines.push(if japanese {
+                format!("クリッピングを検出した区間: {failed}。")
+            } else {
+                format!("Ranges with clipping detected: {failed}.")
+            });
+        }
+        if unavailable > 0 {
+            lines.push(if japanese {
+                format!("peakを測定できなかった区間: {unavailable}。")
+            } else {
+                format!("Ranges with unavailable peak measurements: {unavailable}.")
+            });
+        }
+    }
+    let mix_checks = verification
+        .checks
+        .iter()
+        .filter(|check| is_named_check_or_range(&check.name, "mix"))
+        .collect::<Vec<_>>();
+    if !mix_checks.is_empty() {
+        if peak_checks.is_empty()
+            && mix_checks
+                .iter()
+                .any(|check| check.status == verify::CheckStatus::Unavailable)
+        {
+            lines.push(if japanese {
+                "ミックスのtrue peak: 測定不可。".into()
+            } else {
+                "Mix true peak: unavailable.".into()
+            });
+        }
+        let failed = mix_checks
+            .iter()
+            .filter(|check| check.status == verify::CheckStatus::Fail)
+            .count();
+        let unavailable = mix_checks
+            .iter()
+            .filter(|check| check.status == verify::CheckStatus::Unavailable)
+            .count();
+        if failed > 0 || unavailable > 0 {
+            lines.push(if japanese {
+                format!("ミックスの全体測定: 問題{failed}区間、測定不可{unavailable}区間。")
+            } else {
+                format!("Full-mix measurements: {failed} failed, {unavailable} unavailable.")
+            });
+        }
+    }
+
+    let mix_audible = verification
+        .checks
+        .iter()
+        .filter(|check| is_named_check_or_range(&check.name, "mix_audible"))
+        .collect::<Vec<_>>();
+    let silent_mix_ranges = mix_audible
+        .iter()
+        .filter(|check| check.status == verify::CheckStatus::Fail)
+        .count();
+    let unavailable_mix_ranges = mix_audible
+        .iter()
+        .filter(|check| check.status == verify::CheckStatus::Unavailable)
+        .count();
+    if silent_mix_ranges > 0 {
+        lines.push(if japanese {
+            format!("ミックス全体が無音だった区間: {silent_mix_ranges}。")
+        } else {
+            format!("Ranges where the full mix was silent: {silent_mix_ranges}.")
+        });
+    }
+    if unavailable_mix_ranges > 0 {
+        lines.push(if japanese {
+            format!("ミックス全体を測定できなかった区間: {unavailable_mix_ranges}。")
+        } else {
+            format!("Ranges where full-mix measurement was unavailable: {unavailable_mix_ranges}.")
+        });
+    }
+
+    for check in verification.checks.iter().filter(|check| {
+        (check.status == verify::CheckStatus::Fail
+            || check.status == verify::CheckStatus::Unavailable)
+            && !is_named_check_or_range(&check.name, "mix_peak")
+            && !is_named_check_or_range(&check.name, "mix")
+            && !is_named_check_or_range(&check.name, "mix_audible")
+            && !is_named_check_or_range(&check.name, "mix_loudness_change")
+            && !check.name.starts_with("part_audible:")
+    }) {
+        let label = match check.name.as_str() {
+            "coverage" if japanese => "長い範囲の確認",
+            "coverage" => "Long-range coverage",
+            "stale" if japanese => "編集中の変更による測定のずれ",
+            "stale" => "Measurement superseded by another edit",
+            name => name,
+        };
+        lines.push(if japanese {
+            format!("{label}: {}。", concise_check_status(check.status, true))
+        } else {
+            format!("{label}: {}.", concise_check_status(check.status, false))
+        });
+    }
+    let loudness_checks = verification
+        .checks
+        .iter()
+        .filter(|check| is_named_check_or_range(&check.name, "mix_loudness_change"))
+        .collect::<Vec<_>>();
+    let loudness_warnings = loudness_checks
+        .iter()
+        .filter(|check| check.status == verify::CheckStatus::Pass)
+        .count();
+    let loudness_failures = loudness_checks
+        .iter()
+        .filter(|check| check.status == verify::CheckStatus::Fail)
+        .count();
+    let loudness_unavailable = loudness_checks
+        .iter()
+        .filter(|check| check.status == verify::CheckStatus::Unavailable)
+        .count();
+    if loudness_warnings > 0 {
+        lines.push(if japanese {
+            format!("統合ラウドネスに大きな変化があります（{loudness_warnings}区間）。")
+        } else {
+            format!("Integrated loudness changed substantially in {loudness_warnings} range(s).")
+        });
+    }
+    if loudness_failures > 0 || loudness_unavailable > 0 {
+        lines.push(if japanese {
+            format!("統合ラウドネスの確認: 問題{loudness_failures}区間、測定不可{loudness_unavailable}区間。")
+        } else {
+            format!("Integrated-loudness checks: {loudness_failures} failed, {loudness_unavailable} unavailable.")
+        });
+    }
+    lines.join("\n")
+}
+
+fn concise_check_status(status: verify::CheckStatus, japanese: bool) -> &'static str {
+    match (japanese, status) {
+        (true, verify::CheckStatus::Pass) => "確認済み",
+        (true, verify::CheckStatus::Fail) => "問題を検出",
+        (true, verify::CheckStatus::Unavailable) => "測定不可",
+        (false, verify::CheckStatus::Pass) => "passed",
+        (false, verify::CheckStatus::Fail) => "problem detected",
+        (false, verify::CheckStatus::Unavailable) => "unavailable",
+    }
+}
+
+fn is_named_check_or_range(name: &str, base: &str) -> bool {
+    name == base
+        || name
+            .strip_prefix(base)
+            .is_some_and(|suffix| suffix.starts_with(':'))
+}
+
+fn verification_track_label(name: &str) -> &str {
+    let Some(label) = name.strip_prefix("part_audible:") else {
+        return name;
+    };
+    if let Some((track, range)) = label.rsplit_once(':')
+        && let Some((start, end)) = range.split_once("..")
+        && start.chars().all(|character| character.is_ascii_digit())
+        && end.chars().all(|character| character.is_ascii_digit())
+    {
+        track
+    } else {
+        label
+    }
+}
+
+fn reported_true_peak(detail: &str) -> Option<f64> {
+    let lower = detail.to_lowercase();
+    let offset = lower.rfind("true peak")? + "true peak".len();
+    let text = detail.get(offset..)?;
+    let value = text.split_whitespace().find_map(|word| {
+        let numeric = word.trim_matches(|character: char| {
+            !character.is_ascii_digit() && character != '.' && character != '-'
+        });
+        numeric.parse::<f64>().ok()
+    })?;
+    Some(value)
+}
+
 fn outcome_value(outcome: &Outcome) -> Option<&Value> {
     match outcome {
         Outcome::Result(value) | Outcome::Protected(value) => Some(value),
@@ -3342,6 +3692,75 @@ fn request_requires_edit(prompt: &str, route: &RoutePlan) -> bool {
         && !["what is", "describe", "show recent", "read the", "説明して"]
             .iter()
             .any(|word| lower.starts_with(word))
+}
+
+fn explicitly_requests_plan(prompt: &str) -> bool {
+    let lower = crate::jev_router::strip_quoted_spans(&prompt.to_lowercase());
+    if [
+        "計画はいらない",
+        "計画は不要",
+        "計画なしで",
+        "計画を立てなくていい",
+        "計画を立てなくて",
+        "計画を示さず",
+        "計画を作らず",
+        "don't make a plan",
+        "do not make a plan",
+        "don't need a plan",
+        "do not need a plan",
+        "no plan needed",
+        "without a plan",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+    {
+        return false;
+    }
+    if [
+        "とは何",
+        "とはどういう意味",
+        "どういう意味",
+        "方法は",
+        "方法を教えて",
+        "どうやって",
+        "what is ",
+        "what does ",
+        "what do you mean",
+        "how do i ",
+        "how can i ",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+    {
+        return false;
+    }
+    [
+        "計画を立て",
+        "計画を示",
+        "計画を説明",
+        "計画と判断",
+        "作業の計画を",
+        "手順を説明",
+        "段取りを",
+        "show me the plan",
+        "include a plan",
+        "make a plan",
+        "plan your work",
+        "outline the steps",
+        "explain the steps",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
+fn requires_plan_for_request(prompt: &str, requires_edit: bool) -> bool {
+    requires_edit && explicitly_requests_plan(prompt)
+}
+
+fn requires_recorded_plan(tool_name: &str) -> bool {
+    tool_name == "finish"
+        || tool_name == "edit_commands"
+        || (!tools::HARNESS_TOOLS.contains(&tool_name) && !tools::is_read_only(tool_name))
 }
 
 /// Checks concrete creation requests against project structure rather than prose.

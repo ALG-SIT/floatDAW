@@ -1919,7 +1919,22 @@ pub async fn list_ai_models(
         .await
 }
 
-pub(crate) type AiProgressCallback = Arc<dyn Fn(&str) + Send + Sync>;
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct AiProgressPlanStep {
+    pub text: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct AiProgressUpdate {
+    pub stage: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Vec<AiProgressPlanStep>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+pub(crate) type AiProgressCallback = Arc<dyn Fn(AiProgressUpdate) + Send + Sync>;
 
 #[derive(Clone, Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1941,7 +1956,11 @@ pub struct RefineAiResult {
 
 fn notify_ai_progress(callback: &Option<AiProgressCallback>, stage: &str) {
     if let Some(callback) = callback {
-        callback(stage);
+        callback(AiProgressUpdate {
+            stage: stage.to_owned(),
+            plan: None,
+            summary: None,
+        });
     }
 }
 
@@ -3118,7 +3137,11 @@ pub async fn chat_ai(
     };
     let stream_request_id = request_id.clone();
     let stream_app = app.clone();
+    let stream_cancellation_token = cancellation_token.clone();
     let on_text_delta: crate::ai_provider::TextDeltaCallback = Arc::new(move |delta| {
+        if stream_cancellation_token.is_cancelled() {
+            return;
+        }
         let _ = stream_app.emit(
             "float://ai-text-delta",
             serde_json::json!({ "request_id": stream_request_id, "delta": delta }),
@@ -3126,11 +3149,16 @@ pub async fn chat_ai(
     });
     let progress_app = app.clone();
     let progress_request_id = request_id.clone();
-    let on_progress: AiProgressCallback = Arc::new(move |stage| {
-        let _ = progress_app.emit(
-            "float://ai-progress",
-            serde_json::json!({ "request_id": progress_request_id, "stage": stage }),
-        );
+    let progress_cancellation_token = cancellation_token.clone();
+    let on_progress: AiProgressCallback = Arc::new(move |update| {
+        if progress_cancellation_token.is_cancelled() {
+            return;
+        }
+        let mut payload = serde_json::to_value(update).unwrap_or_default();
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("request_id".into(), serde_json::json!(progress_request_id));
+        }
+        let _ = progress_app.emit("float://ai-progress", payload);
     });
     chat_ai_core(
         &state.facade,

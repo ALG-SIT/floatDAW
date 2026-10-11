@@ -493,8 +493,8 @@ fn one_finish_reuses_its_verification_after_settling() {
     ]);
     let verifications = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&verifications);
-    let on_progress: crate::commands::AiProgressCallback = Arc::new(move |stage| {
-        if stage == "partner_verifying" {
+    let on_progress: crate::commands::AiProgressCallback = Arc::new(move |update| {
+        if update.stage == "partner_verifying" {
             counter.fetch_add(1, Ordering::SeqCst);
         }
     });
@@ -513,6 +513,80 @@ fn one_finish_reuses_its_verification_after_settling() {
 }
 
 #[test]
+fn update_plan_emits_a_bounded_public_progress_payload() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "update_plan",
+            json!({"steps":[
+                {"text":"Inspect the arrangement", "status":"done"},
+                {"text":"Balance the mix", "status":"in_progress"}
+            ],"summary":"I will measure the low end, then balance the kick and bass."}),
+        ),
+        call(
+            "update_plan",
+            json!({"steps":[{"text":"Invalid replacement", "status":"finished"}]}),
+        ),
+        call(
+            "create_midi_part",
+            json!({"name":"Lead","instrument":"Float Synth","bars":"1-4","notes":MELODY}),
+        ),
+        finish("Created the four-bar part."),
+    ]);
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&updates);
+    let on_progress: crate::commands::AiProgressCallback = Arc::new(move |update| {
+        captured.lock().unwrap().push(update);
+    });
+    let result = run_scoped_with_progress(
+        &booted.facade,
+        &provider,
+        "Create a four-bar MIDI track",
+        None,
+        CancellationToken::new(),
+        None,
+        Some(on_progress),
+    );
+    assert_eq!(run_artifact(&result).status, "completed");
+    let updates = updates.lock().unwrap();
+    let plan = updates
+        .iter()
+        .find(|update| update.stage == "partner_plan_updated")
+        .and_then(|update| update.plan.as_ref())
+        .expect("a valid plan should be emitted");
+    assert_eq!(plan.len(), 2);
+    assert_eq!(plan[0].text, "Inspect the arrangement");
+    assert_eq!(plan[0].status, "done");
+    assert_eq!(plan[1].status, "in_progress");
+    let plan_update = updates
+        .iter()
+        .find(|update| update.stage == "partner_plan_updated")
+        .unwrap();
+    assert_eq!(
+        plan_update.summary.as_deref(),
+        Some("I will measure the low end, then balance the kick and bass.")
+    );
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|update| update.stage == "partner_plan_updated")
+            .count(),
+        1,
+        "an invalid replacement must preserve the last published plan"
+    );
+    let stage_only = updates
+        .iter()
+        .find(|update| update.stage == "partner_thinking")
+        .unwrap();
+    let payload = serde_json::to_value(stage_only).unwrap();
+    assert!(payload.get("stage").is_some());
+    assert!(payload.get("plan").is_none());
+    assert!(payload.get("summary").is_none());
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
 fn verification_after_a_finish_repair_measures_the_changed_project_again() {
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());
@@ -527,8 +601,8 @@ fn verification_after_a_finish_repair_measures_the_changed_project_again() {
     ]);
     let verifications = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&verifications);
-    let on_progress: crate::commands::AiProgressCallback = Arc::new(move |stage| {
-        if stage == "partner_verifying" {
+    let on_progress: crate::commands::AiProgressCallback = Arc::new(move |update| {
+        if update.stage == "partner_verifying" {
             counter.fetch_add(1, Ordering::SeqCst);
         }
     });
@@ -560,11 +634,11 @@ fn verification_is_repeated_after_an_external_revision_change_before_settle() {
     let counter = Arc::clone(&verifications);
     let changed = Arc::new(AtomicUsize::new(0));
     let changed_once = Arc::clone(&changed);
-    let on_progress: crate::commands::AiProgressCallback = Arc::new(move |stage| {
-        if stage == "partner_verifying" {
+    let on_progress: crate::commands::AiProgressCallback = Arc::new(move |update| {
+        if update.stage == "partner_verifying" {
             counter.fetch_add(1, Ordering::SeqCst);
         }
-        if stage == "partner_settling" && changed_once.fetch_add(1, Ordering::SeqCst) == 0 {
+        if update.stage == "partner_settling" && changed_once.fetch_add(1, Ordering::SeqCst) == 0 {
             external_facade
                 .agent_call(
                     "set_track_mix".into(),
@@ -600,11 +674,11 @@ fn cancellation_after_finish_discards_the_early_verification() {
     let cancellation_for_callback = cancellation.clone();
     let verifications = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&verifications);
-    let on_progress: crate::commands::AiProgressCallback = Arc::new(move |stage| {
-        if stage == "partner_verifying" {
+    let on_progress: crate::commands::AiProgressCallback = Arc::new(move |update| {
+        if update.stage == "partner_verifying" {
             counter.fetch_add(1, Ordering::SeqCst);
         }
-        if stage == "partner_settling" {
+        if update.stage == "partner_settling" {
             cancellation_for_callback.cancel();
         }
     });
@@ -713,6 +787,230 @@ fn draft_mode_refuses_tools_that_change_files_or_the_project() {
     drop(requests);
     assert!(result.draft_id.is_none());
     booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn requested_plan_blocks_early_edit_then_allows_exactly_one_commit_after_plan() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let create_part = || {
+        call(
+            "create_midi_part",
+            json!({"name":"Lead","instrument":"Float Synth","bars":"1-4","notes":MELODY}),
+        )
+    };
+    let provider = ScriptedProvider::new(vec![
+        create_part(),
+        call(
+            "update_plan",
+            json!({"steps":[
+                {"text":"音量バランスを測る", "status":"in_progress"},
+                {"text":"必要な調整を検証する", "status":"pending"}
+            ],"summary":"既存素材を保ち、測定結果に沿って調整します。"}),
+        ),
+        create_part(),
+        finish("Created the four-bar part."),
+    ]);
+    let result = run_scripted(
+        &booted.facade,
+        &provider,
+        "Create a four-bar MIDI track. Show me the plan before making changes.",
+        None,
+        CancellationToken::new(),
+    );
+    assert_eq!(run_artifact(&result).status, "completed");
+    assert_eq!(
+        run_artifact(&result).content["edits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[1].1.iter().any(|message| matches!(
+        message,
+        HarnessMessage::ToolResult { content, is_error: true, .. }
+            if content.contains("this call made no project change")
+    )));
+    assert!(requests[2].1.iter().any(|message| matches!(
+        message,
+        HarnessMessage::ToolResult { content, is_error: false, .. }
+            if content.contains("Plan recorded")
+    )));
+    drop(requests);
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn a_simple_adjustment_does_not_require_a_plan() {
+    assert!(!requires_plan_for_request(
+        "Set the selected track to -2 dB.",
+        true
+    ));
+    let prompt = "この曲のミックスを調整したい。作業計画と判断を短く説明して進めて。";
+    assert!(explicitly_requests_plan(prompt));
+    assert!(requires_plan_for_request(prompt, true));
+    assert!(!explicitly_requests_plan("作業計画とは何ですか？"));
+    assert!(!requires_plan_for_request("作業計画とは何ですか？", false));
+    assert!(!explicitly_requests_plan(
+        "この曲を調整して。「作業計画を示して」の意味を説明してください。"
+    ));
+    assert!(!explicitly_requests_plan(
+        "この曲を調整して。計画なしで進めて。"
+    ));
+    assert!(!explicitly_requests_plan(
+        "Can you explain what 'show me the plan' means?"
+    ));
+    assert!(requires_plan_for_request(
+        "Create a four-bar MIDI track. Show me the plan before making changes.",
+        true
+    ));
+    assert!(!requires_plan_for_request("What is a work plan?", false));
+    assert!(!explicitly_requests_plan(
+        "計画なしで、選択中の音量を下げて。"
+    ));
+}
+
+#[test]
+fn public_verification_summary_hides_ranges_while_artifact_keeps_full_evidence() {
+    let verification = verify::Verification {
+        checks: vec![
+            verify::Check {
+                name: "mix_peak".into(),
+                status: verify::CheckStatus::Fail,
+                detail: "The edits made the mix clip: true peak 0.3 dBTP (before: -1.2 dBTP). Lower the gain of the changed tracks.".into(),
+                evidence: None,
+            },
+            verify::Check {
+                name: "mix_peak:tail-A:0..9303009".into(),
+                status: verify::CheckStatus::Pass,
+                detail: "True peak -0.7 dBTP.".into(),
+                evidence: Some(json!({"start_sample":0,"end_sample":9303009})),
+            },
+            verify::Check {
+                name: "mix_peak:tail-B:0..9303009".into(),
+                status: verify::CheckStatus::Fail,
+                detail: "The edits made the mix clip: true peak 0.4 dBTP.".into(),
+                evidence: Some(json!({"start_sample":0,"end_sample":9303009})),
+            },
+            verify::Check {
+                name: "mix_peak:tail-C:0..9303009".into(),
+                status: verify::CheckStatus::Unavailable,
+                detail: "True peak was not reported.".into(),
+                evidence: Some(json!({"start_sample":0,"end_sample":9303009})),
+            },
+            verify::Check {
+                name: "mix_audible:tail-D:0..9303009".into(),
+                status: verify::CheckStatus::Fail,
+                detail: "The edited mix is silent in this range.".into(),
+                evidence: Some(json!({"start_sample":0,"end_sample":9303009})),
+            },
+            verify::Check {
+                name: "mix_audible:tail-E:0..9303009".into(),
+                status: verify::CheckStatus::Unavailable,
+                detail: "The edited mix could not be rendered at full fidelity.".into(),
+                evidence: Some(json!({"start_sample":0,"end_sample":9303009})),
+            },
+            verify::Check {
+                name: "mix_loudness_change:tail-F:0..9303009".into(),
+                status: verify::CheckStatus::Pass,
+                detail: "Warning: integrated loudness changed by +8.0 LU.".into(),
+                evidence: Some(json!({"start_sample":0,"end_sample":9303009})),
+            },
+            verify::Check {
+                name: "mix_loudness_change:tail-G:0..9303009".into(),
+                status: verify::CheckStatus::Unavailable,
+                detail: "Integrated loudness could not be measured.".into(),
+                evidence: Some(json!({"start_sample":0,"end_sample":9303009})),
+            },
+            verify::Check {
+                name: "part_audible:Lead:0..9303009".into(),
+                status: verify::CheckStatus::Pass,
+                detail: "Lead alone: -18.0 LUFS, -8.0 dBTP (samples 0..9303009)".into(),
+                evidence: Some(json!({"start_sample":0,"end_sample":9303009})),
+            },
+            verify::Check {
+                name: "part_audible:Bass:0..9303009".into(),
+                status: verify::CheckStatus::Fail,
+                detail: "Bass is silent when rendered alone (n/a, -120.0 dBTP) (samples 0..9303009)".into(),
+                evidence: Some(json!({"start_sample":0,"end_sample":9303009})),
+            },
+            verify::Check {
+                name: "part_audible:Keys:0..9303009".into(),
+                status: verify::CheckStatus::Unavailable,
+                detail: "Keys could not be rendered at full fidelity. (samples 0..9303009)".into(),
+                evidence: Some(json!({"start_sample":0,"end_sample":9303009})),
+            },
+            verify::Check {
+                name: "coverage".into(),
+                status: verify::CheckStatus::Unavailable,
+                detail: "Only the beginning was measured for sample range 0..9303009.".into(),
+                evidence: Some(json!({"start_sample":0,"end_sample":9303009})),
+            },
+        ],
+    };
+
+    let summary = verification_summary(&verification, true);
+    assert!(summary.contains("0.4 dBTP"), "{summary}");
+    assert!(
+        summary.contains("クリッピングを検出した区間: 2"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("peakを測定できなかった区間: 1"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("ミックス全体が無音だった区間: 1"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("ミックス全体を測定できなかった区間: 1"),
+        "{summary}"
+    );
+    assert!(summary.contains("統合ラウドネスに大きな変化があります"));
+    assert!(summary.contains("統合ラウドネスの確認: 問題0区間、測定不可1区間"));
+    assert!(summary.contains("確認1、無音1、測定不可1"));
+    assert!(summary.contains("Bass: 無音"));
+    assert!(summary.contains("Keys: 測定不可"));
+    assert!(summary.contains("長い範囲の確認: 測定不可"));
+    assert!(!summary.contains("samples"));
+    assert!(!summary.contains("9303009"));
+    assert!(!summary.contains("tail-A"));
+    assert!(!summary.contains("tail-G"));
+
+    let artifact = verification.to_value();
+    assert!(artifact.to_string().contains("samples 0..9303009"));
+    assert_eq!(artifact["checks"][1]["evidence"]["end_sample"], 9303009);
+}
+
+#[test]
+fn public_verification_preserves_preexisting_clipping_and_stale_measurements() {
+    let verification = verify::Verification {
+        checks: vec![
+            verify::Check {
+                name: "mix_peak".into(),
+                status: verify::CheckStatus::Pass,
+                detail: "The mix already clipped before these edits; true peak now 0.3 dBTP."
+                    .into(),
+                evidence: None,
+            },
+            verify::Check {
+                name: "stale".into(),
+                status: verify::CheckStatus::Unavailable,
+                detail: "Project revision changed.".into(),
+                evidence: None,
+            },
+        ],
+    };
+    let japanese = verification_summary(&verification, true);
+    assert!(japanese.contains("0.3 dBTP"));
+    assert!(japanese.contains("編集前からクリッピング"));
+    assert!(japanese.contains("測定のずれ: 測定不可"));
+    let english = verification_summary(&verification, false);
+    assert!(english.contains("Clipping was already present"));
+    assert!(english.contains("superseded by another edit"));
 }
 
 #[test]
