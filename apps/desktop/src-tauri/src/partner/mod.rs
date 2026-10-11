@@ -341,10 +341,14 @@ pub(crate) async fn run(
     // A compound request can start with a read-only verb and still contain an
     // explicit project edit; plan gating follows the selected edit route while
     // `requires_edit` remains reserved for completion/verification behavior.
-    let plan_required = requires_plan_for_request(
-        &prompt,
-        route.mode == crate::jev_router::ResponseMode::ProposeProjectEdit,
-    );
+    let latest_user_index = messages.iter().rposition(|message| message.role == "user");
+    let prior_user_history = latest_user_index.map_or(&messages[..], |index| &messages[..index]);
+    let route_requires_edit = route.mode == crate::jev_router::ResponseMode::ProposeProjectEdit;
+    let plan_required = route_requires_edit
+        && latest_plan_directive(&prompt).unwrap_or_else(|| {
+            requires_plan_for_request(&prompt, route_requires_edit)
+                || persistent_plan_requirement(prior_user_history)
+        });
     let mut run = Run {
         facade,
         api,
@@ -3752,6 +3756,206 @@ fn request_requires_edit(route: &RoutePlan) -> bool {
     route.mode == crate::jev_router::ResponseMode::ProposeProjectEdit
 }
 
+const PLAN_DECLINE_CUES: &[&str] = &[
+    "計画はいらない",
+    "計画不要",
+    "計画いらない",
+    "計画は不要",
+    "計画は任意",
+    "計画は必要ありません",
+    "計画なしで",
+    "計画を立てなくていい",
+    "計画を立てなくて",
+    "計画を立てず",
+    "計画を示さず",
+    "計画を作らず",
+    "計画を教えなくていい",
+    "計画を教えなくてよい",
+    "計画は教えなくていい",
+    "計画を立てないで",
+    "計画を示さないで",
+    "計画を説明しないで",
+    "計画を教えないで",
+    "段取りを示さないで",
+    "don't make a plan",
+    "do not make a plan",
+    "don't include a plan",
+    "do not include a plan",
+    "don't plan your work",
+    "do not plan your work",
+    "don't need a plan",
+    "do not need a plan",
+    "no plan needed",
+    "no plan is required",
+    "the plan is optional",
+    "plan is optional",
+    "the plan is unnecessary",
+    "plan is unnecessary",
+    "without a plan",
+    "don't tell me your plan",
+    "do not tell me your plan",
+    "don't tell me the plan",
+    "do not tell me the plan",
+    "don't show me the plan",
+    "do not show me the plan",
+    "don't always show me the plan",
+    "do not always show me the plan",
+    "don't show me your plan",
+    "do not show me your plan",
+    "don't always show me your plan",
+    "do not always show me your plan",
+    "don't show me a plan",
+    "do not show me a plan",
+    "don't always show me a plan",
+    "do not always show me a plan",
+    "don't show me the plan every time",
+    "do not show me the plan every time",
+    "don't show me the plan every edit",
+    "do not show me the plan every edit",
+    "don't give me your plan",
+    "do not give me your plan",
+    "don't give me a plan",
+    "do not give me a plan",
+    "don't explain the plan",
+    "do not explain the plan",
+    "don't outline my steps",
+    "do not outline my steps",
+    "don't outline the steps",
+    "do not outline the steps",
+    "don't explain the steps",
+    "do not explain the steps",
+    "no need to give me your plan",
+    "no need to show me the plan",
+    "no need to explain the plan",
+    "no need to include a plan",
+    "no need to outline the steps",
+    "without telling me the plan",
+    "without showing me the plan",
+    "without giving me the plan",
+    "without outlining the steps",
+    "without explaining the steps",
+    "計画を見せないで",
+    "計画は示さなくていい",
+    "計画は見せなくていい",
+    "計画は教えなくていい",
+    "手順は説明しなくていい",
+];
+
+fn explicitly_declines_plan(prompt: &str) -> bool {
+    let normalized = normalized_plan_text(prompt);
+    crate::jev_router::split_request_clauses(&normalized)
+        .iter()
+        .any(|clause| {
+            PLAN_DECLINE_CUES
+                .iter()
+                .any(|phrase| clause.contains(phrase))
+        })
+}
+
+fn normalized_plan_text(prompt: &str) -> String {
+    let unquoted = crate::jev_router::strip_quoted_spans(&prompt.to_lowercase());
+    crate::jev_router::normalize_english_apostrophes(&unquoted)
+}
+
+fn persistent_plan_requirement(messages: &[AiChatRole]) -> bool {
+    let mut required = false;
+    for message in messages.iter().filter(|message| message.role == "user") {
+        for sentence in plan_directive_clauses(&message.content) {
+            let mut pending_scope = false;
+            let mut sentence_scope = false;
+            for clause in sentence {
+                let normalized = normalized_plan_text(&clause);
+                let has_sentence_scope = ["from now on", "going forward", "今後"]
+                    .iter()
+                    .any(|marker| normalized.contains(marker));
+                let has_persistent_scope = [
+                    "always show",
+                    "always tell",
+                    "always give",
+                    "always include",
+                    "always make",
+                    "always outline",
+                    "always explain",
+                    "always before",
+                    "every time",
+                    "for each edit",
+                    "before each edit",
+                    "before any edits",
+                    "before all edits",
+                    "each time",
+                    "from now on",
+                    "going forward",
+                    "毎回",
+                    "今後",
+                    "どの編集",
+                    "すべての編集",
+                    "全ての編集",
+                    "編集するたび",
+                ]
+                .iter()
+                .any(|marker| normalized.contains(marker));
+                let has_directive =
+                    explicitly_declines_plan(&clause) || explicitly_requests_plan(&clause);
+                sentence_scope |= has_sentence_scope;
+                if has_persistent_scope {
+                    pending_scope = true;
+                }
+                if !has_directive {
+                    continue;
+                }
+                if (sentence_scope || pending_scope) && explicitly_declines_plan(&clause) {
+                    let is_one_time_exception =
+                        ["for this edit", "this time", "今回", "この編集では"]
+                            .iter()
+                            .any(|marker| normalized.contains(marker));
+                    if !is_one_time_exception {
+                        required = false;
+                    }
+                } else if (sentence_scope || pending_scope) && explicitly_requests_plan(&clause) {
+                    required = true;
+                }
+                pending_scope = false;
+            }
+        }
+    }
+    required
+}
+
+fn plan_directive_clauses(prompt: &str) -> Vec<Vec<String>> {
+    normalized_plan_text(prompt)
+        .split_inclusive(['.', ';', '?', '!', '。', '；', '？', '！'])
+        .map(|sentence| {
+            let sentence = sentence.trim_end_matches(['.', ';', '?', '!', '。', '；', '？', '！']);
+            crate::jev_router::split_request_clauses(sentence)
+                .into_iter()
+                .flat_map(|clause| {
+                    clause
+                        .split(" but ")
+                        .flat_map(|part| part.split(" however "))
+                        .flat_map(|part| part.split("ただし"))
+                        .flat_map(|part| part.split("やはり"))
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn latest_plan_directive(prompt: &str) -> Option<bool> {
+    let mut directive = None;
+    for sentence in plan_directive_clauses(prompt) {
+        for clause in sentence {
+            if explicitly_declines_plan(&clause) {
+                directive = Some(false);
+            } else if explicitly_requests_plan(&clause) {
+                directive = Some(true);
+            }
+        }
+    }
+    directive
+}
+
 fn explicitly_requests_plan(prompt: &str) -> bool {
     let unquoted = crate::jev_router::strip_quoted_spans(&prompt.to_lowercase());
     let lower = crate::jev_router::normalize_english_apostrophes(&unquoted);
@@ -3773,77 +3977,9 @@ fn explicitly_requests_plan(prompt: &str) -> bool {
         {
             return false;
         }
-        if [
-            "計画はいらない",
-            "計画は不要",
-            "計画なしで",
-            "計画を立てなくていい",
-            "計画を立てなくて",
-            "計画を立てず",
-            "計画を示さず",
-            "計画を作らず",
-            "計画を教えなくていい",
-            "計画を教えなくてよい",
-            "計画は教えなくていい",
-            "計画を立てないで",
-            "計画を示さないで",
-            "計画を説明しないで",
-            "計画を教えないで",
-            "段取りを示さないで",
-            "don't make a plan",
-            "do not make a plan",
-            "don't include a plan",
-            "do not include a plan",
-            "don't plan your work",
-            "do not plan your work",
-            "don't need a plan",
-            "do not need a plan",
-            "no plan needed",
-            "without a plan",
-            "don't tell me your plan",
-            "do not tell me your plan",
-            "don't tell me the plan",
-            "do not tell me the plan",
-            "don't show me the plan",
-            "do not show me the plan",
-            "don't show me your plan",
-            "do not show me your plan",
-            "don't show me a plan",
-            "do not show me a plan",
-            "don't give me your plan",
-            "do not give me your plan",
-            "don't give me a plan",
-            "do not give me a plan",
-            "don't explain the plan",
-            "do not explain the plan",
-            "don't outline my steps",
-            "do not outline my steps",
-            "don't outline the steps",
-            "do not outline the steps",
-            "don't explain the steps",
-            "do not explain the steps",
-            "no need to give me your plan",
-            "no need to show me the plan",
-            "no need to explain the plan",
-            "no need to include a plan",
-            "no need to outline the steps",
-            "without telling me the plan",
-            "without showing me the plan",
-            "without giving me the plan",
-            "without outlining the steps",
-            "without explaining the steps",
-            "計画を示さないで",
-            "計画を見せないで",
-            "計画を教えないで",
-            "計画を説明しないで",
-            "手順を説明しないで",
-            "計画は示さなくていい",
-            "計画は見せなくていい",
-            "計画は教えなくていい",
-            "手順は説明しなくていい",
-        ]
-        .iter()
-        .any(|phrase| clause.contains(phrase))
+        if PLAN_DECLINE_CUES
+            .iter()
+            .any(|phrase| clause.contains(phrase))
         {
             return false;
         }

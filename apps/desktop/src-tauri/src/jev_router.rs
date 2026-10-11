@@ -202,6 +202,18 @@ pub fn deterministic_route(
             "方法を",
             "方法は",
             "したほうがいい",
+            "かどうか",
+            "迷っています",
+            "迷っている",
+            "迷っていて",
+            "悩んでいます",
+            "悩んでいる",
+            "検討しています",
+            "検討している",
+            "unsure whether",
+            "not sure whether",
+            "wondering whether",
+            "considering whether",
         ],
     );
     let asks_for_advice = english_advice_request(&prompt)
@@ -1308,6 +1320,16 @@ mod tests {
                 "この曲のミックスを調整したいのですが、どう思いますか？",
                 true,
                 ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "この曲のミックスを調整したいかどうか迷っています",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "この曲のミックスを調整したいかどうか迷っています。その後、Bassを2 dB下げてください。",
+                true,
+                ResponseMode::ProposeProjectEdit,
             ),
             (
                 "この曲をミックスしたいので、相談に乗ってください。",
