@@ -163,8 +163,17 @@ pub(crate) struct AiSongTrackRole {
     pub(crate) track_ref: String,
     pub(crate) name: String,
     pub(crate) role: String,
+    pub(crate) instrument: AiSongInstrument,
     pub(crate) min_pitch: u8,
     pub(crate) max_pitch: u8,
+}
+
+/// Explicit built-in instrument choice from the validated song plan.
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AiSongInstrument {
+    Synth,
+    Drums,
 }
 
 /// Stage two of a song request: notes for one track, tied to the selected section map.
@@ -248,17 +257,17 @@ pub(crate) struct ContextPlan {
     pub(crate) command_schema: bool,
 }
 
-/// A high-confidence numeric mixer edit that does not need generative planning.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct DeterministicMixPlan {
-    pub(crate) explanation: String,
-    pub(crate) value: serde_json::Value,
-}
-
 impl ContextPlan {
-    pub(crate) fn for_request(prompt: &str, route: &crate::jev_router::RoutePlan) -> Self {
+    pub(crate) fn for_request(route: &crate::jev_router::RoutePlan) -> Self {
         Self {
-            plan_kind: ai_plan_kind_for_prompt(prompt),
+            plan_kind: match route.plan_kind {
+                crate::jev_router::RoutePlanKind::Mix => AiPlanKind::Mix,
+                crate::jev_router::RoutePlanKind::MidiTrack => AiPlanKind::MidiTrack,
+                crate::jev_router::RoutePlanKind::Effect => AiPlanKind::Effect,
+                crate::jev_router::RoutePlanKind::AudioClip => AiPlanKind::AudioClip,
+                crate::jev_router::RoutePlanKind::SongStructure => AiPlanKind::SongStructure,
+                crate::jev_router::RoutePlanKind::SongPart => AiPlanKind::SongPart,
+            },
             include_project_summary: route.project_summary,
             include_selection_detail: route.selection_detail,
             include_timeline_structure: route.timeline_structure,
@@ -266,113 +275,6 @@ impl ContextPlan {
             command_schema: route.allows_proposal(),
         }
     }
-}
-
-/// Builds the narrow deterministic form of an explicit relative gain request.
-///
-/// This intentionally handles only a measured dB delta and an unambiguous target:
-/// an explicit selected track, the sole track, or the loudest track by stored gain.
-/// Everything else stays on the typed model-planner path.
-pub(crate) fn deterministic_mix_plan(
-    prompt: &str,
-    project: &DesktopStateView,
-    scope_track_id: Option<&str>,
-) -> Option<DeterministicMixPlan> {
-    let normalized = prompt.to_lowercase();
-    if !["gain", "volume", "ゲイン", "音量"]
-        .iter()
-        .any(|term| normalized.contains(term))
-        || ["pan", "mute", "solo", "パン", "ミュート", "ソロ"]
-            .iter()
-            .any(|term| normalized.contains(term))
-    {
-        return None;
-    }
-    let delta = relative_gain_delta(&normalized)?;
-    let amount = delta.abs();
-
-    let target_index = if let Some(scope) = scope_track_id {
-        project
-            .tracks
-            .iter()
-            .position(|track| track.track_id.as_uuid().to_string() == scope)?
-    } else if [
-        "loudest",
-        "highest gain",
-        "most loud",
-        "最も音量の大き",
-        "一番音量の大き",
-        "最もゲインの大き",
-    ]
-    .iter()
-    .any(|term| normalized.contains(term))
-    {
-        loudest_index(project.tracks.iter().map(|track| track.gain_db.get()))?
-    } else if project.tracks.len() == 1 {
-        0
-    } else {
-        return None;
-    };
-    let track = project.tracks.get(target_index)?;
-    let next_gain = track.gain_db.get() + delta;
-    if float_core::Db::new(next_gain).is_err() {
-        return None;
-    }
-    let direction = if delta.is_sign_negative() {
-        "下げる"
-    } else {
-        "上げる"
-    };
-    Some(DeterministicMixPlan {
-        explanation: format!(
-            "明確な数値編集として、トラック「{}」のゲインを {:.1} dB {}Draftを作成しました。最大値が同率の場合はプロジェクト順を使います。",
-            track.name, amount, direction
-        ),
-        value: serde_json::json!({
-            "label": format!("Adjust {} gain", track.name),
-            "changes": [{
-                "operation": "set_track",
-                "track_ref": format!("track_{}", target_index + 1),
-                "gain_db": next_gain,
-                "pan": null,
-                "mute": null,
-                "solo": null
-            }]
-        }),
-    })
-}
-
-fn relative_gain_delta(normalized: &str) -> Option<f64> {
-    let lower = ["lower", "reduce", "decrease", "turn down", "下げ"]
-        .iter()
-        .any(|term| normalized.contains(term));
-    let raise = ["raise", "increase", "turn up", "上げ"]
-        .iter()
-        .any(|term| normalized.contains(term));
-    if lower == raise {
-        return None;
-    }
-    let db_at = normalized.find("db")?;
-    let amount = normalized[..db_at]
-        .rsplit(|ch: char| !(ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+')))
-        .find(|part| !part.is_empty())?
-        .parse::<f64>()
-        .ok()?
-        .abs();
-    if !amount.is_finite() || amount <= 0.0 || amount > 24.0 {
-        return None;
-    }
-    Some(if lower { -amount } else { amount })
-}
-
-fn loudest_index(gains: impl Iterator<Item = f64>) -> Option<usize> {
-    gains
-        .enumerate()
-        .max_by(|(left_index, left), (right_index, right)| {
-            left.total_cmp(right)
-                .then_with(|| right_index.cmp(left_index))
-        })
-        .map(|(index, _)| index)
 }
 
 /// App-owned handles for existing entities and allowed plug-in parameters.
@@ -444,7 +346,26 @@ where
         response,
         draft_id,
         base_revision,
-        route: crate::jev_router::RoutePlan::conservative(),
+        route: crate::jev_router::RoutePlan {
+            mode: crate::jev_router::ResponseMode::AnswerWithProjectContext,
+            project_summary: true,
+            selection_detail: true,
+            timeline_structure: false,
+            plugin_catalog: false,
+            action_catalog: false,
+            command_schema: false,
+            plan_required: false,
+            audio_analysis: false,
+            draft_only: false,
+            response_language: "en".to_owned(),
+            plan_kind: crate::jev_router::RoutePlanKind::Mix,
+            remember_preference: false,
+            requires_new_track: false,
+            requires_new_clip: false,
+            source: crate::jev_router::RouteSource::Fallback,
+            reason: "fallback_project_context".to_owned(),
+            confidence: None,
+        },
         proposal_status: if allow_proposal {
             if draft_id.is_some() {
                 ProposalStatus::Ready
@@ -892,118 +813,6 @@ fn midi_summary(midi: &float_core::MidiClipContent, project: &DesktopStateView) 
         ));
     }
     summary
-}
-
-pub(crate) fn ai_plan_kind_for_prompt(prompt: &str) -> AiPlanKind {
-    let normalized = prompt.to_lowercase();
-    if [
-        "whole song",
-        "full song",
-        "song",
-        "compose",
-        "楽曲",
-        "全曲",
-        "曲を作",
-        "作曲",
-        "16小節",
-    ]
-    .iter()
-    .any(|needle| normalized.contains(needle))
-    {
-        return AiPlanKind::SongStructure;
-    }
-    if [
-        "midi",
-        "note",
-        "melody",
-        "counter melody",
-        "メロディ",
-        "ベース",
-        "ドラム",
-        "ノート",
-        "音符",
-    ]
-    .iter()
-    .any(|needle| normalized.contains(needle))
-    {
-        return AiPlanKind::MidiTrack;
-    }
-    if [
-        "reverb",
-        "delay",
-        "compress",
-        "equalizer",
-        "plugin",
-        "effect",
-        " fx",
-        "リバーブ",
-        "ディレイ",
-        "コンプ",
-        "エフェクト",
-        "プラグイン",
-        "イコライザー",
-    ]
-    .iter()
-    .any(|needle| normalized.contains(needle))
-    {
-        return AiPlanKind::Effect;
-    }
-
-    // Mixer edits must win over the generic Japanese placement verb below.
-    // For example, "track 1 の gain を -3 dB にして" is a SetTrack change,
-    // not an audio-media placement request. Keep this list intentionally
-    // narrow: a noun alone ("what is gain?") must remain a conversational
-    // Mix context request rather than gaining an edit schema.
-    let mixer_parameter = [
-        "gain",
-        "volume",
-        "pan",
-        "mute",
-        "solo",
-        "fader",
-        "ゲイン",
-        "音量",
-        "パン",
-        "ミュート",
-        "ソロ",
-        "フェーダー",
-    ]
-    .iter()
-    .any(|needle| normalized.contains(needle));
-    let explicit_mixer_value = [
-        "にして",
-        "にする",
-        "に設定",
-        "を設定",
-        "set to",
-        "set the",
-        "change",
-        "adjust",
-    ]
-    .iter()
-    .any(|needle| normalized.contains(needle))
-        || normalized.contains("db");
-    if mixer_parameter && explicit_mixer_value {
-        return AiPlanKind::Mix;
-    }
-
-    if [
-        "audio clip",
-        "media clip",
-        "place sample",
-        "audio file",
-        "sample file",
-        "wav",
-        "サンプル",
-        "オーディオクリップ",
-        "音声クリップ",
-    ]
-    .iter()
-    .any(|needle| normalized.contains(needle))
-    {
-        return AiPlanKind::AudioClip;
-    }
-    AiPlanKind::Mix
 }
 
 pub(crate) fn ai_plan_schema(kind: AiPlanKind) -> serde_json::Value {
@@ -1889,12 +1698,9 @@ pub(crate) fn compile_ai_song_plan(
         summary.peak_polyphony = summary.peak_polyphony.max(track_summary.peak_polyphony);
         summary.warnings.extend(track_summary.warnings);
 
-        let instrument_ref = if track_plan.role.to_lowercase().contains("drum")
-            || track_plan.role.to_lowercase().contains("percussion")
-        {
-            "instrument_drums"
-        } else {
-            "instrument_synth"
+        let instrument_ref = match track_plan.instrument {
+            AiSongInstrument::Synth => "instrument_synth",
+            AiSongInstrument::Drums => "instrument_drums",
         };
         let Some(plugin_id) = context.handles.plugins.get(instrument_ref) else {
             all_issues.push(plan_issue(
@@ -1986,14 +1792,39 @@ mod tests {
         assert!(!midi.contains("commands"));
         assert!(!midi.contains("uuid"));
         assert!(midi.len() < 8 * 1024);
+
+        let song = ai_plan_schema(AiPlanKind::SongStructure).to_string();
+        assert!(song.contains("instrument"));
+        assert!(song.contains("synth"));
+        assert!(song.contains("drums"));
     }
 
     #[test]
     fn context_plan_keeps_mixer_gain_edits_on_the_mix_schema() {
-        let prompt = "このトラックのgainを-3 dBにして";
-        let route = crate::jev_router::deterministic_route(prompt, true, true, false)
-            .expect("explicit mixer edit should be deterministic");
-        let plan = ContextPlan::for_request(prompt, &route);
+        let mut route = crate::jev_router::RoutePlan {
+            mode: crate::jev_router::ResponseMode::AnswerWithProjectContext,
+            project_summary: true,
+            selection_detail: true,
+            timeline_structure: false,
+            plugin_catalog: false,
+            action_catalog: false,
+            command_schema: false,
+            plan_required: false,
+            audio_analysis: false,
+            draft_only: false,
+            response_language: "en".to_owned(),
+            plan_kind: crate::jev_router::RoutePlanKind::Mix,
+            remember_preference: false,
+            requires_new_track: false,
+            requires_new_clip: false,
+            source: crate::jev_router::RouteSource::Fallback,
+            reason: "test".to_owned(),
+            confidence: None,
+        };
+        route.mode = crate::jev_router::ResponseMode::ProposeProjectEdit;
+        route.command_schema = true;
+        route.plan_kind = crate::jev_router::RoutePlanKind::Mix;
+        let plan = ContextPlan::for_request(&route);
         assert_eq!(plan.plan_kind, AiPlanKind::Mix);
         assert!(plan.command_schema);
         let schema = ai_plan_schema(plan.plan_kind).to_string();
@@ -2002,27 +1833,31 @@ mod tests {
     }
 
     #[test]
-    fn deterministic_gain_helpers_parse_delta_and_keep_first_tie() {
-        assert_eq!(
-            relative_gain_delta("最も音量の大きいトラックを2 db下げる"),
-            Some(-2.0)
-        );
-        assert_eq!(relative_gain_delta("raise gain 1.5 db"), Some(1.5));
-        assert_eq!(loudest_index([0.0, 0.0, -3.0].into_iter()), Some(0));
-    }
-
-    #[test]
-    fn deterministic_gain_helpers_reject_unbounded_or_directionless_edits() {
-        assert_eq!(relative_gain_delta("ゲインを1 dbにする"), None);
-        assert_eq!(relative_gain_delta("ゲインを25 db下げる"), None);
-    }
-
-    #[test]
     fn explicit_audio_asset_placement_uses_the_audio_clip_schema() {
-        let prompt = "サンプルをこのトラックに配置して";
-        let route = crate::jev_router::deterministic_route(prompt, true, true, false)
-            .expect("explicit audio placement should be deterministic");
-        let plan = ContextPlan::for_request(prompt, &route);
+        let mut route = crate::jev_router::RoutePlan {
+            mode: crate::jev_router::ResponseMode::AnswerWithProjectContext,
+            project_summary: true,
+            selection_detail: true,
+            timeline_structure: false,
+            plugin_catalog: false,
+            action_catalog: false,
+            command_schema: false,
+            plan_required: false,
+            audio_analysis: false,
+            draft_only: false,
+            response_language: "en".to_owned(),
+            plan_kind: crate::jev_router::RoutePlanKind::AudioClip,
+            remember_preference: false,
+            requires_new_track: false,
+            requires_new_clip: false,
+            source: crate::jev_router::RouteSource::Fallback,
+            reason: "test".to_owned(),
+            confidence: None,
+        };
+        route.mode = crate::jev_router::ResponseMode::ProposeProjectEdit;
+        route.command_schema = true;
+        route.plan_kind = crate::jev_router::RoutePlanKind::AudioClip;
+        let plan = ContextPlan::for_request(&route);
         assert_eq!(plan.plan_kind, AiPlanKind::AudioClip);
         assert!(plan.command_schema);
         assert!(

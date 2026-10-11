@@ -1161,12 +1161,6 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             } else {
                 None
             };
-            let prompt = messages
-                .iter()
-                .rev()
-                .find(|message| message.role == "user")
-                .map(|message| message.content.clone())
-                .unwrap_or_default();
             let provider_endpoint = endpoint.clone().unwrap_or_default();
             let config_dir = ctx.config_dir.clone();
             let event_sink = ctx.progress_sink();
@@ -1188,7 +1182,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                 });
                 let route = tokio::select! {
                     route = crate::jev_router::route_prompt(
-                        &prompt,
+                        &messages,
                         facade.query_state().is_ok(),
                         scope_track_id.is_some(),
                         scope_clip_id.is_some(),

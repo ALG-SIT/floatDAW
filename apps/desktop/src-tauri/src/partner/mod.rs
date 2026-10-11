@@ -79,61 +79,6 @@ enum Terminal {
     Cancelled,
 }
 
-/// Words with which a user asks to see a proposal rather than an applied edit.
-const DRAFT_MARKERS: &[&str] = &[
-    "draft",
-    "ドラフト",
-    "提案",
-    "候補",
-    "比較案",
-    "案を",
-    "propose",
-    "suggest",
-    "proposal",
-];
-
-fn wants_draft(prompt: &str) -> bool {
-    let mut lower = prompt.to_lowercase();
-    // Remove only explicit negations of a proposal. Positive proposal wording
-    // elsewhere still wins, including "do not apply; suggest a draft".
-    for negated in [
-        "no draft proposal",
-        "not a draft proposal",
-        "rather than a draft proposal",
-        "instead of a draft proposal",
-        "don't suggest a draft proposal",
-        "do not suggest a draft proposal",
-        "don't propose a draft proposal",
-        "do not propose a draft proposal",
-        "don't suggest a draft",
-        "do not suggest a draft",
-        "don't propose a draft",
-        "do not propose a draft",
-        "don't suggest",
-        "do not suggest",
-        "don't propose",
-        "do not propose",
-        "not a draft",
-        "no draft",
-        "rather than a draft",
-        "instead of a draft",
-        "提案ではなく",
-        "提案じゃなく",
-        "ドラフトではなく",
-        "draftではなく",
-        "候補ではなく",
-        "提案せず",
-        "提案しないで",
-        "提案は不要",
-        "ドラフトは不要",
-        "draftは不要",
-        "案を出さず",
-    ] {
-        lower = lower.replace(negated, " ");
-    }
-    DRAFT_MARKERS.iter().any(|marker| lower.contains(marker))
-}
-
 /// Draft mode state: the cumulative edit, re-proposed against the start revision.
 #[derive(Default)]
 struct DraftState {
@@ -216,6 +161,12 @@ struct Run<'a> {
     requires_edit: bool,
     /// The user explicitly asked for a plan before project changes.
     plan_required: bool,
+    /// The router model selected preference capture for this request.
+    remember_preference: bool,
+    /// Model-declared structural obligations, verified only against project IDs.
+    requires_new_track: bool,
+    requires_new_clip: bool,
+    route_plan_kind: crate::jev_router::RoutePlanKind,
     /// A single repair turn is allowed when the model tries to edit first.
     plan_repair_sent: bool,
     current_revision: Option<u64>,
@@ -320,7 +271,7 @@ pub(crate) async fn run(
             .replace('\n', " ")
     );
     let api = Arc::new(facade.agent_run_api(run_id, label));
-    let mode = if wants_draft(&prompt) {
+    let mode = if route.draft_only {
         Mode::Draft
     } else {
         Mode::Direct
@@ -341,14 +292,9 @@ pub(crate) async fn run(
     // A compound request can start with a read-only verb and still contain an
     // explicit project edit; plan gating follows the selected edit route while
     // `requires_edit` remains reserved for completion/verification behavior.
-    let latest_user_index = messages.iter().rposition(|message| message.role == "user");
-    let prior_user_history = latest_user_index.map_or(&messages[..], |index| &messages[..index]);
     let route_requires_edit = route.mode == crate::jev_router::ResponseMode::ProposeProjectEdit;
-    let plan_required = route_requires_edit
-        && latest_plan_directive(&prompt).unwrap_or_else(|| {
-            requires_plan_for_request(&prompt, route_requires_edit)
-                || persistent_plan_requirement(prior_user_history)
-        });
+    let plan_required = route_requires_edit && route.plan_required;
+    let remember_preference = route.remember_preference;
     let mut run = Run {
         facade,
         api,
@@ -362,12 +308,16 @@ pub(crate) async fn run(
         on_progress,
         run_id,
         mode,
-        japanese: context::prefers_japanese(&prompt),
+        japanese: route.response_language == "ja",
         prompt,
         user_messages,
         start_revision: 0,
         requires_edit,
         plan_required,
+        remember_preference,
+        requires_new_track: route.requires_new_track,
+        requires_new_clip: route.requires_new_clip,
+        route_plan_kind: route.plan_kind,
         plan_repair_sent: false,
         current_revision: None,
         verification_snapshot: None,
@@ -504,17 +454,6 @@ impl Run<'_> {
             .map_or(0, |(_, revision)| revision);
         self.verification_snapshot = self.current_project().await.map(|(project, _)| project);
         self.request_project = self.verification_snapshot.clone();
-        if self.prompt.contains("既存曲なら変更しない")
-            && self.request_project.as_ref().is_some_and(|project| {
-                project
-                    .tracks()
-                    .iter()
-                    .any(|track| !track.clips().is_empty())
-            })
-        {
-            self.requires_edit = false;
-        }
-
         if let Some(project) = &self.verification_snapshot {
             let id = project.meta().project_id().as_uuid();
             self.project_key = Some(id.to_string());
@@ -541,12 +480,9 @@ impl Run<'_> {
             None => None,
         };
         self.catalog = self.facade.get_agent_tools();
-        let memory_tools = self.memory_path.is_some()
-            && self
-                .user_messages
-                .last()
-                .is_some_and(|message| memory::states_preference(message));
+        let memory_tools = self.memory_path.is_some() && self.remember_preference;
         let mut active = tools::harness_tool_specs(memory_tools);
+        active.push(tools::edit_commands_spec());
         for name in tools::INITIAL_SHARED_TOOLS {
             if let Some(tool) = self.catalog.iter().find(|tool| tool.method == *name) {
                 active.push(tools::shared_tool_spec(tool));
@@ -1025,7 +961,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 // tool. Keep the prose in the conversation for diagnosis, but
                 // never expose that claim as the final answer when no edit exists.
                 if self.tool_calls > 0
-                    && self.needs_edit_repair(Some(response.text.trim()))
+                    && self.needs_edit_repair()
                     && self.edit_repairs < MAX_EDIT_REPAIRS
                 {
                     self.edit_repairs += 1;
@@ -1047,13 +983,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 if self.tool_calls > 0 || self.format_repairs >= MAX_FORMAT_REPAIRS {
                     // A model that keeps answering in prose is finishing; its
                     // edits are verified after settling, like a finish call.
-                    let has_unexplained_missing_edit =
-                        self.has_unfulfilled_edit(Some(response.text.trim()));
-                    let reply = if has_unexplained_missing_edit {
-                        String::new()
-                    } else {
-                        context::strip_degenerate_repetition(response.text.trim())
-                    };
+                    let reply = context::strip_degenerate_repetition(response.text.trim());
                     if !reply.is_empty() {
                         if !self.text.is_empty() {
                             self.text.push('\n');
@@ -1192,7 +1122,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 }
                 if call.name == "finish"
                     && self.edit_repairs < MAX_EDIT_REPAIRS
-                    && self.needs_edit_repair(call.arguments.get("message").and_then(Value::as_str))
+                    && self.needs_edit_repair()
                 {
                     self.edit_repairs += 1;
                     self.push_result(
@@ -1269,16 +1199,15 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         }
     }
 
-    fn needs_edit_repair(&self, explanation: Option<&str>) -> bool {
-        self.failed_edit_attempts == 0 && self.has_unfulfilled_edit(explanation)
+    fn needs_edit_repair(&self) -> bool {
+        self.failed_edit_attempts == 0 && self.has_unfulfilled_edit()
     }
 
-    fn has_unfulfilled_edit(&self, explanation: Option<&str>) -> bool {
+    fn has_unfulfilled_edit(&self) -> bool {
         self.requires_edit
             && self.edits.is_empty()
             && self.draft.commands.is_empty()
             && self.approvals.is_empty()
-            && !explanation.is_some_and(|text| explained_non_edit(&self.prompt, text))
     }
 
     fn note(&mut self, (japanese, english): (&str, &str)) {
@@ -1531,26 +1460,11 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             .get("query")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let mut found = tools::search_tools(query, &self.catalog, 6)
+        let found = tools::search_tools(query, &self.catalog, 6)
             .into_iter()
             .filter(|tool| self.mode == Mode::Direct || tools::allowed_in_draft_mode(&tool.method))
             .map(tools::shared_tool_spec)
             .collect::<Vec<_>>();
-        let lower = query.to_lowercase();
-        if [
-            "command",
-            "raw",
-            "schema",
-            "automation",
-            "tempo",
-            "clip",
-            "meter",
-        ]
-        .iter()
-        .any(|word| lower.contains(word))
-        {
-            found.insert(0, tools::edit_commands_spec());
-        }
         let mut added = Vec::new();
         let mut lines = Vec::new();
         for spec in found {
@@ -2394,7 +2308,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 return Outcome::Protected(json!({"text": feedback}));
             }
         }
-        let suppress_unsubstantiated_edit_claim = self.has_unfulfilled_edit(Some(&message));
+        let suppress_unsubstantiated_edit_claim = self.has_unfulfilled_edit();
         let message = context::strip_degenerate_repetition(&message);
         if !message.is_empty() && !suppress_unsubstantiated_edit_claim {
             if !self.text.is_empty() {
@@ -2850,24 +2764,73 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             && self.edits.is_empty()
             && self.draft.commands.is_empty()
         {
-            if explained_non_edit(&self.prompt, &self.text) {
-                terminal = Terminal::NeedsInput;
-            } else {
-                self.note((
-                    "依頼された編集が作成されていません。",
-                    "The requested edit was not created.",
-                ));
-                terminal = Terminal::Partial;
-            }
+            self.note((
+                "依頼された編集が作成されていません。",
+                "The requested edit was not created.",
+            ));
+            terminal = Terminal::Partial;
         }
         if matches!(terminal, Terminal::Completed | Terminal::Partial)
             && self.requires_edit
             && let (Some(before), Some(after)) =
                 (&self.request_project, &self.verification_snapshot)
-            && let Some(detail) = missing_requested_structure(&self.prompt, before, after)
+            && before == after
         {
-            self.text.push_str(&format!("\n{detail}"));
+            self.note((
+                "プロジェクト状態に編集結果が反映されていません。",
+                "The project state does not contain an applied edit.",
+            ));
             terminal = Terminal::Partial;
+        }
+        if matches!(terminal, Terminal::Completed | Terminal::Partial)
+            && let (Some(before), Some(after)) =
+                (&self.request_project, &self.verification_snapshot)
+        {
+            let missing_track = self.requires_new_track
+                && !after
+                    .tracks()
+                    .iter()
+                    .any(|track| !before.tracks().iter().any(|old| old.id() == track.id()));
+            let missing_clip = self.requires_new_clip
+                && !after.tracks().iter().any(|track| {
+                    track.clips().iter().any(|clip| {
+                        let content_matches = match self.route_plan_kind {
+                            crate::jev_router::RoutePlanKind::AudioClip => {
+                                matches!(&clip.content, float_core::ClipContent::Audio(_))
+                            }
+                            crate::jev_router::RoutePlanKind::MidiTrack => {
+                                matches!(&clip.content, float_core::ClipContent::Midi(_))
+                            }
+                            _ => true,
+                        };
+                        content_matches
+                            && !before.tracks().iter().any(|old_track| {
+                                old_track
+                                    .clips()
+                                    .iter()
+                                    .any(|old_clip| old_clip.id == clip.id)
+                            })
+                    })
+                });
+            if missing_track || missing_clip {
+                let (japanese, english) = match (missing_track, missing_clip) {
+                    (true, true) => (
+                        "新しいトラックとクリップが作成されていません。",
+                        "The requested new track and clip were not created.",
+                    ),
+                    (true, false) => (
+                        "新しいトラックが作成されていません。",
+                        "The requested new track was not created.",
+                    ),
+                    (false, true) => (
+                        "新しいクリップが作成されていません。",
+                        "The requested new clip was not created.",
+                    ),
+                    (false, false) => unreachable!(),
+                };
+                self.note((japanese, english));
+                terminal = Terminal::Partial;
+            }
         }
         if terminal == Terminal::Completed && !self.failed_effects.is_empty() {
             self.note((
@@ -3456,32 +3419,6 @@ fn compact_measurement(result: &Value) -> Value {
     }
 }
 
-/// Explanations of a missing prerequisite are requests for input, never proof
-/// that the requested edit was completed.
-fn explained_non_edit(prompt: &str, response: &str) -> bool {
-    let prompt = prompt.to_lowercase();
-    let response = response.to_lowercase();
-    let conditional = ["場合", "なら", "if ", "unless "]
-        .iter()
-        .any(|word| prompt.contains(word));
-    conditional
-        && [
-            "できない",
-            "できません",
-            "見つか",
-            "存在し",
-            "確認でき",
-            "特定でき",
-            "cannot",
-            "can't",
-            "not found",
-            "no lead",
-            "missing",
-        ]
-        .iter()
-        .any(|word| response.contains(word))
-}
-
 fn verification_summary(verification: &verify::Verification, japanese: bool) -> String {
     let mut lines = Vec::new();
     let part_checks = verification
@@ -3756,655 +3693,8 @@ fn request_requires_edit(route: &RoutePlan) -> bool {
     route.mode == crate::jev_router::ResponseMode::ProposeProjectEdit
 }
 
-const PLAN_DECLINE_CUES: &[&str] = &[
-    "計画はいらない",
-    "計画不要",
-    "計画いらない",
-    "計画は不要",
-    "計画は任意",
-    "計画は必要ありません",
-    "計画なしで",
-    "計画を立てなくていい",
-    "計画を立てなくて",
-    "計画を立てず",
-    "計画を示さず",
-    "計画を作らず",
-    "計画を教えなくていい",
-    "計画を教えなくてよい",
-    "計画は教えなくていい",
-    "計画を立てないで",
-    "計画を示さないで",
-    "計画を説明しないで",
-    "計画を教えないで",
-    "段取りを示さないで",
-    "don't make a plan",
-    "do not make a plan",
-    "don't include a plan",
-    "do not include a plan",
-    "don't plan your work",
-    "do not plan your work",
-    "don't need a plan",
-    "do not need a plan",
-    "no plan needed",
-    "no plan is required",
-    "the plan is optional",
-    "plan is optional",
-    "the plan is unnecessary",
-    "plan is unnecessary",
-    "without a plan",
-    "don't tell me your plan",
-    "do not tell me your plan",
-    "don't tell me the plan",
-    "do not tell me the plan",
-    "don't show me the plan",
-    "do not show me the plan",
-    "don't always show me the plan",
-    "do not always show me the plan",
-    "don't show me your plan",
-    "do not show me your plan",
-    "don't always show me your plan",
-    "do not always show me your plan",
-    "don't show me a plan",
-    "do not show me a plan",
-    "don't always show me a plan",
-    "do not always show me a plan",
-    "don't show me the plan every time",
-    "do not show me the plan every time",
-    "don't show me the plan every edit",
-    "do not show me the plan every edit",
-    "don't give me your plan",
-    "do not give me your plan",
-    "don't give me a plan",
-    "do not give me a plan",
-    "don't explain the plan",
-    "do not explain the plan",
-    "don't outline my steps",
-    "do not outline my steps",
-    "don't outline the steps",
-    "do not outline the steps",
-    "don't explain the steps",
-    "do not explain the steps",
-    "no need to give me your plan",
-    "no need to show me the plan",
-    "no need to explain the plan",
-    "no need to include a plan",
-    "no need to outline the steps",
-    "without telling me the plan",
-    "without showing me the plan",
-    "without giving me the plan",
-    "without outlining the steps",
-    "without explaining the steps",
-    "計画を見せないで",
-    "計画は示さなくていい",
-    "計画は見せなくていい",
-    "計画は教えなくていい",
-    "手順は説明しなくていい",
-];
-
-fn explicitly_declines_plan(prompt: &str) -> bool {
-    let normalized = normalized_plan_text(prompt);
-    crate::jev_router::split_request_clauses(&normalized)
-        .iter()
-        .any(|clause| {
-            !english_plan_prerequisite(clause)
-                && (PLAN_DECLINE_CUES
-                    .iter()
-                    .any(|phrase| clause.contains(phrase))
-                    || english_plan_action_is_negated(clause)
-                    || clause.contains("without a plan"))
-        })
-}
-
-fn normalized_plan_text(prompt: &str) -> String {
-    let unquoted = crate::jev_router::strip_quoted_spans(&prompt.to_lowercase());
-    crate::jev_router::normalize_english_apostrophes(&unquoted)
-}
-
-fn persistent_plan_requirement(messages: &[AiChatRole]) -> bool {
-    let mut required = false;
-    for message in messages.iter().filter(|message| message.role == "user") {
-        for sentence in plan_directive_clauses(&message.content) {
-            let mut pending_scope = false;
-            let mut sentence_scope = false;
-            for clause in sentence {
-                let normalized = normalized_plan_text(&clause);
-                let has_sentence_scope = ["from now on", "going forward", "今後"]
-                    .iter()
-                    .any(|marker| normalized.contains(marker));
-                let has_persistent_scope = [
-                    "always show",
-                    "always tell",
-                    "always give",
-                    "always include",
-                    "always make",
-                    "always outline",
-                    "always explain",
-                    "always before",
-                    "every time",
-                    "for each edit",
-                    "before each edit",
-                    "before any edits",
-                    "before all edits",
-                    "each time",
-                    "from now on",
-                    "going forward",
-                    "毎回",
-                    "今後",
-                    "どの編集",
-                    "すべての編集",
-                    "全ての編集",
-                    "編集するたび",
-                ]
-                .iter()
-                .any(|marker| normalized.contains(marker));
-                let has_directive =
-                    explicitly_declines_plan(&clause) || explicitly_requests_plan(&clause);
-                sentence_scope |= has_sentence_scope;
-                if has_persistent_scope {
-                    pending_scope = true;
-                }
-                if !has_directive {
-                    continue;
-                }
-                if (sentence_scope || pending_scope) && explicitly_declines_plan(&clause) {
-                    let is_one_time_exception = is_one_time_plan_scope(&normalized);
-                    if !is_one_time_exception {
-                        required = false;
-                    }
-                } else if (sentence_scope || pending_scope)
-                    && explicitly_requests_plan(&clause)
-                    && !is_one_time_plan_scope(&normalized)
-                {
-                    required = true;
-                }
-                pending_scope = false;
-            }
-        }
-    }
-    required
-}
-
-fn is_one_time_plan_scope(normalized_clause: &str) -> bool {
-    [
-        "for this edit",
-        "this edit only",
-        "for this one",
-        "for this task",
-        "for this operation",
-        "this time",
-        "今回",
-        "この編集では",
-        "この作業では",
-        "この操作では",
-    ]
-    .iter()
-    .any(|marker| normalized_clause.contains(marker))
-}
-
-fn plan_directive_clauses(prompt: &str) -> Vec<Vec<String>> {
-    normalized_plan_text(prompt)
-        .split_inclusive(['.', ';', '?', '!', '。', '；', '？', '！'])
-        .map(|sentence| {
-            let sentence = sentence.trim_end_matches(['.', ';', '?', '!', '。', '；', '？', '！']);
-            crate::jev_router::split_request_clauses(sentence)
-                .into_iter()
-                .flat_map(|clause| {
-                    clause
-                        .split(" but ")
-                        .flat_map(|part| part.split(" however "))
-                        .flat_map(|part| part.split("ただし"))
-                        .flat_map(|part| part.split("やはり"))
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>()
-                })
-                .collect()
-        })
-        .collect()
-}
-
-fn latest_plan_directive(prompt: &str) -> Option<bool> {
-    let mut directive = None;
-    for sentence in plan_directive_clauses(prompt) {
-        for clause in sentence {
-            if explicitly_declines_plan(&clause) {
-                directive = Some(false);
-            } else if explicitly_requests_plan(&clause) {
-                directive = Some(true);
-            }
-        }
-    }
-    directive
-}
-
-fn english_plan_tokens(clause: &str) -> Vec<&str> {
-    clause
-        .split_whitespace()
-        .map(|token| {
-            token.trim_matches(|character: char| {
-                !character.is_ascii_alphanumeric() && character != '\''
-            })
-        })
-        .filter(|token| !token.is_empty())
-        .collect()
-}
-
-fn english_plan_object_after<'a>(tokens: &[&'a str], verb_index: usize) -> Option<&'a str> {
-    const OBJECT_BOUNDARIES: &[&str] = &[
-        "what", "why", "how", "whether", "if", "when", "who", "whom", "whose", "where", "which",
-        "of", "about", "using", "to", "from", "in", "with", "for",
-    ];
-    let mut following = tokens.iter().skip(verb_index + 1).take(8).peekable();
-    while let Some(token) = following.next() {
-        if matches!(*token, "plan" | "plans" | "step" | "steps") {
-            return Some(token);
-        }
-        if *token == "that" {
-            let next = following.peek()?;
-            if matches!(**next, "plan" | "plans" | "step" | "steps") {
-                continue;
-            }
-            if matches!(**next, "a" | "an" | "the" | "my" | "your" | "our" | "their") {
-                return None;
-            }
-            // “that rough plan” is demonstrative; “that the plan is ready”
-            // starts a subordinate statement.
-            continue;
-        }
-        if OBJECT_BOUNDARIES.contains(token) {
-            return None;
-        }
-        // Other words here are modifiers of the requested object, such as
-        // “rough initial high-level plan”.
-    }
-    None
-}
-
-fn english_plan_action_is_negated(clause: &str) -> bool {
-    let tokens = english_plan_tokens(clause);
-    const ACTIONS: &[&str] = &[
-        "show", "tell", "give", "include", "make", "outline", "explain", "share", "offer",
-        "provide", "need", "plan",
-    ];
-    for (index, token) in tokens.iter().enumerate() {
-        let work_plan_verb = *token == "plan"
-            && tokens.get(index + 1..).is_some_and(|tail| {
-                tail.iter()
-                    .take(3)
-                    .any(|item| matches!(*item, "work" | "your"))
-            });
-        if !ACTIONS.contains(token)
-            || (english_plan_object_after(&tokens, index).is_none() && !work_plan_verb)
-        {
-            continue;
-        }
-        let lookback_start = index.saturating_sub(5);
-        let scope_start = tokens[lookback_start..index]
-            .iter()
-            .rposition(|word| matches!(*word, "until" | "unless"))
-            .map_or(lookback_start, |boundary| lookback_start + boundary + 1);
-        let preceding = &tokens[scope_start..index];
-        if preceding.iter().any(|word| {
-            matches!(
-                *word,
-                "don't" | "never" | "not" | "without" | "no" | "cannot" | "can't"
-            )
-        }) || preceding.windows(2).any(|pair| pair == ["do", "not"])
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn english_plan_action_requested(clause: &str) -> bool {
-    let tokens = english_plan_tokens(clause);
-    const ACTIONS: &[&str] = &[
-        "show", "tell", "give", "include", "make", "outline", "explain", "share", "offer",
-        "provide", "need",
-    ];
-    let action_requests_plan = tokens.iter().enumerate().any(|(index, token)| {
-        ACTIONS.contains(token)
-            && english_plan_object_after(&tokens, index)
-                .is_some_and(|object| matches!(object, "plan" | "plans"))
-    });
-    let action_requests_pre_edit_steps = tokens.iter().enumerate().any(|(index, token)| {
-        ACTIONS.contains(token)
-            && english_plan_object_after(&tokens, index)
-                .is_some_and(|object| matches!(object, "step" | "steps"))
-            && [
-                "before making",
-                "before editing",
-                "before changes",
-                "before you edit",
-                "before you make changes",
-                "編集する前",
-                "編集前に",
-                "変更する前",
-                "変更前に",
-                "する前に",
-            ]
-            .iter()
-            .any(|phrase| clause.contains(phrase))
-    });
-    action_requests_plan
-        || action_requests_pre_edit_steps
-        || (tokens.contains(&"plan")
-            && tokens.iter().enumerate().any(|(index, token)| {
-                *token == "plan"
-                    && tokens
-                        .get(index + 1..)
-                        .is_some_and(|tail| tail.iter().take(3).any(|item| *item == "work"))
-            }))
-}
-
-fn english_plan_prerequisite(clause: &str) -> bool {
-    let tokens = english_plan_tokens(clause);
-    for (index, token) in tokens.iter().enumerate() {
-        if *token == "without" {
-            let has_plan = tokens.get(index + 1..).is_some_and(|tail| {
-                tail.iter()
-                    .take(4)
-                    .any(|item| matches!(*item, "plan" | "steps"))
-            });
-            let preceding = &tokens[index.saturating_sub(5)..index];
-            let refuses_to_proceed = preceding.iter().any(|word| {
-                matches!(
-                    *word,
-                    "can't" | "cannot" | "never" | "don't" | "not" | "won't"
-                )
-            }) && preceding.iter().any(|word| {
-                matches!(
-                    *word,
-                    "proceed"
-                        | "continue"
-                        | "edit"
-                        | "editing"
-                        | "change"
-                        | "changes"
-                        | "make"
-                        | "start"
-                )
-            });
-            if has_plan && refuses_to_proceed {
-                return true;
-            }
-        }
-        if *token == "unless" {
-            let has_plan_action = english_plan_condition_after(&tokens[index + 1..]);
-            let preceding = &tokens[..index];
-            if has_plan_action
-                && preceding
-                    .iter()
-                    .any(|word| matches!(*word, "can't" | "cannot" | "won't" | "mustn't"))
-            {
-                return true;
-            }
-        }
-        if *token == "until" {
-            let has_plan_action = english_plan_condition_after(&tokens[index + 1..]);
-            let preceding = &tokens[..index];
-            let refuses_to_change = preceding.iter().any(|word| {
-                matches!(
-                    *word,
-                    "don't" | "never" | "not" | "cannot" | "can't" | "won't" | "mustn't"
-                )
-            }) && preceding.iter().any(|word| {
-                matches!(
-                    *word,
-                    "proceed"
-                        | "continue"
-                        | "edit"
-                        | "editing"
-                        | "change"
-                        | "changes"
-                        | "make"
-                        | "start"
-                )
-            });
-            if has_plan_action && refuses_to_change {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn english_plan_condition_after(tokens: &[&str]) -> bool {
-    let active_request = tokens.iter().enumerate().any(|(index, token)| {
-        matches!(
-            *token,
-            "show" | "tell" | "give" | "make" | "provide" | "present"
-        ) && english_plan_object_after(tokens, index)
-            .is_some_and(|object| matches!(object, "plan" | "plans" | "step" | "steps"))
-    });
-    if active_request {
-        return true;
-    }
-
-    const AUXILIARIES: &[&str] = &[
-        "is", "are", "was", "were", "be", "been", "being", "has", "have", "had", "will", "should",
-        "can", "must", "get", "gets", "got",
-    ];
-    const PARTICIPLES: &[&str] = &[
-        "shown",
-        "given",
-        "presented",
-        "created",
-        "written",
-        "provided",
-        "prepared",
-        "outlined",
-        "shared",
-        "made",
-        "updated",
-        "finished",
-    ];
-    tokens.iter().enumerate().any(|(index, token)| {
-        matches!(*token, "plan" | "plans" | "step" | "steps")
-            && tokens
-                .iter()
-                .skip(index + 1)
-                .take(4)
-                .skip_while(|word| AUXILIARIES.contains(word))
-                .take(1)
-                .any(|word| PARTICIPLES.contains(word))
-    })
-}
-
-fn explicitly_requests_plan(prompt: &str) -> bool {
-    let unquoted = crate::jev_router::strip_quoted_spans(&prompt.to_lowercase());
-    let lower = crate::jev_router::normalize_english_apostrophes(&unquoted);
-    let clauses = crate::jev_router::split_request_clauses(&lower);
-    clauses.into_iter().any(|clause| {
-        if english_plan_prerequisite(&clause) {
-            return true;
-        }
-        if [
-            "after making the change",
-            "after making changes",
-            "after the change",
-            "afterwards, explain",
-            "afterward",
-            "afterwards",
-            "later",
-            "post-edit",
-            "after the edit",
-            "after editing",
-            "after the edits",
-            "after edits",
-            "once the edit is done",
-            "once the edits are done",
-            "once you have made the change",
-            "変更後に",
-            "変更した後",
-            "作業後に",
-            "調整した後",
-        ]
-        .iter()
-        .any(|phrase| clause.contains(phrase))
-        {
-            return false;
-        }
-        if explicitly_declines_plan(&clause) {
-            return false;
-        }
-        if [
-            "とは何",
-            "とはどういう意味",
-            "どういう意味",
-            "方法は",
-            "方法を教えて",
-            "どうやって",
-            "what is ",
-            "what does ",
-            "what do you mean",
-            "how do i ",
-            "how can i ",
-            "how should i ",
-            "should i ",
-            "do i need to ",
-            "how to ",
-            "explain how to ",
-            "what a plan is",
-            "what the plan is",
-            "what the plan means",
-            "what a work plan",
-        ]
-        .iter()
-        .any(|phrase| clause.contains(phrase))
-        {
-            return false;
-        }
-        [
-            "計画を立て",
-            "計画を示",
-            "計画を説明",
-            "計画を教えて",
-            "計画と判断",
-            "作業の計画を",
-            "段取りを",
-            "show me the plan",
-            "tell me your plan",
-            "give me your plan",
-            "include a plan",
-            "make a plan",
-            "plan your work",
-        ]
-        .iter()
-        .any(|phrase| clause.contains(phrase))
-            || english_plan_action_requested(&clause)
-            || (["outline the steps", "explain the steps", "手順を説明"]
-                .iter()
-                .any(|phrase| clause.contains(phrase))
-                && [
-                    "before making",
-                    "before editing",
-                    "before changes",
-                    "before you edit",
-                    "before you make changes",
-                    "編集する前",
-                    "編集前に",
-                    "変更する前",
-                    "変更前に",
-                    "する前に",
-                ]
-                .iter()
-                .any(|phrase| clause.contains(phrase)))
-    })
-}
-
-fn requires_plan_for_request(prompt: &str, requires_edit: bool) -> bool {
-    requires_edit && explicitly_requests_plan(prompt)
-}
-
 fn requires_recorded_plan(tool_name: &str) -> bool {
     tool_name == "finish"
         || tool_name == "edit_commands"
         || (!tools::HARNESS_TOOLS.contains(&tool_name) && !tools::is_read_only(tool_name))
-}
-
-/// Checks concrete creation requests against project structure rather than prose.
-fn missing_requested_structure(
-    prompt: &str,
-    before: &float_core::Project,
-    after: &float_core::Project,
-) -> Option<&'static str> {
-    let lower = prompt.to_lowercase();
-    let creation = [
-        "create",
-        "add ",
-        "make ",
-        "作成",
-        "作って",
-        "作る",
-        "作り",
-        "追加",
-    ]
-    .iter()
-    .any(|word| lower.contains(word));
-    if before == after {
-        return Some("The requested edit did not change the project.");
-    }
-    if !creation {
-        return None;
-    }
-    if requests_new_structure(&lower, "track", &["トラックを", "トラックの作成"])
-        && !after
-            .tracks()
-            .iter()
-            .any(|track| before.track(track.id()).is_none())
-    {
-        return Some("The requested new track is missing from the edited project.");
-    }
-    if requests_new_structure(&lower, "clip", &["クリップを", "クリップの作成"])
-        && !after
-            .tracks()
-            .iter()
-            .flat_map(|track| track.clips())
-            .any(|clip| {
-                !before
-                    .tracks()
-                    .iter()
-                    .flat_map(|track| track.clips())
-                    .any(|old| old.id == clip.id)
-            })
-    {
-        return Some("The requested new clip is missing from the edited project.");
-    }
-    None
-}
-
-/// Only the object of a creation verb requires new structure: adding an effect
-/// to an existing MIDI track does not request another track.
-fn requests_new_structure(prompt: &str, noun: &str, japanese: &[&str]) -> bool {
-    if japanese.iter().any(|phrase| {
-        prompt.split_once(phrase).is_some_and(|(_, rest)| {
-            let clause = rest
-                .split(['。', '、', ';', '.'])
-                .next()
-                .unwrap_or_default();
-            ["作成", "作って", "作る", "作り", "追加"]
-                .iter()
-                .any(|verb| clause.contains(verb))
-                && !["しない", "しません", "作らない"]
-                    .iter()
-                    .any(|negation| clause.contains(negation))
-        })
-    }) {
-        return true;
-    }
-    let words = prompt.split_whitespace().collect::<Vec<_>>();
-    words.iter().enumerate().any(|(index, word)| {
-        if !matches!(*word, "create" | "add" | "make")
-            || index
-                .checked_sub(1)
-                .is_some_and(|previous| matches!(words[previous], "not" | "never" | "don't"))
-        {
-            return false;
-        }
-        words[index + 1..]
-            .iter()
-            .take_while(|word| !matches!(**word, "to" | "on" | "for" | "with" | "using"))
-            .any(|word| word.trim_matches(|ch: char| !ch.is_alphanumeric()) == noun)
-    })
 }

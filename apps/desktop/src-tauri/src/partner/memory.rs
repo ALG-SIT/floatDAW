@@ -195,38 +195,6 @@ pub(crate) fn prompt_block(store: &PreferenceStore, project_key: Option<&str>) -
     (!block.is_empty()).then_some(block)
 }
 
-/// Phrases with which users state a lasting preference rather than a one-off
-/// instruction. Only these turns may create a memory candidate.
-const PREFERENCE_MARKERS: &[&str] = &[
-    "いつも",
-    "毎回",
-    "今後",
-    "これから",
-    "好み",
-    "好きな",
-    "嫌い",
-    "この曲では",
-    "このプロジェクトでは",
-    "覚えて",
-    "always",
-    "from now on",
-    "i prefer",
-    "i like",
-    "i don't like",
-    "never ",
-    "remember",
-    "in this song",
-    "in this project",
-];
-
-/// Whether the user's message states a lasting preference.
-pub(crate) fn states_preference(message: &str) -> bool {
-    let lower = message.to_lowercase();
-    PREFERENCE_MARKERS
-        .iter()
-        .any(|marker| lower.contains(marker))
-}
-
 /// Adds a candidate after validating it against the user's own messages.
 ///
 /// `evidence` must be a verbatim excerpt of a user message in this run, so text
@@ -249,30 +217,13 @@ pub(crate) fn add_candidate(
             "A preference must be 1-{MAX_TEXT_CHARS} characters."
         ));
     }
-    // The evidence must come from the user's current request, and that
-    // request must state a lasting preference; quoted text or an old
-    // instruction elsewhere in the conversation does not qualify.
+    // Semantic intent and scope come from the model. The harness verifies
+    // provenance here; a candidate never enters prompts before user approval.
     let current = user_messages.last().copied().unwrap_or_default();
-    // The excerpt itself must state the lasting preference, so an unrelated
-    // instruction elsewhere in the same message cannot be generalized.
-    if evidence.chars().count() < 4 || !current.contains(evidence) || !states_preference(evidence) {
+    if evidence.chars().count() < 4 || !current.contains(evidence) {
         return Err(
-            "The evidence must be an exact excerpt of the user's current message, and that message must state a lasting preference."
-                .to_owned(),
+            "The evidence must be an exact excerpt of the user's current message.".to_owned(),
         );
-    }
-    let lower = evidence.to_lowercase();
-    if scope == PreferenceScope::Global
-        && [
-            "この曲では",
-            "このプロジェクトでは",
-            "in this song",
-            "in this project",
-        ]
-        .iter()
-        .any(|word| lower.contains(word))
-    {
-        return Err("A preference stated for this project cannot apply globally.".to_owned());
     }
     let mut store = load_for_update(path)?;
     if store
@@ -384,19 +335,21 @@ mod tests {
     }
 
     #[test]
-    fn project_evidence_cannot_be_generalized_globally() {
+    fn model_scope_is_only_a_candidate_until_the_user_approves() {
         let directory = tempfile::tempdir().unwrap();
-        assert!(
-            add_candidate(
-                &memory_path(directory.path()),
-                "Always bright",
-                PreferenceScope::Global,
-                "この曲では明るく",
-                &["この曲では明るく"],
-                uuid::Uuid::new_v4()
-            )
-            .is_err()
-        );
+        let path = memory_path(directory.path());
+        let item = add_candidate(
+            &path,
+            "Always bright",
+            PreferenceScope::Global,
+            "この曲では明るく",
+            &["この曲では明るく"],
+            uuid::Uuid::new_v4(),
+        )
+        .unwrap();
+        assert!(prompt_block(&load(&path), None).is_none());
+        review(&path, item.id, false, None).unwrap();
+        assert!(load(&path).items.is_empty());
     }
 
     #[test]
@@ -463,13 +416,6 @@ mod tests {
     }
 
     #[test]
-    fn preference_markers_detect_lasting_statements_only() {
-        assert!(states_preference("今後はリバーブを控えめにして"));
-        assert!(states_preference("I prefer dry drums"));
-        assert!(!states_preference("Lower the bass by 2 dB"));
-    }
-
-    #[test]
     fn a_corrupt_file_reads_as_empty_but_is_never_overwritten() {
         let directory = tempfile::tempdir().unwrap();
         let path = memory_path(directory.path());
@@ -528,7 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn evidence_must_come_from_the_current_request_that_states_a_preference() {
+    fn evidence_must_come_from_the_current_request() {
         let directory = tempfile::tempdir().unwrap();
         let path = memory_path(directory.path());
         let old_then_new = ["いつもリバーブを深くして", "ベースを2 dB下げて"];

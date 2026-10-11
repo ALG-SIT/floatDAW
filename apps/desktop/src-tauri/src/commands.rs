@@ -17,8 +17,8 @@ use crate::ai_planning::{
     AiPlanArtifact, AiPlanKind, AiProjectContext, AiSongPartPlan, AiSongStructurePlan,
     AiSongTrackRole, AiValidationIssue, ChatAiResult, ContextPlan, MusicValidationSummary,
     ProposalStatus, ai_plan_schema, beats_to_ticks, build_ai_context_with_handles, compile_ai_plan,
-    compile_ai_song_plan, deterministic_mix_plan, plan_issue, project_bar_start_tick,
-    validate_music_notes, validate_song_structure,
+    compile_ai_song_plan, plan_issue, project_bar_start_tick, validate_music_notes,
+    validate_song_structure,
 };
 #[cfg(test)]
 use crate::ai_planning::{build_ai_context, finalize_ai_response};
@@ -2473,12 +2473,6 @@ pub(crate) async fn chat_ai_core(
     );
 
     notify_ai_progress(&on_progress, "context_preparation");
-    let prompt = messages
-        .iter()
-        .rev()
-        .find(|message| message.role == "user")
-        .map(|message| message.content.as_str())
-        .unwrap_or_default();
     if route.allows_proposal() {
         return crate::partner::run(
             &facade,
@@ -2499,7 +2493,7 @@ pub(crate) async fn chat_ai_core(
         )
         .await;
     }
-    let context_plan = ContextPlan::for_request(prompt, &route);
+    let context_plan = ContextPlan::for_request(&route);
     let plan_kind = context_plan.plan_kind;
     let (project, parameter_metadata) = {
         let facade = facade.clone();
@@ -2531,65 +2525,6 @@ pub(crate) async fn chat_ai_core(
             &parameter_metadata,
         )
     });
-    if route.allows_proposal()
-        && plan_kind == AiPlanKind::Mix
-        && let (Some(project), Some(context)) = (project.as_ref(), context.as_ref())
-        && let Some(deterministic) =
-            deterministic_mix_plan(prompt, project, scope_track_id.as_deref())
-    {
-        let context_bytes = context.text.len();
-        let schema_bytes = serde_json::to_vec(&ai_plan_schema(plan_kind))
-            .ok()
-            .map(|schema| schema.len());
-        let plan_value = deterministic.value;
-        let mut validation_errors = Vec::new();
-        let mut proposal = None;
-        match compile_ai_plan(plan_kind, &plan_value, context, project) {
-            Ok((batch, _)) => {
-                let facade = facade.clone();
-                match run_service_call("chat_ai deterministic proposal", move || {
-                    facade
-                        .propose_ai_batch(batch)
-                        .map_err(|error| proposal_error_string(&error))
-                })
-                .await
-                {
-                    Ok(result) => proposal = Some(result),
-                    Err(error) => validation_errors.push(plan_issue("command_validation", error)),
-                }
-            }
-            Err(issues) => validation_errors = issues,
-        }
-        let (draft_id, base_revision, proposal_status) = if let Some(proposal) = proposal {
-            (
-                Some(proposal.draft_id),
-                Some(proposal.base_revision),
-                ProposalStatus::Ready,
-            )
-        } else {
-            (None, None, ProposalStatus::NeedsRepair)
-        };
-        let mut deterministic_route = route;
-        deterministic_route.reason = "deterministic_relative_gain".to_owned();
-        return Ok(ChatAiResult {
-            response: crate::ai_provider::AiResponse {
-                text: deterministic.explanation,
-                proposed_batch: Some(plan_value.clone()),
-                telemetry: None,
-            },
-            draft_id,
-            base_revision,
-            route: deterministic_route,
-            proposal_status,
-            validation_errors,
-            repairable_plan: (proposal_status == ProposalStatus::NeedsRepair).then_some(plan_value),
-            repair_attempts: 0,
-            music_validation: None,
-            plan_artifacts: Vec::new(),
-            context_bytes,
-            schema_bytes,
-        });
-    }
     let mut context_text = context
         .as_ref()
         .map(|context| context.text.clone())
@@ -2597,7 +2532,7 @@ pub(crate) async fn chat_ai_core(
             "=== DAW Project Snapshot ===\nNo active project loaded.\n============================\n"
                 .to_owned()
         });
-    if prompt_requests_audio_analysis(prompt) {
+    if route.audio_analysis {
         let sample_rate = project
             .as_ref()
             .map_or(48_000, |project| project.sample_rate);
@@ -3016,28 +2951,6 @@ pub(crate) async fn chat_ai_core(
     })
 }
 
-fn prompt_requests_audio_analysis(prompt: &str) -> bool {
-    let normalized = prompt.to_lowercase();
-    [
-        "mix",
-        "master",
-        "loudness",
-        "clipping",
-        "masking",
-        "frequency",
-        "audio quality",
-        "ミックス",
-        "マスター",
-        "音質",
-        "ラウドネス",
-        "クリップ",
-        "マスキング",
-        "周波数",
-    ]
-    .iter()
-    .any(|marker| normalized.contains(marker))
-}
-
 #[tauri::command]
 pub async fn cancel_ai_request(
     registry: State<'_, crate::ai_provider::AiRequestRegistry>,
@@ -3091,12 +3004,6 @@ pub async fn chat_ai(
         let facade = state.facade.clone();
         run_service_call("chat_ai query_state", move || Ok(facade.query_state().ok())).await?
     };
-    let prompt = messages
-        .iter()
-        .rev()
-        .find(|message| message.role == "user")
-        .map(|message| message.content.as_str())
-        .unwrap_or_default();
     let ep = endpoint.clone().unwrap_or_default();
     let timeout = Duration::from_secs(
         timeout_seconds.unwrap_or(crate::ai_provider::DEFAULT_AI_TIMEOUT_SECONDS) as u64,
@@ -3115,7 +3022,7 @@ pub async fn chat_ai(
     });
     let route = tokio::select! {
         route = crate::jev_router::route_prompt(
-            prompt,
+            &messages,
             project.is_some(),
             scope_track_id.is_some(),
             scope_clip_id.is_some(),
@@ -3438,19 +3345,6 @@ mod tests {
     }
 
     #[test]
-    fn audio_analysis_gate_only_matches_sound_judgement_prompts() {
-        assert!(prompt_requests_audio_analysis(
-            "ミックスのクリッピングとマスキングを確認してください"
-        ));
-        assert!(prompt_requests_audio_analysis(
-            "Evaluate the master loudness"
-        ));
-        assert!(!prompt_requests_audio_analysis(
-            "このプロジェクトのテンポとトラック数だけを答えてください"
-        ));
-    }
-
-    #[test]
     fn test_build_ai_context_integrity() {
         let track_uuid = Uuid::new_v4();
         let clip_uuid = Uuid::new_v4();
@@ -3539,7 +3433,15 @@ mod tests {
                 plugin_catalog: true,
                 action_catalog: true,
                 command_schema: true,
-                source: crate::jev_router::RouteSource::Deterministic,
+                plan_required: false,
+                audio_analysis: false,
+                draft_only: false,
+                response_language: "en".to_owned(),
+                plan_kind: crate::jev_router::RoutePlanKind::Mix,
+                remember_preference: false,
+                requires_new_track: false,
+                requires_new_clip: false,
+                source: crate::jev_router::RouteSource::Llm,
                 reason: "test".to_owned(),
                 confidence: None,
             },
