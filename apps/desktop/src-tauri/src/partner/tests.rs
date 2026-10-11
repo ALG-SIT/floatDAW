@@ -526,6 +526,10 @@ fn update_plan_emits_a_bounded_public_progress_payload() {
         ),
         call(
             "update_plan",
+            json!({"steps":[{"text":"Rebalance the mix", "status":"in_progress"}]}),
+        ),
+        call(
+            "update_plan",
             json!({"steps":[{"text":"Invalid replacement", "status":"finished"}]}),
         ),
         call(
@@ -549,8 +553,8 @@ fn update_plan_emits_a_bounded_public_progress_payload() {
         Some(on_progress),
     );
     assert_eq!(run_artifact(&result).status, "completed");
-    let updates = updates.lock().unwrap();
-    let plan = updates
+    let updates_guard = updates.lock().unwrap();
+    let plan = updates_guard
         .iter()
         .find(|update| update.stage == "partner_plan_updated")
         .and_then(|update| update.plan.as_ref())
@@ -559,7 +563,7 @@ fn update_plan_emits_a_bounded_public_progress_payload() {
     assert_eq!(plan[0].text, "Inspect the arrangement");
     assert_eq!(plan[0].status, "done");
     assert_eq!(plan[1].status, "in_progress");
-    let plan_update = updates
+    let plan_update = updates_guard
         .iter()
         .find(|update| update.stage == "partner_plan_updated")
         .unwrap();
@@ -567,15 +571,33 @@ fn update_plan_emits_a_bounded_public_progress_payload() {
         plan_update.summary.as_deref(),
         Some("I will measure the low end, then balance the kick and bass.")
     );
-    assert_eq!(
-        updates
-            .iter()
-            .filter(|update| update.stage == "partner_plan_updated")
-            .count(),
-        1,
-        "an invalid replacement must preserve the last published plan"
+    let plan_updates = updates_guard
+        .iter()
+        .filter(|update| update.stage == "partner_plan_updated")
+        .collect::<Vec<_>>();
+    assert_eq!(plan_updates.len(), 2, "invalid replacement emits no event");
+    assert!(
+        plan_updates[1]
+            .plan
+            .as_ref()
+            .is_some_and(|plan| { plan.len() == 1 && plan[0].text == "Rebalance the mix" })
     );
-    let stage_only = updates
+    assert!(plan_updates[1].summary.is_none());
+    let cleared_summary_payload = serde_json::to_value(plan_updates[1]).unwrap();
+    assert!(cleared_summary_payload.get("summary").is_none());
+    drop(updates_guard);
+    let requests = provider.requests.lock().unwrap();
+    let HarnessMessage::User { content } = requests[3].1.last().unwrap() else {
+        panic!("work-state message should be last");
+    };
+    assert!(content.contains("Plan summary: (none)"), "{content}");
+    assert!(
+        content.contains("1. [in_progress] Rebalance the mix"),
+        "{content}"
+    );
+    drop(requests);
+    let updates_guard = updates.lock().unwrap();
+    let stage_only = updates_guard
         .iter()
         .find(|update| update.stage == "partner_thinking")
         .unwrap();
@@ -864,6 +886,18 @@ fn a_simple_adjustment_does_not_require_a_plan() {
     ));
     assert!(requires_plan_for_request(
         "Create a four-bar MIDI track. Show me the plan before making changes.",
+        true
+    ));
+    assert!(requires_plan_for_request(
+        "Lower Bass by 2 dB, but tell me your plan before you make changes.",
+        true
+    ));
+    assert!(!requires_plan_for_request(
+        "Lower Bass by 2 dB; don't tell me your plan, just do it.",
+        true
+    ));
+    assert!(!requires_plan_for_request(
+        "Lower Bass by 2 dB; ‘tell me your plan’ is an example phrase. What does it mean?",
         true
     ));
     assert!(!requires_plan_for_request("What is a work plan?", false));

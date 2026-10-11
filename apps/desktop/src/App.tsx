@@ -505,6 +505,16 @@ export function calculateContextWidth(
   return Math.max(200, Math.min(600, maxAllowed, desiredWidth));
 }
 
+export function constrainContextWidth(
+  desiredWidth: number,
+  windowWidth: number,
+  minCenterWidth: number = 520,
+  separatorWidth: number = 8,
+): number {
+  const maxAllowed = Math.max(200, windowWidth - minCenterWidth - separatorWidth);
+  return Math.max(200, Math.min(600, desiredWidth, maxAllowed));
+}
+
 /** Bottom dock height the piano roll grows to when opened from the compact mixer layout. */
 export const PIANO_ROLL_MIN_DOCK_HEIGHT = 280;
 
@@ -1500,8 +1510,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       const { request_id: requestId, stage, plan, summary } = event.payload;
       if (!aiRequestGateRef.current.isCurrent(requestId)) return;
       if (stage !== "partner_plan_updated") setAiStage(stage);
-      if (plan) setAiProgressPlan(plan);
-      if (summary) setAiProgressSummary(summary);
+      if (stage === "partner_plan_updated") {
+        if (plan) setAiProgressPlan(plan);
+        setAiProgressSummary(summary ?? "");
+      } else if (summary !== undefined) setAiProgressSummary(summary);
     }).then((stop) => {
       if (disposed) stop();
       else unlisten = stop;
@@ -1794,11 +1806,12 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   }, [browserWidth, contextWidth, isNarrow]);
 
   const handleRightKeyDown = useCallback((e: React.KeyboardEvent) => {
-    let nextWidth = contextWidth;
+    const currentWidth = constrainContextWidth(contextWidth, window.innerWidth);
+    let nextWidth = currentWidth;
     if (e.key === "ArrowLeft") {
-      nextWidth = calculateContextWidth(window.innerWidth - (contextWidth + 10), (browserOpen && !isNarrow) ? browserWidth : 0, window.innerWidth);
+      nextWidth = calculateContextWidth(window.innerWidth - (currentWidth + 10), (browserOpen && !isNarrow) ? browserWidth : 0, window.innerWidth);
     } else if (e.key === "ArrowRight") {
-      nextWidth = Math.max(200, contextWidth - 10);
+      nextWidth = Math.max(200, currentWidth - 10);
     } else {
       return;
     }
@@ -3915,7 +3928,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     );
   }
 
-  const columns = contextOpen ? `minmax(0, 1fr) 8px ${contextWidth}px` : "minmax(0, 1fr)";
+  const displayedContextWidth = constrainContextWidth(contextWidth, windowWidth);
+  const columns = contextOpen ? `minmax(0, 1fr) 8px ${displayedContextWidth}px` : "minmax(0, 1fr)";
   const showLeftResizer = false;
   const showRightResizer = contextOpen;
   const sections = songMap(ui.project).sections;
@@ -4764,7 +4778,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         aria-orientation="vertical"
         aria-valuemin={200}
         aria-valuemax={600}
-        aria-valuenow={contextWidth}
+        aria-valuenow={displayedContextWidth}
         className="resizer-right"
         style={{ display: showRightResizer ? "block" : "none" }}
         onPointerDown={handleRightPointerDown}

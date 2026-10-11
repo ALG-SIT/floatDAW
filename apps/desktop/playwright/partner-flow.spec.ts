@@ -13,6 +13,9 @@ test("keeps the one-screen conversation and composer reachable through waiting, 
     const original = internals.invoke.bind(internals);
     const callbacks = new Map<number, (message: unknown) => void>();
     const eventHandlers = new Map<string, (message: unknown) => void>();
+    (window as unknown as { __PARTNER_TEST_PROGRESS__: (payload: Record<string, unknown>) => void; __PARTNER_TEST_REQUEST_ID__: string }).__PARTNER_TEST_PROGRESS__ = payload => {
+      eventHandlers.get("float://ai-progress")?.({ event: "float://ai-progress", id: 1, payload });
+    };
     const originalTransformCallback = internals.transformCallback.bind(internals);
     internals.transformCallback = (callback) => {
       const id = originalTransformCallback(callback);
@@ -32,6 +35,7 @@ test("keeps the one-screen conversation and composer reachable through waiting, 
       if (command === "chat_ai") {
         attempt++;
         const requestId = String(args.requestId);
+        (window as unknown as { __PARTNER_TEST_REQUEST_ID__: string }).__PARTNER_TEST_REQUEST_ID__ = requestId;
         eventHandlers.get("float://ai-progress")?.({ event: "float://ai-progress", id: 1, payload: {
           request_id: requestId,
           stage: "partner_plan_updated",
@@ -96,6 +100,43 @@ test("keeps the one-screen conversation and composer reachable through waiting, 
   await expect(page.locator(".partner-live-plan")).toContainText("Measure kick and bass overlap");
   await expect(page.locator(".partner-decision-summary")).toContainText("Check the frequency balance");
   await expectComposerInsidePane();
+  await page.evaluate(() => {
+    const testWindow = window as unknown as {
+      __PARTNER_TEST_PROGRESS__: (payload: Record<string, unknown>) => void;
+      __PARTNER_TEST_REQUEST_ID__: string;
+    };
+    testWindow.__PARTNER_TEST_PROGRESS__({
+      request_id: testWindow.__PARTNER_TEST_REQUEST_ID__,
+      stage: "measure_mix",
+      summary: "Measured the bass balance before changing levels.",
+    });
+  });
+  await expect(page.locator(".partner-decision-summary")).toContainText("Measured the bass balance");
+  await page.evaluate(() => {
+    const testWindow = window as unknown as {
+      __PARTNER_TEST_PROGRESS__: (payload: Record<string, unknown>) => void;
+      __PARTNER_TEST_REQUEST_ID__: string;
+    };
+    testWindow.__PARTNER_TEST_PROGRESS__({
+      request_id: testWindow.__PARTNER_TEST_REQUEST_ID__,
+      stage: "validation",
+    });
+  });
+  await expect(page.locator(".partner-decision-summary")).toContainText("Measured the bass balance");
+  await page.evaluate(() => {
+    const testWindow = window as unknown as {
+      __PARTNER_TEST_PROGRESS__: (payload: Record<string, unknown>) => void;
+      __PARTNER_TEST_REQUEST_ID__: string;
+    };
+    testWindow.__PARTNER_TEST_PROGRESS__({
+      request_id: testWindow.__PARTNER_TEST_REQUEST_ID__,
+      stage: "partner_plan_updated",
+      plan: [{ text: "Recheck the updated balance", status: "in_progress" }],
+    });
+  });
+  await expect(page.locator(".partner-live-plan")).toContainText("Recheck the updated balance");
+  await expect(page.locator(".partner-live-plan")).not.toContainText("Measure kick and bass overlap");
+  await expect(page.locator(".partner-decision-summary")).toHaveCount(0);
   await page.screenshot({ path: testInfo.outputPath("partner-wait.png") });
 
   await page.evaluate(() => window.dispatchEvent(new Event("finish-test-reply")));
@@ -168,6 +209,92 @@ test("docks the context sidebar beside the editor at compact and wide desktop si
   await expect(pane).toBeHidden();
   await expect(editor).toHaveCSS("width", "1280px");
   await assertNoOverlap(1920, 1200, "partner-sidebar-1920x1200.png");
+});
+
+test("clamps the stored context width to the viewport and restores it on a wider window", async ({ page }) => {
+  await installTauriFixture(page);
+  await page.setViewportSize({ width: 1920, height: 1000 });
+  await page.goto("/");
+  await page.getByRole("button", { name: /^Empty project/ }).click();
+  const toggle = page.getByRole("button", { name: "AI Partner", exact: true });
+  const pane = page.locator(".ai-pane");
+  const editor = page.locator(".editor-pane");
+  await toggle.click();
+
+  const separator = page.locator(".resizer-right");
+  const separatorBox = await separator.boundingBox();
+  expect(separatorBox).not.toBeNull();
+  await page.mouse.move(separatorBox!.x + separatorBox!.width / 2, separatorBox!.y + 100);
+  await page.mouse.down();
+  await page.mouse.move(1920 - 600 - 4, separatorBox!.y + 100);
+  await page.mouse.up();
+  await expect(separator).toHaveAttribute("aria-valuenow", "600");
+  expect(await page.evaluate(() => localStorage.getItem("float-context-width"))).toBe("600");
+
+  await page.setViewportSize({ width: 960, height: 800 });
+  await expect(separator).toHaveAttribute("aria-valuenow", "432");
+  const [narrowPane, narrowEditor] = await Promise.all([pane.boundingBox(), editor.boundingBox()]);
+  expect(narrowPane).not.toBeNull();
+  expect(narrowEditor).not.toBeNull();
+  expect(narrowPane!.width).toBeLessThanOrEqual(432);
+  expect(narrowEditor!.width).toBeGreaterThanOrEqual(520);
+  expect(narrowEditor!.x + narrowEditor!.width).toBeLessThanOrEqual(narrowPane!.x);
+
+  await toggle.click();
+  await expect(pane).toBeHidden();
+  await toggle.click();
+  await expect(separator).toHaveAttribute("aria-valuenow", "432");
+  expect(await page.evaluate(() => localStorage.getItem("float-context-width"))).toBe("600");
+
+  await page.setViewportSize({ width: 1920, height: 1000 });
+  await expect(separator).toHaveAttribute("aria-valuenow", "600");
+  await expect.poll(async () => (await pane.boundingBox())!.width).toBeGreaterThan(590);
+});
+
+test("keeps History and Analysis content scrollable inside the context dock", async ({ page }) => {
+  const tracks = Array.from({ length: 36 }, (_, index) => ({
+    track_id: `track-${index}`,
+    kind: "audio" as const,
+    name: `Long track ${index}`,
+    gain_db: 0,
+    pan: 0,
+    mute: false,
+    solo: false,
+    effects: [],
+    plugin_health: [],
+    automation: [],
+    clips: [],
+  }));
+  const prior_history = Array.from({ length: 32 }, (_, index) => ({
+    history_entry_id: index + 1,
+    revision: index + 1,
+    actor: "user" as const,
+    label: `Earlier edit ${index}`,
+    command_kinds: ["set_track_param"],
+    timestamp: index + 1,
+  }));
+  await installTauriFixture(page, { tracks, prior_history });
+  await page.setViewportSize({ width: 960, height: 800 });
+  await page.goto("/");
+  const emptyProjectButton = page.getByRole("button", { name: /^Empty project/ });
+  if (await emptyProjectButton.count()) await emptyProjectButton.click();
+  const partnerToggle = page.getByRole("button", { name: "AI Partner", exact: true });
+  if (!(await page.locator(".ai-pane").isVisible())) await partnerToggle.click();
+  const pane = page.locator(".ai-pane");
+
+  await pane.getByRole("tab", { name: "History", exact: true }).click();
+  const historyPanel = page.locator("#context-panel-history");
+  await expect(historyPanel).toBeVisible();
+  await expect(historyPanel).toHaveCSS("overflow-y", "auto");
+  await historyPanel.evaluate(node => { node.scrollTop = node.scrollHeight; });
+  await expect(historyPanel.getByText("Earlier edit 31")).toBeInViewport();
+
+  await pane.getByRole("tab", { name: "Analysis", exact: true }).click();
+  const analysisPanel = page.locator("#context-panel-analysis");
+  await expect(analysisPanel).toBeVisible();
+  await expect(analysisPanel).toHaveCSS("overflow-y", "auto");
+  await analysisPanel.evaluate(node => { node.scrollTop = node.scrollHeight; });
+  await expect(analysisPanel.getByText("Long track 35")).toBeInViewport();
 });
 
 test("lists external proposals compactly with no production forms and keeps the composer reachable without an AI provider", async ({ page }, testInfo) => {

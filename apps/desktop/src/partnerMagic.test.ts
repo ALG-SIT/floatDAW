@@ -27,12 +27,12 @@ function entry(overrides: Partial<HistoryEntry> = {}): HistoryEntry {
   };
 }
 
-function project(history: HistoryEntry[], revision = 2): DesktopState {
+function project(history: HistoryEntry[], revision = 2, effectIds: string[] = []): DesktopState {
   return {
     project_path: "/test/project.float",
     revision,
     history,
-    tracks: [{ track_id: "track-1", clips: [{ clip_id: "midi-1", content: { type: "midi" } }] }],
+    tracks: [{ track_id: "track-1", effects: effectIds.map((id) => ({ id })), clips: [{ clip_id: "midi-1", content: { type: "midi" } }] }],
   } as unknown as DesktopState;
 }
 
@@ -59,6 +59,20 @@ describe("Partner edit magic", () => {
     expect(partnerMagicSignal(project([first, second], 3), baseline)?.runId).toBe("run-1:3");
   });
 
+  it("accepts a contiguous fresh AI burst when the projected history view omitted its prefix", () => {
+    const tail = Array.from({ length: 10 }, (_, index) => {
+      const id = index + 8;
+      return entry({
+        history_entry_id: id,
+        base_snapshot_id: `snapshot-${id - 1}`,
+        resulting_snapshot_id: `snapshot-${id}`,
+      });
+    });
+    expect(partnerMagicSignal(project(tail, 17), baseline)?.runId).toBe("run-1:17");
+    const brokenTail = tail.map((item, index) => index === 4 ? { ...item, history_entry_id: item.history_entry_id + 1 } : item);
+    expect(partnerMagicSignal(project(brokenTail, 17), baseline)).toBeNull();
+  });
+
   it("rejects history gaps between the projected baseline and the first new entry", () => {
     const gap = entry({ base_snapshot_id: "older-snapshot", resulting_snapshot_id: "snapshot-2" });
     expect(partnerMagicSignal(project([gap]), baseline)).toBeNull();
@@ -77,6 +91,20 @@ describe("Partner edit magic", () => {
     expect(signal?.clipIds).toEqual([]);
     expect(signal?.midiNoteIds).toEqual({});
     expect(selectMagicChimeNotes(signal!, false)).toEqual([]);
+  });
+
+  it("maps added-effect and effect-parameter diffs to the owning track", () => {
+    const add = entry({ diff: { ...entry().diff, changes: [{
+      target: { type: "effect", id: "effect-uuid" }, operation: "add", before: null,
+      after: { type: "effect", value: { id: "effect-uuid", enabled: true } }, quantize_error_samples: null,
+    }] } });
+    const params = entry({ diff: { ...entry().diff, changes: [{
+      target: { type: "effect", id: "effect-uuid" }, operation: "set",
+      before: { type: "effect_param", value: 0.2 }, after: { type: "effect_param", value: 0.7 }, quantize_error_samples: null,
+    }] } });
+    expect(changedClipIds(add, project([], 1, ["effect-uuid"])).trackIds).toEqual(["track-1"]);
+    expect(partnerMagicSignal(project([params], 2, ["effect-uuid"]), baseline)?.trackIds).toEqual(["track-1"]);
+    expect(partnerMagicSignal(project([entry({ ...add, actor: { type: "user" }, source: "ui" })]), baseline)).toBeNull();
   });
 
   it("finds notes inside a full clip payload created by an AI commit", () => {

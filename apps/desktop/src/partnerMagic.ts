@@ -86,6 +86,12 @@ export function changedClipIds(entry: HistoryEntry, project: DesktopState): { cl
   const trackIds = [...new Set(entry.diff.changes.flatMap((change) =>
     change.target.type === "track" && change.target.id ? [change.target.id] : [],
   ))];
+  const effectIds = new Set(entry.diff.changes.flatMap((change) =>
+    change.target.type === "effect" && change.target.id ? [change.target.id] : [],
+  ));
+  for (const track of project.tracks) {
+    if (track.effects.some((effect) => effectIds.has(effect.id))) trackIds.push(track.track_id);
+  }
   const midiNoteIds: Record<string, string[]> = {};
   for (const change of entry.diff.changes) {
     if (change.target.type !== "clip" || !change.target.id) continue;
@@ -113,7 +119,7 @@ export function changedClipIds(entry: HistoryEntry, project: DesktopState): { cl
   const midiClipIds = new Set(project.tracks.flatMap((track) => track.clips
     .filter((clip) => clip.content.type === "midi" && changed.has(clip.clip_id))
     .map((clip) => clip.clip_id)));
-  return { clipIds: [...changed], trackIds, midiClipIds: [...midiClipIds], midiNoteIds };
+  return { clipIds: [...changed], trackIds: [...new Set(trackIds)], midiClipIds: [...midiClipIds], midiNoteIds };
 }
 
 /** Derives a one-shot signal from a newly projected AI history entry. */
@@ -125,11 +131,16 @@ export function partnerMagicSignal(
   const entries = [...project.history].sort((a, b) => a.history_entry_id - b.history_entry_id);
   const nextEntries = entries.filter((entry) => entry.history_entry_id > baseline.historyCursor);
   if (nextEntries.length === 0) return null;
-  if (baseline.snapshotId !== null && nextEntries[0].base_snapshot_id !== baseline.snapshotId) return null;
+  const omittedPrefix = nextEntries[0].history_entry_id > baseline.historyCursor + 1;
+  if (!omittedPrefix && baseline.snapshotId !== null && nextEntries[0].base_snapshot_id !== baseline.snapshotId) return null;
+  if (omittedPrefix && nextEntries.some((entry) => entry.actor.type !== "ai" || entry.source !== "ai" || entry.diff.changes.length === 0)) return null;
   let expectedSnapshot: string | null = null;
+  let expectedHistoryId: number | null = null;
   for (const entry of nextEntries) {
+    if (expectedHistoryId !== null && entry.history_entry_id !== expectedHistoryId + 1) return null;
     if (expectedSnapshot && entry.base_snapshot_id !== expectedSnapshot) return null;
     expectedSnapshot = entry.resulting_snapshot_id;
+    expectedHistoryId = entry.history_entry_id;
   }
   if (nextEntries.some((entry) => isUndoRedoAction(entry.action_id))) return null;
   const relevantEntries = nextEntries.filter((entry) => entry.actor.type === "ai" && entry.source === "ai"

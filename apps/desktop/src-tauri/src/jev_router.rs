@@ -191,8 +191,12 @@ pub fn deterministic_route(
             "how do i ",
             "how can i ",
             "how to ",
+            "how should i ",
             "what should i ",
             "どうやって",
+            "どうすれば",
+            "どうしたら",
+            "すればいいですか",
             "するには",
             "方法を",
             "方法は",
@@ -254,7 +258,7 @@ pub fn deterministic_route(
             "insert ",
             "place ",
         ],
-    );
+    ) || english_mix_imperative(&prompt);
     let conditional_existing_project_guard = contains_any(
         &prompt,
         &[
@@ -483,6 +487,28 @@ fn contains_any(text: &str, terms: &[&str]) -> bool {
     terms.iter().any(|term| text.contains(term))
 }
 
+fn english_mix_imperative(prompt: &str) -> bool {
+    let prompt = prompt.trim();
+    let prompt = prompt
+        .strip_prefix("please ")
+        .unwrap_or(prompt)
+        .trim_start();
+    [
+        "mix the tracks",
+        "mix this song",
+        "mix the song",
+        "mix this track",
+        "mix the track",
+    ]
+    .iter()
+    .any(|verb_phrase| {
+        prompt.strip_prefix(verb_phrase).is_some_and(|rest| {
+            let rest = rest.trim().trim_matches(['.', ',', '!', '?']).trim();
+            rest.is_empty() || matches!(rest, "please" | "now" | "together" | "please now")
+        })
+    })
+}
+
 pub(crate) fn strip_quoted_spans(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
     let mut closing = None;
@@ -504,6 +530,7 @@ pub(crate) fn strip_quoted_spans(text: &str) -> String {
         let end = match ch {
             '"' | '`' => Some(ch),
             '“' => Some('”'),
+            '‘' => Some('’'),
             '「' => Some('」'),
             '『' => Some('』'),
             '\'' if single_quote => Some('\''),
@@ -831,6 +858,33 @@ mod tests {
                 ResponseMode::AnswerWithProjectContext,
             ),
             (
+                "この曲のミックスを調整したいのですが、どうすればいいですか？",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            ("Mix the tracks", true, ResponseMode::ProposeProjectEdit),
+            ("Mix this song", true, ResponseMode::ProposeProjectEdit),
+            (
+                "Please mix this song.",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "How should I mix this song?",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "Mix the tracks is a phrase from a tutorial; what does it mean?",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "Don't mix the tracks; explain their balance.",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
                 "How do I balance the selected track?",
                 true,
                 ResponseMode::AnswerWithProjectContext,
@@ -958,6 +1012,26 @@ mod tests {
                 false
             )
             .is_none()
+        );
+        assert!(
+            deterministic_route(
+                "‘Mix this song’ is a phrase from a tutorial; what does it mean?",
+                true,
+                false,
+                false
+            )
+            .is_none()
+        );
+        assert!(
+            deterministic_route(
+                "This song uses ‘mix the tracks’ as a lyric; explain the phrase.",
+                true,
+                false,
+                false
+            )
+            .unwrap()
+            .mode
+                != ResponseMode::ProposeProjectEdit
         );
     }
 

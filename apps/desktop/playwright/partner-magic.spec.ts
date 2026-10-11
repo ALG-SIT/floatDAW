@@ -55,7 +55,7 @@ test("animates only new AI MIDI edits, then settles and captures the rendered en
     const originalTransform = internals.transformCallback.bind(internals);
     const originalInvoke = internals.invoke.bind(internals);
     let project: Record<string, unknown> | null = null;
-    let pendingSource: "ai" | "ui" | "mix" | null = null;
+    let pendingSource: "ai" | "ui" | "mix" | "effect_add" | "effect_params" | null = null;
     let projectEventCallback: ((message: unknown) => void) | null = null;
 
     internals.transformCallback = (callback) => {
@@ -69,7 +69,8 @@ test("animates only new AI MIDI edits, then settles and captures the rendered en
         return args.handler;
       }
       if (command === "magic_test_emit_commit") {
-        pendingSource = args.source === "ai" ? "ai" : args.source === "mix" ? "mix" : "ui";
+        pendingSource = args.source === "ai" || args.source === "mix" || args.source === "effect_add" || args.source === "effect_params"
+          ? args.source : "ui";
         const revision = typeof project?.revision === "number" ? project.revision + 1 : 2;
         projectEventCallback?.({ event: "float://event", id: 1, payload: { type: "revision", revision } });
         return null;
@@ -82,25 +83,33 @@ test("animates only new AI MIDI edits, then settles and captures the rendered en
           pendingSource = null;
           const revision = Number(project.revision) + 1;
           const oldHistory = project.history as HistoryEntry[];
-          const tracks = project.tracks as Array<{ gain_db: number; clips: Array<{ content: { type: string; value: { notes: MidiNote[] } } }> }>;
+          const tracks = project.tracks as Array<{ gain_db: number; effects: Array<{ id: string; plugin_id: { backend: string; id: string }; stable_slot_id: string; enabled: boolean; params: Record<string, number>; state_ref: null; latency_samples: number }>; clips: Array<{ content: { type: string; value: { notes: MidiNote[] } } }> }>;
           const notes = source === "ai" ? [initialNote, addedNote] : source === "ui" ? [initialNote] : tracks[0].clips[0].content.value.notes;
           const newHistory = {
             ...historySeed,
             history_entry_id: oldHistory.at(-1)!.history_entry_id + 1,
             source: source === "ui" ? "ui" : "ai",
             actor: source === "ui" ? { type: "user" } : { type: "ai", session_id: "playwright-session" },
-            action_id: source === "ai" ? "partner.write_notes" : source === "mix" ? "partner.set_track_mix" : "command.set_clip_gain",
+            action_id: source === "ai" ? "partner.write_notes" : source === "mix" ? "partner.set_track_mix"
+              : source === "effect_add" ? "partner.add_effect" : source === "effect_params" ? "partner.set_effect_params" : "command.set_clip_gain",
             undo_group: source === "ui" ? null : { id: "playwright-run", label: "AI edit" },
             base_snapshot_id: `snapshot-${Number(project.revision)}`,
             resulting_snapshot_id: `snapshot-${revision}`,
             diff: { ...historySeed.diff, changes: [source === "mix" ? {
               target: { type: "track", id: "magic-midi-track" }, operation: "set",
               before: { type: "track_mix", value: { gain_db: 0, pan: 0 } }, after: { type: "track_mix", value: { gain_db: -3, pan: 0 } }, quantize_error_samples: null,
+            } : source === "effect_add" || source === "effect_params" ? {
+              target: { type: "effect", id: "effect-uuid" }, operation: source === "effect_add" ? "add" : "set",
+              before: source === "effect_add" ? null : { type: "effect_param", value: 0.2 },
+              after: source === "effect_add" ? { type: "effect", value: { id: "effect-uuid", enabled: true } } : { type: "effect_param", value: 0.7 },
+              quantize_error_samples: null,
             } : { ...historySeed.diff.changes[0], after: { type: "notes", value: notes } }] },
           } as HistoryEntry;
           project.revision = revision;
           project.history = [...oldHistory, newHistory];
           tracks[0].clips[0].content.value.notes = notes;
+          if (source === "effect_add") tracks[0].effects.push({ id: "effect-uuid", plugin_id: { backend: "built_in", id: "reverb" }, stable_slot_id: "slot-1", enabled: true, params: {}, state_ref: null, latency_samples: 0 });
+          if (source === "effect_params") tracks[0].effects[0].params = { room: 0.7 };
           if (source === "mix") tracks[0].gain_db = -3;
         }
         (window as Window & { __magicRevision?: number }).__magicRevision = Number(project.revision);
@@ -145,6 +154,16 @@ test("animates only new AI MIDI edits, then settles and captures the rendered en
   await page.evaluate(() => window.__TAURI_INTERNALS__!.invoke("magic_test_emit_commit", { source: "mix" }));
   await expect(page.locator(".partner-magic-track-arrival")).toHaveCount(1);
   await expect(page.locator(".partner-magic-track-arrival")).toHaveCSS("animation-name", "partner-track-arrival");
+  await expect(page.locator(".grid-note").first()).not.toHaveClass(/partner-magic-note/);
+  await expect(page.locator(".partner-magic-track-arrival")).toHaveCount(0, { timeout: 2_500 });
+
+  await page.evaluate(() => window.__TAURI_INTERNALS__!.invoke("magic_test_emit_commit", { source: "effect_add" }));
+  await expect(page.locator(".partner-magic-track-arrival")).toHaveCount(1);
+  await expect(page.locator(".grid-note").first()).not.toHaveClass(/partner-magic-note/);
+  await expect(page.locator(".partner-magic-track-arrival")).toHaveCount(0, { timeout: 2_500 });
+
+  await page.evaluate(() => window.__TAURI_INTERNALS__!.invoke("magic_test_emit_commit", { source: "effect_params" }));
+  await expect(page.locator(".partner-magic-track-arrival")).toHaveCount(1);
   await expect(page.locator(".grid-note").first()).not.toHaveClass(/partner-magic-note/);
 });
 

@@ -46,6 +46,17 @@ describe("AI partner panel layout regressions", () => {
     expect(css).toContain(".partner-panel .chat-messages-list { flex: 1 1 0; min-height: 0; height: auto; overflow-x: hidden; overflow-y: auto; }");
   });
 
+  it("clamps dock width on narrow viewports without overwriting the saved width", () => {
+    expect(appSource).toContain("constrainContextWidth(contextWidth, windowWidth)");
+    expect(appSource).toContain("Math.max(200, windowWidth - minCenterWidth - separatorWidth)");
+  });
+
+  it("keeps non-Partner context tabs independently scrollable", () => {
+    const songMapCss = readFileSync(resolve(__dirname, "song-map.css"), "utf8");
+    expect(songMapCss).toContain('.song-map-shell > .ai-pane > [role="tabpanel"]:not(.partner-panel)');
+    expect(songMapCss).toContain("overflow-y: auto; overscroll-behavior: contain;");
+  });
+
   it("does not submit Enter used to confirm Japanese IME composition", () => {
     expect(appSource).toContain("imeComposingRef.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229");
     expect(appSource).toContain("Date.now() - imeCompositionEndedAtRef.current < 120");
@@ -56,6 +67,12 @@ describe("AI partner panel layout regressions", () => {
     expect(appSource).toContain('className="partner-live-plan" role="group" aria-labelledby="partner-live-plan-heading"');
     expect(appSource).toContain('<small aria-hidden="true">{t("partner.elapsed"');
     expect(appSource).not.toContain('className="ai-magic-wait" role="status" aria-live="polite"');
+  });
+
+  it("clears a previous public summary when a replacement plan has no summary", () => {
+    expect(appSource).toContain('if (stage === "partner_plan_updated") {');
+    expect(appSource).toContain('setAiProgressSummary(summary ?? "");');
+    expect(appSource).toContain('else if (summary !== undefined) setAiProgressSummary(summary);');
   });
 
   it("keeps route internals and generation-stage artifacts out of chat messages", () => {
