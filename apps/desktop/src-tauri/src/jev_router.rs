@@ -203,40 +203,36 @@ pub fn deterministic_route(
             "したほうがいい",
         ],
     );
-    let asks_for_advice = contains_any(
-        &prompt,
-        &[
-            "アドバイスしてください",
-            "アドバイスください",
-            "アドバイスをください",
-            "助言してください",
-            "助言ください",
-            "助言をください",
-            "アドバイスをお願いします",
-            "アドバイスをもらえますか",
-            "相談してください",
-            "相談に乗って",
-            "相談したい",
-            "意見を聞かせて",
-            "どう思いますか",
-            "どう思う？",
-            "give me advice",
-            "could you give me advice",
-            "give advice",
-            "advise me",
-            "please advise",
-            "could you advise",
-            "can you advise",
-            "any advice",
-            "i'd like advice",
-            "what would you recommend",
-            "what do you recommend",
-            "could you recommend",
-            "please recommend",
-            "what do you think",
-            "could you share your thoughts",
-        ],
-    );
+    let asks_for_advice = english_advice_request(&prompt)
+        || contains_any(
+            &prompt,
+            &[
+                "アドバイスしてください",
+                "アドバイスください",
+                "アドバイスをください",
+                "助言してください",
+                "助言ください",
+                "助言をください",
+                "アドバイスをお願いします",
+                "アドバイスをもらえますか",
+                "アドバイスをいただけますか",
+                "アドバイスいただけますか",
+                "アドバイスお願いします",
+                "助言をお願いします",
+                "ご意見をください",
+                "相談してください",
+                "相談に乗って",
+                "相談したい",
+                "相談に乗ってください",
+                "相談してもいいですか",
+                "意見を聞かせて",
+                "どう思いますか",
+                "どう思う？",
+                "any advice",
+                "what do you think",
+                "could you share your thoughts",
+            ],
+        );
     let asks_for_edit = contains_any(
         &prompt,
         &[
@@ -521,6 +517,52 @@ fn contains_any(text: &str, terms: &[&str]) -> bool {
     terms.iter().any(|term| text.contains(term))
 }
 
+fn english_advice_request(text: &str) -> bool {
+    const REQUEST_VERBS: &[&str] = &["give", "offer", "provide", "share", "advise", "recommend"];
+    const ADVICE_WORDS: &[&str] = &[
+        "advice",
+        "feedback",
+        "guidance",
+        "recommendation",
+        "recommendations",
+        "thoughts",
+    ];
+    const REQUEST_FRAMES: &[&[&str]] = &[
+        &["could", "you"],
+        &["can", "you"],
+        &["would", "you"],
+        &["will", "you"],
+        &["what", "would", "you"],
+        &["what", "do", "you"],
+        &["please"],
+    ];
+
+    text.split(['.', ';', '?', '!', '\n']).any(|clause| {
+        let words: Vec<_> = clause
+            .split_whitespace()
+            .map(|word| word.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '\''))
+            .collect();
+        words.iter().enumerate().any(|(verb_index, verb)| {
+            if !REQUEST_VERBS.contains(verb) {
+                return false;
+            }
+            let framed = REQUEST_FRAMES.iter().any(|frame| {
+                verb_index >= frame.len() && &words[verb_index - frame.len()..verb_index] == *frame
+            });
+            let imperative = verb_index == 0;
+            let verb = *verb;
+            if (verb == "advise" || verb == "recommend") && (framed || imperative) {
+                return true;
+            }
+            let object = words
+                .iter()
+                .skip(verb_index + 1)
+                .any(|word| ADVICE_WORDS.contains(word));
+            (framed || imperative) && object
+        })
+    })
+}
+
 fn english_mix_imperative(prompt: &str) -> bool {
     let prompt = prompt.trim();
     let prompt = prompt
@@ -541,48 +583,49 @@ fn english_mix_imperative(prompt: &str) -> bool {
             if rest.is_empty() || matches!(rest, "please" | "now" | "together" | "please now") {
                 return true;
             }
-
-            let objective = ["for ", "at ", "to ", "using ", "with "]
-                .iter()
-                .find_map(|prefix| rest.strip_prefix(prefix));
-            objective.is_some_and(|objective| {
-                let words: Vec<_> = objective.split_whitespace().collect();
-                !words.is_empty()
-                    && !words.iter().any(|word| {
-                        matches!(
-                            word.trim_matches(|ch: char| !ch.is_ascii_alphanumeric()),
-                            "is" | "are"
-                                | "means"
-                                | "mean"
-                                | "was"
-                                | "were"
-                                | "does"
-                                | "do"
-                                | "did"
-                                | "should"
-                                | "would"
-                                | "could"
-                                | "can"
-                                | "will"
-                                | "has"
-                                | "have"
-                                | "sounds"
-                                | "works"
-                                | "refers"
-                                | "explains"
-                                | "don't"
-                                | "dont"
-                                | "without"
-                        )
-                    })
-                    && words.iter().all(|word| {
-                        !word
-                            .chars()
-                            .any(|ch| matches!(ch, '?' | '？' | ';' | '；' | '!' | '！'))
-                    })
-            })
+            mix_suffix_is_request(rest)
         })
     })
+}
+
+fn mix_suffix_is_request(suffix: &str) -> bool {
+    let words: Vec<_> = suffix
+        .split_whitespace()
+        .map(|word| word.trim_matches(|ch: char| !ch.is_alphanumeric() && ch != '\''))
+        .collect();
+    let has_conditional = words
+        .iter()
+        .any(|word| matches!(*word, "if" | "when" | "unless" | "whenever"));
+    !suffix
+        .chars()
+        .any(|ch| matches!(ch, '?' | '？' | ';' | '；' | '!' | '！'))
+        && (has_conditional
+            || !words
+                .iter()
+                .any(|word| matches!(*word, "should" | "would" | "could" | "can" | "will")))
+        && !words.iter().any(|word| {
+            matches!(
+                *word,
+                "is" | "are"
+                    | "means"
+                    | "mean"
+                    | "was"
+                    | "were"
+                    | "does"
+                    | "do"
+                    | "did"
+                    | "has"
+                    | "have"
+                    | "sounds"
+                    | "works"
+                    | "refers"
+                    | "explains"
+                    | "don't"
+                    | "dont"
+                    | "not"
+                    | "without"
+            )
+        })
 }
 
 pub(crate) fn strip_quoted_spans(text: &str) -> String {
@@ -974,6 +1017,26 @@ mod tests {
                 ResponseMode::AnswerWithProjectContext,
             ),
             (
+                "I want to adjust this song's mix; could you offer some advice?",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "I want to adjust this song's mix; could you provide detailed feedback?",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "I want to adjust this song's mix; please share some guidance.",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "Mix this song following the advice in my notes.",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
                 "この曲のミックスを調整したいです。参考記事のアドバイスを踏まえて進めてください。",
                 true,
                 ResponseMode::ProposeProjectEdit,
@@ -1012,6 +1075,16 @@ mod tests {
             ),
             (
                 "Mix this song for streaming and radio",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "Mix this song if possible",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "Mix the tracks when you can",
                 true,
                 ResponseMode::ProposeProjectEdit,
             ),
@@ -1057,6 +1130,11 @@ mod tests {
             ),
             (
                 "Mix this song for streaming？",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "Mix this song if possible?",
                 true,
                 ResponseMode::AnswerWithProjectContext,
             ),

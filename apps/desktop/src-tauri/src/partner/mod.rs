@@ -338,7 +338,13 @@ pub(crate) async fn run(
         .map(|message| message.content.clone())
         .collect::<Vec<_>>();
     let requires_edit = request_requires_edit(&prompt, &route);
-    let plan_required = requires_plan_for_request(&prompt, requires_edit);
+    // A compound request can start with a read-only verb and still contain an
+    // explicit project edit; plan gating follows the selected edit route while
+    // `requires_edit` remains reserved for completion/verification behavior.
+    let plan_required = requires_plan_for_request(
+        &prompt,
+        route.mode == crate::jev_router::ResponseMode::ProposeProjectEdit,
+    );
     let mut run = Run {
         facade,
         api,
