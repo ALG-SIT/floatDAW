@@ -54,7 +54,7 @@
 - 作業状態に現在のrevisionを示し、traceにcall ID、履歴ID、前後のrevisionを構造化して残す。
 - 読み込みの取り消しとコミットを同じゲートで順序付ける。完了した読み込みの状態にもUndoの履歴IDとrevisionを残す。
 
-最終コードでworkspace全テスト1,289件が成功した。15件は各テストの実機・live service・release計測などの条件を要するためignoredとした。workspace Clippy、fmt check、バイナリのbuildも成功した。最初のworkspace実行ではML Workerの起動タイムアウト検査1件がNotStartedとCrashedの期待値の差で失敗した。単独再実行とworkspace全体の再実行は成功した。
+最終コードでworkspace全テスト1,290件が成功した。15件は各テストの実機・live service・release計測などの条件を要するためignoredとした。workspace Clippy、fmt check、バイナリのbuildも成功した。最初のworkspace実行ではML Workerの起動タイムアウト検査1件がNotStartedとCrashedの期待値の差で失敗した。単独再実行とworkspace全体の再実行は成功した。
 
 ## レビュー修正後の受け入れ
 
@@ -158,8 +158,35 @@ GeminiのP04では、実測音量が大きいAcoustic Guitarを選んだが、�
 
 - 依頼との照合は、編集の有無、新しいトラック・クリップ、変更パートの無音などを検査する。任意の自然言語で指定した音楽的な内容や、ノート数の一致を網羅して判定する仕組みではない。
 - 音声の検査はデジタル信号の測定であり、音楽的な質を判定しない。プラグインを再現できない結果、範囲の不足、revisionの変化は未測定として残す。
-- 好みの本文と根拠の意味の一致は自動判定しない。共通語の一致を必須にすると、言い換えや翻訳を誤って拒否するため、本人が本文・根拠・スコープを並べて承認する。曲内の条件が明示された根拠をglobalへ昇格させる候補は拒否する。
+- 好みの本文と根拠の意味の一致は自動判定しない。共通語の一致を必須にすると、言い換えや翻訳を誤って拒否するため、本人が本文・根拠・スコープを並べて承認する。スコープはモデルが提案し、本人の承認まで候補をプロンプトへ投入しない。
 - 旧パスキーからproject IDへの移行は、旧パスでプロジェクトを開いた時に行う。移行前にフォルダを動かした記憶のキーは、自動で対応付けられない。
 - 文脈長の問い合わせが失敗した場合は、保守的な既定値32,768を使う。provider echoのトークン数は文字数からの見積もりである。
 - 読み込みのコミットが取り消しより先なら、そのコミットを残してUndo情報を示す。書き出しの終端を確認できない場合、後からファイルの書き込みが終わる可能性を結果に残す。
-- P01の一般質問の経路判定は、Partnerループの前段にある。今回の変更に含めない。
+
+
+## モデルによる意図判定と編集の確認
+
+依頼文のキーワード、文型、否定、引用、言語の推測、相対ゲインの直接実行を廃止した。Jevまたは選択中のLLMへ会話履歴を渡し、編集・相談、Draft、計画、解析、作業種別、返答言語、好みの候補、新規トラック・クリップの要否を構造化して受け取る。分類できない場合はプロジェクトを編集せず、アプリから短い案内を返す。長すぎる会話を回答モデルへ再送しない。
+
+LM Studioの`qwen3.6-35b-a3b-splash`とGeminiの`gemini-3.8-flash`で、多言語の編集・相談、Draft、編集前の計画、会話履歴の継続指示を各7件確認した。分類の7件は両モデルで成功した。実行は`cargo test -p float-desktop --test partner_model_routing_live -- --ignored --nocapture`、Geminiは`FLOAT_ROUTE_LIVE_PROVIDER=gemini`を指定する。
+
+同梱デモを複製し、`scripts/ai_partner_accept.py`で実編集も確認した。
+
+| モデル | 音量変更 P04 | MIDI作成 P06 |
+| --- | --- | --- |
+| Qwen | Trumpetのゲインを9 dBから7 dBへ変更するDraftを作成、他の設定は維持 | 配置する区間の確認で停止 |
+| Gemini | 同じ変更のDraftを作成、他の設定は維持 | Float SynthのMIDIトラック1本、13ノート、3.75小節のDraftを作成 |
+
+Qwenへ配置を先頭の1小節目と指定した追加の確認では、音源検索に成功した後、同じ検索を繰り返し、ハーネスが入力待ちで停止した。編集としての分類は正しく、途中の変更はなかった。モデルによる実行の安定性にはこの制約が残る。Geminiの両ケースではDraftを取り消して元の状態へ戻り、元のプロジェクトのSHA-256、revision、全トラックを維持した。
+
+計画と解析を必要とする依頼では、構造化された条件を満たしてから編集する。条件付き依頼で変更不要だった場合は、読み取り操作の結果を根拠とする明示的な変更なしの完了を受け付ける。相談だけの好みの記憶は候補の作成に限定し、編集ツールを提供しない。分類と実行は一つの期限を共有する。
+
+ローカルCI相当の検証は`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`を実行した。workspaceは1,312件成功、失敗0件、16件ignored、desktop libは290件成功、1件ignoredである。測定の完了、解析前の変更の拒否、読み取り専用の記憶候補、revisionに結び付けた変更なしの完了、BCP 47の日本語タグ、分類と実行の共有期限の回帰を含む。Clippyはwarning 0である。
+
+`scripts/agent_accept.sh`も成功した。48 kHz、48,384 frames、peak 0.5、discontinuities 0である。受け入れ判定器のPythonテスト37件も成功した。
+
+Qwenの条件付き変更なしの検査で、分類の時間切れを無変更だけで成功と数える判定器の不具合を修正した。受け入れ判定はLLMまたはJevによる成功した編集分類、完了したPartner実行、構造化された`no_change`を必須にする。分類には利用者が指定した残り時間を渡し、60秒の独自上限を廃止した。
+
+workspace再実行は全1,312件成功、16件ignoredである。最初の実行ではworker poolの回復テストでxrun数が期待値より1多かった。該当テストの単独実行とworkspace全体の再実行は成功した。テストの期待値とエンジン処理は変更していない。
+
+QwenのP08再検証は64.916秒で成功した。既存の141小節・19トラックを読み、LLMによる編集分類の後、Partnerが`completed`と`no_change`で終了した。Draft、編集、Undo追加は0件で、元の状態の復元検査も成功した。実行は`python3 scripts/ai_partner_accept.py --project tmp/demo0102/song1.floatproj --provider lm_studio --model qwen3.6-35b-a3b-splash --no-jev --prompt-id P08_sixteen_bar_song --timeout 600 --max-iterations 6`である。

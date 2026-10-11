@@ -8,6 +8,15 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[test]
+fn response_language_uses_the_bcp47_primary_subtag_case_insensitively() {
+    assert!(response_language_is_japanese("ja"));
+    assert!(response_language_is_japanese("JA-jp"));
+    assert!(response_language_is_japanese("ja-JP"));
+    assert!(!response_language_is_japanese("en"));
+    assert!(!response_language_is_japanese("jafoo"));
+}
+
 /// Returns scripted responses in order and records every request.
 /// Something done to the project before a given request, standing in for the
 /// user editing while the Partner works.
@@ -2156,6 +2165,208 @@ fn read_only_response_cannot_complete_an_edit_request() {
 }
 
 #[test]
+fn an_inspected_conditional_noop_can_finish_without_edit_repair() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    add_midi_track(&booted.facade, "Lead");
+    let before = booted.facade.revision().unwrap();
+    let provider = ScriptedProvider::new(vec![
+        call("project_summary", json!({})),
+        call(
+            "finish",
+            json!({
+                "message":"The project has no Lead track, so I made no changes.",
+                "outcome":"no_change",
+                "reason":"Project inspection showed that the existing Lead track is already present."
+            }),
+        ),
+    ]);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "If a Lead track exists, make no changes; otherwise create a new MIDI track.",
+        RoutePlan {
+            requires_new_track: true,
+            plan_kind: crate::jev_router::RoutePlanKind::MidiTrack,
+            ..edit_route()
+        },
+    );
+    assert_eq!(booted.facade.revision().unwrap(), before);
+    assert_eq!(run_artifact(&result).status, "completed");
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    assert!(
+        result
+            .response
+            .text
+            .contains("The project was not changed.")
+    );
+    assert!(
+        !result
+            .response
+            .text
+            .contains("The project has no Lead track")
+    );
+    assert_eq!(
+        run_artifact(&result).content["completion_outcome"],
+        "no_change"
+    );
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn a_conditional_noop_is_rejected_after_the_inspected_revision_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let facade = booted.facade.clone();
+    let provider = ScriptedProvider::new(vec![
+        call("project_summary", json!({})),
+        call(
+            "finish",
+            json!({
+                "message":"No change needed.",
+                "outcome":"no_change",
+                "reason":"The inspected project had no Lead track."
+            }),
+        ),
+        call(
+            "ask_user",
+            json!({"question":"Should I re-inspect the changed project?"}),
+        ),
+    ])
+    .before_request(1, move || {
+        add_midi_track(&facade, "External track");
+    });
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "If a Lead track exists, lower it; otherwise make no changes.",
+        edit_route(),
+    );
+    assert_eq!(run_artifact(&result).status, "needsinput");
+    let requests = provider.requests.lock().unwrap();
+    assert!(requests[2].1.iter().any(|message| matches!(
+        message,
+        HarnessMessage::ToolResult { name, is_error: true, content, .. }
+            if name == "finish" && content.contains("current revision")
+    )));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn audio_analysis_gate_skips_the_rest_of_a_mixed_tool_batch() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    add_midi_track(&booted.facade, "Bass");
+    let provider = ScriptedProvider::new(vec![
+        calls(vec![
+            ("set_track_mix", json!({"track":"Bass", "gain_db":-2.0})),
+            ("measure_mix", json!({})),
+            ("set_track_mix", json!({"track":"Bass", "gain_db":-2.0})),
+            (
+                "finish",
+                json!({"message":"Measured the mix and lowered Bass."}),
+            ),
+        ]),
+        call(
+            "ask_user",
+            json!({"question":"The measurement could not finish."}),
+        ),
+    ]);
+    let revision = booted.facade.revision().unwrap();
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Measure the mix, then lower Bass by 2 dB",
+        RoutePlan {
+            audio_analysis: true,
+            ..edit_route()
+        },
+    );
+    assert_eq!(run_artifact(&result).status, "needsinput");
+    assert_eq!(booted.facade.revision().unwrap(), revision);
+    assert!(
+        run_artifact(&result).content["edits"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert!(requests[0].0.contains(&"measure_mix".to_owned()));
+    assert!(requests[1].1.iter().any(|message| matches!(
+        message,
+        HarnessMessage::ToolResult { name, content, is_error: true, .. }
+            if name == "set_track_mix" && content.contains("measure_mix")
+    )));
+    let result_names = requests[1]
+        .1
+        .iter()
+        .filter_map(|message| match message {
+            HarnessMessage::ToolResult { name, .. }
+                if name == "measure_mix" || name == "set_track_mix" =>
+            {
+                Some(name.as_str())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        result_names,
+        ["set_track_mix", "measure_mix", "set_track_mix"]
+    );
+    assert!(requests[1].1.iter().any(|message| matches!(
+        message,
+        HarnessMessage::ToolResult { name, content, is_error: true, .. }
+            if name == "finish" && content.contains("No later edit or finish ran")
+    )));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn a_preference_only_route_has_no_project_edit_capabilities() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let revision = booted.facade.revision().unwrap();
+    let prompt = "今後はリバーブを控えめにしてほしい";
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "remember_preference",
+            json!({"text":"Use less reverb", "scope":"global", "evidence":prompt}),
+        ),
+        finish("今後はリバーブを控えめにします。"),
+    ]);
+    let result = run_scripted_messages_with_route_and_config(
+        &booted.facade,
+        &provider,
+        vec![AiChatRole {
+            role: "user".into(),
+            content: prompt.into(),
+        }],
+        RoutePlan {
+            remember_preference: true,
+            ..read_only_route()
+        },
+        Some(directory.path()),
+    );
+    assert_eq!(booted.facade.revision().unwrap(), revision);
+    let requests = provider.requests.lock().unwrap();
+    for forbidden in ["edit_commands", "set_track_mix", "create_midi_part"] {
+        assert!(
+            !requests[0].0.contains(&forbidden.to_owned()),
+            "{forbidden}"
+        );
+    }
+    assert!(requests[0].0.contains(&"remember_preference".to_owned()));
+    assert_eq!(run_artifact(&result).status, "completed");
+    let store = memory::load(&memory::memory_path(directory.path()));
+    assert_eq!(store.items.len(), 1);
+    assert_eq!(store.items[0].status, memory::PreferenceStatus::Candidate);
+    assert!(result.plan_artifacts.iter().any(|artifact| {
+        artifact.stage == "preference_candidate" && artifact.status == "pending_approval"
+    }));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
 fn draft_raw_lead_note_deletion_is_measured_alone_while_bass_remains_audible() {
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());
@@ -2182,7 +2393,6 @@ fn draft_raw_lead_note_deletion_is_measured_alone_while_bass_remains_audible() {
     let clip_id = clip.id;
     let revision = booted.facade.revision().unwrap();
     let provider = ScriptedProvider::new(vec![
-        call("find_tools", json!({"query": "raw command schema"})),
         call(
             "edit_commands",
             json!({"label": "Remove Lead note", "commands": [{"kind": "delete_notes", "payload": {"clip": clip_id, "notes": [note]}}]}),
@@ -2195,6 +2405,17 @@ fn draft_raw_lead_note_deletion_is_measured_alone_while_bass_remains_audible() {
         "DraftでLeadのノートを削除してください",
         draft_route(),
     );
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(
+        requests[0]
+            .0
+            .iter()
+            .filter(|name| name.as_str() == "edit_commands")
+            .count(),
+        1,
+        "raw commands are in the initial tool schema; no keyword search is needed"
+    );
+    drop(requests);
     assert_eq!(
         booted.facade.revision().unwrap(),
         revision,

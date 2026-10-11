@@ -128,7 +128,9 @@ pub(crate) fn harness_tool_specs(include_memory: bool) -> Vec<ToolSpec> {
             "finish",
             "End the request. Call it when the work is done or cannot continue. The harness verifies edits before reporting, so describe what you did and anything you could not do.",
             json!({"type":"object","properties":{
-                "message":{"type":"string","description":"Final reply to the user, in the user's language."}
+                "message":{"type":"string","description":"Final reply to the user, in the user's language."},
+                "outcome":{"type":"string","enum":["complete","no_change"],"description":"Use no_change only when successful project-state inspection shows that a conditional request requires no edit."},
+                "reason":{"type":"string","minLength":1,"maxLength":300,"description":"Required only for outcome no_change: briefly state the inspected project fact that made an edit unnecessary."}
             },"required":["message"]}),
         ),
         spec(
@@ -194,7 +196,9 @@ pub(crate) fn harness_tool_specs(include_memory: bool) -> Vec<ToolSpec> {
     specs
 }
 
-/// Specification of the raw-command tool, offered through `find_tools`.
+/// Specification of the raw-command tool, included in every run's initial schema.
+/// It is a harness tool rather than a shared catalog operation, so catalog search
+/// must not determine whether the model can call it.
 pub(crate) fn edit_commands_spec() -> ToolSpec {
     spec(
         "edit_commands",

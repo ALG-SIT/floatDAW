@@ -163,6 +163,17 @@ struct Run<'a> {
     plan_required: bool,
     /// The router model selected preference capture for this request.
     remember_preference: bool,
+    /// Whether this route may make project or file changes.
+    project_edit_allowed: bool,
+    /// Require a successful rendered mix measurement before any project edit.
+    audio_analysis_required: bool,
+    audio_analysis_satisfied: bool,
+    audio_analysis_repair_sent: bool,
+    /// A model-declared no-change result backed by project-state inspection.
+    explicit_noop: bool,
+    explicit_noop_reason: Option<String>,
+    project_state_inspected: bool,
+    project_inspection_revision: Option<u64>,
     /// Model-declared structural obligations, verified only against project IDs.
     requires_new_track: bool,
     requires_new_clip: bool,
@@ -271,7 +282,8 @@ pub(crate) async fn run(
             .replace('\n', " ")
     );
     let api = Arc::new(facade.agent_run_api(run_id, label));
-    let mode = if route.draft_only {
+    let project_edit_allowed = route.allows_proposal();
+    let mode = if route.draft_only && project_edit_allowed {
         Mode::Draft
     } else {
         Mode::Direct
@@ -308,13 +320,21 @@ pub(crate) async fn run(
         on_progress,
         run_id,
         mode,
-        japanese: route.response_language == "ja",
+        japanese: response_language_is_japanese(&route.response_language),
         prompt,
         user_messages,
         start_revision: 0,
         requires_edit,
         plan_required,
         remember_preference,
+        project_edit_allowed,
+        audio_analysis_required: route.audio_analysis,
+        audio_analysis_satisfied: false,
+        audio_analysis_repair_sent: false,
+        explicit_noop: false,
+        explicit_noop_reason: None,
+        project_state_inspected: false,
+        project_inspection_revision: None,
         requires_new_track: route.requires_new_track,
         requires_new_clip: route.requires_new_clip,
         route_plan_kind: route.plan_kind,
@@ -482,8 +502,21 @@ impl Run<'_> {
         self.catalog = self.facade.get_agent_tools();
         let memory_tools = self.memory_path.is_some() && self.remember_preference;
         let mut active = tools::harness_tool_specs(memory_tools);
-        active.push(tools::edit_commands_spec());
+        let memory_only = memory_tools && !self.project_edit_allowed;
+        if self.project_edit_allowed {
+            active.push(tools::edit_commands_spec());
+        } else if memory_only {
+            active.retain(|spec| {
+                matches!(
+                    spec.name.as_str(),
+                    "finish" | "ask_user" | "remember_preference"
+                )
+            });
+        }
         for name in tools::INITIAL_SHARED_TOOLS {
+            if !self.project_edit_allowed && !tools::is_read_only(name) {
+                continue;
+            }
             if let Some(tool) = self.catalog.iter().find(|tool| tool.method == *name) {
                 active.push(tools::shared_tool_spec(tool));
             }
@@ -652,6 +685,18 @@ impl Run<'_> {
                 "The user asked for a proposal. Your edits build one Draft that the user reviews and adopts; the project itself does not change during this request. Tools that record, import, export, or load files are unavailable. Because the user reviews the Draft before anything changes, choose unspecified details yourself (placement, range, instrument) and state them in finish instead of asking."
             }
         };
+        let route_capability = if self.project_edit_allowed {
+            ""
+        } else if self.remember_preference {
+            "This route allows preference capture only. Do not edit the project. You may call remember_preference with an exact excerpt from the user's own message; it creates a candidate for later approval."
+        } else {
+            "This route is read-only. Do not make project or file changes."
+        };
+        let audio_analysis_policy = if self.audio_analysis_required {
+            "A successful measure_mix call is required before any project-changing call. If measurement fails or cannot be completed, ask the user how to proceed without changing the project."
+        } else {
+            ""
+        };
         let mut prompt = format!(
             "You are Float DAW's production Partner. You work inside the user's DAW project through tools.\n\n\
 ## How to work\n\
@@ -659,9 +704,10 @@ impl Run<'_> {
 2. Inspect before editing: project_summary and inspect_track; use read_notes when existing MIDI pitches are needed. Never invent track, clip, or effect IDs; use names or the short ids (t:xxxx, fx:xxxx) the tools return.\n\
 3. Edit with the music tools. create_midi_part makes a MIDI track with its instrument, clip, and notes in one step.\n\
 4. Use measure_mix when you need a measurement to diagnose or choose an edit. Do not survey unchanged tracks for a simple parameter adjustment: the harness automatically checks the whole mix and every changed track after finish. Measurements are facts about the rendered signal; do not claim you listened, and keep hypotheses (for example masking) separate from measured facts.\n\
-5. Call finish with a short reply in the user's language. The harness then verifies edits; if it reports a problem, fix it or explain it.\n\
+5. Call finish with a short reply in the user's language. For a conditional request that requires no edit, use outcome no_change and give a concise reason only after successful project-state inspection. Otherwise use outcome complete. The harness verifies edits; if it reports a problem, fix it or explain it.\n\
 If information that blocks the work is missing, call ask_user. Use find_tools for anything the visible tools do not cover (automation, tempo, clips, recording, raw commands).\n\n\
 ## Edits\n{mode}\n\n\
+## Route constraints\n{route_capability}\n{audio_analysis_policy}\n\n\
 ## Note notation (read_notes, write_notes, create_midi_part)\n\
 One note per line: `bar:beat pitch length velocity`. bar counts from 1 in the project's bars; beat counts quarter notes from 1 and may be fractional (2.5, 1+1/3); length is in quarter notes (1/2, 1/3 allowed); pitch is a note name (C4 = MIDI 60, C#4, Db4) or a MIDI number; velocity is 1-127.\n\
 Example:\n1:1 C4 1 96\n1:2.5 E4 1/2 80\n\n\
@@ -672,7 +718,7 @@ Example:\n1:1 C4 1 96\n1:2.5 E4 1/2 80\n\n\
 - When the user explicitly says to ask if an edit target cannot be identified, a plausible guess is not enough. Use a target identified from project facts; otherwise call ask_user. Choosing defaults applies to unspecified nonblocking details, never to a required prerequisite or an explicit condition.\n\
 - Apply numerical parameter changes exactly as requested. A warning about possible clipping does not authorize clamping a gain or making additional adjustments. Preserve the requested delta and report the warning; use actual verification results to distinguish a warning from a measured failure.\n\
 - Audio, Bus and Master tracks have no MIDI notes to read. Do not retry read_notes after it reports that a track is not MIDI. For an independent new MIDI part, compose original notes using the project tempo and meter; existing audio notes are not a prerequisite. For a counter-melody explicitly tied to an existing Lead, require readable pitch data and explain or ask when it is absent.\n\
-- Honor every condition in the request. If it says not to change something when a condition holds (for example \"if the song already exists, do not change it\"), check the project, and when the condition holds, make no edit and explain why.\n\
+- Honor every condition in the request. If an inspected condition means no edit is needed, call finish with outcome no_change and state the relevant project fact in reason. This result is valid only after successful project-state inspection at the current revision.\n\
 - Reply in the language of the user's request.\n\n\
 ## Production Skill (workflow guidance)\n{}\n\n\
 ## Other Skills (read_skill)\n{skill_index}\n",
@@ -767,6 +813,13 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             "\nProject revision: {revision} (started at {})",
             self.start_revision
         ));
+        if self.audio_analysis_required {
+            state.push_str(if self.audio_analysis_satisfied {
+                "\nRequested pre-edit audio measurement: completed."
+            } else {
+                "\nRequested pre-edit audio measurement: pending. Only full, non-truncated measurements qualify; use an explicit shorter bar range if needed."
+            });
+        }
         if let Some(baseline) = self.baseline.as_ref().filter(|value| !value.is_null()) {
             let levels = Levels::from_result(baseline);
             state.push_str(&format!(
@@ -1034,6 +1087,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             let mut terminal = None;
             let mut edit_repair_requested = false;
             let mut plan_blocked_in_batch = false;
+            let mut audio_analysis_blocked_in_batch = false;
             for call in &calls {
                 if edit_repair_requested {
                     self.push_result(
@@ -1120,9 +1174,35 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     plan_blocked_in_batch = true;
                     continue;
                 }
+                if audio_analysis_blocked_in_batch
+                    && (call.name == "finish" || project_changing_tool(&call.name))
+                {
+                    self.push_result(
+                        call,
+                        "Not run: an earlier project edit in this batch was skipped pending audio analysis. No later edit or finish ran; retry every skipped edit in a new turn after the required measurement.".into(),
+                        true,
+                        true,
+                    );
+                    continue;
+                }
+                if self.audio_analysis_required
+                    && !self.audio_analysis_satisfied
+                    && project_changing_tool(&call.name)
+                {
+                    audio_analysis_blocked_in_batch = true;
+                    self.push_result(
+                        call,
+                        "Not run: this route requires a successful measure_mix result before project changes. No change was made; run measure_mix first and retry the edit.".into(),
+                        true,
+                        true,
+                    );
+                    continue;
+                }
                 if call.name == "finish"
                     && self.edit_repairs < MAX_EDIT_REPAIRS
                     && self.needs_edit_repair()
+                    && !self.finish_declares_valid_noop(call)
+                    && call.arguments.get("outcome").and_then(Value::as_str) != Some("no_change")
                 {
                     self.edit_repairs += 1;
                     self.push_result(
@@ -1135,6 +1215,27 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     continue;
                 }
                 terminal = self.dispatch(call).await;
+            }
+            if audio_analysis_blocked_in_batch && terminal.is_none() {
+                if self.audio_analysis_satisfied {
+                    self.audio_analysis_repair_sent = true;
+                    self.messages.push(HarnessMessage::User {
+                        content: "[Harness] The required measure_mix succeeded, but an earlier project edit in the same tool batch was skipped. No later edit or finish ran. In a new turn, retry every skipped project edit in the user's requested order; the measurement is already complete.".into(),
+                    });
+                    continue;
+                }
+                if !self.audio_analysis_repair_sent {
+                    self.audio_analysis_repair_sent = true;
+                    self.messages.push(HarnessMessage::User {
+                        content: "[Harness] The requested audio measurement has not succeeded. No project edit ran. Call measure_mix and wait for a successful result before retrying every skipped project edit. If measurement cannot complete, call ask_user.".into(),
+                    });
+                    continue;
+                }
+                self.note((
+                    "音声を測定できなかったため、プロジェクトを変更せずに停止しました。",
+                    "I stopped without changing the project because the requested audio measurement did not succeed.",
+                ));
+                return Terminal::NeedsInput;
             }
             if plan_blocked_in_batch && terminal.is_none() {
                 if self.plan.is_empty() {
@@ -1205,9 +1306,30 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
 
     fn has_unfulfilled_edit(&self) -> bool {
         self.requires_edit
+            && !self.explicit_noop
             && self.edits.is_empty()
             && self.draft.commands.is_empty()
             && self.approvals.is_empty()
+    }
+
+    fn finish_declares_valid_noop(&self, call: &ToolCall) -> bool {
+        let reason = call.arguments.get("reason").and_then(Value::as_str);
+        call.name == "finish"
+            && call.arguments.get("outcome").and_then(Value::as_str) == Some("no_change")
+            && reason.is_some_and(|reason| {
+                let reason = reason.trim();
+                !reason.is_empty() && reason.chars().count() <= 300
+            })
+            && self.requires_edit
+            && self.project_state_inspected
+            && self
+                .project_inspection_revision
+                .is_some_and(|revision| self.facade.revision().ok() == Some(revision))
+            && self.edits.is_empty()
+            && self.draft.commands.is_empty()
+            && self.approvals.is_empty()
+            && self.failed_edit_attempts == 0
+            && (!self.audio_analysis_required || self.audio_analysis_satisfied)
     }
 
     fn note(&mut self, (japanese, english): (&str, &str)) {
@@ -1265,8 +1387,18 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             );
             return None;
         }
+        let inspected_revision_before = project_state_inspection_tool(&call.name)
+            .then(|| self.facade.revision().ok())
+            .flatten();
         let previous_edits = self.edits.len();
         let outcome = self.execute(call).await;
+        if matches!(&outcome, Outcome::Result(_))
+            && let Some(revision_before) = inspected_revision_before
+            && self.facade.revision().ok() == Some(revision_before)
+        {
+            self.project_inspection_revision = Some(revision_before);
+            self.project_state_inspected = true;
+        }
         if self.edits.len() != previous_edits {
             self.collect_changed_tracks().await;
         }
@@ -1349,6 +1481,14 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         if !self.active_names.contains(name) {
             return Outcome::Error(format!(
                 "Tool {name} is not available. Use find_tools to search for an operation."
+            ));
+        }
+        if !self.project_edit_allowed
+            && (name == "edit_commands"
+                || (!tools::HARNESS_TOOLS.contains(&name) && !tools::is_read_only(name)))
+        {
+            return Outcome::Error(format!(
+                "{name} is unavailable because this route does not allow project edits."
             ));
         }
         match name {
@@ -1462,7 +1602,13 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             .unwrap_or_default();
         let found = tools::search_tools(query, &self.catalog, 6)
             .into_iter()
-            .filter(|tool| self.mode == Mode::Direct || tools::allowed_in_draft_mode(&tool.method))
+            .filter(|tool| {
+                if self.mode == Mode::Draft {
+                    tools::allowed_in_draft_mode(&tool.method)
+                } else {
+                    self.project_edit_allowed || tools::is_read_only(&tool.method)
+                }
+            })
             .map(tools::shared_tool_spec)
             .collect::<Vec<_>>();
         let mut added = Vec::new();
@@ -2191,7 +2337,10 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 Err(error) => return Outcome::Error(error),
             };
             let check = self.draft_part_check(&project, track, bars).await;
+            let completed = check.status != verify::CheckStatus::Unavailable;
+            self.audio_analysis_satisfied |= completed;
             return Outcome::Result(json!({
+                "measurement_completed": completed,
                 "track": track,
                 "bars": bars,
                 "status": check.status,
@@ -2216,7 +2365,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 )
                 .await
             {
-                Ok(result) => Outcome::Result(compact_measurement(&result)),
+                Ok(result) => Outcome::Result(self.record_measurement_completion(&result)),
                 Err(error) => Outcome::Error(tool_error_text(&error)),
             };
         }
@@ -2253,10 +2402,18 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     "tool:measure_mix",
                     session::bounded_record_evidence("measure_mix", &result),
                 ));
-                Outcome::Result(compact_measurement(&result))
+                Outcome::Result(self.record_measurement_completion(&result))
             }
             Err(error) => Outcome::Error(tool_error_text(&error)),
         }
+    }
+
+    fn record_measurement_completion(&mut self, result: &Value) -> Value {
+        let completed = verify::measurement_completed(result);
+        self.audio_analysis_satisfied |= completed;
+        let mut compact = compact_measurement(result);
+        compact["measurement_completed"] = json!(completed);
+        compact
     }
 
     fn default_range(&self) -> Option<Value> {
@@ -2285,6 +2442,29 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
     // ----- finish, settle, verify -----
 
     async fn finish_call(&mut self, call: &ToolCall) -> Outcome {
+        let requested_outcome = call
+            .arguments
+            .get("outcome")
+            .and_then(Value::as_str)
+            .unwrap_or("complete");
+        match requested_outcome {
+            "complete" => {}
+            "no_change" if self.finish_declares_valid_noop(call) => {
+                self.explicit_noop = true;
+                self.explicit_noop_reason = call
+                    .arguments
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .map(str::to_owned);
+            }
+            "no_change" => {
+                return Outcome::Error(
+                    "A no_change finish requires a successful project-state inspection at the current revision, a 1-300 character reason, no attempted or staged edits, and no unmet structural or audio-analysis obligation. Inspect the project again and retry, or use another outcome.".into(),
+                );
+            }
+            _ => return Outcome::Error("finish outcome must be complete or no_change.".into()),
+        }
         let message = call
             .arguments
             .get("message")
@@ -2310,7 +2490,18 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         }
         let suppress_unsubstantiated_edit_claim = self.has_unfulfilled_edit();
         let message = context::strip_degenerate_repetition(&message);
-        if !message.is_empty() && !suppress_unsubstantiated_edit_claim {
+        if self.explicit_noop {
+            let reason = self.explicit_noop_reason.as_deref().unwrap_or_default();
+            let response = if self.japanese {
+                format!("プロジェクトは変更していません。\n理由: {reason}")
+            } else {
+                format!("The project was not changed.\nReason: {reason}")
+            };
+            if !self.text.is_empty() {
+                self.text.push('\n');
+            }
+            self.text.push_str(&response);
+        } else if !message.is_empty() && !suppress_unsubstantiated_edit_claim {
             if !self.text.is_empty() {
                 self.text.push('\n');
             }
@@ -2761,6 +2952,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         }
         if terminal == Terminal::Completed
             && self.requires_edit
+            && !self.explicit_noop
             && self.edits.is_empty()
             && self.draft.commands.is_empty()
         {
@@ -2772,6 +2964,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         }
         if matches!(terminal, Terminal::Completed | Terminal::Partial)
             && self.requires_edit
+            && !self.explicit_noop
             && let (Some(before), Some(after)) =
                 (&self.request_project, &self.verification_snapshot)
             && before == after
@@ -2783,6 +2976,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             terminal = Terminal::Partial;
         }
         if matches!(terminal, Terminal::Completed | Terminal::Partial)
+            && !self.explicit_noop
             && let (Some(before), Some(after)) =
                 (&self.request_project, &self.verification_snapshot)
         {
@@ -3128,6 +3322,8 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 "deleted_tracks": self.deleted_tracks,
                 "edits": self.edits,
                 "plan": self.plan,
+                "completion_outcome": if self.explicit_noop { "no_change" } else { "complete" },
+                "no_change_reason": self.explicit_noop_reason,
                 "verification": self.verification.as_ref().map(Verification::to_value),
                 "model_calls": self.model_calls,
                 "tool_calls": self.tool_calls,
@@ -3693,8 +3889,28 @@ fn request_requires_edit(route: &RoutePlan) -> bool {
     route.mode == crate::jev_router::ResponseMode::ProposeProjectEdit
 }
 
+fn response_language_is_japanese(language: &str) -> bool {
+    language
+        .split('-')
+        .next()
+        .is_some_and(|primary| primary.eq_ignore_ascii_case("ja"))
+}
+
+fn project_state_inspection_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "project_summary" | "inspect_track" | "read_notes"
+    )
+}
+
 fn requires_recorded_plan(tool_name: &str) -> bool {
     tool_name == "finish"
         || tool_name == "edit_commands"
+        || (!tools::HARNESS_TOOLS.contains(&tool_name) && !tools::is_read_only(tool_name))
+}
+
+fn project_changing_tool(tool_name: &str) -> bool {
+    tool_name == "edit_commands"
+        || tools::MUSIC_EDIT_TOOLS.contains(&tool_name)
         || (!tools::HARNESS_TOOLS.contains(&tool_name) && !tools::is_read_only(tool_name))
 }

@@ -13,7 +13,6 @@ const MIN_ROUTE_CONFIDENCE: f64 = 0.45;
 const NOUL_THRESHOLD: f64 = 0.5;
 const OFFICIAL_JEV_HOST: &str = "api.typesafe.ai";
 const OFFICIAL_JEV_PATH: &str = "/v1/systemone";
-const MAX_ROUTE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_ROUTE_CONTEXT_BYTES: usize = 160_000;
 const ROUTE_TOOL_NAME: &str = "submit_route";
 const ISO_639_1_CODES: &str = "aa ab ae af ak am an ar as av ay az ba be bg bh bi bm bn bo br bs ca ce ch co cr cs cu cv cy da de dv dz ee el en eo es et eu fa ff fi fj fo fr fy ga gd gl gn gu gv ha he hi ho hr ht hu hy hz ia id ie ig ii ik io is it iu ja jv ka kg ki kj kk kl km kn ko kr ks ku kv kw ky la lb lg li ln lo lt lu lv mg mh mi mk ml mn mr ms mt my na nb nd ne ng nl nn no nr nv ny oc oj om or os pa pi pl ps pt qu rm rn ro ru rw sa sc sd se sg si sk sl sm sn so sq sr ss st su sv sw ta te tg th ti tk tl tn to tr ts tt tw ty ug uk ur uz ve vi vo wa wo xh yi yo za zh zu";
@@ -218,7 +217,6 @@ pub async fn route_prompt(
     provider_secret: Option<&RedactedSecret>,
     timeout: Duration,
 ) -> RoutePlan {
-    let timeout = timeout.min(MAX_ROUTE_TIMEOUT);
     if timeout.is_zero() {
         return clarification_route("clarification_router_timeout");
     }
@@ -773,6 +771,7 @@ mod tests {
         response: Arc<Mutex<Result<Value, String>>>,
         calls: Arc<AtomicUsize>,
         captured: Arc<Mutex<CapturedConversations>>,
+        captured_timeouts: Arc<Mutex<Vec<Duration>>>,
     }
 
     impl MockRouteProvider {
@@ -781,6 +780,7 @@ mod tests {
                 response: Arc::new(Mutex::new(response)),
                 calls: Arc::new(AtomicUsize::new(0)),
                 captured: Arc::new(Mutex::new(Vec::new())),
+                captured_timeouts: Arc::new(Mutex::new(Vec::new())),
             }
         }
     }
@@ -820,11 +820,12 @@ mod tests {
             _model: &'a str,
             _secret: Option<&'a RedactedSecret>,
             request: ToolChatRequest<'a>,
-            _timeout: Duration,
+            timeout: Duration,
             allow_loopback_http_for_https: bool,
         ) -> BoxFuture<'a, Result<crate::ai_tools::ToolChatResponse, String>> {
             assert!(!allow_loopback_http_for_https);
             self.calls.fetch_add(1, Ordering::Relaxed);
+            self.captured_timeouts.lock().unwrap().push(timeout);
             self.captured.lock().unwrap().push(
                 request
                     .messages
@@ -962,6 +963,31 @@ mod tests {
                 .1
                 .contains("You could make a plan")
         );
+    }
+
+    #[tokio::test]
+    async fn selected_provider_receives_configured_timeout_above_one_minute() {
+        let provider = MockRouteProvider::new(Ok(valid_route_args("answer_with_project_context")));
+        let messages = history();
+        let route = route_prompt(
+            &messages,
+            true,
+            true,
+            false,
+            None,
+            &provider,
+            &AiProviderKind::LmStudio,
+            "http://127.0.0.1:1234/v1",
+            "qwen-local",
+            None,
+            Duration::from_secs(90),
+        )
+        .await;
+
+        assert_eq!(route.mode, ResponseMode::AnswerWithProjectContext);
+        let forwarded_timeout = provider.captured_timeouts.lock().unwrap()[0];
+        assert!(forwarded_timeout > Duration::from_secs(60));
+        assert!(forwarded_timeout <= Duration::from_secs(90));
     }
 
     #[tokio::test]

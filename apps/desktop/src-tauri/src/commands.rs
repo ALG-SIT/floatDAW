@@ -2006,7 +2006,7 @@ async fn generate_staged_song(
     on_text_delta: Option<crate::ai_provider::TextDeltaCallback>,
     cancellation_token: &tokio_util::sync::CancellationToken,
     on_progress: &Option<AiProgressCallback>,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<StagedSongResult, String> {
     let structure_schema = ai_plan_schema(AiPlanKind::SongStructure);
     let mut response = initial_response;
@@ -2049,7 +2049,7 @@ async fn generate_staged_song(
             response.text.as_str(),
             on_text_delta.clone(),
             cancellation_token,
-            timeout,
+            deadline,
         )
         .await?;
         append_ai_text(&mut response.text, &repaired.text);
@@ -2160,7 +2160,7 @@ async fn generate_staged_song(
             Some(&stage_instruction),
             Some(part_schema.clone()),
             on_text_delta.clone(),
-            timeout,
+            remaining_ai_timeout(deadline)?,
             false,
         );
         let mut part_response = tokio::select! {
@@ -2194,7 +2194,7 @@ async fn generate_staged_song(
                 part_response.text.as_str(),
                 on_text_delta.clone(),
                 cancellation_token,
-                timeout,
+                deadline,
             )
             .await?;
             append_ai_text(&mut response.text, &repaired.text);
@@ -2296,6 +2296,41 @@ async fn generate_staged_song(
     }
 }
 
+pub(crate) fn remaining_ai_timeout(deadline: tokio::time::Instant) -> Result<Duration, String> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        Err("AI request timed out".to_owned())
+    } else {
+        Ok(remaining)
+    }
+}
+
+#[cfg(test)]
+mod ai_deadline_tests {
+    use super::remaining_ai_timeout;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn execution_receives_only_the_time_left_after_routing() {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        let routing_budget = remaining_ai_timeout(deadline).expect("routing budget");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let execution_budget = remaining_ai_timeout(deadline).expect("execution budget");
+
+        assert!(execution_budget < routing_budget);
+        assert!(execution_budget > Duration::ZERO);
+    }
+
+    #[test]
+    fn expired_shared_deadline_stops_execution() {
+        let deadline = tokio::time::Instant::now() - Duration::from_millis(1);
+        assert_eq!(
+            remaining_ai_timeout(deadline),
+            Err("AI request timed out".into())
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn request_plan_repair(
     provider_boundary: &dyn crate::ai_provider::AiProvider,
@@ -2311,7 +2346,7 @@ async fn request_plan_repair(
     previous_text: &str,
     on_text_delta: Option<crate::ai_provider::TextDeltaCallback>,
     cancellation_token: &tokio_util::sync::CancellationToken,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<crate::ai_provider::AiResponse, String> {
     let mut repair_messages = messages.to_vec();
     if !previous_text.trim().is_empty() {
@@ -2343,7 +2378,7 @@ async fn request_plan_repair(
         Some(&repair_instruction),
         Some(schema),
         on_text_delta,
-        timeout,
+        remaining_ai_timeout(deadline)?,
         false,
     );
     tokio::select! {
@@ -2458,7 +2493,7 @@ pub(crate) async fn chat_ai_core(
     messages: Vec<crate::ai_provider::AiChatRole>,
     route: crate::jev_router::RoutePlan,
     on_text_delta: Option<crate::ai_provider::TextDeltaCallback>,
-    timeout_seconds: Option<u32>,
+    deadline: tokio::time::Instant,
     scope_track_id: Option<String>,
     scope_clip_id: Option<String>,
     on_progress: Option<AiProgressCallback>,
@@ -2468,12 +2503,11 @@ pub(crate) async fn chat_ai_core(
     let facade = facade.clone();
     let redacted = raw_secret.map(crate::secrets::RedactedSecret);
     let ep = endpoint.unwrap_or_default();
-    let to = Duration::from_secs(
-        timeout_seconds.unwrap_or(crate::ai_provider::DEFAULT_AI_TIMEOUT_SECONDS) as u64,
-    );
-
     notify_ai_progress(&on_progress, "context_preparation");
-    if route.allows_proposal() {
+    if let Some(result) = local_router_fallback(route.clone()) {
+        return Ok(result);
+    }
+    if should_run_partner_harness(&route) {
         return crate::partner::run(
             &facade,
             provider_boundary,
@@ -2482,7 +2516,7 @@ pub(crate) async fn chat_ai_core(
             model,
             redacted,
             messages,
-            to,
+            remaining_ai_timeout(deadline)?,
             cancellation_token,
             route,
             on_progress,
@@ -2608,7 +2642,7 @@ pub(crate) async fn chat_ai_core(
         Some(&full_instruction),
         schema.clone(),
         on_text_delta.clone(),
-        to,
+        remaining_ai_timeout(deadline)?,
         false,
     );
 
@@ -2654,7 +2688,7 @@ pub(crate) async fn chat_ai_core(
             on_text_delta.clone(),
             &cancellation_token,
             &on_progress,
-            to,
+            deadline,
         )
         .await?;
         if cancellation_token.is_cancelled() {
@@ -2790,7 +2824,7 @@ pub(crate) async fn chat_ai_core(
             Some(&repair_instruction),
             schema.clone(),
             on_text_delta.clone(),
-            to,
+            remaining_ai_timeout(deadline)?,
             false,
         );
         match tokio::select! {
@@ -2951,6 +2985,55 @@ pub(crate) async fn chat_ai_core(
     })
 }
 
+fn should_run_partner_harness(route: &crate::jev_router::RoutePlan) -> bool {
+    route.allows_proposal() || route.remember_preference
+}
+
+fn local_router_fallback(route: crate::jev_router::RoutePlan) -> Option<ChatAiResult> {
+    if route.source != crate::jev_router::RouteSource::Fallback {
+        return None;
+    }
+    let is_japanese = route
+        .response_language
+        .split('-')
+        .next()
+        .is_some_and(|language| language.eq_ignore_ascii_case("ja"));
+    let context_limit = route.reason == "clarification_router_context_limit";
+    let missing_user_message = route.reason == "clarification_missing_user_message";
+    let text = match (is_japanese, context_limit, missing_user_message) {
+        (true, true, _) => "会話が長くなりました。新しいチャットで依頼してください。",
+        (false, true, _) => {
+            "This conversation is too long to classify safely. Please start a new chat and try again."
+        }
+        (true, false, true) => "依頼内容を入力してください。",
+        (false, false, true) => "Please enter a request.",
+        (true, false, false) => {
+            "依頼を分類できませんでした。モデルの接続を確認して再試行してください。"
+        }
+        (false, false, false) => {
+            "I couldn't classify this request safely. Check the model connection and try again."
+        }
+    };
+    Some(ChatAiResult {
+        response: crate::ai_provider::AiResponse {
+            text: text.to_owned(),
+            proposed_batch: None,
+            telemetry: None,
+        },
+        draft_id: None,
+        base_revision: None,
+        route,
+        proposal_status: ProposalStatus::NotRequested,
+        validation_errors: Vec::new(),
+        repairable_plan: None,
+        repair_attempts: 0,
+        music_validation: None,
+        plan_artifacts: Vec::new(),
+        context_bytes: 0,
+        schema_bytes: None,
+    })
+}
+
 #[tauri::command]
 pub async fn cancel_ai_request(
     registry: State<'_, crate::ai_provider::AiRequestRegistry>,
@@ -3008,6 +3091,7 @@ pub async fn chat_ai(
     let timeout = Duration::from_secs(
         timeout_seconds.unwrap_or(crate::ai_provider::DEFAULT_AI_TIMEOUT_SECONDS) as u64,
     );
+    let deadline = tokio::time::Instant::now() + timeout;
     let (generation, cancellation_token) = registry.register(request_id.clone());
     let _guard = UnregisterGuard {
         registry: &registry,
@@ -3020,6 +3104,7 @@ pub async fn chat_ai(
             serde_json::json!({ "request_id": request_id, "stage": "routing" }),
         );
     });
+    let route_timeout = remaining_ai_timeout(deadline)?;
     let route = tokio::select! {
         route = crate::jev_router::route_prompt(
             &messages,
@@ -3038,7 +3123,7 @@ pub async fn chat_ai(
             &ep,
             &model,
             provider_secret.as_ref(),
-            timeout,
+            route_timeout,
         ) => route,
         _ = cancellation_token.cancelled() => {
             return Err("AI request was cancelled by user".to_owned());
@@ -3086,7 +3171,7 @@ pub async fn chat_ai(
         messages,
         route,
         Some(on_text_delta),
-        timeout_seconds,
+        deadline,
         scope_track_id,
         scope_clip_id,
         Some(on_progress),
@@ -3342,6 +3427,44 @@ mod tests {
         assert!(!sink_called.load(Ordering::SeqCst));
         assert!(result.response.proposed_batch.is_none());
         assert!(result.draft_id.is_none());
+    }
+
+    #[test]
+    fn read_only_preference_routes_use_partner_without_project_edit_capability() {
+        let mut route = crate::jev_router::RoutePlan::conservative();
+        route.remember_preference = true;
+
+        assert!(!route.allows_proposal());
+        assert!(!route.command_schema);
+        assert!(should_run_partner_harness(&route));
+    }
+
+    #[test]
+    fn router_fallback_returns_a_local_clarification_without_a_batch() {
+        let mut route = crate::jev_router::RoutePlan::conservative();
+        route.response_language = "ja-JP".to_owned();
+        route.reason = "clarification_router_context_limit".to_owned();
+        let result = local_router_fallback(route).expect("fallback should be answered locally");
+
+        assert!(result.response.text.contains("新しいチャット"));
+        assert!(result.response.proposed_batch.is_none());
+        assert!(result.draft_id.is_none());
+        assert_eq!(result.proposal_status, ProposalStatus::NotRequested);
+
+        let mut classified = crate::jev_router::RoutePlan::conservative();
+        classified.source = crate::jev_router::RouteSource::Llm;
+        assert!(local_router_fallback(classified).is_none());
+
+        let mut unavailable = crate::jev_router::RoutePlan::conservative();
+        unavailable.response_language = "JA".to_owned();
+        unavailable.reason = "clarification_router_unavailable".to_owned();
+        let result = local_router_fallback(unavailable).expect("fallback should be local");
+        assert!(result.response.text.contains("モデルの接続"));
+
+        let mut missing = crate::jev_router::RoutePlan::conservative();
+        missing.reason = "clarification_missing_user_message".to_owned();
+        let result = local_router_fallback(missing).expect("fallback should be local");
+        assert_eq!(result.response.text, "Please enter a request.");
     }
 
     #[test]

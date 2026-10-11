@@ -158,6 +158,60 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertEqual(record["project_state_snapshot_bytes"], accept.json_bytes(state))
         self.assertNotEqual(record["project_state_snapshot_bytes"], record["context_bytes"])
 
+    def test_p08_fallback_cannot_pass_as_a_conditional_no_change(self) -> None:
+        fixture = next(item for item in accept.PROMPTS if item["id"] == "P08_sixteen_bar_song")
+        existing = {
+            "tempo_bpm": 120.0,
+            "sample_rate": 48_000,
+            "meter_segments": [{"start_beat": 0, "time_signature": {"numerator": 4, "denominator": 4}}],
+            "tracks": [{
+                "track_id": "t-lead", "name": "Lead", "kind": "midi", "gain_db": 0.0,
+                "effects": [], "clips": [{
+                    "clip_id": "c-lead", "placement": {"type": "musical", "start": 0},
+                    "extent": {"type": "musical", "len": 1920}, "gain_db": 0.0,
+                    "content": {"type": "midi", "value": {"notes": [
+                        {"channel": 0, "key": 60, "start": 0, "len": 120, "velocity": 100}
+                    ]}},
+                }],
+            }],
+        }
+        evaluation = accept.checks.evaluate({
+            "scenario": fixture["id"], "before": existing, "after": existing,
+            "drafts_before": [], "drafts_after": [], "response_text": "I couldn't classify this request safely.",
+        })
+        self.assertEqual(evaluation["outcome"], "left_existing_song")
+        fallback_record = {
+            "route": {"source": "fallback", "mode": "ask_clarifying_question"},
+            "partner_run_status": None,
+            "completion_outcome": None,
+        }
+        rejected = accept.validate_conditional_no_change_evidence(fixture, fallback_record, evaluation)
+        self.assertEqual(rejected["verdict"], "fail")
+        self.assertEqual(rejected["outcome"], "unverified_no_change")
+
+        result = {
+            "response": {"text": "The project was not changed."},
+            "telemetry": {"route_plan": {"mode": "propose_project_edit", "source": "llm"}},
+            "plan_artifacts": [{
+                "stage": "partner_run", "status": "completed",
+                "content": {"completion_outcome": "no_change"},
+            }],
+        }
+        valid_record = accept.build_record(
+            fixture, "lm_studio", "qwen/test", existing, result, None, 200.0, [], [],
+            "single", "request-2",
+        )
+        self.assertEqual(valid_record["partner_run_status"], "completed")
+        self.assertEqual(valid_record["completion_outcome"], "no_change")
+        accepted = accept.validate_conditional_no_change_evidence(fixture, valid_record, evaluation)
+        self.assertEqual(accepted["verdict"], "pass")
+
+        missing_artifact = {**valid_record, "completion_outcome": None}
+        self.assertEqual(
+            accept.validate_conditional_no_change_evidence(fixture, missing_artifact, evaluation)["verdict"],
+            "fail",
+        )
+
     def test_preview_audio_is_omitted_without_mutating_input(self) -> None:
         original = {
             "fidelity": "full",
