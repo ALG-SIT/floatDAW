@@ -3989,18 +3989,19 @@ fn english_plan_tokens(clause: &str) -> Vec<&str> {
 }
 
 fn english_plan_object_after<'a>(tokens: &[&'a str], verb_index: usize) -> Option<&'a str> {
-    const BRIDGES: &[&str] = &[
-        "me", "us", "you", "a", "an", "the", "my", "your", "our", "this", "that", "its", "their",
-        "some", "any", "short", "brief", "concise", "detailed", "clear", "complete", "simple",
-        "project", "work", "written",
+    const OBJECT_BOUNDARIES: &[&str] = &[
+        "what", "why", "how", "whether", "if", "of", "about", "using", "to", "from", "in", "with",
+        "for",
     ];
     for token in tokens.iter().skip(verb_index + 1).take(8) {
         if matches!(*token, "plan" | "plans" | "step" | "steps") {
             return Some(token);
         }
-        if !BRIDGES.contains(token) {
+        if OBJECT_BOUNDARIES.contains(token) {
             return None;
         }
+        // Other words here are modifiers of the requested object, such as
+        // “rough initial high-level plan”.
     }
     None
 }
@@ -4023,7 +4024,12 @@ fn english_plan_action_is_negated(clause: &str) -> bool {
         {
             continue;
         }
-        let preceding = &tokens[index.saturating_sub(5)..index];
+        let lookback_start = index.saturating_sub(5);
+        let scope_start = tokens[lookback_start..index]
+            .iter()
+            .rposition(|word| matches!(*word, "until" | "unless"))
+            .map_or(lookback_start, |boundary| lookback_start + boundary + 1);
+        let preceding = &tokens[scope_start..index];
         if preceding.iter().any(|word| {
             matches!(
                 *word,
@@ -4126,6 +4132,38 @@ fn english_plan_prerequisite(clause: &str) -> bool {
                 return true;
             }
         }
+        if *token == "until" {
+            let has_plan_action = tokens.get(index + 1..).is_some_and(|tail| {
+                tail.iter().enumerate().any(|(offset, item)| {
+                    matches!(*item, "show" | "tell" | "give" | "make" | "provide")
+                        && english_plan_object_after(tail, offset).is_some_and(|object| {
+                            matches!(object, "plan" | "plans" | "step" | "steps")
+                        })
+                })
+            });
+            let preceding = &tokens[..index];
+            let refuses_to_change = preceding.iter().any(|word| {
+                matches!(
+                    *word,
+                    "don't" | "never" | "not" | "cannot" | "can't" | "won't" | "mustn't"
+                )
+            }) && preceding.iter().any(|word| {
+                matches!(
+                    *word,
+                    "proceed"
+                        | "continue"
+                        | "edit"
+                        | "editing"
+                        | "change"
+                        | "changes"
+                        | "make"
+                        | "start"
+                )
+            });
+            if has_plan_action && refuses_to_change {
+                return true;
+            }
+        }
     }
     false
 }
@@ -4179,6 +4217,9 @@ fn explicitly_requests_plan(prompt: &str) -> bool {
             "what do you mean",
             "how do i ",
             "how can i ",
+            "how should i ",
+            "should i ",
+            "do i need to ",
             "how to ",
             "explain how to ",
             "what a plan is",

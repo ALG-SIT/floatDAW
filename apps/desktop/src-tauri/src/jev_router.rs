@@ -776,6 +776,34 @@ fn english_advice_request(text: &str) -> bool {
             .split_whitespace()
             .map(|word| word.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '\''))
             .collect();
+        const DESIRE_FRAMES: &[&[&str]] = &[
+            &["i", "would", "like"],
+            &["i'd", "like"],
+            &["i", "want"],
+            &["i", "need"],
+            &["i", "could", "use"],
+            &["could", "use"],
+        ];
+        let noun_framed_desire = DESIRE_FRAMES.iter().any(|frame| {
+            if !words.starts_with(frame) {
+                return false;
+            }
+            let object = words
+                .iter()
+                .skip(frame.len())
+                .copied()
+                .take(6)
+                .skip_while(|word| {
+                    matches!(
+                        *word,
+                        "some" | "a" | "an" | "the" | "any" | "your" | "good" | "helpful"
+                    )
+                });
+            object.take(1).any(|word| ADVICE_WORDS.contains(&word))
+        });
+        if noun_framed_desire {
+            return true;
+        }
         words.iter().enumerate().any(|(verb_index, verb)| {
             if !REQUEST_VERBS.contains(verb) {
                 return false;
@@ -1379,6 +1407,21 @@ mod tests {
                 "I want to adjust this song's mix; please share some guidance.",
                 true,
                 ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "I'd like some advice before I lower Bass in this song.",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "I would like helpful guidance before I adjust this song's mix.",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "I want to adjust this song's mix, following the advice in my notes.",
+                true,
+                ResponseMode::ProposeProjectEdit,
             ),
             (
                 "Mix this song following the advice in my notes.",

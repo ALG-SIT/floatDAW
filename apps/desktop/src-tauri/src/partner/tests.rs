@@ -1359,6 +1359,12 @@ fn a_simple_adjustment_does_not_require_a_plan() {
     assert!(!explicitly_requests_plan("What is a work plan?"));
     assert!(!explicitly_requests_plan("Show me what a plan is."));
     assert!(!explicitly_requests_plan("Explain how to make a plan."));
+    assert!(explicitly_requests_plan(
+        "Before editing, show me the rough initial high-level plan."
+    ));
+    assert!(!explicitly_requests_plan(
+        "Before editing, show me a photo of a plan."
+    ));
     assert!(!explicitly_requests_plan(
         "Don't make a plan; lower Bass by 2 dB."
     ));
@@ -1413,6 +1419,8 @@ fn a_simple_adjustment_does_not_require_a_plan() {
         "Lower Bass by 2 dB, but do not proceed without a plan.",
         "Lower Bass by 2 dB, but don't make changes without a plan.",
         "I can't make changes unless you show me a plan first.",
+        "Lower Bass by 2 dB, but do not make changes until you show me a plan.",
+        "I can't proceed until you show me a plan.",
     ] {
         assert!(
             english_plan_prerequisite(prompt),
@@ -1429,6 +1437,10 @@ fn a_simple_adjustment_does_not_require_a_plan() {
     }
     assert!(!requires_plan_for_request(
         "Lower Bass by 2 dB, but do not show me the plan before making changes.",
+        true
+    ));
+    assert!(!requires_plan_for_request(
+        "Lower Bass by 2 dB, but do not show me the plan until after making changes.",
         true
     ));
     assert!(!requires_plan_for_request(
@@ -1484,6 +1496,22 @@ fn a_simple_adjustment_does_not_require_a_plan() {
         role: "user".into(),
         content: "Before making any edits, always show me the plan.".into(),
     }]));
+    assert!(persistent_plan_requirement(&[AiChatRole {
+        role: "user".into(),
+        content: "Could you always show me a plan before edits?".into(),
+    }]));
+    for informational_question in [
+        "Should I always show you a plan before editing?",
+        "Do I need to make a plan every time?",
+    ] {
+        assert!(
+            !persistent_plan_requirement(&[AiChatRole {
+                role: "user".into(),
+                content: informational_question.into(),
+            }]),
+            "an information question must not become a persistent directive: {informational_question}"
+        );
+    }
     assert!(!persistent_plan_requirement(&[AiChatRole {
         role: "user".into(),
         content: "Show me the plan before making this change.".into(),
