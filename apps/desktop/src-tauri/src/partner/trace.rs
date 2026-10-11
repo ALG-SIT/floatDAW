@@ -97,11 +97,32 @@ impl TraceWriter {
 fn redact_paths(value: &mut Value) {
     match value {
         Value::String(text) => {
+            // Observations can be JSON encoded inside a tool-result string.
+            // Keep field context so a path-only value does not redact its peers.
+            if let Ok(mut nested) = serde_json::from_str::<Value>(text)
+                && (nested.is_object() || nested.is_array())
+            {
+                redact_paths(&mut nested);
+                *text = nested.to_string();
+                return;
+            }
             let chars = text.chars().collect::<Vec<_>>();
             let has_path = text.contains("~/")
                 || text
                     .split(|c: char| c.is_whitespace() || "\"'=:([]{`,}".contains(c))
-                    .any(|word| word.contains('/') && word.chars().any(char::is_alphabetic))
+                    .any(|word| {
+                        let normalized = word.replace('\\', "/");
+                        let Some((_, file)) = normalized.rsplit_once('/') else {
+                            return false;
+                        };
+                        normalized.starts_with("./")
+                            || normalized.starts_with("../")
+                            || file.rsplit_once('.').is_some_and(|(stem, extension)| {
+                                !stem.is_empty()
+                                    && !extension.is_empty()
+                                    && extension.chars().all(char::is_alphanumeric)
+                            })
+                    })
                 || chars.iter().enumerate().any(|(index, c)| {
                     (*c == '/'
                         && (index == 0
@@ -179,7 +200,8 @@ mod tests {
         let payload = json!({"call_id":"call-1", "revision_before":3,
             "arguments":{"path":"/Users/private/Music/a song.wav", "notes":"C4 1/3"},
             "output_path":"mix.wav",
-            "relative":["exports/mix.wav", "samples/kick.wav", "failed to open samples/kick.wav"],
+            "relative":["exports/mix.wav", "samples/kick.wav", r"samples\kick.wav", "failed to open samples/kick.wav"],
+            "notation":"audio/MIDI and/or C/E C4 1/3",
             "nested":[r"C:\Users\private\song.wav", r"\\server\private\song.wav"],
             "result":r#"{"output_path":"/private/folder/export.wav"}"#});
         writer.event("tool", payload.clone());
@@ -191,6 +213,7 @@ mod tests {
         assert_eq!(event["call_id"], "call-1");
         assert_eq!(event["revision_before"], 3);
         assert_eq!(event["data"]["arguments"]["notes"], "C4 1/3");
+        assert_eq!(event["data"]["notation"], "audio/MIDI and/or C/E C4 1/3");
         assert_eq!(
             payload["arguments"]["path"],
             "/Users/private/Music/a song.wav"
