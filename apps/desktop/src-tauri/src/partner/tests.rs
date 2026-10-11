@@ -200,6 +200,44 @@ fn run_scripted(
     run_scoped(facade, provider, prompt, config_dir, cancellation, None)
 }
 
+fn run_scripted_with_route(
+    facade: &crate::facade::DesktopFacade,
+    provider: &ScriptedProvider,
+    prompt: &str,
+    route: RoutePlan,
+) -> ChatAiResult {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(run(
+            facade,
+            provider,
+            AiProviderKind::Ollama,
+            "http://localhost".into(),
+            "test-model".into(),
+            None,
+            vec![AiChatRole {
+                role: "user".into(),
+                content: prompt.into(),
+            }],
+            Duration::from_secs(60),
+            CancellationToken::new(),
+            route,
+            None,
+            None,
+            None,
+            None,
+            PartnerEnvironment { config_dir: None },
+        ))
+        .unwrap()
+}
+
+fn read_only_route(prompt: &str) -> RoutePlan {
+    crate::jev_router::deterministic_route(prompt, true, false, false)
+        .unwrap_or_else(RoutePlan::conservative)
+}
+
 fn run_scoped(
     facade: &crate::facade::DesktopFacade,
     provider: &ScriptedProvider,
@@ -1534,13 +1572,12 @@ fn prose_without_tool_calls_is_repaired_then_treated_as_the_reply() {
         prose(),
         finish("unreachable"),
     ]);
-    let result = run_scripted(
-        &booted.facade,
-        &provider,
-        "What is the tempo?",
-        None,
-        CancellationToken::new(),
+    let route = read_only_route("What is the tempo?");
+    assert_ne!(
+        route.mode,
+        crate::jev_router::ResponseMode::ProposeProjectEdit
     );
+    let result = run_scripted_with_route(&booted.facade, &provider, "What is the tempo?", route);
     assert!(result.response.text.contains("120 BPM"));
     assert!(!result.response.text.contains("unreachable"));
     assert_eq!(run_artifact(&result).status, "completed");
@@ -2498,12 +2535,16 @@ fn an_explicit_read_only_request_can_complete() {
         call("project_summary", json!({})),
         finish("The project has no melody track."),
     ]);
-    let result = run_scripted(
+    let route = read_only_route("Describe the project; do not edit it");
+    assert_ne!(
+        route.mode,
+        crate::jev_router::ResponseMode::ProposeProjectEdit
+    );
+    let result = run_scripted_with_route(
         &booted.facade,
         &provider,
         "Describe the project; do not edit it",
-        None,
-        CancellationToken::new(),
+        route,
     );
     assert_eq!(run_artifact(&result).status, "completed");
 }
