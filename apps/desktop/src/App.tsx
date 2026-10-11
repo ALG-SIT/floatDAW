@@ -80,9 +80,13 @@ export function localizedRouterFallback(
   t: (key: MessageKey) => string,
 ): string | null {
   if (route.source !== "fallback") return null;
-  if (route.reason === "clarification_router_context_limit") return t("partner.fallbackContextLimit");
-  if (route.reason === "clarification_missing_user_message") return t("partner.fallbackMissingRequest");
-  return t("partner.fallbackRouterUnavailable");
+  switch (route.reason) {
+    case "clarification_router_context_limit": return t("partner.fallbackContextLimit");
+    case "clarification_missing_user_message": return t("partner.fallbackMissingRequest");
+    case "clarification_router_timeout":
+    case "clarification_router_unavailable": return t("partner.fallbackRouterUnavailable");
+    default: return null;
+  }
 }
 
 interface AiProgressPlanStep {
@@ -1473,6 +1477,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const [aiStage, setAiStage] = useState<string>("routing");
   const [aiProgressPlan, setAiProgressPlan] = useState<AiProgressPlanStep[]>([]);
   const [aiProgressSummary, setAiProgressSummary] = useState("");
+  useEffect(() => {
+    const viewport = chatViewportRef.current;
+    if (viewport && chatScrollRef.current.follow) viewport.scrollTop = viewport.scrollHeight;
+  }, [aiProgressPlan, aiProgressSummary]);
   const [aiScopeMode, setAiScopeMode] = useState<AiScopeMode>("project");
   const [refiningDraftIds, setRefiningDraftIds] = useState<Set<string>>(() => new Set());
   const [previewingDraftIds, setPreviewingDraftIds] = useState<Set<string>>(() => new Set());

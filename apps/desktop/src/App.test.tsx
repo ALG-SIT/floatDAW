@@ -91,6 +91,10 @@ describe("localized Partner router fallback", () => {
       .toBe(ja["partner.fallbackMissingRequest"]);
     expect(localizedRouterFallback({ ...route, reason: "clarification_router_unavailable" }, translate))
       .toBe(ja["partner.fallbackRouterUnavailable"]);
+    expect(localizedRouterFallback({ ...route, reason: "clarification_router_timeout" }, translate))
+      .toBe(ja["partner.fallbackRouterUnavailable"]);
+    expect(localizedRouterFallback({ ...route, reason: "fallback_project_context" }, translate)).toBeNull();
+    expect(localizedRouterFallback({ ...route, reason: "legacy_unknown_fallback" }, translate)).toBeNull();
     expect(localizedRouterFallback({ ...route, source: "llm" }, translate)).toBeNull();
   });
 });

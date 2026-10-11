@@ -100,6 +100,39 @@ test("keeps the one-screen conversation and composer reachable through waiting, 
   await expect(page.locator(".partner-live-plan")).toContainText("Measure kick and bass overlap");
   await expect(page.locator(".partner-decision-summary")).toContainText("Check the frequency balance");
   await expectComposerInsidePane();
+  const scroller = pane.locator(".chat-messages-list");
+  const largePlan = Array.from({ length: 12 }, (_, index) => ({
+    text: `Step ${index + 1}: inspect the current balance, confirm the relevant tracks, and choose a safe adjustment. `.repeat(2),
+    status: index === 0 ? "in_progress" as const : "pending" as const,
+  }));
+  await page.evaluate((plan) => {
+    const testWindow = window as unknown as {
+      __PARTNER_TEST_PROGRESS__: (payload: Record<string, unknown>) => void;
+      __PARTNER_TEST_REQUEST_ID__: string;
+    };
+    testWindow.__PARTNER_TEST_PROGRESS__({
+      request_id: testWindow.__PARTNER_TEST_REQUEST_ID__,
+      stage: "partner_plan_updated",
+      plan,
+      summary: "Review the full plan before changing levels.",
+    });
+  }, largePlan);
+  await expect(page.locator(".partner-live-plan")).toContainText("Step 12:");
+  await expect.poll(() => scroller.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop)).toBeLessThan(24);
+  await scroller.evaluate(node => { node.scrollTop = 40; node.dispatchEvent(new Event("scroll")); });
+  await page.evaluate((plan) => {
+    const testWindow = window as unknown as {
+      __PARTNER_TEST_PROGRESS__: (payload: Record<string, unknown>) => void;
+      __PARTNER_TEST_REQUEST_ID__: string;
+    };
+    testWindow.__PARTNER_TEST_PROGRESS__({
+      request_id: testWindow.__PARTNER_TEST_REQUEST_ID__,
+      stage: "partner_plan_updated",
+      plan: plan.map((step, index) => ({ ...step, text: `Updated ${step.text}` , status: index === 1 ? "in_progress" : "pending" })),
+      summary: "The current step changed while the earlier message was open.",
+    });
+  }, largePlan);
+  await expect.poll(() => scroller.evaluate(node => node.scrollTop)).toBe(40);
   await page.evaluate(() => {
     const testWindow = window as unknown as {
       __PARTNER_TEST_PROGRESS__: (payload: Record<string, unknown>) => void;
