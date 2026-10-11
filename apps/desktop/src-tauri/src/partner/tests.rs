@@ -1362,9 +1362,28 @@ fn a_simple_adjustment_does_not_require_a_plan() {
     assert!(explicitly_requests_plan(
         "Before editing, show me the rough initial high-level plan."
     ));
+    assert!(explicitly_requests_plan(
+        "Before editing, show me that plan."
+    ));
+    assert!(explicitly_requests_plan(
+        "Before editing, show me that rough plan."
+    ));
     assert!(!explicitly_requests_plan(
         "Before editing, show me a photo of a plan."
     ));
+    for question in [
+        "when the plan was last updated",
+        "who created the plan",
+        "where the plan is",
+        "which plan was used",
+        "that the plan is ready",
+    ] {
+        let prompt = format!("Lower Bass by 2 dB, and tell me {question}.");
+        assert!(
+            !explicitly_requests_plan(&prompt),
+            "a subordinate information clause must not request a plan: {prompt}"
+        );
+    }
     assert!(!explicitly_requests_plan(
         "Don't make a plan; lower Bass by 2 dB."
     ));
@@ -1421,6 +1440,8 @@ fn a_simple_adjustment_does_not_require_a_plan() {
         "I can't make changes unless you show me a plan first.",
         "Lower Bass by 2 dB, but do not make changes until you show me a plan.",
         "I can't proceed until you show me a plan.",
+        "Lower Bass by 2 dB, but do not proceed until a plan is shown.",
+        "Lower Bass by 2 dB, but do not proceed until a plan has been presented.",
     ] {
         assert!(
             english_plan_prerequisite(prompt),
@@ -1441,6 +1462,10 @@ fn a_simple_adjustment_does_not_require_a_plan() {
     ));
     assert!(!requires_plan_for_request(
         "Lower Bass by 2 dB, but do not show me the plan until after making changes.",
+        true
+    ));
+    assert!(!requires_plan_for_request(
+        "Lower Bass by 2 dB, but do not proceed until a plan is not shown.",
         true
     ));
     assert!(!requires_plan_for_request(

@@ -422,6 +422,7 @@ pub fn deterministic_route(
             "current project",
             "this song",
             "current song",
+            "this mix",
             "this track",
             "this clip",
             "selected",
@@ -784,22 +785,24 @@ fn english_advice_request(text: &str) -> bool {
             &["i", "could", "use"],
             &["could", "use"],
         ];
-        let noun_framed_desire = DESIRE_FRAMES.iter().any(|frame| {
-            if !words.starts_with(frame) {
-                return false;
-            }
-            let object = words
-                .iter()
-                .skip(frame.len())
-                .copied()
-                .take(6)
-                .skip_while(|word| {
-                    matches!(
-                        *word,
-                        "some" | "a" | "an" | "the" | "any" | "your" | "good" | "helpful"
-                    )
-                });
-            object.take(1).any(|word| ADVICE_WORDS.contains(&word))
+        let noun_framed_desire = words.iter().enumerate().any(|(start, _)| {
+            DESIRE_FRAMES.iter().any(|frame| {
+                let end = start + frame.len();
+                words.get(start..end) == Some(*frame)
+                    && words
+                        .iter()
+                        .skip(end)
+                        .copied()
+                        .take(6)
+                        .skip_while(|word| {
+                            matches!(
+                                *word,
+                                "some" | "a" | "an" | "the" | "any" | "your" | "good" | "helpful"
+                            )
+                        })
+                        .take(1)
+                        .any(|word| ADVICE_WORDS.contains(&word))
+            })
         });
         if noun_framed_desire {
             return true;
@@ -1410,6 +1413,11 @@ mod tests {
             ),
             (
                 "I'd like some advice before I lower Bass in this song.",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "For this mix I'd like some advice before I lower Bass.",
                 true,
                 ResponseMode::AnswerWithProjectContext,
             ),

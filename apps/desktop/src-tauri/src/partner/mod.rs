@@ -3990,12 +3990,25 @@ fn english_plan_tokens(clause: &str) -> Vec<&str> {
 
 fn english_plan_object_after<'a>(tokens: &[&'a str], verb_index: usize) -> Option<&'a str> {
     const OBJECT_BOUNDARIES: &[&str] = &[
-        "what", "why", "how", "whether", "if", "of", "about", "using", "to", "from", "in", "with",
-        "for",
+        "what", "why", "how", "whether", "if", "when", "who", "whom", "whose", "where", "which",
+        "of", "about", "using", "to", "from", "in", "with", "for",
     ];
-    for token in tokens.iter().skip(verb_index + 1).take(8) {
+    let mut following = tokens.iter().skip(verb_index + 1).take(8).peekable();
+    while let Some(token) = following.next() {
         if matches!(*token, "plan" | "plans" | "step" | "steps") {
             return Some(token);
+        }
+        if *token == "that" {
+            let next = following.peek()?;
+            if matches!(**next, "plan" | "plans" | "step" | "steps") {
+                continue;
+            }
+            if matches!(**next, "a" | "an" | "the" | "my" | "your" | "our" | "their") {
+                return None;
+            }
+            // “that rough plan” is demonstrative; “that the plan is ready”
+            // starts a subordinate statement.
+            continue;
         }
         if OBJECT_BOUNDARIES.contains(token) {
             return None;
@@ -4117,12 +4130,7 @@ fn english_plan_prerequisite(clause: &str) -> bool {
             }
         }
         if *token == "unless" {
-            let has_plan_action = tokens.get(index + 1..).is_some_and(|tail| {
-                tail.iter().enumerate().any(|(offset, item)| {
-                    matches!(*item, "show" | "tell" | "give" | "make" | "provide")
-                        && english_plan_object_after(tail, offset).is_some()
-                })
-            });
+            let has_plan_action = english_plan_condition_after(&tokens[index + 1..]);
             let preceding = &tokens[..index];
             if has_plan_action
                 && preceding
@@ -4133,14 +4141,7 @@ fn english_plan_prerequisite(clause: &str) -> bool {
             }
         }
         if *token == "until" {
-            let has_plan_action = tokens.get(index + 1..).is_some_and(|tail| {
-                tail.iter().enumerate().any(|(offset, item)| {
-                    matches!(*item, "show" | "tell" | "give" | "make" | "provide")
-                        && english_plan_object_after(tail, offset).is_some_and(|object| {
-                            matches!(object, "plan" | "plans" | "step" | "steps")
-                        })
-                })
-            });
+            let has_plan_action = english_plan_condition_after(&tokens[index + 1..]);
             let preceding = &tokens[..index];
             let refuses_to_change = preceding.iter().any(|word| {
                 matches!(
@@ -4166,6 +4167,48 @@ fn english_plan_prerequisite(clause: &str) -> bool {
         }
     }
     false
+}
+
+fn english_plan_condition_after(tokens: &[&str]) -> bool {
+    let active_request = tokens.iter().enumerate().any(|(index, token)| {
+        matches!(
+            *token,
+            "show" | "tell" | "give" | "make" | "provide" | "present"
+        ) && english_plan_object_after(tokens, index)
+            .is_some_and(|object| matches!(object, "plan" | "plans" | "step" | "steps"))
+    });
+    if active_request {
+        return true;
+    }
+
+    const AUXILIARIES: &[&str] = &[
+        "is", "are", "was", "were", "be", "been", "being", "has", "have", "had", "will", "should",
+        "can", "must", "get", "gets", "got",
+    ];
+    const PARTICIPLES: &[&str] = &[
+        "shown",
+        "given",
+        "presented",
+        "created",
+        "written",
+        "provided",
+        "prepared",
+        "outlined",
+        "shared",
+        "made",
+        "updated",
+        "finished",
+    ];
+    tokens.iter().enumerate().any(|(index, token)| {
+        matches!(*token, "plan" | "plans" | "step" | "steps")
+            && tokens
+                .iter()
+                .skip(index + 1)
+                .take(4)
+                .skip_while(|word| AUXILIARIES.contains(word))
+                .take(1)
+                .any(|word| PARTICIPLES.contains(word))
+    })
 }
 
 fn explicitly_requests_plan(prompt: &str) -> bool {
