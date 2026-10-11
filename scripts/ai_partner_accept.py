@@ -631,16 +631,18 @@ def restore_baseline(ctx: SimpleNamespace, state_start: Any, drafts_start: list[
         except (RuntimeError, subprocess.TimeoutExpired, KeyError):
             pass
     undone = 0
+    baseline = checks._history_top(state_start)
     for _ in range(checks.history_entries_added(state_start, state_now)):
+        if checks._history_top(state_now) == baseline:
+            break
         try:
             call_floatctl(ctx.floatctl, ctx.target, "undo", {"approve": True}, ctx.env, ctx.secrets, timeout=30)
             undone += 1
+            _drafts, state_now = ctx.capture_snapshot()
         except (RuntimeError, subprocess.TimeoutExpired):
             break
     _drafts, state_end = ctx.capture_snapshot()
-    restored = checks.project_signature(checks.normalize_state(state_end)) == checks.project_signature(
-        checks.normalize_state(state_start)
-    )
+    restored = checks._history_top(state_end) == baseline
     return {"drafts_rejected": rejected, "undone": undone, "baseline_restored": restored}
 
 
@@ -962,14 +964,15 @@ def run(args: argparse.Namespace) -> int:
                         "verdict": evaluation["verdict"], "reason": evaluation["reason"],
                     })
                     print(f"{fixture['id']} #{trial}: {evaluation['verdict']} {evaluation['reason']}", file=sys.stderr)
+                    if ctx.baseline_drift:
+                        raise RuntimeError("trial cleanup did not restore the baseline; further trials were stopped")
 
             final_state = call_floatctl(floatctl, rpc_target, "query_state", {}, env, secrets)
             summary["project_revision_after"] = final_state.get("revision") if isinstance(final_state, dict) else None
             summary["project_revision_unchanged"] = summary["project_revision_before"] == summary["project_revision_after"]
             # Trials undo their own edits, so the revision number advances; compare content instead.
             summary["project_state_restored"] = (
-                checks.project_signature(checks.normalize_state(final_state))
-                == checks.project_signature(checks.normalize_state(initial_state))
+                checks._history_top(final_state) == checks._history_top(initial_state)
             )
             summary["baseline_drift"] = ctx.baseline_drift
             summary["repeat"] = args.repeat

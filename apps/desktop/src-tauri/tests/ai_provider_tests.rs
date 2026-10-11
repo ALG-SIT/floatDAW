@@ -1269,6 +1269,7 @@ async fn gemini_native_tools_round_trip_calls_and_signature() {
             None,
             tool_request(&prior_messages(), &tools),
             Duration::from_secs(5),
+            true,
         )
         .await
         .unwrap();
@@ -1309,6 +1310,7 @@ async fn gemini_keeps_first_candidate_parts_call_ids_and_same_name_call_results(
             None,
             tool_request(&[], &tools),
             Duration::from_secs(5),
+            true,
         )
         .await
         .unwrap();
@@ -1360,6 +1362,7 @@ async fn gemini_keeps_first_candidate_parts_call_ids_and_same_name_call_results(
             None,
             tool_request(&messages, &tools),
             Duration::from_secs(5),
+            true,
         )
         .await
         .unwrap();
@@ -1387,6 +1390,7 @@ async fn gemini_text_only_turn_preserves_signed_parts_for_the_next_request() {
             None,
             tool_request(&[], &tools),
             Duration::from_secs(5),
+            true,
         )
         .await
         .unwrap();
@@ -1415,6 +1419,7 @@ async fn gemini_text_only_turn_preserves_signed_parts_for_the_next_request() {
             None,
             tool_request(&messages, &tools),
             Duration::from_secs(5),
+            true,
         )
         .await
         .unwrap();
@@ -1495,6 +1500,7 @@ async fn gemini_reuses_a_real_call_id_across_turns_without_losing_either_round_t
             None,
             tool_request(&messages, &tools),
             Duration::from_secs(5),
+            true,
         )
         .await
         .unwrap();
@@ -1525,6 +1531,7 @@ async fn lm_studio_responses_native_tools_round_trip_and_decode_string_arguments
             None,
             tool_request(&prior_messages(), &tools),
             Duration::from_secs(5),
+            true,
         )
         .await
         .unwrap();
@@ -1582,6 +1589,7 @@ async fn lm_studio_retries_the_known_malformed_tool_xml_error_once() {
                 &tools,
             ),
             Duration::from_secs(5),
+            true,
         )
         .await
         .unwrap();
@@ -1628,6 +1636,7 @@ async fn lm_studio_does_not_retry_generic_500_and_retries_tool_continuation_once
                 &tools,
             ),
             Duration::from_secs(5),
+            true,
         )
         .await
         .unwrap_err();
@@ -1684,6 +1693,7 @@ async fn lm_studio_does_not_retry_generic_500_and_retries_tool_continuation_once
             None,
             tool_request(&continuation, &tools),
             Duration::from_secs(5),
+            true,
         )
         .await
         .unwrap();
@@ -1729,6 +1739,7 @@ async fn ollama_native_tools_round_trip_and_decode_string_arguments() {
             None,
             tool_request(&prior_messages(), &tools),
             Duration::from_secs(5),
+            true,
         )
         .await
         .unwrap();
@@ -1759,6 +1770,7 @@ async fn native_provider_errors_do_not_include_secret() {
             Some(&secret),
             tool_request(&[], &tools),
             Duration::from_secs(5),
+            true,
         )
         .await
         .unwrap_err();
@@ -1931,6 +1943,7 @@ async fn lm_studio_incomplete_responses_run_nothing_and_prose_is_not_promoted_ov
             None,
             tool_request(&prior_messages(), &tools),
             Duration::from_secs(5),
+            true,
         )
         .await;
     // The truncated arguments are not valid JSON either; neither path runs a call.
@@ -1956,6 +1969,7 @@ async fn lm_studio_incomplete_responses_run_nothing_and_prose_is_not_promoted_ov
             None,
             tool_request(&prior_messages(), &tools),
             Duration::from_secs(5),
+            true,
         )
         .await
         .unwrap();
@@ -1983,6 +1997,7 @@ async fn lm_studio_requires_completed_status_and_rejects_malformed_call_argument
                 None,
                 tool_request(&[], &tools),
                 Duration::from_secs(5),
+                true,
             )
             .await
             .unwrap();
@@ -2003,6 +2018,7 @@ async fn lm_studio_requires_completed_status_and_rejects_malformed_call_argument
             None,
             tool_request(&[], &tools),
             Duration::from_secs(5),
+            true,
         )
         .await
         .unwrap();
@@ -2034,6 +2050,7 @@ async fn ollama_requires_done_and_returns_malformed_arguments_as_incomplete() {
                 None,
                 tool_request(&[], &tools),
                 Duration::from_secs(5),
+                true,
             )
             .await
             .unwrap();
@@ -2054,6 +2071,7 @@ async fn ollama_requires_done_and_returns_malformed_arguments_as_incomplete() {
             None,
             tool_request(&[], &tools),
             Duration::from_secs(5),
+            true,
         )
         .await
         .unwrap();
@@ -2083,6 +2101,7 @@ async fn gemini_calls_from_a_response_stopped_early_are_not_returned() {
             None,
             tool_request(&prior_messages(), &tools),
             Duration::from_secs(5),
+            true,
         )
         .await
         .unwrap();
@@ -2110,6 +2129,7 @@ async fn gemini_missing_finish_reason_and_invalid_arguments_are_incomplete() {
                 None,
                 tool_request(&[], &tools),
                 Duration::from_secs(5),
+                true,
             )
             .await
             .unwrap();

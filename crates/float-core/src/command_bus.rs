@@ -782,6 +782,50 @@ impl CommandBus {
                 project: draft_project,
             }));
         }
+        // A committed group must remain movable with the policy that accepts it.
+        // Check the combined forward and inverse budgets before publishing state.
+        if let Some(group) = context.undo_group.as_ref() {
+            let prior = self.undo_span().filter(|span| {
+                self.history[span.end - 1]
+                    .undo_group()
+                    .is_some_and(|previous| previous.id == group.id)
+            });
+            if let Some(span) = prior {
+                let entries = &self.history[span];
+                let forward_count = entries
+                    .iter()
+                    .map(|entry| entry.forward_commands().len())
+                    .sum::<usize>()
+                    + batch.commands.len();
+                let inverse_count = entries
+                    .iter()
+                    .map(|entry| {
+                        inverse_history_kinds(entry.forward_commands(), entry.structured_diff())
+                            .len()
+                    })
+                    .sum::<usize>()
+                    + inverse_history_kinds(&batch.commands, &structured_diff).len();
+                let count = forward_count.max(inverse_count);
+                if count > context.policy.max_batch_size() {
+                    return Err(CommandError::BatchTooLarge {
+                        actual: count,
+                        maximum: context.policy.max_batch_size(),
+                    });
+                }
+                let combined = StructuredDiff::concat(
+                    entries
+                        .iter()
+                        .map(|entry| entry.structured_diff().clone())
+                        .chain(std::iter::once(structured_diff.clone())),
+                );
+                if combined.impact().affected_entities() > context.policy.max_batch_size() {
+                    return Err(CommandError::DiffTooLarge {
+                        actual: combined.impact().affected_entities(),
+                        maximum: context.policy.max_batch_size(),
+                    });
+                }
+            }
+        }
         self.validate_resolved_chains(&batch, &draft_project)?;
         self.commit_atomically(batch, draft_project, structured_diff, context)
             .map(ApplyBatchResult::Committed)
@@ -850,27 +894,32 @@ impl CommandBus {
     ) -> Result<HistoryMoveResult, CommandError> {
         let span = self.undo_span().ok_or(CommandError::NothingToUndo)?;
         let entries = self.history[span.clone()].to_vec();
-        let mut diffs = Vec::with_capacity(entries.len());
-        for entry in entries.iter().rev() {
-            let reverse_diff = entry.structured_diff().reversed();
-            let forward_kinds = entry
-                .forward_commands()
+        let reverse_diff = StructuredDiff::concat(
+            entries
                 .iter()
-                .map(Command::kind)
-                .collect::<Vec<_>>();
-            let history_kinds =
-                inverse_history_kinds(entry.forward_commands(), entry.structured_diff());
-            check_permission_for_kinds(
-                &history_kinds,
-                &history_kinds,
-                &forward_kinds,
-                &reverse_diff,
-                policy,
-                ApplyMode::Execute,
-                confirmed,
-            )?;
-            diffs.push(reverse_diff);
-        }
+                .rev()
+                .map(|entry| entry.structured_diff().reversed()),
+        );
+        let forward_kinds = entries
+            .iter()
+            .flat_map(|entry| entry.forward_commands().iter().map(Command::kind))
+            .collect::<Vec<_>>();
+        let history_kinds = entries
+            .iter()
+            .rev()
+            .flat_map(|entry| {
+                inverse_history_kinds(entry.forward_commands(), entry.structured_diff())
+            })
+            .collect::<Vec<_>>();
+        check_permission_for_kinds(
+            &history_kinds,
+            &history_kinds,
+            &forward_kinds,
+            &reverse_diff,
+            policy,
+            ApplyMode::Execute,
+            confirmed,
+        )?;
         if entries
             .iter()
             .any(|entry| !matches!(entry.undo_strategy(), UndoStrategy::Snapshot { .. }))
@@ -886,7 +935,7 @@ impl CommandBus {
         self.history_cursor = span.start;
         Ok(HistoryMoveResult {
             revision,
-            structured_diff: StructuredDiff::concat(diffs),
+            structured_diff: reverse_diff,
         })
     }
 
@@ -900,24 +949,21 @@ impl CommandBus {
     ) -> Result<HistoryMoveResult, CommandError> {
         let span = self.redo_span().ok_or(CommandError::NothingToRedo)?;
         let entries = self.history[span.clone()].to_vec();
-        let mut diffs = Vec::with_capacity(entries.len());
-        for entry in &entries {
-            let forward_kinds = entry
-                .forward_commands()
-                .iter()
-                .map(Command::kind)
-                .collect::<Vec<_>>();
-            check_permission_for_kinds(
-                &forward_kinds,
-                &forward_kinds,
-                &[],
-                entry.structured_diff(),
-                policy,
-                ApplyMode::Execute,
-                confirmed,
-            )?;
-            diffs.push(entry.structured_diff().clone());
-        }
+        let forward_diff =
+            StructuredDiff::concat(entries.iter().map(|entry| entry.structured_diff().clone()));
+        let forward_kinds = entries
+            .iter()
+            .flat_map(|entry| entry.forward_commands().iter().map(Command::kind))
+            .collect::<Vec<_>>();
+        check_permission_for_kinds(
+            &forward_kinds,
+            &forward_kinds,
+            &[],
+            &forward_diff,
+            policy,
+            ApplyMode::Execute,
+            confirmed,
+        )?;
         if entries
             .iter()
             .any(|entry| !matches!(entry.undo_strategy(), UndoStrategy::Snapshot { .. }))
@@ -934,7 +980,7 @@ impl CommandBus {
         self.history_cursor = span.end;
         Ok(HistoryMoveResult {
             revision,
-            structured_diff: StructuredDiff::concat(diffs),
+            structured_diff: forward_diff,
         })
     }
 
@@ -2385,7 +2431,7 @@ mod plugin_capture_history_tests {
     }
 
     #[test]
-    fn grouped_batches_beyond_the_batch_limit_undo_and_redo_as_one_step() {
+    fn grouped_history_moves_enforce_the_combined_command_budget() {
         let (project, track, _) = fixture();
         let mut bus = CommandBus::new(project);
         let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 64);
@@ -2395,14 +2441,33 @@ mod plugin_capture_history_tests {
             grouped(1, Some(g.clone())),
         )
         .unwrap();
-        bus.apply_batch(volume_batch("Second", track, 40, -3.0), grouped(2, Some(g)))
-            .unwrap();
+        bus.apply_batch(
+            volume_batch("Second", track, 40, -3.0),
+            ApplyContext::execute(
+                Actor::User,
+                Timestamp::new(2),
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 128),
+            )
+            .with_undo_group(Some(g)),
+        )
+        .unwrap();
         let committed_volume = bus.project().tracks()[0].volume();
         let committed_revision = bus.revision();
         assert_eq!(bus.undo_span(), Some(0..2));
         assert_eq!(bus.redo_span(), None);
 
-        let undo = bus.undo(&policy, false).unwrap();
+        assert!(matches!(
+            bus.undo(&policy, false),
+            Err(CommandError::BatchTooLarge {
+                actual: 80,
+                maximum: 64
+            })
+        ));
+        assert_eq!(bus.revision(), committed_revision);
+        assert_eq!(bus.history_cursor(), 2);
+        assert_eq!(bus.project().tracks()[0].volume(), committed_volume);
+        let authorized = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 128);
+        let undo = bus.undo(&authorized, false).unwrap();
         assert_eq!(bus.project().tracks()[0].volume(), Db::UNITY);
         assert_eq!(bus.history_cursor(), 0);
         assert_eq!(undo.revision, committed_revision.next().unwrap());
@@ -2414,7 +2479,17 @@ mod plugin_capture_history_tests {
             Err(CommandError::NothingToUndo)
         ));
 
-        let redo = bus.redo(&policy, false).unwrap();
+        assert!(matches!(
+            bus.redo(&policy, false),
+            Err(CommandError::BatchTooLarge {
+                actual: 80,
+                maximum: 64
+            })
+        ));
+        assert_eq!(bus.revision(), undo.revision);
+        assert_eq!(bus.history_cursor(), 0);
+        assert_eq!(bus.project().tracks()[0].volume(), Db::UNITY);
+        let redo = bus.redo(&authorized, false).unwrap();
         assert_eq!(bus.project().tracks()[0].volume(), committed_volume);
         assert_eq!(bus.history_cursor(), 2);
         assert_eq!(redo.revision, undo.revision.next().unwrap());
@@ -2423,6 +2498,36 @@ mod plugin_capture_history_tests {
             bus.redo(&policy, false),
             Err(CommandError::NothingToRedo)
         ));
+    }
+
+    #[test]
+    fn grouped_commit_rejects_an_append_that_exceeds_the_undo_budget() {
+        let (project, track, _) = fixture();
+        let mut bus = CommandBus::new(project);
+        let g = group(100);
+        bus.apply_batch(
+            volume_batch("First", track, 40, -1.0),
+            grouped(1, Some(g.clone())),
+        )
+        .unwrap();
+        let before = bus.project().clone();
+        let revision = bus.revision();
+        assert!(matches!(
+            bus.apply_batch(volume_batch("Second", track, 40, -3.0), grouped(2, Some(g))),
+            Err(CommandError::BatchTooLarge {
+                actual: 80,
+                maximum: 64
+            })
+        ));
+        assert_eq!(bus.project(), &before);
+        assert_eq!(bus.revision(), revision);
+        assert_eq!(bus.history_cursor(), 1);
+        bus.undo(
+            &CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 64),
+            false,
+        )
+        .unwrap();
+        assert_eq!(bus.project().tracks()[0].volume(), Db::UNITY);
     }
 
     #[test]

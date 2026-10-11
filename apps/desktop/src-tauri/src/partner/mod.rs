@@ -93,7 +93,44 @@ const DRAFT_MARKERS: &[&str] = &[
 ];
 
 fn wants_draft(prompt: &str) -> bool {
-    let lower = prompt.to_lowercase();
+    let mut lower = prompt.to_lowercase();
+    // Remove only explicit negations of a proposal. Positive proposal wording
+    // elsewhere still wins, including "do not apply; suggest a draft".
+    for negated in [
+        "no draft proposal",
+        "not a draft proposal",
+        "rather than a draft proposal",
+        "instead of a draft proposal",
+        "don't suggest a draft proposal",
+        "do not suggest a draft proposal",
+        "don't propose a draft proposal",
+        "do not propose a draft proposal",
+        "don't suggest a draft",
+        "do not suggest a draft",
+        "don't propose a draft",
+        "do not propose a draft",
+        "don't suggest",
+        "do not suggest",
+        "don't propose",
+        "do not propose",
+        "not a draft",
+        "no draft",
+        "rather than a draft",
+        "instead of a draft",
+        "提案ではなく",
+        "提案じゃなく",
+        "ドラフトではなく",
+        "draftではなく",
+        "候補ではなく",
+        "提案せず",
+        "提案しないで",
+        "提案は不要",
+        "ドラフトは不要",
+        "draftは不要",
+        "案を出さず",
+    ] {
+        lower = lower.replace(negated, " ");
+    }
     DRAFT_MARKERS.iter().any(|marker| lower.contains(marker))
 }
 
@@ -876,7 +913,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     self.note(("ユーザーが中断しました。", "The request was cancelled."));
                     return Terminal::Cancelled;
                 }
-                result = self.provider_boundary.chat_tools(&self.provider, &self.endpoint, &self.model, self.secret.as_ref(), request, remaining) => result,
+                result = self.provider_boundary.chat_tools(&self.provider, &self.endpoint, &self.model, self.secret.as_ref(), request, remaining, false) => result,
             };
             let response = match response {
                 Ok(response) => response,

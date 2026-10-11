@@ -7,6 +7,8 @@ import json
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
 from pathlib import Path
 
 
@@ -18,6 +20,43 @@ SPEC.loader.exec_module(accept)
 
 
 class AcceptanceHarnessTests(unittest.TestCase):
+    def test_grouped_cleanup_stops_before_undoing_fixture_history(self) -> None:
+        baseline = {"history": [{"history_entry_id": 1}]}
+        states = iter([([], {"history": [{"history_entry_id": 3}, {"history_entry_id": 2}, {"history_entry_id": 1}]}), ([], baseline), ([], baseline)])
+        ctx = SimpleNamespace(floatctl="mock", target="mock", env={}, secrets=[], capture_snapshot=lambda: next(states))
+        with patch.object(accept.checks, "history_entries_added", return_value=2), \
+             patch.object(accept.checks, "normalize_state", side_effect=lambda x: x), \
+             patch.object(accept.checks, "project_signature", side_effect=lambda x: x), \
+             patch.object(accept, "call_floatctl") as call:
+            result = accept.restore_baseline(ctx, baseline, [])
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(result["undone"], 1)
+        self.assertTrue(result["baseline_restored"])
+
+    def test_cleanup_does_not_undo_when_content_is_already_restored(self) -> None:
+        baseline = {"history": [{"history_entry_id": 1}]}
+        ctx = SimpleNamespace(floatctl="mock", target="mock", env={}, secrets=[], capture_snapshot=lambda: ([], baseline))
+        with patch.object(accept.checks, "history_entries_added", return_value=2), \
+             patch.object(accept.checks, "normalize_state", side_effect=lambda x: x), \
+             patch.object(accept.checks, "project_signature", side_effect=lambda x: x), \
+             patch.object(accept, "call_floatctl") as call:
+            result = accept.restore_baseline(ctx, baseline, [])
+        call.assert_not_called()
+        self.assertTrue(result["baseline_restored"])
+
+    def test_cleanup_undoes_edits_hidden_by_evaluator_signature(self) -> None:
+        for field, value in [("markers", [{"name": "new"}]), ("sends", [{"gain": -6}]),
+                             ("tracks", [{"chain": [{"params": {"gain": 2}}]}])]:
+            baseline = {"history": [{"history_entry_id": 1}], field: []}
+            changed = {"history": [{"history_entry_id": 2}, {"history_entry_id": 1}], field: value}
+            states = iter([([], changed), ([], baseline), ([], baseline)])
+            ctx = SimpleNamespace(floatctl="mock", target="mock", env={}, secrets=[], capture_snapshot=lambda: next(states))
+            with patch.object(accept.checks, "project_signature", return_value={}), \
+                 patch.object(accept, "call_floatctl") as call:
+                result = accept.restore_baseline(ctx, baseline, [])
+            self.assertEqual(call.call_count, 1)
+            self.assertTrue(result["baseline_restored"])
+
     def test_fixed_prompt_set_has_ten_unique_scenarios(self) -> None:
         self.assertEqual(len(accept.PROMPTS), 10)
         self.assertEqual(len({prompt["id"] for prompt in accept.PROMPTS}), 10)

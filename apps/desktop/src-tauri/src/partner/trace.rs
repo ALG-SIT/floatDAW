@@ -1,8 +1,8 @@
 //! Per-run JSONL traces for diagnosis and evaluation (ADR-0110 "記録と評価").
 //!
 //! Traces stay on this machine in the app configuration directory. They never
-//! contain credentials; tool arguments and model text are recorded because the
-//! user's own project and requests are already local.
+//! contain credentials. Path-bearing text is replaced before serialization; the
+//! live observations and tool arguments used by the run are unchanged.
 
 use serde_json::{Value, json};
 use std::io::Write;
@@ -68,6 +68,7 @@ impl TraceWriter {
         let Some(file) = self.file.as_mut() else {
             return;
         };
+        redact_paths(&mut payload);
         bound_strings(&mut payload);
         let line = json!({
             "elapsed_ms": self.started.elapsed().as_millis() as u64,
@@ -89,6 +90,94 @@ impl TraceWriter {
             self.file = None;
         }
     }
+}
+
+/// Redacts the complete string when it contains a local path, including paths
+/// embedded in JSON observations or errors. Avoid retaining partial directories.
+fn redact_paths(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            // Observations can be JSON encoded inside a tool-result string.
+            // Keep field context so a path-only value does not redact its peers.
+            if let Ok(mut nested) = serde_json::from_str::<Value>(text)
+                && (nested.is_object() || nested.is_array())
+            {
+                redact_paths(&mut nested);
+                *text = nested.to_string();
+                return;
+            }
+            let chars = text.chars().collect::<Vec<_>>();
+            let has_path = text.contains("~/")
+                || text
+                    .split(|c: char| c.is_whitespace() || "\"'=:([]{`,};".contains(c))
+                    .any(|word| {
+                        let token = word.trim_end_matches(['.', '!', '?']).replace('\\', "/");
+                        token.contains('/') && !is_slash_notation(&token)
+                    })
+                || chars.iter().enumerate().any(|(index, c)| {
+                    (*c == '/'
+                        && (index == 0
+                            || chars[index - 1].is_whitespace()
+                            || "\"'=:([]{`".contains(chars[index - 1])))
+                        || (*c == '\\'
+                            && (index == 0 || chars[index - 1] == ':' || chars[index - 1] == '\\'))
+                });
+            if has_path {
+                *text = "[redacted local path]".to_owned();
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_paths),
+        Value::Object(map) => {
+            for (key, value) in map {
+                if (key == "path" || key.ends_with("_path") || key == "directory")
+                    && value.is_string()
+                {
+                    *value = Value::String("[redacted local path]".to_owned());
+                } else {
+                    redact_paths(value);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Common prose and musical notation use slash without naming a local asset.
+/// Path-valued fields are redacted regardless of these textual exceptions.
+fn is_slash_notation(token: &str) -> bool {
+    if matches!(
+        token.to_ascii_lowercase().as_str(),
+        "audio/midi"
+            | "and/or"
+            | "i/o"
+            | "input/output"
+            | "read/write"
+            | "on/off"
+            | "true/false"
+            | "yes/no"
+    ) {
+        return true;
+    }
+    let Some((left, right)) = token.split_once('/') else {
+        return false;
+    };
+    if !left.is_empty()
+        && !right.is_empty()
+        && left.chars().all(|c| c.is_ascii_digit())
+        && right.chars().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    let is_root = |text: &str| text.starts_with(['A', 'B', 'C', 'D', 'E', 'F', 'G']);
+    is_root(left)
+        && left
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "#()+-".contains(c))
+        && is_root(right)
+        && right
+            .chars()
+            .skip(1)
+            .all(|c| c == '#' || c == 'b' || c.is_ascii_digit())
 }
 
 fn bound_strings(value: &mut Value) {
@@ -132,6 +221,42 @@ fn prune(directory: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_redacts_nested_paths_and_embedded_observations_without_mutating_inputs() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut writer = TraceWriter::open(directory.path(), uuid::Uuid::new_v4());
+        let payload = json!({"call_id":"call-1", "revision_before":3,
+            "arguments":{"path":"/Users/private/Music/a song.wav", "notes":"C4 1/3"},
+            "output_path":"mix.wav",
+            "relative":["exports/mix.wav", "samples/kick.wav", r"samples\kick.wav", "failed to open samples/kick.wav", "failed to open exports/my mix.wav", "exports/stems/", "failed to open exports/stems/ for rendering", "failed to open samples/kick", "assets/drums", "123/456.wav"],
+            "notation":"audio/MIDI and/or C/E C4 1/3",
+            "chords":"Cmaj7/E F#m/C# G/Bb",
+            "path":"audio/MIDI",
+            "nested":[r"C:\Users\private\song.wav", r"\\server\private\song.wav"],
+            "result":r#"{"output_path":"/private/folder/export.wav"}"#});
+        writer.event("tool", payload.clone());
+        let written = std::fs::read_to_string(writer.path().unwrap()).unwrap();
+        assert!(!written.contains("private"));
+        assert!(!written.contains("mix.wav"));
+        assert!(!written.contains("kick.wav"));
+        assert!(!written.contains("my mix.wav"));
+        assert!(!written.contains("stems"));
+        assert!(!written.contains("samples/kick"));
+        assert!(!written.contains("assets/drums"));
+        assert!(!written.contains("123/456.wav"));
+        let event: Value = serde_json::from_str(written.trim()).unwrap();
+        assert_eq!(event["call_id"], "call-1");
+        assert_eq!(event["revision_before"], 3);
+        assert_eq!(event["data"]["arguments"]["notes"], "C4 1/3");
+        assert_eq!(event["data"]["notation"], "audio/MIDI and/or C/E C4 1/3");
+        assert_eq!(event["data"]["chords"], "Cmaj7/E F#m/C# G/Bb");
+        assert_eq!(event["data"]["path"], "[redacted local path]");
+        assert_eq!(
+            payload["arguments"]["path"],
+            "/Users/private/Music/a song.wav"
+        );
+    }
 
     #[test]
     fn traces_are_bounded_and_pruned() {

@@ -71,6 +71,7 @@ const HIDDEN_SHARED_TOOLS: &[&str] = &[
     "request_history_confirmation",
     "confirm_history",
     "adopt_draft",
+    "reject_draft",
     "undo",
     "redo",
 ];
@@ -327,6 +328,7 @@ mod tests {
             "confirm_draft",
             "request_draft_confirmation",
             "adopt_draft",
+            "reject_draft",
             "undo",
         ] {
             assert!(!visible_shared_tool(method), "{method}");
