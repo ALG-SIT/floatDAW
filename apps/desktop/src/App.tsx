@@ -54,7 +54,8 @@ import {
 } from "./components/PluginCatalogBrowser";
 import { InstrumentCatalogPicker } from "./components/InstrumentCatalogPicker";
 import { SYNTH_PRESETS } from "./components/SynthDevice";
-import { usePartnerMagic } from "./partnerMagic";
+import { isPartnerMagicAudioBusy, usePartnerMagic } from "./partnerMagic";
+import { handleImeEnterKeyDown, imeCompositionEnded, imeCompositionStarted, imeEnterKeyUp, type ImeEnterState } from "./imeEnter";
 export { SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 import { formatMessage, resolveLanguage, useI18n } from "./i18n";
 import type { MessageKey } from "./locales/en";
@@ -1459,7 +1460,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const [aiPrompt, setAiPrompt] = useState("");
   const aiPromptRef = useRef<HTMLTextAreaElement>(null);
   const imeComposingRef = useRef(false);
-  const imeCompositionEndedAtRef = useRef(0);
+  const imeEnterStateRef = useRef<ImeEnterState>("idle");
+  const [playingPreview, setPlayingPreview] = useState<string | null>(null);
   const [aiAnnouncement, setAiAnnouncement] = useState("");
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const chatViewportRef = useRef<HTMLDivElement | null>(null);
@@ -1574,7 +1576,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     signal: partnerMagic,
     soundEnabled: partnerMagicSoundEnabled,
     setSoundEnabled: setPartnerMagicSoundEnabled,
-  } = usePartnerMagic(ui.project, Boolean(transport?.playing || transport?.plugin_state_capture_active || ui.project?.recording.recording));
+  } = usePartnerMagic(ui.project, isPartnerMagicAudioBusy(
+    Boolean(transport?.playing || transport?.plugin_state_capture_active || ui.project?.recording.recording),
+    playingPreview !== null,
+  ));
   const isCaptureActive = Boolean(transport?.plugin_state_capture_active);
   const tracks = ui.project?.tracks ?? [];
   const pluginHealthAttentionTargets = tracks.flatMap((track) => track.effects.flatMap((effect, index) => {
@@ -1974,29 +1979,38 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   }, []);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const [playingPreview, setPlayingPreview] = useState<string | null>(null);
-
   const playFilePreview = async (path: string) => {
+    let requestedAudio: HTMLAudioElement | null = null;
     try {
       if (audioRef.current) {
         audioRef.current.pause();
+        audioRef.current = null;
+        setPlayingPreview(null);
       }
       const { convertFileSrc } = await import("@tauri-apps/api/core");
       const srcUrl = convertFileSrc(path);
       const audio = new Audio(srcUrl);
+      requestedAudio = audio;
       audioRef.current = audio;
       setPlayingPreview(path);
-      audio.onended = () => {
+      const finishPreview = () => {
+        if (audioRef.current !== audio) return;
+        audioRef.current = null;
         setPlayingPreview(null);
       };
+      audio.onended = finishPreview;
       audio.onerror = () => {
-        setPlayingPreview(null);
+        finishPreview();
         console.error("Audio playback error");
       };
       await audio.play();
     } catch (e) {
       console.error("Failed to play preview:", e);
-      setPlayingPreview(null);
+      if (requestedAudio && audioRef.current === requestedAudio) {
+        requestedAudio.pause();
+        audioRef.current = null;
+        setPlayingPreview(null);
+      }
     }
   };
 
@@ -5024,10 +5038,17 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                       ref={aiPromptRef}
                       value={aiPrompt}
                       rows={2}
-                      onCompositionStart={() => { imeComposingRef.current = true; }}
+                      onCompositionStart={() => {
+                        imeComposingRef.current = true;
+                        imeEnterStateRef.current = imeCompositionStarted();
+                      }}
                       onCompositionEnd={() => {
                         imeComposingRef.current = false;
-                        imeCompositionEndedAtRef.current = Date.now();
+                        imeEnterStateRef.current = imeCompositionEnded(imeEnterStateRef.current);
+                      }}
+                      onBlur={() => {
+                        imeComposingRef.current = false;
+                        imeEnterStateRef.current = "idle";
                       }}
                       onChange={(event) => {
                         setAiPrompt(event.target.value);
@@ -5035,13 +5056,24 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                         event.currentTarget.style.height = `${Math.min(event.currentTarget.scrollHeight, 132)}px`;
                       }}
                       onKeyDown={(event) => {
-                        const composing = imeComposingRef.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229
-                          || Date.now() - imeCompositionEndedAtRef.current < 120;
-                        if (event.key === "Enter" && !event.shiftKey && !composing && !aiGenerating) {
+                        const result = handleImeEnterKeyDown(
+                          imeEnterStateRef.current,
+                          event.key,
+                          event.shiftKey,
+                          imeComposingRef.current || event.nativeEvent.isComposing,
+                          event.nativeEvent.keyCode,
+                        );
+                        imeEnterStateRef.current = result.state;
+                        if (result.suppress) {
+                          event.preventDefault();
+                          return;
+                        }
+                        if (event.key === "Enter" && !event.shiftKey && !aiGenerating) {
                           event.preventDefault();
                           void submitAiPrompt();
                         }
                       }}
+                      onKeyUp={(event) => { imeEnterStateRef.current = imeEnterKeyUp(imeEnterStateRef.current, event.key); }}
                       placeholder={t("aiDock.placeholder")}
                     />
                   </label>

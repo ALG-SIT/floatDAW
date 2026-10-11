@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { advanceMagicBaseline, cancelMagicSound, changedClipIds, createMagicStagger, isMagicCommitReady, partnerMagicSignal, selectMagicChimeNotes } from "./partnerMagic";
+import { advanceMagicBaseline, cancelMagicSound, changedClipIds, createMagicStagger, isMagicCommitReady, isPartnerMagicAudioBusy, partnerMagicSignal, selectMagicChimeNotes } from "./partnerMagic";
 import type { DesktopState, HistoryEntry } from "./types";
 
 function entry(overrides: Partial<HistoryEntry> = {}): HistoryEntry {
@@ -84,6 +84,39 @@ describe("Partner edit magic", () => {
     const first = entry();
     const second = entry({ history_entry_id: 3, base_snapshot_id: "2", resulting_snapshot_id: "3" });
     expect(partnerMagicSignal(project([first, second], 3), baseline)?.runId).toBe("run-1:3");
+  });
+
+  it("drops earlier AI edits when a coalesced projection ends in user or Undo history", () => {
+    const ai = entry({ history_entry_id: 2, base_snapshot_id: "1", resulting_snapshot_id: "2" });
+    const userEdit = entry({
+      history_entry_id: 3,
+      actor: { type: "user" },
+      source: "ui",
+      action_id: "command.set_clip_gain",
+      base_snapshot_id: "2",
+      resulting_snapshot_id: "3",
+    });
+    const undo = entry({
+      ...userEdit,
+      action_id: "history.undo",
+      base_snapshot_id: "2",
+      resulting_snapshot_id: "3",
+    });
+
+    expect(partnerMagicSignal(project([ai, userEdit], 3), baseline)).toBeNull();
+    expect(partnerMagicSignal(project([ai, undo], 3), baseline)).toBeNull();
+  });
+
+  it("does not infer an AI arrival from a resync that omitted intervening non-AI history", () => {
+    const userEdit = entry({
+      history_entry_id: 4,
+      actor: { type: "user" },
+      source: "ui",
+      action_id: "command.set_clip_gain",
+      base_snapshot_id: "3",
+      resulting_snapshot_id: "4",
+    });
+    expect(partnerMagicSignal(project([userEdit], 4), baseline)).toBeNull();
   });
 
   it("confirms coalesced note additions against the final projected MIDI state", () => {
@@ -238,17 +271,20 @@ describe("Partner edit magic", () => {
     expect(createMagicStagger(["one"], true).size).toBe(0);
   });
 
-  it("plays sparse chimes only for fresh MIDI note additions and mutes while transport is busy", () => {
+  it("plays sparse chimes only for fresh MIDI note additions and mutes while playback is busy", () => {
     const signal = {
       runId: "r:2", revision: 2, clipIds: ["midi-1"], trackIds: [], midiClipIds: ["midi-1"],
       midiNoteIds: { "midi-1": Array.from({ length: 12 }, (_, index) => `0-100-${60 + index}-96-0:0`) }, emittedAtMs: Date.now(),
     };
     expect(selectMagicChimeNotes(signal, false)).toHaveLength(8);
     expect(selectMagicChimeNotes(signal, true)).toEqual([]);
+    expect(isPartnerMagicAudioBusy(false, true)).toBe(true);
+    expect(selectMagicChimeNotes(signal, isPartnerMagicAudioBusy(false, true))).toEqual([]);
+    expect(isPartnerMagicAudioBusy(false, false)).toBe(false);
     expect(selectMagicChimeNotes({ ...signal, midiNoteIds: {} }, false)).toEqual([]);
   });
 
-  it("cancels scheduled and active chimes and suspends audio on mute or transport start", () => {
+  it("cancels scheduled and active chimes and suspends audio when playback becomes busy", () => {
     const cleared: number[] = [];
     let stopped = 0;
     let disconnected = 0;

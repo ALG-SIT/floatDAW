@@ -22,6 +22,11 @@ export function selectMagicChimeNotes(signal: MagicCommitSignal, blocked: boolea
   return blocked ? [] : Object.values(signal.midiNoteIds).flat().slice(0, MAGIC_MAX_CHIME_NOTES);
 }
 
+/** Blocks chimes during either DAW transport work or independent file-preview playback. */
+export function isPartnerMagicAudioBusy(transportBusy: boolean, previewPlaying: boolean): boolean {
+  return transportBusy || previewPlaying;
+}
+
 /** Cancels every scheduled chime and active oscillator when sound becomes unsafe or disabled. */
 export function cancelMagicSound<T extends { stop: () => void; disconnect: () => void }>(
   timers: number[],
@@ -147,9 +152,17 @@ export function partnerMagicSignal(
     expectedSnapshot = entry.resulting_snapshot_id;
     expectedHistoryId = entry.history_entry_id;
   }
-  if (nextEntries.some((entry) => isUndoRedoAction(entry.action_id))) return null;
-  const relevantEntries = nextEntries.filter((entry) => entry.actor.type === "ai" && entry.source === "ai"
-    && entry.base_snapshot_id !== entry.resulting_snapshot_id);
+  // A coalesced projection can contain AI work followed by a user edit/undo.
+  // Only the final uninterrupted AI run may produce an arrival signal.
+  let trailingStart = nextEntries.length;
+  while (trailingStart > 0) {
+    const entry = nextEntries[trailingStart - 1];
+    if (entry.actor.type !== "ai" || entry.source !== "ai") break;
+    trailingStart -= 1;
+  }
+  const trailingEntries = nextEntries.slice(trailingStart);
+  if (trailingEntries.length === 0 || trailingEntries.some((entry) => isUndoRedoAction(entry.action_id))) return null;
+  const relevantEntries = trailingEntries.filter((entry) => entry.base_snapshot_id !== entry.resulting_snapshot_id);
   if (relevantEntries.length === 0) return null;
   const latestAi = relevantEntries.at(-1)!;
   const { clipIds, trackIds, midiClipIds, midiNoteIds } = relevantEntries.reduce((all, entry) => {

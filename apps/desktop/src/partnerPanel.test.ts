@@ -65,8 +65,15 @@ describe("AI partner panel layout regressions", () => {
   });
 
   it("does not submit Enter used to confirm Japanese IME composition", () => {
-    expect(appSource).toContain("imeComposingRef.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229");
-    expect(appSource).toContain("Date.now() - imeCompositionEndedAtRef.current < 120");
+    expect(appSource).toContain("imeEnterStateRef.current = imeCompositionEnded(imeEnterStateRef.current)");
+    expect(appSource).toContain("onKeyUp={(event) => { imeEnterStateRef.current = imeEnterKeyUp(imeEnterStateRef.current, event.key); }}");
+    expect(appSource).not.toContain("imeCompositionEndedAtRef");
+  });
+
+  it("mutes Partner chimes while an independent audio preview is playing", () => {
+    expect(appSource).toContain("isPartnerMagicAudioBusy(");
+    expect(appSource).toContain("playingPreview !== null");
+    expect(appSource).toContain("if (audioRef.current !== audio) return;");
   });
 
   it("keeps live announcements short and excludes elapsed timers and plan changes", () => {

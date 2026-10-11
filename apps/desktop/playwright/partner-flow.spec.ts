@@ -87,12 +87,17 @@ test("keeps the one-screen conversation and composer reachable through waiting, 
     textarea.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
     textarea.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "確定" }));
     textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 13, bubbles: true }));
+    textarea.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", keyCode: 13, bubbles: true }));
   });
   await expect(page.locator(".ai-magic-wait")).toHaveCount(0);
   await expect(page.locator(".role-user")).toHaveCount(0);
-  await input.evaluate((textarea) => textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true })));
+  await input.evaluate((textarea) => {
+    textarea.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    textarea.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "確定" }));
+    textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true }));
+    textarea.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", keyCode: 229, bubbles: true }));
+  });
   await expect(page.locator(".ai-magic-wait")).toHaveCount(0);
-  await page.waitForTimeout(130);
   await input.fill("Explain the mix");
   await input.press("Enter");
   await expect(page.locator(".ai-magic-wait")).toBeVisible();
