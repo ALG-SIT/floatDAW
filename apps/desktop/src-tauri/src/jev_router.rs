@@ -596,62 +596,86 @@ fn has_explicit_edit_clause(text: &str) -> bool {
         "したほうがいい",
     ];
 
-    text.split_inclusive(['.', ';', '?', '!', '。', '；', '？', '！'])
-        .any(|clause| {
-            let is_question = clause.ends_with(['?', '？']);
-            let clause = clause.trim_end_matches(['.', ';', '?', '!', '。', '；', '？', '！']);
-            let normalized = clause.trim().to_lowercase();
-            let advice_clause = english_advice_request(&normalized)
+    split_request_clauses(text).into_iter().any(|clause| {
+        let is_question = clause.ends_with(['?', '？']);
+        let clause = clause.trim_end_matches(['.', ';', '?', '!', '。', '；', '？', '！']);
+        let normalized = clause.trim().to_lowercase();
+        let advice_clause = english_advice_request(&normalized)
+            || contains_any(
+                clause,
+                &["アドバイス", "助言", "相談", "どう思う", "意見をください"],
+            ) && contains_any(
+                clause,
+                &[
+                    "ください",
+                    "お願いします",
+                    "してください",
+                    "乗って",
+                    "したい",
+                    "もらえますか",
+                    "いただけますか",
+                ],
+            );
+        (contains_any(clause, EDIT_MARKERS)
+            && !contains_any(clause, DESIRE_MARKERS)
+            && !contains_any(clause, INSTRUCTIONAL_MARKERS)
+            && !contains_any(clause, &["いいか", "かどうか"])
+            && !advice_clause
+            && (has_anchored_english_edit(&normalized)
                 || contains_any(
                     clause,
-                    &["アドバイス", "助言", "相談", "どう思う", "意見をください"],
-                ) && contains_any(
-                    clause,
                     &[
-                        "ください",
-                        "お願いします",
-                        "してください",
-                        "乗って",
-                        "したい",
-                        "もらえますか",
-                        "いただけますか",
+                        "追加して",
+                        "追加してください",
+                        "加えて",
+                        "作って",
+                        "作成して",
+                        "作成してください",
+                        "変更して",
+                        "変更してください",
+                        "調整して",
+                        "調整してください",
+                        "整えて",
+                        "整えてください",
+                        "バランスを取って",
+                        "バランスを整えて",
+                        "下げて",
+                        "上げて",
+                        "削除して",
+                        "消して",
+                        "移動して",
+                        "並べ替えて",
+                        "編集して",
+                        "生成して",
+                        "配置して",
                     ],
-                );
-            (contains_any(clause, EDIT_MARKERS)
-                && !contains_any(clause, DESIRE_MARKERS)
-                && !contains_any(clause, INSTRUCTIONAL_MARKERS)
-                && !advice_clause
-                && (has_anchored_english_edit(&normalized)
-                    || contains_any(
-                        clause,
-                        &[
-                            "追加して",
-                            "追加してください",
-                            "加えて",
-                            "作って",
-                            "作成して",
-                            "作成してください",
-                            "変更して",
-                            "変更してください",
-                            "調整して",
-                            "調整してください",
-                            "整えて",
-                            "整えてください",
-                            "バランスを取って",
-                            "バランスを整えて",
-                            "下げて",
-                            "上げて",
-                            "削除して",
-                            "消して",
-                            "移動して",
-                            "並べ替えて",
-                            "編集して",
-                            "生成して",
-                            "配置して",
-                        ],
-                    )))
-                || (!is_question && english_mix_imperative(clause))
-        })
+                )))
+            || (!is_question && english_mix_imperative(clause))
+    })
+}
+
+pub(crate) fn split_request_clauses(text: &str) -> Vec<String> {
+    let mut clauses = Vec::new();
+    for sentence in text.split_inclusive(['.', ';', '?', '!', '。', '；', '？', '！']) {
+        let question = sentence.ends_with(['?', '？']);
+        let sentence = sentence.trim_end_matches(['.', ';', '?', '!', '。', '；', '？', '！']);
+        let mut parts = sentence
+            .split([',', '，', '、'])
+            .flat_map(|part| part.split(" and then "))
+            .flat_map(|part| part.split(" then "))
+            .flat_map(|part| {
+                part.split("その後")
+                    .flat_map(|part| part.split("それから"))
+                    .flat_map(|part| part.split("そして"))
+            })
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        if question && let Some(last) = parts.last_mut() {
+            last.push('?');
+        }
+        clauses.extend(parts);
+    }
+    clauses
 }
 
 fn has_anchored_english_edit(clause: &str) -> bool {
@@ -1199,6 +1223,11 @@ mod tests {
             ),
             (
                 "この曲のミックスを調整してください。変更後にアドバイスをください。",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "この曲のミックスを調整してください、変更後にアドバイスをください。",
                 true,
                 ResponseMode::ProposeProjectEdit,
             ),

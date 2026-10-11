@@ -1143,6 +1143,18 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     }
                     continue;
                 }
+                if plan_blocked_in_batch
+                    && call.name != "update_plan"
+                    && requires_recorded_plan(&call.name)
+                {
+                    self.push_result(
+                        call,
+                        "Not run: an earlier edit in this tool batch was skipped because the plan had not yet been recorded. No later edit or finish call in this batch ran; retry all requested edits in a new turn now that the plan is available.".into(),
+                        true,
+                        true,
+                    );
+                    continue;
+                }
                 if self.tool_calls >= MAX_TOOL_CALLS {
                     self.push_result(
                         call,
@@ -1190,17 +1202,23 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 }
                 terminal = self.dispatch(call).await;
             }
-            if plan_blocked_in_batch && self.plan.is_empty() && terminal.is_none() {
-                if self.plan_repair_sent {
-                    self.note((
-                        "計画を記録する前に編集しようとしたため、変更せずに停止しました。計画を示してから再度依頼してください。",
-                        "I stopped without making changes because a plan was not recorded. Please request a plan before continuing.",
-                    ));
-                    return Terminal::NeedsInput;
+            if plan_blocked_in_batch && terminal.is_none() {
+                if self.plan.is_empty() {
+                    if self.plan_repair_sent {
+                        self.note((
+                            "計画を記録する前に編集しようとしたため、変更せずに停止しました。計画を示してから再度依頼してください。",
+                            "I stopped without making changes because a plan was not recorded. Please request a plan before continuing.",
+                        ));
+                        return Terminal::NeedsInput;
+                    }
+                    self.plan_repair_sent = true;
+                    self.messages.push(HarnessMessage::User {
+                        content: "[Harness] The user explicitly requested a plan before edits. The preceding project-changing calls were not run and made no changes. First call update_plan with concise steps in the user's language and a short public musical rationale; then continue the requested work. This is the one plan repair turn.".into(),
+                    });
+                    continue;
                 }
-                self.plan_repair_sent = true;
                 self.messages.push(HarnessMessage::User {
-                    content: "[Harness] The user explicitly requested a plan before edits. The preceding project-changing calls were not run and made no changes. First call update_plan with concise steps in the user's language and a short public musical rationale; then continue the requested work. This is the one plan repair turn.".into(),
+                    content: "[Harness] The plan is now recorded. Some requested edits in the preceding tool batch were skipped because they appeared before update_plan; every later edit and finish in that batch was also skipped. No requested edit from that batch was applied. Retry all of the user's requested edits now, using the recorded plan, and call finish only after all requested edits have run.".into(),
                 });
                 continue;
             }
@@ -3746,78 +3764,107 @@ fn request_requires_edit(prompt: &str, route: &RoutePlan) -> bool {
 
 fn explicitly_requests_plan(prompt: &str) -> bool {
     let lower = crate::jev_router::strip_quoted_spans(&prompt.to_lowercase());
-    lower
-        .split(['.', ';', '?', '!', '。', '；', '？', '！'])
-        .any(|clause| {
-            if [
-                "計画はいらない",
-                "計画は不要",
-                "計画なしで",
-                "計画を立てなくていい",
-                "計画を立てなくて",
-                "計画を示さず",
-                "計画を作らず",
-                "計画を教えなくていい",
-                "計画を教えなくてよい",
-                "計画は教えなくていい",
-                "don't make a plan",
-                "do not make a plan",
-                "don't need a plan",
-                "do not need a plan",
-                "no plan needed",
-                "without a plan",
-                "don't tell me your plan",
-                "do not tell me your plan",
-                "don't give me your plan",
-                "do not give me your plan",
-                "no need to give me your plan",
-                "no need to show me the plan",
-                "without telling me the plan",
-            ]
-            .iter()
-            .any(|phrase| clause.contains(phrase))
-            {
-                return false;
-            }
-            if [
-                "とは何",
-                "とはどういう意味",
-                "どういう意味",
-                "方法は",
-                "方法を教えて",
-                "どうやって",
-                "what is ",
-                "what does ",
-                "what do you mean",
-                "how do i ",
-                "how can i ",
-            ]
-            .iter()
-            .any(|phrase| clause.contains(phrase))
-            {
-                return false;
-            }
-            [
-                "計画を立て",
-                "計画を示",
-                "計画を説明",
-                "計画を教えて",
-                "計画と判断",
-                "作業の計画を",
-                "手順を説明",
-                "段取りを",
-                "show me the plan",
-                "tell me your plan",
-                "give me your plan",
-                "include a plan",
-                "make a plan",
-                "plan your work",
-                "outline the steps",
-                "explain the steps",
-            ]
-            .iter()
-            .any(|phrase| clause.contains(phrase))
-        })
+    let clauses = crate::jev_router::split_request_clauses(&lower);
+    clauses.into_iter().any(|clause| {
+        if [
+            "after making the change",
+            "after making changes",
+            "after the change",
+            "afterwards, explain",
+            "once you have made the change",
+            "変更後に",
+            "変更した後",
+            "作業後に",
+            "調整した後",
+        ]
+        .iter()
+        .any(|phrase| clause.contains(phrase))
+        {
+            return false;
+        }
+        if [
+            "計画はいらない",
+            "計画は不要",
+            "計画なしで",
+            "計画を立てなくていい",
+            "計画を立てなくて",
+            "計画を示さず",
+            "計画を作らず",
+            "計画を教えなくていい",
+            "計画を教えなくてよい",
+            "計画は教えなくていい",
+            "don't make a plan",
+            "do not make a plan",
+            "don't need a plan",
+            "do not need a plan",
+            "no plan needed",
+            "without a plan",
+            "don't tell me your plan",
+            "do not tell me your plan",
+            "don't give me your plan",
+            "do not give me your plan",
+            "no need to give me your plan",
+            "no need to show me the plan",
+            "without telling me the plan",
+        ]
+        .iter()
+        .any(|phrase| clause.contains(phrase))
+        {
+            return false;
+        }
+        if [
+            "とは何",
+            "とはどういう意味",
+            "どういう意味",
+            "方法は",
+            "方法を教えて",
+            "どうやって",
+            "what is ",
+            "what does ",
+            "what do you mean",
+            "how do i ",
+            "how can i ",
+        ]
+        .iter()
+        .any(|phrase| clause.contains(phrase))
+        {
+            return false;
+        }
+        [
+            "計画を立て",
+            "計画を示",
+            "計画を説明",
+            "計画を教えて",
+            "計画と判断",
+            "作業の計画を",
+            "段取りを",
+            "show me the plan",
+            "tell me your plan",
+            "give me your plan",
+            "include a plan",
+            "make a plan",
+            "plan your work",
+        ]
+        .iter()
+        .any(|phrase| clause.contains(phrase))
+            || (["outline the steps", "explain the steps", "手順を説明"]
+                .iter()
+                .any(|phrase| clause.contains(phrase))
+                && [
+                    "before making",
+                    "before editing",
+                    "before changes",
+                    "before you edit",
+                    "before you make changes",
+                    "編集する前",
+                    "編集前に",
+                    "変更する前",
+                    "変更前に",
+                    "する前に",
+                ]
+                .iter()
+                .any(|phrase| clause.contains(phrase)))
+    })
 }
 
 fn requires_plan_for_request(prompt: &str, requires_edit: bool) -> bool {

@@ -123,6 +123,25 @@ fn call(name: &str, arguments: Value) -> Result<ToolChatResponse, String> {
     })
 }
 
+fn calls(calls: Vec<(&str, Value)>) -> Result<ToolChatResponse, String> {
+    Ok(ToolChatResponse {
+        text: String::new(),
+        tool_calls: calls
+            .into_iter()
+            .map(|(name, arguments)| ToolCall {
+                id: format!("call-{name}-{}", uuid::Uuid::new_v4()),
+                name: name.into(),
+                arguments,
+                provider_echo: None,
+            })
+            .collect(),
+        provider_echo: None,
+        telemetry: None,
+        recovered_from_text: false,
+        incomplete_reason: None,
+    })
+}
+
 fn finish(message: &str) -> Result<ToolChatResponse, String> {
     call("finish", json!({"message": message}))
 }
@@ -875,6 +894,109 @@ fn requested_plan_blocks_early_edit_then_allows_exactly_one_commit_after_plan() 
 }
 
 #[test]
+fn plan_after_an_early_edit_skips_the_whole_batch_then_retries_every_edit_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    for name in ["Bass", "Vocal"] {
+        booted
+            .facade
+            .agent_call(
+                "create_midi_part".into(),
+                json!({"name":name,"instrument":"Float Synth","bars":"1-4","notes":MELODY}),
+            )
+            .unwrap();
+    }
+    let edit_bass = || {
+        call("set_track_mix", json!({"track":"Bass", "gain_db":-2.0}))
+            .unwrap()
+            .tool_calls
+            .remove(0)
+    };
+    let edit_vocal = || {
+        call("set_track_mix", json!({"track":"Vocal", "gain_db":-1.0}))
+            .unwrap()
+            .tool_calls
+            .remove(0)
+    };
+    let plan = || {
+        call(
+            "update_plan",
+            json!({"steps":[
+        {"text":"Measure the balance", "status":"in_progress"},
+        {"text":"Adjust and verify the tracks", "status":"pending"}
+    ], "summary":"I will compare the track levels, then make and verify the requested changes."}),
+        )
+        .unwrap()
+        .tool_calls
+        .remove(0)
+    };
+    let finish = || {
+        call("finish", json!({"message":"Adjusted Bass and Vocal."}))
+            .unwrap()
+            .tool_calls
+            .remove(0)
+    };
+    let first_batch = Ok(ToolChatResponse {
+        text: String::new(),
+        tool_calls: vec![edit_bass(), plan(), edit_vocal(), finish()],
+        provider_echo: None,
+        telemetry: None,
+        recovered_from_text: false,
+        incomplete_reason: None,
+    });
+    let retry = calls(vec![
+        ("set_track_mix", json!({"track":"Bass", "gain_db":-2.0})),
+        ("set_track_mix", json!({"track":"Vocal", "gain_db":-1.0})),
+        ("finish", json!({"message":"Adjusted Bass and Vocal."})),
+    ]);
+    let provider = ScriptedProvider::new(vec![first_batch, retry]);
+    let before = booted.facade.query_state().unwrap();
+    let result = run_scripted(
+        &booted.facade,
+        &provider,
+        "Lower Bass by 2 dB and Vocal by 1 dB. Show me the plan before making changes.",
+        None,
+        CancellationToken::new(),
+    );
+    assert_eq!(
+        run_artifact(&result).status,
+        "completed",
+        "{}",
+        run_artifact(&result).content
+    );
+    let after = booted.facade.query_state().unwrap();
+    assert_eq!(after.revision, before.revision + 2);
+    assert_eq!(
+        run_artifact(&result).content["edits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let skipped_edits = requests[1]
+        .1
+        .iter()
+        .filter(|message| {
+            matches!(
+                message,
+            HarnessMessage::ToolResult { name, is_error: true, .. }
+                    if name == "set_track_mix"
+            )
+        })
+        .count();
+    assert_eq!(skipped_edits, 2);
+    assert!(requests[1].1.iter().any(|message| matches!(
+        message,
+        HarnessMessage::ToolResult { name, is_error: true, content, .. }
+            if name == "finish" && content.contains("No later edit or finish")
+    )));
+    drop(requests);
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
 fn a_simple_adjustment_does_not_require_a_plan() {
     assert!(!requires_plan_for_request(
         "Set the selected track to -2 dB.",
@@ -891,12 +1013,30 @@ fn a_simple_adjustment_does_not_require_a_plan() {
     assert!(explicitly_requests_plan(
         "No plan needed for the summary. Then lower Bass and show me the plan before making changes."
     ));
+    assert!(explicitly_requests_plan(
+        "作業計画とは何か説明し、計画を示してからこの曲の音量を下げてください。"
+    ));
+    assert!(explicitly_requests_plan(
+        "Lower Bass by 2 dB, and show me the plan before making changes."
+    ));
+    assert!(explicitly_requests_plan(
+        "Lower Bass by 2 dB. Afterwards, tell me your plan before edits."
+    ));
+    assert!(explicitly_requests_plan(
+        "Lower Bass by 2 dB. Explain the steps before you make changes."
+    ));
+    assert!(explicitly_requests_plan(
+        "この曲を調整する前に手順を説明してください。"
+    ));
     assert!(!explicitly_requests_plan(
         "What does 'show me the plan' mean?"
     ));
     assert!(!explicitly_requests_plan("What is a work plan?"));
     assert!(!explicitly_requests_plan(
         "Don't make a plan; lower Bass by 2 dB."
+    ));
+    assert!(!explicitly_requests_plan(
+        "Lower Bass by 2 dB. After making the change, explain the steps you took."
     ));
     assert!(!explicitly_requests_plan(
         "この曲を調整して。「作業計画を示して」の意味を説明してください。"
