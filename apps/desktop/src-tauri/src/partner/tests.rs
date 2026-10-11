@@ -219,6 +219,130 @@ fn track_exists_guard(name: &str, expected: bool) -> crate::jev_router::NoChange
     }
 }
 
+#[test]
+fn project_has_content_guard_ignores_empty_tracks_and_empty_midi_clips() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    assert_eq!(
+        evaluate_no_change_guard(
+            &project_has_content_guard(false),
+            &project_snapshot(&booted.facade)
+        )
+        .unwrap(),
+        Some(true)
+    );
+
+    add_midi_track(&booted.facade, "Empty track");
+    assert_eq!(
+        evaluate_no_change_guard(
+            &project_has_content_guard(false),
+            &project_snapshot(&booted.facade)
+        )
+        .unwrap(),
+        Some(true)
+    );
+
+    booted
+        .facade
+        .agent_call(
+            "create_midi_part".into(),
+            json!({"name":"Empty MIDI","instrument":"Float Synth","bars":"1-1","notes":""}),
+        )
+        .unwrap();
+    let empty_midi_project = project_snapshot(&booted.facade);
+    let midi_clip = empty_midi_project
+        .tracks()
+        .iter()
+        .find(|track| track.name() == "Empty MIDI")
+        .unwrap()
+        .clips()
+        .first()
+        .unwrap();
+    let float_core::ClipContent::Midi(midi) = &midi_clip.content else {
+        panic!("expected MIDI clip")
+    };
+    assert!(midi.notes.is_empty());
+    assert_eq!(
+        evaluate_no_change_guard(&project_has_content_guard(false), &empty_midi_project).unwrap(),
+        Some(true)
+    );
+
+    booted
+        .facade
+        .agent_call(
+            "create_midi_part".into(),
+            json!({"name":"Notes","instrument":"Float Synth","bars":"1-1","notes":"1:1 C4 1 96"}),
+        )
+        .unwrap();
+    assert_eq!(
+        evaluate_no_change_guard(
+            &project_has_content_guard(true),
+            &project_snapshot(&booted.facade)
+        )
+        .unwrap(),
+        Some(true)
+    );
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn project_has_content_guard_accepts_an_audio_clip() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../crates/float-engine/tests/golden/dry_fader_pan.wav");
+    booted.facade.import_media_path(&wav).unwrap();
+    let project = project_snapshot(&booted.facade);
+    assert!(project.tracks().iter().any(|track| {
+        track
+            .clips()
+            .iter()
+            .any(|clip| matches!(&clip.content, float_core::ClipContent::Audio(_)))
+    }));
+    assert_eq!(
+        evaluate_no_change_guard(&project_has_content_guard(true), &project).unwrap(),
+        Some(true)
+    );
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn track_guard_name_matching_uses_trimmed_case_insensitive_unambiguous_names() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    add_midi_track(&booted.facade, "Bass");
+    let project = project_snapshot(&booted.facade);
+    assert_eq!(
+        evaluate_no_change_guard(&track_exists_guard(" bass ", true), &project).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        evaluate_no_change_guard(&track_exists_guard("VOCAL", false), &project).unwrap(),
+        Some(true)
+    );
+    add_midi_track(&booted.facade, "bass");
+    assert_eq!(
+        evaluate_no_change_guard(
+            &track_exists_guard("Bass", true),
+            &project_snapshot(&booted.facade)
+        )
+        .unwrap(),
+        None
+    );
+    booted.runtime.close_session().unwrap();
+}
+
+fn project_has_content_guard(expected: bool) -> crate::jev_router::NoChangeGuard {
+    use crate::jev_router::{GuardExpr, GuardOperator, GuardValue, NoChangeGuard, ProjectFact};
+    NoChangeGuard::Conditional {
+        condition: GuardExpr::Compare {
+            fact: ProjectFact::ProjectHasContent,
+            operator: GuardOperator::Eq,
+            value: GuardValue::Bool(expected),
+        },
+    }
+}
+
 fn edit_route_with_plan() -> RoutePlan {
     RoutePlan {
         plan_required: true,
@@ -2566,6 +2690,66 @@ fn audio_analysis_gate_skips_the_rest_of_a_mixed_tool_batch() {
 }
 
 #[test]
+fn external_revision_after_analysis_requires_remeasurement_but_own_edits_advance_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../crates/float-engine/tests/golden/dry_fader_pan.wav");
+    booted.facade.import_media_path(&wav).unwrap();
+    let track = project_snapshot(&booted.facade).tracks()[0].id();
+    let facade = booted.facade.clone();
+    let track_short = format!("t:{}", &track.as_uuid().simple().to_string()[..8]);
+    let provider = ScriptedProvider::new(vec![
+        call("measure_mix", json!({})),
+        call("set_track_mix", json!({"track":track_short,"gain_db":-2.0})),
+        call("measure_mix", json!({})),
+        call("set_track_mix", json!({"track":track_short,"gain_db":-2.0})),
+        call("set_track_mix", json!({"track":track_short,"gain_db":-3.0})),
+        finish("Done."),
+    ])
+    .before_request(1, move || {
+        facade
+            .apply_batch(float_core::Batch::new(
+                "External change",
+                vec![float_core::Command::SetTrackParam(
+                    float_core::SetTrackParam {
+                        track,
+                        value: float_core::TrackParam::Volume(float_core::Db::new(-7.0).unwrap()),
+                    },
+                )],
+            ))
+            .unwrap();
+    });
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Measure and adjust the mix",
+        RoutePlan {
+            audio_analysis: true,
+            ..edit_route()
+        },
+    );
+    assert_eq!(run_artifact(&result).status, "completed");
+    let requests = provider.requests.lock().unwrap();
+    assert!(requests[2].1.iter().any(|message| matches!(
+        message,
+        HarnessMessage::ToolResult { name, is_error: true, content, .. }
+            if name == "set_track_mix" && content.contains("measure_mix")
+    )));
+    assert!(requests[2].1.iter().any(|message| matches!(
+        message,
+        HarnessMessage::ToolResult { name, content, .. }
+            if name == "measure_mix" && content.contains("measurement_completed")
+    )));
+    assert!(requests[4].1.iter().any(|message| matches!(
+        message,
+        HarnessMessage::ToolResult { name, is_error: false, .. }
+            if name == "set_track_mix"
+    )));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
 fn a_preference_only_route_has_no_project_edit_capabilities() {
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());
@@ -2647,6 +2831,44 @@ fn immediate_preference_finish_gets_one_capture_repair_before_completion() {
     let store = memory::load(&memory::memory_path(directory.path()));
     assert_eq!(store.items.len(), 1);
     assert_eq!(store.items[0].status, memory::PreferenceStatus::Candidate);
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn prose_only_reply_cannot_complete_preference_capture_without_a_candidate() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let prompt = "今後はリバーブを控えめにしてほしい";
+    let provider = ScriptedProvider::new(vec![
+        finish("覚えておきます。"),
+        prose("候補を保存しました。", None),
+    ]);
+    let result = run_scripted_messages_with_route_and_config(
+        &booted.facade,
+        &provider,
+        vec![AiChatRole {
+            role: "user".into(),
+            content: prompt.into(),
+        }],
+        RoutePlan {
+            remember_preference: true,
+            ..read_only_route()
+        },
+        Some(directory.path()),
+    );
+    assert_ne!(run_artifact(&result).status, "completed");
+    assert_eq!(
+        memory::load(&memory::memory_path(directory.path()))
+            .items
+            .len(),
+        0
+    );
+    assert!(
+        result
+            .response
+            .text
+            .contains("could not record a preference candidate")
+    );
     booted.runtime.close_session().unwrap();
 }
 
@@ -3002,6 +3224,49 @@ fn an_existing_track_mix_does_not_satisfy_a_new_audio_clip_request() {
     );
     assert_eq!(run_artifact(&result).status, "partial");
     assert!(result.response.text.contains("new clip was not created"));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn completed_audio_import_creates_run_owned_track_and_clip_ids() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../crates/float-engine/tests/golden/dry_fader_pan.wav");
+    let path = path.to_string_lossy().into_owned();
+    let provider = ScriptedProvider::new(vec![
+        call("find_tools", json!({"query":"import_media_new_track"})),
+        call(
+            "import_media_new_track",
+            json!({"path":path,"start_sample":0,"job_id":uuid::Uuid::new_v4().to_string(),"expected_revision":999_999}),
+        ),
+        finish("Imported the audio."),
+    ]);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Create a new audio track and import the file",
+        RoutePlan {
+            requires_new_track: true,
+            requires_new_clip: true,
+            plan_kind: crate::jev_router::RoutePlanKind::AudioClip,
+            ..edit_route()
+        },
+    );
+    assert_eq!(
+        run_artifact(&result).status,
+        "completed",
+        "{}",
+        result.response.text
+    );
+    let project = project_snapshot(&booted.facade);
+    assert!(project.tracks().iter().any(|track| {
+        track.kind() == float_core::TrackKind::Audio
+            && track
+                .clips()
+                .iter()
+                .any(|clip| matches!(&clip.content, float_core::ClipContent::Audio(_)))
+    }));
     booted.runtime.close_session().unwrap();
 }
 

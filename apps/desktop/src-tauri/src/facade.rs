@@ -879,6 +879,12 @@ pub(crate) struct InstrumentZoneLoad<'a> {
     pub expected_revision: ProjectRevision,
 }
 
+/// Authenticated import context and the project revision captured before decode begins.
+pub(crate) struct ImportCommitFence {
+    pub context: ApplyContext,
+    pub expected_revision: Option<ProjectRevision>,
+}
+
 impl DesktopFacade {
     /// Returns the live output tap used by GUI, headless, and shared agent capture.
     pub(crate) fn output_tap(&self) -> float_engine::OutputTap {
@@ -2286,7 +2292,7 @@ impl DesktopFacade {
         app: S,
         source: &Path,
         job_id: String,
-        context: ApplyContext,
+        fence: ImportCommitFence,
         build_batch: F,
     ) -> Result<String, DesktopError>
     where
@@ -2327,7 +2333,8 @@ impl DesktopFacade {
                     project_dir,
                     source_path,
                     thread_job_id,
-                    context,
+                    fence.context,
+                    fence.expected_revision,
                     cancel,
                     commit_control,
                     finished,
@@ -2362,7 +2369,11 @@ impl DesktopFacade {
             track_id,
             start_sample,
             job_id,
-            user_context(PermissionLevel::ExecuteSafe, false).with_source(ActionSource::Ui),
+            ImportCommitFence {
+                context: user_context(PermissionLevel::ExecuteSafe, false)
+                    .with_source(ActionSource::Ui),
+                expected_revision: None,
+            },
         )
     }
 
@@ -2374,14 +2385,14 @@ impl DesktopFacade {
         track_id: TrackId,
         start_sample: i64,
         job_id: String,
-        context: ApplyContext,
+        fence: ImportCommitFence,
     ) -> Result<String, DesktopError> {
         let track_name = source
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
-        self.spawn_import_job(app, source, job_id, context, move |imported, frames| {
+        self.spawn_import_job(app, source, job_id, fence, move |imported, frames| {
             let clip_id = ClipId::from_uuid(Uuid::new_v4());
             Ok(Batch::new(
                 format!("Import {track_name}"),
@@ -2421,7 +2432,11 @@ impl DesktopFacade {
             source,
             start_sample,
             job_id,
-            user_context(PermissionLevel::ExecuteSafe, false).with_source(ActionSource::Ui),
+            ImportCommitFence {
+                context: user_context(PermissionLevel::ExecuteSafe, false)
+                    .with_source(ActionSource::Ui),
+                expected_revision: None,
+            },
         )
     }
 
@@ -2432,14 +2447,14 @@ impl DesktopFacade {
         source: &Path,
         start_sample: i64,
         job_id: String,
-        context: ApplyContext,
+        fence: ImportCommitFence,
     ) -> Result<String, DesktopError> {
         let track_name = source
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
-        self.spawn_import_job(app, source, job_id, context, move |imported, frames| {
+        self.spawn_import_job(app, source, job_id, fence, move |imported, frames| {
             let track_id = TrackId::from_uuid(Uuid::new_v4());
             let clip_id = ClipId::from_uuid(Uuid::new_v4());
             Ok(Batch::new(
@@ -3861,6 +3876,7 @@ fn run_import_job<S, F>(
     source: PathBuf,
     job_id: String,
     context: ApplyContext,
+    expected_revision: Option<ProjectRevision>,
     cancel: Arc<AtomicBool>,
     commit_control: ImportCommitControl,
     finished: Arc<AtomicBool>,
@@ -3960,9 +3976,17 @@ fn run_import_job<S, F>(
         // A failed commit must stop the job: building and installing peaks for media that was
         // never added to the project publishes waveforms for a clip that does not exist.
         let committed = commit_control.run_commit(|| {
-            service
-                .apply_imported_media(imported.clone(), batch, context)
-                .map_err(DesktopError::from)
+            let result = if let Some(expected_revision) = expected_revision {
+                service.apply_imported_media_many_at_revision(
+                    vec![imported.clone()],
+                    batch,
+                    expected_revision,
+                    context,
+                )
+            } else {
+                service.apply_imported_media(imported.clone(), batch, context)
+            };
+            result.map_err(DesktopError::from)
         })?;
         let completion = ImportCompletionMetadata {
             history_entry_id: committed.history_entry().get(),
@@ -4549,5 +4573,178 @@ mod recording_input_selection_tests {
             audio_input_device_id(Some("  device-id  ")),
             Some("  device-id  ".to_owned())
         );
+    }
+}
+
+#[cfg(test)]
+mod async_agent_import_revision_tests {
+    use super::*;
+    use serde_json::Value;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    use tauri::Listener;
+    use tempfile::TempDir;
+
+    fn fixture(name: &str) -> (TempDir, DesktopFacade, Arc<EngineServiceThread>, TrackId) {
+        let temp = tempfile::tempdir().unwrap();
+        let project_dir = temp.path().join(format!("{name}.floatproj"));
+        let (service, runtime, _) =
+            float_tools::open_project_service(&project_dir, "test").unwrap();
+        drop(runtime);
+        let api = Arc::new(float_tools::ToolApi::new_with_draft_store(
+            Arc::clone(&service),
+            "desktop-test",
+            PermissionLevel::ExecuteSafe,
+            None,
+            float_tools::DraftStore::default(),
+        ));
+        let facade = DesktopFacade::new(
+            Arc::clone(&service),
+            api,
+            project_dir.clone(),
+            "test",
+            None,
+            Some(0),
+            Arc::new(Mutex::new(BackendStatusView::default())),
+        );
+        let track = TrackId::from_uuid(Uuid::new_v4());
+        facade
+            .apply_batch(Batch::new(
+                "Add import target",
+                vec![Command::AddTrack(float_core::AddTrack {
+                    id: track,
+                    kind: TrackKind::Audio,
+                    name: "Import target".into(),
+                })],
+            ))
+            .unwrap();
+        (temp, facade, service, track)
+    }
+
+    fn write_wav(path: &Path, seconds: u32) {
+        let mut writer = hound::WavWriter::create(
+            path,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 44_100,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for frame in 0..44_100_u64 * u64::from(seconds) {
+            let value = ((frame as f32 * 0.03).sin() * 20_000.0) as i16;
+            writer.write_sample(value).unwrap();
+            writer.write_sample(value).unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+
+    fn listen(app: &tauri::AppHandle<tauri::test::MockRuntime>) -> mpsc::Receiver<Value> {
+        let (sender, receiver) = mpsc::channel();
+        app.listen("float://import-progress", move |event| {
+            if let Ok(payload) = serde_json::from_str(event.payload()) {
+                let _ = sender.send(payload);
+            }
+        });
+        receiver
+    }
+
+    fn wait_for_stage(receiver: &mpsc::Receiver<Value>, stage: &str, timeout: Duration) -> Value {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if let Ok(payload) = receiver.recv_timeout(remaining.min(Duration::from_millis(100)))
+                && payload["stage"] == stage
+            {
+                return payload;
+            }
+        }
+        panic!("timed out waiting for import stage {stage}");
+    }
+
+    fn agent_context() -> ApplyContext {
+        user_context(PermissionLevel::ExecuteSafe, false).with_source(ActionSource::Ai)
+    }
+
+    #[test]
+    fn external_revision_change_during_decode_rejects_agent_import_atomically() {
+        let (temp, facade, service, track) = fixture("stale-agent-import");
+        let wav = temp.path().join("long.wav");
+        write_wav(&wav, 240);
+        let app = tauri::test::mock_app();
+        let events = listen(app.handle());
+        let start_revision = service.snapshot().unwrap().revision();
+        facade
+            .import_media_to_track_with_context(
+                app.handle().clone(),
+                &wav,
+                track,
+                0,
+                "agent-stale-import".into(),
+                ImportCommitFence {
+                    context: agent_context(),
+                    expected_revision: Some(start_revision),
+                },
+            )
+            .unwrap();
+
+        let decode = wait_for_stage(&events, "decode", Duration::from_secs(30));
+        assert!(decode["progress"].as_f64().unwrap_or_default() > 0.05);
+        let external_commit = facade
+            .apply_batch(Batch::new(
+                "Concurrent project edit",
+                vec![Command::AddTrack(float_core::AddTrack {
+                    id: TrackId::from_uuid(Uuid::new_v4()),
+                    kind: TrackKind::Audio,
+                    name: "Concurrent edit".into(),
+                })],
+            ))
+            .unwrap();
+
+        let terminal = wait_for_stage(&events, "failed", Duration::from_secs(60));
+        assert!(
+            terminal["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("revision")
+        );
+        let snapshot = service.snapshot().unwrap();
+        assert_eq!(snapshot.revision().get(), external_commit.revision);
+        assert!(snapshot.project().pool().is_empty());
+        assert!(snapshot.project().track(track).unwrap().clips().is_empty());
+    }
+
+    #[test]
+    fn agent_import_commits_when_its_captured_revision_is_current() {
+        let (temp, facade, service, track) = fixture("current-agent-import");
+        let wav = temp.path().join("short.wav");
+        write_wav(&wav, 1);
+        let app = tauri::test::mock_app();
+        let events = listen(app.handle());
+        let expected_revision = service.snapshot().unwrap().revision();
+        facade
+            .import_media_to_track_with_context(
+                app.handle().clone(),
+                &wav,
+                track,
+                0,
+                "agent-current-import".into(),
+                ImportCommitFence {
+                    context: agent_context(),
+                    expected_revision: Some(expected_revision),
+                },
+            )
+            .unwrap();
+
+        let completion = wait_for_stage(&events, "done", Duration::from_secs(30));
+        assert_eq!(
+            completion["completion"]["before_revision"],
+            expected_revision.get()
+        );
+        let snapshot = service.snapshot().unwrap();
+        assert_eq!(snapshot.revision().get(), expected_revision.get() + 1);
+        assert_eq!(snapshot.project().pool().len(), 1);
+        assert_eq!(snapshot.project().track(track).unwrap().clips().len(), 1);
     }
 }
