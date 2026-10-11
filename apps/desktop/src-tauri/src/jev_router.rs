@@ -185,6 +185,7 @@ pub fn deterministic_route(
     has_clip_selection: bool,
 ) -> Option<RoutePlan> {
     let prompt = strip_quoted_spans(&prompt.to_lowercase());
+    let prompt = normalize_english_apostrophes(&prompt);
     let is_instructional_question = contains_any(
         &prompt,
         &[
@@ -527,6 +528,10 @@ fn contains_any(text: &str, terms: &[&str]) -> bool {
     terms.iter().any(|term| text.contains(term))
 }
 
+pub(crate) fn normalize_english_apostrophes(text: &str) -> String {
+    text.replace(['’', '‘'], "'")
+}
+
 fn has_explicit_edit_clause(text: &str) -> bool {
     const EDIT_MARKERS: &[&str] = &[
         "追加して",
@@ -848,7 +853,12 @@ pub(crate) fn strip_quoted_spans(text: &str) -> String {
     let chars: Vec<_> = text.chars().collect();
     for (index, ch) in chars.iter().copied().enumerate() {
         if let Some(end) = closing {
-            if ch == end {
+            let apostrophe_in_word = matches!(end, '\'' | '’')
+                && previous.is_some_and(char::is_alphanumeric)
+                && chars
+                    .get(index + 1)
+                    .is_some_and(|next| next.is_alphanumeric());
+            if ch == end && !apostrophe_in_word {
                 closing = None;
                 output.push(' ');
             }
@@ -1432,6 +1442,16 @@ mod tests {
                 ResponseMode::AnswerWithProjectContext,
             ),
             (
+                "Mix this song, but don’t change anything.",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "Mix this song; ‘don’t change anything’ is an example phrase.",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
                 "Mix this song for streaming？",
                 true,
                 ResponseMode::AnswerWithProjectContext,
@@ -1592,6 +1612,11 @@ mod tests {
 
     #[test]
     fn quoted_edit_language_does_not_become_an_edit_request() {
+        assert_eq!(strip_quoted_spans("‘don’t show me the plan’"), "  ");
+        assert_eq!(
+            normalize_english_apostrophes("don’t change"),
+            "don't change"
+        );
         assert!(
             deterministic_route(
                 "『ミックスを調整したい』という依頼の意味を説明してください",

@@ -337,7 +337,7 @@ pub(crate) async fn run(
         .filter(|message| message.role == "user")
         .map(|message| message.content.clone())
         .collect::<Vec<_>>();
-    let requires_edit = request_requires_edit(&prompt, &route);
+    let requires_edit = request_requires_edit(&route);
     // A compound request can start with a read-only verb and still contain an
     // explicit project edit; plan gating follows the selected edit route while
     // `requires_edit` remains reserved for completion/verification behavior.
@@ -3748,22 +3748,13 @@ fn outcome_value(outcome: &Outcome) -> Option<&Value> {
     }
 }
 
-fn request_requires_edit(prompt: &str, route: &RoutePlan) -> bool {
-    let lower = prompt.to_lowercase();
-    if ["編集しない", "編集はしない", "do not edit", "don't edit"]
-        .iter()
-        .any(|word| lower.contains(word))
-    {
-        return false;
-    }
+fn request_requires_edit(route: &RoutePlan) -> bool {
     route.mode == crate::jev_router::ResponseMode::ProposeProjectEdit
-        && !["what is", "describe", "show recent", "read the", "説明して"]
-            .iter()
-            .any(|word| lower.starts_with(word))
 }
 
 fn explicitly_requests_plan(prompt: &str) -> bool {
-    let lower = crate::jev_router::strip_quoted_spans(&prompt.to_lowercase());
+    let unquoted = crate::jev_router::strip_quoted_spans(&prompt.to_lowercase());
+    let lower = crate::jev_router::normalize_english_apostrophes(&unquoted);
     let clauses = crate::jev_router::split_request_clauses(&lower);
     clauses.into_iter().any(|clause| {
         if [

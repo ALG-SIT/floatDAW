@@ -894,6 +894,71 @@ fn requested_plan_blocks_early_edit_then_allows_exactly_one_commit_after_plan() 
 }
 
 #[test]
+fn an_edit_after_describe_still_requires_an_edit_before_finish() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    booted
+        .facade
+        .agent_call(
+            "create_midi_part".into(),
+            json!({"name":"Bass","instrument":"Float Synth","bars":"1-4","notes":MELODY}),
+        )
+        .unwrap();
+    let before = booted.facade.query_state().unwrap();
+    let route = crate::jev_router::deterministic_route(
+        "Describe this mix, then lower Bass by 2 dB.",
+        true,
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        route.mode,
+        crate::jev_router::ResponseMode::ProposeProjectEdit
+    );
+    assert!(request_requires_edit(&route));
+    let provider = ScriptedProvider::new(vec![
+        call("project_summary", json!({})),
+        finish("The change is applied."),
+        call("set_track_mix", json!({"track":"Bass", "gain_db":-2.0})),
+        finish("Lowered Bass by 2 dB."),
+    ]);
+    let result = run_scripted(
+        &booted.facade,
+        &provider,
+        "Describe this mix, then lower Bass by 2 dB.",
+        None,
+        CancellationToken::new(),
+    );
+    assert_eq!(run_artifact(&result).status, "completed");
+    assert_eq!(
+        booted.facade.query_state().unwrap().revision,
+        before.revision + 1
+    );
+    assert_eq!(
+        run_artifact(&result).content["edits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(!result.response.text.contains("The change is applied."));
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[2].1.iter().any(|message| matches!(
+        message,
+        HarnessMessage::ToolResult { name, is_error: false, content, .. }
+            if name == "finish" && content.contains("No edit or Draft exists yet")
+    )));
+    assert!(requests[2].1.iter().any(|message| matches!(
+        message,
+        HarnessMessage::User { content } if content.contains("Make the requested change now")
+    )));
+    drop(requests);
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
 fn plan_after_an_early_edit_skips_the_whole_batch_then_retries_every_edit_once() {
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());
@@ -1082,6 +1147,14 @@ fn a_simple_adjustment_does_not_require_a_plan() {
         "Lower Bass by 2 dB, but don't show me your plan before editing.",
         true
     ));
+    assert!(!requires_plan_for_request(
+        "Lower Bass by 2 dB, but don’t show me the plan before editing.",
+        true
+    ));
+    assert!(!requires_plan_for_request(
+        "Lower Bass by 2 dB; ‘don’t show me the plan’ is an example phrase.",
+        true
+    ));
     for prompt in [
         "Lower Bass, but don't include a plan.",
         "Lower Bass, but do not plan your work.",
@@ -1122,8 +1195,17 @@ fn a_plan_request_in_a_compound_edit_is_gated_even_when_the_prompt_starts_with_d
         route.mode,
         crate::jev_router::ResponseMode::ProposeProjectEdit
     );
-    assert!(!request_requires_edit(prompt, &route));
+    assert!(request_requires_edit(&route));
     assert!(requires_plan_for_request(prompt, true));
+
+    let natural_mix_prompt = "Describe this mix, then mix this song";
+    let natural_mix_route =
+        crate::jev_router::deterministic_route(natural_mix_prompt, true, false, false).unwrap();
+    assert_eq!(
+        natural_mix_route.mode,
+        crate::jev_router::ResponseMode::ProposeProjectEdit
+    );
+    assert!(request_requires_edit(&natural_mix_route));
 }
 
 #[test]
