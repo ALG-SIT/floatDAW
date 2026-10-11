@@ -309,6 +309,40 @@ test("clamps the stored context width to the viewport and restores it on a wider
   await expect(separator).toHaveAttribute("aria-valuenow", "422");
 });
 
+test("a wide Library overlay does not shrink or rewrite a 600px context dock", async ({ page }) => {
+  await installTauriFixture(page);
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await page.addInitScript(() => {
+    localStorage.setItem("float-browser-width", "400");
+    localStorage.setItem("float-context-width", "600");
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: /^Empty project/ }).click();
+  await page.getByRole("button", { name: "AI Partner", exact: true }).click();
+  await page.getByRole("button", { name: "Browser", exact: true }).click();
+
+  const pane = page.locator(".ai-pane");
+  const separator = page.locator(".resizer-right");
+  await expect(pane).toBeVisible();
+  await expect(page.locator(".browser-pane")).toBeVisible();
+  await expect(separator).toHaveAttribute("aria-valuenow", "600");
+  await expect(separator).toHaveAttribute("aria-valuemax", "600");
+
+  await separator.focus();
+  await separator.press("ArrowLeft");
+  await expect(separator).toHaveAttribute("aria-valuenow", "600");
+  expect(await page.evaluate(() => localStorage.getItem("float-context-width"))).toBe("600");
+
+  const box = await separator.boundingBox();
+  expect(box).not.toBeNull();
+  await page.mouse.move(box!.x + box!.width / 2, box!.y + 100);
+  await page.mouse.down();
+  await page.mouse.move(box!.x - 10, box!.y + 100);
+  await page.mouse.up();
+  await expect(separator).toHaveAttribute("aria-valuenow", "600");
+  expect(await page.evaluate(() => localStorage.getItem("float-context-width"))).toBe("600");
+});
+
 test("command-palette Library opens without reserving the hidden context dock at compact widths", async ({ page }) => {
   await installTauriFixture(page);
   await page.setViewportSize({ width: 960, height: 800 });

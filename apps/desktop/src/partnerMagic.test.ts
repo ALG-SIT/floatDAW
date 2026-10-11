@@ -48,6 +48,30 @@ describe("Partner edit magic", () => {
     });
   });
 
+  it("accumulates every MIDI note addition when one AI batch changes the same clip repeatedly", () => {
+    const original = { start: 0, len: 100, key: 60, velocity: 90 };
+    const firstAddition = { start: 100, len: 100, key: 64, velocity: 96 };
+    const secondAddition = { start: 200, len: 100, key: 67, velocity: 88 };
+    const batchEntry = entry({ diff: { ...entry().diff, changes: [
+      {
+        target: { type: "clip", id: "midi-1" }, operation: "set",
+        before: { type: "notes", value: [original] },
+        after: { type: "notes", value: [original, firstAddition] }, quantize_error_samples: null,
+      },
+      {
+        target: { type: "clip", id: "midi-1" }, operation: "set",
+        before: { type: "notes", value: [original, firstAddition] },
+        after: { type: "notes", value: [original, firstAddition, secondAddition] }, quantize_error_samples: null,
+      },
+    ] } });
+    const signal = partnerMagicSignal(project([batchEntry], 2, [], [original, firstAddition, secondAddition]), baseline);
+
+    expect(signal?.midiNoteIds).toEqual({
+      "midi-1": ["100-100-64-96-0:0", "200-100-67-88-0:0"],
+    });
+    expect(selectMagicChimeNotes(signal!, false)).toEqual(signal?.midiNoteIds["midi-1"]);
+  });
+
   it("skips initial state, normal edits, and undo/redo snapshots", () => {
     const ai = entry();
     expect(partnerMagicSignal(project([ai], 1), baseline)).toBeNull();

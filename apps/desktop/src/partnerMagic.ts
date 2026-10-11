@@ -117,7 +117,9 @@ export function changedClipIds(entry: HistoryEntry, project: DesktopState): { cl
     // Without note IDs the diff cannot distinguish an edit from a delete+add pair.
     // Only animate additions when every prior note survives byte-for-byte in the new list.
     if ([...priorCounts.values()].some((count) => count > 0)) continue;
-    if (additions.length) midiNoteIds[change.target.id] = additions;
+    if (additions.length) {
+      midiNoteIds[change.target.id] = [...new Set([...(midiNoteIds[change.target.id] ?? []), ...additions])];
+    }
   }
   const midiClipIds = new Set(project.tracks.flatMap((track) => track.clips
     .filter((clip) => clip.content.type === "midi" && changed.has(clip.clip_id))

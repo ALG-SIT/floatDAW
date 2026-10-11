@@ -1777,13 +1777,13 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
 
   useEffect(() => {
     const handlePointerMove = (e: PointerEvent) => {
-      const { browserOpen: bOpen, browserWidth: bWidth, contextWidth: cWidth, isNarrow: narrow } = resizeStateRef.current;
+      const { contextWidth: cWidth, isNarrow: narrow } = resizeStateRef.current;
       if (leftResizingRef.current) {
         const newWidth = calculateBrowserWidth(e.clientX, narrow ? 0 : cWidth, window.innerWidth);
         setBrowserWidth(newWidth);
         localStorage.setItem("float-browser-width", String(newWidth));
       } else if (rightResizingRef.current) {
-        const newWidth = calculateContextWidth(e.clientX, (bOpen && !narrow) ? bWidth : 0, window.innerWidth);
+        const newWidth = calculateContextWidth(e.clientX, 0, window.innerWidth);
         if (newWidth !== constrainContextWidth(cWidth, window.innerWidth)) {
           setContextWidth(newWidth);
           localStorage.setItem("float-context-width", String(newWidth));
@@ -1842,7 +1842,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     const currentWidth = constrainContextWidth(contextWidth, window.innerWidth);
     let nextWidth = currentWidth;
     if (e.key === "ArrowLeft") {
-      nextWidth = calculateContextWidth(window.innerWidth - (currentWidth + 10), (browserOpen && !isNarrow) ? browserWidth : 0, window.innerWidth);
+      nextWidth = calculateContextWidth(window.innerWidth - (currentWidth + 10), 0, window.innerWidth);
     } else if (e.key === "ArrowRight") {
       nextWidth = Math.max(200, currentWidth - 10);
     } else {
@@ -1852,7 +1852,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     if (nextWidth === currentWidth) return;
     setContextWidth(nextWidth);
     localStorage.setItem("float-context-width", String(nextWidth));
-  }, [contextWidth, browserOpen, browserWidth, isNarrow]);
+  }, [contextWidth]);
 
   const handleBottomKeyDown = useCallback((e: React.KeyboardEvent) => {
     const editorPane = document.querySelector(".editor-pane");
