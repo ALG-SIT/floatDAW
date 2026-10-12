@@ -1427,6 +1427,15 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                         true,
                         true,
                     );
+                    if self.audio_analysis_repair_sent {
+                        self.note((
+                            "必要な音声測定を完了できなかったため、依頼を完了扱いにしませんでした。",
+                            "I could not complete the required audio measurement, so I did not mark the request complete.",
+                        ));
+                        terminal = Some(Terminal::NeedsInput);
+                        continue;
+                    }
+                    self.audio_analysis_repair_sent = true;
                     audio_analysis_completion_repair_requested = true;
                     continue;
                 }
@@ -1656,6 +1665,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             .flatten();
         let revision_before_dispatch = self.facade.revision().ok();
         let analysis_revision_before = self.audio_analysis_revision;
+        let guard_revision_before = self.no_change_guard_revision;
         let previous_edits = self.edits.len();
         let outcome = self.execute(call).await;
         if matches!(&outcome, Outcome::Result(_))
@@ -1666,16 +1676,24 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             self.project_state_inspected = true;
         }
         if self.edits.len() != previous_edits {
+            let outcome_value = outcome_value(&outcome);
+            let committed_from = outcome_value
+                .and_then(outcome_revision_before)
+                .or(revision_before_dispatch);
+            let committed_revision = outcome_value.and_then(outcome_revision_after);
+            let committed_current =
+                committed_revision.is_some() && self.facade.revision().ok() == committed_revision;
+            // A guard that allowed this run's own commit follows that commit;
+            // any other revision change stays an external edit.
+            if matches!(self.no_change_guard, NoChangeGuard::Conditional { .. })
+                && guard_revision_before.is_some()
+                && committed_from == guard_revision_before
+                && committed_current
+            {
+                self.no_change_guard_revision = committed_revision;
+            }
             if self.audio_analysis_required && self.audio_analysis_satisfied {
-                let outcome_value = outcome_value(&outcome);
-                let committed_from = outcome_value
-                    .and_then(outcome_revision_before)
-                    .or(revision_before_dispatch);
-                let committed_revision = outcome_value.and_then(outcome_revision_after);
-                if committed_from == analysis_revision_before
-                    && committed_revision.is_some()
-                    && self.facade.revision().ok() == committed_revision
-                {
+                if committed_from == analysis_revision_before && committed_current {
                     self.audio_analysis_revision = committed_revision;
                 } else {
                     self.audio_analysis_satisfied = false;
@@ -1974,6 +1992,14 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 self.take_baseline().await;
             }
         }
+        if matches!(name, "stop_recording" | "inject_midi")
+            && self.settle.recording_session_id.is_none()
+        {
+            self.failed_edit_attempts += 1;
+            return Outcome::Error(format!(
+                "{name} is unavailable: this run has not started a recording. It cannot control a recording started by the user or another agent."
+            ));
+        }
         let args = self.bind_owned_ids(name, args);
         match self.call_api(name, args.clone()).await {
             Ok(result) => {
@@ -2021,33 +2047,36 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         }
     }
 
-    /// Binds recording ownership and asynchronous import revision to this run.
-    /// The model cannot replace either boundary with its own values.
+    /// Revision every revision-fenced shared edit of this run must commit against.
+    fn authorized_revision(&self) -> Option<u64> {
+        if matches!(self.no_change_guard, NoChangeGuard::Conditional { .. }) {
+            self.no_change_guard_revision
+        } else if self.audio_analysis_required {
+            self.audio_analysis_revision
+        } else {
+            self.facade.revision().ok()
+        }
+    }
+
+    /// Binds recording ownership and the revision of revision-fenced shared
+    /// edits to this run. The model cannot replace either boundary with its own values.
     fn bind_owned_ids(&self, name: &str, mut args: Value) -> Value {
-        if name == "start_recording" {
-            let revision = if matches!(self.no_change_guard, NoChangeGuard::Conditional { .. }) {
-                self.no_change_guard_revision
-            } else if self.audio_analysis_required {
-                self.audio_analysis_revision
-            } else {
-                self.facade.revision().ok()
-            };
-            args["expected_revision"] = json!(revision);
+        if matches!(
+            name,
+            "start_recording"
+                | "import_media_to_track"
+                | "import_media_new_track"
+                | "load_instrument_sample"
+                | "clear_instrument_sample"
+                | "load_factory_drum_kit"
+                | "load_factory_instrument"
+        ) {
+            args["expected_revision"] = json!(self.authorized_revision());
         }
         if name == "stop_recording"
             && let Some(owned) = &self.settle.recording_session_id
         {
             args["recording_session_id"] = json!(owned);
-        }
-        if matches!(name, "import_media_to_track" | "import_media_new_track") {
-            let revision = if matches!(self.no_change_guard, NoChangeGuard::Conditional { .. }) {
-                self.no_change_guard_revision
-            } else if self.audio_analysis_required {
-                self.audio_analysis_revision
-            } else {
-                self.facade.revision().ok()
-            };
-            args["expected_revision"] = json!(revision);
         }
         args
     }

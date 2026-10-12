@@ -2986,7 +2986,11 @@ pub(crate) async fn chat_ai_core(
 }
 
 fn should_run_partner_harness(route: &crate::jev_router::RoutePlan) -> bool {
-    route.allows_proposal() || route.remember_preference
+    // A classified clarification stays on the clarification path even when it
+    // also names a preference; the harness has no obligation to ask it.
+    route.allows_proposal()
+        || (route.remember_preference
+            && route.mode != crate::jev_router::ResponseMode::AskClarifyingQuestion)
 }
 
 fn local_router_fallback(route: crate::jev_router::RoutePlan) -> Option<ChatAiResult> {
@@ -3429,6 +3433,9 @@ mod tests {
         assert!(!route.allows_proposal());
         assert!(!route.command_schema);
         assert!(should_run_partner_harness(&route));
+
+        route.mode = crate::jev_router::ResponseMode::AskClarifyingQuestion;
+        assert!(!should_run_partner_harness(&route));
     }
 
     #[test]
