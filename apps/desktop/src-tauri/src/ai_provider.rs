@@ -1232,7 +1232,12 @@ async fn chat_tools_gemini(
     };
     let base = gemini_base_url(endpoint, allow_loopback_http_for_https)?;
     let model = model.strip_prefix("models/").unwrap_or(model);
-    let url = format!("{base}/v1beta/models/{model}:generateContent");
+    let streaming = request.on_stream.is_some();
+    let url = if streaming {
+        format!("{base}/v1beta/models/{model}:streamGenerateContent?alt=sse")
+    } else {
+        format!("{base}/v1beta/models/{model}:generateContent")
+    };
     let tools = request
         .tools
         .iter()
@@ -1328,13 +1333,23 @@ async fn chat_tools_gemini(
             }
         }
     }
-    let body = json!({
+    let mut body = json!({
         "systemInstruction":{"parts":[{"text":request.system}]},
         "contents":contents,
         "tools":[{"functionDeclarations":tools}],
         "toolConfig":{"functionCallingConfig":{"mode":if request.require_tool {"ANY"} else {"AUTO"}}},
         "generationConfig":{"maxOutputTokens":8192}
     });
+    if streaming {
+        body["generationConfig"]["thinkingConfig"] = json!({"includeThoughts":true});
+        // ANY constrains Gemini to function calls only, so it cannot say what
+        // it is about to do. VALIDATED keeps calls schema-checked and lets the
+        // response carry that sentence; the harness already handles a reply
+        // without calls (a repair turn before any call, the answer after).
+        if request.require_tool {
+            body["toolConfig"]["functionCallingConfig"]["mode"] = json!("VALIDATED");
+        }
+    }
     let started = std::time::Instant::now();
     let mut builder = client.post(url).json(&body);
     if let Some(secret) = secret.filter(|secret| !secret.as_str().is_empty()) {
@@ -1347,10 +1362,22 @@ async fn chat_tools_gemini(
     if !response.status().is_success() {
         return Err(describe_http_error(response, secret).await);
     }
-    let value: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| describe_transport_error(&e, secret))?;
+    let value: serde_json::Value = if let Some(callback) = &request.on_stream {
+        let mut aggregate = GeminiStreamAggregate::default();
+        read_stream_frames(response, secret, "Gemini", true, |data| {
+            let chunk: serde_json::Value = serde_json::from_str(data)
+                .map_err(|error| format!("Invalid Gemini streaming response: {error}"))?;
+            aggregate.push(&chunk, callback);
+            Ok(())
+        })
+        .await?;
+        aggregate.into_value()
+    } else {
+        response
+            .json()
+            .await
+            .map_err(|e| describe_transport_error(&e, secret))?
+    };
     let usage = value.get("usageMetadata");
     if let Some(reason) = value
         .pointer("/promptFeedback/blockReason")
@@ -1492,7 +1519,9 @@ async fn chat_tools_lm_studio(
     }
     let tools = request.tools.iter().map(|tool| json!({"type":"function","name":tool.name,"description":tool.description,"parameters":normalized_tool(tool)})).collect::<Vec<_>>();
     let started = std::time::Instant::now();
-    let body = json!({"model":model,"input":input,"instructions":request.system,"reasoning":{"effort":"none"},"max_output_tokens":control.max_output_tokens,"temperature":0.7,"top_p":0.8,"top_k":20,"min_p":0.0,"presence_penalty":1.5,"repeat_penalty":1.0,"tools":tools,"tool_choice":if request.require_tool {"required"} else {"auto"},"stream":false});
+    let streaming = request.on_stream.is_some();
+    let effort = if request.reasoning { "medium" } else { "none" };
+    let body = json!({"model":model,"input":input,"instructions":request.system,"reasoning":{"effort":effort},"max_output_tokens":control.max_output_tokens,"temperature":0.7,"top_p":0.8,"top_k":20,"min_p":0.0,"presence_penalty":1.5,"repeat_penalty":1.0,"tools":tools,"tool_choice":if request.require_tool {"required"} else {"auto"},"stream":streaming});
     let mut retried_malformed_tool_xml = false;
     let value: serde_json::Value = loop {
         let mut builder = client.post(&url).json(&body);
@@ -1504,6 +1533,9 @@ async fn chat_tools_lm_studio(
             .await
             .map_err(|e| describe_transport_error(&e, secret))?;
         if response.status().is_success() {
+            if let Some(callback) = &request.on_stream {
+                break read_responses_stream(response, secret, callback).await?;
+            }
             break response
                 .json()
                 .await
@@ -1580,6 +1612,9 @@ async fn chat_tools_lm_studio(
             _ => {}
         }
     }
+    if streaming {
+        text = split_think_tags(&text).0;
+    }
     let status = value.get("status").and_then(serde_json::Value::as_str);
     let incomplete_reason = malformed_reason.or_else(|| {
         (status != Some("completed")).then(|| {
@@ -1607,7 +1642,11 @@ async fn chat_tools_lm_studio(
             .and_then(|u| u.pointer("/output_tokens_details/reasoning_tokens"))
             .and_then(serde_json::Value::as_u64),
         duration_ms: Some(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64),
-        reasoning_mode: Some(ReasoningMode::Off),
+        reasoning_mode: Some(if request.reasoning {
+            ReasoningMode::Default
+        } else {
+            ReasoningMode::Off
+        }),
         max_output_tokens: Some(control.max_output_tokens),
         cap_applied: true,
     };
@@ -1619,6 +1658,345 @@ async fn chat_tools_lm_studio(
         recovered_from_text,
         incomplete_reason,
     })
+}
+
+fn emit_stream(
+    callback: &crate::ai_tools::ToolStreamCallback,
+    delta: crate::ai_tools::ToolStreamDelta,
+) {
+    use crate::ai_tools::ToolStreamDelta;
+    let empty = match &delta {
+        ToolStreamDelta::Text(text) | ToolStreamDelta::Thinking(text) => text.is_empty(),
+    };
+    if !empty {
+        callback(delta);
+    }
+}
+
+/// Reads an SSE (`sse = true`) or NDJSON response and passes each event's
+/// data payload / each line to `on_frame` as it arrives.
+async fn read_stream_frames(
+    mut response: reqwest::Response,
+    secret: Option<&RedactedSecret>,
+    provider: &str,
+    sse: bool,
+    mut on_frame: impl FnMut(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    fn find(pending: &[u8], sse: bool) -> Option<(usize, usize)> {
+        if !sse {
+            return pending.iter().position(|b| *b == b'\n').map(|end| (end, 1));
+        }
+        let lf = pending
+            .windows(2)
+            .position(|w| w == b"\n\n")
+            .map(|end| (end, 2));
+        let crlf = pending
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|end| (end, 4));
+        match (lf, crlf) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (a, b) => a.or(b),
+        }
+    }
+    fn dispatch(
+        frame: Vec<u8>,
+        sse: bool,
+        provider: &str,
+        on_frame: &mut impl FnMut(&str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let frame = String::from_utf8(frame)
+            .map_err(|_| format!("{provider} returned invalid UTF-8 in its event stream"))?;
+        if sse {
+            let data = frame
+                .lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !data.is_empty() && data != "[DONE]" {
+                on_frame(&data)?;
+            }
+        } else {
+            let line = frame.trim();
+            if !line.is_empty() {
+                on_frame(line)?;
+            }
+        }
+        Ok(())
+    }
+    let mut pending = Vec::<u8>::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| describe_transport_error(&e, secret))?
+    {
+        pending.extend_from_slice(&chunk);
+        while let Some((end, separator_len)) = find(&pending, sse) {
+            let frame = pending.drain(..end + separator_len).collect::<Vec<_>>();
+            dispatch(frame, sse, provider, &mut on_frame)?;
+        }
+    }
+    if !pending.is_empty() {
+        dispatch(pending, sse, provider, &mut on_frame)?;
+    }
+    Ok(())
+}
+
+/// Merges Gemini streaming chunks into one `generateContent`-shaped value.
+#[derive(Default)]
+struct GeminiStreamAggregate {
+    parts: Vec<serde_json::Value>,
+    saw_candidate: bool,
+    finish_reason: Option<serde_json::Value>,
+    usage: Option<serde_json::Value>,
+    prompt_feedback: Option<serde_json::Value>,
+}
+
+impl GeminiStreamAggregate {
+    fn push(&mut self, chunk: &serde_json::Value, callback: &crate::ai_tools::ToolStreamCallback) {
+        use crate::ai_tools::ToolStreamDelta;
+        if let Some(usage) = chunk.get("usageMetadata") {
+            self.usage = Some(usage.clone());
+        }
+        if let Some(feedback) = chunk.get("promptFeedback") {
+            self.prompt_feedback = Some(feedback.clone());
+        }
+        let Some(candidate) = chunk.pointer("/candidates/0") else {
+            return;
+        };
+        self.saw_candidate = true;
+        if let Some(reason) = candidate.get("finishReason").filter(|r| !r.is_null()) {
+            self.finish_reason = Some(reason.clone());
+        }
+        for part in candidate
+            .pointer("/content/parts")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let thought = part.get("thought").and_then(serde_json::Value::as_bool) == Some(true);
+            let text = part.get("text").and_then(serde_json::Value::as_str);
+            if let Some(text) = text {
+                emit_stream(
+                    callback,
+                    if thought {
+                        ToolStreamDelta::Thinking(text.to_owned())
+                    } else {
+                        ToolStreamDelta::Text(text.to_owned())
+                    },
+                );
+            }
+            // Adjacent text of the same kind is one logical part. A part that
+            // carries its own signature stays separate so the signature is kept.
+            let merge = text.is_some()
+                && part.get("thoughtSignature").is_none()
+                && self.parts.last().is_some_and(|last| {
+                    last.get("text").is_some()
+                        && last.get("functionCall").is_none()
+                        && (last.get("thought").and_then(serde_json::Value::as_bool) == Some(true))
+                            == thought
+                });
+            if merge
+                && let Some(last) = self.parts.last_mut()
+                && let Some(existing) = last.get("text").and_then(serde_json::Value::as_str)
+            {
+                last["text"] = json!(format!("{existing}{}", text.unwrap_or_default()));
+            } else {
+                self.parts.push(part.clone());
+            }
+        }
+    }
+
+    fn into_value(self) -> serde_json::Value {
+        let mut value = json!({});
+        if self.saw_candidate {
+            let mut candidate = json!({"content":{"role":"model","parts":self.parts}});
+            if let Some(reason) = self.finish_reason {
+                candidate["finishReason"] = reason;
+            }
+            value["candidates"] = json!([candidate]);
+        }
+        if let Some(usage) = self.usage {
+            value["usageMetadata"] = usage;
+        }
+        if let Some(feedback) = self.prompt_feedback {
+            value["promptFeedback"] = feedback;
+        }
+        value
+    }
+}
+
+/// Incrementally separates `<think>...</think>` spans from visible text,
+/// including tags that arrive split across deltas.
+#[derive(Default)]
+struct ThinkSplitter {
+    in_think: bool,
+    held: String,
+}
+
+impl ThinkSplitter {
+    fn push(&mut self, delta: &str) -> Vec<crate::ai_tools::ToolStreamDelta> {
+        self.held.push_str(delta);
+        self.drain(false)
+    }
+
+    fn finish(&mut self) -> Vec<crate::ai_tools::ToolStreamDelta> {
+        self.drain(true)
+    }
+
+    fn drain(&mut self, flush: bool) -> Vec<crate::ai_tools::ToolStreamDelta> {
+        use crate::ai_tools::ToolStreamDelta;
+        let mut out = Vec::new();
+        loop {
+            let tag = if self.in_think { "</think>" } else { "<think>" };
+            let make = |s: String, thinking: bool| {
+                if thinking {
+                    ToolStreamDelta::Thinking(s)
+                } else {
+                    ToolStreamDelta::Text(s)
+                }
+            };
+            if let Some(index) = self.held.find(tag) {
+                let before = self.held[..index].to_owned();
+                if !before.is_empty() {
+                    out.push(make(before, self.in_think));
+                }
+                self.held.drain(..index + tag.len());
+                self.in_think = !self.in_think;
+                continue;
+            }
+            // Keep back a trailing fragment that could still become the tag.
+            let keep = if flush {
+                0
+            } else {
+                (1..tag.len().min(self.held.len() + 1))
+                    .rev()
+                    .find(|n| {
+                        self.held.is_char_boundary(self.held.len() - n)
+                            && tag.starts_with(&self.held[self.held.len() - n..])
+                    })
+                    .unwrap_or(0)
+            };
+            let emit_to = self.held.len() - keep;
+            let emit = self.held[..emit_to].to_owned();
+            if !emit.is_empty() {
+                out.push(make(emit, self.in_think));
+            }
+            self.held.drain(..emit_to);
+            return out;
+        }
+    }
+}
+
+/// Returns `(visible, thinking)` with all `<think>` spans removed from visible text.
+fn split_think_tags(text: &str) -> (String, String) {
+    use crate::ai_tools::ToolStreamDelta;
+    let mut splitter = ThinkSplitter::default();
+    let mut visible = String::new();
+    let mut thinking = String::new();
+    for delta in splitter.push(text).into_iter().chain(splitter.finish()) {
+        match delta {
+            ToolStreamDelta::Text(t) => visible.push_str(&t),
+            ToolStreamDelta::Thinking(t) => thinking.push_str(&t),
+        }
+    }
+    (visible, thinking)
+}
+
+/// Reads a Responses API event stream and returns the final `response` object.
+async fn read_responses_stream(
+    response: reqwest::Response,
+    secret: Option<&RedactedSecret>,
+    callback: &crate::ai_tools::ToolStreamCallback,
+) -> Result<serde_json::Value, String> {
+    use crate::ai_tools::ToolStreamDelta;
+    let mut splitter = ThinkSplitter::default();
+    let mut final_response: Option<serde_json::Value> = None;
+    let mut text = String::new();
+    read_stream_frames(response, secret, "LM Studio", true, |data| {
+        let event: serde_json::Value = serde_json::from_str(data)
+            .map_err(|error| format!("Invalid LM Studio streaming response: {error}"))?;
+        let delta = event.get("delta").and_then(serde_json::Value::as_str);
+        match event.get("type").and_then(serde_json::Value::as_str) {
+            Some("response.output_text.delta") => {
+                if let Some(delta) = delta {
+                    text.push_str(delta);
+                    for piece in splitter.push(delta) {
+                        emit_stream(callback, piece);
+                    }
+                }
+            }
+            Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta") => {
+                if let Some(delta) = delta {
+                    emit_stream(callback, ToolStreamDelta::Thinking(delta.to_owned()));
+                }
+            }
+            Some("response.completed" | "response.incomplete" | "response.failed") => {
+                final_response = event.get("response").cloned();
+            }
+            Some("error") => return Err("LM Studio reported an error in its event stream".into()),
+            _ => {}
+        }
+        Ok(())
+    })
+    .await?;
+    for piece in splitter.finish() {
+        emit_stream(callback, piece);
+    }
+    // Without a terminal event the response is reported as incomplete.
+    Ok(final_response
+        .unwrap_or_else(|| json!({"output":[{"type":"message","content":[{"text":text}]}]})))
+}
+
+/// Reads Ollama's NDJSON chat stream and returns a non-streaming-shaped value.
+async fn read_ollama_stream(
+    response: reqwest::Response,
+    secret: Option<&RedactedSecret>,
+    callback: &crate::ai_tools::ToolStreamCallback,
+) -> Result<serde_json::Value, String> {
+    use crate::ai_tools::ToolStreamDelta;
+    let mut splitter = ThinkSplitter::default();
+    let mut content = String::new();
+    let mut tool_calls = Vec::<serde_json::Value>::new();
+    let mut last: Option<serde_json::Value> = None;
+    read_stream_frames(response, secret, "Ollama", false, |line| {
+        let chunk: serde_json::Value = serde_json::from_str(line)
+            .map_err(|error| format!("Invalid Ollama streaming response: {error}"))?;
+        if chunk.get("error").is_some() {
+            return Err("Ollama reported an error in its stream".into());
+        }
+        if let Some(thinking) = chunk
+            .pointer("/message/thinking")
+            .and_then(serde_json::Value::as_str)
+        {
+            emit_stream(callback, ToolStreamDelta::Thinking(thinking.to_owned()));
+        }
+        if let Some(delta) = chunk
+            .pointer("/message/content")
+            .and_then(serde_json::Value::as_str)
+        {
+            content.push_str(delta);
+            for piece in splitter.push(delta) {
+                emit_stream(callback, piece);
+            }
+        }
+        if let Some(calls) = chunk
+            .pointer("/message/tool_calls")
+            .and_then(serde_json::Value::as_array)
+        {
+            tool_calls.extend(calls.iter().cloned());
+        }
+        last = Some(chunk);
+        Ok(())
+    })
+    .await?;
+    for piece in splitter.finish() {
+        emit_stream(callback, piece);
+    }
+    let mut value = last.unwrap_or_else(|| json!({}));
+    value["message"] = json!({"content":content,"tool_calls":tool_calls});
+    Ok(value)
 }
 
 /// Applies the local-model completion rules: an incomplete response executes
@@ -1667,7 +2045,11 @@ async fn chat_tools_ollama(
         }
     }
     let tools = request.tools.iter().map(|tool| json!({"type":"function","function":{"name":tool.name,"description":tool.description,"parameters":normalized_tool(tool)}})).collect::<Vec<_>>();
-    let body = json!({"model":model,"messages":messages,"tools":tools,"stream":false,"options":{"num_predict":8192}});
+    let streaming = request.on_stream.is_some();
+    let mut body = json!({"model":model,"messages":messages,"tools":tools,"stream":streaming,"options":{"num_predict":8192}});
+    if streaming {
+        body["think"] = json!(request.reasoning);
+    }
     let started = std::time::Instant::now();
     let mut builder = client.post(url).json(&body);
     if let Some(secret) = secret.filter(|secret| !secret.as_str().is_empty()) {
@@ -1680,16 +2062,23 @@ async fn chat_tools_ollama(
     if !response.status().is_success() {
         return Err(describe_http_error(response, secret).await);
     }
-    let value: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| describe_transport_error(&e, secret))?;
+    let value: serde_json::Value = if let Some(callback) = &request.on_stream {
+        read_ollama_stream(response, secret, callback).await?
+    } else {
+        response
+            .json()
+            .await
+            .map_err(|e| describe_transport_error(&e, secret))?
+    };
     let message = value.get("message").unwrap_or(&serde_json::Value::Null);
     let mut text = message
         .get("content")
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_owned();
+    if streaming {
+        text = split_think_tags(&text).0;
+    }
     let mut calls = Vec::new();
     let mut malformed_reason = None;
     for item in message

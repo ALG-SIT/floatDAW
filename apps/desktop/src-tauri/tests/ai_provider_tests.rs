@@ -4,7 +4,9 @@ use float_desktop::ai_provider::{
     AiChatRole, AiProvider, AiProviderKind, AiRequestRegistry, GenerationControl,
     GenerationUseCase, RealAiProvider, ReasoningMode, validate_endpoint,
 };
-use float_desktop::ai_tools::{HarnessMessage, ToolCall, ToolChatRequest, ToolSpec};
+use float_desktop::ai_tools::{
+    HarnessMessage, ToolCall, ToolChatRequest, ToolSpec, ToolStreamCallback, ToolStreamDelta,
+};
 use float_desktop::secrets::{RedactedSecret, SecretStore, SessionSecretStore};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -1178,6 +1180,8 @@ fn tool_request<'a>(messages: &'a [HarnessMessage], tools: &'a [ToolSpec]) -> To
         messages,
         tools,
         require_tool: true,
+        on_stream: None,
+        reasoning: false,
     }
 }
 
@@ -2136,4 +2140,316 @@ async fn gemini_missing_finish_reason_and_invalid_arguments_are_incomplete() {
         assert!(result.tool_calls.is_empty());
         assert!(result.incomplete_reason.is_some());
     }
+}
+
+fn collecting_callback() -> (ToolStreamCallback, Arc<Mutex<Vec<ToolStreamDelta>>>) {
+    let deltas = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&deltas);
+    let callback: ToolStreamCallback = Arc::new(move |delta| sink.lock().unwrap().push(delta));
+    (callback, deltas)
+}
+
+fn streaming_request<'a>(
+    messages: &'a [HarnessMessage],
+    tools: &'a [ToolSpec],
+    callback: ToolStreamCallback,
+    reasoning: bool,
+) -> ToolChatRequest<'a> {
+    ToolChatRequest {
+        on_stream: Some(callback),
+        reasoning,
+        ..tool_request(messages, tools)
+    }
+}
+
+fn sse(events: &[serde_json::Value]) -> String {
+    events
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect()
+}
+
+fn text_of(deltas: &[ToolStreamDelta], thinking: bool) -> String {
+    deltas
+        .iter()
+        .filter_map(|delta| match (delta, thinking) {
+            (ToolStreamDelta::Thinking(t), true) | (ToolStreamDelta::Text(t), false) => {
+                Some(t.as_str())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn gemini_tool_stream_separates_thoughts_and_keeps_provider_echo() {
+    let server = MockServer::start(|request| {
+        assert!(
+            request.starts_with("POST /v1beta/models/gemini-test:streamGenerateContent?alt=sse ")
+        );
+        let body = request_body(&request);
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["includeThoughts"],
+            true
+        );
+        let body = sse(&[
+            serde_json::json!({"candidates":[{"content":{"parts":[{"text":"Plan ","thought":true}]}}]}),
+            serde_json::json!({"candidates":[{"content":{"parts":[{"text":"mix.","thought":true}]}}]}),
+            serde_json::json!({"candidates":[{"content":{"parts":[{"text":"Measuring "}]}}]}),
+            serde_json::json!({"candidates":[{"content":{"parts":[{"text":"now."}]}}]}),
+            serde_json::json!({"candidates":[{"finishReason":"STOP","content":{"parts":[
+                {"functionCall":{"id":"g-1","name":"finish","args":{"message":"one"}},"thoughtSignature":"sig-1"}
+            ]}}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":3,"thoughtsTokenCount":2}}),
+        ]);
+        ("HTTP/1.1 200 OK".into(), body)
+    });
+    let tools = tool_specs();
+    let (callback, deltas) = collecting_callback();
+    let result = RealAiProvider
+        .chat_tools(
+            &AiProviderKind::Gemini,
+            &server.endpoint(),
+            "gemini-test",
+            None,
+            streaming_request(&prior_messages(), &tools, callback, true),
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+    let deltas = deltas.lock().unwrap();
+    assert_eq!(text_of(&deltas, true), "Plan mix.");
+    assert_eq!(text_of(&deltas, false), "Measuring now.");
+    assert_eq!(deltas[0], ToolStreamDelta::Thinking("Plan ".into()));
+    assert_eq!(result.text, "Measuring now.");
+    assert!(result.incomplete_reason.is_none());
+    assert_eq!(result.tool_calls.len(), 1);
+    assert_eq!(result.tool_calls[0].id, "g-1");
+    let parts = &result.provider_echo.as_ref().unwrap()["_gemini_provider_parts"];
+    assert_eq!(parts[0]["text"], "Plan mix.");
+    assert_eq!(parts[0]["thought"], true);
+    assert_eq!(parts[1]["text"], "Measuring now.");
+    assert_eq!(parts[2]["thoughtSignature"], "sig-1");
+    assert_eq!(result.telemetry.unwrap().reasoning_tokens, Some(2));
+}
+
+#[tokio::test]
+async fn gemini_tool_stream_reports_missing_finish_as_incomplete() {
+    let server = MockServer::start(|_request| {
+        let body =
+            sse(&[serde_json::json!({"candidates":[{"content":{"parts":[{"text":"Hi"}]}}]})]);
+        ("HTTP/1.1 200 OK".into(), body)
+    });
+    let tools = tool_specs();
+    let (callback, _deltas) = collecting_callback();
+    let result = RealAiProvider
+        .chat_tools(
+            &AiProviderKind::Gemini,
+            &server.endpoint(),
+            "gemini-test",
+            None,
+            streaming_request(&prior_messages(), &tools, callback, false),
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(result.incomplete_reason.is_some());
+    assert!(result.tool_calls.is_empty());
+}
+
+#[tokio::test]
+async fn gemini_without_stream_callback_keeps_the_non_streaming_request() {
+    let server = MockServer::start(|request| {
+        assert!(request.starts_with("POST /v1beta/models/gemini-test:generateContent "));
+        assert!(
+            request_body(&request)["generationConfig"]
+                .get("thinkingConfig")
+                .is_none()
+        );
+        let response = serde_json::json!({"candidates":[{"finishReason":"STOP","content":{"parts":[
+            {"functionCall":{"id":"g-1","name":"finish","args":{}}}
+        ]}}]});
+        ("HTTP/1.1 200 OK".into(), response.to_string())
+    });
+    let tools = tool_specs();
+    RealAiProvider
+        .chat_tools(
+            &AiProviderKind::Gemini,
+            &server.endpoint(),
+            "gemini-test",
+            None,
+            tool_request(&prior_messages(), &tools),
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn lm_studio_tool_stream_routes_reasoning_and_think_tags_away_from_text() {
+    let server = MockServer::start(|request| {
+        let body = request_body(&request);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["reasoning"]["effort"], "medium");
+        let completed = serde_json::json!({"type":"response.completed","response":{"status":"completed","output":[
+            {"type":"message","content":[{"type":"output_text","text":"<think>inner</think>Measuring."}]},
+            {"type":"function_call","call_id":"r1","name":"finish","arguments":"{\"message\":\"one\"}"}
+        ],"usage":{"input_tokens":4,"output_tokens":6}}});
+        let body = sse(&[
+            serde_json::json!({"type":"response.reasoning_text.delta","delta":"Think "}),
+            serde_json::json!({"type":"response.reasoning_summary_text.delta","delta":"more."}),
+            serde_json::json!({"type":"response.output_text.delta","delta":"<thi"}),
+            serde_json::json!({"type":"response.output_text.delta","delta":"nk>inner</th"}),
+            serde_json::json!({"type":"response.output_text.delta","delta":"ink>Measu"}),
+            serde_json::json!({"type":"response.output_text.delta","delta":"ring."}),
+            completed,
+        ]);
+        ("HTTP/1.1 200 OK".into(), body)
+    });
+    let tools = tool_specs();
+    let (callback, deltas) = collecting_callback();
+    let result = RealAiProvider
+        .chat_tools(
+            &AiProviderKind::LmStudio,
+            &server.endpoint(),
+            "model",
+            None,
+            streaming_request(&prior_messages(), &tools, callback, true),
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+    let deltas = deltas.lock().unwrap();
+    assert_eq!(text_of(&deltas, true), "Think more.inner");
+    assert_eq!(text_of(&deltas, false), "Measuring.");
+    assert_eq!(result.text, "Measuring.");
+    assert_eq!(result.tool_calls.len(), 1);
+    assert_eq!(result.tool_calls[0].arguments["message"], "one");
+    assert!(result.incomplete_reason.is_none());
+    assert_eq!(result.telemetry.unwrap().input_tokens, Some(4));
+}
+
+#[tokio::test]
+async fn lm_studio_stream_without_completion_event_is_incomplete() {
+    let server = MockServer::start(|_request| {
+        let body = sse(&[serde_json::json!({"type":"response.output_text.delta","delta":"Hi"})]);
+        ("HTTP/1.1 200 OK".into(), body)
+    });
+    let tools = tool_specs();
+    let (callback, _deltas) = collecting_callback();
+    let result = RealAiProvider
+        .chat_tools(
+            &AiProviderKind::LmStudio,
+            &server.endpoint(),
+            "model",
+            None,
+            streaming_request(&prior_messages(), &tools, callback, false),
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(result.incomplete_reason.is_some());
+}
+
+#[tokio::test]
+async fn lm_studio_without_stream_callback_keeps_effort_none_and_non_streaming() {
+    let server = MockServer::start(|request| {
+        let body = request_body(&request);
+        assert_eq!(body["stream"], false);
+        assert_eq!(body["reasoning"]["effort"], "none");
+        let response = serde_json::json!({"status":"completed","output":[
+            {"type":"function_call","call_id":"r1","name":"finish","arguments":"{}"}
+        ]});
+        ("HTTP/1.1 200 OK".into(), response.to_string())
+    });
+    let tools = tool_specs();
+    RealAiProvider
+        .chat_tools(
+            &AiProviderKind::LmStudio,
+            &server.endpoint(),
+            "model",
+            None,
+            tool_request(&prior_messages(), &tools),
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn ollama_tool_stream_separates_thinking_and_aggregates_calls_and_usage() {
+    let server = MockServer::start(|request| {
+        let body = request_body(&request);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["think"], true);
+        let lines = [
+            serde_json::json!({"message":{"role":"assistant","thinking":"Hmm "},"done":false}),
+            serde_json::json!({"message":{"role":"assistant","thinking":"ok."},"done":false}),
+            serde_json::json!({"message":{"role":"assistant","content":"Measuring "},"done":false}),
+            serde_json::json!({"message":{"role":"assistant","content":"now.","tool_calls":[
+                {"function":{"name":"finish","arguments":{"message":"one"}}}
+            ]},"done":false}),
+            serde_json::json!({"message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","prompt_eval_count":17,"eval_count":9}),
+        ];
+        let body = lines
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>();
+        ("HTTP/1.1 200 OK".into(), body)
+    });
+    let tools = tool_specs();
+    let (callback, deltas) = collecting_callback();
+    let result = RealAiProvider
+        .chat_tools(
+            &AiProviderKind::Ollama,
+            &server.endpoint(),
+            "model",
+            None,
+            streaming_request(&prior_messages(), &tools, callback, true),
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+    let deltas = deltas.lock().unwrap();
+    assert_eq!(text_of(&deltas, true), "Hmm ok.");
+    assert_eq!(text_of(&deltas, false), "Measuring now.");
+    assert_eq!(result.text, "Measuring now.");
+    assert_eq!(result.tool_calls.len(), 1);
+    assert_eq!(result.tool_calls[0].id, "call-1");
+    assert!(result.incomplete_reason.is_none());
+    let telemetry = result.telemetry.unwrap();
+    assert_eq!(telemetry.input_tokens, Some(17));
+    assert_eq!(telemetry.output_tokens, Some(9));
+}
+
+#[tokio::test]
+async fn ollama_without_stream_callback_keeps_the_original_body() {
+    let server = MockServer::start(|request| {
+        let body = request_body(&request);
+        assert_eq!(body["stream"], false);
+        assert!(body.get("think").is_none());
+        let response = serde_json::json!({"done":true,"message":{"content":"","tool_calls":[
+            {"function":{"name":"finish","arguments":{}}}
+        ]}});
+        ("HTTP/1.1 200 OK".into(), response.to_string())
+    });
+    let tools = tool_specs();
+    RealAiProvider
+        .chat_tools(
+            &AiProviderKind::Ollama,
+            &server.endpoint(),
+            "model",
+            None,
+            tool_request(&prior_messages(), &tools),
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
 }

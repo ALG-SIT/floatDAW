@@ -37,6 +37,7 @@ const settings: AppSettings = {
     jev_endpoint: "https://api.typesafe.ai/v1/systemone",
     jev_model: "jev-latest",
     jev_cloud_consent: false,
+    partner_reasoning: false,
   },
 };
 
@@ -289,6 +290,38 @@ describe("SettingsModal", () => {
     expect(html).not.toContain("settings-ai-endpoint");
     expect(html).toContain("settings-ai-secret");
     expect(html).toContain("Audio, files, and project contents are not sent.");
+  });
+
+  it("saves the Partner reasoning toggle through onChangeAi", async () => {
+    const onChangeAi = vi.fn();
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLanguage="en">
+          <SettingsModal
+            settings={{ ...settings, ai: { ...settings.ai!, provider: "gemini", model: "m" } }}
+            outputDevices={outputDevices}
+            inputDevices={inputDevices}
+            actualSampleRate={48000}
+            actualBufferSize={256}
+            initialTab="ai"
+            onChangeLanguage={() => undefined}
+            onChangeTerminology={() => undefined}
+            onChangeTheme={() => undefined}
+            onChangeAudio={() => undefined}
+            onApplyAudio={() => undefined}
+            onChangeAi={onChangeAi}
+            onClose={() => undefined}
+          />
+        </I18nProvider>,
+      );
+    });
+    const row = Array.from(container.querySelectorAll("label.settings-check-row")).find((l) =>
+      l.textContent?.includes("Let the Partner think"),
+    );
+    expect(row).toBeTruthy();
+    const box = row!.querySelector("input") as HTMLInputElement;
+    await act(async () => box.click());
+    expect(onChangeAi).toHaveBeenCalledWith(expect.objectContaining({ partner_reasoning: true }));
   });
 
   it("shows an endpoint but no credential for a local Ollama server", () => {

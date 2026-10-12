@@ -863,7 +863,7 @@ p {
   align-items: center;
   gap: 4px;
   font-size: 12px;
-  color: var(--muted, var(--text-secondary));
+  color: var(--text-secondary);
 }
 
 .tempo-control input {
@@ -1654,7 +1654,8 @@ p {
 .settings-check-row { display: flex; align-items: flex-start; gap: 8px; font-weight: normal; }
 .settings-check-row > input { margin-top: 3px; }
 .settings-check-row span { display: grid; gap: 2px; }
-.settings-check-row small, .export-field > small { color: var(--text-secondary); font-size: 10px; line-height: 1.45; }
+.settings-check-row small, .export-field > small, .settings-hint { color: var(--text-secondary); font-size: 10px; line-height: 1.45; }
+.settings-empty { margin: 4px 0; font-size: 12px; color: var(--text-secondary); }
 .secret-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; }
 .secret-actions label { display: flex; align-items: center; gap: 4px; font-size: 11px; font-weight: normal; }
 .settings-actual { font-size: 12px; opacity: 0.75; margin: 2px 0 6px; }
@@ -2548,12 +2549,6 @@ details.inactive-drafts:not([open]) > :not(summary) { display: none; }
 .partner-suggestion { border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; color: var(--text-primary); background: var(--surface-2); font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
 .partner-suggestion:hover, .partner-suggestion:focus-visible { border-color: var(--draft-accent); }
 .partner-work { display: grid; gap: 8px; min-width: 0; }
-.partner-work-brief { border: 1px solid var(--line-soft); border-radius: 8px; padding: 6px 8px; background: var(--surface-1); font-size: 11px; }
-.partner-work-brief > summary { cursor: pointer; color: var(--text-secondary); }
-.partner-work-brief dl { display: grid; gap: 6px; margin: 8px 0 2px; }
-.partner-work-brief dt { color: var(--text-secondary); font-size: 10px; }
-.partner-work-brief dd { margin: 2px 0 0; color: var(--text-primary); }
-.partner-work-brief ul, .partner-work-brief ol { margin: 0; padding-left: 18px; }
 .partner-work-candidate { display: grid; gap: 8px; min-width: 0; border: 1px dashed var(--info); border-radius: 10px; padding: 10px; background: var(--surface-2); }
 .partner-work-candidate.is-stale { border-style: solid; border-color: var(--line); opacity: .75; }
 .partner-work-candidate header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; }
@@ -3012,18 +3007,17 @@ button:has(> .ui-icon):focus-visible { outline: 2px solid var(--mint); outline-o
 .notice .notice-action { margin-left: 8px; }
 
 /* Partner memory, run summary, grouped history (ADR-0110) */
-.partner-memory-card, .partner-run-summary { margin-top:8px; padding:8px; border:1px solid var(--border, currentColor); border-radius:var(--radius-sm); background:var(--surface-1); font-size:0.9em; }
+.partner-memory-card, .partner-run-summary { margin-top:8px; padding:8px; border:1px solid var(--line); border-radius:var(--radius-sm); background:var(--surface-1); font-size:0.9em; }
 .partner-memory-card textarea { width:100%; box-sizing:border-box; }
 .partner-memory-text { margin:4px 0; }
 .partner-memory-evidence { display:block; opacity:0.8; }
 .partner-memory-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
-.partner-run-summary ul { margin:4px 0; padding-left:20px; }
 .partner-run-summary small { display:block; opacity:0.8; }
-.partner-run-checks li.partner-check-fail { color:var(--danger, #c0392b); font-weight:600; }
-.partner-run-checks li.partner-check-unavailable { color:var(--warning, #b7791f); font-weight:600; }
-.partner-memory-settings ul { list-style:none; margin:6px 0; padding:0; }
-.partner-memory-settings li { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:4px 0; }
-.partner-memory-settings li small { display:block; opacity:0.8; }
+.partner-memory-list { display:grid; gap:6px; list-style:none; margin:0; padding:0; }
+.partner-memory-list > li { display:flex; justify-content:space-between; align-items:center; gap:8px; min-width:0; }
+.partner-memory-list > li > div { display:grid; gap:2px; min-width:0; }
+.partner-memory-list > li > div > span { overflow-wrap:anywhere; }
+.partner-memory-list > li > span { display:flex; flex:0 0 auto; gap:6px; }
 .history-group > summary { cursor:pointer; display:flex; flex-direction:column; gap:2px; padding:6px 0; }
 .history-group > article { margin-left:12px; }
 /* Partner edit magic */

@@ -76,6 +76,10 @@ pub struct AiSettings {
     /// Explicit permission to send the prompt and compact routing state to TypeSafe.
     #[serde(default)]
     pub jev_cloud_consent: bool,
+    /// Let reasoning-capable models think before answering in Partner runs.
+    /// The reasoning is streamed to the Partner panel as it is generated.
+    #[serde(default)]
+    pub partner_reasoning: bool,
 }
 
 fn default_jev_endpoint() -> String {
@@ -98,6 +102,7 @@ impl Default for AiSettings {
             jev_endpoint: default_jev_endpoint(),
             jev_model: default_jev_model(),
             jev_cloud_consent: false,
+            partner_reasoning: false,
         }
     }
 }

@@ -2,14 +2,6 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "../i18n";
 
-type ProductionSession = {
-  session_id: string;
-  revision: number;
-  goal: string;
-  constraints: string[];
-  plan: string[];
-};
-
 export type BranchChange = {
   change_id: string;
   label: string;
@@ -66,31 +58,25 @@ export interface PartnerWorkCandidatesProps {
 }
 
 /**
- * Inline chat card for one Partner turn: the brief the AI derived from the request and any
- * alternative changes it left on work branches for selective adoption. Renders nothing when the
- * turn produced neither, so ordinary answers stay plain chat.
+ * Inline chat card for one Partner turn: the alternative changes it left on work branches for
+ * selective adoption. Renders nothing when there are none, so ordinary answers stay plain chat.
  */
 export function PartnerWorkCandidates({ sessionId, revision, disabled = false, refreshToken = 0, onStateChanged }: PartnerWorkCandidatesProps) {
   const { t } = useI18n();
-  const [session, setSession] = useState<ProductionSession | null>(null);
   const [branches, setBranches] = useState<WorkBranch[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   const reload = useCallback(async () => {
-    const [nextSession, listed] = await Promise.all([
-      agentCall<ProductionSession>("get_production_session", { session_id: sessionId }),
-      agentCall<WorkBranch[]>("list_work_branches", { session_id: sessionId }),
-    ]);
+    const listed = await agentCall<WorkBranch[]>("list_work_branches", { session_id: sessionId });
     const detailed = await Promise.all(listed.map((item) => agentCall<WorkBranch>("get_work_branch", { branch_id: item.branch_id })));
-    return { nextSession, detailed };
+    return { detailed };
   }, [sessionId]);
 
   useEffect(() => {
     let active = true;
     reload()
-      .then(({ nextSession, detailed }) => {
+      .then(({ detailed }) => {
         if (!active) return;
-        setSession(nextSession);
         setBranches(detailed.filter((branch) => branch.changes.length > 0));
         setError(null);
       })
@@ -98,27 +84,11 @@ export function PartnerWorkCandidates({ sessionId, revision, disabled = false, r
     return () => { active = false; };
   }, [reload, refreshToken, revision, t]);
 
-  const hasBrief = Boolean(session && (session.constraints.length > 0 || session.plan.length > 0));
-  if (!session && !error) return null;
-  if (!hasBrief && branches.length === 0 && !error) return null;
+  if (branches.length === 0 && !error) return null;
 
   return (
     <div className="partner-work" data-testid="partner-work">
       {error && <p className="partner-work-error" role="alert">{error}</p>}
-      {session && hasBrief && (
-        <details className="partner-work-brief">
-          <summary>{t("partner.work.brief")}</summary>
-          <dl>
-            <div><dt>{t("partner.work.goal")}</dt><dd>{session.goal}</dd></div>
-            {session.constraints.length > 0 && (
-              <div><dt>{t("partner.work.constraints")}</dt><dd><ul>{session.constraints.map((item) => <li key={item}>{item}</li>)}</ul></dd></div>
-            )}
-            {session.plan.length > 0 && (
-              <div><dt>{t("partner.work.plan")}</dt><dd><ol>{session.plan.map((item, index) => <li key={`${index}:${item}`}>{item}</li>)}</ol></dd></div>
-            )}
-          </dl>
-        </details>
-      )}
       {[...branches].reverse().map((branch) => (
         <BranchCandidate
           key={branch.branch_id}

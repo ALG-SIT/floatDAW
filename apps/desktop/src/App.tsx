@@ -82,6 +82,8 @@ export interface ChatMessage {
   proposalStatus?: "not_requested" | "ready" | "needs_repair";
   validationErrors?: { code: string; message: string }[];
   planArtifacts?: { stage: string; status: string; content: unknown }[];
+  /** What the Partner said and did while answering; absent on messages saved before this existed. */
+  activity?: PartnerActivity;
 }
 
 export function localizedRouterFallback(
@@ -213,6 +215,10 @@ import type { DesktopState as DesktopStateType } from "./types";
 import { installTestHooks, shouldDeliverRevision, frontendDeliveryFrozen } from "./testHooks";
 import { registerAutomationSource } from "./automationHooks";
 import { automationTargetDetails } from "./automationTarget";
+import ImportStageList from "./components/ImportStageList";
+import RefineProgress from "./components/RefineProgress";
+import { applyRefineStage, isCancelledError, startRefineProgress, type RefineProgress as RefineProgressState } from "./refineProgress";
+import { completedFileCount } from "./importProgress";
 import {
   runImportJob,
   IMPORT_FAILED_MARKER,
@@ -256,6 +262,8 @@ import type {
 import { formatMusicalTick, clipStartSample, meterPosition, sampleToBeatTick, type Viewport } from "./renderer";
 import { noteName } from "./components/devices/deviceMath";
 import PartnerRunSummary from "./components/PartnerRunSummary";
+import PartnerActivityTimeline from "./components/PartnerActivityTimeline";
+import { applyPartnerProgress, emptyActivity, finalizeActivity, type PartnerActivity, type PartnerProgressPayload } from "./partnerActivity";
 import PreferenceCandidateCard from "./components/PreferenceCandidateCard";
 import { partnerRun, preferenceCandidate } from "./partnerArtifacts";
 import { groupHistory } from "./historyGroups";
@@ -283,23 +291,6 @@ function errorMessage(error: unknown): string {
  * Explicit rather than interpolated so an unrecognised stage from a newer backend renders
  * nothing instead of leaking a raw key like `import.stage.foo` into the UI.
  */
-const IMPORT_STAGE_KEYS = {
-  validate: "import.stage.validate",
-  read: "import.stage.read",
-  decode: "import.stage.decode",
-  resample: "import.stage.resample",
-  write_proxy: "import.stage.write_proxy",
-  publish: "import.stage.publish",
-  peaks: "import.stage.peaks",
-  done: "import.stage.done",
-  cancelled: "import.stage.cancelled",
-  failed: "import.stage.failed",
-} as const;
-
-function importStageKey(stage: string): (typeof IMPORT_STAGE_KEYS)[keyof typeof IMPORT_STAGE_KEYS] | null {
-  return (IMPORT_STAGE_KEYS as Record<string, (typeof IMPORT_STAGE_KEYS)[keyof typeof IMPORT_STAGE_KEYS]>)[stage] ?? null;
-}
-
 /**
  * Mints an import job id on the client.
  *
@@ -444,35 +435,6 @@ function planStepLabel(step: AiPlanStep, t: (key: MessageKey) => string): string
     set_effect_param: "partner.actionSetEffect",
   };
   return keys[step.action_id] ? t(keys[step.action_id]) : step.label;
-}
-
-function aiStageLabel(stage: string, t: (key: MessageKey, params?: Record<string, string | number>) => string): string {
-  if (stage.startsWith("partner_tool:")) {
-    const tool = stage.slice("partner_tool:".length);
-    const toolLabels: Record<string, MessageKey> = {
-      project_summary: "partner.activityInspectProject",
-      inspect_track: "partner.activityInspectProject",
-      read_notes: "partner.activityReadNotes",
-      list_sounds: "partner.activityFindSound",
-      measure_mix: "partner.activityMeasureMix",
-      create_midi_part: "partner.activityWriteMusic",
-      write_notes: "partner.activityWriteMusic",
-      set_track_mix: "partner.activityAdjustMix",
-      set_instrument: "partner.activityChooseInstrument",
-      add_effect: "partner.activityAddEffect",
-      set_effect_params: "partner.activityAdjustEffect",
-      find_tools: "partner.activityFindTools",
-      read_skill: "partner.activityReadGuide",
-      read_observation: "partner.activityReviewFindings",
-      edit_commands: "partner.activityPrepareEdit",
-      remember_preference: "partner.activitySavePreference",
-      update_plan: "partner.activityPlanning",
-    };
-    return t(toolLabels[tool] ?? "partner.activityWorking");
-  }
-  if (["validation", "partner_verifying", "partner_settling"].includes(stage)) return t("partner.activityReviewing");
-  if (["routing", "context_preparation", "partner_skills"].includes(stage)) return t("partner.activityPlanning");
-  return t("partner.activityWorking");
 }
 
 function LivePartnerPlan({ plan, t }: {
@@ -1496,7 +1458,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     if (viewport && chatScrollRef.current.follow) viewport.scrollTop = viewport.scrollHeight;
   }, [chatMessages]);
   const [aiGenerating, setAiGenerating] = useState(false);
-  const [aiStage, setAiStage] = useState<string>("routing");
   const [aiProgressPlan, setAiProgressPlan] = useState<AiProgressPlanStep[]>([]);
   const [aiProgressSummary, setAiProgressSummary] = useState("");
   useEffect(() => {
@@ -1505,6 +1466,9 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   }, [aiProgressPlan, aiProgressSummary]);
   const [aiScopeMode, setAiScopeMode] = useState<AiScopeMode>("project");
   const [refiningDraftIds, setRefiningDraftIds] = useState<Set<string>>(() => new Set());
+  // Refinements are tracked apart from `aiRequestGateRef`: that gate admits one Partner chat request,
+  // while a draft can be refined (and cancelled) at the same time as a chat message is running.
+  const [refineProgressByDraft, setRefineProgressByDraft] = useState<Record<string, RefineProgressState>>({});
   const [previewingDraftIds, setPreviewingDraftIds] = useState<Set<string>>(() => new Set());
   useEffect(() => {
     if (!focusPartnerTarget) return;
@@ -1555,14 +1519,26 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void listen<{ request_id: string; stage: string; plan?: AiProgressPlanStep[]; summary?: string }>("float://ai-progress", (event) => {
+    void listen<PartnerProgressPayload & { plan?: AiProgressPlanStep[]; summary?: string }>("float://ai-progress", (event) => {
       const { request_id: requestId, stage, plan, summary } = event.payload;
+      setRefineProgressByDraft((current) => {
+        const entry = Object.values(current).find((progress) => progress.requestId === requestId);
+        if (!entry) return current;
+        const next = applyRefineStage(entry, requestId, stage);
+        return next === entry ? current : { ...current, [entry.draftId]: next };
+      });
       if (!aiRequestGateRef.current.isCurrent(requestId)) return;
-      if (stage !== "partner_plan_updated") setAiStage(stage);
       if (stage === "partner_plan_updated") {
         if (plan) setAiProgressPlan(plan);
         setAiProgressSummary(summary ?? "");
-      } else if (summary !== undefined) setAiProgressSummary(summary);
+        return;
+      }
+      if (summary !== undefined) setAiProgressSummary(summary);
+      setChatMessages((messages) => messages.map((message) =>
+        message.id === `assistant-${requestId}`
+          ? { ...message, activity: applyPartnerProgress(message.activity ?? emptyActivity(requestId), event.payload) }
+          : message,
+      ));
     }).then((stop) => {
       if (disposed) stop();
       else unlisten = stop;
@@ -3280,6 +3256,9 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                         {refiningDraftIds.has(draft.draft_id) ? t("partner.refineBusy") : t("partner.refineExecute")}
                       </button>
                     </div>
+                    {refineProgressByDraft[draft.draft_id] && (
+                      <RefineProgress progress={refineProgressByDraft[draft.draft_id]} onCancel={() => void cancelRefine(refineProgressByDraft[draft.draft_id])} />
+                    )}
                     <small className="refine-routing-hint">
                       {(refineRouting[draft.draft_id] ?? (canUseAdjustRouting(draft.plan) ? "adjust" : "replace")) === "extend"
                         ? t("partner.refineExtendHint")
@@ -3706,13 +3685,19 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       return;
     }
 
+    const requestId = crypto.randomUUID();
+    setAiError(null);
+    dispatch({ type: "error", error: null });
     setRefiningDraftIds((current) => new Set(current).add(draft.draft_id));
-    const succeeded = await run(async () => {
+    setRefineProgressByDraft((current) => ({ ...current, [draft.draft_id]: startRefineProgress(requestId, draft.draft_id, Date.now()) }));
+    // Not `run()`: it would disable the whole UI behind the global busy flag (the cancel button must
+    // stay usable) and report a failure on its own, next to the generic refine message.
+    try {
       const result = await invoke<{ draft_id: string }>("refine_ai_draft", {
         parentDraftId: draft.draft_id,
         routing,
         feedback: instruction,
-        requestId: crypto.randomUUID(),
+        requestId,
         provider: ai.provider,
         endpoint: ai.endpoint || null,
         model: ai.model,
@@ -3727,13 +3712,28 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         draftId: result.draft_id,
       }]);
       setRefineFeedback((current) => ({ ...current, [draft.draft_id]: "" }));
-    }, false);
-    setRefiningDraftIds((current) => {
-      const next = new Set(current);
-      next.delete(draft.draft_id);
-      return next;
-    });
-    if (!succeeded) setAiError(t("partner.refineFailed"));
+    } catch (error) {
+      const reason = errorMessage(error);
+      setAiError(isCancelledError(reason) ? t("partner.refineCancelled") : t("partner.refineFailedReason", { reason }));
+    } finally {
+      setRefiningDraftIds((current) => {
+        const next = new Set(current);
+        next.delete(draft.draft_id);
+        return next;
+      });
+      setRefineProgressByDraft((current) => {
+        const { [draft.draft_id]: _finished, ...rest } = current;
+        return rest;
+      });
+    }
+  };
+
+  const cancelRefine = async (progress: RefineProgressState) => {
+    try {
+      await invoke("cancel_ai_request", { requestId: progress.requestId });
+    } catch (err) {
+      console.error("Failed to cancel refinement:", err);
+    }
   };
 
   const handleCloudConsentAgree = async () => {
@@ -3822,7 +3822,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     setLastPrompt(prompt);
     chatScrollRef.current.follow = true;
     setAiGenerating(true);
-    setAiStage("routing");
     setAiProgressPlan([]);
     setAiProgressSummary("");
     setAiError(null);
@@ -3836,6 +3835,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       provider,
       scope: scopeStr,
       streaming: true,
+      activity: emptyActivity(reqId),
     }]);
 
     try {
@@ -3889,7 +3889,9 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         modelMsg.productionSessionId = productionContent.session_id;
       }
 
-      setChatMessages((prev) => prev.map((message) => message.id === modelMsg.id ? modelMsg : message));
+      setChatMessages((prev) => prev.map((message) => message.id === modelMsg.id
+        ? { ...modelMsg, activity: finalizeActivity(message.activity) }
+        : message));
       if (res.draft_id) {
         await refreshDraftProjection();
       }
@@ -3915,7 +3917,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       setAiError(userFriendlyError);
       setChatMessages((messages) => messages.flatMap((message) => {
         if (message.id !== `assistant-${reqId}`) return [message];
-        return message.content ? [{ ...message, streaming: false }] : [];
+        const activity = finalizeActivity(message.activity);
+        return message.content || activity?.entries.length ? [{ ...message, streaming: false, activity }] : [];
       }));
     } finally {
       if (aiRequestGateRef.current.finish(reqId)) {
@@ -4936,13 +4939,13 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                       <div className="chat-message-meta">
                         <span>{msg.role === "user" ? t("partner.roleYou") : t("partner.rolePartner")}</span>
                       </div>
-                      {msg.streaming && !msg.content ? (
+                      {msg.streaming && !msg.content && !msg.activity?.entries.length ? (
                         <div className="ai-magic-wait">
                           <div className="ai-magic-wave" aria-hidden="true">
                             <span /><span /><span /><span /><span /><span /><span />
                           </div>
                           <div className="ai-magic-copy">
-                            <strong role="status" aria-live="polite" aria-atomic="true">{aiStageLabel(aiStage, t)}</strong>
+                            <strong role="status" aria-live="polite" aria-atomic="true">{t("partner.activityIdle")}</strong>
                             <small aria-hidden="true">{t("partner.elapsed", { seconds: aiElapsedSeconds })}</small>
                           </div>
                           {aiProgressPlan.length > 0 && <LivePartnerPlan plan={aiProgressPlan} t={t} />}
@@ -4953,13 +4956,14 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                         <>
                           {msg.streaming && <div className="partner-progress">
                             <span className="partner-progress-dot" aria-hidden="true" />
-                            <span role="status" aria-live="polite" aria-atomic="true">{aiStageLabel(aiStage, t)}</span>
+                            <span>{t("partner.activityHeader")}</span>
                             <small aria-hidden="true">{t("partner.elapsed", { seconds: aiElapsedSeconds })}</small>
                             <button className="secondary icon-button ai-wait-cancel" aria-label={t("partner.stop")} title={t("partner.stop")} onClick={cancelActiveAiRequest}><Icon name="stop" /></button>
                           </div>}
                           {msg.streaming && aiProgressPlan.length > 0 && <LivePartnerPlan plan={aiProgressPlan} t={t} />}
                           {msg.streaming && aiProgressSummary && <PartnerDecisionSummary summary={aiProgressSummary} t={t} />}
-                          <div className={`chat-message-text${msg.streaming ? " is-streaming" : ""}`}><MarkdownMessage>{msg.content}</MarkdownMessage></div>
+                          {msg.activity && <PartnerActivityTimeline activity={msg.activity} />}
+                          {msg.content && <div className={`chat-message-text${msg.streaming ? " is-streaming" : ""}`}><MarkdownMessage>{msg.content}</MarkdownMessage></div>}
                         </>
                       )}
                       {msg.draftId && (() => {
@@ -5253,12 +5257,13 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             <div>
               <strong>{t("import.loading")}</strong>
               <span title={importActivity.fileName}>{importActivity.fileName}</span>
-              <small>{importActivity.current} / {importActivity.total}</small>
-              {importActivity.stage && importStageKey(importActivity.stage) && (
-                <small className="import-activity-stage">
-                  ({t(importStageKey(importActivity.stage)!)})
+              {importActivity.total > 1 && (
+                <small>
+                  {t("import.fileOf", { current: importActivity.current, total: importActivity.total })}
+                  {completedFileCount(importActivity.current) > 0 && ` · ${t("import.filesDone", { count: completedFileCount(importActivity.current) })}`}
                 </small>
               )}
+              <ImportStageList stage={importActivity.stage} />
             </div>
             {importActivity.jobId && (
               <button

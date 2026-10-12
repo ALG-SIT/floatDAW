@@ -1243,6 +1243,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                     }),
                     crate::partner::PartnerEnvironment {
                         config_dir: Some(config_dir),
+                        reasoning: settings.ai.partner_reasoning,
                     },
                 )
                 .await
@@ -1300,6 +1301,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                     endpoint.unwrap_or_default(),
                     model,
                     timeout,
+                    None,
                 )
                 .await
             })??;
@@ -1384,6 +1386,7 @@ mod ai_progress_tests {
                 status: "in_progress".into(),
             }]),
             summary: Some("Measure low frequencies first.".into()),
+            detail: None,
         });
         let event = events.recv().unwrap();
         assert_eq!(event.event, "float://ai-progress");
@@ -1438,6 +1441,7 @@ mod ai_progress_tests {
             stage: "stale".into(),
             plan: None,
             summary: None,
+            detail: None,
         });
         old_text("stale text".into());
         assert!(events.try_recv().is_err());
@@ -1453,6 +1457,7 @@ mod ai_progress_tests {
             stage: "current".into(),
             plan: None,
             summary: None,
+            detail: None,
         });
         let event = events.recv().unwrap();
         assert_eq!(event.payload["stage"], "current");

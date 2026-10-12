@@ -131,9 +131,10 @@ export function PluginsSettingsSection({
           setIsScanning(false);
           void loadCatalog();
         }
-      } catch {
+      } catch (err) {
         if (pollMounted && activeRef.current) {
           setIsScanning(false);
+          setActionError(err instanceof Error ? err.message : String(err));
         }
       }
     };
@@ -380,9 +381,9 @@ export function PluginsSettingsSection({
         {loading ? (
           <div className="plugins-loading">
             <span className="plugins-spinner" />
-            <p>{t("hub.loadingProject")}</p>
+            <p>{t("plugins.loading")}</p>
           </div>
-        ) : catalog?.plugins.length === 0 ? (
+        ) : !catalog ? null : catalog.plugins.length === 0 ? (
           <div className="plugins-empty-box">
             <div className="plugins-empty-icon">
               <Icon name="instrument" size={32} />

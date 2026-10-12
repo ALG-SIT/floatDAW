@@ -39,6 +39,7 @@ export function McpIntegrationsSection() {
         if (!cancelled) setInfo(endpoint);
       } catch (err) {
         console.error("Failed to fetch MCP endpoint info:", err);
+        if (!cancelled) setError(String(err));
       }
       try {
         const list = await invoke<HttpGrant[]>("list_http_grants");
@@ -61,6 +62,8 @@ export function McpIntegrationsSection() {
     }
   };
 
+  // `project_path` is null until a project is loaded; the backend refuses grant changes in that state.
+  const noProject = info !== null && info.project_path === null;
   const mcpUrl = info?.url ?? null;
   const httpDescriptor = useMemo(() => buildHttpMcpDescriptor(mcpUrl, newToken), [mcpUrl, newToken]);
   const stdioConfig = useMemo(
@@ -77,6 +80,7 @@ export function McpIntegrationsSection() {
           <span>{t("http.grantsCount", { count: grants.length })}</span>
         </div>
         <button
+          disabled={noProject}
           onClick={() =>
             void run(async () => {
               const approved = await invoke<ApprovedHttpGrant>("approve_http_grant", {
@@ -90,6 +94,8 @@ export function McpIntegrationsSection() {
           {t("http.btnApprove")}
         </button>
       </div>
+
+      {noProject && <div className="notice" role="note">{t("mcp.needsProject")}</div>}
 
       {error && <div className="notice error" role="alert">{error}</div>}
 
@@ -132,6 +138,7 @@ export function McpIntegrationsSection() {
             <span>{grant.label}</span>
             <button
               className="secondary"
+              disabled={noProject}
               onClick={() =>
                 void run(async () => {
                   await invoke("revoke_http_grant", { grantId: grant.id });

@@ -18,6 +18,7 @@ import "./browser-inspector-ux.css";
 import "./workspace-ux.css";
 import "./scroll-ux.css";
 import "./analysis-panel.css";
+import "./partner-activity.css";
 import "./mixer-layout.css";
 import "./components/SaveTemplateModal.css";
 import "./components/CommandPalette.css";

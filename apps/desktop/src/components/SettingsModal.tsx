@@ -86,6 +86,7 @@ export default function SettingsModal({
     jev_endpoint: "https://api.typesafe.ai/v1/systemone",
     jev_model: "jev-latest",
     jev_cloud_consent: false,
+    partner_reasoning: false,
   };
   // Per-provider endpoint/model kept for the lifetime of this modal session, so switching providers and back is lossless.
   const providerMemoryRef = useRef<Partial<Record<AiProviderId, { endpoint: string; model: string }>>>({});
@@ -570,8 +571,8 @@ export default function SettingsModal({
                     onChange={(e) => setSecret(e.target.value)}
                     placeholder={secretSource !== "missing" ? t("aiSettings.secretRegistered") : t("aiSettings.secretPlaceholder")}
                   />
-                  <div style={{ marginTop: "6px", display: "flex", gap: "8px", alignItems: "center" }}>
-                    <label style={{ display: "flex", alignItems: "center", gap: "4px", fontSize: "11px", fontWeight: "normal" }}>
+                  <div className="secret-actions">
+                    <label>
                       <input
                         type="checkbox"
                         checked={sessionOnly}
@@ -579,11 +580,11 @@ export default function SettingsModal({
                       />
                       {t("aiSettings.sessionOnly")}
                     </label>
-                    <button type="button" className="secondary" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={handleSaveSecret}>
+                    <button type="button" className="secondary" onClick={handleSaveSecret}>
                       {t("aiSettings.registerSecret")}
                     </button>
                     {secretSource !== "missing" && secretSource !== "development_env" && (
-                      <button type="button" className="secondary danger" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={handleDeleteSecret}>
+                      <button type="button" className="secondary danger" onClick={handleDeleteSecret}>
                         {t("aiSettings.deleteSecret")}
                       </button>
                     )}
@@ -646,6 +647,18 @@ export default function SettingsModal({
                     </label>
                   </div>
                 )}
+
+                <label className="settings-check-row">
+                  <input
+                    type="checkbox"
+                    checked={ai.partner_reasoning}
+                    onChange={(e) => onChangeAi({ ...ai, partner_reasoning: e.target.checked })}
+                  />
+                  <span>
+                    <strong>{t("aiSettings.partnerReasoningTitle")}</strong>
+                    <small>{t("aiSettings.partnerReasoningBody")}</small>
+                  </span>
+                </label>
 
                 <fieldset className="ai-routing-settings">
                   <legend>Jev</legend>

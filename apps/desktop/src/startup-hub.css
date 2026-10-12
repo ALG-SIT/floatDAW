@@ -113,9 +113,9 @@
 }
 
 .startup-hub-tag-user {
-  background-color: rgba(59, 130, 246, 0.15);
-  color: #60a5fa;
-  border-color: rgba(59, 130, 246, 0.3);
+  background-color: var(--tag-blue-bg);
+  color: var(--tag-blue-fg);
+  border-color: var(--tag-blue-fg);
 }
 
 .startup-hub-nav-item:focus-visible {

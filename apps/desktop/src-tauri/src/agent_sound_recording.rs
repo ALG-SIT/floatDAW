@@ -354,6 +354,7 @@ mod tests {
                 config_dir: directory.join("config"),
                 work_root: directory.join("work"),
                 audio: AudioMode::Null,
+                plugin_catalog: None,
             },
             &NonInteractivePrompter::default(),
         )

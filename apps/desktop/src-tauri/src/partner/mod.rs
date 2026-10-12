@@ -67,6 +67,8 @@ pub(crate) struct JevSkillConfig {
 pub(crate) struct PartnerEnvironment {
     /// App configuration directory (preference memory and traces).
     pub config_dir: Option<std::path::PathBuf>,
+    /// Ask reasoning-capable models to think (`ai.partner_reasoning`).
+    pub reasoning: bool,
 }
 
 /// How the run applies edits.
@@ -162,6 +164,8 @@ struct Run<'a> {
     deadline: Instant,
     cancellation: CancellationToken,
     on_progress: Option<crate::commands::AiProgressCallback>,
+    /// Ask a reasoning-capable model to think before each answer.
+    reasoning: bool,
 
     run_id: uuid::Uuid,
     mode: Mode,
@@ -341,6 +345,7 @@ pub(crate) async fn run(
         deadline: started + timeout,
         cancellation,
         on_progress,
+        reasoning: environment.reasoning,
         run_id,
         mode,
         japanese: response_language_is_japanese(&route.response_language),
@@ -435,8 +440,68 @@ impl Run<'_> {
                 stage: stage.to_owned(),
                 plan: None,
                 summary: None,
+                detail: None,
             });
         }
+    }
+
+    /// Sends a stage with stage-specific fields (see `AiProgressUpdate::detail`).
+    fn progress_detail(&self, stage: &str, detail: Value) {
+        if let Some(callback) = &self.on_progress {
+            callback(crate::commands::AiProgressUpdate {
+                stage: stage.to_owned(),
+                detail: detail.as_object().cloned(),
+                ..Default::default()
+            });
+        }
+    }
+
+    /// Forwards the current model turn's text and reasoning to the panel as
+    /// they are generated, so the user sees what the Partner is about to do.
+    fn stream_callback(&self) -> Option<crate::ai_tools::ToolStreamCallback> {
+        let callback = self.on_progress.clone()?;
+        let turn = self.model_calls;
+        Some(Arc::new(move |delta| {
+            let (kind, delta) = match delta {
+                crate::ai_tools::ToolStreamDelta::Text(text) => ("text", text),
+                crate::ai_tools::ToolStreamDelta::Thinking(text) => ("thinking", text),
+            };
+            callback(crate::commands::AiProgressUpdate {
+                stage: "partner_stream".to_owned(),
+                detail: json!({"turn": turn, "kind": kind, "delta": delta})
+                    .as_object()
+                    .cloned(),
+                ..Default::default()
+            });
+        }))
+    }
+
+    /// Runs one call as a visible step: the panel shows it while it runs and
+    /// keeps it, marked done or failed, after it ends. Calls that only end
+    /// the run or record the plan have their own presentation.
+    async fn dispatch_visible(&mut self, call: &ToolCall) -> Option<Terminal> {
+        let visible = !matches!(call.name.as_str(), "finish" | "ask_user" | "update_plan");
+        if !visible {
+            return self.dispatch(call).await;
+        }
+        let detail = json!({"step_id": call.id, "tool": call.name});
+        self.progress_detail(&format!("partner_tool:{}", call.name), detail);
+        let terminal = self.dispatch(call).await;
+        let ok = self
+            .messages
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                HarnessMessage::ToolResult {
+                    call_id, is_error, ..
+                } if *call_id == call.id => Some(!*is_error),
+                _ => None,
+            });
+        self.progress_detail(
+            "partner_tool_finished",
+            json!({"step_id": call.id, "tool": call.name, "ok": ok.unwrap_or(false)}),
+        );
+        terminal
     }
 
     fn progress_plan(&self) {
@@ -453,6 +518,7 @@ impl Run<'_> {
                         .collect(),
                 ),
                 summary: self.plan_summary.clone(),
+                detail: None,
             });
         }
     }
@@ -746,6 +812,7 @@ impl Run<'_> {
         let mut prompt = format!(
             "You are Float DAW's production Partner. You work inside the user's DAW project through tools.\n\n\
 ## How to work\n\
+0. Talk to the user while you work. Before each group of tool calls, write one short sentence in the user's language saying what you are about to do and why (for example 「ミックス全体の音量バランスを測定します。」), then call the tools in the same response. The user sees this sentence live. Describe the musical action in plain words; never mention tool names, IDs, UUIDs, or schemas. Do not narrate inside finish, and do not repeat earlier sentences.\n\
 1. Understand the request. For multi-step work, call update_plan with 1-12 short steps in the user's language and keep their status current. Include a concise public-facing summary of the musical decision or next action in the user's language when useful; never expose private reasoning or hidden thoughts.\n\
 2. Inspect before editing: project_summary and inspect_track; use read_notes when existing MIDI pitches are needed. Never invent track, clip, or effect IDs; use names or the short ids (t:xxxx, fx:xxxx) the tools return.\n\
 3. Edit with the music tools. create_midi_part makes a MIDI track with its instrument, clip, and notes in one step.\n\
@@ -1033,11 +1100,14 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             }
             self.progress("partner_thinking");
             self.model_calls += 1;
+            self.progress_detail("partner_turn_started", json!({"turn": self.model_calls}));
             let request = ToolChatRequest {
                 system: &self.system,
                 messages: &request_messages,
                 tools: &self.active,
                 require_tool: true,
+                on_stream: self.stream_callback(),
+                reasoning: self.reasoning,
             };
             // The model may use the time up to the settling reserve only.
             let remaining = model_request_budget(self.deadline);
@@ -1050,6 +1120,22 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 }
                 result = self.provider_boundary.chat_tools(&self.provider, &self.endpoint, &self.model, self.secret.as_ref(), request, remaining, false) => result,
             };
+            // Text written alongside tool calls is the Partner telling the user
+            // what it is about to do, and stays visible. Prose without calls is
+            // the final answer (shown as the reply) or is repaired, so the
+            // panel drops it, as it does for calls recovered from body text.
+            let keep_text = response.as_ref().is_ok_and(|response| {
+                response.incomplete_reason.is_none()
+                    && !response.recovered_from_text
+                    && response
+                        .tool_calls
+                        .iter()
+                        .any(|call| !matches!(call.name.as_str(), "finish" | "ask_user"))
+            });
+            self.progress_detail(
+                "partner_turn_finished",
+                json!({"turn": self.model_calls, "keep_text": keep_text}),
+            );
             let response = match response {
                 Ok(response) => response,
                 Err(error) => {
@@ -1300,7 +1386,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 }
                 if plan_repair_without_plan_call {
                     if call.name == "ask_user" && terminal.is_none() {
-                        terminal = self.dispatch(call).await;
+                        terminal = self.dispatch_visible(call).await;
                     } else {
                         self.push_result(
                             call,
@@ -1338,7 +1424,6 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     continue;
                 }
                 self.tool_calls += 1;
-                self.progress(&format!("partner_tool:{}", call.name));
                 if self.no_change_guard_initial != Some(true)
                     && self.plan_required
                     && self.plan.is_empty()
@@ -1469,7 +1554,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     edit_repair_requested = true;
                     continue;
                 }
-                terminal = self.dispatch(call).await;
+                terminal = self.dispatch_visible(call).await;
             }
             if audio_analysis_blocked_in_batch && terminal.is_none() {
                 if self.audio_analysis_satisfied {

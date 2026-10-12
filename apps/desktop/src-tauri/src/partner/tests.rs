@@ -112,6 +112,17 @@ impl AiProvider for ScriptedProvider {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| Err("scripted responses exhausted".into()));
+        // Stream like a real provider: reasoning first, then the visible text.
+        if let (Some(stream), Ok(response)) = (&request.on_stream, &next) {
+            stream(crate::ai_tools::ToolStreamDelta::Thinking(format!(
+                "thinking {index}"
+            )));
+            if !response.text.is_empty() {
+                stream(crate::ai_tools::ToolStreamDelta::Text(
+                    response.text.clone(),
+                ));
+            }
+        }
         Box::pin(async move { next })
     }
 }
@@ -175,6 +186,7 @@ fn boot_for_test(directory: &std::path::Path) -> crate::boot::BootedRuntime {
             config_dir: directory.to_path_buf(),
             work_root: directory.join("work"),
             audio: crate::AudioMode::Null,
+            plugin_catalog: None,
         },
         &crate::boot::NonInteractivePrompter {
             on_unclean: crate::boot::UncleanShutdownPolicy::Discard,
@@ -591,6 +603,7 @@ fn run_scripted_messages_with_route_and_timeout(
             None,
             PartnerEnvironment {
                 config_dir: config_dir.map(std::path::Path::to_path_buf),
+                ..PartnerEnvironment::default()
             },
         ))
         .unwrap()
@@ -687,6 +700,7 @@ fn run_scoped_with_progress(
             None,
             PartnerEnvironment {
                 config_dir: config_dir.map(std::path::Path::to_path_buf),
+                ..PartnerEnvironment::default()
             },
         ))
         .unwrap()
@@ -4414,5 +4428,87 @@ fn session_scoped_midi_injection_rejects_a_replacement_take() {
             .is_ok()
     );
     booted.facade.stop_recording().ok();
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn progress_tells_the_user_what_happens_before_and_after_each_step() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let mut narrated = call(
+        "create_midi_part",
+        json!({"name":"Lead","instrument":"Float Synth","bars":"1-1","notes":MELODY}),
+    )
+    .unwrap();
+    narrated.text = "Leadのパートを作ります。".into();
+    let mut final_prose = finish("Created the part.").unwrap();
+    final_prose.text = "Done.".into();
+    let provider = ScriptedProvider::new(vec![Ok(narrated), Ok(final_prose)]);
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&updates);
+    let on_progress: crate::commands::AiProgressCallback = Arc::new(move |update| {
+        let value = serde_json::to_value(update).unwrap();
+        captured.lock().unwrap().push(value);
+    });
+    run_scoped_with_progress(
+        &booted.facade,
+        &provider,
+        "Create a one-bar MIDI lead",
+        None,
+        CancellationToken::new(),
+        None,
+        Some(on_progress),
+    );
+    let updates = updates.lock().unwrap().clone();
+    let position = |predicate: &dyn Fn(&Value) -> bool| {
+        updates
+            .iter()
+            .position(predicate)
+            .unwrap_or_else(|| panic!("missing event in {updates:#?}"))
+    };
+    let started = position(&|u| u["stage"] == "partner_turn_started" && u["turn"] == 1);
+    let thought =
+        position(&|u| u["stage"] == "partner_stream" && u["kind"] == "thinking" && u["turn"] == 1);
+    let said = position(&|u| {
+        u["stage"] == "partner_stream"
+            && u["kind"] == "text"
+            && u["delta"] == "Leadのパートを作ります。"
+    });
+    let kept = position(&|u| {
+        u["stage"] == "partner_turn_finished" && u["turn"] == 1 && u["keep_text"] == true
+    });
+    let tool = position(&|u| {
+        u["stage"] == "partner_tool:create_midi_part" && u["tool"] == "create_midi_part"
+    });
+    let step_id = updates[tool]["step_id"].clone();
+    assert!(step_id.is_string());
+    let done = position(&|u| {
+        u["stage"] == "partner_tool_finished" && u["step_id"] == step_id && u["ok"] == true
+    });
+    assert!(started < thought && thought < said && said < kept && kept < tool && tool < done);
+    // A turn that only finishes drops its prose: the reply carries it.
+    position(&|u| {
+        u["stage"] == "partner_turn_finished" && u["turn"] == 2 && u["keep_text"] == false
+    });
+    // finish is the reply, not a visible step.
+    assert!(!updates.iter().any(|u| u["stage"] == "partner_tool:finish"));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn system_prompt_asks_for_a_sentence_before_tool_calls() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let provider = ScriptedProvider::new(vec![finish("Nothing to do.")]);
+    run_scoped(
+        &booted.facade,
+        &provider,
+        "Hello",
+        None,
+        CancellationToken::new(),
+        None,
+    );
+    let system = provider.system_instructions.lock().unwrap()[0].clone();
+    assert!(system.contains("Before each group of tool calls, write one short sentence"));
     booted.runtime.close_session().unwrap();
 }
