@@ -3812,11 +3812,19 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       scope: scopeStr,
     };
 
+    // A failed attempt leaves its activity log as a reply with no text after
+    // the user's message. Retrying reuses that message and replaces the failed
+    // attempt with the new one; the conversation record keeps the failure.
+    let lastUserIndex = chatMessages.length - 1;
+    while (lastUserIndex >= 0 && chatMessages[lastUserIndex].role !== "user") lastUserIndex -= 1;
     const reuseLastUserMessage = retry
-      && chatMessages.at(-1)?.role === "user"
-      && chatMessages.at(-1)?.content === prompt;
-    const nextMessages = reuseLastUserMessage ? chatMessages : [...chatMessages, newUserMsg];
-    if (!reuseLastUserMessage) setChatMessages(nextMessages);
+      && lastUserIndex >= 0
+      && chatMessages[lastUserIndex].content === prompt
+      && chatMessages.slice(lastUserIndex + 1).every((message) => message.role === "model" && !message.content);
+    const nextMessages = reuseLastUserMessage
+      ? chatMessages.slice(0, lastUserIndex + 1)
+      : [...chatMessages, newUserMsg];
+    setChatMessages(nextMessages);
     setAiPrompt("");
     if (aiPromptRef.current) aiPromptRef.current.style.height = "";
     setLastPrompt(prompt);
@@ -3839,10 +3847,13 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     }]);
 
     try {
-      const apiMessages = nextMessages.map((m) => ({
-        role: m.role,
-        content: m.content,
-      }));
+      // Earlier failed attempts keep only their activity log; they carry no text for the model.
+      const apiMessages = nextMessages
+        .filter((m) => m.role === "user" || m.content)
+        .map((m) => ({
+          role: m.role,
+          content: m.content,
+        }));
 
       interface ChatAiResult {
         response: { text: string; proposed_batch: unknown };

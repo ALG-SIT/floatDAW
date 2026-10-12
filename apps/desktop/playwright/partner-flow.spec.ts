@@ -585,9 +585,8 @@ test("each Partner turn shows the brief it derived and its alternatives inline, 
   await expect(reply).toContainText("Here are two chorus ideas.");
   const work = reply.getByTestId("partner-work");
   await expect(work).toBeVisible();
-  await work.locator(".partner-work-brief > summary").click();
-  await expect(work).toContainText("130 BPM");
-  await expect(work).toContainText("Write chords");
+  // The derived brief is no longer shown (ADR-0110 作業中の表示); only the alternatives are.
+  await expect(work.locator(".partner-work-brief")).toHaveCount(0);
   await expect(reply.locator(".ai-route-details, .ai-plan-artifacts")).toHaveCount(0);
 
   const boxes = work.getByRole("checkbox");
