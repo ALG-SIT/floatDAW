@@ -50,6 +50,8 @@ struct SaveArgs {
     /// Name of the saved sound, for example "Grand Piano (Alicia's Keys)". It must
     /// not be in use: a saved sound is never overwritten by this operation.
     name: String,
+    /// Current project revision returned by query_state. Reject saving a newer sound.
+    expected_revision: u64,
 }
 
 fn description<T: JsonSchema>(name: &str, description: &str) -> AgentToolDescription {
@@ -150,7 +152,7 @@ fn map_error(error: DesktopError) -> ToolError {
             }),
         )) => ToolError::new(
             ToolErrorCode::StaleDraft,
-            "The project changed before the sound was loaded. Nothing was changed.",
+            "The project changed before the sound operation. Nothing was changed.",
         )
         .with_detail("expected_revision", json!(base))
         .with_detail("current_revision", json!(current)),
@@ -429,7 +431,17 @@ fn save(
 ) -> ToolResult<Value> {
     let file_name = plugin_presets::library_file_name(&args.name)
         .ok_or_else(|| invalid("name", "Give the sound a name."))?;
-    let (project, _) = facade.project_snapshot().map_err(map_error)?;
+    let (project, inspected_revision) = facade.project_snapshot().map_err(map_error)?;
+    if inspected_revision.get() != args.expected_revision {
+        return Err(map_error(DesktopError::Service(
+            float_engine::EngineServiceThreadError::Service(
+                float_engine::EngineServiceError::Command(float_core::CommandError::StaleDraft {
+                    base: args.expected_revision,
+                    current: inspected_revision.get(),
+                }),
+            ),
+        )));
+    }
     let effect = project
         .tracks()
         .iter()
@@ -456,7 +468,6 @@ fn save(
             |name| name.trim_end_matches(".vstpreset").to_owned(),
         ),
     );
-    std::fs::create_dir_all(&folder).map_err(desktop_error)?;
     let path = folder.join(&file_name);
     let name_taken = || {
         invalid(
@@ -475,12 +486,17 @@ fn save(
     // deferred or incomplete capture leaves an older state in place, which
     // must not be saved under the new name.
     let saved = facade
-        .save_project_result_with_context(Some(context))
-        .map_err(|_| {
-            ToolError::new(
+        .save_project_result_with_context_at_revision(Some(context), Some(inspected_revision))
+        .map_err(|error| match error {
+            DesktopError::Service(float_engine::EngineServiceThreadError::Service(
+                float_engine::EngineServiceError::Command(float_core::CommandError::StaleDraft {
+                    ..
+                }),
+            )) => map_error(error),
+            _ => ToolError::new(
                 ToolErrorCode::PersistenceFailed,
                 "The plug-in state could not be captured because the project could not be saved.",
-            )
+            ),
         })?;
     if saved.plugin_state_capture_deferred || saved.plugin_state_capture_incomplete {
         return Err(ToolError::new(
@@ -523,6 +539,7 @@ fn save(
         float_persist::load_plugin_state(facade.project_dir(), state_ref).map_err(desktop_error)?;
     // Publish with a hard link so a sound saved concurrently under the same
     // name is never replaced.
+    std::fs::create_dir_all(&folder).map_err(desktop_error)?;
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     std::fs::write(
         &temporary,
@@ -599,11 +616,17 @@ mod tests {
         let (service, runtime, _) =
             float_tools::open_project_service(&project_dir, "test").unwrap();
         drop(runtime);
+        let production_path = project_dir.join("production-state.json");
+        let production_before = br#"{ "sessions": {}, "branches": {} }"#;
+        std::fs::write(&production_path, production_before).unwrap();
         let api = std::sync::Arc::new(float_tools::ToolApi::new_with_draft_store(
             std::sync::Arc::clone(&service),
             "preset-test",
             float_core::PermissionLevel::ExecuteSafe,
-            None,
+            Some(float_tools::ProjectPersistence::new(
+                project_dir.clone(),
+                "test",
+            )),
             float_tools::DraftStore::default(),
         ));
         let facade = DesktopFacade::new(
@@ -631,14 +654,52 @@ mod tests {
                 SaveArgs {
                     instance_id: InstanceId::from_uuid(uuid::Uuid::new_v4()),
                     name: "Sound".into(),
+                    expected_revision: before.get(),
                 },
-                context
+                context.clone()
             )
             .is_err()
         );
+        let stale = save(
+            &facade,
+            &[],
+            dir.path(),
+            SaveArgs {
+                instance_id: InstanceId::from_uuid(uuid::Uuid::new_v4()),
+                name: "Sound".into(),
+                expected_revision: before.get() + 1,
+            },
+            context.clone(),
+        )
+        .unwrap_err();
+        assert_eq!(stale.code(), ToolErrorCode::StaleDraft);
+        let stale_save = facade
+            .save_project_result_with_context_at_revision(
+                Some(context),
+                Some(ProjectRevision::new(before.get() + 1)),
+            )
+            .unwrap_err();
+        assert_eq!(map_error(stale_save).code(), ToolErrorCode::StaleDraft);
+        assert_eq!(std::fs::read(&production_path).unwrap(), production_before);
         assert_eq!(facade.project_snapshot().unwrap().1, before);
         assert!(!dir.path().join(plugin_presets::LIBRARY_DIR).exists());
         service.shutdown_shared().unwrap();
+    }
+
+    #[test]
+    fn sound_save_requires_the_inspected_revision() {
+        let instance_id = InstanceId::from_uuid(uuid::Uuid::new_v4());
+        assert!(
+            serde_json::from_value::<SaveArgs>(json!({
+                "instance_id": instance_id, "name": "Sound",
+            }))
+            .is_err()
+        );
+        let args = serde_json::from_value::<SaveArgs>(json!({
+            "instance_id": instance_id, "name": "Sound", "expected_revision": 42,
+        }))
+        .unwrap();
+        assert_eq!(args.expected_revision, 42);
     }
 
     #[test]

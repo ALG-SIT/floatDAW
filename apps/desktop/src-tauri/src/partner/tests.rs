@@ -4310,6 +4310,61 @@ fn guarded_shared_sample_loads_use_and_advance_the_authorized_revision() {
 }
 
 #[test]
+fn partner_sound_save_binds_the_authorized_revision() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let track = add_midi_track(&booted.facade, "Drums");
+    let instance = float_core::InstanceId::from_uuid(uuid::Uuid::new_v4());
+    booted
+        .facade
+        .apply_batch(float_core::Batch::new(
+            "Insert drums",
+            vec![float_core::Command::InsertEffect(
+                float_core::InsertEffect {
+                    track,
+                    instance,
+                    plugin_id: "builtin:float.drums".into(),
+                    at: 0,
+                },
+            )],
+        ))
+        .unwrap();
+    let before = booted.facade.revision().unwrap();
+    let provider = ScriptedProvider::new(vec![
+        call("find_tools", json!({"query": "save plugin preset sound"})),
+        call(
+            "save_plugin_preset",
+            json!({
+                "instance_id": instance, "name": "Drums", "expected_revision": 999_999,
+            }),
+        ),
+        finish("The drum instrument cannot be stored as a VST3 sound."),
+    ]);
+    run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Save the drum sound",
+        RoutePlan {
+            no_change_guard: track_exists_guard("Missing", true),
+            ..edit_route()
+        },
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .flat_map(|(_, messages)| messages)
+            .any(|message| matches!(message,
+                HarnessMessage::ToolResult { name, content, is_error: true, .. }
+                    if name == "save_plugin_preset" && content.contains("Only VST3 plug-ins")
+            )),
+        "the run must bind its revision before validating the plug-in type"
+    );
+    assert_eq!(booted.facade.revision().unwrap(), before);
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
 fn repeated_finish_without_required_measurement_stops_after_one_repair() {
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());

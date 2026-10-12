@@ -2199,6 +2199,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 | "load_factory_drum_kit"
                 | "load_factory_instrument"
                 | "load_plugin_preset"
+                | "save_plugin_preset"
         ) {
             args["expected_revision"] = json!(self.authorized_revision());
         }

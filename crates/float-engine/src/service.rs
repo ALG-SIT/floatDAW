@@ -3097,7 +3097,7 @@ impl EngineService {
         project_dir: impl AsRef<Path>,
         app_version: &str,
     ) -> Result<EngineSaveResult, EngineServiceError> {
-        self.save_project_with_context(project_dir, app_version, None)
+        self.save_project_with_context(project_dir, app_version, None, None)
     }
 
     fn save_project_with_context(
@@ -3105,7 +3105,9 @@ impl EngineService {
         project_dir: impl AsRef<Path>,
         app_version: &str,
         context: Option<ApplyContext>,
+        expected_revision: Option<ProjectRevision>,
     ) -> Result<EngineSaveResult, EngineServiceError> {
+        self.check_save_revision(expected_revision)?;
         // Capturing opaque native state may take seconds and must never pause
         // a live transport. The already persisted state_ref remains valid;
         // an explicit save after stopping captures the newest plug-in UI state.
@@ -3131,6 +3133,22 @@ impl EngineService {
             plugin_state_capture_deferred,
             plugin_state_capture_incomplete,
         )
+    }
+
+    fn check_save_revision(
+        &self,
+        expected: Option<ProjectRevision>,
+    ) -> Result<(), EngineServiceError> {
+        if let Some(expected) = expected
+            && expected != self.bus.revision()
+        {
+            return Err(CommandError::StaleDraft {
+                base: expected.get(),
+                current: self.bus.revision().get(),
+            }
+            .into());
+        }
+        Ok(())
     }
 
     fn persist_project_snapshot(
@@ -6378,6 +6396,7 @@ enum ServiceRequest {
         project_dir: PathBuf,
         app_version: String,
         context: Option<ApplyContext>,
+        expected_revision: Option<ProjectRevision>,
         response: mpsc::SyncSender<Result<EngineSaveResult, EngineServiceError>>,
     },
     Autosave {
@@ -7072,12 +7091,24 @@ impl EngineServiceThread {
         app_version: impl Into<String>,
         context: Option<ApplyContext>,
     ) -> Result<EngineSaveResult, EngineServiceThreadError> {
+        self.save_project_with_context_at_revision(project_dir, app_version, context, None)
+    }
+
+    /// Saves only if the expected project revision still matches before state capture.
+    pub fn save_project_with_context_at_revision(
+        &self,
+        project_dir: impl Into<PathBuf>,
+        app_version: impl Into<String>,
+        context: Option<ApplyContext>,
+        expected_revision: Option<ProjectRevision>,
+    ) -> Result<EngineSaveResult, EngineServiceThreadError> {
         let (response, result) = mpsc::sync_channel(1);
         self.requests
             .send(ServiceRequest::Save {
                 project_dir: project_dir.into(),
                 app_version: app_version.into(),
                 context,
+                expected_revision,
                 response,
             })
             .map_err(|_| EngineServiceThreadError::Disconnected)?;
@@ -7559,6 +7590,7 @@ enum PendingSaveIntent {
         project_dir: PathBuf,
         app_version: String,
         context: Option<ApplyContext>,
+        expected_revision: Option<ProjectRevision>,
         response: mpsc::SyncSender<Result<EngineSaveResult, EngineServiceError>>,
     },
     Autosave {
@@ -7613,12 +7645,14 @@ impl PendingSaveIntent {
                 project_dir,
                 app_version,
                 context,
+                expected_revision,
                 response,
             } => {
                 let _ = response.send(service.save_project_with_context(
                     project_dir,
                     &app_version,
                     context,
+                    expected_revision,
                 ));
             }
             Self::Autosave {
@@ -7650,14 +7684,18 @@ impl PendingSaveIntent {
                 project_dir,
                 app_version,
                 context,
+                expected_revision,
                 response,
             } => {
                 let result = service
-                    .persist_captured_live_plugin_states_with_context(
-                        &project_dir,
-                        captured,
-                        context,
-                    )
+                    .check_save_revision(expected_revision)
+                    .and_then(|()| {
+                        service.persist_captured_live_plugin_states_with_context(
+                            &project_dir,
+                            captured,
+                            context,
+                        )
+                    })
                     .and_then(|failed| {
                         service.persist_project_snapshot(
                             &project_dir,
@@ -8149,10 +8187,13 @@ fn service_thread_loop(
                 project_dir,
                 app_version,
                 context,
+                expected_revision,
                 response,
             } => {
                 if project_writes_sealed {
                     let _ = response.send(Err(EngineServiceError::ProjectWritesSealed));
+                } else if let Err(error) = service.check_save_revision(expected_revision) {
+                    let _ = response.send(Err(error));
                 } else {
                     dispatch_plugin_capture(
                         &mut service,
@@ -8162,6 +8203,7 @@ fn service_thread_loop(
                             project_dir,
                             app_version,
                             context,
+                            expected_revision,
                             response,
                         },
                     );
@@ -9285,6 +9327,7 @@ mod async_plugin_capture_tests {
                 project_dir: path.to_owned(),
                 app_version: "capture-test".into(),
                 context: None,
+                expected_revision: None,
                 response,
             })
             .unwrap();
@@ -9311,6 +9354,117 @@ mod async_plugin_capture_tests {
                 service_user_context(10, policy),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn revision_fenced_save_captures_the_matching_snapshot() {
+        let (engine, _, _) = fixture();
+        let (service, rt) = EngineServiceThread::spawn(engine).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let inspected = service.snapshot().unwrap().revision();
+        let saved = service
+            .save_project_with_context_at_revision(
+                dir.path(),
+                "capture-test",
+                None,
+                Some(inspected),
+            )
+            .unwrap();
+        assert!(!saved.plugin_state_capture_deferred);
+        assert!(!saved.plugin_state_capture_incomplete);
+        assert_eq!(
+            saved.manifest().project_revision(),
+            service.snapshot().unwrap().revision()
+        );
+        assert!(
+            float_persist::load_project(dir.path())
+                .into_loaded()
+                .is_some()
+        );
+        drop(rt);
+        service.shutdown_shared().unwrap();
+    }
+
+    #[test]
+    fn revision_fenced_save_rejects_before_starting_plugin_capture() {
+        let (service, rt, started, release, count, _, instances) = blocked_fixture(false);
+        let dir = tempfile::tempdir().unwrap();
+        let inspected = service.snapshot().unwrap().revision();
+        edit(
+            &service,
+            Command::SetEffectParam(float_core::SetEffectParam {
+                instance: instances[0],
+                param_id: "vst3:1".into(),
+                value: 0.75,
+            }),
+        );
+        let before = service.snapshot().unwrap();
+        let error = service
+            .save_project_with_context_at_revision(
+                dir.path(),
+                "capture-test",
+                None,
+                Some(inspected),
+            )
+            .unwrap_err();
+        assert!(matches!(error,
+            EngineServiceThreadError::Service(EngineServiceError::Command(CommandError::StaleDraft { base, current }))
+                if base == inspected.get() && current == before.revision().get()));
+        assert_eq!(count.load(Ordering::Acquire), 0);
+        assert!(matches!(started.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        let after = service.snapshot().unwrap();
+        assert_eq!(after.revision(), before.revision());
+        assert_eq!(after.project(), before.project());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        drop(release);
+        drop(rt);
+        service.shutdown_shared().unwrap();
+    }
+
+    #[test]
+    fn revision_fenced_save_rejects_changes_while_capture_is_pending() {
+        let (service, rt, started, release, count, _, instances) = blocked_fixture(false);
+        let dir = tempfile::tempdir().unwrap();
+        let inspected = service.snapshot().unwrap().revision();
+        let (response, result) = mpsc::sync_channel(1);
+        service
+            .requests
+            .send(ServiceRequest::Save {
+                project_dir: dir.path().to_owned(),
+                app_version: "capture-test".into(),
+                context: None,
+                expected_revision: Some(inspected),
+                response,
+            })
+            .unwrap();
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        edit(
+            &service,
+            Command::SetEffectParam(float_core::SetEffectParam {
+                instance: instances[0],
+                param_id: "vst3:1".into(),
+                value: 0.75,
+            }),
+        );
+        let before = service.snapshot().unwrap();
+        release.send(()).unwrap();
+        assert!(
+            matches!(result.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Err(EngineServiceError::Command(CommandError::StaleDraft { base, current }))
+                if base == inspected.get() && current == before.revision().get())
+        );
+        assert_eq!(count.load(Ordering::Acquire), 1);
+        let after = service.snapshot().unwrap();
+        assert_eq!(after.revision(), before.revision());
+        assert_eq!(after.project(), before.project());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert!(
+            service.transport().play(),
+            "rejected save releases the capture reservation"
+        );
+        service.transport().stop();
+        drop(rt);
+        service.shutdown_shared().unwrap();
     }
 
     #[test]
