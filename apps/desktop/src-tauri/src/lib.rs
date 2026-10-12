@@ -1215,8 +1215,6 @@ fn spawn_handoff_thread<R: tauri::Runtime>(
     }
 }
 
-/// Production command surface (no diagnostic/test commands).
-#[cfg(not(feature = "e2e"))]
 /// Manages the state the startup screen and Settings use before a project
 /// opens: plug-in catalog, AI provider and keys, and AI request tracking.
 /// Project state (`DesktopRuntime`) is managed once a project has opened.
@@ -1229,6 +1227,8 @@ fn manage_app_level_state<R: tauri::Runtime>(builder: tauri::Builder<R>) -> taur
         .manage(crate::secrets::AiSecretManager::new())
 }
 
+/// Production command surface (no diagnostic/test commands).
+#[cfg(not(feature = "e2e"))]
 fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static
 {
     tauri::generate_handler![

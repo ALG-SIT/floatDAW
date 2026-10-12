@@ -199,6 +199,7 @@ fn msgpack_value(data: &[u8], at: &mut usize, depth: u32) -> Option<Value> {
 /// chunk other than `NISI` and `PLID` is skipped and reading stops at `PCHK`.
 fn nks_chunks(path: &Path, only_meta: bool) -> Option<BTreeMap<[u8; 4], Vec<u8>>> {
     let mut file = std::fs::File::open(path).ok()?;
+    let file_size = file.metadata().ok()?.len();
     let mut head = [0_u8; 12];
     file.read_exact(&mut head).ok()?;
     if &head[0..4] != b"RIFF" || &head[8..12] != b"NIKS" {
@@ -213,6 +214,10 @@ fn nks_chunks(path: &Path, only_meta: bool) -> Option<BTreeMap<[u8; 4], Vec<u8>>
         let id: [u8; 4] = header[0..4].try_into().ok()?;
         let length = u32::from_le_bytes(header[4..8].try_into().ok()?);
         let padded = u64::from(length) + u64::from(length & 1);
+        let remaining = file_size.checked_sub(file.stream_position().ok()?)?;
+        if u64::from(length) > MAX_PRESET_BYTES || padded > remaining {
+            return None;
+        }
         let wanted = !only_meta || matches!(&id, b"NISI" | b"PLID");
         if wanted {
             if only_meta && length > MAX_META_CHUNK {
@@ -332,20 +337,25 @@ fn vst3_component_state(bytes: &[u8]) -> Result<Vec<u8>, String> {
         bytes[40..48].try_into().map_err(|_| invalid())?,
     ))
     .map_err(|_| invalid())?;
-    if bytes.get(list..list + 4) != Some(b"List") {
+    let count_start = list.checked_add(4).ok_or_else(invalid)?;
+    let entries_start = count_start.checked_add(4).ok_or_else(invalid)?;
+    if bytes.get(list..count_start) != Some(b"List") {
         return Err(invalid());
     }
     let count = i32::from_le_bytes(
         bytes
-            .get(list + 4..list + 8)
+            .get(count_start..entries_start)
             .ok_or_else(invalid)?
             .try_into()
             .map_err(|_| invalid())?,
     );
-    for index in 0..usize::try_from(count).map_err(|_| invalid())? {
-        let entry = bytes
-            .get(list + 8 + index * 20..list + 28 + index * 20)
-            .ok_or_else(invalid)?;
+    let count = usize::try_from(count).map_err(|_| invalid())?;
+    let entries_end = count
+        .checked_mul(20)
+        .and_then(|size| entries_start.checked_add(size))
+        .ok_or_else(invalid)?;
+    let entries = bytes.get(entries_start..entries_end).ok_or_else(invalid)?;
+    for entry in entries.chunks_exact(20) {
         if &entry[0..4] != b"Comp" {
             continue;
         }
@@ -355,8 +365,9 @@ fn vst3_component_state(bytes: &[u8]) -> Result<Vec<u8>, String> {
             usize::try_from(offset).map_err(|_| invalid())?,
             usize::try_from(length).map_err(|_| invalid())?,
         );
+        let end = offset.checked_add(length).ok_or_else(invalid)?;
         return bytes
-            .get(offset..offset + length)
+            .get(offset..end)
             .map(<[u8]>::to_vec)
             .ok_or_else(invalid);
     }
@@ -660,6 +671,21 @@ pub(crate) fn library_file_name(name: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn nks_chunks_reject_declared_lengths_outside_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.nksf");
+        for length in [u32::MAX, MAX_PRESET_BYTES as u32 + 1, 2, 1] {
+            let mut bytes = b"RIFF\0\0\0\0NIKSPCHK".to_vec();
+            bytes.extend_from_slice(&length.to_le_bytes());
+            // For length=1 the body exists, but its required padding does not.
+            bytes.push(0);
+            std::fs::write(&path, bytes).unwrap();
+            assert!(nks_chunks(&path, false).is_none());
+            assert!(nks_chunks(&path, true).is_none());
+        }
+    }
+
     fn pack_str(out: &mut Vec<u8>, text: &str) {
         assert!(text.len() < 32);
         out.push(0xa0 | text.len() as u8);
@@ -776,6 +802,24 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn vst3_component_state_rejects_invalid_ranges_and_tables() {
+        let valid = encode_vst3_preset("5653544E694B386B6F6E74616B742038", b"state");
+        let list = VST3_HEADER + 5;
+        for (offset, length) in [(i64::MAX, i64::MAX), (-1, 1), (48, -1), (48, i64::MAX)] {
+            let mut bytes = valid.clone();
+            bytes[list + 12..list + 20].copy_from_slice(&offset.to_le_bytes());
+            bytes[list + 20..list + 28].copy_from_slice(&length.to_le_bytes());
+            assert!(vst3_component_state(&bytes).is_err());
+        }
+        let mut bytes = valid.clone();
+        bytes[40..48].copy_from_slice(&i64::MAX.to_le_bytes());
+        assert!(vst3_component_state(&bytes).is_err());
+        let mut bytes = valid;
+        bytes[list + 4..list + 8].copy_from_slice(&i32::MAX.to_le_bytes());
+        assert!(vst3_component_state(&bytes).is_err());
     }
 
     #[test]

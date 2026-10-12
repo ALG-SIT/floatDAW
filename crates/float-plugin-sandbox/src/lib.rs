@@ -2094,13 +2094,14 @@ impl SandboxGainChain {
         if !self.cross_process {
             return Ok((0, 0));
         }
-        self.editor_opened.store(true, Ordering::Release);
         let res = self.send_command_and_wait("view_create\n")?;
         if res.starts_with("ok ") {
             let parts: Vec<&str> = res.split_whitespace().collect();
             if parts.len() == 3 {
                 let w = parts[1].parse::<i32>().unwrap_or(0);
                 let h = parts[2].parse::<i32>().unwrap_or(0);
+                // Only a view that exists can have changed the plug-in's state.
+                self.editor_opened.store(true, Ordering::Release);
                 return Ok((w, h));
             }
         }
@@ -2121,7 +2122,6 @@ impl SandboxGainChain {
             ));
         }
         let title = title.replace(['\n', '\r'], " ");
-        self.editor_opened.store(true, Ordering::Release);
         let res = self.send_command_and_wait_timeout(
             &format!("editor_open {title}\n"),
             SANDBOX_EDITOR_TIMEOUT,
@@ -2136,6 +2136,8 @@ impl SandboxGainChain {
                 .next()
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(0);
+            // Only an editor that opened can have changed the plug-in's state.
+            self.editor_opened.store(true, Ordering::Release);
             return Ok((width, height));
         }
         Err(SandboxError::SharedMemory(format!(
@@ -8399,6 +8401,36 @@ mod discover_host_binary_tests {
             discover_host_binary_in(None, Some(bin.join("float-desktop")), temp.path(), false),
             Some(raw)
         );
+    }
+}
+
+#[cfg(test)]
+mod editor_open_capture_tests {
+    use super::*;
+
+    #[test]
+    fn only_successful_editor_responses_allow_state_capture() {
+        for open_window in [false, true] {
+            for response in ["error no_view", "ok 640 480"] {
+                let mut chain = SandboxGainChain::local_fallback(0);
+                chain.cross_process = true;
+                let (request_tx, request_rx) = std::sync::mpsc::sync_channel(1);
+                let (response_tx, response_rx) = std::sync::mpsc::channel();
+                *chain.control_tx.lock().unwrap() = Some(request_tx);
+                *chain.control_rx.lock().unwrap() = Some(response_rx);
+                response_tx.send(response.to_owned()).unwrap();
+                let result = if open_window {
+                    chain.open_editor("Test")
+                } else {
+                    chain.view_create()
+                };
+                assert_eq!(result.is_ok(), response.starts_with("ok "));
+                assert_eq!(chain.editor_was_opened(), result.is_ok());
+                assert!(request_rx.try_recv().is_ok());
+                // Do not ask a simulated child to quit during Drop.
+                chain.cross_process = false;
+            }
+        }
     }
 }
 

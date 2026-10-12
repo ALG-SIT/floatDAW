@@ -2816,11 +2816,20 @@ impl DesktopFacade {
     pub(crate) fn save_project_result(
         &self,
     ) -> Result<float_engine::EngineSaveResult, DesktopError> {
+        self.save_project_result_with_context(None)
+    }
+
+    pub(crate) fn save_project_result_with_context(
+        &self,
+        context: Option<ApplyContext>,
+    ) -> Result<float_engine::EngineSaveResult, DesktopError> {
         let _save = self.save_lock.lock().map_err(|_| DesktopError::StateLock)?;
         let production_fingerprint = self.tool_api.production_store().persist_current_state()?;
-        let result = self
-            .service
-            .save_project(&self.project_dir, self.app_version.clone())?;
+        let result = self.service.save_project_with_context(
+            &self.project_dir,
+            self.app_version.clone(),
+            context,
+        )?;
         let revision = result.manifest().project_revision().get();
         if let Some(container) = &self.container {
             let mut packed = self

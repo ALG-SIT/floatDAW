@@ -58,19 +58,80 @@ pub fn track_has_pre_fader_route(project: &Project, track: TrackId) -> bool {
     })
 }
 
-/// Whether a track's processing reaches the rendered output: buses and
-/// Master always do; an Audio/MIDI track does unless it is muted or silenced
-/// by a solo elsewhere, and then still through a pre-fader route.
+/// Whether a track's processing reaches the master mix through its direct
+/// output or an enabled send, following the graph's mute and solo rules.
 pub fn track_reaches_output(project: &Project, track: &float_core::Track) -> bool {
-    if !matches!(track.kind(), TrackKind::Audio | TrackKind::Midi) {
-        return true;
-    }
+    track_reaches_output_target(project, track, None)
+}
+
+/// Whether a track contributes to the selected master input and Master processing.
+///
+/// A bus stem takes only the selected bus return. Pre-fader sends and plug-in
+/// output buses bypass source mute/solo, but every subsequent route still has
+/// to reach that return. The Master chain always processes the selected return.
+pub fn track_reaches_output_target(
+    project: &Project,
+    track: &float_core::Track,
+    master_sum_target: Option<TrackId>,
+) -> bool {
     let any_solo = project
         .tracks()
         .iter()
         .any(|other| matches!(other.kind(), TrackKind::Audio | TrackKind::Midi) && other.solo());
-    let direct = !track.mute() && (!any_solo || track.solo());
-    direct || track_has_pre_fader_route(project, track.id())
+    let output_enabled = |track: &float_core::Track| {
+        !(track.mute()
+            || any_solo
+                && matches!(track.kind(), TrackKind::Audio | TrackKind::Midi)
+                && !track.solo())
+    };
+    if project
+        .tracks()
+        .iter()
+        .any(|track| track.kind() == TrackKind::Master && track.mute())
+    {
+        return false;
+    }
+    if track.kind() == TrackKind::Master {
+        return true;
+    }
+    let mut pending = vec![track.id()];
+    let mut visited = Vec::new();
+    while let Some(id) = pending.pop() {
+        if visited.contains(&id) {
+            continue;
+        }
+        visited.push(id);
+        let Some(source) = project.track(id) else {
+            continue;
+        };
+        let direct = output_enabled(source);
+        if direct && master_sum_target.is_none_or(|target| target == id) {
+            return true;
+        }
+        for send in project.mixer().sends() {
+            if send.source != id
+                || !send.enabled
+                || !(direct || send.pre_fader || send.source_output.is_some())
+            {
+                continue;
+            }
+            let Some(destination) = project.track(send.destination) else {
+                continue;
+            };
+            // Ordinary sends feed only buses. Plug-in input routes also feed
+            // Audio/MIDI chains; a plug-in output itself bypasses source mix.
+            if matches!(
+                source.kind(),
+                TrackKind::Audio | TrackKind::Midi | TrackKind::Bus
+            ) && (destination.kind() == TrackKind::Bus
+                || (send.destination_input.is_some()
+                    && matches!(destination.kind(), TrackKind::Audio | TrackKind::Midi)))
+            {
+                pending.push(destination.id());
+            }
+        }
+    }
+    false
 }
 
 pub(crate) struct CapturedSandboxBoundary {
@@ -2258,10 +2319,19 @@ impl CompiledGraph {
     }
 
     /// Isolated foreign processors for control-side offline preparation.
-    pub(crate) fn offline_processors(&self) -> Vec<(InstanceId, Arc<SandboxGainChain>)> {
+    pub(crate) fn offline_processors(
+        &self,
+        master_sum_target: Option<usize>,
+    ) -> Vec<(InstanceId, Arc<SandboxGainChain>)> {
         self.tracks
             .iter()
-            .flat_map(|track| &track.processors)
+            .enumerate()
+            .filter(|(index, _)| {
+                master_sum_target.is_none_or(|target| {
+                    self.track_reaches_master_target(*index, target, self.tracks.len())
+                })
+            })
+            .flat_map(|(_, track)| &track.processors)
             .filter_map(|processor| match &processor.processor {
                 CompiledProcessorKind::SandboxGain(chain) if !processor.is_bypassed() => {
                     Some((processor.instance_id, Arc::clone(chain)))
@@ -2919,9 +2989,19 @@ impl CompiledGraph {
     ///
     /// Offline graphs are retained to avoid repeatedly launching native plug-in
     /// children. Reset is sent on the control side, never from the RT callback.
-    pub(crate) fn reset_for_offline_render(&self) -> Result<(), GraphCompileError> {
-        for processor in self.tracks.iter().flat_map(|track| &track.processors) {
-            processor.reset_for_offline_render()?;
+    pub(crate) fn reset_for_offline_render(
+        &self,
+        master_sum_target: Option<usize>,
+    ) -> Result<(), GraphCompileError> {
+        for (index, track) in self.tracks.iter().enumerate() {
+            if master_sum_target.is_some_and(|target| {
+                !self.track_reaches_master_target(index, target, self.tracks.len())
+            }) {
+                continue;
+            }
+            for processor in &track.processors {
+                processor.reset_for_offline_render()?;
+            }
         }
         Ok(())
     }
@@ -3266,6 +3346,50 @@ impl CompiledGraph {
         first_failure
     }
 
+    // Used only when a checked render reports a failure. Follow the compiled
+    // routing without allocating in the callback; the track count bounds cycles.
+    fn track_reaches_master_target(&self, source: usize, target: usize, remaining: usize) -> bool {
+        if remaining == 0
+            || self
+                .master
+                .is_some_and(|master| self.tracks[master].mute.load(Ordering::Acquire))
+        {
+            return false;
+        }
+        let track = &self.tracks[source];
+        let direct =
+            !track.mute.load(Ordering::Acquire) && track.audible_by_solo.load(Ordering::Acquire);
+        if Some(source) == self.master || (source == target && direct) {
+            return true;
+        }
+        self.sends.iter().any(|send| {
+            send.source == source
+                && send.enabled
+                && (direct || send.pre_fader)
+                && self.track_reaches_master_target(send.destination, target, remaining - 1)
+        }) || self.port_routes.iter().any(|route| {
+            route.source_track == source
+                && route.enabled
+                && (direct
+                    || matches!(route.source, RouteSource::Stage { .. })
+                    || matches!(route.source, RouteSource::TrackOutput { pre_fader: true }))
+                && self.track_reaches_master_target(route.destination_track, target, remaining - 1)
+        })
+    }
+
+    fn relevant_render_failure(
+        &self,
+        failure: Option<InstanceId>,
+        track_index: usize,
+        master_sum_target: Option<usize>,
+    ) -> Option<InstanceId> {
+        failure.filter(|_| {
+            master_sum_target.is_none_or(|target| {
+                self.track_reaches_master_target(track_index, target, self.tracks.len())
+            })
+        })
+    }
+
     fn render_chunk(
         &self,
         timeline_start: u64,
@@ -3387,24 +3511,34 @@ impl CompiledGraph {
             match track.kind {
                 TrackKind::Audio | TrackKind::Midi => {
                     if track.staged.is_some() {
-                        first_failure = first_failure.or(self.run_stages(
+                        let failure = self.run_stages(
                             track_index,
                             timeline_start,
                             frames,
                             offline,
                             &transport_info,
+                        );
+                        first_failure = first_failure.or(self.relevant_render_failure(
+                            failure,
+                            track_index,
+                            master_sum_target,
                         ));
                         self.finish_staged_track(track_index, timeline_start, frames, None);
                     }
                 }
                 TrackKind::Bus => {
-                    first_failure = first_failure.or(self.render_bus(
+                    let failure = self.render_bus(
                         track_index,
                         timeline_start,
                         frames,
                         offline,
                         &transport_info,
-                    ))
+                    );
+                    first_failure = first_failure.or(self.relevant_render_failure(
+                        failure,
+                        track_index,
+                        master_sum_target,
+                    ));
                 }
                 TrackKind::Master => {}
             }
@@ -3460,12 +3594,17 @@ impl CompiledGraph {
             if master.hosted_chain.is_some() {
                 self.finish_hosted_track_to_output(master_index, timeline_start, frames, output);
             } else if master.staged.is_some() {
-                first_failure = first_failure.or(self.run_stages(
+                let failure = self.run_stages(
                     master_index,
                     timeline_start,
                     frames,
                     offline,
                     &transport_info,
+                );
+                first_failure = first_failure.or(self.relevant_render_failure(
+                    failure,
+                    master_index,
+                    master_sum_target,
                 ));
                 self.finish_staged_track(master_index, timeline_start, frames, Some(output));
             }

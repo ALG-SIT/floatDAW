@@ -133,8 +133,11 @@ fn invalid(field: &str, message: impl Into<String>) -> ToolError {
     ToolError::new(ToolErrorCode::Validation, message).with_detail("field", json!(field))
 }
 
-fn desktop_error(error: impl std::fmt::Display) -> ToolError {
-    ToolError::new(ToolErrorCode::Internal, error.to_string())
+fn desktop_error(_error: impl std::fmt::Display) -> ToolError {
+    ToolError::new(
+        ToolErrorCode::Internal,
+        "The sound could not be stored or read.",
+    )
 }
 
 fn map_error(error: DesktopError) -> ToolError {
@@ -151,7 +154,10 @@ fn map_error(error: DesktopError) -> ToolError {
         )
         .with_detail("expected_revision", json!(base))
         .with_detail("current_revision", json!(current)),
-        other => ToolError::new(ToolErrorCode::Internal, other.to_string()),
+        _ => ToolError::new(
+            ToolErrorCode::Internal,
+            "The sound operation could not be completed.",
+        ),
     }
 }
 
@@ -176,7 +182,7 @@ pub(crate) fn call(
     match method {
         "list_plugin_presets" => list(plugins, config_dir, decode(params)?),
         "load_plugin_preset" => load(facade, plugins, config_dir, decode(params)?, context),
-        "save_plugin_preset" => save(facade, plugins, config_dir, decode(params)?),
+        "save_plugin_preset" => save(facade, plugins, config_dir, decode(params)?, context),
         _ => Err(ToolError::new(
             ToolErrorCode::NotFound,
             "Unknown plug-in sound operation.",
@@ -200,6 +206,32 @@ fn plugin_filter<'a>(
         .iter()
         .filter(|plugin| plugin.name.to_lowercase().contains(&wanted))
         .collect()
+}
+
+/// Resolves bundle-path IDs used by older projects to a VST3 class ID.
+fn canonical_plugin_id(id: &str, plugins: &[PluginCatalogEntry]) -> ToolResult<String> {
+    let Some(class) = id.strip_prefix("vst3:") else {
+        return Ok(id.to_owned());
+    };
+    let valid_class =
+        |class: &str| class.len() == 32 && class.bytes().all(|b| b.is_ascii_hexdigit());
+    if valid_class(class) {
+        return Ok(id.to_owned());
+    }
+    let mut matching = plugins.iter().filter(|plugin| {
+        plugin.backend == float_plugin::BackendKind::Vst3
+            && plugin.bundle_path.as_deref() == Some(Path::new(class))
+            && plugin.id.strip_prefix("vst3:").is_some_and(valid_class)
+    });
+    if let Some(plugin) = matching.next()
+        && matching.next().is_none()
+    {
+        return Ok(plugin.id.clone());
+    }
+    Err(ToolError::new(
+        ToolErrorCode::NotAvailable,
+        "The plug-in's class ID could not be resolved. Rescan installed plug-ins and try again.",
+    ))
 }
 
 fn matches_words(preset: &PluginPreset, query: &str) -> bool {
@@ -343,13 +375,16 @@ fn load(
         .flat_map(|track| track.chain())
         .find(|effect| effect.id() == args.instance_id)
         .ok_or_else(|| invalid("instance_id", "No plug-in instance has this ID."))?;
-    let instance_plugin = crate::agent_music_operations::qualified_id(effect.plugin_id());
+    let instance_plugin = canonical_plugin_id(
+        &crate::agent_music_operations::qualified_id(effect.plugin_id()),
+        plugins,
+    )?;
     if !instance_plugin.eq_ignore_ascii_case(&preset.plugin_id) {
         return Err(invalid(
             "preset_id",
             format!(
                 "This preset is for {}, but the instance runs {}.",
-                preset.plugin_name, instance_plugin
+                preset.plugin_name, "another plug-in"
             ),
         )
         .with_hint("Load it into an instance of the same plug-in, or set that plug-in as the instrument first."));
@@ -369,10 +404,12 @@ fn load(
                 })],
             ),
             ProjectRevision::new(args.expected_revision),
-            context,
+            context.clone(),
         )
         .map_err(map_error)?;
-    let saved = facade.save_project_result().is_ok();
+    let saved = facade
+        .save_project_result_with_context(Some(context.clone()))
+        .is_ok();
     Ok(json!({
         "outcome": if saved { "committed" } else { "committed_save_failed" },
         "summary": format!("Loaded \"{}\" into {}.", preset.name, preset.plugin_name),
@@ -388,25 +425,10 @@ fn save(
     plugins: &[PluginCatalogEntry],
     config_dir: &Path,
     args: SaveArgs,
+    context: ApplyContext,
 ) -> ToolResult<Value> {
     let file_name = plugin_presets::library_file_name(&args.name)
         .ok_or_else(|| invalid("name", "Give the sound a name."))?;
-    // Saving captures every plug-in's current state into the project. A
-    // deferred or incomplete capture leaves an older state in place, which
-    // must not be saved under the new name.
-    let saved = facade.save_project_result().map_err(|_| {
-        ToolError::new(
-            ToolErrorCode::PersistenceFailed,
-            "The plug-in state could not be captured because the project could not be saved.",
-        )
-    })?;
-    if saved.plugin_state_capture_deferred || saved.plugin_state_capture_incomplete {
-        return Err(ToolError::new(
-            ToolErrorCode::NotAvailable,
-            "The plug-in's current sound could not be captured, so nothing was saved.",
-        )
-        .with_hint("Stop playback and recording, then try again."));
-    }
     let (project, _) = facade.project_snapshot().map_err(map_error)?;
     let effect = project
         .tracks()
@@ -414,21 +436,16 @@ fn save(
         .flat_map(|track| track.chain())
         .find(|effect| effect.id() == args.instance_id)
         .ok_or_else(|| invalid("instance_id", "No plug-in instance has this ID."))?;
-    let plugin_id = crate::agent_music_operations::qualified_id(effect.plugin_id());
+    let plugin_id = canonical_plugin_id(
+        &crate::agent_music_operations::qualified_id(effect.plugin_id()),
+        plugins,
+    )?;
     let Some(class) = plugin_id.strip_prefix("vst3:") else {
         return Err(invalid(
             "instance_id",
             "Only VST3 plug-ins can be saved as sounds. Use the VST3 version of this plug-in.",
         ));
     };
-    let state_ref = effect.state_ref().ok_or_else(|| {
-        ToolError::new(
-            ToolErrorCode::NotAvailable,
-            "The plug-in did not report its state. Open its window once, then try again.",
-        )
-    })?;
-    let state =
-        float_persist::load_plugin_state(facade.project_dir(), state_ref).map_err(desktop_error)?;
     let plugin_name = plugins
         .iter()
         .find(|plugin| plugin.id.eq_ignore_ascii_case(&plugin_id))
@@ -454,6 +471,56 @@ fn save(
     if path.exists() {
         return Err(name_taken());
     }
+    // Saving captures every plug-in's current state into the project. A
+    // deferred or incomplete capture leaves an older state in place, which
+    // must not be saved under the new name.
+    let saved = facade
+        .save_project_result_with_context(Some(context))
+        .map_err(|_| {
+            ToolError::new(
+                ToolErrorCode::PersistenceFailed,
+                "The plug-in state could not be captured because the project could not be saved.",
+            )
+        })?;
+    if saved.plugin_state_capture_deferred || saved.plugin_state_capture_incomplete {
+        return Err(ToolError::new(
+            ToolErrorCode::NotAvailable,
+            "The plug-in's current sound could not be captured, so nothing was saved.",
+        )
+        .with_hint("Stop playback and recording, then try again."));
+    }
+    // Capture may advance the revision, so read the state reference again.
+    let (captured_project, captured_revision) = facade.project_snapshot().map_err(map_error)?;
+    if captured_revision != saved.manifest().project_revision() {
+        return Err(ToolError::new(
+            ToolErrorCode::StaleDraft,
+            "The project changed before its captured sound was saved. Try again.",
+        ));
+    }
+    let captured_effect = captured_project
+        .tracks()
+        .iter()
+        .flat_map(|track| track.chain())
+        .find(|effect| effect.id() == args.instance_id)
+        .ok_or_else(|| invalid("instance_id", "No plug-in instance has this ID."))?;
+    if canonical_plugin_id(
+        &crate::agent_music_operations::qualified_id(captured_effect.plugin_id()),
+        plugins,
+    )? != plugin_id
+    {
+        return Err(ToolError::new(
+            ToolErrorCode::StaleDraft,
+            "The plug-in changed before its sound was saved.",
+        ));
+    }
+    let state_ref = captured_effect.state_ref().ok_or_else(|| {
+        ToolError::new(
+            ToolErrorCode::NotAvailable,
+            "The plug-in did not report its state. Open its window once, then try again.",
+        )
+    })?;
+    let state =
+        float_persist::load_plugin_state(facade.project_dir(), state_ref).map_err(desktop_error)?;
     // Publish with a hard link so a sound saved concurrently under the same
     // name is never replaced.
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
@@ -476,4 +543,115 @@ fn save(
         "plugin": plugin_name,
         "bytes": state.len(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn catalog(id: &str, bundle: &str) -> PluginCatalogEntry {
+        PluginCatalogEntry {
+            id: id.into(),
+            backend: float_plugin::BackendKind::Vst3,
+            name: "Test synth".into(),
+            role: float_plugin::PluginCapability::Instrument,
+            available: true,
+            availability_reason: None,
+            enabled: true,
+            bundle_path: Some(PathBuf::from(bundle)),
+        }
+    }
+
+    #[test]
+    fn legacy_bundle_ids_resolve_only_to_an_unambiguous_valid_class() {
+        let id = "vst3:5653544E694B386B6F6E74616B742038";
+        let bundle = "/Library/Audio/Plug-Ins/VST3/Test.vst3";
+        let plugins = [catalog(id, bundle)];
+        assert_eq!(
+            canonical_plugin_id(&format!("vst3:{bundle}"), &plugins).unwrap(),
+            id
+        );
+        assert_eq!(canonical_plugin_id(id, &[]).unwrap(), id);
+        assert!(canonical_plugin_id("vst3:/missing.vst3", &plugins).is_err());
+        assert!(
+            canonical_plugin_id(
+                &format!("vst3:{bundle}"),
+                &[catalog("vst3:invalid", bundle)]
+            )
+            .is_err()
+        );
+        assert!(
+            canonical_plugin_id(
+                &format!("vst3:{bundle}"),
+                &[
+                    plugins[0].clone(),
+                    catalog("vst3:00000000000000000000000000000000", bundle)
+                ]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rejected_sound_save_does_not_capture_or_persist_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("project");
+        let (service, runtime, _) =
+            float_tools::open_project_service(&project_dir, "test").unwrap();
+        drop(runtime);
+        let api = std::sync::Arc::new(float_tools::ToolApi::new_with_draft_store(
+            std::sync::Arc::clone(&service),
+            "preset-test",
+            float_core::PermissionLevel::ExecuteSafe,
+            None,
+            float_tools::DraftStore::default(),
+        ));
+        let facade = DesktopFacade::new(
+            std::sync::Arc::clone(&service),
+            api,
+            project_dir,
+            "test",
+            None,
+            Some(0),
+            std::sync::Arc::new(Mutex::new(crate::facade::BackendStatusView::default())),
+        );
+        let before = facade.project_snapshot().unwrap().1;
+        let context = ApplyContext::execute(
+            float_core::Actor::AI {
+                session_id: "test".into(),
+            },
+            float_core::Timestamp::new(1),
+            float_core::CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 1),
+        );
+        assert!(
+            save(
+                &facade,
+                &[],
+                dir.path(),
+                SaveArgs {
+                    instance_id: InstanceId::from_uuid(uuid::Uuid::new_v4()),
+                    name: "Sound".into(),
+                },
+                context
+            )
+            .is_err()
+        );
+        assert_eq!(facade.project_snapshot().unwrap().1, before);
+        assert!(!dir.path().join(plugin_presets::LIBRARY_DIR).exists());
+        service.shutdown_shared().unwrap();
+    }
+
+    #[test]
+    fn persistence_and_io_errors_do_not_disclose_paths() {
+        let path = "/private/project/blobs/secret-state";
+        let error = float_persist::SaveError::Io {
+            operation: "read",
+            path: path.into(),
+            source: std::io::Error::other(format!("failed at {path}")),
+        };
+        let result = serde_json::to_string(&desktop_error(error)).unwrap();
+        assert!(!result.contains(path));
+        let result = serde_json::to_string(&desktop_error(std::io::Error::other(path))).unwrap();
+        assert!(!result.contains(path));
+    }
 }

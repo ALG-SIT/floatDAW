@@ -246,8 +246,12 @@ fn render_export_graph(
         project,
         media,
         generation,
-        cancelled,
+        OfflineGraphRenderContext {
+            cancelled,
+            master_sum_target,
+        },
         |graph| {
+            let blocked = unavailable_export_plugins(graph, project, master_sum_target);
             let master_sum_target = master_sum_target
                 .map(|track_id| {
                     graph
@@ -255,7 +259,6 @@ fn render_export_graph(
                         .ok_or(EngineServiceError::OfflineRenderTargetMissing(track_id))
                 })
                 .transpose()?;
-            let blocked = unavailable_export_plugins(graph, project);
             if !blocked.is_empty() {
                 return Err(EngineServiceError::ExportPluginsUnavailable(blocked));
             }
@@ -444,6 +447,7 @@ pub struct UnavailableExportPlugin {
 fn unavailable_export_plugins(
     graph: &CompiledGraph,
     project: &Project,
+    master_sum_target: Option<TrackId>,
 ) -> Vec<UnavailableExportPlugin> {
     let health = graph.plugin_health();
     let mut failed: Vec<(InstanceId, &'static str)> = graph
@@ -474,13 +478,13 @@ fn unavailable_export_plugins(
                     .find(|effect| effect.id() == instance)
                     .map(|effect| (track, effect))
             })?;
-            (effect.enabled() && crate::graph::track_reaches_output(project, track)).then(|| {
-                UnavailableExportPlugin {
-                    track: track.name().to_owned(),
-                    instance,
-                    plugin_id: effect.plugin_id().id.clone(),
-                    reason,
-                }
+            (effect.enabled()
+                && crate::graph::track_reaches_output_target(project, track, master_sum_target))
+            .then(|| UnavailableExportPlugin {
+                track: track.name().to_owned(),
+                instance,
+                plugin_id: effect.plugin_id().id.clone(),
+                reason,
             })
         })
         .collect()
@@ -765,13 +769,13 @@ const OFFLINE_RENDER_BLOCK_FRAMES: usize = 128;
 fn prepare_offline_processors(
     graph: &CompiledGraph,
     prepared: &mut Vec<Arc<float_plugin_sandbox::SandboxGainChain>>,
-    render_block_frames: usize,
     sample_rate: u32,
     budget: Duration,
     cancelled: &AtomicBool,
+    master_sum_target: Option<usize>,
 ) -> Result<Vec<InstanceId>, EngineServiceError> {
     use float_plugin_sandbox::SandboxBusBuffer;
-    let processors = graph.offline_processors();
+    let processors = graph.offline_processors(master_sum_target);
     prepared.retain(|previous| {
         processors
             .iter()
@@ -789,8 +793,8 @@ fn prepare_offline_processors(
         .iter()
         .map(|(_, chain)| chain.block_frames())
         .min()
-        .unwrap_or(render_block_frames)
-        .min(render_block_frames);
+        .unwrap_or(OFFLINE_RENDER_BLOCK_FRAMES)
+        .min(OFFLINE_RENDER_BLOCK_FRAMES);
     let mut buffers = pending
         .iter()
         .map(|(_, chain)| {
@@ -901,8 +905,9 @@ fn reset_and_prepare_offline_processors(
     sample_rate: u32,
     budget: Duration,
     cancelled: &AtomicBool,
+    master_sum_target: Option<usize>,
 ) -> Result<Vec<InstanceId>, EngineServiceError> {
-    graph.reset_for_offline_render()?;
+    graph.reset_for_offline_render(master_sum_target)?;
     // A processor reset may deactivate/reactivate the plug-in and restart an
     // asynchronous sample load. Cached Arcs still identify the same child, but
     // they no longer prove that its post-reset resources have settled.
@@ -910,10 +915,10 @@ fn reset_and_prepare_offline_processors(
     prepare_offline_processors(
         graph,
         prepared,
-        OFFLINE_RENDER_BLOCK_FRAMES,
         sample_rate,
         budget,
         cancelled,
+        master_sum_target,
     )
 }
 
@@ -948,9 +953,17 @@ fn with_offline_graph<T>(
         project,
         media,
         generation,
-        &AtomicBool::new(false),
+        OfflineGraphRenderContext {
+            cancelled: &AtomicBool::new(false),
+            master_sum_target: None,
+        },
         render,
     )
+}
+
+struct OfflineGraphRenderContext<'a> {
+    cancelled: &'a AtomicBool,
+    master_sum_target: Option<TrackId>,
 }
 
 fn with_offline_graph_cancellable<T>(
@@ -959,9 +972,13 @@ fn with_offline_graph_cancellable<T>(
     project: &Project,
     media: &PlaybackMedia,
     generation: u64,
-    cancelled: &AtomicBool,
+    context: OfflineGraphRenderContext<'_>,
     render: impl FnOnce(&CompiledGraph) -> Result<T, EngineServiceError>,
 ) -> Result<T, EngineServiceError> {
+    let OfflineGraphRenderContext {
+        cancelled,
+        master_sum_target,
+    } = context;
     // The offline graph owns a separate foreign-plugin pool. VST3 instances in
     // that pool are configured for kOffline during child startup; the live
     // compiler and its realtime children keep their existing process mode.
@@ -1012,6 +1029,21 @@ fn with_offline_graph_cancellable<T>(
         let health = entry.graph.plugin_health();
         let Some(pending) = health
             .iter()
+            .filter(|health| {
+                master_sum_target.is_none_or(|target| {
+                    project.tracks().iter().any(|track| {
+                        track
+                            .chain()
+                            .iter()
+                            .any(|effect| effect.id() == health.instance_id)
+                            && crate::graph::track_reaches_output_target(
+                                project,
+                                track,
+                                Some(target),
+                            )
+                    })
+                })
+            })
             .find(|health| health.health == float_plugin_sandbox::PluginHealth::BypassedUnhealthy)
         else {
             break;
@@ -1030,12 +1062,21 @@ fn with_offline_graph_cancellable<T>(
     let next_graph = compiler.compile_reusing(project, media, generation, &pool)?;
     drop(pool);
     entry.graph = next_graph;
+    let target_index = master_sum_target
+        .map(|track_id| {
+            entry
+                .graph
+                .output_index_for_track(track_id)
+                .ok_or(EngineServiceError::OfflineRenderTargetMissing(track_id))
+        })
+        .transpose()?;
     let instances = reset_and_prepare_offline_processors(
         &entry.graph,
         &mut entry.prepared,
         project.meta().sample_rate(),
         OFFLINE_WARMUP,
         cancelled,
+        target_index,
     )?;
     entry.graph.add_offline_loading_warnings(&instances);
     render(&entry.graph)
@@ -2900,6 +2941,15 @@ impl EngineService {
         project_dir: impl AsRef<Path>,
         app_version: &str,
     ) -> Result<EngineSaveResult, EngineServiceError> {
+        self.save_project_with_context(project_dir, app_version, None)
+    }
+
+    fn save_project_with_context(
+        &mut self,
+        project_dir: impl AsRef<Path>,
+        app_version: &str,
+        context: Option<ApplyContext>,
+    ) -> Result<EngineSaveResult, EngineServiceError> {
         // Capturing opaque native state may take seconds and must never pause
         // a live transport. The already persisted state_ref remains valid;
         // an explicit save after stopping captures the newest plug-in UI state.
@@ -2914,7 +2964,7 @@ impl EngineService {
             });
         let plugin_state_capture_incomplete = if !active {
             !self
-                .persist_live_plugin_states(project_dir.as_ref())?
+                .persist_live_plugin_states_with_context(project_dir.as_ref(), context)?
                 .is_empty()
         } else {
             false
@@ -3039,27 +3089,40 @@ impl EngineService {
         })
     }
 
-    fn persist_live_plugin_states(
+    fn persist_live_plugin_states_with_context(
         &mut self,
         project_dir: &Path,
+        context: Option<ApplyContext>,
     ) -> Result<Vec<InstanceId>, EngineServiceError> {
         let captured = self
             .runtime
             .capture_external_plugin_states(self.bus.project());
-        self.persist_captured_live_plugin_states(project_dir, &captured)
+        self.persist_captured_live_plugin_states_with_context(project_dir, &captured, context)
     }
 
+    #[cfg(test)]
     fn persist_captured_live_plugin_states(
         &mut self,
         project_dir: &Path,
         captured: &crate::graph::ExternalPluginStateCapture,
     ) -> Result<Vec<InstanceId>, EngineServiceError> {
-        let (failed_instances, result, _) = Self::persist_captured_plugin_states_to_bus(
-            project_dir,
-            captured,
-            &mut self.bus,
-            false,
-        )?;
+        self.persist_captured_live_plugin_states_with_context(project_dir, captured, None)
+    }
+
+    fn persist_captured_live_plugin_states_with_context(
+        &mut self,
+        project_dir: &Path,
+        captured: &crate::graph::ExternalPluginStateCapture,
+        context: Option<ApplyContext>,
+    ) -> Result<Vec<InstanceId>, EngineServiceError> {
+        let (failed_instances, result, _) =
+            Self::persist_captured_plugin_states_to_bus_with_context(
+                project_dir,
+                captured,
+                &mut self.bus,
+                false,
+                context,
+            )?;
         if let Some(result) = result {
             self.log_history_entry(result.audit_entry(), result.revision());
             self.notify_revision();
@@ -3074,6 +3137,22 @@ impl EngineService {
         captured: &crate::graph::ExternalPluginStateCapture,
         bus: &mut CommandBus,
         recovery_projection: bool,
+    ) -> Result<(Vec<InstanceId>, Option<MaintenanceCommitResult>, bool), EngineServiceError> {
+        Self::persist_captured_plugin_states_to_bus_with_context(
+            project_dir,
+            captured,
+            bus,
+            recovery_projection,
+            None,
+        )
+    }
+
+    fn persist_captured_plugin_states_to_bus_with_context(
+        project_dir: &Path,
+        captured: &crate::graph::ExternalPluginStateCapture,
+        bus: &mut CommandBus,
+        recovery_projection: bool,
+        context: Option<ApplyContext>,
     ) -> Result<(Vec<InstanceId>, Option<MaintenanceCommitResult>, bool), EngineServiceError> {
         let mut failed_instances = captured.failed_instances.clone();
         let successful_instances = captured
@@ -3211,10 +3290,12 @@ impl EngineService {
             .unwrap_or_default()
             .as_millis()
             .min(i64::MAX as u128) as i64;
-        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, commands.len());
-        let context = ApplyContext::execute(Actor::User, Timestamp::new(timestamp), policy)
-            .with_source(ActionSource::Ui)
-            .with_action_id(ActionId::new("persistence.capture_plugin_state"));
+        let context = context.unwrap_or_else(|| {
+            let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, commands.len());
+            ApplyContext::execute(Actor::User, Timestamp::new(timestamp), policy)
+                .with_source(ActionSource::Ui)
+                .with_action_id(ActionId::new("persistence.capture_plugin_state"))
+        });
         let result = bus.apply_plugin_state_maintenance(
             Batch::new("Capture live plug-in state", commands),
             context,
@@ -3497,6 +3578,14 @@ mod offline_graph_cache_tests {
         project: &Project,
         output_path: &Path,
     ) -> Result<Vec<String>, EngineServiceError> {
+        export_once_with_target(project, output_path, None)
+    }
+
+    fn export_once_with_target(
+        project: &Project,
+        output_path: &Path,
+        target: Option<TrackId>,
+    ) -> Result<Vec<String>, EngineServiceError> {
         let compiler = GraphCompiler::new();
         let media = PlaybackMedia::new();
         let cache = Mutex::new(None);
@@ -3521,7 +3610,7 @@ mod offline_graph_cache_tests {
             0.0,
             1.0,
             None,
-            None,
+            target,
             &|_| {},
             &AtomicBool::new(false),
         )
@@ -3569,6 +3658,14 @@ mod offline_graph_cache_tests {
             crate::graph::track_reaches_output(&plain, &plain.tracks()[2]),
             "buses stay audible"
         );
+        let muted_bus = project_with(
+            vec![track("Verb", float_core::TrackKind::Bus, false, true)],
+            Vec::new(),
+        );
+        assert!(
+            !crate::graph::track_reaches_output(&muted_bus, &muted_bus.tracks()[0]),
+            "a muted bus is silent"
+        );
 
         let send = |pre_fader| float_core::SendRoute {
             source: other.id(),
@@ -3593,6 +3690,226 @@ mod offline_graph_cache_tests {
             !crate::graph::track_reaches_output(&post, &post.tracks()[1]),
             "post-fader send is silenced"
         );
+    }
+
+    fn empty_export_track(name: &str, kind: float_core::TrackKind) -> float_core::Track {
+        float_core::Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::new_v4()),
+            kind,
+            name,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            float_core::TrackMixState::default(),
+        )
+    }
+
+    #[test]
+    fn bus_stem_blockers_follow_only_selected_return_and_master() {
+        let (missing, instance) = missing_plugin_project(false);
+        let source = missing.tracks()[0].clone();
+        let bus = empty_export_track("Selected", float_core::TrackKind::Bus);
+        let other_bus = empty_export_track("Unrelated", float_core::TrackKind::Bus);
+        let output_dir = tempfile::tempdir().unwrap();
+        let output = output_dir.path().join("stem.wav");
+        for (destination, expected_blocker) in [(other_bus.id(), false), (bus.id(), true)] {
+            let project = Project::new(
+                missing.meta().clone(),
+                vec![source.clone(), bus.clone(), other_bus.clone()],
+                float_core::MixerState::with_sends(
+                    None,
+                    vec![float_core::SendRoute {
+                        source: source.id(),
+                        destination,
+                        gain: float_core::Db::UNITY,
+                        enabled: true,
+                        pre_fader: false,
+                        source_output: None,
+                        destination_input: None,
+                    }],
+                ),
+                Vec::new(),
+            )
+            .unwrap();
+            let result = export_once_with_target(&project, &output, Some(bus.id()));
+            if expected_blocker {
+                assert!(matches!(result,
+                    Err(EngineServiceError::ExportPluginsUnavailable(plugins))
+                        if plugins.len() == 1 && plugins[0].instance == instance));
+            } else {
+                result.unwrap();
+                assert!(output.exists());
+                std::fs::remove_file(&output).unwrap();
+            }
+        }
+        // The master processes a bus stem even without a send from that bus.
+        let master = float_core::Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::new_v4()),
+            float_core::TrackKind::Master,
+            "Master",
+            Vec::new(),
+            source.chain().to_vec(),
+            Vec::new(),
+            float_core::TrackMixState::default(),
+        );
+        let project = Project::new(
+            missing.meta().clone(),
+            vec![bus.clone(), master],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(
+            matches!(export_once_with_target(&project, &output, Some(bus.id())),
+            Err(EngineServiceError::ExportPluginsUnavailable(plugins))
+                if plugins.len() == 1 && plugins[0].instance == instance)
+        );
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn bus_stem_reachability_obeys_mute_pre_fader_and_plugin_bus_routes() {
+        let (missing, instance) = missing_plugin_project(true);
+        let source = missing.tracks()[0].clone();
+        let mut bridge = empty_export_track("Bridge", float_core::TrackKind::Bus);
+        let bus = empty_export_track("Selected", float_core::TrackKind::Bus);
+        let route = |source, destination, pre_fader, source_output| float_core::SendRoute {
+            source,
+            destination,
+            pre_fader,
+            source_output,
+            gain: float_core::Db::UNITY,
+            enabled: true,
+            destination_input: None,
+        };
+        for (pre_fader, plugin_output, expected) in [
+            (false, false, false),
+            (true, false, true),
+            (false, true, true),
+        ] {
+            let project = Project::new(
+                missing.meta().clone(),
+                vec![source.clone(), bridge.clone(), bus.clone()],
+                float_core::MixerState::with_sends(
+                    None,
+                    vec![
+                        route(
+                            source.id(),
+                            bridge.id(),
+                            pre_fader,
+                            plugin_output.then_some(float_core::PluginBusPort { instance, bus: 0 }),
+                        ),
+                        route(bridge.id(), bus.id(), false, None),
+                    ],
+                ),
+                Vec::new(),
+            )
+            .unwrap();
+            assert_eq!(
+                crate::graph::track_reaches_output_target(&project, &source, Some(bus.id())),
+                expected
+            );
+        }
+        bridge.set_mute(true);
+        for (pre_fader, expected) in [(false, false), (true, true)] {
+            let project = Project::new(
+                missing.meta().clone(),
+                vec![source.clone(), bridge.clone(), bus.clone()],
+                float_core::MixerState::with_sends(
+                    None,
+                    vec![
+                        route(source.id(), bridge.id(), true, None),
+                        route(bridge.id(), bus.id(), pre_fader, None),
+                    ],
+                ),
+                Vec::new(),
+            )
+            .unwrap();
+            assert_eq!(
+                crate::graph::track_reaches_output_target(&project, &source, Some(bus.id())),
+                expected
+            );
+        }
+        // Plug-in input routes can enter an Audio/MIDI chain before its fader.
+        let destination = empty_export_track("Sidechain", float_core::TrackKind::Audio);
+        let mut input_route = route(source.id(), destination.id(), true, None);
+        input_route.destination_input = Some(float_core::PluginBusPort { instance, bus: 1 });
+        let project = Project::new(
+            missing.meta().clone(),
+            vec![source.clone(), destination.clone(), bus.clone()],
+            float_core::MixerState::with_sends(
+                None,
+                vec![input_route, route(destination.id(), bus.id(), false, None)],
+            ),
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(crate::graph::track_reaches_output_target(
+            &project,
+            &source,
+            Some(bus.id())
+        ));
+    }
+
+    #[test]
+    fn bus_stem_ignores_processing_failure_on_unrelated_branch() {
+        let (original, _, instance) = delayed_foreign_graph();
+        let source = original.tracks()[0].clone();
+        let bus = empty_export_track("Selected", float_core::TrackKind::Bus);
+        for connected in [false, true] {
+            let sends = if connected {
+                vec![float_core::SendRoute {
+                    source: source.id(),
+                    destination: bus.id(),
+                    gain: float_core::Db::UNITY,
+                    enabled: true,
+                    pre_fader: false,
+                    source_output: None,
+                    destination_input: None,
+                }]
+            } else {
+                Vec::new()
+            };
+            let project = Project::new(
+                original.meta().clone(),
+                vec![source.clone(), bus.clone()],
+                float_core::MixerState::with_sends(None, sends),
+                Vec::new(),
+            )
+            .unwrap();
+            let graph = GraphCompiler::new()
+                .compile(&project, &PlaybackMedia::new(), 1)
+                .unwrap();
+            graph.start_processing();
+            graph
+                .native_plugin_editor(instance)
+                .unwrap()
+                .chain
+                .mark_unhealthy();
+            let target = graph.output_index_for_track(bus.id()).unwrap();
+            let preparation = prepare_offline_processors(
+                &graph,
+                &mut Vec::new(),
+                project.meta().sample_rate(),
+                Duration::from_millis(20),
+                &AtomicBool::new(false),
+                Some(target),
+            );
+            if connected {
+                assert!(matches!(preparation,
+                    Err(EngineServiceError::OfflinePluginNotReady(failed)) if failed == instance));
+            } else {
+                assert!(preparation.unwrap().is_empty());
+            }
+            let result =
+                graph.render_offline_block_checked_with_target(0, &mut [0.0; 512], Some(target));
+            graph.stop_processing();
+            if connected {
+                assert_eq!(result, Err(instance));
+            } else {
+                assert_eq!(result, Ok(()));
+            }
+        }
     }
 
     #[test]
@@ -3923,10 +4240,10 @@ mod offline_graph_cache_tests {
         let warnings = prepare_offline_processors(
             &graph,
             &mut prepared,
-            OFFLINE_RENDER_BLOCK_FRAMES,
             48_000,
             Duration::from_millis(20),
             &AtomicBool::new(false),
+            None,
         )
         .unwrap();
         assert_eq!(warnings, vec![instance]);
@@ -3947,10 +4264,10 @@ mod offline_graph_cache_tests {
                 prepare_offline_processors(
                     &graph,
                     &mut prepared,
-                    OFFLINE_RENDER_BLOCK_FRAMES,
                     48_000,
                     OFFLINE_WARMUP,
-                    &cancelled
+                    &cancelled,
+                    None,
                 ),
                 Err(EngineServiceError::ExportCancelled)
             ));
@@ -5524,6 +5841,7 @@ enum ServiceRequest {
     Save {
         project_dir: PathBuf,
         app_version: String,
+        context: Option<ApplyContext>,
         response: mpsc::SyncSender<Result<EngineSaveResult, EngineServiceError>>,
     },
     Autosave {
@@ -6208,11 +6526,22 @@ impl EngineServiceThread {
         project_dir: impl Into<PathBuf>,
         app_version: impl Into<String>,
     ) -> Result<EngineSaveResult, EngineServiceThreadError> {
+        self.save_project_with_context(project_dir, app_version, None)
+    }
+
+    /// Saves with the authenticated caller's policy and audit metadata for state capture.
+    pub fn save_project_with_context(
+        &self,
+        project_dir: impl Into<PathBuf>,
+        app_version: impl Into<String>,
+        context: Option<ApplyContext>,
+    ) -> Result<EngineSaveResult, EngineServiceThreadError> {
         let (response, result) = mpsc::sync_channel(1);
         self.requests
             .send(ServiceRequest::Save {
                 project_dir: project_dir.into(),
                 app_version: app_version.into(),
+                context,
                 response,
             })
             .map_err(|_| EngineServiceThreadError::Disconnected)?;
@@ -6693,6 +7022,7 @@ enum PendingSaveIntent {
     Save {
         project_dir: PathBuf,
         app_version: String,
+        context: Option<ApplyContext>,
         response: mpsc::SyncSender<Result<EngineSaveResult, EngineServiceError>>,
     },
     Autosave {
@@ -6746,9 +7076,14 @@ impl PendingSaveIntent {
             Self::Save {
                 project_dir,
                 app_version,
+                context,
                 response,
             } => {
-                let _ = response.send(service.save_project(project_dir, &app_version));
+                let _ = response.send(service.save_project_with_context(
+                    project_dir,
+                    &app_version,
+                    context,
+                ));
             }
             Self::Autosave {
                 project_dir,
@@ -6778,10 +7113,15 @@ impl PendingSaveIntent {
             Self::Save {
                 project_dir,
                 app_version,
+                context,
                 response,
             } => {
                 let result = service
-                    .persist_captured_live_plugin_states(&project_dir, captured)
+                    .persist_captured_live_plugin_states_with_context(
+                        &project_dir,
+                        captured,
+                        context,
+                    )
                     .and_then(|failed| {
                         service.persist_project_snapshot(
                             &project_dir,
@@ -7272,6 +7612,7 @@ fn service_thread_loop(
             ServiceRequest::Save {
                 project_dir,
                 app_version,
+                context,
                 response,
             } => {
                 if project_writes_sealed {
@@ -7284,6 +7625,7 @@ fn service_thread_loop(
                         PendingSaveIntent::Save {
                             project_dir,
                             app_version,
+                            context,
                             response,
                         },
                     );
@@ -7775,6 +8117,75 @@ mod async_plugin_capture_tests {
         assert_eq!(service.snapshot().revision(), before);
         assert!(float_persist::latest_valid_autosave(dir.path()).is_some());
         assert!(!dir.path().join("manifests/current.json").exists());
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn agent_state_capture_preserves_audit_metadata_and_policy_limits() {
+        let (mut service, _, instances) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let actor = Actor::AI {
+            session_id: "preset-agent".into(),
+        };
+        let group = float_core::UndoGroup {
+            id: uuid::Uuid::new_v4(),
+            label: "Save sound".into(),
+        };
+        let context = ApplyContext::execute(
+            actor.clone(),
+            Timestamp::new(123),
+            CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 1),
+        )
+        .with_source(ActionSource::Mcp)
+        .with_action_id(ActionId::new("agent.save_plugin_preset"))
+        .with_undo_group(Some(group.clone()));
+        let captured = crate::graph::ExternalPluginStateCapture {
+            states: instances
+                .iter()
+                .map(|instance| (*instance, b"captured sound".to_vec()))
+                .collect(),
+            failed_instances: Vec::new(),
+            sandbox_boundaries: Vec::new(),
+        };
+        let before = service.bus.revision();
+        assert!(
+            EngineService::persist_captured_plugin_states_to_bus_with_context(
+                dir.path(),
+                &captured,
+                &mut service.bus,
+                false,
+                Some(context.clone())
+            )
+            .is_err()
+        );
+        assert_eq!(service.bus.revision(), before);
+        assert!(
+            service.bus.project().tracks()[0]
+                .chain()
+                .iter()
+                .all(|effect| effect.state_ref().is_none())
+        );
+        let captured = crate::graph::ExternalPluginStateCapture {
+            states: vec![(instances[0], b"captured sound".to_vec())],
+            failed_instances: Vec::new(),
+            sandbox_boundaries: Vec::new(),
+        };
+        let (_, result, _) = EngineService::persist_captured_plugin_states_to_bus_with_context(
+            dir.path(),
+            &captured,
+            &mut service.bus,
+            false,
+            Some(context),
+        )
+        .unwrap();
+        let result = result.unwrap();
+        assert_eq!(result.audit_entry().actor(), &actor);
+        assert_eq!(result.audit_entry().source(), ActionSource::Mcp);
+        assert_eq!(
+            result.audit_entry().action_id().as_str(),
+            "agent.save_plugin_preset"
+        );
+        assert_eq!(result.audit_entry().undo_group(), Some(&group));
         service.shutdown().unwrap();
     }
 
@@ -8337,6 +8748,7 @@ mod async_plugin_capture_tests {
             .send(ServiceRequest::Save {
                 project_dir: path.to_owned(),
                 app_version: "capture-test".into(),
+                context: None,
                 response,
             })
             .unwrap();
