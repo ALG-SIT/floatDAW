@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { advanceMagicBaseline, cancelMagicSound, changedClipIds, createMagicStagger, isMagicCommitReady, isPartnerMagicAudioBusy, partnerMagicSignal, selectMagicChimeNotes } from "./partnerMagic";
+import { advanceMagicBaseline, cancelMagicPlaybackSound, cancelMagicSound, changedClipIds, createMagicStagger, isMagicCommitReady, isPartnerMagicAudioBusy, partnerMagicSignal, selectMagicChimeNotes } from "./partnerMagic";
 import type { DesktopState, HistoryEntry } from "./types";
 
 function entry(overrides: Partial<HistoryEntry> = {}): HistoryEntry {
@@ -263,6 +263,30 @@ describe("Partner edit magic", () => {
     expect(partnerMagicSignal(project([entry({ ...add, actor: { type: "user" }, source: "ui" })]), baseline)).toBeNull();
   });
 
+  it("maps send-route edits to the source track of the route", () => {
+    const route = { source: "track-1", destination: "bus-1", gain: -6, enabled: true, pre_fader: false, source_output: null, destination_input: null };
+    const upsert = entry({ diff: { ...entry().diff, changes: [{
+      target: { type: "project" }, operation: "set",
+      before: null, after: { type: "send_route", value: route }, quantize_error_samples: null,
+    }] } });
+    const remove = entry({ diff: { ...entry().diff, changes: [{
+      target: { type: "project" }, operation: "delete",
+      before: { type: "send_route", value: route }, after: null, quantize_error_samples: null,
+    }] } });
+    expect(changedClipIds(upsert, project([])).trackIds).toEqual(["track-1"]);
+    expect(partnerMagicSignal(project([upsert]), baseline)?.trackIds).toEqual(["track-1"]);
+    expect(partnerMagicSignal(project([remove]), baseline)?.trackIds).toEqual(["track-1"]);
+  });
+
+  it("ignores project-target diffs that carry no send route or source track", () => {
+    const loop = entry({ diff: { ...entry().diff, changes: [{
+      target: { type: "project" }, operation: "set",
+      before: { type: "loop_region", value: null }, after: { type: "loop_region", value: null }, quantize_error_samples: null,
+    }] } });
+    expect(changedClipIds(loop, project([])).trackIds).toEqual([]);
+    expect(partnerMagicSignal(project([loop]), baseline)).toBeNull();
+  });
+
   it("finds notes inside a full clip payload created by an AI commit", () => {
     const added = entry({
       diff: { changes: [{
@@ -294,6 +318,18 @@ describe("Partner edit magic", () => {
     expect(selectMagicChimeNotes(signal, isPartnerMagicAudioBusy(false, true))).toEqual([]);
     expect(isPartnerMagicAudioBusy(false, false)).toBe(false);
     expect(selectMagicChimeNotes({ ...signal, midiNoteIds: {} }, false)).toEqual([]);
+  });
+
+  it("stops scheduled and active chimes for playback without suspending the audio context", () => {
+    const cleared: number[] = [];
+    let stopped = 0;
+    const timers = [1, 2];
+    const oscillators = new Set([{ stop: () => { stopped += 1; }, disconnect: () => undefined }]);
+    cancelMagicPlaybackSound(timers, oscillators, (timer) => cleared.push(timer));
+    expect(cleared).toEqual([1, 2]);
+    expect(timers).toEqual([]);
+    expect(stopped).toBe(1);
+    expect(oscillators.size).toBe(0);
   });
 
   it("cancels scheduled and active chimes and suspends audio when playback becomes busy", () => {

@@ -119,3 +119,5 @@ IMEはcompositionとEnterの押下・離上を状態として追う。時間窓�
 Enter以外のキーや候補ウィンドウで変換を確定しても、次のEnterで送信できる。compositionend後の保護は同じイベント処理内だけ保持し、未使用ならmicrotaskで解除する。キーコード229は保護状態が解除された後も直接抑止する。WKWebViewがcompositionendとキーコード13のkeydownの間にmicrotaskを実行する場合の確認は、実際の日本語IMEによる操作が必要である。
 
 `npm run build`、Vitest 73ファイル699件、sidecar 11件、Chromium全74件が成功した。Chromiumは4 workers、52.1秒で実行した。候補の数字選択とpointer操作、Undo後に残るAI履歴の回帰を含む。
+
+再生やファイルのプレビューが始まると、予定していたチャイムと鳴っている音を止める。AudioContextは止めないので、再生が終わった後のAIの編集でもチャイムが鳴る。センドだけを変えるMixの編集は、送り元トラックのレーンに演出を出す。送り先のトラックには出さない。`npm run build`、Vitest 73ファイル702件、sidecar 11件、Chromium全74件が成功した。

@@ -43,6 +43,19 @@ export function cancelMagicSound<T extends { stop: () => void; disconnect: () =>
   if (context?.state === "running") void context.suspend().catch(() => undefined);
 }
 
+/**
+ * Stops pending and sounding chimes when playback starts. The AudioContext is
+ * deliberately left running: suspending it here would be undone only by a later
+ * pointer or key event, silently disabling chimes after playback ends.
+ */
+export function cancelMagicPlaybackSound<T extends { stop: () => void; disconnect: () => void }>(
+  timers: number[],
+  oscillators: Set<T>,
+  clearTimer: (timer: number) => void,
+): void {
+  cancelMagicSound(timers, oscillators, null, clearTimer);
+}
+
 /** Keeps entrances sparse, bounded, and deterministic for a given item order. */
 export function createMagicStagger(itemIds: readonly string[], reducedMotion = false): Map<string, number> {
   if (reducedMotion) return new Map();
@@ -84,13 +97,28 @@ function notesFromDiffValue(diffValue: unknown): unknown[] | null {
   return Array.isArray(midi?.notes) ? midi.notes : null;
 }
 
+/**
+ * Returns the source track of a mixer send diff. The Rust side emits
+ * `DiffTarget::Project` with `DiffValue::SendRoute` (serde tag `send_route`),
+ * and `SendRoute.source` is a transparent TrackId string.
+ */
+function sendRouteSourceTrack(diffValue: unknown): string | null {
+  const value = record(diffValue);
+  if (!value || value.type !== "send_route") return null;
+  const route = record(value.value);
+  return typeof route?.source === "string" && route.source ? route.source : null;
+}
+
 export function changedClipIds(entry: HistoryEntry, project: DesktopState): { clipIds: string[]; trackIds: string[]; midiClipIds: string[]; midiNoteIds: Record<string, string[]> } {
   const changed = new Set(entry.diff.changes.flatMap((change) =>
     change.target.type === "clip" && change.target.id ? [change.target.id] : [],
   ));
-  const trackIds = [...new Set(entry.diff.changes.flatMap((change) =>
-    change.target.type === "track" && change.target.id ? [change.target.id] : [],
-  ))];
+  const trackIds = [...new Set(entry.diff.changes.flatMap((change) => {
+    if (change.target.type === "track" && change.target.id) return [change.target.id];
+    if (change.target.type !== "project") return [];
+    const source = sendRouteSourceTrack(change.after) ?? sendRouteSourceTrack(change.before);
+    return source ? [source] : [];
+  }))];
   const effectIds = new Set(entry.diff.changes.flatMap((change) =>
     change.target.type === "effect" && change.target.id ? [change.target.id] : [],
   ));
@@ -362,8 +390,7 @@ export function usePartnerMagic(project: DesktopState | null | undefined, transp
 
   useEffect(() => {
     if (!transportBusy) return;
-    const context = audioContext.current;
-    cancelMagicSound(timers.current, activeOscillators.current, context, (timer) => window.clearTimeout(timer));
+    cancelMagicPlaybackSound(timers.current, activeOscillators.current, (timer) => window.clearTimeout(timer));
   }, [transportBusy]);
 
   return { signal, soundEnabled, setSoundEnabled };
