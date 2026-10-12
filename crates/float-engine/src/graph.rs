@@ -1227,6 +1227,7 @@ impl GraphCompiler {
                             });
                             continue;
                         };
+                        let reflected = effect.state_ref().map(|state_ref| state_ref.hash.clone());
                         if let Some(state) = state.as_deref() {
                             match chain.load_state_detailed(state) {
                                 Ok(float_plugin_sandbox::PluginStateRestoreOutcome::Complete) => {}
@@ -1245,6 +1246,7 @@ impl GraphCompiler {
                                 }
                             }
                         }
+                        chain.set_reflected_state(reflected);
                         let processor = CompiledProcessor {
                             instance_id: effect.id(),
                             plugin_id: effect.plugin_id().id.clone(),
@@ -1314,6 +1316,9 @@ impl GraphCompiler {
                         });
                         continue;
                     }
+                    chain.set_reflected_state(
+                        effect.state_ref().map(|state_ref| state_ref.hash.clone()),
+                    );
                     let processor = CompiledProcessor {
                         instance_id: effect.id(),
                         plugin_id: effect.plugin_id().id.clone(),
@@ -1382,6 +1387,9 @@ impl GraphCompiler {
                         });
                         continue;
                     }
+                    chain.set_reflected_state(
+                        effect.state_ref().map(|state_ref| state_ref.hash.clone()),
+                    );
                     let processor = CompiledProcessor {
                         instance_id: effect.id(),
                         plugin_id: effect.plugin_id().id.clone(),

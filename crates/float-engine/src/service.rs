@@ -255,6 +255,10 @@ fn render_export_graph(
                         .ok_or(EngineServiceError::OfflineRenderTargetMissing(track_id))
                 })
                 .transpose()?;
+            let blocked = unavailable_export_plugins(graph, project);
+            if !blocked.is_empty() {
+                return Err(EngineServiceError::ExportPluginsUnavailable(blocked));
+            }
             let warnings = graph
                 .warnings()
                 .iter()
@@ -409,6 +413,74 @@ pub enum EngineServiceError {
     /// The selected bus stem target was absent from the compiled offline graph.
     #[error("offline stem target {0:?} is missing from the compiled graph")]
     OfflineRenderTargetMissing(TrackId),
+    /// Plug-ins that would sound in the export could not start; nothing was written.
+    #[error(
+        "export_plugins_unavailable: {}",
+        .0.iter()
+            .map(|plugin| format!("\"{}\" [{}]", plugin.track, plugin.instance.as_uuid()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )]
+    ExportPluginsUnavailable(Vec<UnavailableExportPlugin>),
+}
+
+/// A plug-in that blocked an export because it could not start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnavailableExportPlugin {
+    /// Track holding the plug-in.
+    pub track: String,
+    /// Plug-in instance.
+    pub instance: InstanceId,
+    /// Project plug-in identifier.
+    pub plugin_id: String,
+    /// Graph warning or health code.
+    pub reason: &'static str,
+}
+
+/// Enabled plug-ins on audible tracks that the compiled graph could not
+/// start. Exporting without them would write a different mix than playback,
+/// so an export stops instead (2026-10-12 user decision).
+fn unavailable_export_plugins(
+    graph: &CompiledGraph,
+    project: &Project,
+) -> Vec<UnavailableExportPlugin> {
+    let health = graph.plugin_health();
+    let mut failed: Vec<(InstanceId, &'static str)> = graph
+        .warnings()
+        .iter()
+        .filter(|warning| {
+            matches!(
+                warning.code,
+                "plugin_unavailable" | "plugin_instantiate_failed" | "plugin_state_load_failed"
+            )
+        })
+        .map(|warning| (warning.instance_id, warning.code))
+        .chain(health.iter().filter_map(|entry| match entry.health {
+            crate::PluginHealth::Crashed => Some((entry.instance_id, "plugin_crashed")),
+            crate::PluginHealth::Unavailable => Some((entry.instance_id, "plugin_unavailable")),
+            _ => None,
+        }))
+        .collect();
+    failed.sort_by_key(|(instance, _)| instance.as_uuid());
+    failed.dedup_by_key(|(instance, _)| *instance);
+    failed
+        .into_iter()
+        .filter_map(|(instance, reason)| {
+            let (track, effect) = project.tracks().iter().find_map(|track| {
+                track
+                    .chain()
+                    .iter()
+                    .find(|effect| effect.id() == instance)
+                    .map(|effect| (track, effect))
+            })?;
+            (effect.enabled() && !track.mute()).then(|| UnavailableExportPlugin {
+                track: track.name().to_owned(),
+                instance,
+                plugin_id: effect.plugin_id().id.clone(),
+                reason,
+            })
+        })
+        .collect()
 }
 
 /// v3 §6.2 immutable state returned to read-only Tool API queries.
@@ -676,6 +748,13 @@ struct OfflineGraphCache {
 // A bounded settling opportunity, not a vendor load-complete signal. No VST3/AU
 // common API proves sample readiness. Warn even after this budget has elapsed.
 const OFFLINE_WARMUP: Duration = Duration::from_secs(5);
+// After the warmup floor, keep settling while a child still reads files or
+// burns CPU (a sample or wavetable loader), until it stays quiet this long.
+// Kontakt 8 read samples for ~13 s after a state restore, well past the floor.
+const OFFLINE_SETTLE_QUIET: Duration = Duration::from_millis(1500);
+const OFFLINE_SETTLE_SAMPLE: Duration = Duration::from_millis(250);
+// Bound for a loader that never goes quiet (for example one streaming forever).
+const OFFLINE_SETTLE_CEILING: Duration = Duration::from_secs(120);
 // Export and snapshot renderers issue exact 128-frame graph calls regardless of
 // the maximum block capacity negotiated with a sandboxed plug-in.
 const OFFLINE_RENDER_BLOCK_FRAMES: usize = 128;
@@ -730,7 +809,36 @@ fn prepare_offline_processors(
         .collect::<Vec<_>>();
     let started = Instant::now();
     let mut next_block = started;
-    while !pending.is_empty() && started.elapsed() < budget {
+    // Children whose file-read and CPU counters are readable extend the
+    // settling phase while they load; others wait for the budget alone.
+    let counters = pending
+        .iter()
+        .any(|(_, chain)| chain.process_activity().is_some());
+    let mut settle = float_plugin_sandbox::process_activity::LoadSettle::new(
+        pending.len(),
+        budget,
+        OFFLINE_SETTLE_QUIET,
+        budget.max(OFFLINE_SETTLE_CEILING),
+    );
+    let mut next_sample = started;
+    let mut settled = pending.is_empty();
+    while !settled {
+        if counters {
+            if Instant::now() >= next_sample {
+                let samples = pending
+                    .iter()
+                    .map(|(_, chain)| chain.process_activity())
+                    .collect::<Vec<_>>();
+                settled = settle.observe(started.elapsed(), &samples)
+                    != float_plugin_sandbox::process_activity::SettleState::Waiting;
+                next_sample = Instant::now() + OFFLINE_SETTLE_SAMPLE;
+                if settled {
+                    break;
+                }
+            }
+        } else if started.elapsed() >= budget {
+            break;
+        }
         if cancelled.load(Ordering::Acquire) {
             return Err(EngineServiceError::ExportCancelled);
         }
@@ -3015,6 +3123,7 @@ impl EngineService {
 
         let mut commands = Vec::new();
         let mut authoritative_commits = Vec::new();
+        let mut reflected_updates = Vec::new();
         let mut recovery_ahead_of_manifest = false;
         for (instance, bytes) in &captured.states {
             let instance = *instance;
@@ -3033,6 +3142,37 @@ impl EngineService {
                 failed_instances.push(instance);
                 continue;
             }
+            let authoritative =
+                boundary.is_some_and(|boundary| boundary.token.requires_authoritative_commit());
+            let committed_hash = bus
+                .project()
+                .tracks()
+                .iter()
+                .flat_map(|track| track.chain())
+                .find(|effect| effect.id() == instance)
+                .and_then(|effect| effect.state_ref())
+                .map(|state_ref| state_ref.hash.clone());
+            // A preset load or Undo changes the committed state before the live
+            // graph rebuilds this child. Until then the child still holds the
+            // previous state, and capturing it would silently revert the load.
+            // Editor gestures stay authoritative: the child is then the source.
+            //
+            // A child restored from a stored blob whose window was never opened
+            // still holds exactly that blob. Some vendors apply a restored
+            // preset asynchronously and report their default state meanwhile
+            // (Massive X), so capturing it would replace the preset with silence.
+            if !authoritative
+                && boundary.is_some_and(|boundary| {
+                    let reflected = boundary.chain.reflected_state();
+                    reflected
+                        .as_ref()
+                        .is_some_and(|reflected| *reflected != committed_hash)
+                        || (matches!(reflected, Some(Some(_)))
+                            && !boundary.chain.editor_was_opened())
+                })
+            {
+                continue;
+            }
             let state_ref = match float_persist::store_plugin_state(project_dir, bytes) {
                 Ok(state_ref) => state_ref,
                 Err(_) => {
@@ -3042,20 +3182,13 @@ impl EngineService {
                     continue;
                 }
             };
-            let current_hash = bus
-                .project()
-                .tracks()
-                .iter()
-                .flat_map(|track| track.chain())
-                .find(|effect| effect.id() == instance)
-                .and_then(|effect| effect.state_ref())
-                .map(|state_ref| state_ref.hash.as_str());
-            let authoritative =
-                boundary.is_some_and(|boundary| boundary.token.requires_authoritative_commit());
-            if current_hash == Some(state_ref.hash.as_str()) && !authoritative {
+            if committed_hash.as_deref() == Some(state_ref.hash.as_str()) && !authoritative {
                 continue;
             }
             recovery_ahead_of_manifest |= recovery_projection;
+            if !recovery_projection && let Some(boundary) = boundary {
+                reflected_updates.push((Arc::clone(&boundary.chain), state_ref.hash.clone()));
+            }
             commands.push(Command::LoadPluginPreset(LoadPluginPreset {
                 instance,
                 preset_ref: state_ref.hash,
@@ -3083,6 +3216,10 @@ impl EngineService {
             Batch::new("Capture live plug-in state", commands),
             context,
         )?;
+        // The children now reflect the blobs their captures were stored as.
+        for (chain, hash) in reflected_updates {
+            chain.set_reflected_state(Some(hash));
+        }
         for (instance, boundary) in authoritative_commits {
             if !boundary
                 .chain
@@ -3317,6 +3454,101 @@ mod offline_graph_cache_tests {
             .compile(&project, &PlaybackMedia::new(), 1)
             .unwrap();
         (project, graph, instance)
+    }
+
+    fn missing_plugin_project(mute: bool) -> (Project, InstanceId) {
+        let instance = InstanceId::from_uuid(uuid::Uuid::new_v4());
+        // The compiler refuses this identifier, like a VST3 whose bundle is gone.
+        let effect = float_core::EffectInstance::new(
+            instance,
+            float_core::PluginId {
+                backend: PluginBackendKind::Vst3,
+                id: "dev.floatdaw.sandbox-gain".into(),
+            },
+            "Missing synth",
+            0,
+        );
+        let track = float_core::Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::new_v4()),
+            float_core::TrackKind::Midi,
+            "Keys",
+            Vec::new(),
+            vec![effect],
+            Vec::new(),
+            float_core::TrackMixState {
+                mute,
+                ..float_core::TrackMixState::default()
+            },
+        );
+        let project = Project::new(
+            empty_project().meta().clone(),
+            vec![track],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        (project, instance)
+    }
+
+    fn export_once(
+        project: &Project,
+        output_path: &Path,
+    ) -> Result<Vec<String>, EngineServiceError> {
+        let compiler = GraphCompiler::new();
+        let media = PlaybackMedia::new();
+        let cache = Mutex::new(None);
+        let config = ExportConfig {
+            output_path: output_path.to_owned(),
+            target_hz: project.meta().sample_rate(),
+            bits_per_sample: 24,
+            range_kind: "all".to_owned(),
+            is_stem: false,
+            tail_seconds: 0.0,
+        };
+        render_export_graph(
+            &cache,
+            &compiler,
+            project,
+            &media,
+            1,
+            0,
+            512,
+            &config,
+            output_path,
+            0.0,
+            1.0,
+            None,
+            None,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+    }
+
+    #[test]
+    fn plugins_that_cannot_start_stop_the_export_before_writing() {
+        let (project, instance) = missing_plugin_project(false);
+        let output_dir = tempfile::tempdir().unwrap();
+        let output_path = output_dir.path().join("mix.wav");
+        let error = export_once(&project, &output_path).unwrap_err();
+        let EngineServiceError::ExportPluginsUnavailable(plugins) = &error else {
+            panic!("unexpected {error:?}");
+        };
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0].instance, instance);
+        assert_eq!(plugins[0].track, "Keys");
+        assert_eq!(plugins[0].reason, "plugin_unavailable");
+        assert!(
+            error
+                .to_string()
+                .starts_with("export_plugins_unavailable: \"Keys\" [")
+        );
+        assert!(error.to_string().contains(&instance.as_uuid().to_string()));
+        assert!(!output_path.exists(), "nothing is written");
+
+        // A muted track does not sound in the export, so it does not block it.
+        let (muted, _) = missing_plugin_project(true);
+        export_once(&muted, &output_path).unwrap();
+        assert!(output_path.exists());
     }
 
     #[test]
@@ -7713,6 +7945,79 @@ mod async_plugin_capture_tests {
             }
         }
         assert!(!dir.path().join("manifests/current.json").exists());
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn capture_keeps_a_committed_state_the_live_child_does_not_reflect_yet() {
+        let (mut service, _, instances) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let chain = Arc::new(float_plugin_sandbox::SandboxGainChain::new_with_options(
+            0,
+            float_plugin_sandbox::SandboxPrepareOptions::default(),
+        ));
+        let instance = instances[0];
+        let state_of = |service: &EngineService| {
+            service
+                .bus
+                .project()
+                .tracks()
+                .iter()
+                .flat_map(|track| track.chain())
+                .find(|effect| effect.id() == instance)
+                .and_then(|effect| effect.state_ref())
+                .map(|state_ref| state_ref.hash.clone())
+        };
+        let capture = |chain: &Arc<float_plugin_sandbox::SandboxGainChain>, bytes: &[u8]| {
+            crate::graph::ExternalPluginStateCapture {
+                states: vec![(instance, bytes.to_vec())],
+                failed_instances: Vec::new(),
+                sandbox_boundaries: vec![crate::graph::CapturedSandboxBoundary {
+                    instance,
+                    chain: Arc::clone(chain),
+                    token: chain.editor_capture_token().unwrap(),
+                }],
+            }
+        };
+
+        // A preset load committed a blob the live child has not been rebuilt with.
+        chain.set_reflected_state(Some("loaded-preset".into()));
+        let (failed, maintenance, _) = EngineService::persist_captured_plugin_states_to_bus(
+            dir.path(),
+            &capture(&chain, b"stale default state"),
+            &mut service.bus,
+            false,
+        )
+        .unwrap();
+        assert!(failed.is_empty() || !failed.contains(&instance));
+        assert!(maintenance.is_none());
+        assert_eq!(state_of(&service), None);
+
+        // The child reflects the committed (default) state: the capture is kept
+        // and the child now reflects the stored blob.
+        chain.set_reflected_state(None);
+        let (_, maintenance, _) = EngineService::persist_captured_plugin_states_to_bus(
+            dir.path(),
+            &capture(&chain, b"first capture"),
+            &mut service.bus,
+            false,
+        )
+        .unwrap();
+        assert!(maintenance.is_some());
+        let stored = state_of(&service).unwrap();
+        assert_eq!(chain.reflected_state(), Some(Some(stored.clone())));
+
+        // Restored from that blob and never edited in its window: a different
+        // report (a vendor still applying the preset) does not replace it.
+        let (_, maintenance, _) = EngineService::persist_captured_plugin_states_to_bus(
+            dir.path(),
+            &capture(&chain, b"vendor default while loading"),
+            &mut service.bus,
+            false,
+        )
+        .unwrap();
+        assert!(maintenance.is_none());
+        assert_eq!(state_of(&service), Some(stored));
         service.shutdown().unwrap();
     }
 

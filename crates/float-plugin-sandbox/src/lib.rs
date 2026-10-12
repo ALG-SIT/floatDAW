@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod editor_stacking;
 mod native_editor;
+pub mod process_activity;
 
 #[cfg(windows)]
 struct AudioWorkerScheduling {
@@ -1206,6 +1207,12 @@ pub struct SandboxGainChain {
     editor_read_sequence: AtomicU64,
     editor_gesture_state: Mutex<SandboxEditorGestureState>,
     editor_restore_revision: AtomicU64,
+    /// Persisted state this child reflects: `Some(None)` for the plug-in's
+    /// default, `Some(Some(hash))` for a stored blob, `None` when unknown.
+    reflected_state: Mutex<Option<Option<String>>>,
+    /// Whether the plug-in's own window was ever opened for this child, the
+    /// only way its state can drift from the blob it was restored from.
+    editor_opened: std::sync::atomic::AtomicBool,
     editor_uncertainty_revision: AtomicU64,
     active_editor_restores: AtomicUsize,
     last_event_offset: AtomicU32,
@@ -1750,6 +1757,8 @@ impl SandboxGainChain {
             editor_read_sequence: AtomicU64::new(0),
             editor_gesture_state: Mutex::new(SandboxEditorGestureState::default()),
             editor_restore_revision: AtomicU64::new(0),
+            reflected_state: Mutex::new(None),
+            editor_opened: std::sync::atomic::AtomicBool::new(false),
             editor_uncertainty_revision: AtomicU64::new(0),
             active_editor_restores: AtomicUsize::new(0),
             last_event_offset: AtomicU32::new(u32::MAX),
@@ -1811,6 +1820,35 @@ impl SandboxGainChain {
     /// MIDI preview tone: the instrument is the sound source.
     pub const fn is_instrument(&self) -> bool {
         self.is_instrument
+    }
+
+    /// Records which persisted state the child now reflects: the blob it was
+    /// restored from, or the blob a capture of it was stored as.
+    pub fn set_reflected_state(&self, hash: Option<String>) {
+        if let Ok(mut reflected) = self.reflected_state.lock() {
+            *reflected = Some(hash);
+        }
+    }
+
+    /// Whether the plug-in's own window was opened for this child.
+    pub fn editor_was_opened(&self) -> bool {
+        self.editor_opened.load(Ordering::Acquire)
+    }
+
+    /// Persisted state the child reflects, or `None` when the host never
+    /// recorded one (for example a chain built outside the graph compiler).
+    pub fn reflected_state(&self) -> Option<Option<String>> {
+        self.reflected_state
+            .lock()
+            .ok()
+            .and_then(|reflected| reflected.clone())
+    }
+
+    /// File-read and CPU counters of the child process, where the platform
+    /// reports them. In-process test chains have no child and return `None`.
+    pub fn process_activity(&self) -> Option<process_activity::ProcessActivity> {
+        let child = self.child.lock().ok()?;
+        process_activity::sample(child.as_ref()?)
     }
 
     /// Returns the maximum block size negotiated during preparation.
@@ -2056,6 +2094,7 @@ impl SandboxGainChain {
         if !self.cross_process {
             return Ok((0, 0));
         }
+        self.editor_opened.store(true, Ordering::Release);
         let res = self.send_command_and_wait("view_create\n")?;
         if res.starts_with("ok ") {
             let parts: Vec<&str> = res.split_whitespace().collect();
@@ -2082,6 +2121,7 @@ impl SandboxGainChain {
             ));
         }
         let title = title.replace(['\n', '\r'], " ");
+        self.editor_opened.store(true, Ordering::Release);
         let res = self.send_command_and_wait_timeout(
             &format!("editor_open {title}\n"),
             SANDBOX_EDITOR_TIMEOUT,

@@ -1118,7 +1118,16 @@ impl ToolApi {
                 AnalysisRenderScope::ProjectMix,
             ),
         };
-        let fidelity = preview_fidelity_with_health(&render.warnings, snapshot.plugin_health());
+        let mut fidelity = preview_fidelity_with_health(&render.warnings, snapshot.plugin_health());
+        if render_scope != AnalysisRenderScope::ProjectMix
+            && let Some(track_id) = isolated_track
+            && snapshot
+                .project()
+                .track(track_id)
+                .is_some_and(|track| matches!(track.kind(), TrackKind::Audio | TrackKind::Midi))
+        {
+            fidelity = scope_fidelity_to_track(fidelity, snapshot.project(), track_id);
+        }
         if kind == AnalysisKind::Embedding {
             let embedding = self.embed_rendered_audio(&render.samples, render.sample_rate);
             return Ok(AnalyzeAudioResult {
@@ -1311,6 +1320,13 @@ impl ToolApi {
         };
         let proposed_project =
             self.draft_project_from_snapshot(&snapshot, batch, self.policy.clone())?;
+        let isolated = match target {
+            Some(AnalysisTarget::Track { track_id }) if render_target.is_none() => proposed_project
+                .track(track_id)
+                .filter(|track| matches!(track.kind(), TrackKind::Audio | TrackKind::Midi))
+                .map(|_| (track_id, proposed_project.clone())),
+            _ => None,
+        };
         let render = self
             .service
             .render_project_target(
@@ -1320,7 +1336,10 @@ impl ToolApi {
                 render_target,
             )
             .map_err(map_service_thread_error)?;
-        let fidelity = preview_fidelity(&render.warnings);
+        let mut fidelity = preview_fidelity(&render.warnings);
+        if let Some((track_id, project)) = isolated {
+            fidelity = scope_fidelity_to_track(fidelity, &project, track_id);
+        }
         Ok(preview_result(
             range,
             render,
@@ -1458,8 +1477,18 @@ impl ToolApi {
                 proposed_target,
             )
             .map_err(map_service_thread_error)?;
-        let base_fidelity = preview_fidelity_with_health(&base.warnings, snapshot.plugin_health());
-        let proposed_fidelity = preview_fidelity(&proposed.warnings);
+        let mut base_fidelity =
+            preview_fidelity_with_health(&base.warnings, snapshot.plugin_health());
+        let mut proposed_fidelity = preview_fidelity(&proposed.warnings);
+        if let Some(AnalysisTarget::Track { track_id }) = target
+            && initial_proposed_project
+                .track(track_id)
+                .is_some_and(|track| matches!(track.kind(), TrackKind::Audio | TrackKind::Midi))
+        {
+            base_fidelity = scope_fidelity_to_track(base_fidelity, snapshot.project(), track_id);
+            proposed_fidelity =
+                scope_fidelity_to_track(proposed_fidelity, &initial_proposed_project, track_id);
+        }
         let base = preview_result(range, base, base_fidelity, Some(snapshot.revision().get()));
         let proposed = preview_result(
             range,
@@ -4881,6 +4910,43 @@ fn preview_fidelity_with_health(
     }
 }
 
+/// Drops warnings about plug-ins on other Audio/MIDI tracks from an isolated
+/// track render. Isolation solos the track, so those tracks are silent and
+/// their plug-ins cannot change the rendered signal. Warnings about the
+/// isolated track, buses, Master, or unknown instances are kept.
+fn scope_fidelity_to_track(
+    fidelity: PreviewFidelity,
+    project: &Project,
+    track_id: TrackId,
+) -> PreviewFidelity {
+    let PreviewFidelity::Degraded { warnings } = fidelity else {
+        return fidelity;
+    };
+    let silenced: BTreeSet<String> = project
+        .tracks()
+        .iter()
+        .filter(|track| {
+            track.id() != track_id && matches!(track.kind(), TrackKind::Audio | TrackKind::Midi)
+        })
+        .flat_map(|track| track.chain().iter())
+        .map(|effect| effect.id().as_uuid().to_string())
+        .collect();
+    let warnings: Vec<_> = warnings
+        .into_iter()
+        .filter(|warning| {
+            warning
+                .instance_id
+                .as_ref()
+                .is_none_or(|instance| !silenced.contains(instance))
+        })
+        .collect();
+    if warnings.is_empty() {
+        PreviewFidelity::Full
+    } else {
+        PreviewFidelity::Degraded { warnings }
+    }
+}
+
 fn merge_fidelity(left: &PreviewFidelity, right: &PreviewFidelity) -> PreviewFidelity {
     let mut warnings = Vec::new();
     if let PreviewFidelity::Degraded { warnings: values } = left {
@@ -6214,6 +6280,83 @@ mod tests {
         );
         assert!(!views[1].latency_clamped);
         assert_eq!(views[1].raw_latency, 0);
+    }
+
+    #[test]
+    fn isolated_track_fidelity_ignores_plugins_on_silenced_tracks() {
+        let mut bus = float_core::CommandBus::new(test_empty_project());
+        let (soloed, other, return_bus) = (
+            TrackId::from_uuid(test_uuid(901)),
+            TrackId::from_uuid(test_uuid(902)),
+            TrackId::from_uuid(test_uuid(903)),
+        );
+        let (own, foreign, shared) = (
+            InstanceId::from_uuid(test_uuid(911)),
+            InstanceId::from_uuid(test_uuid(912)),
+            InstanceId::from_uuid(test_uuid(913)),
+        );
+        let mut commands = Vec::new();
+        for (id, kind, name) in [
+            (soloed, TrackKind::Midi, "Keys"),
+            (other, TrackKind::Midi, "Pad"),
+            (return_bus, TrackKind::Bus, "Verb"),
+        ] {
+            commands.push(Command::AddTrack(AddTrack {
+                id,
+                kind,
+                name: name.into(),
+            }));
+        }
+        for (track, instance) in [(soloed, own), (other, foreign), (return_bus, shared)] {
+            commands.push(Command::InsertEffect(float_core::InsertEffect {
+                track,
+                instance,
+                plugin_id: "builtin:float.eq".into(),
+                at: 0,
+            }));
+        }
+        bus.apply_batch(
+            Batch::new("setup", commands),
+            float_core::ApplyContext::execute(
+                float_core::Actor::User,
+                float_core::Timestamp::new(1),
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 64),
+            ),
+        )
+        .unwrap();
+        let warning = |instance: Option<InstanceId>| PreviewWarning {
+            code: "plugin_load_readiness_unverified".into(),
+            instance_id: instance.map(|id| id.as_uuid().to_string()),
+        };
+
+        let scoped = scope_fidelity_to_track(
+            PreviewFidelity::Degraded {
+                warnings: vec![
+                    warning(Some(own)),
+                    warning(Some(foreign)),
+                    warning(Some(shared)),
+                    warning(None),
+                ],
+            },
+            bus.project(),
+            soloed,
+        );
+        assert_eq!(
+            scoped,
+            PreviewFidelity::Degraded {
+                warnings: vec![warning(Some(own)), warning(Some(shared)), warning(None)],
+            }
+        );
+        assert_eq!(
+            scope_fidelity_to_track(
+                PreviewFidelity::Degraded {
+                    warnings: vec![warning(Some(foreign))]
+                },
+                bus.project(),
+                soloed,
+            ),
+            PreviewFidelity::Full
+        );
     }
 
     #[test]
