@@ -4320,3 +4320,99 @@ fn repeated_finish_without_required_measurement_stops_after_one_repair() {
     assert_eq!(provider.requests.lock().unwrap().len(), 2);
     booted.runtime.close_session().unwrap();
 }
+
+#[test]
+fn an_already_stored_preference_satisfies_capture_without_a_duplicate() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let prompt = "今後はリバーブを控えめにしてほしい";
+    let path = memory::memory_path(directory.path());
+    let stored = memory::add_candidate(
+        &path,
+        "Use less reverb",
+        memory::PreferenceScope::Global,
+        prompt,
+        &[prompt],
+        uuid::Uuid::new_v4(),
+    )
+    .unwrap();
+    memory::review(&path, stored.id, true, None).unwrap();
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "remember_preference",
+            json!({"text":"Use less reverb", "scope":"global", "evidence":prompt}),
+        ),
+        finish("その設定はすでに保存されています。"),
+    ]);
+    let result = run_scripted_messages_with_route_and_config(
+        &booted.facade,
+        &provider,
+        vec![AiChatRole {
+            role: "user".into(),
+            content: prompt.into(),
+        }],
+        RoutePlan {
+            remember_preference: true,
+            ..read_only_route()
+        },
+        Some(directory.path()),
+    );
+    assert_eq!(run_artifact(&result).status, "completed");
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    assert!(
+        !result
+            .plan_artifacts
+            .iter()
+            .any(|artifact| artifact.stage == "preference_candidate"),
+        "an existing preference is not offered again for approval"
+    );
+    let store = memory::load(&path);
+    assert_eq!(store.items.len(), 1);
+    assert_eq!(store.items[0].status, memory::PreferenceStatus::Approved);
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn session_scoped_midi_injection_rejects_a_replacement_take() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let track = add_midi_track(&booted.facade, "Keys");
+    let start = |facade: &crate::facade::DesktopFacade| {
+        facade
+            .arm_recording(Some(track), Some("midi-inject".into()), 0)
+            .unwrap();
+        facade
+            .start_recording()
+            .unwrap()
+            .recording_session_id
+            .unwrap()
+    };
+    let note = || {
+        vec![float_engine::InjectedMidiEvent {
+            at_ms: Some(0.0),
+            sample_offset: None,
+            status: 0x90,
+            data1: 60,
+            data2: 100,
+        }]
+    };
+    let first = start(&booted.facade);
+    booted.facade.stop_recording().unwrap();
+    let replacement = start(&booted.facade);
+    assert_ne!(first, replacement);
+    assert!(
+        booted
+            .facade
+            .inject_midi_for_session(&first, note())
+            .is_err(),
+        "a stale run-owned session must not write into the user's replacement take"
+    );
+    assert!(
+        booted
+            .facade
+            .inject_midi_for_session(&replacement, note())
+            .is_ok()
+    );
+    booted.facade.stop_recording().ok();
+    booted.runtime.close_session().unwrap();
+}

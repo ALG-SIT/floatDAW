@@ -255,6 +255,13 @@ pub(crate) fn add_candidate(
     Ok(item)
 }
 
+/// Returns the stored preference with exactly this text, if any. A repeated
+/// request to remember it is then already satisfied without a new candidate.
+pub(crate) fn find_stored(path: &Path, text: &str) -> Option<PreferenceItem> {
+    let text = text.trim();
+    load(path).items.into_iter().find(|item| item.text == text)
+}
+
 /// Applies a user decision to one item: approve (optionally with edited text),
 /// or remove it.
 pub(crate) fn review(

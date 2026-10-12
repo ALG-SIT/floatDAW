@@ -1494,6 +1494,18 @@ mod tests {
     }
 
     #[test]
+    fn edit_routes_always_enable_the_command_schema_after_normalization() {
+        let route = RoutePlan {
+            mode: ResponseMode::ProposeProjectEdit,
+            command_schema: false,
+            ..RoutePlan::conservative()
+        }
+        .normalize(true, false, false);
+        assert!(route.command_schema);
+        assert!(route.allows_proposal());
+    }
+
+    #[test]
     fn route_tool_requires_all_model_owned_workflow_and_structure_flags() {
         let tool = route_tool();
         let required = tool.parameters["required"]

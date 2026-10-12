@@ -66,6 +66,9 @@ struct ArmRecordingArgs {
 #[serde(deny_unknown_fields)]
 struct InjectMidiArgs {
     events: Vec<MidiEventArgs>,
+    /// When present, injection succeeds only while this session owns the active take.
+    #[serde(default)]
+    recording_session_id: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -268,8 +271,11 @@ fn call_inner(
                     data2: event.data2,
                 })
                 .collect();
-            serde_json::to_value(facade.inject_midi(events).map_err(map_error)?)
-                .map_err(desktop_error)
+            let injected = match args.recording_session_id.as_deref() {
+                Some(session) => facade.inject_midi_for_session(session, events),
+                None => facade.inject_midi(events),
+            };
+            serde_json::to_value(injected.map_err(map_error)?).map_err(desktop_error)
         }
         "get_factory_instrument_catalog" => {
             let _: EmptyArgs = decode(params)?;
