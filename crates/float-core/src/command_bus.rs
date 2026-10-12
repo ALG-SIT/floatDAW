@@ -707,7 +707,7 @@ impl CommandBus {
             undo_label,
             base_revision,
             revision,
-            None,
+            context.undo_group,
         );
 
         for (instance, identity, old_hash, new_hash, clear_parameter_overrides) in changes {

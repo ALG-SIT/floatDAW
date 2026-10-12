@@ -7,6 +7,7 @@
 
 mod agent_adapter;
 mod agent_music_operations;
+mod agent_plugin_presets;
 mod agent_runtime_operations;
 mod agent_sound_recording;
 mod ai_planning;
@@ -20,6 +21,7 @@ pub mod automation;
 /// Shell-independent runtime construction and startup policies.
 pub mod boot;
 mod commands;
+mod conversation_log;
 /// Backend event delivery abstraction.
 pub mod events;
 mod facade;
@@ -35,6 +37,7 @@ mod partner;
 /// Projectless plug-in catalog and discovery lifecycle.
 pub mod plugin_catalog;
 mod plugin_editors;
+mod plugin_presets;
 mod runtime;
 /// Secure storage for credentials and API keys.
 pub mod secrets;
@@ -677,9 +680,30 @@ pub(crate) enum DesktopEvent {
     },
 }
 
+/// Keeps the VST3 scan cache in the settings directory. It used to live in
+/// the system temporary folder, which macOS empties on restart: every VST3
+/// plug-in in a project then failed to load until the next scan, while the
+/// plug-in catalog still listed it as available.
+fn use_persistent_vst3_scan_cache() {
+    let directory = headless::config_dir();
+    if std::fs::create_dir_all(&directory).is_err() {
+        return;
+    }
+    // Carry over a cache written to the temporary folder by an older build.
+    for name in ["float-vst3-scan-cache.json", "float-vst3-blacklist.json"] {
+        let target = directory.join(name);
+        let legacy = std::env::temp_dir().join(name);
+        if !target.exists() && legacy.is_file() {
+            let _ = std::fs::copy(&legacy, &target);
+        }
+    }
+    float_plugin::use_vst3_cache_dir(directory);
+}
+
 /// Builds and runs the Phase 0 desktop application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    use_persistent_vst3_scan_cache();
     let args = match LaunchArgs::from_process() {
         Ok(args) => args,
         Err(error) => {
@@ -720,6 +744,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::clone(&launch_document))
         .manage(crate::native_plugin_editors::NativeEditors::default());
+    let builder = manage_app_level_state(builder);
     // Embedded WebDriver server (E2E test access to the WKWebView). Compiled ONLY
     // under the `e2e` feature — release/production builds never link it, so no
     // automation endpoint exists in shipped binaries.
@@ -1190,6 +1215,18 @@ fn spawn_handoff_thread<R: tauri::Runtime>(
     }
 }
 
+/// Manages the state the startup screen and Settings use before a project
+/// opens: plug-in catalog, AI provider and keys, and AI request tracking.
+/// Project state (`DesktopRuntime`) is managed once a project has opened.
+fn manage_app_level_state<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+    builder
+        .manage(crate::plugin_catalog::PluginCatalogManager::default())
+        .manage(std::sync::Arc::new(crate::ai_provider::RealAiProvider)
+            as std::sync::Arc<dyn crate::ai_provider::AiProvider>)
+        .manage(crate::ai_provider::AiRequestRegistry::new())
+        .manage(crate::secrets::AiSecretManager::new())
+}
+
 /// Production command surface (no diagnostic/test commands).
 #[cfg(not(feature = "e2e"))]
 fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static
@@ -1509,6 +1546,9 @@ fn initialize_selected_runtime(
         } else {
             AudioMode::Device
         },
+        plugin_catalog: app
+            .try_state::<crate::plugin_catalog::PluginCatalogManager>()
+            .map(|catalog| catalog.inner().clone()),
     };
     let booted = if args.dialogs_allowed() {
         boot_runtime(&options, &DialogPrompter { app: &app })
@@ -1530,7 +1570,7 @@ fn initialize_selected_runtime(
     } = booted;
     let runtime = Arc::new(runtime);
     runtime.agent_adapter.set_event_sink(Arc::new(app.clone()));
-    app.manage(runtime.catalog.clone());
+    // The runtime shares the app-level catalog the builder already manages.
     if args.automation {
         let events = crate::events::EventBroadcaster::default();
         runtime.register_background_thread(spawn_event_pump(
@@ -1575,12 +1615,10 @@ fn initialize_selected_runtime(
     }
     let _ = &drafts;
 
+    // The AI provider, request registry, and secret manager are app-level
+    // state managed by the builder. The runtime is managed last because
+    // `wait_until_ready` treats its presence as readiness.
     app.manage(Arc::clone(&runtime));
-    let provider: std::sync::Arc<dyn crate::ai_provider::AiProvider> =
-        std::sync::Arc::new(crate::ai_provider::RealAiProvider);
-    app.manage(provider);
-    app.manage(crate::ai_provider::AiRequestRegistry::new());
-    app.manage(crate::secrets::AiSecretManager::new());
     launch_document.set_state(StartupPhase::Ready, None);
     runtime.register_background_thread(spawn_autosave_timer(
         facade.clone(),
@@ -1870,6 +1908,7 @@ mod startup_tests {
                 config_dir: directory.path().join("config"),
                 work_root: directory.path().join("work"),
                 audio: AudioMode::Null,
+                plugin_catalog: None,
             },
             &crate::boot::NonInteractivePrompter::default(),
         )
@@ -1949,6 +1988,7 @@ mod startup_tests {
                     config_dir: directory.path().join("config"),
                     work_root: directory.path().join("work"),
                     audio: AudioMode::Null,
+                    plugin_catalog: None,
                 },
                 &crate::boot::NonInteractivePrompter::default(),
             )
@@ -2140,6 +2180,29 @@ mod startup_tests {
     }
 
     #[test]
+    fn settings_state_exists_before_a_project_opens() {
+        // Settings is reachable from the startup screen; every state its
+        // plug-in and AI commands require must exist without a project.
+        let app = manage_app_level_state(tauri::test::mock_builder())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        assert!(
+            app.try_state::<crate::plugin_catalog::PluginCatalogManager>()
+                .is_some()
+        );
+        assert!(
+            app.try_state::<std::sync::Arc<dyn crate::ai_provider::AiProvider>>()
+                .is_some()
+        );
+        assert!(
+            app.try_state::<crate::ai_provider::AiRequestRegistry>()
+                .is_some()
+        );
+        assert!(app.try_state::<crate::secrets::AiSecretManager>().is_some());
+        assert!(app.try_state::<std::sync::Arc<DesktopRuntime>>().is_none());
+    }
+
+    #[test]
     fn open_project_rejects_missing_path() {
         let document = LaunchDocument::default();
         document.set_state(StartupPhase::Hub, None);
@@ -2219,6 +2282,7 @@ mod startup_tests {
             config_dir: directory.path().join("config"),
             work_root: directory.path().join("work"),
             audio: AudioMode::Null,
+            plugin_catalog: None,
         };
         let prompter = NonInteractivePrompter {
             on_unclean: UncleanShutdownPolicy::Discard,

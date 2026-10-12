@@ -21,6 +21,7 @@ fn boot(project: &Path, config: &Path) -> BootedRuntime {
             config_dir: config.to_path_buf(),
             work_root: config.join("work"),
             audio: AudioMode::Null,
+            plugin_catalog: None,
         },
         &NonInteractivePrompter {
             on_unclean: UncleanShutdownPolicy::Discard,

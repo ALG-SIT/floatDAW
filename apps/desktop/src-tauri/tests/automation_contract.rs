@@ -49,6 +49,7 @@ fn headless_rpc(
             config_dir: directory.path().join("config"),
             work_root: directory.path().join("work"),
             audio: float_desktop::AudioMode::Null,
+            plugin_catalog: None,
         },
         &NonInteractivePrompter::default(),
     )
@@ -130,6 +131,7 @@ fn headless_single_file_rpc(
             config_dir: directory.path().join("config"),
             work_root: directory.path().join("runtime-work"),
             audio: float_desktop::AudioMode::Null,
+            plugin_catalog: None,
         },
         &NonInteractivePrompter::default(),
     )
@@ -362,6 +364,7 @@ fn sdk_instrument_rpc_rejects_second_instrument_but_allows_effect_and_product_na
             config_dir: directory.path().join("config"),
             work_root: directory.path().join("work"),
             audio: float_desktop::AudioMode::Null,
+            plugin_catalog: None,
         },
         &float_desktop::boot::NonInteractivePrompter::default(),
     )

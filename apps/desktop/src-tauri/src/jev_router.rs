@@ -826,6 +826,8 @@ async fn route_with_provider(
                     messages: &messages,
                     tools: &tools,
                     require_tool: true,
+                    on_stream: None,
+                    reasoning: false,
                 },
                 remaining,
                 false,

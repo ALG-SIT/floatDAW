@@ -112,6 +112,7 @@ pub fn run_headless(args: &LaunchArgs) -> Result<(), Box<dyn std::error::Error>>
         } else {
             AudioMode::Device
         },
+        plugin_catalog: None,
     };
     let prompter = NonInteractivePrompter {
         on_unclean: args.on_unclean,

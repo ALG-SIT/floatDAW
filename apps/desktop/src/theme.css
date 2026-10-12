@@ -13,6 +13,11 @@
   --text-secondary: #62666b;
   --text-unsaved: #915333;
   --accent: #8f513d;
+  --radius-sm: 6px;
+  --tag-blue-fg: #1d4ed8; --tag-blue-bg: #e3ebfb;
+  --tag-violet-fg: #6d28d9; --tag-violet-bg: #ece6fa;
+  --tag-pink-fg: #be185d; --tag-pink-bg: #f8e4ed;
+  --tag-green-fg: #047857; --tag-green-bg: #dff3ea;
   --accent-hover: #7b4231;
   --accent-soft: #e5d4ca;
   --on-accent: #ffffff;
@@ -95,6 +100,10 @@
   --text-secondary: #a9a39b;
   --text-unsaved: #e0a17f;
   --accent: #d4906f;
+  --tag-blue-fg: #93c5fd; --tag-blue-bg: #26324a;
+  --tag-violet-fg: #c4b5fd; --tag-violet-bg: #34294d;
+  --tag-pink-fg: #f9a8d4; --tag-pink-bg: #4a2a3c;
+  --tag-green-fg: #6ee7b7; --tag-green-bg: #1f3d33;
   --accent-hover: #e0a385;
   --accent-soft: #4a3329;
   --on-accent: #1f1410;
@@ -340,10 +349,10 @@
 .plugin-name-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .plugin-name { font-weight: 600; font-size: 13px; color: var(--text-primary); }
 .plugin-badge { font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 4px; text-transform: uppercase; background: var(--surface-3); color: var(--text-secondary); }
-.plugin-badge.backend-vst3 { background: #3b82f620; color: #3b82f6; }
-.plugin-badge.backend-clap { background: #8b5cf620; color: #8b5cf6; }
-.plugin-badge.backend-au { background: #ec489920; color: #ec4899; }
-.plugin-badge.backend-builtin { background: #10b98120; color: #10b981; }
+.plugin-badge.backend-vst3 { background: var(--tag-blue-bg); color: var(--tag-blue-fg); }
+.plugin-badge.backend-clap { background: var(--tag-violet-bg); color: var(--tag-violet-fg); }
+.plugin-badge.backend-au { background: var(--tag-pink-bg); color: var(--tag-pink-fg); }
+.plugin-badge.backend-builtin { background: var(--tag-green-bg); color: var(--tag-green-fg); }
 .plugin-badge.role-instrument { border: 1px solid var(--accent-soft); }
 .plugin-badge.unavailable { background: var(--danger-soft); color: var(--danger); }
 .plugin-id-row { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--text-secondary); font-family: monospace; }
@@ -391,8 +400,8 @@
 }
 
 .startup-hub-tag-builtin {
-  background: #10b98120;
-  color: #10b981;
+  background: var(--tag-green-bg);
+  color: var(--tag-green-fg);
   font-size: 11px;
   font-weight: 600;
   padding: 2px 6px;

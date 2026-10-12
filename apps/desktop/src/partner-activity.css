@@ -1,0 +1,63 @@
+/* Partner activity timeline: an append-only record of what the Partner said and did. */
+.partner-activity { min-width: 0; margin: 0 0 8px; }
+.partner-activity-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.partner-activity-list > li { min-width: 0; font-size: 12px; line-height: 1.5; color: var(--text-primary); }
+
+.partner-activity-step { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 6px; align-items: center; color: var(--text-secondary); font-size: 11px; }
+.partner-activity-step.is-running { color: var(--text-primary); }
+.partner-activity-step.is-ok .partner-activity-mark { color: var(--success); }
+.partner-activity-step.is-failed { color: var(--warning); }
+.partner-activity-step.is-failed .partner-activity-mark { color: var(--warning); font-weight: 700; }
+.partner-activity-mark { display: inline-flex; width: 16px; height: 16px; align-items: center; justify-content: center; }
+.partner-activity-spinner { width: 10px; height: 10px; box-sizing: border-box; border: 2px solid var(--line); border-top-color: var(--draft-accent); border-radius: 50%; animation: partner-activity-spin 0.9s linear infinite; }
+
+.partner-activity-narration > :first-child { margin-top: 0; }
+.partner-activity-narration > :last-child { margin-bottom: 0; }
+.partner-activity-narration.is-streaming p:last-of-type::after { content: ""; display: inline-block; width: 2px; height: 1em; margin-left: 2px; vertical-align: text-bottom; background: var(--draft-accent); animation: partner-activity-caret 1s steps(2, start) infinite; }
+
+.partner-activity-thinking { border-left: 2px solid var(--line-soft); padding-left: 8px; }
+.partner-activity-thinking-toggle { display: inline-flex; align-items: center; gap: 4px; border: 0; padding: 0; background: none; color: var(--text-secondary); font: inherit; font-size: 11px; cursor: pointer; }
+.partner-activity-thinking-toggle:focus-visible { outline: 2px solid var(--draft-accent); outline-offset: 2px; }
+.partner-activity-thinking.is-live .partner-activity-thinking-toggle { color: var(--text-primary); }
+.partner-activity-chevron { width: 10px; text-align: center; }
+.partner-activity-thinking-body { max-height: 140px; margin-top: 4px; overflow-y: auto; overflow-wrap: anywhere; white-space: pre-wrap; color: var(--text-secondary); font-size: 11px; line-height: 1.5; overscroll-behavior: contain; }
+
+@keyframes partner-activity-spin { to { transform: rotate(360deg); } }
+@keyframes partner-activity-caret { to { visibility: hidden; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .partner-activity-spinner { animation: none; border-top-color: var(--line); border-right-color: var(--draft-accent); }
+  .partner-activity-narration.is-streaming p:last-of-type::after { animation: none; }
+}
+
+/* Import stage list (status bar, one line) and refine progress (inside the draft card). */
+.import-stages { display: flex; flex-wrap: nowrap; align-items: center; gap: 8px; min-width: 0; margin: 0; padding: 0; overflow: hidden; list-style: none; }
+.import-stage { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 3px; color: var(--text-secondary); white-space: nowrap; opacity: 0.6; }
+.import-stage.is-done { opacity: 1; }
+.import-stage.is-done .import-stage-mark { color: var(--success); }
+.import-stage.is-current { color: var(--text-primary); font-weight: 600; opacity: 1; }
+.import-stage.is-current .import-stage-mark { color: var(--draft-accent); }
+.refine-progress { display: grid; gap: 6px; margin-top: 8px; }
+.refine-progress-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--text-secondary); }
+.refine-progress-footer button { padding: 2px 10px; font-size: 0.9em; }
+
+/* The Partner's work record and reply read as plain text in the panel, not inside a speech
+   bubble; only the user's own messages keep their bubble. */
+.chat-messages-list .chat-message.role-model {
+  align-self: stretch;
+  background: none;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  padding: 2px 0;
+}
+
+/* The decision summary is part of the same running text: no card behind it. */
+.chat-messages-list .chat-message.role-model .partner-decision-summary {
+  border-left: 0;
+  background: none;
+  padding: 0;
+  margin: 4px 0 8px;
+}
+.chat-messages-list .chat-message.role-model .partner-live-plan + .partner-activity,
+.chat-messages-list .chat-message.role-model .partner-decision-summary + .partner-activity { margin-top: 4px; }

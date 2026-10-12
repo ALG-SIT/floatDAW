@@ -307,6 +307,41 @@ describe("PluginsSettingsSection", () => {
     expect(container.textContent).toContain("Scan failed: Scanner terminated unexpectedly");
   });
 
+  it("shows the load error without a misleading 'no match' message", async () => {
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_plugin_catalog") throw new Error("catalog unavailable");
+      if (cmd === "get_app_settings") return { plugins: { vst3_paths: [], clap_paths: [], disabled: [] } };
+      return null;
+    });
+    await renderSection();
+    expect(container.textContent).toContain("catalog unavailable");
+    expect(container.textContent).not.toContain("No plugins match");
+    expect(container.textContent).not.toContain("Opening project");
+  });
+
+  it("uses its own loading text while the catalog loads", async () => {
+    mockInvoke.mockImplementation(() => new Promise(() => undefined));
+    await renderSection();
+    expect(container.textContent).toContain("Loading plugins");
+    expect(container.textContent).not.toContain("Opening project");
+  });
+
+  it("surfaces a scan status polling failure instead of pretending the scan finished", async () => {
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_plugin_catalog") {
+        return { plugins: [], status: { phase: "scanning", scan_id: 1, discovered: 0, error: null } };
+      }
+      if (cmd === "get_app_settings") return { plugins: { vst3_paths: [], clap_paths: [], disabled: [] } };
+      if (cmd === "get_plugin_scan_status") throw new Error("scan status unavailable");
+      return null;
+    });
+    await renderSection();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(container.textContent).toContain("scan status unavailable");
+  });
+
   it("toggles plugin enablement via dedicated set_plugin_preferences command", async () => {
     mockInvoke.mockImplementation(async (cmd) => {
       if (cmd === "get_plugin_catalog") return defaultCatalog;

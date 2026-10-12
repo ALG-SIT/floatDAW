@@ -67,7 +67,25 @@ pub struct ToolChatRequest<'a> {
     pub tools: &'a [ToolSpec],
     /// Require at least one function call.
     pub require_tool: bool,
+    /// Receives visible text and reasoning as the provider generates them.
+    /// `None` keeps the request non-streaming.
+    pub on_stream: Option<ToolStreamCallback>,
+    /// Ask a reasoning-capable model to think before answering. Providers
+    /// that cannot control reasoning ignore it.
+    pub reasoning: bool,
 }
+
+/// One incremental piece of a streamed tool-enabled response.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ToolStreamDelta {
+    /// Visible assistant text, shown to the user as it is written.
+    Text(String),
+    /// Reasoning text or a provider's thought summary. Never part of the answer.
+    Thinking(String),
+}
+
+/// Callback for [`ToolStreamDelta`]s. Called from the request task; must not block.
+pub type ToolStreamCallback = std::sync::Arc<dyn Fn(ToolStreamDelta) + Send + Sync>;
 
 /// Decoded tool-enabled model response.
 #[derive(Debug)]

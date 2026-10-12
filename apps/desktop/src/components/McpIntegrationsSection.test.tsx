@@ -100,6 +100,27 @@ describe("McpIntegrationsSection", () => {
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("grant limit reached");
   });
 
+  it("explains that a project is needed and disables actions when none is loaded", async () => {
+    mockInvoke.mockImplementation(async (command: string) =>
+      command === "mcp_endpoint_info" ? { url: null, executable_path: "/bin/float", project_path: null } : [],
+    );
+    await renderSection();
+    expect(container.textContent).toContain("Open a project to manage MCP connections.");
+    expect(button("Approve client").disabled).toBe(true);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("shows endpoint lookup failures in the error notice", async () => {
+    mockInvoke.mockImplementation(async (command: string) => {
+      if (command === "mcp_endpoint_info") throw "endpoint lookup failed";
+      return [];
+    });
+    const spy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    await renderSection();
+    spy.mockRestore();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("endpoint lookup failed");
+  });
+
   it("falls back to the unbound label when no endpoint is available", async () => {
     mockInvoke.mockImplementation(async (command: string) =>
       command === "mcp_endpoint_info" ? { url: null, executable_path: null, project_path: null } : [],
@@ -132,6 +153,7 @@ describe("SettingsModal integrations tab", () => {
         jev_endpoint: "https://api.typesafe.ai/v1/systemone",
         jev_model: "jev-latest",
         jev_cloud_consent: false,
+        partner_reasoning: false,
       },
     } as AppSettings;
     await act(async () => {

@@ -64,11 +64,29 @@ impl TraceWriter {
     }
 
     /// Records one event with its elapsed time.
-    pub(crate) fn event(&mut self, kind: &str, mut payload: Value) {
+    pub(crate) fn event(&mut self, kind: &str, payload: Value) {
+        self.write_event(kind, payload, false);
+    }
+
+    /// Records a tool event whose `result` is fixed application text (tool
+    /// catalogs, command schemas, Skills). Such text contains prose like
+    /// "mute/solo" that cannot be told apart from a relative path, and it holds
+    /// no user data, so the result is kept verbatim. Arguments are still redacted.
+    pub(crate) fn event_with_static_result(&mut self, kind: &str, payload: Value) {
+        self.write_event(kind, payload, true);
+    }
+
+    fn write_event(&mut self, kind: &str, mut payload: Value, static_result: bool) {
         let Some(file) = self.file.as_mut() else {
             return;
         };
+        let kept = static_result
+            .then(|| payload.as_object_mut().and_then(|map| map.remove("result")))
+            .flatten();
         redact_paths(&mut payload);
+        if let (Some(result), Some(map)) = (kept, payload.as_object_mut()) {
+            map.insert("result".to_owned(), result);
+        }
         bound_strings(&mut payload);
         let line = json!({
             "elapsed_ms": self.started.elapsed().as_millis() as u64,
@@ -112,10 +130,15 @@ fn redact_paths(value: &mut Value) {
                     .split(|c: char| c.is_whitespace() || "\"'=:([]{`,};".contains(c))
                     .any(|word| {
                         let token = word.trim_end_matches(['.', '!', '?']).replace('\\', "/");
-                        token.contains('/') && !is_slash_notation(&token)
+                        token.contains('/')
+                            && !token.chars().all(|c| c == '/')
+                            && !is_slash_notation(&token)
                     })
                 || chars.iter().enumerate().any(|(index, c)| {
                     (*c == '/'
+                        && chars
+                            .get(index + 1)
+                            .is_some_and(|next| !next.is_whitespace() && *next != '/')
                         && (index == 0
                             || chars[index - 1].is_whitespace()
                             || "\"'=:([]{`".contains(chars[index - 1])))
@@ -252,6 +275,7 @@ mod tests {
         assert_eq!(event["data"]["notation"], "audio/MIDI and/or C/E C4 1/3");
         assert_eq!(event["data"]["chords"], "Cmaj7/E F#m/C# G/Bb");
         assert_eq!(event["data"]["path"], "[redacted local path]");
+        assert_eq!(event["data"]["chords"], "Cmaj7/E F#m/C# G/Bb");
         assert_eq!(
             payload["arguments"]["path"],
             "/Users/private/Music/a song.wav"
@@ -277,5 +301,34 @@ mod tests {
         let event: Value = serde_json::from_str(written.lines().next().unwrap()).unwrap();
         assert_eq!(event["kind"], "model_request");
         assert!(event["data"]["text"].as_str().unwrap().chars().count() <= MAX_FIELD_CHARS + 1);
+    }
+
+    #[test]
+    fn static_results_and_lone_slashes_are_not_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut writer = TraceWriter::open(directory.path(), uuid::Uuid::new_v4());
+        writer.event(
+            "tool",
+            json!({"result": "Dm9 → G13 / A7alt", "arguments": {"message": "Bdim7 / A7alt"}}),
+        );
+        writer.event_with_static_result(
+            "tool",
+            json!({"result": "- project_summary: tempo, mute/solo state", "arguments": {"path": "/Users/private/a.wav"}}),
+        );
+        let written = std::fs::read_to_string(writer.path().unwrap()).unwrap();
+        let events: Vec<Value> = written
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events[0]["data"]["result"], "Dm9 → G13 / A7alt");
+        assert_eq!(events[0]["data"]["arguments"]["message"], "Bdim7 / A7alt");
+        assert_eq!(
+            events[1]["data"]["result"],
+            "- project_summary: tempo, mute/solo state"
+        );
+        assert_eq!(
+            events[1]["data"]["arguments"]["path"],
+            "[redacted local path]"
+        );
     }
 }

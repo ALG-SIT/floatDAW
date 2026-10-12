@@ -139,11 +139,12 @@ describe("PartnerRunSummary", () => {
     expect(preferenceCandidate([{ stage: "preference_candidate", status: "pending_approval", content: candidate }])?.text).toBe(candidate.text);
   });
 
-  it("marks fail and unavailable checks and explains the single Undo", async () => {
+  it("explains the single Undo and no longer lists edits or verification", async () => {
     await render(<PartnerRunSummary run={partnerRun(artifacts)!} />, "en");
-    expect(container.querySelector("[data-status=fail]")).not.toBeNull();
-    expect(container.querySelector("[data-status=unavailable]")).not.toBeNull();
     expect(container.textContent).toContain("One Undo reverts every change");
+    expect(container.textContent).not.toContain("Lead -3 dB");
+    expect(container.textContent).not.toContain("Verification");
+    expect(container.querySelector("[data-status]")).toBeNull();
   });
 
   it("omits the Undo note for a draft", async () => {

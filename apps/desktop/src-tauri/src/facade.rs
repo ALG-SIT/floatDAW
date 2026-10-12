@@ -2816,11 +2816,53 @@ impl DesktopFacade {
     pub(crate) fn save_project_result(
         &self,
     ) -> Result<float_engine::EngineSaveResult, DesktopError> {
+        self.save_project_result_with_context(None)
+    }
+
+    pub(crate) fn save_project_result_with_context(
+        &self,
+        context: Option<ApplyContext>,
+    ) -> Result<float_engine::EngineSaveResult, DesktopError> {
+        self.save_project_result_with_context_at_revision(context, None)
+    }
+
+    pub(crate) fn save_project_result_with_context_at_revision(
+        &self,
+        context: Option<ApplyContext>,
+        expected_revision: Option<ProjectRevision>,
+    ) -> Result<float_engine::EngineSaveResult, DesktopError> {
         let _save = self.save_lock.lock().map_err(|_| DesktopError::StateLock)?;
-        let production_fingerprint = self.tool_api.production_store().persist_current_state()?;
-        let result = self
-            .service
-            .save_project(&self.project_dir, self.app_version.clone())?;
+        if let Some(expected) = expected_revision {
+            let (_, current) = self.project_snapshot()?;
+            if current != expected {
+                return Err(float_engine::EngineServiceThreadError::Service(
+                    float_engine::EngineServiceError::Command(
+                        float_core::CommandError::StaleDraft {
+                            base: expected.get(),
+                            current: current.get(),
+                        },
+                    ),
+                )
+                .into());
+            }
+        }
+        // A revision-fenced request must be accepted by Service before writing
+        // its production sidecar. Keep ordinary UI saves in their original order.
+        let production_fingerprint = if expected_revision.is_none() {
+            Some(self.tool_api.production_store().persist_current_state()?)
+        } else {
+            None
+        };
+        let result = self.service.save_project_with_context_at_revision(
+            &self.project_dir,
+            self.app_version.clone(),
+            context,
+            expected_revision,
+        )?;
+        let production_fingerprint = match production_fingerprint {
+            Some(fingerprint) => fingerprint,
+            None => self.tool_api.production_store().persist_current_state()?,
+        };
         let revision = result.manifest().project_revision().get();
         if let Some(container) = &self.container {
             let mut packed = self

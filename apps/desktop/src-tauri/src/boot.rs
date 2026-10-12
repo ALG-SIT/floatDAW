@@ -109,6 +109,10 @@ pub struct BootOptions {
     pub work_root: PathBuf,
     /// Real device output or a real-time-paced null backend.
     pub audio: AudioMode,
+    /// App-level plug-in catalog to share with the runtime. The desktop app
+    /// manages one before any project opens, so Settings can list and scan
+    /// plug-ins from the startup screen; `None` creates a private catalog.
+    pub plugin_catalog: Option<crate::plugin_catalog::PluginCatalogManager>,
 }
 
 /// Result of a successful boot: the runtime plus a facade clone for pumps and servers.
@@ -213,7 +217,7 @@ pub fn boot_runtime<P: StartupPrompter>(
             Arc::clone(&service),
         );
         let drafts = DraftStore::default();
-        let catalog = crate::plugin_catalog::PluginCatalogManager::default();
+        let catalog = options.plugin_catalog.clone().unwrap_or_default();
         let tool_api = Arc::new(configure_ml(
             ToolApi::new_with_draft_store(
                 Arc::clone(&service),

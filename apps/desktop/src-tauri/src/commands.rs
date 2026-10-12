@@ -383,27 +383,37 @@ pub(crate) fn save_template_snapshot(
     .map_err(error_string)
 }
 
+/// Shown when MCP connection management is used before a project is open.
+const MCP_NEEDS_PROJECT: &str = "Open a project to manage MCP connections.";
+
 #[tauri::command]
 pub async fn approve_http_grant(
-    state: State<'_, Arc<DesktopRuntime>>,
+    app: tauri::AppHandle,
     label: String,
 ) -> Result<ApprovedHttpGrant, String> {
+    // The MCP server belongs to the open project; before one is open there is
+    // nothing to connect to.
+    let state = app
+        .try_state::<Arc<DesktopRuntime>>()
+        .ok_or_else(|| MCP_NEEDS_PROJECT.to_owned())?;
     let (grant, token) = state.http_auth.issue_named_connection_token(label);
     Ok(ApprovedHttpGrant { grant, token })
 }
 
 #[tauri::command]
-pub async fn list_http_grants(
-    state: State<'_, Arc<DesktopRuntime>>,
-) -> Result<Vec<HttpGrant>, String> {
-    Ok(state.http_auth.grants())
+pub async fn list_http_grants(app: tauri::AppHandle) -> Result<Vec<HttpGrant>, String> {
+    // No project means no MCP server and therefore no grants yet.
+    Ok(app
+        .try_state::<Arc<DesktopRuntime>>()
+        .map(|state| state.http_auth.grants())
+        .unwrap_or_default())
 }
 
 #[tauri::command]
-pub async fn revoke_http_grant(
-    state: State<'_, Arc<DesktopRuntime>>,
-    grant_id: String,
-) -> Result<bool, String> {
+pub async fn revoke_http_grant(app: tauri::AppHandle, grant_id: String) -> Result<bool, String> {
+    let state = app
+        .try_state::<Arc<DesktopRuntime>>()
+        .ok_or_else(|| MCP_NEEDS_PROJECT.to_owned())?;
     Ok(state.http_auth.revoke_grant(&grant_id))
 }
 
@@ -1061,26 +1071,84 @@ pub async fn refine_ai_draft(
         return Err("Model ID must be provided".to_owned());
     }
     let config_dir = crate::config_dir_for_app(&app)?;
+    let log = crate::conversation_log::ConversationLog::refine(
+        &config_dir,
+        crate::conversation_log::Origin::App,
+        &request_id,
+        &provider,
+        endpoint.as_deref(),
+        &model,
+        parent_draft_id,
+        &routing,
+        feedback,
+    );
+    let result = refine_ai_draft_request(
+        app,
+        state,
+        provider_boundary,
+        secrets,
+        registry,
+        config_dir,
+        parent_draft_id,
+        routing,
+        feedback.to_owned(),
+        request_id,
+        provider,
+        endpoint,
+        model,
+    )
+    .await;
+    log.finish_refine(&result);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn refine_ai_draft_request(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<DesktopRuntime>>,
+    provider_boundary: State<'_, std::sync::Arc<dyn crate::ai_provider::AiProvider>>,
+    secrets: State<'_, crate::secrets::AiSecretManager>,
+    registry: State<'_, crate::ai_provider::AiRequestRegistry>,
+    config_dir: std::path::PathBuf,
+    parent_draft_id: Uuid,
+    routing: float_core::RefineRouting,
+    feedback: String,
+    request_id: String,
+    provider: crate::ai_provider::AiProviderKind,
+    endpoint: Option<String>,
+    model: String,
+) -> Result<RefineAiResult, String> {
     let settings_path = config_dir.join("settings.json");
-    let settings = crate::settings::load_settings(&settings_path)?;
     if provider == crate::ai_provider::AiProviderKind::Gemini {
         crate::settings::verify_cloud_consent_from_path(&settings_path)?;
     }
     let secret = secrets
         .read_secret(&provider)?
         .map(crate::secrets::RedactedSecret);
-    let timeout = Duration::from_secs(
-        settings
-            .ai
-            .timeout_seconds
-            .unwrap_or(crate::ai_provider::DEFAULT_AI_TIMEOUT_SECONDS) as u64,
-    );
+    let timeout = crate::ai_provider::NO_AI_TIME_LIMIT;
     let (generation, cancellation_token) = registry.register(request_id.clone());
     let _guard = UnregisterGuard {
         registry: &registry,
         request_id: &request_id,
         generation,
     };
+    // The proposal card shows the refine stages, like the Partner panel does.
+    let progress_app = app.clone();
+    let progress_request_id = request_id.clone();
+    let progress_cancellation_token = cancellation_token.clone();
+    let progress_registry = (*registry).clone();
+    let on_progress: AiProgressCallback = Arc::new(move |update| {
+        if progress_cancellation_token.is_cancelled() {
+            return;
+        }
+        let mut payload = serde_json::to_value(update).unwrap_or_default();
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("request_id".into(), serde_json::json!(progress_request_id));
+        }
+        progress_registry.with_current_request(&progress_request_id, generation, || {
+            let _ = progress_app.emit("float://ai-progress", payload);
+        });
+    });
 
     refine_ai_draft_core(
         &state.facade,
@@ -1089,11 +1157,12 @@ pub async fn refine_ai_draft(
         cancellation_token,
         parent_draft_id,
         routing,
-        feedback.to_owned(),
+        feedback,
         provider,
         endpoint.unwrap_or_default(),
         model,
         timeout,
+        Some(on_progress),
     )
     .await
 }
@@ -1111,7 +1180,9 @@ pub(crate) async fn refine_ai_draft_core(
     endpoint: String,
     model: String,
     timeout: Duration,
+    on_progress: Option<AiProgressCallback>,
 ) -> Result<RefineAiResult, String> {
+    notify_ai_progress(&on_progress, "context_preparation");
     let facade = facade.clone();
     let parent_batch = {
         let facade = facade.clone();
@@ -1158,6 +1229,7 @@ pub(crate) async fn refine_ai_draft_core(
     let mut last_error = String::new();
     let mut retained_text = String::new();
     for attempt in 0..=1 {
+        notify_ai_progress(&on_progress, "generation");
         let response = tokio::select! {
             result = provider_boundary.chat(
                 &provider,
@@ -1181,6 +1253,7 @@ pub(crate) async fn refine_ai_draft_core(
             }
             retained_text.push_str(response.text.trim());
         }
+        notify_ai_progress(&on_progress, "validation");
         let candidate = response
             .proposed_batch
             .ok_or_else(|| "AI refine response did not contain typed tool arguments".to_owned());
@@ -1910,9 +1983,8 @@ pub async fn list_ai_models(
     let raw_secret = secrets.read_secret(&provider)?;
     let redacted = raw_secret.map(crate::secrets::RedactedSecret);
     let ep = endpoint.unwrap_or_default();
-    let to = Duration::from_secs(
-        timeout_seconds.unwrap_or(crate::ai_provider::DEFAULT_AI_TIMEOUT_SECONDS) as u64,
-    );
+    // Listing models is a connectivity probe, not AI work, so it stays bounded.
+    let to = Duration::from_secs(u64::from(timeout_seconds.unwrap_or(30)));
 
     provider_boundary
         .list_models(&provider, &ep, redacted.as_ref(), to, false)
@@ -1925,13 +1997,17 @@ pub(crate) struct AiProgressPlanStep {
     pub status: String,
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub(crate) struct AiProgressUpdate {
     pub stage: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<Vec<AiProgressPlanStep>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// Stage-specific fields (turn, delta, step_id, tool, ok, keep_text),
+    /// flattened into the event payload.
+    #[serde(flatten)]
+    pub detail: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 pub(crate) type AiProgressCallback = Arc<dyn Fn(AiProgressUpdate) + Send + Sync>;
@@ -1960,6 +2036,7 @@ fn notify_ai_progress(callback: &Option<AiProgressCallback>, stage: &str) {
             stage: stage.to_owned(),
             plan: None,
             summary: None,
+            detail: None,
         });
     }
 }
@@ -3060,6 +3137,55 @@ pub async fn chat_ai(
 ) -> Result<ChatAiResult, String> {
     let _ = (system_instruction, allow_proposal);
     let config_dir = crate::config_dir_for_app(&app)?;
+    let log = crate::conversation_log::ConversationLog::chat(
+        &config_dir,
+        crate::conversation_log::Origin::App,
+        &request_id,
+        &provider,
+        endpoint.as_deref(),
+        &model,
+        &messages,
+        scope_track_id.as_deref(),
+        scope_clip_id.as_deref(),
+    );
+    let result = chat_ai_request(
+        app,
+        state,
+        provider_boundary,
+        secrets,
+        registry,
+        config_dir,
+        request_id,
+        provider,
+        endpoint,
+        model,
+        messages,
+        timeout_seconds,
+        scope_track_id,
+        scope_clip_id,
+    )
+    .await;
+    log.finish(&result);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn chat_ai_request(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<DesktopRuntime>>,
+    provider_boundary: State<'_, std::sync::Arc<dyn crate::ai_provider::AiProvider>>,
+    secrets: State<'_, crate::secrets::AiSecretManager>,
+    registry: State<'_, crate::ai_provider::AiRequestRegistry>,
+    config_dir: std::path::PathBuf,
+    request_id: String,
+    provider: crate::ai_provider::AiProviderKind,
+    endpoint: Option<String>,
+    model: String,
+    messages: Vec<crate::ai_provider::AiChatRole>,
+    timeout_seconds: Option<u32>,
+    scope_track_id: Option<String>,
+    scope_clip_id: Option<String>,
+) -> Result<ChatAiResult, String> {
     let settings_path = config_dir.join("settings.json");
     let settings = crate::settings::load_settings(&settings_path)?;
     if provider == crate::ai_provider::AiProviderKind::Gemini {
@@ -3084,10 +3210,9 @@ pub async fn chat_ai(
         run_service_call("chat_ai query_state", move || Ok(facade.query_state().ok())).await?
     };
     let ep = endpoint.clone().unwrap_or_default();
-    let timeout = Duration::from_secs(
-        timeout_seconds.unwrap_or(crate::ai_provider::DEFAULT_AI_TIMEOUT_SECONDS) as u64,
-    );
-    let deadline = tokio::time::Instant::now() + timeout;
+    // AI requests have no time limit; `timeout_seconds` from older clients is ignored.
+    let _ = timeout_seconds;
+    let deadline = tokio::time::Instant::now() + crate::ai_provider::NO_AI_TIME_LIMIT;
     let (generation, cancellation_token) = registry.register(request_id.clone());
     let _guard = UnregisterGuard {
         registry: &registry,
@@ -3178,6 +3303,7 @@ pub async fn chat_ai(
         }),
         crate::partner::PartnerEnvironment {
             config_dir: Some(config_dir),
+            reasoning: settings.ai.partner_reasoning,
         },
     )
     .await
@@ -3240,16 +3366,21 @@ pub struct McpEndpointInfo {
 
 /// Tauri command to retrieve the bound loopback HTTP endpoint for external MCP.
 #[tauri::command]
-pub async fn mcp_endpoint_info(
-    state: State<'_, Arc<DesktopRuntime>>,
-) -> Result<McpEndpointInfo, String> {
-    let http = state.http.lock().map_err(|e| e.to_string())?;
-    let address = http.as_ref().and_then(|h| h.address());
-    let url = address.map(|addr| format!("http://{}/mcp", addr));
-
+pub async fn mcp_endpoint_info(app: tauri::AppHandle) -> Result<McpEndpointInfo, String> {
     let executable_path = std::env::current_exe()
         .ok()
         .map(|p| p.to_string_lossy().to_string());
+    // Before a project opens there is no MCP server yet: report no URL.
+    let Some(state) = app.try_state::<Arc<DesktopRuntime>>() else {
+        return Ok(McpEndpointInfo {
+            url: None,
+            executable_path,
+            project_path: None,
+        });
+    };
+    let http = state.http.lock().map_err(|e| e.to_string())?;
+    let address = http.as_ref().and_then(|h| h.address());
+    let url = address.map(|addr| format!("http://{}/mcp", addr));
 
     let project_path = Some(state.facade.project_dir().to_string_lossy().to_string());
 
@@ -3300,6 +3431,7 @@ mod tests {
                 config_dir: directory.path().to_path_buf(),
                 work_root: directory.path().join("work"),
                 audio: crate::AudioMode::Null,
+                plugin_catalog: None,
             },
             &crate::boot::NonInteractivePrompter {
                 on_unclean: crate::boot::UncleanShutdownPolicy::Discard,

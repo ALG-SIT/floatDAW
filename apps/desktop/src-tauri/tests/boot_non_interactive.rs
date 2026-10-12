@@ -61,6 +61,7 @@ fn options(project_dir: &Path, config_dir: &Path, force_new: bool) -> BootOption
         config_dir: config_dir.to_path_buf(),
         work_root: config_dir.join("work"),
         audio: AudioMode::Null,
+        plugin_catalog: None,
     }
 }
 

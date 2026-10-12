@@ -68,20 +68,19 @@ describe("PartnerWorkCandidates", () => {
     expect(dependencyClosure(branch.changes, ["reverb"])).toEqual(["reverb"]);
   });
 
-  it("renders nothing for an ordinary answer without a derived brief or alternatives", async () => {
+  it("renders nothing for an ordinary answer without alternatives", async () => {
     branches = [];
     await render();
     expect(container.querySelector("[data-testid=partner-work]")).toBeNull();
   });
 
-  it("shows the goal, conditions and plan the Partner derived, without any input forms", async () => {
-    branches = [];
+  it("does not show the brief the Partner derived from the request", async () => {
     session = { ...session, constraints: ["130 BPM", "Keep the drums"], plan: ["Write chords", "Balance"] };
     await render();
     const card = container.querySelector("[data-testid=partner-work]");
-    expect(card?.textContent).toContain("Make a chorus");
-    expect(card?.textContent).toContain("130 BPM");
-    expect(card?.textContent).toContain("Write chords");
+    expect(card?.textContent).not.toContain("Make a chorus");
+    expect(card?.textContent).not.toContain("130 BPM");
+    expect(card?.textContent).not.toContain("Write chords");
     expect(card?.querySelector("textarea, input[type=text]")).toBeNull();
   });
 

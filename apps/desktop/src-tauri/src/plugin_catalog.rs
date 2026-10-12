@@ -98,6 +98,13 @@ pub struct PluginCatalogManager {
     state: Arc<Mutex<CatalogState>>,
 }
 
+impl std::fmt::Debug for PluginCatalogManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginCatalogManager")
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for CatalogState {
     fn default() -> Self {
         Self {

@@ -1164,6 +1164,17 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             let provider_endpoint = endpoint.clone().unwrap_or_default();
             let config_dir = ctx.config_dir.clone();
             let event_sink = ctx.progress_sink();
+            let log = crate::conversation_log::ConversationLog::chat(
+                &config_dir,
+                crate::conversation_log::Origin::Automation,
+                &request_id,
+                &provider,
+                endpoint.as_deref(),
+                &model,
+                &messages,
+                scope_track_id.as_deref(),
+                scope_clip_id.as_deref(),
+            );
             let result = ctx.block_on_ai(async move {
                 let (generation, cancellation_token) = registry.register(request_id.clone());
                 let _guard = crate::commands::UnregisterGuard {
@@ -1171,10 +1182,10 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                     request_id: &request_id,
                     generation,
                 };
-                let timeout = Duration::from_secs(u64::from(
-                    timeout_seconds.unwrap_or(crate::ai_provider::DEFAULT_AI_TIMEOUT_SECONDS),
-                ));
-                let deadline = tokio::time::Instant::now() + timeout;
+                // AI requests have no time limit; `timeout_seconds` is accepted and ignored.
+                let _ = timeout_seconds;
+                let deadline =
+                    tokio::time::Instant::now() + crate::ai_provider::NO_AI_TIME_LIMIT;
                 registry.with_current_request(&request_id, generation, || {
                     event_sink.emit_event(
                         "float://ai-progress",
@@ -1243,11 +1254,14 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                     }),
                     crate::partner::PartnerEnvironment {
                         config_dir: Some(config_dir),
+                        reasoning: settings.ai.partner_reasoning,
                     },
                 )
                 .await
-            })??;
-            ok(result)
+            });
+            let result = result.map_err(|error| error.message).and_then(|result| result);
+            log.finish(&result);
+            ok(result?)
         }
         "refine_ai_draft" => {
             let parent_draft_id: uuid::Uuid = param(params, "parent_draft_id")?;
@@ -1264,7 +1278,6 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                 return Err(RpcError::new("Model ID must be provided"));
             }
             let settings_path = ctx.settings_path();
-            let settings = crate::settings::load_settings(&settings_path)?;
             if provider == crate::ai_provider::AiProviderKind::Gemini {
                 crate::settings::verify_cloud_consent_from_path(&settings_path)?;
             }
@@ -1272,15 +1285,21 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                 .secrets
                 .read_secret(&provider)?
                 .map(crate::secrets::RedactedSecret);
-            let timeout = Duration::from_secs(u64::from(
-                settings
-                    .ai
-                    .timeout_seconds
-                    .unwrap_or(crate::ai_provider::DEFAULT_AI_TIMEOUT_SECONDS),
-            ));
+            let timeout = crate::ai_provider::NO_AI_TIME_LIMIT;
             let facade = facade.clone();
             let boundary = Arc::clone(&ctx.ai_provider);
             let registry = ctx.ai_registry.clone();
+            let log = crate::conversation_log::ConversationLog::refine(
+                &ctx.config_dir,
+                crate::conversation_log::Origin::Automation,
+                &request_id,
+                &provider,
+                endpoint.as_deref(),
+                &model,
+                parent_draft_id,
+                &routing,
+                &feedback,
+            );
             let result = ctx.block_on_ai(async move {
                 let (generation, cancellation_token) = registry.register(request_id.clone());
                 let _guard = crate::commands::UnregisterGuard {
@@ -1300,10 +1319,13 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                     endpoint.unwrap_or_default(),
                     model,
                     timeout,
+                    None,
                 )
                 .await
-            })??;
-            ok(result)
+            });
+            let result = result.map_err(|error| error.message).and_then(|result| result);
+            log.finish_refine(&result);
+            ok(result?)
         }
         "cancel_ai_request" => {
             let request_id: String = param(params, "request_id")?;
@@ -1384,6 +1406,7 @@ mod ai_progress_tests {
                 status: "in_progress".into(),
             }]),
             summary: Some("Measure low frequencies first.".into()),
+            detail: None,
         });
         let event = events.recv().unwrap();
         assert_eq!(event.event, "float://ai-progress");
@@ -1438,6 +1461,7 @@ mod ai_progress_tests {
             stage: "stale".into(),
             plan: None,
             summary: None,
+            detail: None,
         });
         old_text("stale text".into());
         assert!(events.try_recv().is_err());
@@ -1453,6 +1477,7 @@ mod ai_progress_tests {
             stage: "current".into(),
             plan: None,
             summary: None,
+            detail: None,
         });
         let event = events.recv().unwrap();
         assert_eq!(event.payload["stage"], "current");

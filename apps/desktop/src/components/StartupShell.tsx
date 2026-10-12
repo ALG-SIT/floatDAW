@@ -354,7 +354,7 @@ export function StartupShell({
           </div>
           <h2>{t("hub.startupError")}</h2>
           <p className="startup-error-detail">
-            {startupState.error || "An unexpected error occurred during startup."}
+            {startupState.error || t("hub.startupErrorUnknown")}
           </p>
           <div className="startup-error-actions">
             <button

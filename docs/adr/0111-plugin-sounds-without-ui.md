@@ -1,0 +1,71 @@
+# ADR-0111: 外部プラグインの音色を画面を開かずに読み込む
+
+- Status: Accepted
+- Date: 2026-10-12
+
+## 背景
+
+AIパートナーと外部Agentは、外部プラグイン（VST3、AU）を音源として挿せる。しかし、音色を選ぶ手段がなかった。Massive XやKontaktは既定の状態のまま挿さり、Kontakt、Komplete Kontrol、Battery 4は音色が空なので鳴らない。外部プラグインのパラメータは名前で設定できず、音色はプラグインの画面でしか選べなかった。
+
+プラグインの状態は、VST3では`IComponent::getState`のバイト列であり、本アプリは[ADR-0031](0031-vst3-ibstream-state-blobs.md)によってそれを内容のハッシュで保存し、`LoadPluginPreset`で復元する。音色のファイルから同じ形式の状態を取り出せれば、画面を開かずに音色を変えられる。
+
+## 決定
+
+外部プラグインの音色を、共通operationの`list_plugin_presets`、`load_plugin_preset`、`save_plugin_preset`で扱う。内部Partnerも外部のMCP Agentも同じ操作を使う。
+
+### 音色の出どころ
+
+| 出どころ | ファイル | 状態の取り出し方 |
+| --- | --- | --- |
+| NKSプリセット | `.nksf`、`.nksfx` | RIFF `NIKS`の`PCHK`チャンクから先頭4バイト（版）を除いた残り |
+| VST3プリセット | `.vstpreset` | `Comp`チャンク |
+| 保存した音色 | アプリのデータディレクトリの`sound-library/<プラグイン名>/<名前>.vstpreset` | `Comp`チャンク |
+
+NKSはNative Instrumentsのプリセット形式で、UJAM、Universal Audio、iZotope、Wavesなども使う。どのプラグイン向けかは`PLID`チャンクで分かる。`VST3.uid`があればVST3のクラスIDとして照合する。VST2のID（`VST.magic`）だけの場合は、VST3のクラスIDが「`VST`、IDの4バイト、名前の先頭」で始まる規則で照合する（Massive Xは`VSTNi$Hmassive x`）。状態はVST3版へ読み込む。AU版は状態の形式が異なるので対象にしない。
+
+### 走査と索引
+
+プリセットのファイルは、次のフォルダから探す。
+
+- `/Library/Application Support`、`/Applications/Waves/Data`
+- `/Library/Audio/Presets`、`~/Library/Audio/Presets`
+- `~/Library/Application Support/Native Instruments`、`~/Documents/Native Instruments`
+- Native Instrumentsの製品が登録したライブラリのフォルダ（`com.native-instruments.*.plist`の`ContentDir`）
+- 保存した音色のフォルダ
+
+NKSは、メタデータの`NISI`（名前、バンク、種類、性格）と`PLID`だけを読み、`PCHK`の手前で止める。読んだヘッダは`plugin-preset-index.json`へ保存し、大きさと更新時刻が同じファイルは読み直さない。プロセス内では10分間再利用し、音色を保存したときは走査し直す。この環境では約1万件の索引を2.5秒で作れた。
+
+### 読み込み
+
+`load_plugin_preset`は、プリセットの対象とインスタンスのプラグインが一致することを確かめ、状態をプロジェクトのblobへ保存し、`LoadPluginPreset`を1回のコミットで適用する。期待するrevisionで囲い、Undo1回で戻せる。既存のパラメータの上書きは消し、プリセットどおりの音にする。内部Partnerでは、revisionをハーネスが決める（`load_factory_instrument`と同じ扱い）。
+
+NKSのチャンクは、宣言された長さが64 MB以下で、パディングを含めてファイルの残りに収まることを、メモリを確保する前に確かめる。保存と読み込みの失敗は固定のエラー文で返し、ローカルのパスをモデルへ送らない。
+
+古いプロジェクトがVST3をバンドルのパスで記録している場合は、カタログで同じバンドルのクラスIDを引いてから、音色の照合と保存を行う。候補がない場合や複数ある場合は操作を拒否する。
+
+### Kontaktなどのサンプラー
+
+Kontaktのライブラリの`.nki`は、本体が暗号化されている。Kontaktの状態も同じ形式で、楽器を含む部分は暗号化される。暗号を解いて状態を組み立てる方式は採らない。Kontaktの音色は、Kontakt自身が作った状態だけを再利用する。
+
+- 利用者がプラグインの画面で一度楽器を選んだ後、`save_plugin_preset`で名前を付けて保存する。保存した音色は、以後どのプロジェクトでも画面を開かずに読み込める。
+- `save_plugin_preset`は保存済みの音色を上書きしない。同じ名前があれば拒否する。音色を消す操作は承認を要する破壊的な操作になるため、この操作には持たせない。
+- `save_plugin_preset`は、`query_state`から得た`expected_revision`を必須とする。内部Partnerではハーネスが実行権限のrevisionを設定する。対象のインスタンス、VST3のクラスID、同名ファイルを検査してから、プロジェクトを保存して状態を取り込む。Serviceは取り込みを始める前と、取得した状態を反映する前にrevisionを確かめる。他の編集が入った場合は`StaleDraft`で拒否し、音色ファイルを作らない。状態参照の更新にも、呼び出したAgentの権限、actor、action、Undo groupを渡す。再生中や録音中で取り込みが保留された場合と、取り込みが不完全だった場合は、古い状態を保存しないよう失敗させる。
+- 他のアプリで保存した`.vstpreset`も、上記のフォルダにあれば使える。
+
+`list_plugin_presets`は、サンプラーを指定した検索にこの扱いを説明する文を添える。
+
+## 却下した案
+
+- **`.nki`をKontaktの状態として渡す**: Kontaktは状態の形式として拒否する（`plugin_state_load_failed`）。
+- **空の状態の中身を`.nki`の音源項目へ差し替える**: Kontaktは楽器として解釈するが、「コンテンツが見つからない」というモーダルの警告を出し、画面を開くまで読み込みを保留する。ヘッドレスの子プロセスでは警告が閉じられず、状態の読み込みが90秒の上限で失敗する。マルチ（`.nkm`）でも同じだった。
+- **暗号化された音源を展開してマルチへ包み直す**: ベンダーの暗号を解くことになるので採らない。
+- **Komplete Kontrolの状態にプリセットの場所を書く**: Komplete Kontrolの状態はboostのバイナリ形式で、空の状態にもサンプル再生機能の`.wav`の場所にも、Kontaktの楽器を指す項目はなかった。
+
+## 影響
+
+- Partnerは、外部音源を挿した直後に`list_plugin_presets`で音色を選び、`load_plugin_preset`で読み込む。システムプロンプトでこの手順を指示する。
+- オフライン描画は、子プロセスがサンプルを読み込んでいる間は描画を待つ（[ADR-0098](0098-offline-foreign-plugin-preparation.md)の追記）。
+- Massive Xは、読み込みスレッドが待機状態になった後も、オフライン描画が無音のままのことがある。リアルタイム再生では鳴る。検証では、外部プラグインの無音を`unavailable`として扱う（[ADR-0110](0110-partner-harness.md)の「検証」）。
+- Draftモードでは`load_plugin_preset`を使えない。Draftの中のインスタンスはまだプロジェクトにないためである。
+- VST3のスキャン結果とクラッシュ履歴は、アプリの設定フォルダに置く。OSの一時フォルダに置くと、Macの再起動で消え、プロジェクトのVST3プラグインが次のスキャンまで起動できなくなる。
+- 音色を読み込んだ直後の保存が、読み込んだ状態を古い状態で上書きしないようにした（[ADR-0095](0095-plugin-state-capture-and-undo.md)の追記）。

@@ -58,6 +58,50 @@ pub(super) fn effect_short_id(project: &Project, effect: &EffectInstance) -> Str
     )
 }
 
+/// Replaces every string that is exactly a short ID (`t:3f2a`, `fx:91c0`) of
+/// one track or effect in `project` with its full UUID. The music tools accept
+/// short IDs, but shared operations and raw commands take UUIDs; models copy
+/// the short IDs the tools show them. Other strings, including unknown or
+/// ambiguous short IDs, are left for the operation to reject.
+pub(crate) fn expand_short_ids(project: &Project, value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            if let Some(id) = short_id_target(project, text) {
+                *text = id.to_string();
+            }
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| expand_short_ids(project, item)),
+        Value::Object(map) => map
+            .values_mut()
+            .for_each(|item| expand_short_ids(project, item)),
+        _ => {}
+    }
+}
+
+fn short_id_target(project: &Project, text: &str) -> Option<Uuid> {
+    let (prefix, digits) = text.split_once(':')?;
+    if !(MIN_SHORT_ID_DIGITS..=32).contains(&digits.len())
+        || !digits.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let digits = digits.to_ascii_lowercase();
+    let ids: Vec<Uuid> = match prefix {
+        "t" => project.tracks().iter().map(|t| t.id().as_uuid()).collect(),
+        "fx" => project
+            .tracks()
+            .iter()
+            .flat_map(|t| t.chain().iter().map(|e| e.id().as_uuid()))
+            .collect(),
+        _ => return None,
+    };
+    let mut matches = ids.into_iter().filter(|id| hex(*id).starts_with(&digits));
+    let found = matches.next()?;
+    matches.next().is_none().then_some(found)
+}
+
 /// Short ID of a track the project does not contain yet.
 pub(super) fn new_track_short_id(project: &Project, id: Uuid) -> String {
     format!(

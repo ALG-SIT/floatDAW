@@ -226,6 +226,29 @@ fn note_warnings(grid: &BarGrid, notes: &[TimelineNote], warnings: &mut Vec<Stri
     }
 }
 
+/// Float Drums plays only its General MIDI pad notes; every other note is
+/// silent. Models often write a kick as C1 (24) instead of C2 (36).
+fn drum_pad_warnings(notes: &[TimelineNote], warnings: &mut Vec<String>) {
+    let pads: Vec<u8> = (0..float_dsp::DRUM_PAD_COUNT)
+        .filter_map(float_dsp::drum_pad_note)
+        .collect();
+    let silent = notes.iter().filter(|n| !pads.contains(&n.key)).count();
+    if silent > 0 {
+        let names = pads
+            .iter()
+            .map(|key| format!("{} ({key})", super::notation::format_pitch(*key)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        warnings.push(format!(
+            "{silent} note(s) trigger no Float Drums pad and stay silent. Pads: {names}; kick C2 (36), snare D2 (38), closed hi-hat F#2 (42)."
+        ));
+    }
+}
+
+fn is_float_drums(plugin: &str) -> bool {
+    plugin == "builtin:float.drums"
+}
+
 fn local_notes(notes: &[TimelineNote], clip_start: i64, local_start: i64) -> ToolResult<Vec<Note>> {
     notes
         .iter()
@@ -303,6 +326,9 @@ fn create_midi_part(
         ));
     }
     note_warnings(&grid, &parsed.notes, &mut warnings);
+    if is_float_drums(&instrument.id) {
+        drum_pad_warnings(&parsed.notes, &mut warnings);
+    }
     if let Some(db) = args.gain_db {
         gain_warning(db, &mut warnings);
     }
@@ -481,6 +507,13 @@ fn write_notes(project: &Project, args: WriteNotesArgs) -> ToolResult<CompiledEd
         considered.extend(existing.iter().map(|e| e.timeline));
     }
     note_warnings(&grid, &considered, &mut warnings);
+    if track
+        .chain()
+        .iter()
+        .any(|effect| is_float_drums(&super::resolve::qualified_id(effect.plugin_id())))
+    {
+        drum_pad_warnings(&parsed.notes, &mut warnings);
+    }
     if covering.is_none() && !parsed.notes.is_empty() {
         let tempo_overlap = track.clips().iter().any(|clip| {
             let (start, end) = clip_span(clip, tempo);

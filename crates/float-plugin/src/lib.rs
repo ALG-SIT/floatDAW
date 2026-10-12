@@ -1610,9 +1610,20 @@ impl Blacklist {
     }
 }
 
+static VST3_CACHE_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Selects where the VST3 scan cache and crash blacklist live for this process.
+/// Applications pass a directory that survives a restart; the system temporary
+/// folder, the fallback, is emptied when macOS restarts. The first call wins and
+/// `FLOAT_VST3_CACHE_DIR` still overrides it. Returns whether this call set it.
+pub fn use_vst3_cache_dir(directory: PathBuf) -> bool {
+    VST3_CACHE_DIR.set(directory).is_ok()
+}
+
 fn cache_dir() -> PathBuf {
     std::env::var_os(VST3_CACHE_DIR_ENV)
         .map(PathBuf::from)
+        .or_else(|| VST3_CACHE_DIR.get().cloned())
         .unwrap_or_else(std::env::temp_dir)
 }
 

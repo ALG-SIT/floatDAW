@@ -11,10 +11,6 @@ import PartnerMemorySettings from "./PartnerMemorySettings";
 import { parseThemePreference } from "../theme";
 import type { ThemePreference } from "../theme";
 
-/// Mirrors `DEFAULT_AI_TIMEOUT_SECONDS` in `ai_provider.rs`. Local providers
-/// spend most of the budget on prefilling the ~15k-token command schema.
-const DEFAULT_AI_TIMEOUT_SECONDS = 180;
-
 const SAMPLE_RATES = [44100, 48000, 96000] as const;
 const BUFFER_SIZES = [64, 128, 256, 512, 1024, 2048] as const;
 
@@ -80,12 +76,13 @@ export default function SettingsModal({
     provider: null,
     endpoint: null,
     model: null,
-    timeout_seconds: DEFAULT_AI_TIMEOUT_SECONDS,
+    timeout_seconds: null,
     cloud_consent: false,
     jev_enabled: false,
     jev_endpoint: "https://api.typesafe.ai/v1/systemone",
     jev_model: "jev-latest",
     jev_cloud_consent: false,
+    partner_reasoning: false,
   };
   // Per-provider endpoint/model kept for the lifetime of this modal session, so switching providers and back is lossless.
   const providerMemoryRef = useRef<Partial<Record<AiProviderId, { endpoint: string; model: string }>>>({});
@@ -188,7 +185,7 @@ export default function SettingsModal({
       const list = await invoke<{ id: string }[]>("list_ai_models", {
         provider: ai.provider,
         endpoint: usesLocalEndpoint ? ai.endpoint || null : null,
-        timeoutSeconds: ai.timeout_seconds || null,
+        timeoutSeconds: null,
       });
       const ids = list.map((m) => m.id);
       setModels(ids);
@@ -212,7 +209,7 @@ export default function SettingsModal({
         provider: ai.provider,
         endpoint: usesLocalEndpoint ? ai.endpoint || null : null,
         model: ai.model || null,
-        timeoutSeconds: ai.timeout_seconds || null,
+        timeoutSeconds: null,
       });
       setTestResult(t("aiSettings.connectionOk"));
     } catch (err) {
@@ -570,8 +567,8 @@ export default function SettingsModal({
                     onChange={(e) => setSecret(e.target.value)}
                     placeholder={secretSource !== "missing" ? t("aiSettings.secretRegistered") : t("aiSettings.secretPlaceholder")}
                   />
-                  <div style={{ marginTop: "6px", display: "flex", gap: "8px", alignItems: "center" }}>
-                    <label style={{ display: "flex", alignItems: "center", gap: "4px", fontSize: "11px", fontWeight: "normal" }}>
+                  <div className="secret-actions">
+                    <label>
                       <input
                         type="checkbox"
                         checked={sessionOnly}
@@ -579,11 +576,11 @@ export default function SettingsModal({
                       />
                       {t("aiSettings.sessionOnly")}
                     </label>
-                    <button type="button" className="secondary" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={handleSaveSecret}>
+                    <button type="button" className="secondary" onClick={handleSaveSecret}>
                       {t("aiSettings.registerSecret")}
                     </button>
                     {secretSource !== "missing" && secretSource !== "development_env" && (
-                      <button type="button" className="secondary danger" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={handleDeleteSecret}>
+                      <button type="button" className="secondary danger" onClick={handleDeleteSecret}>
                         {t("aiSettings.deleteSecret")}
                       </button>
                     )}
@@ -620,18 +617,6 @@ export default function SettingsModal({
                   <small>{t("aiSettings.modelCapabilityCaveat")}</small>
                 </div>
 
-                <div className="export-field">
-                  <label htmlFor="settings-ai-timeout">{t("aiSettings.timeout")}</label>
-                  <input
-                    id="settings-ai-timeout"
-                    type="number"
-                    value={ai.timeout_seconds ?? DEFAULT_AI_TIMEOUT_SECONDS}
-                    onChange={(e) => onChangeAi({ ...ai, timeout_seconds: Number(e.target.value) })}
-                    min="1"
-                    max="900"
-                  />
-                </div>
-
                 {ai.provider === "gemini" && (
                   <div className="export-field">
                     <label style={{ display: "flex", alignItems: "start", gap: "6px", fontWeight: "normal" }}>
@@ -646,6 +631,18 @@ export default function SettingsModal({
                     </label>
                   </div>
                 )}
+
+                <label className="settings-check-row">
+                  <input
+                    type="checkbox"
+                    checked={ai.partner_reasoning}
+                    onChange={(e) => onChangeAi({ ...ai, partner_reasoning: e.target.checked })}
+                  />
+                  <span>
+                    <strong>{t("aiSettings.partnerReasoningTitle")}</strong>
+                    <small>{t("aiSettings.partnerReasoningBody")}</small>
+                  </span>
+                </label>
 
                 <fieldset className="ai-routing-settings">
                   <legend>Jev</legend>

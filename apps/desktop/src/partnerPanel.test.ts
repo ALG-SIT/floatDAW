@@ -81,7 +81,7 @@ describe("AI partner panel layout regressions", () => {
   });
 
   it("keeps live announcements short and excludes elapsed timers and plan changes", () => {
-    expect(appSource).toContain('role="status" aria-live="polite" aria-atomic="true">{aiStageLabel(aiStage, t)}');
+    expect(appSource).toContain('role="status" aria-live="polite" aria-atomic="true">{t("partner.activityIdle")}');
     expect(appSource).toContain('className="partner-live-plan" role="group" aria-labelledby="partner-live-plan-heading"');
     expect(appSource).toContain('<small aria-hidden="true">{t("partner.elapsed"');
     expect(appSource).not.toContain('className="ai-magic-wait" role="status" aria-live="polite"');
@@ -90,7 +90,7 @@ describe("AI partner panel layout regressions", () => {
   it("clears a previous public summary when a replacement plan has no summary", () => {
     expect(appSource).toContain('if (stage === "partner_plan_updated") {');
     expect(appSource).toContain('setAiProgressSummary(summary ?? "");');
-    expect(appSource).toContain('else if (summary !== undefined) setAiProgressSummary(summary);');
+    expect(appSource).toContain("if (summary !== undefined) setAiProgressSummary(summary);");
   });
 
   it("keeps route internals and generation-stage artifacts out of chat messages", () => {

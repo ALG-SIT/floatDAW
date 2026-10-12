@@ -24,6 +24,7 @@ hound.workspace = true
 midir.workspace = true
 realfft.workspace = true
 rtrb.workspace = true
+same-file = "1.0.6"
 serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 uuid.workspace = true

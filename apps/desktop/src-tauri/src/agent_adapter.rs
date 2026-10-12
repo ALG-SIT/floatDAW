@@ -194,13 +194,23 @@ impl EventSink for ExportWaitSink {
                 .get("done")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let failed = payload.get("error").and_then(Value::as_str).is_some();
+            let error = payload.get("error").and_then(Value::as_str);
+            let failed = error.is_some();
+            // Other export errors can carry local paths; this one names only
+            // tracks and plug-in instances, and the agent must tell the user.
+            let message = match error {
+                Some(error) if error.starts_with("export_plugins_unavailable:") => format!(
+                    "{error}. These plug-ins could not start, so nothing was exported. Ask the user to rescan plug-ins in Settings, or replace or turn off these plug-ins."
+                ),
+                Some(_) => "Export failed; inspect runtime event details.".to_owned(),
+                None => String::new(),
+            };
             jobs.export = Some(json!({
                 "status": if !done {"running"} else if failed {"failed"} else {"completed"},
                 "progress": payload.get("progress"),
                 "degraded": payload.get("degraded"),
                 "warnings": payload.get("warnings"),
-                "error": failed.then_some("Export failed; inspect runtime event details."),
+                "error": failed.then_some(message),
             }));
         }
     }
@@ -535,6 +545,7 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
         descriptions.extend(crate::agent_runtime_operations::descriptions());
         descriptions.extend(crate::agent_music_operations::descriptions());
         descriptions.extend(crate::agent_sound_recording::descriptions());
+        descriptions.extend(crate::agent_plugin_presets::descriptions());
         descriptions
     }
 
@@ -546,6 +557,9 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
             return required;
         }
         if let Some(required) = crate::agent_sound_recording::requires_execution(method) {
+            return required;
+        }
+        if let Some(required) = crate::agent_plugin_presets::requires_execution(method) {
             return required;
         }
         !matches!(
@@ -608,6 +622,18 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                         "Sound or recording operation is unavailable.",
                     ))
                 });
+        }
+        if crate::agent_plugin_presets::requires_execution(method).is_some() {
+            // A failed settings read only hides third-party plug-ins from the catalog.
+            let _ = self.plugin_settings();
+            return crate::agent_plugin_presets::call(
+                &self.facade,
+                &self.catalog.snapshot().plugins,
+                &self.config_dir,
+                method,
+                params,
+                context,
+            );
         }
         if crate::agent_music_operations::requires_execution(method).is_some() {
             // A failed settings read only hides third-party plug-ins from the catalog.

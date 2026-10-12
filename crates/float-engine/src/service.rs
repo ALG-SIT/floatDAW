@@ -246,8 +246,12 @@ fn render_export_graph(
         project,
         media,
         generation,
-        cancelled,
+        OfflineGraphRenderContext {
+            cancelled,
+            master_sum_target,
+        },
         |graph| {
+            let blocked = unavailable_export_plugins(graph, project, master_sum_target);
             let master_sum_target = master_sum_target
                 .map(|track_id| {
                     graph
@@ -255,6 +259,9 @@ fn render_export_graph(
                         .ok_or(EngineServiceError::OfflineRenderTargetMissing(track_id))
                 })
                 .transpose()?;
+            if !blocked.is_empty() {
+                return Err(EngineServiceError::ExportPluginsUnavailable(blocked));
+            }
             let warnings = graph
                 .warnings()
                 .iter()
@@ -321,6 +328,154 @@ fn render_export_graph(
     )
 }
 
+// All files and backups live in one UUID-owned directory on the output
+// filesystem. Rendering never opens a destination; publication is reversible.
+struct StemExportPublication {
+    directory: PathBuf,
+    files: Vec<StemExportFile>,
+    committed: bool,
+}
+
+struct StemExportFile {
+    staged: PathBuf,
+    destination: PathBuf,
+    backup: Option<PathBuf>,
+    published: bool,
+}
+
+impl StemExportPublication {
+    fn new(output_path: &Path) -> std::io::Result<Self> {
+        let parent = output_path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let directory = parent.join(format!(".float-stem-export-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory)?;
+        Ok(Self {
+            directory,
+            files: Vec::new(),
+            committed: false,
+        })
+    }
+
+    fn stage(&mut self, destination: PathBuf) -> PathBuf {
+        let staged = self
+            .directory
+            .join(format!("render-{}.wav", self.files.len()));
+        self.files.push(StemExportFile {
+            staged: staged.clone(),
+            destination,
+            backup: None,
+            published: false,
+        });
+        staged
+    }
+
+    fn publish(&mut self, cancelled: &AtomicBool) -> Result<(), EngineServiceError> {
+        self.publish_with(cancelled, |_| {})
+    }
+
+    fn publish_with(
+        &mut self,
+        cancelled: &AtomicBool,
+        after_file: impl FnMut(usize),
+    ) -> Result<(), EngineServiceError> {
+        self.publish_with_support_check(cancelled, after_file, |staged, probe| {
+            std::fs::hard_link(staged, probe)?;
+            std::fs::remove_file(probe)
+        })
+    }
+
+    fn publish_with_support_check(
+        &mut self,
+        cancelled: &AtomicBool,
+        mut after_file: impl FnMut(usize),
+        support_check: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<(), EngineServiceError> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(EngineServiceError::ExportCancelled);
+        }
+        // Both publication and restoration require hard links. Refuse a
+        // filesystem without that capability before moving any existing output.
+        if let Some(first) = self.files.first() {
+            support_check(&first.staged, &self.directory.join("probe-hardlink"))
+                .map_err(EngineServiceError::ExportPublication)?;
+        }
+        for (index, file) in self.files.iter_mut().enumerate() {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(EngineServiceError::ExportCancelled);
+            }
+            match std::fs::symlink_metadata(&file.destination) {
+                Ok(metadata) => {
+                    if !metadata.file_type().is_file() {
+                        return Err(EngineServiceError::ExportPublication(
+                            std::io::Error::other("stem destination is not a regular file"),
+                        ));
+                    }
+                    let backup = self.directory.join(format!("backup-{index}"));
+                    std::fs::rename(&file.destination, &backup)
+                        .map_err(EngineServiceError::ExportPublication)?;
+                    file.backup = Some(backup);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(EngineServiceError::ExportPublication(error)),
+            }
+            // Hard-link publication refuses a destination created concurrently;
+            // it never truncates or replaces that file.
+            std::fs::hard_link(&file.staged, &file.destination)
+                .map_err(EngineServiceError::ExportPublication)?;
+            file.published = true;
+            after_file(index);
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return Err(EngineServiceError::ExportCancelled);
+        }
+        self.committed = true;
+        Ok(())
+    }
+
+    fn rollback(&mut self) -> std::io::Result<()> {
+        let mut first_error = None;
+        for file in self.files.iter_mut().rev() {
+            let result = (|| -> std::io::Result<()> {
+                if file.published {
+                    match same_file::is_same_file(&file.staged, &file.destination) {
+                        Ok(true) => std::fs::remove_file(&file.destination)?,
+                        Ok(false) => {
+                            return Err(std::io::Error::other(
+                                "stem destination was replaced by another writer",
+                            ));
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                    }
+                    file.published = false;
+                }
+                if let Some(backup) = &file.backup {
+                    // Restore without replacing a concurrent writer's file. If it
+                    // cannot be restored, Drop retains the owned backup directory.
+                    std::fs::hard_link(backup, &file.destination)?;
+                    std::fs::remove_file(backup)?;
+                    file.backup = None;
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+}
+
+impl Drop for StemExportPublication {
+    fn drop(&mut self) {
+        if self.committed || self.rollback().is_ok() {
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
+    }
+}
+
 /// Peak bytes plus the source interval actually covered after media-bound clamping.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PeakQueryResult {
@@ -370,6 +525,9 @@ pub enum EngineServiceError {
     /// Another export already owns the bounded streaming encoder.
     #[error("an audio export is already active")]
     ExportAlreadyActive,
+    /// Stem staging or publication failed before all outputs were published.
+    #[error("stem export files could not be published")]
+    ExportPublication(#[source] std::io::Error),
     /// The caller cancelled the active export between render blocks.
     #[error("audio export cancelled")]
     ExportCancelled,
@@ -409,6 +567,78 @@ pub enum EngineServiceError {
     /// The selected bus stem target was absent from the compiled offline graph.
     #[error("offline stem target {0:?} is missing from the compiled graph")]
     OfflineRenderTargetMissing(TrackId),
+    /// Plug-ins that would sound in the export could not start; nothing was written.
+    #[error(
+        "export_plugins_unavailable: {}",
+        .0.iter()
+            .map(|plugin| format!("\"{}\" [{}]", plugin.track, plugin.instance.as_uuid()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )]
+    ExportPluginsUnavailable(Vec<UnavailableExportPlugin>),
+}
+
+/// A plug-in that blocked an export because it could not start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnavailableExportPlugin {
+    /// Track holding the plug-in.
+    pub track: String,
+    /// Plug-in instance.
+    pub instance: InstanceId,
+    /// Project plug-in identifier.
+    pub plugin_id: String,
+    /// Graph warning or health code.
+    pub reason: &'static str,
+}
+
+/// Enabled plug-ins on tracks that reach the output (mute, solo and pre-fader
+/// routes as the graph applies them) that the compiled graph could not
+/// start. Exporting without them would write a different mix than playback,
+/// so an export stops instead (2026-10-12 user decision).
+fn unavailable_export_plugins(
+    graph: &CompiledGraph,
+    project: &Project,
+    master_sum_target: Option<TrackId>,
+) -> Vec<UnavailableExportPlugin> {
+    let health = graph.plugin_health();
+    let mut failed: Vec<(InstanceId, &'static str)> = graph
+        .warnings()
+        .iter()
+        .filter(|warning| {
+            matches!(
+                warning.code,
+                "plugin_unavailable" | "plugin_instantiate_failed" | "plugin_state_load_failed"
+            )
+        })
+        .map(|warning| (warning.instance_id, warning.code))
+        .chain(health.iter().filter_map(|entry| match entry.health {
+            crate::PluginHealth::Crashed => Some((entry.instance_id, "plugin_crashed")),
+            crate::PluginHealth::Unavailable => Some((entry.instance_id, "plugin_unavailable")),
+            _ => None,
+        }))
+        .collect();
+    failed.sort_by_key(|(instance, _)| instance.as_uuid());
+    failed.dedup_by_key(|(instance, _)| *instance);
+    failed
+        .into_iter()
+        .filter_map(|(instance, reason)| {
+            let (track, effect) = project.tracks().iter().find_map(|track| {
+                track
+                    .chain()
+                    .iter()
+                    .find(|effect| effect.id() == instance)
+                    .map(|effect| (track, effect))
+            })?;
+            (effect.enabled()
+                && crate::graph::track_reaches_output_target(project, track, master_sum_target))
+            .then(|| UnavailableExportPlugin {
+                track: track.name().to_owned(),
+                instance,
+                plugin_id: effect.plugin_id().id.clone(),
+                reason,
+            })
+        })
+        .collect()
 }
 
 /// v3 §6.2 immutable state returned to read-only Tool API queries.
@@ -676,6 +906,13 @@ struct OfflineGraphCache {
 // A bounded settling opportunity, not a vendor load-complete signal. No VST3/AU
 // common API proves sample readiness. Warn even after this budget has elapsed.
 const OFFLINE_WARMUP: Duration = Duration::from_secs(5);
+// After the warmup floor, keep settling while a child still reads files or
+// burns CPU (a sample or wavetable loader), until it stays quiet this long.
+// Kontakt 8 read samples for ~13 s after a state restore, well past the floor.
+const OFFLINE_SETTLE_QUIET: Duration = Duration::from_millis(1500);
+const OFFLINE_SETTLE_SAMPLE: Duration = Duration::from_millis(250);
+// Bound for a loader that never goes quiet (for example one streaming forever).
+const OFFLINE_SETTLE_CEILING: Duration = Duration::from_secs(120);
 // Export and snapshot renderers issue exact 128-frame graph calls regardless of
 // the maximum block capacity negotiated with a sandboxed plug-in.
 const OFFLINE_RENDER_BLOCK_FRAMES: usize = 128;
@@ -683,13 +920,13 @@ const OFFLINE_RENDER_BLOCK_FRAMES: usize = 128;
 fn prepare_offline_processors(
     graph: &CompiledGraph,
     prepared: &mut Vec<Arc<float_plugin_sandbox::SandboxGainChain>>,
-    render_block_frames: usize,
     sample_rate: u32,
     budget: Duration,
     cancelled: &AtomicBool,
+    master_sum_target: Option<usize>,
 ) -> Result<Vec<InstanceId>, EngineServiceError> {
     use float_plugin_sandbox::SandboxBusBuffer;
-    let processors = graph.offline_processors();
+    let processors = graph.offline_processors(master_sum_target);
     prepared.retain(|previous| {
         processors
             .iter()
@@ -707,8 +944,8 @@ fn prepare_offline_processors(
         .iter()
         .map(|(_, chain)| chain.block_frames())
         .min()
-        .unwrap_or(render_block_frames)
-        .min(render_block_frames);
+        .unwrap_or(OFFLINE_RENDER_BLOCK_FRAMES)
+        .min(OFFLINE_RENDER_BLOCK_FRAMES);
     let mut buffers = pending
         .iter()
         .map(|(_, chain)| {
@@ -730,7 +967,36 @@ fn prepare_offline_processors(
         .collect::<Vec<_>>();
     let started = Instant::now();
     let mut next_block = started;
-    while !pending.is_empty() && started.elapsed() < budget {
+    // Children whose file-read and CPU counters are readable extend the
+    // settling phase while they load; others wait for the budget alone.
+    let counters = pending
+        .iter()
+        .any(|(_, chain)| chain.process_activity().is_some());
+    let mut settle = float_plugin_sandbox::process_activity::LoadSettle::new(
+        pending.len(),
+        budget,
+        OFFLINE_SETTLE_QUIET,
+        budget.max(OFFLINE_SETTLE_CEILING),
+    );
+    let mut next_sample = started;
+    let mut settled = pending.is_empty();
+    while !settled {
+        if counters {
+            if Instant::now() >= next_sample {
+                let samples = pending
+                    .iter()
+                    .map(|(_, chain)| chain.process_activity())
+                    .collect::<Vec<_>>();
+                settled = settle.observe(started.elapsed(), &samples)
+                    != float_plugin_sandbox::process_activity::SettleState::Waiting;
+                next_sample = Instant::now() + OFFLINE_SETTLE_SAMPLE;
+                if settled {
+                    break;
+                }
+            }
+        } else if started.elapsed() >= budget {
+            break;
+        }
         if cancelled.load(Ordering::Acquire) {
             return Err(EngineServiceError::ExportCancelled);
         }
@@ -790,8 +1056,9 @@ fn reset_and_prepare_offline_processors(
     sample_rate: u32,
     budget: Duration,
     cancelled: &AtomicBool,
+    master_sum_target: Option<usize>,
 ) -> Result<Vec<InstanceId>, EngineServiceError> {
-    graph.reset_for_offline_render()?;
+    graph.reset_for_offline_render(master_sum_target)?;
     // A processor reset may deactivate/reactivate the plug-in and restart an
     // asynchronous sample load. Cached Arcs still identify the same child, but
     // they no longer prove that its post-reset resources have settled.
@@ -799,10 +1066,10 @@ fn reset_and_prepare_offline_processors(
     prepare_offline_processors(
         graph,
         prepared,
-        OFFLINE_RENDER_BLOCK_FRAMES,
         sample_rate,
         budget,
         cancelled,
+        master_sum_target,
     )
 }
 
@@ -837,9 +1104,17 @@ fn with_offline_graph<T>(
         project,
         media,
         generation,
-        &AtomicBool::new(false),
+        OfflineGraphRenderContext {
+            cancelled: &AtomicBool::new(false),
+            master_sum_target: None,
+        },
         render,
     )
+}
+
+struct OfflineGraphRenderContext<'a> {
+    cancelled: &'a AtomicBool,
+    master_sum_target: Option<TrackId>,
 }
 
 fn with_offline_graph_cancellable<T>(
@@ -848,9 +1123,13 @@ fn with_offline_graph_cancellable<T>(
     project: &Project,
     media: &PlaybackMedia,
     generation: u64,
-    cancelled: &AtomicBool,
+    context: OfflineGraphRenderContext<'_>,
     render: impl FnOnce(&CompiledGraph) -> Result<T, EngineServiceError>,
 ) -> Result<T, EngineServiceError> {
+    let OfflineGraphRenderContext {
+        cancelled,
+        master_sum_target,
+    } = context;
     // The offline graph owns a separate foreign-plugin pool. VST3 instances in
     // that pool are configured for kOffline during child startup; the live
     // compiler and its realtime children keep their existing process mode.
@@ -901,6 +1180,19 @@ fn with_offline_graph_cancellable<T>(
         let health = entry.graph.plugin_health();
         let Some(pending) = health
             .iter()
+            .filter(|health| {
+                project.tracks().iter().any(|track| {
+                    track
+                        .chain()
+                        .iter()
+                        .any(|effect| effect.id() == health.instance_id)
+                        && crate::graph::track_reaches_output_target(
+                            project,
+                            track,
+                            master_sum_target,
+                        )
+                })
+            })
             .find(|health| health.health == float_plugin_sandbox::PluginHealth::BypassedUnhealthy)
         else {
             break;
@@ -919,12 +1211,21 @@ fn with_offline_graph_cancellable<T>(
     let next_graph = compiler.compile_reusing(project, media, generation, &pool)?;
     drop(pool);
     entry.graph = next_graph;
+    let target_index = master_sum_target
+        .map(|track_id| {
+            entry
+                .graph
+                .output_index_for_track(track_id)
+                .ok_or(EngineServiceError::OfflineRenderTargetMissing(track_id))
+        })
+        .transpose()?;
     let instances = reset_and_prepare_offline_processors(
         &entry.graph,
         &mut entry.prepared,
         project.meta().sample_rate(),
         OFFLINE_WARMUP,
         cancelled,
+        target_index,
     )?;
     entry.graph.add_offline_loading_warnings(&instances);
     render(&entry.graph)
@@ -2180,6 +2481,8 @@ impl EngineService {
                         })
                         .collect::<Vec<_>>();
 
+                    let mut publication = StemExportPublication::new(&config.output_path)
+                        .map_err(EngineServiceError::ExportPublication)?;
                     let total_tracks = tracks_to_export.len();
                     for (track_idx, track) in tracks_to_export.iter().enumerate() {
                         let track_name = track.name();
@@ -2223,7 +2526,8 @@ impl EngineService {
 
                         let filename =
                             format!("{}_{}_{}.wav", project_name, sanitized_track, track_idx);
-                        let track_output_path = config.output_path.with_file_name(filename);
+                        let track_output_path =
+                            publication.stage(config.output_path.with_file_name(filename));
 
                         export_warnings.extend(render_export_graph(
                             &offline_graph,
@@ -2243,6 +2547,10 @@ impl EngineService {
                             &export_cancel,
                         )?);
                     }
+                    if export_cancel.load(Ordering::Acquire) {
+                        return Err(EngineServiceError::ExportCancelled);
+                    }
+                    publication.publish(&export_cancel)?;
                 } else {
                     export_warnings.extend(render_export_graph(
                         &offline_graph,
@@ -2789,6 +3097,17 @@ impl EngineService {
         project_dir: impl AsRef<Path>,
         app_version: &str,
     ) -> Result<EngineSaveResult, EngineServiceError> {
+        self.save_project_with_context(project_dir, app_version, None, None)
+    }
+
+    fn save_project_with_context(
+        &mut self,
+        project_dir: impl AsRef<Path>,
+        app_version: &str,
+        context: Option<ApplyContext>,
+        expected_revision: Option<ProjectRevision>,
+    ) -> Result<EngineSaveResult, EngineServiceError> {
+        self.check_save_revision(expected_revision)?;
         // Capturing opaque native state may take seconds and must never pause
         // a live transport. The already persisted state_ref remains valid;
         // an explicit save after stopping captures the newest plug-in UI state.
@@ -2803,7 +3122,7 @@ impl EngineService {
             });
         let plugin_state_capture_incomplete = if !active {
             !self
-                .persist_live_plugin_states(project_dir.as_ref())?
+                .persist_live_plugin_states_with_context(project_dir.as_ref(), context)?
                 .is_empty()
         } else {
             false
@@ -2814,6 +3133,22 @@ impl EngineService {
             plugin_state_capture_deferred,
             plugin_state_capture_incomplete,
         )
+    }
+
+    fn check_save_revision(
+        &self,
+        expected: Option<ProjectRevision>,
+    ) -> Result<(), EngineServiceError> {
+        if let Some(expected) = expected
+            && expected != self.bus.revision()
+        {
+            return Err(CommandError::StaleDraft {
+                base: expected.get(),
+                current: self.bus.revision().get(),
+            }
+            .into());
+        }
+        Ok(())
     }
 
     fn persist_project_snapshot(
@@ -2928,27 +3263,40 @@ impl EngineService {
         })
     }
 
-    fn persist_live_plugin_states(
+    fn persist_live_plugin_states_with_context(
         &mut self,
         project_dir: &Path,
+        context: Option<ApplyContext>,
     ) -> Result<Vec<InstanceId>, EngineServiceError> {
         let captured = self
             .runtime
             .capture_external_plugin_states(self.bus.project());
-        self.persist_captured_live_plugin_states(project_dir, &captured)
+        self.persist_captured_live_plugin_states_with_context(project_dir, &captured, context)
     }
 
+    #[cfg(test)]
     fn persist_captured_live_plugin_states(
         &mut self,
         project_dir: &Path,
         captured: &crate::graph::ExternalPluginStateCapture,
     ) -> Result<Vec<InstanceId>, EngineServiceError> {
-        let (failed_instances, result, _) = Self::persist_captured_plugin_states_to_bus(
-            project_dir,
-            captured,
-            &mut self.bus,
-            false,
-        )?;
+        self.persist_captured_live_plugin_states_with_context(project_dir, captured, None)
+    }
+
+    fn persist_captured_live_plugin_states_with_context(
+        &mut self,
+        project_dir: &Path,
+        captured: &crate::graph::ExternalPluginStateCapture,
+        context: Option<ApplyContext>,
+    ) -> Result<Vec<InstanceId>, EngineServiceError> {
+        let (failed_instances, result, _) =
+            Self::persist_captured_plugin_states_to_bus_with_context(
+                project_dir,
+                captured,
+                &mut self.bus,
+                false,
+                context,
+            )?;
         if let Some(result) = result {
             self.log_history_entry(result.audit_entry(), result.revision());
             self.notify_revision();
@@ -2963,6 +3311,22 @@ impl EngineService {
         captured: &crate::graph::ExternalPluginStateCapture,
         bus: &mut CommandBus,
         recovery_projection: bool,
+    ) -> Result<(Vec<InstanceId>, Option<MaintenanceCommitResult>, bool), EngineServiceError> {
+        Self::persist_captured_plugin_states_to_bus_with_context(
+            project_dir,
+            captured,
+            bus,
+            recovery_projection,
+            None,
+        )
+    }
+
+    fn persist_captured_plugin_states_to_bus_with_context(
+        project_dir: &Path,
+        captured: &crate::graph::ExternalPluginStateCapture,
+        bus: &mut CommandBus,
+        recovery_projection: bool,
+        context: Option<ApplyContext>,
     ) -> Result<(Vec<InstanceId>, Option<MaintenanceCommitResult>, bool), EngineServiceError> {
         let mut failed_instances = captured.failed_instances.clone();
         let successful_instances = captured
@@ -3015,6 +3379,7 @@ impl EngineService {
 
         let mut commands = Vec::new();
         let mut authoritative_commits = Vec::new();
+        let mut reflected_updates = Vec::new();
         let mut recovery_ahead_of_manifest = false;
         for (instance, bytes) in &captured.states {
             let instance = *instance;
@@ -3033,6 +3398,37 @@ impl EngineService {
                 failed_instances.push(instance);
                 continue;
             }
+            let authoritative =
+                boundary.is_some_and(|boundary| boundary.token.requires_authoritative_commit());
+            let committed_hash = bus
+                .project()
+                .tracks()
+                .iter()
+                .flat_map(|track| track.chain())
+                .find(|effect| effect.id() == instance)
+                .and_then(|effect| effect.state_ref())
+                .map(|state_ref| state_ref.hash.clone());
+            // A preset load or Undo changes the committed state before the live
+            // graph rebuilds this child. Until then the child still holds the
+            // previous state, and capturing it would silently revert the load.
+            // Editor gestures stay authoritative: the child is then the source.
+            //
+            // A child restored from a stored blob whose window was never opened
+            // still holds exactly that blob. Some vendors apply a restored
+            // preset asynchronously and report their default state meanwhile
+            // (Massive X), so capturing it would replace the preset with silence.
+            if !authoritative
+                && boundary.is_some_and(|boundary| {
+                    let reflected = boundary.chain.reflected_state();
+                    reflected
+                        .as_ref()
+                        .is_some_and(|reflected| *reflected != committed_hash)
+                        || (matches!(reflected, Some(Some(_)))
+                            && !boundary.chain.editor_was_opened())
+                })
+            {
+                continue;
+            }
             let state_ref = match float_persist::store_plugin_state(project_dir, bytes) {
                 Ok(state_ref) => state_ref,
                 Err(_) => {
@@ -3042,20 +3438,13 @@ impl EngineService {
                     continue;
                 }
             };
-            let current_hash = bus
-                .project()
-                .tracks()
-                .iter()
-                .flat_map(|track| track.chain())
-                .find(|effect| effect.id() == instance)
-                .and_then(|effect| effect.state_ref())
-                .map(|state_ref| state_ref.hash.as_str());
-            let authoritative =
-                boundary.is_some_and(|boundary| boundary.token.requires_authoritative_commit());
-            if current_hash == Some(state_ref.hash.as_str()) && !authoritative {
+            if committed_hash.as_deref() == Some(state_ref.hash.as_str()) && !authoritative {
                 continue;
             }
             recovery_ahead_of_manifest |= recovery_projection;
+            if !recovery_projection && let Some(boundary) = boundary {
+                reflected_updates.push((Arc::clone(&boundary.chain), state_ref.hash.clone()));
+            }
             commands.push(Command::LoadPluginPreset(LoadPluginPreset {
                 instance,
                 preset_ref: state_ref.hash,
@@ -3075,14 +3464,20 @@ impl EngineService {
             .unwrap_or_default()
             .as_millis()
             .min(i64::MAX as u128) as i64;
-        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, commands.len());
-        let context = ApplyContext::execute(Actor::User, Timestamp::new(timestamp), policy)
-            .with_source(ActionSource::Ui)
-            .with_action_id(ActionId::new("persistence.capture_plugin_state"));
+        let context = context.unwrap_or_else(|| {
+            let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, commands.len());
+            ApplyContext::execute(Actor::User, Timestamp::new(timestamp), policy)
+                .with_source(ActionSource::Ui)
+                .with_action_id(ActionId::new("persistence.capture_plugin_state"))
+        });
         let result = bus.apply_plugin_state_maintenance(
             Batch::new("Capture live plug-in state", commands),
             context,
         )?;
+        // The children now reflect the blobs their captures were stored as.
+        for (chain, hash) in reflected_updates {
+            chain.set_reflected_state(Some(hash));
+        }
         for (instance, boundary) in authoritative_commits {
             if !boundary
                 .chain
@@ -3317,6 +3712,785 @@ mod offline_graph_cache_tests {
             .compile(&project, &PlaybackMedia::new(), 1)
             .unwrap();
         (project, graph, instance)
+    }
+
+    fn missing_plugin_project(mute: bool) -> (Project, InstanceId) {
+        let instance = InstanceId::from_uuid(uuid::Uuid::new_v4());
+        // The compiler refuses this identifier, like a VST3 whose bundle is gone.
+        let effect = float_core::EffectInstance::new(
+            instance,
+            float_core::PluginId {
+                backend: PluginBackendKind::Vst3,
+                id: "dev.floatdaw.sandbox-gain".into(),
+            },
+            "Missing synth",
+            0,
+        );
+        let track = float_core::Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::new_v4()),
+            float_core::TrackKind::Midi,
+            "Keys",
+            Vec::new(),
+            vec![effect],
+            Vec::new(),
+            float_core::TrackMixState {
+                mute,
+                ..float_core::TrackMixState::default()
+            },
+        );
+        let project = Project::new(
+            empty_project().meta().clone(),
+            vec![track],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        (project, instance)
+    }
+
+    fn export_once(
+        project: &Project,
+        output_path: &Path,
+    ) -> Result<Vec<String>, EngineServiceError> {
+        export_once_with_target(project, output_path, None)
+    }
+
+    fn export_once_with_target(
+        project: &Project,
+        output_path: &Path,
+        target: Option<TrackId>,
+    ) -> Result<Vec<String>, EngineServiceError> {
+        let compiler = GraphCompiler::new();
+        let media = PlaybackMedia::new();
+        let cache = Mutex::new(None);
+        let config = ExportConfig {
+            output_path: output_path.to_owned(),
+            target_hz: project.meta().sample_rate(),
+            bits_per_sample: 24,
+            range_kind: "all".to_owned(),
+            is_stem: false,
+            tail_seconds: 0.0,
+        };
+        render_export_graph(
+            &cache,
+            &compiler,
+            project,
+            &media,
+            1,
+            0,
+            512,
+            &config,
+            output_path,
+            0.0,
+            1.0,
+            None,
+            target,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+    }
+
+    #[test]
+    fn export_blockers_follow_solo_and_pre_fader_routes() {
+        let track = |name: &str, kind, solo, mute| {
+            float_core::Track::from_parts(
+                TrackId::from_uuid(uuid::Uuid::new_v4()),
+                kind,
+                name,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                float_core::TrackMixState {
+                    solo,
+                    mute,
+                    ..float_core::TrackMixState::default()
+                },
+            )
+        };
+        let project_with = |tracks: Vec<float_core::Track>, sends| {
+            Project::new(
+                empty_project().meta().clone(),
+                tracks,
+                float_core::MixerState::with_sends(None, sends),
+                Vec::new(),
+            )
+            .unwrap()
+        };
+        let soloed = track("Lead", float_core::TrackKind::Midi, true, false);
+        let other = track("Pad", float_core::TrackKind::Midi, false, false);
+        let bus = track("Verb", float_core::TrackKind::Bus, false, false);
+        let plain = project_with(vec![soloed.clone(), other.clone(), bus.clone()], Vec::new());
+        assert!(crate::graph::track_reaches_output(
+            &plain,
+            &plain.tracks()[0]
+        ));
+        assert!(
+            !crate::graph::track_reaches_output(&plain, &plain.tracks()[1]),
+            "silenced by solo"
+        );
+        assert!(
+            crate::graph::track_reaches_output(&plain, &plain.tracks()[2]),
+            "buses stay audible"
+        );
+        let muted_bus = project_with(
+            vec![track("Verb", float_core::TrackKind::Bus, false, true)],
+            Vec::new(),
+        );
+        assert!(
+            !crate::graph::track_reaches_output(&muted_bus, &muted_bus.tracks()[0]),
+            "a muted bus is silent"
+        );
+
+        let send = |pre_fader| float_core::SendRoute {
+            source: other.id(),
+            destination: bus.id(),
+            gain: float_core::Db::UNITY,
+            enabled: true,
+            pre_fader,
+            source_output: None,
+            destination_input: None,
+        };
+        let routed = project_with(
+            vec![soloed.clone(), other.clone(), bus.clone()],
+            vec![send(true)],
+        );
+        assert!(
+            crate::graph::track_reaches_output(&routed, &routed.tracks()[1]),
+            "pre-fader send"
+        );
+        let post_send = send(false);
+        let post = project_with(vec![soloed, other, bus], vec![post_send]);
+        assert!(
+            !crate::graph::track_reaches_output(&post, &post.tracks()[1]),
+            "post-fader send is silenced"
+        );
+    }
+
+    fn empty_export_track(name: &str, kind: float_core::TrackKind) -> float_core::Track {
+        float_core::Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::new_v4()),
+            kind,
+            name,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            float_core::TrackMixState::default(),
+        )
+    }
+
+    #[test]
+    fn bus_stem_blockers_follow_only_selected_return_and_master() {
+        let (missing, instance) = missing_plugin_project(false);
+        let source = missing.tracks()[0].clone();
+        let bus = empty_export_track("Selected", float_core::TrackKind::Bus);
+        let other_bus = empty_export_track("Unrelated", float_core::TrackKind::Bus);
+        let output_dir = tempfile::tempdir().unwrap();
+        let output = output_dir.path().join("stem.wav");
+        for (destination, expected_blocker) in [(other_bus.id(), false), (bus.id(), true)] {
+            let project = Project::new(
+                missing.meta().clone(),
+                vec![source.clone(), bus.clone(), other_bus.clone()],
+                float_core::MixerState::with_sends(
+                    None,
+                    vec![float_core::SendRoute {
+                        source: source.id(),
+                        destination,
+                        gain: float_core::Db::UNITY,
+                        enabled: true,
+                        pre_fader: false,
+                        source_output: None,
+                        destination_input: None,
+                    }],
+                ),
+                Vec::new(),
+            )
+            .unwrap();
+            let result = export_once_with_target(&project, &output, Some(bus.id()));
+            if expected_blocker {
+                assert!(matches!(result,
+                    Err(EngineServiceError::ExportPluginsUnavailable(plugins))
+                        if plugins.len() == 1 && plugins[0].instance == instance));
+            } else {
+                result.unwrap();
+                assert!(output.exists());
+                std::fs::remove_file(&output).unwrap();
+            }
+        }
+        // The master processes a bus stem even without a send from that bus.
+        let master = float_core::Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::new_v4()),
+            float_core::TrackKind::Master,
+            "Master",
+            Vec::new(),
+            source.chain().to_vec(),
+            Vec::new(),
+            float_core::TrackMixState::default(),
+        );
+        let project = Project::new(
+            missing.meta().clone(),
+            vec![bus.clone(), master],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(
+            matches!(export_once_with_target(&project, &output, Some(bus.id())),
+            Err(EngineServiceError::ExportPluginsUnavailable(plugins))
+                if plugins.len() == 1 && plugins[0].instance == instance)
+        );
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn bus_stem_reachability_obeys_mute_pre_fader_and_plugin_bus_routes() {
+        let (missing, instance) = missing_plugin_project(true);
+        let source = missing.tracks()[0].clone();
+        let mut bridge = empty_export_track("Bridge", float_core::TrackKind::Bus);
+        let bus = empty_export_track("Selected", float_core::TrackKind::Bus);
+        let route = |source, destination, pre_fader, source_output| float_core::SendRoute {
+            source,
+            destination,
+            pre_fader,
+            source_output,
+            gain: float_core::Db::UNITY,
+            enabled: true,
+            destination_input: None,
+        };
+        for (pre_fader, plugin_output, expected) in [
+            (false, false, false),
+            (true, false, true),
+            (false, true, true),
+        ] {
+            let project = Project::new(
+                missing.meta().clone(),
+                vec![source.clone(), bridge.clone(), bus.clone()],
+                float_core::MixerState::with_sends(
+                    None,
+                    vec![
+                        route(
+                            source.id(),
+                            bridge.id(),
+                            pre_fader,
+                            plugin_output.then_some(float_core::PluginBusPort { instance, bus: 0 }),
+                        ),
+                        route(bridge.id(), bus.id(), false, None),
+                    ],
+                ),
+                Vec::new(),
+            )
+            .unwrap();
+            assert_eq!(
+                crate::graph::track_reaches_output_target(&project, &source, Some(bus.id())),
+                expected
+            );
+        }
+        bridge.set_mute(true);
+        for (pre_fader, expected) in [(false, false), (true, true)] {
+            let project = Project::new(
+                missing.meta().clone(),
+                vec![source.clone(), bridge.clone(), bus.clone()],
+                float_core::MixerState::with_sends(
+                    None,
+                    vec![
+                        route(source.id(), bridge.id(), true, None),
+                        route(bridge.id(), bus.id(), pre_fader, None),
+                    ],
+                ),
+                Vec::new(),
+            )
+            .unwrap();
+            assert_eq!(
+                crate::graph::track_reaches_output_target(&project, &source, Some(bus.id())),
+                expected
+            );
+        }
+        // Plug-in input routes can enter an Audio/MIDI chain before its fader.
+        let destination = empty_export_track("Sidechain", float_core::TrackKind::Audio);
+        let mut input_route = route(source.id(), destination.id(), true, None);
+        input_route.destination_input = Some(float_core::PluginBusPort { instance, bus: 1 });
+        let project = Project::new(
+            missing.meta().clone(),
+            vec![source.clone(), destination.clone(), bus.clone()],
+            float_core::MixerState::with_sends(
+                None,
+                vec![input_route, route(destination.id(), bus.id(), false, None)],
+            ),
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(crate::graph::track_reaches_output_target(
+            &project,
+            &source,
+            Some(bus.id())
+        ));
+    }
+
+    #[test]
+    fn bus_stem_ignores_processing_failure_on_unrelated_branch() {
+        let (original, _, instance) = delayed_foreign_graph();
+        let source = original.tracks()[0].clone();
+        let bus = empty_export_track("Selected", float_core::TrackKind::Bus);
+        for connected in [false, true] {
+            let sends = if connected {
+                vec![float_core::SendRoute {
+                    source: source.id(),
+                    destination: bus.id(),
+                    gain: float_core::Db::UNITY,
+                    enabled: true,
+                    pre_fader: false,
+                    source_output: None,
+                    destination_input: None,
+                }]
+            } else {
+                Vec::new()
+            };
+            let project = Project::new(
+                original.meta().clone(),
+                vec![source.clone(), bus.clone()],
+                float_core::MixerState::with_sends(None, sends),
+                Vec::new(),
+            )
+            .unwrap();
+            let graph = GraphCompiler::new()
+                .compile(&project, &PlaybackMedia::new(), 1)
+                .unwrap();
+            graph.start_processing();
+            graph
+                .native_plugin_editor(instance)
+                .unwrap()
+                .chain
+                .mark_unhealthy();
+            let target = graph.output_index_for_track(bus.id()).unwrap();
+            let preparation = prepare_offline_processors(
+                &graph,
+                &mut Vec::new(),
+                project.meta().sample_rate(),
+                Duration::from_millis(20),
+                &AtomicBool::new(false),
+                Some(target),
+            );
+            if connected {
+                assert!(matches!(preparation,
+                    Err(EngineServiceError::OfflinePluginNotReady(failed)) if failed == instance));
+            } else {
+                assert!(preparation.unwrap().is_empty());
+            }
+            let result =
+                graph.render_offline_block_checked_with_target(0, &mut [0.0; 512], Some(target));
+            graph.stop_processing();
+            if connected {
+                assert_eq!(result, Err(instance));
+            } else {
+                assert_eq!(result, Ok(()));
+            }
+        }
+    }
+
+    #[test]
+    fn source_stem_ignores_silent_unhealthy_plugins_but_keeps_pre_fader_failures() {
+        let (original, _, instance) = delayed_foreign_graph();
+        for (mute, solo_other, pre_fader, contributes) in [
+            (true, false, None, false),
+            (false, true, None, false),
+            (true, false, Some(false), false),
+            (true, false, Some(true), true),
+            (false, true, Some(true), true),
+        ] {
+            let mut source = original.tracks()[0].clone();
+            source.set_mute(mute);
+            let mut selected = empty_export_track("Selected source", float_core::TrackKind::Midi);
+            selected.set_solo(solo_other);
+            let bus = empty_export_track("Return", float_core::TrackKind::Bus);
+            let sends = pre_fader
+                .map(|pre_fader| float_core::SendRoute {
+                    source: source.id(),
+                    destination: bus.id(),
+                    gain: float_core::Db::UNITY,
+                    enabled: true,
+                    pre_fader,
+                    source_output: None,
+                    destination_input: None,
+                })
+                .into_iter()
+                .collect();
+            let project = Project::new(
+                original.meta().clone(),
+                vec![source.clone(), selected, bus],
+                float_core::MixerState::with_sends(None, sends),
+                Vec::new(),
+            )
+            .unwrap();
+            assert_eq!(
+                crate::graph::track_reaches_output_target(&project, &source, None),
+                contributes
+            );
+            let compiler = GraphCompiler::new();
+            let media = PlaybackMedia::new();
+            let graph = compiler.compile(&project, &media, 1).unwrap();
+            graph.start_processing();
+            graph
+                .native_plugin_editor(instance)
+                .unwrap()
+                .chain
+                .mark_unhealthy();
+            assert_eq!(
+                graph.offline_processors(None).len(),
+                usize::from(contributes)
+            );
+            let preparation = prepare_offline_processors(
+                &graph,
+                &mut Vec::new(),
+                project.meta().sample_rate(),
+                Duration::from_millis(20),
+                &AtomicBool::new(false),
+                None,
+            );
+            if contributes {
+                assert!(matches!(preparation,
+                    Err(EngineServiceError::OfflinePluginNotReady(failed)) if failed == instance));
+            } else {
+                assert!(preparation.unwrap().is_empty());
+            }
+            let rendered = graph.render_offline_block_checked(0, &mut [0.0; 512]);
+            graph.stop_processing();
+            assert_eq!(rendered, if contributes { Err(instance) } else { Ok(()) });
+            if !contributes {
+                // Exercise the cached-graph pre-prepare health path as source stems
+                // and previews do. The silent unhealthy child must not cause its
+                // 30-second OfflinePluginNotReady timeout.
+                let cache = Mutex::new(Some(OfflineGraphCache {
+                    project: project.clone(),
+                    media_signature: playback_media_signature(&media),
+                    max_block_frames: compiler.max_block_frames(),
+                    graph,
+                    prepared: Vec::new(),
+                }));
+                with_offline_graph(&cache, &compiler, &project, &media, 1, |graph| {
+                    assert!(graph.offline_processors(None).is_empty());
+                    Ok(())
+                })
+                .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn stem_publication_success_and_failure_preserve_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("export.wav");
+        let existing = dir.path().join("existing.wav");
+        let added = dir.path().join("added.wav");
+        let later = dir.path().join("later.wav");
+        std::fs::write(&existing, b"original").unwrap();
+        std::fs::write(&later, b"later original").unwrap();
+        {
+            let mut publication = StemExportPublication::new(&output).unwrap();
+            let staged = publication.stage(existing.clone());
+            std::fs::write(staged, b"replacement").unwrap();
+            let staged = publication.stage(added.clone());
+            std::fs::write(staged, b"new stem").unwrap();
+            // Fail after two publications and after moving the third old
+            // output aside. Every original must be restored by Drop.
+            publication.stage(later.clone());
+            assert!(publication.publish(&AtomicBool::new(false)).is_err());
+        }
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original");
+        assert_eq!(std::fs::read(&later).unwrap(), b"later original");
+        assert!(!added.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        {
+            let mut publication = StemExportPublication::new(&output).unwrap();
+            let staged = publication.stage(existing.clone());
+            std::fs::write(staged, b"replacement").unwrap();
+            let staged = publication.stage(added.clone());
+            std::fs::write(staged, b"new stem").unwrap();
+            publication.publish(&AtomicBool::new(false)).unwrap();
+        }
+        assert_eq!(std::fs::read(&existing).unwrap(), b"replacement");
+        assert_eq!(std::fs::read(&added).unwrap(), b"new stem");
+        assert_eq!(std::fs::read(&later).unwrap(), b"later original");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn stem_publication_unsupported_hard_links_leave_outputs_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing.wav");
+        let later = dir.path().join("later.wav");
+        std::fs::write(&existing, b"original").unwrap();
+        std::fs::write(&later, b"later original").unwrap();
+        let owned_directory;
+        {
+            let mut publication =
+                StemExportPublication::new(&dir.path().join("export.wav")).unwrap();
+            owned_directory = publication.directory.clone();
+            let first_staged = publication.stage(existing.clone());
+            std::fs::write(&first_staged, b"replacement").unwrap();
+            std::fs::write(publication.stage(later.clone()), b"later replacement").unwrap();
+            let mut checked = false;
+            let result = publication.publish_with_support_check(
+                &AtomicBool::new(false),
+                |_| panic!("unsupported filesystem must not publish a file"),
+                |staged, probe| {
+                    checked = true;
+                    assert_eq!(staged, first_staged);
+                    assert_eq!(probe.parent(), Some(owned_directory.as_path()));
+                    assert_eq!(std::fs::read(&existing).unwrap(), b"original");
+                    assert_eq!(std::fs::read(&later).unwrap(), b"later original");
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "hard links unavailable",
+                    ))
+                },
+            );
+            assert!(checked);
+            assert!(matches!(
+                &result,
+                Err(EngineServiceError::ExportPublication(_))
+            ));
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "stem export files could not be published"
+            );
+            assert!(
+                publication
+                    .files
+                    .iter()
+                    .all(|file| !file.published && file.backup.is_none())
+            );
+            assert_eq!(std::fs::read(&first_staged).unwrap(), b"replacement");
+            assert_eq!(std::fs::read(&existing).unwrap(), b"original");
+            assert_eq!(std::fs::read(&later).unwrap(), b"later original");
+        }
+        assert!(
+            !owned_directory.exists(),
+            "only the owned staging directory is cleaned up"
+        );
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original");
+        assert_eq!(std::fs::read(&later).unwrap(), b"later original");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn stem_publication_rollback_preserves_another_writers_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("first.wav");
+        std::fs::write(&destination, b"original").unwrap();
+        let owned_directory;
+        {
+            let mut publication =
+                StemExportPublication::new(&dir.path().join("export.wav")).unwrap();
+            owned_directory = publication.directory.clone();
+            let staged = publication.stage(destination.clone());
+            std::fs::write(staged, b"new stem").unwrap();
+            publication.stage(dir.path().join("later.wav"));
+            let replacement = dir.path().join("another-writer.tmp");
+            assert!(
+                publication
+                    .publish_with(&AtomicBool::new(false), |index| {
+                        if index == 0 {
+                            std::fs::write(&replacement, b"another writer").unwrap();
+                            std::fs::rename(&replacement, &destination).unwrap();
+                        }
+                    })
+                    .is_err()
+            );
+            assert!(publication.rollback().is_err());
+        }
+        assert_eq!(std::fs::read(&destination).unwrap(), b"another writer");
+        assert_eq!(
+            std::fs::read(owned_directory.join("backup-0")).unwrap(),
+            b"original"
+        );
+        assert!(!dir.path().join("later.wav").exists());
+    }
+
+    #[test]
+    fn stem_publication_cancellation_between_files_rolls_back() {
+        for cancelled_after in [0, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let existing = dir.path().join("existing.wav");
+            let added = dir.path().join("added.wav");
+            std::fs::write(&existing, b"original").unwrap();
+            let cancelled = AtomicBool::new(false);
+            {
+                let mut publication =
+                    StemExportPublication::new(&dir.path().join("export.wav")).unwrap();
+                std::fs::write(publication.stage(existing.clone()), b"replacement").unwrap();
+                std::fs::write(publication.stage(added.clone()), b"new stem").unwrap();
+                assert!(matches!(
+                    publication.publish_with(&cancelled, |index| {
+                        if index == cancelled_after {
+                            cancelled.store(true, Ordering::Release);
+                        }
+                    }),
+                    Err(EngineServiceError::ExportCancelled)
+                ));
+            }
+            assert_eq!(std::fs::read(existing).unwrap(), b"original");
+            assert!(!added.exists());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn actual_stem_export_cancellation_preserves_existing_outputs() {
+        let project = Project::new(
+            empty_project().meta().clone(),
+            vec![
+                empty_export_track("First", float_core::TrackKind::Midi),
+                empty_export_track("Second", float_core::TrackKind::Midi),
+            ],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let project_name = dir.path().file_name().unwrap().to_str().unwrap();
+        let first_output = dir.path().join(format!("{project_name}_First_0.wav"));
+        std::fs::write(&first_output, b"existing first stem").unwrap();
+        let mut service =
+            EngineService::new(CommandBus::new(project), PlaybackMedia::new(), 16).unwrap();
+        assert!(service.runtime.transport().set_loop(true, 0, 512));
+        let cancelled = Arc::clone(&service.export_cancel);
+        let (sender, receiver) = mpsc::channel();
+        service
+            .export_audio(
+                ExportConfig {
+                    output_path: dir.path().join("export.wav"),
+                    target_hz: 48_000,
+                    bits_per_sample: 24,
+                    range_kind: "loop".into(),
+                    is_stem: true,
+                    tail_seconds: 0.0,
+                },
+                Box::new(move |progress| {
+                    // The first stem has finished staging when the second starts.
+                    if progress.current_track.as_deref() == Some("Second") {
+                        cancelled.store(true, Ordering::Release);
+                    }
+                    let _ = sender.send(progress);
+                }),
+            )
+            .unwrap();
+        let mut first_completed = false;
+        loop {
+            let progress = receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+            if progress.current_track.as_deref() == Some("First") && progress.progress == 0.5 {
+                first_completed = true;
+            }
+            if progress.done {
+                assert_eq!(progress.error.as_deref(), Some("audio export cancelled"));
+                break;
+            }
+        }
+        assert!(first_completed);
+        assert_eq!(std::fs::read(first_output).unwrap(), b"existing first stem");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn actual_stem_export_later_plugin_failure_leaves_no_completed_outputs() {
+        let (missing, _) = missing_plugin_project(false);
+        let first = empty_export_track("First", float_core::TrackKind::Midi);
+        let project = Project::new(
+            missing.meta().clone(),
+            vec![first, missing.tracks()[0].clone()],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        for existing_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let project_name = dir.path().file_name().unwrap().to_str().unwrap();
+            let first_output = dir.path().join(format!("{project_name}_First_0.wav"));
+            if existing_first {
+                std::fs::write(&first_output, b"existing first stem").unwrap();
+            }
+            let mut service =
+                EngineService::new(CommandBus::new(project.clone()), PlaybackMedia::new(), 16)
+                    .unwrap();
+            assert!(service.runtime.transport().set_loop(true, 0, 512));
+            let (progress_sender, progress_receiver) = mpsc::channel();
+            service
+                .export_audio(
+                    ExportConfig {
+                        output_path: dir.path().join("export.wav"),
+                        target_hz: project.meta().sample_rate(),
+                        bits_per_sample: 24,
+                        range_kind: "loop".into(),
+                        is_stem: true,
+                        tail_seconds: 0.0,
+                    },
+                    Box::new(move |progress| {
+                        let _ = progress_sender.send(progress);
+                    }),
+                )
+                .unwrap();
+            let mut first_completed = false;
+            loop {
+                let progress = progress_receiver
+                    .recv_timeout(Duration::from_secs(30))
+                    .unwrap();
+                if progress.current_track.as_deref() == Some("First") && progress.progress > 0.0 {
+                    first_completed = true;
+                }
+                if progress.done {
+                    assert!(
+                        progress
+                            .error
+                            .unwrap()
+                            .starts_with("export_plugins_unavailable:")
+                    );
+                    break;
+                }
+            }
+            assert!(
+                first_completed,
+                "the first stem must finish before the later failure"
+            );
+            if existing_first {
+                assert_eq!(
+                    std::fs::read(&first_output).unwrap(),
+                    b"existing first stem"
+                );
+            } else {
+                assert!(!first_output.exists());
+            }
+            assert_eq!(
+                std::fs::read_dir(dir.path()).unwrap().count(),
+                usize::from(existing_first)
+            );
+            service.shutdown().unwrap();
+        }
+    }
+
+    #[test]
+    fn plugins_that_cannot_start_stop_the_export_before_writing() {
+        let (project, instance) = missing_plugin_project(false);
+        let output_dir = tempfile::tempdir().unwrap();
+        let output_path = output_dir.path().join("mix.wav");
+        let error = export_once(&project, &output_path).unwrap_err();
+        let EngineServiceError::ExportPluginsUnavailable(plugins) = &error else {
+            panic!("unexpected {error:?}");
+        };
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0].instance, instance);
+        assert_eq!(plugins[0].track, "Keys");
+        assert_eq!(plugins[0].reason, "plugin_unavailable");
+        assert!(
+            error
+                .to_string()
+                .starts_with("export_plugins_unavailable: \"Keys\" [")
+        );
+        assert!(error.to_string().contains(&instance.as_uuid().to_string()));
+        assert!(!output_path.exists(), "nothing is written");
+
+        // A muted track does not sound in the export, so it does not block it.
+        let (muted, _) = missing_plugin_project(true);
+        export_once(&muted, &output_path).unwrap();
+        assert!(output_path.exists());
     }
 
     #[test]
@@ -3620,10 +4794,10 @@ mod offline_graph_cache_tests {
         let warnings = prepare_offline_processors(
             &graph,
             &mut prepared,
-            OFFLINE_RENDER_BLOCK_FRAMES,
             48_000,
             Duration::from_millis(20),
             &AtomicBool::new(false),
+            None,
         )
         .unwrap();
         assert_eq!(warnings, vec![instance]);
@@ -3644,10 +4818,10 @@ mod offline_graph_cache_tests {
                 prepare_offline_processors(
                     &graph,
                     &mut prepared,
-                    OFFLINE_RENDER_BLOCK_FRAMES,
                     48_000,
                     OFFLINE_WARMUP,
-                    &cancelled
+                    &cancelled,
+                    None,
                 ),
                 Err(EngineServiceError::ExportCancelled)
             ));
@@ -5221,6 +6395,8 @@ enum ServiceRequest {
     Save {
         project_dir: PathBuf,
         app_version: String,
+        context: Option<ApplyContext>,
+        expected_revision: Option<ProjectRevision>,
         response: mpsc::SyncSender<Result<EngineSaveResult, EngineServiceError>>,
     },
     Autosave {
@@ -5905,11 +7081,34 @@ impl EngineServiceThread {
         project_dir: impl Into<PathBuf>,
         app_version: impl Into<String>,
     ) -> Result<EngineSaveResult, EngineServiceThreadError> {
+        self.save_project_with_context(project_dir, app_version, None)
+    }
+
+    /// Saves with the authenticated caller's policy and audit metadata for state capture.
+    pub fn save_project_with_context(
+        &self,
+        project_dir: impl Into<PathBuf>,
+        app_version: impl Into<String>,
+        context: Option<ApplyContext>,
+    ) -> Result<EngineSaveResult, EngineServiceThreadError> {
+        self.save_project_with_context_at_revision(project_dir, app_version, context, None)
+    }
+
+    /// Saves only if the expected project revision still matches before state capture.
+    pub fn save_project_with_context_at_revision(
+        &self,
+        project_dir: impl Into<PathBuf>,
+        app_version: impl Into<String>,
+        context: Option<ApplyContext>,
+        expected_revision: Option<ProjectRevision>,
+    ) -> Result<EngineSaveResult, EngineServiceThreadError> {
         let (response, result) = mpsc::sync_channel(1);
         self.requests
             .send(ServiceRequest::Save {
                 project_dir: project_dir.into(),
                 app_version: app_version.into(),
+                context,
+                expected_revision,
                 response,
             })
             .map_err(|_| EngineServiceThreadError::Disconnected)?;
@@ -6390,6 +7589,8 @@ enum PendingSaveIntent {
     Save {
         project_dir: PathBuf,
         app_version: String,
+        context: Option<ApplyContext>,
+        expected_revision: Option<ProjectRevision>,
         response: mpsc::SyncSender<Result<EngineSaveResult, EngineServiceError>>,
     },
     Autosave {
@@ -6443,9 +7644,16 @@ impl PendingSaveIntent {
             Self::Save {
                 project_dir,
                 app_version,
+                context,
+                expected_revision,
                 response,
             } => {
-                let _ = response.send(service.save_project(project_dir, &app_version));
+                let _ = response.send(service.save_project_with_context(
+                    project_dir,
+                    &app_version,
+                    context,
+                    expected_revision,
+                ));
             }
             Self::Autosave {
                 project_dir,
@@ -6475,10 +7683,19 @@ impl PendingSaveIntent {
             Self::Save {
                 project_dir,
                 app_version,
+                context,
+                expected_revision,
                 response,
             } => {
                 let result = service
-                    .persist_captured_live_plugin_states(&project_dir, captured)
+                    .check_save_revision(expected_revision)
+                    .and_then(|()| {
+                        service.persist_captured_live_plugin_states_with_context(
+                            &project_dir,
+                            captured,
+                            context,
+                        )
+                    })
                     .and_then(|failed| {
                         service.persist_project_snapshot(
                             &project_dir,
@@ -6969,10 +8186,14 @@ fn service_thread_loop(
             ServiceRequest::Save {
                 project_dir,
                 app_version,
+                context,
+                expected_revision,
                 response,
             } => {
                 if project_writes_sealed {
                     let _ = response.send(Err(EngineServiceError::ProjectWritesSealed));
+                } else if let Err(error) = service.check_save_revision(expected_revision) {
+                    let _ = response.send(Err(error));
                 } else {
                     dispatch_plugin_capture(
                         &mut service,
@@ -6981,6 +8202,8 @@ fn service_thread_loop(
                         PendingSaveIntent::Save {
                             project_dir,
                             app_version,
+                            context,
+                            expected_revision,
                             response,
                         },
                     );
@@ -7476,6 +8699,75 @@ mod async_plugin_capture_tests {
     }
 
     #[test]
+    fn agent_state_capture_preserves_audit_metadata_and_policy_limits() {
+        let (mut service, _, instances) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let actor = Actor::AI {
+            session_id: "preset-agent".into(),
+        };
+        let group = float_core::UndoGroup {
+            id: uuid::Uuid::new_v4(),
+            label: "Save sound".into(),
+        };
+        let context = ApplyContext::execute(
+            actor.clone(),
+            Timestamp::new(123),
+            CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 1),
+        )
+        .with_source(ActionSource::Mcp)
+        .with_action_id(ActionId::new("agent.save_plugin_preset"))
+        .with_undo_group(Some(group.clone()));
+        let captured = crate::graph::ExternalPluginStateCapture {
+            states: instances
+                .iter()
+                .map(|instance| (*instance, b"captured sound".to_vec()))
+                .collect(),
+            failed_instances: Vec::new(),
+            sandbox_boundaries: Vec::new(),
+        };
+        let before = service.bus.revision();
+        assert!(
+            EngineService::persist_captured_plugin_states_to_bus_with_context(
+                dir.path(),
+                &captured,
+                &mut service.bus,
+                false,
+                Some(context.clone())
+            )
+            .is_err()
+        );
+        assert_eq!(service.bus.revision(), before);
+        assert!(
+            service.bus.project().tracks()[0]
+                .chain()
+                .iter()
+                .all(|effect| effect.state_ref().is_none())
+        );
+        let captured = crate::graph::ExternalPluginStateCapture {
+            states: vec![(instances[0], b"captured sound".to_vec())],
+            failed_instances: Vec::new(),
+            sandbox_boundaries: Vec::new(),
+        };
+        let (_, result, _) = EngineService::persist_captured_plugin_states_to_bus_with_context(
+            dir.path(),
+            &captured,
+            &mut service.bus,
+            false,
+            Some(context),
+        )
+        .unwrap();
+        let result = result.unwrap();
+        assert_eq!(result.audit_entry().actor(), &actor);
+        assert_eq!(result.audit_entry().source(), ActionSource::Mcp);
+        assert_eq!(
+            result.audit_entry().action_id().as_str(),
+            "agent.save_plugin_preset"
+        );
+        assert_eq!(result.audit_entry().undo_group(), Some(&group));
+        service.shutdown().unwrap();
+    }
+
+    #[test]
     fn autosave_projects_captured_plugin_state_without_mutating_live_history() {
         let (mut service, _, instances) = fixture();
         let dir = tempfile::tempdir().unwrap();
@@ -7713,6 +9005,79 @@ mod async_plugin_capture_tests {
             }
         }
         assert!(!dir.path().join("manifests/current.json").exists());
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn capture_keeps_a_committed_state_the_live_child_does_not_reflect_yet() {
+        let (mut service, _, instances) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let chain = Arc::new(float_plugin_sandbox::SandboxGainChain::new_with_options(
+            0,
+            float_plugin_sandbox::SandboxPrepareOptions::default(),
+        ));
+        let instance = instances[0];
+        let state_of = |service: &EngineService| {
+            service
+                .bus
+                .project()
+                .tracks()
+                .iter()
+                .flat_map(|track| track.chain())
+                .find(|effect| effect.id() == instance)
+                .and_then(|effect| effect.state_ref())
+                .map(|state_ref| state_ref.hash.clone())
+        };
+        let capture = |chain: &Arc<float_plugin_sandbox::SandboxGainChain>, bytes: &[u8]| {
+            crate::graph::ExternalPluginStateCapture {
+                states: vec![(instance, bytes.to_vec())],
+                failed_instances: Vec::new(),
+                sandbox_boundaries: vec![crate::graph::CapturedSandboxBoundary {
+                    instance,
+                    chain: Arc::clone(chain),
+                    token: chain.editor_capture_token().unwrap(),
+                }],
+            }
+        };
+
+        // A preset load committed a blob the live child has not been rebuilt with.
+        chain.set_reflected_state(Some("loaded-preset".into()));
+        let (failed, maintenance, _) = EngineService::persist_captured_plugin_states_to_bus(
+            dir.path(),
+            &capture(&chain, b"stale default state"),
+            &mut service.bus,
+            false,
+        )
+        .unwrap();
+        assert!(failed.is_empty() || !failed.contains(&instance));
+        assert!(maintenance.is_none());
+        assert_eq!(state_of(&service), None);
+
+        // The child reflects the committed (default) state: the capture is kept
+        // and the child now reflects the stored blob.
+        chain.set_reflected_state(None);
+        let (_, maintenance, _) = EngineService::persist_captured_plugin_states_to_bus(
+            dir.path(),
+            &capture(&chain, b"first capture"),
+            &mut service.bus,
+            false,
+        )
+        .unwrap();
+        assert!(maintenance.is_some());
+        let stored = state_of(&service).unwrap();
+        assert_eq!(chain.reflected_state(), Some(Some(stored.clone())));
+
+        // Restored from that blob and never edited in its window: a different
+        // report (a vendor still applying the preset) does not replace it.
+        let (_, maintenance, _) = EngineService::persist_captured_plugin_states_to_bus(
+            dir.path(),
+            &capture(&chain, b"vendor default while loading"),
+            &mut service.bus,
+            false,
+        )
+        .unwrap();
+        assert!(maintenance.is_none());
+        assert_eq!(state_of(&service), Some(stored));
         service.shutdown().unwrap();
     }
 
@@ -7961,6 +9326,8 @@ mod async_plugin_capture_tests {
             .send(ServiceRequest::Save {
                 project_dir: path.to_owned(),
                 app_version: "capture-test".into(),
+                context: None,
+                expected_revision: None,
                 response,
             })
             .unwrap();
@@ -7987,6 +9354,117 @@ mod async_plugin_capture_tests {
                 service_user_context(10, policy),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn revision_fenced_save_captures_the_matching_snapshot() {
+        let (engine, _, _) = fixture();
+        let (service, rt) = EngineServiceThread::spawn(engine).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let inspected = service.snapshot().unwrap().revision();
+        let saved = service
+            .save_project_with_context_at_revision(
+                dir.path(),
+                "capture-test",
+                None,
+                Some(inspected),
+            )
+            .unwrap();
+        assert!(!saved.plugin_state_capture_deferred);
+        assert!(!saved.plugin_state_capture_incomplete);
+        assert_eq!(
+            saved.manifest().project_revision(),
+            service.snapshot().unwrap().revision()
+        );
+        assert!(
+            float_persist::load_project(dir.path())
+                .into_loaded()
+                .is_some()
+        );
+        drop(rt);
+        service.shutdown_shared().unwrap();
+    }
+
+    #[test]
+    fn revision_fenced_save_rejects_before_starting_plugin_capture() {
+        let (service, rt, started, release, count, _, instances) = blocked_fixture(false);
+        let dir = tempfile::tempdir().unwrap();
+        let inspected = service.snapshot().unwrap().revision();
+        edit(
+            &service,
+            Command::SetEffectParam(float_core::SetEffectParam {
+                instance: instances[0],
+                param_id: "vst3:1".into(),
+                value: 0.75,
+            }),
+        );
+        let before = service.snapshot().unwrap();
+        let error = service
+            .save_project_with_context_at_revision(
+                dir.path(),
+                "capture-test",
+                None,
+                Some(inspected),
+            )
+            .unwrap_err();
+        assert!(matches!(error,
+            EngineServiceThreadError::Service(EngineServiceError::Command(CommandError::StaleDraft { base, current }))
+                if base == inspected.get() && current == before.revision().get()));
+        assert_eq!(count.load(Ordering::Acquire), 0);
+        assert!(matches!(started.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        let after = service.snapshot().unwrap();
+        assert_eq!(after.revision(), before.revision());
+        assert_eq!(after.project(), before.project());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        drop(release);
+        drop(rt);
+        service.shutdown_shared().unwrap();
+    }
+
+    #[test]
+    fn revision_fenced_save_rejects_changes_while_capture_is_pending() {
+        let (service, rt, started, release, count, _, instances) = blocked_fixture(false);
+        let dir = tempfile::tempdir().unwrap();
+        let inspected = service.snapshot().unwrap().revision();
+        let (response, result) = mpsc::sync_channel(1);
+        service
+            .requests
+            .send(ServiceRequest::Save {
+                project_dir: dir.path().to_owned(),
+                app_version: "capture-test".into(),
+                context: None,
+                expected_revision: Some(inspected),
+                response,
+            })
+            .unwrap();
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        edit(
+            &service,
+            Command::SetEffectParam(float_core::SetEffectParam {
+                instance: instances[0],
+                param_id: "vst3:1".into(),
+                value: 0.75,
+            }),
+        );
+        let before = service.snapshot().unwrap();
+        release.send(()).unwrap();
+        assert!(
+            matches!(result.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Err(EngineServiceError::Command(CommandError::StaleDraft { base, current }))
+                if base == inspected.get() && current == before.revision().get())
+        );
+        assert_eq!(count.load(Ordering::Acquire), 1);
+        let after = service.snapshot().unwrap();
+        assert_eq!(after.revision(), before.revision());
+        assert_eq!(after.project(), before.project());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert!(
+            service.transport().play(),
+            "rejected save releases the capture reservation"
+        );
+        service.transport().stop();
+        drop(rt);
+        service.shutdown_shared().unwrap();
     }
 
     #[test]

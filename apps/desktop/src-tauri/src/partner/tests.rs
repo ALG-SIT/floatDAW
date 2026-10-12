@@ -112,6 +112,17 @@ impl AiProvider for ScriptedProvider {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| Err("scripted responses exhausted".into()));
+        // Stream like a real provider: reasoning first, then the visible text.
+        if let (Some(stream), Ok(response)) = (&request.on_stream, &next) {
+            stream(crate::ai_tools::ToolStreamDelta::Thinking(format!(
+                "thinking {index}"
+            )));
+            if !response.text.is_empty() {
+                stream(crate::ai_tools::ToolStreamDelta::Text(
+                    response.text.clone(),
+                ));
+            }
+        }
         Box::pin(async move { next })
     }
 }
@@ -175,6 +186,7 @@ fn boot_for_test(directory: &std::path::Path) -> crate::boot::BootedRuntime {
             config_dir: directory.to_path_buf(),
             work_root: directory.join("work"),
             audio: crate::AudioMode::Null,
+            plugin_catalog: None,
         },
         &crate::boot::NonInteractivePrompter {
             on_unclean: crate::boot::UncleanShutdownPolicy::Discard,
@@ -591,6 +603,7 @@ fn run_scripted_messages_with_route_and_timeout(
             None,
             PartnerEnvironment {
                 config_dir: config_dir.map(std::path::Path::to_path_buf),
+                ..PartnerEnvironment::default()
             },
         ))
         .unwrap()
@@ -687,6 +700,7 @@ fn run_scoped_with_progress(
             None,
             PartnerEnvironment {
                 config_dir: config_dir.map(std::path::Path::to_path_buf),
+                ..PartnerEnvironment::default()
             },
         ))
         .unwrap()
@@ -4296,6 +4310,61 @@ fn guarded_shared_sample_loads_use_and_advance_the_authorized_revision() {
 }
 
 #[test]
+fn partner_sound_save_binds_the_authorized_revision() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let track = add_midi_track(&booted.facade, "Drums");
+    let instance = float_core::InstanceId::from_uuid(uuid::Uuid::new_v4());
+    booted
+        .facade
+        .apply_batch(float_core::Batch::new(
+            "Insert drums",
+            vec![float_core::Command::InsertEffect(
+                float_core::InsertEffect {
+                    track,
+                    instance,
+                    plugin_id: "builtin:float.drums".into(),
+                    at: 0,
+                },
+            )],
+        ))
+        .unwrap();
+    let before = booted.facade.revision().unwrap();
+    let provider = ScriptedProvider::new(vec![
+        call("find_tools", json!({"query": "save plugin preset sound"})),
+        call(
+            "save_plugin_preset",
+            json!({
+                "instance_id": instance, "name": "Drums", "expected_revision": 999_999,
+            }),
+        ),
+        finish("The drum instrument cannot be stored as a VST3 sound."),
+    ]);
+    run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Save the drum sound",
+        RoutePlan {
+            no_change_guard: track_exists_guard("Missing", true),
+            ..edit_route()
+        },
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .flat_map(|(_, messages)| messages)
+            .any(|message| matches!(message,
+                HarnessMessage::ToolResult { name, content, is_error: true, .. }
+                    if name == "save_plugin_preset" && content.contains("Only VST3 plug-ins")
+            )),
+        "the run must bind its revision before validating the plug-in type"
+    );
+    assert_eq!(booted.facade.revision().unwrap(), before);
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
 fn repeated_finish_without_required_measurement_stops_after_one_repair() {
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());
@@ -4415,4 +4484,108 @@ fn session_scoped_midi_injection_rejects_a_replacement_take() {
     );
     booted.facade.stop_recording().ok();
     booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn progress_tells_the_user_what_happens_before_and_after_each_step() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let mut narrated = call(
+        "create_midi_part",
+        json!({"name":"Lead","instrument":"Float Synth","bars":"1-1","notes":MELODY}),
+    )
+    .unwrap();
+    narrated.text = "Leadのパートを作ります。".into();
+    let mut final_prose = finish("Created the part.").unwrap();
+    final_prose.text = "Done.".into();
+    let provider = ScriptedProvider::new(vec![Ok(narrated), Ok(final_prose)]);
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&updates);
+    let on_progress: crate::commands::AiProgressCallback = Arc::new(move |update| {
+        let value = serde_json::to_value(update).unwrap();
+        captured.lock().unwrap().push(value);
+    });
+    run_scoped_with_progress(
+        &booted.facade,
+        &provider,
+        "Create a one-bar MIDI lead",
+        None,
+        CancellationToken::new(),
+        None,
+        Some(on_progress),
+    );
+    let updates = updates.lock().unwrap().clone();
+    let position = |predicate: &dyn Fn(&Value) -> bool| {
+        updates
+            .iter()
+            .position(predicate)
+            .unwrap_or_else(|| panic!("missing event in {updates:#?}"))
+    };
+    let started = position(&|u| u["stage"] == "partner_turn_started" && u["turn"] == 1);
+    let thought =
+        position(&|u| u["stage"] == "partner_stream" && u["kind"] == "thinking" && u["turn"] == 1);
+    let said = position(&|u| {
+        u["stage"] == "partner_stream"
+            && u["kind"] == "text"
+            && u["delta"] == "Leadのパートを作ります。"
+    });
+    let kept = position(&|u| {
+        u["stage"] == "partner_turn_finished" && u["turn"] == 1 && u["keep_text"] == true
+    });
+    let tool = position(&|u| {
+        u["stage"] == "partner_tool:create_midi_part" && u["tool"] == "create_midi_part"
+    });
+    let step_id = updates[tool]["step_id"].clone();
+    assert!(step_id.is_string());
+    let done = position(&|u| {
+        u["stage"] == "partner_tool_finished" && u["step_id"] == step_id && u["ok"] == true
+    });
+    assert!(started < thought && thought < said && said < kept && kept < tool && tool < done);
+    // A turn that only finishes drops its prose: the reply carries it.
+    position(&|u| {
+        u["stage"] == "partner_turn_finished" && u["turn"] == 2 && u["keep_text"] == false
+    });
+    // finish is the reply, not a visible step.
+    assert!(!updates.iter().any(|u| u["stage"] == "partner_tool:finish"));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn system_prompt_asks_for_a_sentence_before_tool_calls() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let provider = ScriptedProvider::new(vec![finish("Nothing to do.")]);
+    run_scoped(
+        &booted.facade,
+        &provider,
+        "Hello",
+        None,
+        CancellationToken::new(),
+        None,
+    );
+    let system = provider.system_instructions.lock().unwrap()[0].clone();
+    assert!(system.contains("Before each group of tool calls, write one short sentence"));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn command_schema_errors_name_the_failing_field() {
+    let decode = |events: Value| {
+        serde_path_to_error::deserialize::<_, float_core::Batch>(json!({
+            "label": "program change",
+            "commands": [{"kind": "add_midi_events", "payload": {
+                "clip": "252dca05-a2ff-4362-a468-4c7e463f1303",
+                "events": events
+            }}]
+        }))
+        .map(|_| ())
+        .map_err(|error| command_schema_error(&error))
+    };
+    // The shape models sent: the event kind as a string, not a tagged object.
+    let flat = decode(json!([{"at": 0, "channel": 0, "kind": "program_change", "program": 32}]))
+        .unwrap_err();
+    assert!(flat.contains("commands[0]"), "{flat}");
+    assert!(flat.contains("tagged by their own `kind`"), "{flat}");
+    decode(json!([{"at": 0, "channel": 0, "kind": {"kind": "program_change", "program": 32}}]))
+        .unwrap();
 }

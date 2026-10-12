@@ -32,18 +32,18 @@ export default function PartnerMemorySettings() {
   };
 
   return (
-    <fieldset className="partner-memory-settings">
+    <fieldset className="ai-routing-settings partner-memory-settings">
       <legend>{t("partnerMemory.settingsTitle")}</legend>
-      <small>{t("partnerMemory.settingsHint")}</small>
+      <small className="settings-hint">{t("partnerMemory.settingsHint")}</small>
       {items.length === 0 ? (
-        <p className="history-empty">{t("partnerMemory.settingsEmpty")}</p>
+        <p className="settings-empty">{t("partnerMemory.settingsEmpty")}</p>
       ) : (
-        <ul>
+        <ul className="partner-memory-list">
           {items.map((item) => (
             <li key={item.id} data-status={item.status}>
               <div>
                 <span>{item.text}</span>
-                <small>
+                <small className="settings-hint">
                   {item.status === "approved" ? t("partnerMemory.statusApproved") : t("partnerMemory.statusCandidate")}
                   {" · "}
                   {item.scope.type === "global" ? t("partnerMemory.scopeGlobal") : t("partnerMemory.scopeProject")}

@@ -15,6 +15,9 @@ const SILENT_PEAK_DBTP: f64 = -60.0;
 const CLIP_PEAK_DBTP: f64 = 0.0;
 /// Loudness change that is reported as a warning.
 const LOUDNESS_WARNING_LU: f64 = 6.0;
+/// Degradation that every enabled third-party plug-in carries (ADR-0098):
+/// VST3 and AU have no common signal that samples or patches finished loading.
+pub(crate) const READINESS_UNVERIFIED: &str = "plugin_load_readiness_unverified";
 
 /// Outcome of one check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -53,6 +56,10 @@ pub(crate) struct Levels {
     pub revision: Option<u64>,
     /// Whether the render ran at full fidelity and was not truncated.
     pub reliable: bool,
+    /// Whether the render completed and its only degradation is that external
+    /// plug-ins could not confirm their loading. The levels are the real
+    /// output, but silence may come from a plug-in that has no sound loaded yet.
+    pub readiness_unverified: bool,
 }
 
 impl Levels {
@@ -84,12 +91,20 @@ impl Levels {
         let full = envelope.pointer("/fidelity/status").and_then(Value::as_str) == Some("full");
         let truncated = envelope.get("truncated").and_then(Value::as_bool) == Some(true);
         let frames = analysis.get("frames").and_then(Value::as_u64).unwrap_or(0);
+        let complete = !truncated && frames > 0;
         Self {
             integrated_lufs: loudness.get("integrated_lufs").and_then(Value::as_f64),
             true_peak_dbtp: loudness.get("true_peak_dbtp").and_then(Value::as_f64),
             revision,
-            reliable: full && !truncated && frames > 0,
+            reliable: full && complete,
+            readiness_unverified: complete && only_readiness_unverified(envelope),
         }
+    }
+
+    /// Whether the levels are real output: full fidelity, or degraded only by
+    /// external plug-ins that cannot confirm their loading.
+    pub(crate) fn usable(&self) -> bool {
+        self.reliable || self.readiness_unverified
     }
 
     fn silent(&self) -> bool {
@@ -111,31 +126,73 @@ impl Levels {
     }
 }
 
-/// Returns whether a measurement contains usable, full-fidelity audio data.
+/// Whether a render envelope is degraded only by external plug-ins whose
+/// loading cannot be confirmed.
+pub(crate) fn only_readiness_unverified(envelope: &Value) -> bool {
+    if envelope.pointer("/fidelity/status").and_then(Value::as_str) != Some("degraded") {
+        return false;
+    }
+    envelope
+        .pointer("/fidelity/warnings")
+        .and_then(Value::as_array)
+        .is_some_and(|warnings| {
+            !warnings.is_empty()
+                && warnings.iter().all(|warning| {
+                    warning.get("code").and_then(Value::as_str) == Some(READINESS_UNVERIFIED)
+                })
+        })
+}
+
+/// Returns whether a measurement contains usable audio data: full fidelity,
+/// or degraded only by unconfirmed external plug-in loading.
 ///
-/// `compare_preview` must contain reliable measurements for both sides of the
+/// `compare_preview` must contain usable measurements for both sides of the
 /// comparison. Call this with the original tool result before compacting it;
 /// compact summaries omit the frame count needed to establish reliability.
 pub(crate) fn measurement_completed(result: &Value) -> bool {
     if result.get("base").is_some() || result.get("proposed").is_some() {
         return result
             .get("base")
-            .is_some_and(|base| Levels::from_result(base).reliable)
+            .is_some_and(|base| Levels::from_result(base).usable())
             && result
                 .get("proposed")
-                .is_some_and(|proposed| Levels::from_result(proposed).reliable);
+                .is_some_and(|proposed| Levels::from_result(proposed).usable());
     }
 
-    Levels::from_result(result).reliable
+    Levels::from_result(result).usable()
 }
+
+const READINESS_NOTE: &str =
+    "External plug-ins cannot confirm that their samples or patches finished loading.";
+/// Shared explanation for silence rendered by an external plug-in.
+pub(crate) const EXTERNAL_SILENCE: &str = "Its external plug-in may have no sound loaded (Kontakt, Komplete Kontrol and Battery start empty), may still be loading, or may not render offline. Do not replace it on this evidence alone; tell the user to play it back and choose a sound in the plug-in window if it stays silent.";
 
 /// Checks that an edited or new part is audible when rendered alone.
 pub(crate) fn check_part_audible(name: &str, part: Option<Levels>) -> Check {
     match part {
-        Some(levels) if levels.reliable && !levels.silent() => Check {
+        Some(levels) if levels.usable() && !levels.silent() => Check {
             name: format!("part_audible:{name}"),
             status: CheckStatus::Pass,
-            detail: format!("{name} alone: {}", levels.describe()),
+            detail: if levels.reliable {
+                format!("{name} alone: {}", levels.describe())
+            } else {
+                format!(
+                    "{name} alone: {}. {READINESS_NOTE} The render produced sound.",
+                    levels.describe()
+                )
+            },
+            evidence: None,
+        },
+        // Offline silence from an external plug-in is not proof of silence:
+        // a sample player may have no sound loaded, but some plug-ins (Massive X
+        // on macOS) play in real time and render silence offline.
+        Some(levels) if levels.readiness_unverified => Check {
+            name: format!("part_audible:{name}"),
+            status: CheckStatus::Unavailable,
+            detail: format!(
+                "{name} rendered silent offline ({}). {EXTERNAL_SILENCE}",
+                levels.describe()
+            ),
             evidence: None,
         },
         Some(levels) if levels.reliable => Check {
@@ -171,7 +228,7 @@ pub(crate) fn check_part_range_audible(
 
 /// Compares the mix after the edits with the mix before them.
 pub(crate) fn check_mix(before: Option<Levels>, after: Option<Levels>) -> Vec<Check> {
-    let Some(after) = after.filter(|levels| levels.reliable) else {
+    let Some(after) = after.filter(Levels::usable) else {
         return vec![Check {
             name: "mix".into(),
             status: CheckStatus::Unavailable,
@@ -179,7 +236,7 @@ pub(crate) fn check_mix(before: Option<Levels>, after: Option<Levels>) -> Vec<Ch
             evidence: None,
         }];
     };
-    let before = before.filter(|levels| levels.reliable);
+    let before = before.filter(Levels::usable);
     let mut checks = Vec::new();
     let clipped_before = before
         .and_then(|levels| levels.true_peak_dbtp)
@@ -197,10 +254,12 @@ pub(crate) fn check_mix(before: Option<Levels>, after: Option<Levels>) -> Vec<Ch
         Some(peak) => checks.push(Check {
             name: "mix_peak".into(),
             status: CheckStatus::Pass,
-            detail: if clipped_before {
-                format!("The mix already clipped before these edits; true peak now {peak:.1} dBTP.")
-            } else {
-                format!("True peak {peak:.1} dBTP.")
+            detail: match (clipped_before, after.reliable) {
+                (true, _) => format!(
+                    "The mix already clipped before these edits; true peak now {peak:.1} dBTP."
+                ),
+                (false, true) => format!("True peak {peak:.1} dBTP."),
+                (false, false) => format!("True peak {peak:.1} dBTP. {READINESS_NOTE}"),
             },
             evidence: None,
         }),
@@ -214,8 +273,19 @@ pub(crate) fn check_mix(before: Option<Levels>, after: Option<Levels>) -> Vec<Ch
     if after.silent() {
         checks.push(Check {
             name: "mix_audible".into(),
-            status: CheckStatus::Fail,
-            detail: format!("The edited mix is silent ({}).", after.describe()),
+            status: if after.reliable {
+                CheckStatus::Fail
+            } else {
+                CheckStatus::Unavailable
+            },
+            detail: if after.reliable {
+                format!("The edited mix is silent ({}).", after.describe())
+            } else {
+                format!(
+                    "The edited mix rendered silent offline ({}). {EXTERNAL_SILENCE}",
+                    after.describe()
+                )
+            },
             evidence: None,
         });
     }
@@ -291,7 +361,20 @@ mod tests {
             true_peak_dbtp: Some(peak),
             revision: Some(3),
             reliable: true,
+            readiness_unverified: false,
         }
+    }
+
+    fn external(lufs: Option<f64>, peak: f64) -> Levels {
+        Levels {
+            reliable: false,
+            readiness_unverified: true,
+            ..levels(lufs, peak)
+        }
+    }
+
+    fn readiness_warning() -> Value {
+        json!({"code": READINESS_UNVERIFIED, "instance_id": "e7226c5c-df63-4e2b-ab7c-d16eeac3eaa1"})
     }
 
     #[test]
@@ -331,6 +414,21 @@ mod tests {
         let mut degraded = full.clone();
         degraded["fidelity"]["status"] = json!("degraded");
         assert!(!measurement_completed(&degraded));
+
+        // Every external plug-in carries the readiness warning; its output is
+        // still the real render, so the measurement counts.
+        let mut external = full.clone();
+        external["fidelity"] = json!({"status": "degraded", "warnings": [readiness_warning()]});
+        assert!(measurement_completed(&external));
+        let mut crashed = external.clone();
+        crashed["fidelity"]["warnings"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"code": "plugin_crashed", "instance_id": null}));
+        assert!(!measurement_completed(&crashed));
+        let mut truncated_external = external;
+        truncated_external["truncated"] = json!(true);
+        assert!(!measurement_completed(&truncated_external));
 
         let mut empty = full.clone();
         empty["analysis"]["frames"] = json!(0);
@@ -418,5 +516,34 @@ mod tests {
             check_part_range_audible("Lead", 48_000, 96_000, Some(levels(Some(-18.0), -8.0)));
         assert_eq!(check.name, "part_audible:Lead:48000..96000");
         assert!(check.detail.contains("samples 48000..96000"));
+    }
+
+    #[test]
+    fn external_plugin_renders_are_judged_with_a_loading_note() {
+        let sounding = check_part_audible("Keys", Some(external(Some(-20.0), -6.0)));
+        assert_eq!(sounding.status, CheckStatus::Pass);
+        assert!(sounding.detail.contains("cannot confirm"));
+
+        // Massive X on macOS plays in real time but renders silence offline,
+        // so offline silence from an external plug-in is not a failure.
+        let silent = check_part_audible("Keys", Some(external(None, -120.0)));
+        assert_eq!(silent.status, CheckStatus::Unavailable);
+        assert!(silent.detail.contains("no sound loaded"));
+        let silent_mix = check_mix(None, Some(external(None, -120.0)));
+        assert!(
+            silent_mix
+                .iter()
+                .all(|check| check.status != CheckStatus::Fail)
+        );
+
+        let mix = check_mix(
+            Some(levels(Some(-14.0), -1.0)),
+            Some(external(Some(-14.0), -1.0)),
+        );
+        assert!(mix.iter().all(|check| check.status == CheckStatus::Pass));
+        assert!(
+            mix.iter()
+                .any(|check| check.detail.contains("cannot confirm"))
+        );
     }
 }
