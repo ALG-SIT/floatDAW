@@ -378,8 +378,29 @@ impl StemExportPublication {
     fn publish_with(
         &mut self,
         cancelled: &AtomicBool,
-        mut after_file: impl FnMut(usize),
+        after_file: impl FnMut(usize),
     ) -> Result<(), EngineServiceError> {
+        self.publish_with_support_check(cancelled, after_file, |staged, probe| {
+            std::fs::hard_link(staged, probe)?;
+            std::fs::remove_file(probe)
+        })
+    }
+
+    fn publish_with_support_check(
+        &mut self,
+        cancelled: &AtomicBool,
+        mut after_file: impl FnMut(usize),
+        support_check: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<(), EngineServiceError> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(EngineServiceError::ExportCancelled);
+        }
+        // Both publication and restoration require hard links. Refuse a
+        // filesystem without that capability before moving any existing output.
+        if let Some(first) = self.files.first() {
+            support_check(&first.staged, &self.directory.join("probe-hardlink"))
+                .map_err(EngineServiceError::ExportPublication)?;
+        }
         for (index, file) in self.files.iter_mut().enumerate() {
             if cancelled.load(Ordering::Acquire) {
                 return Err(EngineServiceError::ExportCancelled);
@@ -4171,6 +4192,65 @@ mod offline_graph_cache_tests {
         assert_eq!(std::fs::read(&added).unwrap(), b"new stem");
         assert_eq!(std::fs::read(&later).unwrap(), b"later original");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn stem_publication_unsupported_hard_links_leave_outputs_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing.wav");
+        let later = dir.path().join("later.wav");
+        std::fs::write(&existing, b"original").unwrap();
+        std::fs::write(&later, b"later original").unwrap();
+        let owned_directory;
+        {
+            let mut publication =
+                StemExportPublication::new(&dir.path().join("export.wav")).unwrap();
+            owned_directory = publication.directory.clone();
+            let first_staged = publication.stage(existing.clone());
+            std::fs::write(&first_staged, b"replacement").unwrap();
+            std::fs::write(publication.stage(later.clone()), b"later replacement").unwrap();
+            let mut checked = false;
+            let result = publication.publish_with_support_check(
+                &AtomicBool::new(false),
+                |_| panic!("unsupported filesystem must not publish a file"),
+                |staged, probe| {
+                    checked = true;
+                    assert_eq!(staged, first_staged);
+                    assert_eq!(probe.parent(), Some(owned_directory.as_path()));
+                    assert_eq!(std::fs::read(&existing).unwrap(), b"original");
+                    assert_eq!(std::fs::read(&later).unwrap(), b"later original");
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "hard links unavailable",
+                    ))
+                },
+            );
+            assert!(checked);
+            assert!(matches!(
+                &result,
+                Err(EngineServiceError::ExportPublication(_))
+            ));
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "stem export files could not be published"
+            );
+            assert!(
+                publication
+                    .files
+                    .iter()
+                    .all(|file| !file.published && file.backup.is_none())
+            );
+            assert_eq!(std::fs::read(&first_staged).unwrap(), b"replacement");
+            assert_eq!(std::fs::read(&existing).unwrap(), b"original");
+            assert_eq!(std::fs::read(&later).unwrap(), b"later original");
+        }
+        assert!(
+            !owned_directory.exists(),
+            "only the owned staging directory is cleaned up"
+        );
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original");
+        assert_eq!(std::fs::read(&later).unwrap(), b"later original");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]

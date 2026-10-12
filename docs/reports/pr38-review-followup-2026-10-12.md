@@ -11,7 +11,7 @@ PR #38のプリセット保存とステム書き出しを修正した。音色�
 - 状態の取り込みは既存のmaintenanceを使う。監査記録にrunのUndo groupを残し、独立したUndo項目は追加しない。
 - プラグインの編集画面は、子プロセスが成功を返した後にだけ「開いた」と記録する。
 - ミュートしたBus・Masterは書き出しを止めない。Busステムでは、対象外のプラグインを準備の待機、reset、描画途中の失敗の判定からも除く。有効なプリフェーダーセンドとプラグイン入出力の経路は追跡する。
-- ステムはすべての描画が成功してから出力先へ移す。途中の失敗や取消では既存の出力を保つ。移動に失敗した場合も、移動済みの出力を元に戻す。別のプロセスが出力を置き換えた場合はそのファイルを保ち、元の出力を一時フォルダのバックアップに残す。公開中の取消にも同じ処理を使う。
+- ステムはすべての描画が成功してから出力先へ移す。途中の失敗や取消では既存の出力を保つ。移動に失敗した場合も、移動済みの出力を元に戻す。別のプロセスが出力を置き換えた場合はそのファイルを保ち、元の出力を一時フォルダのバックアップに残す。公開中の取消にも同じ処理を使う。公開前にハードリンクの対応を調べ、非対応の出力先では既存ファイルを動かさず停止する。
 - 起動前の設定管理関数をE2E構成でもコンパイルする。製品用のcommand handlerだけをE2E構成から除く。
 
 Command、project schema、automation RPC、RTのメモリ確保は追加していない。描画途中の失敗を絞る処理は、確保をせずに既存のルートをたどる。
@@ -22,23 +22,27 @@ Command、project schema、automation RPC、RTのメモリ確保は追加して�
 
 | コマンド | 結果 |
 | --- | --- |
-| `cargo test -p float-engine --lib stem_` | 成功。9件。実書き出しの後半失敗・取消、公開の失敗・取消・他プロセスによる置換を含む |
+| `cargo test -p float-engine --lib stem_` | 成功。10件。実書き出しの後半失敗・取消、公開の失敗・取消・他プロセスによる置換を含む |
 | `cargo fmt --all -- --check` | 成功 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 成功 |
-| `cargo test --workspace --no-fail-fast` | 成功。出力の合計1,419件、失敗0、ignored 16件 |
+| `cargo test --workspace --no-fail-fast` | 成功。出力の合計1,420件、失敗0、ignored 16件 |
 | `cargo test -p float-desktop --lib` | 最後のrevision検査とE2Eのcfg修正後も359件成功、失敗0、ignored 1件 |
 | `cargo build -p float-desktop -p float-tools --bins` | 成功。受け入れ試験はこの製品構成のバイナリを使用 |
 | `cargo check -p float-desktop --all-targets --features e2e` | 成功 |
 | `cargo +nightly miri test -p float-engine --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact` | 成功 |
 | `npm ci`、`npm run build`、`npm test` | 成功。Vitest 742件、補助スクリプト11件成功 |
-| `plugin_degrade_matrix.sh --work /tmp/float-pr38-accept-final/degrade --keep` | 15通り成功。全出力のpeak 0.5 |
-| `scripts/agent_accept.sh --work /tmp/float-pr38-accept-final/agent --keep` | 成功 |
+| `plugin_degrade_matrix.sh --work /tmp/float-pr38-accept-last/degrade --keep` | 15通り成功。全出力のpeak 0.5 |
+| `scripts/agent_accept.sh --work /tmp/float-pr38-accept-last/agent --keep` | 成功 |
 
 `plugin_degrade_matrix.sh`は、終了処理だけを`pkill`から各試験プロジェクトの`floatctl shutdown`へ置き換えたコピー（`/tmp/float-pr38-degrade.sh`）を使った。検査本体は同じである。試験後に`float-desktop`と`float-plugin-host`の残留はなかった。
 
-ヘッドレスの出力は48 kHz、ステレオ、49,408フレーム。peak 0.5、RMS 0.35358、欠落サンプル0、非有限値0、不連続0だった。音声と数値は`/tmp/float-pr38-accept-final/agent/capture.wav`、`capture.json`、`analyze.json`にある。
+ヘッドレスの出力は48 kHz、ステレオ、49,408フレーム。peak 0.5、RMS 0.35358、欠落サンプル0、非有限値0、不連続0だった。音声と数値は`/tmp/float-pr38-accept-last/agent/capture.wav`、`capture.json`、`analyze.json`にある。
+
+製品バイナリでも`floatctl launch --new-project --no-audio --http-port 0`、`import_media_new_track`を2回、`export_audio`を2回実行した。各ステムを`float-audio-lab analyze`で測り、4出力すべて48 kHz、24,000フレーム、peak 0.5、非有限値0だった。2回目は出力のファイル識別子が変わったことも確認した。一時フォルダとruntimeの残留はなく、`floatctl shutdown`で終了した。手順は`/tmp/float-pr38-stem-runtime-check.py`、証拠は`/tmp/float-pr38-stem-runtime-last/`にある。
 
 GitHub Actionsのrun `38259288913`と`38264213905`は課金・支出上限の理由でジョブが開始しなかった。注記は `The job was not started because recent account payments have failed or your spending limit needs to be increased`。ローカル検査の成功とActionsの失敗を分けて扱う。
+
+exFATの試験用イメージ作成はOSの`Operation not permitted`で実行できなかった。ハードリンク非対応のエラーを注入し、既存出力が移動されず一時フォルダだけが消える回帰を実行した。
 
 Windowsのビルド、WKWebViewのE2E操作、外部音源の実機制作は、この修正では実行していない。今回の画面側ソース変更はない。
 
@@ -55,6 +59,8 @@ Windowsのビルド、WKWebViewのE2E操作、外部音源の実機制作は、�
 | 4244347864 | LM Studioのreasoning itemを次のtool turnへ渡す |
 | 4244347867 | Ollamaのthinkingを次のtool turnへ渡す |
 | 4244347869 | 音源カタログの読み取りを「音源を選んだ」と表示しない |
+| 4249644003 | WindowsのVST3キャッシュを一時フォルダではなくapp-dataに保存する |
+| 4249644010 | Windows・Linuxのプリセット探索先とNative Instrumentsの登録情報を読む |
 | 4249321533 | 音色保存の成功をPartnerの編集結果として記録し、同じ保存を再試行しない |
 | 4249321540 | 短いIDの展開をIDの引数へ限定し、トラック名や音色名を変えない |
 | 4249013969 | オフライン準備のCPU使用率に通常のDSP処理が混ざる場合の120秒待機を短くする |
