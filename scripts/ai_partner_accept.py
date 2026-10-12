@@ -451,6 +451,20 @@ def build_record(
     response_text = response.get("text") if isinstance(response, dict) and isinstance(response.get("text"), str) else ""
     response_text = redact(response_text, secrets)
     artifacts = result.get("plan_artifacts") if isinstance(result, dict) else None
+    partner_run_artifact = next(
+        (
+            artifact for artifact in (artifacts if isinstance(artifacts, list) else [])
+            if isinstance(artifact, dict) and artifact.get("stage") == "partner_run"
+        ),
+        None,
+    )
+    partner_run_status = partner_run_artifact.get("status") if partner_run_artifact else None
+    partner_run_content = partner_run_artifact.get("content") if partner_run_artifact else None
+    completion_outcome = (
+        partner_run_content.get("completion_outcome")
+        if isinstance(partner_run_content, dict) and partner_run_status == "completed"
+        else None
+    )
     validation_errors = result.get("validation_errors") if isinstance(result, dict) else None
     return {
         "record_type": "inference",
@@ -463,6 +477,9 @@ def build_record(
             for a in (artifacts if isinstance(artifacts, list) else [])
             if isinstance(a, dict)
         ],
+        "partner_run_status": partner_run_status,
+        "completion_outcome": completion_outcome,
+        "no_change_guard_proof": partner_run_content.get("no_change_guard_proof") if isinstance(partner_run_content, dict) else None,
         "proposal_status": result.get("proposal_status") if isinstance(result, dict) else None,
         "validation_error_codes": [
             e.get("code") for e in (validation_errors if isinstance(validation_errors, list) else []) if isinstance(e, dict)
@@ -646,6 +663,50 @@ def restore_baseline(ctx: SimpleNamespace, state_start: Any, drafts_start: list[
     return {"drafts_rejected": rejected, "undone": undone, "baseline_restored": restored}
 
 
+def validate_conditional_no_change_evidence(
+    fixture: dict[str, Any], record: dict[str, Any], evaluation: dict[str, Any]
+) -> dict[str, Any]:
+    """Require structured router and completion evidence for P08's no-change branch."""
+    if fixture.get("id") != "P08_sixteen_bar_song" or evaluation.get("outcome") != "left_existing_song":
+        return evaluation
+    route = record.get("route")
+    route = route if isinstance(route, dict) else {}
+    route_source = route.get("source")
+    route_mode = route.get("mode")
+    completion_outcome = record.get("completion_outcome")
+    partner_run_status = record.get("partner_run_status")
+    proof = record.get("no_change_guard_proof")
+    proof = proof if isinstance(proof, dict) else {}
+    guard = proof.get("guard")
+    guard = guard if isinstance(guard, dict) else {}
+    revision = proof.get("evaluated_revision")
+    verified_guard = (
+        guard.get("kind") == "conditional"
+        and guard == route.get("no_change_guard")
+        and proof.get("initial_evaluation") is True
+        and proof.get("current_evaluation") is True
+        and isinstance(revision, int) and not isinstance(revision, bool) and revision >= 0
+        and revision == proof.get("current_revision")
+    )
+    if (
+        route_source not in ("llm", "jev")
+        or route_mode != fixture.get("expected_route")
+        or partner_run_status != "completed"
+        or completion_outcome != "no_change"
+        or not verified_guard
+    ):
+        return checks.result(
+            checks.FAIL,
+            "既存曲で編集がない結果に、成功した条件付きno_changeの構造化証拠がない",
+            "unverified_no_change",
+            route_source=route_source,
+            route_mode=route_mode,
+            partner_run_status=partner_run_status,
+            completion_outcome=completion_outcome,
+        )
+    return evaluation
+
+
 def run_trial(fixture: dict[str, Any], trial: int, ctx: SimpleNamespace) -> list[dict[str, Any]]:
     """Run one scenario once, evaluate the resulting state, restore the baseline, return records."""
     args = ctx.args
@@ -798,6 +859,7 @@ def run_trial(fixture: dict[str, Any], trial: int, ctx: SimpleNamespace) -> list
             "drafts_before": first["drafts_before"], "drafts_after": first["drafts_after"], "error": first["error"],
         }
     evaluation = checks.evaluate(case)
+    evaluation = validate_conditional_no_change_evidence(fixture, records[-1], evaluation)
     mode = checks.route_mode(case["route"])
     records[-1]["route_matches_expected"] = None if mode is None else mode == fixture["expected_route"]
     restore = restore_baseline(ctx, state_start, drafts_start)

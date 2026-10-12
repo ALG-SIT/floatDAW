@@ -44,7 +44,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::DesktopRuntime;
-use crate::events::{BroadcastEvent, DynEventSink, EventBroadcaster, FanOutSink};
+use crate::events::{BroadcastEvent, DynEventSink, EventBroadcaster, EventSink, FanOutSink};
 use crate::facade::{DesktopFacade, MediaResolutionAction, TransportAction};
 use crate::launch::LaunchArgs;
 
@@ -1161,14 +1161,9 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             } else {
                 None
             };
-            let prompt = messages
-                .iter()
-                .rev()
-                .find(|message| message.role == "user")
-                .map(|message| message.content.clone())
-                .unwrap_or_default();
             let provider_endpoint = endpoint.clone().unwrap_or_default();
             let config_dir = ctx.config_dir.clone();
+            let event_sink = ctx.progress_sink();
             let result = ctx.block_on_ai(async move {
                 let (generation, cancellation_token) = registry.register(request_id.clone());
                 let _guard = crate::commands::UnregisterGuard {
@@ -1179,9 +1174,17 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                 let timeout = Duration::from_secs(u64::from(
                     timeout_seconds.unwrap_or(crate::ai_provider::DEFAULT_AI_TIMEOUT_SECONDS),
                 ));
+                let deadline = tokio::time::Instant::now() + timeout;
+                registry.with_current_request(&request_id, generation, || {
+                    event_sink.emit_event(
+                        "float://ai-progress",
+                        json!({"request_id": request_id, "stage":"routing"}),
+                    );
+                });
+                let route_timeout = crate::commands::remaining_ai_timeout(deadline)?;
                 let route = tokio::select! {
                     route = crate::jev_router::route_prompt(
-                        &prompt,
+                        &messages,
                         facade.query_state().is_ok(),
                         scope_track_id.is_some(),
                         scope_clip_id.is_some(),
@@ -1197,12 +1200,27 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                         &provider_endpoint,
                         &model,
                         provider_secret.as_ref(),
-                        timeout,
+                        route_timeout,
                     ) => route,
                     _ = cancellation_token.cancelled() => {
                         return Err("AI request was cancelled by user".to_owned());
                     }
                 };
+                let callback_cancellation_token = cancellation_token.clone();
+                let on_text_delta = automation_text_delta_callback(
+                    event_sink.clone(),
+                    request_id.clone(),
+                    registry.clone(),
+                    generation,
+                    callback_cancellation_token.clone(),
+                );
+                let on_progress = automation_ai_progress_callback(
+                    event_sink,
+                    request_id.clone(),
+                    registry.clone(),
+                    generation,
+                    callback_cancellation_token,
+                );
                 crate::commands::chat_ai_core(
                     &facade,
                     &*boundary,
@@ -1213,11 +1231,11 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                     model,
                     messages,
                     route,
-                    None,
-                    timeout_seconds,
+                    Some(on_text_delta),
+                    deadline,
                     scope_track_id,
                     scope_clip_id,
-                    None,
+                    Some(on_progress),
                     jev_secret.map(|secret| crate::partner::JevSkillConfig {
                         endpoint: settings.ai.jev_endpoint.clone(),
                         model: settings.ai.jev_model.clone(),
@@ -1297,6 +1315,147 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         #[cfg(feature = "e2e")]
         "frontend_log" | "report_ui_health" => Err(RpcError::new("not supported in automation")),
         other => Err(RpcError::new(format!("unknown method {other:?}"))),
+    }
+}
+
+fn automation_ai_progress_callback(
+    sink: FanOutSink<EventBroadcaster>,
+    request_id: String,
+    registry: crate::ai_provider::AiRequestRegistry,
+    generation: u64,
+    cancellation_token: tokio_util::sync::CancellationToken,
+) -> crate::commands::AiProgressCallback {
+    Arc::new(move |update| {
+        if cancellation_token.is_cancelled() {
+            return;
+        }
+        let mut payload = serde_json::to_value(update).unwrap_or_default();
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("request_id".into(), json!(request_id));
+        }
+        registry.with_current_request(&request_id, generation, || {
+            sink.emit_json("float://ai-progress", payload);
+        });
+    })
+}
+
+fn automation_text_delta_callback(
+    sink: FanOutSink<EventBroadcaster>,
+    request_id: String,
+    registry: crate::ai_provider::AiRequestRegistry,
+    generation: u64,
+    cancellation_token: tokio_util::sync::CancellationToken,
+) -> crate::ai_provider::TextDeltaCallback {
+    Arc::new(move |delta| {
+        if cancellation_token.is_cancelled() {
+            return;
+        }
+        registry.with_current_request(&request_id, generation, || {
+            sink.emit_event(
+                "float://ai-text-delta",
+                json!({"request_id": request_id, "delta": delta}),
+            );
+        });
+    })
+}
+
+#[cfg(test)]
+mod ai_progress_tests {
+    use super::*;
+
+    #[test]
+    fn headless_ai_callbacks_emit_the_native_progress_and_text_payloads() {
+        let broadcaster = EventBroadcaster::default();
+        let events = broadcaster.subscribe();
+        let sink = FanOutSink::new(broadcaster, None);
+        let registry = crate::ai_provider::AiRequestRegistry::default();
+        let (generation, _token) = registry.register("request-1".into());
+        let progress = automation_ai_progress_callback(
+            sink.clone(),
+            "request-1".into(),
+            registry.clone(),
+            generation,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        progress(crate::commands::AiProgressUpdate {
+            stage: "partner_plan_updated".into(),
+            plan: Some(vec![crate::commands::AiProgressPlanStep {
+                text: "Mix kick and bass".into(),
+                status: "in_progress".into(),
+            }]),
+            summary: Some("Measure low frequencies first.".into()),
+        });
+        let event = events.recv().unwrap();
+        assert_eq!(event.event, "float://ai-progress");
+        assert_eq!(event.payload["request_id"], "request-1");
+        assert_eq!(event.payload["stage"], "partner_plan_updated");
+        assert_eq!(event.payload["plan"][0]["text"], "Mix kick and bass");
+        assert_eq!(event.payload["summary"], "Measure low frequencies first.");
+
+        let text = automation_text_delta_callback(
+            sink,
+            "request-1".into(),
+            registry,
+            generation,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        text("A streamed answer".into());
+        let event = events.recv().unwrap();
+        assert_eq!(event.event, "float://ai-text-delta");
+        assert_eq!(event.payload["request_id"], "request-1");
+        assert_eq!(event.payload["delta"], "A streamed answer");
+    }
+
+    #[test]
+    fn callbacks_from_replaced_request_id_do_not_emit_stale_events() {
+        let broadcaster = EventBroadcaster::default();
+        let events = broadcaster.subscribe();
+        let sink = FanOutSink::new(broadcaster, None);
+        let registry = crate::ai_provider::AiRequestRegistry::default();
+        let (old_generation, old_registered_token) = registry.register("reused-id".into());
+        let old_token_observer = old_registered_token.clone();
+        // Keep the callbacks' cancellation check clear so this test proves that the
+        // registry generation rejects stale events even during token cancellation races.
+        let old_token = tokio_util::sync::CancellationToken::new();
+        let old_progress = automation_ai_progress_callback(
+            sink.clone(),
+            "reused-id".into(),
+            registry.clone(),
+            old_generation,
+            old_token.clone(),
+        );
+        let old_text = automation_text_delta_callback(
+            sink.clone(),
+            "reused-id".into(),
+            registry.clone(),
+            old_generation,
+            old_token,
+        );
+
+        let (new_generation, new_token) = registry.register("reused-id".into());
+        assert!(old_token_observer.is_cancelled());
+        old_progress(crate::commands::AiProgressUpdate {
+            stage: "stale".into(),
+            plan: None,
+            summary: None,
+        });
+        old_text("stale text".into());
+        assert!(events.try_recv().is_err());
+
+        let new_progress = automation_ai_progress_callback(
+            sink,
+            "reused-id".into(),
+            registry,
+            new_generation,
+            new_token,
+        );
+        new_progress(crate::commands::AiProgressUpdate {
+            stage: "current".into(),
+            plan: None,
+            summary: None,
+        });
+        let event = events.recv().unwrap();
+        assert_eq!(event.payload["stage"], "current");
     }
 }
 

@@ -809,7 +809,22 @@ struct RecordingController {
     active: Option<ActiveRecording>,
     transport_guard: Option<float_engine::RecordingGuard>,
     pending: Option<PendingRecordingTake>,
+    recording_start_revision: Option<ProjectRevision>,
     take_number: u32,
+}
+
+/// Completion identity for a session-owned recording take.
+#[derive(Clone, Debug, Serialize)]
+pub struct RecordingSessionCommitView {
+    /// Current recording state after the take was committed.
+    #[serde(flatten)]
+    pub status: RecordingStatus,
+    /// Project revision captured when this recording session started.
+    pub base_revision: u64,
+    /// Project revision produced by the recording take.
+    pub revision: u64,
+    /// Exact history entry created by the recording take.
+    pub history_entry_id: u64,
 }
 
 fn audio_input_device_id(input_source: Option<&str>) -> Option<String> {
@@ -877,6 +892,12 @@ pub(crate) struct InstrumentZoneLoad<'a> {
     pub clear_slots: &'a [u32],
     pub label: &'a str,
     pub expected_revision: ProjectRevision,
+}
+
+/// Authenticated import context and the project revision captured before decode begins.
+pub(crate) struct ImportCommitFence {
+    pub context: ApplyContext,
+    pub expected_revision: Option<ProjectRevision>,
 }
 
 impl DesktopFacade {
@@ -1256,6 +1277,21 @@ impl DesktopFacade {
 
     /// Starts capture at the exact current transport sample.
     pub fn start_recording(&self) -> Result<RecordingStatus, DesktopError> {
+        self.start_recording_with_revision(None)
+    }
+
+    /// Starts capture only if the project still matches the caller's authorized revision.
+    pub(crate) fn start_recording_at_revision(
+        &self,
+        expected_revision: u64,
+    ) -> Result<RecordingStatus, DesktopError> {
+        self.start_recording_with_revision(Some(ProjectRevision::new(expected_revision)))
+    }
+
+    fn start_recording_with_revision(
+        &self,
+        expected_revision: Option<ProjectRevision>,
+    ) -> Result<RecordingStatus, DesktopError> {
         let _operation = self
             .recording_operation
             .lock()
@@ -1275,6 +1311,12 @@ impl DesktopFacade {
             ),
         )?;
         let snapshot = self.service.snapshot()?;
+        if expected_revision.is_some_and(|expected| snapshot.revision() != expected) {
+            return Err(RecordingError::InvalidConfiguration(
+                "the project changed after recording was authorized; inspect again before starting",
+            )
+            .into());
+        }
         let mut controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
         let track = controller
             .status
@@ -1432,6 +1474,8 @@ impl DesktopFacade {
         };
         controller.status.recording = true;
         controller.status.recording_session_id = Some(Uuid::new_v4().to_string());
+        controller.recording_start_revision =
+            Some(expected_revision.unwrap_or(snapshot.revision()));
         controller.transport_guard = Some(transport_guard);
         if let Some(rollback) = &mut count_in_rollback {
             rollback.armed = false;
@@ -1442,10 +1486,33 @@ impl DesktopFacade {
 
     /// Injects automation MIDI only while the active recording selected `midi-inject`.
     pub fn inject_midi(&self, events: Vec<InjectedMidiEvent>) -> Result<usize, DesktopError> {
-        let injected = self
-            .recording
-            .lock()
-            .map_err(|_| DesktopError::StateLock)?
+        self.inject_midi_into(None, events)
+    }
+
+    /// Injects MIDI only while `recording_session_id` still owns the active take.
+    pub fn inject_midi_for_session(
+        &self,
+        recording_session_id: &str,
+        events: Vec<InjectedMidiEvent>,
+    ) -> Result<usize, DesktopError> {
+        self.inject_midi_into(Some(recording_session_id), events)
+    }
+
+    fn inject_midi_into(
+        &self,
+        recording_session_id: Option<&str>,
+        events: Vec<InjectedMidiEvent>,
+    ) -> Result<usize, DesktopError> {
+        let controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
+        if let Some(session) = recording_session_id
+            && controller.status.recording_session_id.as_deref() != Some(session)
+        {
+            return Err(RecordingError::InvalidConfiguration(
+                "recording session id does not own the current take",
+            )
+            .into());
+        }
+        let injected = controller
             .active
             .as_ref()
             .and_then(|active| match active {
@@ -1455,6 +1522,7 @@ impl DesktopFacade {
             .ok_or(RecordingError::InvalidConfiguration(
                 "recording is not using midi-inject input",
             ))?;
+        drop(controller);
         Ok(injected.inject(&events)?)
     }
 
@@ -1472,7 +1540,8 @@ impl DesktopFacade {
             .recording_operation
             .lock()
             .map_err(|_| DesktopError::StateLock)?;
-        self.stop_recording_locked(context)
+        self.stop_recording_locked(context, None)
+            .map(|(status, _)| status)
     }
 
     /// Stops capture only when `recording_session_id` still owns the active or retryable take.
@@ -1480,12 +1549,12 @@ impl DesktopFacade {
         &self,
         recording_session_id: &str,
         context: ApplyContext,
-    ) -> Result<RecordingStatus, DesktopError> {
+    ) -> Result<RecordingSessionCommitView, DesktopError> {
         let _operation = self
             .recording_operation
             .lock()
             .map_err(|_| DesktopError::StateLock)?;
-        {
+        let expected_revision = {
             let controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
             if controller.status.recording_session_id.as_deref() != Some(recording_session_id)
                 || (controller.active.is_none() && controller.pending.is_none())
@@ -1495,14 +1564,26 @@ impl DesktopFacade {
                 )
                 .into());
             }
-        }
-        self.stop_recording_locked(context)
+            controller
+                .recording_start_revision
+                .ok_or(RecordingError::InvalidConfiguration(
+                    "recording session has no authorized start revision",
+                ))?
+        };
+        let (status, commit) = self.stop_recording_locked(context, Some(expected_revision))?;
+        Ok(RecordingSessionCommitView {
+            status,
+            base_revision: expected_revision.get(),
+            revision: commit.revision,
+            history_entry_id: commit.history_entry_id.get(),
+        })
     }
 
     fn stop_recording_locked(
         &self,
         context: ApplyContext,
-    ) -> Result<RecordingStatus, DesktopError> {
+        expected_revision: Option<ProjectRevision>,
+    ) -> Result<(RecordingStatus, CommitView), DesktopError> {
         if self
             .recording
             .lock()
@@ -1510,7 +1591,7 @@ impl DesktopFacade {
             .pending
             .is_some()
         {
-            return self.commit_pending_recording_take(context);
+            return self.commit_pending_recording_take(context, expected_revision);
         }
         // Obtain the immutable project before removing the only recoverable capture
         // owner. A failed Service query must leave the recording active.
@@ -1629,13 +1710,14 @@ impl DesktopFacade {
             controller.status.recording = false;
             controller.transport_guard = None;
         }
-        self.commit_pending_recording_take(context)
+        self.commit_pending_recording_take(context, expected_revision)
     }
 
     fn commit_pending_recording_take(
         &self,
         context: ApplyContext,
-    ) -> Result<RecordingStatus, DesktopError> {
+        expected_revision: Option<ProjectRevision>,
+    ) -> Result<(RecordingStatus, CommitView), DesktopError> {
         let _import_permit = self.admit_inline_import("Record take")?;
         let mut pending = self
             .recording
@@ -1695,29 +1777,40 @@ impl DesktopFacade {
                 .map_err(|_| DesktopError::StateLock)?
                 .pending = Some(pending.clone());
         }
-        match &pending {
+        let committed = match &pending {
             PendingRecordingTake::RawAudio { .. } => unreachable!("raw take was finalized above"),
             PendingRecordingTake::Audio {
                 imported, batch, ..
-            } => {
-                self.service.apply_imported_media(
+            } => match expected_revision {
+                Some(revision) => self.service.apply_imported_media_many_at_revision(
+                    vec![imported.as_ref().clone()],
+                    batch.clone(),
+                    revision,
+                    context.clone(),
+                )?,
+                None => self.service.apply_imported_media(
                     imported.as_ref().clone(),
                     batch.clone(),
                     context.clone(),
-                )?;
-            }
+                )?,
+            },
             PendingRecordingTake::Midi { batch, .. } => {
                 let context = if matches!(context.actor(), Actor::User) {
                     context.with_source(ActionSource::Midi)
                 } else {
                     context
                 };
-                self.service.apply_batch(
-                    batch.clone(),
-                    context.clone().with_action_id("recording.midi_take"),
-                )?;
+                let context = context.with_action_id("recording.midi_take");
+                match expected_revision {
+                    Some(revision) => {
+                        self.service
+                            .apply_batch_at_revision(batch.clone(), revision, context)?
+                    }
+                    None => self.service.apply_batch(batch.clone(), context)?,
+                }
             }
-        }
+        };
+        let committed = CommitView::from(committed);
         let mut controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
         if let PendingRecordingTake::Audio { temporary_path, .. } = &pending
             && let Err(error) = std::fs::remove_file(temporary_path)
@@ -1733,7 +1826,8 @@ impl DesktopFacade {
         controller.pending = None;
         controller.status.recording = false;
         controller.status.recording_session_id = None;
-        Ok(controller.status.clone())
+        controller.recording_start_revision = None;
+        Ok((controller.status.clone(), committed))
     }
 
     fn media_issues_for(&self, project: &float_core::Project) -> Vec<MediaIssueView> {
@@ -2286,7 +2380,7 @@ impl DesktopFacade {
         app: S,
         source: &Path,
         job_id: String,
-        context: ApplyContext,
+        fence: ImportCommitFence,
         build_batch: F,
     ) -> Result<String, DesktopError>
     where
@@ -2327,7 +2421,8 @@ impl DesktopFacade {
                     project_dir,
                     source_path,
                     thread_job_id,
-                    context,
+                    fence.context,
+                    fence.expected_revision,
                     cancel,
                     commit_control,
                     finished,
@@ -2362,7 +2457,11 @@ impl DesktopFacade {
             track_id,
             start_sample,
             job_id,
-            user_context(PermissionLevel::ExecuteSafe, false).with_source(ActionSource::Ui),
+            ImportCommitFence {
+                context: user_context(PermissionLevel::ExecuteSafe, false)
+                    .with_source(ActionSource::Ui),
+                expected_revision: None,
+            },
         )
     }
 
@@ -2374,14 +2473,14 @@ impl DesktopFacade {
         track_id: TrackId,
         start_sample: i64,
         job_id: String,
-        context: ApplyContext,
+        fence: ImportCommitFence,
     ) -> Result<String, DesktopError> {
         let track_name = source
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
-        self.spawn_import_job(app, source, job_id, context, move |imported, frames| {
+        self.spawn_import_job(app, source, job_id, fence, move |imported, frames| {
             let clip_id = ClipId::from_uuid(Uuid::new_v4());
             Ok(Batch::new(
                 format!("Import {track_name}"),
@@ -2421,7 +2520,11 @@ impl DesktopFacade {
             source,
             start_sample,
             job_id,
-            user_context(PermissionLevel::ExecuteSafe, false).with_source(ActionSource::Ui),
+            ImportCommitFence {
+                context: user_context(PermissionLevel::ExecuteSafe, false)
+                    .with_source(ActionSource::Ui),
+                expected_revision: None,
+            },
         )
     }
 
@@ -2432,14 +2535,14 @@ impl DesktopFacade {
         source: &Path,
         start_sample: i64,
         job_id: String,
-        context: ApplyContext,
+        fence: ImportCommitFence,
     ) -> Result<String, DesktopError> {
         let track_name = source
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
-        self.spawn_import_job(app, source, job_id, context, move |imported, frames| {
+        self.spawn_import_job(app, source, job_id, fence, move |imported, frames| {
             let track_id = TrackId::from_uuid(Uuid::new_v4());
             let clip_id = ClipId::from_uuid(Uuid::new_v4());
             Ok(Batch::new(
@@ -3861,6 +3964,7 @@ fn run_import_job<S, F>(
     source: PathBuf,
     job_id: String,
     context: ApplyContext,
+    expected_revision: Option<ProjectRevision>,
     cancel: Arc<AtomicBool>,
     commit_control: ImportCommitControl,
     finished: Arc<AtomicBool>,
@@ -3930,7 +4034,7 @@ fn run_import_job<S, F>(
         // leaves no partial file and never touches an existing content-addressed one.
         let import_start = std::time::Instant::now();
         let imported = importer
-            .import_wav_observed(
+            .import_wav_observed_revertible(
                 &source,
                 media_id,
                 float_media::ImportOwnership::CopyOriginal,
@@ -3960,10 +4064,19 @@ fn run_import_job<S, F>(
         // A failed commit must stop the job: building and installing peaks for media that was
         // never added to the project publishes waveforms for a clip that does not exist.
         let committed = commit_control.run_commit(|| {
-            service
-                .apply_imported_media(imported.clone(), batch, context)
-                .map_err(DesktopError::from)
+            let result = if let Some(expected_revision) = expected_revision {
+                service.apply_imported_media_many_at_revision(
+                    vec![imported.clone()],
+                    batch,
+                    expected_revision,
+                    context,
+                )
+            } else {
+                service.apply_imported_media(imported.clone(), batch, context)
+            };
+            result.map_err(DesktopError::from)
         })?;
+        imported.retain_artifacts();
         let completion = ImportCompletionMetadata {
             history_entry_id: committed.history_entry().get(),
             before_revision: committed.base_revision().get(),
@@ -4549,5 +4662,202 @@ mod recording_input_selection_tests {
             audio_input_device_id(Some("  device-id  ")),
             Some("  device-id  ".to_owned())
         );
+    }
+}
+
+#[cfg(test)]
+mod async_agent_import_revision_tests {
+    use super::*;
+    use serde_json::Value;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    use tauri::Listener;
+    use tempfile::TempDir;
+
+    fn fixture(name: &str) -> (TempDir, DesktopFacade, Arc<EngineServiceThread>, TrackId) {
+        let temp = tempfile::tempdir().unwrap();
+        let project_dir = temp.path().join(format!("{name}.floatproj"));
+        let (service, runtime, _) =
+            float_tools::open_project_service(&project_dir, "test").unwrap();
+        drop(runtime);
+        let api = Arc::new(float_tools::ToolApi::new_with_draft_store(
+            Arc::clone(&service),
+            "desktop-test",
+            PermissionLevel::ExecuteSafe,
+            None,
+            float_tools::DraftStore::default(),
+        ));
+        let facade = DesktopFacade::new(
+            Arc::clone(&service),
+            api,
+            project_dir.clone(),
+            "test",
+            None,
+            Some(0),
+            Arc::new(Mutex::new(BackendStatusView::default())),
+        );
+        let track = TrackId::from_uuid(Uuid::new_v4());
+        facade
+            .apply_batch(Batch::new(
+                "Add import target",
+                vec![Command::AddTrack(float_core::AddTrack {
+                    id: track,
+                    kind: TrackKind::Audio,
+                    name: "Import target".into(),
+                })],
+            ))
+            .unwrap();
+        (temp, facade, service, track)
+    }
+
+    fn write_wav(path: &Path, seconds: u32) {
+        let mut writer = hound::WavWriter::create(
+            path,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 44_100,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for frame in 0..44_100_u64 * u64::from(seconds) {
+            let value = ((frame as f32 * 0.03).sin() * 20_000.0) as i16;
+            writer.write_sample(value).unwrap();
+            writer.write_sample(value).unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+
+    fn listen(app: &tauri::AppHandle<tauri::test::MockRuntime>) -> mpsc::Receiver<Value> {
+        let (sender, receiver) = mpsc::channel();
+        app.listen("float://import-progress", move |event| {
+            if let Ok(payload) = serde_json::from_str(event.payload()) {
+                let _ = sender.send(payload);
+            }
+        });
+        receiver
+    }
+
+    fn wait_for_stage(receiver: &mpsc::Receiver<Value>, stage: &str, timeout: Duration) -> Value {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if let Ok(payload) = receiver.recv_timeout(remaining.min(Duration::from_millis(100)))
+                && payload["stage"] == stage
+            {
+                return payload;
+            }
+        }
+        panic!("timed out waiting for import stage {stage}");
+    }
+
+    fn agent_context() -> ApplyContext {
+        user_context(PermissionLevel::ExecuteSafe, false).with_source(ActionSource::Ai)
+    }
+
+    #[test]
+    fn external_revision_change_during_decode_rejects_agent_import_atomically() {
+        let (temp, facade, service, track) = fixture("stale-agent-import");
+        let wav = temp.path().join("long.wav");
+        write_wav(&wav, 240);
+        let app = tauri::test::mock_app();
+        let events = listen(app.handle());
+        let initial_snapshot = service.snapshot().unwrap();
+        let start_revision = initial_snapshot.revision();
+        let sample_rate = initial_snapshot.project().meta().sample_rate();
+        let hash = blake3::hash(&std::fs::read(&wav).unwrap())
+            .to_hex()
+            .to_string();
+        let project_dir = temp.path().join("stale-agent-import.floatproj");
+        let proxy_path = project_dir
+            .join("media/proxy")
+            .join(format!("{hash}-{sample_rate}.wav"));
+        std::fs::create_dir_all(proxy_path.parent().unwrap()).unwrap();
+        let preexisting_proxy = b"pre-existing damaged proxy must survive rejected import";
+        std::fs::write(&proxy_path, preexisting_proxy).unwrap();
+        facade
+            .import_media_to_track_with_context(
+                app.handle().clone(),
+                &wav,
+                track,
+                0,
+                "agent-stale-import".into(),
+                ImportCommitFence {
+                    context: agent_context(),
+                    expected_revision: Some(start_revision),
+                },
+            )
+            .unwrap();
+
+        let decode = wait_for_stage(&events, "decode", Duration::from_secs(30));
+        assert!(decode["progress"].as_f64().unwrap_or_default() > 0.05);
+        let external_commit = facade
+            .apply_batch(Batch::new(
+                "Concurrent project edit",
+                vec![Command::AddTrack(float_core::AddTrack {
+                    id: TrackId::from_uuid(Uuid::new_v4()),
+                    kind: TrackKind::Audio,
+                    name: "Concurrent edit".into(),
+                })],
+            ))
+            .unwrap();
+
+        let terminal = wait_for_stage(&events, "failed", Duration::from_secs(60));
+        assert!(
+            terminal["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("revision")
+        );
+        let snapshot = service.snapshot().unwrap();
+        assert_eq!(snapshot.revision().get(), external_commit.revision);
+        assert!(snapshot.project().pool().is_empty());
+        assert!(snapshot.project().track(track).unwrap().clips().is_empty());
+        assert!(
+            !project_dir
+                .join("media/original")
+                .join(format!("{hash}.wav"))
+                .exists(),
+            "stale import must remove its uncommitted copied original"
+        );
+        assert_eq!(
+            std::fs::read(proxy_path).unwrap(),
+            preexisting_proxy,
+            "stale import must restore the pre-existing proxy bytes"
+        );
+    }
+
+    #[test]
+    fn agent_import_commits_when_its_captured_revision_is_current() {
+        let (temp, facade, service, track) = fixture("current-agent-import");
+        let wav = temp.path().join("short.wav");
+        write_wav(&wav, 1);
+        let app = tauri::test::mock_app();
+        let events = listen(app.handle());
+        let expected_revision = service.snapshot().unwrap().revision();
+        facade
+            .import_media_to_track_with_context(
+                app.handle().clone(),
+                &wav,
+                track,
+                0,
+                "agent-current-import".into(),
+                ImportCommitFence {
+                    context: agent_context(),
+                    expected_revision: Some(expected_revision),
+                },
+            )
+            .unwrap();
+
+        let completion = wait_for_stage(&events, "done", Duration::from_secs(30));
+        assert_eq!(
+            completion["completion"]["before_revision"],
+            expected_revision.get()
+        );
+        let snapshot = service.snapshot().unwrap();
+        assert_eq!(snapshot.revision().get(), expected_revision.get() + 1);
+        assert_eq!(snapshot.project().pool().len(), 1);
+        assert_eq!(snapshot.project().track(track).unwrap().clips().len(), 1);
     }
 }
