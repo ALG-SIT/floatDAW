@@ -35,6 +35,7 @@ export const nb: Record<MessageKey, string> = {
   "app.save": "Arkiver",
   "app.settings": "Innstillinger",
   "transport.record": "Ta opp",
+  "transport.recordPending": "Opptak venter: trykk for å beholde det",
   "transport.play": "Spill av",
   "transport.stop": "Stopp",
   "transport.loopRangeHint": "Dra over linjalen på tidslinjen for å angi et loopområde, og slå deretter på loop.",

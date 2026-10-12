@@ -35,6 +35,7 @@ export const de: Record<MessageKey, string> = {
   "app.save": "Speichern",
   "app.settings": "Einstellungen",
   "transport.record": "Aufnahme",
+  "transport.recordPending": "Aufnahme wartet: drücken, um sie zu übernehmen",
   "transport.play": "Wiedergabe",
   "transport.stop": "Stopp",
   "transport.loopRangeHint": "Ziehe über das Zeitlineal, um einen Loop-Bereich festzulegen.",

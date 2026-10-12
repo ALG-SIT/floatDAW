@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, forwardRef, useImperativeHandle } from "react";
+import type { CSSProperties } from "react";
 import {
   compatibleTrack,
   locateClips,
@@ -39,6 +40,7 @@ import { scheduleRaf } from "./rafLoop";
 import { THEME_CHANGE_EVENT } from "./theme";
 import { automationTargetDetails } from "./automationTarget";
 import { useScrollVisibility } from "./useScrollVisibility";
+import { useMagicArrival, type MagicCommitSignal } from "./partnerMagic";
 
 // Must match TrackHeader's non-automation height so the header and canvas
 // remain aligned when the input-device control takes a dedicated row.
@@ -75,6 +77,7 @@ interface Props {
   tempoChanges?: TempoChange[];
   meterSegments?: MeterSegment[];
   revision: number;
+  magicCommit?: MagicCommitSignal | null;
   playheadSample: number;
   playing: boolean;
   selectedClipIds: ReadonlySet<string>;
@@ -135,6 +138,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     tempoChanges = [],
     meterSegments = [],
     revision,
+    magicCommit,
     playheadSample,
     playing,
     selectedClipIds,
@@ -537,6 +541,14 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       };
     });
   }, [tracks, dragVersion, quantize, timebase]);
+  const magicClipIds = useMemo(() => magicCommit?.clipIds.filter((id) =>
+    previewTracks.some((track) => track.clips.some((clip) => clip.clip_id === id)),
+  ) ?? [], [magicCommit, previewTracks]);
+  const magicArrival = useMagicArrival(magicCommit, revision, null, magicClipIds);
+  const magicTrackIds = useMemo(() => magicCommit?.trackIds.filter((id) =>
+    previewTracks.some((track) => track.track_id === id),
+  ) ?? [], [magicCommit, previewTracks]);
+  const magicTrackArrival = useMagicArrival(magicCommit, revision, null, magicTrackIds, "track");
 
   useEffect(() => {
     const isDraggingLoop = loopDragStart !== null && draggedLoopEnd !== null && Math.abs(loopDragStart - draggedLoopEnd) > 0;
@@ -1194,7 +1206,14 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         })}
       </div>
 
-      <div className="timeline-region-layer" aria-hidden="true">{previewTracks.flatMap((track, trackIndex) => track.clips.map((clip) => {
+      <div className="timeline-region-layer" aria-hidden="true">
+        {trackLayouts.map((layout) => {
+          const magicDelay = magicTrackArrival.get(layout.trackId);
+          if (magicDelay === undefined) return null;
+          return <div key={`magic-track-${layout.trackId}`} className="partner-magic-track-arrival"
+            style={{ top: layout.top, height: layout.height, "--partner-magic-delay": `${magicDelay}ms` } as CSSProperties} />;
+        })}
+        {previewTracks.flatMap((track, trackIndex) => track.clips.map((clip) => {
         const left = (clipStartSample(clip, timebase) - view.startSample) / view.samplesPerPixel;
         const width = clipLengthSamples(clip, timebase) / view.samplesPerPixel;
         if (left + width < 0) return null;
@@ -1202,9 +1221,10 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         const isClipReversed = clip.reversed ?? false;
         const baseColor = clip.color || trackColor(trackIndex);
         const layout = trackLayouts[trackIndex];
-        return <div key={clip.clip_id} data-clip-id={clip.clip_id} className={`timeline-region${selectedClipIds.has(clip.clip_id) ? " selected" : ""}${(track.mute || isClipMuted) ? " muted" : ""}`}
+        const magicDelay = magicArrival.get(clip.clip_id);
+        return <div key={clip.clip_id} data-clip-id={clip.clip_id} className={`timeline-region${selectedClipIds.has(clip.clip_id) ? " selected" : ""}${(track.mute || isClipMuted) ? " muted" : ""}${magicDelay !== undefined ? " partner-magic-arrival" : ""}`}
           style={{ left: Math.max(0, left), top: (layout ? layout.top : RULER_HEIGHT_PX) + 5, width: Math.max(8, width + Math.min(0, left)), height: LANE_HEIGHT_PX - 10,
-            borderColor: baseColor, backgroundColor: "transparent" }}>
+            borderColor: baseColor, backgroundColor: "transparent", ...(magicDelay !== undefined ? { "--partner-magic-delay": `${magicDelay}ms` } : {}) } as CSSProperties}>
             <strong>{track.name}{isClipReversed ? " (R)" : ""}</strong>
             <span>{clip.content.type.toUpperCase()}</span>
           </div>;

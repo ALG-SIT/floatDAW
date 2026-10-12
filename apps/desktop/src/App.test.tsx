@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import React from "react";
 import { renderToString } from "react-dom/server";
-import { formatMessage } from "./i18n";
+import { dictionaryFor, formatMessage } from "./i18n";
+import type { AiRouteSummary } from "./App";
 import { ResyncCoordinator } from "./resync";
 import {
   addPreviewToCacheBudget,
@@ -47,6 +48,7 @@ import {
   buildStdioMcpConfig,
   primaryShortcutLabel,
   isPrimaryShortcut,
+  localizedRouterFallback,
 } from "./App";
 import type {
   Batch,
@@ -58,6 +60,44 @@ import type {
   PluginHealthView,
   TrackDetail,
 } from "./types";
+
+describe("localized Partner router fallback", () => {
+  const route: AiRouteSummary = {
+    mode: "ask_clarifying_question",
+    project_summary: false,
+    selection_detail: false,
+    timeline_structure: false,
+    plugin_catalog: false,
+    action_catalog: false,
+    command_schema: false,
+    source: "fallback",
+    plan_required: false,
+    audio_analysis: false,
+    draft_only: false,
+    response_language: "en",
+    remember_preference: false,
+    requires_new_track: false,
+    requires_new_clip: false,
+    plan_kind: "mix",
+    reason: "clarification_router_context_limit",
+    confidence: null,
+  };
+  const ja = dictionaryFor("ja");
+  const translate = (key: keyof typeof ja) => ja[key];
+
+  it("uses the Japanese UI locale for fallback replies even when routing defaults to English", () => {
+    expect(localizedRouterFallback(route, translate)).toBe(ja["partner.fallbackContextLimit"]);
+    expect(localizedRouterFallback({ ...route, reason: "clarification_missing_user_message" }, translate))
+      .toBe(ja["partner.fallbackMissingRequest"]);
+    expect(localizedRouterFallback({ ...route, reason: "clarification_router_unavailable" }, translate))
+      .toBe(ja["partner.fallbackRouterUnavailable"]);
+    expect(localizedRouterFallback({ ...route, reason: "clarification_router_timeout" }, translate))
+      .toBe(ja["partner.fallbackRouterUnavailable"]);
+    expect(localizedRouterFallback({ ...route, reason: "fallback_project_context" }, translate)).toBeNull();
+    expect(localizedRouterFallback({ ...route, reason: "legacy_unknown_fallback" }, translate)).toBeNull();
+    expect(localizedRouterFallback({ ...route, source: "llm" }, translate)).toBeNull();
+  });
+});
 
 function draftFixture(
   draft_id: string,
@@ -516,8 +556,8 @@ describe("Side Panel Resizing calculations", () => {
     expect(calculateContextWidth(1100, 238, 1200)).toBe(200);
     // Max width limit (window is wide enough: 1500px)
     expect(calculateContextWidth(700, 238, 1500)).toBe(600);
-    // Keep center panel width limit (window 1000px, browser 200px -> max context is 280px)
-    expect(calculateContextWidth(600, 200, 1000)).toBe(280);
+    // Keep editor and separator width (window 1000px, browser 200px -> max context is 272px)
+    expect(calculateContextWidth(600, 200, 1000)).toBe(272);
   });
 
   it("calculates grid columns under narrow width constraints", () => {

@@ -19,18 +19,23 @@ input[type=range] { accent-color: var(--accent); }
 [hidden] { display: none !important; }
 .song-map-shell { grid-template-rows: minmax(0, 1fr) 30px; height: 100dvh; padding: 0; }
 .song-map-shell > .editor-pane { grid-column: 1; grid-row: 1; padding: 0 16px; gap: 10px; }
-.song-map-shell > .resizer-left, .song-map-shell > .resizer-right { display: none; }
-.song-map-shell > .browser-pane, .song-map-shell > .ai-pane {
+.song-map-shell > .resizer-left { display: none; }
+.song-map-shell > .browser-pane {
   position: fixed; z-index: 35; top: 72px; bottom: 44px; width: min(400px, calc(100vw - 32px));
   box-shadow: 0 12px 40px var(--shadow-color); background: var(--surface-1); border: 1px solid var(--line);
   border-radius: 14px; padding: 14px; overflow: auto;
 }
 .song-map-shell > .browser-pane { left: 16px; }
-.song-map-shell > .ai-pane { right: 16px; }
-/* The floating pane pads 14px; keep the tab header inside it so the close button focus ring is not clipped. */
-.song-map-shell > .ai-pane .context-header { margin-inline: -14px; padding-right: 10px; }
+.song-map-shell > .resizer-right { grid-column: 2; grid-row: 1; width: 8px; margin: 0; }
+.song-map-shell > .ai-pane {
+  grid-column: 3; grid-row: 1; display: flex; flex-direction: column; position: static; z-index: auto;
+  min-width: 0; min-height: 0; width: auto; overflow: hidden; box-shadow: none; background: var(--surface-1);
+  border: 0; border-left: 1px solid var(--line); border-radius: 0; padding: 0 12px 12px;
+}
+.song-map-shell > .ai-pane .context-header { flex: 0 0 auto; margin: 0 -12px; padding: 3px 10px; }
+.song-map-shell > .ai-pane > [role="tabpanel"]:not(.partner-panel) { flex: 1 1 auto; min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; }
 .song-map-shell.browser-closed > .browser-pane, .song-map-shell.context-closed > .ai-pane { display: none; }
-.song-map-shell.browser-open > .browser-pane, .song-map-shell.context-open > .ai-pane { display: flex; flex-direction: column; }
+.song-map-shell.browser-open > .browser-pane { display: flex; flex-direction: column; }
 .workspace-toolbar { position: relative; display: flex; align-items: center; flex-wrap: wrap; flex: 0 0 auto; min-height: 68px; gap: 4px 18px; padding: 10px 0; border-bottom: 1px solid var(--line-soft); }
 .topbar { display: contents; }
 .topbar > div:first-child { flex: 0 0 auto; }

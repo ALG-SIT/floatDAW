@@ -35,6 +35,7 @@ export const ko: Record<MessageKey, string> = {
   "app.save": "저장",
   "app.settings": "설정",
   "transport.record": "녹음",
+  "transport.recordPending": "보류된 녹음 테이크: 눌러서 확정",
   "transport.play": "재생",
   "transport.stop": "정지",
   "transport.loopRangeHint": "타임라인 눈금자를 드래그하여 루프 범위를 설정하세요.",

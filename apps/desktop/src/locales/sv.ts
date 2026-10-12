@@ -35,6 +35,7 @@ export const sv: Record<MessageKey, string> = {
   "app.save": "Spara",
   "app.settings": "Inställningar",
   "transport.record": "Spela in",
+  "transport.recordPending": "Inspelning väntar: tryck för att behålla den",
   "transport.play": "Spela upp",
   "transport.stop": "Stoppa",
   "transport.loopRangeHint": "Dra över tidslinjens linjal för att ange ett loopområde och aktivera sedan loop.",

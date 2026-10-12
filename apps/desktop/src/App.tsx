@@ -54,6 +54,16 @@ import {
 } from "./components/PluginCatalogBrowser";
 import { InstrumentCatalogPicker } from "./components/InstrumentCatalogPicker";
 import { SYNTH_PRESETS } from "./components/SynthDevice";
+import { isPartnerMagicAudioBusy, usePartnerMagic } from "./partnerMagic";
+import { handleImeEnterKeyDown, imeCompositionEnded, imeCompositionInterrupted, imeCompositionStarted, imeConfirmationTaskEnded, imeEnterKeyUp, type ImeEnterState } from "./imeEnter";
+
+/**
+ * How long the Enter that confirms an IME composition stays guarded after compositionend.
+ * WebKit/WKWebView can deliver compositionend and the confirming keydown in different
+ * event-loop tasks, so a microtask clear would disarm the guard too early. A later Enter
+ * (after this window) is an intentional send. 100 ms is an estimate; it is not measured on WebKit hardware.
+ */
+const IME_CONFIRM_WINDOW_MS = 100;
 export { SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 import { formatMessage, resolveLanguage, useI18n } from "./i18n";
 import type { MessageKey } from "./locales/en";
@@ -74,7 +84,26 @@ export interface ChatMessage {
   planArtifacts?: { stage: string; status: string; content: unknown }[];
 }
 
-interface AiRouteSummary {
+export function localizedRouterFallback(
+  route: AiRouteSummary,
+  t: (key: MessageKey) => string,
+): string | null {
+  if (route.source !== "fallback") return null;
+  switch (route.reason) {
+    case "clarification_router_context_limit": return t("partner.fallbackContextLimit");
+    case "clarification_missing_user_message": return t("partner.fallbackMissingRequest");
+    case "clarification_router_timeout":
+    case "clarification_router_unavailable": return t("partner.fallbackRouterUnavailable");
+    default: return null;
+  }
+}
+
+interface AiProgressPlanStep {
+  text: string;
+  status: "pending" | "in_progress" | "done" | "blocked";
+}
+
+export interface AiRouteSummary {
   mode: "answer_only" | "answer_with_project_context" | "propose_project_edit" | "ask_clarifying_question";
   project_summary: boolean;
   selection_detail: boolean;
@@ -82,7 +111,15 @@ interface AiRouteSummary {
   plugin_catalog: boolean;
   action_catalog: boolean;
   command_schema: boolean;
-  source: "deterministic" | "jev" | "fallback";
+  source: "llm" | "jev" | "fallback";
+  plan_required: boolean;
+  audio_analysis: boolean;
+  draft_only: boolean;
+  response_language: string;
+  remember_preference: boolean;
+  requires_new_track: boolean;
+  requires_new_clip: boolean;
+  plan_kind: "mix" | "midi_track" | "effect" | "audio_clip" | "song_structure" | "song_part";
   reason: string;
   confidence: number | null;
 }
@@ -409,53 +446,61 @@ function planStepLabel(step: AiPlanStep, t: (key: MessageKey) => string): string
   return keys[step.action_id] ? t(keys[step.action_id]) : step.label;
 }
 
-function routeSourceLabel(source: AiRouteSummary["source"], t: (key: MessageKey) => string): string {
-  const keys: Record<AiRouteSummary["source"], MessageKey> = {
-    deterministic: "partner.routeSourceDeterministic",
-    jev: "partner.routeSourceJev",
-    fallback: "partner.routeSourceFallback",
-  };
-  return t(keys[source]);
-}
-
-function routeModeLabel(mode: AiRouteSummary["mode"], t: (key: MessageKey) => string): string {
-  const keys: Record<AiRouteSummary["mode"], MessageKey> = {
-    answer_only: "partner.routeModeAnswerOnly",
-    answer_with_project_context: "partner.routeModeProject",
-    propose_project_edit: "partner.routeModeEdit",
-    ask_clarifying_question: "partner.routeModeClarify",
-  };
-  return t(keys[mode]);
-}
-
-function routeReasonLabel(reason: string, t: (key: MessageKey) => string): string {
-  const keys: Record<string, MessageKey> = {
-    explicit_edit_request: "partner.routeReasonExplicitEdit",
-    skill_guided_partner_loop: "partner.routeReasonSkills",
-    explicit_project_reference: "partner.routeReasonProjectReference",
-    no_active_project: "partner.routeReasonNoProject",
-    jev_classified_ambiguous_request: "partner.routeReasonJevAmbiguous",
-    fallback_project_context: "partner.routeReasonFallbackProject",
-    fallback_no_project: "partner.routeReasonFallbackNoProject",
-    fallback_jev_low_confidence: "partner.routeReasonFallbackLowConfidence",
-    fallback_jev_unavailable: "partner.routeReasonFallbackUnavailable",
-  };
-  return t(keys[reason] ?? "partner.routeReasonFallbackProject");
-}
-
 function aiStageLabel(stage: string, t: (key: MessageKey, params?: Record<string, string | number>) => string): string {
-  const keys: Record<string, MessageKey> = {
-    routing: "partner.stageRouting",
-    context_preparation: "partner.stageContext",
-    generation: "partner.stageGeneration",
-    validation: "partner.stageValidation",
-    partner_skills: "partner.stageSkills",
-    partner_thinking: "partner.stageGeneration",
-    partner_verifying: "partner.stageVerifying",
-    partner_settling: "partner.stageSettling",
+  if (stage.startsWith("partner_tool:")) {
+    const tool = stage.slice("partner_tool:".length);
+    const toolLabels: Record<string, MessageKey> = {
+      project_summary: "partner.activityInspectProject",
+      inspect_track: "partner.activityInspectProject",
+      read_notes: "partner.activityReadNotes",
+      list_sounds: "partner.activityFindSound",
+      measure_mix: "partner.activityMeasureMix",
+      create_midi_part: "partner.activityWriteMusic",
+      write_notes: "partner.activityWriteMusic",
+      set_track_mix: "partner.activityAdjustMix",
+      set_instrument: "partner.activityChooseInstrument",
+      add_effect: "partner.activityAddEffect",
+      set_effect_params: "partner.activityAdjustEffect",
+      find_tools: "partner.activityFindTools",
+      read_skill: "partner.activityReadGuide",
+      read_observation: "partner.activityReviewFindings",
+      edit_commands: "partner.activityPrepareEdit",
+      remember_preference: "partner.activitySavePreference",
+      update_plan: "partner.activityPlanning",
+    };
+    return t(toolLabels[tool] ?? "partner.activityWorking");
+  }
+  if (["validation", "partner_verifying", "partner_settling"].includes(stage)) return t("partner.activityReviewing");
+  if (["routing", "context_preparation", "partner_skills"].includes(stage)) return t("partner.activityPlanning");
+  return t("partner.activityWorking");
+}
+
+function LivePartnerPlan({ plan, t }: {
+  plan: AiProgressPlanStep[];
+  t: (key: MessageKey, params?: Record<string, string | number>) => string;
+}) {
+  const complete = plan.filter((step) => step.status === "done").length;
+  const statusKeys: Record<AiProgressPlanStep["status"], MessageKey> = {
+    pending: "partner.planPending",
+    in_progress: "partner.planCurrent",
+    done: "partner.planDone",
+    blocked: "partner.planBlocked",
   };
-  if (stage.startsWith("partner_tool:")) return t("partner.stageTool", { method: stage.slice("partner_tool:".length) });
-  return t(keys[stage] ?? "partner.stageGeneration");
+  return <div className="partner-live-plan" role="group" aria-labelledby="partner-live-plan-heading">
+    <div className="partner-live-plan-heading" id="partner-live-plan-heading">{t("partner.planProgress", { complete, total: plan.length })}</div>
+    <ol>{plan.map((step, index) => <li key={`${index}-${step.text}`} className={`plan-${step.status}`}>
+      <span className="partner-plan-mark" aria-hidden="true">{step.status === "done" ? "✓" : step.status === "in_progress" ? "•" : "○"}</span>
+      <span>{step.text}</span>
+      <small>{t(statusKeys[step.status])}</small>
+    </li>)}</ol>
+  </div>;
+}
+
+function PartnerDecisionSummary({ summary, t }: {
+  summary: string;
+  t: (key: MessageKey) => string;
+}) {
+  return <p className="partner-decision-summary"><strong>{t("partner.decisionSummary")}</strong><span>{summary}</span></p>;
 }
 
 function canRetryPlugin(status: PluginHealthStatus): boolean {
@@ -484,11 +529,22 @@ export function calculateContextWidth(
   clientX: number,
   browserWidth: number,
   windowWidth: number,
-  minCenterWidth: number = 520
+  minCenterWidth: number = 520,
+  separatorWidth: number = 8,
 ): number {
-  const maxAllowed = windowWidth - minCenterWidth - browserWidth;
+  const maxAllowed = windowWidth - minCenterWidth - browserWidth - separatorWidth;
   const desiredWidth = windowWidth - clientX;
   return Math.max(200, Math.min(600, maxAllowed, desiredWidth));
+}
+
+export function constrainContextWidth(
+  desiredWidth: number,
+  windowWidth: number,
+  minCenterWidth: number = 520,
+  separatorWidth: number = 8,
+): number {
+  const maxAllowed = Math.max(200, windowWidth - minCenterWidth - separatorWidth);
+  return Math.max(200, Math.min(600, desiredWidth, maxAllowed));
 }
 
 /** Bottom dock height the piano roll grows to when opened from the compact mixer layout. */
@@ -1411,6 +1467,21 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const [loopEntries, setLoopEntries] = useState<LoopEntry[]>([]);
   const [aiPrompt, setAiPrompt] = useState("");
   const aiPromptRef = useRef<HTMLTextAreaElement>(null);
+  const imeComposingRef = useRef(false);
+  const imeEnterStateRef = useRef<ImeEnterState>("idle");
+  const imePromptFocusedRef = useRef(false);
+  const imeConfirmationEpochRef = useRef(0);
+  const [playingPreview, setPlayingPreview] = useState<string | null>(null);
+  useEffect(() => {
+    const onPointerDown = (event: PointerEvent) => {
+      const prompt = aiPromptRef.current;
+      if (prompt && event.target instanceof Node && !prompt.contains(event.target)) {
+        imeEnterStateRef.current = imeCompositionInterrupted(imeEnterStateRef.current);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => document.removeEventListener("pointerdown", onPointerDown, true);
+  }, []);
   const [aiAnnouncement, setAiAnnouncement] = useState("");
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const chatViewportRef = useRef<HTMLDivElement | null>(null);
@@ -1426,6 +1497,12 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   }, [chatMessages]);
   const [aiGenerating, setAiGenerating] = useState(false);
   const [aiStage, setAiStage] = useState<string>("routing");
+  const [aiProgressPlan, setAiProgressPlan] = useState<AiProgressPlanStep[]>([]);
+  const [aiProgressSummary, setAiProgressSummary] = useState("");
+  useEffect(() => {
+    const viewport = chatViewportRef.current;
+    if (viewport && chatScrollRef.current.follow) viewport.scrollTop = viewport.scrollHeight;
+  }, [aiProgressPlan, aiProgressSummary]);
   const [aiScopeMode, setAiScopeMode] = useState<AiScopeMode>("project");
   const [refiningDraftIds, setRefiningDraftIds] = useState<Set<string>>(() => new Set());
   const [previewingDraftIds, setPreviewingDraftIds] = useState<Set<string>>(() => new Set());
@@ -1478,9 +1555,14 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void listen<{ request_id: string; stage: string }>("float://ai-progress", (event) => {
-      const { request_id: requestId, stage } = event.payload;
-      if (aiRequestGateRef.current.isCurrent(requestId)) setAiStage(stage);
+    void listen<{ request_id: string; stage: string; plan?: AiProgressPlanStep[]; summary?: string }>("float://ai-progress", (event) => {
+      const { request_id: requestId, stage, plan, summary } = event.payload;
+      if (!aiRequestGateRef.current.isCurrent(requestId)) return;
+      if (stage !== "partner_plan_updated") setAiStage(stage);
+      if (stage === "partner_plan_updated") {
+        if (plan) setAiProgressPlan(plan);
+        setAiProgressSummary(summary ?? "");
+      } else if (summary !== undefined) setAiProgressSummary(summary);
     }).then((stop) => {
       if (disposed) stop();
       else unlisten = stop;
@@ -1510,6 +1592,14 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   }, []);
 
   const transport = ui.transport ?? ui.project?.transport;
+  const {
+    signal: partnerMagic,
+    soundEnabled: partnerMagicSoundEnabled,
+    setSoundEnabled: setPartnerMagicSoundEnabled,
+  } = usePartnerMagic(ui.project, isPartnerMagicAudioBusy(
+    Boolean(transport?.playing || transport?.plugin_state_capture_active || ui.project?.recording.recording),
+    playingPreview !== null,
+  ));
   const isCaptureActive = Boolean(transport?.plugin_state_capture_active);
   const tracks = ui.project?.tracks ?? [];
   const pluginHealthAttentionTargets = tracks.flatMap((track) => track.effects.flatMap((effect, index) => {
@@ -1623,6 +1713,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     },
     [windowWidth],
   );
+  const setLibraryOpen = useCallback((open: boolean) => {
+    setBrowserOpen(open);
+    if (open && windowWidth <= 1366) setContextOpen(false);
+  }, [windowWidth]);
 
   useEffect(() => {
     const handleResize = () => {
@@ -1708,15 +1802,17 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
 
   useEffect(() => {
     const handlePointerMove = (e: PointerEvent) => {
-      const { browserOpen: bOpen, browserWidth: bWidth, contextWidth: cWidth, isNarrow: narrow } = resizeStateRef.current;
+      const { contextWidth: cWidth, isNarrow: narrow } = resizeStateRef.current;
       if (leftResizingRef.current) {
         const newWidth = calculateBrowserWidth(e.clientX, narrow ? 0 : cWidth, window.innerWidth);
         setBrowserWidth(newWidth);
         localStorage.setItem("float-browser-width", String(newWidth));
       } else if (rightResizingRef.current) {
-        const newWidth = calculateContextWidth(e.clientX, (bOpen && !narrow) ? bWidth : 0, window.innerWidth);
-        setContextWidth(newWidth);
-        localStorage.setItem("float-context-width", String(newWidth));
+        const newWidth = calculateContextWidth(e.clientX, 0, window.innerWidth);
+        if (newWidth !== constrainContextWidth(cWidth, window.innerWidth)) {
+          setContextWidth(newWidth);
+          localStorage.setItem("float-context-width", String(newWidth));
+        }
       } else if (bottomResizingRef.current) {
         const newHeight = window.innerHeight - e.clientY;
         const editorPane = document.querySelector(".editor-pane");
@@ -1768,18 +1864,20 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   }, [browserWidth, contextWidth, isNarrow]);
 
   const handleRightKeyDown = useCallback((e: React.KeyboardEvent) => {
-    let nextWidth = contextWidth;
+    const currentWidth = constrainContextWidth(contextWidth, window.innerWidth);
+    let nextWidth = currentWidth;
     if (e.key === "ArrowLeft") {
-      nextWidth = calculateContextWidth(window.innerWidth - (contextWidth + 10), (browserOpen && !isNarrow) ? browserWidth : 0, window.innerWidth);
+      nextWidth = calculateContextWidth(window.innerWidth - (currentWidth + 10), 0, window.innerWidth);
     } else if (e.key === "ArrowRight") {
-      nextWidth = Math.max(200, contextWidth - 10);
+      nextWidth = Math.max(200, currentWidth - 10);
     } else {
       return;
     }
     e.preventDefault();
+    if (nextWidth === currentWidth) return;
     setContextWidth(nextWidth);
     localStorage.setItem("float-context-width", String(nextWidth));
-  }, [contextWidth, browserOpen, browserWidth, isNarrow]);
+  }, [contextWidth]);
 
   const handleBottomKeyDown = useCallback((e: React.KeyboardEvent) => {
     const editorPane = document.querySelector(".editor-pane");
@@ -1901,29 +1999,38 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   }, []);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const [playingPreview, setPlayingPreview] = useState<string | null>(null);
-
   const playFilePreview = async (path: string) => {
+    let requestedAudio: HTMLAudioElement | null = null;
     try {
       if (audioRef.current) {
         audioRef.current.pause();
+        audioRef.current = null;
+        setPlayingPreview(null);
       }
       const { convertFileSrc } = await import("@tauri-apps/api/core");
       const srcUrl = convertFileSrc(path);
       const audio = new Audio(srcUrl);
+      requestedAudio = audio;
       audioRef.current = audio;
       setPlayingPreview(path);
-      audio.onended = () => {
+      const finishPreview = () => {
+        if (audioRef.current !== audio) return;
+        audioRef.current = null;
         setPlayingPreview(null);
       };
+      audio.onended = finishPreview;
       audio.onerror = () => {
-        setPlayingPreview(null);
+        finishPreview();
         console.error("Audio playback error");
       };
       await audio.play();
     } catch (e) {
       console.error("Failed to play preview:", e);
-      setPlayingPreview(null);
+      if (requestedAudio && audioRef.current === requestedAudio) {
+        requestedAudio.pause();
+        audioRef.current = null;
+        setPlayingPreview(null);
+      }
     }
   };
 
@@ -2326,9 +2433,9 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       setBrowserOpen(false);
       revealContextPanel("partner");
     } else {
-      setBrowserOpen(true);
+      setLibraryOpen(true);
     }
-  }, [revealContextPanel]);
+  }, [revealContextPanel, setLibraryOpen]);
 
   const addMidiTrack = useCallback(async (instrumentPluginId: string = "float.synth") => {
     const id = crypto.randomUUID();
@@ -2480,8 +2587,15 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     return selected && (selected.kind === "audio" || selected.kind === "midi") ? selected : null;
   }, [tracks, selectedTrackId, ui.project?.recording.armed_track]);
 
+  // A stopped take whose revision check failed stays pending (recording false, owner kept).
+  // Only stop_recording can commit or discard it; start_recording is rejected while it exists.
+  const recordingTakePending = !ui.project?.recording.recording && Boolean(ui.project?.recording.recording_session_id);
   const toggleRecording = useCallback(async () => {
     if (isCaptureActive && !ui.project?.recording.recording) return;
+    if (recordingTakePending) {
+      await run(() => invoke("stop_recording"));
+      return;
+    }
     if (!ui.project?.recording.recording && !ui.project?.recording.armed_track) {
       // Record with nothing armed: arm the selected track instead of failing,
       // so "select a track, press R" works like other DAWs.
@@ -2500,7 +2614,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       return;
     }
     await run(() => invoke(ui.project?.recording.recording ? "stop_recording" : "start_recording"));
-  }, [run, ui.project?.recording.recording, ui.project?.recording.armed_track, ui.project?.recording.input_source, ui.project?.recording.count_in_bars, isCaptureActive, recordTargetTrack, t]);
+  }, [run, recordingTakePending, ui.project?.recording.recording, ui.project?.recording.armed_track, ui.project?.recording.input_source, ui.project?.recording.count_in_bars, isCaptureActive, recordTargetTrack, t]);
 
 
   const openSettings = useCallback(async () => {
@@ -2842,7 +2956,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       const isCmdOrCtrl = event.metaKey || event.ctrlKey;
       if (!event.isComposing && isPrimaryShortcut(event, "f")) {
         event.preventDefault();
-        setBrowserOpen(true);
+        setLibraryOpen(true);
         window.requestAnimationFrame(() => browserSearchRef.current?.focus());
         return;
       }
@@ -2982,7 +3096,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [controlTransport, run, saveProject, ui.transport, ui.project?.transport, toggleRecording, selectedTrackId, tracks, applyBatch, toggleLoop, refresh, isExporting, isCaptureActive, openSettings, browserOpen]);
+  }, [controlTransport, run, saveProject, ui.transport, ui.project?.transport, toggleRecording, selectedTrackId, tracks, applyBatch, toggleLoop, refresh, isExporting, isCaptureActive, openSettings, browserOpen, setLibraryOpen]);
 
   const pendingDrafts = ui.drafts.filter((draft) => draft.status === "pending");
   const visiblePendingDrafts = useMemo(
@@ -3709,6 +3823,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     chatScrollRef.current.follow = true;
     setAiGenerating(true);
     setAiStage("routing");
+    setAiProgressPlan([]);
+    setAiProgressSummary("");
     setAiError(null);
 
     const reqId = crypto.randomUUID();
@@ -3754,7 +3870,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       const modelMsg: ChatMessage = {
         id: `assistant-${reqId}`,
         role: "model",
-        content: res.response.text,
+        content: localizedRouterFallback(res.route, t) ?? res.response.text,
         provider,
         scope: scopeStr,
         draftId: res.draft_id,
@@ -3832,7 +3948,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const isPlaying = (transport ?? ui.project?.transport)?.playing ?? false;
   const paletteCommands = [
     paletteItem("transport", isPlaying ? "transport.stop" : "transport.play", isPlaying ? "stop" : "play", () => void controlTransport(isPlaying ? "stop" : "play"), { shortcut: shortcutHint("play") }),
-    paletteItem("transport", "transport.record", "record", () => void toggleRecording(), { shortcut: shortcutHint("record"), disabled: !ui.project?.recording.recording && !recordTargetTrack }),
+    paletteItem("transport", "transport.record", "record", () => void toggleRecording(), { shortcut: shortcutHint("record"), disabled: !ui.project?.recording.recording && !recordingTakePending && !recordTargetTrack }),
     paletteItem("transport", "transport.returnToStart", "start", () => void controlTransport("seek"), { shortcut: shortcutHint("home") }),
     paletteItem("transport", "transport.loop", "loop", () => void toggleLoop(), { shortcut: shortcutHint("loop") }),
     paletteItem("transport", "transport.metronome", "metronome", () => void toggleMetronome()),
@@ -3847,7 +3963,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     ...(selectedTrack?.kind === "midi" ? [paletteItem("edit", "cmd.createMidiClip", "instrument", () => void createMidiClip(selectedTrack.track_id, transport?.position_sample ?? 0))] : []),
     paletteItem("view", "shortcuts.fit", "expand", () => timelineRef.current?.fit(), { shortcut: shortcutHint("fit") }),
     paletteItem("view", "shortcuts.toggleEditor", "collapse", () => setBottomOpen(open => !open), { shortcut: shortcutHint("editor") }),
-    paletteItem("view", browserOpen ? "cmd.hideLibraryBrowser" : "cmd.showLibraryBrowser", "sidebar", () => setBrowserOpen(!browserOpen), { shortcut: shortcutHint("browser") }),
+    paletteItem("view", browserOpen ? "cmd.hideLibraryBrowser" : "cmd.showLibraryBrowser", "sidebar", () => setLibraryOpen(!browserOpen), { shortcut: shortcutHint("browser") }),
     paletteItem("view", "shortcuts.title", "keyboard", () => setShowShortcutsHelp(true), { shortcut: shortcutHint("help") }),
     paletteItem("app", "cmd.saveProject", "save", () => void saveProject(), { shortcut: shortcutHint("save") }),
     ...(projectIsDirectory ? [paletteItem("app", "cmd.convertToSingleFile", "save", () => void convertToSingleFile())] : []),
@@ -3887,9 +4003,12 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     );
   }
 
-  const columns = "minmax(0, 1fr)";
+  const contextDockVisible = contextOpen && !(browserOpen && isNarrow);
+  const displayedContextWidth = constrainContextWidth(contextWidth, windowWidth);
+  const displayedContextMaxWidth = constrainContextWidth(600, windowWidth);
+  const columns = contextDockVisible ? `minmax(0, 1fr) 8px ${displayedContextWidth}px` : "minmax(0, 1fr)";
   const showLeftResizer = false;
-  const showRightResizer = false;
+  const showRightResizer = contextDockVisible;
   const sections = songMap(ui.project).sections;
   const visibleSectionId = sections.some(section => section.id === selectedSectionId) ? selectedSectionId : null;
   const selectSection = (section: SongSection | null) => {
@@ -3907,7 +4026,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
 
   return (
     <main
-      className={`app-shell song-map-shell detail-${bottomOpen && activeBottomTab ? activeBottomTab : "hidden"} profile-${layoutProfile}${contextOpen ? " context-open" : " context-closed"}${browserOpen ? " browser-open" : " browser-closed"}`}
+      className={`app-shell song-map-shell detail-${bottomOpen && activeBottomTab ? activeBottomTab : "hidden"} profile-${layoutProfile}${contextDockVisible ? " context-open" : " context-closed"}${browserOpen ? " browser-open" : " browser-closed"}`}
       style={{ gridTemplateColumns: columns }}
     >
       {showProjectStart && tracks.length === 0 && (
@@ -4142,9 +4261,9 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             <div className="brand-row"><h1>Float</h1><span role="status" title={isCaptureActive ? t("topbar.pluginStateCapturingHelp") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncompleteHelp") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePendingHelp") : undefined} className={`project-state${ui.project.has_unsaved_changes || ui.project.plugin_state_capture_incomplete || ui.project.plugin_state_capture_deferred ? " project-state-unsaved" : ""}`}>{isSaving || isCaptureActive ? t("app.saving") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncomplete") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePending") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
           </div>
           <div className="topbar-actions">
-            <button ref={browserToggleRef} className="library-toggle" title={t("browser.title")} aria-label={t("browser.title")} aria-expanded={browserOpen} onClick={() => { setBrowserOpen(!browserOpen); setContextOpen(false); }}><Icon name="sidebar" /><span className="sr-only">{t("browser.title")}</span></button>
-            <button className="assist-toggle" title={t("partner.title")} aria-label={t("partner.title")} aria-expanded={contextOpen && contextTab === "partner"} onClick={() => contextOpen && contextTab === "partner" ? closeContext() : revealContextPanel("partner")}><Icon name="partner" /><span className="sr-only">{t("partner.title")}</span></button>
-            <button className="details-toggle" title={t("song.details")} aria-label={t("song.details")} aria-expanded={contextOpen && contextTab === "inspector"} onClick={() => contextOpen && contextTab === "inspector" ? closeContext() : revealContextPanel("inspector")}><Icon name="mix" /></button>
+            <button ref={browserToggleRef} className="library-toggle" title={t("browser.title")} aria-label={t("browser.title")} aria-expanded={browserOpen} onClick={() => setLibraryOpen(!browserOpen)}><Icon name="sidebar" /><span className="sr-only">{t("browser.title")}</span></button>
+            <button className="assist-toggle" title={t("partner.title")} aria-label={t("partner.title")} aria-expanded={contextDockVisible && contextTab === "partner"} onClick={() => contextDockVisible && contextTab === "partner" ? closeContext() : revealContextPanel("partner")}><Icon name="partner" /><span className="sr-only">{t("partner.title")}</span></button>
+            <button className="details-toggle" title={t("song.details")} aria-label={t("song.details")} aria-expanded={contextDockVisible && contextTab === "inspector"} onClick={() => contextDockVisible && contextTab === "inspector" ? closeContext() : revealContextPanel("inspector")}><Icon name="mix" /></button>
             <button
               disabled={ui.busy || !!importActivity}
               onClick={() => void chooseAndImportAudio()}
@@ -4225,14 +4344,14 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               <Icon name="stop" /><span className="sr-only">{t("transport.stop")}</span>
             </button>
             <button
-              className={`transport-record recording${ui.project.recording.recording ? " active" : ""}`}
-              disabled={(!ui.project.recording.recording && !recordTargetTrack) || ui.busy || isCaptureActive}
+              className={`transport-record recording${ui.project.recording.recording ? " active" : ""}${recordingTakePending ? " pending" : ""}`}
+              disabled={(!ui.project.recording.recording && !recordingTakePending && !recordTargetTrack) || ui.busy || isCaptureActive}
               onClick={() => void toggleRecording()}
               aria-pressed={ui.project.recording.recording}
-              title={isCaptureActive ? t("transport.disabledWhileSaving") : !ui.project.recording.recording && !recordTargetTrack ? t("transport.recordNeedsArm") : `${t("transport.record")} (${shortcutHint("record")})`}
+              title={isCaptureActive ? t("transport.disabledWhileSaving") : recordingTakePending ? t("transport.recordPending") : !ui.project.recording.recording && !recordTargetTrack ? t("transport.recordNeedsArm") : `${t("transport.record")} (${shortcutHint("record")})`}
               aria-describedby={isCaptureActive ? "transport-capture-status" : undefined}
             >
-              <Icon name="record" /><span className="sr-only">{t("transport.record")}</span>
+              <Icon name="record" /><span className="sr-only">{recordingTakePending ? t("transport.recordPending") : t("transport.record")}</span>
             </button>
             {isCaptureActive && (
               <span id="transport-capture-status" className="sr-only">
@@ -4466,6 +4585,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               tempoChanges={ui.project.tempo_changes}
               meterSegments={ui.project.meter_segments}
               revision={ui.project.revision}
+              magicCommit={partnerMagic}
               expandedTrackIds={expandedTrackIds}
               parameterMetadata={parameterMetadata}
               onDroppedFiles={handleDroppedFiles}
@@ -4713,6 +4833,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               playheadSample={transport?.position_sample ?? 0}
               playing={transport?.playing ?? false}
               sampleRate={ui.project.sample_rate}
+              revision={ui.project.revision}
+              magicCommit={partnerMagic}
               tempoBpm={ui.project.tempo_bpm}
               tempoChanges={ui.project.tempo_changes || []}
               meterSegments={ui.project.meter_segments || []}
@@ -4732,8 +4854,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         role="separator"
         aria-orientation="vertical"
         aria-valuemin={200}
-        aria-valuemax={600}
-        aria-valuenow={contextWidth}
+        aria-valuemax={displayedContextMaxWidth}
+        aria-valuenow={displayedContextWidth}
         className="resizer-right"
         style={{ display: showRightResizer ? "block" : "none" }}
         onPointerDown={handleRightPointerDown}
@@ -4741,7 +4863,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         onKeyDown={handleRightKeyDown}
       />
 
-      <aside className="ai-pane" aria-label={t("layout.contextPanels")} hidden={!contextOpen}>
+      <aside className="ai-pane" aria-label={t("layout.contextPanels")} hidden={!contextDockVisible}>
         <div className="context-header">
           <h2 className="sr-only">{t(`context.tab${contextTab[0].toUpperCase()}${contextTab.slice(1)}` as "context.tabInspector" | "context.tabPartner" | "context.tabHistory" | "context.tabAnalysis")}</h2>
           <nav className="context-tabs" role="tablist" aria-label={t("layout.contextPanels")} onKeyDown={(event) => {
@@ -4770,22 +4892,29 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               <h2>{t("partner.title")}</h2>
               <span>{appSettings?.ai?.provider ? `${appSettings.ai.provider} (${appSettings.ai.model || t("ai.noModel")})` : t("partner.notConfigured")}</span>
             </div>
+            <button
+              type="button"
+              className={`secondary icon-button partner-magic-sound${partnerMagicSoundEnabled ? " active" : ""}`}
+              aria-label={t("partner.magicSound")}
+              aria-pressed={partnerMagicSoundEnabled}
+              title={t("partner.magicSound")}
+              onClick={() => setPartnerMagicSoundEnabled(!partnerMagicSoundEnabled)}
+            ><Icon name="audio" /></button>
             <button className="secondary icon-button partner-settings-button" aria-label={t("partner.settings")} title={t("partner.settings")} onClick={() => setShowSettings(true)}>
               <Icon name="settings" />
             </button>
           </div>
 
-          <div className="partner-content-scroll" ref={attachChatViewport} onScroll={(event) => {
-            const node = event.currentTarget;
-            chatScrollRef.current = { top: node.scrollTop, follow: node.scrollHeight - node.clientHeight - node.scrollTop < 24 };
-          }}>
+          <div className="partner-content-scroll">
             {!appSettings?.ai?.provider && <div className="ai-not-configured">
               <p>{t("partner.notConfigured")}</p>
               <button className="btn-confirm" onClick={() => setShowSettings(true)}>{t("partner.btnConfigure")}</button>
             </div>}
             <>
-              <div className="chat-messages-list" tabIndex={0}
-              >
+              <div className="chat-messages-list" hidden={!appSettings?.ai?.provider && chatMessages.length === 0 && !aiGenerating && !aiError && orphanPendingDrafts.length === 0 && inactiveDrafts.length === 0} ref={attachChatViewport} tabIndex={0} onScroll={(event) => {
+                const node = event.currentTarget;
+                chatScrollRef.current = { top: node.scrollTop, follow: node.scrollHeight - node.clientHeight - node.scrollTop < 24 };
+              }}>
               {chatMessages.length === 0 && !aiGenerating && !aiError ? (
                 appSettings?.ai?.provider ? (
                   <div className="chat-empty-note">
@@ -4808,18 +4937,28 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                         <span>{msg.role === "user" ? t("partner.roleYou") : t("partner.rolePartner")}</span>
                       </div>
                       {msg.streaming && !msg.content ? (
-                        <div className="ai-magic-wait" role="status" aria-live="polite">
+                        <div className="ai-magic-wait">
                           <div className="ai-magic-wave" aria-hidden="true">
                             <span /><span /><span /><span /><span /><span /><span />
                           </div>
                           <div className="ai-magic-copy">
-                            <strong>{aiStageLabel(aiStage, t)}</strong>
-                            <small>{t("partner.elapsed", { seconds: aiElapsedSeconds })}</small>
+                            <strong role="status" aria-live="polite" aria-atomic="true">{aiStageLabel(aiStage, t)}</strong>
+                            <small aria-hidden="true">{t("partner.elapsed", { seconds: aiElapsedSeconds })}</small>
                           </div>
+                          {aiProgressPlan.length > 0 && <LivePartnerPlan plan={aiProgressPlan} t={t} />}
+                          {aiProgressSummary && <PartnerDecisionSummary summary={aiProgressSummary} t={t} />}
                           <button className="secondary icon-button ai-wait-cancel" aria-label={t("partner.stop")} title={t("partner.stop")} onClick={cancelActiveAiRequest}><Icon name="stop" /></button>
                         </div>
                       ) : (
                         <>
+                          {msg.streaming && <div className="partner-progress">
+                            <span className="partner-progress-dot" aria-hidden="true" />
+                            <span role="status" aria-live="polite" aria-atomic="true">{aiStageLabel(aiStage, t)}</span>
+                            <small aria-hidden="true">{t("partner.elapsed", { seconds: aiElapsedSeconds })}</small>
+                            <button className="secondary icon-button ai-wait-cancel" aria-label={t("partner.stop")} title={t("partner.stop")} onClick={cancelActiveAiRequest}><Icon name="stop" /></button>
+                          </div>}
+                          {msg.streaming && aiProgressPlan.length > 0 && <LivePartnerPlan plan={aiProgressPlan} t={t} />}
+                          {msg.streaming && aiProgressSummary && <PartnerDecisionSummary summary={aiProgressSummary} t={t} />}
                           <div className={`chat-message-text${msg.streaming ? " is-streaming" : ""}`}><MarkdownMessage>{msg.content}</MarkdownMessage></div>
                         </>
                       )}
@@ -4831,17 +4970,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                       })()}
                       {msg.role === "model" && msg.productionSessionId && !msg.streaming && (
                         <PartnerWorkCandidates sessionId={msg.productionSessionId} revision={ui.project?.revision ?? 0} disabled={aiGenerating} refreshToken={productionRefreshToken} onStateChanged={refreshProductionSnapshot} />
-                      )}
-                      {showTechnicalDetails && msg.route && (
-                        <details className="ai-route-details">
-                          <summary>{t("partner.routeDetails")} · {routeSourceLabel(msg.route.source, t)} · {routeModeLabel(msg.route.mode, t)}</summary>
-                          <p>{routeReasonLabel(msg.route.reason, t)}</p>
-                          {msg.route.confidence !== null && <small>{t("partner.routeConfidence", { value: Math.round(msg.route.confidence * 100) })}</small>}
-                          <div className="ai-route-context">
-                            <strong>{t("partner.routeContext")}</strong>
-                            {[msg.route.project_summary && t("partner.routeContextProject"), msg.route.selection_detail && t("partner.routeContextSelection"), msg.route.timeline_structure && t("partner.routeContextTimeline"), msg.route.plugin_catalog && t("partner.routeContextPlugins"), msg.route.action_catalog && t("partner.routeContextActions"), msg.route.command_schema && t("partner.routeContextSchema")].filter(Boolean).join(" · ") || t("common.na")}
-                          </div>
-                        </details>
                       )}
                       {msg.proposalStatus === "needs_repair" && (
                         <div className="ai-repair-card" role="status">
@@ -4860,12 +4988,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                         const candidate = preferenceCandidate(msg.planArtifacts);
                         return candidate ? <PreferenceCandidateCard key={candidate.id} candidate={candidate} /> : null;
                       })()}
-                      {showTechnicalDetails && !!msg.planArtifacts?.length && (
-                        <details className="ai-plan-artifacts">
-                          <summary>{t("partner.generationStages", { count: msg.planArtifacts.length })}</summary>
-                          <ol>{msg.planArtifacts.map((artifact) => <li key={artifact.stage}><b>{artifact.stage}</b> · {artifact.status}</li>)}</ol>
-                        </details>
-                      )}
                     </div>
                   ))}
                 </>
@@ -4943,17 +5065,61 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                       ref={aiPromptRef}
                       value={aiPrompt}
                       rows={2}
+                      onFocus={() => { imePromptFocusedRef.current = true; }}
+                      onCompositionStart={() => {
+                        imeConfirmationEpochRef.current += 1;
+                        imeComposingRef.current = true;
+                        imeEnterStateRef.current = imeCompositionStarted();
+                      }}
+                      onCompositionEnd={() => {
+                        imeComposingRef.current = false;
+                        imeEnterStateRef.current = imePromptFocusedRef.current
+                          ? imeCompositionEnded(imeEnterStateRef.current)
+                          : "idle";
+                        if (imeEnterStateRef.current === "awaiting-confirm") {
+                          const epoch = ++imeConfirmationEpochRef.current;
+                          window.setTimeout(() => {
+                            if (epoch === imeConfirmationEpochRef.current) {
+                              imeEnterStateRef.current = imeConfirmationTaskEnded(imeEnterStateRef.current);
+                            }
+                          }, IME_CONFIRM_WINDOW_MS);
+                        }
+                      }}
+                      onBlur={() => {
+                        imeConfirmationEpochRef.current += 1;
+                        imePromptFocusedRef.current = false;
+                        imeComposingRef.current = false;
+                        imeEnterStateRef.current = "idle";
+                      }}
                       onChange={(event) => {
                         setAiPrompt(event.target.value);
                         event.currentTarget.style.height = "auto";
                         event.currentTarget.style.height = `${Math.min(event.currentTarget.scrollHeight, 132)}px`;
                       }}
                       onKeyDown={(event) => {
-                        if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && !aiGenerating) {
+                        if (imeComposingRef.current && event.key !== "Enter"
+                          && (/^[0-9]$/.test(event.key) || event.key === " " || event.key === "ArrowDown"
+                            || event.key === "ArrowUp" || event.key === "Escape" || !event.nativeEvent.isComposing)) {
+                          imeEnterStateRef.current = imeCompositionInterrupted(imeEnterStateRef.current);
+                        }
+                        const result = handleImeEnterKeyDown(
+                          imeEnterStateRef.current,
+                          event.key,
+                          event.shiftKey,
+                          imeComposingRef.current || event.nativeEvent.isComposing,
+                          event.nativeEvent.keyCode,
+                        );
+                        imeEnterStateRef.current = result.state;
+                        if (result.suppress) {
+                          event.preventDefault();
+                          return;
+                        }
+                        if (event.key === "Enter" && !event.shiftKey && !aiGenerating) {
                           event.preventDefault();
                           void submitAiPrompt();
                         }
                       }}
+                      onKeyUp={(event) => { imeEnterStateRef.current = imeEnterKeyUp(imeEnterStateRef.current, event.key); }}
                       placeholder={t("aiDock.placeholder")}
                     />
                   </label>

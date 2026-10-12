@@ -35,6 +35,7 @@ export const fr: Record<MessageKey, string> = {
   "app.save": "Enregistrer",
   "app.settings": "Réglages",
   "transport.record": "Enregistrer",
+  "transport.recordPending": "Prise en attente : appuyez pour la valider",
   "transport.play": "Lecture",
   "transport.stop": "Arrêt",
   "transport.loopRangeHint": "Faites glisser sur la règle de la timeline pour définir une plage de boucle, puis activez la boucle.",

@@ -35,6 +35,7 @@ export const tr: Record<MessageKey, string> = {
   "app.save": "Kaydet",
   "app.settings": "Ayarlar",
   "transport.record": "Kaydet",
+  "transport.recordPending": "Kayıt bekliyor: tutmak için basın",
   "transport.play": "Çal",
   "transport.stop": "Durdur",
   "transport.loopRangeHint": "Döngü aralığı belirlemek için zaman çizelgesi cetveli üzerinde sürükleyin, ardından döngüyü açın.",

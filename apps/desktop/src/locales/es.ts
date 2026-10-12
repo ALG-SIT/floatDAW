@@ -35,6 +35,7 @@ export const es: Record<MessageKey, string> = {
   "app.save": "Guardar",
   "app.settings": "Ajustes",
   "transport.record": "Grabar",
+  "transport.recordPending": "Toma pendiente: pulse para confirmarla",
   "transport.play": "Reproducir",
   "transport.stop": "Detener",
   "transport.loopRangeHint": "Arrastra sobre la regla de la línea de tiempo para definir un rango de bucle y luego activa el bucle.",
