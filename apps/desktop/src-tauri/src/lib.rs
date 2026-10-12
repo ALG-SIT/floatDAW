@@ -7,6 +7,7 @@
 
 mod agent_adapter;
 mod agent_music_operations;
+mod agent_plugin_presets;
 mod agent_runtime_operations;
 mod agent_sound_recording;
 mod ai_planning;
@@ -20,6 +21,7 @@ pub mod automation;
 /// Shell-independent runtime construction and startup policies.
 pub mod boot;
 mod commands;
+mod conversation_log;
 /// Backend event delivery abstraction.
 pub mod events;
 mod facade;
@@ -35,6 +37,7 @@ mod partner;
 /// Projectless plug-in catalog and discovery lifecycle.
 pub mod plugin_catalog;
 mod plugin_editors;
+mod plugin_presets;
 mod runtime;
 /// Secure storage for credentials and API keys.
 pub mod secrets;
@@ -677,9 +680,30 @@ pub(crate) enum DesktopEvent {
     },
 }
 
+/// Keeps the VST3 scan cache in the settings directory. It used to live in
+/// the system temporary folder, which macOS empties on restart: every VST3
+/// plug-in in a project then failed to load until the next scan, while the
+/// plug-in catalog still listed it as available.
+fn use_persistent_vst3_scan_cache() {
+    let directory = headless::config_dir();
+    if std::fs::create_dir_all(&directory).is_err() {
+        return;
+    }
+    // Carry over a cache written to the temporary folder by an older build.
+    for name in ["float-vst3-scan-cache.json", "float-vst3-blacklist.json"] {
+        let target = directory.join(name);
+        let legacy = std::env::temp_dir().join(name);
+        if !target.exists() && legacy.is_file() {
+            let _ = std::fs::copy(&legacy, &target);
+        }
+    }
+    float_plugin::use_vst3_cache_dir(directory);
+}
+
 /// Builds and runs the Phase 0 desktop application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    use_persistent_vst3_scan_cache();
     let args = match LaunchArgs::from_process() {
         Ok(args) => args,
         Err(error) => {

@@ -1071,20 +1071,61 @@ pub async fn refine_ai_draft(
         return Err("Model ID must be provided".to_owned());
     }
     let config_dir = crate::config_dir_for_app(&app)?;
+    let log = crate::conversation_log::ConversationLog::refine(
+        &config_dir,
+        crate::conversation_log::Origin::App,
+        &request_id,
+        &provider,
+        endpoint.as_deref(),
+        &model,
+        parent_draft_id,
+        &routing,
+        feedback,
+    );
+    let result = refine_ai_draft_request(
+        app,
+        state,
+        provider_boundary,
+        secrets,
+        registry,
+        config_dir,
+        parent_draft_id,
+        routing,
+        feedback.to_owned(),
+        request_id,
+        provider,
+        endpoint,
+        model,
+    )
+    .await;
+    log.finish_refine(&result);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn refine_ai_draft_request(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<DesktopRuntime>>,
+    provider_boundary: State<'_, std::sync::Arc<dyn crate::ai_provider::AiProvider>>,
+    secrets: State<'_, crate::secrets::AiSecretManager>,
+    registry: State<'_, crate::ai_provider::AiRequestRegistry>,
+    config_dir: std::path::PathBuf,
+    parent_draft_id: Uuid,
+    routing: float_core::RefineRouting,
+    feedback: String,
+    request_id: String,
+    provider: crate::ai_provider::AiProviderKind,
+    endpoint: Option<String>,
+    model: String,
+) -> Result<RefineAiResult, String> {
     let settings_path = config_dir.join("settings.json");
-    let settings = crate::settings::load_settings(&settings_path)?;
     if provider == crate::ai_provider::AiProviderKind::Gemini {
         crate::settings::verify_cloud_consent_from_path(&settings_path)?;
     }
     let secret = secrets
         .read_secret(&provider)?
         .map(crate::secrets::RedactedSecret);
-    let timeout = Duration::from_secs(
-        settings
-            .ai
-            .timeout_seconds
-            .unwrap_or(crate::ai_provider::DEFAULT_AI_TIMEOUT_SECONDS) as u64,
-    );
+    let timeout = crate::ai_provider::NO_AI_TIME_LIMIT;
     let (generation, cancellation_token) = registry.register(request_id.clone());
     let _guard = UnregisterGuard {
         registry: &registry,
@@ -1116,7 +1157,7 @@ pub async fn refine_ai_draft(
         cancellation_token,
         parent_draft_id,
         routing,
-        feedback.to_owned(),
+        feedback,
         provider,
         endpoint.unwrap_or_default(),
         model,
@@ -1942,9 +1983,8 @@ pub async fn list_ai_models(
     let raw_secret = secrets.read_secret(&provider)?;
     let redacted = raw_secret.map(crate::secrets::RedactedSecret);
     let ep = endpoint.unwrap_or_default();
-    let to = Duration::from_secs(
-        timeout_seconds.unwrap_or(crate::ai_provider::DEFAULT_AI_TIMEOUT_SECONDS) as u64,
-    );
+    // Listing models is a connectivity probe, not AI work, so it stays bounded.
+    let to = Duration::from_secs(u64::from(timeout_seconds.unwrap_or(30)));
 
     provider_boundary
         .list_models(&provider, &ep, redacted.as_ref(), to, false)
@@ -3097,6 +3137,55 @@ pub async fn chat_ai(
 ) -> Result<ChatAiResult, String> {
     let _ = (system_instruction, allow_proposal);
     let config_dir = crate::config_dir_for_app(&app)?;
+    let log = crate::conversation_log::ConversationLog::chat(
+        &config_dir,
+        crate::conversation_log::Origin::App,
+        &request_id,
+        &provider,
+        endpoint.as_deref(),
+        &model,
+        &messages,
+        scope_track_id.as_deref(),
+        scope_clip_id.as_deref(),
+    );
+    let result = chat_ai_request(
+        app,
+        state,
+        provider_boundary,
+        secrets,
+        registry,
+        config_dir,
+        request_id,
+        provider,
+        endpoint,
+        model,
+        messages,
+        timeout_seconds,
+        scope_track_id,
+        scope_clip_id,
+    )
+    .await;
+    log.finish(&result);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn chat_ai_request(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<DesktopRuntime>>,
+    provider_boundary: State<'_, std::sync::Arc<dyn crate::ai_provider::AiProvider>>,
+    secrets: State<'_, crate::secrets::AiSecretManager>,
+    registry: State<'_, crate::ai_provider::AiRequestRegistry>,
+    config_dir: std::path::PathBuf,
+    request_id: String,
+    provider: crate::ai_provider::AiProviderKind,
+    endpoint: Option<String>,
+    model: String,
+    messages: Vec<crate::ai_provider::AiChatRole>,
+    timeout_seconds: Option<u32>,
+    scope_track_id: Option<String>,
+    scope_clip_id: Option<String>,
+) -> Result<ChatAiResult, String> {
     let settings_path = config_dir.join("settings.json");
     let settings = crate::settings::load_settings(&settings_path)?;
     if provider == crate::ai_provider::AiProviderKind::Gemini {
@@ -3121,10 +3210,9 @@ pub async fn chat_ai(
         run_service_call("chat_ai query_state", move || Ok(facade.query_state().ok())).await?
     };
     let ep = endpoint.clone().unwrap_or_default();
-    let timeout = Duration::from_secs(
-        timeout_seconds.unwrap_or(crate::ai_provider::DEFAULT_AI_TIMEOUT_SECONDS) as u64,
-    );
-    let deadline = tokio::time::Instant::now() + timeout;
+    // AI requests have no time limit; `timeout_seconds` from older clients is ignored.
+    let _ = timeout_seconds;
+    let deadline = tokio::time::Instant::now() + crate::ai_provider::NO_AI_TIME_LIMIT;
     let (generation, cancellation_token) = registry.register(request_id.clone());
     let _guard = UnregisterGuard {
         registry: &registry,

@@ -227,9 +227,15 @@ pub fn validate_endpoint(
 }
 
 fn build_client(timeout: Duration) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none());
+    // AI work has no time limit; only probes (connection tests, model lists)
+    // pass a bound. A response may take as long as the model needs.
+    if timeout < NO_AI_TIME_LIMIT {
+        builder = builder.timeout(timeout);
+    }
+    builder
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {}", e))
 }
@@ -348,13 +354,15 @@ pub fn sanitize_error(err_msg: &str, secret: Option<&RedactedSecret>) -> String 
     err_msg.to_string()
 }
 
-/// Default AI request timeout, in seconds.
-///
-/// The `propose_commands` tool schema is the full `Batch` command language and
-/// costs roughly 15k prompt tokens on its own, so a locally hosted model spends
-/// most of the budget on prefill before emitting a single token. The previous
-/// 30s default expired mid-generation for ordinary requests against LM Studio.
-pub const DEFAULT_AI_TIMEOUT_SECONDS: u32 = 180;
+/// Time budget for AI work: chat, Draft refinement, routing, and the Partner
+/// run have no time limit. The user stops a request with Cancel. Deadlines are
+/// still computed from this value so existing budget arithmetic keeps working;
+/// HTTP clients built with it set no overall request timeout.
+pub const NO_AI_TIME_LIMIT: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+
+/// Bound on establishing a connection, so an endpoint that is not running
+/// fails instead of waiting forever. It does not limit a response.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum number of characters of a provider-supplied error message forwarded to the UI.
 const MAX_PROVIDER_ERROR_CHARS: usize = 300;
@@ -367,7 +375,7 @@ const MAX_PROVIDER_ERROR_CHARS: usize = 300;
 /// need more than the default timeout, so the timeout case must be explicit.
 fn describe_transport_error(err: &reqwest::Error, secret: Option<&RedactedSecret>) -> String {
     let msg = if err.is_timeout() {
-        "Request timed out before the provider finished responding. Local models often need a longer AI timeout; increase it in Settings.".to_string()
+        "The AI provider timed out. Check that the provider is running and reachable.".to_string()
     } else if err.is_connect() {
         "Could not connect to the AI provider endpoint. Check that the local server is running and that the endpoint is correct.".to_string()
     } else if err.is_decode() {

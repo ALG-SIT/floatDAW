@@ -257,6 +257,42 @@ fn short_ids_lengthen_on_collision_and_resolve() {
 }
 
 #[test]
+fn short_ids_in_shared_operation_arguments_expand_to_uuids() {
+    let a = track_with_id(0x3f2a_0000_0000_0000_0000_0000_0000_0001, "Bass");
+    let b = track_with_id(0x3f2a_1000_0000_0000_0000_0000_0000_0002, "Lead");
+    let project = part(
+        &project_with(four_four(), vec![a, b]),
+        "Keys",
+        "1",
+        "1:1 C4 1 90",
+    );
+    let keys = project
+        .tracks()
+        .iter()
+        .find(|t| t.name() == "Keys")
+        .unwrap();
+    let instrument = keys.chain()[0].id().as_uuid();
+    let instrument_short = format!("fx:{}", &instrument.simple().to_string()[..4]);
+    let mut args = json!({
+        "instance_id": instrument_short,
+        "nested": [{"track": "t:3f2a0"}, "t:3f2a", "t:zzzz", "1:1 C4 1 90", "fx:ffff"],
+    });
+    expand_short_ids(&project, &mut args);
+    assert_eq!(args["instance_id"], json!(instrument.to_string()));
+    assert_eq!(
+        args["nested"][0]["track"],
+        json!(Uuid::from_u128(0x3f2a_0000_0000_0000_0000_0000_0000_0001).to_string())
+    );
+    // Ambiguous, malformed, unknown and non-ID strings stay as written.
+    assert_eq!(args["nested"][1], json!("t:3f2a"));
+    assert_eq!(args["nested"][2], json!("t:zzzz"));
+    assert_eq!(args["nested"][3], json!("1:1 C4 1 90"));
+    if !instrument.simple().to_string().starts_with("ffff") {
+        assert_eq!(args["nested"][4], json!("fx:ffff"));
+    }
+}
+
+#[test]
 fn names_resolve_exactly_and_never_guess() {
     let project = project_with(
         four_four(),
@@ -1439,4 +1475,26 @@ fn set_instrument_keeps_other_effect_state_and_reports_what_is_lost() {
         json!({"track": "Bare", "instrument": "synth"}),
     );
     assert!(!insert.destructive && insert.losses.is_empty());
+}
+
+#[test]
+fn float_drums_parts_warn_about_notes_that_hit_no_pad() {
+    let (_, edit) = apply(
+        &empty(),
+        "create_midi_part",
+        json!({"name": "Drums", "instrument": "Float Drums", "bars": "1", "notes": "1:1 C1 1 100\n1:2 C2 1 100\n1:3 F#2 1 80"}),
+    );
+    let warning = edit
+        .warnings
+        .iter()
+        .find(|w| w.contains("Float Drums pad"))
+        .expect("pad warning");
+    assert!(warning.starts_with("1 note(s)"), "{warning}");
+    assert!(warning.contains("C2 (36)"), "{warning}");
+    let (_, synth) = apply(
+        &empty(),
+        "create_midi_part",
+        json!({"name": "Lead", "instrument": "Float Synth", "bars": "1", "notes": "1:1 C1 1 100"}),
+    );
+    assert!(synth.warnings.iter().all(|w| !w.contains("Float Drums")));
 }

@@ -60,7 +60,8 @@ pub struct AiSettings {
     pub endpoint: Option<String>,
     /// Selected model ID.
     pub model: Option<String>,
-    /// API timeout in seconds. Defaults to [`DEFAULT_AI_TIMEOUT_SECONDS`].
+    /// Retired: AI requests have no time limit. Older settings files may still
+    /// contain a value; it is read and ignored.
     pub timeout_seconds: Option<u32>,
     /// Consent flags for cloud API usage.
     pub cloud_consent: bool,
@@ -96,7 +97,7 @@ impl Default for AiSettings {
             provider: None,
             endpoint: None,
             model: None,
-            timeout_seconds: Some(crate::ai_provider::DEFAULT_AI_TIMEOUT_SECONDS),
+            timeout_seconds: None,
             cloud_consent: false,
             jev_enabled: false,
             jev_endpoint: default_jev_endpoint(),

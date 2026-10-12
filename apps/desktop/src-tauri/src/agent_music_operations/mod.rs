@@ -19,7 +19,9 @@ mod resolve;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use resolve::{SoundCatalog, bar_range_samples, qualified_id, resolve_track_uuid};
+pub(crate) use resolve::{
+    SoundCatalog, bar_range_samples, expand_short_ids, qualified_id, resolve_track_uuid,
+};
 
 use crate::facade::{DesktopError, DesktopFacade};
 use float_core::{ApplyContext, Batch, Project};

@@ -67,6 +67,7 @@ const IME_CONFIRM_WINDOW_MS = 100;
 export { SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 import { formatMessage, resolveLanguage, useI18n } from "./i18n";
 import type { MessageKey } from "./locales/en";
+import { describeExportError } from "./exportErrors";
 
 export interface ChatMessage {
   id: string;
@@ -3781,7 +3782,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     const provider = appSettings.ai.provider;
     const endpoint = appSettings.ai.endpoint;
     const model = appSettings.ai.model;
-    const timeoutSeconds = appSettings.ai.timeout_seconds;
     const consent = appSettings.ai.cloud_consent;
 
     if (!model || model.trim() === "") {
@@ -3860,7 +3860,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         endpoint,
         model,
         messages: apiMessages,
-        timeoutSeconds,
         scopeTrackId: aiScope.trackId,
         scopeClipId: aiScope.clipId,
       });
@@ -5455,7 +5454,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                 <div className="progress-status" role="status">
                   {exportProgress.done ? (
                     exportProgress.error ? (
-                      <span className="export-error">{t("export.error", { message: exportProgress.error })}</span>
+                      <span className="export-error">{describeExportError(exportProgress.error, ui.project?.tracks ?? [], (effect) => getEffectDisplayName(effect, pluginNames, t), t)}</span>
                     ) : (
                       <span className={exportProgress.degraded ? "export-error" : "export-success"}>
                         {exportProgress.degraded

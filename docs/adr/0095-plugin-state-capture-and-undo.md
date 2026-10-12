@@ -79,3 +79,18 @@ AU/VST sandbox取得中もproject query/editは進むが、同一sandbox control
 Core回帰はfader Undo、既存redo tail、exact preset boundary、same-reference preset command、permission rejection、snapshot immutabilityを検査する。Engine testはprocessor identity、instance単位failure、durable capture audit、backend不在時degradeを確認する。barrier-based capture testはquery/edit liveness、最新arrangementを使うSave/Autosave coalesce、stale edit/Undo拒否、panic、transport排他、bounded shutdown responderを確認する。
 
 native GUIの再現/再確認は`docs/reports/2026-10-02-gui-production-audit.md`に記録する。warm-open testは遅延edit拒否、final-save/seal順序、pending capture拒否、cancel/failure後thaw、native open in-flight順序、atomic transport admissionを確認する。VST3 callback contract probeはgesture境界を検査する。sandbox callback burstとanimated callbackの回復はgeneration-fenced capture token、override clearのatomicity、protected/vendor sequence分離を含めて検証する。Windows real-input経路の検証はSDK callbackとhost input dispatch scopeの対応を対象とし、SDK外変更をparameter Undoで捕捉できるとは主張しない。
+
+## 追記: 読み込んだ状態を取り込みで戻さない（2026-10-12）
+
+音色の読み込みやUndoでプロジェクトの状態を変えた直後に保存すると、保存時の取り込みが、再生用の子プロセスの古い状態でプロジェクトを上書きしていた。Massive Xにプリセットを読み込んですぐ保存すると、空の状態（25,911バイト）がプリセット（28,489バイト）を置き換え、書き出したステムが無音になった。原因は2つある。
+
+- 再生用のグラフが新しい状態で作り直される前に、取り込みが古い子プロセスから状態を読む。
+- 作り直した後も、Massive Xは復元したプリセットを非同期に適用し、その間は`getState`で既定の状態を返す。
+
+そこで、サンドボックスのチェーンごとに「反映している状態」（復元に使ったblobのハッシュ、または取り込みで記録したハッシュ）を持たせ、取り込みを次のように扱う。
+
+- **反映している状態がプロジェクトの現在の状態と違う**: 子プロセスがまだ古いので、取り込みで上書きしない。
+- **保存済みの状態から復元し、プラグインの画面を一度も開いていない**: 子プロセスの状態は復元元のblobと同じなので、取り込みで上書きしない。
+- **プラグインの画面を開いた後と、画面操作による確定的な取り込み（authoritative）**: 従来どおり取り込む。
+
+画面を開かずにプラグインの内部状態が変わる場合（MIDIのプログラムチェンジなど）は、保存で取り込まれない。パラメータの変更はプロジェクトのパラメータとして別に保存される。

@@ -11,10 +11,6 @@ import PartnerMemorySettings from "./PartnerMemorySettings";
 import { parseThemePreference } from "../theme";
 import type { ThemePreference } from "../theme";
 
-/// Mirrors `DEFAULT_AI_TIMEOUT_SECONDS` in `ai_provider.rs`. Local providers
-/// spend most of the budget on prefilling the ~15k-token command schema.
-const DEFAULT_AI_TIMEOUT_SECONDS = 180;
-
 const SAMPLE_RATES = [44100, 48000, 96000] as const;
 const BUFFER_SIZES = [64, 128, 256, 512, 1024, 2048] as const;
 
@@ -80,7 +76,7 @@ export default function SettingsModal({
     provider: null,
     endpoint: null,
     model: null,
-    timeout_seconds: DEFAULT_AI_TIMEOUT_SECONDS,
+    timeout_seconds: null,
     cloud_consent: false,
     jev_enabled: false,
     jev_endpoint: "https://api.typesafe.ai/v1/systemone",
@@ -189,7 +185,7 @@ export default function SettingsModal({
       const list = await invoke<{ id: string }[]>("list_ai_models", {
         provider: ai.provider,
         endpoint: usesLocalEndpoint ? ai.endpoint || null : null,
-        timeoutSeconds: ai.timeout_seconds || null,
+        timeoutSeconds: null,
       });
       const ids = list.map((m) => m.id);
       setModels(ids);
@@ -213,7 +209,7 @@ export default function SettingsModal({
         provider: ai.provider,
         endpoint: usesLocalEndpoint ? ai.endpoint || null : null,
         model: ai.model || null,
-        timeoutSeconds: ai.timeout_seconds || null,
+        timeoutSeconds: null,
       });
       setTestResult(t("aiSettings.connectionOk"));
     } catch (err) {
@@ -619,18 +615,6 @@ export default function SettingsModal({
                     </select>
                   )}
                   <small>{t("aiSettings.modelCapabilityCaveat")}</small>
-                </div>
-
-                <div className="export-field">
-                  <label htmlFor="settings-ai-timeout">{t("aiSettings.timeout")}</label>
-                  <input
-                    id="settings-ai-timeout"
-                    type="number"
-                    value={ai.timeout_seconds ?? DEFAULT_AI_TIMEOUT_SECONDS}
-                    onChange={(e) => onChangeAi({ ...ai, timeout_seconds: Number(e.target.value) })}
-                    min="1"
-                    max="900"
-                  />
                 </div>
 
                 {ai.provider === "gemini" && (

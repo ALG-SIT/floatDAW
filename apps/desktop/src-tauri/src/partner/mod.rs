@@ -549,6 +549,22 @@ impl Run<'_> {
         })
     }
 
+    /// Turns the short IDs the music tools show (`t:3f2a`, `fx:91c0`) into the
+    /// UUIDs that shared operations and raw commands require. The Draft
+    /// project is used while a Draft has staged commands, so IDs it created
+    /// resolve too.
+    async fn expand_short_ids(&self, mut args: Value) -> Value {
+        let project = if self.mode == Mode::Draft && !self.draft.commands.is_empty() {
+            self.draft_project().await.ok()
+        } else {
+            self.current_project().await.map(|(project, _)| project)
+        };
+        if let Some(project) = project {
+            crate::agent_music_operations::expand_short_ids(&project, &mut args);
+        }
+        args
+    }
+
     async fn current_project(&self) -> Option<(float_core::Project, u64)> {
         let api = Arc::clone(&self.api);
         tokio::task::spawn_blocking(move || api.current_project().ok())
@@ -832,6 +848,7 @@ Example:\n1:1 C4 1 96\n1:2.5 E4 1/2 80\n\n\
 - Apply numerical parameter changes exactly as requested. A warning about possible clipping does not authorize clamping a gain or making additional adjustments. Preserve the requested delta and report the warning; use actual verification results to distinguish a warning from a measured failure.\n\
 - Audio, Bus and Master tracks have no MIDI notes to read. Do not retry read_notes after it reports that a track is not MIDI. For an independent new MIDI part, compose original notes using the project tempo and meter; existing audio notes are not a prerequisite. For a counter-melody explicitly tied to an existing Lead, require readable pitch data and explain or ask when it is absent.\n\
 - Honor every condition in the request. A conditional no-change guard is evaluated by the router and harness; never invent a condition in finish. If a guard cannot be represented or verified, ask_user without editing.\n\
+- External instruments and effects (list_sounds source \"plugin\", VST3 or AU) are set by id from list_sounds; their parameters cannot be set by name. Choose their sound with list_plugin_presets (filter by plugin and words such as \"warm pad\") and load_plugin_preset into the instance (fx id) right after creating the part; presets load into the VST3 version, so prefer the VST3 entry of a plug-in. Sample players (Kontakt, Komplete Kontrol, Battery) start empty and have presets only when a sound was saved before; if none fits, say in finish that the user picks an instrument once in the plug-in window and can ask you to save it with save_plugin_preset. When the user names an external plug-in, use it; do not swap it for a built-in instrument or delete it because a measurement is silent or degraded. Do not create throwaway tracks to test a plug-in.\n\
 - Reply in the language of the user's request.\n\n\
 ## Production Skill (workflow guidance)\n{}\n\n\
 ## Other Skills (read_skill)\n{skill_index}\n",
@@ -1794,7 +1811,18 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             Outcome::Error(message) => (message.clone(), true, true),
             Outcome::Terminal(_) => (String::new(), false, false),
         };
-        self.trace.event(
+        let static_result = !is_error
+            && matches!(
+                call.name.as_str(),
+                "find_tools" | "read_skill" | "get_command_schema" | "get_agent_tool_schema"
+            );
+        let trace_event = if static_result {
+            trace::TraceWriter::event_with_static_result
+        } else {
+            trace::TraceWriter::event
+        };
+        trace_event(
+            &mut self.trace,
             "tool",
             json!({
                 "call_id": call.id,
@@ -2099,6 +2127,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 "{name} is unavailable: this run has not started a recording. It cannot control a recording started by the user or another agent."
             ));
         }
+        let args = self.expand_short_ids(args).await;
         let args = self.bind_owned_ids(name, args);
         match self.call_api(name, args.clone()).await {
             Ok(result) => {
@@ -2169,6 +2198,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 | "clear_instrument_sample"
                 | "load_factory_drum_kit"
                 | "load_factory_instrument"
+                | "load_plugin_preset"
         ) {
             args["expected_revision"] = json!(self.authorized_revision());
         }
@@ -2436,16 +2466,17 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             .and_then(Value::as_str)
             .unwrap_or("AI edit")
             .to_owned();
-        let batch: float_core::Batch = match serde_json::from_value(json!({
+        let commands = self
+            .expand_short_ids(args.get("commands").cloned().unwrap_or(Value::Null))
+            .await;
+        let batch: float_core::Batch = match serde_path_to_error::deserialize(json!({
             "label": label,
-            "commands": args.get("commands").cloned().unwrap_or(Value::Null),
+            "commands": commands,
         })) {
             Ok(batch) => batch,
             Err(error) => {
                 self.failed_edit_attempts += 1;
-                return Outcome::Error(format!(
-                    "The commands do not match the Command schema ({error}). Call get_command_schema for each kind."
-                ));
+                return Outcome::Error(command_schema_error(&error));
             }
         };
         if self.baseline.is_none() {
@@ -4155,6 +4186,7 @@ fn commits_project(method: &str) -> bool {
             | "clear_instrument_sample"
             | "load_factory_drum_kit"
             | "load_factory_instrument"
+            | "load_plugin_preset"
             | "stop_recording"
     )
 }
@@ -4182,6 +4214,7 @@ fn compact_measurement(result: &Value) -> Value {
             "silent_ranges": analysis.pointer("/diagnostics/silence").and_then(Value::as_array).map(Vec::len),
             "clipping_ranges": analysis.pointer("/diagnostics/clipping").and_then(Value::as_array).map(Vec::len),
             "fidelity": value.pointer("/fidelity/status"),
+            "fidelity_note": fidelity_note(value),
             "range": value.get("range"),
             "revision": value.get("revision"),
             "truncated": value.get("truncated"),
@@ -4192,6 +4225,58 @@ fn compact_measurement(result: &Value) -> Value {
     } else {
         levels(result)
     }
+}
+
+/// Names where a raw command failed to decode. A bare serde message such as
+/// "missing field `kind`" does not say whether the command or a nested value
+/// (a MIDI event's `kind`) is wrong, and models retried blindly.
+fn command_schema_error(error: &serde_path_to_error::Error<serde_json::Error>) -> String {
+    let path = error.path().to_string();
+    let at = path.strip_prefix("commands").unwrap_or(&path);
+    let location = if at.is_empty() || at == "." {
+        String::new()
+    } else {
+        format!(" at commands{at}")
+    };
+    format!(
+        "The commands do not match the Command schema{location}: {}. Call get_command_schema for the kind and copy the shape of that field; nested enums are objects tagged by their own `kind` field.",
+        error.inner()
+    )
+}
+
+/// Explains a degraded render to the model. Without the reason, the model
+/// cannot tell an external plug-in's unconfirmed loading from a crash.
+fn fidelity_note(envelope: &Value) -> Option<String> {
+    if envelope.pointer("/fidelity/status").and_then(Value::as_str) != Some("degraded") {
+        return None;
+    }
+    let warnings = envelope
+        .pointer("/fidelity/warnings")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if verify::only_readiness_unverified(envelope) {
+        return Some(format!(
+            "{} external plug-in(s) cannot confirm that their samples or patches finished loading. The levels are the real render. A silent track that uses such a plug-in may have no sound loaded (Kontakt and Komplete Kontrol start empty).",
+            warnings.len()
+        ));
+    }
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    for warning in &warnings {
+        let code = warning
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        *counts.entry(code.to_owned()).or_default() += 1;
+    }
+    let codes = counts
+        .iter()
+        .map(|(code, count)| format!("{code} x{count}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "Degraded render ({codes}). The levels may not match playback; inspect the affected plug-ins before relying on them."
+    ))
 }
 
 fn verification_summary(verification: &verify::Verification, japanese: bool) -> String {
@@ -4224,16 +4309,18 @@ fn verification_summary(verification: &verify::Verification, japanese: bool) -> 
                 || check.status == verify::CheckStatus::Unavailable
         }) {
             let label = verification_track_label(&check.name);
-            let status = if japanese {
-                if check.status == verify::CheckStatus::Fail {
-                    "無音"
-                } else {
-                    "測定不可"
+            let external_silence = check.detail.contains(verify::EXTERNAL_SILENCE);
+            let status = match (japanese, check.status, external_silence) {
+                (true, verify::CheckStatus::Fail, _) => "無音",
+                (true, _, true) => {
+                    "外部音源がオフライン描画では無音（音色が未選択か、読み込み中か、オフライン描画に非対応の可能性があります。再生して確かめ、鳴らなければプラグインの画面で音色を選んでください）"
                 }
-            } else if check.status == verify::CheckStatus::Fail {
-                "silent"
-            } else {
-                "unavailable"
+                (true, _, false) => "測定不可",
+                (false, verify::CheckStatus::Fail, _) => "silent",
+                (false, _, true) => {
+                    "the external instrument rendered silent offline (no sound selected, still loading, or no offline rendering); play it back and choose a sound in the plug-in window if it stays silent"
+                }
+                (false, _, false) => "unavailable",
             };
             lines.push(if japanese {
                 format!("{label}: {status}。")

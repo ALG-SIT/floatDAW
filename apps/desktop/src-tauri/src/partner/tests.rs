@@ -4512,3 +4512,25 @@ fn system_prompt_asks_for_a_sentence_before_tool_calls() {
     assert!(system.contains("Before each group of tool calls, write one short sentence"));
     booted.runtime.close_session().unwrap();
 }
+
+#[test]
+fn command_schema_errors_name_the_failing_field() {
+    let decode = |events: Value| {
+        serde_path_to_error::deserialize::<_, float_core::Batch>(json!({
+            "label": "program change",
+            "commands": [{"kind": "add_midi_events", "payload": {
+                "clip": "252dca05-a2ff-4362-a468-4c7e463f1303",
+                "events": events
+            }}]
+        }))
+        .map(|_| ())
+        .map_err(|error| command_schema_error(&error))
+    };
+    // The shape models sent: the event kind as a string, not a tagged object.
+    let flat = decode(json!([{"at": 0, "channel": 0, "kind": "program_change", "program": 32}]))
+        .unwrap_err();
+    assert!(flat.contains("commands[0]"), "{flat}");
+    assert!(flat.contains("tagged by their own `kind`"), "{flat}");
+    decode(json!([{"at": 0, "channel": 0, "kind": {"kind": "program_change", "program": 32}}]))
+        .unwrap();
+}

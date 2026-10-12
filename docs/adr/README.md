@@ -70,3 +70,4 @@
 | [ADR-0108: 新規プロジェクトは全OSで単一ファイルの`.floatproj`にする](0108-single-file-project-on-every-os.md) | `0108-single-file-project-on-every-os.md` |
 | [ADR-0109: 共通の制作SkillsとAgent API](0109-shared-production-skills-api.md) | `0109-shared-production-skills-api.md` |
 | [ADR-0110: AIパートナーのハーネス](0110-partner-harness.md) | `0110-partner-harness.md` |
+| [ADR-0111: 外部プラグインの音色を画面を開かずに読み込む](0111-plugin-sounds-without-ui.md) | `0111-plugin-sounds-without-ui.md` |

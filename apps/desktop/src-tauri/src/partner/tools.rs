@@ -32,6 +32,8 @@ pub(crate) const INITIAL_SHARED_TOOLS: &[&str] = &[
     "set_instrument",
     "add_effect",
     "set_effect_params",
+    "list_plugin_presets",
+    "load_plugin_preset",
 ];
 
 /// Music operations that change the project. In Draft mode the loop compiles

@@ -1913,18 +1913,15 @@ async fn test_http_error_does_not_forward_unstructured_body() {
 }
 
 #[tokio::test]
-async fn test_default_ai_timeout_allows_local_model_generation() {
-    // A local model must prefill the ~15k-token `propose_commands` schema before
-    // emitting a token; the old 30s default expired mid-generation.
-    let configured = float_desktop::ai_provider::DEFAULT_AI_TIMEOUT_SECONDS;
+async fn ai_work_has_no_time_limit_and_the_old_setting_is_ignored() {
+    // A local model may prefill a large tool schema for minutes; the user
+    // stops a request with Cancel instead of a timer.
     assert!(
-        configured >= 120,
-        "default timeout {configured}s is too short for local providers"
+        float_desktop::ai_provider::NO_AI_TIME_LIMIT >= Duration::from_secs(365 * 24 * 60 * 60)
     );
     assert_eq!(
         float_desktop::settings::AiSettings::default().timeout_seconds,
-        Some(configured),
-        "settings default drifted from DEFAULT_AI_TIMEOUT_SECONDS"
+        None
     );
 }
 
