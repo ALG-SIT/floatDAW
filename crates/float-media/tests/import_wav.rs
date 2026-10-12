@@ -169,3 +169,393 @@ fn aac_import_drops_encoder_priming_and_padding() {
         "burst onset at {onset}, expected just after 12 000"
     );
 }
+
+#[test]
+fn revertible_import_drop_removes_only_its_new_artifacts() {
+    let source_dir = tempdir().unwrap();
+    let project_dir = tempdir().unwrap();
+    let source = source_dir.path().join("rollback.wav");
+    write_test_wave(&source, 48_000, &[0.1, -0.2, 0.3, -0.4]);
+
+    let imported = MediaImportService::new(project_dir.path(), 48_000)
+        .import_wav_observed_revertible(
+            &source,
+            MediaId::from_uuid(Uuid::new_v4()),
+            float_media::ImportOwnership::CopyOriginal,
+            &NeverCancel,
+        )
+        .unwrap();
+    let original = imported.original_path().to_path_buf();
+    let proxy = imported.proxy_path().to_path_buf();
+    assert!(original.is_file());
+    assert!(proxy.is_file());
+
+    drop(imported);
+
+    assert!(!original.exists());
+    assert!(!proxy.exists());
+}
+
+#[test]
+fn revertible_import_preserves_preexisting_artifacts_and_standard_imports() {
+    let source_dir = tempdir().unwrap();
+    let project_dir = tempdir().unwrap();
+    let source = source_dir.path().join("shared.wav");
+    write_test_wave(&source, 48_000, &[0.1, 0.2, -0.3, -0.4]);
+    let importer = MediaImportService::new(project_dir.path(), 48_000);
+
+    let standard = importer
+        .import_wav(&source, MediaId::from_uuid(Uuid::new_v4()))
+        .unwrap();
+    let original = standard.original_path().to_path_buf();
+    let proxy = standard.proxy_path().to_path_buf();
+    let original_bytes = std::fs::read(&original).unwrap();
+    let proxy_bytes = std::fs::read(&proxy).unwrap();
+    drop(standard);
+    assert!(
+        original.is_file(),
+        "ordinary/recording imports remain retained"
+    );
+
+    let reverted = importer
+        .import_wav_observed_revertible(
+            &source,
+            MediaId::from_uuid(Uuid::new_v4()),
+            float_media::ImportOwnership::CopyOriginal,
+            &NeverCancel,
+        )
+        .unwrap();
+    assert_eq!(reverted.provenance(), float_media::ProxyProvenance::Reused);
+    drop(reverted);
+
+    assert_eq!(std::fs::read(original).unwrap(), original_bytes);
+    assert_eq!(std::fs::read(proxy).unwrap(), proxy_bytes);
+}
+
+#[test]
+fn concurrent_revertible_imports_keep_shared_files_until_last_lease() {
+    let source_dir = tempdir().unwrap();
+    let project_dir = tempdir().unwrap();
+    let source = source_dir.path().join("concurrent.wav");
+    write_test_wave(&source, 48_000, &[0.11, 0.22, 0.33, 0.44]);
+    let importer = MediaImportService::new(project_dir.path(), 48_000);
+
+    let failed = importer
+        .import_wav_observed_revertible(
+            &source,
+            MediaId::from_uuid(Uuid::new_v4()),
+            float_media::ImportOwnership::CopyOriginal,
+            &NeverCancel,
+        )
+        .unwrap();
+    let original = failed.original_path().to_path_buf();
+    let proxy = failed.proxy_path().to_path_buf();
+    let succeeded = importer
+        .import_wav_observed_revertible(
+            &source,
+            MediaId::from_uuid(Uuid::new_v4()),
+            float_media::ImportOwnership::CopyOriginal,
+            &NeverCancel,
+        )
+        .unwrap();
+    succeeded.retain_artifacts();
+    drop(failed);
+    assert!(original.is_file());
+    assert!(proxy.is_file());
+    drop(succeeded);
+    assert!(original.is_file());
+    assert!(proxy.is_file());
+
+    let all_failed_source = source_dir.path().join("both-fail.wav");
+    write_test_wave(&all_failed_source, 48_000, &[0.55, 0.66, 0.77, 0.88]);
+    let first = importer
+        .import_wav_observed_revertible(
+            &all_failed_source,
+            MediaId::from_uuid(Uuid::new_v4()),
+            float_media::ImportOwnership::CopyOriginal,
+            &NeverCancel,
+        )
+        .unwrap();
+    let second = importer
+        .import_wav_observed_revertible(
+            &all_failed_source,
+            MediaId::from_uuid(Uuid::new_v4()),
+            float_media::ImportOwnership::CopyOriginal,
+            &NeverCancel,
+        )
+        .unwrap();
+    let failed_original = first.original_path().to_path_buf();
+    let failed_proxy = first.proxy_path().to_path_buf();
+    drop(first);
+    assert!(
+        failed_original.exists(),
+        "the other lease still uses these files"
+    );
+    drop(second);
+    assert!(!failed_original.exists());
+    assert!(!failed_proxy.exists());
+}
+
+#[test]
+fn simultaneous_importers_share_leases_across_service_instances() {
+    fn import_pair(
+        source: &std::path::Path,
+        project_dir: &std::path::Path,
+    ) -> [float_media::ImportedMedia; 2] {
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let source = source.to_path_buf();
+            let project_dir = project_dir.to_path_buf();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                MediaImportService::new(project_dir, 48_000)
+                    .import_wav_observed_revertible(
+                        source,
+                        MediaId::from_uuid(Uuid::new_v4()),
+                        float_media::ImportOwnership::CopyOriginal,
+                        &BarrierAtProxyWrite { barrier },
+                    )
+                    .unwrap()
+            }));
+        }
+        [
+            handles.remove(0).join().unwrap(),
+            handles.remove(0).join().unwrap(),
+        ]
+    }
+
+    let source_dir = tempdir().unwrap();
+    let project_dir = tempdir().unwrap();
+    let kept_source = source_dir.path().join("simultaneous-kept.wav");
+    write_test_wave(&kept_source, 48_000, &[0.14, 0.25, -0.36, -0.47]);
+    let [first, second] = import_pair(&kept_source, project_dir.path());
+    let original = first.original_path().to_path_buf();
+    let proxy = first.proxy_path().to_path_buf();
+    assert_eq!(second.original_path(), original);
+    assert_eq!(second.proxy_path(), proxy);
+    first.retain_artifacts();
+    drop(first);
+    drop(second);
+    assert!(original.is_file());
+    assert!(proxy.is_file());
+
+    let removed_source = source_dir.path().join("simultaneous-removed.wav");
+    write_test_wave(&removed_source, 48_000, &[0.51, 0.62, -0.73, -0.84]);
+    let [first, second] = import_pair(&removed_source, project_dir.path());
+    let original = first.original_path().to_path_buf();
+    let proxy = first.proxy_path().to_path_buf();
+    drop(first);
+    assert!(
+        original.is_file(),
+        "second concurrent attempt still leases it"
+    );
+    drop(second);
+    assert!(!original.exists());
+    assert!(!proxy.exists());
+}
+
+#[test]
+fn simultaneous_importers_restore_or_retain_shared_invalid_proxy_safely() {
+    fn import_pair(
+        source: &std::path::Path,
+        project_dir: &std::path::Path,
+    ) -> [float_media::ImportedMedia; 2] {
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = (0..2)
+            .map(|_| {
+                let source = source.to_path_buf();
+                let project_dir = project_dir.to_path_buf();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    MediaImportService::new(project_dir, 48_000)
+                        .import_wav_observed_revertible(
+                            source,
+                            MediaId::from_uuid(Uuid::new_v4()),
+                            float_media::ImportOwnership::CopyOriginal,
+                            &BarrierAtProxyWrite { barrier },
+                        )
+                        .unwrap()
+                })
+            })
+            .collect::<Vec<_>>();
+        [
+            handles.remove(0).join().unwrap(),
+            handles.remove(0).join().unwrap(),
+        ]
+    }
+
+    fn source_with_invalid_proxy(
+        source_dir: &std::path::Path,
+        project_dir: &std::path::Path,
+        name: &str,
+        samples: &[f32],
+    ) -> (std::path::PathBuf, std::path::PathBuf, Vec<u8>) {
+        let source = source_dir.join(format!("{name}.wav"));
+        write_test_wave(&source, 48_000, samples);
+        let hash = blake3::hash(&std::fs::read(&source).unwrap())
+            .to_hex()
+            .to_string();
+        let proxy = project_dir
+            .join("media/proxy")
+            .join(format!("{hash}-48000.wav"));
+        std::fs::create_dir_all(proxy.parent().unwrap()).unwrap();
+        let invalid = format!("preexisting invalid proxy for {name}").into_bytes();
+        std::fs::write(&proxy, &invalid).unwrap();
+        (source, proxy, invalid)
+    }
+
+    let source_dir = tempdir().unwrap();
+    let project_dir = tempdir().unwrap();
+
+    let (source, proxy, invalid) = source_with_invalid_proxy(
+        source_dir.path(),
+        project_dir.path(),
+        "parallel-kept",
+        &[0.17, -0.28, 0.39, -0.40],
+    );
+    let [first, second] = import_pair(&source, project_dir.path());
+    first.retain_artifacts();
+    drop(first);
+    drop(second);
+    assert!(hound::WavReader::open(&proxy).is_ok());
+    assert_ne!(std::fs::read(&proxy).unwrap(), invalid);
+
+    let (source, proxy, invalid) = source_with_invalid_proxy(
+        source_dir.path(),
+        project_dir.path(),
+        "parallel-rollback",
+        &[0.18, -0.29, 0.40, -0.41],
+    );
+    let [first, second] = import_pair(&source, project_dir.path());
+    let original = first.original_path().to_path_buf();
+    drop(first);
+    assert!(hound::WavReader::open(&proxy).is_ok());
+    assert_ne!(std::fs::read(&proxy).unwrap(), invalid);
+    drop(second);
+    assert_eq!(std::fs::read(&proxy).unwrap(), invalid);
+    assert!(!original.exists());
+}
+
+#[test]
+fn cancelled_revertible_import_cleans_files_published_before_cancellation() {
+    let source_dir = tempdir().unwrap();
+    let project_dir = tempdir().unwrap();
+    let source = source_dir.path().join("cancel.wav");
+    write_test_wave(&source, 48_000, &[0.12, -0.23, 0.34, -0.45]);
+
+    let result = MediaImportService::new(project_dir.path(), 48_000)
+        .import_wav_observed_revertible(
+            &source,
+            MediaId::from_uuid(Uuid::new_v4()),
+            float_media::ImportOwnership::CopyOriginal,
+            &CancelAtProxyWrite {
+                requested: std::sync::atomic::AtomicBool::new(false),
+            },
+        );
+
+    assert!(matches!(result, Err(float_media::MediaError::Cancelled)));
+    let hash = blake3::hash(&std::fs::read(&source).unwrap())
+        .to_hex()
+        .to_string();
+    assert!(
+        !project_dir
+            .path()
+            .join("media/original")
+            .join(format!("{hash}.wav"))
+            .exists()
+    );
+    assert!(
+        !project_dir
+            .path()
+            .join("media/proxy")
+            .join(format!("{hash}-48000.wav"))
+            .exists()
+    );
+}
+
+#[test]
+fn revertible_import_rebuilds_invalid_proxy_and_restores_it_on_rollback() {
+    let source_dir = tempdir().unwrap();
+    let project_dir = tempdir().unwrap();
+    let source = source_dir.path().join("damaged-cache.wav");
+    write_test_wave(&source, 48_000, &[0.13, 0.24, -0.35, -0.46]);
+    let hash = blake3::hash(&std::fs::read(&source).unwrap())
+        .to_hex()
+        .to_string();
+    let proxy = project_dir
+        .path()
+        .join("media/proxy")
+        .join(format!("{hash}-48000.wav"));
+    std::fs::create_dir_all(proxy.parent().unwrap()).unwrap();
+    let preexisting = b"preserve even an invalid content-addressed cache";
+    std::fs::write(&proxy, preexisting).unwrap();
+
+    let importer = MediaImportService::new(project_dir.path(), 48_000);
+    let imported = importer
+        .import_wav_observed_revertible(
+            &source,
+            MediaId::from_uuid(Uuid::new_v4()),
+            float_media::ImportOwnership::CopyOriginal,
+            &NeverCancel,
+        )
+        .unwrap();
+    assert_eq!(imported.provenance(), float_media::ProxyProvenance::Created);
+    assert!(hound::WavReader::open(&proxy).is_ok());
+    let original = imported.original_path().to_path_buf();
+    drop(imported);
+
+    assert_eq!(std::fs::read(&proxy).unwrap(), preexisting);
+    assert!(!original.exists());
+
+    let committed = importer
+        .import_wav_observed_revertible(
+            &source,
+            MediaId::from_uuid(Uuid::new_v4()),
+            float_media::ImportOwnership::CopyOriginal,
+            &NeverCancel,
+        )
+        .unwrap();
+    committed.retain_artifacts();
+    assert!(hound::WavReader::open(&proxy).is_ok());
+    assert_ne!(std::fs::read(&proxy).unwrap(), preexisting);
+    drop(committed);
+    assert!(proxy.is_file());
+}
+
+struct NeverCancel;
+
+impl float_media::ImportObserver for NeverCancel {
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+}
+
+struct CancelAtProxyWrite {
+    requested: std::sync::atomic::AtomicBool,
+}
+
+struct BarrierAtProxyWrite {
+    barrier: std::sync::Arc<std::sync::Barrier>,
+}
+
+impl float_media::ImportObserver for BarrierAtProxyWrite {
+    fn progress(&self, stage: float_media::ImportStage, fraction: f32) {
+        if stage == float_media::ImportStage::WriteProxy && fraction == 0.0 {
+            self.barrier.wait();
+        }
+    }
+}
+
+impl float_media::ImportObserver for CancelAtProxyWrite {
+    fn is_cancelled(&self) -> bool {
+        self.requested.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn progress(&self, stage: float_media::ImportStage, fraction: f32) {
+        if stage == float_media::ImportStage::WriteProxy && fraction == 0.0 {
+            self.requested
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}

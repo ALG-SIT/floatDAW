@@ -15,6 +15,7 @@ const OFFICIAL_JEV_HOST: &str = "api.typesafe.ai";
 const OFFICIAL_JEV_PATH: &str = "/v1/systemone";
 const MAX_ROUTE_CONTEXT_BYTES: usize = 160_000;
 const ROUTE_TOOL_NAME: &str = "submit_route";
+const REQUIRES_NEW_CLIP_INSTRUCTION: &str = "True only when the user explicitly requests creation of a new audio or MIDI clip; modifying notes or content in an existing clip is false.";
 const ISO_639_1_CODES: &str = "aa ab ae af ak am an ar as av ay az ba be bg bh bi bm bn bo br bs ca ce ch co cr cs cu cv cy da de dv dz ee el en eo es et eu fa ff fi fj fo fr fy ga gd gl gn gu gv ha he hi ho hr ht hu hy hz ia id ie ig ii ik io is it iu ja jv ka kg ki kj kk kl km kn ko kr ks ku kv kw ky la lb lg li ln lo lt lu lv mg mh mi mk ml mn mr ms mt my na nb nd ne ng nl nn no nr nv ny oc oj om or os pa pi pl ps pt qu rm rn ro ru rw sa sc sd se sg si sk sl sm sn so sq sr ss st su sv sw ta te tg th ti tk tl tn to tr ts tt tw ty ug uk ur uz ve vi vo wa wo xh yi yo za zh zu";
 
 /// High-level response behavior selected before expensive context is assembled.
@@ -676,7 +677,7 @@ fn route_tool() -> ToolSpec {
                 "plan_kind": {"type":"string","enum":["mix","midi_track","effect","audio_clip","song_structure","song_part"],"description":"The category of requested project work; choose the closest category for an edit, and mix for ordinary mix adjustments."},
                 "remember_preference": {"type":"boolean","description":"True only when the user explicitly asks to save a lasting preference; the application separately obtains confirmation."},
                 "requires_new_track": {"type":"boolean","description":"True only when the user explicitly requests creation of a new track; modifying an existing track is false."},
-                "requires_new_clip": {"type":"boolean","description":"True only when the user explicitly requests creation of a new clip; modifying existing clip content is false."},
+                "requires_new_clip": {"type":"boolean","description":REQUIRES_NEW_CLIP_INSTRUCTION},
                 "no_change_guard": guard_schema(),
                 "confidence": {"type":"number","minimum":0.45,"maximum":1.0}
             },
@@ -800,7 +801,7 @@ async fn route_with_provider(
     })
     .to_string();
     let system = format!(
-        "{SYSTEM}\nConditional guard example: {guard_example}\nApp state: has_project={}, has_track_selection={}, has_clip_selection={}.",
+        "{SYSTEM}\nClip creation semantics: requires_new_clip applies to an explicitly requested new audio or MIDI clip; changing content within an existing clip does not count.\nConditional guard example: {guard_example}\nApp state: has_project={}, has_track_selection={}, has_clip_selection={}.",
         context.has_project, context.has_track_selection, context.has_clip_selection
     );
     let messages = conversation_for_provider(messages);
@@ -915,7 +916,7 @@ async fn route_with_jev(
         "draft_only": { "type": "noul", "instructions": "Does the user request an uncommitted draft awaiting approval?" },
         "remember_preference": { "type": "noul", "instructions": "Did the user explicitly ask the app to remember a lasting preference?" },
         "requires_new_track": { "type": "noul", "instructions": "Does the user's requested edit explicitly require creating a new track? Existing-track note edits do not require this." },
-        "requires_new_clip": { "type": "noul", "instructions": "Does the user's requested edit explicitly require creating a new audio clip?" },
+        "requires_new_clip": { "type": "noul", "instructions": REQUIRES_NEW_CLIP_INSTRUCTION },
         "no_change_guard": { "type": "choice", "instructions": "Does the user conditionally prohibit project changes based on project state? Jev cannot return a typed condition, so select unsupported for any such request.", "criteria": { "unconditional": "No conditional no-change guard applies.", "unsupported": "A conditional no-change guard applies but cannot be represented here." } },
         "plan_kind": { "type": "choice", "instructions": "Select the matching project-edit category.", "criteria": plan_kind_criteria.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect::<std::collections::HashMap<_, _>>() },
         "response_language": { "type": "choice", "instructions": "Choose the ISO 639-1 language code matching the latest user message.", "criteria": language_criteria }
@@ -1501,6 +1502,12 @@ mod tests {
         assert_eq!(
             tool.parameters["properties"]["confidence"]["type"],
             "number"
+        );
+        assert!(
+            tool.parameters["properties"]["requires_new_clip"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("audio or MIDI clip")
         );
         for field in [
             "plan_required",

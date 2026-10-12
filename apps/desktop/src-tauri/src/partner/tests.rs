@@ -552,6 +552,24 @@ fn run_scripted_messages_with_route_and_config(
     route: RoutePlan,
     config_dir: Option<&std::path::Path>,
 ) -> ChatAiResult {
+    run_scripted_messages_with_route_and_timeout(
+        facade,
+        provider,
+        messages,
+        route,
+        config_dir,
+        Duration::from_secs(60),
+    )
+}
+
+fn run_scripted_messages_with_route_and_timeout(
+    facade: &crate::facade::DesktopFacade,
+    provider: &ScriptedProvider,
+    messages: Vec<AiChatRole>,
+    route: RoutePlan,
+    config_dir: Option<&std::path::Path>,
+    timeout: Duration,
+) -> ChatAiResult {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -564,7 +582,7 @@ fn run_scripted_messages_with_route_and_config(
             "test-model".into(),
             None,
             messages,
-            Duration::from_secs(60),
+            timeout,
             CancellationToken::new(),
             route,
             None,
@@ -580,6 +598,41 @@ fn run_scripted_messages_with_route_and_config(
 
 fn read_only_route() -> RoutePlan {
     RoutePlan::conservative()
+}
+
+#[test]
+fn twenty_seconds_left_after_routing_still_reaches_the_partner_model() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let provider = ScriptedProvider::new(vec![finish("The project is ready.")]);
+    // A 30-second caller budget with 10 seconds spent routing reaches Partner
+    // with 20 seconds. The run must still get a model call and retain settle time.
+    let result = run_scripted_messages_with_route_and_timeout(
+        &booted.facade,
+        &provider,
+        vec![AiChatRole {
+            role: "user".into(),
+            content: "Summarize the project.".into(),
+        }],
+        read_only_route(),
+        None,
+        Duration::from_secs(20),
+    );
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    assert_eq!(run_artifact(&result).status, "completed");
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn adaptive_model_budget_preserves_a_small_settle_window_and_stops_at_deadline() {
+    let now = std::time::Instant::now();
+    let post_routing_budget = model_request_budget(now + Duration::from_secs(20));
+    assert!(post_routing_budget > Duration::from_secs(14));
+    assert!(post_routing_budget < Duration::from_secs(20));
+    assert_eq!(
+        model_request_budget(now + Duration::from_millis(200)),
+        Duration::ZERO
+    );
 }
 
 fn run_scoped(
@@ -2894,6 +2947,159 @@ fn external_revision_after_analysis_requires_remeasurement_but_own_edits_advance
             if name == "measure_mix" && content.contains("measurement_completed")
     )));
     assert!(requests[4].1.iter().any(|message| matches!(
+        message,
+        HarnessMessage::ToolResult { name, is_error: false, .. }
+            if name == "set_track_mix"
+    )));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn nested_import_completion_metadata_is_available_to_generic_edit_tracking() {
+    let result = json!({
+        "status":"completed",
+        "completion":{
+            "history_entry_id":41,
+            "before_revision":8,
+            "after_revision":9
+        }
+    });
+    assert_eq!(outcome_revision_before(&result), Some(8));
+    assert_eq!(outcome_revision_after(&result), Some(9));
+    assert_eq!(outcome_history_entry_id(&result), Some(41));
+}
+
+#[test]
+fn completed_owned_import_between_turns_advances_the_analysis_revision() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../crates/float-engine/tests/golden/dry_fader_pan.wav");
+    booted.facade.import_media_path(&wav).unwrap();
+    let track = project_snapshot(&booted.facade).tracks()[0].id();
+    let track_short = format!("t:{}", &track.as_uuid().simple().to_string()[..8]);
+    let path = wav.to_string_lossy().into_owned();
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let status_facade = booted.facade.clone();
+    let status_job_id = job_id.clone();
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "find_tools",
+            json!({"query":"import_media_new_track get_import_status"}),
+        ),
+        call("measure_mix", json!({})),
+        call(
+            "import_media_new_track",
+            json!({"path":path,"start_sample":0,"job_id":job_id}),
+        ),
+        call("set_track_mix", json!({"track":track_short,"gain_db":-2.0})),
+        finish("The requested edits are complete."),
+    ])
+    .before_request(3, move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let status = status_facade
+                .agent_call("get_import_status".into(), json!({"job_id":status_job_id}))
+                .unwrap();
+            if status.get("status").and_then(Value::as_str) == Some("completed") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "import did not complete"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Measure the mix, import the reference, and adjust the track",
+        RoutePlan {
+            audio_analysis: true,
+            ..edit_route()
+        },
+    );
+    assert_eq!(
+        run_artifact(&result).status,
+        "completed",
+        "{}",
+        result.response.text
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert!(requests[4].1.iter().any(|message| matches!(
+        message,
+        HarnessMessage::ToolResult { name, is_error: false, .. }
+            if name == "set_track_mix"
+    )));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn explicit_import_poll_keeps_nested_completion_revision_metadata() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../crates/float-engine/tests/golden/dry_fader_pan.wav");
+    booted.facade.import_media_path(&wav).unwrap();
+    let track = project_snapshot(&booted.facade).tracks()[0].id();
+    let track_short = format!("t:{}", &track.as_uuid().simple().to_string()[..8]);
+    let path = wav.to_string_lossy().into_owned();
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let status_facade = booted.facade.clone();
+    let status_job_id = job_id.clone();
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "find_tools",
+            json!({"query":"import_media_new_track get_import_status"}),
+        ),
+        call("measure_mix", json!({})),
+        call(
+            "import_media_new_track",
+            json!({"path":path,"start_sample":0,"job_id":job_id}),
+        ),
+        call("get_import_status", json!({"job_id":job_id})),
+        call("set_track_mix", json!({"track":track_short,"gain_db":-2.0})),
+        finish("The requested edits are complete."),
+    ])
+    .before_request(3, move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let status = status_facade
+                .agent_call("get_import_status".into(), json!({"job_id":status_job_id}))
+                .unwrap();
+            if status.get("status").and_then(Value::as_str) == Some("completed") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "import did not complete"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Measure the mix, import the reference, and adjust the track",
+        RoutePlan {
+            audio_analysis: true,
+            ..edit_route()
+        },
+    );
+    assert_eq!(
+        run_artifact(&result).status,
+        "completed",
+        "{}",
+        result.response.text
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert!(requests[4].1.iter().any(|message| matches!(
+        message,
+        HarnessMessage::ToolResult { name, is_error: false, content, .. }
+            if name == "get_import_status" && content.contains("\"completion\"")
+    )));
+    assert!(requests[5].1.iter().any(|message| matches!(
         message,
         HarnessMessage::ToolResult { name, is_error: false, .. }
             if name == "set_track_mix"
