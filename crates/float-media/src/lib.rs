@@ -606,8 +606,25 @@ fn publish_atomically(temp_path: &Path, final_path: &Path) -> Result<(), MediaEr
     })
 }
 
+/// Publishes `temp_path` at `final_path` only if nothing exists there yet.
+///
+/// Returns `Ok(true)` when this call created `final_path` and `Ok(false)` when a file was already
+/// present (the existing file is kept and `temp_path` is removed in both cases).
 fn publish_if_absent(temp_path: &Path, final_path: &Path) -> Result<bool, MediaError> {
-    match fs::hard_link(temp_path, final_path) {
+    publish_if_absent_with(temp_path, final_path, |from, to| fs::hard_link(from, to))
+}
+
+/// `publish_if_absent` with the hard-link step injected, so tests can simulate filesystems
+/// (FAT/exFAT, some network shares) that do not support hard links.
+///
+/// When `link` fails for any reason other than `AlreadyExists`, the function falls back to
+/// `rename_without_replacement`. Its error is returned only if the fallback also fails.
+fn publish_if_absent_with(
+    temp_path: &Path,
+    final_path: &Path,
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<bool, MediaError> {
+    match link(temp_path, final_path) {
         Ok(()) => {
             let _ = fs::remove_file(temp_path);
             Ok(true)
@@ -616,15 +633,42 @@ fn publish_if_absent(temp_path: &Path, final_path: &Path) -> Result<bool, MediaE
             let _ = fs::remove_file(temp_path);
             Ok(false)
         }
-        Err(source) => {
-            let _ = fs::remove_file(temp_path);
-            Err(MediaError::Io {
-                operation: "publish media file without replacement",
-                path: final_path.to_path_buf(),
-                source,
-            })
-        }
+        Err(_link_error) => match rename_without_replacement(temp_path, final_path) {
+            Ok(created) => {
+                let _ = fs::remove_file(temp_path);
+                Ok(created)
+            }
+            Err(source) => {
+                let _ = fs::remove_file(temp_path);
+                Err(MediaError::Io {
+                    operation: "publish media file without replacement",
+                    path: final_path.to_path_buf(),
+                    source,
+                })
+            }
+        },
     }
+}
+
+/// Serializes the fallback publication within this process. Another process cannot open the
+/// same project while this one holds its session lock.
+static NO_LINK_PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Fallback for `publish_if_absent` on filesystems without hard links: checks for an existing
+/// file and renames `temp_path` into place while holding a process-wide lock.
+///
+/// The rename is atomic, so a reader never sees a partly written file, and the lock keeps a
+/// concurrent publisher of the same path from replacing a file created between the check and
+/// the rename. Returns `Ok(false)` if `final_path` already exists.
+fn rename_without_replacement(temp_path: &Path, final_path: &Path) -> std::io::Result<bool> {
+    let _publishing = NO_LINK_PUBLISH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if fs::symlink_metadata(final_path).is_ok() {
+        return Ok(false);
+    }
+    fs::rename(temp_path, final_path)?;
+    Ok(true)
 }
 
 /// Validates that an existing proxy is a complete, correctly formatted project-rate proxy.
@@ -1578,4 +1622,55 @@ fn create_parent(path: &Path) -> Result<(), MediaError> {
         path: parent.to_path_buf(),
         source,
     })
+}
+
+#[cfg(test)]
+mod publish_if_absent_tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    fn unsupported_link(_: &Path, _: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::from(ErrorKind::Unsupported))
+    }
+
+    #[test]
+    fn fallback_publishes_new_file_when_hard_links_are_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join(".asset.wav.tmp");
+        let final_path = dir.path().join("asset.wav");
+        fs::write(&temp, b"proxy bytes").unwrap();
+
+        let created = publish_if_absent_with(&temp, &final_path, unsupported_link).unwrap();
+
+        assert!(created);
+        assert_eq!(fs::read(&final_path).unwrap(), b"proxy bytes");
+        assert!(!temp.exists());
+    }
+
+    #[test]
+    fn fallback_keeps_existing_file_and_removes_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join(".asset.wav.tmp");
+        let final_path = dir.path().join("asset.wav");
+        fs::write(&temp, b"new bytes").unwrap();
+        fs::write(&final_path, b"existing bytes").unwrap();
+
+        let created = publish_if_absent_with(&temp, &final_path, unsupported_link).unwrap();
+
+        assert!(!created);
+        assert_eq!(fs::read(&final_path).unwrap(), b"existing bytes");
+        assert!(!temp.exists());
+    }
+
+    #[test]
+    fn fallback_failure_returns_error_and_leaves_no_final_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join(".missing.wav.tmp");
+        let final_path = dir.path().join("asset.wav");
+
+        let result = publish_if_absent_with(&temp, &final_path, unsupported_link);
+
+        assert!(matches!(result, Err(MediaError::Io { .. })));
+        assert!(!final_path.exists());
+    }
 }

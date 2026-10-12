@@ -4164,3 +4164,159 @@ fn partner_cannot_discover_or_reject_a_draft_from_another_run() {
         HarnessMessage::ToolResult { name, is_error:true, .. } if name == "reject_draft"))
     );
 }
+
+#[test]
+fn partner_cannot_stop_or_inject_into_a_recording_it_did_not_start() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let track = add_midi_track(&booted.facade, "Keys");
+    booted
+        .facade
+        .arm_recording(Some(track), Some("midi-inject".into()), 0)
+        .unwrap();
+    let session = booted
+        .facade
+        .start_recording()
+        .unwrap()
+        .recording_session_id
+        .expect("the user's recording has a session");
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "find_tools",
+            json!({"query": "recording record midi inject"}),
+        ),
+        calls(vec![
+            (
+                "inject_midi",
+                json!({"events":[{"at_ms":0,"status":144,"data1":60,"data2":100}]}),
+            ),
+            ("stop_recording", json!({"recording_session_id": session})),
+        ]),
+        call(
+            "ask_user",
+            json!({"question":"Should I record a new take?"}),
+        ),
+    ]);
+    run_scripted(
+        &booted.facade,
+        &provider,
+        "Stop the take and add a note",
+        None,
+        CancellationToken::new(),
+    );
+    let requests = provider.requests.lock().unwrap();
+    for name in ["inject_midi", "stop_recording"] {
+        assert!(
+            requests[2].1.iter().any(|message| matches!(
+                message,
+                HarnessMessage::ToolResult { name: result, is_error: true, content, .. }
+                    if result == name && content.contains("has not started a recording")
+            )),
+            "{name} must be rejected for a recording this run did not start"
+        );
+    }
+    let state = booted.facade.query_state().unwrap();
+    assert!(state.recording.recording, "the user's take keeps recording");
+    assert_eq!(
+        state.recording.recording_session_id.as_deref(),
+        Some(session.as_str())
+    );
+    booted.facade.stop_recording().ok();
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn guarded_shared_sample_loads_use_and_advance_the_authorized_revision() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let track = float_core::TrackId::from_uuid(uuid::Uuid::new_v4());
+    let instance = float_core::InstanceId::from_uuid(uuid::Uuid::new_v4());
+    booted
+        .facade
+        .apply_batch(float_core::Batch::new(
+            "Create drums",
+            vec![
+                float_core::Command::AddTrack(float_core::AddTrack {
+                    id: track,
+                    kind: float_core::TrackKind::Midi,
+                    name: "Drums".into(),
+                }),
+                float_core::Command::InsertEffect(float_core::InsertEffect {
+                    track,
+                    instance,
+                    plugin_id: "builtin:float.drums".into(),
+                    at: 0,
+                }),
+            ],
+        ))
+        .unwrap();
+    let start = booted.facade.revision().unwrap();
+    let provider = ScriptedProvider::new(vec![
+        call("find_tools", json!({"query": "factory drum kit sample"})),
+        calls(vec![
+            (
+                "load_factory_drum_kit",
+                json!({"instance_id": instance, "expected_revision": 999_999}),
+            ),
+            (
+                "clear_instrument_sample",
+                json!({"instance_id": instance, "slot": 0, "expected_revision": 888_888}),
+            ),
+        ]),
+        finish("Loaded the drum kit and cleared the kick."),
+    ]);
+    run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Unless a Missing track exists, load the factory drum kit and clear the kick",
+        RoutePlan {
+            no_change_guard: track_exists_guard("Missing", true),
+            ..edit_route()
+        },
+    );
+    let requests = provider.requests.lock().unwrap();
+    let loads = requests[2]
+        .1
+        .iter()
+        .filter(|message| {
+            matches!(
+                message,
+                HarnessMessage::ToolResult { name, is_error: false, .. }
+                    if name == "load_factory_drum_kit" || name == "clear_instrument_sample"
+            )
+        })
+        .count();
+    assert_eq!(
+        loads, 2,
+        "the harness binds the guarded revision and follows its own commit\n{:#?}",
+        requests[2].1
+    );
+    assert_eq!(booted.facade.revision().unwrap(), start + 2);
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn repeated_finish_without_required_measurement_stops_after_one_repair() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    add_midi_track(&booted.facade, "Bass");
+    let provider = ScriptedProvider::new(vec![
+        finish("Done."),
+        finish("Done again."),
+        finish("Still done."),
+        finish("Done once more."),
+    ]);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Measure the mix and tell me the peak",
+        RoutePlan {
+            mode: crate::jev_router::ResponseMode::AnswerWithProjectContext,
+            audio_analysis: true,
+            ..edit_route()
+        },
+    );
+    assert_eq!(run_artifact(&result).status, "needsinput");
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    booted.runtime.close_session().unwrap();
+}
