@@ -2327,9 +2327,7 @@ impl CompiledGraph {
             .iter()
             .enumerate()
             .filter(|(index, _)| {
-                master_sum_target.is_none_or(|target| {
-                    self.track_reaches_master_target(*index, target, self.tracks.len())
-                })
+                self.track_reaches_master_target(*index, master_sum_target, self.tracks.len())
             })
             .flat_map(|(_, track)| &track.processors)
             .filter_map(|processor| match &processor.processor {
@@ -2994,9 +2992,7 @@ impl CompiledGraph {
         master_sum_target: Option<usize>,
     ) -> Result<(), GraphCompileError> {
         for (index, track) in self.tracks.iter().enumerate() {
-            if master_sum_target.is_some_and(|target| {
-                !self.track_reaches_master_target(index, target, self.tracks.len())
-            }) {
+            if !self.track_reaches_master_target(index, master_sum_target, self.tracks.len()) {
                 continue;
             }
             for processor in &track.processors {
@@ -3346,9 +3342,14 @@ impl CompiledGraph {
         first_failure
     }
 
-    // Used only when a checked render reports a failure. Follow the compiled
-    // routing without allocating in the callback; the track count bounds cycles.
-    fn track_reaches_master_target(&self, source: usize, target: usize, remaining: usize) -> bool {
+    // Share output reachability between offline preparation and checked failures.
+    // Follow compiled routes without allocation; the track count bounds cycles.
+    fn track_reaches_master_target(
+        &self,
+        source: usize,
+        target: Option<usize>,
+        remaining: usize,
+    ) -> bool {
         if remaining == 0
             || self
                 .master
@@ -3359,7 +3360,7 @@ impl CompiledGraph {
         let track = &self.tracks[source];
         let direct =
             !track.mute.load(Ordering::Acquire) && track.audible_by_solo.load(Ordering::Acquire);
-        if Some(source) == self.master || (source == target && direct) {
+        if Some(source) == self.master || (direct && target.is_none_or(|target| source == target)) {
             return true;
         }
         self.sends.iter().any(|send| {
@@ -3384,9 +3385,7 @@ impl CompiledGraph {
         master_sum_target: Option<usize>,
     ) -> Option<InstanceId> {
         failure.filter(|_| {
-            master_sum_target.is_none_or(|target| {
-                self.track_reaches_master_target(track_index, target, self.tracks.len())
-            })
+            self.track_reaches_master_target(track_index, master_sum_target, self.tracks.len())
         })
     }
 

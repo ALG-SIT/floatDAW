@@ -328,6 +328,133 @@ fn render_export_graph(
     )
 }
 
+// All files and backups live in one UUID-owned directory on the output
+// filesystem. Rendering never opens a destination; publication is reversible.
+struct StemExportPublication {
+    directory: PathBuf,
+    files: Vec<StemExportFile>,
+    committed: bool,
+}
+
+struct StemExportFile {
+    staged: PathBuf,
+    destination: PathBuf,
+    backup: Option<PathBuf>,
+    published: bool,
+}
+
+impl StemExportPublication {
+    fn new(output_path: &Path) -> std::io::Result<Self> {
+        let parent = output_path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let directory = parent.join(format!(".float-stem-export-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory)?;
+        Ok(Self {
+            directory,
+            files: Vec::new(),
+            committed: false,
+        })
+    }
+
+    fn stage(&mut self, destination: PathBuf) -> PathBuf {
+        let staged = self
+            .directory
+            .join(format!("render-{}.wav", self.files.len()));
+        self.files.push(StemExportFile {
+            staged: staged.clone(),
+            destination,
+            backup: None,
+            published: false,
+        });
+        staged
+    }
+
+    fn publish(&mut self, cancelled: &AtomicBool) -> Result<(), EngineServiceError> {
+        self.publish_with(cancelled, |_| {})
+    }
+
+    fn publish_with(
+        &mut self,
+        cancelled: &AtomicBool,
+        mut after_file: impl FnMut(usize),
+    ) -> Result<(), EngineServiceError> {
+        for (index, file) in self.files.iter_mut().enumerate() {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(EngineServiceError::ExportCancelled);
+            }
+            match std::fs::symlink_metadata(&file.destination) {
+                Ok(metadata) => {
+                    if !metadata.file_type().is_file() {
+                        return Err(EngineServiceError::ExportPublication(
+                            std::io::Error::other("stem destination is not a regular file"),
+                        ));
+                    }
+                    let backup = self.directory.join(format!("backup-{index}"));
+                    std::fs::rename(&file.destination, &backup)
+                        .map_err(EngineServiceError::ExportPublication)?;
+                    file.backup = Some(backup);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(EngineServiceError::ExportPublication(error)),
+            }
+            // Hard-link publication refuses a destination created concurrently;
+            // it never truncates or replaces that file.
+            std::fs::hard_link(&file.staged, &file.destination)
+                .map_err(EngineServiceError::ExportPublication)?;
+            file.published = true;
+            after_file(index);
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return Err(EngineServiceError::ExportCancelled);
+        }
+        self.committed = true;
+        Ok(())
+    }
+
+    fn rollback(&mut self) -> std::io::Result<()> {
+        let mut first_error = None;
+        for file in self.files.iter_mut().rev() {
+            let result = (|| -> std::io::Result<()> {
+                if file.published {
+                    match same_file::is_same_file(&file.staged, &file.destination) {
+                        Ok(true) => std::fs::remove_file(&file.destination)?,
+                        Ok(false) => {
+                            return Err(std::io::Error::other(
+                                "stem destination was replaced by another writer",
+                            ));
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                    }
+                    file.published = false;
+                }
+                if let Some(backup) = &file.backup {
+                    // Restore without replacing a concurrent writer's file. If it
+                    // cannot be restored, Drop retains the owned backup directory.
+                    std::fs::hard_link(backup, &file.destination)?;
+                    std::fs::remove_file(backup)?;
+                    file.backup = None;
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+}
+
+impl Drop for StemExportPublication {
+    fn drop(&mut self) {
+        if self.committed || self.rollback().is_ok() {
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
+    }
+}
+
 /// Peak bytes plus the source interval actually covered after media-bound clamping.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PeakQueryResult {
@@ -377,6 +504,9 @@ pub enum EngineServiceError {
     /// Another export already owns the bounded streaming encoder.
     #[error("an audio export is already active")]
     ExportAlreadyActive,
+    /// Stem staging or publication failed before all outputs were published.
+    #[error("stem export files could not be published")]
+    ExportPublication(#[source] std::io::Error),
     /// The caller cancelled the active export between render blocks.
     #[error("audio export cancelled")]
     ExportCancelled,
@@ -1030,18 +1160,16 @@ fn with_offline_graph_cancellable<T>(
         let Some(pending) = health
             .iter()
             .filter(|health| {
-                master_sum_target.is_none_or(|target| {
-                    project.tracks().iter().any(|track| {
-                        track
-                            .chain()
-                            .iter()
-                            .any(|effect| effect.id() == health.instance_id)
-                            && crate::graph::track_reaches_output_target(
-                                project,
-                                track,
-                                Some(target),
-                            )
-                    })
+                project.tracks().iter().any(|track| {
+                    track
+                        .chain()
+                        .iter()
+                        .any(|effect| effect.id() == health.instance_id)
+                        && crate::graph::track_reaches_output_target(
+                            project,
+                            track,
+                            master_sum_target,
+                        )
                 })
             })
             .find(|health| health.health == float_plugin_sandbox::PluginHealth::BypassedUnhealthy)
@@ -2332,6 +2460,8 @@ impl EngineService {
                         })
                         .collect::<Vec<_>>();
 
+                    let mut publication = StemExportPublication::new(&config.output_path)
+                        .map_err(EngineServiceError::ExportPublication)?;
                     let total_tracks = tracks_to_export.len();
                     for (track_idx, track) in tracks_to_export.iter().enumerate() {
                         let track_name = track.name();
@@ -2375,7 +2505,8 @@ impl EngineService {
 
                         let filename =
                             format!("{}_{}_{}.wav", project_name, sanitized_track, track_idx);
-                        let track_output_path = config.output_path.with_file_name(filename);
+                        let track_output_path =
+                            publication.stage(config.output_path.with_file_name(filename));
 
                         export_warnings.extend(render_export_graph(
                             &offline_graph,
@@ -2395,6 +2526,10 @@ impl EngineService {
                             &export_cancel,
                         )?);
                     }
+                    if export_cancel.load(Ordering::Acquire) {
+                        return Err(EngineServiceError::ExportCancelled);
+                    }
+                    publication.publish(&export_cancel)?;
                 } else {
                     export_warnings.extend(render_export_graph(
                         &offline_graph,
@@ -3909,6 +4044,327 @@ mod offline_graph_cache_tests {
             } else {
                 assert_eq!(result, Ok(()));
             }
+        }
+    }
+
+    #[test]
+    fn source_stem_ignores_silent_unhealthy_plugins_but_keeps_pre_fader_failures() {
+        let (original, _, instance) = delayed_foreign_graph();
+        for (mute, solo_other, pre_fader, contributes) in [
+            (true, false, None, false),
+            (false, true, None, false),
+            (true, false, Some(false), false),
+            (true, false, Some(true), true),
+            (false, true, Some(true), true),
+        ] {
+            let mut source = original.tracks()[0].clone();
+            source.set_mute(mute);
+            let mut selected = empty_export_track("Selected source", float_core::TrackKind::Midi);
+            selected.set_solo(solo_other);
+            let bus = empty_export_track("Return", float_core::TrackKind::Bus);
+            let sends = pre_fader
+                .map(|pre_fader| float_core::SendRoute {
+                    source: source.id(),
+                    destination: bus.id(),
+                    gain: float_core::Db::UNITY,
+                    enabled: true,
+                    pre_fader,
+                    source_output: None,
+                    destination_input: None,
+                })
+                .into_iter()
+                .collect();
+            let project = Project::new(
+                original.meta().clone(),
+                vec![source.clone(), selected, bus],
+                float_core::MixerState::with_sends(None, sends),
+                Vec::new(),
+            )
+            .unwrap();
+            assert_eq!(
+                crate::graph::track_reaches_output_target(&project, &source, None),
+                contributes
+            );
+            let compiler = GraphCompiler::new();
+            let media = PlaybackMedia::new();
+            let graph = compiler.compile(&project, &media, 1).unwrap();
+            graph.start_processing();
+            graph
+                .native_plugin_editor(instance)
+                .unwrap()
+                .chain
+                .mark_unhealthy();
+            assert_eq!(
+                graph.offline_processors(None).len(),
+                usize::from(contributes)
+            );
+            let preparation = prepare_offline_processors(
+                &graph,
+                &mut Vec::new(),
+                project.meta().sample_rate(),
+                Duration::from_millis(20),
+                &AtomicBool::new(false),
+                None,
+            );
+            if contributes {
+                assert!(matches!(preparation,
+                    Err(EngineServiceError::OfflinePluginNotReady(failed)) if failed == instance));
+            } else {
+                assert!(preparation.unwrap().is_empty());
+            }
+            let rendered = graph.render_offline_block_checked(0, &mut [0.0; 512]);
+            graph.stop_processing();
+            assert_eq!(rendered, if contributes { Err(instance) } else { Ok(()) });
+            if !contributes {
+                // Exercise the cached-graph pre-prepare health path as source stems
+                // and previews do. The silent unhealthy child must not cause its
+                // 30-second OfflinePluginNotReady timeout.
+                let cache = Mutex::new(Some(OfflineGraphCache {
+                    project: project.clone(),
+                    media_signature: playback_media_signature(&media),
+                    max_block_frames: compiler.max_block_frames(),
+                    graph,
+                    prepared: Vec::new(),
+                }));
+                with_offline_graph(&cache, &compiler, &project, &media, 1, |graph| {
+                    assert!(graph.offline_processors(None).is_empty());
+                    Ok(())
+                })
+                .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn stem_publication_success_and_failure_preserve_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("export.wav");
+        let existing = dir.path().join("existing.wav");
+        let added = dir.path().join("added.wav");
+        let later = dir.path().join("later.wav");
+        std::fs::write(&existing, b"original").unwrap();
+        std::fs::write(&later, b"later original").unwrap();
+        {
+            let mut publication = StemExportPublication::new(&output).unwrap();
+            let staged = publication.stage(existing.clone());
+            std::fs::write(staged, b"replacement").unwrap();
+            let staged = publication.stage(added.clone());
+            std::fs::write(staged, b"new stem").unwrap();
+            // Fail after two publications and after moving the third old
+            // output aside. Every original must be restored by Drop.
+            publication.stage(later.clone());
+            assert!(publication.publish(&AtomicBool::new(false)).is_err());
+        }
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original");
+        assert_eq!(std::fs::read(&later).unwrap(), b"later original");
+        assert!(!added.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        {
+            let mut publication = StemExportPublication::new(&output).unwrap();
+            let staged = publication.stage(existing.clone());
+            std::fs::write(staged, b"replacement").unwrap();
+            let staged = publication.stage(added.clone());
+            std::fs::write(staged, b"new stem").unwrap();
+            publication.publish(&AtomicBool::new(false)).unwrap();
+        }
+        assert_eq!(std::fs::read(&existing).unwrap(), b"replacement");
+        assert_eq!(std::fs::read(&added).unwrap(), b"new stem");
+        assert_eq!(std::fs::read(&later).unwrap(), b"later original");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn stem_publication_rollback_preserves_another_writers_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("first.wav");
+        std::fs::write(&destination, b"original").unwrap();
+        let owned_directory;
+        {
+            let mut publication =
+                StemExportPublication::new(&dir.path().join("export.wav")).unwrap();
+            owned_directory = publication.directory.clone();
+            let staged = publication.stage(destination.clone());
+            std::fs::write(staged, b"new stem").unwrap();
+            publication.stage(dir.path().join("later.wav"));
+            let replacement = dir.path().join("another-writer.tmp");
+            assert!(
+                publication
+                    .publish_with(&AtomicBool::new(false), |index| {
+                        if index == 0 {
+                            std::fs::write(&replacement, b"another writer").unwrap();
+                            std::fs::rename(&replacement, &destination).unwrap();
+                        }
+                    })
+                    .is_err()
+            );
+            assert!(publication.rollback().is_err());
+        }
+        assert_eq!(std::fs::read(&destination).unwrap(), b"another writer");
+        assert_eq!(
+            std::fs::read(owned_directory.join("backup-0")).unwrap(),
+            b"original"
+        );
+        assert!(!dir.path().join("later.wav").exists());
+    }
+
+    #[test]
+    fn stem_publication_cancellation_between_files_rolls_back() {
+        for cancelled_after in [0, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let existing = dir.path().join("existing.wav");
+            let added = dir.path().join("added.wav");
+            std::fs::write(&existing, b"original").unwrap();
+            let cancelled = AtomicBool::new(false);
+            {
+                let mut publication =
+                    StemExportPublication::new(&dir.path().join("export.wav")).unwrap();
+                std::fs::write(publication.stage(existing.clone()), b"replacement").unwrap();
+                std::fs::write(publication.stage(added.clone()), b"new stem").unwrap();
+                assert!(matches!(
+                    publication.publish_with(&cancelled, |index| {
+                        if index == cancelled_after {
+                            cancelled.store(true, Ordering::Release);
+                        }
+                    }),
+                    Err(EngineServiceError::ExportCancelled)
+                ));
+            }
+            assert_eq!(std::fs::read(existing).unwrap(), b"original");
+            assert!(!added.exists());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn actual_stem_export_cancellation_preserves_existing_outputs() {
+        let project = Project::new(
+            empty_project().meta().clone(),
+            vec![
+                empty_export_track("First", float_core::TrackKind::Midi),
+                empty_export_track("Second", float_core::TrackKind::Midi),
+            ],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let project_name = dir.path().file_name().unwrap().to_str().unwrap();
+        let first_output = dir.path().join(format!("{project_name}_First_0.wav"));
+        std::fs::write(&first_output, b"existing first stem").unwrap();
+        let mut service =
+            EngineService::new(CommandBus::new(project), PlaybackMedia::new(), 16).unwrap();
+        assert!(service.runtime.transport().set_loop(true, 0, 512));
+        let cancelled = Arc::clone(&service.export_cancel);
+        let (sender, receiver) = mpsc::channel();
+        service
+            .export_audio(
+                ExportConfig {
+                    output_path: dir.path().join("export.wav"),
+                    target_hz: 48_000,
+                    bits_per_sample: 24,
+                    range_kind: "loop".into(),
+                    is_stem: true,
+                    tail_seconds: 0.0,
+                },
+                Box::new(move |progress| {
+                    // The first stem has finished staging when the second starts.
+                    if progress.current_track.as_deref() == Some("Second") {
+                        cancelled.store(true, Ordering::Release);
+                    }
+                    let _ = sender.send(progress);
+                }),
+            )
+            .unwrap();
+        let mut first_completed = false;
+        loop {
+            let progress = receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+            if progress.current_track.as_deref() == Some("First") && progress.progress == 0.5 {
+                first_completed = true;
+            }
+            if progress.done {
+                assert_eq!(progress.error.as_deref(), Some("audio export cancelled"));
+                break;
+            }
+        }
+        assert!(first_completed);
+        assert_eq!(std::fs::read(first_output).unwrap(), b"existing first stem");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn actual_stem_export_later_plugin_failure_leaves_no_completed_outputs() {
+        let (missing, _) = missing_plugin_project(false);
+        let first = empty_export_track("First", float_core::TrackKind::Midi);
+        let project = Project::new(
+            missing.meta().clone(),
+            vec![first, missing.tracks()[0].clone()],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        for existing_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let project_name = dir.path().file_name().unwrap().to_str().unwrap();
+            let first_output = dir.path().join(format!("{project_name}_First_0.wav"));
+            if existing_first {
+                std::fs::write(&first_output, b"existing first stem").unwrap();
+            }
+            let mut service =
+                EngineService::new(CommandBus::new(project.clone()), PlaybackMedia::new(), 16)
+                    .unwrap();
+            assert!(service.runtime.transport().set_loop(true, 0, 512));
+            let (progress_sender, progress_receiver) = mpsc::channel();
+            service
+                .export_audio(
+                    ExportConfig {
+                        output_path: dir.path().join("export.wav"),
+                        target_hz: project.meta().sample_rate(),
+                        bits_per_sample: 24,
+                        range_kind: "loop".into(),
+                        is_stem: true,
+                        tail_seconds: 0.0,
+                    },
+                    Box::new(move |progress| {
+                        let _ = progress_sender.send(progress);
+                    }),
+                )
+                .unwrap();
+            let mut first_completed = false;
+            loop {
+                let progress = progress_receiver
+                    .recv_timeout(Duration::from_secs(30))
+                    .unwrap();
+                if progress.current_track.as_deref() == Some("First") && progress.progress > 0.0 {
+                    first_completed = true;
+                }
+                if progress.done {
+                    assert!(
+                        progress
+                            .error
+                            .unwrap()
+                            .starts_with("export_plugins_unavailable:")
+                    );
+                    break;
+                }
+            }
+            assert!(
+                first_completed,
+                "the first stem must finish before the later failure"
+            );
+            if existing_first {
+                assert_eq!(
+                    std::fs::read(&first_output).unwrap(),
+                    b"existing first stem"
+                );
+            } else {
+                assert!(!first_output.exists());
+            }
+            assert_eq!(
+                std::fs::read_dir(dir.path()).unwrap().count(),
+                usize::from(existing_first)
+            );
+            service.shutdown().unwrap();
         }
     }
 

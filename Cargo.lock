@@ -1450,6 +1450,7 @@ dependencies = [
  "midir",
  "realfft",
  "rtrb",
+ "same-file",
  "serde",
  "tempfile",
  "thiserror 2.0.18",
