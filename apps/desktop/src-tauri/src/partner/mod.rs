@@ -260,6 +260,8 @@ struct Run<'a> {
     memory_path: Option<std::path::PathBuf>,
     project_key: Option<String>,
     memory_candidate: Option<Value>,
+    /// The requested preference already exists, which satisfies capture.
+    preference_already_stored: bool,
 
     artifacts: Vec<AiPlanArtifact>,
     text: String,
@@ -413,6 +415,7 @@ pub(crate) async fn run(
         memory_path: environment.config_dir.as_deref().map(memory::memory_path),
         project_key: None,
         memory_candidate: None,
+        preference_already_stored: false,
         artifacts: Vec::new(),
         text: String::new(),
         telemetry: None,
@@ -1106,7 +1109,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 continue;
             }
             if response.tool_calls.is_empty() {
-                if self.remember_preference && self.memory_candidate.is_none() {
+                if self.remember_preference && !self.preference_captured() {
                     if self.preference_repair_sent {
                         self.note((
                             "設定候補を保存できなかったため、完了として扱いませんでした。",
@@ -1392,9 +1395,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                         None => self.no_change_guard_result = None,
                     }
                 }
-                if call.name == "finish"
-                    && self.remember_preference
-                    && self.memory_candidate.is_none()
+                if call.name == "finish" && self.remember_preference && !self.preference_captured()
                 {
                     if !self.preference_repair_sent {
                         self.preference_repair_sent = true;
@@ -1932,6 +1933,10 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         )
     }
 
+    fn preference_captured(&self) -> bool {
+        self.memory_candidate.is_some() || self.preference_already_stored
+    }
+
     fn remember_preference(&mut self, args: &Value) -> Outcome {
         let Some(path) = self.memory_path.clone() else {
             return Outcome::Error("Preference memory is unavailable.".into());
@@ -1964,7 +1969,16 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     json!({"text": "Saved as a candidate. The user will approve or reject it; it is not used until approved."}),
                 )
             }
-            Err(error) => Outcome::Error(error),
+            Err(error) => match memory::find_stored(&path, text) {
+                Some(item) => {
+                    self.preference_already_stored = true;
+                    Outcome::Result(json!({
+                        "text": "This preference is already stored; no new candidate was created.",
+                        "status": item.status,
+                    }))
+                }
+                None => Outcome::Error(error),
+            },
         }
     }
 
@@ -2073,7 +2087,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         ) {
             args["expected_revision"] = json!(self.authorized_revision());
         }
-        if name == "stop_recording"
+        if matches!(name, "stop_recording" | "inject_midi")
             && let Some(owned) = &self.settle.recording_session_id
         {
             args["recording_session_id"] = json!(owned);

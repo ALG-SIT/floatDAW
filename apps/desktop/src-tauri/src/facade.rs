@@ -1486,10 +1486,33 @@ impl DesktopFacade {
 
     /// Injects automation MIDI only while the active recording selected `midi-inject`.
     pub fn inject_midi(&self, events: Vec<InjectedMidiEvent>) -> Result<usize, DesktopError> {
-        let injected = self
-            .recording
-            .lock()
-            .map_err(|_| DesktopError::StateLock)?
+        self.inject_midi_into(None, events)
+    }
+
+    /// Injects MIDI only while `recording_session_id` still owns the active take.
+    pub fn inject_midi_for_session(
+        &self,
+        recording_session_id: &str,
+        events: Vec<InjectedMidiEvent>,
+    ) -> Result<usize, DesktopError> {
+        self.inject_midi_into(Some(recording_session_id), events)
+    }
+
+    fn inject_midi_into(
+        &self,
+        recording_session_id: Option<&str>,
+        events: Vec<InjectedMidiEvent>,
+    ) -> Result<usize, DesktopError> {
+        let controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
+        if let Some(session) = recording_session_id
+            && controller.status.recording_session_id.as_deref() != Some(session)
+        {
+            return Err(RecordingError::InvalidConfiguration(
+                "recording session id does not own the current take",
+            )
+            .into());
+        }
+        let injected = controller
             .active
             .as_ref()
             .and_then(|active| match active {
@@ -1499,6 +1522,7 @@ impl DesktopFacade {
             .ok_or(RecordingError::InvalidConfiguration(
                 "recording is not using midi-inject input",
             ))?;
+        drop(controller);
         Ok(injected.inject(&events)?)
     }
 
