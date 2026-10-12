@@ -2450,3 +2450,153 @@ async fn ollama_without_stream_callback_keeps_the_original_body() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn local_tool_streams_reject_oversized_unterminated_frames() {
+    // Exercise the HTTP readers, not only the decoder. Both formats must fail
+    // with a controlled error before parsing or executing any tool arguments.
+    for provider in [AiProviderKind::LmStudio, AiProviderKind::Ollama] {
+        let server =
+            MockServer::start(|_| ("HTTP/1.1 200 OK".into(), "x".repeat(8 * 1024 * 1024 + 1)));
+        let tools = tool_specs();
+        let (callback, deltas) = collecting_callback();
+        let result = RealAiProvider
+            .chat_tools(
+                &provider,
+                &server.endpoint(),
+                "model",
+                None,
+                streaming_request(&prior_messages(), &tools, callback, false),
+                Duration::from_secs(10),
+                true,
+            )
+            .await;
+        let error = result
+            .map(|_| ())
+            .expect_err("an oversized frame must fail");
+        assert!(error.contains("frame exceeds the size limit"), "{error}");
+        assert!(deltas.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn local_tool_streams_reject_malformed_final_frames_without_separator() {
+    for provider in [AiProviderKind::LmStudio, AiProviderKind::Ollama] {
+        let is_sse = provider == AiProviderKind::LmStudio;
+        let server = MockServer::start(move |_| {
+            (
+                "HTTP/1.1 200 OK".into(),
+                if is_sse { "data: {" } else { "{" }.into(),
+            )
+        });
+        let tools = tool_specs();
+        let (callback, deltas) = collecting_callback();
+        let result = RealAiProvider
+            .chat_tools(
+                &provider,
+                &server.endpoint(),
+                "model",
+                None,
+                streaming_request(&prior_messages(), &tools, callback, false),
+                Duration::from_secs(5),
+                true,
+            )
+            .await;
+        let error = result
+            .map(|_| ())
+            .expect_err("malformed final JSON must fail");
+        assert!(error.contains("Invalid"), "{error}");
+        assert!(deltas.lock().unwrap().is_empty());
+    }
+}
+
+fn excessive_length_server(status: &str) -> MockServer {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let status = status.to_owned();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0; 8192];
+        let _ = stream.read(&mut request);
+        // Declare an oversized body but send no body: rejection must happen
+        // from the header, without allocating or waiting for those bytes.
+        let header = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: 67108865\r\nContent-Type: application/json\r\n\r\n"
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.flush();
+    });
+    MockServer {
+        port,
+        _handle: handle,
+    }
+}
+
+#[tokio::test]
+async fn local_nonstream_and_error_responses_reject_excessive_declared_length() {
+    for provider in [AiProviderKind::LmStudio, AiProviderKind::Ollama] {
+        for (status, streaming) in [
+            ("200 OK", false),
+            ("500 Internal Server Error", false),
+            ("500 Internal Server Error", true),
+        ] {
+            let server = excessive_length_server(status);
+            let tools = tool_specs();
+            let (callback, deltas) = collecting_callback();
+            let messages = prior_messages();
+            let request = if streaming {
+                streaming_request(&messages, &tools, callback, false)
+            } else {
+                tool_request(&messages, &tools)
+            };
+            let result = RealAiProvider
+                .chat_tools(
+                    &provider,
+                    &server.endpoint(),
+                    "model",
+                    None,
+                    request,
+                    Duration::from_secs(5),
+                    true,
+                )
+                .await;
+            let error = result
+                .map(|_| ())
+                .expect_err("oversized declared body must fail");
+            assert!(
+                error.contains("response body exceeds the size limit"),
+                "{error}"
+            );
+            if status.starts_with("500") {
+                assert!(error.starts_with("HTTP error: status 500"), "{error}");
+            }
+            assert!(deltas.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn local_nonstream_responses_report_malformed_json_without_body_contents() {
+    for provider in [AiProviderKind::LmStudio, AiProviderKind::Ollama] {
+        let server =
+            MockServer::start(|_| ("HTTP/1.1 200 OK".into(), "{private_invalid_json".into()));
+        let tools = tool_specs();
+        let result = RealAiProvider
+            .chat_tools(
+                &provider,
+                &server.endpoint(),
+                "model",
+                None,
+                tool_request(&prior_messages(), &tools),
+                Duration::from_secs(5),
+                true,
+            )
+            .await;
+        let error = result.map(|_| ()).expect_err("malformed JSON must fail");
+        assert_eq!(
+            error,
+            "The provider returned a response body that could not be decoded."
+        );
+        assert!(!error.contains("private_invalid_json"));
+    }
+}

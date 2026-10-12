@@ -366,6 +366,65 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum number of characters of a provider-supplied error message forwarded to the UI.
 const MAX_PROVIDER_ERROR_CHARS: usize = 300;
+/// Bound every decoded HTTP response, including model lists and error bodies.
+const MAX_PROVIDER_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+fn validate_response_length(response: &reqwest::Response) -> Result<(), String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_PROVIDER_RESPONSE_BYTES as u64)
+    {
+        return Err("The provider response body exceeds the size limit.".to_owned());
+    }
+    Ok(())
+}
+
+async fn read_response_body(
+    mut response: reqwest::Response,
+    secret: Option<&RedactedSecret>,
+) -> Result<Vec<u8>, String> {
+    validate_response_length(&response)?;
+    let mut body = Vec::new();
+    // Response::chunk polls the body stream without collecting it first.
+    // Check even when Content-Length is absent or decompression changes size.
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| describe_transport_error(&error, secret))?
+    {
+        let length = body
+            .len()
+            .checked_add(chunk.len())
+            .filter(|length| *length <= MAX_PROVIDER_RESPONSE_BYTES)
+            .ok_or_else(|| "The provider response body exceeds the size limit.".to_owned())?;
+        // Grow geometrically without reserving beyond the response budget.
+        if length > body.capacity() {
+            let capacity = length
+                .max(body.capacity().saturating_mul(2))
+                .min(MAX_PROVIDER_RESPONSE_BYTES);
+            body.reserve_exact(capacity - body.len());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+async fn read_response_json<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+    secret: Option<&RedactedSecret>,
+) -> Result<T, String> {
+    let body = read_response_body(response, secret).await?;
+    serde_json::from_slice(&body)
+        .map_err(|_| "The provider returned a response body that could not be decoded.".to_owned())
+}
+
+fn describe_http_body_failure(
+    status: reqwest::StatusCode,
+    error: &str,
+    secret: Option<&RedactedSecret>,
+) -> String {
+    sanitize_error(&format!("HTTP error: status {status} - {error}"), secret)
+}
 
 /// Converts a transport-level failure into an actionable, secret-free message.
 ///
@@ -392,8 +451,10 @@ fn describe_transport_error(err: &reqwest::Error, secret: Option<&RedactedSecret
 /// the raw response body, so opaque upstream text cannot reach the UI or logs.
 async fn describe_http_error(resp: reqwest::Response, secret: Option<&RedactedSecret>) -> String {
     let status = resp.status();
-    let body = resp.bytes().await.unwrap_or_default();
-    describe_http_error_body(status, &body, secret)
+    match read_response_body(resp, secret).await {
+        Ok(body) => describe_http_error_body(status, &body, secret),
+        Err(error) => describe_http_body_failure(status, &error, secret),
+    }
 }
 
 fn describe_http_error_body(
@@ -503,10 +564,7 @@ impl AiProvider for RealAiProvider {
                         id: String,
                     }
 
-                    let body: OpenAiModelsResponse = resp
-                        .json()
-                        .await
-                        .map_err(|e| describe_transport_error(&e, secret))?;
+                    let body: OpenAiModelsResponse = read_response_json(resp, secret).await?;
                     Ok(body
                         .data
                         .into_iter()
@@ -546,10 +604,7 @@ impl AiProvider for RealAiProvider {
                         supported_generation_methods: Vec<String>,
                     }
 
-                    let body: GeminiModelsResponse = resp
-                        .json()
-                        .await
-                        .map_err(|e| describe_transport_error(&e, secret))?;
+                    let body: GeminiModelsResponse = read_response_json(resp, secret).await?;
                     Ok(body
                         .models
                         .into_iter()
@@ -769,10 +824,8 @@ impl AiProvider for RealAiProvider {
                     }
 
                     if on_text_delta.is_none() {
-                        let body: OpenAiNonStreamResponse = resp
-                            .json()
-                            .await
-                            .map_err(|e| describe_transport_error(&e, secret))?;
+                        let body: OpenAiNonStreamResponse =
+                            read_response_json(resp, secret).await?;
                         let message = &body
                             .choices
                             .first()
@@ -807,8 +860,9 @@ impl AiProvider for RealAiProvider {
                         });
                     }
 
+                    validate_response_length(&resp)?;
                     let mut response = resp;
-                    let mut pending = Vec::<u8>::new();
+                    let mut frames = BoundedStreamFrames::new(true);
                     let mut text = String::new();
                     let mut tool_name = String::new();
                     let mut tool_arguments = String::new();
@@ -818,20 +872,8 @@ impl AiProvider for RealAiProvider {
                         .await
                         .map_err(|e| describe_transport_error(&e, secret))?
                     {
-                        pending.extend_from_slice(&chunk);
-                        while let Some((end, separator_len)) = pending
-                            .windows(2)
-                            .position(|window| window == b"\n\n")
-                            .map(|end| (end, 2))
-                            .or_else(|| {
-                                pending
-                                    .windows(4)
-                                    .position(|window| window == b"\r\n\r\n")
-                                    .map(|end| (end, 4))
-                            })
-                        {
-                            let event = pending.drain(..end + separator_len).collect::<Vec<_>>();
-                            let event = String::from_utf8(event).map_err(|_| {
+                        frames.push(&chunk, "Provider", |event| {
+                            let event = std::str::from_utf8(event).map_err(|_| {
                                 "Provider returned invalid UTF-8 in its event stream".to_string()
                             })?;
                             for data in event.lines().filter_map(|line| line.strip_prefix("data:"))
@@ -868,7 +910,8 @@ impl AiProvider for RealAiProvider {
                                     }
                                 }
                             }
-                        }
+                            Ok(())
+                        })?;
                     }
                     let proposed_batch = if tool_index.is_some() {
                         if tool_name != "propose_commands" {
@@ -1112,34 +1155,19 @@ impl AiProvider for RealAiProvider {
                     };
 
                     if on_text_delta.is_none() {
-                        let body: GeminiResponse = resp
-                            .json()
-                            .await
-                            .map_err(|e| describe_transport_error(&e, secret))?;
+                        let body: GeminiResponse = read_response_json(resp, secret).await?;
                         consume(body)?;
                     } else {
+                        validate_response_length(&resp)?;
                         let mut response = resp;
-                        let mut pending = Vec::<u8>::new();
+                        let mut frames = BoundedStreamFrames::new(true);
                         while let Some(chunk) = response
                             .chunk()
                             .await
                             .map_err(|e| describe_transport_error(&e, secret))?
                         {
-                            pending.extend_from_slice(&chunk);
-                            while let Some((end, separator_len)) = pending
-                                .windows(2)
-                                .position(|window| window == b"\n\n")
-                                .map(|end| (end, 2))
-                                .or_else(|| {
-                                    pending
-                                        .windows(4)
-                                        .position(|window| window == b"\r\n\r\n")
-                                        .map(|end| (end, 4))
-                                })
-                            {
-                                let event =
-                                    pending.drain(..end + separator_len).collect::<Vec<_>>();
-                                let event = String::from_utf8(event).map_err(|_| {
+                            frames.push(&chunk, "Gemini", |event| {
+                                let event = std::str::from_utf8(event).map_err(|_| {
                                     "Gemini returned invalid UTF-8 in its event stream".to_string()
                                 })?;
                                 for data in
@@ -1155,7 +1183,8 @@ impl AiProvider for RealAiProvider {
                                         })?;
                                     consume(body)?;
                                 }
-                            }
+                                Ok(())
+                            })?;
                         }
                     }
 
@@ -1381,10 +1410,7 @@ async fn chat_tools_gemini(
         .await?;
         aggregate.into_value()
     } else {
-        response
-            .json()
-            .await
-            .map_err(|e| describe_transport_error(&e, secret))?
+        read_response_json(response, secret).await?
     };
     let usage = value.get("usageMetadata");
     if let Some(reason) = value
@@ -1544,13 +1570,12 @@ async fn chat_tools_lm_studio(
             if let Some(callback) = &request.on_stream {
                 break read_responses_stream(response, secret, callback).await?;
             }
-            break response
-                .json()
-                .await
-                .map_err(|e| describe_transport_error(&e, secret))?;
+            break read_response_json(response, secret).await?;
         }
         let status = response.status();
-        let error_body = response.bytes().await.unwrap_or_default();
+        let error_body = read_response_body(response, secret)
+            .await
+            .map_err(|error| describe_http_body_failure(status, &error, secret))?;
         if !retried_malformed_tool_xml && is_malformed_tool_xml_error(status, &error_body) {
             retried_malformed_tool_xml = true;
             continue;
@@ -1681,6 +1706,64 @@ fn emit_stream(
     }
 }
 
+// Streaming here carries text and typed tool JSON, not audio/media bytes.
+// Allow large command batches and final Responses events while bounding a
+// malformed endpoint's unterminated frame, independent of HTTP chunk size.
+const MAX_STREAM_FRAME_BYTES: usize = 8 * 1024 * 1024;
+// Also bound aggregate text, tool arguments and output items when an endpoint
+// keeps sending valid frames without ever completing its response.
+const MAX_STREAM_RESPONSE_BYTES: usize = MAX_PROVIDER_RESPONSE_BYTES;
+
+struct BoundedStreamFrames {
+    pending: Vec<u8>,
+    received_bytes: usize,
+    sse: bool,
+}
+
+impl BoundedStreamFrames {
+    fn new(sse: bool) -> Self {
+        Self {
+            pending: Vec::new(),
+            received_bytes: 0,
+            sse,
+        }
+    }
+
+    fn push(
+        &mut self,
+        chunk: &[u8],
+        provider: &str,
+        mut on_frame: impl FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let received_bytes = self
+            .received_bytes
+            .checked_add(chunk.len())
+            .filter(|bytes| *bytes <= MAX_STREAM_RESPONSE_BYTES)
+            .ok_or_else(|| format!("{provider} event stream response exceeds the size limit"))?;
+        self.received_bytes = received_bytes;
+        // Scan each incoming byte once. Never append an entire network chunk:
+        // one chunk may contain many valid frames or one oversized frame.
+        for &byte in chunk {
+            if self.pending.len() == MAX_STREAM_FRAME_BYTES {
+                return Err(format!(
+                    "{provider} event stream frame exceeds the size limit"
+                ));
+            }
+            self.pending.push(byte);
+            let complete = if self.sse {
+                self.pending.ends_with(b"\n\n") || self.pending.ends_with(b"\r\n\r\n")
+            } else {
+                byte == b'\n'
+            };
+            if complete {
+                on_frame(&self.pending)?;
+                self.pending.clear();
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Reads an SSE (`sse = true`) or NDJSON response and passes each event's
 /// data payload / each line to `on_frame` as it arrives.
 async fn read_stream_frames(
@@ -1690,30 +1773,14 @@ async fn read_stream_frames(
     sse: bool,
     mut on_frame: impl FnMut(&str) -> Result<(), String>,
 ) -> Result<(), String> {
-    fn find(pending: &[u8], sse: bool) -> Option<(usize, usize)> {
-        if !sse {
-            return pending.iter().position(|b| *b == b'\n').map(|end| (end, 1));
-        }
-        let lf = pending
-            .windows(2)
-            .position(|w| w == b"\n\n")
-            .map(|end| (end, 2));
-        let crlf = pending
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .map(|end| (end, 4));
-        match (lf, crlf) {
-            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
-            (a, b) => a.or(b),
-        }
-    }
+    validate_response_length(&response)?;
     fn dispatch(
-        frame: Vec<u8>,
+        frame: &[u8],
         sse: bool,
         provider: &str,
         on_frame: &mut impl FnMut(&str) -> Result<(), String>,
     ) -> Result<(), String> {
-        let frame = String::from_utf8(frame)
+        let frame = std::str::from_utf8(frame)
             .map_err(|_| format!("{provider} returned invalid UTF-8 in its event stream"))?;
         if sse {
             let data = frame
@@ -1733,20 +1800,18 @@ async fn read_stream_frames(
         }
         Ok(())
     }
-    let mut pending = Vec::<u8>::new();
+    let mut frames = BoundedStreamFrames::new(sse);
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|e| describe_transport_error(&e, secret))?
     {
-        pending.extend_from_slice(&chunk);
-        while let Some((end, separator_len)) = find(&pending, sse) {
-            let frame = pending.drain(..end + separator_len).collect::<Vec<_>>();
-            dispatch(frame, sse, provider, &mut on_frame)?;
-        }
+        frames.push(&chunk, provider, |frame| {
+            dispatch(frame, sse, provider, &mut on_frame)
+        })?;
     }
-    if !pending.is_empty() {
-        dispatch(pending, sse, provider, &mut on_frame)?;
+    if !frames.pending.is_empty() {
+        dispatch(&frames.pending, sse, provider, &mut on_frame)?;
     }
     Ok(())
 }
@@ -2073,10 +2138,7 @@ async fn chat_tools_ollama(
     let value: serde_json::Value = if let Some(callback) = &request.on_stream {
         read_ollama_stream(response, secret, callback).await?
     } else {
-        response
-            .json()
-            .await
-            .map_err(|e| describe_transport_error(&e, secret))?
+        read_response_json(response, secret).await?
     };
     let message = value.get("message").unwrap_or(&serde_json::Value::Null);
     let mut text = message
@@ -2278,10 +2340,7 @@ async fn chat_lm_studio_responses(
         return Err(describe_http_error(response, secret).await);
     }
 
-    let response: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|error| describe_transport_error(&error, secret))?;
+    let response: serde_json::Value = read_response_json(response, secret).await?;
     let mut text = String::new();
     let mut proposed_batch = None;
     for item in response
@@ -2460,6 +2519,120 @@ impl AiRequestRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_frames_handle_split_separators_and_utf8() {
+        for (sse, input) in [
+            (true, "data: 日本語\r\n\r\ndata: next\n\n"),
+            (false, "{\"text\":\"日本語\"}\n{}\n"),
+        ] {
+            let mut frames = BoundedStreamFrames::new(sse);
+            let mut received = Vec::new();
+            for byte in input.as_bytes() {
+                frames
+                    .push(&[*byte], "test", |frame| {
+                        received.push(std::str::from_utf8(frame).unwrap().to_owned());
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            assert_eq!(received.len(), 2);
+            assert_eq!(received.concat(), input);
+            assert!(frames.pending.is_empty());
+        }
+    }
+
+    #[test]
+    fn stream_frames_reject_unterminated_and_oversized_frames_before_append() {
+        for sse in [true, false] {
+            // Split unterminated input reaches the bound without repeated scans.
+            let mut frames = BoundedStreamFrames::new(sse);
+            let half = vec![b'x'; MAX_STREAM_FRAME_BYTES / 2];
+            for _ in 0..2 {
+                frames
+                    .push(&half, "test", |_| panic!("no complete frame"))
+                    .unwrap();
+            }
+            assert_eq!(frames.pending.len(), MAX_STREAM_FRAME_BYTES);
+            let error = frames
+                .push(b"x", "test", |_| panic!("no complete frame"))
+                .unwrap_err();
+            assert!(error.contains("frame exceeds the size limit"));
+            assert_eq!(frames.pending.len(), MAX_STREAM_FRAME_BYTES);
+
+            // A single huge HTTP chunk is never appended as a whole.
+            let mut frames = BoundedStreamFrames::new(sse);
+            let huge = vec![b'x'; MAX_STREAM_FRAME_BYTES + 1024];
+            assert!(
+                frames
+                    .push(&huge, "test", |_| panic!("no complete frame"))
+                    .is_err()
+            );
+            assert_eq!(frames.pending.len(), MAX_STREAM_FRAME_BYTES);
+            assert!(frames.pending.capacity() <= MAX_STREAM_FRAME_BYTES);
+        }
+    }
+
+    #[test]
+    fn stream_frames_bound_total_response_even_with_valid_separators() {
+        for (sse, separator) in [(true, b"\n\n".as_slice()), (false, b"\n".as_slice())] {
+            let mut frame = vec![b'x'; MAX_STREAM_FRAME_BYTES - separator.len()];
+            frame.extend_from_slice(separator);
+            let mut frames = BoundedStreamFrames::new(sse);
+            let mut count = 0;
+            for _ in 0..MAX_STREAM_RESPONSE_BYTES / frame.len() {
+                frames
+                    .push(&frame, "test", |_| {
+                        count += 1;
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            assert_eq!(frames.received_bytes, MAX_STREAM_RESPONSE_BYTES);
+            assert!(frames.pending.is_empty());
+            let error = frames
+                .push(&frame, "test", |_| {
+                    panic!("over-budget frame must not dispatch")
+                })
+                .unwrap_err();
+            assert!(error.contains("response exceeds the size limit"));
+            assert_eq!(count, MAX_STREAM_RESPONSE_BYTES / frame.len());
+            assert_eq!(frames.received_bytes, MAX_STREAM_RESPONSE_BYTES);
+            assert!(
+                frames.pending.is_empty(),
+                "reject before appending any bytes"
+            );
+        }
+        let mut frames = BoundedStreamFrames::new(false);
+        frames.received_bytes = usize::MAX;
+        assert!(
+            frames
+                .push(b"x\n", "test", |_| panic!("overflow must fail"))
+                .is_err()
+        );
+        assert!(frames.pending.is_empty());
+    }
+
+    #[test]
+    fn stream_frames_limit_each_frame_not_the_combined_chunk() {
+        for (sse, separator) in [(true, b"\r\n\r\n".as_slice()), (false, b"\n".as_slice())] {
+            let mut frame = vec![b'x'; MAX_STREAM_FRAME_BYTES - separator.len()];
+            frame.extend_from_slice(separator);
+            let chunk = frame.repeat(2);
+            let mut frames = BoundedStreamFrames::new(sse);
+            let mut count = 0;
+            frames
+                .push(&chunk, "test", |received| {
+                    assert_eq!(received, frame);
+                    count += 1;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(count, 2);
+            assert!(frames.pending.is_empty());
+            assert!(frames.pending.capacity() <= MAX_STREAM_FRAME_BYTES);
+        }
+    }
 
     #[test]
     fn request_replacement_is_linearized_with_event_emission() {
