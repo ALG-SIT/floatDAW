@@ -35,6 +35,7 @@ export const zhHans: Record<MessageKey, string> = {
   "app.save": "存储",
   "app.settings": "设置",
   "transport.record": "录音",
+  "transport.recordPending": "录音片段待确认：点击以保留",
   "transport.play": "播放",
   "transport.stop": "停止",
   "transport.loopRangeHint": "在时间线标尺上拖移以设定循环范围，然后打开循环。",

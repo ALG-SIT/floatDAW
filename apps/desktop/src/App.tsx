@@ -56,6 +56,14 @@ import { InstrumentCatalogPicker } from "./components/InstrumentCatalogPicker";
 import { SYNTH_PRESETS } from "./components/SynthDevice";
 import { isPartnerMagicAudioBusy, usePartnerMagic } from "./partnerMagic";
 import { handleImeEnterKeyDown, imeCompositionEnded, imeCompositionInterrupted, imeCompositionStarted, imeConfirmationTaskEnded, imeEnterKeyUp, type ImeEnterState } from "./imeEnter";
+
+/**
+ * How long the Enter that confirms an IME composition stays guarded after compositionend.
+ * WebKit/WKWebView can deliver compositionend and the confirming keydown in different
+ * event-loop tasks, so a microtask clear would disarm the guard too early. A later Enter
+ * (after this window) is an intentional send. 100 ms is an estimate; it is not measured on WebKit hardware.
+ */
+const IME_CONFIRM_WINDOW_MS = 100;
 export { SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 import { formatMessage, resolveLanguage, useI18n } from "./i18n";
 import type { MessageKey } from "./locales/en";
@@ -2579,8 +2587,15 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     return selected && (selected.kind === "audio" || selected.kind === "midi") ? selected : null;
   }, [tracks, selectedTrackId, ui.project?.recording.armed_track]);
 
+  // A stopped take whose revision check failed stays pending (recording false, owner kept).
+  // Only stop_recording can commit or discard it; start_recording is rejected while it exists.
+  const recordingTakePending = !ui.project?.recording.recording && Boolean(ui.project?.recording.recording_session_id);
   const toggleRecording = useCallback(async () => {
     if (isCaptureActive && !ui.project?.recording.recording) return;
+    if (recordingTakePending) {
+      await run(() => invoke("stop_recording"));
+      return;
+    }
     if (!ui.project?.recording.recording && !ui.project?.recording.armed_track) {
       // Record with nothing armed: arm the selected track instead of failing,
       // so "select a track, press R" works like other DAWs.
@@ -2599,7 +2614,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       return;
     }
     await run(() => invoke(ui.project?.recording.recording ? "stop_recording" : "start_recording"));
-  }, [run, ui.project?.recording.recording, ui.project?.recording.armed_track, ui.project?.recording.input_source, ui.project?.recording.count_in_bars, isCaptureActive, recordTargetTrack, t]);
+  }, [run, recordingTakePending, ui.project?.recording.recording, ui.project?.recording.armed_track, ui.project?.recording.input_source, ui.project?.recording.count_in_bars, isCaptureActive, recordTargetTrack, t]);
 
 
   const openSettings = useCallback(async () => {
@@ -3933,7 +3948,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const isPlaying = (transport ?? ui.project?.transport)?.playing ?? false;
   const paletteCommands = [
     paletteItem("transport", isPlaying ? "transport.stop" : "transport.play", isPlaying ? "stop" : "play", () => void controlTransport(isPlaying ? "stop" : "play"), { shortcut: shortcutHint("play") }),
-    paletteItem("transport", "transport.record", "record", () => void toggleRecording(), { shortcut: shortcutHint("record"), disabled: !ui.project?.recording.recording && !recordTargetTrack }),
+    paletteItem("transport", "transport.record", "record", () => void toggleRecording(), { shortcut: shortcutHint("record"), disabled: !ui.project?.recording.recording && !recordingTakePending && !recordTargetTrack }),
     paletteItem("transport", "transport.returnToStart", "start", () => void controlTransport("seek"), { shortcut: shortcutHint("home") }),
     paletteItem("transport", "transport.loop", "loop", () => void toggleLoop(), { shortcut: shortcutHint("loop") }),
     paletteItem("transport", "transport.metronome", "metronome", () => void toggleMetronome()),
@@ -4329,14 +4344,14 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               <Icon name="stop" /><span className="sr-only">{t("transport.stop")}</span>
             </button>
             <button
-              className={`transport-record recording${ui.project.recording.recording ? " active" : ""}`}
-              disabled={(!ui.project.recording.recording && !recordTargetTrack) || ui.busy || isCaptureActive}
+              className={`transport-record recording${ui.project.recording.recording ? " active" : ""}${recordingTakePending ? " pending" : ""}`}
+              disabled={(!ui.project.recording.recording && !recordingTakePending && !recordTargetTrack) || ui.busy || isCaptureActive}
               onClick={() => void toggleRecording()}
               aria-pressed={ui.project.recording.recording}
-              title={isCaptureActive ? t("transport.disabledWhileSaving") : !ui.project.recording.recording && !recordTargetTrack ? t("transport.recordNeedsArm") : `${t("transport.record")} (${shortcutHint("record")})`}
+              title={isCaptureActive ? t("transport.disabledWhileSaving") : recordingTakePending ? t("transport.recordPending") : !ui.project.recording.recording && !recordTargetTrack ? t("transport.recordNeedsArm") : `${t("transport.record")} (${shortcutHint("record")})`}
               aria-describedby={isCaptureActive ? "transport-capture-status" : undefined}
             >
-              <Icon name="record" /><span className="sr-only">{t("transport.record")}</span>
+              <Icon name="record" /><span className="sr-only">{recordingTakePending ? t("transport.recordPending") : t("transport.record")}</span>
             </button>
             {isCaptureActive && (
               <span id="transport-capture-status" className="sr-only">
@@ -5063,11 +5078,11 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                           : "idle";
                         if (imeEnterStateRef.current === "awaiting-confirm") {
                           const epoch = ++imeConfirmationEpochRef.current;
-                          queueMicrotask(() => {
+                          window.setTimeout(() => {
                             if (epoch === imeConfirmationEpochRef.current) {
                               imeEnterStateRef.current = imeConfirmationTaskEnded(imeEnterStateRef.current);
                             }
-                          });
+                          }, IME_CONFIRM_WINDOW_MS);
                         }
                       }}
                       onBlur={() => {

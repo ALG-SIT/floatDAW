@@ -35,6 +35,7 @@ export const pt: Record<MessageKey, string> = {
   "app.save": "Salvar",
   "app.settings": "Ajustes",
   "transport.record": "Gravar",
+  "transport.recordPending": "Take pendente: toque para confirmá-lo",
   "transport.play": "Reproduzir",
   "transport.stop": "Parar",
   "transport.loopRangeHint": "Arraste pela régua da linha do tempo para definir um intervalo de loop e depois ative o loop.",

@@ -1,6 +1,13 @@
-import { describe, expect, it } from "vitest";
-import { advanceMagicBaseline, cancelMagicPlaybackSound, cancelMagicSound, changedClipIds, createMagicStagger, isMagicCommitReady, isPartnerMagicAudioBusy, partnerMagicSignal, selectMagicChimeNotes } from "./partnerMagic";
+// @vitest-environment jsdom
+
+import { act, createElement } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { advanceMagicBaseline, cancelMagicPlaybackSound, cancelMagicSound, changedClipIds, createMagicStagger, isMagicCommitReady, isPartnerMagicAudioBusy, magicRunId, partnerMagicSignal, selectMagicChimeNotes, usePartnerMagic } from "./partnerMagic";
 import type { DesktopState, HistoryEntry } from "./types";
+
+// @ts-expect-error React act test environment flag
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 function entry(overrides: Partial<HistoryEntry> = {}): HistoryEntry {
   return {
@@ -48,6 +55,14 @@ describe("Partner edit magic", () => {
     });
   });
 
+  it("scopes run IDs to the project so each CommandBus restart stays distinct", () => {
+    const ai = entry();
+    expect(magicRunId("/a.float", ai)).not.toBe(magicRunId("/b.float", ai));
+    expect(magicRunId("/a.float", ai)).toBe("/a.float::run-1:2");
+    const ungrouped = { ...ai, undo_group: null };
+    expect(magicRunId("/a.float", { ...ungrouped, timestamp: 1 })).not.toBe(magicRunId("/a.float", { ...ungrouped, timestamp: 2 }));
+  });
+
   it("accumulates every MIDI note addition when one AI batch changes the same clip repeatedly", () => {
     const original = { start: 0, len: 100, key: 60, velocity: 90 };
     const firstAddition = { start: 100, len: 100, key: 64, velocity: 96 };
@@ -83,7 +98,7 @@ describe("Partner edit magic", () => {
   it("collects a contiguous burst of AI commits from one projected revision", () => {
     const first = entry();
     const second = entry({ history_entry_id: 3, base_snapshot_id: "2", resulting_snapshot_id: "3" });
-    expect(partnerMagicSignal(project([first, second], 3), baseline)?.runId).toBe("run-1:3");
+    expect(partnerMagicSignal(project([first, second], 3), baseline)?.runId).toBe("/test/project.float::run-1:3");
   });
 
   it("drops earlier AI edits when a coalesced projection ends in user or Undo history", () => {
@@ -125,7 +140,7 @@ describe("Partner edit magic", () => {
       base_snapshot_id: "1",
       resulting_snapshot_id: "2",
     });
-    expect(partnerMagicSignal(project([earlierAi], 2), baseline)?.runId).toBe("run-1:2");
+    expect(partnerMagicSignal(project([earlierAi], 2), baseline)?.runId).toBe("/test/project.float::run-1:2");
     // The newest AI group was undone before projection, leaving this older tail
     // while the live revision has advanced past its resulting snapshot.
     expect(partnerMagicSignal(project([earlierAi], 4), baseline)).toBeNull();
@@ -177,7 +192,7 @@ describe("Partner edit magic", () => {
         resulting_snapshot_id: String(id),
       });
     });
-    expect(partnerMagicSignal(project(tail, 17), baseline)?.runId).toBe("run-1:17");
+    expect(partnerMagicSignal(project(tail, 17), baseline)?.runId).toBe("/test/project.float::run-1:17");
     const brokenTail = tail.map((item, index) => index === 4 ? { ...item, history_entry_id: item.history_entry_id + 1 } : item);
     expect(partnerMagicSignal(project(brokenTail, 17), baseline)).toBeNull();
   });
@@ -186,7 +201,7 @@ describe("Partner edit magic", () => {
     const gap = entry({ base_snapshot_id: "0", resulting_snapshot_id: "2" });
     expect(partnerMagicSignal(project([gap]), baseline)).toBeNull();
     const connected = entry();
-    expect(partnerMagicSignal(project([connected]), baseline)?.runId).toBe("run-1:2");
+    expect(partnerMagicSignal(project([connected]), baseline)?.runId).toBe("/test/project.float::run-1:2");
   });
 
   it("does not treat an edit to any note field as an addition, including mixed edit plus add", () => {
@@ -225,7 +240,7 @@ describe("Partner edit magic", () => {
     expect(afterUndo.historyCursor).toBe(2);
     expect(afterUndo.snapshotId).toBe("3");
     const aiAfterUndo = entry({ history_entry_id: 3, base_snapshot_id: "3", resulting_snapshot_id: "4" });
-    expect(partnerMagicSignal(project([seed, aiAfterUndo], 4), afterUndo)?.runId).toBe("run-1:3");
+    expect(partnerMagicSignal(project([seed, aiAfterUndo], 4), afterUndo)?.runId).toBe("/test/project.float::run-1:3");
 
     const redoState = project([seed, originalAI], 5);
     expect(partnerMagicSignal(redoState, afterAI)).toBeNull();
@@ -233,7 +248,7 @@ describe("Partner edit magic", () => {
     expect(afterRedo.historyCursor).toBe(2);
     expect(afterRedo.snapshotId).toBe("5");
     const aiAfterRedo = entry({ history_entry_id: 3, base_snapshot_id: "5", resulting_snapshot_id: "6" });
-    expect(partnerMagicSignal(project([seed, originalAI, aiAfterRedo], 6), afterRedo)?.runId).toBe("run-1:3");
+    expect(partnerMagicSignal(project([seed, originalAI, aiAfterRedo], 6), afterRedo)?.runId).toBe("/test/project.float::run-1:3");
   });
 
   it("emits track-target magic for AI mix edits without generating chime notes", () => {
@@ -346,5 +361,99 @@ describe("Partner edit magic", () => {
     expect(disconnected).toBe(1);
     expect(oscillators.size).toBe(0);
     expect(suspended).toBe(1);
+  });
+});
+
+function fakeAudioContext() {
+  const noop = () => undefined;
+  const param = { setValueAtTime: noop, exponentialRampToValueAtTime: noop };
+  const node = { connect: noop, disconnect: noop };
+  const context = {
+    state: "running" as string,
+    currentTime: 0,
+    destination: {},
+    created: 0,
+    suspend: vi.fn(async () => { context.state = "suspended"; }),
+    close: vi.fn(async () => undefined),
+    createOscillator: () => {
+      context.created += 1;
+      return { ...node, type: "sine", frequency: param, start: noop, stop: noop, addEventListener: noop };
+    },
+    createGain: () => ({ ...node, gain: param }),
+  };
+  return context;
+}
+
+describe("usePartnerMagic audio gates", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  let context: ReturnType<typeof fakeAudioContext>;
+  let reduceMotion = false;
+  let hidden = false;
+
+  function Probe({ state }: { state: DesktopState }) {
+    usePartnerMagic(state, false);
+    return null;
+  }
+  const render = (state: DesktopState) => act(async () => { root.render(createElement(Probe, { state })); });
+  const press = () => act(async () => { document.dispatchEvent(new Event("pointerdown")); });
+  const visibility = () => act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+  const settle = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+  const otherProject = (state: DesktopState): DesktopState => ({ ...state, project_path: "/other/project.float" });
+
+  beforeEach(() => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    reduceMotion = false;
+    hidden = false;
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+    window.matchMedia = ((query: string) => ({ matches: reduceMotion && query.includes("reduce") })) as unknown as typeof window.matchMedia;
+    context = fakeAudioContext();
+    window.AudioContext = function MockAudioContext() { return context; } as unknown as typeof AudioContext;
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    Reflect.deleteProperty(window, "AudioContext");
+    Reflect.deleteProperty(window, "matchMedia");
+  });
+
+  it("still chimes an AI commit when the OS asks for reduced motion and the sound toggle is on", async () => {
+    reduceMotion = true;
+    await render(project([], 1));
+    await press();
+    await render(project([entry()], 2));
+    await settle();
+    expect(context.created).toBe(1);
+  });
+
+  it("keeps the context running while hidden so the next AI chime still plays after returning", async () => {
+    await render(project([], 1));
+    await press();
+    hidden = true;
+    await visibility();
+    expect(context.suspend).not.toHaveBeenCalled();
+    expect(context.state).toBe("running");
+    hidden = false;
+    await visibility();
+    await render(project([entry()], 2));
+    await settle();
+    expect(context.created).toBe(1);
+  });
+
+  it("chimes the first AI commit of a project switched without remounting", async () => {
+    await render(project([], 1));
+    await press();
+    await render(project([entry()], 2));
+    await settle();
+    expect(context.created).toBe(1);
+
+    await render(otherProject(project([], 1)));
+    await render(otherProject(project([entry()], 2)));
+    await settle();
+    expect(context.created).toBe(2);
+    expect(context.suspend).not.toHaveBeenCalled();
   });
 });

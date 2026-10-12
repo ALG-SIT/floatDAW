@@ -160,6 +160,17 @@ export function changedClipIds(entry: HistoryEntry, project: DesktopState): { cl
   return { clipIds: [...changed], trackIds: [...new Set(trackIds)], midiClipIds: [...midiClipIds], midiNoteIds };
 }
 
+/**
+ * Single source of run IDs for magic signals. Every CommandBus numbers history
+ * from 1, so the ID must include the project path. Otherwise a project switch
+ * without remount reproduces an ID the deduplicating hooks have already seen.
+ * An ungrouped edit also carries its commit time, because reopening the same
+ * project path restarts the history numbering as well.
+ */
+export function magicRunId(projectPath: string, entry: Pick<HistoryEntry, "history_entry_id" | "undo_group" | "timestamp">): string {
+  return `${projectPath}::${entry.undo_group?.id ?? `ai@${entry.timestamp}`}:${entry.history_entry_id}`;
+}
+
 /** Derives a one-shot signal from a newly projected AI history entry. */
 export function partnerMagicSignal(
   project: DesktopState,
@@ -234,7 +245,7 @@ export function partnerMagicSignal(
   }
   if (uniqueClipIds.length === 0 && uniqueTrackIds.length === 0) return null;
   return {
-    runId: `${latestAi.undo_group?.id ?? "ai"}:${latestAi.history_entry_id}`,
+    runId: magicRunId(project.project_path, latestAi),
     revision: project.revision,
     clipIds: uniqueClipIds,
     trackIds: uniqueTrackIds,
@@ -295,14 +306,14 @@ export function usePartnerMagic(project: DesktopState | null | undefined, transp
     if (!project) {
       if (signal) {
         setSignal(null);
-        cancelMagicSound(timers.current, activeOscillators.current, audioContext.current, (timer) => window.clearTimeout(timer));
+        cancelMagicPlaybackSound(timers.current, activeOscillators.current, (timer) => window.clearTimeout(timer));
       }
       return;
     }
     if (!baseline.current || baseline.current.projectPath !== project.project_path) {
       baseline.current = advanceMagicBaseline(project, baseline.current);
       setSignal(null);
-      cancelMagicSound(timers.current, activeOscillators.current, audioContext.current, (timer) => window.clearTimeout(timer));
+      cancelMagicPlaybackSound(timers.current, activeOscillators.current, (timer) => window.clearTimeout(timer));
       return;
     }
     const previous = baseline.current;
@@ -312,7 +323,7 @@ export function usePartnerMagic(project: DesktopState | null | undefined, transp
     else if (signal && signal.revision !== project.revision) {
       // A newer projected revision supersedes the one-shot arrival, regardless of its author.
       setSignal(null);
-      cancelMagicSound(timers.current, activeOscillators.current, audioContext.current, (timer) => window.clearTimeout(timer));
+      cancelMagicPlaybackSound(timers.current, activeOscillators.current, (timer) => window.clearTimeout(timer));
     }
   }, [project, signal]);
 
@@ -339,8 +350,11 @@ export function usePartnerMagic(project: DesktopState | null | undefined, transp
 
   useEffect(() => {
     const stopSound = () => {
-      cancelMagicSound(timers.current, activeOscillators.current, audioContext.current, (timer) => window.clearTimeout(timer));
+      cancelMagicPlaybackSound(timers.current, activeOscillators.current, (timer) => window.clearTimeout(timer));
     };
+    // Hiding the page stops sound but keeps the context running. A suspended context
+    // resumes only on a later pointer or key event, so autonomous AI commits would
+    // silently lose their chime after the user returns.
     const onVisibilityChange = () => { if (document.hidden) stopSound(); };
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => document.removeEventListener("visibilitychange", onVisibilityChange);
@@ -350,12 +364,11 @@ export function usePartnerMagic(project: DesktopState | null | undefined, transp
     if (!signal || signal.runId === lastSoundRunId.current) return;
     lastSoundRunId.current = signal.runId;
     const context = audioContext.current;
-    const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
-    const noteIds = selectMagicChimeNotes(signal, transportBusy || reducedMotion || document.hidden);
+    // Reduced motion only shortens movement (see createMagicStagger). Chimes follow the Partner sound toggle.
+    const noteIds = selectMagicChimeNotes(signal, transportBusy || document.hidden);
     if (!soundEnabled || noteIds.length === 0 || !context || context.state !== "running") return;
     const playNote = (noteId: string) => {
-      const motionReduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
-      if (transportBusyRef.current || document.hidden || motionReduced || context.state !== "running") return;
+      if (transportBusyRef.current || document.hidden || context.state !== "running") return;
       const suffix = noteId.split(":")[0];
       const key = Number(suffix.split("-")[2]);
       if (!Number.isFinite(key)) return;

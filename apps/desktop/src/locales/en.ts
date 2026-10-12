@@ -31,6 +31,7 @@ export const en = {
   "app.importToTrack": "Import to Track",
   "app.openingProject": "Opening project…",
   "transport.record": "Record",
+  "transport.recordPending": "Recording take is waiting; press to keep it",
   "transport.play": "Play",
   "transport.stop": "Stop",
   "transport.returnToStart": "Return to start",

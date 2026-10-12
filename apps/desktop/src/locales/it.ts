@@ -35,6 +35,7 @@ export const it: Record<MessageKey, string> = {
   "app.save": "Salva",
   "app.settings": "Impostazioni",
   "transport.record": "Registra",
+  "transport.recordPending": "Take in sospeso: premi per confermarlo",
   "transport.play": "Riproduci",
   "transport.stop": "Stop",
   "transport.loopRangeHint": "Trascina sul righello della timeline per impostare un intervallo di loop, poi attiva il loop.",

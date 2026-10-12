@@ -35,6 +35,7 @@ export const da: Record<MessageKey, string> = {
   "app.save": "Gem",
   "app.settings": "Indstillinger",
   "transport.record": "Optag",
+  "transport.recordPending": "Optagelse afventer: tryk for at bekræfte den",
   "transport.play": "Afspil",
   "transport.stop": "Stop",
   "transport.loopRangeHint": "Træk hen over tidslinjens lineal for at angive et loopområde, og slå derefter loop til.",

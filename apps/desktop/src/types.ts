@@ -322,6 +322,8 @@ export interface InputDeviceInfo {
 
 export interface RecordingStatus {
   recording: boolean;
+  /** Owner of the current or retryable take; present while a stopped take is still pending. */
+  recording_session_id?: string | null;
   armed_track: string | null;
   input_source: string | null;
   input_level: number;

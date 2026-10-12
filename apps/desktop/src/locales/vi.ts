@@ -35,6 +35,7 @@ export const vi: Record<MessageKey, string> = {
   "app.save": "Lưu",
   "app.settings": "Cài đặt",
   "transport.record": "Ghi",
+  "transport.recordPending": "Bản thu đang chờ: nhấn để giữ lại",
   "transport.play": "Phát",
   "transport.stop": "Dừng",
   "transport.loopRangeHint": "Kéo trên thước dòng thời gian để đặt vùng lặp, rồi bật Lặp.",

@@ -67,7 +67,9 @@ describe("AI partner panel layout regressions", () => {
   it("does not submit Enter used to confirm Japanese IME composition", () => {
     expect(appSource).toContain("? imeCompositionEnded(imeEnterStateRef.current)");
     expect(appSource).toContain("imeConfirmationTaskEnded(imeEnterStateRef.current)");
-    expect(appSource).toContain("queueMicrotask(() => {");
+    expect(appSource).toContain("window.setTimeout(() => {");
+    expect(appSource).toContain("}, IME_CONFIRM_WINDOW_MS);");
+    expect(appSource).not.toContain("queueMicrotask(() => {");
     expect(appSource).toContain("onKeyUp={(event) => { imeEnterStateRef.current = imeEnterKeyUp(imeEnterStateRef.current, event.key); }}");
     expect(appSource).not.toContain("imeCompositionEndedAtRef");
   });

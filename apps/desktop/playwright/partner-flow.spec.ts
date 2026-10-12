@@ -83,9 +83,12 @@ test("keeps the one-screen conversation and composer reachable through waiting, 
     expect(composerBox!.y + composerBox!.height).toBeLessThanOrEqual(paneBox!.y + paneBox!.height);
   };
   await input.fill("IME composition");
-  await input.evaluate((textarea) => {
+  // WebKit delivers compositionend and the confirming keydown in separate tasks, so yield between them.
+  await input.evaluate(async (textarea) => {
+    const nextTask = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
     textarea.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
     textarea.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "確定" }));
+    await nextTask();
     textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 13, bubbles: true }));
     textarea.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", keyCode: 13, bubbles: true }));
   });
@@ -108,6 +111,17 @@ test("keeps the one-screen conversation and composer reachable through waiting, 
     document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
   });
   await expect(page.locator(".ai-magic-wait")).toHaveCount(0);
+  // Past the confirmation window, an Enter after compositionend is an intentional send.
+  await input.evaluate(async (textarea) => {
+    const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+    textarea.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    textarea.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "確定" }));
+    await wait(150);
+    textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 13, bubbles: true }));
+    textarea.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", keyCode: 13, bubbles: true }));
+  });
+  await expect(page.locator(".ai-magic-wait")).toBeVisible();
+  await expect(page.locator(".role-user")).toHaveCount(1);
   await input.fill("Explain the mix");
   await input.press("Enter");
   await expect(page.locator(".ai-magic-wait")).toBeVisible();

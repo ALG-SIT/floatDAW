@@ -28,6 +28,7 @@ export const ja: Record<MessageKey, string> = {
   "app.save": "保存",
   "app.settings": "設定",
   "transport.record": "録音",
+  "transport.recordPending": "保留中の録音テイクを確定します",
   "transport.play": "再生",
   "transport.stop": "停止",
   "transport.returnToStart": "先頭に戻る",

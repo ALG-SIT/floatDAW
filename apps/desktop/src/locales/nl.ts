@@ -35,6 +35,7 @@ export const nl: Record<MessageKey, string> = {
   "app.save": "Bewaar",
   "app.settings": "Instellingen",
   "transport.record": "Opnemen",
+  "transport.recordPending": "Opname wacht: klik om hem vast te leggen",
   "transport.play": "Afspelen",
   "transport.stop": "Stoppen",
   "transport.loopRangeHint": "Sleep over de liniaal van de tijdlijn om een lusbereik in te stellen en schakel daarna de lus in.",
