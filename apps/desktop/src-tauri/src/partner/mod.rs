@@ -37,12 +37,23 @@ const MAX_FORMAT_REPAIRS: usize = 2;
 const MAX_EDIT_REPAIRS: usize = 1;
 /// Time kept back from the request timeout for settling and verification.
 const SETTLE_RESERVE: Duration = Duration::from_secs(20);
+/// Keep a small cleanup window even when classification used most of a short request budget.
+const MIN_SETTLE_RESERVE: Duration = Duration::from_millis(250);
 /// Longest wait for run-owned imports and exports while settling.
 const SETTLE_JOB_LIMIT: Duration = Duration::from_secs(60);
 /// Longest wait for a cancelled job to confirm that it ended.
 const SETTLE_CANCEL_LIMIT: Duration = Duration::from_secs(15);
 /// Entry Skill of the production workflow.
 const SKILL_ROOT: &str = "production";
+
+fn model_request_budget(deadline: Instant) -> Duration {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining <= MIN_SETTLE_RESERVE {
+        return Duration::ZERO;
+    }
+    let reserve = (remaining / 4).max(MIN_SETTLE_RESERVE).min(SETTLE_RESERVE);
+    remaining.saturating_sub(reserve)
+}
 
 /// Optional Jev routing used to pick the first child Skill.
 pub(crate) struct JevSkillConfig {
@@ -661,7 +672,7 @@ impl Run<'_> {
             }
         }
         let root_text = serde_json::to_string_pretty(root).unwrap_or_default();
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        let remaining = model_request_budget(self.deadline);
         let chosen = tokio::select! {
             _ = self.cancellation.cancelled() => None,
             result = crate::jev_router::select_production_skill(&self.prompt, &root_text, &documents, &config.endpoint, &config.model, &config.secret, remaining) => result.ok().flatten(),
@@ -895,10 +906,48 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         if self.cancellation.is_cancelled() {
             return Err(Terminal::Cancelled);
         }
-        if Instant::now() + SETTLE_RESERVE >= self.deadline {
+        if model_request_budget(self.deadline).is_zero() {
             return Err(Terminal::Partial);
         }
         Ok(())
+    }
+
+    /// Reconciles a revision mismatch with terminal statuses for imports owned
+    /// by this run before treating it as an external edit. Import credit still
+    /// goes through `import_status`, which verifies the exact history entry.
+    async fn reconcile_stale_audio_analysis(&mut self) {
+        if !self.audio_analysis_required
+            || !self.audio_analysis_satisfied
+            || self.audio_analysis_revision == self.facade.revision().ok()
+        {
+            return;
+        }
+
+        if !self.settle.pending_imports.is_empty() {
+            let jobs = self
+                .settle
+                .pending_imports
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>();
+            let previous_edits = self.edits.len();
+            for job_id in jobs {
+                if let Ok(status) = self
+                    .call_api("get_import_status", json!({"job_id": job_id}))
+                    .await
+                {
+                    self.import_status(&job_id, &status);
+                }
+            }
+            if self.edits.len() != previous_edits {
+                self.collect_changed_tracks().await;
+            }
+        }
+        self.current_revision = self.facade.revision().ok();
+        if self.audio_analysis_revision != self.current_revision {
+            self.audio_analysis_satisfied = false;
+            self.audio_analysis_revision = None;
+        }
     }
 
     async fn iterate(&mut self) -> Terminal {
@@ -937,6 +986,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 return Terminal::Partial;
             }
             self.current_revision = self.current_project().await.map(|(_, revision)| revision);
+            self.reconcile_stale_audio_analysis().await;
             if self.audio_analysis_required
                 && self.audio_analysis_satisfied
                 && self.audio_analysis_revision != self.current_revision
@@ -987,9 +1037,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 require_tool: true,
             };
             // The model may use the time up to the settling reserve only.
-            let remaining = self
-                .deadline
-                .saturating_duration_since(Instant::now() + SETTLE_RESERVE);
+            let remaining = model_request_budget(self.deadline);
             let started = Instant::now();
             let request_length = self.messages.len();
             let response = tokio::select! {
@@ -1345,19 +1393,6 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     }
                 }
                 if call.name == "finish"
-                    && self.audio_analysis_required
-                    && !self.audio_analysis_satisfied
-                {
-                    self.push_result(
-                        call,
-                        "Not run: this request requires a successful measure_mix result before completion. Call measure_mix; if measurement cannot complete, call ask_user. No project change was made.".into(),
-                        true,
-                        true,
-                    );
-                    audio_analysis_completion_repair_requested = true;
-                    continue;
-                }
-                if call.name == "finish"
                     && self.remember_preference
                     && self.memory_candidate.is_none()
                 {
@@ -1381,12 +1416,19 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     }
                     continue;
                 }
-                if self.audio_analysis_required
-                    && self.audio_analysis_satisfied
-                    && self.audio_analysis_revision != self.facade.revision().ok()
+                self.reconcile_stale_audio_analysis().await;
+                if call.name == "finish"
+                    && self.audio_analysis_required
+                    && !self.audio_analysis_satisfied
                 {
-                    self.audio_analysis_satisfied = false;
-                    self.audio_analysis_revision = None;
+                    self.push_result(
+                        call,
+                        "Not run: this request requires a successful measure_mix result before completion. Call measure_mix; if measurement cannot complete, call ask_user. No project change was made.".into(),
+                        true,
+                        true,
+                    );
+                    audio_analysis_completion_repair_requested = true;
+                    continue;
                 }
                 if self.audio_analysis_required
                     && !self.audio_analysis_satisfied
@@ -1627,20 +1669,9 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             if self.audio_analysis_required && self.audio_analysis_satisfied {
                 let outcome_value = outcome_value(&outcome);
                 let committed_from = outcome_value
-                    .and_then(|value| {
-                        value
-                            .get("base_revision")
-                            .or_else(|| value.get("before_revision"))
-                    })
-                    .and_then(Value::as_u64)
+                    .and_then(outcome_revision_before)
                     .or(revision_before_dispatch);
-                let committed_revision = outcome_value
-                    .and_then(|value| {
-                        value
-                            .get("revision")
-                            .or_else(|| value.get("after_revision"))
-                    })
-                    .and_then(Value::as_u64);
+                let committed_revision = outcome_value.and_then(outcome_revision_after);
                 if committed_from == analysis_revision_before
                     && committed_revision.is_some()
                     && self.facade.revision().ok() == committed_revision
@@ -1663,9 +1694,9 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             "tool",
             json!({
                 "call_id": call.id,
-                "history_entry_id": outcome_value(&outcome).and_then(|value| value.get("history_entry_id")),
-                "revision_before": outcome_value(&outcome).and_then(|value| value.get("base_revision").or_else(|| value.get("before_revision"))),
-                "revision_after": outcome_value(&outcome).and_then(|value| value.get("revision").or_else(|| value.get("after_revision"))),
+                "history_entry_id": outcome_value(&outcome).and_then(outcome_history_entry_id),
+                "revision_before": outcome_value(&outcome).and_then(outcome_revision_before),
+                "revision_after": outcome_value(&outcome).and_then(outcome_revision_after),
                 "name": call.name,
                 "arguments": call.arguments,
                 "is_error": is_error,
@@ -4303,6 +4334,29 @@ fn outcome_value(outcome: &Outcome) -> Option<&Value> {
         Outcome::Result(value) | Outcome::Protected(value) => Some(value),
         _ => None,
     }
+}
+
+fn outcome_revision_before(value: &Value) -> Option<u64> {
+    value
+        .pointer("/completion/before_revision")
+        .or_else(|| value.get("base_revision"))
+        .or_else(|| value.get("before_revision"))
+        .and_then(Value::as_u64)
+}
+
+fn outcome_revision_after(value: &Value) -> Option<u64> {
+    value
+        .pointer("/completion/after_revision")
+        .or_else(|| value.get("revision"))
+        .or_else(|| value.get("after_revision"))
+        .and_then(Value::as_u64)
+}
+
+fn outcome_history_entry_id(value: &Value) -> Option<u64> {
+    value
+        .pointer("/completion/history_entry_id")
+        .or_else(|| value.get("history_entry_id"))
+        .and_then(Value::as_u64)
 }
 
 fn request_requires_edit(route: &RoutePlan) -> bool {

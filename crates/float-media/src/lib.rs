@@ -18,11 +18,12 @@ pub use verify::{
     resolve_missing_original, silent_buffer, verify_media_asset, verify_pool,
 };
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use float_core::{MediaAsset, MediaId, MediaStorageMode};
 use rubato::{FftFixedIn, Resampler};
@@ -288,6 +289,7 @@ pub struct ImportedMedia {
     peaks: Option<PeakPyramid>,
     provenance: ProxyProvenance,
     created_original: bool,
+    artifact_lease: ArtifactLease,
 }
 
 impl ImportedMedia {
@@ -337,6 +339,237 @@ impl ImportedMedia {
     pub const fn created_original(&self) -> bool {
         self.created_original
     }
+
+    /// Keeps imported artifacts after a successful project commit.
+    pub fn retain_artifacts(&self) {
+        self.artifact_lease.retain();
+    }
+}
+
+#[derive(Default)]
+struct ArtifactUse {
+    active: usize,
+    created_by_attempt: bool,
+    retained: bool,
+    cleaning: bool,
+    backing_up: bool,
+    backup_path: Option<PathBuf>,
+}
+
+struct ArtifactRegistry {
+    uses: Mutex<HashMap<PathBuf, ArtifactUse>>,
+    changed: Condvar,
+}
+
+static ARTIFACT_USES: OnceLock<ArtifactRegistry> = OnceLock::new();
+
+#[derive(Clone, Debug)]
+struct ArtifactLease(Arc<ArtifactLeaseInner>);
+
+#[derive(Debug)]
+struct ArtifactLeaseInner {
+    paths: Vec<PathBuf>,
+    rollback_on_drop: bool,
+    retained: std::sync::atomic::AtomicBool,
+}
+
+impl ArtifactLease {
+    fn acquire(paths: Vec<PathBuf>, rollback_on_drop: bool) -> Self {
+        let registry = ARTIFACT_USES.get_or_init(|| ArtifactRegistry {
+            uses: Mutex::new(HashMap::new()),
+            changed: Condvar::new(),
+        });
+        let mut paths = paths;
+        paths.sort();
+        paths.dedup();
+        for path in &paths {
+            let mut uses = registry
+                .uses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while uses
+                .get(path)
+                .is_some_and(|use_state| use_state.cleaning || use_state.backing_up)
+            {
+                uses = registry
+                    .changed
+                    .wait(uses)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            let use_state = uses.entry(path.clone()).or_default();
+            use_state.active += 1;
+            if !rollback_on_drop {
+                use_state.retained = true;
+            }
+        }
+        Self(Arc::new(ArtifactLeaseInner {
+            paths,
+            rollback_on_drop,
+            retained: std::sync::atomic::AtomicBool::new(!rollback_on_drop),
+        }))
+    }
+
+    fn mark_created(&self, path: &Path) {
+        if let Some(registry) = ARTIFACT_USES.get()
+            && let Ok(mut uses) = registry.uses.lock()
+            && let Some(use_state) = uses.get_mut(path)
+        {
+            use_state.created_by_attempt = true;
+        }
+    }
+
+    fn back_up_existing(&self, path: &Path) -> Result<(), MediaError> {
+        let Some(registry) = ARTIFACT_USES.get() else {
+            return Ok(());
+        };
+        let mut uses = registry
+            .uses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while uses
+            .get(path)
+            .is_some_and(|use_state| use_state.cleaning || use_state.backing_up)
+        {
+            uses = registry
+                .changed
+                .wait(uses)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        let use_state = uses.entry(path.to_path_buf()).or_default();
+        if use_state.backup_path.is_some() || use_state.created_by_attempt || use_state.retained {
+            return Ok(());
+        }
+        use_state.backing_up = true;
+        drop(uses);
+
+        let backup_path = temp_sibling_path(path);
+        let backed_up = path.exists();
+        let backup_result = if backed_up {
+            fs::copy(path, &backup_path).map(|_| ())
+        } else {
+            Ok(())
+        };
+        let mut uses = registry
+            .uses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(use_state) = uses.get_mut(path) {
+            use_state.backing_up = false;
+            if backup_result.is_ok() && backed_up {
+                use_state.backup_path = Some(backup_path.clone());
+            }
+        }
+        registry.changed.notify_all();
+        drop(uses);
+        match backup_result {
+            Ok(_) => Ok(()),
+            Err(source) => {
+                let _ = fs::remove_file(&backup_path);
+                Err(MediaError::Io {
+                    operation: "back up pre-existing media proxy",
+                    path: path.to_path_buf(),
+                    source,
+                })
+            }
+        }
+    }
+
+    fn retain(&self) {
+        if self.0.retained.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Some(registry) = ARTIFACT_USES.get()
+            && let Ok(mut uses) = registry.uses.lock()
+        {
+            for path in &self.0.paths {
+                if let Some(use_state) = uses.get_mut(path) {
+                    use_state.retained = true;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ArtifactLeaseInner {
+    fn drop(&mut self) {
+        let Some(registry) = ARTIFACT_USES.get() else {
+            return;
+        };
+        for path in &self.paths {
+            let Ok(mut uses) = registry.uses.lock() else {
+                return;
+            };
+            let Some(use_state) = uses.get_mut(path) else {
+                continue;
+            };
+            use_state.active = use_state.active.saturating_sub(1);
+            if use_state.active == 0 {
+                let action = if let Some(backup_path) = use_state.backup_path.clone() {
+                    if self.rollback_on_drop && !use_state.retained {
+                        Some(ArtifactCleanup::Restore(backup_path))
+                    } else {
+                        Some(ArtifactCleanup::RemoveBackup(backup_path))
+                    }
+                } else if self.rollback_on_drop
+                    && use_state.created_by_attempt
+                    && !use_state.retained
+                {
+                    Some(ArtifactCleanup::RemoveArtifact)
+                } else {
+                    None
+                };
+                if let Some(action) = action {
+                    use_state.cleaning = true;
+                    drop(uses);
+                    let cleanup_result = match &action {
+                        ArtifactCleanup::Restore(backup_path) => restore_backup(backup_path, path),
+                        ArtifactCleanup::RemoveBackup(backup_path) => fs::remove_file(backup_path),
+                        ArtifactCleanup::RemoveArtifact => fs::remove_file(path),
+                    };
+                    let Ok(mut uses) = registry.uses.lock() else {
+                        return;
+                    };
+                    if let Some(use_state) = uses.get_mut(path)
+                        && use_state.cleaning
+                    {
+                        if matches!(action, ArtifactCleanup::Restore(_)) && cleanup_result.is_err()
+                        {
+                            // Preserve the recovery copy so a later lease can retry restoration.
+                            use_state.cleaning = false;
+                        } else {
+                            uses.remove(path);
+                        }
+                    }
+                    registry.changed.notify_all();
+                } else {
+                    uses.remove(path);
+                }
+            }
+        }
+    }
+}
+
+enum ArtifactCleanup {
+    Restore(PathBuf),
+    RemoveBackup(PathBuf),
+    RemoveArtifact,
+}
+
+fn restore_backup(backup_path: &Path, artifact_path: &Path) -> std::io::Result<()> {
+    match fs::rename(backup_path, artifact_path) {
+        Ok(()) => Ok(()),
+        Err(_rename_error) => {
+            #[cfg(windows)]
+            {
+                fs::remove_file(artifact_path)?;
+                fs::rename(backup_path, artifact_path)
+            }
+            #[cfg(not(windows))]
+            {
+                Err(_rename_error)
+            }
+        }
+    }
 }
 
 /// Builds a unique sibling temp path for `final_path`.
@@ -371,6 +604,27 @@ fn publish_atomically(temp_path: &Path, final_path: &Path) -> Result<(), MediaEr
             source,
         }
     })
+}
+
+fn publish_if_absent(temp_path: &Path, final_path: &Path) -> Result<bool, MediaError> {
+    match fs::hard_link(temp_path, final_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(temp_path);
+            Ok(true)
+        }
+        Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(temp_path);
+            Ok(false)
+        }
+        Err(source) => {
+            let _ = fs::remove_file(temp_path);
+            Err(MediaError::Io {
+                operation: "publish media file without replacement",
+                path: final_path.to_path_buf(),
+                source,
+            })
+        }
+    }
 }
 
 /// Validates that an existing proxy is a complete, correctly formatted project-rate proxy.
@@ -469,6 +723,32 @@ impl MediaImportService {
         ownership: ImportOwnership,
         observer: &dyn ImportObserver,
     ) -> Result<ImportedMedia, MediaError> {
+        self.import_wav_observed_with_rollback(source, media_id, ownership, observer, false)
+    }
+
+    /// Imports media whose newly published artifacts are rolled back unless retained.
+    ///
+    /// Use this for imports that will only become project-owned after a later revision-fenced
+    /// commit. Concurrent imports lease the same content-addressed paths, so one failed attempt
+    /// cannot remove artifacts still used by another attempt.
+    pub fn import_wav_observed_revertible(
+        &self,
+        source: impl AsRef<Path>,
+        media_id: MediaId,
+        ownership: ImportOwnership,
+        observer: &dyn ImportObserver,
+    ) -> Result<ImportedMedia, MediaError> {
+        self.import_wav_observed_with_rollback(source, media_id, ownership, observer, true)
+    }
+
+    fn import_wav_observed_with_rollback(
+        &self,
+        source: impl AsRef<Path>,
+        media_id: MediaId,
+        ownership: ImportOwnership,
+        observer: &dyn ImportObserver,
+        rollback_on_drop: bool,
+    ) -> Result<ImportedMedia, MediaError> {
         let source = source.as_ref();
         let original_bytes = Arc::<[u8]>::from(read(source)?);
         let extension = source
@@ -516,6 +796,13 @@ impl MediaImportService {
                 MediaStorageMode::ExternalOriginalWithProxy,
             ),
         };
+        let artifact_lease = ArtifactLease::acquire(
+            match ownership {
+                ImportOwnership::CopyOriginal => vec![original_path.clone(), proxy_path.clone()],
+                ImportOwnership::ReferenceOriginal => vec![proxy_path.clone()],
+            },
+            rollback_on_drop,
+        );
 
         // Cache hit validation
         if proxy_path.exists() {
@@ -556,6 +843,7 @@ impl MediaImportService {
                     peaks,
                     provenance: ProxyProvenance::Reused,
                     created_original: false,
+                    artifact_lease,
                 });
             }
         }
@@ -595,8 +883,15 @@ impl MediaImportService {
                 create_parent(&original_path)?;
                 let temp = temp_sibling_path(&original_path);
                 write(&temp, &original_bytes)?;
-                publish_atomically(&temp, &original_path)?;
-                created_original = true;
+                created_original = if rollback_on_drop {
+                    publish_if_absent(&temp, &original_path)?
+                } else {
+                    publish_atomically(&temp, &original_path)?;
+                    true
+                };
+                if created_original {
+                    artifact_lease.mark_created(&original_path);
+                }
             }
         }
 
@@ -618,7 +913,23 @@ impl MediaImportService {
             let _ = fs::remove_file(&proxy_temp);
             return Err(MediaError::Cancelled);
         }
-        publish_atomically(&proxy_temp, &proxy_path)?;
+        let created_proxy = if rollback_on_drop && proxy_path.exists() {
+            if let Err(error) = artifact_lease.back_up_existing(&proxy_path) {
+                let _ = fs::remove_file(&proxy_temp);
+                return Err(error);
+            }
+            publish_atomically(&proxy_temp, &proxy_path)?;
+            false
+        } else if rollback_on_drop {
+            publish_if_absent(&proxy_temp, &proxy_path)?
+        } else {
+            let created = !proxy_path.exists();
+            publish_atomically(&proxy_temp, &proxy_path)?;
+            created
+        };
+        if created_proxy {
+            artifact_lease.mark_created(&proxy_path);
+        }
         observer.progress(ImportStage::WriteProxy, 1.0);
 
         let buffer = MediaBuffer::new(
@@ -644,6 +955,7 @@ impl MediaImportService {
             peaks: None,
             provenance: ProxyProvenance::Created,
             created_original,
+            artifact_lease,
         })
     }
 }

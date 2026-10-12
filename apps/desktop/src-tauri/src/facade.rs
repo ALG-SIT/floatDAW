@@ -4010,7 +4010,7 @@ fn run_import_job<S, F>(
         // leaves no partial file and never touches an existing content-addressed one.
         let import_start = std::time::Instant::now();
         let imported = importer
-            .import_wav_observed(
+            .import_wav_observed_revertible(
                 &source,
                 media_id,
                 float_media::ImportOwnership::CopyOriginal,
@@ -4052,6 +4052,7 @@ fn run_import_job<S, F>(
             };
             result.map_err(DesktopError::from)
         })?;
+        imported.retain_artifacts();
         let completion = ImportCompletionMetadata {
             history_entry_id: committed.history_entry().get(),
             before_revision: committed.base_revision().get(),
@@ -4738,7 +4739,19 @@ mod async_agent_import_revision_tests {
         write_wav(&wav, 240);
         let app = tauri::test::mock_app();
         let events = listen(app.handle());
-        let start_revision = service.snapshot().unwrap().revision();
+        let initial_snapshot = service.snapshot().unwrap();
+        let start_revision = initial_snapshot.revision();
+        let sample_rate = initial_snapshot.project().meta().sample_rate();
+        let hash = blake3::hash(&std::fs::read(&wav).unwrap())
+            .to_hex()
+            .to_string();
+        let project_dir = temp.path().join("stale-agent-import.floatproj");
+        let proxy_path = project_dir
+            .join("media/proxy")
+            .join(format!("{hash}-{sample_rate}.wav"));
+        std::fs::create_dir_all(proxy_path.parent().unwrap()).unwrap();
+        let preexisting_proxy = b"pre-existing damaged proxy must survive rejected import";
+        std::fs::write(&proxy_path, preexisting_proxy).unwrap();
         facade
             .import_media_to_track_with_context(
                 app.handle().clone(),
@@ -4777,6 +4790,18 @@ mod async_agent_import_revision_tests {
         assert_eq!(snapshot.revision().get(), external_commit.revision);
         assert!(snapshot.project().pool().is_empty());
         assert!(snapshot.project().track(track).unwrap().clips().is_empty());
+        assert!(
+            !project_dir
+                .join("media/original")
+                .join(format!("{hash}.wav"))
+                .exists(),
+            "stale import must remove its uncommitted copied original"
+        );
+        assert_eq!(
+            std::fs::read(proxy_path).unwrap(),
+            preexisting_proxy,
+            "stale import must restore the pre-existing proxy bytes"
+        );
     }
 
     #[test]
