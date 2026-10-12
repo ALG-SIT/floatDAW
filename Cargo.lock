@@ -1399,6 +1399,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-web-kit",
  "plist",
+ "regex",
  "reqwest",
  "rubato",
  "schemars 1.2.1",

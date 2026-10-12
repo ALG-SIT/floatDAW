@@ -49,6 +49,30 @@ pub(crate) struct ExternalPluginStateCapture {
     pub(crate) sandbox_boundaries: Vec<CapturedSandboxBoundary>,
 }
 
+/// Whether an enabled send taps this track before its fader and mute, or
+/// routes a plug-in output bus elsewhere. Such a route keeps reaching its
+/// destination when the track is muted or silenced by another track's solo.
+pub fn track_has_pre_fader_route(project: &Project, track: TrackId) -> bool {
+    project.mixer().sends().iter().any(|send| {
+        send.source == track && send.enabled && (send.pre_fader || send.source_output.is_some())
+    })
+}
+
+/// Whether a track's processing reaches the rendered output: buses and
+/// Master always do; an Audio/MIDI track does unless it is muted or silenced
+/// by a solo elsewhere, and then still through a pre-fader route.
+pub fn track_reaches_output(project: &Project, track: &float_core::Track) -> bool {
+    if !matches!(track.kind(), TrackKind::Audio | TrackKind::Midi) {
+        return true;
+    }
+    let any_solo = project
+        .tracks()
+        .iter()
+        .any(|other| matches!(other.kind(), TrackKind::Audio | TrackKind::Midi) && other.solo());
+    let direct = !track.mute() && (!any_solo || track.solo());
+    direct || track_has_pre_fader_route(project, track.id())
+}
+
 pub(crate) struct CapturedSandboxBoundary {
     pub(crate) instance: InstanceId,
     pub(crate) chain: Arc<SandboxGainChain>,

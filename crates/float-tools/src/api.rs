@@ -4912,8 +4912,9 @@ fn preview_fidelity_with_health(
 
 /// Drops warnings about plug-ins on other Audio/MIDI tracks from an isolated
 /// track render. Isolation solos the track, so those tracks are silent and
-/// their plug-ins cannot change the rendered signal. Warnings about the
-/// isolated track, buses, Master, or unknown instances are kept.
+/// their plug-ins cannot change the rendered signal, unless a pre-fader send
+/// or plug-in bus route taps them before the solo. Warnings about the
+/// isolated track, such routed tracks, buses, Master, or unknown instances are kept.
 fn scope_fidelity_to_track(
     fidelity: PreviewFidelity,
     project: &Project,
@@ -4926,7 +4927,9 @@ fn scope_fidelity_to_track(
         .tracks()
         .iter()
         .filter(|track| {
-            track.id() != track_id && matches!(track.kind(), TrackKind::Audio | TrackKind::Midi)
+            track.id() != track_id
+                && matches!(track.kind(), TrackKind::Audio | TrackKind::Midi)
+                && !float_engine::track_has_pre_fader_route(project, track.id())
         })
         .flat_map(|track| track.chain().iter())
         .map(|effect| effect.id().as_uuid().to_string())
@@ -6356,6 +6359,40 @@ mod tests {
                 soloed,
             ),
             PreviewFidelity::Full
+        );
+        // A pre-fader send taps the other track before the solo, so its
+        // plug-ins still reach the bus and their warnings stay.
+        bus.apply_batch(
+            Batch::new(
+                "pre-fader send",
+                vec![Command::UpsertSend(float_core::UpsertSend {
+                    source: other,
+                    destination: return_bus,
+                    gain: float_core::Db::UNITY,
+                    enabled: true,
+                    pre_fader: true,
+                    source_output: None,
+                    destination_input: None,
+                })],
+            ),
+            float_core::ApplyContext::execute(
+                float_core::Actor::User,
+                float_core::Timestamp::new(2),
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 64),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            scope_fidelity_to_track(
+                PreviewFidelity::Degraded {
+                    warnings: vec![warning(Some(foreign))]
+                },
+                bus.project(),
+                soloed,
+            ),
+            PreviewFidelity::Degraded {
+                warnings: vec![warning(Some(foreign))]
+            }
         );
     }
 

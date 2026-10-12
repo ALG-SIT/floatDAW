@@ -62,6 +62,7 @@ serde_json.workspace = true
 serde_path_to_error = "0.1.20"
 plist = "1.9"
 walkdir = "2.5"
+regex = "1.12"
 schemars.workspace = true
 tauri = { version = "2.11.2", features = [] }
 tauri-plugin-dialog = "2.7.1"

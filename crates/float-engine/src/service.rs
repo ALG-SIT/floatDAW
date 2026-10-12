@@ -437,7 +437,8 @@ pub struct UnavailableExportPlugin {
     pub reason: &'static str,
 }
 
-/// Enabled plug-ins on audible tracks that the compiled graph could not
+/// Enabled plug-ins on tracks that reach the output (mute, solo and pre-fader
+/// routes as the graph applies them) that the compiled graph could not
 /// start. Exporting without them would write a different mix than playback,
 /// so an export stops instead (2026-10-12 user decision).
 fn unavailable_export_plugins(
@@ -473,11 +474,13 @@ fn unavailable_export_plugins(
                     .find(|effect| effect.id() == instance)
                     .map(|effect| (track, effect))
             })?;
-            (effect.enabled() && !track.mute()).then(|| UnavailableExportPlugin {
-                track: track.name().to_owned(),
-                instance,
-                plugin_id: effect.plugin_id().id.clone(),
-                reason,
+            (effect.enabled() && crate::graph::track_reaches_output(project, track)).then(|| {
+                UnavailableExportPlugin {
+                    track: track.name().to_owned(),
+                    instance,
+                    plugin_id: effect.plugin_id().id.clone(),
+                    reason,
+                }
             })
         })
         .collect()
@@ -3522,6 +3525,74 @@ mod offline_graph_cache_tests {
             &|_| {},
             &AtomicBool::new(false),
         )
+    }
+
+    #[test]
+    fn export_blockers_follow_solo_and_pre_fader_routes() {
+        let track = |name: &str, kind, solo, mute| {
+            float_core::Track::from_parts(
+                TrackId::from_uuid(uuid::Uuid::new_v4()),
+                kind,
+                name,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                float_core::TrackMixState {
+                    solo,
+                    mute,
+                    ..float_core::TrackMixState::default()
+                },
+            )
+        };
+        let project_with = |tracks: Vec<float_core::Track>, sends| {
+            Project::new(
+                empty_project().meta().clone(),
+                tracks,
+                float_core::MixerState::with_sends(None, sends),
+                Vec::new(),
+            )
+            .unwrap()
+        };
+        let soloed = track("Lead", float_core::TrackKind::Midi, true, false);
+        let other = track("Pad", float_core::TrackKind::Midi, false, false);
+        let bus = track("Verb", float_core::TrackKind::Bus, false, false);
+        let plain = project_with(vec![soloed.clone(), other.clone(), bus.clone()], Vec::new());
+        assert!(crate::graph::track_reaches_output(
+            &plain,
+            &plain.tracks()[0]
+        ));
+        assert!(
+            !crate::graph::track_reaches_output(&plain, &plain.tracks()[1]),
+            "silenced by solo"
+        );
+        assert!(
+            crate::graph::track_reaches_output(&plain, &plain.tracks()[2]),
+            "buses stay audible"
+        );
+
+        let send = |pre_fader| float_core::SendRoute {
+            source: other.id(),
+            destination: bus.id(),
+            gain: float_core::Db::UNITY,
+            enabled: true,
+            pre_fader,
+            source_output: None,
+            destination_input: None,
+        };
+        let routed = project_with(
+            vec![soloed.clone(), other.clone(), bus.clone()],
+            vec![send(true)],
+        );
+        assert!(
+            crate::graph::track_reaches_output(&routed, &routed.tracks()[1]),
+            "pre-fader send"
+        );
+        let post_send = send(false);
+        let post = project_with(vec![soloed, other, bus], vec![post_send]);
+        assert!(
+            !crate::graph::track_reaches_output(&post, &post.tracks()[1]),
+            "post-fader send is silenced"
+        );
     }
 
     #[test]

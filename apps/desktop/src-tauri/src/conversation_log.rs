@@ -6,7 +6,9 @@
 //! the provider and model, and the reply, route, Draft, artifacts, or error.
 //! The record is never pruned, so a conversation can be diagnosed long after
 //! the chat panel was closed. Unlike the bounded per-run traces, it keeps the
-//! user's text verbatim; it stays on this machine and never holds credentials.
+//! user's text, paths included; it stays on this machine. Credentials are
+//! removed before writing: the endpoint keeps only scheme, host and path, and
+//! key-, token- and password-like strings anywhere in the record are masked.
 
 use crate::ai_planning::ChatAiResult;
 use crate::ai_provider::{AiChatRole, AiProviderKind};
@@ -73,7 +75,7 @@ impl ConversationLog {
                 "kind": "chat",
                 "request_id": request_id,
                 "provider": provider,
-                "endpoint": endpoint.filter(|endpoint| !endpoint.is_empty()),
+                "endpoint": endpoint.filter(|endpoint| !endpoint.is_empty()).map(endpoint_without_credentials),
                 "model": model,
                 "scope_track_id": scope_track_id,
                 "scope_clip_id": scope_clip_id,
@@ -190,7 +192,66 @@ fn bounded_result(result: &ChatAiResult) -> Value {
     value
 }
 
+/// Keeps scheme, host, port and path; drops user info, query and fragment,
+/// where custom endpoints may carry a key.
+fn endpoint_without_credentials(endpoint: &str) -> String {
+    match reqwest::Url::parse(endpoint) {
+        Ok(mut url) => {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.set_fragment(None);
+            url.to_string()
+        }
+        Err(_) => "[unparsed endpoint]".to_owned(),
+    }
+}
+
+const MASK: &str = "[redacted]";
+
+fn secret_patterns() -> &'static [(regex::Regex, &'static str)] {
+    static PATTERNS: std::sync::OnceLock<Vec<(regex::Regex, &'static str)>> =
+        std::sync::OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        [
+            // Provider keys: Google (AIza...), OpenAI/Anthropic style (sk-...).
+            (r"AIza[0-9A-Za-z_\-]{30,}", MASK),
+            (r"\bsk-[0-9A-Za-z_\-]{16,}", MASK),
+            (r"(?i)\bbearer\s+[0-9A-Za-z._~+/\-]{8,}=*", "Bearer [redacted]"),
+            // name=value or name: value for credential-like names.
+            (
+                r#"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|client[_-]?secret|password|passwd|pwd|パスワード)(\s*[:=：]\s*)("[^"]*"|'[^']*'|[^\s&"',;]+)"#,
+                "${1}${2}[redacted]",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(pattern, replacement)| {
+            regex::Regex::new(pattern).ok().map(|regex| (regex, replacement))
+        })
+        .collect()
+    })
+}
+
+/// Masks credential-like strings in every text of the record.
+fn redact_secrets(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            for (pattern, replacement) in secret_patterns() {
+                if pattern.is_match(text) {
+                    *text = pattern.replace_all(text, *replacement).into_owned();
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_secrets),
+        Value::Object(map) => map.values_mut().for_each(redact_secrets),
+        _ => {}
+    }
+}
+
 fn append(directory: &Path, record: &Value) -> std::io::Result<()> {
+    let mut record = record.clone();
+    redact_secrets(&mut record);
+    let record = &record;
     std::fs::create_dir_all(directory)?;
     let started_ms = record["started_at_ms"].as_u64().unwrap_or_else(unix_millis);
     let path = directory.join(format!("{}.jsonl", utc_date(started_ms)));
@@ -466,5 +527,42 @@ mod tests {
             }
         });
         assert_eq!(read_lines(directory.path()).len(), 160);
+    }
+
+    #[test]
+    fn credentials_never_reach_the_record() {
+        assert_eq!(
+            endpoint_without_credentials(
+                "https://user:pw@example.com:8443/v1/chat?key=AIzaSECRET#frag"
+            ),
+            "https://example.com:8443/v1/chat"
+        );
+        let mut record = json!({
+            "messages": [
+                {"role": "user", "content": "鍵は AIzaSyA1234567890abcdefghijklmnopqrstu です。password=hunter2 と api_key: \"abc def\" も使って"},
+                {"role": "user", "content": "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig を送る。sk-ant-api03-0123456789abcdefXYZ も"},
+                {"role": "user", "content": "テンポ120、キーはC、トークン数は少なめで /Users/me/song を開いて"}
+            ]
+        });
+        redact_secrets(&mut record);
+        let first = record["messages"][0]["content"].as_str().unwrap();
+        assert!(!first.contains("AIzaSyA1234567890"), "{first}");
+        assert!(first.contains("password=[redacted]"), "{first}");
+        assert!(first.contains("api_key: [redacted]"), "{first}");
+        assert!(
+            !first.contains("hunter2") && !first.contains("abc def"),
+            "{first}"
+        );
+        let second = record["messages"][1]["content"].as_str().unwrap();
+        assert!(
+            second.contains("Bearer [redacted]") && !second.contains("eyJhbGci"),
+            "{second}"
+        );
+        assert!(!second.contains("sk-ant-api03"), "{second}");
+        // Ordinary text, including paths and the word "トークン", is kept.
+        assert_eq!(
+            record["messages"][2]["content"],
+            "テンポ120、キーはC、トークン数は少なめで /Users/me/song を開いて"
+        );
     }
 }

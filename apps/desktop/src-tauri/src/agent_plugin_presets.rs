@@ -47,11 +47,9 @@ struct LoadArgs {
 struct SaveArgs {
     /// Plug-in instance whose current sound is saved.
     instance_id: InstanceId,
-    /// Name of the saved sound, for example "Grand Piano (Alicia's Keys)".
+    /// Name of the saved sound, for example "Grand Piano (Alicia's Keys)". It must
+    /// not be in use: a saved sound is never overwritten by this operation.
     name: String,
-    /// Replace a saved sound with the same name.
-    #[serde(default)]
-    replace: bool,
 }
 
 fn description<T: JsonSchema>(name: &str, description: &str) -> AgentToolDescription {
@@ -393,13 +391,22 @@ fn save(
 ) -> ToolResult<Value> {
     let file_name = plugin_presets::library_file_name(&args.name)
         .ok_or_else(|| invalid("name", "Give the sound a name."))?;
-    // Saving captures every plug-in's current state into the project.
-    facade.save_project_result().map_err(|_| {
+    // Saving captures every plug-in's current state into the project. A
+    // deferred or incomplete capture leaves an older state in place, which
+    // must not be saved under the new name.
+    let saved = facade.save_project_result().map_err(|_| {
         ToolError::new(
             ToolErrorCode::PersistenceFailed,
             "The plug-in state could not be captured because the project could not be saved.",
         )
     })?;
+    if saved.plugin_state_capture_deferred || saved.plugin_state_capture_incomplete {
+        return Err(ToolError::new(
+            ToolErrorCode::NotAvailable,
+            "The plug-in's current sound could not be captured, so nothing was saved.",
+        )
+        .with_hint("Stop playback and recording, then try again."));
+    }
     let (project, _) = facade.project_snapshot().map_err(map_error)?;
     let effect = project
         .tracks()
@@ -434,23 +441,34 @@ fn save(
     );
     std::fs::create_dir_all(&folder).map_err(desktop_error)?;
     let path = folder.join(&file_name);
-    if path.exists() && !args.replace {
-        return Err(invalid(
+    let name_taken = || {
+        invalid(
             "name",
             format!(
                 "A saved {plugin_name} sound is already named \"{}\".",
                 args.name.trim()
             ),
         )
-        .with_hint("Choose another name, or pass replace: true to overwrite it."));
+        .with_hint("Choose another name. Saved sounds are not overwritten.")
+    };
+    if path.exists() {
+        return Err(name_taken());
     }
+    // Publish with a hard link so a sound saved concurrently under the same
+    // name is never replaced.
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     std::fs::write(
         &temporary,
         plugin_presets::encode_vst3_preset(class, &state),
     )
-    .and_then(|()| std::fs::rename(&temporary, &path))
     .map_err(desktop_error)?;
+    let published = std::fs::hard_link(&temporary, &path);
+    let _ = std::fs::remove_file(&temporary);
+    match published {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Err(name_taken()),
+        Err(error) => return Err(desktop_error(error)),
+    }
     headers(config_dir, true);
     Ok(json!({
         "preset_id": plugin_presets::preset_id(&path),
