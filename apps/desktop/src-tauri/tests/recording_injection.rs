@@ -214,6 +214,26 @@ fn midi_injection_records_notes_without_hardware() {
 }
 
 #[test]
+fn legacy_recording_status_defaults_independent_monitor_metrics() {
+    let mut legacy = serde_json::to_value(float_engine::RecordingStatus::default()).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("monitor_dropped_events");
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("monitor_forward_failures");
+    let status: float_engine::RecordingStatus = serde_json::from_value(legacy).unwrap();
+    assert_eq!(status.dropped_samples, 0);
+    assert_eq!(status.monitor_dropped_events, 0);
+    assert_eq!(status.monitor_forward_failures, 0);
+    let encoded = serde_json::to_value(status).unwrap();
+    assert_eq!(encoded["monitor_dropped_events"], 0);
+    assert_eq!(encoded["monitor_forward_failures"], 0);
+}
+
+#[test]
 fn midi_drop_count_is_exact_and_resets_for_the_next_take() {
     const MIDI_RING_CAPACITY: usize = 65_536;
     let directory = tempfile::tempdir().unwrap();
