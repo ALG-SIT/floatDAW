@@ -329,6 +329,10 @@ export interface RecordingStatus {
   input_level: number;
   received_note: number | null;
   preview_frames: number;
+  /** MIDI monitor events dropped while forwarding a live recording take. */
+  monitor_dropped_events: number;
+  /** Event forwarding failures while monitoring a live recording take. */
+  monitor_forward_failures: number;
   dropped_samples: number;
   count_in_bars: number;
 }
