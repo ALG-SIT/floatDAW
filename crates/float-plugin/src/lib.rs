@@ -6,14 +6,14 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use float_dsp::{
-    CHORUS_PARAMETERS, COMPRESSOR_PARAMETERS, Chorus, Compressor, DELAY_PARAMETERS,
-    DRUM_PARAMETERS, DrumSynth, EQ_PARAMETERS, GATE_PARAMETERS, LIMITER_PARAMETERS, Limiter,
-    NoiseGate, PadSample, ParameterMetadata, PolySynth, REVERB_PARAMETERS, Reverb,
-    SAMPLER_PARAMETERS, SATURATOR_PARAMETERS, SYNTH_PARAMETERS, Sampler, Saturator, StereoDelay,
-    StereoProcessor, ThreeBandEq,
+    BiquadCoefficients, CHORUS_PARAMETERS, COMPRESSOR_PARAMETERS, Chorus, Compressor,
+    DELAY_PARAMETERS, DRUM_PARAMETERS, DrumSynth, EQ_PARAMETERS, GATE_PARAMETERS,
+    LIMITER_PARAMETERS, Limiter, NoiseGate, PadSample, ParameterMetadata, PolySynth,
+    REVERB_PARAMETERS, Reverb, SAMPLER_PARAMETERS, SATURATOR_PARAMETERS, SYNTH_PARAMETERS, Sampler,
+    Saturator, StereoDelay, StereoProcessor, ThreeBandEq,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -810,10 +810,9 @@ pub struct RtThreeBandEq {
     mid_gain_db: AtomicU64,
     mid_frequency_hz: AtomicU64,
     high_gain_db: AtomicU64,
-    low_coefficient: AtomicU32,
-    high_coefficient: AtomicU32,
-    low_state: [AtomicU32; 2],
-    high_state: [AtomicU32; 2],
+    coefficients: [AtomicU32; 15],
+    state: [[AtomicU32; 12]; 2],
+    updating_coefficients: AtomicBool,
     sample_rate: f64,
 }
 
@@ -825,16 +824,57 @@ impl RtThreeBandEq {
             mid_gain_db: AtomicU64::new(0.0_f64.to_bits()),
             mid_frequency_hz: AtomicU64::new(1_000.0_f64.to_bits()),
             high_gain_db: AtomicU64::new(0.0_f64.to_bits()),
-            low_coefficient: AtomicU32::new(one_pole_coefficient(sample_rate, 180.0).to_bits()),
-            high_coefficient: AtomicU32::new(one_pole_coefficient(sample_rate, 1_000.0).to_bits()),
-            low_state: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
-            high_state: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
+            coefficients: std::array::from_fn(|_| AtomicU32::new(0)),
+            state: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
+            updating_coefficients: AtomicBool::new(true),
             sample_rate,
+        }
+        .with_updated_coefficients()
+    }
+
+    fn with_updated_coefficients(self) -> Self {
+        self.update_coefficients();
+        self.updating_coefficients.store(false, Ordering::Release);
+        self
+    }
+
+    fn update_coefficients(&self) {
+        let gains = [
+            f64::from_bits(self.low_gain_db.load(Ordering::Acquire)),
+            f64::from_bits(self.mid_gain_db.load(Ordering::Acquire)),
+            f64::from_bits(self.high_gain_db.load(Ordering::Acquire)),
+        ];
+        let frequency = f64::from_bits(self.mid_frequency_hz.load(Ordering::Acquire));
+        let filters = [
+            BiquadCoefficients::low_shelf(self.sample_rate, 180.0, gains[0]),
+            BiquadCoefficients::peaking(self.sample_rate, frequency, 1.0, gains[1]),
+            BiquadCoefficients::high_shelf(
+                self.sample_rate,
+                8_000.0_f64.min(self.sample_rate * 0.45),
+                gains[2],
+            ),
+        ];
+        for (filter_index, filter) in filters.into_iter().enumerate() {
+            for (coefficient_index, coefficient) in
+                [filter.b0, filter.b1, filter.b2, filter.a1, filter.a2]
+                    .into_iter()
+                    .enumerate()
+            {
+                self.coefficients[filter_index * 5 + coefficient_index]
+                    .store((coefficient as f32).to_bits(), Ordering::Release);
+            }
         }
     }
 
     fn set_parameter(&self, id: &str, value: f64) -> bool {
         if !value.is_finite() {
+            return false;
+        }
+        if self
+            .updating_coefficients
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return false;
         }
         match id {
@@ -847,38 +887,60 @@ impl RtThreeBandEq {
             "mid_frequency_hz" if (120.0..=8_000.0).contains(&value) => {
                 self.mid_frequency_hz
                     .store(value.to_bits(), Ordering::Release);
-                self.high_coefficient.store(
-                    one_pole_coefficient(self.sample_rate, value).to_bits(),
-                    Ordering::Release,
-                );
             }
             "high_gain_db" if (-18.0..=18.0).contains(&value) => {
                 self.high_gain_db.store(value.to_bits(), Ordering::Release);
             }
-            _ => return false,
+            _ => {
+                self.updating_coefficients.store(false, Ordering::Release);
+                return false;
+            }
         }
+        self.update_coefficients();
+        self.updating_coefficients.store(false, Ordering::Release);
         true
     }
 
     fn reset(&self) {
-        for state in self.low_state.iter().chain(&self.high_state) {
+        for state in self.state.iter().flatten() {
             state.store(0.0_f32.to_bits(), Ordering::Relaxed);
         }
     }
 
     fn process_frame(&self, left: &mut f32, right: &mut f32) {
-        let low_gain = db_to_linear(f64::from_bits(self.low_gain_db.load(Ordering::Acquire)));
-        let mid_gain = db_to_linear(f64::from_bits(self.mid_gain_db.load(Ordering::Acquire)));
-        let high_gain = db_to_linear(f64::from_bits(self.high_gain_db.load(Ordering::Acquire)));
-        let low_coefficient = f32::from_bits(self.low_coefficient.load(Ordering::Acquire));
-        let high_coefficient = f32::from_bits(self.high_coefficient.load(Ordering::Acquire));
+        if self.updating_coefficients.load(Ordering::Acquire) {
+            return;
+        }
+        let coefficients = std::array::from_fn::<_, 15, _>(|index| {
+            f32::from_bits(self.coefficients[index].load(Ordering::Acquire))
+        });
+        if self.updating_coefficients.load(Ordering::Acquire) {
+            return;
+        }
         for (channel, sample) in [left, right].into_iter().enumerate() {
-            let input = *sample;
-            let low = process_atomic_one_pole(&self.low_state[channel], low_coefficient, input);
-            let below_high =
-                process_atomic_one_pole(&self.high_state[channel], high_coefficient, input);
-            *sample =
-                low * low_gain + (below_high - low) * mid_gain + (input - below_high) * high_gain;
+            let mut value = *sample;
+            for filter in 0..3 {
+                let base = filter * 5;
+                let state = &self.state[channel][filter * 4..filter * 4 + 4];
+                let x1 = f32::from_bits(state[0].load(Ordering::Relaxed));
+                let x2 = f32::from_bits(state[1].load(Ordering::Relaxed));
+                let y1 = f32::from_bits(state[2].load(Ordering::Relaxed));
+                let y2 = f32::from_bits(state[3].load(Ordering::Relaxed));
+                let output = coefficients[base] * value
+                    + coefficients[base + 1] * x1
+                    + coefficients[base + 2] * x2
+                    - coefficients[base + 3] * y1
+                    - coefficients[base + 4] * y2;
+                state[1].store(x1.to_bits(), Ordering::Relaxed);
+                state[0].store(value.to_bits(), Ordering::Relaxed);
+                state[3].store(y1.to_bits(), Ordering::Relaxed);
+                state[2].store(
+                    if output.abs() < 1.0e-20 { 0.0 } else { output }.to_bits(),
+                    Ordering::Relaxed,
+                );
+                value = output;
+            }
+            *sample = value;
         }
     }
 }
@@ -1007,17 +1069,6 @@ impl RtDelay {
     }
 }
 
-fn one_pole_coefficient(sample_rate: f64, frequency: f64) -> f32 {
-    (-2.0 * std::f64::consts::PI * frequency / sample_rate).exp() as f32
-}
-
-fn process_atomic_one_pole(state: &AtomicU32, coefficient: f32, input: f32) -> f32 {
-    let previous = f32::from_bits(state.load(Ordering::Relaxed));
-    let output = flush_denormal_f32((1.0 - coefficient) * input + coefficient * previous);
-    state.store(output.to_bits(), Ordering::Relaxed);
-    output
-}
-
 fn atomic_min_f32(target: &AtomicU32, value: f32) {
     let value = if value.is_finite() {
         value.clamp(0.0, 1.0)
@@ -1032,10 +1083,6 @@ fn atomic_min_f32(target: &AtomicU32, value: f32) {
             Err(observed) => current = observed,
         }
     }
-}
-
-fn flush_denormal_f32(value: f32) -> f32 {
-    if value.abs() < 1.0e-20 { 0.0 } else { value }
 }
 
 fn flush_denormal_f64(value: f64) -> f64 {
@@ -1130,7 +1177,7 @@ impl PluginBackend for BuiltInBackend {
 }
 
 enum DspCore {
-    Eq(ThreeBandEq),
+    Eq(Box<ThreeBandEq>),
     Compressor(Compressor),
     Synth(Box<PolySynth>),
     DrumSynth(Box<DrumSynth>),
@@ -1152,7 +1199,7 @@ impl DspInstance {
     fn eq(sample_rate: u32) -> Self {
         Self {
             kind: "float.eq",
-            core: DspCore::Eq(ThreeBandEq::new(sample_rate)),
+            core: DspCore::Eq(Box::new(ThreeBandEq::new(sample_rate))),
         }
     }
 
@@ -1223,7 +1270,7 @@ impl DspInstance {
 
     fn core(&self) -> &dyn StereoProcessor {
         match &self.core {
-            DspCore::Eq(value) => value,
+            DspCore::Eq(value) => value.as_ref(),
             DspCore::Compressor(value) => value,
             DspCore::Synth(value) => value.as_ref(),
             DspCore::DrumSynth(value) => value.as_ref(),
@@ -1239,7 +1286,7 @@ impl DspInstance {
 
     fn core_mut(&mut self) -> &mut dyn StereoProcessor {
         match &mut self.core {
-            DspCore::Eq(value) => value,
+            DspCore::Eq(value) => value.as_mut(),
             DspCore::Compressor(value) => value,
             DspCore::Synth(value) => value.as_mut(),
             DspCore::DrumSynth(value) => value.as_mut(),
@@ -2697,6 +2744,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(processor.latency_samples(), 360);
+    }
+
+    #[test]
+    fn realtime_eq_uses_low_shelf_and_peaking_mid_sections() {
+        let eq = RtPluginProcessor::builtin("float.eq", 48_000, &BTreeMap::new(), 0).unwrap();
+        assert!(eq.set_parameter_rt("low_gain_db", 12.0));
+        let mut input_energy = 0.0_f64;
+        let mut output_energy = 0.0_f64;
+        for frame in 0..48_000 {
+            let input = (std::f64::consts::TAU * 60.0 * f64::from(frame) / 48_000.0).sin() as f32;
+            let mut left = input;
+            let mut right = input;
+            eq.process_frame(&mut left, &mut right);
+            if frame > 24_000 {
+                input_energy += f64::from(input * input);
+                output_energy += f64::from(left * left);
+            }
+        }
+        assert!(10.0 * (output_energy / input_energy).log10() > 10.0);
     }
 
     #[test]

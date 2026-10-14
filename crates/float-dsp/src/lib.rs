@@ -122,18 +122,44 @@ pub fn pitch_shift_interleaved(
     semitones: f64,
     quality: WsolaQuality,
 ) -> Vec<f32> {
+    pitch_shift_and_stretch_interleaved(input, channels, semitones, 1.0, quality)
+}
+
+/// Pitch-shifts and time-stretches interleaved audio to a requested output duration.
+///
+/// The source is resampled once to set pitch, then WSOLA adjusts the resampled buffer to
+/// `input_frames * duration_factor` frames. All work and allocation happen outside RT.
+pub fn pitch_shift_and_stretch_interleaved(
+    input: &[f32],
+    channels: usize,
+    semitones: f64,
+    duration_factor: f64,
+    quality: WsolaQuality,
+) -> Vec<f32> {
     if channels == 0 || input.is_empty() || !semitones.is_finite() {
         return Vec::new();
     }
-    if semitones.abs() < 1.0e-9 {
-        return input.to_vec();
+    if !duration_factor.is_finite() || duration_factor <= 0.0 {
+        return Vec::new();
     }
     let ratio = 2.0_f64.powf(semitones / 12.0);
     let input_frames = input.len() / channels;
+    if input_frames == 0 {
+        return Vec::new();
+    }
+    let target_frames = ((input_frames as f64 * duration_factor).round() as usize).max(1);
+    if semitones.abs() < 1.0e-9 {
+        return wsola_stretch_interleaved(input, channels, duration_factor, quality);
+    }
     let pitched_frames = ((input_frames as f64 / ratio).round() as usize).max(1);
     let resampled = sinc_resample_interleaved(input, channels, pitched_frames);
-    let restored = wsola_stretch_interleaved(&resampled, channels, ratio, quality);
-    resize_interleaved(restored, channels, input_frames)
+    let stretched = wsola_stretch_interleaved(
+        &resampled,
+        channels,
+        target_frames as f64 / pitched_frames as f64,
+        quality,
+    );
+    resize_interleaved(stretched, channels, target_frames)
 }
 
 fn sinc_resample_interleaved(input: &[f32], channels: usize, output_frames: usize) -> Vec<f32> {
@@ -773,6 +799,7 @@ pub const SYNTH_PARAMETERS: &[ParameterMetadata] = &[
 ];
 
 const SYNTH_VOICE_FREE: u8 = u8::MAX;
+const SYNTH_VOICE_RESERVED: u8 = u8::MAX - 1;
 const PITCH_BEND_CENTER: u16 = 8_192;
 const PITCH_BEND_RANGE_SEMITONES: f64 = 2.0;
 
@@ -802,12 +829,20 @@ struct SynthVoice {
     note: AtomicU8,
     stage: AtomicU8,
     phase: AtomicU64,
+    frequency_hz: AtomicU64,
     level: AtomicU64,
     velocity: AtomicU64,
+    last_output: AtomicU64,
+    steal_tail: AtomicU64,
+    steal_tail_frames: AtomicU32,
     age: AtomicU64,
     filter_low: AtomicU64,
     filter_band: AtomicU64,
     key_down: AtomicBool,
+    processing: AtomicBool,
+    generation: AtomicU32,
+    pending_release_generation: AtomicU32,
+    pending_reset_generation: AtomicU32,
 }
 
 impl SynthVoice {
@@ -816,12 +851,20 @@ impl SynthVoice {
             note: AtomicU8::new(SYNTH_VOICE_FREE),
             stage: AtomicU8::new(EnvelopeStage::Off as u8),
             phase: AtomicU64::new(0.0_f64.to_bits()),
+            frequency_hz: AtomicU64::new(0.0_f64.to_bits()),
             level: AtomicU64::new(0.0_f64.to_bits()),
             velocity: AtomicU64::new(0.0_f64.to_bits()),
+            last_output: AtomicU64::new(0.0_f64.to_bits()),
+            steal_tail: AtomicU64::new(0.0_f64.to_bits()),
+            steal_tail_frames: AtomicU32::new(0),
             age: AtomicU64::new(0),
             filter_low: AtomicU64::new(0.0_f64.to_bits()),
             filter_band: AtomicU64::new(0.0_f64.to_bits()),
             key_down: AtomicBool::new(false),
+            processing: AtomicBool::new(false),
+            generation: AtomicU32::new(0),
+            pending_release_generation: AtomicU32::new(u32::MAX),
+            pending_reset_generation: AtomicU32::new(u32::MAX),
         }
     }
 
@@ -830,11 +873,20 @@ impl SynthVoice {
         self.stage
             .store(EnvelopeStage::Off as u8, Ordering::Relaxed);
         self.phase.store(0.0_f64.to_bits(), Ordering::Relaxed);
+        self.frequency_hz
+            .store(0.0_f64.to_bits(), Ordering::Relaxed);
         self.level.store(0.0_f64.to_bits(), Ordering::Relaxed);
         self.velocity.store(0.0_f64.to_bits(), Ordering::Relaxed);
+        self.last_output.store(0.0_f64.to_bits(), Ordering::Relaxed);
+        self.steal_tail.store(0.0_f64.to_bits(), Ordering::Relaxed);
+        self.steal_tail_frames.store(0, Ordering::Relaxed);
         self.filter_low.store(0.0_f64.to_bits(), Ordering::Relaxed);
         self.filter_band.store(0.0_f64.to_bits(), Ordering::Relaxed);
         self.key_down.store(false, Ordering::Relaxed);
+        self.pending_release_generation
+            .store(u32::MAX, Ordering::Relaxed);
+        self.pending_reset_generation
+            .store(u32::MAX, Ordering::Relaxed);
     }
 }
 
@@ -844,6 +896,10 @@ impl SynthVoice {
 /// receive control changes while its single audio callback advances DSP state.
 pub struct PolySynth {
     sample_rate: f64,
+    filter_min_cutoff: f64,
+    filter_max_cutoff: f64,
+    filter_g_table: Box<[f64]>,
+    filter_mod_table: Box<[f64]>,
     waveform: AtomicU8,
     attack_ms: AtomicU64,
     decay_ms: AtomicU64,
@@ -854,7 +910,8 @@ pub struct PolySynth {
     filter_env_amount: AtomicU64,
     velocity_sensitivity: AtomicU64,
     gain_db: AtomicU64,
-    pitch_bend: AtomicU32,
+    output_gain: AtomicU64,
+    pitch_bend_ratio: AtomicU64,
     sustain_pedal: AtomicBool,
     mod_wheel: AtomicU8,
     channel_pressure: AtomicU8,
@@ -865,8 +922,30 @@ pub struct PolySynth {
 impl PolySynth {
     /// Creates a silent synthesizer with the documented parameter defaults.
     pub fn new(sample_rate: u32) -> Self {
+        let sample_rate = f64::from(sample_rate.max(1));
+        const FILTER_TABLE_SIZE: usize = 4096;
+        const MOD_TABLE_SIZE: usize = 3073;
+        let maximum_cutoff = (sample_rate * 0.45).clamp(0.001, 20_000.0);
+        let minimum_cutoff = 20.0_f64.min(maximum_cutoff);
+        let filter_g_table = (0..FILTER_TABLE_SIZE)
+            .map(|index| {
+                let frequency = minimum_cutoff
+                    + (maximum_cutoff - minimum_cutoff) * index as f64
+                        / (FILTER_TABLE_SIZE - 1) as f64;
+                (std::f64::consts::PI * frequency / sample_rate).tan()
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let filter_mod_table = (0..MOD_TABLE_SIZE)
+            .map(|index| 2.0_f64.powf(index as f64 / 256.0 - 5.0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
-            sample_rate: f64::from(sample_rate.max(1)),
+            sample_rate,
+            filter_min_cutoff: minimum_cutoff,
+            filter_max_cutoff: maximum_cutoff,
+            filter_g_table,
+            filter_mod_table,
             waveform: AtomicU8::new(2),
             attack_ms: AtomicU64::new(10.0_f64.to_bits()),
             decay_ms: AtomicU64::new(180.0_f64.to_bits()),
@@ -877,7 +956,8 @@ impl PolySynth {
             filter_env_amount: AtomicU64::new(0.25_f64.to_bits()),
             velocity_sensitivity: AtomicU64::new(0.8_f64.to_bits()),
             gain_db: AtomicU64::new((-12.0_f64).to_bits()),
-            pitch_bend: AtomicU32::new(u32::from(PITCH_BEND_CENTER)),
+            output_gain: AtomicU64::new(10.0_f64.powf(-12.0 / 20.0).to_bits()),
+            pitch_bend_ratio: AtomicU64::new(1.0_f64.to_bits()),
             sustain_pedal: AtomicBool::new(false),
             mod_wheel: AtomicU8::new(0),
             channel_pressure: AtomicU8::new(0),
@@ -908,6 +988,10 @@ impl PolySynth {
             _ => return false,
         };
         target.store(value.to_bits(), Ordering::Release);
+        if id == "gain_db" {
+            self.output_gain
+                .store(10.0_f64.powf(value / 20.0).to_bits(), Ordering::Release);
+        }
         true
     }
 
@@ -935,21 +1019,80 @@ impl PolySynth {
             self.note_off(note);
             return;
         }
-        let voice = self
-            .voices
-            .iter()
-            .find(|voice| voice.note.load(Ordering::Acquire) == SYNTH_VOICE_FREE)
-            .unwrap_or_else(|| {
-                self.voices
-                    .iter()
-                    .min_by_key(|voice| voice.age.load(Ordering::Acquire))
-                    .expect("synth always has voices")
+        let mut reservation = None;
+        for _ in 0..self.voices.len() {
+            let free = self.voices.iter().find(|voice| {
+                voice
+                    .note
+                    .compare_exchange(
+                        SYNTH_VOICE_FREE,
+                        SYNTH_VOICE_RESERVED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
             });
-        voice.note.store(note, Ordering::Release);
+            if let Some(voice) = free {
+                reservation = Some((voice, SYNTH_VOICE_FREE, false));
+                break;
+            }
+            let oldest = self
+                .voices
+                .iter()
+                .filter(|voice| {
+                    let current = voice.note.load(Ordering::Acquire);
+                    current != SYNTH_VOICE_FREE && current != SYNTH_VOICE_RESERVED
+                })
+                .min_by_key(|voice| voice.age.load(Ordering::Acquire));
+            let Some(oldest) = oldest else { break };
+            let previous_note = oldest.note.load(Ordering::Acquire);
+            if previous_note == SYNTH_VOICE_FREE || previous_note == SYNTH_VOICE_RESERVED {
+                continue;
+            }
+            if oldest
+                .note
+                .compare_exchange(
+                    previous_note,
+                    SYNTH_VOICE_RESERVED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                reservation = Some((oldest, previous_note, true));
+                break;
+            }
+        }
+        let Some((voice, previous_note, stealing)) = reservation else {
+            return;
+        };
+        if voice
+            .processing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            // No spin or wait is permitted on the MIDI event path. Restore the old owner
+            // and drop this event; a later note-on can retry after rendering releases it.
+            voice.note.store(previous_note, Ordering::Release);
+            return;
+        }
+        if stealing {
+            voice
+                .steal_tail
+                .store(voice.last_output.load(Ordering::Relaxed), Ordering::Relaxed);
+            voice.steal_tail_frames.store(64, Ordering::Relaxed);
+        } else {
+            voice.steal_tail.store(0.0_f64.to_bits(), Ordering::Relaxed);
+            voice.steal_tail_frames.store(0, Ordering::Relaxed);
+        }
         voice
             .stage
             .store(EnvelopeStage::Attack as u8, Ordering::Release);
         voice.phase.store(0.0_f64.to_bits(), Ordering::Relaxed);
+        voice.frequency_hz.store(
+            (440.0 * 2.0_f64.powf((f64::from(note) - 69.0) / 12.0)).to_bits(),
+            Ordering::Relaxed,
+        );
         voice.level.store(0.0_f64.to_bits(), Ordering::Relaxed);
         voice
             .velocity
@@ -963,11 +1106,14 @@ impl PolySynth {
             .filter_band
             .store(0.0_f64.to_bits(), Ordering::Relaxed);
         voice.key_down.store(true, Ordering::Release);
+        voice.generation.fetch_add(1, Ordering::AcqRel);
+        voice.note.store(note, Ordering::Release);
+        voice.processing.store(false, Ordering::Release);
     }
 
     /// Releases the oldest held voice matching a MIDI note number.
     pub fn note_off(&self, note: u8) {
-        if let Some(voice) = self
+        let voice = self
             .voices
             .iter()
             .filter(|voice| {
@@ -976,21 +1122,48 @@ impl PolySynth {
                     && EnvelopeStage::from_u8(voice.stage.load(Ordering::Acquire))
                         != EnvelopeStage::Release
             })
-            .min_by_key(|voice| voice.age.load(Ordering::Acquire))
-        {
-            voice.key_down.store(false, Ordering::Release);
-            if !self.sustain_pedal.load(Ordering::Acquire) {
-                voice
-                    .stage
-                    .store(EnvelopeStage::Release as u8, Ordering::Release);
+            .min_by_key(|voice| voice.age.load(Ordering::Acquire));
+        if let Some(voice) = voice {
+            let generation = voice.generation.load(Ordering::Acquire);
+            if voice
+                .processing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                if voice.note.load(Ordering::Acquire) == note
+                    && voice.generation.load(Ordering::Acquire) == generation
+                {
+                    voice
+                        .pending_release_generation
+                        .store(generation, Ordering::Release);
+                }
+                return;
             }
+            if voice.note.load(Ordering::Acquire) == note
+                && voice.generation.load(Ordering::Acquire) == generation
+                && voice.key_down.load(Ordering::Acquire)
+            {
+                voice.key_down.store(false, Ordering::Release);
+                if !self.sustain_pedal.load(Ordering::Acquire) {
+                    voice
+                        .stage
+                        .store(EnvelopeStage::Release as u8, Ordering::Release);
+                }
+            }
+            voice.processing.store(false, Ordering::Release);
         }
     }
 
     /// Applies one fourteen-bit MIDI pitch-bend value to every active voice.
     pub fn pitch_bend(&self, value: u16) {
-        self.pitch_bend
-            .store(u32::from(value.min(16_383)), Ordering::Release);
+        let value = value.min(16_383);
+        let semitones = if value >= PITCH_BEND_CENTER {
+            f64::from(value - PITCH_BEND_CENTER) / 8_191.0
+        } else {
+            -f64::from(PITCH_BEND_CENTER - value) / 8_192.0
+        } * PITCH_BEND_RANGE_SEMITONES;
+        self.pitch_bend_ratio
+            .store(2.0_f64.powf(semitones / 12.0).to_bits(), Ordering::Release);
     }
 
     /// Applies a supported MIDI controller and harmlessly ignores unknown controllers.
@@ -1003,8 +1176,16 @@ impl PolySynth {
                 let was_enabled = self.sustain_pedal.swap(enabled, Ordering::AcqRel);
                 if was_enabled && !enabled {
                     for voice in &self.voices {
+                        if voice
+                            .processing
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_err()
+                        {
+                            continue;
+                        }
                         if !voice.key_down.load(Ordering::Acquire)
                             && voice.note.load(Ordering::Acquire) != SYNTH_VOICE_FREE
+                            && voice.note.load(Ordering::Acquire) != SYNTH_VOICE_RESERVED
                             && EnvelopeStage::from_u8(voice.stage.load(Ordering::Acquire))
                                 != EnvelopeStage::Release
                         {
@@ -1012,6 +1193,7 @@ impl PolySynth {
                                 .stage
                                 .store(EnvelopeStage::Release as u8, Ordering::Release);
                         }
+                        voice.processing.store(false, Ordering::Release);
                     }
                 }
             }
@@ -1028,7 +1210,19 @@ impl PolySynth {
     /// Clears every voice and filter history without changing parameters or controllers.
     pub fn reset(&self) {
         for voice in &self.voices {
+            if voice
+                .processing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                let generation = voice.generation.load(Ordering::Acquire);
+                voice
+                    .pending_reset_generation
+                    .store(generation, Ordering::Release);
+                continue;
+            }
             voice.reset();
+            voice.processing.store(false, Ordering::Release);
         }
         self.next_age.store(1, Ordering::Relaxed);
     }
@@ -1058,20 +1252,47 @@ impl PolySynth {
         let resonance = self.load(&self.filter_resonance);
         let env_amount = self.load(&self.filter_env_amount);
         let velocity_sensitivity = self.load(&self.velocity_sensitivity);
-        let gain = 10.0_f64.powf(self.load(&self.gain_db) / 20.0);
+        let gain = self.load(&self.output_gain);
         let waveform = self.waveform.load(Ordering::Acquire);
-        let pitch_bend = self.pitch_bend.load(Ordering::Acquire) as u16;
-        let bend_semitones = if pitch_bend >= PITCH_BEND_CENTER {
-            f64::from(pitch_bend - PITCH_BEND_CENTER) / 8_191.0
-        } else {
-            -f64::from(PITCH_BEND_CENTER - pitch_bend) / 8_192.0
-        } * PITCH_BEND_RANGE_SEMITONES;
+        let bend_ratio = f64::from_bits(self.pitch_bend_ratio.load(Ordering::Acquire));
         let mod_wheel = f64::from(self.mod_wheel.load(Ordering::Acquire)) / 127.0;
         let mut output = 0.0_f64;
         for voice in &self.voices {
             let note = voice.note.load(Ordering::Acquire);
-            if note == SYNTH_VOICE_FREE {
+            if note == SYNTH_VOICE_FREE || note == SYNTH_VOICE_RESERVED {
                 continue;
+            }
+            if voice
+                .processing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+            if voice.note.load(Ordering::Acquire) != note {
+                voice.processing.store(false, Ordering::Release);
+                continue;
+            }
+            let generation = voice.generation.load(Ordering::Acquire);
+            if voice
+                .pending_reset_generation
+                .compare_exchange(generation, u32::MAX, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                voice.reset();
+                voice.processing.store(false, Ordering::Release);
+                continue;
+            }
+            if voice
+                .pending_release_generation
+                .compare_exchange(generation, u32::MAX, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+                && voice.key_down.swap(false, Ordering::AcqRel)
+                && !self.sustain_pedal.load(Ordering::Acquire)
+            {
+                voice
+                    .stage
+                    .store(EnvelopeStage::Release as u8, Ordering::Release);
             }
             let stage = EnvelopeStage::from_u8(voice.stage.load(Ordering::Acquire));
             let previous_level = f64::from_bits(voice.level.load(Ordering::Relaxed));
@@ -1085,12 +1306,23 @@ impl PolySynth {
                     }
                 }
                 EnvelopeStage::Decay => {
-                    let level = sustain + decay * (previous_level - sustain);
-                    if (level - sustain).abs() <= 1.0e-5 {
-                        (sustain, EnvelopeStage::Sustain)
+                    if sustain <= 1.0e-5 {
+                        (0.0, EnvelopeStage::Off)
                     } else {
-                        (level, stage)
+                        let level = sustain + decay * (previous_level - sustain);
+                        if (level - sustain).abs() <= 1.0e-5 {
+                            (sustain, EnvelopeStage::Sustain)
+                        } else {
+                            (level, stage)
+                        }
                     }
+                }
+                EnvelopeStage::Sustain if sustain <= 1.0e-5 => (0.0, EnvelopeStage::Off),
+                EnvelopeStage::Sustain
+                    if !voice.key_down.load(Ordering::Acquire)
+                        && !self.sustain_pedal.load(Ordering::Acquire) =>
+                {
+                    (previous_level, EnvelopeStage::Release)
                 }
                 EnvelopeStage::Sustain => (sustain, stage),
                 EnvelopeStage::Release => {
@@ -1105,13 +1337,14 @@ impl PolySynth {
             };
             if next_stage == EnvelopeStage::Off {
                 voice.reset();
+                voice.processing.store(false, Ordering::Release);
                 continue;
             }
             voice.level.store(level.to_bits(), Ordering::Relaxed);
             if next_stage != stage {
                 voice.stage.store(next_stage as u8, Ordering::Relaxed);
             }
-            let frequency = 440.0 * 2.0_f64.powf((f64::from(note) - 69.0 + bend_semitones) / 12.0);
+            let frequency = f64::from_bits(voice.frequency_hz.load(Ordering::Relaxed)) * bend_ratio;
             let phase_delta = (frequency / self.sample_rate).min(0.49);
             let phase = f64::from_bits(voice.phase.load(Ordering::Relaxed));
             let oscillator = oscillator_sample(waveform, phase, phase_delta);
@@ -1120,11 +1353,36 @@ impl PolySynth {
                 .store((phase + phase_delta).fract().to_bits(), Ordering::Relaxed);
             let velocity = f64::from_bits(voice.velocity.load(Ordering::Relaxed));
             let velocity_gain = 1.0 - velocity_sensitivity + velocity_sensitivity * velocity;
-            let voice_cutoff = (cutoff * 2.0_f64.powf(env_amount * level * 5.0 + mod_wheel * 2.0))
-                .clamp(20.0, (self.sample_rate * 0.45).min(20_000.0));
-            let filtered =
-                process_svf(voice, oscillator, self.sample_rate, voice_cutoff, resonance);
-            output += filtered * level * velocity_gain;
+            let modulation = (env_amount * level * 5.0 + mod_wheel * 2.0).clamp(-5.0, 7.0);
+            let modulation_index = (((modulation + 5.0) * 256.0).round() as usize)
+                .min(self.filter_mod_table.len() - 1);
+            let voice_cutoff = (cutoff * self.filter_mod_table[modulation_index])
+                .clamp(self.filter_min_cutoff, self.filter_max_cutoff);
+            let filter_index = (((voice_cutoff - self.filter_min_cutoff)
+                / (self.filter_max_cutoff - self.filter_min_cutoff)
+                * (self.filter_g_table.len() - 1) as f64)
+                .round() as usize)
+                .min(self.filter_g_table.len() - 1);
+            let filtered = process_svf(
+                voice,
+                oscillator,
+                self.filter_g_table[filter_index],
+                resonance,
+            );
+            let voice_output = filtered * level * velocity_gain;
+            voice
+                .last_output
+                .store(voice_output.to_bits(), Ordering::Relaxed);
+            output += voice_output;
+            let tail_frames = voice.steal_tail_frames.load(Ordering::Relaxed);
+            if tail_frames > 0 {
+                output += f64::from_bits(voice.steal_tail.load(Ordering::Relaxed))
+                    * (f64::from(tail_frames) / 64.0);
+                voice
+                    .steal_tail_frames
+                    .store(tail_frames - 1, Ordering::Relaxed);
+            }
+            voice.processing.store(false, Ordering::Release);
         }
         let sample = flush_denormal(output * gain) as f32;
         *left += sample;
@@ -1191,18 +1449,11 @@ fn oscillator_sample(waveform: u8, phase: f64, delta: f64) -> f64 {
     }
 }
 
-fn process_svf(
-    voice: &SynthVoice,
-    input: f64,
-    sample_rate: f64,
-    cutoff: f64,
-    resonance: f64,
-) -> f64 {
+fn process_svf(voice: &SynthVoice, input: f64, g: f64, resonance: f64) -> f64 {
     // Trapezoidal-integrated (TPT) state-variable low-pass after Simper (2013).
     // Unlike the Chamberlin form this is unconditionally stable for every
     // cutoff below Nyquist, so the documented 8 kHz default and the envelope
     // modulated cutoff cannot blow up at 44.1/48 kHz.
-    let g = (std::f64::consts::PI * cutoff.clamp(1.0, sample_rate * 0.499) / sample_rate).tan();
     let k = (2.0 - 1.9 * resonance).clamp(0.1, 2.0);
     let a1 = 1.0 / (1.0 + g * (g + k));
     let a2 = g * a1;
@@ -1223,6 +1474,114 @@ fn flush_denormal(value: f64) -> f64 {
     if value.abs() < 1.0e-20 { 0.0 } else { value }
 }
 
+/// Normalized RBJ biquad coefficients shared by realtime and offline DSP.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BiquadCoefficients {
+    /// Feed-forward coefficient for the current input.
+    pub b0: f64,
+    /// Feed-forward coefficient for the previous input.
+    pub b1: f64,
+    /// Feed-forward coefficient for the input two samples ago.
+    pub b2: f64,
+    /// Feedback coefficient for the previous output.
+    pub a1: f64,
+    /// Feedback coefficient for the output two samples ago.
+    pub a2: f64,
+}
+
+impl BiquadCoefficients {
+    /// Creates a RBJ peaking-EQ filter with the requested center and bandwidth.
+    pub fn peaking(sample_rate: f64, frequency_hz: f64, q: f64, gain_db: f64) -> Self {
+        let sample_rate = sample_rate.max(1.0);
+        let frequency_hz = frequency_hz.clamp(0.001, sample_rate * 0.45);
+        let w = 2.0 * std::f64::consts::PI * frequency_hz / sample_rate;
+        let alpha = w.sin() / (2.0 * q.max(0.001));
+        let amplitude = 10.0_f64.powf(gain_db / 40.0);
+        Self::normalized(
+            1.0 + alpha * amplitude,
+            -2.0 * w.cos(),
+            1.0 - alpha * amplitude,
+            1.0 + alpha / amplitude,
+            -2.0 * w.cos(),
+            1.0 - alpha / amplitude,
+        )
+    }
+
+    /// Creates a RBJ low-shelf filter with a gentle shelf slope.
+    pub fn low_shelf(sample_rate: f64, frequency_hz: f64, gain_db: f64) -> Self {
+        Self::shelf(sample_rate, frequency_hz, gain_db, true)
+    }
+
+    /// Creates a RBJ high-shelf filter with a gentle shelf slope.
+    pub fn high_shelf(sample_rate: f64, frequency_hz: f64, gain_db: f64) -> Self {
+        Self::shelf(sample_rate, frequency_hz, gain_db, false)
+    }
+
+    fn shelf(sample_rate: f64, frequency_hz: f64, gain_db: f64, low: bool) -> Self {
+        let sample_rate = sample_rate.max(1.0);
+        let frequency_hz = frequency_hz.clamp(0.001, sample_rate * 0.45);
+        let w = 2.0 * std::f64::consts::PI * frequency_hz / sample_rate;
+        let cosine = w.cos();
+        let sine = w.sin();
+        let amplitude = 10.0_f64.powf(gain_db / 40.0);
+        let alpha = sine * 0.5 * std::f64::consts::SQRT_2;
+        let beta = 2.0 * amplitude.sqrt() * alpha;
+        let (b0, b1, b2, a0, a1, a2) = if low {
+            (
+                amplitude * ((amplitude + 1.0) - (amplitude - 1.0) * cosine + beta),
+                2.0 * amplitude * ((amplitude - 1.0) - (amplitude + 1.0) * cosine),
+                amplitude * ((amplitude + 1.0) - (amplitude - 1.0) * cosine - beta),
+                (amplitude + 1.0) + (amplitude - 1.0) * cosine + beta,
+                -2.0 * ((amplitude - 1.0) + (amplitude + 1.0) * cosine),
+                (amplitude + 1.0) + (amplitude - 1.0) * cosine - beta,
+            )
+        } else {
+            (
+                amplitude * ((amplitude + 1.0) + (amplitude - 1.0) * cosine + beta),
+                -2.0 * amplitude * ((amplitude - 1.0) + (amplitude + 1.0) * cosine),
+                amplitude * ((amplitude + 1.0) + (amplitude - 1.0) * cosine - beta),
+                (amplitude + 1.0) - (amplitude - 1.0) * cosine + beta,
+                2.0 * ((amplitude - 1.0) - (amplitude + 1.0) * cosine),
+                (amplitude + 1.0) - (amplitude - 1.0) * cosine - beta,
+            )
+        };
+        Self::normalized(b0, b1, b2, a0, a1, a2)
+    }
+
+    fn normalized(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Self {
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct BiquadState {
+    x1: f64,
+    x2: f64,
+    y1: f64,
+    y2: f64,
+}
+
+impl BiquadState {
+    fn process(&mut self, coefficients: BiquadCoefficients, input: f32) -> f32 {
+        let input = f64::from(input);
+        let output =
+            coefficients.b0 * input + coefficients.b1 * self.x1 + coefficients.b2 * self.x2
+                - coefficients.a1 * self.y1
+                - coefficients.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = input;
+        self.y2 = self.y1;
+        self.y1 = flush_denormal(output);
+        self.y1 as f32
+    }
+}
+
 /// Three-band stereo equalizer shared by BuiltIn and CLAP wrappers.
 pub struct ThreeBandEq {
     sample_rate: f64,
@@ -1230,8 +1589,8 @@ pub struct ThreeBandEq {
     mid_gain_db: f64,
     mid_frequency_hz: f64,
     high_gain_db: f64,
-    low: [OnePole; 2],
-    high: [OnePole; 2],
+    coefficients: [BiquadCoefficients; 3],
+    state: [[BiquadState; 2]; 3],
 }
 
 impl ThreeBandEq {
@@ -1243,20 +1602,32 @@ impl ThreeBandEq {
             mid_gain_db: 0.0,
             mid_frequency_hz: 1_000.0,
             high_gain_db: 0.0,
-            low: [OnePole::default(), OnePole::default()],
-            high: [OnePole::default(), OnePole::default()],
+            coefficients: [
+                BiquadCoefficients::low_shelf(48_000.0, 180.0, 0.0),
+                BiquadCoefficients::peaking(48_000.0, 1_000.0, 1.0, 0.0),
+                BiquadCoefficients::high_shelf(48_000.0, 8_000.0, 0.0),
+            ],
+            state: [[BiquadState::default(); 2]; 3],
         };
         value.update_coefficients();
         value
     }
 
     fn update_coefficients(&mut self) {
-        for filter in &mut self.low {
-            filter.set_cutoff(self.sample_rate, 180.0);
-        }
-        for filter in &mut self.high {
-            filter.set_cutoff(self.sample_rate, self.mid_frequency_hz);
-        }
+        self.coefficients = [
+            BiquadCoefficients::low_shelf(self.sample_rate, 180.0, self.low_gain_db),
+            BiquadCoefficients::peaking(
+                self.sample_rate,
+                self.mid_frequency_hz,
+                1.0,
+                self.mid_gain_db,
+            ),
+            BiquadCoefficients::high_shelf(
+                self.sample_rate,
+                8_000.0_f64.min(self.sample_rate * 0.45),
+                self.high_gain_db,
+            ),
+        ];
     }
 }
 
@@ -1279,6 +1650,7 @@ impl StereoProcessor for ThreeBandEq {
             "high_gain_db" if (-18.0..=18.0).contains(&value) => self.high_gain_db = value,
             _ => return false,
         }
+        self.update_coefficients();
         true
     }
 
@@ -1293,24 +1665,17 @@ impl StereoProcessor for ThreeBandEq {
     }
 
     fn process_stereo(&mut self, samples: &mut [f32]) {
-        let low_gain = db_to_linear(self.low_gain_db);
-        let mid_gain = db_to_linear(self.mid_gain_db);
-        let high_gain = db_to_linear(self.high_gain_db);
         for frame in samples.as_chunks_mut::<2>().0 {
             for (channel, sample) in frame.iter_mut().enumerate() {
-                let input = *sample;
-                let low = self.low[channel].process(input);
-                let below_high = self.high[channel].process(input);
-                let mid = below_high - low;
-                let high = input - below_high;
-                *sample = low * low_gain + mid * mid_gain + high * high_gain;
+                *sample = self.state[0][channel].process(self.coefficients[0], *sample);
+                *sample = self.state[1][channel].process(self.coefficients[1], *sample);
+                *sample = self.state[2][channel].process(self.coefficients[2], *sample);
             }
         }
     }
 
     fn reset(&mut self) {
-        self.low = [OnePole::default(), OnePole::default()];
-        self.high = [OnePole::default(), OnePole::default()];
+        self.state = [[BiquadState::default(); 2]; 3];
         self.update_coefficients();
     }
 }
@@ -2203,6 +2568,7 @@ pub struct Saturator {
     output_trim_db: AtomicFloat,
     mix: AtomicFloat,
     previous_input: [AtomicU32; 2],
+    previous_dry_oversampled: [AtomicU32; 2],
     previous_wet: [AtomicU32; 2],
     current_drive_db: AtomicFloat,
     current_trim_db: AtomicFloat,
@@ -2218,6 +2584,7 @@ impl Saturator {
             output_trim_db: AtomicFloat::new(0.0),
             mix: AtomicFloat::new(1.0),
             previous_input: std::array::from_fn(|_| AtomicU32::new(0)),
+            previous_dry_oversampled: std::array::from_fn(|_| AtomicU32::new(0)),
             previous_wet: std::array::from_fn(|_| AtomicU32::new(0)),
             current_drive_db: AtomicFloat::new(0.0),
             current_trim_db: AtomicFloat::new(0.0),
@@ -2270,25 +2637,40 @@ impl Saturator {
             let dry = *sample;
             let prior = f32::from_bits(self.previous_input[channel].load(Ordering::Relaxed));
             let midpoint = (prior + dry) * 0.5;
+            let dry_oversampled = 0.5 * (midpoint + dry);
             let shape = |value: f32| {
                 let saturated = (value * drive).tanh() / drive.max(1.0).tanh();
                 value * (1.0 - amount) + saturated * amount
             };
             let oversampled = 0.5 * (shape(midpoint) + shape(dry));
             let prior_wet = f32::from_bits(self.previous_wet[channel].load(Ordering::Relaxed));
+            let prior_dry_oversampled =
+                f32::from_bits(self.previous_dry_oversampled[channel].load(Ordering::Relaxed));
             let wet = if drive_db <= f64::EPSILON {
                 dry * trim
             } else {
                 0.5 * (oversampled + prior_wet) * trim
             };
+            let aligned_dry = if drive_db <= f64::EPSILON {
+                dry
+            } else {
+                0.5 * (dry_oversampled + prior_dry_oversampled)
+            };
             self.previous_input[channel].store(dry.to_bits(), Ordering::Relaxed);
+            self.previous_dry_oversampled[channel]
+                .store(dry_oversampled.to_bits(), Ordering::Relaxed);
             self.previous_wet[channel].store(oversampled.to_bits(), Ordering::Relaxed);
-            *sample = flush_denormal_f32(dry * (1.0 - mix) + wet * mix);
+            *sample = flush_denormal_f32(aligned_dry * (1.0 - mix) + wet * mix);
         }
     }
     /// Clears oversampling filter history without changing parameters.
     pub fn reset(&self) {
-        for state in self.previous_input.iter().chain(self.previous_wet.iter()) {
+        for state in self
+            .previous_input
+            .iter()
+            .chain(self.previous_dry_oversampled.iter())
+            .chain(self.previous_wet.iter())
+        {
             state.store(0, Ordering::Relaxed);
         }
         self.current_drive_db.store(self.drive_db.load());
@@ -3504,6 +3886,61 @@ mod tests {
     }
 
     #[test]
+    fn three_band_eq_boosts_each_rbj_band_without_inverting_the_mid_band() {
+        fn measure(frequency: f64, band: &str) -> f64 {
+            let mut eq = ThreeBandEq::new(48_000);
+            assert!(eq.set_parameter(band, 12.0));
+            let mut input_energy = 0.0;
+            let mut output_energy = 0.0;
+            for frame in 0..48_000 {
+                let input =
+                    (std::f64::consts::TAU * frequency * frame as f64 / 48_000.0).sin() as f32;
+                let mut output = [input, input];
+                eq.process_stereo(&mut output);
+                if frame > 24_000 {
+                    input_energy += f64::from(input * input);
+                    output_energy += f64::from(output[0] * output[0]);
+                }
+            }
+            10.0 * (output_energy / input_energy).log10()
+        }
+        assert!(measure(60.0, "low_gain_db") > 10.0);
+        assert!(measure(1_000.0, "mid_gain_db") > 10.0);
+        assert!(measure(12_000.0, "high_gain_db") > 10.0);
+    }
+
+    #[test]
+    fn saturator_dry_and_linearized_wet_paths_share_the_oversampling_filter() {
+        let make = |mix| {
+            let saturator = Saturator::new(48_000);
+            // A positive near-zero drive selects the oversampled path while
+            // keeping tanh effectively linear for this impulse-response check.
+            assert!(saturator.set_parameter("drive_db", 0.0001));
+            assert!(saturator.set_parameter("mix", mix));
+            saturator
+        };
+        let dry = make(0.0);
+        let wet = make(1.0);
+        let mut dry_response = Vec::new();
+        let mut wet_response = Vec::new();
+        for frame in 0..8 {
+            let input = if frame == 0 { 0.001 } else { 0.0 };
+            let (mut dry_out, mut wet_out) = (input, input);
+            dry.process_frame(&mut dry_out, &mut 0.0);
+            wet.process_frame(&mut wet_out, &mut 0.0);
+            dry_response.push(dry_out);
+            wet_response.push(wet_out);
+        }
+        for (dry, wet) in dry_response.iter().zip(wet_response) {
+            assert!((dry - wet).abs() < 2.0e-8, "dry={dry}, wet={wet}");
+        }
+        let expected = [0.000375, 0.0005, 0.000125];
+        for (actual, expected) in dry_response.iter().zip(expected) {
+            assert!((actual - expected).abs() < 2.0e-8);
+        }
+    }
+
+    #[test]
     fn gate_threshold_and_time_constants_control_gain() {
         let gate = NoiseGate::new(48_000);
         assert!(gate.set_parameter("threshold_db", -30.0));
@@ -3578,6 +4015,46 @@ mod tests {
         assert_eq!(synth.active_voice_count(), SYNTH_VOICE_COUNT);
         assert!(!synth.has_voice_for_note(0));
         assert!(synth.has_voice_for_note(64));
+    }
+
+    #[test]
+    fn zero_sustain_voices_finish_instead_of_occupying_the_polyphony() {
+        let synth = PolySynth::new(48_000);
+        assert!(synth.set_parameter("attack_ms", 0.1));
+        assert!(synth.set_parameter("decay_ms", 1.0));
+        assert!(synth.set_parameter("sustain", 0.0));
+        synth.note_on(60, 127);
+        for _ in 0..4_000 {
+            let (mut left, mut right) = (0.0, 0.0);
+            synth.process_frame(&mut left, &mut right);
+        }
+        assert_eq!(synth.active_voice_count(), 0);
+    }
+
+    #[test]
+    fn concurrent_note_events_and_rendering_release_every_published_voice() {
+        let synth = std::sync::Arc::new(PolySynth::new(48_000));
+        assert!(synth.set_parameter("release_ms", 1.0));
+        let event_synth = std::sync::Arc::clone(&synth);
+        let events = std::thread::spawn(move || {
+            for _ in 0..2_000 {
+                event_synth.note_on(60, 100);
+                event_synth.note_off(60);
+            }
+        });
+        for _ in 0..100_000 {
+            let (mut left, mut right) = (0.0, 0.0);
+            synth.process_frame(&mut left, &mut right);
+        }
+        events.join().unwrap();
+        for _ in 0..SYNTH_VOICE_COUNT {
+            synth.note_off(60);
+        }
+        for _ in 0..50_000 {
+            let (mut left, mut right) = (0.0, 0.0);
+            synth.process_frame(&mut left, &mut right);
+        }
+        assert_eq!(synth.active_voice_count(), 0);
     }
 
     #[test]
@@ -3957,6 +4434,21 @@ mod tests {
             .collect();
         let output = pitch_shift_interleaved(&input, 1, 12.0, WsolaQuality::High);
         assert_eq!(output.len(), input.len());
+        let frequency = dominant_frequency(&output, sample_rate, 840, 920);
+        assert!((frequency - 880.0).abs() <= 3.0, "frequency={frequency}");
+    }
+
+    #[test]
+    fn pitch_shift_and_stretch_sets_pitch_and_target_duration_in_one_pass() {
+        let sample_rate = 48_000_u32;
+        let input: Vec<f32> = (0..sample_rate)
+            .map(|frame| {
+                (std::f64::consts::TAU * 440.0 * f64::from(frame) / f64::from(sample_rate)).sin()
+                    as f32
+            })
+            .collect();
+        let output = pitch_shift_and_stretch_interleaved(&input, 1, 12.0, 2.0, WsolaQuality::High);
+        assert_eq!(output.len(), 2 * input.len());
         let frequency = dominant_frequency(&output, sample_rate, 840, 920);
         assert!((frequency - 880.0).abs() <= 3.0, "frequency={frequency}");
     }
