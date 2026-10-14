@@ -67,23 +67,73 @@ it("offers native Gain and Pan automation targets without inventing plug-in para
     {...defaultProps} track={{ ...track, automation }} expanded onAddAutomationLane={onAddAutomationLane}
   /></I18nProvider>);
   await act(async () => render([]));
+  const openPicker = () => host.querySelector<HTMLButtonElement>(".automation-picker-trigger")!;
+  await act(async () => openPicker().click());
   const select = host.querySelector<HTMLSelectElement>('select[aria-label="Select Parameter..."]')!;
   expect([...select.options].map((option) => option.textContent)).toContain("Gain");
   expect([...select.options].map((option) => option.textContent)).toContain("Pan");
 
   select.value = "native:fader";
   await act(async () => select.dispatchEvent(new Event("change", { bubbles: true })));
-  select.value = "native:pan";
-  await act(async () => select.dispatchEvent(new Event("change", { bubbles: true })));
+  await act(async () => openPicker().click());
+  const nextSelect = host.querySelector<HTMLSelectElement>('select[aria-label="Select Parameter..."]')!;
+  nextSelect.value = "native:pan";
+  await act(async () => nextSelect.dispatchEvent(new Event("change", { bubbles: true })));
   expect(onAddAutomationLane.mock.calls).toEqual([
     [{ kind: "track_fader", track: "audio-1" }, 0],
     [{ kind: "track_pan", track: "audio-1" }, 0],
   ]);
 
   await act(async () => render([{ id: "fader", target: { kind: "track_fader", track: "audio-1" }, timebase: "musical", state: { state: "active" }, points: [] }]));
+  await act(async () => openPicker().click());
   const optionsAfterAdd = [...host.querySelectorAll<HTMLSelectElement>('select[aria-label="Select Parameter..."] option')].map((option) => option.value);
   expect(optionsAfterAdd).not.toContain("native:fader");
   expect(optionsAfterAdd).toContain("native:pan");
+  await act(async () => root.unmount());
+  host.remove();
+});
+
+it("defers large automation target indexes and limits the open picker options", async () => {
+  const effect: TrackDetail["effects"][number] = {
+    id: "effect-1", plugin_id: { backend: "vst3", id: "vst3:massive" }, stable_slot_id: "slot-1",
+    params: {}, state_ref: null, latency_samples: 0, enabled: true,
+  };
+  const largeTrack = { ...track, effects: [effect] };
+  const source = Array.from({ length: 2_983 }, (_, index) => ({
+    id: `effect-1:param_${index}`, name: `Parameter ${index}`, unit: "", minimum: 0, maximum: 1,
+    default_value: 0.5, description: "",
+  }));
+  let arrayScans = 0;
+  const metadata = new Proxy(source, {
+    get(target, property, receiver) {
+      if (property === "filter" || property === "find") arrayScans += 1;
+      return Reflect.get(target, property, receiver);
+    },
+  });
+  const host = document.createElement("div"); document.body.append(host);
+  const root = createRoot(host);
+  await act(async () => root.render(<I18nProvider initialLanguage="en"><TrackHeader
+    {...defaultProps} track={largeTrack} expanded={false} parameterMetadata={metadata}
+  /></I18nProvider>));
+  expect(arrayScans).toBe(0);
+  expect(host.querySelector(".automation-target-picker")).toBeNull();
+
+  await act(async () => root.render(<I18nProvider initialLanguage="en"><TrackHeader
+    {...defaultProps} track={largeTrack} expanded parameterMetadata={metadata}
+  /></I18nProvider>));
+  expect(arrayScans).toBe(0);
+  await act(async () => host.querySelector<HTMLButtonElement>(".automation-picker-trigger")!.click());
+  const select = host.querySelector<HTMLSelectElement>('select[aria-label="Select Parameter..."]')!;
+  expect(arrayScans).toBe(0);
+  expect(select.options.length).toBeLessThanOrEqual(101);
+  const search = host.querySelector<HTMLInputElement>('input[type="search"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "param_2982");
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    search.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(select.options.length).toBe(2);
+  expect(select.options[1].value).toBe("plugin:effect-1:param_2982");
   await act(async () => root.unmount());
   host.remove();
 });

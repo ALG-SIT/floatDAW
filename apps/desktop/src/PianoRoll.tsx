@@ -372,6 +372,14 @@ const PianoRollBody = memo(function PianoRollBody({
   const [rubberbandStart, setRubberbandStart] = useState<{ x: number; y: number } | null>(null);
   const [rubberbandCurrent, setRubberbandCurrent] = useState<{ x: number; y: number } | null>(null);
 
+  const selectionCommitEpochRef = useRef(0);
+  const selectionClipIdRef = useRef(clip.clip_id);
+  useLayoutEffect(() => {
+    if (selectionClipIdRef.current === clip.clip_id) return;
+    selectionClipIdRef.current = clip.clip_id;
+    selectionCommitEpochRef.current += 1;
+  }, [clip.clip_id]);
+
   // Ref for scroll container
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [visibleArea, setVisibleArea] = useState({ left: 0, top: 0, width: 0, height: 0 });
@@ -627,12 +635,15 @@ const PianoRollBody = memo(function PianoRollBody({
             if (selectedNotes.length) commands.push({ kind: "delete_notes", payload: { clip: clip.clip_id, notes: selectedNotes } });
             if (selectedEventIndices.length) commands.push({ kind: "delete_midi_events", payload: { clip: clip.clip_id, indices: selectedEventIndices } });
             if (commands.length) {
+              const originClipId = clip.clip_id;
+              const operationEpoch = ++selectionCommitEpochRef.current;
               void Promise.resolve(onApplyBatch({ label: t("cmd.deleteMidiNotes"), commands })).then((applied) => {
-                if (applied !== false) {
+                if (applied !== false && selectionClipIdRef.current === originClipId
+                  && selectionCommitEpochRef.current === operationEpoch) {
                   setSelectedNotes([]);
                   setSelectedEventIndices([]);
                 }
-              });
+              }, () => undefined);
             }
           }
         } else if (clipboardRef.current) {
@@ -659,9 +670,12 @@ const PianoRollBody = memo(function PianoRollBody({
             }
           }
           if (commands.length) {
+            const originClipId = clip.clip_id;
+            const operationEpoch = ++selectionCommitEpochRef.current;
             void Promise.resolve(onApplyBatch({ label: t("cmd.pasteMidiData"), commands })).then((applied) => {
-              if (applied !== false && pastedNotes) setSelectedNotes(pastedNotes);
-            });
+              if (applied !== false && pastedNotes && selectionClipIdRef.current === originClipId
+                && selectionCommitEpochRef.current === operationEpoch) setSelectedNotes(pastedNotes);
+            }, () => undefined);
           }
         }
         return;
@@ -1479,8 +1493,9 @@ const PianoRollBody = memo(function PianoRollBody({
   const activeNotes = draggedNotes ?? notes;
   const visibleTickStart = Math.max(0, xToTick(Math.max(0, visibleArea.left - 60) - 200, zoomX));
   const visibleTickEnd = xToTick(Math.max(0, visibleArea.left - 60) + visibleArea.width + 400, zoomX);
-  const visibleNotes = visibleArea.height === 0 ? activeNotes : activeNotes.filter((note) => note.start + note.len >= visibleTickStart && note.start <= visibleTickEnd
-    && keyToY(note.key, zoomY) + zoomY >= visibleArea.top - 100 && keyToY(note.key, zoomY) <= visibleArea.top + visibleArea.height + 100);
+  const visibleNotes = activeNotes.flatMap((note, index) => visibleArea.height === 0 || (note.start + note.len >= visibleTickStart && note.start <= visibleTickEnd
+    && keyToY(note.key, zoomY) + zoomY >= visibleArea.top - 100 && keyToY(note.key, zoomY) <= visibleArea.top + visibleArea.height + 100)
+    ? [{ note, index }] : []);
   const visibleKeys = visibleArea.height === 0 ? keys : keys.filter((key) => keyToY(key, zoomY) + zoomY >= visibleArea.top - 50 && keyToY(key, zoomY) <= visibleArea.top + visibleArea.height + 50);
   const magicNoteIds = useMemo(() => magicCommit?.midiNoteIds[clip.clip_id] ?? [], [magicCommit, clip.clip_id]);
   const magicArrival = useMagicArrival(magicCommit, revision, clip.clip_id, magicNoteIds);
@@ -1810,7 +1825,7 @@ const PianoRollBody = memo(function PianoRollBody({
             }}
           >
             {/* Render midi notes */}
-            {visibleNotes.map((note, index) => {
+            {visibleNotes.map(({ note, index }) => {
               const noteX = tickToX(note.start, zoomX);
               const noteW = Math.max(4, tickToX(note.len, zoomX));
               const noteY = keyToY(note.key, zoomY);

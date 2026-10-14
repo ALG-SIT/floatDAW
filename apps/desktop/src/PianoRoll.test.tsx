@@ -27,6 +27,7 @@ import {
 } from "./PianoRoll";
 import { I18nProvider } from "./i18n";
 import type { Batch, ClipDetail, Command, MidiNote } from "./types";
+import { midiNoteMagicId } from "./partnerMagic";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -50,6 +51,12 @@ function makeMidiClip(notes: MidiNote[], clipId = "clip-1"): ClipDetail {
     fades: { fade_in: null, fade_out: null },
     gain_db: 0,
   };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((complete) => { resolve = complete; });
+  return { promise, resolve };
 }
 
 describe("PianoRoll Coordinates and Helpers", () => {
@@ -265,6 +272,58 @@ describe("PianoRoll Coordinates and Helpers", () => {
       await act(async () => root.unmount()); host.remove();
     });
 
+    it("does not apply an old paste selection after switching clips", async () => {
+      const host = document.createElement("div"); document.body.append(host);
+      const root = createRoot(host);
+      const applyGate = deferred<boolean>();
+      const onApplyBatch = vi.fn((_batch: Batch) => applyGate.promise);
+      const props = { busy: false, onApplyBatch, playheadSample: 0, playing: false, sampleRate: 48_000,
+        tempoBpm: 120, tempoChanges: [], snapMode: "off" as const, onSnapModeChange: () => {} };
+      const note = { start: 0, len: DEFAULT_NOTE_LEN, key: 127, velocity: 96 };
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll clip={makeMidiClip([note], "clip-a")} {...props} /></I18nProvider>));
+      const editor = host.querySelector<HTMLElement>(".piano-roll-container")!;
+      const area = host.querySelector<HTMLElement>(".grid-notes-area")!;
+      await act(async () => area.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 4, clientY: 4 })));
+      await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "c", ctrlKey: true, bubbles: true, cancelable: true })));
+      await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "v", ctrlKey: true, bubbles: true, cancelable: true })));
+      expect(onApplyBatch.mock.calls[0]?.[0].commands[0]).toMatchObject({ payload: { clip: "clip-a" } });
+
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll clip={makeMidiClip([note], "clip-b")} {...props} /></I18nProvider>));
+      const newArea = host.querySelector<HTMLElement>(".grid-notes-area")!;
+      await act(async () => newArea.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 900, clientY: 300 })));
+      expect(host.querySelectorAll(".grid-note.selected")).toHaveLength(0);
+      applyGate.resolve(true);
+      await act(async () => { await Promise.resolve(); });
+      expect(host.querySelectorAll(".grid-note.selected")).toHaveLength(0);
+      await act(async () => root.unmount()); host.remove();
+    });
+
+    it("does not clear a new clip selection when an old cut completes", async () => {
+      const host = document.createElement("div"); document.body.append(host);
+      const root = createRoot(host);
+      const applyGate = deferred<boolean>();
+      const onApplyBatch = vi.fn((_batch: Batch) => applyGate.promise);
+      const props = { busy: false, onApplyBatch, playheadSample: 0, playing: false, sampleRate: 48_000,
+        tempoBpm: 120, tempoChanges: [], snapMode: "off" as const, onSnapModeChange: () => {} };
+      const oldNote = { start: 0, len: DEFAULT_NOTE_LEN, key: 127, velocity: 96 };
+      const newNote = { start: TICKS_PER_QUARTER * 2, len: DEFAULT_NOTE_LEN, key: 60, velocity: 80 };
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll clip={makeMidiClip([oldNote], "clip-a")} {...props} /></I18nProvider>));
+      const oldEditor = host.querySelector<HTMLElement>(".piano-roll-container")!;
+      await act(async () => host.querySelector<HTMLElement>(".grid-notes-area")!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 4, clientY: 4 })));
+      await act(async () => oldEditor.dispatchEvent(new KeyboardEvent("keydown", { key: "x", ctrlKey: true, bubbles: true, cancelable: true })));
+
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll clip={makeMidiClip([newNote], "clip-b")} {...props} /></I18nProvider>));
+      const newArea = host.querySelector<HTMLElement>(".grid-notes-area")!;
+      const newNoteNode = host.querySelector<HTMLElement>(".grid-note")!;
+      await act(async () => newArea.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0,
+        clientX: Number.parseFloat(newNoteNode.style.left) + 4, clientY: Number.parseFloat(newNoteNode.style.top) + 4 })));
+      expect(host.querySelectorAll(".grid-note.selected")).toHaveLength(1);
+      applyGate.resolve(true);
+      await act(async () => { await Promise.resolve(); });
+      expect(host.querySelectorAll(".grid-note.selected")).toHaveLength(1);
+      await act(async () => root.unmount()); host.remove();
+    });
+
     it("refreshes note virtualization when the scrolled workspace is resized", async () => {
       let notifyResize: (() => void) | null = null;
       class TestResizeObserver {
@@ -292,6 +351,39 @@ describe("PianoRoll Coordinates and Helpers", () => {
       Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 200 });
       await act(async () => notifyResize?.());
       expect(host.querySelector(".grid-note")).not.toBeNull();
+      await act(async () => root.unmount()); host.remove();
+    });
+
+    it("keeps Partner magic note IDs aligned with original note indices after virtualization", async () => {
+      let notifyResize: (() => void) | null = null;
+      class TestResizeObserver {
+        constructor(callback: ResizeObserverCallback) {
+          notifyResize = () => callback([], this as unknown as ResizeObserver);
+        }
+        observe() {}
+        disconnect() {}
+        unobserve() {}
+      }
+      vi.stubGlobal("ResizeObserver", TestResizeObserver);
+      const first = { start: 0, len: DEFAULT_NOTE_LEN, key: 127, velocity: 96 };
+      const visible = { start: 0, len: DEFAULT_NOTE_LEN, key: 100, velocity: 80 };
+      const noteId = midiNoteMagicId(visible, 0);
+      const host = document.createElement("div"); document.body.append(host);
+      const root = createRoot(host);
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
+        clip={makeMidiClip([first, visible])} busy={false} onApplyBatch={() => {}} playheadSample={0} playing={false}
+        sampleRate={48_000} tempoBpm={120} tempoChanges={[]} snapMode="off" onSnapModeChange={() => {}}
+        revision={1} magicCommit={{ runId: "magic-1", revision: 1, clipIds: ["clip-1"], trackIds: [], midiClipIds: ["clip-1"],
+          midiNoteIds: { "clip-1": [noteId] }, emittedAtMs: Date.now() }}
+      /></I18nProvider>));
+      const scroller = host.querySelector<HTMLElement>(".piano-roll-workspace")!;
+      Object.defineProperty(scroller, "clientWidth", { configurable: true, value: 400 });
+      Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 100 });
+      scroller.scrollTop = 400;
+      await act(async () => { await notifyResize?.(); scroller.dispatchEvent(new Event("scroll", { bubbles: true })); });
+      const visibleNode = host.querySelector<HTMLElement>(".grid-note")!;
+      expect(host.querySelectorAll(".grid-note")).toHaveLength(1);
+      expect(visibleNode.classList.contains("partner-magic-note")).toBe(true);
       await act(async () => root.unmount()); host.remove();
     });
 

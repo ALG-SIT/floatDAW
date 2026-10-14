@@ -17,6 +17,8 @@ let container: HTMLElement;
 const apply = vi.fn();
 beforeEach(async () => {
   apply.mockClear();
+  vi.mocked(invoke).mockReset();
+  vi.mocked(invoke).mockResolvedValue(null);
   vi.spyOn(HTMLCanvasElement.prototype, "clientWidth", "get").mockReturnValue(1000);
   vi.spyOn(HTMLCanvasElement.prototype, "clientHeight", "get").mockReturnValue(200);
   HTMLElement.prototype.setPointerCapture = vi.fn();
@@ -239,6 +241,54 @@ it("moves and deletes a point in a 775-point native fader lane with one bounded 
     svg.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 100, clientY: 40 }));
   });
   expect(apply).not.toHaveBeenCalled();
+});
+
+it("commits a released automation point after the lane is collapsed during preview flush", async () => {
+  const point: TrackDetail["automation"][number]["points"][number] = {
+    at: { type: "absolute", start: 0 }, value: -16, curve: { curve: "hold" },
+  };
+  const tracks = [audioTrack("native", [], [{
+    id: "native-fader", target: { kind: "track_fader", track: "native" },
+    timebase: "absolute_sample", state: { state: "active" }, points: [point],
+  }])];
+  const previewGate: { release: (() => void) | null } = { release: null };
+  const previewCalls: Array<{ command: string; args: unknown }> = [];
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    previewCalls.push({ command, args });
+    if (command === "preview_automation_value" && (args as { end?: boolean }).end === false) {
+      await new Promise<void>((resolve) => { previewGate.release = resolve; });
+    }
+    return null;
+  });
+  const renderTimeline = (expanded: boolean) => root.render(<I18nProvider><Timeline
+    tracks={tracks} markers={[]} sampleRate={48_000} tempoBpm={120} revision={0} playheadSample={0} playing={false}
+    selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="off"
+    onSnapModeChange={() => {}} onSelectionChange={() => {}} onApplyBatch={apply}
+    onApplyInternalBatch={() => {}} onConsolidate={() => {}}
+    loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={expanded ? new Set(["native"]) : new Set()} parameterMetadata={[]}
+  /></I18nProvider>);
+  await act(async () => renderTimeline(true));
+  const svg = document.querySelector<SVGSVGElement>(".automation-lane svg")!;
+  const pointNode = svg.querySelector("circle")!;
+  await act(async () => {
+    pointNode.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 0, clientY: 20 }));
+    svg.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 50, clientY: 30 }));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  });
+  expect(invoke).toHaveBeenCalledWith("preview_automation_value", expect.objectContaining({ end: false }));
+
+  await act(async () => {
+    svg.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 100, clientY: 40 }));
+    svg.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 100, clientY: 40 }));
+    renderTimeline(false);
+  });
+  expect(apply).not.toHaveBeenCalled();
+  previewGate.release?.();
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+  expect(previewCalls.filter(({ command, args }) => command === "preview_automation_value" && (args as { end?: boolean }).end === true)).toHaveLength(1);
+  expect(apply).toHaveBeenCalledTimes(1);
+  expect(apply.mock.calls[0][0].commands[0]).toMatchObject({ kind: "update_automation_point", payload: { target: "track:native:fader" } });
 });
 
 it("does not end an automation preview when the lane unmounts without a gesture", async () => {

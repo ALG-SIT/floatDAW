@@ -1592,13 +1592,18 @@ const AutomationLaneView = ({
     dragRef.current = null;
     previewStartedRef.current = false;
     setDraggedPoints(null);
-    void previewRef.current?.commit(async () => {
+    const previewer = previewRef.current;
+    void (async () => {
+      // Keep the durable edit in this task's continuation, outside the
+      // previewer's lifecycle. Unmounting the lane can retire previews, but
+      // it must not discard a point the user already released.
+      await previewer?.commit(async () => {});
       await invoke("preview_automation_value", { target: lane.target, value: point.value, end: true }).catch(() => undefined);
       onApplyBatch({ label: t("cmd.moveAutomationPoint"), commands: [{
         kind: "update_automation_point",
         payload: { target, point_index: index, expected, at: point.at, value: point.value },
       }] });
-    });
+    })();
   };
   const handlePointContextMenu = (e: React.MouseEvent, index: number) => {
     e.preventDefault();
