@@ -1,6 +1,6 @@
 //! Process-isolated ONNX Runtime ML worker.
 
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read};
 use std::path::Path;
 use std::time::Duration;
 
@@ -19,6 +19,10 @@ const MAX_LOADED_SESSIONS: usize = 8;
 const MAX_CACHED_MODEL_BYTES: usize = 512 * 1024 * 1024;
 const MAX_MODEL_BYTES: usize = 256 * 1024 * 1024;
 const MAX_AUDIO_SAMPLES: usize = 32 * 1024 * 1024;
+const MAX_EMBEDDING_WINDOWS: usize = 4096;
+const MAX_ONNX_PROTOBUF_FIELDS_PER_MESSAGE: usize = 65_536;
+const MAX_ONNX_PROTOBUF_FIELDS_TOTAL: usize = 1_000_000;
+const MAX_ONNX_PROTOBUF_DEPTH: usize = 64;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     run_stdio_worker(env!("CARGO_PKG_VERSION"))?;
@@ -91,12 +95,14 @@ impl WorkerState {
         if width == 0 {
             return Err("embedding input is empty".to_owned());
         }
+        let window_count = checked_embedding_window_count(input.len(), width)?;
         // Fixed-width models process every window. Dynamic-width models see the full input.
-        // Pool outputs by real sample count so a padded tail has proportional weight.
+        // Repeat the final valid sample and pool by real sample count. This
+        // preserves constant signals while keeping a short tail proportional.
         let mut vector: Vec<f64> = Vec::new();
-        for window in input.chunks(width) {
+        for window in input.chunks(width).take(window_count) {
             let mut padded = window.to_vec();
-            padded.resize(width, 0.0);
+            padded.resize(width, *window.last().expect("audio input is non-empty"));
             let tensor = Tensor::from_array(([1_usize, width], padded.into_boxed_slice()))
                 .map_err(|error| error.to_string())?;
             let outputs = loaded
@@ -452,18 +458,292 @@ fn declared_feature_width(session: &Session) -> Option<usize> {
     usize::try_from(width).ok().filter(|width| *width > 0)
 }
 
+fn checked_embedding_window_count(input_len: usize, width: usize) -> Result<usize, String> {
+    if input_len == 0 {
+        return Err("embedding input is empty".to_owned());
+    }
+    if width == 0 {
+        return Err("embedding workload rejected: model input width is zero".to_owned());
+    }
+    if width > MAX_AUDIO_SAMPLES {
+        return Err(format!(
+            "embedding workload rejected: model input width {width} exceeds {MAX_AUDIO_SAMPLES} samples"
+        ));
+    }
+    let window_count = input_len.div_ceil(width);
+    if window_count > MAX_EMBEDDING_WINDOWS {
+        return Err(format!(
+            "embedding workload rejected: {window_count} windows exceeds limit {MAX_EMBEDDING_WINDOWS}"
+        ));
+    }
+    Ok(window_count)
+}
+
+#[derive(Clone, Copy)]
+struct ProtoField<'a> {
+    number: u32,
+    wire: u8,
+    bytes: Option<&'a [u8]>,
+    varint: u64,
+}
+
+struct OnnxProtoValidator {
+    remaining_fields: usize,
+}
+
+impl OnnxProtoValidator {
+    fn new() -> Self {
+        Self {
+            remaining_fields: MAX_ONNX_PROTOBUF_FIELDS_TOTAL,
+        }
+    }
+
+    fn fields<'a>(&mut self, bytes: &'a [u8]) -> Result<Vec<ProtoField<'a>>, String> {
+        let mut fields = Vec::new();
+        let mut cursor = 0;
+        while cursor < bytes.len() {
+            if fields.len() >= MAX_ONNX_PROTOBUF_FIELDS_PER_MESSAGE {
+                return Err(
+                    "ONNX protobuf validation limit exceeded: fields per message".to_owned(),
+                );
+            }
+            if self.remaining_fields == 0 {
+                return Err("ONNX protobuf validation limit exceeded: total fields".to_owned());
+            }
+            let tag = read_varint(bytes, &mut cursor)?;
+            let number = u32::try_from(tag >> 3).map_err(|_| "invalid ONNX protobuf tag")?;
+            let wire = (tag & 7) as u8;
+            if number == 0 {
+                return Err("invalid ONNX protobuf field number".to_owned());
+            }
+            let mut field = ProtoField {
+                number,
+                wire,
+                bytes: None,
+                varint: 0,
+            };
+            match wire {
+                0 => field.varint = read_varint(bytes, &mut cursor)?,
+                1 => {
+                    cursor = cursor
+                        .checked_add(8)
+                        .filter(|end| *end <= bytes.len())
+                        .ok_or_else(|| "truncated ONNX protobuf".to_owned())?
+                }
+                2 => {
+                    let length = usize::try_from(read_varint(bytes, &mut cursor)?)
+                        .map_err(|_| "invalid ONNX protobuf length")?;
+                    let end = cursor
+                        .checked_add(length)
+                        .filter(|end| *end <= bytes.len())
+                        .ok_or_else(|| "truncated ONNX protobuf".to_owned())?;
+                    field.bytes = Some(&bytes[cursor..end]);
+                    cursor = end;
+                }
+                5 => {
+                    cursor = cursor
+                        .checked_add(4)
+                        .filter(|end| *end <= bytes.len())
+                        .ok_or_else(|| "truncated ONNX protobuf".to_owned())?
+                }
+                _ => return Err("unsupported ONNX protobuf wire type".to_owned()),
+            }
+            self.remaining_fields -= 1;
+            fields.push(field);
+        }
+        Ok(fields)
+    }
+}
+
+fn read_varint(bytes: &[u8], cursor: &mut usize) -> Result<u64, String> {
+    let mut value = 0_u64;
+    for shift in (0..70).step_by(7) {
+        let byte = *bytes
+            .get(*cursor)
+            .ok_or_else(|| "truncated ONNX protobuf".to_owned())?;
+        *cursor += 1;
+        if shift == 63 && byte > 1 {
+            return Err("invalid ONNX protobuf varint".to_owned());
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    Err("invalid ONNX protobuf varint".to_owned())
+}
+
+fn external_tensor(bytes: &[u8], validator: &mut OnnxProtoValidator) -> Result<bool, String> {
+    Ok(validator.fields(bytes)?.iter().any(|field| {
+        (field.number == 13 && field.wire == 2)
+            || (field.number == 14 && field.wire == 0 && field.varint == 1)
+    }))
+}
+
+fn check_onnx_depth(depth: usize) -> Result<(), String> {
+    if depth > MAX_ONNX_PROTOBUF_DEPTH {
+        return Err("ONNX protobuf validation limit exceeded: nesting depth".to_owned());
+    }
+    Ok(())
+}
+
+fn external_sparse_tensor(
+    bytes: &[u8],
+    validator: &mut OnnxProtoValidator,
+    depth: usize,
+) -> Result<bool, String> {
+    check_onnx_depth(depth)?;
+    for field in validator.fields(bytes)? {
+        if field.wire == 2 {
+            if field.number == 1 && external_tensor(field.bytes.unwrap(), validator)? {
+                return Ok(true);
+            }
+            if field.number == 2 && external_tensor(field.bytes.unwrap(), validator)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn external_attribute(
+    bytes: &[u8],
+    validator: &mut OnnxProtoValidator,
+    depth: usize,
+) -> Result<bool, String> {
+    check_onnx_depth(depth)?;
+    for field in validator.fields(bytes)? {
+        let Some(value) = field.bytes else { continue };
+        let found = match field.number {
+            5 | 10 => external_tensor(value, validator)?,
+            6 | 11 => external_graph(value, validator, depth + 1)?,
+            22 | 23 => external_sparse_tensor(value, validator, depth + 1)?,
+            _ => false,
+        };
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn external_node(
+    bytes: &[u8],
+    validator: &mut OnnxProtoValidator,
+    depth: usize,
+) -> Result<bool, String> {
+    check_onnx_depth(depth)?;
+    for field in validator.fields(bytes)? {
+        if field.number == 5
+            && field.wire == 2
+            && external_attribute(field.bytes.unwrap(), validator, depth + 1)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn external_function(
+    bytes: &[u8],
+    validator: &mut OnnxProtoValidator,
+    depth: usize,
+) -> Result<bool, String> {
+    check_onnx_depth(depth)?;
+    for field in validator.fields(bytes)? {
+        if field.wire != 2 {
+            continue;
+        }
+        let value = field.bytes.unwrap();
+        let found = match field.number {
+            7 => external_node(value, validator, depth + 1)?,
+            11 => external_attribute(value, validator, depth + 1)?,
+            _ => false,
+        };
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn external_graph(
+    bytes: &[u8],
+    validator: &mut OnnxProtoValidator,
+    depth: usize,
+) -> Result<bool, String> {
+    check_onnx_depth(depth)?;
+    for field in validator.fields(bytes)? {
+        if field.wire != 2 {
+            continue;
+        }
+        let value = field.bytes.unwrap();
+        let found = match field.number {
+            1 => external_node(value, validator, depth + 1)?,
+            5 => external_tensor(value, validator)?,
+            15 => external_sparse_tensor(value, validator, depth + 1)?,
+            _ => false,
+        };
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Rejects ONNX external tensor data before ORT can load files outside the bounded model blob.
+fn model_contains_external_data(model: &[u8]) -> Result<bool, String> {
+    let mut validator = OnnxProtoValidator::new();
+    for field in validator.fields(model)? {
+        if field.wire != 2 {
+            continue;
+        }
+        let value = field.bytes.unwrap();
+        let found = match field.number {
+            7 => external_graph(value, &mut validator, 1)?,
+            25 => external_function(value, &mut validator, 1)?,
+            20 => {
+                let mut found = false;
+                for entry in validator.fields(value)? {
+                    if entry.wire == 2 && matches!(entry.number, 1 | 2) {
+                        found |= external_graph(entry.bytes.unwrap(), &mut validator, 1)?;
+                    }
+                }
+                found
+            }
+            _ => false,
+        };
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn build_session_with_fallback(model_path: &Path) -> Result<LoadedSession, String> {
-    let model_bytes = std::fs::metadata(model_path)
+    let metadata = std::fs::metadata(model_path)
         .map_err(|_| "model file is unavailable".to_owned())?
         .len();
-    if model_bytes == 0 || model_bytes > MAX_MODEL_BYTES as u64 {
+    if metadata == 0 || metadata > MAX_MODEL_BYTES as u64 {
         return Err("model file exceeds the 256 MiB limit or is empty".to_owned());
     }
-    let model_bytes = model_bytes as usize;
+    let file =
+        std::fs::File::open(model_path).map_err(|_| "model file is unavailable".to_owned())?;
+    let mut model = Vec::with_capacity(metadata as usize);
+    file.take((MAX_MODEL_BYTES as u64) + 1)
+        .read_to_end(&mut model)
+        .map_err(|_| "model file is unavailable".to_owned())?;
+    if model.is_empty() || model.len() > MAX_MODEL_BYTES {
+        return Err("model file exceeds the 256 MiB limit or is empty".to_owned());
+    }
+    if model_contains_external_data(&model)? {
+        return Err("ONNX models with external tensor data are not supported".to_owned());
+    }
+    let model_bytes = model.len();
     if std::env::consts::OS == "macos"
         && std::env::var_os("FLOAT_ML_WORKER_DEBUG_FAIL_ACCEL_EP").is_none()
     {
-        match build_coreml_session(model_path) {
+        match build_coreml_session(&model) {
             Ok(session) => {
                 return Ok(LoadedSession {
                     session,
@@ -475,7 +755,7 @@ fn build_session_with_fallback(model_path: &Path) -> Result<LoadedSession, Strin
         }
     }
 
-    let session = build_cpu_session(model_path)?;
+    let session = build_cpu_session(&model)?;
     Ok(LoadedSession {
         session,
         ep_id: "CPU".to_owned(),
@@ -496,7 +776,7 @@ fn build_session_with_fallback(model_path: &Path) -> Result<LoadedSession, Strin
 ///
 /// MLProgram needs macOS 13 or newer. On older systems the session fails to
 /// build and the caller falls back to CPU, which is the pre-existing behaviour.
-fn build_coreml_session(model_path: &Path) -> Result<Session, String> {
+fn build_coreml_session(model: &[u8]) -> Result<Session, String> {
     Session::builder()
         .map_err(|error| error.to_string())?
         .with_execution_providers([ep::CoreML::default()
@@ -504,16 +784,16 @@ fn build_coreml_session(model_path: &Path) -> Result<Session, String> {
             .build()
             .error_on_failure()])
         .map_err(|error| error.to_string())?
-        .commit_from_file(model_path)
+        .commit_from_memory(model)
         .map_err(|error| error.to_string())
 }
 
-fn build_cpu_session(model_path: &Path) -> Result<Session, String> {
+fn build_cpu_session(model: &[u8]) -> Result<Session, String> {
     Session::builder()
         .map_err(|error| error.to_string())?
         .with_execution_providers([ep::CPU::default().build().error_on_failure()])
         .map_err(|error| error.to_string())?
-        .commit_from_file(model_path)
+        .commit_from_memory(model)
         .map_err(|error| error.to_string())
 }
 
@@ -744,6 +1024,124 @@ mod audio_input_tests {
         let result = build_session_with_fallback(&path);
         std::fs::remove_file(path).unwrap();
         assert!(result.err().unwrap().contains("256 MiB"));
+    }
+
+    #[test]
+    fn external_tensor_data_is_rejected_and_embedded_fixture_is_accepted() {
+        fn varint(mut value: u64) -> Vec<u8> {
+            let mut output = Vec::new();
+            while value >= 0x80 {
+                output.push((value as u8) | 0x80);
+                value >>= 7;
+            }
+            output.push(value as u8);
+            output
+        }
+        fn message_field(number: u8, value: &[u8]) -> Vec<u8> {
+            let mut output = varint(u64::from(number) << 3 | 2);
+            output.extend(varint(value.len() as u64));
+            output.extend(value);
+            output
+        }
+        fn enum_field(number: u8, value: u64) -> Vec<u8> {
+            let mut output = varint(u64::from(number) << 3);
+            output.extend(varint(value));
+            output
+        }
+
+        let fixture = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../crates/float-ml/tests/fixtures/tiny_embedding.onnx"),
+        )
+        .unwrap();
+        assert!(!model_contains_external_data(&fixture).unwrap());
+
+        let mut tensor = enum_field(14, 1); // TensorProto.data_location = EXTERNAL.
+        tensor.extend(message_field(13, b"")); // TensorProto.external_data.
+        let graph = message_field(5, &tensor); // GraphProto.initializer.
+        let model = message_field(7, &graph); // ModelProto.graph.
+        assert!(model_contains_external_data(&model).unwrap());
+
+        let attribute = message_field(5, &tensor); // AttributeProto.t.
+        let node = message_field(5, &attribute); // NodeProto.attribute.
+        let function = message_field(7, &node); // FunctionProto.node.
+        let model_function = message_field(25, &function); // ModelProto.functions.
+        assert!(model_contains_external_data(&model_function).unwrap());
+    }
+
+    #[test]
+    fn embedding_window_limits_reject_huge_widths_and_call_counts() {
+        assert_eq!(checked_embedding_window_count(9, 8).unwrap(), 2);
+        assert!(
+            checked_embedding_window_count(1, MAX_AUDIO_SAMPLES + 1)
+                .unwrap_err()
+                .contains("input width")
+        );
+        assert!(
+            checked_embedding_window_count(MAX_AUDIO_SAMPLES, 8)
+                .unwrap_err()
+                .contains("windows exceeds limit")
+        );
+    }
+
+    #[test]
+    fn onnx_validator_bounds_field_allocations_and_nested_graph_depth() {
+        let mut repeated_fields =
+            Vec::with_capacity((MAX_ONNX_PROTOBUF_FIELDS_PER_MESSAGE + 1) * 2);
+        for _ in 0..=MAX_ONNX_PROTOBUF_FIELDS_PER_MESSAGE {
+            repeated_fields.extend([8, 0]); // field 1, varint 0
+        }
+        assert!(
+            model_contains_external_data(&repeated_fields)
+                .unwrap_err()
+                .contains("fields per message")
+        );
+
+        fn message_field(number: u8, value: &[u8]) -> Vec<u8> {
+            fn varint(mut value: u64) -> Vec<u8> {
+                let mut output = Vec::new();
+                while value >= 0x80 {
+                    output.push((value as u8) | 0x80);
+                    value >>= 7;
+                }
+                output.push(value as u8);
+                output
+            }
+            let mut output = varint(u64::from(number) << 3 | 2);
+            output.extend(varint(value.len() as u64));
+            output.extend(value);
+            output
+        }
+
+        let mut nested_graph = Vec::new();
+        for _ in 0..=MAX_ONNX_PROTOBUF_DEPTH {
+            let attribute = message_field(6, &nested_graph); // AttributeProto.g.
+            let node = message_field(5, &attribute); // NodeProto.attribute.
+            nested_graph = message_field(1, &node); // GraphProto.node.
+        }
+        let nested_model = message_field(7, &nested_graph); // ModelProto.graph.
+        assert!(
+            model_contains_external_data(&nested_model)
+                .unwrap_err()
+                .contains("nesting depth")
+        );
+
+        // Each FunctionProto remains below its per-message limit, while the
+        // total number of fields across one model exceeds the shared budget.
+        let mut function_with_many_names = Vec::new();
+        for _ in 0..60_000 {
+            function_with_many_names.extend(message_field(1, &[])); // FunctionProto.name.
+        }
+        let mut many_functions_model = Vec::new();
+        for _ in 0..17 {
+            many_functions_model.extend(message_field(25, &function_with_many_names));
+            // ModelProto.functions.
+        }
+        assert!(
+            model_contains_external_data(&many_functions_model)
+                .unwrap_err()
+                .contains("total fields")
+        );
     }
 
     #[test]

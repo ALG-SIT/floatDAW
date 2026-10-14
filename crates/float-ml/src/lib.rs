@@ -534,7 +534,10 @@ impl SupervisorConfig {
     pub fn new(executable: impl AsRef<Path>) -> Self {
         Self {
             executable: executable.as_ref().to_path_buf(),
-            request_timeout: Duration::from_secs(2),
+            // Offline ML jobs process complete audio assets and may invoke a
+            // fixed-width model many times. Keep the deadline finite while
+            // giving those jobs a useful production budget.
+            request_timeout: Duration::from_secs(10 * 60),
             shutdown_timeout: Duration::from_millis(500),
             restart_policy: RestartPolicy::default(),
             environment: Vec::new(),
@@ -880,7 +883,8 @@ impl MlWorkerSupervisor {
                 protocol_version: IPC_PROTOCOL_VERSION,
             },
         )?;
-        let capabilities = match session.rx.recv_timeout(self.config.request_timeout) {
+        let handshake_timeout = self.config.request_timeout.min(Duration::from_secs(2));
+        let capabilities = match session.rx.recv_timeout(handshake_timeout) {
             Ok(Ok(WorkerResponse::Handshake { capabilities })) => capabilities,
             Ok(Ok(other)) => {
                 let _ = session.child.kill();
@@ -1193,5 +1197,15 @@ mod tests {
         assert!(!supervisor.is_spawned());
         assert_eq!(supervisor.health(), WorkerHealth::NotStarted);
         assert!(supervisor.last_capabilities().is_none());
+    }
+
+    #[test]
+    fn default_request_deadline_covers_bounded_offline_audio_jobs() {
+        let config = SupervisorConfig::new("unused-worker");
+        assert_eq!(config.request_timeout, Duration::from_secs(10 * 60));
+        assert_eq!(
+            config.request_timeout.min(Duration::from_secs(2)),
+            Duration::from_secs(2)
+        );
     }
 }

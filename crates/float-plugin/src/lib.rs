@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::fence;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use float_dsp::{
@@ -465,7 +466,7 @@ pub trait PluginInstance: Send {
 /// shared immutable data while exactly one audio callback mutates DSP history.
 pub enum RtPluginProcessor {
     /// Float three-band equalizer.
-    Eq(RtThreeBandEq),
+    Eq(Box<RtThreeBandEq>),
     /// Float feed-forward compressor.
     Compressor(RtCompressor),
     /// Float sixteen-voice polyphonic synthesizer.
@@ -514,7 +515,7 @@ impl RtPluginProcessor {
         media: &[Option<PadSample>],
     ) -> Result<Self, PluginError> {
         let processor = match id {
-            "float.eq" => Self::Eq(RtThreeBandEq::new(sample_rate)),
+            "float.eq" => Self::Eq(Box::new(RtThreeBandEq::new(sample_rate))),
             "float.comp" => Self::Compressor(RtCompressor::new(sample_rate)),
             "float.synth" => Self::Synth(Box::new(PolySynth::new(sample_rate))),
             "float.drums" => Self::DrumSynth(Box::new(DrumSynth::with_samples(
@@ -811,8 +812,13 @@ pub struct RtThreeBandEq {
     mid_frequency_hz: AtomicU64,
     high_gain_db: AtomicU64,
     coefficients: [AtomicU32; 15],
+    cached_coefficients: [AtomicU32; 15],
+    coefficient_generation: AtomicU64,
+    cached_generation: AtomicU64,
     state: [[AtomicU32; 12]; 2],
     updating_coefficients: AtomicBool,
+    #[cfg(test)]
+    coefficient_recomputes: [AtomicU64; 3],
     sample_rate: f64,
 }
 
@@ -825,44 +831,58 @@ impl RtThreeBandEq {
             mid_frequency_hz: AtomicU64::new(1_000.0_f64.to_bits()),
             high_gain_db: AtomicU64::new(0.0_f64.to_bits()),
             coefficients: std::array::from_fn(|_| AtomicU32::new(0)),
+            cached_coefficients: std::array::from_fn(|_| AtomicU32::new(0)),
+            coefficient_generation: AtomicU64::new(0),
+            cached_generation: AtomicU64::new(0),
             state: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
             updating_coefficients: AtomicBool::new(true),
+            #[cfg(test)]
+            coefficient_recomputes: std::array::from_fn(|_| AtomicU64::new(0)),
             sample_rate,
         }
         .with_updated_coefficients()
     }
 
     fn with_updated_coefficients(self) -> Self {
-        self.update_coefficients();
+        self.update_coefficients(None);
+        for (cached, coefficient) in self.cached_coefficients.iter().zip(&self.coefficients) {
+            cached.store(coefficient.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
         self.updating_coefficients.store(false, Ordering::Release);
         self
     }
 
-    fn update_coefficients(&self) {
+    fn update_coefficients(&self, section: Option<usize>) {
         let gains = [
             f64::from_bits(self.low_gain_db.load(Ordering::Acquire)),
             f64::from_bits(self.mid_gain_db.load(Ordering::Acquire)),
             f64::from_bits(self.high_gain_db.load(Ordering::Acquire)),
         ];
         let frequency = f64::from_bits(self.mid_frequency_hz.load(Ordering::Acquire));
-        let filters = [
-            BiquadCoefficients::low_shelf(self.sample_rate, 180.0, gains[0]),
-            BiquadCoefficients::peaking(self.sample_rate, frequency, 1.0, gains[1]),
-            BiquadCoefficients::high_shelf(
-                self.sample_rate,
-                8_000.0_f64.min(self.sample_rate * 0.45),
-                gains[2],
-            ),
-        ];
-        for (filter_index, filter) in filters.into_iter().enumerate() {
+        for filter_index in 0..3 {
+            if section.is_some_and(|selected| selected != filter_index) {
+                continue;
+            }
+            let filter = match filter_index {
+                0 => BiquadCoefficients::low_shelf(self.sample_rate, 180.0, gains[0]),
+                1 => BiquadCoefficients::peaking(self.sample_rate, frequency, 1.0, gains[1]),
+                _ => BiquadCoefficients::high_shelf(
+                    self.sample_rate,
+                    8_000.0_f64.min(self.sample_rate * 0.45),
+                    gains[2],
+                ),
+            };
+            let base = filter_index * 5;
             for (coefficient_index, coefficient) in
                 [filter.b0, filter.b1, filter.b2, filter.a1, filter.a2]
                     .into_iter()
                     .enumerate()
             {
-                self.coefficients[filter_index * 5 + coefficient_index]
-                    .store((coefficient as f32).to_bits(), Ordering::Release);
+                self.coefficients[base + coefficient_index]
+                    .store((coefficient as f32).to_bits(), Ordering::Relaxed);
             }
+            #[cfg(test)]
+            self.coefficient_recomputes[filter_index].fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -877,26 +897,24 @@ impl RtThreeBandEq {
         {
             return false;
         }
-        match id {
-            "low_gain_db" if (-18.0..=18.0).contains(&value) => {
-                self.low_gain_db.store(value.to_bits(), Ordering::Release);
-            }
-            "mid_gain_db" if (-18.0..=18.0).contains(&value) => {
-                self.mid_gain_db.store(value.to_bits(), Ordering::Release);
-            }
-            "mid_frequency_hz" if (120.0..=8_000.0).contains(&value) => {
-                self.mid_frequency_hz
-                    .store(value.to_bits(), Ordering::Release);
-            }
-            "high_gain_db" if (-18.0..=18.0).contains(&value) => {
-                self.high_gain_db.store(value.to_bits(), Ordering::Release);
-            }
+        let (target, section) = match id {
+            "low_gain_db" if (-18.0..=18.0).contains(&value) => (&self.low_gain_db, 0),
+            "mid_gain_db" if (-18.0..=18.0).contains(&value) => (&self.mid_gain_db, 1),
+            "mid_frequency_hz" if (120.0..=8_000.0).contains(&value) => (&self.mid_frequency_hz, 1),
+            "high_gain_db" if (-18.0..=18.0).contains(&value) => (&self.high_gain_db, 2),
             _ => {
                 self.updating_coefficients.store(false, Ordering::Release);
                 return false;
             }
+        };
+        if f64::from_bits(target.load(Ordering::Acquire)) == value {
+            self.updating_coefficients.store(false, Ordering::Release);
+            return true;
         }
-        self.update_coefficients();
+        self.coefficient_generation.fetch_add(1, Ordering::AcqRel);
+        target.store(value.to_bits(), Ordering::Relaxed);
+        self.update_coefficients(Some(section));
+        self.coefficient_generation.fetch_add(1, Ordering::Release);
         self.updating_coefficients.store(false, Ordering::Release);
         true
     }
@@ -908,15 +926,22 @@ impl RtThreeBandEq {
     }
 
     fn process_frame(&self, left: &mut f32, right: &mut f32) {
-        if self.updating_coefficients.load(Ordering::Acquire) {
-            return;
+        let generation = self.coefficient_generation.load(Ordering::Acquire);
+        if generation & 1 == 0 && self.cached_generation.load(Ordering::Relaxed) != generation {
+            let coefficients = std::array::from_fn::<_, 15, _>(|index| {
+                f32::from_bits(self.coefficients[index].load(Ordering::Relaxed))
+            });
+            fence(Ordering::Acquire);
+            if self.coefficient_generation.load(Ordering::Relaxed) == generation {
+                for (cached, coefficient) in self.cached_coefficients.iter().zip(coefficients) {
+                    cached.store(coefficient.to_bits(), Ordering::Relaxed);
+                }
+                self.cached_generation.store(generation, Ordering::Relaxed);
+            }
         }
         let coefficients = std::array::from_fn::<_, 15, _>(|index| {
-            f32::from_bits(self.coefficients[index].load(Ordering::Acquire))
+            f32::from_bits(self.cached_coefficients[index].load(Ordering::Relaxed))
         });
-        if self.updating_coefficients.load(Ordering::Acquire) {
-            return;
-        }
         for (channel, sample) in [left, right].into_iter().enumerate() {
             let mut value = *sample;
             for filter in 0..3 {
@@ -2763,6 +2788,66 @@ mod tests {
             }
         }
         assert!(10.0 * (output_energy / input_energy).log10() > 10.0);
+    }
+
+    #[test]
+    fn realtime_eq_skips_unchanged_values_and_recomputes_only_the_affected_section() {
+        let eq = RtThreeBandEq::new(48_000);
+        let initial = std::array::from_fn::<_, 3, _>(|index| {
+            eq.coefficient_recomputes[index].load(Ordering::Relaxed)
+        });
+        assert_eq!(initial, [1, 1, 1]);
+
+        assert!(eq.set_parameter("low_gain_db", 0.0));
+        assert_eq!(
+            std::array::from_fn::<_, 3, _>(|index| {
+                eq.coefficient_recomputes[index].load(Ordering::Relaxed)
+            }),
+            initial
+        );
+
+        assert!(eq.set_parameter("low_gain_db", 6.0));
+        assert_eq!(
+            std::array::from_fn::<_, 3, _>(|index| {
+                eq.coefficient_recomputes[index].load(Ordering::Relaxed)
+            }),
+            [initial[0] + 1, initial[1], initial[2]]
+        );
+
+        assert!(eq.set_parameter("mid_frequency_hz", 2_000.0));
+        assert_eq!(
+            std::array::from_fn::<_, 3, _>(|index| {
+                eq.coefficient_recomputes[index].load(Ordering::Relaxed)
+            }),
+            [initial[0] + 1, initial[1] + 1, initial[2]]
+        );
+    }
+
+    #[test]
+    fn realtime_eq_keeps_processing_the_cached_bank_during_updates() {
+        let eq = std::sync::Arc::new(RtThreeBandEq::new(48_000));
+        assert!(eq.set_parameter("low_gain_db", 12.0));
+        let update_eq = std::sync::Arc::clone(&eq);
+        let updater = std::thread::spawn(move || {
+            for index in 0..2_000 {
+                let frequency = if index % 2 == 0 { 1_500.0 } else { 2_500.0 };
+                while !update_eq.set_parameter("mid_frequency_hz", frequency) {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        let mut energy = 0.0_f64;
+        for frame in 0..48_000 {
+            let input = (std::f64::consts::TAU * 60.0 * f64::from(frame) / 48_000.0).sin() as f32;
+            let (mut left, mut right) = (input, input);
+            eq.process_frame(&mut left, &mut right);
+            if frame > 24_000 {
+                energy += f64::from(left * left);
+            }
+            assert!(left.is_finite() && right.is_finite());
+        }
+        updater.join().unwrap();
+        assert!(energy / 24_000.0 > 0.5);
     }
 
     #[test]

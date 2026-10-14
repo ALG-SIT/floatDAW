@@ -176,6 +176,27 @@ fn embedding_job_round_trips_over_ipc_with_fixture_model() {
 }
 
 #[test]
+fn embedding_pads_partial_fixed_width_tail_without_discounting_constant_signal() {
+    let mut supervisor = MlWorkerSupervisor::new(config());
+    let mut full_window = fixture_job("tail-full-window");
+    let EmbeddingInput::Pcm { samples, .. } = &mut full_window.input else {
+        unreachable!();
+    };
+    *samples = vec![1.0; 8];
+    let expected = supervisor.embed(full_window).unwrap();
+
+    let mut job = fixture_job("tail-repeat");
+    let EmbeddingInput::Pcm { samples, .. } = &mut job.input else {
+        unreachable!();
+    };
+    *samples = vec![1.0; 9];
+
+    let output = supervisor.embed(job).unwrap();
+    assert_eq!(output.vector, expected.vector);
+    supervisor.shutdown().unwrap();
+}
+
+#[test]
 fn embedding_cache_hit_does_not_recompute_same_key() {
     let mut supervisor = MlWorkerSupervisor::new(config());
     let first = supervisor.embed(fixture_job("pcm-fixture-cache")).unwrap();
