@@ -317,12 +317,12 @@ function ClipPanel({
 
       {/* Clip metrics */}
       <dl className="ci-props">
-        <dt>{t("contextInspector.clip.gainLabel")}</dt>
+        {clip.content.type === "audio" && <><dt>{t("contextInspector.clip.gainLabel")}</dt>
         <dd data-testid="ci-clip-gain">
           <Knob size="small" label={t("contextInspector.clip.gainLabel")} value={gainDraft} min={-60} max={12} step={0.5} defaultValue={0}
             disabled={busy} format={formatGainDb} onChange={setGainDraft} onCommit={value => void commitGain(value)}
             onCancel={() => setGainDraft(currentClip.current.gain_db)} />
-        </dd>
+        </dd></>}
 
         <dt>{t("contextInspector.clip.startLabel")}</dt>
         <dd data-testid="ci-clip-start">
@@ -340,8 +340,7 @@ function ClipPanel({
       </dl>
 
       {/* Mute toggle */}
-      {clip.content.type === "audio" && (
-        <div className="ci-actions">
+      <div className="ci-actions">
           <button
             className={`ci-toggle-btn${clip.muted ? " active" : ""}`}
             disabled={busy}
@@ -351,8 +350,7 @@ function ClipPanel({
           >
             {t("contextInspector.track.muteLabel")}
           </button>
-        </div>
-      )}
+      </div>
 
       {children}
     </section>

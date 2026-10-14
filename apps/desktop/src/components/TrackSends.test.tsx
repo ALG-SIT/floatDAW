@@ -3,7 +3,7 @@
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { TrackSends, formatBusChannels, isPortAvailable } from "./TrackSends";
+import { TrackSends, formatBusChannels, isPortAvailable, sendRouteKey } from "./TrackSends";
 import { I18nProvider } from "../i18n";
 import type {
   PluginBusLayout,
@@ -16,6 +16,13 @@ import type {
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 describe("TrackSends", () => {
+  it("builds distinct draft keys for sends that share tracks but use different ports", () => {
+    const main = sendRouteKey("source", "destination", null, null);
+    const sidechain = sendRouteKey("source", "destination", { instance: "fx-a", bus: 0 }, { instance: "fx-b", bus: 1 });
+    expect(main).not.toBe(sidechain);
+    expect(sendRouteKey("source", "destination", { instance: "fx-a", bus: 0 }, null))
+      .not.toBe(sendRouteKey("source", "destination", { instance: "fx-a", bus: 1 }, null));
+  });
   let container: HTMLDivElement;
   let root: ReturnType<typeof createRoot>;
 

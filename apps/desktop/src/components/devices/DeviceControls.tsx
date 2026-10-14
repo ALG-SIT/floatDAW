@@ -241,7 +241,7 @@ export interface DragPoint {
 
 export interface DragHandlers<T> {
   /** Starts a gesture from a viewBox point; return null to ignore the press. */
-  start: (point: DragPoint) => T | null;
+  start: (point: DragPoint, target?: EventTarget | null) => T | null;
   /** `dx`/`dy` are viewBox units since the press, already scaled for Shift fine mode. */
   move: (context: T, delta: { dx: number; dy: number; point: DragPoint }) => ParamValues;
 }
@@ -284,7 +284,7 @@ export function useSvgDrag<T>(ctl: DeviceController, handlers: DragHandlers<T>) 
     onPointerDown: (event: ReactPointerEvent<SVGSVGElement>) => {
       if (event.button !== 0) return;
       const point = toPoint(event);
-      const context = handlersRef.current.start(point);
+      const context = handlersRef.current.start(point, event.target);
       if (context === null) return;
       event.preventDefault();
       event.currentTarget.setPointerCapture?.(event.pointerId);

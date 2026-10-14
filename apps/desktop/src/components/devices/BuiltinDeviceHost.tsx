@@ -18,6 +18,7 @@ import "./devices.css";
 export interface DeviceProps {
   ctl: DeviceController;
   meters: DeviceMeters;
+  sampleRate: number;
   /** Instance this device edits, for commands addressed to it directly. */
   instanceId: string;
   /** ADR-0090 media slots, one entry per pad or zone; null where empty. */
@@ -64,6 +65,7 @@ export function resolveBuiltinDevice(backend: string, pluginId: string, paramete
 
 export interface BuiltinDeviceHostProps {
   instanceId: string;
+  sampleRate: number;
   device: DeviceComponent;
   enabled: boolean;
   parameters: readonly PluginEditorParameter[];
@@ -82,12 +84,12 @@ export interface BuiltinDeviceHostProps {
   canLoadFiles?: boolean;
 }
 
-export function BuiltinDeviceHost({ instanceId, device: Device, enabled, parameters, onCommit, onPreview, meterIntervalMs = 50, mediaSlots = [], canLoadFiles = false }: BuiltinDeviceHostProps) {
+export function BuiltinDeviceHost({ instanceId, sampleRate, device: Device, enabled, parameters, onCommit, onPreview, meterIntervalMs = 50, mediaSlots = [], canLoadFiles = false }: BuiltinDeviceHostProps) {
   const ctl = useDeviceController({ parameters, onCommit, onPreview });
   const meters = useEditorMeters(instanceId, meterIntervalMs > 0, meterIntervalMs);
   return (
     <div className={`device-host ${enabled ? "" : "bypassed"}`} data-testid="builtin-device">
-      <Device ctl={ctl} meters={meters} instanceId={instanceId} mediaSlots={mediaSlots} canLoadFiles={canLoadFiles} />
+      <Device ctl={ctl} meters={meters} sampleRate={sampleRate} instanceId={instanceId} mediaSlots={mediaSlots} canLoadFiles={canLoadFiles} />
     </div>
   );
 }

@@ -86,6 +86,7 @@ const stateFor = (plugin: string, revision = 1, mediaSlots: PluginEditorState["m
   plugin_id: { backend: "builtin", id: plugin },
   enabled: true,
   revision,
+  sample_rate: 48_000,
   media_slots: mediaSlots,
   parameters: CATALOG[plugin].map(param),
 });
@@ -266,6 +267,21 @@ describe("built-in device editors", () => {
     expect(container.textContent).toContain("ゲインリダクション");
   });
 
+  it("shows fixed shelf regions and keeps the draggable mid peak at its selected center", async () => {
+    await render("float.eq");
+    const regionRects = [...container.querySelectorAll<SVGRectElement>(".eq-band-region")];
+    const lowEdge = Number(container.querySelectorAll<SVGLineElement>(".eq-split.fixed")[0].getAttribute("x1"));
+    const highEdge = Number(container.querySelectorAll<SVGLineElement>(".eq-split.fixed")[1].getAttribute("x1"));
+    const midCenter = Number(container.querySelector<SVGLineElement>(".eq-split-handle line")!.getAttribute("x1"));
+    expect(regionRects).toHaveLength(3);
+    expect(Number(regionRects[0].getAttribute("x")) + Number(regionRects[0].getAttribute("width"))).toBeCloseTo(lowEdge, 5);
+    expect(Number(regionRects[1].getAttribute("x"))).toBeCloseTo(lowEdge, 5);
+    expect(Number(regionRects[1].getAttribute("x")) + Number(regionRects[1].getAttribute("width"))).toBeCloseTo(highEdge, 5);
+    expect(Number(regionRects[2].getAttribute("x"))).toBeCloseTo(highEdge, 5);
+    expect(midCenter).not.toBeCloseTo(highEdge, 0);
+    expect(container.querySelector(".eq-split-handle")?.getAttribute("aria-valuenow")).toBe("1000");
+  });
+
   it("drags an EQ band: previews while moving and commits one command on release", async () => {
     await render("float.eq");
     const svg = container.querySelector("[data-testid='eq-display']")!;
@@ -308,6 +324,25 @@ describe("built-in device editors", () => {
     expect(commits[0].value).toBeGreaterThan(1500);
   });
 
+  it("routes a mid node gesture to gain even when its hit area overlaps the frequency split", async () => {
+    await render("float.eq");
+    const svg = container.querySelector<SVGSVGElement>("[data-testid='eq-display']")!;
+    sizeSvg(svg);
+    const node = container.querySelector<SVGGElement>(".eq-node[data-band='mid']")!;
+    const splitX = Number(container.querySelector<SVGLineElement>(".eq-split-handle line")!.getAttribute("x1"));
+    const centerY = Number(node.querySelector("circle")!.getAttribute("cy"));
+    await act(async () => {
+      pointer(node, "pointerdown", splitX, centerY);
+      pointer(svg, "pointermove", splitX, centerY - 35);
+      pointer(svg, "pointerup", splitX, centerY - 35);
+      await vi.advanceTimersByTimeAsync(40);
+    });
+    const commits = calls("set_plugin_editor_parameter") as { paramId: string; value: number }[];
+    expect(commits).toHaveLength(1);
+    expect(commits[0].paramId).toBe("mid_gain_db");
+    expect(commits[0].value).toBeGreaterThan(0);
+  });
+
   it("adjusts a focused EQ band from the keyboard with one commit per key release", async () => {
     await render("float.eq");
     const node = container.querySelector("[data-band='mid']") as SVGGElement;
@@ -321,6 +356,21 @@ describe("built-in device editors", () => {
     expect(commits).toHaveLength(1);
     expect(commits[0]).toMatchObject({ paramId: "mid_gain_db" });
     expect(commits[0].value).toBeGreaterThan(0);
+  });
+
+  it("does not change mid frequency from horizontal keys on the high-gain node", async () => {
+    await render("float.eq");
+    const node = container.querySelector("[data-band='high']") as SVGGElement;
+    await act(async () => {
+      node.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+      node.dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowLeft", bubbles: true }));
+      node.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      node.dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowRight", bubbles: true }));
+      await vi.advanceTimersByTimeAsync(40);
+    });
+    expect(state.parameters.find((parameter) => parameter.id === "mid_frequency_hz")?.value).toBe(1000);
+    expect(calls("preview_plugin_editor_parameter").some((args) => (args as { paramId: string }).paramId === "mid_frequency_hz")).toBe(false);
+    expect(calls("set_plugin_editor_parameter").some((args) => (args as { paramId: string }).paramId === "mid_frequency_hz")).toBe(false);
   });
 
   it("restores the committed sound and shows the rollback banner when a gesture is rejected", async () => {

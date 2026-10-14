@@ -43,7 +43,9 @@ import { CommandPalette } from "./components/CommandPalette";
 import { ShortcutsDialog, shortcutHint } from "./components/ShortcutsDialog";
 import { TempoMapEditor } from "./components/TempoMapEditor";
 import { useUndoNotice } from "./useUndoNotice";
-import { TrackSends } from "./components/TrackSends";
+import { AuditionScheduler } from "./auditionScheduler";
+import { normalizeClipGainFromPeaks } from "./clipNormalize";
+import { TrackSends, sendRouteKey } from "./components/TrackSends";
 import { ChannelStripInserts } from "./components/ChannelStripInserts";
 import { LoopLibrary } from "./components/LoopLibrary";
 import {
@@ -1175,6 +1177,17 @@ function ClipInspector({
   );
   const audioContent = clip.content.type === "audio" ? clip.content.value : null;
   const [pitchSemitones, setPitchSemitones] = useState(audioContent?.pitch_semitones ?? 0);
+  useEffect(() => {
+    setGain(clip.gain_db);
+    setFadeInMs(fadeMs(clip.fades.fade_in, sampleRate));
+    setFadeOutMs(fadeMs(clip.fades.fade_out, sampleRate));
+    setFadeInCurve(clip.fades.fade_in?.curve ?? "linear");
+    setFadeOutCurve(clip.fades.fade_out?.curve ?? "equal_power");
+    const stretch = clip.content.type === "audio" ? clip.content.value.stretch : { type: "none" as const };
+    setStretchMode(stretch.type);
+    setStretchFactor(stretch.type === "rate" ? (stretch.value ?? 1) : 1);
+    setPitchSemitones(clip.content.type === "audio" ? (clip.content.value.pitch_semitones ?? 0) : 0);
+  }, [clip.clip_id, clip.gain_db, clip.fades, clip.content, sampleRate]);
 
   const commitGain = async (next = gain) => {
     if (next !== clip.gain_db) {
@@ -1215,7 +1228,7 @@ function ClipInspector({
           </span>
         </div>
       </div>
-      <div className="mix-grid">
+      {clip.content.type === "audio" && <div className="mix-grid">
         <div className="clip-gain-knob"><span>{t("track.gain")}</span>
           <Knob label={t("clip.gainLabel", { gain: gain.toFixed(1) })} value={gain} min={-60} max={12} step={0.5} defaultValue={0}
             disabled={busy} format={value => `${value.toFixed(1)} dB`} onChange={setGain} onCommit={commitGain} onCancel={() => setGain(clip.gain_db)} />
@@ -1282,7 +1295,7 @@ function ClipInspector({
             <option value="equal_power">{t("clip.curveEqualPower")}</option>
           </select>
         </label>
-      </div>
+      </div>}
       {clip.content.type === "audio" && (
         <details className="clip-advanced"><summary>{t("song.details")}</summary><div className="clip-advanced-fields">
           <label>
@@ -1332,33 +1345,21 @@ function ClipInspector({
               const audioVal = clip.content.type === "audio" ? clip.content.value : null;
               if (!audioVal) return;
               try {
-                const res = await invoke<{ data: number[] }>("query_peaks_with_coverage", {
-                  mediaId: audioVal.media_id,
-                  channel: 0,
-                  startFrame: audioVal.source_start,
-                  endFrame: audioVal.source_start + audioVal.source_len,
-                  bins: 1,
+                const query = (channel: number) => invoke<{ data: number[]; channels: number }>("query_peaks_with_coverage", {
+                  mediaId: audioVal.media_id, channel, startFrame: audioVal.source_start,
+                  endFrame: audioVal.source_start + audioVal.source_len, bins: 1,
                 });
-                let maxVal = 0.0;
-                if (res && res.data) {
-                  for (let i = 0; i < res.data.length; i += 2) {
-                    const min = Math.abs(res.data[i]);
-                    const max = Math.abs(res.data[i + 1]);
-                    maxVal = Math.max(maxVal, min, max);
-                  }
-                }
-                if (maxVal > 0.0001) {
-                  const targetDb = 20 * Math.log10(1.0 / maxVal);
+                await normalizeClipGainFromPeaks(query, gain => {
                   onApplyBatch({
                     label: t("cmd.normalizeClip"),
                     commands: [
                       {
                         kind: "set_clip_gain",
-                        payload: { clip: clip.clip_id, gain: targetDb },
+                        payload: { clip: clip.clip_id, gain },
                       },
                     ],
                   });
-                }
+                });
               } catch (err) {
                 console.error("failed to query peaks for normalization:", err);
               }
@@ -1419,6 +1420,13 @@ function MediaIssuesBanner({
 }
 
 export default function App({ skipProjectStart = false }: { skipProjectStart?: boolean } = {}) {
+  const auditionSchedulerRef = useRef<AuditionScheduler | null>(null);
+  if (!auditionSchedulerRef.current) {
+    auditionSchedulerRef.current = new AuditionScheduler((instanceId, note, velocity) => {
+      void invoke("trigger_instrument_note", { instanceId, note, velocity }).catch(() => undefined);
+    });
+  }
+  useEffect(() => () => auditionSchedulerRef.current?.dispose(), []);
   const [ui, dispatch] = useReducer(reduceUiState, initialUiState);
   const timelineRef = useRef<TimelineRef | null>(null);
   const pendingTimelineSource = useRef<"ui" | "keyboard">("ui");
@@ -3467,10 +3475,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     void trackPreview(track.track_id, type).cancel(committed, value => sendTrackPreview(track.track_id, type, value));
   };
 
-  const previewSendGain = (source: string, destination: string, gain: number) => {
+  const previewSendGain = (source: string, destination: string, gain: number, sourceOutput?: PluginBusPort | null, destinationInput?: PluginBusPort | null) => {
     setSendsDraft(current => ({
       ...current,
-      [`${source}:${destination}`]: gain,
+      [sendRouteKey(source, destination, sourceOutput, destinationInput)]: gain,
     }));
   };
 
@@ -3485,7 +3493,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   ) => {
     setSendsDraft(current => {
       const next = { ...current };
-      delete next[`${source}:${destination}`];
+      delete next[sendRouteKey(source, destination, source_output, destination_input)];
       return next;
     });
     void applyBatch({
@@ -3505,10 +3513,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     });
   };
 
-  const cancelSendGain = (source: string, destination: string) => {
+  const cancelSendGain = (source: string, destination: string, sourceOutput?: PluginBusPort | null, destinationInput?: PluginBusPort | null) => {
     setSendsDraft(current => {
       const next = { ...current };
-      delete next[`${source}:${destination}`];
+      delete next[sendRouteKey(source, destination, sourceOutput, destinationInput)];
       return next;
     });
   };
@@ -4853,6 +4861,12 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               meterSegments={ui.project.meter_segments || []}
               snapMode={snapMode}
               onSnapModeChange={setSnapMode}
+              auditionInstanceId={selectedClip.track.effects.find((effect) => effect.enabled && isInstrumentEffect(effect, pluginNames))?.id ?? null}
+              onAudition={(note, velocity = 96) => {
+                const instanceId = selectedClip.track.effects.find((effect) => effect.enabled && isInstrumentEffect(effect, pluginNames))?.id;
+                if (!instanceId) return;
+                auditionSchedulerRef.current?.audition(instanceId, note, velocity);
+              }}
             />
           ) : (
             <div className="dock-empty">{t("dock.selectMidiClip")}</div>

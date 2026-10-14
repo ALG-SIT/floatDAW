@@ -1,6 +1,7 @@
 import { Icon } from "./components/Icon";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
+import { RealtimeParamPreview } from "./realtimeParamPreview";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, forwardRef, useImperativeHandle } from "react";
 import type { CSSProperties } from "react";
@@ -1459,7 +1460,53 @@ const AutomationLaneView = ({
 }: AutomationLaneViewProps) => {
   const { t } = useI18n();
   const [draggedPoints, setDraggedPoints] = useState<AutomationPoint[] | null>(null);
+  const [pointMenu, setPointMenu] = useState<{ index: number; expected: AutomationPoint; target: string; x: number; y: number } | null>(null);
+  const [curveType, setCurveType] = useState<"linear" | "hold" | "bezier">("linear");
+  const [curveTension, setCurveTension] = useState(0);
+  const pointMenuRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ index: number; expected: AutomationPoint; target: string } | null>(null);
+  const previewStartedRef = useRef(false);
+  const previewRef = useRef<RealtimeParamPreview<number> | null>(null);
+  const laneRef = useRef(lane);
+  laneRef.current = lane;
+  useEffect(() => {
+    const previewLane = lane;
+    const previewer = new RealtimeParamPreview<number>(async (value) => {
+      await invoke("preview_automation_value", { target: previewLane.target, value, end: false });
+    }, 25);
+    previewRef.current = previewer;
+    return () => {
+      const current = dragRef.current?.expected.value ?? previewLane.points[0]?.value ?? 0;
+      const laneChanged = laneRef.current.id !== previewLane.id
+        || JSON.stringify(laneRef.current.target) !== JSON.stringify(previewLane.target);
+      const shouldEndPreview = !laneChanged && dragRef.current !== null && previewStartedRef.current;
+      if (laneChanged) {
+        const shouldCancelOldTarget = dragRef.current !== null && previewStartedRef.current;
+        dragRef.current = null;
+        previewStartedRef.current = false;
+        setDraggedPoints(null);
+        if (shouldCancelOldTarget) {
+          void previewer.cancel(current, async (value) => {
+            await invoke("preview_automation_value", { target: previewLane.target, value, end: true });
+          }).finally(() => previewer.dispose());
+        } else {
+          previewer.dispose();
+        }
+        previewRef.current = null;
+        return;
+      }
+      dragRef.current = null;
+      previewStartedRef.current = false;
+      if (shouldEndPreview) {
+        void previewer.cancel(current, async (value) => {
+          await invoke("preview_automation_value", { target: previewLane.target, value, end: true });
+        }).finally(() => previewer.dispose());
+      } else {
+        previewer.dispose();
+      }
+      previewRef.current = null;
+    };
+  }, [lane.id, JSON.stringify(lane.target)]);
 
   const { commandTarget, minimum, maximum } = automationTargetDetails(lane.target, parameterMetadata);
 
@@ -1528,6 +1575,11 @@ const AutomationLaneView = ({
   };
 
   const cancelDrag = () => {
+    const drag = dragRef.current;
+    if (drag && previewStartedRef.current) void previewRef.current?.cancel(drag.expected.value, async (value) => {
+      await invoke("preview_automation_value", { target: lane.target, value, end: true });
+    });
+    previewStartedRef.current = false;
     dragRef.current = null;
     setDraggedPoints(null);
   };
@@ -1537,6 +1589,8 @@ const AutomationLaneView = ({
     const next = [...lane.points];
     next[drag.index] = pointAtPointer(e, drag.expected);
     setDraggedPoints(next);
+    previewStartedRef.current = true;
+    previewRef.current?.push(next[drag.index].value);
   };
   const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
     const drag = dragRef.current;
@@ -1544,20 +1598,57 @@ const AutomationLaneView = ({
     // Keep the pointer-down identity so a concurrent lane edit fails its fence.
     const { index, expected, target } = drag;
     const point = pointAtPointer(e, expected);
-    cancelDrag();
-    if (point.at.type === expected.at.type && point.at.start === expected.at.start && point.value === expected.value) return;
-    onApplyBatch({ label: t("cmd.moveAutomationPoint"), commands: [{
-      kind: "update_automation_point",
-      payload: { target, point_index: index, expected, at: point.at, value: point.value },
-    }] });
+    if (point.at.type === expected.at.type && point.at.start === expected.at.start && point.value === expected.value) {
+      cancelDrag();
+      return;
+    }
+    dragRef.current = null;
+    previewStartedRef.current = false;
+    setDraggedPoints(null);
+    const previewer = previewRef.current;
+    void (async () => {
+      // Keep the durable edit in this task's continuation, outside the
+      // previewer's lifecycle. Unmounting the lane can retire previews, but
+      // it must not discard a point the user already released.
+      await previewer?.commit(async () => {});
+      await invoke("preview_automation_value", { target: lane.target, value: point.value, end: true }).catch(() => undefined);
+      onApplyBatch({ label: t("cmd.moveAutomationPoint"), commands: [{
+        kind: "update_automation_point",
+        payload: { target, point_index: index, expected, at: point.at, value: point.value },
+      }] });
+    })();
   };
   const handlePointContextMenu = (e: React.MouseEvent, index: number) => {
     e.preventDefault();
     e.stopPropagation();
-    onApplyBatch({ label: t("cmd.deleteAutomationPoint"), commands: [{
-      kind: "delete_automation_point",
-      payload: { target: commandTarget, point_index: index, expected: lane.points[index] },
+    const existing = lane.points[index].curve;
+    setCurveType(existing?.curve ?? "linear");
+    setCurveTension(existing?.curve === "bezier" ? existing.tension : 0);
+    setPointMenu({ index, expected: lane.points[index], target: commandTarget, x: e.clientX, y: e.clientY });
+  };
+
+  useEffect(() => {
+    if (!pointMenu) return undefined;
+    pointMenuRef.current?.focus();
+    const onOutsidePointer = (event: PointerEvent) => {
+      if (pointMenuRef.current && event.target instanceof Node && !pointMenuRef.current.contains(event.target)) setPointMenu(null);
+    };
+    document.addEventListener("pointerdown", onOutsidePointer, true);
+    return () => document.removeEventListener("pointerdown", onOutsidePointer, true);
+  }, [pointMenu]);
+
+  const applyPointCurve = () => {
+    if (!pointMenu) return;
+    if (commandTarget !== pointMenu.target || JSON.stringify(lane.points[pointMenu.index]) !== JSON.stringify(pointMenu.expected)) {
+      setPointMenu(null);
+      return;
+    }
+    onApplyBatch({ label: t("cmd.setAutomationCurve"), commands: [{
+      kind: "set_automation_curve", payload: { target: pointMenu.target, point_index: pointMenu.index,
+        expected: pointMenu.expected,
+        curve: curveType === "bezier" ? { curve: "bezier", tension: curveTension } : { curve: curveType } },
     }] });
+    setPointMenu(null);
   };
 
   const pointsToDraw = draggedPoints ?? lane.points;
@@ -1570,29 +1661,66 @@ const AutomationLaneView = ({
 
   const sortedCoords = [...pointsWithCoords].sort((a, b) => a.cx - b.cx);
 
+  const viewport = buildViewport();
+  const rightEdge = viewport ? viewport.widthPx / viewport.dpr : 0;
+  const curveCoordinates = (left: typeof sortedCoords[number], right: typeof sortedCoords[number], startX: number, endX: number): { y0: number; y1: number; c1y?: number; c2y?: number } => {
+    const width = right.cx - left.cx;
+    if (width <= 0) return { y0: left.cy, y1: right.cy };
+    const t0 = Math.max(0, Math.min(1, (startX - left.cx) / width));
+    const t1 = Math.max(0, Math.min(1, (endX - left.cx) / width));
+    if (left.curve === "hold") return { y0: left.cy, y1: t1 >= 1 ? right.cy : left.cy };
+    if (left.curve !== "bezier") return {
+      y0: left.cy + (right.cy - left.cy) * t0,
+      y1: left.cy + (right.cy - left.cy) * t1,
+    };
+    const tension = Number.isFinite(left.tension) ? Math.max(-1, Math.min(1, left.tension)) : 0;
+    const weight = Math.abs(tension);
+    const startSlope = tension >= 0 ? 1 - weight : 1 + 2 * weight;
+    const endSlope = tension >= 0 ? 1 + 2 * weight : 1 - weight;
+    const c1 = left.cy + (right.cy - left.cy) * startSlope / 3;
+    const c2 = left.cy + (right.cy - left.cy) * (1 - endSlope / 3);
+    const evaluate = (t: number) => {
+      const u = 1 - t;
+      return u ** 3 * left.cy + 3 * u ** 2 * t * c1 + 3 * u * t ** 2 * c2 + t ** 3 * right.cy;
+    };
+    const derivative = (t: number) => {
+      const u = 1 - t;
+      return 3 * u ** 2 * (c1 - left.cy) + 6 * u * t * (c2 - c1) + 3 * t ** 2 * (right.cy - c2);
+    };
+    const span = t1 - t0;
+    return { y0: evaluate(t0), y1: evaluate(t1), c1y: evaluate(t0) + derivative(t0) * span / 3,
+      c2y: evaluate(t1) - derivative(t1) * span / 3 };
+  };
   let pathD = "";
-  if (sortedCoords.length > 0) {
-    pathD = `M 0 ${sortedCoords[0].cy}`;
+  if (sortedCoords.length > 0 && rightEdge > 0) {
+    const first = sortedCoords[0];
+    const leftSegment = sortedCoords.find((point, index) => index < sortedCoords.length - 1 && point.cx <= 0 && sortedCoords[index + 1].cx >= 0);
+    const initialY = leftSegment
+      ? curveCoordinates(leftSegment, sortedCoords[sortedCoords.indexOf(leftSegment) + 1], 0, 0).y0
+      : first.cx > 0 ? first.cy : sortedCoords[sortedCoords.length - 1].cy;
+    pathD = `M 0 ${initialY}`;
+    if (first.cx > rightEdge) pathD += ` L ${rightEdge} ${initialY}`;
     for (let index = 0; index < sortedCoords.length - 1; index += 1) {
       const left = sortedCoords[index];
       const right = sortedCoords[index + 1];
+      if (right.cx < 0 || left.cx > rightEdge) continue;
+      const startX = Math.max(0, left.cx);
+      const endX = Math.min(rightEdge, right.cx);
+      if (endX < startX) continue;
+      const curve = curveCoordinates(left, right, startX, endX);
+      pathD += ` L ${startX} ${curve.y0}`;
       if (left.curve === "hold") {
-        pathD += ` L ${right.cx} ${left.cy} L ${right.cx} ${right.cy}`;
+        pathD += ` L ${endX} ${curve.y0}`;
+        if (endX === right.cx) pathD += ` L ${endX} ${right.cy}`;
       } else if (left.curve === "bezier" && right.cx > left.cx) {
-        const tension = Number.isFinite(left.tension) ? Math.max(-1, Math.min(1, left.tension)) : 0;
-        const weight = Math.abs(tension);
-        const startSlope = tension >= 0 ? 1 - weight : 1 + 2 * weight;
-        const endSlope = tension >= 0 ? 1 + 2 * weight : 1 - weight;
-        const width = right.cx - left.cx;
-        const height = right.cy - left.cy;
-        const control1Y = left.cy + height * startSlope / 3;
-        const control2Y = left.cy + height * (1 - endSlope / 3);
-        pathD += ` C ${left.cx + width / 3} ${control1Y} ${left.cx + width * 2 / 3} ${control2Y} ${right.cx} ${right.cy}`;
+        const segmentWidth = endX - startX;
+        pathD += ` C ${startX + segmentWidth / 3} ${curve.c1y} ${startX + segmentWidth * 2 / 3} ${curve.c2y} ${endX} ${curve.y1}`;
       } else {
-        pathD += ` L ${right.cx} ${right.cy}`;
+        pathD += ` L ${endX} ${curve.y1}`;
       }
     }
-    pathD += ` L 10000 ${sortedCoords[sortedCoords.length - 1].cy}`;
+    const last = sortedCoords[sortedCoords.length - 1];
+    if (last.cx < rightEdge) pathD += ` L ${rightEdge} ${last.cy}`;
   }
 
   return (
@@ -1618,6 +1746,24 @@ const AutomationLaneView = ({
         onPointerCancel={cancelDrag}
         onLostPointerCapture={cancelDrag}
       >
+        {pointMenu && createPortal(<div ref={pointMenuRef} className="automation-point-menu" role="menu" aria-label={t("automation.curveMenu")}
+          tabIndex={-1} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); setPointMenu(null); } }}
+          onPointerDown={event => event.stopPropagation()}
+          style={{ position: "fixed", left: Math.max(8, Math.min(pointMenu.x, window.innerWidth - 230)), top: Math.max(8, Math.min(pointMenu.y, window.innerHeight - 220)),
+            width: 214, zIndex: 1000, background: "var(--surface-2)", border: "1px solid var(--line)", padding: 8, display: "grid", gap: 6 }}>
+            <label>{t("automation.curve")} <select value={curveType} onChange={event => setCurveType(event.target.value as typeof curveType)}>
+              <option value="linear">{t("automation.curveLinear")}</option><option value="hold">{t("automation.curveHold")}</option><option value="bezier">{t("automation.curveBezier")}</option></select></label>
+            {curveType === "bezier" && <label>{t("automation.tension")} <input type="number" min="-1" max="1" step="0.1" value={curveTension} onChange={event => setCurveTension(Math.max(-1, Math.min(1, Number(event.target.value))))} /></label>}
+            <button type="button" onClick={applyPointCurve}>{t("automation.applyCurve")}</button>
+            <button type="button" onClick={() => {
+              const { index, expected, target } = pointMenu;
+              if (target === commandTarget && JSON.stringify(lane.points[index]) === JSON.stringify(expected)) {
+                onApplyBatch({ label: t("cmd.deleteAutomationPoint"), commands: [{ kind: "delete_automation_point", payload: { target, point_index: index, expected } }] });
+              }
+              setPointMenu(null);
+            }}>{t("automation.deletePoint")}</button>
+            <button type="button" onClick={() => setPointMenu(null)}>{t("automation.cancel")}</button>
+          </div>, document.body)}
         {pathD && (
           <path
             d={pathD}

@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { AutomationTarget, TrackDetail, ParameterMetadata } from "../types";
 import { Icon } from "./Icon";
 import Knob, { formatPan } from "./Knob";
@@ -38,6 +39,25 @@ interface Props {
   onClearAutomation: (instanceId: string, paramId: string) => void;
 }
 
+type ParameterMetadataIndex = ReadonlyMap<string, ReadonlyMap<string, ParameterMetadata>>;
+const parameterMetadataIndexes = new WeakMap<ParameterMetadata[], ParameterMetadataIndex>();
+
+function indexParameterMetadata(metadata: ParameterMetadata[]): ParameterMetadataIndex {
+  const cached = parameterMetadataIndexes.get(metadata);
+  if (cached) return cached;
+  const indexed = new Map<string, Map<string, ParameterMetadata>>();
+  for (const item of metadata) {
+    const separator = item.id.indexOf(":");
+    if (separator <= 0 || separator === item.id.length - 1) continue;
+    const instanceId = item.id.slice(0, separator);
+    const parameters = indexed.get(instanceId) ?? new Map<string, ParameterMetadata>();
+    parameters.set(item.id.slice(separator + 1), item);
+    indexed.set(instanceId, parameters);
+  }
+  parameterMetadataIndexes.set(metadata, indexed);
+  return indexed;
+}
+
 export default function TrackHeader({
   track,
   index,
@@ -70,6 +90,9 @@ export default function TrackHeader({
   const [editing, setEditing] = useState(false);
   const [menu, setMenu] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [automationPickerOpen, setAutomationPickerOpen] = useState(false);
+  const [automationSearch, setAutomationSearch] = useState("");
+  const [automationPickerPosition, setAutomationPickerPosition] = useState({ top: 8, left: 8 });
   // Lane whose "clear automation" is awaiting an inline confirm (undoable via CommandBus, but destructive enough for two steps).
   const [clearingLane, setClearingLane] = useState<string | null>(null);
   const isCancellingRef = useRef(false);
@@ -78,6 +101,9 @@ export default function TrackHeader({
   const menuTriggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
+  const automationPickerTriggerRef = useRef<HTMLButtonElement>(null);
+  const automationPickerRef = useRef<HTMLDivElement>(null);
+  const automationPickerSearchRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!pickerOpen) return;
@@ -159,6 +185,63 @@ export default function TrackHeader({
   }, [menu]);
 
   useEffect(() => {
+    if (!automationPickerOpen) return;
+    const trigger = automationPickerTriggerRef.current;
+    const positionPicker = () => {
+      const rect = trigger?.getBoundingClientRect();
+      if (!rect) return;
+      const pickerWidth = Math.min(360, window.innerWidth - 16);
+      const pickerHeight = 88;
+      const top = rect.bottom + pickerHeight + 6 <= window.innerHeight - 8
+        ? rect.bottom + 6
+        : Math.max(8, rect.top - pickerHeight - 6);
+      setAutomationPickerPosition({
+        top,
+        left: Math.max(8, Math.min(rect.left, window.innerWidth - pickerWidth - 8)),
+      });
+    };
+    positionPicker();
+    automationPickerSearchRef.current?.focus();
+    const closePicker = () => setAutomationPickerOpen(false);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      closePicker();
+      trigger?.focus();
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)
+        || automationPickerRef.current?.contains(target)
+        || trigger?.contains(target)) return;
+      closePicker();
+    };
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      if (target instanceof Node
+        && !automationPickerRef.current?.contains(target)
+        && !trigger?.contains(target)) closePicker();
+    };
+    const onScroll = (event: Event) => {
+      if (event.target instanceof Node && automationPickerRef.current?.contains(event.target)) return;
+      closePicker();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("focusin", onFocusIn);
+    document.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", positionPicker);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("focusin", onFocusIn);
+      document.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", positionPicker);
+    };
+  }, [automationPickerOpen]);
+
+  useEffect(() => {
     if (!clearingLane) return;
     const timer = window.setTimeout(() => setClearingLane(null), 5000);
     return () => window.clearTimeout(timer);
@@ -167,33 +250,51 @@ export default function TrackHeader({
   const activeColor = customColor || trackColor(index);
 
   const automationCount = expanded ? (track.automation?.length ?? 0) : 0;
-  // The input picker occupies its own row so long device names never overlap
-  // the arrangement canvas. Keep this base height in sync with Timeline.
+  // The expanded automation-picker trigger occupies a row in the track layout;
+  // keep this reserved height in sync with Timeline. Its popover is portaled.
   const headerHeight = 80 + (automationCount * 60) + (expanded ? 24 : 0);
-  const automationTargets: Array<{ value: string; target: AutomationTarget; defaultValue: number; label: string }> = [];
-  if (!(track.automation ?? []).some((lane) => lane.target.kind === "track_fader" && lane.target.track === track.track_id)) {
-    automationTargets.push({ value: "native:fader", target: { kind: "track_fader", track: track.track_id }, defaultValue: track.gain_db, label: t("track.gain") });
-  }
-  if (!(track.automation ?? []).some((lane) => lane.target.kind === "track_pan" && lane.target.track === track.track_id)) {
-    automationTargets.push({ value: "native:pan", target: { kind: "track_pan", track: track.track_id }, defaultValue: track.pan, label: t("track.panLabel") });
-  }
-  track.effects.forEach((effect) => {
-    Object.keys(effect.params).forEach((paramId) => {
-      const alreadyExists = (track.automation ?? []).some((lane) => lane.target.kind !== "track_fader" && lane.target.kind !== "track_pan"
-        && lane.target.instance_id === effect.id && lane.target.param_id === paramId);
-      if (alreadyExists) return;
-      const fullId = `${effect.id}:${paramId}`;
-      const meta = parameterMetadata.find((item) => item.id === fullId);
-      automationTargets.push({
-        value: `plugin:${effect.id}:${paramId}`,
-        target: { kind: "plugin", instance_id: effect.id, stable_slot_id: effect.stable_slot_id, plugin_id: effect.plugin_id, param_id: paramId },
-        defaultValue: effect.params[paramId] ?? meta?.default_value ?? 0.5,
-        label: meta ? `${effect.plugin_id.id} - ${meta.name}` : `${effect.plugin_id.id} - ${paramId}`,
-      });
-    });
-  });
+  const automationTargets = useMemo(() => {
+    if (!expanded || !automationPickerOpen) return [];
+    const indexedMetadata = indexParameterMetadata(parameterMetadata);
+    const targets: Array<{ value: string; target: AutomationTarget; defaultValue: number; label: string }> = [];
+    const existing = new Set((track.automation ?? []).map((lane) => {
+      if (lane.target.kind === "track_fader") return `native:fader:${lane.target.track}`;
+      if (lane.target.kind === "track_pan") return `native:pan:${lane.target.track}`;
+      return `plugin:${lane.target.instance_id}:${lane.target.param_id}`;
+    }));
+    if (!existing.has(`native:fader:${track.track_id}`)) {
+      targets.push({ value: "native:fader", target: { kind: "track_fader", track: track.track_id }, defaultValue: track.gain_db, label: t("track.gain") });
+    }
+    if (!existing.has(`native:pan:${track.track_id}`)) {
+      targets.push({ value: "native:pan", target: { kind: "track_pan", track: track.track_id }, defaultValue: track.pan, label: t("track.panLabel") });
+    }
+    for (const effect of track.effects) {
+      const effectMetadata = indexedMetadata.get(effect.id);
+      const paramIds = new Set([...Object.keys(effect.params), ...(effectMetadata?.keys() ?? [])]);
+      for (const paramId of paramIds) {
+        if (existing.has(`plugin:${effect.id}:${paramId}`)) continue;
+        const meta = effectMetadata?.get(paramId);
+        targets.push({
+          value: `plugin:${effect.id}:${paramId}`,
+          target: { kind: "plugin", instance_id: effect.id, stable_slot_id: effect.stable_slot_id, plugin_id: effect.plugin_id, param_id: paramId },
+          defaultValue: effect.params[paramId] ?? meta?.default_value ?? 0.5,
+          label: meta ? `${effect.plugin_id.id} - ${meta.name}` : `${effect.plugin_id.id} - ${paramId}`,
+        });
+      }
+    }
+    return targets;
+  }, [automationPickerOpen, expanded, parameterMetadata, t, track]);
+  const visibleAutomationTargets = useMemo(() => {
+    const query = automationSearch.trim().toLocaleLowerCase();
+    const matching = query
+      ? automationTargets.filter((choice) => choice.label.toLocaleLowerCase().includes(query) || choice.value.toLocaleLowerCase().includes(query))
+      : automationTargets;
+    return matching.slice(0, 100);
+  }, [automationSearch, automationTargets]);
+  const automationTargetByValue = useMemo(() => new Map(automationTargets.map((choice) => [choice.value, choice])), [automationTargets]);
 
   return (
+    <>
     <article
       className={`track-header${selected ? " selected" : ""}`}
       aria-label={t("track.headerAriaLabel", { name: track.name, kind: track.kind })}
@@ -567,23 +668,65 @@ export default function TrackHeader({
             );
           })}
           <div style={{ marginTop: "4px" }}>
-            <select
-              aria-label={t("automation.paramSelect")}
-              value=""
-              onChange={(e) => {
-                const val = e.target.value;
-                if (!val) return;
-                const choice = automationTargets.find((target) => target.value === val);
-                if (choice) onAddAutomationLane(choice.target, choice.defaultValue);
+            <button
+              type="button"
+              className="automation-picker-trigger"
+              ref={automationPickerTriggerRef}
+              aria-expanded={automationPickerOpen}
+              onClick={(event) => {
+                event.stopPropagation();
+                setAutomationPickerOpen((open) => !open);
+                setAutomationSearch("");
               }}
-              style={{ fontSize: "9px", width: "100%", background: "var(--surface-1)", color: "var(--text-primary)", border: "1px solid var(--line)", padding: "2px" }}
-            >
-              <option value="">{t("automation.paramSelect")}</option>
-              {automationTargets.map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
-            </select>
+              style={{ fontSize: "9px", width: "100%", padding: "2px" }}
+            >{t("automation.paramSelect")}</button>
           </div>
         </div>
       )}
     </article>
+    {automationPickerOpen && createPortal(
+      <div
+        ref={automationPickerRef}
+        className="automation-target-picker"
+        role="dialog"
+        aria-label={t("automation.paramSelect")}
+        style={{
+          position: "fixed", top: automationPickerPosition.top, left: automationPickerPosition.left,
+          zIndex: 1000, boxSizing: "border-box", width: "min(360px, calc(100vw - 16px))",
+          maxHeight: "min(240px, calc(100vh - 16px))", overflow: "auto", padding: "6px",
+          display: "grid", gap: "4px", background: "var(--surface-1)", border: "1px solid var(--line)",
+          boxShadow: "0 4px 16px var(--shadow-color)",
+        }}
+      >
+        <input
+          ref={automationPickerSearchRef}
+          type="search"
+          aria-label={t("automation.paramSelect")}
+          placeholder={t("automation.paramSelect")}
+          value={automationSearch}
+          onChange={(event) => setAutomationSearch(event.target.value)}
+          onClick={(event) => event.stopPropagation()}
+        />
+        <select
+          aria-label={t("automation.paramSelect")}
+          value=""
+          onClick={(event) => event.stopPropagation()}
+          onChange={(event) => {
+            const choice = automationTargetByValue.get(event.target.value);
+            if (choice) {
+              onAddAutomationLane(choice.target, choice.defaultValue);
+              setAutomationPickerOpen(false);
+              automationPickerTriggerRef.current?.focus();
+            }
+          }}
+          style={{ fontSize: "9px", width: "100%", background: "var(--surface-1)", color: "var(--text-primary)", border: "1px solid var(--line)", padding: "2px" }}
+        >
+          <option value="">{t("automation.paramSelect")}</option>
+          {visibleAutomationTargets.map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
+        </select>
+      </div>,
+      document.body,
+    )}
+    </>
   );
 }

@@ -329,6 +329,10 @@ export interface RecordingStatus {
   input_level: number;
   received_note: number | null;
   preview_frames: number;
+  /** MIDI monitor events dropped while forwarding a live recording take. */
+  monitor_dropped_events: number;
+  /** Event forwarding failures while monitoring a live recording take. */
+  monitor_forward_failures: number;
   dropped_samples: number;
   count_in_bars: number;
 }
@@ -745,7 +749,7 @@ export type Command =
     }
   | {
       kind: "set_automation_curve";
-      payload: { target: string; point_index: number; curve: AutomationCurve };
+      payload: { target: string; point_index: number; expected?: AutomationPoint; curve: AutomationCurve };
     }
   | {
       kind: "update_automation_point";
@@ -964,6 +968,7 @@ export interface PluginEditorState {
   plugin_id: { backend: string; id: string };
   enabled: boolean;
   revision: number;
+  sample_rate: number;
   parameters: PluginEditorParameter[];
   /** Media the instance plays, one entry per pad or zone; null where empty. */
   media_slots: (PluginEditorMediaSlot | null)[];

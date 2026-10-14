@@ -665,6 +665,7 @@ export function PluginEditorPage({
         {device ? (
           <BuiltinDeviceHost
             instanceId={state.instance_id}
+            sampleRate={state.sample_rate}
             device={device}
             enabled={state.enabled}
             parameters={state.parameters}
