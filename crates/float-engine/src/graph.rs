@@ -7705,7 +7705,7 @@ mod stop_release_queue_tests {
             Vec::new(),
             TrackMixState::default(),
         );
-        let project = Project::new(
+        Project::new(
             ProjectMeta::new(
                 1,
                 ProjectId::from_uuid(uuid::Uuid::from_u128(0x5_705)),
@@ -7718,8 +7718,7 @@ mod stop_release_queue_tests {
             MixerState::default(),
             Vec::new(),
         )
-        .unwrap();
-        project
+        .unwrap()
     }
 
     fn builtin_midi_graph() -> CompiledGraph {
