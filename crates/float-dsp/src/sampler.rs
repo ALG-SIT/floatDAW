@@ -334,7 +334,7 @@ pub struct Sampler {
     filter_resonance: AtomicU64,
     velocity_sensitivity: AtomicU64,
     pitch_bend: AtomicU32,
-    sustain_pedal: AtomicBool,
+    sustain_pedal_scopes: AtomicU32,
     next_age: AtomicU64,
     zones: [Zone; SAMPLER_ZONE_COUNT],
     voices: [SamplerVoice; SAMPLER_VOICE_COUNT],
@@ -362,7 +362,7 @@ impl Sampler {
             filter_resonance: AtomicU64::new(0.0_f64.to_bits()),
             velocity_sensitivity: AtomicU64::new(0.7_f64.to_bits()),
             pitch_bend: AtomicU32::new(u32::from(PITCH_BEND_CENTER)),
-            sustain_pedal: AtomicBool::new(false),
+            sustain_pedal_scopes: AtomicU32::new(0),
             next_age: AtomicU64::new(1),
             zones: samples.map(Zone::new),
             voices: std::array::from_fn(|_| SamplerVoice::new()),
@@ -616,10 +616,17 @@ impl Sampler {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            voice
-                .pending_release_generation
-                .store(generation, Ordering::Release);
-            return true;
+            let identity_matches = voice.zone.load(Ordering::Acquire) != VOICE_FREE
+                && voice.note.load(Ordering::Acquire) == note
+                && voice.scope.load(Ordering::Acquire) == scope
+                && voice.key_down.load(Ordering::Acquire)
+                && voice.generation.load(Ordering::Acquire) == generation;
+            if identity_matches {
+                voice
+                    .pending_release_generation
+                    .store(generation, Ordering::Release);
+            }
+            return identity_matches;
         }
         let matched = voice.zone.load(Ordering::Acquire) != VOICE_FREE
             && voice.note.load(Ordering::Acquire) == note
@@ -628,7 +635,7 @@ impl Sampler {
             && voice.generation.load(Ordering::Acquire) == generation;
         if matched {
             voice.key_down.store(false, Ordering::Release);
-            if !self.sustain_pedal.load(Ordering::Acquire) {
+            if !self.sustain_is_down(scope) {
                 voice
                     .stage
                     .store(EnvelopeStage::Release as u8, Ordering::Release);
@@ -649,7 +656,7 @@ impl Sampler {
             if voice.key_down.load(Ordering::Acquire) {
                 return true;
             }
-            self.sustain_pedal.load(Ordering::Acquire)
+            self.sustain_is_down(voice.scope.load(Ordering::Acquire))
                 && !matches!(
                     EnvelopeStage::from_u8(voice.stage.load(Ordering::Acquire)),
                     EnvelopeStage::Release | EnvelopeStage::Off
@@ -665,21 +672,89 @@ impl Sampler {
 
     /// Applies the sustain pedal and harmlessly ignores unknown controllers.
     pub fn control_change(&self, controller: u8, value: u8) {
+        self.control_change_scoped(controller, value, 0);
+    }
+
+    /// Applies sustain and All Notes Off only to one source/channel scope.
+    pub fn control_change_scoped(&self, controller: u8, value: u8, scope: u8) {
+        if scope > 31 {
+            return;
+        }
         if controller != 64 {
+            if controller == 123 {
+                self.all_notes_off_scoped(scope);
+            }
             return;
         }
         let enabled = value.min(127) >= 64;
-        if self.sustain_pedal.swap(enabled, Ordering::AcqRel) && !enabled {
+        let mask = 1_u32 << scope;
+        let previous = if enabled {
+            self.sustain_pedal_scopes.fetch_or(mask, Ordering::AcqRel)
+        } else {
+            self.sustain_pedal_scopes.fetch_and(!mask, Ordering::AcqRel)
+        };
+        if previous & mask != 0 && !enabled {
             for voice in &self.voices {
-                if voice.zone.load(Ordering::Acquire) != VOICE_FREE
+                let zone = voice.zone.load(Ordering::Acquire);
+                let voice_scope = voice.scope.load(Ordering::Acquire);
+                let generation = voice.generation.load(Ordering::Acquire);
+                if zone != VOICE_FREE
+                    && voice_scope == scope
                     && !voice.key_down.load(Ordering::Acquire)
                 {
-                    voice
-                        .stage
-                        .store(EnvelopeStage::Release as u8, Ordering::Release);
+                    self.release_sustained_voice(voice, scope, generation);
                 }
             }
         }
+    }
+
+    fn release_sustained_voice(&self, voice: &SamplerVoice, scope: u8, generation: u32) {
+        if voice
+            .processing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            if voice.zone.load(Ordering::Acquire) != VOICE_FREE
+                && voice.scope.load(Ordering::Acquire) == scope
+                && voice.generation.load(Ordering::Acquire) == generation
+                && !voice.key_down.load(Ordering::Acquire)
+                && EnvelopeStage::from_u8(voice.stage.load(Ordering::Acquire))
+                    != EnvelopeStage::Release
+            {
+                voice
+                    .pending_release_generation
+                    .store(generation, Ordering::Release);
+            }
+            return;
+        }
+        if voice.zone.load(Ordering::Acquire) != VOICE_FREE
+            && voice.scope.load(Ordering::Acquire) == scope
+            && voice.generation.load(Ordering::Acquire) == generation
+            && !voice.key_down.load(Ordering::Acquire)
+            && EnvelopeStage::from_u8(voice.stage.load(Ordering::Acquire)) != EnvelopeStage::Release
+        {
+            voice
+                .stage
+                .store(EnvelopeStage::Release as u8, Ordering::Release);
+        }
+        voice.processing.store(false, Ordering::Release);
+    }
+
+    fn all_notes_off_scoped(&self, scope: u8) {
+        for voice in &self.voices {
+            if voice.zone.load(Ordering::Acquire) != VOICE_FREE
+                && voice.scope.load(Ordering::Acquire) == scope
+                && voice.key_down.load(Ordering::Acquire)
+            {
+                let note = voice.note.load(Ordering::Acquire);
+                let generation = voice.generation.load(Ordering::Acquire);
+                self.release_voice_snapshot(voice, note, scope, generation);
+            }
+        }
+    }
+
+    fn sustain_is_down(&self, scope: u8) -> bool {
+        self.sustain_pedal_scopes.load(Ordering::Acquire) & (1_u32 << scope.min(31)) != 0
     }
 
     /// Ignored: the sampler exposes its character through parameters.
@@ -727,7 +802,7 @@ impl Sampler {
             let pending_release = voice.pending_release_generation.swap(0, Ordering::AcqRel);
             if pending_release != 0 && pending_release == generation {
                 voice.key_down.store(false, Ordering::Release);
-                if !self.sustain_pedal.load(Ordering::Acquire) {
+                if !self.sustain_is_down(voice.scope.load(Ordering::Acquire)) {
                     voice
                         .stage
                         .store(EnvelopeStage::Release as u8, Ordering::Release);
@@ -1132,9 +1207,10 @@ mod tests {
         voice.scope.store(0x10 | 3, Ordering::Relaxed);
         voice.generation.fetch_add(1, Ordering::Relaxed);
         voice.key_down.store(true, Ordering::Release);
-        voice.processing.store(false, Ordering::Release);
 
         assert!(!sampler.release_voice_snapshot(voice, 60, 3, stale_generation));
+        assert_eq!(voice.pending_release_generation.load(Ordering::Acquire), 0);
+        voice.processing.store(false, Ordering::Release);
         assert_eq!(voice.note.load(Ordering::Acquire), 61);
         assert_eq!(voice.scope.load(Ordering::Acquire), 0x10 | 3);
         assert!(voice.key_down.load(Ordering::Acquire));
@@ -1270,12 +1346,40 @@ mod tests {
     fn sustain_held_live_sample_remains_visible_after_key_up() {
         let sampler = sampler_with(0, test_sample(48_000));
         sampler.set_parameter("zone1_loop", 1.0);
-        sampler.control_change(64, 127);
+        sampler.control_change_scoped(64, 127, 16);
         sampler.note_on_scoped(60, 127, 16);
         sampler.note_off_scoped(60, 16);
 
         assert!(sampler.has_live_notes());
-        sampler.control_change(64, 0);
+        sampler.control_change_scoped(64, 0, 16);
+        assert!(!sampler.has_live_notes());
+    }
+
+    #[test]
+    fn scoped_sustain_and_all_notes_off_leave_other_sampler_scopes_held() {
+        let sampler = sampler_with(0, test_sample(48_000));
+        sampler.set_parameter("zone1_loop", 1.0);
+        sampler.control_change_scoped(64, 127, 16);
+        sampler.note_on_scoped(60, 100, 16);
+        sampler.note_on_scoped(60, 100, 0);
+        sampler.note_off_scoped(60, 16);
+
+        sampler.control_change_scoped(64, 0, 0);
+        sampler.control_change_scoped(123, 0, 0);
+        assert!(sampler.has_live_notes());
+        assert!(!sampler.voices.iter().any(|voice| {
+            voice.scope.load(Ordering::Acquire) == 0 && voice.key_down.load(Ordering::Acquire)
+        }));
+        assert!(sampler.voices.iter().any(|voice| {
+            voice.scope.load(Ordering::Acquire) == 16
+                && !voice.key_down.load(Ordering::Acquire)
+                && EnvelopeStage::from_u8(voice.stage.load(Ordering::Acquire))
+                    != EnvelopeStage::Release
+        }));
+
+        sampler.note_off_scoped(60, 0);
+        assert!(sampler.has_live_notes());
+        sampler.control_change_scoped(64, 0, 16);
         assert!(!sampler.has_live_notes());
     }
 

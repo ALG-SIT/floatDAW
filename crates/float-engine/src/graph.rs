@@ -4621,7 +4621,7 @@ impl CompiledGraph {
             return;
         }
         for &processor in &track.instrument_processors {
-            track.processors[processor].midi_event(kind);
+            track.processors[processor].midi_event_scoped(kind, channel, true);
         }
         for &processor in &track.external_midi_processors {
             let sent = track.processors[processor].midi_event_external(
@@ -4928,10 +4928,14 @@ impl CompiledTrack {
                 }
                 let sent = match &processor.processor {
                     CompiledProcessorKind::BuiltIn(_) => {
-                        processor.midi_event(MidiEventKind::ControlChange {
-                            controller: 64,
-                            value: 0,
-                        });
+                        processor.midi_event_scoped(
+                            MidiEventKind::ControlChange {
+                                controller: 64,
+                                value: 0,
+                            },
+                            channel,
+                            false,
+                        );
                         true
                     }
                     _ => processor.midi_event_external(
@@ -5203,7 +5207,7 @@ impl CompiledTrack {
             }
             self.for_each_controller_chase(source_sample, |channel, kind| {
                 for &processor in &self.instrument_processors {
-                    self.processors[processor].midi_event(kind);
+                    self.processors[processor].midi_event_scoped(kind, channel, false);
                     self.record_timeline_controller(processor, channel, kind);
                 }
             });
@@ -5226,7 +5230,7 @@ impl CompiledTrack {
         for event in self.midi_events_at(source_sample) {
             if event.event_at(source_sample) {
                 for &processor in &self.instrument_processors {
-                    self.processors[processor].midi_event(event.kind);
+                    self.processors[processor].midi_event_scoped(event.kind, event.channel, false);
                     self.record_timeline_controller(processor, event.channel, event.kind);
                 }
             }
@@ -5986,12 +5990,17 @@ impl CompiledProcessor {
         matches!(&self.processor, CompiledProcessorKind::BuiltIn(processor) if processor.has_live_notes())
     }
 
-    fn midi_event(&self, kind: MidiEventKind) {
+    fn midi_event_scoped(&self, kind: MidiEventKind, channel: u8, live: bool) {
         if let CompiledProcessorKind::BuiltIn(processor) = &self.processor {
             match kind {
                 MidiEventKind::PitchBend { value } => processor.pitch_bend(value.min(16_383)),
                 MidiEventKind::ControlChange { controller, value } => {
-                    processor.control_change(controller.min(127), value.min(127));
+                    processor.control_change_scoped(
+                        controller.min(127),
+                        value.min(127),
+                        channel,
+                        live,
+                    );
                 }
                 MidiEventKind::ChannelPressure { value } => {
                     processor.channel_pressure(value.min(127));
@@ -8360,10 +8369,14 @@ mod stop_release_queue_tests {
         let track = &graph.tracks[0];
         let processor = track.instrument_processors[0];
         track.processors[processor].note_on_scoped(60, 100, 0, true);
-        track.processors[processor].midi_event(MidiEventKind::ControlChange {
-            controller: 64,
-            value: 127,
-        });
+        track.processors[processor].midi_event_scoped(
+            MidiEventKind::ControlChange {
+                controller: 64,
+                value: 127,
+            },
+            0,
+            true,
+        );
         track.processors[processor].note_off_scoped(60, 0, true);
 
         let CompiledProcessorKind::BuiltIn(plugin) = &track.processors[processor].processor else {
@@ -8385,13 +8398,74 @@ mod stop_release_queue_tests {
             "a live sustain-held voice must not queue an instrument reset"
         );
 
-        track.processors[processor].midi_event(MidiEventKind::ControlChange {
-            controller: 64,
-            value: 0,
-        });
+        track.processors[processor].midi_event_scoped(
+            MidiEventKind::ControlChange {
+                controller: 64,
+                value: 0,
+            },
+            0,
+            true,
+        );
         assert!(!synth.has_live_notes());
         track.dispatch_builtin_midi(1_000, false, true);
         assert_eq!(synth.active_voice_count(), 0);
+    }
+
+    #[test]
+    fn timeline_pedal_release_preserves_live_sustain_owner() {
+        let graph = builtin_midi_graph();
+        let track = &graph.tracks[0];
+        let processor = track.instrument_processors[0];
+        graph.apply_event(BlockEvent {
+            sample_offset: 0,
+            event: RtEvent::MidiChannelMessage {
+                track: track.id,
+                status: 0xb0,
+                data1: 64,
+                data2: 127,
+            },
+        });
+        track.processors[processor].note_on_scoped(60, 100, 0, true);
+        track.processors[processor].note_off_scoped(60, 0, true);
+        track.processors[processor].midi_event_scoped(
+            MidiEventKind::ControlChange {
+                controller: 64,
+                value: 127,
+            },
+            0,
+            false,
+        );
+        track.record_timeline_sustain(processor, 0, true);
+        track.processors[processor].note_on_scoped(64, 100, 0, false);
+        track.processors[processor].note_off_scoped(64, 0, false);
+        assert!(!track.release_timeline_voices(0));
+        let CompiledProcessorKind::BuiltIn(plugin) = &track.processors[processor].processor else {
+            panic!("builtin");
+        };
+        let RtPluginProcessor::Synth(synth) = plugin.as_ref() else {
+            panic!("synth");
+        };
+        for _ in 0..48_000 {
+            synth.process_frame(&mut 0.0, &mut 0.0);
+        }
+        assert!(synth.has_live_notes());
+        assert_eq!(
+            synth.active_voice_count(),
+            1,
+            "timeline pedal-up releases only timeline-owned voice"
+        );
+        track.dispatch_builtin_midi(1_000, true, true);
+        assert!(synth.has_live_notes());
+        graph.apply_event(BlockEvent {
+            sample_offset: 0,
+            event: RtEvent::MidiChannelMessage {
+                track: track.id,
+                status: 0xb0,
+                data1: 64,
+                data2: 0,
+            },
+        });
+        assert!(!synth.has_live_notes());
     }
 
     #[test]

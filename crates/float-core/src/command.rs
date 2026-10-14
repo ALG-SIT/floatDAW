@@ -353,6 +353,66 @@ mod midi_clip_local_origin_tests {
         assert_eq!(midi.events[0].at, BeatTick::new(20).unwrap());
         assert_eq!(midi.local_start, BeatTick::ZERO);
     }
+
+    #[test]
+    fn split_clamps_crossing_notes_and_drops_content_before_local_origin() {
+        let mut content = MidiClipContent {
+            notes: vec![
+                // This note begins before the visible clip origin and crosses
+                // the split. Its visible portion must be retained from zero.
+                Note::new(
+                    BeatTick::new(20).unwrap(),
+                    BeatTick::new(50).unwrap(),
+                    60,
+                    100,
+                ),
+                // This note ended before the visible clip origin.
+                Note::new(BeatTick::ZERO, BeatTick::new(10).unwrap(), 61, 100),
+            ],
+            events: vec![
+                MidiEvent::new(
+                    BeatTick::new(30).unwrap(),
+                    MidiEventKind::ControlChange {
+                        controller: 1,
+                        value: 10,
+                    },
+                ),
+                MidiEvent::new(
+                    BeatTick::new(50).unwrap(),
+                    MidiEventKind::ControlChange {
+                        controller: 1,
+                        value: 20,
+                    },
+                ),
+                MidiEvent::new(
+                    BeatTick::new(70).unwrap(),
+                    MidiEventKind::ControlChange {
+                        controller: 1,
+                        value: 30,
+                    },
+                ),
+            ],
+            local_start: BeatTick::new(40).unwrap(),
+            local_len: BeatTick::new(100).unwrap(),
+        };
+        let mut right = content.clone();
+
+        split_midi(&mut content, &mut right, 15).unwrap();
+
+        assert_eq!(content.local_start, BeatTick::ZERO);
+        assert_eq!(right.local_start, BeatTick::ZERO);
+        assert_eq!(content.notes.len(), 1);
+        assert_eq!(content.notes[0].start, BeatTick::ZERO);
+        assert_eq!(content.notes[0].len, BeatTick::new(15).unwrap());
+        assert_eq!(right.notes.len(), 1);
+        assert_eq!(right.notes[0].start, BeatTick::ZERO);
+        assert_eq!(right.notes[0].len, BeatTick::new(15).unwrap());
+
+        assert_eq!(content.events.len(), 1);
+        assert_eq!(content.events[0].at, BeatTick::new(10).unwrap());
+        assert_eq!(right.events.len(), 1);
+        assert_eq!(right.events[0].at, BeatTick::new(15).unwrap());
+    }
 }
 
 /// v2 §3.2 / v3 §3.3: stable command vocabulary used by policy and capability queries.
@@ -5101,11 +5161,12 @@ fn split_midi(
             },
         )?;
         let end = start.saturating_add(note.len.get());
-        if start < split {
-            let len = end.min(split) - start;
+        let visible_start = start.max(0);
+        if visible_start < split {
+            let len = end.min(split) - visible_start;
             if len > 0 {
                 left_notes.push(Note {
-                    start: BeatTick::new(start)?,
+                    start: BeatTick::new(visible_start)?,
                     len: BeatTick::new(len)?,
                     key: note.key,
                     velocity: note.velocity,
@@ -5136,7 +5197,10 @@ fn split_midi(
                 kind: "MIDI local position",
             },
         )?;
-        if at < split {
+        if at < 0 {
+            // Events before local_start are outside this clip's visible time.
+            continue;
+        } else if at < split {
             left_events.push(MidiEvent {
                 at: BeatTick::new(at)?,
                 kind: event.kind,

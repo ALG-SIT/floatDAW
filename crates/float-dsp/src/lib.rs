@@ -920,7 +920,7 @@ pub struct PolySynth {
     velocity_sensitivity: AtomicU64,
     gain: AtomicU64,
     pitch_bend_ratio: AtomicU64,
-    sustain_pedal: AtomicBool,
+    sustain_pedal_scopes: AtomicU32,
     mod_wheel: AtomicU8,
     channel_pressure: AtomicU8,
     next_age: AtomicU64,
@@ -965,7 +965,7 @@ impl PolySynth {
             velocity_sensitivity: AtomicU64::new(0.8_f64.to_bits()),
             gain: AtomicU64::new(pack_synth_gain(-12.0)),
             pitch_bend_ratio: AtomicU64::new(1.0_f64.to_bits()),
-            sustain_pedal: AtomicBool::new(false),
+            sustain_pedal_scopes: AtomicU32::new(0),
             mod_wheel: AtomicU8::new(0),
             channel_pressure: AtomicU8::new(0),
             next_age: AtomicU64::new(1),
@@ -1187,34 +1187,53 @@ impl PolySynth {
             .min_by_key(|voice| voice.age.load(Ordering::Acquire));
         if let Some(voice) = voice {
             let generation = voice.generation.load(Ordering::Acquire);
-            if voice
-                .processing
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                if voice.note.load(Ordering::Acquire) == note
-                    && voice.scope.load(Ordering::Acquire) == scope
-                    && voice.generation.load(Ordering::Acquire) == generation
-                {
-                    voice
-                        .pending_release_generation
-                        .store(generation, Ordering::Release);
-                }
-                return;
-            }
+            self.release_voice_snapshot(voice, note, scope, generation);
+        }
+    }
+
+    fn release_voice_snapshot(&self, voice: &SynthVoice, note: u8, scope: u8, generation: u32) {
+        if voice
+            .processing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             if voice.note.load(Ordering::Acquire) == note
                 && voice.scope.load(Ordering::Acquire) == scope
                 && voice.generation.load(Ordering::Acquire) == generation
                 && voice.key_down.load(Ordering::Acquire)
             {
-                voice.key_down.store(false, Ordering::Release);
-                if !self.sustain_pedal.load(Ordering::Acquire) {
-                    voice
-                        .stage
-                        .store(EnvelopeStage::Release as u8, Ordering::Release);
-                }
+                voice
+                    .pending_release_generation
+                    .store(generation, Ordering::Release);
             }
-            voice.processing.store(false, Ordering::Release);
+            return;
+        }
+        if voice.note.load(Ordering::Acquire) == note
+            && voice.scope.load(Ordering::Acquire) == scope
+            && voice.generation.load(Ordering::Acquire) == generation
+            && voice.key_down.load(Ordering::Acquire)
+        {
+            voice.key_down.store(false, Ordering::Release);
+            if !self.sustain_is_down(scope) {
+                voice
+                    .stage
+                    .store(EnvelopeStage::Release as u8, Ordering::Release);
+            }
+        }
+        voice.processing.store(false, Ordering::Release);
+    }
+
+    fn all_notes_off_scoped(&self, scope: u8) {
+        for voice in &self.voices {
+            let note = voice.note.load(Ordering::Acquire);
+            if note != SYNTH_VOICE_FREE
+                && note != SYNTH_VOICE_RESERVED
+                && voice.scope.load(Ordering::Acquire) == scope
+                && voice.key_down.load(Ordering::Acquire)
+            {
+                let generation = voice.generation.load(Ordering::Acquire);
+                self.release_voice_snapshot(voice, note, scope, generation);
+            }
         }
     }
 
@@ -1232,17 +1251,32 @@ impl PolySynth {
 
     /// Applies a supported MIDI controller and harmlessly ignores unknown controllers.
     pub fn control_change(&self, controller: u8, value: u8) {
+        self.control_change_scoped(controller, value, 0);
+    }
+
+    /// Applies sustain or All Notes Off to one source/channel scope.
+    pub fn control_change_scoped(&self, controller: u8, value: u8, scope: u8) {
+        if scope > 31 {
+            return;
+        }
         let value = value.min(127);
         match controller {
             1 => self.mod_wheel.store(value, Ordering::Release),
             64 => {
                 let enabled = value >= 64;
-                let was_enabled = self.sustain_pedal.swap(enabled, Ordering::AcqRel);
+                let mask = 1_u32 << scope;
+                let previous = if enabled {
+                    self.sustain_pedal_scopes.fetch_or(mask, Ordering::AcqRel)
+                } else {
+                    self.sustain_pedal_scopes.fetch_and(!mask, Ordering::AcqRel)
+                };
+                let was_enabled = previous & mask != 0;
                 if was_enabled && !enabled {
                     for voice in &self.voices {
                         let note = voice.note.load(Ordering::Acquire);
                         if note == SYNTH_VOICE_FREE
                             || note == SYNTH_VOICE_RESERVED
+                            || voice.scope.load(Ordering::Acquire) != scope
                             || voice.key_down.load(Ordering::Acquire)
                             || EnvelopeStage::from_u8(voice.stage.load(Ordering::Acquire))
                                 == EnvelopeStage::Release
@@ -1256,6 +1290,7 @@ impl PolySynth {
                             .is_err()
                         {
                             if voice.note.load(Ordering::Acquire) == note
+                                && voice.scope.load(Ordering::Acquire) == scope
                                 && voice.generation.load(Ordering::Acquire) == generation
                                 && !voice.key_down.load(Ordering::Acquire)
                                 && EnvelopeStage::from_u8(voice.stage.load(Ordering::Acquire))
@@ -1268,6 +1303,7 @@ impl PolySynth {
                             continue;
                         }
                         if voice.note.load(Ordering::Acquire) == note
+                            && voice.scope.load(Ordering::Acquire) == scope
                             && voice.generation.load(Ordering::Acquire) == generation
                             && !voice.key_down.load(Ordering::Acquire)
                             && EnvelopeStage::from_u8(voice.stage.load(Ordering::Acquire))
@@ -1281,8 +1317,13 @@ impl PolySynth {
                     }
                 }
             }
+            123 => self.all_notes_off_scoped(scope),
             _ => {}
         }
+    }
+
+    fn sustain_is_down(&self, scope: u8) -> bool {
+        self.sustain_pedal_scopes.load(Ordering::Acquire) & (1_u32 << scope.min(31)) != 0
     }
 
     /// Stores MIDI channel pressure for forward-compatible controller state.
@@ -1342,7 +1383,7 @@ impl PolySynth {
             if voice.key_down.load(Ordering::Acquire) {
                 return true;
             }
-            self.sustain_pedal.load(Ordering::Acquire)
+            self.sustain_is_down(voice.scope.load(Ordering::Acquire))
                 && !matches!(
                     EnvelopeStage::from_u8(voice.stage.load(Ordering::Acquire)),
                     EnvelopeStage::Release | EnvelopeStage::Off
@@ -1399,7 +1440,7 @@ impl PolySynth {
                 .is_ok()
             {
                 voice.key_down.store(false, Ordering::Release);
-                if !self.sustain_pedal.load(Ordering::Acquire) {
+                if !self.sustain_is_down(voice.scope.load(Ordering::Acquire)) {
                     voice
                         .stage
                         .store(EnvelopeStage::Release as u8, Ordering::Release);
@@ -1438,7 +1479,7 @@ impl PolySynth {
                 }
                 EnvelopeStage::Sustain
                     if !voice.key_down.load(Ordering::Acquire)
-                        && !self.sustain_pedal.load(Ordering::Acquire) =>
+                        && !self.sustain_is_down(voice.scope.load(Ordering::Acquire)) =>
                 {
                     (previous_level, EnvelopeStage::Release)
                 }
@@ -1476,15 +1517,10 @@ impl PolySynth {
                 .min(self.filter_mod_table.len() - 1);
             let voice_cutoff = (cutoff * self.filter_mod_table[modulation_index])
                 .clamp(self.filter_min_cutoff, self.filter_max_cutoff);
-            let filter_index = (((voice_cutoff - self.filter_min_cutoff)
-                / (self.filter_max_cutoff - self.filter_min_cutoff)
-                * (self.filter_g_table.len() - 1) as f64)
-                .round() as usize)
-                .min(self.filter_g_table.len() - 1);
             let filtered = process_svf(
                 voice,
                 oscillator,
-                self.filter_g_table[filter_index],
+                self.filter_g_for_cutoff(voice_cutoff),
                 resonance,
             );
             let voice_output = filtered * level * velocity_gain;
@@ -1509,6 +1545,21 @@ impl PolySynth {
 
     fn load(&self, value: &AtomicU64) -> f64 {
         f64::from_bits(value.load(Ordering::Acquire))
+    }
+
+    fn filter_g_for_cutoff(&self, cutoff: f64) -> f64 {
+        let last = self.filter_g_table.len() - 1;
+        let span = self.filter_max_cutoff - self.filter_min_cutoff;
+        if span <= 0.0 || last == 0 {
+            return self.filter_g_table[0];
+        }
+        let position =
+            ((cutoff - self.filter_min_cutoff) / span * last as f64).clamp(0.0, last as f64);
+        let lower = position.floor() as usize;
+        let upper = (lower + 1).min(last);
+        let fraction = position - lower as f64;
+        self.filter_g_table[lower]
+            + (self.filter_g_table[upper] - self.filter_g_table[lower]) * fraction
     }
 }
 
@@ -4298,13 +4349,43 @@ mod tests {
     fn sustain_held_live_voice_remains_visible_after_key_up() {
         let synth = PolySynth::new(48_000);
         synth.note_on_scoped(60, 100, 16);
-        synth.control_change(64, 127);
+        synth.control_change_scoped(64, 127, 16);
         synth.note_off_scoped(60, 16);
 
         assert!(!synth.voices[0].key_down.load(Ordering::Acquire));
         assert!(synth.has_live_notes());
 
-        synth.control_change(64, 0);
+        synth.control_change_scoped(64, 0, 16);
+        assert!(!synth.has_live_notes());
+    }
+
+    #[test]
+    fn scoped_sustain_and_all_notes_off_leave_other_synth_scopes_held() {
+        let synth = PolySynth::new(48_000);
+        synth.control_change_scoped(64, 127, 16);
+        synth.note_on_scoped(60, 100, 16);
+        synth.note_on_scoped(60, 100, 0);
+        synth.note_off_scoped(60, 16);
+
+        synth.control_change_scoped(64, 0, 0);
+        synth.control_change_scoped(123, 0, 0);
+        assert!(synth.has_live_notes());
+        assert!(!synth.voices.iter().any(|voice| {
+            voice.scope.load(Ordering::Acquire) == 0
+                && voice.note.load(Ordering::Acquire) == 60
+                && voice.key_down.load(Ordering::Acquire)
+        }));
+        assert!(synth.voices.iter().any(|voice| {
+            voice.scope.load(Ordering::Acquire) == 16
+                && voice.note.load(Ordering::Acquire) == 60
+                && !voice.key_down.load(Ordering::Acquire)
+                && EnvelopeStage::from_u8(voice.stage.load(Ordering::Acquire))
+                    != EnvelopeStage::Release
+        }));
+
+        synth.note_off_scoped(60, 0);
+        assert!(synth.has_live_notes());
+        synth.control_change_scoped(64, 0, 16);
         assert!(!synth.has_live_notes());
     }
 
@@ -4646,6 +4727,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn synth_filter_lookup_interpolates_between_precomputed_entries() {
+        let synth = PolySynth::new(48_000);
+        let last = synth.filter_g_table.len() - 1;
+        let step = (synth.filter_max_cutoff - synth.filter_min_cutoff) / last as f64;
+        let cutoff = synth.filter_min_cutoff + (last as f64 - 1.5) * step;
+        let expected = (std::f64::consts::PI * cutoff / synth.sample_rate).tan();
+        let interpolated = synth.filter_g_for_cutoff(cutoff);
+        let nearest_index = ((cutoff - synth.filter_min_cutoff) / step).round() as usize;
+        let nearest = synth.filter_g_table[nearest_index];
+
+        assert!((interpolated - expected).abs() < 1.0e-5);
+        assert!((interpolated - expected).abs() < (nearest - expected).abs() * 0.01);
+        assert_eq!(
+            synth.filter_g_for_cutoff(synth.filter_min_cutoff),
+            synth.filter_g_table[0]
+        );
+        assert_eq!(
+            synth.filter_g_for_cutoff(synth.filter_max_cutoff),
+            synth.filter_g_table[last]
+        );
     }
 
     #[test]
