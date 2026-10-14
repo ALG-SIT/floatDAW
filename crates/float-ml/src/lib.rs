@@ -6,7 +6,8 @@
 
 #![deny(missing_docs)]
 
-use std::collections::HashMap;
+mod cache;
+pub use cache::BoundedCache;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -248,7 +249,7 @@ pub struct ProcessedAudio {
 /// One source-separation stem.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AudioStem {
-    /// Stable stem label, for example `vocal` or `accompaniment`.
+    /// Stable stem label. Classical Mid/Side separation returns `mid` and `side`.
     pub name: String,
     /// Stem audio.
     pub audio: ProcessedAudio,
@@ -549,8 +550,8 @@ pub struct MlWorkerSupervisor {
     start_count: usize,
     last_capabilities: Option<WorkerCapabilities>,
     next_id: u64,
-    embedding_cache: HashMap<String, EmbeddingOutput>,
-    embedding_ep_by_model: HashMap<String, String>,
+    embedding_cache: BoundedCache<String, EmbeddingOutput>,
+    embedding_ep_by_model: BoundedCache<String, String>,
     embedding_cache_hits: u64,
     embedding_cache_misses: u64,
 }
@@ -565,8 +566,8 @@ impl MlWorkerSupervisor {
             start_count: 0,
             last_capabilities: None,
             next_id: 1,
-            embedding_cache: HashMap::new(),
-            embedding_ep_by_model: HashMap::new(),
+            embedding_cache: BoundedCache::new(128, 16 * 1024 * 1024),
+            embedding_ep_by_model: BoundedCache::new(128, 128 * 1024),
             embedding_cache_hits: 0,
             embedding_cache_misses: 0,
         }
@@ -629,7 +630,8 @@ impl MlWorkerSupervisor {
     /// `proxy_hash + model_id + model_version + ep_id`. Embeddings live in the
     /// intentional non-deterministic ML domain: accelerator math and ORT kernels
     /// may differ by EP or version, so cache hits avoid recomputation but do not
-    /// make bit identity a product contract.
+    /// make bit identity a product contract. Retention is bounded to 128 entries
+    /// and 16 MiB of vector and identity data, with least recently used eviction.
     pub fn embed(&mut self, job: EmbeddingJob) -> Result<EmbeddingOutput, MlError> {
         self.ensure_running()?;
         let ep_id = self.known_embedding_ep(&job);
@@ -656,10 +658,20 @@ impl MlWorkerSupervisor {
                 id: response_id,
                 output,
             } if response_id == id => {
-                self.embedding_ep_by_model
-                    .insert(embedding_model_cache_id(&job.model), output.ep_id.clone());
-                self.embedding_cache
-                    .insert(output.cache_key.clone(), output.clone());
+                self.embedding_ep_by_model.insert(
+                    embedding_model_cache_id(&job.model),
+                    output.ep_id.clone(),
+                    output.ep_id.len() + embedding_model_cache_id(&job.model).len(),
+                );
+                self.embedding_cache.insert(
+                    output.cache_key.clone(),
+                    output.clone(),
+                    output.vector.len().saturating_mul(4)
+                        + output.cache_key.len()
+                        + output.model_id.len()
+                        + output.model_version.len()
+                        + output.ep_id.len(),
+                );
                 Ok(output)
             }
             WorkerResponse::Error { message, .. } => Err(MlError::Protocol(message)),
@@ -924,7 +936,7 @@ impl MlWorkerSupervisor {
         id
     }
 
-    fn known_embedding_ep(&self, job: &EmbeddingJob) -> String {
+    fn known_embedding_ep(&mut self, job: &EmbeddingJob) -> String {
         self.embedding_ep_by_model
             .get(&embedding_model_cache_id(&job.model))
             .cloned()

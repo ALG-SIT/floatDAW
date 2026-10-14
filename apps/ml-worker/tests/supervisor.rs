@@ -244,8 +244,8 @@ fn separation_job_round_trips_over_ipc_and_returns_two_stems_from_wav() {
 
     assert_eq!(output.method, SeparationMethod::MidSideTwoStem);
     assert_eq!(output.stems.len(), 2);
-    assert_eq!(output.stems[0].name, "vocal");
-    assert_eq!(output.stems[1].name, "accompaniment");
+    assert_eq!(output.stems[0].name, "mid");
+    assert_eq!(output.stems[1].name, "side");
     for stem in &output.stems {
         assert_eq!(stem.audio.sample_rate_hz, 48_000);
         assert_eq!(stem.audio.channels, 2);
@@ -442,4 +442,38 @@ fn refine_inference_job_round_trips_over_ipc() {
     for val in &output.parameters {
         assert!(val.is_finite());
     }
+}
+
+#[test]
+fn embedding_uses_audio_after_first_eight_samples() {
+    let mut supervisor = MlWorkerSupervisor::new(fallback_config());
+    let mut job = fixture_job("pcm-all-windows");
+    if let EmbeddingInput::Pcm { samples, .. } = &mut job.input {
+        samples.extend([10.0; 8]);
+    }
+    let output = supervisor.embed(job).unwrap();
+    assert!((output.vector[0] - 7.25).abs() < 0.001);
+}
+
+#[test]
+fn embedding_cache_evicts_oldest_entry_at_capacity() {
+    let mut supervisor = MlWorkerSupervisor::new(fallback_config());
+    for index in 0..129 {
+        supervisor
+            .embed(fixture_job(&format!("bounded-{index}")))
+            .unwrap();
+    }
+    assert_eq!(supervisor.embedding_cache_stats().entries, 128);
+    assert!(
+        supervisor
+            .embed(fixture_job("bounded-128"))
+            .unwrap()
+            .cache_hit
+    );
+    assert!(
+        !supervisor
+            .embed(fixture_job("bounded-0"))
+            .unwrap()
+            .cache_hit
+    );
 }

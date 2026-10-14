@@ -1,6 +1,5 @@
 //! Process-isolated ONNX Runtime ML worker.
 
-use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 use std::path::Path;
 use std::time::Duration;
@@ -16,7 +15,10 @@ use ort::ep::{self, ExecutionProvider};
 use ort::session::Session;
 use ort::value::Tensor;
 
-const FIXTURE_INPUT_SAMPLES: usize = 8;
+const MAX_LOADED_SESSIONS: usize = 8;
+const MAX_CACHED_MODEL_BYTES: usize = 512 * 1024 * 1024;
+const MAX_MODEL_BYTES: usize = 256 * 1024 * 1024;
+const MAX_AUDIO_SAMPLES: usize = 32 * 1024 * 1024;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     run_stdio_worker(env!("CARGO_PKG_VERSION"))?;
@@ -26,13 +28,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 struct WorkerState {
     worker_version: String,
     capabilities: WorkerCapabilities,
-    sessions: HashMap<String, LoadedSession>,
+    sessions: float_ml::BoundedCache<String, LoadedSession>,
     embedding_invocations: u64,
 }
 
 struct LoadedSession {
     session: Session,
     ep_id: String,
+    model_bytes: usize,
 }
 
 struct AudioBuffer {
@@ -48,7 +51,7 @@ impl WorkerState {
         Self {
             worker_version: worker_version.to_owned(),
             capabilities,
-            sessions: HashMap::new(),
+            sessions: float_ml::BoundedCache::new(MAX_LOADED_SESSIONS, MAX_CACHED_MODEL_BYTES),
             embedding_invocations: 0,
         }
     }
@@ -64,24 +67,67 @@ impl WorkerState {
         let session_key = session_key(&job);
         if !self.sessions.contains_key(&session_key) {
             let loaded = build_session_with_fallback(&job.model.model_path)?;
-            self.sessions.insert(session_key.clone(), loaded);
+            let weight = loaded.model_bytes;
+            self.sessions.insert(session_key.clone(), loaded, weight);
         }
         let loaded = self
             .sessions
             .get_mut(&session_key)
             .ok_or_else(|| "embedding session cache did not retain loaded session".to_owned())?;
 
-        let tensor =
-            Tensor::from_array(([1_usize, FIXTURE_INPUT_SAMPLES], input.into_boxed_slice()))
-                .map_err(|error| error.to_string())?;
-        let outputs = loaded
+        let input_shape = loaded
             .session
-            .run(ort::inputs![tensor])
-            .map_err(|error| error.to_string())?;
-        let output = &outputs[0];
-        let (_, data) = output
-            .try_extract_tensor::<f32>()
-            .map_err(|error| error.to_string())?;
+            .inputs()
+            .first()
+            .and_then(|input| input.dtype().tensor_shape());
+        if loaded.session.inputs().len() != 1
+            || !input_shape.is_some_and(|shape| shape.len() == 2 && (shape[0] == 1 || shape[0] < 0))
+        {
+            return Err(
+                "embedding model must accept a single mono waveform tensor [1, samples]".to_owned(),
+            );
+        }
+        let width = declared_feature_width(&loaded.session).unwrap_or(input.len());
+        if width == 0 {
+            return Err("embedding input is empty".to_owned());
+        }
+        // Fixed-width models process every window. Dynamic-width models see the full input.
+        // Pool outputs by real sample count so a padded tail has proportional weight.
+        let mut vector: Vec<f64> = Vec::new();
+        for window in input.chunks(width) {
+            let mut padded = window.to_vec();
+            padded.resize(width, 0.0);
+            let tensor = Tensor::from_array(([1_usize, width], padded.into_boxed_slice()))
+                .map_err(|error| error.to_string())?;
+            let outputs = loaded
+                .session
+                .run(ort::inputs![tensor])
+                .map_err(|error| error.to_string())?;
+            let output = outputs
+                .iter()
+                .next()
+                .ok_or_else(|| "embedding model has no output".to_owned())?
+                .1;
+            let (_, data) = output
+                .try_extract_tensor::<f32>()
+                .map_err(|error| error.to_string())?;
+            if vector.is_empty() {
+                vector.resize(data.len(), 0.0);
+            }
+            if data.len() != vector.len()
+                || data.is_empty()
+                || data.iter().any(|value| !value.is_finite())
+            {
+                return Err("embedding model returned invalid output".to_owned());
+            }
+            for (sum, value) in vector.iter_mut().zip(data) {
+                *sum += f64::from(*value) * window.len() as f64;
+            }
+        }
+        let vector = vector
+            .into_iter()
+            .map(|value| (value / input.len() as f64) as f32)
+            .collect();
         self.embedding_invocations = self.embedding_invocations.saturating_add(1);
         let cache_key = embedding_cache_key(
             job.input.proxy_hash(),
@@ -90,7 +136,7 @@ impl WorkerState {
             &loaded.ep_id,
         );
         Ok(EmbeddingOutput {
-            vector: data.to_vec(),
+            vector,
             model_id: job.model.model_id,
             model_version: job.model.model_version,
             ep_id: loaded.ep_id.clone(),
@@ -112,7 +158,8 @@ impl WorkerState {
         );
         if !self.sessions.contains_key(&session_key) {
             let loaded = build_session_with_fallback(&job.model.model_path)?;
-            self.sessions.insert(session_key.clone(), loaded);
+            let weight = loaded.model_bytes;
+            self.sessions.insert(session_key.clone(), loaded, weight);
         }
         let loaded = self.sessions.get_mut(&session_key).ok_or_else(|| {
             "param inference session cache did not retain loaded session".to_owned()
@@ -168,7 +215,8 @@ impl WorkerState {
         );
         if !self.sessions.contains_key(&session_key) {
             let loaded = build_session_with_fallback(&job.model.model_path)?;
-            self.sessions.insert(session_key.clone(), loaded);
+            let weight = loaded.model_bytes;
+            self.sessions.insert(session_key.clone(), loaded, weight);
         }
         let loaded = self.sessions.get_mut(&session_key).ok_or_else(|| {
             "refine inference session cache did not retain loaded session".to_owned()
@@ -405,6 +453,13 @@ fn declared_feature_width(session: &Session) -> Option<usize> {
 }
 
 fn build_session_with_fallback(model_path: &Path) -> Result<LoadedSession, String> {
+    let model_bytes = std::fs::metadata(model_path)
+        .map_err(|_| "model file is unavailable".to_owned())?
+        .len();
+    if model_bytes == 0 || model_bytes > MAX_MODEL_BYTES as u64 {
+        return Err("model file exceeds the 256 MiB limit or is empty".to_owned());
+    }
+    let model_bytes = model_bytes as usize;
     if std::env::consts::OS == "macos"
         && std::env::var_os("FLOAT_ML_WORKER_DEBUG_FAIL_ACCEL_EP").is_none()
     {
@@ -413,6 +468,7 @@ fn build_session_with_fallback(model_path: &Path) -> Result<LoadedSession, Strin
                 return Ok(LoadedSession {
                     session,
                     ep_id: "CoreML".to_owned(),
+                    model_bytes,
                 });
             }
             Err(_error) => {}
@@ -423,6 +479,7 @@ fn build_session_with_fallback(model_path: &Path) -> Result<LoadedSession, Strin
     Ok(LoadedSession {
         session,
         ep_id: "CPU".to_owned(),
+        model_bytes,
     })
 }
 
@@ -461,13 +518,28 @@ fn build_cpu_session(model_path: &Path) -> Result<Session, String> {
 }
 
 fn load_embedding_input(input: &EmbeddingInput) -> Result<Vec<f32>, String> {
-    let mut samples = match input {
-        EmbeddingInput::Pcm { samples, .. } => samples.clone(),
-        EmbeddingInput::WavPath { path, .. } => read_wav(path)?.samples,
+    let audio = match input {
+        EmbeddingInput::Pcm {
+            samples,
+            sample_rate_hz,
+            channels,
+            ..
+        } => validate_audio(AudioBuffer {
+            samples: samples.clone(),
+            sample_rate_hz: *sample_rate_hz,
+            channels: *channels,
+        })?,
+        EmbeddingInput::WavPath { path, .. } => read_wav(path)?,
     };
-    samples.resize(FIXTURE_INPUT_SAMPLES, 0.0);
-    samples.truncate(FIXTURE_INPUT_SAMPLES);
-    Ok(samples)
+    if audio.samples.is_empty() {
+        return Err("embedding input is empty".to_owned());
+    }
+    // The audio embedding contract is mono waveform [batch, samples].
+    Ok(audio
+        .samples
+        .chunks_exact(usize::from(audio.channels))
+        .map(|frame| frame.iter().sum::<f32>() / f32::from(audio.channels))
+        .collect())
 }
 
 fn load_audio(input: &AudioInput) -> Result<AudioBuffer, String> {
@@ -488,6 +560,10 @@ fn load_audio(input: &AudioInput) -> Result<AudioBuffer, String> {
 fn read_wav(path: &Path) -> Result<AudioBuffer, String> {
     let mut reader = hound::WavReader::open(path).map_err(|error| error.to_string())?;
     let spec = reader.spec();
+    if reader.len() as usize > MAX_AUDIO_SAMPLES {
+        return Err("decoded audio exceeds the 32 million sample limit".to_owned());
+    }
+    let integer_scale = 2.0_f32.powi(i32::from(spec.bits_per_sample) - 1);
     let samples = match spec.sample_format {
         hound::SampleFormat::Float => reader
             .samples::<f32>()
@@ -495,12 +571,12 @@ fn read_wav(path: &Path) -> Result<AudioBuffer, String> {
             .map_err(|error| error.to_string()),
         hound::SampleFormat::Int if spec.bits_per_sample <= 16 => reader
             .samples::<i16>()
-            .map(|sample| sample.map(|value| f32::from(value) / f32::from(i16::MAX)))
+            .map(|sample| sample.map(|value| f32::from(value) / integer_scale))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string()),
         hound::SampleFormat::Int => reader
             .samples::<i32>()
-            .map(|sample| sample.map(|value| value as f32 / i32::MAX as f32))
+            .map(|sample| sample.map(|value| value as f32 / integer_scale))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string()),
     }?;
@@ -512,11 +588,17 @@ fn read_wav(path: &Path) -> Result<AudioBuffer, String> {
 }
 
 fn validate_audio(audio: AudioBuffer) -> Result<AudioBuffer, String> {
+    if audio.samples.len() > MAX_AUDIO_SAMPLES {
+        return Err("decoded audio exceeds the 32 million sample limit".to_owned());
+    }
     if audio.channels == 0 {
         return Err("audio channel count must be greater than zero".to_owned());
     }
     if audio.sample_rate_hz == 0 {
         return Err("audio sample rate must be greater than zero".to_owned());
+    }
+    if audio.samples.iter().any(|sample| !sample.is_finite()) {
+        return Err("audio samples must be finite".to_owned());
     }
     if !audio
         .samples
@@ -582,25 +664,20 @@ fn mid_side_two_stem(input: &AudioBuffer) -> Vec<AudioStem> {
             accompaniment.extend([side_left, side_right]);
         }
         return vec![
-            stem("vocal", vocal, input.sample_rate_hz, input.channels),
-            stem(
-                "accompaniment",
-                accompaniment,
-                input.sample_rate_hz,
-                input.channels,
-            ),
+            stem("mid", vocal, input.sample_rate_hz, input.channels),
+            stem("side", accompaniment, input.sample_rate_hz, input.channels),
         ];
     }
 
     vec![
         stem(
-            "vocal",
+            "mid",
             input.samples.clone(),
             input.sample_rate_hz,
             input.channels,
         ),
         stem(
-            "accompaniment",
+            "side",
             vec![0.0; input.samples.len()],
             input.sample_rate_hz,
             input.channels,
@@ -626,4 +703,88 @@ fn session_key(job: &EmbeddingJob) -> String {
         job.model.model_version,
         job.model.model_path.display()
     )
+}
+
+#[cfg(test)]
+mod audio_input_tests {
+    use super::*;
+    #[test]
+    fn embedding_input_uses_all_frames_and_validates_audio() {
+        let input = EmbeddingInput::Pcm {
+            samples: vec![1.0; 32],
+            sample_rate_hz: 48_000,
+            channels: 2,
+            proxy_hash: "all".to_owned(),
+        };
+        assert_eq!(load_embedding_input(&input).unwrap(), vec![1.0; 16]);
+        let invalid = EmbeddingInput::Pcm {
+            samples: vec![f32::NAN],
+            sample_rate_hz: 48_000,
+            channels: 1,
+            proxy_hash: "bad".to_owned(),
+        };
+        assert!(load_embedding_input(&invalid).is_err());
+    }
+    fn temporary_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "float-ml-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn oversized_model_is_rejected_before_runtime_load() {
+        let path = temporary_path("oversized.onnx");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_MODEL_BYTES as u64 + 1).unwrap();
+        let result = build_session_with_fallback(&path);
+        std::fs::remove_file(path).unwrap();
+        assert!(result.err().unwrap().contains("256 MiB"));
+    }
+
+    #[test]
+    fn wav_integer_depth_preserves_audio_amplitude() {
+        let path = temporary_path("24bit.wav");
+        let mut writer = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 24,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        writer.write_sample(4_194_304_i32).unwrap();
+        writer.write_sample(-8_388_608_i32).unwrap();
+        writer.finalize().unwrap();
+        let audio = read_wav(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(audio.samples, vec![0.5, -1.0]);
+    }
+
+    #[test]
+    fn mid_side_names_describe_the_transform_and_stems_reconstruct_input() {
+        let audio = AudioBuffer {
+            samples: vec![0.8, -0.2, 0.3, 0.7],
+            sample_rate_hz: 48_000,
+            channels: 2,
+        };
+        let stems = mid_side_two_stem(&audio);
+        assert_eq!(stems[0].name, "mid");
+        assert_eq!(stems[1].name, "side");
+        for ((mid, side), source) in stems[0]
+            .audio
+            .samples
+            .iter()
+            .zip(&stems[1].audio.samples)
+            .zip(audio.samples)
+        {
+            assert!((mid + side - source).abs() < 1e-6);
+        }
+    }
 }

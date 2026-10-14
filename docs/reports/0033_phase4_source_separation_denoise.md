@@ -27,7 +27,7 @@
 
 デノイズは `DenoiseMethod::ClassicalNoiseGate` を使う。ブロックごとの RMS による決定的なノイズフロアの推定と、低レベルのフレームの減衰で構成する。意図的に古典的な DSP の仮実装であり、製品品質のデノイザではない。
 
-音源分離は `SeparationMethod::MidSideTwoStem` を使う。ステレオの mid / side 分割により、`vocal` と `accompaniment` の2つのステムに分ける。モノラル入力では、入力を `vocal` として返し、無音を `accompaniment` として返す。
+音源分離は `SeparationMethod::MidSideTwoStem` を使う。ステレオの mid / side 分割により、`mid` と `side` の2つのステムに分ける。モノラル入力では、入力を `mid` として返し、無音を `side` として返す。
 
 両方の手法は、既存の長さプレフィックス付き JSON の IPC 経路を通じて、`ml-worker` の内部だけで動く。`unsafe` は追加していない。
 
