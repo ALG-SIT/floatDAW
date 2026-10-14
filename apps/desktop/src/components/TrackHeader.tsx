@@ -178,7 +178,9 @@ export default function TrackHeader({
     automationTargets.push({ value: "native:pan", target: { kind: "track_pan", track: track.track_id }, defaultValue: track.pan, label: t("track.panLabel") });
   }
   track.effects.forEach((effect) => {
-    Object.keys(effect.params).forEach((paramId) => {
+    [...new Set([...Object.keys(effect.params), ...parameterMetadata
+      .filter((item) => item.id.startsWith(`${effect.id}:`))
+      .map((item) => item.id.slice(effect.id.length + 1))])].forEach((paramId) => {
       const alreadyExists = (track.automation ?? []).some((lane) => lane.target.kind !== "track_fader" && lane.target.kind !== "track_pan"
         && lane.target.instance_id === effect.id && lane.target.param_id === paramId);
       if (alreadyExists) return;

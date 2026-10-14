@@ -4,6 +4,16 @@ import type { MessageKey } from "./en";
 /** Vietnamese UI dictionary. Keys must exactly match the English dictionary. */
 export const vi: Record<MessageKey, string> = {
   ...en,
+  "automation.curveMenu": "Đường cong điểm tự động hóa",
+  "automation.curve": "Đường cong",
+  "automation.curveLinear": "Tuyến tính",
+  "automation.curveHold": "Giữ",
+  "automation.curveBezier": "Bézier",
+  "automation.tension": "Độ căng",
+  "automation.applyCurve": "Áp dụng đường cong",
+  "automation.deletePoint": "Xóa điểm",
+  "automation.cancel": "Hủy",
+  "cmd.setAutomationCurve": "Đặt đường cong tự động hóa",
   "topbar.pluginStatePending": "Đang chờ lưu plug-in",
   "topbar.pluginStatePendingHelp": "Dừng phát và lưu để ghi lại trạng thái plug-in",
   "topbar.pluginStateIncomplete": "Lưu plug-in chưa hoàn tất",

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import Timeline from "./Timeline";
 import { I18nProvider } from "./i18n";
 import type { ClipDetail, TrackDetail } from "./types";
+import { invoke } from "@tauri-apps/api/core";
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => null) }));
@@ -188,10 +189,13 @@ it("moves and deletes a point in a 775-point native fader lane with one bounded 
   /></I18nProvider>));
   const svg = document.querySelector<SVGSVGElement>(".automation-lane svg")!;
   const circle = svg.querySelector("circle")!;
+  vi.mocked(invoke).mockClear();
   // Move and up are batched; the final up coordinate still determines the edit.
   await act(async () => {
     circle.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 0, clientY: 20 }));
     svg.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 50, clientY: 30 }));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(invoke).toHaveBeenCalledWith("preview_automation_value", expect.objectContaining({ target: expect.objectContaining({ kind: "track_fader" }), end: false }));
     svg.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 100, clientY: 40 }));
   });
   const moved = apply.mock.calls[0][0].commands;
@@ -202,6 +206,22 @@ it("moves and deletes a point in a 775-point native fader lane with one bounded 
   expect(moved[0].payload.at.start).toBeGreaterThan(0);
   apply.mockClear();
   await act(async () => circle.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+  const pointMenu = document.querySelector<HTMLElement>('[role="menu"]');
+  expect(pointMenu).not.toBeNull();
+  expect(pointMenu?.parentElement).toBe(document.body);
+  expect(pointMenu?.style.position).toBe("fixed");
+  const curveSelect = document.querySelector<HTMLSelectElement>('[role="menu"] select')!;
+  await act(async () => {
+    curveSelect.value = "bezier";
+    curveSelect.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await act(async () => [...document.querySelectorAll("button")].find((button) => button.textContent === "Apply curve")?.click());
+  expect(apply.mock.calls[0][0].commands).toEqual([{ kind: "set_automation_curve", payload: {
+    target: "track:native:fader", point_index: 0, expected: points[0], curve: { curve: "bezier", tension: 0 },
+  } }]);
+  apply.mockClear();
+  await act(async () => circle.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+  await act(async () => [...document.querySelectorAll("button")].find((button) => button.textContent === "Delete point")?.click());
   expect(apply.mock.calls[0][0].commands).toEqual([{ kind: "delete_automation_point", payload: {
     target: "track:native:fader", point_index: 0, expected: points[0],
   } }]);
@@ -218,6 +238,27 @@ it("moves and deletes a point in a 775-point native fader lane with one bounded 
     svg.dispatchEvent(new MouseEvent("lostpointercapture", { bubbles: true }));
     svg.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 100, clientY: 40 }));
   });
+  expect(apply).not.toHaveBeenCalled();
+});
+
+it("refuses to apply a curve from a context menu after its point changes", async () => {
+  const original = { at: { type: "absolute" as const, start: 48_000 }, value: 0.25, curve: { curve: "linear" as const } };
+  const makeLane = (point: typeof original): TrackDetail["automation"][number] => ({
+    id: "lane", target: { kind: "track_fader", track: "native" }, timebase: "absolute_sample",
+    state: { state: "active" }, points: [point],
+  });
+  const render = (point: typeof original) => root.render(<I18nProvider><Timeline
+    tracks={[audioTrack("native", [], [makeLane(point)])]} markers={[]} sampleRate={48_000} tempoBpm={120}
+    revision={0} playheadSample={0} playing={false} selectedClipIds={new Set()} lastSelectedClipId={null}
+    snapMode="off" onSnapModeChange={() => {}} onSelectionChange={() => {}} onApplyBatch={apply}
+    onApplyInternalBatch={() => {}} onConsolidate={() => {}} loopEnabled={false} loopStart={0} loopEnd={0}
+    expandedTrackIds={new Set(["native"])} parameterMetadata={[]}
+  /></I18nProvider>);
+  await act(async () => render(original));
+  await act(async () => document.querySelector(".automation-lane circle")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+  const changed = { ...original, value: 0.75 };
+  await act(async () => render(changed));
+  await act(async () => [...document.querySelectorAll("button")].find(button => button.textContent === "Apply curve")?.click());
   expect(apply).not.toHaveBeenCalled();
 });
 
@@ -288,7 +329,9 @@ it("does not start an automation drag on secondary click before deleting the poi
   });
 
   expect(capture).not.toHaveBeenCalled();
-  expect(apply).toHaveBeenCalledTimes(1);
+  expect(apply).not.toHaveBeenCalled();
+  expect(document.querySelector('[role="menu"]')).not.toBeNull();
+  await act(async () => [...document.querySelectorAll("button")].find((button) => button.textContent === "Delete point")?.click());
   expect(apply.mock.calls[0][0].commands).toEqual([{
     kind: "delete_automation_point",
     payload: { target: "instance:gain", point_index: 0, expected },
@@ -330,4 +373,36 @@ it("draws outgoing Hold and Bezier automation curves with the engine's clamped e
   expect(path).toContain(`L ${holdRight.x} ${holdLeft.y} L ${holdRight.x} ${holdRight.y}`);
   expect(path).toContain(`C ${easeInLeft.x + (easeInRight.x - easeInLeft.x) / 3} ${easeInLeft.y} ${easeInLeft.x + (easeInRight.x - easeInLeft.x) * 2 / 3} ${easeInLeft.y} ${easeInRight.x} ${easeInRight.y}`);
   expect(path).toContain(`C ${easeOutLeft.x + (easeOutRight.x - easeOutLeft.x) / 3} ${easeOutLeft.y + easeOutRight.y - easeOutLeft.y} ${easeOutLeft.x + (easeOutRight.x - easeOutLeft.x) * 2 / 3} ${easeOutLeft.y + easeOutRight.y - easeOutLeft.y} ${easeOutRight.x} ${easeOutRight.y}`);
+  const scrollbar = document.querySelector<HTMLElement>(".timeline-scrollbar")!;
+  await act(async () => {
+    scrollbar.scrollLeft = 400;
+    scrollbar.dispatchEvent(new Event("scroll", { bubbles: true }));
+  });
+  const scrolledPath = svg.querySelector("path")?.getAttribute("d") ?? "";
+  expect(scrolledPath).not.toMatch(/(?:M|L|C)\s+-/);
+});
+
+it("connects the clipped SVG path to a first point that starts inside the viewport", async () => {
+  const points: TrackDetail["automation"][number]["points"] = [
+    { at: { type: "absolute", start: 48_000 }, value: 0.25, curve: { curve: "bezier", tension: 0.5 } },
+    { at: { type: "absolute", start: 96_000 }, value: 0.75 },
+  ];
+  const lane: TrackDetail["automation"][number] = {
+    id: "leading-bezier", target: { kind: "track_fader", track: "native" },
+    timebase: "absolute_sample", state: { state: "active" }, points,
+  };
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={[audioTrack("native", [], [lane])]} markers={[]} sampleRate={48_000} tempoBpm={120} revision={0}
+    playheadSample={0} playing={false} selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="off"
+    onSnapModeChange={() => {}} onSelectionChange={() => {}} onApplyBatch={apply}
+    onApplyInternalBatch={() => {}} onConsolidate={() => {}} loopEnabled={false} loopStart={0} loopEnd={0}
+    expandedTrackIds={new Set(["native"])} parameterMetadata={[]}
+  /></I18nProvider>));
+  const svg = document.querySelector<SVGSVGElement>(".automation-lane svg")!;
+  const first = svg.querySelector("circle")!;
+  const x = Number(first.getAttribute("cx"));
+  const y = Number(first.getAttribute("cy"));
+  const path = svg.querySelector("path")?.getAttribute("d") ?? "";
+  expect(x).toBeGreaterThan(0);
+  expect(path).toContain(`M 0 ${y} L ${x} ${y} C`);
 });

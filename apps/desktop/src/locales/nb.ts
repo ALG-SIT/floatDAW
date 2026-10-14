@@ -4,6 +4,16 @@ import type { MessageKey } from "./en";
 /** Norwegian Bokmål UI dictionary. Keys must exactly match the English dictionary. */
 export const nb: Record<MessageKey, string> = {
   ...en,
+  "automation.curveMenu": "Automasjonspunktkurve",
+  "automation.curve": "Kurve",
+  "automation.curveLinear": "Lineær",
+  "automation.curveHold": "Hold",
+  "automation.curveBezier": "Bezier",
+  "automation.tension": "Spenning",
+  "automation.applyCurve": "Bruk kurve",
+  "automation.deletePoint": "Slett punkt",
+  "automation.cancel": "Avbryt",
+  "cmd.setAutomationCurve": "Angi automasjonskurve",
   "topbar.pluginStatePending": "Plug-in-lagring venter",
   "topbar.pluginStatePendingHelp": "Stopp og lagre for å hente plug-in-tilstanden",
   "topbar.pluginStateIncomplete": "Plug-in-lagring ufullstendig",

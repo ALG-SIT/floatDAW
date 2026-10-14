@@ -4,6 +4,16 @@ import type { MessageKey } from "./en";
 /** Simplified Chinese UI dictionary. Keys must exactly match the English dictionary. */
 export const zhHans: Record<MessageKey, string> = {
   ...en,
+  "automation.curveMenu": "自动化点曲线",
+  "automation.curve": "曲线",
+  "automation.curveLinear": "线性",
+  "automation.curveHold": "保持",
+  "automation.curveBezier": "贝塞尔",
+  "automation.tension": "张力",
+  "automation.applyCurve": "应用曲线",
+  "automation.deletePoint": "删除点",
+  "automation.cancel": "取消",
+  "cmd.setAutomationCurve": "设置自动化曲线",
   "topbar.pluginStatePending": "插件保存待完成",
   "topbar.pluginStatePendingHelp": "停止播放并保存以捕获插件状态",
   "topbar.pluginStateIncomplete": "插件保存未完成",

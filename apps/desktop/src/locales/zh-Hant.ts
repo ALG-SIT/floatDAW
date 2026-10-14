@@ -4,6 +4,16 @@ import type { MessageKey } from "./en";
 /** Traditional Chinese UI dictionary. Keys must exactly match the English dictionary. */
 export const zhHant: Record<MessageKey, string> = {
   ...en,
+  "automation.curveMenu": "自動化點曲線",
+  "automation.curve": "曲線",
+  "automation.curveLinear": "線性",
+  "automation.curveHold": "保持",
+  "automation.curveBezier": "貝茲",
+  "automation.tension": "張力",
+  "automation.applyCurve": "套用曲線",
+  "automation.deletePoint": "刪除點",
+  "automation.cancel": "取消",
+  "cmd.setAutomationCurve": "設定自動化曲線",
   "topbar.pluginStatePending": "外掛儲存待完成",
   "topbar.pluginStatePendingHelp": "停止播放並儲存以擷取外掛狀態",
   "topbar.pluginStateIncomplete": "外掛儲存未完成",

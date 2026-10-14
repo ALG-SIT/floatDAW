@@ -4,6 +4,16 @@ import type { MessageKey } from "./en";
 /** Swedish UI dictionary. Keys must exactly match the English dictionary. */
 export const sv: Record<MessageKey, string> = {
   ...en,
+  "automation.curveMenu": "Automationspunktets kurva",
+  "automation.curve": "Kurva",
+  "automation.curveLinear": "Linjär",
+  "automation.curveHold": "Håll",
+  "automation.curveBezier": "Bezier",
+  "automation.tension": "Spänning",
+  "automation.applyCurve": "Använd kurva",
+  "automation.deletePoint": "Ta bort punkt",
+  "automation.cancel": "Avbryt",
+  "cmd.setAutomationCurve": "Ställ in automationskurva",
   "topbar.pluginStatePending": "Plug-in-sparning väntar",
   "topbar.pluginStatePendingHelp": "Stoppa och spara för att fånga plug-in-tillståndet",
   "topbar.pluginStateIncomplete": "Plug-in-sparning ofullständig",

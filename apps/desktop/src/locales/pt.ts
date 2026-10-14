@@ -4,6 +4,16 @@ import type { MessageKey } from "./en";
 /** Portuguese (Brazilian) UI dictionary. Keys must exactly match the English dictionary. */
 export const pt: Record<MessageKey, string> = {
   ...en,
+  "automation.curveMenu": "Curva do ponto de automação",
+  "automation.curve": "Curva",
+  "automation.curveLinear": "Linear",
+  "automation.curveHold": "Manter",
+  "automation.curveBezier": "Bézier",
+  "automation.tension": "Tensão",
+  "automation.applyCurve": "Aplicar curva",
+  "automation.deletePoint": "Excluir ponto",
+  "automation.cancel": "Cancelar",
+  "cmd.setAutomationCurve": "Definir curva de automação",
   "topbar.pluginStatePending": "Gravação do plug-in pendente",
   "topbar.pluginStatePendingHelp": "Pare e salve para capturar o estado do plug-in",
   "topbar.pluginStateIncomplete": "Gravação do plug-in incompleta",

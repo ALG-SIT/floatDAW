@@ -4,6 +4,16 @@ import type { MessageKey } from "./en";
 /** Japanese UI dictionary. Keys must exactly match the English dictionary. */
 export const ja: Record<MessageKey, string> = {
   ...en,
+  "automation.curveMenu": "オートメーションポイントのカーブ",
+  "automation.curve": "カーブ",
+  "automation.curveLinear": "リニア",
+  "automation.curveHold": "ホールド",
+  "automation.curveBezier": "ベジェ",
+  "automation.tension": "テンション",
+  "automation.applyCurve": "カーブを適用",
+  "automation.deletePoint": "ポイントを削除",
+  "automation.cancel": "キャンセル",
+  "cmd.setAutomationCurve": "オートメーションカーブを設定",
   "knob.help": "上下にドラッグ・Shiftで微調整・ダブルクリックでリセット・数値をクリックして入力",
   "song.previewLoading": "波形を読み込み中…",
   "song.previewUnavailable": "波形を取得できませんでした",

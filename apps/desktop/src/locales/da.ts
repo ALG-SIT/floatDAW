@@ -4,6 +4,16 @@ import type { MessageKey } from "./en";
 /** Danish UI dictionary. Keys must exactly match the English dictionary. */
 export const da: Record<MessageKey, string> = {
   ...en,
+  "automation.curveMenu": "Automationspunktets kurve",
+  "automation.curve": "Kurve",
+  "automation.curveLinear": "Lineær",
+  "automation.curveHold": "Hold",
+  "automation.curveBezier": "Bezier",
+  "automation.tension": "Spænding",
+  "automation.applyCurve": "Anvend kurve",
+  "automation.deletePoint": "Slet punkt",
+  "automation.cancel": "Annuller",
+  "cmd.setAutomationCurve": "Indstil automationskurve",
   "topbar.pluginStatePending": "Plug-in-lagring afventer",
   "topbar.pluginStatePendingHelp": "Stop og gem for at gemme plug-in-tilstanden",
   "topbar.pluginStateIncomplete": "Plug-in-lagring ufuldstændig",

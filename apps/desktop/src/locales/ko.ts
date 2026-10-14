@@ -4,6 +4,16 @@ import type { MessageKey } from "./en";
 /** Korean UI dictionary. Keys must exactly match the English dictionary. */
 export const ko: Record<MessageKey, string> = {
   ...en,
+  "automation.curveMenu": "오토메이션 포인트 곡선",
+  "automation.curve": "곡선",
+  "automation.curveLinear": "선형",
+  "automation.curveHold": "유지",
+  "automation.curveBezier": "베지어",
+  "automation.tension": "장력",
+  "automation.applyCurve": "곡선 적용",
+  "automation.deletePoint": "포인트 삭제",
+  "automation.cancel": "취소",
+  "cmd.setAutomationCurve": "오토메이션 곡선 설정",
   "topbar.pluginStatePending": "플러그인 저장 대기",
   "topbar.pluginStatePendingHelp": "플러그인 상태를 저장하려면 정지 후 다시 저장하세요",
   "topbar.pluginStateIncomplete": "플러그인 저장 미완료",

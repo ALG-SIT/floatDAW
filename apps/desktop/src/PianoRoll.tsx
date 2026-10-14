@@ -1,6 +1,6 @@
 import { Icon } from "./components/Icon";
-import { useState, useEffect, useLayoutEffect, useId, useRef, useMemo, useCallback } from "react";
-import type { KeyboardEvent, MouseEvent } from "react";
+import { useState, useEffect, useLayoutEffect, useId, useRef, useMemo, useCallback, useSyncExternalStore, memo } from "react";
+import type { KeyboardEvent, MouseEvent, RefObject } from "react";
 import type { CSSProperties } from "react";
 import type { Batch, ClipDetail, MidiNote, TempoChange, MeterSegment, Command, MidiEvent, MidiEventKind } from "./types";
 import { type SnapMode } from "./arrangementEditing";
@@ -249,15 +249,50 @@ export interface PianoRollProps {
   meterSegments?: MeterSegment[];
   snapMode: SnapMode;
   onSnapModeChange: (mode: SnapMode) => void;
+  onAudition?: (note: number, velocity?: number) => void;
+  auditionInstanceId?: string | null;
 }
 
-export function PianoRoll({
+interface PlayheadStore { sample: number; subscribers: Set<() => void> }
+
+function PianoPlayheadLayer({ clip, sampleRate, tempoBpm, tempoChanges, zoomX, playing, followPlayhead, scrollContainerRef, store }: {
+  clip: ClipDetail; sampleRate: number; tempoBpm: number; tempoChanges: TempoChange[]; zoomX: number;
+  playing: boolean; followPlayhead: boolean; scrollContainerRef: RefObject<HTMLDivElement | null>;
+  store: PlayheadStore;
+}) {
+  const subscribe = useCallback((listener: () => void) => {
+    store.subscribers.add(listener);
+    return () => store.subscribers.delete(listener);
+  }, [store]);
+  const getSnapshot = useCallback(() => store.sample, [store]);
+  const sample = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const ref = useRef<HTMLDivElement>(null);
+  const tick = clipRelativePlayheadTick(sample, clip, {
+    startSample: 0, endSample: 0, widthPx: 0, heightPx: 0, laneHeightPx: 0, trackCount: 0, dpr: 1,
+    sampleRate, tempoBpm, tempoChanges,
+  });
+  useLayoutEffect(() => {
+    if (ref.current) ref.current.style.transform = `translateX(${tickToX(tick, zoomX)}px)`;
+  }, [tick, zoomX]);
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!playing || !followPlayhead || !container) return;
+    const x = tickToX(tick, zoomX);
+    const visibleWidth = container.clientWidth - 60;
+    if (x < container.scrollLeft || x > container.scrollLeft + visibleWidth - 50) {
+      container.scrollLeft = Math.max(0, x - visibleWidth / 2);
+    }
+  }, [tick, zoomX, playing, followPlayhead, scrollContainerRef]);
+  return <div ref={ref} className="playhead-line" style={{ left: "60px", position: "absolute", top: 0, bottom: 0,
+    width: "1.5px", pointerEvents: "none", zIndex: 3 }} />;
+}
+
+const PianoRollBody = memo(function PianoRollBody({
   clip,
   revision = 0,
   magicCommit,
   busy,
   onApplyBatch,
-  playheadSample,
   playing,
   sampleRate,
   tempoBpm,
@@ -265,7 +300,14 @@ export function PianoRoll({
   meterSegments = [],
   snapMode,
   onSnapModeChange,
-}: PianoRollProps) {
+  onAudition = () => undefined,
+  playheadStore,
+}: Omit<PianoRollProps, "playheadSample" | "onApplyBatch" | "onAudition" | "onSnapModeChange"> & {
+  onApplyBatch: PianoRollProps["onApplyBatch"];
+  onAudition: NonNullable<PianoRollProps["onAudition"]>;
+  onSnapModeChange: PianoRollProps["onSnapModeChange"];
+  playheadStore: PlayheadStore;
+}) {
   const { t } = useI18n();
 
   // Extract MIDI content
@@ -311,12 +353,14 @@ export function PianoRoll({
 
   // Velocity lane drag state
   const [velocityDragVal, setVelocityDragVal] = useState<number | null>(null);
+  const velocityDragBaseRef = useRef<{ y: number; values: Map<string, number> } | null>(null);
 
   // CC/PB Lane states
   const [laneType, setLaneType] = useState<"pitch_bend" | "control_change" | "channel_pressure" | "program_change">("pitch_bend");
   const [midiChannel, setMidiChannel] = useState(0);
   const [ccNumber, setCcNumber] = useState<number>(1);
   const [selectedEventIndices, setSelectedEventIndices] = useState<number[]>([]);
+  const eventSelectionSourceRef = useRef(midiContent?.events);
   const [draggedEvents, setDraggedEvents] = useState<{ [index: number]: { at: number; value: number } } | null>(null);
   const [ccDragStartIndex, setCcDragStartIndex] = useState<number | null>(null);
 
@@ -326,6 +370,9 @@ export function PianoRoll({
 
   // Ref for scroll container
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const [visibleArea, setVisibleArea] = useState({ left: 0, top: 0, width: 0, height: 0 });
+  const pasteTickRef = useRef(0);
+  const clipboardRef = useRef<{ notes?: MidiNote[]; events?: MidiEvent[]; origin: number } | null>(null);
   const velocityContainerRef = useRef<HTMLDivElement>(null);
   const ccTimelineContainerRef = useRef<HTMLDivElement>(null);
   const lastAutoScrolledClipIdRef = useRef<string | null>(null);
@@ -347,10 +394,13 @@ export function PianoRoll({
     setSelectedNotes((previous) =>
       previous.filter((selected) => notes.some((note) => isNoteSelected(selected, [note]))),
     );
-    setSelectedEventIndices((previous) =>
-      previous.filter((index) => index >= 0 && index < (midiContent?.events?.length ?? 0)),
-    );
   }, [notes, midiContent?.events]);
+
+  useEffect(() => {
+    if (eventSelectionSourceRef.current === midiContent?.events) return;
+    eventSelectionSourceRef.current = midiContent?.events;
+    setSelectedEventIndices([]);
+  }, [midiContent?.events]);
 
   // Total ticks to render (clip length or max note end, at least 4 bars)
   const totalTicks = useMemo(() => {
@@ -362,6 +412,8 @@ export function PianoRoll({
   const handleScroll = useCallback(() => {
     if (scrollContainerRef.current) {
       const scrollLeft = scrollContainerRef.current.scrollLeft;
+      const scroller = scrollContainerRef.current;
+      setVisibleArea({ left: scrollLeft, top: scroller.scrollTop, width: scroller.clientWidth, height: scroller.clientHeight });
       if (velocityOpen && velocityContainerRef.current) {
         velocityContainerRef.current.scrollLeft = scrollLeft;
       }
@@ -440,38 +492,6 @@ export function PianoRoll({
     return closestIndex;
   }, [activeEvents, zoomX, yToEventValue, eventToY, getEventValue]);
 
-  // Compute playhead position in ticks
-  const playheadTick = useMemo(() => {
-    const viewportDummy = {
-      startSample: 0,
-      endSample: 0,
-      widthPx: 0,
-      heightPx: 0,
-      laneHeightPx: 0,
-      trackCount: 0,
-      dpr: 1,
-      sampleRate,
-      tempoBpm,
-      tempoChanges,
-    };
-    // playheadSample is project-absolute. We need clip-relative ticks.
-    return clipRelativePlayheadTick(playheadSample, clip, viewportDummy);
-  }, [playheadSample, sampleRate, tempoBpm, tempoChanges, clip.placement]);
-
-  // Follow playhead logic
-  useEffect(() => {
-    if (playing && followPlayhead && scrollContainerRef.current) {
-      const container = scrollContainerRef.current;
-      const playheadX = tickToX(playheadTick, zoomX);
-      const keyboardWidth = 60; // Approximate width of C-key column
-      const scrollLeft = container.scrollLeft;
-      const clientWidth = container.clientWidth - keyboardWidth;
-
-      if (playheadX < scrollLeft || playheadX > scrollLeft + clientWidth - 50) {
-        container.scrollLeft = Math.max(0, playheadX - clientWidth / 2);
-      }
-    }
-  }, [playheadTick, playing, followPlayhead, zoomX]);
 
   // Scroll to the opened clip's note range once, without fighting later user scrolls.
   useEffect(() => {
@@ -561,6 +581,51 @@ export function PianoRoll({
       }
 
       const step = getSnapTicks(snapMode);
+      if ((e.metaKey || e.ctrlKey) && ["c", "x", "v"].includes(e.key.toLowerCase())) {
+        e.preventDefault();
+        e.stopPropagation();
+        const action = e.key.toLowerCase();
+        if (action === "c" || action === "x") {
+          const copiedEvents = selectedEventIndices.length ? selectedEventIndices.map((index) => midiContent.events?.[index]).filter((event): event is MidiEvent => Boolean(event)).map((event) => ({ ...event, kind: { ...event.kind } })) : undefined;
+          const positions = [...selectedNotes.map((note) => note.start), ...(copiedEvents ?? []).map((event) => event.at)];
+          clipboardRef.current = {
+            notes: selectedNotes.length ? selectedNotes.map((note) => ({ ...note })) : undefined,
+            events: copiedEvents,
+            origin: positions.length ? Math.min(...positions) : 0,
+          };
+          if (action === "x") {
+            const commands: Command[] = [];
+            if (selectedNotes.length) commands.push({ kind: "delete_notes", payload: { clip: clip.clip_id, notes: selectedNotes } });
+            if (selectedEventIndices.length) commands.push({ kind: "delete_midi_events", payload: { clip: clip.clip_id, indices: selectedEventIndices } });
+            if (commands.length) onApplyBatch({ label: t("cmd.deleteMidiNotes"), commands });
+            setSelectedNotes([]); setSelectedEventIndices([]);
+          }
+        } else if (clipboardRef.current) {
+          const clipboard = clipboardRef.current;
+          const commands: Command[] = [];
+          const endPositions = [
+            ...(clipboard.notes ?? []).map((note) => note.start + note.len),
+            ...(clipboard.events ?? []).map((event) => event.at + 1),
+          ];
+          const maxEnd = endPositions.length ? Math.max(...endPositions) : clipboard.origin;
+          const minShift = -clipboard.origin;
+          const maxShift = clipLen - maxEnd;
+          if (maxShift >= minShift) {
+            const shift = Math.max(minShift, Math.min(maxShift, pasteTickRef.current - clipboard.origin));
+            if (clipboard.notes?.length) {
+              const notes = clipboard.notes.map((note) => ({ ...note, start: note.start + shift }));
+              commands.push({ kind: "add_notes", payload: { clip: clip.clip_id, notes } });
+              setSelectedNotes(notes);
+            }
+            if (clipboard.events?.length) {
+              const events = clipboard.events.map((event) => ({ ...event, at: event.at + shift, kind: { ...event.kind } }));
+              commands.push({ kind: "add_midi_events", payload: { clip: clip.clip_id, events } });
+            }
+          }
+          if (commands.length) onApplyBatch({ label: t("cmd.deleteMidiNotes"), commands });
+        }
+        return;
+      }
 
       if (e.key === "Delete" || e.key === "Backspace") {
         e.preventDefault();
@@ -744,6 +809,7 @@ export function PianoRoll({
 
     const { x, y } = getMouseCoords(e);
     const tick = xToTick(x, zoomX);
+    pasteTickRef.current = snapLocalTick(tick, !e.altKey);
     const key = yToKey(y, zoomY);
 
     // Check if clicked on a note
@@ -952,6 +1018,7 @@ export function PianoRoll({
       });
       setLastNoteLen(note.len);
       setSelectedNotes([note]);
+      onAudition(note.key, note.velocity);
     } else if (editMode === "move" && draggedNotes) {
       // Core applies commands sequentially. Move first, then identify notes by
       // their moved values before transposing, otherwise a two-axis drag fails.
@@ -1001,6 +1068,7 @@ export function PianoRoll({
       if (commands.length > 0) {
         onApplyBatch({ label: t("cmd.moveMidiNotes"), commands });
         setSelectedNotes(draggedNotes);
+        draggedNotes.forEach((note, index) => { if (note.key !== selectedNotes[index]?.key) onAudition(note.key, note.velocity); });
       }
     } else if (editMode === "resize" && draggedNotes) {
       // Apply resize batch
@@ -1037,11 +1105,15 @@ export function PianoRoll({
     scrollContainerRef.current?.focus();
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left + e.currentTarget.scrollLeft;
-    const hit = notes.find((note) => Math.abs(tickToX(note.start, zoomX) - x) <= 7);
-    if (hit && !isNoteSelected(hit, selectedNotes)) {
-      setSelectedNotes([hit]);
+    const hits = notes.filter((note) => Math.abs(tickToX(note.start, zoomX) - x) <= 7);
+    const hit = hits[0];
+    if (!hit) return;
+    if (hits.some((note) => !isNoteSelected(note, selectedNotes))) {
+      setSelectedNotes(hits);
       setSelectedEventIndices([]);
     }
+    const selection = hits.some((note) => isNoteSelected(note, selectedNotes)) ? selectedNotes : [hit];
+    velocityDragBaseRef.current = { y: e.clientY, values: new Map(selection.map((note) => [JSON.stringify(note), note.velocity])) };
     setEditMode("velocity");
     handleVelocityDrag(e);
   };
@@ -1055,19 +1127,18 @@ export function PianoRoll({
     if (editMode === "velocity" && selectedNotes.length > 0 && velocityDragVal !== null) {
       onApplyBatch({
         label: t("cmd.setMidiVelocity"),
-        commands: [
-          {
+        commands: selectedNotes.map((note) => ({
             kind: "set_note_velocity",
             payload: {
               clip: clip.clip_id,
-              from: selectedNotes,
-              velocity: velocityDragVal,
+              from: [note],
+              velocity: Math.max(1, Math.min(127, (velocityDragBaseRef.current?.values.get(JSON.stringify(note)) ?? note.velocity) + velocityDragVal - Math.max(...(velocityDragBaseRef.current?.values.values() ?? [note.velocity])))),
             },
-          },
-        ],
+          })),
       });
-      setSelectedNotes((prev) => prev.map((n) => ({ ...n, velocity: velocityDragVal })));
+      setSelectedNotes(selectedNotes.map((n) => ({ ...n, velocity: Math.max(1, Math.min(127, n.velocity + velocityDragVal - Math.max(...(velocityDragBaseRef.current?.values.values() ?? [n.velocity])))) })));
     }
+    velocityDragBaseRef.current = null;
     setEditMode("idle");
     setVelocityDragVal(null);
   };
@@ -1077,7 +1148,9 @@ export function PianoRoll({
     const clickY = e.clientY - rect.top;
     // Map clickY (0 to rect.height) to velocity (127 to 1)
     const ratio = 1 - Math.max(0, Math.min(1, clickY / rect.height));
-    const newVelocity = Math.max(1, Math.round(ratio * 127));
+    const base = velocityDragBaseRef.current;
+    const baseValue = base ? Math.max(...base.values.values()) : Math.round(ratio * 127);
+    const newVelocity = Math.max(1, Math.min(127, baseValue + (base ? Math.round((base.y - e.clientY) / Math.max(1, rect.height) * 127) : 0)));
     setVelocityDragVal(newVelocity);
 
     // If there is a selection, we also want to visually preview the change if possible
@@ -1239,14 +1312,19 @@ export function PianoRoll({
     }
   };
 
-  // Grid vertical helper lines (Bars and beats)
-  const gridLines = useMemo(() => {
+  // Generate only visible bar/beat lines so a long clip does not create a full-length grid array.
+  const visibleGridLines = useMemo(() => {
     const lines = [];
     const map = meterSegments.length ? meterSegments : [
       { id: "default", start_beat: 0, time_signature: { numerator: 4, denominator: 4 } },
     ];
-    let projectTick = clipProjectStartTick;
-    while (projectTick < clipProjectStartTick + totalTicks) {
+    const scrollLeft = visibleArea.width > 0 ? visibleArea.left : 0;
+    const viewportWidth = visibleArea.width > 0 ? visibleArea.width : 1000;
+    const visibleStartTick = Math.max(0, xToTick(Math.max(0, scrollLeft - 160), zoomX));
+    const visibleEndTick = Math.min(totalTicks, xToTick(scrollLeft + viewportWidth + 160, zoomX));
+    let projectTick = clipProjectStartTick + visibleStartTick;
+    const projectEndTick = clipProjectStartTick + visibleEndTick;
+    while (projectTick <= projectEndTick) {
       let activeIndex = 0;
       for (let index = 1; index < map.length; index++) {
         if (map[index].start_beat > projectTick) break;
@@ -1259,7 +1337,7 @@ export function PianoRoll({
       const nextChange = map[activeIndex + 1]?.start_beat;
       if (nextChange !== undefined && nextChange < gridTick) gridTick = nextChange;
       const localTick = gridTick - clipProjectStartTick;
-      if (localTick >= 0 && localTick < totalTicks) {
+      if (localTick >= visibleStartTick && localTick <= visibleEndTick && localTick < totalTicks) {
         const gridPosition = meterPosition(gridTick, meterSegments);
         lines.push({
           x: tickToX(localTick, zoomX),
@@ -1270,7 +1348,7 @@ export function PianoRoll({
       projectTick = gridTick + 1;
     }
     return lines;
-  }, [clipProjectStartTick, meterSegments, totalTicks, zoomX]);
+  }, [clipProjectStartTick, meterSegments, totalTicks, zoomX, visibleArea.left, visibleArea.width]);
 
   // Keys array (127 down to 0)
   const keys = useMemo(() => {
@@ -1357,6 +1435,11 @@ export function PianoRoll({
   };
 
   const activeNotes = draggedNotes ?? notes;
+  const visibleTickStart = Math.max(0, xToTick(Math.max(0, visibleArea.left - 60) - 200, zoomX));
+  const visibleTickEnd = xToTick(Math.max(0, visibleArea.left - 60) + visibleArea.width + 400, zoomX);
+  const visibleNotes = visibleArea.height === 0 ? activeNotes : activeNotes.filter((note) => note.start + note.len >= visibleTickStart && note.start <= visibleTickEnd
+    && keyToY(note.key, zoomY) + zoomY >= visibleArea.top - 100 && keyToY(note.key, zoomY) <= visibleArea.top + visibleArea.height + 100);
+  const visibleKeys = visibleArea.height === 0 ? keys : keys.filter((key) => keyToY(key, zoomY) + zoomY >= visibleArea.top - 50 && keyToY(key, zoomY) <= visibleArea.top + visibleArea.height + 50);
   const magicNoteIds = useMemo(() => magicCommit?.midiNoteIds[clip.clip_id] ?? [], [magicCommit, clip.clip_id]);
   const magicArrival = useMagicArrival(magicCommit, revision, clip.clip_id, magicNoteIds);
   const magicNoteIdsByIndex = useMemo(() => {
@@ -1549,6 +1632,7 @@ export function PianoRoll({
       {/* 2. Main Scroll Workspace */}
       <div
         className="piano-roll-workspace"
+        data-follow-playhead={followPlayhead}
         ref={scrollContainerRef}
         onScroll={handleScroll}
         onWheel={(event) => event.stopPropagation()}
@@ -1576,7 +1660,7 @@ export function PianoRoll({
               zIndex: 2,
             }}
           >
-            {keys.map((key) => {
+            {visibleKeys.map((key) => {
               const isBlack = isBlackKey(key);
               const name = getKeyName(key);
               const showLabel = key % 12 === 0; // every C carries its octave
@@ -1586,6 +1670,7 @@ export function PianoRoll({
                   className={`keyboard-key ${isBlack ? "black" : "white"}${key % 12 === 0 || key % 12 === 5 ? " edge" : ""}${hoverKey === key ? " hot" : ""}`}
                   data-key={key}
                   title={name}
+                  onMouseDown={() => onAudition(key)}
                   onMouseEnter={() => setHoverKey(key)}
                   onMouseLeave={() => setHoverKey(null)}
                   style={{
@@ -1613,7 +1698,7 @@ export function PianoRoll({
               pointerEvents: "none",
             }}
           >
-            {keys.map((key) => (
+            {visibleKeys.map((key) => (
               <div
                 key={key}
                 className={`grid-lane ${isBlackKey(key) ? "black-lane" : "white-lane"}${hoverKey === key ? " hot" : ""}`}
@@ -1639,7 +1724,7 @@ export function PianoRoll({
               pointerEvents: "none",
             }}
           >
-            {gridLines.map((line, idx) => (
+            {visibleGridLines.map((line, idx) => (
               <div
                 key={idx}
                 className={`grid-v-line ${line.isBar ? "bar-line" : "beat-line"}`}
@@ -1654,19 +1739,8 @@ export function PianoRoll({
             ))}
           </div>
 
-          {/* Playhead */}
-          <div
-            className="playhead-line"
-            style={{
-              left: `${60 + tickToX(playheadTick, zoomX)}px`,
-              position: "absolute",
-              top: 0,
-              bottom: 0,
-              width: "1.5px",
-              pointerEvents: "none",
-              zIndex: 3,
-            }}
-          />
+          <PianoPlayheadLayer clip={clip} sampleRate={sampleRate} tempoBpm={tempoBpm} tempoChanges={tempoChanges}
+            zoomX={zoomX} playing={playing} followPlayhead={followPlayhead} scrollContainerRef={scrollContainerRef} store={playheadStore} />
 
           {/* Notes Interactive Area */}
           <div
@@ -1694,7 +1768,7 @@ export function PianoRoll({
             }}
           >
             {/* Render midi notes */}
-            {activeNotes.map((note, index) => {
+            {visibleNotes.map((note, index) => {
               const noteX = tickToX(note.start, zoomX);
               const noteW = Math.max(4, tickToX(note.len, zoomX));
               const noteY = keyToY(note.key, zoomY);
@@ -1775,7 +1849,7 @@ export function PianoRoll({
             }}
           >
             {/* Render velocity bars */}
-            {notes.map((note, index) => {
+            {notes.filter((note) => note.start >= visibleTickStart && note.start <= visibleTickEnd).map((note, index) => {
               const noteX = tickToX(note.start, zoomX);
               const isSelected = isNoteSelected(note, selectedNotes);
               // Preview if dragging velocity on selected note
@@ -1873,7 +1947,7 @@ export function PianoRoll({
           >
             {/* Grid vertical lines in CC lane */}
             <div style={{ position: "absolute", top: 0, bottom: 0, left: 0, right: 0, pointerEvents: "none" }}>
-              {gridLines.map((line, idx) => (
+              {visibleGridLines.map((line, idx) => (
                 <div
                   key={idx}
                   className={`grid-v-line ${line.isBar ? "bar-line" : "beat-line"}`}
@@ -1996,4 +2070,30 @@ export function PianoRoll({
       </div>
     </section>
   );
+
+}, (previous, next) => {
+  const keys = Object.keys(previous) as (keyof Omit<PianoRollProps, "playheadSample">)[];
+  return keys.length === Object.keys(next).length && keys.every((key) => previous[key] === next[key]);
+});
+
+export function PianoRoll({ playheadSample, ...props }: PianoRollProps) {
+  const playheadStoreRef = useRef<PlayheadStore | null>(null);
+  if (!playheadStoreRef.current) playheadStoreRef.current = { sample: playheadSample, subscribers: new Set() };
+  const playheadStore = playheadStoreRef.current;
+  const applyRef = useRef(props.onApplyBatch);
+  applyRef.current = props.onApplyBatch;
+  const auditionRef = useRef(props.onAudition);
+  auditionRef.current = props.onAudition;
+  const snapRef = useRef(props.onSnapModeChange);
+  snapRef.current = props.onSnapModeChange;
+  const onApplyBatch = useCallback((batch: Batch) => applyRef.current(batch), []);
+  const onAudition = useCallback((note: number, velocity?: number) => auditionRef.current?.(note, velocity), []);
+  const onSnapModeChange = useCallback((mode: SnapMode) => snapRef.current(mode), []);
+  useEffect(() => {
+    if (playheadStore.sample === playheadSample) return;
+    playheadStore.sample = playheadSample;
+    playheadStore.subscribers.forEach((listener) => listener());
+  }, [playheadSample, playheadStore]);
+  return <PianoRollBody {...props} onApplyBatch={onApplyBatch} onAudition={onAudition}
+    onSnapModeChange={onSnapModeChange} playheadStore={playheadStore} />;
 }

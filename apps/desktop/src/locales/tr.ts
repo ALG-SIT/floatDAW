@@ -4,6 +4,16 @@ import type { MessageKey } from "./en";
 /** Turkish UI dictionary. Keys must exactly match the English dictionary. */
 export const tr: Record<MessageKey, string> = {
   ...en,
+  "automation.curveMenu": "Otomasyon noktası eğrisi",
+  "automation.curve": "Eğri",
+  "automation.curveLinear": "Doğrusal",
+  "automation.curveHold": "Tut",
+  "automation.curveBezier": "Bezier",
+  "automation.tension": "Gerilim",
+  "automation.applyCurve": "Eğriyi uygula",
+  "automation.deletePoint": "Noktayı sil",
+  "automation.cancel": "İptal",
+  "cmd.setAutomationCurve": "Otomasyon eğrisini ayarla",
   "topbar.pluginStatePending": "Eklenti kaydı bekliyor",
   "topbar.pluginStatePendingHelp": "Eklenti durumunu kaydetmek için durdurup kaydedin",
   "topbar.pluginStateIncomplete": "Eklenti kaydı tamamlanmadı",

@@ -21,7 +21,7 @@ export interface TrackSendsProps {
   layoutsError?: string | null;
   onRefreshLayouts?: () => void;
   variant?: "mixer" | "device";
-  onPreviewGain: (source: string, destination: string, gain: number) => void;
+  onPreviewGain: (source: string, destination: string, gain: number, source_output?: PluginBusPort | null, destination_input?: PluginBusPort | null) => void;
   onCommitGain: (
     source: string,
     destination: string,
@@ -31,7 +31,7 @@ export interface TrackSendsProps {
     source_output?: PluginBusPort | null,
     destination_input?: PluginBusPort | null,
   ) => void;
-  onCancelGain: (source: string, destination: string) => void;
+  onCancelGain: (source: string, destination: string, source_output?: PluginBusPort | null, destination_input?: PluginBusPort | null) => void;
   onTogglePreFader: (send: SendRoute) => void;
   onToggleEnabled: (send: SendRoute) => void;
   onRemoveSend: (send: SendRoute) => void;
@@ -46,6 +46,11 @@ export interface TrackSendsProps {
     newSourceOutput?: PluginBusPort | null,
     newDestinationInput?: PluginBusPort | null,
   ) => void;
+}
+
+export function sendRouteKey(source: string, destination: string, sourceOutput?: PluginBusPort | null, destinationInput?: PluginBusPort | null): string {
+  const portKey = (port: PluginBusPort | null | undefined) => port ? `${port.instance}:${port.bus}` : "main";
+  return `${source}:${destination}:${portKey(sourceOutput)}:${portKey(destinationInput)}`;
 }
 
 export function formatBusChannels(
@@ -196,7 +201,7 @@ export function TrackSends({
         {trackSends.map((send) => {
           const destTrack = tracks.find((tr) => tr.track_id === send.destination);
           const destTrackName = destTrack?.name ?? send.destination;
-          const key = `${send.source}:${send.destination}`;
+          const key = sendRouteKey(send.source, send.destination, send.source_output, send.destination_input);
           const gainValue = sendsDraft[key] ?? send.gain;
 
           // Check source availability
@@ -266,7 +271,7 @@ export function TrackSends({
 
           return (
             <div
-              key={send.destination}
+              key={key}
               className={`${itemClass}${isRouteUnavailable ? " is-unavailable" : ""}`}
             >
               <div className="send-item-header">
@@ -400,7 +405,7 @@ export function TrackSends({
                   max={6}
                   defaultValue={0}
                   label={t("track.gain")}
-                  onChange={(gain: number) => onPreviewGain(track.track_id, send.destination, gain)}
+                  onChange={(gain: number) => onPreviewGain(track.track_id, send.destination, gain, send.source_output, send.destination_input)}
                   onCommit={(value: number) =>
                     onCommitGain(
                       track.track_id,
@@ -412,7 +417,7 @@ export function TrackSends({
                       send.destination_input,
                     )
                   }
-                  onCancel={() => onCancelGain(track.track_id, send.destination)}
+                  onCancel={() => onCancelGain(track.track_id, send.destination, send.source_output, send.destination_input)}
                 />
                 <button
                   type="button"

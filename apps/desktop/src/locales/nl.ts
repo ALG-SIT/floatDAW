@@ -4,6 +4,16 @@ import type { MessageKey } from "./en";
 /** Dutch UI dictionary. Keys must exactly match the English dictionary. */
 export const nl: Record<MessageKey, string> = {
   ...en,
+  "automation.curveMenu": "Automatiseringspuntcurve",
+  "automation.curve": "Curve",
+  "automation.curveLinear": "Lineair",
+  "automation.curveHold": "Vasthouden",
+  "automation.curveBezier": "Bézier",
+  "automation.tension": "Spanning",
+  "automation.applyCurve": "Curve toepassen",
+  "automation.deletePoint": "Punt verwijderen",
+  "automation.cancel": "Annuleren",
+  "cmd.setAutomationCurve": "Automatiseringscurve instellen",
   "topbar.pluginStatePending": "Plug-in opslaan wacht",
   "topbar.pluginStatePendingHelp": "Stop en sla op om de plug-instatus vast te leggen",
   "topbar.pluginStateIncomplete": "Plug-in onvolledig opgeslagen",

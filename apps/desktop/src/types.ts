@@ -745,7 +745,7 @@ export type Command =
     }
   | {
       kind: "set_automation_curve";
-      payload: { target: string; point_index: number; curve: AutomationCurve };
+      payload: { target: string; point_index: number; expected?: AutomationPoint; curve: AutomationCurve };
     }
   | {
       kind: "update_automation_point";

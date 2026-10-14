@@ -26,7 +26,7 @@ import {
   PIANO_ZOOM_X_RANGE,
 } from "./PianoRoll";
 import { I18nProvider } from "./i18n";
-import type { ClipDetail, MidiNote } from "./types";
+import type { ClipDetail, Command, MidiNote } from "./types";
 
 afterEach(() => {
   document.body.innerHTML = "";
@@ -118,6 +118,179 @@ describe("PianoRoll Coordinates and Helpers", () => {
       expect(onApplyBatch).not.toHaveBeenCalled();
       await act(async () => root.unmount());
       host.remove();
+    });
+
+    it("renders only notes inside the scrolled piano-roll viewport", async () => {
+      const host = document.createElement("div"); document.body.append(host);
+      const root = createRoot(host);
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
+        clip={makeMidiClip([
+          { start: 0, len: DEFAULT_NOTE_LEN, key: 127, velocity: 96 },
+          { start: 0, len: DEFAULT_NOTE_LEN, key: 20, velocity: 96 },
+        ])} busy={false} onApplyBatch={() => {}} playheadSample={0} playing={false}
+        sampleRate={48_000} tempoBpm={120} tempoChanges={[]} snapMode="off" onSnapModeChange={() => {}}
+      /></I18nProvider>));
+      const scroller = host.querySelector<HTMLElement>(".piano-roll-workspace")!;
+      Object.defineProperty(scroller, "clientHeight", { value: 180 });
+      Object.defineProperty(scroller, "clientWidth", { value: 500 });
+      scroller.scrollTop = 1_900;
+      await act(async () => scroller.dispatchEvent(new Event("scroll", { bubbles: true })));
+      expect(host.querySelector('.grid-note[style*="top: 0px"]')).toBeNull();
+      expect(host.querySelector('.grid-note[style*="top: 1926px"]')).not.toBeNull();
+      await act(async () => root.unmount()); host.remove();
+    });
+
+    it("keeps grid work bounded for a very long clip", async () => {
+      const host = document.createElement("div"); document.body.append(host);
+      const root = createRoot(host);
+      const clip = makeMidiClip([]);
+      clip.extent = { type: "musical", len: TICKS_PER_QUARTER * 100_000 };
+      if (clip.content.type === "midi") clip.content.value.local_len = TICKS_PER_QUARTER * 100_000;
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
+        clip={clip} busy={false} onApplyBatch={() => {}} playheadSample={0} playing={false}
+        sampleRate={48_000} tempoBpm={120} tempoChanges={[]} snapMode="off" onSnapModeChange={() => {}}
+      /></I18nProvider>));
+      expect(host.querySelectorAll(".grid-vertical-lines .grid-v-line").length).toBeLessThan(12);
+      await act(async () => root.unmount()); host.remove();
+    });
+
+    it("auditions the clicked piano key", async () => {
+      const host = document.createElement("div");
+      document.body.append(host);
+      const root = createRoot(host);
+      const onAudition = vi.fn();
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
+        clip={makeMidiClip([])} busy={false} onApplyBatch={() => {}} onAudition={onAudition}
+        playheadSample={0} playing={false} sampleRate={48_000} tempoBpm={120} tempoChanges={[]}
+        snapMode="off" onSnapModeChange={() => {}}
+      /></I18nProvider>));
+      const key = host.querySelector<HTMLElement>('.keyboard-key[data-key="60"]')!;
+      await act(async () => key.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 })));
+      expect(onAudition).toHaveBeenCalledWith(60, undefined);
+      await act(async () => root.unmount());
+      host.remove();
+    });
+
+    it("updates the playhead without replacing the memoized note layer", async () => {
+      const host = document.createElement("div"); document.body.append(host);
+      const root = createRoot(host);
+      const oldAudition = vi.fn();
+      const newAudition = vi.fn();
+      const props = {
+        clip: makeMidiClip([{ start: 0, len: DEFAULT_NOTE_LEN, key: 60, velocity: 90 }]),
+        busy: false, onApplyBatch: () => {}, playing: false, sampleRate: 48_000,
+        tempoBpm: 120, tempoChanges: [], snapMode: "off" as const, onSnapModeChange: () => {},
+      };
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll {...props} onAudition={oldAudition} playheadSample={0} /></I18nProvider>));
+      const note = host.querySelector(".grid-note");
+      const playhead = host.querySelector<HTMLElement>(".playhead-line")!;
+      const initialTransform = playhead.style.transform;
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll {...props} onAudition={newAudition} playheadSample={24_000} /></I18nProvider>));
+      expect(host.querySelector(".grid-note")).toBe(note);
+      expect(playhead.style.transform).not.toBe(initialTransform);
+      await act(async () => host.querySelector<HTMLElement>('.keyboard-key[data-key="60"]')!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 })));
+      expect(oldAudition).not.toHaveBeenCalled();
+      expect(newAudition).toHaveBeenCalledWith(60, undefined);
+      await act(async () => root.unmount()); host.remove();
+    });
+
+    it("copies and pastes selected MIDI notes through CommandBus", async () => {
+      const host = document.createElement("div");
+      document.body.append(host);
+      const root = createRoot(host);
+      const onApplyBatch = vi.fn();
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
+        clip={makeMidiClip([{ start: 0, len: DEFAULT_NOTE_LEN, key: 127, velocity: 96 }])}
+        busy={false} onApplyBatch={onApplyBatch} playheadSample={0} playing={false}
+        sampleRate={48_000} tempoBpm={120} tempoChanges={[]} snapMode="off" onSnapModeChange={() => {}}
+      /></I18nProvider>));
+      const area = host.querySelector<HTMLElement>(".grid-notes-area")!;
+      await act(async () => area.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 4, clientY: 4 })));
+      const editor = host.querySelector<HTMLElement>(".piano-roll-container")!;
+      await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "c", metaKey: true, bubbles: true, cancelable: true })));
+      await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "v", metaKey: true, bubbles: true, cancelable: true })));
+      expect(onApplyBatch).toHaveBeenCalledWith(expect.objectContaining({ commands: [expect.objectContaining({ kind: "add_notes" })] }));
+      await act(async () => root.unmount());
+      host.remove();
+    });
+
+    it("leaves selected note velocity unchanged when the velocity lane is clicked away from notes", async () => {
+      const host = document.createElement("div"); document.body.append(host);
+      const root = createRoot(host); const apply = vi.fn();
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
+        clip={makeMidiClip([{ start: 0, len: DEFAULT_NOTE_LEN, key: 127, velocity: 72 }])}
+        busy={false} onApplyBatch={apply} playheadSample={0} playing={false} sampleRate={48_000}
+        tempoBpm={120} tempoChanges={[]} snapMode="off" onSnapModeChange={() => {}}
+      /></I18nProvider>));
+      await act(async () => host.querySelector<HTMLButtonElement>('.piano-tool-selector button')!.click());
+      const grid = host.querySelector<HTMLElement>(".grid-notes-area")!;
+      await act(async () => grid.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 4, clientY: 4 })));
+      await act(async () => host.querySelector<HTMLButtonElement>('[aria-controls$="-velocity"]')!.click());
+      const lane = host.querySelector<HTMLElement>(".velocity-timeline-wrapper")!;
+      Object.defineProperty(lane, "getBoundingClientRect", { value: () => ({ left: 0, top: 0, right: 900, bottom: 100, width: 900, height: 100, x: 0, y: 0, toJSON() {} }) });
+      await act(async () => lane.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 500, clientY: 30 })));
+      await act(async () => lane.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, button: 0, clientX: 500, clientY: 30 })));
+      expect(apply).not.toHaveBeenCalled();
+      await act(async () => root.unmount()); host.remove();
+    });
+
+    it("copies and pastes selected controller events through CommandBus", async () => {
+      const clip = makeMidiClip([]);
+      if (clip.content.type === "midi") clip.content.value.events = [{ at: 0, channel: 0, kind: { kind: "pitch_bend", value: 8192 } }];
+      const host = document.createElement("div"); document.body.append(host);
+      const root = createRoot(host); const apply = vi.fn();
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll clip={clip} busy={false}
+        onApplyBatch={apply} playheadSample={0} playing={false} sampleRate={48_000} tempoBpm={120}
+        tempoChanges={[]} snapMode="off" onSnapModeChange={() => {}} /></I18nProvider>));
+      await act(async () => host.querySelectorAll<HTMLButtonElement>(".piano-lane-toggles button")[1].click());
+      const lane = host.querySelector<HTMLElement>(".cc-timeline-wrapper")!;
+      await act(async () => lane.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 0, clientY: 26 })));
+      const editor = host.querySelector<HTMLElement>(".piano-roll-container")!;
+      await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "c", ctrlKey: true, bubbles: true, cancelable: true })));
+      await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "v", ctrlKey: true, bubbles: true, cancelable: true })));
+      expect(apply).toHaveBeenCalledWith(expect.objectContaining({ commands: [expect.objectContaining({ kind: "add_midi_events" })] }));
+      await act(async () => root.unmount()); host.remove();
+    });
+
+    it("clears controller selection when an Undo replaces events with the same count", async () => {
+      const host = document.createElement("div"); document.body.append(host);
+      const root = createRoot(host);
+      const first = makeMidiClip([]);
+      if (first.content.type === "midi") first.content.value.events = [{ at: 0, channel: 0, kind: { kind: "pitch_bend", value: 8192 } }];
+      const props = { busy: false, onApplyBatch: () => {}, playheadSample: 0, playing: false, sampleRate: 48_000,
+        tempoBpm: 120, tempoChanges: [], snapMode: "off" as const, onSnapModeChange: () => {} };
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll clip={first} {...props} /></I18nProvider>));
+      await act(async () => host.querySelectorAll<HTMLButtonElement>(".piano-lane-toggles button")[1].click());
+      const lane = host.querySelector<HTMLElement>(".cc-timeline-wrapper")!;
+      await act(async () => lane.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 0, clientY: 26 })));
+      expect(host.querySelector(".cc-event-node.selected")).not.toBeNull();
+      const undone = makeMidiClip([]);
+      if (undone.content.type === "midi") undone.content.value.events = [{ at: 0, channel: 0, kind: { kind: "pitch_bend", value: 4096 } }];
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll clip={undone} {...props} /></I18nProvider>));
+      expect(host.querySelector(".cc-event-node.selected")).toBeNull();
+      await act(async () => root.unmount()); host.remove();
+    });
+
+    it("preserves chord velocity differences during relative lane drags", async () => {
+      const host = document.createElement("div"); document.body.append(host);
+      const root = createRoot(host); const apply = vi.fn();
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
+        clip={makeMidiClip([
+          { start: 0, len: DEFAULT_NOTE_LEN, key: 64, velocity: 60 },
+          { start: 0, len: DEFAULT_NOTE_LEN, key: 60, velocity: 90 },
+        ])} busy={false} onApplyBatch={apply} playheadSample={0} playing={false}
+        sampleRate={48_000} tempoBpm={120} tempoChanges={[]} snapMode="off" onSnapModeChange={() => {}}
+      /></I18nProvider>));
+      await act(async () => host.querySelector<HTMLButtonElement>('[aria-controls$="-velocity"]')!.click());
+      const lane = host.querySelector<HTMLElement>(".velocity-timeline-wrapper")!;
+      Object.defineProperty(lane, "getBoundingClientRect", { value: () => ({ left: 0, top: 0, right: 900, bottom: 100, width: 900, height: 100, x: 0, y: 0, toJSON() {} }) });
+      await act(async () => lane.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 1, clientY: 80 })));
+      await act(async () => lane.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, buttons: 1, clientX: 1, clientY: 70 })));
+      await act(async () => lane.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, button: 0, clientX: 1, clientY: 70 })));
+      const velocityCommands = apply.mock.calls.at(-1)?.[0].commands.filter((command: Command) => command.kind === "set_note_velocity");
+      expect(velocityCommands).toHaveLength(2);
+      if (velocityCommands?.length === 2) expect(velocityCommands[0].payload.velocity - velocityCommands[1].payload.velocity).toBe(-30);
+      await act(async () => root.unmount()); host.remove();
     });
 
     it("keeps destructive timeline shortcuts in the piano editor after toolbar focus", async () => {
