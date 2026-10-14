@@ -26,9 +26,10 @@ import {
   PIANO_ZOOM_X_RANGE,
 } from "./PianoRoll";
 import { I18nProvider } from "./i18n";
-import type { ClipDetail, Command, MidiNote } from "./types";
+import type { Batch, ClipDetail, Command, MidiNote } from "./types";
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   document.body.innerHTML = "";
 });
 
@@ -210,8 +211,65 @@ describe("PianoRoll Coordinates and Helpers", () => {
       await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "c", metaKey: true, bubbles: true, cancelable: true })));
       await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "v", metaKey: true, bubbles: true, cancelable: true })));
       expect(onApplyBatch).toHaveBeenCalledWith(expect.objectContaining({ commands: [expect.objectContaining({ kind: "add_notes" })] }));
+      expect(onApplyBatch.mock.calls.at(-1)?.[0].label).toBe("Paste MIDI data");
       await act(async () => root.unmount());
       host.remove();
+    });
+
+    it("keeps the existing selection when the MIDI paste batch is rejected", async () => {
+      const host = document.createElement("div"); document.body.append(host);
+      const root = createRoot(host);
+      const onApplyBatch = vi.fn(async (_batch: Batch) => false);
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
+        clip={makeMidiClip([
+          { start: 0, len: DEFAULT_NOTE_LEN, key: 127, velocity: 96 },
+          { start: TICKS_PER_QUARTER * 4, len: DEFAULT_NOTE_LEN, key: 127, velocity: 80 },
+        ])}
+        busy={false} onApplyBatch={onApplyBatch} playheadSample={0} playing={false} sampleRate={48_000}
+        tempoBpm={120} tempoChanges={[]} snapMode="off" onSnapModeChange={() => {}}
+      /></I18nProvider>));
+      const area = host.querySelector<HTMLElement>(".grid-notes-area")!;
+      await act(async () => area.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 4, clientY: 4 })));
+      const editor = host.querySelector<HTMLElement>(".piano-roll-container")!;
+      await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "c", ctrlKey: true, bubbles: true, cancelable: true })));
+      expect(host.querySelectorAll(".grid-note.selected")).toHaveLength(1);
+      await act(async () => area.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, shiftKey: true, clientX: 610, clientY: 4 })));
+      expect(host.querySelectorAll(".grid-note.selected")).toHaveLength(2);
+      await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "v", ctrlKey: true, bubbles: true, cancelable: true })));
+      expect(onApplyBatch.mock.calls.at(-1)?.[0].label).toBe("Paste MIDI data");
+      expect(host.querySelectorAll(".grid-note.selected")).toHaveLength(2);
+      expect(host.querySelectorAll(".grid-note")).toHaveLength(2);
+      await act(async () => root.unmount()); host.remove();
+    });
+
+    it("refreshes note virtualization when the scrolled workspace is resized", async () => {
+      let notifyResize: (() => void) | null = null;
+      class TestResizeObserver {
+        constructor(callback: ResizeObserverCallback) {
+          notifyResize = () => callback([], this as unknown as ResizeObserver);
+        }
+        observe() {}
+        disconnect() {}
+        unobserve() {}
+      }
+      vi.stubGlobal("ResizeObserver", TestResizeObserver);
+      const host = document.createElement("div"); document.body.append(host);
+      const root = createRoot(host);
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
+        clip={makeMidiClip([{ start: 0, len: DEFAULT_NOTE_LEN, key: 91, velocity: 96 }])}
+        busy={false} onApplyBatch={() => {}} playheadSample={0} playing={false} sampleRate={48_000}
+        tempoBpm={120} tempoChanges={[]} snapMode="off" onSnapModeChange={() => {}}
+      /></I18nProvider>));
+      const scroller = host.querySelector<HTMLElement>(".piano-roll-workspace")!;
+      Object.defineProperty(scroller, "clientWidth", { configurable: true, value: 400 });
+      Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 100 });
+      scroller.scrollTop = 400;
+      await act(async () => scroller.dispatchEvent(new Event("scroll", { bubbles: true })));
+      expect(host.querySelector(".grid-note")).toBeNull();
+      Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 200 });
+      await act(async () => notifyResize?.());
+      expect(host.querySelector(".grid-note")).not.toBeNull();
+      await act(async () => root.unmount()); host.remove();
     });
 
     it("leaves selected note velocity unchanged when the velocity lane is clicked away from notes", async () => {
@@ -249,6 +307,7 @@ describe("PianoRoll Coordinates and Helpers", () => {
       await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "c", ctrlKey: true, bubbles: true, cancelable: true })));
       await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "v", ctrlKey: true, bubbles: true, cancelable: true })));
       expect(apply).toHaveBeenCalledWith(expect.objectContaining({ commands: [expect.objectContaining({ kind: "add_midi_events" })] }));
+      expect(apply.mock.calls.at(-1)?.[0].label).toBe("Paste MIDI data");
       await act(async () => root.unmount()); host.remove();
     });
 
@@ -672,10 +731,10 @@ describe("Piano roll UX helpers", () => {
     expect(host.querySelector('[role="group"][aria-label="Zoom H:"]')).not.toBeNull();
     expect(host.querySelector('[role="group"][aria-label="Zoom V:"]')).not.toBeNull();
     expect(host.querySelector(".piano-empty-hint")).not.toBeNull();
-    // Every C row is labelled with its octave.
+    // The opened viewport centers on C4 and renders only its visible keyboard rows.
     const labels = [...host.querySelectorAll(".keyboard-key .key-label")].map((n) => n.textContent);
     expect(labels).toContain("C4");
-    expect(labels).toHaveLength(11);
+    expect(labels).toHaveLength(1);
     await act(async () => root.unmount());
     host.remove();
   });

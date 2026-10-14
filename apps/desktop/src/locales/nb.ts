@@ -1008,6 +1008,7 @@ export const nb: Record<MessageKey, string> = {
   "cmd.moveAutomationPoint": "Flytt automatiseringspunkt",
   "cmd.deleteAutomationPoint": "Slett automatiseringspunkt",
   "cmd.deleteMidiNotes": "Slett MIDI-noter",
+  "cmd.pasteMidiData": "Lim inn MIDI-data",
   "cmd.deleteMidiEvents": "Slett MIDI-hendelser",
   "cmd.duplicateMidiNotes": "Dupliser MIDI-noter",
   "cmd.transposeMidiNotes": "Transponer MIDI-noter",

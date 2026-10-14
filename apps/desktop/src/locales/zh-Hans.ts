@@ -1008,6 +1008,7 @@ export const zhHans: Record<MessageKey, string> = {
   "cmd.moveAutomationPoint": "移动自动化点",
   "cmd.deleteAutomationPoint": "删除自动化点",
   "cmd.deleteMidiNotes": "删除 MIDI 音符",
+  "cmd.pasteMidiData": "粘贴 MIDI 数据",
   "cmd.deleteMidiEvents": "删除 MIDI 事件",
   "cmd.duplicateMidiNotes": "复制 MIDI 音符",
   "cmd.transposeMidiNotes": "移调 MIDI 音符",

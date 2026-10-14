@@ -324,6 +324,25 @@ describe("built-in device editors", () => {
     expect(commits[0].value).toBeGreaterThan(1500);
   });
 
+  it("routes a mid node gesture to gain even when its hit area overlaps the frequency split", async () => {
+    await render("float.eq");
+    const svg = container.querySelector<SVGSVGElement>("[data-testid='eq-display']")!;
+    sizeSvg(svg);
+    const node = container.querySelector<SVGGElement>(".eq-node[data-band='mid']")!;
+    const splitX = Number(container.querySelector<SVGLineElement>(".eq-split-handle line")!.getAttribute("x1"));
+    const centerY = Number(node.querySelector("circle")!.getAttribute("cy"));
+    await act(async () => {
+      pointer(node, "pointerdown", splitX, centerY);
+      pointer(svg, "pointermove", splitX, centerY - 35);
+      pointer(svg, "pointerup", splitX, centerY - 35);
+      await vi.advanceTimersByTimeAsync(40);
+    });
+    const commits = calls("set_plugin_editor_parameter") as { paramId: string; value: number }[];
+    expect(commits).toHaveLength(1);
+    expect(commits[0].paramId).toBe("mid_gain_db");
+    expect(commits[0].value).toBeGreaterThan(0);
+  });
+
   it("adjusts a focused EQ band from the keyboard with one commit per key release", async () => {
     await render("float.eq");
     const node = container.querySelector("[data-band='mid']") as SVGGElement;

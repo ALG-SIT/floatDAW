@@ -999,6 +999,7 @@ export const nl: Record<MessageKey, string> = {
   "cmd.moveAutomationPoint": "Automatiseringspunt verplaatsen",
   "cmd.deleteAutomationPoint": "Automatiseringspunt verwijderen",
   "cmd.deleteMidiNotes": "MIDI-noten verwijderen",
+  "cmd.pasteMidiData": "MIDI-gegevens plakken",
   "cmd.deleteMidiEvents": "MIDI-events verwijderen",
   "cmd.duplicateMidiNotes": "MIDI-noten dupliceren",
   "cmd.transposeMidiNotes": "MIDI-noten transponeren",

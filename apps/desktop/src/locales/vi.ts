@@ -1008,6 +1008,7 @@ export const vi: Record<MessageKey, string> = {
   "cmd.moveAutomationPoint": "Di chuyển điểm tự động hóa",
   "cmd.deleteAutomationPoint": "Xóa điểm tự động hóa",
   "cmd.deleteMidiNotes": "Xóa nốt MIDI",
+  "cmd.pasteMidiData": "Dán dữ liệu MIDI",
   "cmd.deleteMidiEvents": "Xóa sự kiện MIDI",
   "cmd.duplicateMidiNotes": "Nhân bản nốt MIDI",
   "cmd.transposeMidiNotes": "Dịch giọng nốt MIDI",

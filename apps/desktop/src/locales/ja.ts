@@ -1286,6 +1286,7 @@ export const ja: Record<MessageKey, string> = {
   "cmd.moveAutomationPoint": "オートメーションポイントを移動",
   "cmd.deleteAutomationPoint": "オートメーションポイントを削除",
   "cmd.deleteMidiNotes": "MIDIノートを削除",
+  "cmd.pasteMidiData": "MIDIデータを貼り付け",
   "cmd.deleteMidiEvents": "MIDIイベントを削除",
   "cmd.duplicateMidiNotes": "MIDIノートを複製",
   "cmd.transposeMidiNotes": "MIDIノートを移調",

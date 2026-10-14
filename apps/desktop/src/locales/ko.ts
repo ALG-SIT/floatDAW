@@ -998,6 +998,7 @@ export const ko: Record<MessageKey, string> = {
   "cmd.moveAutomationPoint": "자동화 포인트 이동",
   "cmd.deleteAutomationPoint": "자동화 포인트 삭제",
   "cmd.deleteMidiNotes": "MIDI 노트 삭제",
+  "cmd.pasteMidiData": "MIDI 데이터 붙여넣기",
   "cmd.deleteMidiEvents": "MIDI 이벤트 삭제",
   "cmd.duplicateMidiNotes": "MIDI 노트 복제",
   "cmd.transposeMidiNotes": "MIDI 노트 트랜스포즈",

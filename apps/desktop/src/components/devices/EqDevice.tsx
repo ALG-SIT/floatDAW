@@ -96,8 +96,13 @@ export function EqDevice({ ctl, meters, sampleRate }: { ctl: DeviceController; m
   const bandAt = (x: number): Band => (x < xOf(EQ_LOW_SHELF_HZ) ? "low" : x < xOf(highBoundaryHz) ? "mid" : "high");
 
   const drag = useSvgDrag<{ kind: "split"; start: number } | { kind: "band"; band: Band; start: number }>(ctl, {
-    start: (point) => {
+    start: (point, target) => {
       if (point.y < PLOT.top - 4 || point.y > PLOT.bottom + 4) return null;
+      const node = target instanceof Element ? target.closest<SVGGElement>(".eq-node[data-band]") : null;
+      if (node) {
+        const band = node.dataset.band as Band | undefined;
+        if (band && band in GAIN_PARAM) return { kind: "band", band, start: ctl.value(GAIN_PARAM[band]) };
+      }
       if (Math.abs(point.x - splitX) < 9) return { kind: "split", start: settings.midFrequencyHz };
       const band = bandAt(point.x);
       return { kind: "band", band, start: ctl.value(GAIN_PARAM[band]) };
@@ -160,7 +165,10 @@ export function EqDevice({ ctl, meters, sampleRate }: { ctl: DeviceController; m
             const rect = event.currentTarget.getBoundingClientRect();
             if (rect.width === 0) return;
             const x = ((event.clientX - rect.left) / rect.width) * W;
-            if (Math.abs(x - splitX) < 9) void ctl.commit({ mid_frequency_hz: ctl.spec("mid_frequency_hz")?.default_value ?? 1000 });
+            const node = event.target instanceof Element ? event.target.closest<SVGGElement>(".eq-node[data-band]") : null;
+            const nodeBand = node?.dataset.band as Band | undefined;
+            if (nodeBand && nodeBand in GAIN_PARAM) void ctl.commit({ [GAIN_PARAM[nodeBand]]: 0 });
+            else if (Math.abs(x - splitX) < 9) void ctl.commit({ mid_frequency_hz: ctl.spec("mid_frequency_hz")?.default_value ?? 1000 });
             else void ctl.commit({ [GAIN_PARAM[bandAt(x)]]: 0 });
           }}
         >

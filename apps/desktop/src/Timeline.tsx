@@ -1465,6 +1465,7 @@ const AutomationLaneView = ({
   const [curveTension, setCurveTension] = useState(0);
   const pointMenuRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ index: number; expected: AutomationPoint; target: string } | null>(null);
+  const previewStartedRef = useRef(false);
   const previewRef = useRef<RealtimeParamPreview<number> | null>(null);
   const laneRef = useRef(lane);
   laneRef.current = lane;
@@ -1476,9 +1477,20 @@ const AutomationLaneView = ({
     previewRef.current = previewer;
     return () => {
       const current = dragRef.current?.expected.value ?? previewLane.points[0]?.value ?? 0;
-      void previewer.cancel(current, async (value) => {
-        await invoke("preview_automation_value", { target: previewLane.target, value, end: true });
-      }).finally(() => previewer.dispose());
+      const laneChanged = laneRef.current.id !== previewLane.id
+        || JSON.stringify(laneRef.current.target) !== JSON.stringify(previewLane.target);
+      const shouldEndPreview = !laneChanged && dragRef.current !== null && previewStartedRef.current;
+      if (!laneChanged) {
+        dragRef.current = null;
+        previewStartedRef.current = false;
+      }
+      if (shouldEndPreview) {
+        void previewer.cancel(current, async (value) => {
+          await invoke("preview_automation_value", { target: previewLane.target, value, end: true });
+        }).finally(() => previewer.dispose());
+      } else {
+        previewer.dispose();
+      }
       previewRef.current = null;
     };
   }, [lane.id, JSON.stringify(lane.target)]);
@@ -1551,9 +1563,10 @@ const AutomationLaneView = ({
 
   const cancelDrag = () => {
     const drag = dragRef.current;
-    if (drag) void previewRef.current?.cancel(drag.expected.value, async (value) => {
+    if (drag && previewStartedRef.current) void previewRef.current?.cancel(drag.expected.value, async (value) => {
       await invoke("preview_automation_value", { target: lane.target, value, end: true });
     });
+    previewStartedRef.current = false;
     dragRef.current = null;
     setDraggedPoints(null);
   };
@@ -1563,6 +1576,7 @@ const AutomationLaneView = ({
     const next = [...lane.points];
     next[drag.index] = pointAtPointer(e, drag.expected);
     setDraggedPoints(next);
+    previewStartedRef.current = true;
     previewRef.current?.push(next[drag.index].value);
   };
   const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
@@ -1576,6 +1590,7 @@ const AutomationLaneView = ({
       return;
     }
     dragRef.current = null;
+    previewStartedRef.current = false;
     setDraggedPoints(null);
     void previewRef.current?.commit(async () => {
       await invoke("preview_automation_value", { target: lane.target, value: point.value, end: true }).catch(() => undefined);

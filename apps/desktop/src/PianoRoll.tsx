@@ -240,7 +240,7 @@ export interface PianoRollProps {
   revision?: number;
   magicCommit?: MagicCommitSignal | null;
   busy: boolean;
-  onApplyBatch: (batch: Batch) => void;
+  onApplyBatch: (batch: Batch) => void | boolean | Promise<boolean | void>;
   playheadSample: number;
   playing: boolean;
   sampleRate: number;
@@ -375,6 +375,13 @@ const PianoRollBody = memo(function PianoRollBody({
   // Ref for scroll container
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [visibleArea, setVisibleArea] = useState({ left: 0, top: 0, width: 0, height: 0 });
+  const refreshVisibleArea = useCallback(() => {
+    const scroller = scrollContainerRef.current;
+    if (!scroller) return;
+    const next = { left: scroller.scrollLeft, top: scroller.scrollTop, width: scroller.clientWidth, height: scroller.clientHeight };
+    setVisibleArea((current) => current.left === next.left && current.top === next.top
+      && current.width === next.width && current.height === next.height ? current : next);
+  }, []);
   const pasteTickRef = useRef(0);
   const clipboardRef = useRef<{ notes?: MidiNote[]; events?: MidiEvent[]; origin: number } | null>(null);
   const velocityContainerRef = useRef<HTMLDivElement>(null);
@@ -385,6 +392,19 @@ const PianoRollBody = memo(function PianoRollBody({
     if (velocityOpen && velocityContainerRef.current) velocityContainerRef.current.scrollLeft = left;
     if (controllersOpen && ccTimelineContainerRef.current) ccTimelineContainerRef.current.scrollLeft = left;
   }, [velocityOpen, controllersOpen]);
+
+  useLayoutEffect(() => {
+    const scroller = scrollContainerRef.current;
+    if (!scroller) return undefined;
+    refreshVisibleArea();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(refreshVisibleArea);
+    observer?.observe(scroller);
+    window.addEventListener("resize", refreshVisibleArea);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", refreshVisibleArea);
+    };
+  }, [refreshVisibleArea]);
 
   useEffect(() => {
     setSelectedNotes([]);
@@ -421,7 +441,7 @@ const PianoRollBody = memo(function PianoRollBody({
     if (scrollContainerRef.current) {
       const scrollLeft = scrollContainerRef.current.scrollLeft;
       const scroller = scrollContainerRef.current;
-      setVisibleArea({ left: scrollLeft, top: scroller.scrollTop, width: scroller.clientWidth, height: scroller.clientHeight });
+      refreshVisibleArea();
       if (velocityOpen && velocityContainerRef.current) {
         velocityContainerRef.current.scrollLeft = scrollLeft;
       }
@@ -429,7 +449,7 @@ const PianoRollBody = memo(function PianoRollBody({
         ccTimelineContainerRef.current.scrollLeft = scrollLeft;
       }
     }
-  }, [velocityOpen, controllersOpen]);
+  }, [velocityOpen, controllersOpen, refreshVisibleArea]);
 
   const handleCcScroll = useCallback(() => {
     if (controllersOpen && ccTimelineContainerRef.current) {
@@ -515,9 +535,10 @@ const PianoRollBody = memo(function PianoRollBody({
         container.clientHeight,
         container.scrollHeight,
       );
+      refreshVisibleArea();
       lastAutoScrolledClipIdRef.current = clip.clip_id;
     }
-  }, [clip.clip_id, notes, zoomY]);
+  }, [clip.clip_id, notes, zoomY, refreshVisibleArea]);
 
   // Wheel: Ctrl/Cmd zooms horizontally (+Alt vertically) anchored at the pointer,
   // Shift scrolls sideways. Needs a non-passive native listener to prevent page zoom.
@@ -618,19 +639,24 @@ const PianoRollBody = memo(function PianoRollBody({
           const maxEnd = endPositions.length ? Math.max(...endPositions) : clipboard.origin;
           const minShift = -clipboard.origin;
           const maxShift = clipLen - maxEnd;
+          let pastedNotes: MidiNote[] | undefined;
           if (maxShift >= minShift) {
             const shift = Math.max(minShift, Math.min(maxShift, pasteTickRef.current - clipboard.origin));
             if (clipboard.notes?.length) {
               const notes = clipboard.notes.map((note) => ({ ...note, start: note.start + shift }));
               commands.push({ kind: "add_notes", payload: { clip: clip.clip_id, notes } });
-              setSelectedNotes(notes);
+              pastedNotes = notes;
             }
             if (clipboard.events?.length) {
               const events = clipboard.events.map((event) => ({ ...event, at: event.at + shift, kind: { ...event.kind } }));
               commands.push({ kind: "add_midi_events", payload: { clip: clip.clip_id, events } });
             }
           }
-          if (commands.length) onApplyBatch({ label: t("cmd.deleteMidiNotes"), commands });
+          if (commands.length) {
+            void Promise.resolve(onApplyBatch({ label: t("cmd.pasteMidiData"), commands })).then((applied) => {
+              if (applied !== false && pastedNotes) setSelectedNotes(pastedNotes);
+            });
+          }
         }
         return;
       }

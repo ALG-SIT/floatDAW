@@ -721,6 +721,7 @@ export const en = {
   "cmd.deleteAutomationPoint": "Delete automation point",
   "cmd.setAutomationCurve": "Set automation curve",
   "cmd.deleteMidiNotes": "Delete MIDI notes",
+  "cmd.pasteMidiData": "Paste MIDI data",
   "cmd.deleteMidiEvents": "Delete MIDI Events",
   "cmd.duplicateMidiNotes": "Duplicate MIDI notes",
   "cmd.transposeMidiNotes": "Transpose MIDI notes",

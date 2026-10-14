@@ -1008,6 +1008,7 @@ export const tr: Record<MessageKey, string> = {
   "cmd.moveAutomationPoint": "Otomasyon noktasını taşı",
   "cmd.deleteAutomationPoint": "Otomasyon noktasını sil",
   "cmd.deleteMidiNotes": "MIDI notalarını sil",
+  "cmd.pasteMidiData": "MIDI verilerini yapıştır",
   "cmd.deleteMidiEvents": "MIDI Olaylarını sil",
   "cmd.duplicateMidiNotes": "MIDI notalarını çoğalt",
   "cmd.transposeMidiNotes": "MIDI notalarını transpoze et",

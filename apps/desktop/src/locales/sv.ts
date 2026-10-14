@@ -1008,6 +1008,7 @@ export const sv: Record<MessageKey, string> = {
   "cmd.moveAutomationPoint": "Flytta automatiseringspunkt",
   "cmd.deleteAutomationPoint": "Radera automatiseringspunkt",
   "cmd.deleteMidiNotes": "Radera MIDI-noter",
+  "cmd.pasteMidiData": "Klistra in MIDI-data",
   "cmd.deleteMidiEvents": "Radera MIDI-händelser",
   "cmd.duplicateMidiNotes": "Duplicera MIDI-noter",
   "cmd.transposeMidiNotes": "Transponera MIDI-noter",

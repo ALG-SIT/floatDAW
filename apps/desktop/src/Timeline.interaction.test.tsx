@@ -241,6 +241,65 @@ it("moves and deletes a point in a 775-point native fader lane with one bounded 
   expect(apply).not.toHaveBeenCalled();
 });
 
+it("does not end an automation preview when the lane unmounts without a gesture", async () => {
+  const track = audioTrack("preview-cleanup", [], [{ id: "cleanup-fader", target: { kind: "track_fader", track: "preview-cleanup" },
+    timebase: "absolute_sample", state: { state: "active" }, points: [{ at: { type: "absolute", start: 0 }, value: -16 }] }]);
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={[track]} markers={[]} sampleRate={48000} tempoBpm={120} revision={0} playheadSample={0} playing={false}
+    selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="off" onSnapModeChange={() => {}}
+    onSelectionChange={() => {}} onApplyBatch={apply} onApplyInternalBatch={() => {}} onConsolidate={() => {}}
+    loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={new Set(["preview-cleanup"])} parameterMetadata={[]}
+  /></I18nProvider>));
+  vi.mocked(invoke).mockClear();
+  await act(async () => root.unmount());
+  await act(async () => { await Promise.resolve(); });
+  expect(invoke).not.toHaveBeenCalledWith("preview_automation_value", expect.objectContaining({ end: true }));
+  const host = document.createElement("div"); document.body.append(host);
+  root = createRoot(host);
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={[]} markers={[]} sampleRate={48000} tempoBpm={120} revision={0} playheadSample={0} playing={false}
+    selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="off" onSnapModeChange={() => {}}
+    onSelectionChange={() => {}} onApplyBatch={apply} onApplyInternalBatch={() => {}} onConsolidate={() => {}}
+    loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={new Set()} parameterMetadata={[]}
+  /></I18nProvider>));
+  container = host.querySelector<HTMLElement>(".timeline-container")!;
+});
+
+it("ends an active automation preview before disposing the lane on unmount", async () => {
+  const track = audioTrack("preview-active", [], [{ id: "active-fader", target: { kind: "track_fader", track: "preview-active" },
+    timebase: "absolute_sample", state: { state: "active" }, points: [{ at: { type: "absolute", start: 0 }, value: -16 }] }]);
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={[track]} markers={[]} sampleRate={48000} tempoBpm={120} revision={0} playheadSample={0} playing={false}
+    selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="off" onSnapModeChange={() => {}}
+    onSelectionChange={() => {}} onApplyBatch={apply} onApplyInternalBatch={() => {}} onConsolidate={() => {}}
+    loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={new Set(["preview-active"])} parameterMetadata={[]}
+  /></I18nProvider>));
+  const svg = document.querySelector<SVGSVGElement>(".automation-lane svg")!;
+  const point = svg.querySelector("circle")!;
+  vi.mocked(invoke).mockClear();
+  await act(async () => {
+    point.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 0, clientY: 20 }));
+    svg.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 50, clientY: 30 }));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  });
+  expect(invoke).toHaveBeenCalledWith("preview_automation_value", expect.objectContaining({ end: false }));
+  await act(async () => root.unmount());
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  const previewCalls = vi.mocked(invoke).mock.calls.filter(([command]) => command === "preview_automation_value");
+  expect(previewCalls.at(-1)?.[1]).toMatchObject({ end: true });
+  expect(previewCalls.findIndex(([, args]) => (args as { end?: boolean }).end === false))
+    .toBeLessThan(previewCalls.findIndex(([, args]) => (args as { end?: boolean }).end === true));
+  const host = document.createElement("div"); document.body.append(host);
+  root = createRoot(host);
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={[]} markers={[]} sampleRate={48000} tempoBpm={120} revision={0} playheadSample={0} playing={false}
+    selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="off" onSnapModeChange={() => {}}
+    onSelectionChange={() => {}} onApplyBatch={apply} onApplyInternalBatch={() => {}} onConsolidate={() => {}}
+    loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={new Set()} parameterMetadata={[]}
+  /></I18nProvider>));
+  container = host.querySelector<HTMLElement>(".timeline-container")!;
+});
+
 it("refuses to apply a curve from a context menu after its point changes", async () => {
   const original = { at: { type: "absolute" as const, start: 48_000 }, value: 0.25, curve: { curve: "linear" as const } };
   const makeLane = (point: typeof original): TrackDetail["automation"][number] => ({
