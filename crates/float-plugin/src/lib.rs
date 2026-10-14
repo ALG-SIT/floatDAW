@@ -778,6 +778,17 @@ impl RtPluginProcessor {
         }
     }
 
+    /// Applies a controller to the addressed MIDI channel and timeline/live owner.
+    pub fn control_change_scoped(&self, controller: u8, value: u8, channel: u8, live: bool) {
+        let scope = scoped_midi_voice(channel, live);
+        match self {
+            Self::Synth(processor) => processor.control_change_scoped(controller, value, scope),
+            Self::DrumSynth(processor) => processor.control_change(controller, value),
+            Self::Sampler(processor) => processor.control_change_scoped(controller, value, scope),
+            _ => {}
+        }
+    }
+
     /// Applies MIDI channel pressure when this processor is an instrument.
     pub fn channel_pressure(&self, value: u8) {
         match self {
@@ -1092,7 +1103,7 @@ impl RtThreeBandEq {
             f32::from_bits(self.cached_coefficients[index].load(Ordering::Relaxed))
         });
         for (channel, sample) in [left, right].into_iter().enumerate() {
-            let mut value = *sample;
+            let mut value = if sample.abs() < 1.0e-20 { 0.0 } else { *sample };
             for filter in 0..3 {
                 let base = filter * 5;
                 let state = &self.state[channel][filter * 4..filter * 4 + 4];
@@ -2951,7 +2962,7 @@ mod tests {
         assert_eq!(left.to_bits(), 0);
         assert_eq!(right.to_bits(), 0);
         for channel in &eq.state {
-            for next_section_input in [4, 8] {
+            for next_section_input in [0, 4, 8] {
                 assert_eq!(
                     channel[next_section_input].load(Ordering::Relaxed),
                     0.0_f32.to_bits(),
@@ -3170,6 +3181,23 @@ mod tests {
             "channel mismatch must not release the live note"
         );
         processor.note_off_scoped(60, 9, true);
+        assert!(!processor.has_live_notes());
+    }
+
+    #[test]
+    fn scoped_builtin_controllers_keep_sustain_and_all_notes_off_channel_local() {
+        let processor =
+            RtPluginProcessor::builtin("float.synth", 48_000, &BTreeMap::new(), 0).unwrap();
+        processor.control_change_scoped(64, 127, 0, true);
+        processor.note_on_scoped(60, 100, 0, true);
+        processor.note_on_scoped(60, 100, 0, false);
+        processor.note_off_scoped(60, 0, true);
+
+        processor.control_change_scoped(64, 0, 0, false);
+        processor.control_change_scoped(123, 0, 0, false);
+        assert!(processor.has_live_notes());
+
+        processor.control_change_scoped(64, 0, 0, true);
         assert!(!processor.has_live_notes());
     }
 
