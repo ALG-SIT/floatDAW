@@ -6,14 +6,15 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::fence;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use float_dsp::{
-    CHORUS_PARAMETERS, COMPRESSOR_PARAMETERS, Chorus, Compressor, DELAY_PARAMETERS,
-    DRUM_PARAMETERS, DrumSynth, EQ_PARAMETERS, GATE_PARAMETERS, LIMITER_PARAMETERS, Limiter,
-    NoiseGate, PadSample, ParameterMetadata, PolySynth, REVERB_PARAMETERS, Reverb,
-    SAMPLER_PARAMETERS, SATURATOR_PARAMETERS, SYNTH_PARAMETERS, Sampler, Saturator, StereoDelay,
-    StereoProcessor, ThreeBandEq,
+    BiquadCoefficients, CHORUS_PARAMETERS, COMPRESSOR_PARAMETERS, Chorus, Compressor,
+    DELAY_PARAMETERS, DRUM_PARAMETERS, DrumSynth, EQ_PARAMETERS, GATE_PARAMETERS,
+    LIMITER_PARAMETERS, Limiter, NoiseGate, PadSample, ParameterMetadata, PolySynth,
+    REVERB_PARAMETERS, Reverb, SAMPLER_PARAMETERS, SATURATOR_PARAMETERS, SYNTH_PARAMETERS, Sampler,
+    Saturator, StereoDelay, StereoProcessor, ThreeBandEq,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -459,13 +460,17 @@ pub trait PluginInstance: Send {
     fn latency_samples(&self) -> u32;
 }
 
+const fn scoped_midi_voice(channel: u8, live: bool) -> u8 {
+    (channel & 0x0f) | if live { 0x10 } else { 0 }
+}
+
 /// Lock-free processor handle stored directly in the compiled audio graph.
 ///
 /// Parameters and signal history use atomics because the graph is published as
 /// shared immutable data while exactly one audio callback mutates DSP history.
 pub enum RtPluginProcessor {
     /// Float three-band equalizer.
-    Eq(RtThreeBandEq),
+    Eq(Box<RtThreeBandEq>),
     /// Float feed-forward compressor.
     Compressor(RtCompressor),
     /// Float sixteen-voice polyphonic synthesizer.
@@ -514,7 +519,7 @@ impl RtPluginProcessor {
         media: &[Option<PadSample>],
     ) -> Result<Self, PluginError> {
         let processor = match id {
-            "float.eq" => Self::Eq(RtThreeBandEq::new(sample_rate)),
+            "float.eq" => Self::Eq(Box::new(RtThreeBandEq::new(sample_rate))),
             "float.comp" => Self::Compressor(RtCompressor::new(sample_rate)),
             "float.synth" => Self::Synth(Box::new(PolySynth::new(sample_rate))),
             "float.drums" => Self::DrumSynth(Box::new(DrumSynth::with_samples(
@@ -717,6 +722,42 @@ impl RtPluginProcessor {
         }
     }
 
+    /// Starts a note owned by a MIDI channel and either timeline or live input.
+    ///
+    /// Timeline channels use scopes `0..=15`; live channels use `16..=31`, so
+    /// a seek can release timeline voices without releasing a held live note
+    /// with the same pitch. Drum voices remain one-shots and keep their legacy
+    /// note handling.
+    pub fn note_on_scoped(&self, note: u8, velocity: u8, channel: u8, live: bool) {
+        let scope = scoped_midi_voice(channel, live);
+        match self {
+            Self::Synth(processor) => processor.note_on_scoped(note, velocity, scope),
+            Self::DrumSynth(processor) => processor.note_on(note, velocity),
+            Self::Sampler(processor) => processor.note_on_scoped(note, velocity, scope),
+            _ => {}
+        }
+    }
+
+    /// Releases a note only when its pitch, channel and timeline/live owner match.
+    pub fn note_off_scoped(&self, note: u8, channel: u8, live: bool) {
+        let scope = scoped_midi_voice(channel, live);
+        match self {
+            Self::Synth(processor) => processor.note_off_scoped(note, scope),
+            Self::DrumSynth(processor) => processor.note_off(note),
+            Self::Sampler(processor) => processor.note_off_scoped(note, scope),
+            _ => {}
+        }
+    }
+
+    /// Returns whether a synth or sampler has a held key from live input.
+    pub fn has_live_notes(&self) -> bool {
+        match self {
+            Self::Synth(processor) => processor.has_live_notes(),
+            Self::Sampler(processor) => processor.has_live_notes(),
+            _ => false,
+        }
+    }
+
     /// Applies MIDI pitch bend when this processor is an instrument.
     pub fn pitch_bend(&self, value: u16) {
         match self {
@@ -733,6 +774,17 @@ impl RtPluginProcessor {
             Self::Synth(processor) => processor.control_change(controller, value),
             Self::DrumSynth(processor) => processor.control_change(controller, value),
             Self::Sampler(processor) => processor.control_change(controller, value),
+            _ => {}
+        }
+    }
+
+    /// Applies a controller to the addressed MIDI channel and timeline/live owner.
+    pub fn control_change_scoped(&self, controller: u8, value: u8, channel: u8, live: bool) {
+        let scope = scoped_midi_voice(channel, live);
+        match self {
+            Self::Synth(processor) => processor.control_change_scoped(controller, value, scope),
+            Self::DrumSynth(processor) => processor.control_change(controller, value),
+            Self::Sampler(processor) => processor.control_change_scoped(controller, value, scope),
             _ => {}
         }
     }
@@ -804,16 +856,25 @@ impl RtPluginProcessor {
     }
 }
 
+const EQ_WRITER_LOCKED: u8 = 1;
+const EQ_WRITER_PENDING: u8 = 2;
+
 /// RT-safe three-band equalizer.
 pub struct RtThreeBandEq {
     low_gain_db: AtomicU64,
     mid_gain_db: AtomicU64,
     mid_frequency_hz: AtomicU64,
     high_gain_db: AtomicU64,
-    low_coefficient: AtomicU32,
-    high_coefficient: AtomicU32,
-    low_state: [AtomicU32; 2],
-    high_state: [AtomicU32; 2],
+    coefficients: [AtomicU32; 15],
+    cached_coefficients: [AtomicU32; 15],
+    coefficient_generation: AtomicU64,
+    cached_generation: AtomicU64,
+    state: [[AtomicU32; 12]; 2],
+    writer_state: AtomicU8,
+    pending_parameters: [AtomicU64; 4],
+    pending_mask: AtomicU8,
+    #[cfg(test)]
+    coefficient_recomputes: [AtomicU64; 3],
     sample_rate: f64,
 }
 
@@ -825,11 +886,66 @@ impl RtThreeBandEq {
             mid_gain_db: AtomicU64::new(0.0_f64.to_bits()),
             mid_frequency_hz: AtomicU64::new(1_000.0_f64.to_bits()),
             high_gain_db: AtomicU64::new(0.0_f64.to_bits()),
-            low_coefficient: AtomicU32::new(one_pole_coefficient(sample_rate, 180.0).to_bits()),
-            high_coefficient: AtomicU32::new(one_pole_coefficient(sample_rate, 1_000.0).to_bits()),
-            low_state: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
-            high_state: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
+            coefficients: std::array::from_fn(|_| AtomicU32::new(0)),
+            cached_coefficients: std::array::from_fn(|_| AtomicU32::new(0)),
+            coefficient_generation: AtomicU64::new(0),
+            cached_generation: AtomicU64::new(0),
+            state: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
+            writer_state: AtomicU8::new(EQ_WRITER_LOCKED),
+            pending_parameters: [
+                AtomicU64::new(0.0_f64.to_bits()),
+                AtomicU64::new(0.0_f64.to_bits()),
+                AtomicU64::new(1_000.0_f64.to_bits()),
+                AtomicU64::new(0.0_f64.to_bits()),
+            ],
+            pending_mask: AtomicU8::new(0),
+            #[cfg(test)]
+            coefficient_recomputes: std::array::from_fn(|_| AtomicU64::new(0)),
             sample_rate,
+        }
+        .with_updated_coefficients()
+    }
+
+    fn with_updated_coefficients(self) -> Self {
+        self.update_coefficients(None);
+        for (cached, coefficient) in self.cached_coefficients.iter().zip(&self.coefficients) {
+            cached.store(coefficient.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        self.writer_state.store(0, Ordering::Release);
+        self
+    }
+
+    fn update_coefficients(&self, section: Option<usize>) {
+        let gains = [
+            f64::from_bits(self.low_gain_db.load(Ordering::Acquire)),
+            f64::from_bits(self.mid_gain_db.load(Ordering::Acquire)),
+            f64::from_bits(self.high_gain_db.load(Ordering::Acquire)),
+        ];
+        let frequency = f64::from_bits(self.mid_frequency_hz.load(Ordering::Acquire));
+        for filter_index in 0..3 {
+            if section.is_some_and(|selected| selected != filter_index) {
+                continue;
+            }
+            let filter = match filter_index {
+                0 => BiquadCoefficients::low_shelf(self.sample_rate, 180.0, gains[0]),
+                1 => BiquadCoefficients::peaking(self.sample_rate, frequency, 1.0, gains[1]),
+                _ => BiquadCoefficients::high_shelf(
+                    self.sample_rate,
+                    8_000.0_f64.min(self.sample_rate * 0.45),
+                    gains[2],
+                ),
+            };
+            let base = filter_index * 5;
+            for (coefficient_index, coefficient) in
+                [filter.b0, filter.b1, filter.b2, filter.a1, filter.a2]
+                    .into_iter()
+                    .enumerate()
+            {
+                self.coefficients[base + coefficient_index]
+                    .store((coefficient as f32).to_bits(), Ordering::Relaxed);
+            }
+            #[cfg(test)]
+            self.coefficient_recomputes[filter_index].fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -837,48 +953,177 @@ impl RtThreeBandEq {
         if !value.is_finite() {
             return false;
         }
-        match id {
-            "low_gain_db" if (-18.0..=18.0).contains(&value) => {
-                self.low_gain_db.store(value.to_bits(), Ordering::Release);
+        let parameter_index = match id {
+            "low_gain_db" if (-18.0..=18.0).contains(&value) => 0,
+            "mid_gain_db" if (-18.0..=18.0).contains(&value) => 1,
+            "mid_frequency_hz" if (120.0..=8_000.0).contains(&value) => 2,
+            "high_gain_db" if (-18.0..=18.0).contains(&value) => 3,
+            _ => {
+                return false;
             }
-            "mid_gain_db" if (-18.0..=18.0).contains(&value) => {
-                self.mid_gain_db.store(value.to_bits(), Ordering::Release);
-            }
-            "mid_frequency_hz" if (120.0..=8_000.0).contains(&value) => {
-                self.mid_frequency_hz
-                    .store(value.to_bits(), Ordering::Release);
-                self.high_coefficient.store(
-                    one_pole_coefficient(self.sample_rate, value).to_bits(),
-                    Ordering::Release,
-                );
-            }
-            "high_gain_db" if (-18.0..=18.0).contains(&value) => {
-                self.high_gain_db.store(value.to_bits(), Ordering::Release);
-            }
-            _ => return false,
+        };
+
+        self.pending_parameters[parameter_index].store(value.to_bits(), Ordering::Relaxed);
+        self.pending_mask
+            .fetch_or(1 << parameter_index, Ordering::Release);
+        let previous = self
+            .writer_state
+            .fetch_or(EQ_WRITER_PENDING, Ordering::AcqRel);
+        if previous & EQ_WRITER_LOCKED != 0 {
+            return true;
+        }
+        if self
+            .writer_state
+            .compare_exchange(
+                EQ_WRITER_PENDING,
+                EQ_WRITER_LOCKED | EQ_WRITER_PENDING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.drain_pending_parameters();
         }
         true
     }
 
+    /// Claims and applies staged updates without waiting for another writer.
+    fn try_drain_pending_parameters(&self) {
+        if self.pending_mask.load(Ordering::Acquire) == 0
+            && self.writer_state.load(Ordering::Acquire) & EQ_WRITER_PENDING == 0
+        {
+            return;
+        }
+        let previous = self
+            .writer_state
+            .fetch_or(EQ_WRITER_PENDING, Ordering::AcqRel);
+        if previous & EQ_WRITER_LOCKED != 0 {
+            return;
+        }
+        if self
+            .writer_state
+            .compare_exchange(
+                EQ_WRITER_PENDING,
+                EQ_WRITER_LOCKED | EQ_WRITER_PENDING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.drain_pending_parameters();
+        }
+    }
+
+    /// Applies one bounded staged batch, handing later writes to the next setter/frame.
+    fn drain_pending_parameters(&self) {
+        let pending = self.pending_mask.swap(0, Ordering::AcqRel);
+        if pending != 0 {
+            self.apply_pending_parameters(pending);
+        }
+
+        self.writer_state
+            .fetch_and(!EQ_WRITER_PENDING, Ordering::AcqRel);
+        if self.pending_mask.load(Ordering::Acquire) == 0
+            && self
+                .writer_state
+                .compare_exchange(EQ_WRITER_LOCKED, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return;
+        }
+        // Keep the latest values queued, but relinquish ownership in bounded time.
+        self.writer_state
+            .fetch_or(EQ_WRITER_PENDING, Ordering::AcqRel);
+        let _ = self.writer_state.compare_exchange(
+            EQ_WRITER_LOCKED | EQ_WRITER_PENDING,
+            EQ_WRITER_PENDING,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+
+    fn apply_pending_parameters(&self, pending: u8) {
+        let targets = [
+            &self.low_gain_db,
+            &self.mid_gain_db,
+            &self.mid_frequency_hz,
+            &self.high_gain_db,
+        ];
+        let mut changed_sections = 0_u8;
+        for (index, target) in targets.into_iter().enumerate() {
+            if pending & (1 << index) == 0 {
+                continue;
+            }
+            let value = self.pending_parameters[index].load(Ordering::Acquire);
+            if target.load(Ordering::Relaxed) == value {
+                continue;
+            }
+            target.store(value, Ordering::Relaxed);
+            let section = match index {
+                0 => 0,
+                1 | 2 => 1,
+                _ => 2,
+            };
+            changed_sections |= 1 << section;
+        }
+        if changed_sections == 0 {
+            return;
+        }
+        self.coefficient_generation.fetch_add(1, Ordering::AcqRel);
+        for section in 0..3 {
+            if changed_sections & (1 << section) != 0 {
+                self.update_coefficients(Some(section));
+            }
+        }
+        self.coefficient_generation.fetch_add(1, Ordering::Release);
+    }
+
     fn reset(&self) {
-        for state in self.low_state.iter().chain(&self.high_state) {
+        for state in self.state.iter().flatten() {
             state.store(0.0_f32.to_bits(), Ordering::Relaxed);
         }
     }
 
     fn process_frame(&self, left: &mut f32, right: &mut f32) {
-        let low_gain = db_to_linear(f64::from_bits(self.low_gain_db.load(Ordering::Acquire)));
-        let mid_gain = db_to_linear(f64::from_bits(self.mid_gain_db.load(Ordering::Acquire)));
-        let high_gain = db_to_linear(f64::from_bits(self.high_gain_db.load(Ordering::Acquire)));
-        let low_coefficient = f32::from_bits(self.low_coefficient.load(Ordering::Acquire));
-        let high_coefficient = f32::from_bits(self.high_coefficient.load(Ordering::Acquire));
+        self.try_drain_pending_parameters();
+        let generation = self.coefficient_generation.load(Ordering::Acquire);
+        if generation & 1 == 0 && self.cached_generation.load(Ordering::Relaxed) != generation {
+            let coefficients = std::array::from_fn::<_, 15, _>(|index| {
+                f32::from_bits(self.coefficients[index].load(Ordering::Relaxed))
+            });
+            fence(Ordering::Acquire);
+            if self.coefficient_generation.load(Ordering::Relaxed) == generation {
+                for (cached, coefficient) in self.cached_coefficients.iter().zip(coefficients) {
+                    cached.store(coefficient.to_bits(), Ordering::Relaxed);
+                }
+                self.cached_generation.store(generation, Ordering::Relaxed);
+            }
+        }
+        let coefficients = std::array::from_fn::<_, 15, _>(|index| {
+            f32::from_bits(self.cached_coefficients[index].load(Ordering::Relaxed))
+        });
         for (channel, sample) in [left, right].into_iter().enumerate() {
-            let input = *sample;
-            let low = process_atomic_one_pole(&self.low_state[channel], low_coefficient, input);
-            let below_high =
-                process_atomic_one_pole(&self.high_state[channel], high_coefficient, input);
-            *sample =
-                low * low_gain + (below_high - low) * mid_gain + (input - below_high) * high_gain;
+            let mut value = if sample.abs() < 1.0e-20 { 0.0 } else { *sample };
+            for filter in 0..3 {
+                let base = filter * 5;
+                let state = &self.state[channel][filter * 4..filter * 4 + 4];
+                let x1 = f32::from_bits(state[0].load(Ordering::Relaxed));
+                let x2 = f32::from_bits(state[1].load(Ordering::Relaxed));
+                let y1 = f32::from_bits(state[2].load(Ordering::Relaxed));
+                let y2 = f32::from_bits(state[3].load(Ordering::Relaxed));
+                let output = coefficients[base] * value
+                    + coefficients[base + 1] * x1
+                    + coefficients[base + 2] * x2
+                    - coefficients[base + 3] * y1
+                    - coefficients[base + 4] * y2;
+                let output = if output.abs() < 1.0e-20 { 0.0 } else { output };
+                state[1].store(x1.to_bits(), Ordering::Relaxed);
+                state[0].store(value.to_bits(), Ordering::Relaxed);
+                state[3].store(y1.to_bits(), Ordering::Relaxed);
+                state[2].store(output.to_bits(), Ordering::Relaxed);
+                value = output;
+            }
+            *sample = value;
         }
     }
 }
@@ -1007,17 +1252,6 @@ impl RtDelay {
     }
 }
 
-fn one_pole_coefficient(sample_rate: f64, frequency: f64) -> f32 {
-    (-2.0 * std::f64::consts::PI * frequency / sample_rate).exp() as f32
-}
-
-fn process_atomic_one_pole(state: &AtomicU32, coefficient: f32, input: f32) -> f32 {
-    let previous = f32::from_bits(state.load(Ordering::Relaxed));
-    let output = flush_denormal_f32((1.0 - coefficient) * input + coefficient * previous);
-    state.store(output.to_bits(), Ordering::Relaxed);
-    output
-}
-
 fn atomic_min_f32(target: &AtomicU32, value: f32) {
     let value = if value.is_finite() {
         value.clamp(0.0, 1.0)
@@ -1032,10 +1266,6 @@ fn atomic_min_f32(target: &AtomicU32, value: f32) {
             Err(observed) => current = observed,
         }
     }
-}
-
-fn flush_denormal_f32(value: f32) -> f32 {
-    if value.abs() < 1.0e-20 { 0.0 } else { value }
 }
 
 fn flush_denormal_f64(value: f64) -> f64 {
@@ -1130,7 +1360,7 @@ impl PluginBackend for BuiltInBackend {
 }
 
 enum DspCore {
-    Eq(ThreeBandEq),
+    Eq(Box<ThreeBandEq>),
     Compressor(Compressor),
     Synth(Box<PolySynth>),
     DrumSynth(Box<DrumSynth>),
@@ -1152,7 +1382,7 @@ impl DspInstance {
     fn eq(sample_rate: u32) -> Self {
         Self {
             kind: "float.eq",
-            core: DspCore::Eq(ThreeBandEq::new(sample_rate)),
+            core: DspCore::Eq(Box::new(ThreeBandEq::new(sample_rate))),
         }
     }
 
@@ -1223,7 +1453,7 @@ impl DspInstance {
 
     fn core(&self) -> &dyn StereoProcessor {
         match &self.core {
-            DspCore::Eq(value) => value,
+            DspCore::Eq(value) => value.as_ref(),
             DspCore::Compressor(value) => value,
             DspCore::Synth(value) => value.as_ref(),
             DspCore::DrumSynth(value) => value.as_ref(),
@@ -1239,7 +1469,7 @@ impl DspInstance {
 
     fn core_mut(&mut self) -> &mut dyn StereoProcessor {
         match &mut self.core {
-            DspCore::Eq(value) => value,
+            DspCore::Eq(value) => value.as_mut(),
             DspCore::Compressor(value) => value,
             DspCore::Synth(value) => value.as_mut(),
             DspCore::DrumSynth(value) => value.as_mut(),
@@ -2700,6 +2930,208 @@ mod tests {
     }
 
     #[test]
+    fn realtime_eq_uses_low_shelf_and_peaking_mid_sections() {
+        let eq = RtPluginProcessor::builtin("float.eq", 48_000, &BTreeMap::new(), 0).unwrap();
+        assert!(eq.set_parameter_rt("low_gain_db", 12.0));
+        let mut input_energy = 0.0_f64;
+        let mut output_energy = 0.0_f64;
+        for frame in 0..48_000 {
+            let input = (std::f64::consts::TAU * 60.0 * f64::from(frame) / 48_000.0).sin() as f32;
+            let mut left = input;
+            let mut right = input;
+            eq.process_frame(&mut left, &mut right);
+            if frame > 24_000 {
+                input_energy += f64::from(input * input);
+                output_energy += f64::from(left * left);
+            }
+        }
+        assert!(10.0 * (output_energy / input_energy).log10() > 10.0);
+    }
+
+    #[test]
+    fn realtime_eq_passes_flushed_section_output_to_the_next_section() {
+        let RtPluginProcessor::Eq(eq) =
+            RtPluginProcessor::builtin("float.eq", 48_000, &BTreeMap::new(), 0).unwrap()
+        else {
+            panic!("EQ factory returned a different processor");
+        };
+        let mut left = 1.0e-30_f32;
+        let mut right = left;
+        eq.process_frame(&mut left, &mut right);
+
+        assert_eq!(left.to_bits(), 0);
+        assert_eq!(right.to_bits(), 0);
+        for channel in &eq.state {
+            for next_section_input in [0, 4, 8] {
+                assert_eq!(
+                    channel[next_section_input].load(Ordering::Relaxed),
+                    0.0_f32.to_bits(),
+                    "flushed output must become the following section's input"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn realtime_eq_skips_unchanged_values_and_recomputes_only_the_affected_section() {
+        let eq = RtThreeBandEq::new(48_000);
+        let initial = std::array::from_fn::<_, 3, _>(|index| {
+            eq.coefficient_recomputes[index].load(Ordering::Relaxed)
+        });
+        assert_eq!(initial, [1, 1, 1]);
+
+        assert!(eq.set_parameter("low_gain_db", 0.0));
+        assert_eq!(
+            std::array::from_fn::<_, 3, _>(|index| {
+                eq.coefficient_recomputes[index].load(Ordering::Relaxed)
+            }),
+            initial
+        );
+
+        assert!(eq.set_parameter("low_gain_db", 6.0));
+        assert_eq!(
+            std::array::from_fn::<_, 3, _>(|index| {
+                eq.coefficient_recomputes[index].load(Ordering::Relaxed)
+            }),
+            [initial[0] + 1, initial[1], initial[2]]
+        );
+
+        assert!(eq.set_parameter("mid_frequency_hz", 2_000.0));
+        assert_eq!(
+            std::array::from_fn::<_, 3, _>(|index| {
+                eq.coefficient_recomputes[index].load(Ordering::Relaxed)
+            }),
+            [initial[0] + 1, initial[1] + 1, initial[2]]
+        );
+    }
+
+    #[test]
+    fn realtime_eq_stages_contended_values_and_the_next_frame_drains_them() {
+        let eq = RtThreeBandEq::new(48_000);
+        eq.writer_state.store(EQ_WRITER_LOCKED, Ordering::Release);
+
+        assert!(eq.set_parameter("low_gain_db", 6.0));
+        assert!(eq.set_parameter("mid_frequency_hz", 2_000.0));
+        assert_eq!(f64::from_bits(eq.low_gain_db.load(Ordering::Acquire)), 0.0);
+        assert_eq!(
+            f64::from_bits(eq.mid_frequency_hz.load(Ordering::Acquire)),
+            1_000.0
+        );
+
+        // Model the owner yielding with staged data still pending. Rendering
+        // claims that batch once, applies it, and leaves no writer lock held.
+        eq.writer_state.store(EQ_WRITER_PENDING, Ordering::Release);
+        let (mut left, mut right) = (0.25, -0.25);
+        eq.process_frame(&mut left, &mut right);
+
+        assert_eq!(f64::from_bits(eq.low_gain_db.load(Ordering::Acquire)), 6.0);
+        assert_eq!(
+            f64::from_bits(eq.mid_frequency_hz.load(Ordering::Acquire)),
+            2_000.0
+        );
+        assert_eq!(eq.pending_mask.load(Ordering::Acquire), 0);
+        assert_eq!(eq.writer_state.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn realtime_eq_owner_drains_valid_updates_staged_during_its_update() {
+        let eq = std::sync::Arc::new(RtThreeBandEq::new(48_000));
+        let staged = std::sync::Arc::clone(&eq);
+        let ready = std::sync::Barrier::new(2);
+        let ready = std::sync::Arc::new(ready);
+        let staged_ready = std::sync::Arc::clone(&ready);
+        let owner_ready = std::sync::Arc::clone(&ready);
+        let owner = std::thread::spawn(move || {
+            eq.writer_state.store(EQ_WRITER_LOCKED, Ordering::Release);
+            owner_ready.wait();
+            staged_ready.wait();
+            eq.drain_pending_parameters();
+        });
+        ready.wait();
+        assert!(staged.set_parameter("low_gain_db", 8.0));
+        assert!(staged.set_parameter("high_gain_db", -5.0));
+        ready.wait();
+        owner.join().unwrap();
+
+        assert_eq!(
+            f64::from_bits(staged.low_gain_db.load(Ordering::Acquire)),
+            8.0
+        );
+        assert_eq!(
+            f64::from_bits(staged.high_gain_db.load(Ordering::Acquire)),
+            -5.0
+        );
+        assert_eq!(staged.pending_mask.load(Ordering::Acquire), 0);
+        assert_eq!(staged.writer_state.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn realtime_eq_staged_values_survive_writer_unlock_races() {
+        let eq = std::sync::Arc::new(RtThreeBandEq::new(48_000));
+        let updater_eq = std::sync::Arc::clone(&eq);
+        let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let updater_start = std::sync::Arc::clone(&start);
+        let updater = std::thread::spawn(move || {
+            updater_start.wait();
+            for index in 0..2_000 {
+                let gain = if index % 2 == 0 { 6.0 } else { 9.0 };
+                let frequency = if index % 2 == 0 { 1_500.0 } else { 2_500.0 };
+                assert!(updater_eq.set_parameter("low_gain_db", gain));
+                assert!(updater_eq.set_parameter("mid_frequency_hz", frequency));
+            }
+            assert!(updater_eq.set_parameter("low_gain_db", 7.0));
+            assert!(updater_eq.set_parameter("mid_frequency_hz", 2_250.0));
+        });
+
+        start.wait();
+        for frame in 0..2_000 {
+            let input = (frame as f32 * 0.01).sin();
+            let (mut left, mut right) = (input, input);
+            eq.process_frame(&mut left, &mut right);
+        }
+        updater.join().unwrap();
+        for _ in 0..4 {
+            let (mut left, mut right) = (0.25, -0.25);
+            eq.process_frame(&mut left, &mut right);
+        }
+
+        assert_eq!(f64::from_bits(eq.low_gain_db.load(Ordering::Acquire)), 7.0);
+        assert_eq!(
+            f64::from_bits(eq.mid_frequency_hz.load(Ordering::Acquire)),
+            2_250.0
+        );
+        assert_eq!(eq.pending_mask.load(Ordering::Acquire), 0);
+        assert_eq!(eq.writer_state.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn realtime_eq_keeps_processing_the_cached_bank_during_updates() {
+        let eq = std::sync::Arc::new(RtThreeBandEq::new(48_000));
+        assert!(eq.set_parameter("low_gain_db", 12.0));
+        let update_eq = std::sync::Arc::clone(&eq);
+        let updater = std::thread::spawn(move || {
+            for index in 0..2_000 {
+                let frequency = if index % 2 == 0 { 1_500.0 } else { 2_500.0 };
+                while !update_eq.set_parameter("mid_frequency_hz", frequency) {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        let mut energy = 0.0_f64;
+        for frame in 0..48_000 {
+            let input = (std::f64::consts::TAU * 60.0 * f64::from(frame) / 48_000.0).sin() as f32;
+            let (mut left, mut right) = (input, input);
+            eq.process_frame(&mut left, &mut right);
+            if frame > 24_000 {
+                energy += f64::from(left * left);
+            }
+            assert!(left.is_finite() && right.is_finite());
+        }
+        updater.join().unwrap();
+        assert!(energy / 24_000.0 > 0.5);
+    }
+
+    #[test]
     fn builtin_synth_is_discoverable_stateful_and_generates_notes() {
         let backend = BuiltInBackend;
         assert!(
@@ -2730,6 +3162,43 @@ mod tests {
             audible |= left != 0.0 || right != 0.0;
         }
         assert!(audible);
+    }
+
+    #[test]
+    fn scoped_builtin_synth_release_preserves_same_pitch_live_voice() {
+        let processor =
+            RtPluginProcessor::builtin("float.synth", 48_000, &BTreeMap::new(), 0).unwrap();
+        // Start live first so an unscoped oldest-note release would cut it off.
+        processor.note_on_scoped(60, 100, 9, true);
+        processor.note_on_scoped(60, 100, 9, false);
+
+        processor.note_off_scoped(60, 9, false);
+        assert!(processor.has_live_notes());
+
+        processor.note_off_scoped(60, 2, true);
+        assert!(
+            processor.has_live_notes(),
+            "channel mismatch must not release the live note"
+        );
+        processor.note_off_scoped(60, 9, true);
+        assert!(!processor.has_live_notes());
+    }
+
+    #[test]
+    fn scoped_builtin_controllers_keep_sustain_and_all_notes_off_channel_local() {
+        let processor =
+            RtPluginProcessor::builtin("float.synth", 48_000, &BTreeMap::new(), 0).unwrap();
+        processor.control_change_scoped(64, 127, 0, true);
+        processor.note_on_scoped(60, 100, 0, true);
+        processor.note_on_scoped(60, 100, 0, false);
+        processor.note_off_scoped(60, 0, true);
+
+        processor.control_change_scoped(64, 0, 0, false);
+        processor.control_change_scoped(123, 0, 0, false);
+        assert!(processor.has_live_notes());
+
+        processor.control_change_scoped(64, 0, 0, true);
+        assert!(!processor.has_live_notes());
     }
 
     #[test]
