@@ -6,10 +6,12 @@
 
 #![deny(missing_docs)]
 
-use std::collections::HashMap;
-use std::io::{Read, Write};
+mod cache;
+pub use cache::BoundedCache;
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -21,6 +23,9 @@ use thiserror::Error;
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 
 const MAX_FRAME_BYTES: u32 = 1024 * 1024;
+const MAX_DIRECT_PCM_SAMPLES: usize = 32 * 1024;
+const MAX_EMBEDDING_PCM_SAMPLES: usize = 32 * 1024 * 1024;
+static TEMP_PCM_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Worker process health as observed by the non-RT supervisor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,7 +253,7 @@ pub struct ProcessedAudio {
 /// One source-separation stem.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AudioStem {
-    /// Stable stem label, for example `vocal` or `accompaniment`.
+    /// Stable stem label. Classical Mid/Side separation returns `mid` and `side`.
     pub name: String,
     /// Stem audio.
     pub audio: ProcessedAudio,
@@ -518,8 +523,10 @@ impl Default for RestartPolicy {
 pub struct SupervisorConfig {
     /// Worker executable path.
     pub executable: PathBuf,
-    /// Per-request deadline.
+    /// Deadline for offline inference requests.
     pub request_timeout: Duration,
+    /// Deadline for control requests such as heartbeat and echo.
+    pub control_timeout: Duration,
     /// Grace period after SIGTERM before kill.
     pub shutdown_timeout: Duration,
     /// Restart policy.
@@ -533,11 +540,110 @@ impl SupervisorConfig {
     pub fn new(executable: impl AsRef<Path>) -> Self {
         Self {
             executable: executable.as_ref().to_path_buf(),
-            request_timeout: Duration::from_secs(2),
+            // Offline jobs can process complete audio assets and invoke a
+            // fixed-width model many times; control traffic remains short.
+            request_timeout: Duration::from_secs(10 * 60),
+            control_timeout: Duration::from_secs(2),
             shutdown_timeout: Duration::from_millis(500),
             restart_policy: RestartPolicy::default(),
             environment: Vec::new(),
         }
+    }
+}
+
+/// Temporary worker-readable PCM WAV removed when an embedding request ends.
+struct TempPcmWav {
+    path: PathBuf,
+}
+
+impl TempPcmWav {
+    fn create(samples: &[f32], sample_rate_hz: u32, channels: u16) -> Result<Self, MlError> {
+        let channels_usize = usize::from(channels);
+        if sample_rate_hz == 0
+            || channels == 0
+            || channels > u16::MAX / 4
+            || samples.len() > MAX_EMBEDDING_PCM_SAMPLES
+            || !samples.len().is_multiple_of(channels_usize)
+            || samples.iter().any(|sample| !sample.is_finite())
+        {
+            return Err(MlError::Protocol(
+                "embedding PCM is invalid or exceeds the 32 million sample limit".to_owned(),
+            ));
+        }
+        let block_align = channels * 4;
+        let byte_rate = sample_rate_hz
+            .checked_mul(u32::from(block_align))
+            .ok_or_else(|| {
+                MlError::Protocol("embedding PCM sample rate is too large".to_owned())
+            })?;
+        let data_bytes = u32::try_from(
+            samples
+                .len()
+                .checked_mul(4)
+                .ok_or_else(|| MlError::Protocol("embedding PCM length overflow".to_owned()))?,
+        )
+        .map_err(|_| MlError::Protocol("embedding PCM exceeds WAV size limit".to_owned()))?;
+        let riff_bytes = data_bytes
+            .checked_add(36)
+            .ok_or_else(|| MlError::Protocol("embedding PCM exceeds WAV size limit".to_owned()))?;
+
+        let mut selected = None;
+        for _ in 0..8 {
+            let sequence = TEMP_PCM_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "float-ml-embedding-{}-{sequence}.wav",
+                std::process::id()
+            ));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
+                Ok(file) => {
+                    selected = Some((path, file));
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(MlError::Io(error)),
+            }
+        }
+        let (path, file) = selected.ok_or_else(|| {
+            MlError::Protocol("could not allocate a temporary embedding audio file".to_owned())
+        })?;
+        let result = (|| {
+            let mut writer = BufWriter::new(file);
+            writer.write_all(b"RIFF")?;
+            writer.write_all(&riff_bytes.to_le_bytes())?;
+            writer.write_all(b"WAVEfmt ")?;
+            writer.write_all(&16_u32.to_le_bytes())?;
+            writer.write_all(&3_u16.to_le_bytes())?; // IEEE float.
+            writer.write_all(&channels.to_le_bytes())?;
+            writer.write_all(&sample_rate_hz.to_le_bytes())?;
+            writer.write_all(&byte_rate.to_le_bytes())?;
+            writer.write_all(&block_align.to_le_bytes())?;
+            writer.write_all(&32_u16.to_le_bytes())?;
+            writer.write_all(b"data")?;
+            writer.write_all(&data_bytes.to_le_bytes())?;
+            for sample in samples {
+                writer.write_all(&sample.to_le_bytes())?;
+            }
+            writer.flush()?;
+            Ok::<(), std::io::Error>(())
+        })();
+        if let Err(error) = result {
+            let _ = std::fs::remove_file(&path);
+            return Err(MlError::Io(error));
+        }
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempPcmWav {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -549,8 +655,8 @@ pub struct MlWorkerSupervisor {
     start_count: usize,
     last_capabilities: Option<WorkerCapabilities>,
     next_id: u64,
-    embedding_cache: HashMap<String, EmbeddingOutput>,
-    embedding_ep_by_model: HashMap<String, String>,
+    embedding_cache: BoundedCache<String, EmbeddingOutput>,
+    embedding_ep_by_model: BoundedCache<String, String>,
     embedding_cache_hits: u64,
     embedding_cache_misses: u64,
 }
@@ -565,8 +671,8 @@ impl MlWorkerSupervisor {
             start_count: 0,
             last_capabilities: None,
             next_id: 1,
-            embedding_cache: HashMap::new(),
-            embedding_ep_by_model: HashMap::new(),
+            embedding_cache: BoundedCache::new(128, 16 * 1024 * 1024),
+            embedding_ep_by_model: BoundedCache::new(128, 128 * 1024),
             embedding_cache_hits: 0,
             embedding_cache_misses: 0,
         }
@@ -629,7 +735,8 @@ impl MlWorkerSupervisor {
     /// `proxy_hash + model_id + model_version + ep_id`. Embeddings live in the
     /// intentional non-deterministic ML domain: accelerator math and ORT kernels
     /// may differ by EP or version, so cache hits avoid recomputation but do not
-    /// make bit identity a product contract.
+    /// make bit identity a product contract. Retention is bounded to 128 entries
+    /// and 16 MiB of vector and identity data, with least recently used eviction.
     pub fn embed(&mut self, job: EmbeddingJob) -> Result<EmbeddingOutput, MlError> {
         self.ensure_running()?;
         let ep_id = self.known_embedding_ep(&job);
@@ -647,19 +754,54 @@ impl MlWorkerSupervisor {
         }
 
         self.embedding_cache_misses = self.embedding_cache_misses.saturating_add(1);
+        let temp_pcm = match &job.input {
+            EmbeddingInput::Pcm {
+                samples,
+                sample_rate_hz,
+                channels,
+                ..
+            } if samples.len() > MAX_DIRECT_PCM_SAMPLES => {
+                Some(TempPcmWav::create(samples, *sample_rate_hz, *channels)?)
+            }
+            _ => None,
+        };
+        let request_job = if let Some(temp_pcm) = &temp_pcm {
+            let EmbeddingInput::Pcm { proxy_hash, .. } = &job.input else {
+                unreachable!("temporary PCM file only exists for PCM input")
+            };
+            EmbeddingJob {
+                model: job.model.clone(),
+                input: EmbeddingInput::WavPath {
+                    path: temp_pcm.path.clone(),
+                    proxy_hash: proxy_hash.clone(),
+                },
+            }
+        } else {
+            job.clone()
+        };
         let id = self.next_request_id();
         match self.request(WorkerRequest::Embed {
             id,
-            job: job.clone(),
+            job: request_job,
         })? {
             WorkerResponse::Embedding {
                 id: response_id,
                 output,
             } if response_id == id => {
-                self.embedding_ep_by_model
-                    .insert(embedding_model_cache_id(&job.model), output.ep_id.clone());
-                self.embedding_cache
-                    .insert(output.cache_key.clone(), output.clone());
+                self.embedding_ep_by_model.insert(
+                    embedding_model_cache_id(&job.model),
+                    output.ep_id.clone(),
+                    output.ep_id.len() + embedding_model_cache_id(&job.model).len(),
+                );
+                self.embedding_cache.insert(
+                    output.cache_key.clone(),
+                    output.clone(),
+                    output.vector.len().saturating_mul(4)
+                        + output.cache_key.len()
+                        + output.model_id.len()
+                        + output.model_version.len()
+                        + output.ep_id.len(),
+                );
                 Ok(output)
             }
             WorkerResponse::Error { message, .. } => Err(MlError::Protocol(message)),
@@ -830,12 +972,13 @@ impl MlWorkerSupervisor {
     }
 
     fn send_once(&mut self, request: WorkerRequest) -> Result<WorkerResponse, MlError> {
+        let timeout = request_deadline(&self.config, &request);
         let session = self
             .session
             .as_mut()
             .ok_or_else(|| MlError::Protocol("worker is not running".to_owned()))?;
         write_frame(&mut session.stdin, &request)?;
-        match session.rx.recv_timeout(self.config.request_timeout) {
+        match session.rx.recv_timeout(timeout) {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(error)) => Err(error),
             Err(RecvTimeoutError::Timeout) => Err(MlError::Timeout),
@@ -868,7 +1011,8 @@ impl MlWorkerSupervisor {
                 protocol_version: IPC_PROTOCOL_VERSION,
             },
         )?;
-        let capabilities = match session.rx.recv_timeout(self.config.request_timeout) {
+        let handshake_timeout = self.config.control_timeout.min(Duration::from_secs(2));
+        let capabilities = match session.rx.recv_timeout(handshake_timeout) {
             Ok(Ok(WorkerResponse::Handshake { capabilities })) => capabilities,
             Ok(Ok(other)) => {
                 let _ = session.child.kill();
@@ -924,7 +1068,7 @@ impl MlWorkerSupervisor {
         id
     }
 
-    fn known_embedding_ep(&self, job: &EmbeddingJob) -> String {
+    fn known_embedding_ep(&mut self, job: &EmbeddingJob) -> String {
         self.embedding_ep_by_model
             .get(&embedding_model_cache_id(&job.model))
             .cloned()
@@ -1127,6 +1271,13 @@ fn terminate_child(child: &mut Child) -> Result<(), MlError> {
     Ok(())
 }
 
+fn request_deadline(config: &SupervisorConfig, request: &WorkerRequest) -> Duration {
+    match request {
+        WorkerRequest::NoOp { .. } | WorkerRequest::Echo { .. } => config.control_timeout,
+        _ => config.request_timeout,
+    }
+}
+
 fn wait_or_kill(child: &mut Child, timeout: Duration) -> Result<(), MlError> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -1181,5 +1332,61 @@ mod tests {
         assert!(!supervisor.is_spawned());
         assert_eq!(supervisor.health(), WorkerHealth::NotStarted);
         assert!(supervisor.last_capabilities().is_none());
+    }
+
+    #[test]
+    fn control_deadline_stays_short_while_offline_deadline_is_bounded_but_long() {
+        let config = SupervisorConfig::new("unused-worker");
+        assert_eq!(config.request_timeout, Duration::from_secs(10 * 60));
+        assert_eq!(config.control_timeout, Duration::from_secs(2));
+        assert_eq!(
+            request_deadline(&config, &WorkerRequest::NoOp { id: 1 }),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            request_deadline(
+                &config,
+                &WorkerRequest::Echo {
+                    id: 1,
+                    payload: "ping".to_owned(),
+                }
+            ),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            request_deadline(
+                &config,
+                &WorkerRequest::Embed {
+                    id: 1,
+                    job: EmbeddingJob {
+                        model: EmbeddingModelSpec {
+                            model_id: "test".to_owned(),
+                            model_version: "1".to_owned(),
+                            model_path: PathBuf::from("model.onnx"),
+                        },
+                        input: EmbeddingInput::WavPath {
+                            path: PathBuf::from("audio.wav"),
+                            proxy_hash: "content".to_owned(),
+                        },
+                    },
+                }
+            ),
+            Duration::from_secs(10 * 60)
+        );
+    }
+
+    #[test]
+    fn large_pcm_spill_uses_float_wav_and_removes_it_on_drop() {
+        let samples = vec![0.0; 400_000];
+        let temporary = TempPcmWav::create(&samples, 48_000, 2).unwrap();
+        let path = temporary.path.clone();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        assert_eq!(u16::from_le_bytes([bytes[20], bytes[21]]), 3);
+        assert_eq!(u16::from_le_bytes([bytes[22], bytes[23]]), 2);
+        assert_eq!(bytes.len(), 44 + samples.len() * 4);
+        drop(temporary);
+        assert!(!path.exists());
     }
 }
