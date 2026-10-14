@@ -20,6 +20,7 @@ const MAX_CACHED_MODEL_BYTES: usize = 512 * 1024 * 1024;
 const MAX_MODEL_BYTES: usize = 256 * 1024 * 1024;
 const MAX_AUDIO_SAMPLES: usize = 32 * 1024 * 1024;
 const MAX_EMBEDDING_WINDOWS: usize = 4096;
+const MAX_EMBEDDING_OUTPUT_VALUES: usize = 32 * 1024;
 const MAX_ONNX_PROTOBUF_FIELDS_PER_MESSAGE: usize = 65_536;
 const MAX_ONNX_PROTOBUF_FIELDS_TOTAL: usize = 1_000_000;
 const MAX_ONNX_PROTOBUF_DEPTH: usize = 64;
@@ -91,6 +92,7 @@ impl WorkerState {
                 "embedding model must accept a single mono waveform tensor [1, samples]".to_owned(),
             );
         }
+        validate_declared_embedding_output(&loaded.session)?;
         let width = declared_feature_width(&loaded.session).unwrap_or(input.len());
         if width == 0 {
             return Err("embedding input is empty".to_owned());
@@ -117,6 +119,7 @@ impl WorkerState {
             let (_, data) = output
                 .try_extract_tensor::<f32>()
                 .map_err(|error| error.to_string())?;
+            validate_embedding_output_len(data.len())?;
             if vector.is_empty() {
                 vector.resize(data.len(), 0.0);
             }
@@ -456,6 +459,39 @@ fn declared_feature_width(session: &Session) -> Option<usize> {
     let shape = session.inputs().first()?.dtype().tensor_shape()?;
     let width = *shape.last()?;
     usize::try_from(width).ok().filter(|width| *width > 0)
+}
+
+fn validate_declared_embedding_output(session: &Session) -> Result<(), String> {
+    let Some(shape) = session
+        .outputs()
+        .first()
+        .and_then(|output| output.dtype().tensor_shape())
+    else {
+        return Ok(());
+    };
+    let mut values = 1_usize;
+    for dimension in shape.iter() {
+        if *dimension < 0 {
+            return Ok(());
+        }
+        values = values
+            .checked_mul(
+                usize::try_from(*dimension)
+                    .map_err(|_| "embedding output dimension exceeds supported size".to_owned())?,
+            )
+            .ok_or_else(|| "embedding output dimension exceeds supported size".to_owned())?;
+        validate_embedding_output_len(values)?;
+    }
+    Ok(())
+}
+
+fn validate_embedding_output_len(values: usize) -> Result<(), String> {
+    if values == 0 || values > MAX_EMBEDDING_OUTPUT_VALUES {
+        return Err(format!(
+            "embedding output exceeds limit: {values} values (maximum {MAX_EMBEDDING_OUTPUT_VALUES})"
+        ));
+    }
+    Ok(())
 }
 
 fn checked_embedding_window_count(input_len: usize, width: usize) -> Result<usize, String> {
@@ -1081,6 +1117,17 @@ mod audio_input_tests {
             checked_embedding_window_count(MAX_AUDIO_SAMPLES, 8)
                 .unwrap_err()
                 .contains("windows exceeds limit")
+        );
+    }
+
+    #[test]
+    fn embedding_output_dimension_is_bounded_before_accumulation() {
+        assert!(validate_embedding_output_len(1).is_ok());
+        assert!(validate_embedding_output_len(MAX_EMBEDDING_OUTPUT_VALUES).is_ok());
+        assert!(
+            validate_embedding_output_len(MAX_EMBEDDING_OUTPUT_VALUES + 1)
+                .unwrap_err()
+                .contains("embedding output exceeds limit")
         );
     }
 
