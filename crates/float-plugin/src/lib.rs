@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::fence;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use float_dsp::{
     BiquadCoefficients, CHORUS_PARAMETERS, COMPRESSOR_PARAMETERS, Chorus, Compressor,
@@ -845,6 +845,9 @@ impl RtPluginProcessor {
     }
 }
 
+const EQ_WRITER_LOCKED: u8 = 1;
+const EQ_WRITER_PENDING: u8 = 2;
+
 /// RT-safe three-band equalizer.
 pub struct RtThreeBandEq {
     low_gain_db: AtomicU64,
@@ -856,7 +859,9 @@ pub struct RtThreeBandEq {
     coefficient_generation: AtomicU64,
     cached_generation: AtomicU64,
     state: [[AtomicU32; 12]; 2],
-    updating_coefficients: AtomicBool,
+    writer_state: AtomicU8,
+    pending_parameters: [AtomicU64; 4],
+    pending_mask: AtomicU8,
     #[cfg(test)]
     coefficient_recomputes: [AtomicU64; 3],
     sample_rate: f64,
@@ -875,7 +880,14 @@ impl RtThreeBandEq {
             coefficient_generation: AtomicU64::new(0),
             cached_generation: AtomicU64::new(0),
             state: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
-            updating_coefficients: AtomicBool::new(true),
+            writer_state: AtomicU8::new(EQ_WRITER_LOCKED),
+            pending_parameters: [
+                AtomicU64::new(0.0_f64.to_bits()),
+                AtomicU64::new(0.0_f64.to_bits()),
+                AtomicU64::new(1_000.0_f64.to_bits()),
+                AtomicU64::new(0.0_f64.to_bits()),
+            ],
+            pending_mask: AtomicU8::new(0),
             #[cfg(test)]
             coefficient_recomputes: std::array::from_fn(|_| AtomicU64::new(0)),
             sample_rate,
@@ -888,7 +900,7 @@ impl RtThreeBandEq {
         for (cached, coefficient) in self.cached_coefficients.iter().zip(&self.coefficients) {
             cached.store(coefficient.load(Ordering::Relaxed), Ordering::Relaxed);
         }
-        self.updating_coefficients.store(false, Ordering::Release);
+        self.writer_state.store(0, Ordering::Release);
         self
     }
 
@@ -930,33 +942,129 @@ impl RtThreeBandEq {
         if !value.is_finite() {
             return false;
         }
-        if self
-            .updating_coefficients
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return false;
-        }
-        let (target, section) = match id {
-            "low_gain_db" if (-18.0..=18.0).contains(&value) => (&self.low_gain_db, 0),
-            "mid_gain_db" if (-18.0..=18.0).contains(&value) => (&self.mid_gain_db, 1),
-            "mid_frequency_hz" if (120.0..=8_000.0).contains(&value) => (&self.mid_frequency_hz, 1),
-            "high_gain_db" if (-18.0..=18.0).contains(&value) => (&self.high_gain_db, 2),
+        let parameter_index = match id {
+            "low_gain_db" if (-18.0..=18.0).contains(&value) => 0,
+            "mid_gain_db" if (-18.0..=18.0).contains(&value) => 1,
+            "mid_frequency_hz" if (120.0..=8_000.0).contains(&value) => 2,
+            "high_gain_db" if (-18.0..=18.0).contains(&value) => 3,
             _ => {
-                self.updating_coefficients.store(false, Ordering::Release);
                 return false;
             }
         };
-        if f64::from_bits(target.load(Ordering::Acquire)) == value {
-            self.updating_coefficients.store(false, Ordering::Release);
+
+        self.pending_parameters[parameter_index].store(value.to_bits(), Ordering::Relaxed);
+        self.pending_mask
+            .fetch_or(1 << parameter_index, Ordering::Release);
+        let previous = self
+            .writer_state
+            .fetch_or(EQ_WRITER_PENDING, Ordering::AcqRel);
+        if previous & EQ_WRITER_LOCKED != 0 {
             return true;
         }
-        self.coefficient_generation.fetch_add(1, Ordering::AcqRel);
-        target.store(value.to_bits(), Ordering::Relaxed);
-        self.update_coefficients(Some(section));
-        self.coefficient_generation.fetch_add(1, Ordering::Release);
-        self.updating_coefficients.store(false, Ordering::Release);
+        if self
+            .writer_state
+            .compare_exchange(
+                EQ_WRITER_PENDING,
+                EQ_WRITER_LOCKED | EQ_WRITER_PENDING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.drain_pending_parameters();
+        }
         true
+    }
+
+    /// Claims and applies staged updates without waiting for another writer.
+    fn try_drain_pending_parameters(&self) {
+        if self.pending_mask.load(Ordering::Acquire) == 0
+            && self.writer_state.load(Ordering::Acquire) & EQ_WRITER_PENDING == 0
+        {
+            return;
+        }
+        let previous = self
+            .writer_state
+            .fetch_or(EQ_WRITER_PENDING, Ordering::AcqRel);
+        if previous & EQ_WRITER_LOCKED != 0 {
+            return;
+        }
+        if self
+            .writer_state
+            .compare_exchange(
+                EQ_WRITER_PENDING,
+                EQ_WRITER_LOCKED | EQ_WRITER_PENDING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.drain_pending_parameters();
+        }
+    }
+
+    /// Applies one bounded staged batch, handing later writes to the next setter/frame.
+    fn drain_pending_parameters(&self) {
+        let pending = self.pending_mask.swap(0, Ordering::AcqRel);
+        if pending != 0 {
+            self.apply_pending_parameters(pending);
+        }
+
+        self.writer_state
+            .fetch_and(!EQ_WRITER_PENDING, Ordering::AcqRel);
+        if self.pending_mask.load(Ordering::Acquire) == 0
+            && self
+                .writer_state
+                .compare_exchange(EQ_WRITER_LOCKED, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return;
+        }
+        // Keep the latest values queued, but relinquish ownership in bounded time.
+        self.writer_state
+            .fetch_or(EQ_WRITER_PENDING, Ordering::AcqRel);
+        let _ = self.writer_state.compare_exchange(
+            EQ_WRITER_LOCKED | EQ_WRITER_PENDING,
+            EQ_WRITER_PENDING,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+
+    fn apply_pending_parameters(&self, pending: u8) {
+        let targets = [
+            &self.low_gain_db,
+            &self.mid_gain_db,
+            &self.mid_frequency_hz,
+            &self.high_gain_db,
+        ];
+        let mut changed_sections = 0_u8;
+        for (index, target) in targets.into_iter().enumerate() {
+            if pending & (1 << index) == 0 {
+                continue;
+            }
+            let value = self.pending_parameters[index].load(Ordering::Acquire);
+            if target.load(Ordering::Relaxed) == value {
+                continue;
+            }
+            target.store(value, Ordering::Relaxed);
+            let section = match index {
+                0 => 0,
+                1 | 2 => 1,
+                _ => 2,
+            };
+            changed_sections |= 1 << section;
+        }
+        if changed_sections == 0 {
+            return;
+        }
+        self.coefficient_generation.fetch_add(1, Ordering::AcqRel);
+        for section in 0..3 {
+            if changed_sections & (1 << section) != 0 {
+                self.update_coefficients(Some(section));
+            }
+        }
+        self.coefficient_generation.fetch_add(1, Ordering::Release);
     }
 
     fn reset(&self) {
@@ -966,6 +1074,7 @@ impl RtThreeBandEq {
     }
 
     fn process_frame(&self, left: &mut f32, right: &mut f32) {
+        self.try_drain_pending_parameters();
         let generation = self.coefficient_generation.load(Ordering::Acquire);
         if generation & 1 == 0 && self.cached_generation.load(Ordering::Relaxed) != generation {
             let coefficients = std::array::from_fn::<_, 15, _>(|index| {
@@ -2861,6 +2970,105 @@ mod tests {
             }),
             [initial[0] + 1, initial[1] + 1, initial[2]]
         );
+    }
+
+    #[test]
+    fn realtime_eq_stages_contended_values_and_the_next_frame_drains_them() {
+        let eq = RtThreeBandEq::new(48_000);
+        eq.writer_state.store(EQ_WRITER_LOCKED, Ordering::Release);
+
+        assert!(eq.set_parameter("low_gain_db", 6.0));
+        assert!(eq.set_parameter("mid_frequency_hz", 2_000.0));
+        assert_eq!(f64::from_bits(eq.low_gain_db.load(Ordering::Acquire)), 0.0);
+        assert_eq!(
+            f64::from_bits(eq.mid_frequency_hz.load(Ordering::Acquire)),
+            1_000.0
+        );
+
+        // Model the owner yielding with staged data still pending. Rendering
+        // claims that batch once, applies it, and leaves no writer lock held.
+        eq.writer_state.store(EQ_WRITER_PENDING, Ordering::Release);
+        let (mut left, mut right) = (0.25, -0.25);
+        eq.process_frame(&mut left, &mut right);
+
+        assert_eq!(f64::from_bits(eq.low_gain_db.load(Ordering::Acquire)), 6.0);
+        assert_eq!(
+            f64::from_bits(eq.mid_frequency_hz.load(Ordering::Acquire)),
+            2_000.0
+        );
+        assert_eq!(eq.pending_mask.load(Ordering::Acquire), 0);
+        assert_eq!(eq.writer_state.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn realtime_eq_owner_drains_valid_updates_staged_during_its_update() {
+        let eq = std::sync::Arc::new(RtThreeBandEq::new(48_000));
+        let staged = std::sync::Arc::clone(&eq);
+        let ready = std::sync::Barrier::new(2);
+        let ready = std::sync::Arc::new(ready);
+        let staged_ready = std::sync::Arc::clone(&ready);
+        let owner_ready = std::sync::Arc::clone(&ready);
+        let owner = std::thread::spawn(move || {
+            eq.writer_state.store(EQ_WRITER_LOCKED, Ordering::Release);
+            owner_ready.wait();
+            staged_ready.wait();
+            eq.drain_pending_parameters();
+        });
+        ready.wait();
+        assert!(staged.set_parameter("low_gain_db", 8.0));
+        assert!(staged.set_parameter("high_gain_db", -5.0));
+        ready.wait();
+        owner.join().unwrap();
+
+        assert_eq!(
+            f64::from_bits(staged.low_gain_db.load(Ordering::Acquire)),
+            8.0
+        );
+        assert_eq!(
+            f64::from_bits(staged.high_gain_db.load(Ordering::Acquire)),
+            -5.0
+        );
+        assert_eq!(staged.pending_mask.load(Ordering::Acquire), 0);
+        assert_eq!(staged.writer_state.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn realtime_eq_staged_values_survive_writer_unlock_races() {
+        let eq = std::sync::Arc::new(RtThreeBandEq::new(48_000));
+        let updater_eq = std::sync::Arc::clone(&eq);
+        let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let updater_start = std::sync::Arc::clone(&start);
+        let updater = std::thread::spawn(move || {
+            updater_start.wait();
+            for index in 0..2_000 {
+                let gain = if index % 2 == 0 { 6.0 } else { 9.0 };
+                let frequency = if index % 2 == 0 { 1_500.0 } else { 2_500.0 };
+                assert!(updater_eq.set_parameter("low_gain_db", gain));
+                assert!(updater_eq.set_parameter("mid_frequency_hz", frequency));
+            }
+            assert!(updater_eq.set_parameter("low_gain_db", 7.0));
+            assert!(updater_eq.set_parameter("mid_frequency_hz", 2_250.0));
+        });
+
+        start.wait();
+        for frame in 0..2_000 {
+            let input = (frame as f32 * 0.01).sin();
+            let (mut left, mut right) = (input, input);
+            eq.process_frame(&mut left, &mut right);
+        }
+        updater.join().unwrap();
+        for _ in 0..4 {
+            let (mut left, mut right) = (0.25, -0.25);
+            eq.process_frame(&mut left, &mut right);
+        }
+
+        assert_eq!(f64::from_bits(eq.low_gain_db.load(Ordering::Acquire)), 7.0);
+        assert_eq!(
+            f64::from_bits(eq.mid_frequency_hz.load(Ordering::Acquire)),
+            2_250.0
+        );
+        assert_eq!(eq.pending_mask.load(Ordering::Acquire), 0);
+        assert_eq!(eq.writer_state.load(Ordering::Acquire), 0);
     }
 
     #[test]
