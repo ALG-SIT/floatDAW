@@ -619,7 +619,28 @@ impl MidiInputSink {
                 "MIDI monitor sample rate must be non-zero",
             ));
         }
-        self.live_monitor_fallible_inner(4096, Some(sample_rate), forward)
+        self.live_monitor_fallible_at_sample_time(sample_rate, std::time::Instant::now(), forward)
+    }
+
+    /// Creates a timestamp-paced monitor anchored to the take's absolute start time.
+    ///
+    /// Event offsets remain relative to that start, including a nonzero first offset.
+    /// Events whose deadlines have passed are forwarded immediately.
+    pub fn live_monitor_fallible_at_sample_time<F>(
+        &mut self,
+        sample_rate: u32,
+        started: std::time::Instant,
+        forward: F,
+    ) -> Result<MidiLiveMonitor, RecordingError>
+    where
+        F: FnMut(MidiInputEvent) -> MidiMonitorForwardResult + Send + 'static,
+    {
+        if sample_rate == 0 {
+            return Err(RecordingError::InvalidConfiguration(
+                "MIDI monitor sample rate must be non-zero",
+            ));
+        }
+        self.live_monitor_fallible_inner(4096, Some((sample_rate, started)), forward)
     }
 
     /// Creates a fallible live monitor with an explicit bounded queue capacity.
@@ -637,7 +658,7 @@ impl MidiInputSink {
     fn live_monitor_fallible_inner<F>(
         &mut self,
         capacity: usize,
-        timestamp_sample_rate: Option<u32>,
+        timestamp_schedule: Option<(u32, std::time::Instant)>,
         mut forward: F,
     ) -> Result<MidiLiveMonitor, RecordingError>
     where
@@ -661,7 +682,6 @@ impl MidiInputSink {
                 let mut held = [[0_u16; 128]; 16];
                 let mut sustained = [[0_u16; 128]; 16];
                 let mut sustain = [false; 16];
-                let mut timestamp_origin = None;
                 'monitor: loop {
                     if overflowed.load(Ordering::Acquire) {
                         // Once the bounded queue overflows, discard its stale suffix and
@@ -705,19 +725,16 @@ impl MidiInputSink {
                             );
                             break 'monitor;
                         }
-                        let should_forward = timestamp_sample_rate.is_none_or(|sample_rate| {
-                            let (started, first_sample_offset) = *timestamp_origin
-                                .get_or_insert_with(|| {
-                                    (std::time::Instant::now(), event.sample_offset)
-                                });
-                            wait_for_midi_sample_offset(
-                                started,
-                                event.sample_offset.saturating_sub(first_sample_offset),
-                                sample_rate,
-                                &worker_stop,
-                                &overflowed,
-                            )
-                        });
+                        let should_forward =
+                            timestamp_schedule.is_none_or(|(sample_rate, started)| {
+                                wait_for_midi_sample_offset(
+                                    started,
+                                    event.sample_offset,
+                                    sample_rate,
+                                    &worker_stop,
+                                    &overflowed,
+                                )
+                            });
                         if !should_forward {
                             if worker_stop.load(Ordering::Acquire) {
                                 break 'monitor;
@@ -1671,27 +1688,28 @@ mod input_tests {
     }
 
     #[test]
-    fn timestamped_monitor_preserves_spacing_from_first_received_event() {
+    fn timestamped_monitor_preserves_take_origin_and_leading_offset() {
         let (mut sink, _writer) = MidiRecordingWriter::create(8).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
         let monitor = sink
-            .live_monitor_fallible_with_sample_rate(1_000, move |event| {
+            .live_monitor_fallible_at_sample_time(1_000, started, move |event| {
                 let _ = tx.send((std::time::Instant::now(), event));
                 MidiMonitorForwardResult::Accepted
             })
             .unwrap();
 
-        // The monitor worker exists before the first injected event. Its pacing
-        // origin must be the first event it receives, not worker creation time.
+        // The first event has a nonzero take-relative timestamp. Waiting before
+        // enqueueing must not rebase it to its arrival time.
         std::thread::sleep(std::time::Duration::from_millis(20));
         sink.push(MidiInputEvent {
-            sample_offset: 0,
+            sample_offset: 40,
             status: 0x90,
             data1: 60,
             data2: 100,
         });
         sink.push(MidiInputEvent {
-            sample_offset: 30,
+            sample_offset: 60,
             status: 0x80,
             data1: 60,
             data2: 0,
@@ -1702,7 +1720,43 @@ mod input_tests {
         drop(monitor);
         assert_eq!(first.status & 0xf0, 0x90);
         assert_eq!(second.status & 0xf0, 0x80);
-        assert!(second_at.duration_since(first_at) >= std::time::Duration::from_millis(20));
+        assert!(first_at.duration_since(started) >= std::time::Duration::from_millis(35));
+        assert!(second_at.duration_since(first_at) >= std::time::Duration::from_millis(15));
+    }
+
+    #[test]
+    fn timestamped_monitor_sends_past_offsets_immediately_and_keeps_future_deadline() {
+        let (mut sink, _writer) = MidiRecordingWriter::create(8).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        let monitor = sink
+            .live_monitor_fallible_at_sample_time(1_000, started, move |event| {
+                let _ = tx.send((std::time::Instant::now(), event));
+                MidiMonitorForwardResult::Accepted
+            })
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let queued_at = std::time::Instant::now();
+        sink.push(MidiInputEvent {
+            sample_offset: 10,
+            status: 0x90,
+            data1: 60,
+            data2: 100,
+        });
+        sink.push(MidiInputEvent {
+            sample_offset: 60,
+            status: 0x80,
+            data1: 60,
+            data2: 0,
+        });
+
+        let (first_at, first) = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+        let (second_at, second) = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+        drop(monitor);
+        assert_eq!(first.status & 0xf0, 0x90);
+        assert_eq!(second.status & 0xf0, 0x80);
+        assert!(first_at.duration_since(queued_at) < std::time::Duration::from_millis(20));
+        assert!(second_at.duration_since(started) >= std::time::Duration::from_millis(50));
     }
 
     #[test]

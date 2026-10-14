@@ -274,6 +274,50 @@ fn count_in_keeps_take_relative_injected_note_and_requested_clip_placement() {
 }
 
 #[test]
+fn count_in_retains_leading_injected_midi_offset_in_the_take() {
+    let directory = tempfile::tempdir().unwrap();
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot(
+        &directory
+            .path()
+            .join("midi-count-in-leading-offset.floatproj"),
+        directory.path(),
+    );
+    let track = add_track(&facade, TrackKind::Midi);
+    facade
+        .arm_recording(Some(track), Some("midi-inject".to_owned()), 1)
+        .unwrap();
+    facade.start_recording().unwrap();
+    facade
+        .inject_midi(vec![
+            InjectedMidiEvent::note_on(0, 60, 100, 1_000.0),
+            InjectedMidiEvent::note_off(0, 60, 1_100.0),
+        ])
+        .unwrap();
+    facade.stop_recording().unwrap();
+
+    let state = facade.query_state().unwrap();
+    let clip = &state
+        .tracks
+        .iter()
+        .find(|item| item.track_id == track)
+        .unwrap()
+        .clips[0];
+    match &clip.content {
+        float_core::ClipContent::Midi(content) => {
+            assert_eq!(content.notes.len(), 1);
+            assert!(
+                content.notes[0].start > float_core::BeatTick::ZERO,
+                "the one-second injected offset must remain inside the recorded take"
+            );
+        }
+        other => panic!("expected MIDI clip, got {other:?}"),
+    }
+    runtime.close_session().unwrap();
+}
+
+#[test]
 fn finalized_midi_take_survives_a_failed_track_commit_and_can_be_retried() {
     let directory = tempfile::tempdir().unwrap();
     let BootedRuntime {

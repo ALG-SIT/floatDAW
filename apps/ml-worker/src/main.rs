@@ -469,16 +469,22 @@ fn validate_declared_embedding_output(session: &Session) -> Result<(), String> {
     else {
         return Ok(());
     };
+    validate_declared_embedding_output_shape(shape)
+}
+
+fn validate_declared_embedding_output_shape(shape: &[i64]) -> Result<(), String> {
     let mut values = 1_usize;
     for dimension in shape.iter() {
-        if *dimension < 0 {
-            return Ok(());
-        }
+        // Dynamic axes contribute a minimum extent of one. Continue scanning
+        // so a later static axis cannot bypass the pre-inference output bound.
+        let minimum_dimension = if *dimension < 0 {
+            1
+        } else {
+            usize::try_from(*dimension)
+                .map_err(|_| "embedding output dimension exceeds supported size".to_owned())?
+        };
         values = values
-            .checked_mul(
-                usize::try_from(*dimension)
-                    .map_err(|_| "embedding output dimension exceeds supported size".to_owned())?,
-            )
+            .checked_mul(minimum_dimension)
             .ok_or_else(|| "embedding output dimension exceeds supported size".to_owned())?;
         validate_embedding_output_len(values)?;
     }
@@ -1126,6 +1132,12 @@ mod audio_input_tests {
         assert!(validate_embedding_output_len(MAX_EMBEDDING_OUTPUT_VALUES).is_ok());
         assert!(
             validate_embedding_output_len(MAX_EMBEDDING_OUTPUT_VALUES + 1)
+                .unwrap_err()
+                .contains("embedding output exceeds limit")
+        );
+        assert!(validate_declared_embedding_output_shape(&[-1, 16]).is_ok());
+        assert!(
+            validate_declared_embedding_output_shape(&[-1, 100_000_000])
                 .unwrap_err()
                 .contains("embedding output exceeds limit")
         );
