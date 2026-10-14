@@ -1939,7 +1939,9 @@ impl EngineService {
         let project = self.bus.project();
         let active = project.tracks().iter().any(|track| {
             track.automation().iter().any(|lane| {
-                lane.target() == &target && lane.state() == &AutomationLaneState::Active
+                lane.target() == &target
+                    && lane.state() == &AutomationLaneState::Active
+                    && !lane.points().is_empty()
             })
         });
         if !active {

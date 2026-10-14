@@ -403,6 +403,7 @@ pub struct MidiInputSink {
     monitor_dropped: Arc<AtomicU64>,
     monitor_forward_failures: Arc<AtomicU64>,
     monitor_overflowed: Arc<AtomicBool>,
+    last_sample_offset: Option<u64>,
     capture_gate: MidiCaptureGate,
     dropped: Arc<AtomicU64>,
     received_note: Arc<AtomicU32>,
@@ -494,12 +495,31 @@ impl MidiCaptureMonitor {
 impl MidiInputSink {
     /// Pushes one already timestamped short MIDI message without allocation or locking.
     pub fn push(&mut self, mut event: MidiInputEvent) {
-        if let Some(monitoring) = &mut self.monitoring
-            && !self.monitor_overflowed.load(Ordering::Acquire)
-            && monitoring.push(event).is_err()
+        if !valid_midi_input_event(event) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            if self.monitoring.is_some() {
+                self.monitor_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
+        if self
+            .last_sample_offset
+            .is_some_and(|last| event.sample_offset < last)
         {
-            self.monitor_dropped.fetch_add(1, Ordering::Relaxed);
-            self.monitor_overflowed.store(true, Ordering::Release);
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            if self.monitoring.is_some() {
+                self.monitor_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
+        self.last_sample_offset = Some(event.sample_offset);
+        if let Some(monitoring) = &mut self.monitoring {
+            if self.monitor_overflowed.load(Ordering::Acquire) {
+                self.monitor_dropped.fetch_add(1, Ordering::Relaxed);
+            } else if monitoring.push(event).is_err() {
+                self.monitor_dropped.fetch_add(1, Ordering::Relaxed);
+                self.monitor_overflowed.store(true, Ordering::Release);
+            }
         }
         if !self.capture_gate.enabled.load(Ordering::Acquire) {
             return;
@@ -578,13 +598,46 @@ impl MidiInputSink {
     where
         F: FnMut(MidiInputEvent) -> MidiMonitorForwardResult + Send + 'static,
     {
-        self.live_monitor_fallible_with_capacity(4096, forward)
+        self.live_monitor_fallible_inner(4096, None, forward)
+    }
+
+    /// Creates a live monitor that schedules events by their sample offsets.
+    ///
+    /// Use this for timestamped injected MIDI. Hardware MIDI callbacks already
+    /// arrive in real time and should use [`Self::live_monitor_fallible`] to
+    /// avoid delaying them a second time.
+    pub fn live_monitor_fallible_with_sample_rate<F>(
+        &mut self,
+        sample_rate: u32,
+        forward: F,
+    ) -> Result<MidiLiveMonitor, RecordingError>
+    where
+        F: FnMut(MidiInputEvent) -> MidiMonitorForwardResult + Send + 'static,
+    {
+        if sample_rate == 0 {
+            return Err(RecordingError::InvalidConfiguration(
+                "MIDI monitor sample rate must be non-zero",
+            ));
+        }
+        self.live_monitor_fallible_inner(4096, Some(sample_rate), forward)
     }
 
     /// Creates a fallible live monitor with an explicit bounded queue capacity.
     pub fn live_monitor_fallible_with_capacity<F>(
         &mut self,
         capacity: usize,
+        forward: F,
+    ) -> Result<MidiLiveMonitor, RecordingError>
+    where
+        F: FnMut(MidiInputEvent) -> MidiMonitorForwardResult + Send + 'static,
+    {
+        self.live_monitor_fallible_inner(capacity, None, forward)
+    }
+
+    fn live_monitor_fallible_inner<F>(
+        &mut self,
+        capacity: usize,
+        timestamp_sample_rate: Option<u32>,
         mut forward: F,
     ) -> Result<MidiLiveMonitor, RecordingError>
     where
@@ -608,13 +661,12 @@ impl MidiInputSink {
                 let mut held = [[0_u16; 128]; 16];
                 let mut sustained = [[0_u16; 128]; 16];
                 let mut sustain = [false; 16];
-                let prior_drops = dropped.load(Ordering::Acquire);
+                let mut timestamp_origin = None;
                 'monitor: loop {
-                    let current_drops = dropped.load(Ordering::Acquire);
-                    if overflowed.load(Ordering::Acquire) || current_drops != prior_drops {
+                    if overflowed.load(Ordering::Acquire) {
                         // Once the bounded queue overflows, discard its stale suffix and
                         // permanently fail closed for this monitor lifetime.
-                        while consumer.pop().is_ok() {}
+                        discard_queued_monitor_events(&mut consumer, &dropped);
                         release_live_notes(
                             &mut held,
                             &mut sustained,
@@ -626,7 +678,54 @@ impl MidiInputSink {
                     }
                     while let Ok(event) = consumer.pop() {
                         if overflowed.load(Ordering::Acquire) {
-                            while consumer.pop().is_ok() {}
+                            // This event has already left the ring but cannot be
+                            // forwarded after fail-closed was requested.
+                            dropped.fetch_add(1, Ordering::Relaxed);
+                            discard_queued_monitor_events(&mut consumer, &dropped);
+                            release_live_notes(
+                                &mut held,
+                                &mut sustained,
+                                &mut sustain,
+                                &mut forward,
+                                &forward_failures,
+                            );
+                            break 'monitor;
+                        }
+                        if !valid_midi_input_event(event) {
+                            dropped.fetch_add(1, Ordering::Relaxed);
+                            overflowed.store(true, Ordering::Release);
+                            forward_failures.fetch_add(1, Ordering::Relaxed);
+                            discard_queued_monitor_events(&mut consumer, &dropped);
+                            release_live_notes(
+                                &mut held,
+                                &mut sustained,
+                                &mut sustain,
+                                &mut forward,
+                                &forward_failures,
+                            );
+                            break 'monitor;
+                        }
+                        let should_forward = timestamp_sample_rate.is_none_or(|sample_rate| {
+                            let (started, first_sample_offset) = *timestamp_origin
+                                .get_or_insert_with(|| {
+                                    (std::time::Instant::now(), event.sample_offset)
+                                });
+                            wait_for_midi_sample_offset(
+                                started,
+                                event.sample_offset.saturating_sub(first_sample_offset),
+                                sample_rate,
+                                &worker_stop,
+                                &overflowed,
+                            )
+                        });
+                        if !should_forward {
+                            if worker_stop.load(Ordering::Acquire) {
+                                break 'monitor;
+                            }
+                            dropped.fetch_add(1, Ordering::Relaxed);
+                            overflowed.store(true, Ordering::Release);
+                            forward_failures.fetch_add(1, Ordering::Relaxed);
+                            discard_queued_monitor_events(&mut consumer, &dropped);
                             release_live_notes(
                                 &mut held,
                                 &mut sustained,
@@ -642,6 +741,7 @@ impl MidiInputSink {
                             dropped.fetch_add(1, Ordering::Relaxed);
                             overflowed.store(true, Ordering::Release);
                             forward_failures.fetch_add(1, Ordering::Relaxed);
+                            discard_queued_monitor_events(&mut consumer, &dropped);
                             release_live_notes(
                                 &mut held,
                                 &mut sustained,
@@ -696,6 +796,9 @@ fn track_live_midi_event(
     sustained: &mut [[u16; 128]; 16],
     sustain: &mut [bool; 16],
 ) {
+    if !valid_midi_input_event(event) {
+        return;
+    }
     let channel = usize::from(event.status & 0x0f);
     match event.status & 0xf0 {
         0x90 if event.data2 != 0 => {
@@ -719,6 +822,44 @@ fn track_live_midi_event(
             sustain[channel] = down;
         }
         _ => {}
+    }
+}
+
+fn valid_midi_input_event(event: MidiInputEvent) -> bool {
+    (0x80..0xf0).contains(&event.status) && event.data1 <= 127 && event.data2 <= 127
+}
+
+fn discard_queued_monitor_events(consumer: &mut Consumer<MidiInputEvent>, dropped: &AtomicU64) {
+    let mut count = 0_u64;
+    while consumer.pop().is_ok() {
+        count = count.saturating_add(1);
+    }
+    if count != 0 {
+        dropped.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+fn wait_for_midi_sample_offset(
+    started: std::time::Instant,
+    sample_offset: u64,
+    sample_rate: u32,
+    stop: &AtomicBool,
+    overflowed: &AtomicBool,
+) -> bool {
+    let sample_rate = u64::from(sample_rate);
+    let seconds = sample_offset / sample_rate;
+    let nanos = ((sample_offset % sample_rate) * 1_000_000_000 / sample_rate) as u32;
+    let Some(deadline) = started.checked_add(std::time::Duration::new(seconds, nanos)) else {
+        return false;
+    };
+    loop {
+        if stop.load(Ordering::Acquire) || overflowed.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return true;
+        };
+        std::thread::sleep(remaining.min(std::time::Duration::from_millis(2)));
     }
 }
 
@@ -844,6 +985,7 @@ impl MidiRecordingWriter {
                 monitor_dropped: Arc::new(AtomicU64::new(0)),
                 monitor_forward_failures: Arc::new(AtomicU64::new(0)),
                 monitor_overflowed: Arc::new(AtomicBool::new(false)),
+                last_sample_offset: None,
                 capture_gate,
                 dropped: Arc::clone(&dropped),
                 received_note: Arc::new(AtomicU32::new(u32::MAX)),
@@ -1487,6 +1629,124 @@ mod input_tests {
     }
 
     #[test]
+    fn malformed_and_backwards_injected_events_are_counted_without_failing_monitor_closed() {
+        let (mut sink, _writer) = MidiRecordingWriter::create(8).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let monitor = sink
+            .live_monitor_fallible(move |event| {
+                let _ = tx.send(event);
+                MidiMonitorForwardResult::Accepted
+            })
+            .unwrap();
+        let activity = sink.monitor();
+
+        sink.push(MidiInputEvent {
+            sample_offset: 0,
+            status: 0x90,
+            data1: 200,
+            data2: 100,
+        });
+        sink.push(MidiInputEvent {
+            sample_offset: 10,
+            status: 0x90,
+            data1: 60,
+            data2: 100,
+        });
+        sink.push(MidiInputEvent {
+            sample_offset: 9,
+            status: 0x90,
+            data1: 61,
+            data2: 100,
+        });
+
+        let note_on = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+        assert_eq!(note_on.data1, 60);
+        drop(monitor);
+        let cleanup = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+        assert_eq!(cleanup.status & 0xf0, 0x80);
+        assert_eq!(cleanup.data1, 60);
+        assert_eq!(activity.dropped_events(), 2);
+        assert_eq!(activity.monitor_dropped_events(), 2);
+        assert_eq!(activity.forward_failures(), 0);
+    }
+
+    #[test]
+    fn timestamped_monitor_preserves_spacing_from_first_received_event() {
+        let (mut sink, _writer) = MidiRecordingWriter::create(8).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let monitor = sink
+            .live_monitor_fallible_with_sample_rate(1_000, move |event| {
+                let _ = tx.send((std::time::Instant::now(), event));
+                MidiMonitorForwardResult::Accepted
+            })
+            .unwrap();
+
+        // The monitor worker exists before the first injected event. Its pacing
+        // origin must be the first event it receives, not worker creation time.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        sink.push(MidiInputEvent {
+            sample_offset: 0,
+            status: 0x90,
+            data1: 60,
+            data2: 100,
+        });
+        sink.push(MidiInputEvent {
+            sample_offset: 30,
+            status: 0x80,
+            data1: 60,
+            data2: 0,
+        });
+
+        let (first_at, first) = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+        let (second_at, second) = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+        drop(monitor);
+        assert_eq!(first.status & 0xf0, 0x90);
+        assert_eq!(second.status & 0xf0, 0x80);
+        assert!(second_at.duration_since(first_at) >= std::time::Duration::from_millis(20));
+    }
+
+    #[test]
+    fn timestamped_monitor_stop_interrupts_far_future_wait_and_releases_note() {
+        let (mut sink, _writer) = MidiRecordingWriter::create(8).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let monitor = sink
+            .live_monitor_fallible_with_sample_rate(1_000, move |event| {
+                let _ = tx.send(event);
+                MidiMonitorForwardResult::Accepted
+            })
+            .unwrap();
+        sink.push(MidiInputEvent {
+            sample_offset: 0,
+            status: 0x90,
+            data1: 60,
+            data2: 100,
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(1))
+                .unwrap()
+                .status
+                & 0xf0,
+            0x90
+        );
+        sink.push(MidiInputEvent {
+            sample_offset: 100_000,
+            status: 0x80,
+            data1: 60,
+            data2: 0,
+        });
+        std::thread::sleep(std::time::Duration::from_millis(10));
+
+        let stop_started = std::time::Instant::now();
+        drop(monitor);
+        assert!(stop_started.elapsed() < std::time::Duration::from_millis(250));
+        let cleanup = rx
+            .recv_timeout(std::time::Duration::from_millis(250))
+            .unwrap();
+        assert_eq!(cleanup.status & 0xf0, 0x80);
+        assert_eq!(cleanup.data1, 60);
+    }
+
+    #[test]
     fn midi_retention_limit_counts_discarded_events() {
         let (mut sink, mut writer) = MidiRecordingWriter::create_with_limit(8, 2).unwrap();
         for index in 0..5 {
@@ -1520,6 +1780,7 @@ mod input_tests {
                 }
             })
             .unwrap();
+        let activity = sink.monitor();
         sink.push(MidiInputEvent {
             sample_offset: 0,
             status: 0x90,
@@ -1561,8 +1822,21 @@ mod input_tests {
             data1: 62,
             data2: 90,
         });
+        sink.push(MidiInputEvent {
+            sample_offset: 6,
+            status: 0x90,
+            data1: 63,
+            data2: 90,
+        });
+        sink.push(MidiInputEvent {
+            sample_offset: 7,
+            status: 0x90,
+            data1: 64,
+            data2: 90,
+        });
         resume_tx.send(()).unwrap();
         drop(monitor);
+        assert_eq!(activity.monitor_dropped_events(), 5);
         let monitored: Vec<_> = rx.try_iter().collect();
         assert!(
             monitored

@@ -563,12 +563,22 @@ impl Sampler {
         }
     }
 
-    /// Returns whether a live-scope voice still has its key held.
+    /// Returns whether a live-scope voice is held by its key or the sustain pedal.
     pub fn has_live_notes(&self) -> bool {
         self.voices.iter().any(|voice| {
-            voice.zone.load(Ordering::Acquire) != VOICE_FREE
-                && voice.scope.load(Ordering::Acquire) & 0x10 != 0
-                && voice.key_down.load(Ordering::Acquire)
+            if voice.zone.load(Ordering::Acquire) == VOICE_FREE
+                || voice.scope.load(Ordering::Acquire) & 0x10 == 0
+            {
+                return false;
+            }
+            if voice.key_down.load(Ordering::Acquire) {
+                return true;
+            }
+            self.sustain_pedal.load(Ordering::Acquire)
+                && !matches!(
+                    EnvelopeStage::from_u8(voice.stage.load(Ordering::Acquire)),
+                    EnvelopeStage::Release | EnvelopeStage::Off
+                )
         })
     }
 
@@ -1105,6 +1115,19 @@ mod tests {
         sampler.control_change(64, 0);
         render(&sampler, 4_800);
         assert_eq!(sampler.active_voice_count(), 0);
+    }
+
+    #[test]
+    fn sustain_held_live_sample_remains_visible_after_key_up() {
+        let sampler = sampler_with(0, test_sample(48_000));
+        sampler.set_parameter("zone1_loop", 1.0);
+        sampler.control_change(64, 127);
+        sampler.note_on_scoped(60, 127, 16);
+        sampler.note_off_scoped(60, 16);
+
+        assert!(sampler.has_live_notes());
+        sampler.control_change(64, 0);
+        assert!(!sampler.has_live_notes());
     }
 
     #[test]
