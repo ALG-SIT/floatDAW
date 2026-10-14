@@ -1306,18 +1306,25 @@ impl PolySynth {
                     }
                 }
                 EnvelopeStage::Decay => {
-                    if sustain <= 1.0e-5 {
-                        (0.0, EnvelopeStage::Off)
-                    } else {
-                        let level = sustain + decay * (previous_level - sustain);
-                        if (level - sustain).abs() <= 1.0e-5 {
-                            (sustain, EnvelopeStage::Sustain)
+                    let level = sustain + decay * (previous_level - sustain);
+                    if (level - sustain).abs() <= 1.0e-5 {
+                        if sustain <= 1.0e-5 {
+                            (0.0, EnvelopeStage::Off)
                         } else {
-                            (level, stage)
+                            (sustain, EnvelopeStage::Sustain)
                         }
+                    } else {
+                        (level, stage)
                     }
                 }
-                EnvelopeStage::Sustain if sustain <= 1.0e-5 => (0.0, EnvelopeStage::Off),
+                EnvelopeStage::Sustain if sustain <= 1.0e-5 => {
+                    let level = decay * previous_level;
+                    if level <= 1.0e-5 {
+                        (0.0, EnvelopeStage::Off)
+                    } else {
+                        (level, EnvelopeStage::Decay)
+                    }
+                }
                 EnvelopeStage::Sustain
                     if !voice.key_down.load(Ordering::Acquire)
                         && !self.sustain_pedal.load(Ordering::Acquire) =>
@@ -4018,13 +4025,28 @@ mod tests {
     }
 
     #[test]
-    fn zero_sustain_voices_finish_instead_of_occupying_the_polyphony() {
+    fn zero_sustain_voice_follows_decay_before_freeing_the_voice() {
         let synth = PolySynth::new(48_000);
         assert!(synth.set_parameter("attack_ms", 0.1));
-        assert!(synth.set_parameter("decay_ms", 1.0));
+        assert!(synth.set_parameter("decay_ms", 1_000.0));
         assert!(synth.set_parameter("sustain", 0.0));
         synth.note_on(60, 127);
-        for _ in 0..4_000 {
+        let mut early_energy = 0.0_f64;
+        for _ in 0..1_000 {
+            let (mut left, mut right) = (0.0, 0.0);
+            synth.process_frame(&mut left, &mut right);
+            early_energy += f64::from(left * left + right * right);
+        }
+        assert_eq!(synth.active_voice_count(), 1);
+        let mut later_energy = 0.0_f64;
+        for _ in 0..40_000 {
+            let (mut left, mut right) = (0.0, 0.0);
+            synth.process_frame(&mut left, &mut right);
+            later_energy += f64::from(left * left + right * right);
+        }
+        assert_eq!(synth.active_voice_count(), 1);
+        assert!(later_energy < early_energy * 40.0);
+        for _ in 0..700_000 {
             let (mut left, mut right) = (0.0, 0.0);
             synth.process_frame(&mut left, &mut right);
         }

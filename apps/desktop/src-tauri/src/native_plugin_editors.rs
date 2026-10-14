@@ -1435,6 +1435,7 @@ mod tests {
             },
             enabled: true,
             revision: 7,
+            sample_rate: 48_000,
             media_slots: Vec::new(),
             parameters: vec![PluginEditorParameter {
                 id: if backend == PluginBackendKind::Au {

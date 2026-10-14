@@ -197,12 +197,14 @@ impl StreamingCursor {
         let slot = frame as usize % source.capacity_frames;
         if inner.tags[slot].load(Ordering::Acquire) != frame {
             inner.underruns.fetch_add(1, Ordering::Relaxed);
+            source.underruns.fetch_add(1, Ordering::Relaxed);
             return 0.0;
         }
         let index = slot * usize::from(source.channels) + channel;
         let bits = inner.samples[index].load(Ordering::Relaxed);
         if inner.tags[slot].load(Ordering::Acquire) != frame {
             inner.underruns.fetch_add(1, Ordering::Relaxed);
+            source.underruns.fetch_add(1, Ordering::Relaxed);
             return 0.0;
         }
         f32::from_bits(bits)
