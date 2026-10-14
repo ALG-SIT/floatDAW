@@ -9,7 +9,10 @@ export class AuditionScheduler {
   audition(instanceId: string, note: number, velocity = 96) {
     const key = JSON.stringify([instanceId, note]);
     const previous = this.timers.get(key);
-    if (previous) clearTimeout(previous.timer);
+    if (previous) {
+      clearTimeout(previous.timer);
+      this.send(previous.instanceId, previous.note, 0);
+    }
     this.timers.delete(key);
     this.send(instanceId, note, velocity);
     if (velocity > 0) {

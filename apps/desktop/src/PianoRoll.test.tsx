@@ -264,6 +264,10 @@ describe("PianoRoll Coordinates and Helpers", () => {
       const lane = host.querySelector<HTMLElement>(".cc-timeline-wrapper")!;
       await act(async () => lane.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 0, clientY: 26 })));
       expect(host.querySelector(".cc-event-node.selected")).not.toBeNull();
+      const equivalent = makeMidiClip([]);
+      if (equivalent.content.type === "midi") equivalent.content.value.events = [{ at: 0, channel: 0, kind: { kind: "pitch_bend", value: 8192 } }];
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll clip={equivalent} {...props} /></I18nProvider>));
+      expect(host.querySelector(".cc-event-node.selected")).not.toBeNull();
       const undone = makeMidiClip([]);
       if (undone.content.type === "midi") undone.content.value.events = [{ at: 0, channel: 0, kind: { kind: "pitch_bend", value: 4096 } }];
       await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll clip={undone} {...props} /></I18nProvider>));
@@ -286,6 +290,8 @@ describe("PianoRoll Coordinates and Helpers", () => {
       Object.defineProperty(lane, "getBoundingClientRect", { value: () => ({ left: 0, top: 0, right: 900, bottom: 100, width: 900, height: 100, x: 0, y: 0, toJSON() {} }) });
       await act(async () => lane.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 1, clientY: 80 })));
       await act(async () => lane.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, buttons: 1, clientX: 1, clientY: 70 })));
+      const previewHeights = [...host.querySelectorAll<HTMLElement>(".velocity-bar")].map((bar) => Number.parseFloat(bar.style.height));
+      expect(previewHeights[1] - previewHeights[0]).toBeCloseTo((30 / 127) * 100, 1);
       await act(async () => lane.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, button: 0, clientX: 1, clientY: 70 })));
       const velocityCommands = apply.mock.calls.at(-1)?.[0].commands.filter((command: Command) => command.kind === "set_note_velocity");
       expect(velocityCommands).toHaveLength(2);

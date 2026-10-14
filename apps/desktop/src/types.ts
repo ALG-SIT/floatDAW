@@ -964,6 +964,7 @@ export interface PluginEditorState {
   plugin_id: { backend: string; id: string };
   enabled: boolean;
   revision: number;
+  sample_rate: number;
   parameters: PluginEditorParameter[];
   /** Media the instance plays, one entry per pad or zone; null where empty. */
   media_slots: (PluginEditorMediaSlot | null)[];

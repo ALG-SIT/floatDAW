@@ -354,6 +354,10 @@ const PianoRollBody = memo(function PianoRollBody({
   // Velocity lane drag state
   const [velocityDragVal, setVelocityDragVal] = useState<number | null>(null);
   const velocityDragBaseRef = useRef<{ y: number; values: Map<string, number> } | null>(null);
+  let velocityDragPeak = 0;
+  for (const value of velocityDragBaseRef.current?.values.values() ?? []) {
+    velocityDragPeak = Math.max(velocityDragPeak, value);
+  }
 
   // CC/PB Lane states
   const [laneType, setLaneType] = useState<"pitch_bend" | "control_change" | "channel_pressure" | "program_change">("pitch_bend");
@@ -397,8 +401,12 @@ const PianoRollBody = memo(function PianoRollBody({
   }, [notes, midiContent?.events]);
 
   useEffect(() => {
-    if (eventSelectionSourceRef.current === midiContent?.events) return;
+    const previousEvents = eventSelectionSourceRef.current;
+    const nextEvents = midiContent?.events;
+    if (previousEvents === nextEvents) return;
     eventSelectionSourceRef.current = midiContent?.events;
+    if (previousEvents?.length === nextEvents?.length
+      && previousEvents?.every((event, index) => JSON.stringify(event) === JSON.stringify(nextEvents?.[index]))) return;
     setSelectedEventIndices([]);
   }, [midiContent?.events]);
 
@@ -1125,6 +1133,8 @@ const PianoRollBody = memo(function PianoRollBody({
 
   const handleVelocityMouseUp = () => {
     if (editMode === "velocity" && selectedNotes.length > 0 && velocityDragVal !== null) {
+      const velocityAfterDrag = (note: MidiNote) => Math.max(1, Math.min(127,
+        (velocityDragBaseRef.current?.values.get(JSON.stringify(note)) ?? note.velocity) + velocityDragVal - velocityDragPeak));
       onApplyBatch({
         label: t("cmd.setMidiVelocity"),
         commands: selectedNotes.map((note) => ({
@@ -1132,11 +1142,11 @@ const PianoRollBody = memo(function PianoRollBody({
             payload: {
               clip: clip.clip_id,
               from: [note],
-              velocity: Math.max(1, Math.min(127, (velocityDragBaseRef.current?.values.get(JSON.stringify(note)) ?? note.velocity) + velocityDragVal - Math.max(...(velocityDragBaseRef.current?.values.values() ?? [note.velocity])))),
+              velocity: velocityAfterDrag(note),
             },
           })),
       });
-      setSelectedNotes(selectedNotes.map((n) => ({ ...n, velocity: Math.max(1, Math.min(127, n.velocity + velocityDragVal - Math.max(...(velocityDragBaseRef.current?.values.values() ?? [n.velocity])))) })));
+      setSelectedNotes(selectedNotes.map((note) => ({ ...note, velocity: velocityAfterDrag(note) })));
     }
     velocityDragBaseRef.current = null;
     setEditMode("idle");
@@ -1852,9 +1862,10 @@ const PianoRollBody = memo(function PianoRollBody({
             {notes.filter((note) => note.start >= visibleTickStart && note.start <= visibleTickEnd).map((note, index) => {
               const noteX = tickToX(note.start, zoomX);
               const isSelected = isNoteSelected(note, selectedNotes);
-              // Preview if dragging velocity on selected note
+              const originalVelocity = velocityDragBaseRef.current?.values.get(JSON.stringify(note)) ?? note.velocity;
+              // Preserve each selected note's velocity offset while previewing the shared drag.
               const vel = isSelected && editMode === "velocity" && velocityDragVal !== null
-                ? velocityDragVal
+                ? Math.max(1, Math.min(127, originalVelocity + velocityDragVal - velocityDragPeak))
                 : note.velocity;
               const heightPercent = (vel / 127) * 100;
 

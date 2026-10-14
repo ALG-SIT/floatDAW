@@ -406,3 +406,26 @@ it("connects the clipped SVG path to a first point that starts inside the viewpo
   expect(x).toBeGreaterThan(0);
   expect(path).toContain(`M 0 ${y} L ${x} ${y} C`);
 });
+
+it("extends a held automation value across the viewport when every point is to its right", async () => {
+  const lane: TrackDetail["automation"][number] = {
+    id: "future-points", target: { kind: "track_fader", track: "native" },
+    timebase: "absolute_sample", state: { state: "active" },
+    points: [
+      { at: { type: "absolute", start: 10_000_000 }, value: -12, curve: { curve: "hold" } },
+      { at: { type: "absolute", start: 20_000_000 }, value: -24 },
+    ],
+  };
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={[audioTrack("native", [], [lane])]} markers={[]} sampleRate={48_000} tempoBpm={120} revision={0}
+    playheadSample={0} playing={false} selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="off"
+    onSnapModeChange={() => {}} onSelectionChange={() => {}} onApplyBatch={apply}
+    onApplyInternalBatch={() => {}} onConsolidate={() => {}} loopEnabled={false} loopStart={0} loopEnd={0}
+    expandedTrackIds={new Set(["native"])} parameterMetadata={[]}
+  /></I18nProvider>));
+  const svg = document.querySelector<SVGSVGElement>(".automation-lane svg")!;
+  const first = svg.querySelector("circle")!;
+  const y = Number(first.getAttribute("cy"));
+  const path = svg.querySelector("path")?.getAttribute("d") ?? "";
+  expect(path).toMatch(new RegExp(`^M 0 ${y} L [1-9][0-9.]* ${y}$`));
+});

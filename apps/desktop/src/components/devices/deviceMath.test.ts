@@ -5,13 +5,17 @@ import {
   noteName,
   samplerZoneForNote,
   type SamplerZoneMapping,
-  EQ_LOW_SPLIT_HZ,
+  EQ_HIGH_SHELF_HZ,
+  EQ_LOW_SHELF_HZ,
+  EQ_MID_FREQUENCY_MAX_HZ,
+  EQ_MID_FREQUENCY_MIN_HZ,
   compressorOutputDb,
   compressorReductionDb,
   delayTaps,
   envelopeMs,
   envelopeWidth,
   eqResponseDb,
+  eqBandCentres,
   formatDb,
   formatHz,
   formatMs,
@@ -26,6 +30,75 @@ import {
 
 const flat = { lowGainDb: 0, midGainDb: 0, midFrequencyHz: 1000, highGainDb: 0 };
 
+type Biquad = { b0: number; b1: number; b2: number; a1: number; a2: number };
+type Complex = [number, number];
+
+function response(coefficients: Biquad, frequencyHz: number, sampleRate: number): Complex {
+  const w = (2 * Math.PI * frequencyHz) / sampleRate;
+  const z1: Complex = [Math.cos(w), -Math.sin(w)];
+  const z2: Complex = [Math.cos(2 * w), -Math.sin(2 * w)];
+  const add = (a: Complex, b: Complex): Complex => [a[0] + b[0], a[1] + b[1]];
+  const scale = (a: Complex, amount: number): Complex => [a[0] * amount, a[1] * amount];
+  const multiply = (a: Complex, b: Complex): Complex => [a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0]];
+  const numerator = add(add([coefficients.b0, 0], scale(z1, coefficients.b1)), scale(z2, coefficients.b2));
+  const denominator = add(add([1, 0], scale(z1, coefficients.a1)), scale(z2, coefficients.a2));
+  const denominatorSquared = denominator[0] ** 2 + denominator[1] ** 2;
+  return [
+    (numerator[0] * denominator[0] + numerator[1] * denominator[1]) / denominatorSquared,
+    (numerator[1] * denominator[0] - numerator[0] * denominator[1]) / denominatorSquared,
+  ];
+}
+
+function normalize(b0: number, b1: number, b2: number, a0: number, a1: number, a2: number): Biquad {
+  return { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 };
+}
+
+function rbjShelf(frequencyHz: number, gainDb: number, sampleRate: number, low: boolean): Biquad {
+  const f = Math.min(frequencyHz, sampleRate * 0.45);
+  const w = (2 * Math.PI * f) / sampleRate;
+  const c = Math.cos(w);
+  const alpha = (Math.sin(w) * Math.SQRT2) / 2;
+  const A = 10 ** (gainDb / 40);
+  const beta = 2 * Math.sqrt(A) * alpha;
+  return low
+    ? normalize(
+      A * ((A + 1) - (A - 1) * c + beta),
+      2 * A * ((A - 1) - (A + 1) * c),
+      A * ((A + 1) - (A - 1) * c - beta),
+      (A + 1) + (A - 1) * c + beta,
+      -2 * ((A - 1) + (A + 1) * c),
+      (A + 1) + (A - 1) * c - beta,
+    )
+    : normalize(
+      A * ((A + 1) + (A - 1) * c + beta),
+      -2 * A * ((A - 1) + (A + 1) * c),
+      A * ((A + 1) + (A - 1) * c - beta),
+      (A + 1) - (A - 1) * c + beta,
+      2 * ((A - 1) - (A + 1) * c),
+      (A + 1) - (A - 1) * c - beta,
+    );
+}
+
+function rbjPeak(frequencyHz: number, gainDb: number, sampleRate: number): Biquad {
+  const f = Math.max(0.001, Math.min(frequencyHz, sampleRate * 0.45));
+  const w = (2 * Math.PI * f) / sampleRate;
+  const alpha = Math.sin(w) / 2;
+  const A = 10 ** (gainDb / 40);
+  return normalize(1 + alpha * A, -2 * Math.cos(w), 1 - alpha * A,
+    1 + alpha / A, -2 * Math.cos(w), 1 - alpha / A);
+}
+
+function referenceEqDb(frequencyHz: number, settings: typeof flat, sampleRate: number): number {
+  const filters = [
+    rbjShelf(180, settings.lowGainDb, sampleRate, true),
+    rbjPeak(settings.midFrequencyHz, settings.midGainDb, sampleRate),
+    rbjShelf(8000, settings.highGainDb, sampleRate, false),
+  ];
+  const result = filters.map((filter) => response(filter, frequencyHz, sampleRate))
+    .reduce<Complex>((total, section) => [total[0] * section[0] - total[1] * section[1], total[0] * section[1] + total[1] * section[0]], [1, 0]);
+  return 20 * Math.log10(Math.hypot(result[0], result[1]));
+}
+
 describe("deviceMath", () => {
   it("maps log axes both ways", () => {
     expect(logPosition(20, 20, 20000)).toBe(0);
@@ -33,19 +106,28 @@ describe("deviceMath", () => {
     expect(logValue(logPosition(632, 20, 20000), 20, 20000)).toBeCloseTo(632, 6);
   });
 
-  it("draws the crossover EQ as the processor sums its bands", () => {
-    // Equal band gains reconstruct the input exactly: low + (below - low) + (1 - below) = 1.
-    for (const hz of [20, 180, 1000, 8000, 20000]) {
-      expect(eqResponseDb(hz, flat)).toBeCloseTo(0, 6);
-      expect(eqResponseDb(hz, { lowGainDb: 6, midGainDb: 6, midFrequencyHz: 2500, highGainDb: 6 })).toBeCloseTo(6, 6);
+  it("matches the complex RBJ coefficient response across flat, boosted, cut, and sample-rate bounds", () => {
+    for (const sampleRate of [32_000, 44_100, 48_000, 192_000]) {
+      for (const hz of [20, 120, 180, 1000, 8000, 20_000]) {
+        expect(eqResponseDb(hz, flat, sampleRate)).toBeCloseTo(0, 6);
+      }
     }
-    const lowCut = { ...flat, lowGainDb: -18 };
-    expect(eqResponseDb(20, lowCut)).toBeLessThan(-14);
-    expect(eqResponseDb(10000, lowCut)).toBeGreaterThan(-1);
-    const highBoost = { ...flat, highGainDb: 12, midFrequencyHz: 2000 };
-    expect(eqResponseDb(16000, highBoost)).toBeGreaterThan(10);
-    expect(eqResponseDb(60, highBoost)).toBeLessThan(1);
-    expect(EQ_LOW_SPLIT_HZ).toBe(180);
+    const cases = [
+      { settings: { lowGainDb: 18, midGainDb: 12, midFrequencyHz: 120, highGainDb: -18 }, rate: 32_000 },
+      { settings: { lowGainDb: -18, midGainDb: -12, midFrequencyHz: 8000, highGainDb: 18 }, rate: 44_100 },
+      { settings: { lowGainDb: 6, midGainDb: -18, midFrequencyHz: 2400, highGainDb: 12 }, rate: 192_000 },
+    ];
+    for (const { settings, rate } of cases) {
+      for (const hz of [20, 120, 180, settings.midFrequencyHz, 8000, Math.min(20_000, rate * 0.499)]) {
+        expect(eqResponseDb(hz, settings, rate)).toBeCloseTo(referenceEqDb(hz, settings, rate), 9);
+      }
+    }
+    expect(EQ_LOW_SHELF_HZ).toBe(180);
+    expect(EQ_HIGH_SHELF_HZ).toBe(8000);
+    expect(EQ_MID_FREQUENCY_MIN_HZ).toBe(120);
+    expect(EQ_MID_FREQUENCY_MAX_HZ).toBe(8000);
+    expect(eqBandCentres(2000)).toEqual({ low: 180, mid: 2000, high: 8000 });
+    expect(eqBandCentres(2000, 16_000).high).toBe(7200);
   });
 
   it("follows the hard-knee compressor law", () => {

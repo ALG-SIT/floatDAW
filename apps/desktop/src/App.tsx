@@ -1345,7 +1345,7 @@ function ClipInspector({
               const audioVal = clip.content.type === "audio" ? clip.content.value : null;
               if (!audioVal) return;
               try {
-                const query = (channel: number) => invoke<{ data: number[] }>("query_peaks_with_coverage", {
+                const query = (channel: number) => invoke<{ data: number[]; channels: number }>("query_peaks_with_coverage", {
                   mediaId: audioVal.media_id, channel, startFrame: audioVal.source_start,
                   endFrame: audioVal.source_start + audioVal.source_len, bins: 1,
                 });

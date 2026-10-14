@@ -66,6 +66,7 @@ describe("PluginEditorPage", () => {
     },
     enabled: true,
     revision: 1,
+    sample_rate: 48_000,
     media_slots: [],
     parameters: [
       {
@@ -458,6 +459,7 @@ describe("PluginEditorPage", () => {
       },
       enabled: true,
       revision: 1,
+      sample_rate: 48_000,
       media_slots: [],
       parameters: [
         {
@@ -544,6 +546,7 @@ describe("PluginEditorPage", () => {
       },
       enabled: true,
       revision: 3,
+      sample_rate: 48_000,
       media_slots: [],
       parameters: [
         {
@@ -674,6 +677,7 @@ describe("PluginEditorPage", () => {
       },
       enabled: true,
       revision: 3,
+      sample_rate: 48_000,
       media_slots: [],
       parameters: [
         {
@@ -737,6 +741,7 @@ describe("PluginEditorPage", () => {
       },
       enabled: true,
       revision: 1,
+      sample_rate: 48_000,
       media_slots: [],
       parameters: [
         {
@@ -780,6 +785,7 @@ describe("PluginEditorPage", () => {
       },
       enabled: true,
       revision: 1,
+      sample_rate: 48_000,
       media_slots: [],
       parameters: [
         {
@@ -1046,6 +1052,7 @@ describe("PluginEditorPage", () => {
       plugin_id: { backend: "vst3", id: "vst3:Vendor.Complex" },
       enabled: true,
       revision: 1,
+      sample_rate: 48_000,
       media_slots: [],
       parameters: [
         { id: "cutoff", name: "Filter Cutoff", unit: "Hz", minimum: 20, maximum: 20000, default_value: 1000, value: 1000 },
@@ -1104,6 +1111,7 @@ describe("PluginEditorPage", () => {
       plugin_id: { backend: "vst3", id: "vst3:Vendor.Filter" },
       enabled: true,
       revision: 1,
+      sample_rate: 48_000,
       media_slots: [],
       parameters: [
         { id: "cutoff", name: "Cutoff", unit: "Hz", minimum: 20, maximum: 20000, default_value: 1000, value: 1000 },

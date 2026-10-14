@@ -4,7 +4,7 @@ import { AuditionScheduler } from "./auditionScheduler";
 describe("AuditionScheduler", () => {
   afterEach(() => vi.useRealTimers());
 
-  it("restarts the release deadline when the same pitch is retriggered", () => {
+  it("releases the active same-pitch voice before retriggering it", () => {
     vi.useFakeTimers();
     const send = vi.fn();
     const scheduler = new AuditionScheduler(send);
@@ -12,7 +12,11 @@ describe("AuditionScheduler", () => {
     vi.advanceTimersByTime(120);
     scheduler.audition("instrument", 60, 100);
     vi.advanceTimersByTime(100);
-    expect(send.mock.calls).toEqual([["instrument", 60, 90], ["instrument", 60, 100]]);
+    expect(send.mock.calls).toEqual([
+      ["instrument", 60, 90],
+      ["instrument", 60, 0],
+      ["instrument", 60, 100],
+    ]);
     vi.advanceTimersByTime(80);
     expect(send.mock.calls.at(-1)).toEqual(["instrument", 60, 0]);
   });

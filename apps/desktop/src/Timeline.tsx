@@ -1666,6 +1666,7 @@ const AutomationLaneView = ({
       ? curveCoordinates(leftSegment, sortedCoords[sortedCoords.indexOf(leftSegment) + 1], 0, 0).y0
       : first.cx > 0 ? first.cy : sortedCoords[sortedCoords.length - 1].cy;
     pathD = `M 0 ${initialY}`;
+    if (first.cx > rightEdge) pathD += ` L ${rightEdge} ${initialY}`;
     for (let index = 0; index < sortedCoords.length - 1; index += 1) {
       const left = sortedCoords[index];
       const right = sortedCoords[index + 1];

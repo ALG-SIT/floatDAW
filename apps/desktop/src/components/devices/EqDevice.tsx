@@ -7,9 +7,9 @@ import {
   ANALYZER_MAX_HZ,
   ANALYZER_MIN_HZ,
   EQ_GAIN_RANGE_DB,
-  EQ_LOW_SPLIT_HZ,
-  EQ_MID_SPLIT_MAX_HZ,
-  EQ_MID_SPLIT_MIN_HZ,
+  EQ_LOW_SHELF_HZ,
+  EQ_MID_FREQUENCY_MAX_HZ,
+  EQ_MID_FREQUENCY_MIN_HZ,
   clamp,
   eqBandCentres,
   eqResponseDb,
@@ -70,7 +70,7 @@ function analyzerPath(columns: readonly number[], close: boolean): string {
   return close ? `${d}L${PLOT.right} ${PLOT.bottom}L${PLOT.left} ${PLOT.bottom}Z` : d;
 }
 
-export function EqDevice({ ctl, meters }: { ctl: DeviceController; meters: DeviceMeters }) {
+export function EqDevice({ ctl, meters, sampleRate }: { ctl: DeviceController; meters: DeviceMeters; sampleRate: number }) {
   const { t } = useI18n();
   const settings = {
     lowGainDb: ctl.value("low_gain_db"),
@@ -79,20 +79,21 @@ export function EqDevice({ ctl, meters }: { ctl: DeviceController; meters: Devic
     highGainDb: ctl.value("high_gain_db"),
   };
   const [hover, setHover] = useState<number | null>(null);
-  const centres = eqBandCentres(settings.midFrequencyHz);
+  const centres = eqBandCentres(settings.midFrequencyHz, sampleRate);
+  const highBoundaryHz = centres.high;
   const splitX = xOf(settings.midFrequencyHz);
   const bandLabels: Record<Band, string> = { low: t("device.low"), mid: t("device.mid"), high: t("device.high") };
 
   let curve = "";
   for (let i = 0; i <= 220; i += 1) {
     const hz = logValue(i / 220, ANALYZER_MIN_HZ, ANALYZER_MAX_HZ);
-    curve += `${i === 0 ? "M" : "L"}${xOf(hz).toFixed(1)} ${yOfGain(eqResponseDb(hz, settings)).toFixed(1)}`;
+    curve += `${i === 0 ? "M" : "L"}${xOf(hz).toFixed(1)} ${yOfGain(eqResponseDb(hz, settings, sampleRate)).toFixed(1)}`;
   }
 
   const pre = useSmoothedColumns(meters.spectrum?.input_db, meters.spectrum?.bin_hz, meters.live);
   const post = useSmoothedColumns(meters.spectrum?.output_db, meters.spectrum?.bin_hz, meters.live);
 
-  const bandAt = (x: number): Band => (x < xOf(EQ_LOW_SPLIT_HZ) ? "low" : x < splitX ? "mid" : "high");
+  const bandAt = (x: number): Band => (x < xOf(EQ_LOW_SHELF_HZ) ? "low" : x < xOf(highBoundaryHz) ? "mid" : "high");
 
   const drag = useSvgDrag<{ kind: "split"; start: number } | { kind: "band"; band: Band; start: number }>(ctl, {
     start: (point) => {
@@ -103,7 +104,7 @@ export function EqDevice({ ctl, meters }: { ctl: DeviceController; meters: Devic
     },
     move: (context, { dx, dy }): ParamValues => {
       if (context.kind === "split") {
-        const hz = clamp(logValue(logPosition(context.start, ANALYZER_MIN_HZ, ANALYZER_MAX_HZ) + dx / PLOT_W, ANALYZER_MIN_HZ, ANALYZER_MAX_HZ), EQ_MID_SPLIT_MIN_HZ, EQ_MID_SPLIT_MAX_HZ);
+        const hz = clamp(logValue(logPosition(context.start, ANALYZER_MIN_HZ, ANALYZER_MAX_HZ) + dx / PLOT_W, ANALYZER_MIN_HZ, ANALYZER_MAX_HZ), EQ_MID_FREQUENCY_MIN_HZ, EQ_MID_FREQUENCY_MAX_HZ);
         return { mid_frequency_hz: Math.round(hz) };
       }
       const db = clamp(context.start - (dy / PLOT_H) * 2 * EQ_GAIN_RANGE_DB, -EQ_GAIN_RANGE_DB, EQ_GAIN_RANGE_DB);
@@ -120,7 +121,7 @@ export function EqDevice({ ctl, meters }: { ctl: DeviceController; meters: Devic
     if (band === "low") return null;
     const factor = fine ? 1.01 : coarse ? 1.25 : 1.05;
     const hz = settings.midFrequencyHz * (direction === "right" ? factor : 1 / factor);
-    return { mid_frequency_hz: Math.round(clamp(hz, EQ_MID_SPLIT_MIN_HZ, EQ_MID_SPLIT_MAX_HZ)) };
+    return { mid_frequency_hz: Math.round(clamp(hz, EQ_MID_FREQUENCY_MIN_HZ, EQ_MID_FREQUENCY_MAX_HZ)) };
   };
   const lowKeys = useKeyGesture(ctl, stepBand("low"));
   const midKeys = useKeyGesture(ctl, stepBand("mid"));
@@ -165,9 +166,9 @@ export function EqDevice({ ctl, meters }: { ctl: DeviceController; meters: Devic
         >
           <rect x={PLOT.left} y={PLOT.top} width={PLOT_W} height={PLOT_H} className="device-plot-bg" />
           {/* Band regions */}
-          <rect x={PLOT.left} y={PLOT.top} width={xOf(EQ_LOW_SPLIT_HZ) - PLOT.left} height={PLOT_H} fill={BAND_TONES.low} className="eq-band-region" />
-          <rect x={xOf(EQ_LOW_SPLIT_HZ)} y={PLOT.top} width={Math.max(0, splitX - xOf(EQ_LOW_SPLIT_HZ))} height={PLOT_H} fill={BAND_TONES.mid} className="eq-band-region" />
-          <rect x={splitX} y={PLOT.top} width={PLOT.right - splitX} height={PLOT_H} fill={BAND_TONES.high} className="eq-band-region" />
+          <rect x={PLOT.left} y={PLOT.top} width={xOf(EQ_LOW_SHELF_HZ) - PLOT.left} height={PLOT_H} fill={BAND_TONES.low} className="eq-band-region" />
+          <rect x={xOf(EQ_LOW_SHELF_HZ)} y={PLOT.top} width={xOf(highBoundaryHz) - xOf(EQ_LOW_SHELF_HZ)} height={PLOT_H} fill={BAND_TONES.mid} className="eq-band-region" />
+          <rect x={xOf(highBoundaryHz)} y={PLOT.top} width={PLOT.right - xOf(highBoundaryHz)} height={PLOT_H} fill={BAND_TONES.high} className="eq-band-region" />
           {GRID_HZ.map((hz) => (
             <g key={hz}>
               <line x1={xOf(hz)} x2={xOf(hz)} y1={PLOT.top} y2={PLOT.bottom} className="device-grid" />
@@ -191,17 +192,18 @@ export function EqDevice({ ctl, meters }: { ctl: DeviceController; meters: Devic
           ))}
           {pre && <path d={analyzerPath(pre, true)} className="eq-analyzer pre" data-testid="eq-analyzer-pre" />}
           {post && <path d={analyzerPath(post, false)} className="eq-analyzer post" data-testid="eq-analyzer-post" />}
-          <line x1={xOf(EQ_LOW_SPLIT_HZ)} x2={xOf(EQ_LOW_SPLIT_HZ)} y1={PLOT.top} y2={PLOT.bottom} className="eq-split fixed" />
+          <line x1={xOf(EQ_LOW_SHELF_HZ)} x2={xOf(EQ_LOW_SHELF_HZ)} y1={PLOT.top} y2={PLOT.bottom} className="eq-split fixed" />
+          <line x1={xOf(highBoundaryHz)} x2={xOf(highBoundaryHz)} y1={PLOT.top} y2={PLOT.bottom} className="eq-split fixed" />
           <path d={`${curve}L${PLOT.right} ${yOfGain(0)}L${PLOT.left} ${yOfGain(0)}Z`} className="eq-curve-fill" />
           <path d={curve} className="eq-curve" data-testid="eq-curve" />
-          {/* Mid/high split: drag sideways */}
+          {/* Mid peak center: drag sideways */}
           <g
             className="eq-split-handle"
             role="slider"
             tabIndex={0}
-            aria-label={t("device.split")}
-            aria-valuemin={EQ_MID_SPLIT_MIN_HZ}
-            aria-valuemax={EQ_MID_SPLIT_MAX_HZ}
+            aria-label={t("device.mid")}
+            aria-valuemin={EQ_MID_FREQUENCY_MIN_HZ}
+            aria-valuemax={EQ_MID_FREQUENCY_MAX_HZ}
             aria-valuenow={Math.round(settings.midFrequencyHz)}
             aria-valuetext={formatHz(settings.midFrequencyHz)}
             {...keys.mid}
@@ -244,7 +246,7 @@ export function EqDevice({ ctl, meters }: { ctl: DeviceController; meters: Devic
             <g className="device-readout" pointerEvents="none">
               <line x1={hover} x2={hover} y1={PLOT.top} y2={PLOT.bottom} className="device-crosshair" />
               <text x={Math.min(hover + 6, PLOT.right - 90)} y={PLOT.bottom - 6} className="device-readout-text">
-                {formatHz(hoverHz)} · {formatDb(eqResponseDb(hoverHz, settings))}
+                {formatHz(hoverHz)} · {formatDb(eqResponseDb(hoverHz, settings, sampleRate))}
               </text>
             </g>
           )}
@@ -254,7 +256,7 @@ export function EqDevice({ ctl, meters }: { ctl: DeviceController; meters: Devic
         <div className="device-knob-group">
           <DeviceKnob ctl={ctl} id="low_gain_db" label={bandLabels.low} format={(v) => formatDb(v)} size="large" centerSnap tone={BAND_TONES.low} step={0.1} />
           <DeviceKnob ctl={ctl} id="mid_gain_db" label={bandLabels.mid} format={(v) => formatDb(v)} size="large" centerSnap tone={BAND_TONES.mid} step={0.1} />
-          <DeviceKnob ctl={ctl} id="mid_frequency_hz" label={t("device.split")} format={formatHz} logarithmic fallback={1000} tone={BAND_TONES.mid} step={1} />
+          <DeviceKnob ctl={ctl} id="mid_frequency_hz" label={t("device.mid")} format={formatHz} logarithmic fallback={1000} tone={BAND_TONES.mid} step={1} />
           <DeviceKnob ctl={ctl} id="high_gain_db" label={bandLabels.high} format={(v) => formatDb(v)} size="large" centerSnap tone={BAND_TONES.high} step={0.1} />
         </div>
         <div className="device-meter-pair">

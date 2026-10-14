@@ -55,11 +55,13 @@ export const formatPercent = (value: number) => `${Math.round(value * 100)}%`;
 // ---------------------------------------------------------------------------
 // Three-band EQ (float-plugin `RtThreeBandEq`)
 
-/** Fixed low/mid split of the built-in EQ. */
-export const EQ_LOW_SPLIT_HZ = 180;
+/** Fixed low shelf corner of the built-in EQ. */
+export const EQ_LOW_SHELF_HZ = 180;
+/** Fixed high shelf corner before the Nyquist safety clamp. */
+export const EQ_HIGH_SHELF_HZ = 8000;
 export const EQ_GAIN_RANGE_DB = 18;
-export const EQ_MID_SPLIT_MIN_HZ = 120;
-export const EQ_MID_SPLIT_MAX_HZ = 8000;
+export const EQ_MID_FREQUENCY_MIN_HZ = 120;
+export const EQ_MID_FREQUENCY_MAX_HZ = 8000;
 export const ANALYZER_MIN_HZ = 20;
 export const ANALYZER_MAX_HZ = 20_000;
 
@@ -70,40 +72,104 @@ export interface EqSettings {
   highGainDb: number;
 }
 
-type Complex = [number, number];
+type Complex = readonly [number, number];
+interface BiquadCoefficients { b0: number; b1: number; b2: number; a1: number; a2: number }
 
-/** One-pole low-pass `y = (1-a)x + a·y[n-1]` evaluated at normalized angle `omega`. */
-function onePole(frequencyHz: number, omega: number, sampleRate: number): Complex {
-  const a = Math.exp((-2 * Math.PI * frequencyHz) / sampleRate);
-  // H = (1-a) / (1 - a·e^{-jω})
-  const denRe = 1 - a * Math.cos(omega);
-  const denIm = a * Math.sin(omega);
-  const denMag = denRe * denRe + denIm * denIm;
-  return [((1 - a) * denRe) / denMag, (-(1 - a) * denIm) / denMag];
+function normalizedBiquad(b0: number, b1: number, b2: number, a0: number, a1: number, a2: number): BiquadCoefficients {
+  return { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 };
+}
+
+/** RBJ peaking EQ coefficients; this matches float-dsp's Q=1 mid band. */
+function peakingCoefficients(sampleRate: number, frequencyHz: number, gainDb: number): BiquadCoefficients {
+  const rate = Math.max(sampleRate, 1);
+  const frequency = clamp(frequencyHz, 0.001, rate * 0.45);
+  const w = (2 * Math.PI * frequency) / rate;
+  const alpha = Math.sin(w) / 2;
+  const amplitude = 10 ** (gainDb / 40);
+  return normalizedBiquad(
+    1 + alpha * amplitude,
+    -2 * Math.cos(w),
+    1 - alpha * amplitude,
+    1 + alpha / amplitude,
+    -2 * Math.cos(w),
+    1 - alpha / amplitude,
+  );
+}
+
+/** RBJ shelf coefficients with S=1, matching float-dsp's sqrt(2) slope. */
+function shelfCoefficients(sampleRate: number, frequencyHz: number, gainDb: number, low: boolean): BiquadCoefficients {
+  const rate = Math.max(sampleRate, 1);
+  const frequency = clamp(frequencyHz, 0.001, rate * 0.45);
+  const w = (2 * Math.PI * frequency) / rate;
+  const cosine = Math.cos(w);
+  const sine = Math.sin(w);
+  const amplitude = 10 ** (gainDb / 40);
+  const alpha = sine * Math.SQRT2 / 2;
+  const beta = 2 * Math.sqrt(amplitude) * alpha;
+  if (low) {
+    return normalizedBiquad(
+      amplitude * ((amplitude + 1) - (amplitude - 1) * cosine + beta),
+      2 * amplitude * ((amplitude - 1) - (amplitude + 1) * cosine),
+      amplitude * ((amplitude + 1) - (amplitude - 1) * cosine - beta),
+      (amplitude + 1) + (amplitude - 1) * cosine + beta,
+      -2 * ((amplitude - 1) + (amplitude + 1) * cosine),
+      (amplitude + 1) + (amplitude - 1) * cosine - beta,
+    );
+  }
+  return normalizedBiquad(
+    amplitude * ((amplitude + 1) + (amplitude - 1) * cosine + beta),
+    -2 * amplitude * ((amplitude - 1) + (amplitude + 1) * cosine),
+    amplitude * ((amplitude + 1) + (amplitude - 1) * cosine - beta),
+    (amplitude + 1) - (amplitude - 1) * cosine + beta,
+    2 * ((amplitude - 1) - (amplitude + 1) * cosine),
+    (amplitude + 1) - (amplitude - 1) * cosine - beta,
+  );
+}
+
+/** Evaluates a normalized biquad at `z^-1 = e^-jω`. */
+function biquadResponse(coefficients: BiquadCoefficients, omega: number): Complex {
+  const c1 = Math.cos(omega);
+  const s1 = -Math.sin(omega);
+  const c2 = Math.cos(2 * omega);
+  const s2 = -Math.sin(2 * omega);
+  const numeratorRe = coefficients.b0 + coefficients.b1 * c1 + coefficients.b2 * c2;
+  const numeratorIm = coefficients.b1 * s1 + coefficients.b2 * s2;
+  const denominatorRe = 1 + coefficients.a1 * c1 + coefficients.a2 * c2;
+  const denominatorIm = coefficients.a1 * s1 + coefficients.a2 * s2;
+  const denominatorMag = denominatorRe * denominatorRe + denominatorIm * denominatorIm;
+  return [
+    (numeratorRe * denominatorRe + numeratorIm * denominatorIm) / denominatorMag,
+    (numeratorIm * denominatorRe - numeratorRe * denominatorIm) / denominatorMag,
+  ];
 }
 
 /**
- * Exact magnitude response of the crossover EQ at `frequencyHz`.
- * low = LP(180), mid = LP(split) − LP(180), high = 1 − LP(split).
+ * Exact magnitude response of the three cascaded RBJ EQ sections at `frequencyHz`.
  */
 export function eqResponseDb(frequencyHz: number, settings: EqSettings, sampleRate = 48_000): number {
-  const omega = (2 * Math.PI * Math.min(frequencyHz, sampleRate * 0.499)) / sampleRate;
-  const low = onePole(EQ_LOW_SPLIT_HZ, omega, sampleRate);
-  const below = onePole(settings.midFrequencyHz, omega, sampleRate);
-  const gl = dbToGain(settings.lowGainDb);
-  const gm = dbToGain(settings.midGainDb);
-  const gh = dbToGain(settings.highGainDb);
-  const re = low[0] * gl + (below[0] - low[0]) * gm + (1 - below[0]) * gh;
-  const im = low[1] * gl + (below[1] - low[1]) * gm + -below[1] * gh;
+  const rate = Math.max(sampleRate, 1);
+  const frequency = clamp(frequencyHz, 0, rate * 0.499);
+  const omega = (2 * Math.PI * frequency) / rate;
+  const sections = [
+    shelfCoefficients(rate, EQ_LOW_SHELF_HZ, settings.lowGainDb, true),
+    peakingCoefficients(rate, settings.midFrequencyHz, settings.midGainDb),
+    shelfCoefficients(rate, Math.min(EQ_HIGH_SHELF_HZ, rate * 0.45), settings.highGainDb, false),
+  ];
+  let re = 1;
+  let im = 0;
+  for (const section of sections) {
+    const [sectionRe, sectionIm] = biquadResponse(section, omega);
+    [re, im] = [re * sectionRe - im * sectionIm, re * sectionIm + im * sectionRe];
+  }
   return gainToDb(Math.hypot(re, im));
 }
 
-/** Geometric centre of each band, where the drag handles sit on the frequency axis. */
-export function eqBandCentres(midFrequencyHz: number): { low: number; mid: number; high: number } {
+/** Frequency markers for the low shelf, mid peak, and high shelf controls. */
+export function eqBandCentres(midFrequencyHz: number, sampleRate = 48_000): { low: number; mid: number; high: number } {
   return {
-    low: Math.sqrt(ANALYZER_MIN_HZ * 2 * EQ_LOW_SPLIT_HZ),
-    mid: Math.sqrt(EQ_LOW_SPLIT_HZ * Math.max(midFrequencyHz, EQ_LOW_SPLIT_HZ)),
-    high: Math.sqrt(Math.max(midFrequencyHz, EQ_LOW_SPLIT_HZ) * ANALYZER_MAX_HZ),
+    low: EQ_LOW_SHELF_HZ,
+    mid: clamp(midFrequencyHz, EQ_MID_FREQUENCY_MIN_HZ, EQ_MID_FREQUENCY_MAX_HZ),
+    high: Math.min(EQ_HIGH_SHELF_HZ, Math.max(sampleRate, 1) * 0.45),
   };
 }
 
