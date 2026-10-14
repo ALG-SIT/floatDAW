@@ -115,6 +115,15 @@ pub enum RtEvent {
         /// Touch, latch, or suspend behavior.
         write: AutomationWrite,
     },
+    /// Audition one exact instrument instance inside the audio callback.
+    InstrumentNote {
+        /// Stable instrument instance target.
+        instance: InstanceId,
+        /// Seven-bit MIDI key.
+        note: u8,
+        /// Seven-bit velocity; zero releases the audition note.
+        velocity: u8,
+    },
     /// A short channel message preserving the input channel and program selection.
     MidiChannelMessage {
         /// Direct compiled-track target.
@@ -267,6 +276,11 @@ impl RtEventSender {
         {
             return Err(EventQueueError::InvalidMidiMessage);
         }
+        if let RtEvent::InstrumentNote { note, velocity, .. } = event.event
+            && (note > 127 || velocity > 127)
+        {
+            return Err(EventQueueError::InvalidMidiMessage);
+        }
         match event.event {
             RtEvent::SetParam {
                 parameter, value, ..
@@ -280,7 +294,8 @@ impl RtEventSender {
                 return Err(EventQueueError::InvalidPluginValue { value });
             }
             RtEvent::SetPluginParam { .. } => {}
-            RtEvent::NoteOn { .. }
+            RtEvent::InstrumentNote { .. }
+            | RtEvent::NoteOn { .. }
             | RtEvent::NoteOff { .. }
             | RtEvent::PitchBend { .. }
             | RtEvent::ControlChange { .. }
@@ -292,7 +307,8 @@ impl RtEventSender {
             Err(PushError::Full(event)) => {
                 if matches!(
                     event.event,
-                    RtEvent::NoteOn { .. }
+                    RtEvent::InstrumentNote { .. }
+                        | RtEvent::NoteOn { .. }
                         | RtEvent::NoteOff { .. }
                         | RtEvent::PitchBend { .. }
                         | RtEvent::ControlChange { .. }
@@ -466,7 +482,8 @@ impl LatestSetParamSlot {
         let (value, write) = match event.event {
             RtEvent::SetParam { value, write, .. } => (value, write.map_or(u8::MAX, write_code)),
             RtEvent::SetPluginParam { value, write, .. } => (value, write_code(write)),
-            RtEvent::NoteOn { .. }
+            RtEvent::InstrumentNote { .. }
+            | RtEvent::NoteOn { .. }
             | RtEvent::NoteOff { .. }
             | RtEvent::PitchBend { .. }
             | RtEvent::ControlChange { .. }
@@ -562,7 +579,8 @@ fn overflow_key(event: BlockEvent) -> Option<OverflowKey> {
             event_kind: 1,
             parameter: plugin_parameter_code(parameter),
         }),
-        RtEvent::NoteOn { .. }
+        RtEvent::InstrumentNote { .. }
+        | RtEvent::NoteOn { .. }
         | RtEvent::NoteOff { .. }
         | RtEvent::PitchBend { .. }
         | RtEvent::ControlChange { .. }

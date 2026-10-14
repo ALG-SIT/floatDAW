@@ -3338,13 +3338,44 @@ impl CompiledGraph {
         Some(meter.snapshot(instance, gain_reduction_db))
     }
 
+    /// Checks the compiled target before control-side audition is queued.
+    pub(crate) fn can_trigger_instrument_note(&self, instance: InstanceId) -> bool {
+        self.tracks
+            .iter()
+            .flat_map(|track| &track.processors)
+            .any(|processor| {
+                processor.instance_id == instance
+                    && !processor.bypassed.load(Ordering::Acquire)
+                    && match &processor.processor {
+                        CompiledProcessorKind::BuiltIn(instrument) => instrument.is_instrument(),
+                        CompiledProcessorKind::SandboxGain(chain) => chain.is_instrument(),
+                        CompiledProcessorKind::Hosted { .. } => true,
+                    }
+            })
+    }
+
+    pub(crate) fn request_instance_live_midi_reset(&self, instance: InstanceId) -> bool {
+        self.tracks
+            .iter()
+            .find(|track| {
+                track
+                    .processors
+                    .iter()
+                    .any(|processor| processor.instance_id == instance)
+            })
+            .is_some_and(|track| {
+                track.request_live_reset();
+                true
+            })
+    }
+
     /// Plays one note on an instrument for audition, off the timeline.
     ///
     /// A velocity of zero releases the note, following the MIDI convention, so
-    /// one entry point serves both a drum pad's one-shot and a held key. Voice
-    /// Built-in voice state and the sandbox note queue can be updated while the
-    /// callback renders. A rejected or full sandbox queue reports failure.
-    pub fn trigger_instrument_note(&self, instance: InstanceId, note: u8, velocity: u8) -> bool {
+    /// one entry point serves both a drum pad's one-shot and a held key.
+    /// Called only by RT event dispatch; control-side requests never acquire voice
+    /// ownership while the callback is rendering. Queue rejection reports failure.
+    fn dispatch_instrument_note(&self, instance: InstanceId, note: u8, velocity: u8) -> bool {
         for track in &self.tracks {
             let Some(processor) = track
                 .processors
@@ -3353,7 +3384,9 @@ impl CompiledGraph {
             else {
                 continue;
             };
-            if processor.bypassed.load(Ordering::Acquire) {
+            if track.live_midi_reset.load(Ordering::Acquire) != 0
+                || processor.bypassed.load(Ordering::Acquire)
+            {
                 return false;
             }
             return match &processor.processor {
@@ -4352,6 +4385,15 @@ impl CompiledGraph {
                         self.parameter_revision.fetch_add(1, Ordering::AcqRel);
                     }
                     return;
+                }
+            }
+            RtEvent::InstrumentNote {
+                instance,
+                note,
+                velocity,
+            } => {
+                if !self.dispatch_instrument_note(instance, note, velocity) && velocity == 0 {
+                    self.request_instance_live_midi_reset(instance);
                 }
             }
             RtEvent::NoteOn {
@@ -8167,7 +8209,15 @@ mod stop_release_queue_tests {
         let track = &graph.tracks[0];
         let processor = track.instrument_processors[0];
         let instance = track.processors[processor].instance_id;
-        assert!(graph.trigger_instrument_note(instance, 60, 110));
+        assert!(graph.can_trigger_instrument_note(instance));
+        graph.apply_event(BlockEvent {
+            sample_offset: 0,
+            event: RtEvent::InstrumentNote {
+                instance,
+                note: 60,
+                velocity: 110,
+            },
+        });
         track.processors[processor].note_on_scoped(60, 100, 0, false);
         track.record_timeline_note(processor, 0, 60, true);
         let CompiledProcessorKind::BuiltIn(plugin) = &track.processors[processor].processor else {
@@ -8194,7 +8244,15 @@ mod stop_release_queue_tests {
                 .load(Ordering::Relaxed),
             0
         );
-        assert!(graph.trigger_instrument_note(instance, 60, 0));
+        assert!(graph.can_trigger_instrument_note(instance));
+        graph.apply_event(BlockEvent {
+            sample_offset: 0,
+            event: RtEvent::InstrumentNote {
+                instance,
+                note: 60,
+                velocity: 0,
+            },
+        });
         for _ in 0..2048 {
             synth.process_frame(&mut 0.0, &mut 0.0);
         }

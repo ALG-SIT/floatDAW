@@ -226,10 +226,14 @@ impl GraphRuntime {
             .automation_parameter_is_latency_safe(instance, parameter)
     }
 
-    fn trigger_instrument_note(&self, instance: InstanceId, note: u8, velocity: u8) -> bool {
+    fn can_trigger_instrument_note(&self, instance: InstanceId) -> bool {
+        self.current.get().can_trigger_instrument_note(instance)
+    }
+
+    fn request_instance_live_midi_reset(&self, instance: InstanceId) -> bool {
         self.current
             .get()
-            .trigger_instrument_note(instance, note, velocity)
+            .request_instance_live_midi_reset(instance)
     }
 
     fn kill_sandbox_child_for_test(&self, instance_id: InstanceId) -> bool {
@@ -627,8 +631,33 @@ impl PlaybackRuntime {
     }
 
     /// Plays one note on a built-in instrument for audition.
-    pub fn trigger_instrument_note(&self, instance: InstanceId, note: u8, velocity: u8) -> bool {
-        self.graph.trigger_instrument_note(instance, note, velocity)
+    pub fn trigger_instrument_note(
+        &mut self,
+        instance: InstanceId,
+        note: u8,
+        velocity: u8,
+    ) -> bool {
+        if note > 127 || velocity > 127 || !self.graph.can_trigger_instrument_note(instance) {
+            return false;
+        }
+        let accepted = self
+            .event_sender
+            .send(
+                1,
+                crate::BlockEvent {
+                    sample_offset: 0,
+                    event: crate::RtEvent::InstrumentNote {
+                        instance,
+                        note,
+                        velocity,
+                    },
+                },
+            )
+            .is_ok();
+        if !accepted && velocity == 0 {
+            self.graph.request_instance_live_midi_reset(instance);
+        }
+        accepted
     }
 
     /// Kills one sandbox child process for crash-containment regression tests.
