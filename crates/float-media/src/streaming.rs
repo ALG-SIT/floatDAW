@@ -315,7 +315,7 @@ fn request_if_outside_window(
     if start == NO_REQUEST
         || frame < start
         || frame >= end
-        || (reversed && frame.saturating_sub(start) < (capacity / 8) as u64)
+        || (reversed && start > 0 && frame.saturating_sub(start) < (capacity / 8) as u64)
         || (!reversed && end.saturating_sub(frame) < (capacity / 8) as u64)
     {
         request.store(frame, Ordering::Release);
@@ -366,4 +366,51 @@ fn parse_f32_wav(bytes: &[u8]) -> Result<(u16, u32, usize, usize), MediaError> {
         return Err(MediaError::InvalidAudioLayout);
     }
     Ok((channels, sample_rate, offset, len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_reverse_loop_stays_resident_without_refill_requests() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("short.wav");
+        let mut writer = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        for frame in 0..128 {
+            writer.write_sample(frame as f32 / 128.0).unwrap();
+        }
+        writer.finalize().unwrap();
+        let proxy = StreamingProxy::open(&path, 256).unwrap();
+        let cursor = proxy.cursor(127, true).unwrap();
+        // Keep the worker from consuming requests so every read proves it leaves
+        // the resident source idle, rather than observing a timing-dependent gap.
+        proxy.inner.cursors.lock().unwrap().clear();
+        for _ in 0..8 {
+            for frame in (0..128).rev() {
+                assert_eq!(cursor.sample_at(frame, 0), frame as f32 / 128.0);
+                assert_eq!(
+                    cursor.inner.requested_frame.load(Ordering::Acquire),
+                    NO_REQUEST
+                );
+            }
+        }
+        assert_eq!(cursor.underruns(), 0);
+        let request = AtomicU64::new(NO_REQUEST);
+        request_if_outside_window(&request, 256, 256, 256, true);
+        assert_eq!(
+            request.load(Ordering::Acquire),
+            256,
+            "a lower edge above the source origin still needs reverse read-ahead"
+        );
+    }
 }

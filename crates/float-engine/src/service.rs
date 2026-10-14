@@ -8351,7 +8351,7 @@ fn service_thread_loop(
                 end,
                 response,
             } => {
-                let result = if project_edits_frozen {
+                let result = if project_edits_frozen && !end {
                     false
                 } else {
                     service
@@ -9856,6 +9856,58 @@ mod async_plugin_capture_tests {
         assert_eq!(
             service.snapshot().unwrap().project().tracks()[0].name(),
             "editing resumed after drop"
+        );
+        drop(rt);
+        service.shutdown_shared().unwrap();
+    }
+
+    #[test]
+    fn handoff_edit_freeze_allows_automation_touch_end_to_release_an_active_touch() {
+        let (engine, track, _) = fixture();
+        let (service, rt) = EngineServiceThread::spawn(engine).unwrap();
+        let target = AutomationTarget::TrackFader { track };
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+        service
+            .apply_batch(
+                Batch::new(
+                    "add active fader automation",
+                    vec![Command::AddAutomationPoint(
+                        float_core::AddAutomationPoint {
+                            target: format!("track:{}:fader", track.as_uuid()),
+                            at: float_core::ClipPlacement::Musical {
+                                start: float_core::BeatTick::ZERO,
+                            },
+                            value: -6.0,
+                            curve: None,
+                        },
+                    )],
+                ),
+                service_user_context(10, policy),
+            )
+            .unwrap();
+
+        assert!(
+            service
+                .preview_automation_value(target.clone(), -3.0, false)
+                .unwrap()
+        );
+        let gate = service.freeze_project_edits().unwrap();
+        assert!(
+            !service
+                .preview_automation_value(target.clone(), -1.0, false)
+                .unwrap()
+        );
+        assert!(
+            service
+                .preview_automation_value(target.clone(), -3.0, true)
+                .unwrap()
+        );
+
+        gate.release().unwrap();
+        assert!(
+            service
+                .preview_automation_value(target, -2.0, false)
+                .unwrap()
         );
         drop(rt);
         service.shutdown_shared().unwrap();
