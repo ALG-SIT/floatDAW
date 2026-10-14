@@ -827,6 +827,7 @@ impl EnvelopeStage {
 
 struct SynthVoice {
     note: AtomicU8,
+    scope: AtomicU8,
     stage: AtomicU8,
     phase: AtomicU64,
     frequency_hz: AtomicU64,
@@ -849,6 +850,7 @@ impl SynthVoice {
     fn new() -> Self {
         Self {
             note: AtomicU8::new(SYNTH_VOICE_FREE),
+            scope: AtomicU8::new(0),
             stage: AtomicU8::new(EnvelopeStage::Off as u8),
             phase: AtomicU64::new(0.0_f64.to_bits()),
             frequency_hz: AtomicU64::new(0.0_f64.to_bits()),
@@ -870,6 +872,7 @@ impl SynthVoice {
 
     fn reset(&self) {
         self.note.store(SYNTH_VOICE_FREE, Ordering::Relaxed);
+        self.scope.store(0, Ordering::Relaxed);
         self.stage
             .store(EnvelopeStage::Off as u8, Ordering::Relaxed);
         self.phase.store(0.0_f64.to_bits(), Ordering::Relaxed);
@@ -1015,13 +1018,33 @@ impl PolySynth {
 
     /// Starts a MIDI note, stealing the oldest active voice when all voices are busy.
     pub fn note_on(&self, note: u8, velocity: u8) {
+        self.note_on_scoped(note, velocity, 0);
+    }
+
+    /// Starts a note tagged with a bounded source/channel scope.
+    ///
+    /// Scopes `0..=15` are timeline channels and `16..=31` are live-input
+    /// channels. Notes in different scopes can share a pitch and are released
+    /// independently. Values above 31 are ignored.
+    pub fn note_on_scoped(&self, note: u8, velocity: u8, scope: u8) {
+        if scope > 31 {
+            return;
+        }
         if velocity == 0 {
-            self.note_off(note);
+            self.note_off_scoped(note, scope);
             return;
         }
         let mut reservation = None;
+        let mut attempted_voices = 0_u32;
         for _ in 0..self.voices.len() {
-            let free = self.voices.iter().find(|voice| {
+            let free = self.voices.iter().enumerate().find_map(|(index, voice)| {
+                let bit = 1_u32 << index;
+                if attempted_voices & bit != 0
+                    || voice.note.load(Ordering::Acquire) != SYNTH_VOICE_FREE
+                {
+                    return None;
+                }
+                attempted_voices |= bit;
                 voice
                     .note
                     .compare_exchange(
@@ -1031,20 +1054,34 @@ impl PolySynth {
                         Ordering::Acquire,
                     )
                     .is_ok()
+                    .then_some(voice)
             });
             if let Some(voice) = free {
-                reservation = Some((voice, SYNTH_VOICE_FREE, false));
-                break;
+                if voice
+                    .processing
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    reservation = Some((voice, false));
+                    break;
+                }
+                voice.note.store(SYNTH_VOICE_FREE, Ordering::Release);
+                continue;
             }
-            let oldest = self
+            let Some((oldest_index, oldest)) = self
                 .voices
                 .iter()
-                .filter(|voice| {
-                    let current = voice.note.load(Ordering::Acquire);
-                    current != SYNTH_VOICE_FREE && current != SYNTH_VOICE_RESERVED
+                .enumerate()
+                .filter(|(index, voice)| {
+                    attempted_voices & (1_u32 << index) == 0
+                        && voice.note.load(Ordering::Acquire) != SYNTH_VOICE_FREE
+                        && voice.note.load(Ordering::Acquire) != SYNTH_VOICE_RESERVED
                 })
-                .min_by_key(|voice| voice.age.load(Ordering::Acquire));
-            let Some(oldest) = oldest else { break };
+                .min_by_key(|(_, voice)| voice.age.load(Ordering::Acquire))
+            else {
+                break;
+            };
+            attempted_voices |= 1_u32 << oldest_index;
             let previous_note = oldest.note.load(Ordering::Acquire);
             if previous_note == SYNTH_VOICE_FREE || previous_note == SYNTH_VOICE_RESERVED {
                 continue;
@@ -1057,25 +1094,23 @@ impl PolySynth {
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 )
+                .is_err()
+            {
+                continue;
+            }
+            if oldest
+                .processing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                reservation = Some((oldest, previous_note, true));
+                reservation = Some((oldest, true));
                 break;
             }
+            oldest.note.store(previous_note, Ordering::Release);
         }
-        let Some((voice, previous_note, stealing)) = reservation else {
+        let Some((voice, stealing)) = reservation else {
             return;
         };
-        if voice
-            .processing
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            // No spin or wait is permitted on the MIDI event path. Restore the old owner
-            // and drop this event; a later note-on can retry after rendering releases it.
-            voice.note.store(previous_note, Ordering::Release);
-            return;
-        }
         if stealing {
             voice
                 .steal_tail
@@ -1097,6 +1132,7 @@ impl PolySynth {
         voice
             .velocity
             .store((f64::from(velocity) / 127.0).to_bits(), Ordering::Relaxed);
+        voice.scope.store(scope, Ordering::Relaxed);
         voice.age.store(
             self.next_age.fetch_add(1, Ordering::Relaxed),
             Ordering::Relaxed,
@@ -1113,11 +1149,23 @@ impl PolySynth {
 
     /// Releases the oldest held voice matching a MIDI note number.
     pub fn note_off(&self, note: u8) {
+        self.note_off_scoped(note, 0);
+    }
+
+    /// Releases the oldest held voice matching both pitch and source/channel scope.
+    ///
+    /// Scopes `0..=15` are timeline channels and `16..=31` are live-input
+    /// channels. Values above 31 are ignored.
+    pub fn note_off_scoped(&self, note: u8, scope: u8) {
+        if scope > 31 {
+            return;
+        }
         let voice = self
             .voices
             .iter()
             .filter(|voice| {
                 voice.note.load(Ordering::Acquire) == note
+                    && voice.scope.load(Ordering::Acquire) == scope
                     && voice.key_down.load(Ordering::Acquire)
                     && EnvelopeStage::from_u8(voice.stage.load(Ordering::Acquire))
                         != EnvelopeStage::Release
@@ -1131,6 +1179,7 @@ impl PolySynth {
                 .is_err()
             {
                 if voice.note.load(Ordering::Acquire) == note
+                    && voice.scope.load(Ordering::Acquire) == scope
                     && voice.generation.load(Ordering::Acquire) == generation
                 {
                     voice
@@ -1140,6 +1189,7 @@ impl PolySynth {
                 return;
             }
             if voice.note.load(Ordering::Acquire) == note
+                && voice.scope.load(Ordering::Acquire) == scope
                 && voice.generation.load(Ordering::Acquire) == generation
                 && voice.key_down.load(Ordering::Acquire)
             {
@@ -1240,6 +1290,16 @@ impl PolySynth {
         self.voices
             .iter()
             .any(|voice| voice.note.load(Ordering::Acquire) == note)
+    }
+
+    /// Returns whether a held voice belongs to a live-input channel.
+    pub fn has_live_notes(&self) -> bool {
+        self.voices.iter().any(|voice| {
+            let note = voice.note.load(Ordering::Acquire);
+            note != SYNTH_VOICE_FREE
+                && voice.scope.load(Ordering::Acquire) & 16 != 0
+                && (note == SYNTH_VOICE_RESERVED || voice.key_down.load(Ordering::Acquire))
+        })
     }
 
     /// Generates and adds one mono synthesizer sample to a stereo frame.
@@ -1598,6 +1658,8 @@ pub struct ThreeBandEq {
     high_gain_db: f64,
     coefficients: [BiquadCoefficients; 3],
     state: [[BiquadState; 2]; 3],
+    #[cfg(test)]
+    coefficient_recomputes: [u64; 3],
 }
 
 impl ThreeBandEq {
@@ -1615,26 +1677,34 @@ impl ThreeBandEq {
                 BiquadCoefficients::high_shelf(48_000.0, 8_000.0, 0.0),
             ],
             state: [[BiquadState::default(); 2]; 3],
+            #[cfg(test)]
+            coefficient_recomputes: [0; 3],
         };
-        value.update_coefficients();
+        for section in 0..3 {
+            value.update_section(section);
+        }
         value
     }
 
-    fn update_coefficients(&mut self) {
-        self.coefficients = [
-            BiquadCoefficients::low_shelf(self.sample_rate, 180.0, self.low_gain_db),
-            BiquadCoefficients::peaking(
+    fn update_section(&mut self, section: usize) {
+        self.coefficients[section] = match section {
+            0 => BiquadCoefficients::low_shelf(self.sample_rate, 180.0, self.low_gain_db),
+            1 => BiquadCoefficients::peaking(
                 self.sample_rate,
                 self.mid_frequency_hz,
                 1.0,
                 self.mid_gain_db,
             ),
-            BiquadCoefficients::high_shelf(
+            _ => BiquadCoefficients::high_shelf(
                 self.sample_rate,
                 8_000.0_f64.min(self.sample_rate * 0.45),
                 self.high_gain_db,
             ),
-        ];
+        };
+        #[cfg(test)]
+        {
+            self.coefficient_recomputes[section] += 1;
+        }
     }
 }
 
@@ -1647,17 +1717,38 @@ impl StereoProcessor for ThreeBandEq {
         if !value.is_finite() {
             return false;
         }
-        match id {
-            "low_gain_db" if (-18.0..=18.0).contains(&value) => self.low_gain_db = value,
-            "mid_gain_db" if (-18.0..=18.0).contains(&value) => self.mid_gain_db = value,
-            "mid_frequency_hz" if (120.0..=8_000.0).contains(&value) => {
-                self.mid_frequency_hz = value;
-                self.update_coefficients();
+        let section = match id {
+            "low_gain_db" if (-18.0..=18.0).contains(&value) => {
+                if self.low_gain_db == value {
+                    return true;
+                }
+                self.low_gain_db = value;
+                0
             }
-            "high_gain_db" if (-18.0..=18.0).contains(&value) => self.high_gain_db = value,
+            "mid_gain_db" if (-18.0..=18.0).contains(&value) => {
+                if self.mid_gain_db == value {
+                    return true;
+                }
+                self.mid_gain_db = value;
+                1
+            }
+            "mid_frequency_hz" if (120.0..=8_000.0).contains(&value) => {
+                if self.mid_frequency_hz == value {
+                    return true;
+                }
+                self.mid_frequency_hz = value;
+                1
+            }
+            "high_gain_db" if (-18.0..=18.0).contains(&value) => {
+                if self.high_gain_db == value {
+                    return true;
+                }
+                self.high_gain_db = value;
+                2
+            }
             _ => return false,
-        }
-        self.update_coefficients();
+        };
+        self.update_section(section);
         true
     }
 
@@ -1683,7 +1774,6 @@ impl StereoProcessor for ThreeBandEq {
 
     fn reset(&mut self) {
         self.state = [[BiquadState::default(); 2]; 3];
-        self.update_coefficients();
     }
 }
 
@@ -2580,12 +2670,14 @@ pub struct Saturator {
     current_drive_db: AtomicFloat,
     current_trim_db: AtomicFloat,
     current_mix: AtomicFloat,
+    current_topology: AtomicFloat,
+    topology_smoothing: f64,
     started: AtomicBool,
 }
 
 impl Saturator {
     /// Creates a transparent saturator.
-    pub fn new(_sample_rate: u32) -> Self {
+    pub fn new(sample_rate: u32) -> Self {
         Self {
             drive_db: AtomicFloat::new(0.0),
             output_trim_db: AtomicFloat::new(0.0),
@@ -2596,6 +2688,8 @@ impl Saturator {
             current_drive_db: AtomicFloat::new(0.0),
             current_trim_db: AtomicFloat::new(0.0),
             current_mix: AtomicFloat::new(1.0),
+            current_topology: AtomicFloat::new(0.0),
+            topology_smoothing: 1.0 - (-1.0 / (f64::from(sample_rate.max(1)) * 0.025)).exp(),
             started: AtomicBool::new(false),
         }
     }
@@ -2611,7 +2705,10 @@ impl Saturator {
         }
         if !self.started.load(Ordering::Relaxed) {
             match id {
-                "drive_db" => self.current_drive_db.store(value),
+                "drive_db" => {
+                    self.current_drive_db.store(value);
+                    self.current_topology.store(Self::topology_target(value));
+                }
                 "output_trim_db" => self.current_trim_db.store(value),
                 "mix" => self.current_mix.store(value),
                 _ => {}
@@ -2632,7 +2729,14 @@ impl Saturator {
     pub fn process_frame(&self, left: &mut f32, right: &mut f32) {
         self.started.store(true, Ordering::Relaxed);
         let drive_db = smooth_atomic(&self.current_drive_db, self.drive_db.load(), 0.002);
-        let amount = (drive_db / 36.0) as f32;
+        let amount = (drive_db / 36.0).clamp(0.0, 1.0) as f32;
+        // Only crossfade the zero-drive transition; preserve the established
+        // oversampled response once drive reaches 1 dB.
+        let topology = smooth_atomic(
+            &self.current_topology,
+            Self::topology_target(drive_db),
+            self.topology_smoothing,
+        ) as f32;
         let drive = db_to_linear(drive_db);
         let trim = db_to_linear(smooth_atomic(
             &self.current_trim_db,
@@ -2653,23 +2757,28 @@ impl Saturator {
             let prior_wet = f32::from_bits(self.previous_wet[channel].load(Ordering::Relaxed));
             let prior_dry_oversampled =
                 f32::from_bits(self.previous_dry_oversampled[channel].load(Ordering::Relaxed));
-            let wet = if drive_db <= f64::EPSILON {
-                dry * trim
-            } else {
-                0.5 * (oversampled + prior_wet) * trim
-            };
-            let aligned_dry = if drive_db <= f64::EPSILON {
-                dry
-            } else {
-                0.5 * (dry_oversampled + prior_dry_oversampled)
-            };
+            let aligned_wet = 0.5 * (oversampled + prior_wet) * trim;
+            let aligned_dry = 0.5 * (dry_oversampled + prior_dry_oversampled);
+            let raw_wet = dry * trim;
+            let raw_mix = dry * (1.0 - mix) + raw_wet * mix;
+            let aligned_mix = aligned_dry * (1.0 - mix) + aligned_wet * mix;
             self.previous_input[channel].store(dry.to_bits(), Ordering::Relaxed);
             self.previous_dry_oversampled[channel]
                 .store(dry_oversampled.to_bits(), Ordering::Relaxed);
             self.previous_wet[channel].store(oversampled.to_bits(), Ordering::Relaxed);
-            *sample = flush_denormal_f32(aligned_dry * (1.0 - mix) + wet * mix);
+            let output = if drive_db == 0.0 {
+                raw_mix
+            } else {
+                raw_mix * (1.0 - topology) + aligned_mix * topology
+            };
+            *sample = flush_denormal_f32(output);
         }
     }
+    fn topology_target(drive_db: f64) -> f64 {
+        let transition = drive_db.clamp(0.0, 1.0);
+        transition * transition * (3.0 - 2.0 * transition)
+    }
+
     /// Clears oversampling filter history without changing parameters.
     pub fn reset(&self) {
         for state in self
@@ -2681,6 +2790,8 @@ impl Saturator {
             state.store(0, Ordering::Relaxed);
         }
         self.current_drive_db.store(self.drive_db.load());
+        self.current_topology
+            .store(Self::topology_target(self.drive_db.load()));
         self.current_trim_db.store(self.output_trim_db.load());
         self.current_mix.store(self.mix.load());
         self.started.store(false, Ordering::Relaxed);
@@ -3867,7 +3978,8 @@ mod tests {
             let input = (std::f32::consts::TAU * 1_000.0 * frame as f32 / 48_000.0).sin() * 0.3;
             let (mut left, mut right) = (input, input);
             transparent.process_frame(&mut left, &mut right);
-            assert!((left - input).abs() <= 1.0e-7);
+            assert_eq!(left.to_bits(), input.to_bits());
+            assert_eq!(right.to_bits(), input.to_bits());
         }
         let harmonic_energy = |drive_db| {
             let saturator = Saturator::new(48_000);
@@ -3917,13 +4029,43 @@ mod tests {
     }
 
     #[test]
+    fn three_band_eq_skips_unchanged_parameters_and_recomputes_only_the_affected_section() {
+        let mut eq = ThreeBandEq::new(48_000);
+        let initial = eq.coefficient_recomputes;
+        assert_eq!(initial, [1, 1, 1]);
+
+        assert!(eq.set_parameter("low_gain_db", 0.0));
+        assert_eq!(eq.coefficient_recomputes, initial);
+
+        assert!(eq.set_parameter("low_gain_db", 6.0));
+        assert_eq!(
+            eq.coefficient_recomputes,
+            [initial[0] + 1, initial[1], initial[2]]
+        );
+
+        assert!(eq.set_parameter("mid_frequency_hz", 2_000.0));
+        assert_eq!(
+            eq.coefficient_recomputes,
+            [initial[0] + 1, initial[1] + 1, initial[2]]
+        );
+
+        assert!(eq.set_parameter("high_gain_db", -6.0));
+        assert_eq!(
+            eq.coefficient_recomputes,
+            [initial[0] + 1, initial[1] + 1, initial[2] + 1]
+        );
+    }
+
+    #[test]
     fn saturator_dry_and_linearized_wet_paths_share_the_oversampling_filter() {
         let make = |mix| {
             let saturator = Saturator::new(48_000);
-            // A positive near-zero drive selects the oversampled path while
-            // keeping tanh effectively linear for this impulse-response check.
-            assert!(saturator.set_parameter("drive_db", 0.0001));
+            assert!(saturator.set_parameter("drive_db", 36.0));
             assert!(saturator.set_parameter("mix", mix));
+            for _ in 0..5_000 {
+                let (mut left, mut right) = (0.0, 0.0);
+                saturator.process_frame(&mut left, &mut right);
+            }
             saturator
         };
         let dry = make(0.0);
@@ -3931,19 +4073,45 @@ mod tests {
         let mut dry_response = Vec::new();
         let mut wet_response = Vec::new();
         for frame in 0..8 {
-            let input = if frame == 0 { 0.001 } else { 0.0 };
+            let input = if frame == 0 { 0.000001 } else { 0.0 };
             let (mut dry_out, mut wet_out) = (input, input);
             dry.process_frame(&mut dry_out, &mut 0.0);
             wet.process_frame(&mut wet_out, &mut 0.0);
             dry_response.push(dry_out);
             wet_response.push(wet_out);
         }
+        let expected_linear_gain = db_to_linear(36.0);
         for (dry, wet) in dry_response.iter().zip(wet_response) {
-            assert!((dry - wet).abs() < 2.0e-8, "dry={dry}, wet={wet}");
+            assert!(
+                (wet - dry * expected_linear_gain).abs() < 2.0e-8,
+                "dry={dry}, wet={wet}"
+            );
         }
-        let expected = [0.000375, 0.0005, 0.000125];
+        let expected = [0.000000375, 0.0000005, 0.000000125];
         for (actual, expected) in dry_response.iter().zip(expected) {
             assert!((actual - expected).abs() < 2.0e-8);
+        }
+    }
+
+    #[test]
+    fn saturator_near_zero_drive_automation_keeps_the_bypass_path_continuous() {
+        let saturator = Saturator::new(48_000);
+        assert!(saturator.set_parameter("mix", 0.0));
+        for _ in 0..5_000 {
+            let (mut left, mut right) = (0.0, 0.0);
+            saturator.process_frame(&mut left, &mut right);
+        }
+        assert!(saturator.set_parameter("drive_db", 12.0));
+
+        for frame in 0..32 {
+            let input = if frame % 2 == 0 { 0.8_f32 } else { -0.8_f32 };
+            let (mut left, mut right) = (input, input);
+            saturator.process_frame(&mut left, &mut right);
+            assert!(
+                (left - input).abs() < 0.02,
+                "near-zero drive changed a dry bypass sample by {} at frame {frame}",
+                (left - input).abs()
+            );
         }
     }
 
@@ -4022,6 +4190,106 @@ mod tests {
         assert_eq!(synth.active_voice_count(), SYNTH_VOICE_COUNT);
         assert!(!synth.has_voice_for_note(0));
         assert!(synth.has_voice_for_note(64));
+    }
+
+    #[test]
+    fn scoped_note_off_keeps_same_pitch_live_and_other_channel_voices_held() {
+        let synth = PolySynth::new(48_000);
+        assert!(synth.set_parameter("release_ms", 5.0));
+
+        // Live input may start before the timeline reaches the same pitch.
+        synth.note_on_scoped(60, 100, 16);
+        synth.note_on_scoped(60, 100, 0);
+        synth.note_on_scoped(60, 100, 17);
+        assert_eq!(synth.active_voice_count(), 3);
+        assert!(synth.has_live_notes());
+
+        synth.note_off_scoped(60, 0);
+        let held_scopes: Vec<_> = synth
+            .voices
+            .iter()
+            .filter(|voice| voice.note.load(Ordering::Acquire) == 60)
+            .filter(|voice| voice.key_down.load(Ordering::Acquire))
+            .map(|voice| voice.scope.load(Ordering::Acquire))
+            .collect();
+        assert_eq!(held_scopes, [16, 17]);
+        assert!(synth.has_live_notes());
+
+        // Finishing the timeline release tail must not affect live ownership.
+        for _ in 0..2_000 {
+            let (mut left, mut right) = (0.0, 0.0);
+            synth.process_frame(&mut left, &mut right);
+        }
+        assert_eq!(synth.active_voice_count(), 2);
+        assert!(synth.has_live_notes());
+
+        synth.note_off_scoped(60, 16);
+        let held_live_scopes: Vec<_> = synth
+            .voices
+            .iter()
+            .filter(|voice| voice.note.load(Ordering::Acquire) == 60)
+            .filter(|voice| voice.key_down.load(Ordering::Acquire))
+            .map(|voice| voice.scope.load(Ordering::Acquire))
+            .collect();
+        assert_eq!(held_live_scopes, [17]);
+        assert!(synth.has_live_notes());
+
+        synth.note_off_scoped(60, 17);
+        for _ in 0..20_000 {
+            let (mut left, mut right) = (0.0, 0.0);
+            synth.process_frame(&mut left, &mut right);
+        }
+        assert_eq!(synth.active_voice_count(), 0);
+        assert!(!synth.has_live_notes());
+    }
+
+    #[test]
+    fn reserved_live_voice_protects_note_publication_from_timeline_reset() {
+        let synth = PolySynth::new(48_000);
+        let voice = &synth.voices[0];
+        voice.note.store(SYNTH_VOICE_RESERVED, Ordering::Release);
+        voice.scope.store(16, Ordering::Release);
+        voice.key_down.store(false, Ordering::Release);
+        assert!(synth.has_live_notes());
+        voice.note.store(SYNTH_VOICE_FREE, Ordering::Release);
+        assert!(!synth.has_live_notes());
+    }
+
+    #[test]
+    fn synth_steals_another_voice_when_the_oldest_is_owned_by_rendering() {
+        let synth = PolySynth::new(48_000);
+        for note in 40..40 + SYNTH_VOICE_COUNT as u8 {
+            synth.note_on(note, 100);
+        }
+        let oldest_index = synth
+            .voices
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, voice)| voice.age.load(Ordering::Acquire))
+            .map(|(index, _)| index)
+            .unwrap();
+        let oldest_note = synth.voices[oldest_index].note.load(Ordering::Acquire);
+        let next_oldest_note = synth
+            .voices
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != oldest_index)
+            .min_by_key(|(_, voice)| voice.age.load(Ordering::Acquire))
+            .map(|(_, voice)| voice.note.load(Ordering::Acquire))
+            .unwrap();
+        synth.voices[oldest_index]
+            .processing
+            .store(true, Ordering::Release);
+
+        synth.note_on(100, 127);
+
+        assert!(synth.has_voice_for_note(100));
+        assert!(synth.has_voice_for_note(oldest_note));
+        assert!(!synth.has_voice_for_note(next_oldest_note));
+        assert_eq!(synth.active_voice_count(), SYNTH_VOICE_COUNT);
+        synth.voices[oldest_index]
+            .processing
+            .store(false, Ordering::Release);
     }
 
     #[test]

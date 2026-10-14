@@ -266,6 +266,7 @@ impl Zone {
 struct SamplerVoice {
     zone: AtomicU8,
     note: AtomicU8,
+    scope: AtomicU8,
     velocity: AtomicU64,
     position: AtomicU64,
     stage: AtomicU8,
@@ -283,6 +284,7 @@ impl SamplerVoice {
         Self {
             zone: AtomicU8::new(VOICE_FREE),
             note: AtomicU8::new(0),
+            scope: AtomicU8::new(0),
             velocity: AtomicU64::new(0.0_f64.to_bits()),
             position: AtomicU64::new(0.0_f64.to_bits()),
             stage: AtomicU8::new(EnvelopeStage::Off as u8),
@@ -476,12 +478,25 @@ impl Sampler {
             .map(|(index, _)| index)
     }
 
-    /// Starts a MIDI note, stealing the oldest voice when all voices are busy.
+    /// Starts a scope-0 MIDI note, stealing the oldest voice when all are busy.
     ///
     /// A note no zone answers starts nothing: a sampler has no sound of its own.
     pub fn note_on(&self, note: u8, velocity: u8) {
+        self.note_on_scoped(note, velocity, 0);
+    }
+
+    /// Starts a note owned by `scope`, stealing the oldest voice when full.
+    ///
+    /// Scopes `0..=15` are timeline channels and `16..=31` are live channels.
+    /// Other values are ignored. This lets timeline playback release its own
+    /// same-pitch voices without cutting off a live audition. The value is
+    /// stored with the voice and is accessed atomically on the audio path.
+    pub fn note_on_scoped(&self, note: u8, velocity: u8, scope: u8) {
+        if scope > 31 {
+            return;
+        }
         if velocity == 0 {
-            self.note_off(note);
+            self.note_off_scoped(note, scope);
             return;
         }
         let Some(zone) = self.zone_for_note(note) else {
@@ -499,6 +514,7 @@ impl Sampler {
             });
         voice.free();
         voice.note.store(note, Ordering::Relaxed);
+        voice.scope.store(scope, Ordering::Relaxed);
         voice
             .velocity
             .store((f64::from(velocity) / 127.0).to_bits(), Ordering::Relaxed);
@@ -517,14 +533,23 @@ impl Sampler {
         voice.zone.store(zone as u8, Ordering::Release);
     }
 
-    /// Releases the oldest held voice matching a MIDI note number.
+    /// Releases the oldest held scope-0 voice matching a MIDI note number.
     pub fn note_off(&self, note: u8) {
+        self.note_off_scoped(note, 0);
+    }
+
+    /// Releases the oldest held voice matching both note and ownership scope.
+    pub fn note_off_scoped(&self, note: u8, scope: u8) {
+        if scope > 31 {
+            return;
+        }
         if let Some(voice) = self
             .voices
             .iter()
             .filter(|voice| {
                 voice.zone.load(Ordering::Acquire) != VOICE_FREE
                     && voice.note.load(Ordering::Acquire) == note
+                    && voice.scope.load(Ordering::Acquire) == scope
                     && voice.key_down.load(Ordering::Acquire)
             })
             .min_by_key(|voice| voice.age.load(Ordering::Acquire))
@@ -536,6 +561,15 @@ impl Sampler {
                     .store(EnvelopeStage::Release as u8, Ordering::Release);
             }
         }
+    }
+
+    /// Returns whether a live-scope voice still has its key held.
+    pub fn has_live_notes(&self) -> bool {
+        self.voices.iter().any(|voice| {
+            voice.zone.load(Ordering::Acquire) != VOICE_FREE
+                && voice.scope.load(Ordering::Acquire) & 0x10 != 0
+                && voice.key_down.load(Ordering::Acquire)
+        })
     }
 
     /// Applies one fourteen-bit MIDI pitch-bend value to every sounding voice.
@@ -936,6 +970,42 @@ mod tests {
             0,
             "a one-shot voice must free itself when the sample ends"
         );
+    }
+
+    #[test]
+    fn scoped_note_off_releases_timeline_voice_without_cutting_same_pitch_live_voice() {
+        let sampler = sampler_with(0, test_sample(48_000));
+        sampler.set_parameter("zone1_loop", 1.0);
+        sampler.note_on_scoped(60, 100, 0x10 | 9);
+        sampler.note_on_scoped(60, 100, 9);
+        sampler.note_on_scoped(60, 100, 2);
+
+        sampler.note_off_scoped(60, 9);
+
+        assert!(sampler.has_live_notes());
+        assert!(sampler.voices.iter().any(|voice| {
+            voice.zone.load(Ordering::Acquire) != VOICE_FREE
+                && voice.note.load(Ordering::Acquire) == 60
+                && voice.scope.load(Ordering::Acquire) == (0x10 | 9)
+                && voice.key_down.load(Ordering::Acquire)
+        }));
+        assert!(sampler.voices.iter().any(|voice| {
+            voice.zone.load(Ordering::Acquire) != VOICE_FREE
+                && voice.note.load(Ordering::Acquire) == 60
+                && voice.scope.load(Ordering::Acquire) == 2
+                && voice.key_down.load(Ordering::Acquire)
+        }));
+        assert!(!sampler.voices.iter().any(|voice| {
+            voice.zone.load(Ordering::Acquire) != VOICE_FREE
+                && voice.note.load(Ordering::Acquire) == 60
+                && voice.scope.load(Ordering::Acquire) == 9
+                && voice.key_down.load(Ordering::Acquire)
+        }));
+
+        sampler.note_off_scoped(60, 2);
+        assert!(sampler.has_live_notes());
+        sampler.note_off_scoped(60, 0x10 | 9);
+        assert!(!sampler.has_live_notes());
     }
 
     #[test]

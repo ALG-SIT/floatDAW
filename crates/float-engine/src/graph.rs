@@ -2034,6 +2034,7 @@ impl GraphCompiler {
                     .collect::<Vec<_>>()
                     .into_boxed_slice(),
                 live_midi_reset: AtomicU8::new(0),
+                pending_builtin_midi_reset: AtomicBool::new(false),
                 live_reset_controls: (0..external_midi_processors.len())
                     .map(|_| AtomicU8::new(0))
                     .collect::<Vec<_>>()
@@ -3347,9 +3348,9 @@ impl CompiledGraph {
             return match &processor.processor {
                 CompiledProcessorKind::BuiltIn(instrument) if instrument.is_instrument() => {
                     if velocity == 0 {
-                        instrument.note_off(note);
+                        instrument.note_off_scoped(note, 0, true);
                     } else {
-                        instrument.note_on(note, velocity);
+                        instrument.note_on_scoped(note, velocity, 0, true);
                     }
                     true
                 }
@@ -4452,7 +4453,7 @@ impl CompiledGraph {
                 Ordering::Relaxed,
             );
             for &processor in &track.instrument_processors {
-                track.processors[processor].note_on(key, velocity);
+                track.processors[processor].note_on_scoped(key, velocity, channel, true);
             }
             for &processor in &track.external_midi_processors {
                 let sent = track.processors[processor].note_on_external(
@@ -4472,7 +4473,7 @@ impl CompiledGraph {
                 Ordering::Relaxed,
             );
             for &processor in &track.instrument_processors {
-                track.processors[processor].note_off(key);
+                track.processors[processor].note_off_scoped(key, channel, true);
             }
             for &processor in &track.external_midi_processors {
                 let sent = track.processors[processor].note_off_external(
@@ -4666,6 +4667,7 @@ struct CompiledTrack {
     live_notes: Box<[AtomicU16]>,
     /// 0 normal, 1 reset requested, 2 reset complete until this chunk drains old events.
     live_midi_reset: AtomicU8,
+    pending_builtin_midi_reset: AtomicBool,
     live_reset_controls: Box<[AtomicU8]>,
     external_midi_processors: Vec<usize>,
     /// Per-processor timeline note/sustain ledger. Retained foreign processors
@@ -4851,7 +4853,7 @@ impl CompiledTrack {
                         }
                         let sent = match &processor.processor {
                             CompiledProcessorKind::BuiltIn(_) => {
-                                processor.note_off(key);
+                                processor.note_off_scoped(key, channel, false);
                                 true
                             }
                             _ => processor.note_off_external(
@@ -4887,6 +4889,12 @@ impl CompiledTrack {
             }
         }
         pending
+    }
+
+    fn has_live_notes(&self) -> bool {
+        self.instrument_processors
+            .iter()
+            .any(|&processor| self.processors[processor].has_live_notes())
     }
 
     fn request_live_reset(&self) {
@@ -5042,13 +5050,24 @@ impl CompiledTrack {
         note_chase_enabled: bool,
         discontinuous: bool,
     ) {
-        if discontinuous {
-            if !self.resume_after_stop.load(Ordering::Acquire)
-                && !self
-                    .live_notes
-                    .iter()
-                    .any(|count| count.load(Ordering::Relaxed) != 0)
-            {
+        let mut chase = discontinuous;
+        if discontinuous && !self.resume_after_stop.load(Ordering::Acquire) && self.has_live_notes()
+        {
+            self.pending_builtin_midi_reset
+                .store(true, Ordering::Release);
+        }
+        if self.pending_builtin_midi_reset.load(Ordering::Acquire) {
+            let pending =
+                self.release_timeline_voices_for(0, self.instrument_processors.iter().copied());
+            self.pending_builtin_midi_reset
+                .store(pending, Ordering::Release);
+            if pending {
+                return;
+            }
+            chase = true;
+        }
+        if chase {
+            if !self.resume_after_stop.load(Ordering::Acquire) && !self.has_live_notes() {
                 for &processor in &self.instrument_processors {
                     self.processors[processor].reset_instrument();
                     self.clear_timeline_notes(processor);
@@ -5067,7 +5086,12 @@ impl CompiledTrack {
                 for note in &self.midi_notes {
                     if note.active_at(source_sample) {
                         for &processor in &self.instrument_processors {
-                            self.processors[processor].note_on(note.key, note.velocity);
+                            self.processors[processor].note_on_scoped(
+                                note.key,
+                                note.velocity,
+                                note.channel,
+                                false,
+                            );
                             self.record_timeline_note(processor, note.channel, note.key, true);
                         }
                     }
@@ -5085,14 +5109,19 @@ impl CompiledTrack {
         for &note_index in self.note_off_indices_at(source_sample) {
             let note = &self.midi_notes[note_index];
             for &processor in &self.instrument_processors {
-                self.processors[processor].note_off(note.key);
+                self.processors[processor].note_off_scoped(note.key, note.channel, false);
                 self.record_timeline_note(processor, note.channel, note.key, false);
             }
         }
         for note in self.note_ons_at(source_sample) {
             if !note.muted.load(Ordering::Acquire) {
                 for &processor in &self.instrument_processors {
-                    self.processors[processor].note_on(note.key, note.velocity);
+                    self.processors[processor].note_on_scoped(
+                        note.key,
+                        note.velocity,
+                        note.channel,
+                        false,
+                    );
                     self.record_timeline_note(processor, note.channel, note.key, true);
                 }
             }
@@ -5801,16 +5830,20 @@ impl CompiledProcessor {
         matches!(&self.processor, CompiledProcessorKind::BuiltIn(processor) if processor.is_instrument())
     }
 
-    fn note_on(&self, note: u8, velocity: u8) {
+    fn note_on_scoped(&self, note: u8, velocity: u8, channel: u8, live: bool) {
         if let CompiledProcessorKind::BuiltIn(processor) = &self.processor {
-            processor.note_on(note, velocity);
+            processor.note_on_scoped(note, velocity, channel, live);
         }
     }
 
-    fn note_off(&self, note: u8) {
+    fn note_off_scoped(&self, note: u8, channel: u8, live: bool) {
         if let CompiledProcessorKind::BuiltIn(processor) = &self.processor {
-            processor.note_off(note);
+            processor.note_off_scoped(note, channel, live);
         }
+    }
+
+    fn has_live_notes(&self) -> bool {
+        matches!(&self.processor, CompiledProcessorKind::BuiltIn(processor) if processor.has_live_notes())
     }
 
     fn midi_event(&self, kind: MidiEventKind) {
@@ -7967,6 +8000,82 @@ mod stop_release_queue_tests {
                 .iter()
                 .all(|count| count.load(Ordering::Relaxed) == 0)
         );
+    }
+
+    #[test]
+    fn seek_releases_timeline_voices_while_a_live_key_remains_held() {
+        let graph = builtin_midi_graph();
+        let track = &graph.tracks[0];
+        let processor = track.instrument_processors[0];
+        track.processors[processor].note_on_scoped(60, 100, 0, false);
+        track.record_timeline_note(processor, 0, 60, true);
+        graph.apply_live_note(track.id, 0, 64, 110, 0);
+        let CompiledProcessorKind::BuiltIn(plugin) = &track.processors[processor].processor else {
+            panic!("builtin fixture");
+        };
+        let RtPluginProcessor::Synth(synth) = plugin.as_ref() else {
+            panic!("synth fixture");
+        };
+        assert!(synth.set_parameter("release_ms", 1.0));
+        for _ in 0..128 {
+            synth.process_frame(&mut 0.0, &mut 0.0);
+        }
+        track.dispatch_builtin_midi(1000, false, true);
+        let ledger = track.timeline_midi_ledgers[processor].as_ref().unwrap();
+        assert_eq!(ledger.note_counts[60].load(Ordering::Relaxed), 0);
+        assert_eq!(track.live_notes[64].load(Ordering::Relaxed), 1);
+        assert!(!track.pending_builtin_midi_reset.load(Ordering::Acquire));
+        for _ in 0..2048 {
+            synth.process_frame(&mut 0.0, &mut 0.0);
+        }
+        assert!(
+            !synth.has_voice_for_note(60),
+            "the timeline voice must finish releasing"
+        );
+        assert!(
+            synth.has_voice_for_note(64),
+            "the live audition must stay held"
+        );
+    }
+
+    #[test]
+    fn seek_keeps_an_older_same_pitch_editor_audition_and_releases_only_timeline_voice() {
+        let graph = builtin_midi_graph();
+        let track = &graph.tracks[0];
+        let processor = track.instrument_processors[0];
+        let instance = track.processors[processor].instance_id;
+        assert!(graph.trigger_instrument_note(instance, 60, 110));
+        track.processors[processor].note_on_scoped(60, 100, 0, false);
+        track.record_timeline_note(processor, 0, 60, true);
+        let CompiledProcessorKind::BuiltIn(plugin) = &track.processors[processor].processor else {
+            panic!("builtin fixture");
+        };
+        let RtPluginProcessor::Synth(synth) = plugin.as_ref() else {
+            panic!("synth fixture");
+        };
+        assert!(synth.set_parameter("release_ms", 1.0));
+        for _ in 0..128 {
+            synth.process_frame(&mut 0.0, &mut 0.0);
+        }
+        track.dispatch_builtin_midi(1000, false, true);
+        for _ in 0..2048 {
+            synth.process_frame(&mut 0.0, &mut 0.0);
+        }
+        assert!(synth.has_live_notes());
+        assert_eq!(synth.active_voice_count(), 1);
+        assert_eq!(
+            track.timeline_midi_ledgers[processor]
+                .as_ref()
+                .unwrap()
+                .note_counts[60]
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert!(graph.trigger_instrument_note(instance, 60, 0));
+        for _ in 0..2048 {
+            synth.process_frame(&mut 0.0, &mut 0.0);
+        }
+        assert_eq!(synth.active_voice_count(), 0);
     }
 
     #[test]

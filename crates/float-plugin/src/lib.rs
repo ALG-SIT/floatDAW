@@ -460,6 +460,10 @@ pub trait PluginInstance: Send {
     fn latency_samples(&self) -> u32;
 }
 
+const fn scoped_midi_voice(channel: u8, live: bool) -> u8 {
+    (channel & 0x0f) | if live { 0x10 } else { 0 }
+}
+
 /// Lock-free processor handle stored directly in the compiled audio graph.
 ///
 /// Parameters and signal history use atomics because the graph is published as
@@ -715,6 +719,42 @@ impl RtPluginProcessor {
             Self::DrumSynth(processor) => processor.note_off(note),
             Self::Sampler(processor) => processor.note_off(note),
             _ => {}
+        }
+    }
+
+    /// Starts a note owned by a MIDI channel and either timeline or live input.
+    ///
+    /// Timeline channels use scopes `0..=15`; live channels use `16..=31`, so
+    /// a seek can release timeline voices without releasing a held live note
+    /// with the same pitch. Drum voices remain one-shots and keep their legacy
+    /// note handling.
+    pub fn note_on_scoped(&self, note: u8, velocity: u8, channel: u8, live: bool) {
+        let scope = scoped_midi_voice(channel, live);
+        match self {
+            Self::Synth(processor) => processor.note_on_scoped(note, velocity, scope),
+            Self::DrumSynth(processor) => processor.note_on(note, velocity),
+            Self::Sampler(processor) => processor.note_on_scoped(note, velocity, scope),
+            _ => {}
+        }
+    }
+
+    /// Releases a note only when its pitch, channel and timeline/live owner match.
+    pub fn note_off_scoped(&self, note: u8, channel: u8, live: bool) {
+        let scope = scoped_midi_voice(channel, live);
+        match self {
+            Self::Synth(processor) => processor.note_off_scoped(note, scope),
+            Self::DrumSynth(processor) => processor.note_off(note),
+            Self::Sampler(processor) => processor.note_off_scoped(note, scope),
+            _ => {}
+        }
+    }
+
+    /// Returns whether a synth or sampler has a held key from live input.
+    pub fn has_live_notes(&self) -> bool {
+        match self {
+            Self::Synth(processor) => processor.has_live_notes(),
+            Self::Sampler(processor) => processor.has_live_notes(),
+            _ => false,
         }
     }
 
@@ -2881,6 +2921,26 @@ mod tests {
             audible |= left != 0.0 || right != 0.0;
         }
         assert!(audible);
+    }
+
+    #[test]
+    fn scoped_builtin_synth_release_preserves_same_pitch_live_voice() {
+        let processor =
+            RtPluginProcessor::builtin("float.synth", 48_000, &BTreeMap::new(), 0).unwrap();
+        // Start live first so an unscoped oldest-note release would cut it off.
+        processor.note_on_scoped(60, 100, 9, true);
+        processor.note_on_scoped(60, 100, 9, false);
+
+        processor.note_off_scoped(60, 9, false);
+        assert!(processor.has_live_notes());
+
+        processor.note_off_scoped(60, 2, true);
+        assert!(
+            processor.has_live_notes(),
+            "channel mismatch must not release the live note"
+        );
+        processor.note_off_scoped(60, 9, true);
+        assert!(!processor.has_live_notes());
     }
 
     #[test]
