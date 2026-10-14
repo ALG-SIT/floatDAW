@@ -150,6 +150,27 @@ fn project_summary(project: &Project, sounds: &SoundCatalog) -> Value {
                 ClipContent::Audio(_) => 0,
             })
             .sum();
+        let notes = timeline_notes(project, track);
+        let pitch_range = notes
+            .iter()
+            .map(|n| n.key)
+            .min()
+            .zip(notes.iter().map(|n| n.key).max())
+            .map(|(l, h)| json!({"low": format_pitch(l), "high": format_pitch(h)}));
+        let pitch_classes: Option<Vec<&'static str>> = (!notes.is_empty()).then(|| {
+            const NAMES: [&str; 12] = [
+                "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+            ];
+            let mut present = [false; 12];
+            for note in &notes {
+                present[usize::from(note.key % 12)] = true;
+            }
+            NAMES
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &name)| present[i].then_some(name))
+                .collect()
+        });
         let bars = track_clip_range(project, &grid, track).map(|(a, b)| bars_label(a, b));
         lines.push(format!(
             "- {id} \"{}\" ({}){} {:+.1} dB pan {:+.2}{}{}, {} effect(s), clips: {}{}",
@@ -170,7 +191,7 @@ fn project_summary(project: &Project, sounds: &SoundCatalog) -> Value {
                 String::new()
             },
         ));
-        track_values.push(json!({
+        let mut track_json = json!({
             "id": id,
             "name": track.name(),
             "kind": track_kind_label(track.kind()),
@@ -183,7 +204,14 @@ fn project_summary(project: &Project, sounds: &SoundCatalog) -> Value {
             "clip_bars": bars,
             "clip_count": track.clips().len(),
             "note_count": note_count,
-        }));
+        });
+        if let Some(range) = pitch_range {
+            track_json["pitch_range"] = range;
+        }
+        if let Some(classes) = pitch_classes {
+            track_json["pitch_classes"] = json!(classes);
+        }
+        track_values.push(track_json);
     }
     let first_bpm = tempo.segments().first().map_or(0.0, |s| s.bpm());
     let signature = project.meta().time_signature();

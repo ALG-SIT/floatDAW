@@ -122,7 +122,7 @@ pub fn decode_operation_arguments<T: serde::de::DeserializeOwned>(
         let mut tool_error = ToolError::new(ToolErrorCode::Validation, message)
             .with_detail("reason", reason)
             .with_hint(
-                "Call get_agent_tool_schema with this method for the exact parameter schema, fix the named field, and retry.",
+                "Call get_agent_tool_schema (or find_tools first if it is not yet active) with this method for the exact parameter schema, fix the named field, and retry.",
             );
         if path != "." {
             tool_error = tool_error.with_detail("field", redact_argument_error(&path));

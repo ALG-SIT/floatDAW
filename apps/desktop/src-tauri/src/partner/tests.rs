@@ -26,6 +26,7 @@ struct ScriptedProvider {
     responses: Mutex<VecDeque<Result<ToolChatResponse, String>>>,
     requests: Mutex<Vec<(Vec<String>, Vec<HarnessMessage>)>>,
     system_instructions: Mutex<Vec<String>>,
+    reasoning_requests: Mutex<Vec<bool>>,
     side_effect: Mutex<Option<SideEffect>>,
 }
 
@@ -35,6 +36,7 @@ impl ScriptedProvider {
             responses: Mutex::new(responses.into()),
             requests: Mutex::new(Vec::new()),
             system_instructions: Mutex::new(Vec::new()),
+            reasoning_requests: Mutex::new(Vec::new()),
             side_effect: Mutex::new(None),
         }
     }
@@ -91,6 +93,10 @@ impl AiProvider for ScriptedProvider {
             .lock()
             .unwrap()
             .push(request.system.to_owned());
+        self.reasoning_requests
+            .lock()
+            .unwrap()
+            .push(request.reasoning);
         let index = {
             let mut requests = self.requests.lock().unwrap();
             requests.push((
@@ -3270,7 +3276,13 @@ fn a_preference_only_route_has_no_project_edit_capabilities() {
     );
     assert_eq!(booted.facade.revision().unwrap(), revision);
     let requests = provider.requests.lock().unwrap();
-    for forbidden in ["edit_commands", "set_track_mix", "create_midi_part"] {
+    for forbidden in [
+        "edit_commands",
+        "set_track_mix",
+        "create_midi_part",
+        "project_summary",
+        "inspect_track",
+    ] {
         assert!(
             !requests[0].0.contains(&forbidden.to_owned()),
             "{forbidden}"
@@ -4588,4 +4600,177 @@ fn command_schema_errors_name_the_failing_field() {
     assert!(flat.contains("tagged by their own `kind`"), "{flat}");
     decode(json!([{"at": 0, "channel": 0, "kind": {"kind": "program_change", "program": 32}}]))
         .unwrap();
+}
+
+#[test]
+fn reasoning_exhaustion_disables_reasoning_and_guides_recovery() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let exhausted = || {
+        Ok(ToolChatResponse {
+            text: String::new(),
+            tool_calls: Vec::new(),
+            provider_echo: None,
+            telemetry: Some(crate::ai_provider::AiGenerationTelemetry {
+                input_tokens: Some(4096),
+                output_tokens: Some(8192),
+                reasoning_tokens: Some(8191),
+                duration_ms: Some(100),
+                reasoning_mode: Some(crate::ai_provider::ReasoningMode::Default),
+                max_output_tokens: Some(8192),
+                cap_applied: true,
+            }),
+            recovered_from_text: false,
+            incomplete_reason: Some(
+                "LM Studio response did not complete (status: incomplete)".into(),
+            ),
+        })
+    };
+    let provider = ScriptedProvider::new(vec![
+        exhausted(),
+        call(
+            "create_midi_part",
+            json!({"name": "Bass", "instrument": "Float Synth", "bars": "1-1", "notes": "1:1 C2 4 100"}),
+        ),
+        finish("Created the bass part."),
+    ]);
+    let result = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(run(
+            &booted.facade,
+            &provider,
+            AiProviderKind::LmStudio,
+            "http://localhost".into(),
+            "test-model".into(),
+            None,
+            vec![AiChatRole {
+                role: "user".into(),
+                content: "Create a bass part".into(),
+            }],
+            Duration::from_secs(60),
+            CancellationToken::new(),
+            edit_route(),
+            None,
+            None,
+            None,
+            None,
+            PartnerEnvironment {
+                config_dir: None,
+                reasoning: true,
+            },
+        ))
+        .unwrap();
+    assert_eq!(run_artifact(&result).status, "completed");
+    assert_eq!(
+        *provider.reasoning_requests.lock().unwrap(),
+        vec![true, false, false]
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert!(requests[1].1.iter().any(|message| matches!(
+        message,
+        HarnessMessage::User { content } if content.contains("Reasoning is now disabled")
+    )));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn partial_runs_report_applied_edits_and_plan_progress_in_reply() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "update_plan",
+            json!({"steps": [
+                {"text": "ドラムを作成する", "status": "done"},
+                {"text": "マスタリングを行う", "status": "in_progress"}
+            ]}),
+        ),
+        call(
+            "create_midi_part",
+            json!({"name": "Drums", "instrument": "Float Drums", "bars": "1-1", "notes": "1:1 C2 1 110"}),
+        ),
+        Err("The AI provider timed out.".into()),
+    ]);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "ドラムを作ってマスタリングして",
+        RoutePlan {
+            response_language: "ja-JP".into(),
+            ..edit_route()
+        },
+    );
+    assert_eq!(run_artifact(&result).status, "partial");
+    assert!(
+        result
+            .response
+            .text
+            .contains("ここまでに適用した編集（1件）"),
+        "{}",
+        result.response.text
+    );
+    assert!(
+        result.response.text.contains("計画 1/2 ステップ完了"),
+        "{}",
+        result.response.text
+    );
+    assert!(
+        result.response.text.contains("Drums"),
+        "{}",
+        result.response.text
+    );
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn prompt_examples_match_commands_and_the_builtin_drum_map() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let provider = ScriptedProvider::new(vec![call("ask_user", json!({"question":"Which part?"}))]);
+    run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Create a drum part",
+        edit_route(),
+    );
+    let instructions = provider.system_instructions.lock().unwrap();
+    let prompt = &instructions[0];
+    let map = prompt
+        .lines()
+        .find(|line| line.starts_with("Float Drums pad map"))
+        .unwrap();
+    let notes: Vec<u8> = map
+        .split_once(": ")
+        .unwrap()
+        .1
+        .split('(')
+        .skip(1)
+        .map(|s| s.split(')').next().unwrap().parse().unwrap())
+        .collect();
+    let actual: Vec<u8> = (0..float_dsp::DRUM_PAD_COUNT)
+        .map(|slot| float_dsp::drum_pad_note(slot).unwrap())
+        .collect();
+    assert_eq!(notes, actual);
+    let examples = prompt
+        .lines()
+        .find(|line| line.starts_with("- Common raw Commands"))
+        .unwrap();
+    for kind in ["set_tempo", "add_marker", "add_track"] {
+        let payload = examples
+            .split(&format!("{kind} (`"))
+            .nth(1)
+            .unwrap()
+            .split('`')
+            .next()
+            .unwrap();
+        let payload: Value = serde_json::from_str(
+            &payload.replace("<uuid>", "00000000-0000-0000-0000-000000000001"),
+        )
+        .unwrap();
+        serde_json::from_value::<float_core::Command>(json!({"kind":kind,"payload":payload}))
+            .unwrap();
+    }
+    booted.runtime.close_session().unwrap();
 }

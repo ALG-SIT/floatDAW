@@ -93,10 +93,11 @@ struct CreateMidiPartArgs {
     gain_db: Option<f64>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum WriteMode {
     /// Add the notes and keep what is already there.
+    #[default]
     Append,
     /// Delete the existing notes that start inside `bars`, then add the notes.
     ReplaceRange,
@@ -111,7 +112,8 @@ struct WriteNotesArgs {
     bars: String,
     /// Notes in float-notes-v1 (see create_midi_part).
     notes: String,
-    /// `append` keeps existing notes; `replace_range` removes notes starting in `bars` first.
+    /// `append` (default) keeps existing notes; `replace_range` removes notes starting in `bars` first.
+    #[serde(default)]
     mode: WriteMode,
 }
 

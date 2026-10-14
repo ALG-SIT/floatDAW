@@ -231,7 +231,24 @@ pub(super) fn resolve_track<'a>(
         .collect();
     match matches.as_slice() {
         [one] => Ok(one),
-        [] => Err(track_not_found(project, spec, field)),
+        [] => {
+            if matches!(lower.as_str(), "master" | "master bus" | "マスター") {
+                if let Some(master_id) = project.mixer().master_track()
+                    && let Some(master) = project.track(master_id)
+                {
+                    return Ok(master);
+                }
+                let masters: Vec<&Track> = project
+                    .tracks()
+                    .iter()
+                    .filter(|t| t.kind() == float_core::TrackKind::Master)
+                    .collect();
+                if let [one] = masters.as_slice() {
+                    return Ok(one);
+                }
+            }
+            Err(track_not_found(project, spec, field))
+        }
         many => Err(ambiguous(
             project,
             spec,
@@ -275,13 +292,25 @@ fn track_not_found(project: &Project, spec: &str, field: &str) -> ToolError {
             .iter()
             .map(|t| (track_short_id(project, t), t.name())),
     );
+    let hint = if matches!(
+        spec.trim().to_lowercase().as_str(),
+        "master" | "master bus" | "マスター"
+    ) && !project
+        .tracks()
+        .iter()
+        .any(|t| t.kind() == float_core::TrackKind::Master)
+    {
+        "This project has no master track yet. Create one first with edit_commands (`{\"kind\":\"add_track\",\"payload\":{\"id\":\"<new-uuid>\",\"kind\":\"master\",\"name\":\"Master\"}}`), then add effects or adjust its mix."
+    } else {
+        "Call project_summary for the track list, then use a name or short ID (t:xxxx)."
+    };
     ToolError::new(
         ToolErrorCode::NotFound,
         format!("No track matches \"{spec}\"."),
     )
     .with_detail("field", json!(field))
     .with_detail("candidates", candidate_json(&candidates))
-    .with_hint("Call project_summary for the track list, then use a name or short ID (t:xxxx).")
+    .with_hint(hint)
 }
 
 /// Resolves an effect from `fx:xxxx` or a full instance UUID.
@@ -601,7 +630,7 @@ impl SoundCatalog {
             )
             .with_detail("field", json!(field))
             .with_hint(format!(
-                "Create the part with instrument \"Float Sampler\", then call load_factory_instrument with instrument_id \"{}\".",
+                "Create the part with instrument \"Float Sampler\", then use find_tools to enable load_factory_instrument and call it with instrument_id \"{}\".",
                 preset.id
             )));
         }
