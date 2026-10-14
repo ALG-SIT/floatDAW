@@ -1105,13 +1105,11 @@ impl RtThreeBandEq {
                     + coefficients[base + 2] * x2
                     - coefficients[base + 3] * y1
                     - coefficients[base + 4] * y2;
+                let output = if output.abs() < 1.0e-20 { 0.0 } else { output };
                 state[1].store(x1.to_bits(), Ordering::Relaxed);
                 state[0].store(value.to_bits(), Ordering::Relaxed);
                 state[3].store(y1.to_bits(), Ordering::Relaxed);
-                state[2].store(
-                    if output.abs() < 1.0e-20 { 0.0 } else { output }.to_bits(),
-                    Ordering::Relaxed,
-                );
+                state[2].store(output.to_bits(), Ordering::Relaxed);
                 value = output;
             }
             *sample = value;
@@ -2937,6 +2935,30 @@ mod tests {
             }
         }
         assert!(10.0 * (output_energy / input_energy).log10() > 10.0);
+    }
+
+    #[test]
+    fn realtime_eq_passes_flushed_section_output_to_the_next_section() {
+        let RtPluginProcessor::Eq(eq) =
+            RtPluginProcessor::builtin("float.eq", 48_000, &BTreeMap::new(), 0).unwrap()
+        else {
+            panic!("EQ factory returned a different processor");
+        };
+        let mut left = 1.0e-30_f32;
+        let mut right = left;
+        eq.process_frame(&mut left, &mut right);
+
+        assert_eq!(left.to_bits(), 0);
+        assert_eq!(right.to_bits(), 0);
+        for channel in &eq.state {
+            for next_section_input in [4, 8] {
+                assert_eq!(
+                    channel[next_section_input].load(Ordering::Relaxed),
+                    0.0_f32.to_bits(),
+                    "flushed output must become the following section's input"
+                );
+            }
+        }
     }
 
     #[test]
