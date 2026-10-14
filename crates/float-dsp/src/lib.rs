@@ -803,6 +803,12 @@ const SYNTH_VOICE_RESERVED: u8 = u8::MAX - 1;
 const PITCH_BEND_CENTER: u16 = 8_192;
 const PITCH_BEND_RANGE_SEMITONES: f64 = 2.0;
 
+fn pack_synth_gain(gain_db: f64) -> u64 {
+    let db = gain_db as f32;
+    let linear = 10.0_f64.powf(gain_db / 20.0) as f32;
+    u64::from(db.to_bits()) | (u64::from(linear.to_bits()) << 32)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum EnvelopeStage {
@@ -912,8 +918,7 @@ pub struct PolySynth {
     filter_resonance: AtomicU64,
     filter_env_amount: AtomicU64,
     velocity_sensitivity: AtomicU64,
-    gain_db: AtomicU64,
-    output_gain: AtomicU64,
+    gain: AtomicU64,
     pitch_bend_ratio: AtomicU64,
     sustain_pedal: AtomicBool,
     mod_wheel: AtomicU8,
@@ -958,8 +963,7 @@ impl PolySynth {
             filter_resonance: AtomicU64::new(0.1_f64.to_bits()),
             filter_env_amount: AtomicU64::new(0.25_f64.to_bits()),
             velocity_sensitivity: AtomicU64::new(0.8_f64.to_bits()),
-            gain_db: AtomicU64::new((-12.0_f64).to_bits()),
-            output_gain: AtomicU64::new(10.0_f64.powf(-12.0 / 20.0).to_bits()),
+            gain: AtomicU64::new(pack_synth_gain(-12.0)),
             pitch_bend_ratio: AtomicU64::new(1.0_f64.to_bits()),
             sustain_pedal: AtomicBool::new(false),
             mod_wheel: AtomicU8::new(0),
@@ -978,6 +982,9 @@ impl PolySynth {
             self.waveform.store(value as u8, Ordering::Release);
             return true;
         }
+        if id == "gain_db" {
+            return self.set_gain_db(value);
+        }
         let target = match id {
             "attack_ms" if (0.1..=5_000.0).contains(&value) => &self.attack_ms,
             "decay_ms" if (1.0..=5_000.0).contains(&value) => &self.decay_ms,
@@ -987,14 +994,18 @@ impl PolySynth {
             "filter_resonance" if (0.0..=1.0).contains(&value) => &self.filter_resonance,
             "filter_env_amount" if (-1.0..=1.0).contains(&value) => &self.filter_env_amount,
             "velocity_sensitivity" if (0.0..=1.0).contains(&value) => &self.velocity_sensitivity,
-            "gain_db" if (-60.0..=12.0).contains(&value) => &self.gain_db,
             _ => return false,
         };
         target.store(value.to_bits(), Ordering::Release);
-        if id == "gain_db" {
-            self.output_gain
-                .store(10.0_f64.powf(value / 20.0).to_bits(), Ordering::Release);
+        true
+    }
+
+    /// Stores the display value and its render gain in one coherent atomic word.
+    fn set_gain_db(&self, value: f64) -> bool {
+        if !value.is_finite() || !(-60.0..=12.0).contains(&value) {
+            return false;
         }
+        self.gain.store(pack_synth_gain(value), Ordering::Release);
         true
     }
 
@@ -1010,7 +1021,10 @@ impl PolySynth {
             "filter_resonance" => &self.filter_resonance,
             "filter_env_amount" => &self.filter_env_amount,
             "velocity_sensitivity" => &self.velocity_sensitivity,
-            "gain_db" => &self.gain_db,
+            "gain_db" => {
+                let packed = self.gain.load(Ordering::Acquire);
+                return Some(f64::from(f32::from_bits(packed as u32)));
+            }
             _ => return None,
         };
         Some(f64::from_bits(value.load(Ordering::Acquire)))
@@ -1316,11 +1330,14 @@ impl PolySynth {
     pub fn has_live_notes(&self) -> bool {
         self.voices.iter().any(|voice| {
             let note = voice.note.load(Ordering::Acquire);
-            if note == SYNTH_VOICE_FREE || voice.scope.load(Ordering::Acquire) & 16 == 0 {
+            if note == SYNTH_VOICE_FREE {
                 return false;
             }
             if note == SYNTH_VOICE_RESERVED {
                 return true;
+            }
+            if voice.scope.load(Ordering::Acquire) & 16 == 0 {
+                return false;
             }
             if voice.key_down.load(Ordering::Acquire) {
                 return true;
@@ -1343,7 +1360,9 @@ impl PolySynth {
         let resonance = self.load(&self.filter_resonance);
         let env_amount = self.load(&self.filter_env_amount);
         let velocity_sensitivity = self.load(&self.velocity_sensitivity);
-        let gain = self.load(&self.output_gain);
+        let gain = f64::from(f32::from_bits(
+            (self.gain.load(Ordering::Acquire) >> 32) as u32,
+        ));
         let waveform = self.waveform.load(Ordering::Acquire);
         let bend_ratio = f64::from_bits(self.pitch_bend_ratio.load(Ordering::Acquire));
         let mod_wheel = f64::from(self.mod_wheel.load(Ordering::Acquire)) / 127.0;
@@ -4294,11 +4313,28 @@ mod tests {
         let synth = PolySynth::new(48_000);
         let voice = &synth.voices[0];
         voice.note.store(SYNTH_VOICE_RESERVED, Ordering::Release);
-        voice.scope.store(16, Ordering::Release);
+        voice.scope.store(0, Ordering::Release);
         voice.key_down.store(false, Ordering::Release);
         assert!(synth.has_live_notes());
         voice.note.store(SYNTH_VOICE_FREE, Ordering::Release);
         assert!(!synth.has_live_notes());
+    }
+
+    #[test]
+    fn synth_gain_display_and_render_value_share_one_packed_snapshot() {
+        let synth = PolySynth::new(48_000);
+        for requested in [-60.0, -12.345_678_9, 0.0, 12.0] {
+            assert!(synth.set_parameter("gain_db", requested));
+            let packed = synth.gain.load(Ordering::Acquire);
+            let db = f32::from_bits(packed as u32);
+            let linear = f32::from_bits((packed >> 32) as u32);
+            assert!((f64::from(db) - requested).abs() < 1.0e-5);
+            assert!((f64::from(linear) - 10.0_f64.powf(requested / 20.0)).abs() < 2.0e-7);
+            assert_eq!(synth.parameter("gain_db"), Some(f64::from(db)));
+        }
+        let before_invalid = synth.gain.load(Ordering::Acquire);
+        assert!(!synth.set_parameter("gain_db", 12.000_1));
+        assert_eq!(synth.gain.load(Ordering::Acquire), before_invalid);
     }
 
     #[test]
