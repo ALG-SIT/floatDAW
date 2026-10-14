@@ -1244,9 +1244,9 @@ impl DesktopFacade {
                 }
                 (_, Some(monitor)) => {
                     controller.status.received_note = monitor.received_note();
-                    controller.status.dropped_samples = monitor
-                        .dropped_events()
-                        .saturating_add(monitor.monitor_dropped_events());
+                    controller.status.dropped_samples = monitor.dropped_events();
+                    controller.status.monitor_dropped_events = monitor.monitor_dropped_events();
+                    controller.status.monitor_forward_failures = monitor.forward_failures();
                 }
                 (None, None) => {}
             }
@@ -1765,11 +1765,17 @@ impl DesktopFacade {
         controller.capture_clock_sample_rate = snapshot.project().meta().sample_rate();
         controller.status.dropped_samples = match controller.active.as_ref() {
             Some(ActiveRecording::Audio { monitor, .. }) => monitor.dropped_samples(),
-            Some(ActiveRecording::Midi { monitor, .. }) => monitor
-                .dropped_events()
-                .saturating_add(monitor.monitor_dropped_events()),
+            Some(ActiveRecording::Midi { monitor, .. }) => monitor.dropped_events(),
             None => 0,
         };
+        let (monitor_dropped, monitor_failures) = match controller.active.as_ref() {
+            Some(ActiveRecording::Midi { monitor, .. }) => {
+                (monitor.monitor_dropped_events(), monitor.forward_failures())
+            }
+            _ => (0, 0),
+        };
+        controller.status.monitor_dropped_events = monitor_dropped;
+        controller.status.monitor_forward_failures = monitor_failures;
         controller.status.recording = true;
         controller.status.recording_session_id = Some(Uuid::new_v4().to_string());
         controller.recording_start_revision =
@@ -1963,17 +1969,20 @@ impl DesktopFacade {
                 injected,
                 mut writer,
                 live_monitor,
-                monitor: _,
+                monitor,
                 start_sample,
                 track,
             } => {
                 drop(_stream);
                 drop(injected);
                 drop(live_monitor);
-                self.recording
-                    .lock()
-                    .map_err(|_| DesktopError::StateLock)?
-                    .transport_guard = None;
+                {
+                    let mut controller =
+                        self.recording.lock().map_err(|_| DesktopError::StateLock)?;
+                    controller.transport_guard = None;
+                    controller.status.monitor_dropped_events = monitor.monitor_dropped_events();
+                    controller.status.monitor_forward_failures = monitor.forward_failures();
+                }
                 writer.drain();
                 let (events, dropped) = writer.finish();
                 let stop_offset = self

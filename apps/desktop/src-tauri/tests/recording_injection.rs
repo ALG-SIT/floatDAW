@@ -249,6 +249,8 @@ fn midi_drop_count_is_exact_and_resets_for_the_next_take() {
 
     let second_started = facade.start_recording().unwrap();
     assert_eq!(second_started.dropped_samples, 0);
+    assert_eq!(second_started.monitor_dropped_events, 0);
+    assert_eq!(second_started.monitor_forward_failures, 0);
     let second = facade.stop_recording().unwrap();
     assert_eq!(second.dropped_samples, 0);
     runtime.close_session().unwrap();

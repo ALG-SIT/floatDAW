@@ -67,6 +67,12 @@ pub struct RecordingStatus {
     pub preview_frames: u64,
     /// Lost audio samples, or MIDI events for a MIDI take (legacy field name).
     pub dropped_samples: u64,
+    /// MIDI messages dropped by the independent live monitor, separate from retained take data.
+    #[serde(default)]
+    pub monitor_dropped_events: u64,
+    /// Live-monitor delivery failures after bounded retries.
+    #[serde(default)]
+    pub monitor_forward_failures: u64,
     /// Count-in length in bars (0, 1, or 2).
     pub count_in_bars: u8,
 }
@@ -1284,6 +1290,26 @@ impl EngineService {
 
 #[cfg(test)]
 mod input_tests {
+    #[test]
+    fn legacy_recording_status_defaults_independent_monitor_metrics() {
+        let mut legacy = serde_json::to_value(super::RecordingStatus::default()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("monitor_dropped_events");
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("monitor_forward_failures");
+        let status: super::RecordingStatus = serde_json::from_value(legacy).unwrap();
+        assert_eq!(status.dropped_samples, 0);
+        assert_eq!(status.monitor_dropped_events, 0);
+        assert_eq!(status.monitor_forward_failures, 0);
+        let encoded = serde_json::to_value(status).unwrap();
+        assert_eq!(encoded["monitor_dropped_events"], 0);
+        assert_eq!(encoded["monitor_forward_failures"], 0);
+    }
+
     use super::*;
 
     #[test]
