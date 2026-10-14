@@ -1226,16 +1226,36 @@ impl PolySynth {
                 let was_enabled = self.sustain_pedal.swap(enabled, Ordering::AcqRel);
                 if was_enabled && !enabled {
                     for voice in &self.voices {
+                        let note = voice.note.load(Ordering::Acquire);
+                        if note == SYNTH_VOICE_FREE
+                            || note == SYNTH_VOICE_RESERVED
+                            || voice.key_down.load(Ordering::Acquire)
+                            || EnvelopeStage::from_u8(voice.stage.load(Ordering::Acquire))
+                                == EnvelopeStage::Release
+                        {
+                            continue;
+                        }
+                        let generation = voice.generation.load(Ordering::Acquire);
                         if voice
                             .processing
                             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                             .is_err()
                         {
+                            if voice.note.load(Ordering::Acquire) == note
+                                && voice.generation.load(Ordering::Acquire) == generation
+                                && !voice.key_down.load(Ordering::Acquire)
+                                && EnvelopeStage::from_u8(voice.stage.load(Ordering::Acquire))
+                                    != EnvelopeStage::Release
+                            {
+                                voice
+                                    .pending_release_generation
+                                    .store(generation, Ordering::Release);
+                            }
                             continue;
                         }
-                        if !voice.key_down.load(Ordering::Acquire)
-                            && voice.note.load(Ordering::Acquire) != SYNTH_VOICE_FREE
-                            && voice.note.load(Ordering::Acquire) != SYNTH_VOICE_RESERVED
+                        if voice.note.load(Ordering::Acquire) == note
+                            && voice.generation.load(Ordering::Acquire) == generation
+                            && !voice.key_down.load(Ordering::Acquire)
                             && EnvelopeStage::from_u8(voice.stage.load(Ordering::Acquire))
                                 != EnvelopeStage::Release
                         {
@@ -1358,12 +1378,13 @@ impl PolySynth {
                 .pending_release_generation
                 .compare_exchange(generation, u32::MAX, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
-                && voice.key_down.swap(false, Ordering::AcqRel)
-                && !self.sustain_pedal.load(Ordering::Acquire)
             {
-                voice
-                    .stage
-                    .store(EnvelopeStage::Release as u8, Ordering::Release);
+                voice.key_down.store(false, Ordering::Release);
+                if !self.sustain_pedal.load(Ordering::Acquire) {
+                    voice
+                        .stage
+                        .store(EnvelopeStage::Release as u8, Ordering::Release);
+                }
             }
             let stage = EnvelopeStage::from_u8(voice.stage.load(Ordering::Acquire));
             let previous_level = f64::from_bits(voice.level.load(Ordering::Relaxed));
@@ -4466,6 +4487,49 @@ mod tests {
             synth.process_frame(&mut left, &mut right);
         }
         assert_eq!(synth.active_voice_count(), 0);
+    }
+
+    #[test]
+    fn sustain_pedal_off_releases_busy_attack_and_decay_voices() {
+        for (attack_ms, frames_to_decay, expected_stage) in [
+            (5_000.0, 0, EnvelopeStage::Attack),
+            (0.1, 64, EnvelopeStage::Decay),
+        ] {
+            let synth = PolySynth::new(48_000);
+            assert!(synth.set_parameter("attack_ms", attack_ms));
+            assert!(synth.set_parameter("decay_ms", 5_000.0));
+            assert!(synth.set_parameter("release_ms", 1.0));
+            synth.control_change(64, 127);
+            synth.note_on(60, 100);
+            for _ in 0..frames_to_decay {
+                synth.process_frame(&mut 0.0, &mut 0.0);
+            }
+            synth.note_off(60);
+            let voice = &synth.voices[0];
+            assert_eq!(
+                EnvelopeStage::from_u8(voice.stage.load(Ordering::Acquire)),
+                expected_stage
+            );
+
+            let generation = voice.generation.load(Ordering::Acquire);
+            voice.processing.store(true, Ordering::Release);
+            synth.control_change(64, 0);
+            assert_eq!(
+                voice.pending_release_generation.load(Ordering::Acquire),
+                generation,
+                "pedal-off release is queued for the busy voice generation"
+            );
+            voice.processing.store(false, Ordering::Release);
+
+            for _ in 0..1_024 {
+                synth.process_frame(&mut 0.0, &mut 0.0);
+            }
+            assert_eq!(
+                synth.active_voice_count(),
+                0,
+                "long {expected_stage:?} must not survive pedal-off"
+            );
+        }
     }
 
     #[test]
