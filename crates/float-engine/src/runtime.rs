@@ -220,10 +220,20 @@ impl GraphRuntime {
             .preview_effect_parameter(instance, parameter, value)
     }
 
-    fn trigger_instrument_note(&self, instance: InstanceId, note: u8, velocity: u8) -> bool {
+    fn automation_parameter_is_latency_safe(&self, instance: InstanceId, parameter: &str) -> bool {
         self.current
             .get()
-            .trigger_instrument_note(instance, note, velocity)
+            .automation_parameter_is_latency_safe(instance, parameter)
+    }
+
+    fn can_trigger_instrument_note(&self, instance: InstanceId) -> bool {
+        self.current.get().can_trigger_instrument_note(instance)
+    }
+
+    fn request_instance_live_midi_reset(&self, instance: InstanceId) -> bool {
+        self.current
+            .get()
+            .request_instance_live_midi_reset(instance)
     }
 
     fn kill_sandbox_child_for_test(&self, instance_id: InstanceId) -> bool {
@@ -327,6 +337,11 @@ impl PlaybackRuntime {
     /// Returns the single Service-side SetParam producer.
     pub fn event_sender(&mut self) -> &mut RtEventSender {
         &mut self.event_sender
+    }
+
+    /// Requests an RT-side clear of held live-MIDI state on the current graph.
+    pub fn request_live_midi_reset(&self, track: float_core::TrackId) -> bool {
+        self.graph.current.get().request_live_midi_reset(track)
     }
 
     /// Moves the single RT processor into an audio backend callback.
@@ -605,9 +620,44 @@ impl PlaybackRuntime {
             .preview_effect_parameter(instance, parameter, value)
     }
 
+    /// Checks that an automated parameter does not require PDC re-resolution.
+    pub fn automation_parameter_is_latency_safe(
+        &self,
+        instance: InstanceId,
+        parameter: &str,
+    ) -> bool {
+        self.graph
+            .automation_parameter_is_latency_safe(instance, parameter)
+    }
+
     /// Plays one note on a built-in instrument for audition.
-    pub fn trigger_instrument_note(&self, instance: InstanceId, note: u8, velocity: u8) -> bool {
-        self.graph.trigger_instrument_note(instance, note, velocity)
+    pub fn trigger_instrument_note(
+        &mut self,
+        instance: InstanceId,
+        note: u8,
+        velocity: u8,
+    ) -> bool {
+        if note > 127 || velocity > 127 || !self.graph.can_trigger_instrument_note(instance) {
+            return false;
+        }
+        let accepted = self
+            .event_sender
+            .send(
+                1,
+                crate::BlockEvent {
+                    sample_offset: 0,
+                    event: crate::RtEvent::InstrumentNote {
+                        instance,
+                        note,
+                        velocity,
+                    },
+                },
+            )
+            .is_ok();
+        if !accepted && velocity == 0 {
+            self.graph.request_instance_live_midi_reset(instance);
+        }
+        accepted
     }
 
     /// Kills one sandbox child process for crash-containment regression tests.

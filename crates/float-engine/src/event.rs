@@ -44,6 +44,8 @@ pub enum RtPluginParameter {
     ClapParamId(u32),
     /// Backend-neutral VST3 parameter id.
     Vst3ParamId(u32),
+    /// Backend-neutral Audio Unit parameter id.
+    AuParamId(u32),
 }
 
 impl RtPluginParameter {
@@ -59,7 +61,7 @@ impl RtPluginParameter {
             Self::CompressorReleaseMs => Some("release_ms"),
             Self::CompressorMakeupGainDb => Some("makeup_gain_db"),
             Self::BuiltinParamId(id) => builtin_parameter_name(id),
-            Self::ClapParamId(_) | Self::Vst3ParamId(_) => None,
+            Self::ClapParamId(_) | Self::Vst3ParamId(_) | Self::AuParamId(_) => None,
         }
     }
 
@@ -112,6 +114,26 @@ pub enum RtEvent {
         value: f64,
         /// Touch, latch, or suspend behavior.
         write: AutomationWrite,
+    },
+    /// Audition one exact instrument instance inside the audio callback.
+    InstrumentNote {
+        /// Stable instrument instance target.
+        instance: InstanceId,
+        /// Seven-bit MIDI key.
+        note: u8,
+        /// Seven-bit velocity; zero releases the audition note.
+        velocity: u8,
+    },
+    /// A short channel message preserving the input channel and program selection.
+    MidiChannelMessage {
+        /// Direct compiled-track target.
+        track: TrackId,
+        /// MIDI channel status byte.
+        status: u8,
+        /// First seven-bit data byte.
+        data1: u8,
+        /// Second seven-bit data byte, zero for two-byte messages.
+        data2: u8,
     },
     /// MIDI note-on at a block-local sample.
     NoteOn {
@@ -218,6 +240,9 @@ pub enum EventQueueError {
         /// Rejected value.
         value: f64,
     },
+    /// The live MIDI payload is not a supported seven-bit channel message.
+    #[error("invalid live MIDI channel message")]
+    InvalidMidiMessage,
     /// Every preallocated per-parameter overflow mailbox was assigned.
     #[error("RT event overflow mailboxes are exhausted")]
     OverflowMailboxesExhausted,
@@ -239,6 +264,23 @@ impl RtEventSender {
                 block_frames,
             });
         }
+        if let RtEvent::MidiChannelMessage {
+            status,
+            data1,
+            data2,
+            ..
+        } = event.event
+            && (!matches!(status & 0xf0, 0x80 | 0x90 | 0xb0 | 0xc0 | 0xd0 | 0xe0)
+                || data1 > 127
+                || data2 > 127)
+        {
+            return Err(EventQueueError::InvalidMidiMessage);
+        }
+        if let RtEvent::InstrumentNote { note, velocity, .. } = event.event
+            && (note > 127 || velocity > 127)
+        {
+            return Err(EventQueueError::InvalidMidiMessage);
+        }
         match event.event {
             RtEvent::SetParam {
                 parameter, value, ..
@@ -252,10 +294,12 @@ impl RtEventSender {
                 return Err(EventQueueError::InvalidPluginValue { value });
             }
             RtEvent::SetPluginParam { .. } => {}
-            RtEvent::NoteOn { .. }
+            RtEvent::InstrumentNote { .. }
+            | RtEvent::NoteOn { .. }
             | RtEvent::NoteOff { .. }
             | RtEvent::PitchBend { .. }
             | RtEvent::ControlChange { .. }
+            | RtEvent::MidiChannelMessage { .. }
             | RtEvent::ChannelPressure { .. } => {}
         }
         match self.producer.push(event) {
@@ -263,10 +307,12 @@ impl RtEventSender {
             Err(PushError::Full(event)) => {
                 if matches!(
                     event.event,
-                    RtEvent::NoteOn { .. }
+                    RtEvent::InstrumentNote { .. }
+                        | RtEvent::NoteOn { .. }
                         | RtEvent::NoteOff { .. }
                         | RtEvent::PitchBend { .. }
                         | RtEvent::ControlChange { .. }
+                        | RtEvent::MidiChannelMessage { .. }
                         | RtEvent::ChannelPressure { .. }
                 ) {
                     return Err(EventQueueError::OverflowMailboxesExhausted);
@@ -436,10 +482,12 @@ impl LatestSetParamSlot {
         let (value, write) = match event.event {
             RtEvent::SetParam { value, write, .. } => (value, write.map_or(u8::MAX, write_code)),
             RtEvent::SetPluginParam { value, write, .. } => (value, write_code(write)),
-            RtEvent::NoteOn { .. }
+            RtEvent::InstrumentNote { .. }
+            | RtEvent::NoteOn { .. }
             | RtEvent::NoteOff { .. }
             | RtEvent::PitchBend { .. }
             | RtEvent::ControlChange { .. }
+            | RtEvent::MidiChannelMessage { .. }
             | RtEvent::ChannelPressure { .. } => return,
         };
         self.sequence.fetch_add(1, Ordering::AcqRel);
@@ -531,10 +579,12 @@ fn overflow_key(event: BlockEvent) -> Option<OverflowKey> {
             event_kind: 1,
             parameter: plugin_parameter_code(parameter),
         }),
-        RtEvent::NoteOn { .. }
+        RtEvent::InstrumentNote { .. }
+        | RtEvent::NoteOn { .. }
         | RtEvent::NoteOff { .. }
         | RtEvent::PitchBend { .. }
         | RtEvent::ControlChange { .. }
+        | RtEvent::MidiChannelMessage { .. }
         | RtEvent::ChannelPressure { .. } => None,
     }
 }
@@ -561,6 +611,7 @@ const BUILTIN_PARAMETER_NAMESPACE: u64 = 0;
 const CLAP_PARAMETER_NAMESPACE: u64 = 1_u64 << 32;
 const VST3_PARAMETER_NAMESPACE: u64 = 2_u64 << 32;
 const GENERIC_BUILTIN_PARAMETER_NAMESPACE: u64 = 3_u64 << 32;
+const AU_PARAMETER_NAMESPACE: u64 = 4_u64 << 32;
 
 const fn plugin_parameter_code(parameter: RtPluginParameter) -> u64 {
     match parameter {
@@ -576,6 +627,7 @@ const fn plugin_parameter_code(parameter: RtPluginParameter) -> u64 {
         RtPluginParameter::BuiltinParamId(id) => GENERIC_BUILTIN_PARAMETER_NAMESPACE | id as u64,
         RtPluginParameter::ClapParamId(id) => CLAP_PARAMETER_NAMESPACE | id as u64,
         RtPluginParameter::Vst3ParamId(id) => VST3_PARAMETER_NAMESPACE | id as u64,
+        RtPluginParameter::AuParamId(id) => AU_PARAMETER_NAMESPACE | id as u64,
     }
 }
 
@@ -583,6 +635,7 @@ fn plugin_parameter_from_code(code: u64) -> Option<RtPluginParameter> {
     match code >> 32 {
         1 => Some(RtPluginParameter::ClapParamId(code as u32)),
         2 => Some(RtPluginParameter::Vst3ParamId(code as u32)),
+        4 => Some(RtPluginParameter::AuParamId(code as u32)),
         3 => u8::try_from(code as u32).ok().and_then(|id| {
             builtin_parameter_name(id).map(|_| RtPluginParameter::BuiltinParamId(id))
         }),
@@ -664,6 +717,102 @@ fn builtin_parameter_code(id: &str) -> Option<u8> {
         "filter_env_amount" => 33,
         "velocity_sensitivity" => 34,
         "gain_db" => 35,
+        "kick_tune" => 36,
+        "kick_decay_ms" => 37,
+        "kick_tone" => 38,
+        "kick_gain_db" => 39,
+        "kick_pan" => 40,
+        "snare_tune" => 41,
+        "snare_decay_ms" => 42,
+        "snare_tone" => 43,
+        "snare_gain_db" => 44,
+        "snare_pan" => 45,
+        "clap_tune" => 46,
+        "clap_decay_ms" => 47,
+        "clap_tone" => 48,
+        "clap_gain_db" => 49,
+        "clap_pan" => 50,
+        "closed_hat_tune" => 51,
+        "closed_hat_decay_ms" => 52,
+        "closed_hat_tone" => 53,
+        "closed_hat_gain_db" => 54,
+        "closed_hat_pan" => 55,
+        "open_hat_tune" => 56,
+        "open_hat_decay_ms" => 57,
+        "open_hat_tone" => 58,
+        "open_hat_gain_db" => 59,
+        "open_hat_pan" => 60,
+        "low_tom_tune" => 61,
+        "low_tom_decay_ms" => 62,
+        "low_tom_tone" => 63,
+        "low_tom_gain_db" => 64,
+        "low_tom_pan" => 65,
+        "mid_tom_tune" => 66,
+        "mid_tom_decay_ms" => 67,
+        "mid_tom_tone" => 68,
+        "mid_tom_gain_db" => 69,
+        "mid_tom_pan" => 70,
+        "high_tom_tune" => 71,
+        "high_tom_decay_ms" => 72,
+        "high_tom_tone" => 73,
+        "high_tom_gain_db" => 74,
+        "high_tom_pan" => 75,
+        "zone1_root_note" => 76,
+        "zone1_low_note" => 77,
+        "zone1_high_note" => 78,
+        "zone1_tune" => 79,
+        "zone1_gain_db" => 80,
+        "zone1_pan" => 81,
+        "zone1_loop" => 82,
+        "zone2_root_note" => 83,
+        "zone2_low_note" => 84,
+        "zone2_high_note" => 85,
+        "zone2_tune" => 86,
+        "zone2_gain_db" => 87,
+        "zone2_pan" => 88,
+        "zone2_loop" => 89,
+        "zone3_root_note" => 90,
+        "zone3_low_note" => 91,
+        "zone3_high_note" => 92,
+        "zone3_tune" => 93,
+        "zone3_gain_db" => 94,
+        "zone3_pan" => 95,
+        "zone3_loop" => 96,
+        "zone4_root_note" => 97,
+        "zone4_low_note" => 98,
+        "zone4_high_note" => 99,
+        "zone4_tune" => 100,
+        "zone4_gain_db" => 101,
+        "zone4_pan" => 102,
+        "zone4_loop" => 103,
+        "zone5_root_note" => 104,
+        "zone5_low_note" => 105,
+        "zone5_high_note" => 106,
+        "zone5_tune" => 107,
+        "zone5_gain_db" => 108,
+        "zone5_pan" => 109,
+        "zone5_loop" => 110,
+        "zone6_root_note" => 111,
+        "zone6_low_note" => 112,
+        "zone6_high_note" => 113,
+        "zone6_tune" => 114,
+        "zone6_gain_db" => 115,
+        "zone6_pan" => 116,
+        "zone6_loop" => 117,
+        "zone7_root_note" => 118,
+        "zone7_low_note" => 119,
+        "zone7_high_note" => 120,
+        "zone7_tune" => 121,
+        "zone7_gain_db" => 122,
+        "zone7_pan" => 123,
+        "zone7_loop" => 124,
+        "zone8_root_note" => 125,
+        "zone8_low_note" => 126,
+        "zone8_high_note" => 127,
+        "zone8_tune" => 128,
+        "zone8_gain_db" => 129,
+        "zone8_pan" => 130,
+        "zone8_loop" => 131,
         _ => return None,
     })
 }
@@ -706,6 +855,102 @@ const fn builtin_parameter_name(id: u8) -> Option<&'static str> {
         33 => Some("filter_env_amount"),
         34 => Some("velocity_sensitivity"),
         35 => Some("gain_db"),
+        36 => Some("kick_tune"),
+        37 => Some("kick_decay_ms"),
+        38 => Some("kick_tone"),
+        39 => Some("kick_gain_db"),
+        40 => Some("kick_pan"),
+        41 => Some("snare_tune"),
+        42 => Some("snare_decay_ms"),
+        43 => Some("snare_tone"),
+        44 => Some("snare_gain_db"),
+        45 => Some("snare_pan"),
+        46 => Some("clap_tune"),
+        47 => Some("clap_decay_ms"),
+        48 => Some("clap_tone"),
+        49 => Some("clap_gain_db"),
+        50 => Some("clap_pan"),
+        51 => Some("closed_hat_tune"),
+        52 => Some("closed_hat_decay_ms"),
+        53 => Some("closed_hat_tone"),
+        54 => Some("closed_hat_gain_db"),
+        55 => Some("closed_hat_pan"),
+        56 => Some("open_hat_tune"),
+        57 => Some("open_hat_decay_ms"),
+        58 => Some("open_hat_tone"),
+        59 => Some("open_hat_gain_db"),
+        60 => Some("open_hat_pan"),
+        61 => Some("low_tom_tune"),
+        62 => Some("low_tom_decay_ms"),
+        63 => Some("low_tom_tone"),
+        64 => Some("low_tom_gain_db"),
+        65 => Some("low_tom_pan"),
+        66 => Some("mid_tom_tune"),
+        67 => Some("mid_tom_decay_ms"),
+        68 => Some("mid_tom_tone"),
+        69 => Some("mid_tom_gain_db"),
+        70 => Some("mid_tom_pan"),
+        71 => Some("high_tom_tune"),
+        72 => Some("high_tom_decay_ms"),
+        73 => Some("high_tom_tone"),
+        74 => Some("high_tom_gain_db"),
+        75 => Some("high_tom_pan"),
+        76 => Some("zone1_root_note"),
+        77 => Some("zone1_low_note"),
+        78 => Some("zone1_high_note"),
+        79 => Some("zone1_tune"),
+        80 => Some("zone1_gain_db"),
+        81 => Some("zone1_pan"),
+        82 => Some("zone1_loop"),
+        83 => Some("zone2_root_note"),
+        84 => Some("zone2_low_note"),
+        85 => Some("zone2_high_note"),
+        86 => Some("zone2_tune"),
+        87 => Some("zone2_gain_db"),
+        88 => Some("zone2_pan"),
+        89 => Some("zone2_loop"),
+        90 => Some("zone3_root_note"),
+        91 => Some("zone3_low_note"),
+        92 => Some("zone3_high_note"),
+        93 => Some("zone3_tune"),
+        94 => Some("zone3_gain_db"),
+        95 => Some("zone3_pan"),
+        96 => Some("zone3_loop"),
+        97 => Some("zone4_root_note"),
+        98 => Some("zone4_low_note"),
+        99 => Some("zone4_high_note"),
+        100 => Some("zone4_tune"),
+        101 => Some("zone4_gain_db"),
+        102 => Some("zone4_pan"),
+        103 => Some("zone4_loop"),
+        104 => Some("zone5_root_note"),
+        105 => Some("zone5_low_note"),
+        106 => Some("zone5_high_note"),
+        107 => Some("zone5_tune"),
+        108 => Some("zone5_gain_db"),
+        109 => Some("zone5_pan"),
+        110 => Some("zone5_loop"),
+        111 => Some("zone6_root_note"),
+        112 => Some("zone6_low_note"),
+        113 => Some("zone6_high_note"),
+        114 => Some("zone6_tune"),
+        115 => Some("zone6_gain_db"),
+        116 => Some("zone6_pan"),
+        117 => Some("zone6_loop"),
+        118 => Some("zone7_root_note"),
+        119 => Some("zone7_low_note"),
+        120 => Some("zone7_high_note"),
+        121 => Some("zone7_tune"),
+        122 => Some("zone7_gain_db"),
+        123 => Some("zone7_pan"),
+        124 => Some("zone7_loop"),
+        125 => Some("zone8_root_note"),
+        126 => Some("zone8_low_note"),
+        127 => Some("zone8_high_note"),
+        128 => Some("zone8_tune"),
+        129 => Some("zone8_gain_db"),
+        130 => Some("zone8_pan"),
+        131 => Some("zone8_loop"),
         _ => None,
     }
 }
@@ -715,8 +960,36 @@ mod builtin_parameter_tests {
     use super::*;
 
     #[test]
+    fn live_channel_messages_validate_and_fail_explicitly_on_queue_overflow() {
+        let (mut sender, _receiver) = event_queue(1);
+        let track = TrackId::from_uuid(Uuid::from_u128(17));
+        let event = |status, data1, data2| BlockEvent {
+            sample_offset: 0,
+            event: RtEvent::MidiChannelMessage {
+                track,
+                status,
+                data1,
+                data2,
+            },
+        };
+        assert_eq!(
+            sender.send(1, event(0xf8, 0, 0)),
+            Err(EventQueueError::InvalidMidiMessage)
+        );
+        assert_eq!(
+            sender.send(1, event(0x99, 128, 0)),
+            Err(EventQueueError::InvalidMidiMessage)
+        );
+        sender.send(1, event(0xc9, 7, 0)).unwrap();
+        assert_eq!(
+            sender.send(1, event(0x89, 60, 0)),
+            Err(EventQueueError::OverflowMailboxesExhausted)
+        );
+    }
+
+    #[test]
     fn every_registered_builtin_parameter_round_trips_through_the_rt_code() {
-        for code in 0..=35 {
+        for code in 0..=131 {
             let name = builtin_parameter_name(code).expect("registered code");
             let parameter = RtPluginParameter::from_builtin_id(name).expect("registered name");
             assert_eq!(parameter.builtin_id(), Some(name));
@@ -726,5 +999,15 @@ mod builtin_parameter_tests {
             );
         }
         assert!(RtPluginParameter::from_builtin_id("unknown").is_none());
+        for parameter in [
+            RtPluginParameter::ClapParamId(17),
+            RtPluginParameter::Vst3ParamId(23),
+            RtPluginParameter::AuParamId(41),
+        ] {
+            assert_eq!(
+                plugin_parameter_from_code(plugin_parameter_code(parameter)),
+                Some(parameter)
+            );
+        }
     }
 }

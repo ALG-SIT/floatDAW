@@ -453,6 +453,23 @@ pub async fn apply_internal_arrangement_batch(
     .await
 }
 
+/// Auditions an active automation lane without changing project history.
+#[tauri::command]
+pub async fn preview_automation_value(
+    state: State<'_, Arc<DesktopRuntime>>,
+    target: float_core::AutomationTarget,
+    value: f64,
+    end: bool,
+) -> Result<(), String> {
+    let facade = state.facade.clone();
+    run_service_call("preview_automation_value", move || {
+        facade
+            .preview_automation_value(target, value, end)
+            .map_err(error_string)
+    })
+    .await
+}
+
 /// Updates only the active graph's track target atomics.
 #[tauri::command]
 pub async fn preview_track_param(

@@ -26,6 +26,16 @@ fn mapped_proxy_prefetches_and_reports_far_seek_underrun() {
         buffer.sample_at(100, 0).to_bits(),
         (100.0f32 / 40_000.0).to_bits()
     );
+    let cursor = buffer.cursor(0, false).unwrap();
+    let before = buffer.underruns();
+    assert_eq!(cursor.sample_at(39_999, 0), 0.0);
+    assert!(
+        buffer.underruns() > before,
+        "clip cursor misses must reach service metrics"
+    );
+    drop(cursor);
+    let after_drop = buffer.underruns();
+    assert!(after_drop > 0, "metrics survive cursor retirement");
     assert_eq!(buffer.sample_at(39_999, 0), 0.0);
     assert!(buffer.underruns() >= 1);
     std::thread::sleep(std::time::Duration::from_millis(10));

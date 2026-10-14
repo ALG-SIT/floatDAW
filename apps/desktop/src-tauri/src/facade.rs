@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::events::EventSink;
 
@@ -16,10 +16,11 @@ use float_core::{
     TrackParam, command_capability,
 };
 use float_engine::{
-    AudioCaptureMonitor, AudioInputAdapter, AudioInputStream, AudioRecordingWriter, CpalBackend,
-    EngineServiceThread, EngineServiceThreadError, ExportConfig, ExportProgress, InjectedMidiEvent,
-    InjectedMidiInput, InputDeviceInfo, InputStreamRequest, MidiCaptureMonitor, MidiInputStream,
-    MidiRecordingWriter, RecordedAudio, RecordingError, RecordingStatus, open_file_input,
+    AudioCaptureGate, AudioCaptureMonitor, AudioInputAdapter, AudioInputStream,
+    AudioRecordingWriter, CpalBackend, EngineServiceThread, EngineServiceThreadError, ExportConfig,
+    ExportProgress, InjectedMidiEvent, InjectedMidiInput, InputDeviceInfo, InputStreamRequest,
+    MidiCaptureGate, MidiCaptureMonitor, MidiInputStream, MidiRecordingWriter, RecordedAudio,
+    RecordingError, RecordingStatus, open_file_input,
 };
 use float_media::MediaImportService;
 use float_media::MissingFileResolution;
@@ -61,9 +62,84 @@ pub(crate) fn advance_musical_bars(
     Ok(cursor)
 }
 
+fn midi_channel_event(
+    track: TrackId,
+    message: float_engine::MidiInputEvent,
+) -> Option<float_engine::RtEvent> {
+    let family = message.status & 0xf0;
+    // Polyphonic key pressure (0xA0) is outside the engine's RtEvent MIDI
+    // contract. Ignore it here so an unsupported controller message does not
+    // fail closed and stop monitoring later notes for the armed take.
+    if !matches!(family, 0x80 | 0x90 | 0xb0 | 0xc0 | 0xd0 | 0xe0)
+        || message.data1 > 0x7f
+        || message.data2 > 0x7f
+    {
+        return None;
+    }
+    Some(float_engine::RtEvent::MidiChannelMessage {
+        track,
+        status: message.status,
+        data1: message.data1,
+        data2: message.data2,
+    })
+}
+
+#[cfg(test)]
+mod midi_channel_event_tests {
+    use super::*;
+
+    fn message(status: u8, data1: u8, data2: u8) -> float_engine::MidiInputEvent {
+        float_engine::MidiInputEvent {
+            sample_offset: 0,
+            status,
+            data1,
+            data2,
+        }
+    }
+
+    #[test]
+    fn preserves_channel_voice_status_and_payload_for_note_and_program_messages() {
+        let track = TrackId::from_uuid(Uuid::from_u128(0xabc));
+        assert_eq!(
+            midi_channel_event(track, message(0x93, 60, 100)),
+            Some(float_engine::RtEvent::MidiChannelMessage {
+                track,
+                status: 0x93,
+                data1: 60,
+                data2: 100,
+            })
+        );
+        assert_eq!(
+            midi_channel_event(track, message(0xc2, 12, 0)),
+            Some(float_engine::RtEvent::MidiChannelMessage {
+                track,
+                status: 0xc2,
+                data1: 12,
+                data2: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_system_status_and_invalid_channel_data() {
+        let track = TrackId::from_uuid(Uuid::from_u128(0xabd));
+        assert!(midi_channel_event(track, message(0xf8, 0, 0)).is_none());
+        assert!(midi_channel_event(track, message(0x90, 0x80, 1)).is_none());
+    }
+
+    #[test]
+    fn ignores_unsupported_polyphonic_aftertouch_without_disabling_later_notes() {
+        let track = TrackId::from_uuid(Uuid::from_u128(0xabe));
+        assert!(midi_channel_event(track, message(0xa0, 60, 100)).is_none());
+        assert!(midi_channel_event(track, message(0x90, 60, 100)).is_some());
+    }
+}
+
 /// JSON waveform response carrying explicit covered source bounds.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PeakQueryView {
+    /// Number of channels available in the source media.
+    pub channels: u16,
     pub data: Vec<f32>,
     pub start_frame: u64,
     pub end_frame: u64,
@@ -716,6 +792,9 @@ pub enum DesktopError {
     /// Shared desktop status lock was poisoned.
     #[error("desktop state lock failed")]
     StateLock,
+    /// The engine refused an automation preview for the requested target/value.
+    #[error("the automation preview was refused")]
+    AutomationPreviewRefused,
     /// Imported WAV length did not fit the Phase 0 sample domain.
     #[error("selected media has too many frames for the Phase 0 clip model")]
     MediaTooLong,
@@ -778,6 +857,7 @@ enum ActiveRecording {
         _stream: Option<MidiInputStream>,
         injected: Option<Arc<InjectedMidiInput>>,
         writer: MidiRecordingWriter,
+        live_monitor: float_engine::MidiLiveMonitor,
         monitor: MidiCaptureMonitor,
         start_sample: u64,
         track: TrackId,
@@ -811,6 +891,18 @@ struct RecordingController {
     pending: Option<PendingRecordingTake>,
     recording_start_revision: Option<ProjectRevision>,
     take_number: u32,
+    armed_midi: Option<ArmedMidiMonitor>,
+    capture_clock_started: Option<Instant>,
+    capture_clock_sample_rate: u32,
+}
+
+struct ArmedMidiMonitor {
+    // Disconnect the producer before the monitor drains and releases held notes.
+    _stream: MidiInputStream,
+    _live: float_engine::MidiLiveMonitor,
+    writer: MidiRecordingWriter,
+    monitor: MidiCaptureMonitor,
+    capture_gate: MidiCaptureGate,
 }
 
 /// Completion identity for a session-owned recording take.
@@ -833,12 +925,71 @@ fn audio_input_device_id(input_source: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn same_armed_midi_connection(
+    status: &RecordingStatus,
+    has_connection: bool,
+    track: Option<TrackId>,
+    input_source: Option<&str>,
+) -> bool {
+    has_connection
+        && input_source.is_some_and(|source| source.starts_with("midir:"))
+        && status.armed_track == track
+        && status.input_source.as_deref() == input_source
+}
+
+fn capture_clock_frames(controller: &RecordingController) -> Option<u64> {
+    let started = controller.capture_clock_started?;
+    let elapsed = Instant::now()
+        .checked_duration_since(started)
+        .unwrap_or(Duration::ZERO);
+    let frames = elapsed
+        .as_nanos()
+        .saturating_mul(u128::from(controller.capture_clock_sample_rate))
+        / 1_000_000_000;
+    Some(frames.min(u128::from(u64::MAX)) as u64)
+}
+
+fn capture_start_timing(
+    transport: &float_engine::TransportControl,
+    requested_start: u64,
+    count_in: u64,
+) -> (u64, u64) {
+    let position = transport.position();
+    if count_in > 0 && position < requested_start {
+        (requested_start, requested_start - position)
+    } else if count_in > 0 || transport.is_playing() {
+        (position, 0)
+    } else {
+        (requested_start, 0)
+    }
+}
+
 struct RecordingCountInRollback {
     transport: float_engine::TransportControl,
     position: u64,
     metronome: bool,
     playing: bool,
     armed: bool,
+}
+
+struct TemporaryRecordingFile(Option<PathBuf>);
+
+impl TemporaryRecordingFile {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn transfer(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TemporaryRecordingFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 impl Drop for RecordingCountInRollback {
@@ -1114,15 +1265,18 @@ impl DesktopFacade {
             match (audio_monitor, midi_monitor) {
                 (Some(monitor), _) => {
                     controller.status.input_level = monitor.input_level();
-                    controller.status.preview_frames = monitor.captured_samples();
                     controller.status.dropped_samples = monitor.dropped_samples();
                 }
                 (_, Some(monitor)) => {
                     controller.status.received_note = monitor.received_note();
-                    controller.status.preview_frames = monitor.latest_sample();
                     controller.status.dropped_samples = monitor.dropped_events();
+                    controller.status.monitor_dropped_events = monitor.monitor_dropped_events();
+                    controller.status.monitor_forward_failures = monitor.forward_failures();
                 }
                 (None, None) => {}
+            }
+            if let Some(frames) = capture_clock_frames(&controller) {
+                controller.status.preview_frames = frames;
             }
             controller.status.clone()
         };
@@ -1240,6 +1394,10 @@ impl DesktopFacade {
         input_source: Option<String>,
         count_in_bars: u8,
     ) -> Result<RecordingStatus, DesktopError> {
+        let _operation = self
+            .recording_operation
+            .lock()
+            .map_err(|_| DesktopError::StateLock)?;
         if count_in_bars > 2 {
             return Err(
                 RecordingError::InvalidConfiguration("count-in must be 0, 1, or 2 bars").into(),
@@ -1269,10 +1427,153 @@ impl DesktopFacade {
             )
             .into());
         }
+        let reuse_armed_midi = same_armed_midi_connection(
+            &controller.status,
+            controller.armed_midi.is_some(),
+            track,
+            input_source.as_deref(),
+        );
+        let mut replacement_monitor = None;
+        if !reuse_armed_midi
+            && let (Some(track), Some(index)) = (
+                track,
+                input_source
+                    .as_deref()
+                    .and_then(|source| source.strip_prefix("midir:"))
+                    .and_then(|index| index.parse::<usize>().ok()),
+            )
+        {
+            let snapshot = self.service.snapshot()?;
+            if snapshot
+                .project()
+                .tracks()
+                .iter()
+                .any(|item| item.id() == track && item.kind() == TrackKind::Midi)
+            {
+                replacement_monitor = Some(self.create_armed_midi_monitor(
+                    track,
+                    index,
+                    snapshot.project().meta().sample_rate(),
+                )?);
+            }
+        }
+        if !reuse_armed_midi {
+            controller.armed_midi = replacement_monitor;
+        }
         controller.status.armed_track = track;
         controller.status.input_source = input_source;
         controller.status.count_in_bars = count_in_bars;
         Ok(controller.status.clone())
+    }
+
+    fn midi_live_monitor(
+        &self,
+        sink: &mut float_engine::MidiInputSink,
+        track: TrackId,
+        timestamp_start: Option<(u32, Instant)>,
+    ) -> Result<float_engine::MidiLiveMonitor, DesktopError> {
+        let monitor_service = Arc::clone(&self.service);
+        let forward = move |message| {
+            let Some(event) = midi_channel_event(track, message) else {
+                return float_engine::MidiMonitorForwardResult::Accepted;
+            };
+            match monitor_service.send_event(
+                1,
+                float_engine::BlockEvent {
+                    sample_offset: 0,
+                    event,
+                },
+            ) {
+                Ok(()) => float_engine::MidiMonitorForwardResult::Accepted,
+                Err(float_engine::EngineServiceThreadError::Disconnected) => {
+                    float_engine::MidiMonitorForwardResult::Unavailable
+                }
+                Err(_) => {
+                    let _ = monitor_service.release_live_midi(track);
+                    float_engine::MidiMonitorForwardResult::Unavailable
+                }
+            }
+        };
+        let monitor = match timestamp_start {
+            Some((sample_rate, started)) => {
+                sink.live_monitor_fallible_at_sample_time(sample_rate, started, forward)
+            }
+            None => sink.live_monitor_fallible(forward),
+        };
+        monitor.map_err(DesktopError::from)
+    }
+
+    fn create_armed_midi_monitor(
+        &self,
+        track: TrackId,
+        index: usize,
+        sample_rate: u32,
+    ) -> Result<ArmedMidiMonitor, DesktopError> {
+        let (mut sink, writer) = MidiRecordingWriter::create(65_536)?;
+        sink.set_capture_enabled(false);
+        let capture_gate = sink.capture_gate();
+        let monitor = sink.monitor();
+        let live = self.midi_live_monitor(&mut sink, track, None)?;
+        let stream = float_engine::open_midi_input(index, sample_rate, sink)?;
+        Ok(ArmedMidiMonitor {
+            _stream: stream,
+            _live: live,
+            writer,
+            monitor,
+            capture_gate,
+        })
+    }
+
+    fn restore_armed_midi_monitor(&self) -> Result<(), DesktopError> {
+        let (track, index) = {
+            let controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
+            if controller.armed_midi.is_some() {
+                return Ok(());
+            }
+            let Some(track) = controller.status.armed_track else {
+                return Ok(());
+            };
+            let Some(index) = controller
+                .status
+                .input_source
+                .as_deref()
+                .and_then(|source| source.strip_prefix("midir:"))
+                .and_then(|index| index.parse::<usize>().ok())
+            else {
+                return Ok(());
+            };
+            (track, index)
+        };
+        let snapshot = self.service.snapshot()?;
+        if !snapshot
+            .project()
+            .tracks()
+            .iter()
+            .any(|item| item.id() == track && item.kind() == TrackKind::Midi)
+        {
+            return Ok(());
+        }
+        let monitor =
+            self.create_armed_midi_monitor(track, index, snapshot.project().meta().sample_rate())?;
+        self.recording
+            .lock()
+            .map_err(|_| DesktopError::StateLock)?
+            .armed_midi = Some(monitor);
+        Ok(())
+    }
+
+    /// Temporarily overrides an active lane during a pointer gesture; ending resumes it.
+    pub fn preview_automation_value(
+        &self,
+        target: float_core::AutomationTarget,
+        value: f64,
+        end: bool,
+    ) -> Result<(), DesktopError> {
+        if self.service.preview_automation_value(target, value, end)? {
+            Ok(())
+        } else {
+            Err(DesktopError::AutomationPreviewRefused)
+        }
     }
 
     /// Starts capture at the exact current transport sample.
@@ -1334,6 +1635,7 @@ impl DesktopFacade {
                 "armed track does not exist",
             ))?;
         let start_sample = self.service.transport().position();
+        let record_start_sample;
         let count_in = float_engine::count_in_samples_at(
             snapshot.project().meta().tempo_map(),
             snapshot.project().meta().meter_map(),
@@ -1363,6 +1665,7 @@ impl DesktopFacade {
                 .into());
             }
         }
+        let remaining_count_in;
         match kind {
             TrackKind::Audio => {
                 let sample_rate = snapshot.project().meta().sample_rate();
@@ -1370,6 +1673,7 @@ impl DesktopFacade {
                     .project_dir
                     .join("media")
                     .join(format!("recording-{}.tmp.wav", Uuid::new_v4()));
+                let mut temporary_file = TemporaryRecordingFile::new(path.clone());
                 std::fs::create_dir_all(path.parent().ok_or(
                     RecordingError::InvalidConfiguration("recording path has no parent"),
                 )?)
@@ -1386,7 +1690,8 @@ impl DesktopFacade {
                     channels: 1,
                     block_size: 256,
                 };
-                let callback = sink.into_gated_callback(count_in);
+                let capture_gate = AudioCaptureGate::new();
+                let callback = sink.into_capture_gated_callback(capture_gate.clone());
                 let stream: Box<dyn AudioInputStream + Send> = match controller
                     .status
                     .input_source
@@ -1403,6 +1708,11 @@ impl DesktopFacade {
                             .map_err(RecordingError::from)?,
                     ),
                 };
+                (record_start_sample, remaining_count_in) =
+                    capture_start_timing(&self.service.transport(), start_sample, count_in);
+                // Open can take time, but start may invoke the first callback
+                // synchronously, so establish the gate between open and start.
+                capture_gate.arm(remaining_count_in);
                 stream.start().map_err(RecordingError::from)?;
                 let stop = Arc::new(AtomicBool::new(false));
                 let worker_stop = Arc::clone(&stop);
@@ -1424,19 +1734,56 @@ impl DesktopFacade {
                     writer: worker,
                     temporary_path: path,
                     monitor,
-                    start_sample,
+                    start_sample: record_start_sample,
                     track,
                 });
+                temporary_file.transfer();
             }
             TrackKind::Midi => {
-                let (sink, writer) = MidiRecordingWriter::create(65_536)?;
-                let monitor = sink.monitor();
                 let sample_rate = snapshot.project().meta().sample_rate();
-                let (stream, injected) =
-                    if controller.status.input_source.as_deref() == Some("midi-inject") {
+                if let Some(armed) = controller.armed_midi.take() {
+                    (record_start_sample, remaining_count_in) =
+                        capture_start_timing(&self.service.transport(), start_sample, count_in);
+                    armed
+                        .capture_gate
+                        .arm(armed._stream.elapsed_samples(), remaining_count_in);
+                    controller.active = Some(ActiveRecording::Midi {
+                        _stream: Some(armed._stream),
+                        injected: None,
+                        writer: armed.writer,
+                        live_monitor: armed._live,
+                        monitor: armed.monitor,
+                        start_sample: record_start_sample,
+                        track,
+                    });
+                } else {
+                    let (mut sink, writer) = MidiRecordingWriter::create(65_536)?;
+                    let capture_gate = sink.capture_gate();
+                    sink.set_capture_enabled(false);
+                    let injected_source =
+                        controller.status.input_source.as_deref() == Some("midi-inject");
+                    let monitor = sink.monitor();
+                    let (stream, injected, live_monitor) = if injected_source {
+                        (record_start_sample, remaining_count_in) =
+                            capture_start_timing(&self.service.transport(), start_sample, count_in);
+                        let start_delay = Duration::from_secs_f64(
+                            remaining_count_in as f64 / f64::from(sample_rate.max(1)),
+                        );
+                        let timestamp_start = Instant::now()
+                            .checked_add(start_delay)
+                            .unwrap_or_else(Instant::now);
+                        let live_monitor = self.midi_live_monitor(
+                            &mut sink,
+                            track,
+                            Some((sample_rate, timestamp_start)),
+                        )?;
+                        // Injected offsets are already take-relative; count-in
+                        // affects monitoring time, not the retained clip offset.
+                        capture_gate.arm(0, 0);
                         (
                             None,
                             Some(Arc::new(InjectedMidiInput::new(sink, sample_rate))),
+                            live_monitor,
                         )
                     } else {
                         let index = controller
@@ -1446,19 +1793,24 @@ impl DesktopFacade {
                             .and_then(|id| id.strip_prefix("midir:"))
                             .and_then(|value| value.parse().ok())
                             .unwrap_or(0);
-                        (
-                            Some(float_engine::open_midi_input(index, sample_rate, sink)?),
-                            None,
-                        )
+                        let live_monitor = self.midi_live_monitor(&mut sink, track, None)?;
+                        let stream = float_engine::open_midi_input(index, sample_rate, sink)?;
+                        (record_start_sample, remaining_count_in) =
+                            capture_start_timing(&self.service.transport(), start_sample, count_in);
+                        let origin = stream.elapsed_samples();
+                        capture_gate.arm(origin, remaining_count_in);
+                        (Some(stream), None, live_monitor)
                     };
-                controller.active = Some(ActiveRecording::Midi {
-                    _stream: stream,
-                    injected,
-                    writer,
-                    monitor,
-                    start_sample,
-                    track,
-                });
+                    controller.active = Some(ActiveRecording::Midi {
+                        _stream: stream,
+                        injected,
+                        writer,
+                        live_monitor,
+                        monitor,
+                        start_sample: record_start_sample,
+                        track,
+                    });
+                }
             }
             _ => {
                 return Err(RecordingError::InvalidConfiguration(
@@ -1467,11 +1819,28 @@ impl DesktopFacade {
                 .into());
             }
         }
+        controller.armed_midi = None;
+        controller.capture_clock_started = Some(
+            Instant::now()
+                + Duration::from_secs_f64(
+                    remaining_count_in as f64
+                        / f64::from(snapshot.project().meta().sample_rate().max(1)),
+                ),
+        );
+        controller.capture_clock_sample_rate = snapshot.project().meta().sample_rate();
         controller.status.dropped_samples = match controller.active.as_ref() {
             Some(ActiveRecording::Audio { monitor, .. }) => monitor.dropped_samples(),
             Some(ActiveRecording::Midi { monitor, .. }) => monitor.dropped_events(),
             None => 0,
         };
+        let (monitor_dropped, monitor_failures) = match controller.active.as_ref() {
+            Some(ActiveRecording::Midi { monitor, .. }) => {
+                (monitor.monitor_dropped_events(), monitor.forward_failures())
+            }
+            _ => (0, 0),
+        };
+        controller.status.monitor_dropped_events = monitor_dropped;
+        controller.status.monitor_forward_failures = monitor_failures;
         controller.status.recording = true;
         controller.status.recording_session_id = Some(Uuid::new_v4().to_string());
         controller.recording_start_revision =
@@ -1591,6 +1960,7 @@ impl DesktopFacade {
             .pending
             .is_some()
         {
+            self.restore_armed_midi_monitor()?;
             return self.commit_pending_recording_take(context, expected_revision);
         }
         // Obtain the immutable project before removing the only recoverable capture
@@ -1636,7 +2006,11 @@ impl DesktopFacade {
                 let writer_result = writer.join();
                 let mut controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
                 controller.status.dropped_samples = monitor.dropped_samples();
+                if let Some(frames) = capture_clock_frames(&controller) {
+                    controller.status.preview_frames = frames;
+                }
                 controller.status.recording = false;
+                controller.capture_clock_started = None;
                 controller.transport_guard = None;
                 controller.pending = Some(PendingRecordingTake::RawAudio {
                     temporary_path: temporary_path.clone(),
@@ -1660,16 +2034,21 @@ impl DesktopFacade {
                 _stream,
                 injected,
                 mut writer,
-                monitor: _,
+                live_monitor,
+                monitor,
                 start_sample,
                 track,
             } => {
                 drop(_stream);
                 drop(injected);
-                self.recording
-                    .lock()
-                    .map_err(|_| DesktopError::StateLock)?
-                    .transport_guard = None;
+                drop(live_monitor);
+                {
+                    let mut controller =
+                        self.recording.lock().map_err(|_| DesktopError::StateLock)?;
+                    controller.transport_guard = None;
+                    controller.status.monitor_dropped_events = monitor.monitor_dropped_events();
+                    controller.status.monitor_forward_failures = monitor.forward_failures();
+                }
                 writer.drain();
                 let (events, dropped) = writer.finish();
                 let stop_offset = self
@@ -1682,12 +2061,28 @@ impl DesktopFacade {
                             .last()
                             .map_or(1, |event| event.sample_offset.saturating_add(1)),
                     );
-                let (placement, content) = float_engine::recorded_midi_content(
+                let (placement, content) = match float_engine::recorded_midi_content(
                     &events,
                     start_sample,
                     stop_offset,
                     snapshot.project().meta().tempo_map(),
-                )?;
+                ) {
+                    Ok(recording) => recording,
+                    Err(error) => {
+                        // Finalization failures must still release the capture owner and
+                        // restore an armed hardware monitor before returning.
+                        let _ = self.restore_armed_midi_monitor();
+                        let mut controller =
+                            self.recording.lock().map_err(|_| DesktopError::StateLock)?;
+                        if let Some(frames) = capture_clock_frames(&controller) {
+                            controller.status.preview_frames = frames;
+                        }
+                        controller.status.recording = false;
+                        controller.capture_clock_started = None;
+                        controller.transport_guard = None;
+                        return Err(error.into());
+                    }
+                };
                 let len = content.local_len;
                 let batch = Batch::new(
                     format!("Record MIDI {take}"),
@@ -1705,11 +2100,17 @@ impl DesktopFacade {
                     .pending = Some(PendingRecordingTake::Midi { batch, dropped });
             }
         }
+        let restore_monitor = self.restore_armed_midi_monitor();
         {
             let mut controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
+            if let Some(frames) = capture_clock_frames(&controller) {
+                controller.status.preview_frames = frames;
+            }
             controller.status.recording = false;
+            controller.capture_clock_started = None;
             controller.transport_guard = None;
         }
+        restore_monitor?;
         self.commit_pending_recording_take(context, expected_revision)
     }
 
@@ -2748,6 +3149,7 @@ impl DesktopFacade {
             .map(|bytes| f32::from_le_bytes(*bytes))
             .collect();
         Ok(PeakQueryView {
+            channels: result.channels,
             data,
             start_frame: result.start_frame,
             end_frame: result.end_frame,
@@ -4205,6 +4607,8 @@ pub struct PluginEditorState {
     pub enabled: bool,
     /// Revision of every project-derived field in this response.
     pub revision: u64,
+    /// Project sample rate used by the live plug-in graph.
+    pub sample_rate: u32,
     /// Editable parameters for this instance only.
     pub parameters: Vec<PluginEditorParameter>,
     /// ADR-0090: media this instance plays, one entry per pad or zone.
@@ -4596,6 +5000,7 @@ impl DesktopFacade {
             plugin_id: effect.plugin_id().clone(),
             enabled: effect.enabled(),
             revision: snapshot.revision().get(),
+            sample_rate: snapshot.project().meta().sample_rate(),
             parameters,
             media_slots,
         })
@@ -4692,7 +5097,10 @@ fn pcm_f32_to_le_bytes(samples: &[f32]) -> Vec<u8> {
 
 #[cfg(test)]
 mod recording_input_selection_tests {
-    use super::audio_input_device_id;
+    use super::{audio_input_device_id, same_armed_midi_connection};
+    use float_core::TrackId;
+    use float_engine::RecordingStatus;
+    use uuid::Uuid;
 
     #[test]
     fn legacy_empty_input_source_uses_default_without_rewriting_real_ids() {
@@ -4704,6 +5112,35 @@ mod recording_input_selection_tests {
             audio_input_device_id(Some("  device-id  ")),
             Some("  device-id  ".to_owned())
         );
+    }
+
+    #[test]
+    fn same_hardware_midi_arm_reuses_the_open_connection() {
+        let track = TrackId::from_uuid(Uuid::new_v4());
+        let status = RecordingStatus {
+            armed_track: Some(track),
+            input_source: Some("midir:2".to_owned()),
+            ..RecordingStatus::default()
+        };
+
+        assert!(same_armed_midi_connection(
+            &status,
+            true,
+            Some(track),
+            Some("midir:2")
+        ));
+        assert!(!same_armed_midi_connection(
+            &status,
+            true,
+            Some(track),
+            Some("midir:3")
+        ));
+        assert!(!same_armed_midi_connection(
+            &status,
+            false,
+            Some(track),
+            Some("midir:2")
+        ));
     }
 }
 

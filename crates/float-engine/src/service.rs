@@ -45,11 +45,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use float_core::{
-    ActionId, ActionSource, Actor, AddMediaAsset, ApplyBatchResult, ApplyContext, ApplyMode, Batch,
-    Command, CommandBus, CommandError, CommandImpl, CommandPolicy, CommitResult, Draft,
-    HistoryEntry, HistoryMoveResult, InstanceId, LoadPluginPreset, MaintenanceCommitResult,
-    MediaId, PermissionLevel, PluginBackendKind, Project, ProjectError, ProjectRevision, Timestamp,
-    TrackId, TrackParam,
+    ActionId, ActionSource, Actor, AddMediaAsset, ApplyBatchResult, ApplyContext, ApplyMode,
+    AutomationLaneState, AutomationTarget, Batch, Command, CommandBus, CommandError, CommandImpl,
+    CommandPolicy, CommitResult, Draft, HistoryEntry, HistoryMoveResult, InstanceId,
+    LoadPluginPreset, MaintenanceCommitResult, MediaId, PermissionLevel, PluginBackendKind,
+    Project, ProjectError, ProjectRevision, Timestamp, TrackId, TrackParam,
 };
 use float_media::{ImportedMedia, MediaError, MediaImportService};
 use thiserror::Error;
@@ -479,6 +479,8 @@ impl Drop for StemExportPublication {
 /// Peak bytes plus the source interval actually covered after media-bound clamping.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PeakQueryResult {
+    /// Number of channels in the source media.
+    pub channels: u16,
     /// Interleaved little-endian min/max f32 pairs.
     pub data: Vec<u8>,
     /// First covered source frame.
@@ -567,6 +569,9 @@ pub enum EngineServiceError {
     /// The selected bus stem target was absent from the compiled offline graph.
     #[error("offline stem target {0:?} is missing from the compiled graph")]
     OfflineRenderTargetMissing(TrackId),
+    /// The live MIDI reset target no longer exists in the current graph.
+    #[error("live MIDI reset target {0:?} is missing from the current graph")]
+    LiveMidiResetTargetMissing(TrackId),
     /// Plug-ins that would sound in the export could not start; nothing was written.
     #[error(
         "export_plugins_unavailable: {}",
@@ -1921,11 +1926,178 @@ impl EngineService {
                 .preview_effect_parameter(instance, parameter, value)
     }
 
+    /// Auditions a value on an active automation lane through its normal RT write path.
+    pub fn preview_automation_value(
+        &mut self,
+        target: AutomationTarget,
+        value: f64,
+        end: bool,
+    ) -> Result<bool, EngineServiceError> {
+        if !value.is_finite() {
+            return Ok(false);
+        }
+        let project = self.bus.project();
+        let active = project.tracks().iter().any(|track| {
+            track.automation().iter().any(|lane| {
+                lane.target() == &target
+                    && lane.state() == &AutomationLaneState::Active
+                    && !lane.points().is_empty()
+            })
+        });
+        if !active {
+            return Ok(false);
+        }
+        let write = if end {
+            AutomationWrite::TouchEnd
+        } else {
+            AutomationWrite::Touch
+        };
+        let event = match &target {
+            AutomationTarget::TrackFader { track } => {
+                if !(-120.0..=24.0).contains(&value) {
+                    return Ok(false);
+                }
+                RtEvent::SetParam {
+                    track: *track,
+                    parameter: crate::RtTrackParameter::GainDb,
+                    value,
+                    write: Some(write),
+                }
+            }
+            AutomationTarget::TrackPan { track } => {
+                if !(-1.0..=1.0).contains(&value) {
+                    return Ok(false);
+                }
+                RtEvent::SetParam {
+                    track: *track,
+                    parameter: crate::RtTrackParameter::Pan,
+                    value,
+                    write: Some(write),
+                }
+            }
+            AutomationTarget::Plugin {
+                instance_id,
+                plugin_id,
+                param_id,
+                ..
+            } => {
+                let effect = project
+                    .tracks()
+                    .iter()
+                    .flat_map(|track| track.chain())
+                    .find(|effect| effect.id() == *instance_id && effect.plugin_id() == plugin_id);
+                let Some(_effect) = effect else {
+                    return Ok(false);
+                };
+                let parameter = match plugin_id.backend {
+                    PluginBackendKind::BuiltIn => {
+                        if !self
+                            .runtime
+                            .automation_parameter_is_latency_safe(*instance_id, param_id)
+                        {
+                            return Ok(false);
+                        }
+                        let valid = float_core::builtin_effect_parameters(&plugin_id.id)
+                            .and_then(|catalog| {
+                                catalog.iter().find(|metadata| metadata.id == param_id)
+                            })
+                            .is_some_and(|metadata| (metadata.min..=metadata.max).contains(&value));
+                        let Some(parameter) = RtPluginParameter::from_builtin_id(param_id) else {
+                            return Ok(false);
+                        };
+                        if !valid {
+                            return Ok(false);
+                        }
+                        parameter
+                    }
+                    PluginBackendKind::Clap => {
+                        let parameter_id = match (plugin_id.id.as_str(), param_id.as_str()) {
+                            ("dev.floatdaw.self-eq", "low_gain_db") => Some(0),
+                            ("dev.floatdaw.self-eq", "mid_gain_db") => Some(1),
+                            ("dev.floatdaw.self-eq", "mid_frequency_hz") => Some(2),
+                            ("dev.floatdaw.self-eq", "high_gain_db") => Some(3),
+                            ("dev.floatdaw.self-comp", "threshold_db") => Some(0),
+                            ("dev.floatdaw.self-comp", "ratio") => Some(1),
+                            ("dev.floatdaw.self-comp", "attack_ms") => Some(2),
+                            ("dev.floatdaw.self-comp", "release_ms") => Some(3),
+                            ("dev.floatdaw.self-comp", "makeup_gain_db") => Some(4),
+                            _ => None,
+                        };
+                        let Some(parameter_id) = parameter_id else {
+                            return Ok(false);
+                        };
+                        let catalog = match plugin_id.id.as_str() {
+                            "dev.floatdaw.self-eq" => float_dsp::EQ_PARAMETERS,
+                            "dev.floatdaw.self-comp" => float_dsp::COMPRESSOR_PARAMETERS,
+                            _ => return Ok(false),
+                        };
+                        let valid = catalog
+                            .iter()
+                            .find(|metadata| metadata.id == param_id)
+                            .is_some_and(|metadata| (metadata.min..=metadata.max).contains(&value));
+                        if !valid {
+                            return Ok(false);
+                        }
+                        RtPluginParameter::ClapParamId(parameter_id)
+                    }
+                    PluginBackendKind::Au | PluginBackendKind::Vst3 => {
+                        let raw = param_id
+                            .strip_prefix("vst3:")
+                            .or_else(|| param_id.strip_prefix("au:"))
+                            .unwrap_or(param_id);
+                        let Ok(id) = raw.parse::<u32>() else {
+                            return Ok(false);
+                        };
+                        let metadata_map = self.runtime.plugin_parameters();
+                        let Some(metadata) = metadata_map
+                            .get(instance_id)
+                            .and_then(|items| items.iter().find(|item| item.id == id))
+                        else {
+                            return Ok(false);
+                        };
+                        let valid = if plugin_id.backend == PluginBackendKind::Au {
+                            (metadata.min_plain..=metadata.max_plain).contains(&value)
+                        } else {
+                            (0.0..=1.0).contains(&value)
+                        };
+                        if !valid {
+                            return Ok(false);
+                        }
+                        if plugin_id.backend == PluginBackendKind::Au {
+                            RtPluginParameter::AuParamId(id)
+                        } else {
+                            RtPluginParameter::Vst3ParamId(id)
+                        }
+                    }
+                };
+                RtEvent::SetPluginParam {
+                    instance: *instance_id,
+                    parameter,
+                    value,
+                    write,
+                }
+            }
+        };
+        self.runtime.event_sender().send(
+            1,
+            BlockEvent {
+                sample_offset: 0,
+                event,
+            },
+        )?;
+        Ok(true)
+    }
+
     /// Plays one note on a built-in or sandboxed instrument for audition, off the timeline.
     ///
     /// A velocity of zero releases the note. Nothing is written to the project,
     /// so auditioning a pad costs no revision, history entry or publish.
-    pub fn trigger_instrument_note(&self, instance: InstanceId, note: u8, velocity: u8) -> bool {
+    pub fn trigger_instrument_note(
+        &mut self,
+        instance: InstanceId,
+        note: u8,
+        velocity: u8,
+    ) -> bool {
         if note > 127 || velocity > 127 {
             return false;
         }
@@ -3529,6 +3701,7 @@ impl EngineService {
                 result.extend_from_slice(&value.to_le_bytes());
             }
             return Some(PeakQueryResult {
+                channels: buffer.channels(),
                 data: result,
                 start_frame: covered_start,
                 end_frame: covered_end,
@@ -3545,6 +3718,7 @@ impl EngineService {
         let bins = bins as usize;
         if bins == 0 {
             return Some(PeakQueryResult {
+                channels: buffer.channels(),
                 data: Vec::new(),
                 start_frame: covered_start,
                 end_frame: covered_end,
@@ -3554,6 +3728,7 @@ impl EngineService {
         if start >= end {
             let zeros = vec![0u8; bins * 8];
             return Some(PeakQueryResult {
+                channels: buffer.channels(),
                 data: zeros,
                 start_frame: covered_start,
                 end_frame: covered_end,
@@ -3587,6 +3762,7 @@ impl EngineService {
             result.extend_from_slice(&max_val.to_le_bytes());
         }
         Some(PeakQueryResult {
+            channels: buffer.channels(),
             data: result,
             start_frame: covered_start,
             end_frame: covered_end,
@@ -3646,6 +3822,100 @@ fn kind_to_snake_case(kind: float_core::CommandKind) -> String {
 /// Convenience constructor for a user-originated execute context.
 pub fn service_user_context(timestamp: i64, policy: CommandPolicy) -> ApplyContext {
     ApplyContext::execute(Actor::User, Timestamp::new(timestamp), policy)
+}
+
+#[cfg(test)]
+mod peak_query_channel_count_tests {
+    use super::*;
+
+    #[test]
+    fn peak_query_reports_source_channel_count_for_mono_and_stereo_media() {
+        let sample_rate = 48_000;
+        let project = Project::new(
+            float_core::ProjectMeta::new(
+                1,
+                float_core::ProjectId::from_uuid(uuid::Uuid::from_u128(0x901)),
+                sample_rate,
+                float_core::TempoMap::constant(sample_rate, 120.0).unwrap(),
+                float_core::TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+            Vec::new(),
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        for (seed, channels) in [(0x902, 1_u16), (0x903, 2_u16)] {
+            let media_id = MediaId::from_uuid(uuid::Uuid::from_u128(seed));
+            let media = PlaybackMedia::from([(
+                media_id,
+                float_media::MediaBuffer::new(
+                    Arc::<[f32]>::from(vec![0.25; 8 * usize::from(channels)]),
+                    channels,
+                    sample_rate,
+                )
+                .unwrap(),
+            )]);
+            let service = EngineService::new(CommandBus::new(project.clone()), media, 16).unwrap();
+            let result = service
+                .query_peaks_with_coverage(media_id, 0, 0, 8, 2)
+                .unwrap();
+            assert_eq!(result.channels, channels);
+            service.shutdown().unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod live_midi_reset_service_tests {
+    use super::*;
+
+    #[test]
+    fn service_thread_forwards_live_midi_reset_to_current_graph() {
+        let sample_rate = 48_000;
+        let track_id = TrackId::from_uuid(uuid::Uuid::from_u128(0x911));
+        let mut effect = float_core::EffectInstance::new(
+            InstanceId::from_uuid(uuid::Uuid::from_u128(0x912)),
+            float_core::PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.synth".into(),
+            },
+            "Synth",
+            0,
+        );
+        effect.set_param("gain_db".into(), 0.0);
+        let track = float_core::Track::from_parts(
+            track_id,
+            float_core::TrackKind::Midi,
+            "Live MIDI",
+            Vec::new(),
+            vec![effect],
+            Vec::new(),
+            float_core::TrackMixState::default(),
+        );
+        let project = Project::new(
+            float_core::ProjectMeta::new(
+                1,
+                float_core::ProjectId::from_uuid(uuid::Uuid::from_u128(0x910)),
+                sample_rate,
+                float_core::TempoMap::constant(sample_rate, 120.0).unwrap(),
+                float_core::TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+            vec![track],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let engine =
+            EngineService::new(CommandBus::new(project), PlaybackMedia::new(), 16).unwrap();
+        let (service, processor) = EngineServiceThread::spawn(engine).unwrap();
+
+        service.release_live_midi(track_id).unwrap();
+
+        drop(processor);
+        service.shutdown().unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -6315,6 +6585,12 @@ enum ServiceRequest {
         value: f64,
         response: mpsc::SyncSender<bool>,
     },
+    PreviewAutomationValue {
+        target: AutomationTarget,
+        value: f64,
+        end: bool,
+        response: mpsc::SyncSender<bool>,
+    },
     TriggerInstrumentNote {
         instance: InstanceId,
         note: u8,
@@ -6391,6 +6667,10 @@ enum ServiceRequest {
         block_frames: u32,
         event: BlockEvent,
         response: mpsc::SyncSender<Result<(), EventQueueError>>,
+    },
+    ReleaseLiveMidi {
+        track: TrackId,
+        response: mpsc::SyncSender<Result<(), EngineServiceError>>,
     },
     Save {
         project_dir: PathBuf,
@@ -7075,6 +7355,18 @@ impl EngineServiceThread {
         Ok(())
     }
 
+    /// Requests an RT-side reset that releases live MIDI notes after an event was rejected.
+    pub fn release_live_midi(&self, track: TrackId) -> Result<(), EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::ReleaseLiveMidi { track, response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??;
+        Ok(())
+    }
+
     /// Saves the current committed snapshot from the Service thread.
     pub fn save_project(
         &self,
@@ -7263,6 +7555,27 @@ impl EngineServiceThread {
                 instance,
                 parameter,
                 value,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
+    /// Auditions an active automation target without changing project history.
+    pub fn preview_automation_value(
+        &self,
+        target: AutomationTarget,
+        value: f64,
+        end: bool,
+    ) -> Result<bool, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::PreviewAutomationValue {
+                target,
+                value,
+                end,
                 response,
             })
             .map_err(|_| EngineServiceThreadError::Disconnected)?;
@@ -8032,6 +8345,21 @@ fn service_thread_loop(
                         && service.preview_effect_parameter(instance, &parameter, value),
                 );
             }
+            ServiceRequest::PreviewAutomationValue {
+                target,
+                value,
+                end,
+                response,
+            } => {
+                let result = if project_edits_frozen && !end {
+                    false
+                } else {
+                    service
+                        .preview_automation_value(target, value, end)
+                        .unwrap_or(false)
+                };
+                let _ = response.send(result);
+            }
             ServiceRequest::TriggerInstrumentNote {
                 instance,
                 note,
@@ -8182,6 +8510,13 @@ fn service_thread_loop(
                 response,
             } => {
                 let _ = response.send(service.event_sender().send(block_frames, event));
+            }
+            ServiceRequest::ReleaseLiveMidi { track, response } => {
+                let queued = service.runtime.request_live_midi_reset(track);
+                let result = queued
+                    .then_some(())
+                    .ok_or(EngineServiceError::LiveMidiResetTargetMissing(track));
+                let _ = response.send(result);
             }
             ServiceRequest::Save {
                 project_dir,
@@ -9521,6 +9856,58 @@ mod async_plugin_capture_tests {
         assert_eq!(
             service.snapshot().unwrap().project().tracks()[0].name(),
             "editing resumed after drop"
+        );
+        drop(rt);
+        service.shutdown_shared().unwrap();
+    }
+
+    #[test]
+    fn handoff_edit_freeze_allows_automation_touch_end_to_release_an_active_touch() {
+        let (engine, track, _) = fixture();
+        let (service, rt) = EngineServiceThread::spawn(engine).unwrap();
+        let target = AutomationTarget::TrackFader { track };
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+        service
+            .apply_batch(
+                Batch::new(
+                    "add active fader automation",
+                    vec![Command::AddAutomationPoint(
+                        float_core::AddAutomationPoint {
+                            target: format!("track:{}:fader", track.as_uuid()),
+                            at: float_core::ClipPlacement::Musical {
+                                start: float_core::BeatTick::ZERO,
+                            },
+                            value: -6.0,
+                            curve: None,
+                        },
+                    )],
+                ),
+                service_user_context(10, policy),
+            )
+            .unwrap();
+
+        assert!(
+            service
+                .preview_automation_value(target.clone(), -3.0, false)
+                .unwrap()
+        );
+        let gate = service.freeze_project_edits().unwrap();
+        assert!(
+            !service
+                .preview_automation_value(target.clone(), -1.0, false)
+                .unwrap()
+        );
+        assert!(
+            service
+                .preview_automation_value(target.clone(), -3.0, true)
+                .unwrap()
+        );
+
+        gate.release().unwrap();
+        assert!(
+            service
+                .preview_automation_value(target, -2.0, false)
+                .unwrap()
         );
         drop(rt);
         service.shutdown_shared().unwrap();

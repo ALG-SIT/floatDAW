@@ -3091,6 +3091,41 @@ fn stopping_releases_timeline_notes_but_keeps_stopped_audition_available() {
 }
 
 #[test]
+fn audition_queue_rejects_full_note_off_and_discards_stale_note_on() {
+    let track = midi_synth_track(7_190, Vec::new(), TrackMixState::default());
+    let instance = InstanceId::from_uuid(Uuid::from_u128(7_191));
+    let mut service = EngineService::new(
+        CommandBus::new(build_project(vec![track], &[])),
+        PlaybackMedia::new(),
+        1,
+    )
+    .unwrap();
+    let rt = service.take_rt_processor().unwrap();
+    let mut backend = NullBackend::new();
+    let mut stream = backend
+        .open_output(StreamRequest::stereo(SAMPLE_RATE, 256), rt.into_callback())
+        .unwrap();
+    assert!(service.trigger_instrument_note(instance, 60, 100));
+    assert!(
+        !service.trigger_instrument_note(instance, 60, 0),
+        "one-slot queue must report rejection"
+    );
+    let mut output = [0.0_f32; 512];
+    assert_no_alloc::assert_no_alloc(|| stream.process_block(&mut output).unwrap());
+    assert!(
+        output.iter().all(|sample| *sample == 0.0),
+        "atomic reset must discard the stale queued note-on"
+    );
+    assert!(service.trigger_instrument_note(instance, 64, 100));
+    assert_no_alloc::assert_no_alloc(|| stream.process_block(&mut output).unwrap());
+    assert!(peak_of(&output) > 1.0e-3);
+    assert!(service.trigger_instrument_note(instance, 64, 0));
+    stream.process_block(&mut output).unwrap();
+    drop(stream);
+    service.shutdown().unwrap();
+}
+
+#[test]
 fn midi_builtin_synth_is_bit_exact() {
     let track = midi_synth_track(
         7_110,
@@ -3428,6 +3463,7 @@ fn track_fader_and_pan_automation_change_rendered_mix_sample_by_sample() {
                 Command::SetAutomationCurve(SetAutomationCurve {
                     target: fader_target,
                     point_index: 0,
+                    expected: None,
                     curve: CurveShape::Bezier { tension: 0.5 },
                 }),
             ],
@@ -3514,6 +3550,67 @@ fn track_fader_and_pan_automation_change_rendered_mix_sample_by_sample() {
 }
 
 #[test]
+fn automation_preview_rejects_cleared_lane_without_runtime_write() {
+    let media = media_id(719);
+    let source = [0.1_f32; 4];
+    let track = audio_track(
+        719,
+        vec![audio_clip(719, media, 0, 0, 4)],
+        TrackMixState::default(),
+    );
+    let target = format!("track:{}:fader", track_id(719).as_uuid());
+    let mut bus = CommandBus::new(build_project(vec![track], &[media]));
+    bus.apply_batch(
+        Batch::new(
+            "Create and clear lane",
+            vec![
+                Command::AddAutomationPoint(AddAutomationPoint {
+                    target: target.clone(),
+                    at: ClipPlacement::Absolute {
+                        start: SampleTime::new(0).unwrap(),
+                    },
+                    value: 0.0,
+                    curve: None,
+                }),
+                Command::ClearAutomation(float_core::ClearAutomation {
+                    target,
+                    range: None,
+                }),
+            ],
+        ),
+        ApplyContext::execute(
+            Actor::User,
+            Timestamp::new(1),
+            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 32),
+        )
+        .with_confirmation(true),
+    )
+    .unwrap();
+    let mut service = EngineService::new(bus, media_map(&[(media, 1, &source)]), 16).unwrap();
+    let snapshot = service.snapshot();
+    let lane = &snapshot.project().tracks()[0].automation()[0];
+    assert!(lane.points().is_empty());
+    let target = lane.target().clone();
+    assert!(
+        !service
+            .preview_automation_value(target.clone(), 12.0, false)
+            .unwrap()
+    );
+    assert!(
+        !service
+            .preview_automation_value(target, 12.0, true)
+            .unwrap()
+    );
+    let (audio, service) = render(service, 0, 1, 4);
+    assert!(
+        audio
+            .iter()
+            .all(|sample| sample.to_bits() == 0.1_f32.to_bits())
+    );
+    service.shutdown().unwrap();
+}
+
+#[test]
 fn automation_touch_latch_and_suspend_follow_lane_priority() {
     let media = media_id(711);
     let source = [0.1_f32; 4];
@@ -3554,6 +3651,19 @@ fn automation_touch_latch_and_suspend_follow_lane_priority() {
     )
     .unwrap();
     let mut service = EngineService::new(bus, media_map(&[(media, 1, &source)]), 16).unwrap();
+    let automation_target = service.snapshot().project().tracks()[0].automation()[0]
+        .target()
+        .clone();
+    assert!(
+        service
+            .preview_automation_value(automation_target.clone(), 6.0, false)
+            .unwrap()
+    );
+    assert!(
+        service
+            .preview_automation_value(automation_target, 0.0, true)
+            .unwrap()
+    );
     for (sample_offset, value, write) in [
         (0, -6.0, AutomationWrite::Suspend),
         (1, 0.0, AutomationWrite::Resume),

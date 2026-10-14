@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use float_core::{AddTrack, Batch, Command, TrackId, TrackKind};
+use float_core::{AddTrack, Batch, Command, SetEffectParam, TrackId, TrackKind};
 use float_desktop::AudioMode;
 use float_desktop::boot::{
     BackupPolicy, BootOptions, BootedRuntime, NonInteractivePrompter, UncleanShutdownPolicy,
@@ -214,6 +214,167 @@ fn midi_injection_records_notes_without_hardware() {
 }
 
 #[test]
+fn count_in_keeps_take_relative_injected_note_and_requested_clip_placement() {
+    let directory = tempfile::tempdir().unwrap();
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot(
+        &directory.path().join("midi-count-in.floatproj"),
+        directory.path(),
+    );
+    let track = add_track(&facade, TrackKind::Midi);
+    let requested_start = 200_000_u64;
+    facade
+        .transport_control(float_desktop::TransportAction::Seek {
+            sample: requested_start,
+        })
+        .unwrap();
+    let before = facade.query_state().unwrap();
+    facade
+        .arm_recording(Some(track), Some("midi-inject".to_owned()), 1)
+        .unwrap();
+    facade.start_recording().unwrap();
+    facade
+        .inject_midi(vec![
+            InjectedMidiEvent::note_on(0, 60, 100, 0.0),
+            InjectedMidiEvent::note_off(0, 60, 100.0),
+        ])
+        .unwrap();
+    facade.stop_recording().unwrap();
+
+    let state = facade.query_state().unwrap();
+    let clip = &state
+        .tracks
+        .iter()
+        .find(|item| item.track_id == track)
+        .unwrap()
+        .clips[0];
+    let expected_start = float_core::BeatTick::new(
+        (requested_start as f64 * before.tempo_bpm * float_core::TICKS_PER_QUARTER as f64
+            / (f64::from(before.sample_rate) * 60.0))
+            .round() as i64,
+    )
+    .unwrap();
+    assert_eq!(
+        clip.placement,
+        float_core::ClipPlacement::Musical {
+            start: expected_start
+        },
+        "count-in must not move the clip to the preroll position"
+    );
+    match &clip.content {
+        float_core::ClipContent::Midi(content) => {
+            assert_eq!(content.notes.len(), 1);
+            assert_eq!(content.notes[0].start, float_core::BeatTick::ZERO);
+            assert_eq!(content.notes[0].key, 60);
+        }
+        other => panic!("expected MIDI clip, got {other:?}"),
+    }
+    runtime.close_session().unwrap();
+}
+
+#[test]
+fn count_in_retains_leading_injected_midi_offset_in_the_take() {
+    let directory = tempfile::tempdir().unwrap();
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot(
+        &directory
+            .path()
+            .join("midi-count-in-leading-offset.floatproj"),
+        directory.path(),
+    );
+    let track = add_track(&facade, TrackKind::Midi);
+    facade
+        .arm_recording(Some(track), Some("midi-inject".to_owned()), 1)
+        .unwrap();
+    facade.start_recording().unwrap();
+    facade
+        .inject_midi(vec![
+            InjectedMidiEvent::note_on(0, 60, 100, 1_000.0),
+            InjectedMidiEvent::note_off(0, 60, 1_100.0),
+        ])
+        .unwrap();
+    facade.stop_recording().unwrap();
+
+    let state = facade.query_state().unwrap();
+    let clip = &state
+        .tracks
+        .iter()
+        .find(|item| item.track_id == track)
+        .unwrap()
+        .clips[0];
+    match &clip.content {
+        float_core::ClipContent::Midi(content) => {
+            assert_eq!(content.notes.len(), 1);
+            assert!(
+                content.notes[0].start > float_core::BeatTick::ZERO,
+                "the one-second injected offset must remain inside the recorded take"
+            );
+        }
+        other => panic!("expected MIDI clip, got {other:?}"),
+    }
+    runtime.close_session().unwrap();
+}
+
+#[test]
+fn finalized_midi_take_survives_a_failed_track_commit_and_can_be_retried() {
+    let directory = tempfile::tempdir().unwrap();
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot(
+        &directory.path().join("midi-retry.floatproj"),
+        directory.path(),
+    );
+    let track = add_track(&facade, TrackKind::Midi);
+    facade
+        .arm_recording(Some(track), Some("midi-inject".to_owned()), 0)
+        .unwrap();
+    facade.start_recording().unwrap();
+    facade
+        .inject_midi(vec![
+            InjectedMidiEvent::note_on(0, 60, 100, 0.0),
+            InjectedMidiEvent::note_off(0, 60, 100.0),
+        ])
+        .unwrap();
+    facade.undo(true).unwrap();
+
+    assert!(facade.stop_recording().is_err());
+    assert!(!facade.query_state().unwrap().recording.recording);
+    facade.redo(true).unwrap();
+    facade.stop_recording().unwrap();
+
+    let state = facade.query_state().unwrap();
+    let midi_track = state
+        .tracks
+        .iter()
+        .find(|item| item.track_id == track)
+        .unwrap();
+    assert_eq!(midi_track.clips.len(), 1);
+    runtime.close_session().unwrap();
+}
+
+#[test]
+fn legacy_recording_status_defaults_independent_monitor_metrics() {
+    let mut legacy = serde_json::to_value(float_engine::RecordingStatus::default()).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("monitor_dropped_events");
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("monitor_forward_failures");
+    let status: float_engine::RecordingStatus = serde_json::from_value(legacy).unwrap();
+    assert_eq!(status.dropped_samples, 0);
+    assert_eq!(status.monitor_dropped_events, 0);
+    assert_eq!(status.monitor_forward_failures, 0);
+    let encoded = serde_json::to_value(status).unwrap();
+    assert_eq!(encoded["monitor_dropped_events"], 0);
+    assert_eq!(encoded["monitor_forward_failures"], 0);
+}
+
+#[test]
 fn midi_drop_count_is_exact_and_resets_for_the_next_take() {
     const MIDI_RING_CAPACITY: usize = 65_536;
     let directory = tempfile::tempdir().unwrap();
@@ -235,8 +396,8 @@ fn midi_drop_count_is_exact_and_resets_for_the_next_take() {
     events.extend((2..MIDI_RING_CAPACITY + 1).map(|_| InjectedMidiEvent {
         at_ms: Some(0.0),
         sample_offset: Some(0),
-        status: 0xf8,
-        data1: 0,
+        status: 0xa0,
+        data1: 60,
         data2: 0,
     }));
     facade.inject_midi(events).unwrap();
@@ -249,6 +410,8 @@ fn midi_drop_count_is_exact_and_resets_for_the_next_take() {
 
     let second_started = facade.start_recording().unwrap();
     assert_eq!(second_started.dropped_samples, 0);
+    assert_eq!(second_started.monitor_dropped_events, 0);
+    assert_eq!(second_started.monitor_forward_failures, 0);
     let second = facade.stop_recording().unwrap();
     assert_eq!(second.dropped_samples, 0);
     runtime.close_session().unwrap();
@@ -297,5 +460,96 @@ fn recording_before_play_defers_vendor_capture_and_rejects_complete_handoff() {
     facade.stop_recording().unwrap();
     facade.save_project().unwrap();
     assert!(!facade.query_state().unwrap().plugin_state_capture_deferred);
+    runtime.close_session().unwrap();
+}
+
+#[test]
+fn injected_midi_is_audible_during_stopped_transport_recording() {
+    let directory = tempfile::tempdir().unwrap();
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot(
+        &directory.path().join("midi-monitor.floatproj"),
+        directory.path(),
+    );
+    let track = add_track(&facade, TrackKind::Midi);
+    let instance = float_core::InstanceId::from_uuid(uuid::Uuid::new_v4());
+    facade
+        .apply_batch(Batch::new(
+            "Monitor instrument",
+            vec![
+                Command::InsertEffect(float_core::InsertEffect {
+                    track,
+                    instance,
+                    plugin_id: "builtin:float.synth".into(),
+                    at: 0,
+                }),
+                Command::SetEffectParam(SetEffectParam {
+                    instance,
+                    param_id: "release_ms".to_owned(),
+                    value: 1.0,
+                }),
+            ],
+        ))
+        .unwrap();
+    facade
+        .arm_recording(Some(track), Some("midi-inject".to_owned()), 0)
+        .unwrap();
+    let revision = facade.query_state().unwrap().revision;
+    facade.start_recording().unwrap();
+    facade
+        .inject_midi(vec![
+            InjectedMidiEvent {
+                at_ms: Some(0.0),
+                sample_offset: None,
+                status: 0xa0,
+                data1: 60,
+                data2: 80,
+            },
+            InjectedMidiEvent::note_on(0, 60, 100, 0.0),
+            InjectedMidiEvent::note_off(0, 60, 500.0),
+        ])
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut heard = false;
+    while std::time::Instant::now() < deadline {
+        if facade
+            .query_track_meters()
+            .unwrap()
+            .iter()
+            .any(|meter| meter.track_id == track && meter.peak_l > 0.001)
+        {
+            heard = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        heard,
+        "MIDI monitor must produce audio while timeline is stopped"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        facade
+            .query_track_meters()
+            .unwrap()
+            .iter()
+            .any(|meter| meter.track_id == track && meter.peak_l > 0.001),
+        "polyphonic aftertouch must be ignored, and a future note-off must not be forwarded early"
+    );
+    assert_eq!(facade.query_state().unwrap().revision, revision);
+    let preview_before = facade.query_state().unwrap();
+    assert!(!preview_before.transport.playing);
+    std::thread::sleep(Duration::from_millis(60));
+    let preview_after = facade.query_state().unwrap();
+    assert!(
+        preview_after.recording.preview_frames > preview_before.recording.preview_frames,
+        "recording preview clock should advance while transport is stopped"
+    );
+    assert!(!preview_after.transport.playing);
+    facade
+        .inject_midi(vec![InjectedMidiEvent::note_off(0, 60, 100.0)])
+        .unwrap();
+    facade.stop_recording().unwrap();
     runtime.close_session().unwrap();
 }
