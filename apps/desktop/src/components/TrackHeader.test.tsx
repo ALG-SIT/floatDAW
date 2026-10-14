@@ -69,14 +69,14 @@ it("offers native Gain and Pan automation targets without inventing plug-in para
   await act(async () => render([]));
   const openPicker = () => host.querySelector<HTMLButtonElement>(".automation-picker-trigger")!;
   await act(async () => openPicker().click());
-  const select = host.querySelector<HTMLSelectElement>('select[aria-label="Select Parameter..."]')!;
+  const select = document.body.querySelector<HTMLSelectElement>('select[aria-label="Select Parameter..."]')!;
   expect([...select.options].map((option) => option.textContent)).toContain("Gain");
   expect([...select.options].map((option) => option.textContent)).toContain("Pan");
 
   select.value = "native:fader";
   await act(async () => select.dispatchEvent(new Event("change", { bubbles: true })));
   await act(async () => openPicker().click());
-  const nextSelect = host.querySelector<HTMLSelectElement>('select[aria-label="Select Parameter..."]')!;
+  const nextSelect = document.body.querySelector<HTMLSelectElement>('select[aria-label="Select Parameter..."]')!;
   nextSelect.value = "native:pan";
   await act(async () => nextSelect.dispatchEvent(new Event("change", { bubbles: true })));
   expect(onAddAutomationLane.mock.calls).toEqual([
@@ -86,7 +86,7 @@ it("offers native Gain and Pan automation targets without inventing plug-in para
 
   await act(async () => render([{ id: "fader", target: { kind: "track_fader", track: "audio-1" }, timebase: "musical", state: { state: "active" }, points: [] }]));
   await act(async () => openPicker().click());
-  const optionsAfterAdd = [...host.querySelectorAll<HTMLSelectElement>('select[aria-label="Select Parameter..."] option')].map((option) => option.value);
+  const optionsAfterAdd = [...document.body.querySelectorAll<HTMLSelectElement>('select[aria-label="Select Parameter..."] option')].map((option) => option.value);
   expect(optionsAfterAdd).not.toContain("native:fader");
   expect(optionsAfterAdd).toContain("native:pan");
   await act(async () => root.unmount());
@@ -116,17 +116,17 @@ it("defers large automation target indexes and limits the open picker options", 
     {...defaultProps} track={largeTrack} expanded={false} parameterMetadata={metadata}
   /></I18nProvider>));
   expect(arrayScans).toBe(0);
-  expect(host.querySelector(".automation-target-picker")).toBeNull();
+  expect(document.body.querySelector(".automation-target-picker")).toBeNull();
 
   await act(async () => root.render(<I18nProvider initialLanguage="en"><TrackHeader
     {...defaultProps} track={largeTrack} expanded parameterMetadata={metadata}
   /></I18nProvider>));
   expect(arrayScans).toBe(0);
   await act(async () => host.querySelector<HTMLButtonElement>(".automation-picker-trigger")!.click());
-  const select = host.querySelector<HTMLSelectElement>('select[aria-label="Select Parameter..."]')!;
+  const select = document.body.querySelector<HTMLSelectElement>('select[aria-label="Select Parameter..."]')!;
   expect(arrayScans).toBe(0);
   expect(select.options.length).toBeLessThanOrEqual(101);
-  const search = host.querySelector<HTMLInputElement>('input[type="search"]')!;
+  const search = document.body.querySelector<HTMLInputElement>('.automation-target-picker input[type="search"]')!;
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "param_2982");
     search.dispatchEvent(new Event("input", { bubbles: true }));
@@ -136,6 +136,31 @@ it("defers large automation target indexes and limits the open picker options", 
   expect(select.options[1].value).toBe("plugin:effect-1:param_2982");
   await act(async () => root.unmount());
   host.remove();
+});
+
+it("keeps the automation picker inside the viewport and restores focus on Escape", async () => {
+  const host = document.createElement("div"); document.body.append(host);
+  const root = createRoot(host);
+  await act(async () => root.render(<I18nProvider initialLanguage="en"><TrackHeader {...defaultProps}
+    expanded onAddAutomationLane={() => {}}
+  /></I18nProvider>));
+  const trigger = host.querySelector<HTMLButtonElement>(".automation-picker-trigger")!;
+  vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue({
+    x: window.innerWidth - 20, y: window.innerHeight - 16, left: window.innerWidth - 20,
+    right: window.innerWidth - 4, top: window.innerHeight - 16, bottom: window.innerHeight - 2,
+    width: 16, height: 14, toJSON: () => ({}),
+  });
+  await act(async () => trigger.click());
+  const popover = document.body.querySelector<HTMLElement>(".automation-target-picker")!;
+  expect(popover).not.toBeNull();
+  expect(Number.parseFloat(popover.style.left)).toBeLessThanOrEqual(window.innerWidth - 368);
+  expect(Number.parseFloat(popover.style.top)).toBeLessThan(window.innerHeight - 16);
+  expect(document.activeElement).toBe(document.body.querySelector('.automation-target-picker input[type="search"]'));
+
+  await act(async () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+  expect(document.body.querySelector(".automation-target-picker")).toBeNull();
+  expect(document.activeElement).toBe(trigger);
+  await act(async () => root.unmount()); host.remove();
 });
 
 it("uses ordinal labels for automation lanes without provider names", () => {

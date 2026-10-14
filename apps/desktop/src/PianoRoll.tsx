@@ -637,7 +637,8 @@ const PianoRollBody = memo(function PianoRollBody({
             if (commands.length) {
               const originClipId = clip.clip_id;
               const operationEpoch = ++selectionCommitEpochRef.current;
-              void Promise.resolve(onApplyBatch({ label: t("cmd.deleteMidiNotes"), commands })).then((applied) => {
+              const label = selectedNotes.length === 0 ? t("cmd.deleteMidiEvents") : t("cmd.deleteMidiNotes");
+              void Promise.resolve(onApplyBatch({ label, commands })).then((applied) => {
                 if (applied !== false && selectionClipIdRef.current === originClipId
                   && selectionCommitEpochRef.current === operationEpoch) {
                   setSelectedNotes([]);
@@ -1162,11 +1163,12 @@ const PianoRollBody = memo(function PianoRollBody({
     const hits = notes.filter((note) => Math.abs(tickToX(note.start, zoomX) - x) <= 7);
     const hit = hits[0];
     if (!hit) return;
-    if (hits.some((note) => !isNoteSelected(note, selectedNotes))) {
+    const selectionChangesToChord = hits.some((note) => !isNoteSelected(note, selectedNotes));
+    if (selectionChangesToChord) {
       setSelectedNotes(hits);
       setSelectedEventIndices([]);
     }
-    const selection = hits.some((note) => isNoteSelected(note, selectedNotes)) ? selectedNotes : [hit];
+    const selection = selectionChangesToChord ? hits : selectedNotes;
     velocityDragBaseRef.current = { y: e.clientY, values: new Map(selection.map((note) => [JSON.stringify(note), note.velocity])) };
     setEditMode("velocity");
     handleVelocityDrag(e);

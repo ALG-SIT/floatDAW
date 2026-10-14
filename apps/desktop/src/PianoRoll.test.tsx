@@ -420,6 +420,11 @@ describe("PianoRoll Coordinates and Helpers", () => {
       await act(async () => lane.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 0, clientY: 26 })));
       const editor = host.querySelector<HTMLElement>(".piano-roll-container")!;
       await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "c", ctrlKey: true, bubbles: true, cancelable: true })));
+      await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "x", ctrlKey: true, bubbles: true, cancelable: true })));
+      expect(apply.mock.calls.at(-1)?.[0]).toMatchObject({
+        label: "Delete MIDI Events",
+        commands: [expect.objectContaining({ kind: "delete_midi_events" })],
+      });
       await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "v", ctrlKey: true, bubbles: true, cancelable: true })));
       expect(apply).toHaveBeenCalledWith(expect.objectContaining({ commands: [expect.objectContaining({ kind: "add_midi_events" })] }));
       expect(apply.mock.calls.at(-1)?.[0].label).toBe("Paste MIDI data");
@@ -470,6 +475,45 @@ describe("PianoRoll Coordinates and Helpers", () => {
       const velocityCommands = apply.mock.calls.at(-1)?.[0].commands.filter((command: Command) => command.kind === "set_note_velocity");
       expect(velocityCommands).toHaveLength(2);
       if (velocityCommands?.length === 2) expect(velocityCommands[0].payload.velocity - velocityCommands[1].payload.velocity).toBe(-30);
+      await act(async () => root.unmount()); host.remove();
+    });
+
+    it("bases velocity drag on the newly selected chord, not the previous selection", async () => {
+      const host = document.createElement("div"); document.body.append(host);
+      const root = createRoot(host); const apply = vi.fn();
+      const notes = [
+        { start: 0, len: DEFAULT_NOTE_LEN, key: 60, velocity: 70 },
+        { start: 0, len: DEFAULT_NOTE_LEN, key: 64, velocity: 90 },
+        { start: TICKS_PER_QUARTER, len: DEFAULT_NOTE_LEN, key: 67, velocity: 127 },
+      ];
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
+        clip={makeMidiClip(notes)} busy={false} onApplyBatch={apply} playheadSample={0} playing={false}
+        sampleRate={48_000} tempoBpm={120} tempoChanges={[]} snapMode="off" onSnapModeChange={() => {}}
+      /></I18nProvider>));
+      const area = host.querySelector<HTMLElement>(".grid-notes-area")!;
+      const noteNodes = [...host.querySelectorAll<HTMLElement>(".grid-note")];
+      const clickNote = async (noteNode: HTMLElement, shiftKey = false) => {
+        const x = Number.parseFloat(noteNode.style.left) + 2;
+        const y = Number.parseFloat(noteNode.style.top) + 2;
+        await act(async () => area.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: x, clientY: y, shiftKey })));
+        await act(async () => area.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, button: 0, clientX: x, clientY: y, shiftKey })));
+      };
+      await clickNote(noteNodes[0]!);
+      await clickNote(noteNodes[2]!, true);
+      expect(host.querySelectorAll(".grid-note.selected")).toHaveLength(2);
+
+      await act(async () => host.querySelector<HTMLButtonElement>('[aria-controls$="-velocity"]')!.click());
+      const lane = host.querySelector<HTMLElement>(".velocity-timeline-wrapper")!;
+      Object.defineProperty(lane, "getBoundingClientRect", { value: () => ({ left: 0, top: 0, right: 900, bottom: 100, width: 900, height: 100, x: 0, y: 0, toJSON() {} }) });
+      await act(async () => lane.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 1, clientY: 80 })));
+      await act(async () => lane.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, buttons: 1, clientX: 1, clientY: 70 })));
+      const previewHeights = [...host.querySelectorAll<HTMLElement>(".velocity-bar")].map((bar) => Number.parseFloat(bar.style.height));
+      expect(previewHeights[0]).toBeGreaterThan((70 / 127) * 100);
+      expect(previewHeights[1]).toBeGreaterThan((90 / 127) * 100);
+      expect(previewHeights[2]).toBeCloseTo((127 / 127) * 100, 1);
+      await act(async () => lane.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, button: 0, clientX: 1, clientY: 70 })));
+      const velocityCommands = apply.mock.calls.at(-1)?.[0].commands.filter((command: Command) => command.kind === "set_note_velocity");
+      expect(velocityCommands).toHaveLength(2);
       await act(async () => root.unmount()); host.remove();
     });
 
