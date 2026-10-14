@@ -2092,7 +2092,12 @@ impl EngineService {
     ///
     /// A velocity of zero releases the note. Nothing is written to the project,
     /// so auditioning a pad costs no revision, history entry or publish.
-    pub fn trigger_instrument_note(&self, instance: InstanceId, note: u8, velocity: u8) -> bool {
+    pub fn trigger_instrument_note(
+        &mut self,
+        instance: InstanceId,
+        note: u8,
+        velocity: u8,
+    ) -> bool {
         if note > 127 || velocity > 127 {
             return false;
         }
