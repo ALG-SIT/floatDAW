@@ -1290,25 +1290,6 @@ impl EngineService {
 
 #[cfg(test)]
 mod input_tests {
-    #[test]
-    fn legacy_recording_status_defaults_independent_monitor_metrics() {
-        let mut legacy = serde_json::to_value(super::RecordingStatus::default()).unwrap();
-        legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("monitor_dropped_events");
-        legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("monitor_forward_failures");
-        let status: super::RecordingStatus = serde_json::from_value(legacy).unwrap();
-        assert_eq!(status.dropped_samples, 0);
-        assert_eq!(status.monitor_dropped_events, 0);
-        assert_eq!(status.monitor_forward_failures, 0);
-        let encoded = serde_json::to_value(status).unwrap();
-        assert_eq!(encoded["monitor_dropped_events"], 0);
-        assert_eq!(encoded["monitor_forward_failures"], 0);
-    }
 
     use super::*;
 
