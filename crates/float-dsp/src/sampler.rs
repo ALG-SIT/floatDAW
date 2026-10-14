@@ -264,6 +264,9 @@ impl Zone {
 /// One polyphonic voice. Every field is atomic so the control side can start and
 /// release notes while the audio callback advances the voice it is reading.
 struct SamplerVoice {
+    processing: AtomicBool,
+    generation: AtomicU32,
+    pending_release_generation: AtomicU32,
     zone: AtomicU8,
     note: AtomicU8,
     scope: AtomicU8,
@@ -282,6 +285,9 @@ struct SamplerVoice {
 impl SamplerVoice {
     fn new() -> Self {
         Self {
+            processing: AtomicBool::new(false),
+            generation: AtomicU32::new(0),
+            pending_release_generation: AtomicU32::new(0),
             zone: AtomicU8::new(VOICE_FREE),
             note: AtomicU8::new(0),
             scope: AtomicU8::new(0),
@@ -502,17 +508,46 @@ impl Sampler {
         let Some(zone) = self.zone_for_note(note) else {
             return;
         };
-        let voice = self
-            .voices
-            .iter()
-            .find(|voice| voice.zone.load(Ordering::Acquire) == VOICE_FREE)
-            .unwrap_or_else(|| {
-                self.voices
-                    .iter()
-                    .min_by_key(|voice| voice.age.load(Ordering::Acquire))
-                    .expect("sampler always has voices")
-            });
+        let mut attempted = 0_u16;
+        let mut claimed = None;
+        for _ in 0..SAMPLER_VOICE_COUNT {
+            let candidate = self
+                .voices
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| attempted & (1 << index) == 0)
+                .min_by_key(|(_, voice)| {
+                    let zone = voice.zone.load(Ordering::Acquire);
+                    let age = voice.age.load(Ordering::Acquire);
+                    (zone != VOICE_FREE, age)
+                });
+            let Some((index, voice)) = candidate else {
+                break;
+            };
+            attempted |= 1 << index;
+            let old_zone = voice.zone.load(Ordering::Acquire);
+            let old_age = voice.age.load(Ordering::Acquire);
+            if voice
+                .processing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+            if voice.zone.load(Ordering::Acquire) != old_zone
+                || voice.age.load(Ordering::Acquire) != old_age
+            {
+                voice.processing.store(false, Ordering::Release);
+                continue;
+            }
+            claimed = Some(voice);
+            break;
+        }
+        let Some(voice) = claimed else {
+            return;
+        };
         voice.free();
+        voice.generation.fetch_add(1, Ordering::Relaxed);
         voice.note.store(note, Ordering::Relaxed);
         voice.scope.store(scope, Ordering::Relaxed);
         voice
@@ -531,6 +566,7 @@ impl Sampler {
         // Published last: the callback reads the zone first, so every other
         // field is already in place by the time it can see this voice.
         voice.zone.store(zone as u8, Ordering::Release);
+        voice.processing.store(false, Ordering::Release);
     }
 
     /// Releases the oldest held scope-0 voice matching a MIDI note number.
@@ -543,17 +579,54 @@ impl Sampler {
         if scope > 31 {
             return;
         }
-        if let Some(voice) = self
-            .voices
-            .iter()
-            .filter(|voice| {
-                voice.zone.load(Ordering::Acquire) != VOICE_FREE
-                    && voice.note.load(Ordering::Acquire) == note
-                    && voice.scope.load(Ordering::Acquire) == scope
-                    && voice.key_down.load(Ordering::Acquire)
-            })
-            .min_by_key(|voice| voice.age.load(Ordering::Acquire))
+        let mut attempted = 0_u16;
+        for _ in 0..SAMPLER_VOICE_COUNT {
+            let candidate = self
+                .voices
+                .iter()
+                .enumerate()
+                .filter(|(index, voice)| {
+                    attempted & (1 << index) == 0
+                        && voice.zone.load(Ordering::Acquire) != VOICE_FREE
+                        && voice.note.load(Ordering::Acquire) == note
+                        && voice.scope.load(Ordering::Acquire) == scope
+                        && voice.key_down.load(Ordering::Acquire)
+                })
+                .min_by_key(|(_, voice)| voice.age.load(Ordering::Acquire));
+            let Some((index, voice)) = candidate else {
+                return;
+            };
+            attempted |= 1 << index;
+            let generation = voice.generation.load(Ordering::Acquire);
+            if self.release_voice_snapshot(voice, note, scope, generation) {
+                return;
+            }
+        }
+    }
+
+    fn release_voice_snapshot(
+        &self,
+        voice: &SamplerVoice,
+        note: u8,
+        scope: u8,
+        generation: u32,
+    ) -> bool {
+        if voice
+            .processing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
         {
+            voice
+                .pending_release_generation
+                .store(generation, Ordering::Release);
+            return true;
+        }
+        let matched = voice.zone.load(Ordering::Acquire) != VOICE_FREE
+            && voice.note.load(Ordering::Acquire) == note
+            && voice.scope.load(Ordering::Acquire) == scope
+            && voice.key_down.load(Ordering::Acquire)
+            && voice.generation.load(Ordering::Acquire) == generation;
+        if matched {
             voice.key_down.store(false, Ordering::Release);
             if !self.sustain_pedal.load(Ordering::Acquire) {
                 voice
@@ -561,6 +634,8 @@ impl Sampler {
                     .store(EnvelopeStage::Release as u8, Ordering::Release);
             }
         }
+        voice.processing.store(false, Ordering::Release);
+        matched
     }
 
     /// Returns whether a live-scope voice is held by its key or the sustain pedal.
@@ -641,8 +716,26 @@ impl Sampler {
         let mut output_right = 0.0_f64;
 
         for voice in &self.voices {
+            if voice
+                .processing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+            let generation = voice.generation.load(Ordering::Acquire);
+            let pending_release = voice.pending_release_generation.swap(0, Ordering::AcqRel);
+            if pending_release != 0 && pending_release == generation {
+                voice.key_down.store(false, Ordering::Release);
+                if !self.sustain_pedal.load(Ordering::Acquire) {
+                    voice
+                        .stage
+                        .store(EnvelopeStage::Release as u8, Ordering::Release);
+                }
+            }
             let index = voice.zone.load(Ordering::Acquire);
             if index == VOICE_FREE {
+                voice.processing.store(false, Ordering::Release);
                 continue;
             }
             let zone = &self.zones[usize::from(index)];
@@ -650,10 +743,12 @@ impl Sampler {
                 // The zone lost its sample between note-on and here, which only
                 // a rebuilt graph can do; the voice has nothing left to play.
                 voice.free();
+                voice.processing.store(false, Ordering::Release);
                 continue;
             };
             let Some(level) = advance_envelope(voice, attack, decay, sustain, release) else {
                 voice.free();
+                voice.processing.store(false, Ordering::Release);
                 continue;
             };
 
@@ -661,6 +756,7 @@ impl Sampler {
             let frames = sample.frame_count() as f64;
             if position >= frames {
                 voice.free();
+                voice.processing.store(false, Ordering::Release);
                 continue;
             }
             let looping = zone.looping.load(Ordering::Relaxed);
@@ -711,6 +807,7 @@ impl Sampler {
             let angle = (zone.load(&zone.pan) + 1.0) * std::f64::consts::FRAC_PI_4;
             output_left += flush_denormal(sample_left * gain) * angle.cos();
             output_right += flush_denormal(sample_right * gain) * angle.sin();
+            voice.processing.store(false, Ordering::Release);
         }
 
         *left += flush_denormal(output_left * master) as f32;
@@ -1016,6 +1113,58 @@ mod tests {
         assert!(sampler.has_live_notes());
         sampler.note_off_scoped(60, 0x10 | 9);
         assert!(!sampler.has_live_notes());
+    }
+
+    #[test]
+    fn stale_scoped_note_off_cannot_release_a_reused_voice() {
+        let sampler = sampler_with(0, test_sample(48_000));
+        sampler.note_on_scoped(60, 100, 3);
+        let voice = &sampler.voices[0];
+        let stale_generation = voice.generation.load(Ordering::Acquire);
+
+        assert!(
+            voice
+                .processing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        );
+        voice.note.store(61, Ordering::Relaxed);
+        voice.scope.store(0x10 | 3, Ordering::Relaxed);
+        voice.generation.fetch_add(1, Ordering::Relaxed);
+        voice.key_down.store(true, Ordering::Release);
+        voice.processing.store(false, Ordering::Release);
+
+        assert!(!sampler.release_voice_snapshot(voice, 60, 3, stale_generation));
+        assert_eq!(voice.note.load(Ordering::Acquire), 61);
+        assert_eq!(voice.scope.load(Ordering::Acquire), 0x10 | 3);
+        assert!(voice.key_down.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn busy_voice_applies_pending_release_only_to_its_generation() {
+        let sampler = sampler_with(0, test_sample(48_000));
+        sampler.set_parameter("zone1_loop", 1.0);
+        sampler.note_on_scoped(60, 100, 0x10 | 3);
+        render(&sampler, 256);
+        let voice = &sampler.voices[0];
+        let generation = voice.generation.load(Ordering::Acquire);
+
+        assert!(
+            voice
+                .processing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        );
+        assert!(sampler.release_voice_snapshot(voice, 60, 0x10 | 3, generation));
+        voice.processing.store(false, Ordering::Release);
+        assert!(voice.key_down.load(Ordering::Acquire));
+
+        render(&sampler, 1);
+        assert!(!voice.key_down.load(Ordering::Acquire));
+        assert_eq!(
+            EnvelopeStage::from_u8(voice.stage.load(Ordering::Acquire)),
+            EnvelopeStage::Release
+        );
     }
 
     #[test]
