@@ -1,18 +1,36 @@
 //! Mapped proxy with a Service-owned read-ahead worker and lock-free RT reads.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use crate::MediaError;
 
 const EMPTY_TAG: u64 = u64::MAX;
+const NO_REQUEST: u64 = u64::MAX;
 
 /// Read-only mapped f32 WAV proxy and its fixed-size prefetch ring.
 #[derive(Debug)]
 pub struct StreamingProxy {
     inner: Arc<StreamingInner>,
+}
+
+/// A clip-local read-ahead window over a shared mapped proxy.
+#[derive(Debug, Clone)]
+pub struct StreamingCursor {
+    inner: Arc<StreamingCursorInner>,
+}
+
+#[derive(Debug)]
+struct StreamingCursorInner {
+    source: Arc<StreamingInner>,
+    tags: Box<[AtomicU64]>,
+    samples: Box<[AtomicU32]>,
+    requested_frame: AtomicU64,
+    window_start: AtomicU64,
+    underruns: AtomicU64,
+    reversed: bool,
 }
 
 #[derive(Debug)]
@@ -26,8 +44,9 @@ struct StreamingInner {
     tags: Box<[AtomicU64]>,
     samples: Box<[AtomicU32]>,
     requested_frame: AtomicU64,
+    window_start: AtomicU64,
     underruns: AtomicU64,
-    stop: AtomicBool,
+    cursors: Mutex<Vec<Weak<StreamingCursorInner>>>,
 }
 
 impl StreamingProxy {
@@ -56,9 +75,10 @@ impl StreamingProxy {
                 .map(|_| AtomicU32::new(0))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
-            requested_frame: AtomicU64::new(0),
+            requested_frame: AtomicU64::new(NO_REQUEST),
+            window_start: AtomicU64::new(NO_REQUEST),
             underruns: AtomicU64::new(0),
-            stop: AtomicBool::new(false),
+            cursors: Mutex::new(Vec::new()),
         });
         prefetch(&inner, 0);
         let worker = Arc::downgrade(&inner);
@@ -76,7 +96,13 @@ impl StreamingProxy {
 
     /// Returns one sample from the fixed atomic ring.
     pub fn sample_at(&self, frame: u64, channel: usize) -> f32 {
-        self.inner.requested_frame.store(frame, Ordering::Release);
+        request_if_outside_window(
+            &self.inner.requested_frame,
+            self.inner.window_start.load(Ordering::Acquire),
+            self.inner.capacity_frames,
+            frame,
+            false,
+        );
         if channel >= usize::from(self.inner.channels) {
             return 0.0;
         }
@@ -86,7 +112,43 @@ impl StreamingProxy {
             return 0.0;
         }
         let index = slot * usize::from(self.inner.channels) + channel;
-        f32::from_bits(self.inner.samples[index].load(Ordering::Relaxed))
+        let bits = self.inner.samples[index].load(Ordering::Relaxed);
+        if self.inner.tags[slot].load(Ordering::Acquire) != frame {
+            self.inner.underruns.fetch_add(1, Ordering::Relaxed);
+            return 0.0;
+        }
+        f32::from_bits(bits)
+    }
+
+    /// Creates an independent prefetch cursor for one compiled clip.
+    pub fn cursor(
+        &self,
+        initial_frame: u64,
+        reversed: bool,
+    ) -> Result<StreamingCursor, MediaError> {
+        let inner = Arc::new(StreamingCursorInner {
+            source: Arc::clone(&self.inner),
+            tags: (0..self.inner.capacity_frames)
+                .map(|_| AtomicU64::new(EMPTY_TAG))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            samples: (0..self
+                .inner
+                .capacity_frames
+                .saturating_mul(usize::from(self.inner.channels)))
+                .map(|_| AtomicU32::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            requested_frame: AtomicU64::new(NO_REQUEST),
+            window_start: AtomicU64::new(NO_REQUEST),
+            underruns: AtomicU64::new(0),
+            reversed,
+        });
+        prefetch_cursor(&inner, cursor_window_start(&inner, initial_frame));
+        if let Ok(mut cursors) = self.inner.cursors.lock() {
+            cursors.push(Arc::downgrade(&inner));
+        }
+        Ok(StreamingCursor { inner })
     }
 
     /// Returns all mapped samples for non-RT analysis and peak generation.
@@ -117,20 +179,71 @@ impl StreamingProxy {
     }
 }
 
-impl Drop for StreamingProxy {
-    fn drop(&mut self) {
-        self.inner.stop.store(true, Ordering::Release);
+impl StreamingCursor {
+    /// Reads one sample from this clip's independent atomic ring.
+    pub fn sample_at(&self, frame: u64, channel: usize) -> f32 {
+        let inner = &self.inner;
+        request_if_outside_window(
+            &inner.requested_frame,
+            inner.window_start.load(Ordering::Acquire),
+            inner.source.capacity_frames,
+            frame,
+            inner.reversed,
+        );
+        let source = &inner.source;
+        if channel >= usize::from(source.channels) {
+            return 0.0;
+        }
+        let slot = frame as usize % source.capacity_frames;
+        if inner.tags[slot].load(Ordering::Acquire) != frame {
+            inner.underruns.fetch_add(1, Ordering::Relaxed);
+            return 0.0;
+        }
+        let index = slot * usize::from(source.channels) + channel;
+        let bits = inner.samples[index].load(Ordering::Relaxed);
+        if inner.tags[slot].load(Ordering::Acquire) != frame {
+            inner.underruns.fetch_add(1, Ordering::Relaxed);
+            return 0.0;
+        }
+        f32::from_bits(bits)
+    }
+
+    /// Returns misses observed by this clip-local read-ahead window.
+    pub fn underruns(&self) -> u64 {
+        self.inner.underruns.load(Ordering::Relaxed)
     }
 }
 
 fn prefetch_loop(inner: Weak<StreamingInner>) {
     while let Some(inner) = inner.upgrade() {
-        if inner.stop.load(Ordering::Acquire) {
-            break;
+        let requested = inner.requested_frame.swap(NO_REQUEST, Ordering::AcqRel);
+        if requested != NO_REQUEST {
+            // Center the window around the requested frame so a reverse-moving
+            // playhead remains covered as well as a forward-moving one.
+            let half = (inner.capacity_frames / 2) as u64;
+            prefetch(&inner, requested.saturating_sub(half));
         }
-        let requested = inner.requested_frame.load(Ordering::Acquire);
-        prefetch(&inner, requested);
+        if let Ok(mut cursors) = inner.cursors.lock() {
+            cursors.retain(|cursor| {
+                let Some(cursor) = cursor.upgrade() else {
+                    return false;
+                };
+                let requested = cursor.requested_frame.swap(NO_REQUEST, Ordering::AcqRel);
+                if requested != NO_REQUEST {
+                    prefetch_cursor(&cursor, cursor_window_start(&cursor, requested));
+                }
+                true
+            });
+        }
         std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn cursor_window_start(cursor: &StreamingCursorInner, requested: u64) -> u64 {
+    if cursor.reversed {
+        requested.saturating_sub(cursor.source.capacity_frames.saturating_sub(1) as u64)
+    } else {
+        requested
     }
 }
 
@@ -145,11 +258,65 @@ fn prefetch(inner: &StreamingInner, start_frame: u64) {
         .min(total_frames);
     for frame in start..end {
         let slot = frame % inner.capacity_frames;
+        let tag = &inner.tags[slot];
+        if tag.load(Ordering::Acquire) == frame as u64 {
+            continue;
+        }
+        // Hide a stale frame before replacing its samples, so an RT reader
+        // cannot mistake a partially updated slot for the old frame.
+        tag.store(EMPTY_TAG, Ordering::Release);
         for channel in 0..channels {
             let value = mapped[frame * channels + channel];
             inner.samples[slot * channels + channel].store(value.to_bits(), Ordering::Relaxed);
         }
-        inner.tags[slot].store(frame as u64, Ordering::Release);
+        tag.store(frame as u64, Ordering::Release);
+    }
+    inner.window_start.store(start as u64, Ordering::Release);
+}
+
+fn prefetch_cursor(inner: &StreamingCursorInner, start_frame: u64) {
+    let source = &inner.source;
+    let channels = usize::from(source.channels);
+    let bytes = &source.mapping[source.data_offset..source.data_offset + source.sample_count * 4];
+    let mapped = bytemuck::try_cast_slice::<u8, f32>(bytes).unwrap_or(&[]);
+    let total_frames = mapped.len() / channels;
+    let start = (start_frame as usize).min(total_frames);
+    let end = start
+        .saturating_add(source.capacity_frames)
+        .min(total_frames);
+    for frame in start..end {
+        let slot = frame % source.capacity_frames;
+        let tag = &inner.tags[slot];
+        if tag.load(Ordering::Acquire) == frame as u64 {
+            continue;
+        }
+        tag.store(EMPTY_TAG, Ordering::Release);
+        for channel in 0..channels {
+            inner.samples[slot * channels + channel].store(
+                mapped[frame * channels + channel].to_bits(),
+                Ordering::Relaxed,
+            );
+        }
+        tag.store(frame as u64, Ordering::Release);
+    }
+    inner.window_start.store(start as u64, Ordering::Release);
+}
+
+fn request_if_outside_window(
+    request: &AtomicU64,
+    start: u64,
+    capacity: usize,
+    frame: u64,
+    reversed: bool,
+) {
+    let end = start.saturating_add(capacity as u64);
+    if start == NO_REQUEST
+        || frame < start
+        || frame >= end
+        || (reversed && frame.saturating_sub(start) < (capacity / 8) as u64)
+        || (!reversed && end.saturating_sub(frame) < (capacity / 8) as u64)
+    {
+        request.store(frame, Ordering::Release);
     }
 }
 

@@ -220,6 +220,12 @@ impl GraphRuntime {
             .preview_effect_parameter(instance, parameter, value)
     }
 
+    fn automation_parameter_is_latency_safe(&self, instance: InstanceId, parameter: &str) -> bool {
+        self.current
+            .get()
+            .automation_parameter_is_latency_safe(instance, parameter)
+    }
+
     fn trigger_instrument_note(&self, instance: InstanceId, note: u8, velocity: u8) -> bool {
         self.current
             .get()
@@ -603,6 +609,16 @@ impl PlaybackRuntime {
     ) -> bool {
         self.graph
             .preview_effect_parameter(instance, parameter, value)
+    }
+
+    /// Checks that an automated parameter does not require PDC re-resolution.
+    pub fn automation_parameter_is_latency_safe(
+        &self,
+        instance: InstanceId,
+        parameter: &str,
+    ) -> bool {
+        self.graph
+            .automation_parameter_is_latency_safe(instance, parameter)
     }
 
     /// Plays one note on a built-in instrument for audition.

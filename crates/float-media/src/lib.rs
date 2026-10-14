@@ -12,7 +12,7 @@ mod verify;
 pub use peaks::{
     PEAK_BASE_BIN, PEAKS_CACHE_DIR, PeakPyramid, load_or_rebuild_peak_pyramid, peaks_cache_path,
 };
-pub use streaming::StreamingProxy;
+pub use streaming::{StreamingCursor, StreamingProxy};
 pub use verify::{
     MediaIssue, MissingFileResolution, load_playback_buffer, resolve_media_ref,
     resolve_missing_original, silent_buffer, verify_media_asset, verify_pool,
@@ -170,6 +170,13 @@ pub struct MediaBuffer {
     sample_rate: u32,
 }
 
+/// Per-clip playback reader with independent streaming read-ahead state.
+#[derive(Clone, Debug)]
+pub struct MediaCursor {
+    buffer: MediaBuffer,
+    streaming: Option<StreamingCursor>,
+}
+
 #[derive(Clone, Debug)]
 enum MediaStorage {
     Resident(Arc<[f32]>),
@@ -230,6 +237,18 @@ impl MediaBuffer {
         }
     }
 
+    /// Creates a playback cursor for one clip.
+    pub fn cursor(&self, initial_frame: usize, reversed: bool) -> Result<MediaCursor, MediaError> {
+        let streaming = match &self.storage {
+            MediaStorage::Resident(_) => None,
+            MediaStorage::Streaming(stream) => Some(stream.cursor(initial_frame as u64, reversed)?),
+        };
+        Ok(MediaCursor {
+            buffer: self.clone(),
+            streaming,
+        })
+    }
+
     /// Returns whether every sample is already in memory.
     ///
     /// ADR-0090: a sampling instrument may only play a resident buffer, because
@@ -262,6 +281,16 @@ impl MediaBuffer {
             MediaStorage::Resident(samples) => samples.len() / usize::from(self.channels),
             MediaStorage::Streaming(stream) => stream.frames() as usize,
         }
+    }
+}
+
+impl MediaCursor {
+    /// Reads one sample without locking or allocating.
+    pub fn sample_at(&self, frame: usize, channel: usize) -> f32 {
+        self.streaming.as_ref().map_or_else(
+            || self.buffer.sample_at(frame, channel),
+            |cursor| cursor.sample_at(frame as u64, channel),
+        )
     }
 }
 

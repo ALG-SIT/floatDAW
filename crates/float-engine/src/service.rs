@@ -45,11 +45,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use float_core::{
-    ActionId, ActionSource, Actor, AddMediaAsset, ApplyBatchResult, ApplyContext, ApplyMode, Batch,
-    Command, CommandBus, CommandError, CommandImpl, CommandPolicy, CommitResult, Draft,
-    HistoryEntry, HistoryMoveResult, InstanceId, LoadPluginPreset, MaintenanceCommitResult,
-    MediaId, PermissionLevel, PluginBackendKind, Project, ProjectError, ProjectRevision, Timestamp,
-    TrackId, TrackParam,
+    ActionId, ActionSource, Actor, AddMediaAsset, ApplyBatchResult, ApplyContext, ApplyMode,
+    AutomationLaneState, AutomationTarget, Batch, Command, CommandBus, CommandError, CommandImpl,
+    CommandPolicy, CommitResult, Draft, HistoryEntry, HistoryMoveResult, InstanceId,
+    LoadPluginPreset, MaintenanceCommitResult, MediaId, PermissionLevel, PluginBackendKind,
+    Project, ProjectError, ProjectRevision, Timestamp, TrackId, TrackParam,
 };
 use float_media::{ImportedMedia, MediaError, MediaImportService};
 use thiserror::Error;
@@ -1919,6 +1919,166 @@ impl EngineService {
             && self
                 .runtime
                 .preview_effect_parameter(instance, parameter, value)
+    }
+
+    /// Auditions a value on an active automation lane through its normal RT write path.
+    pub fn preview_automation_value(
+        &mut self,
+        target: AutomationTarget,
+        value: f64,
+        end: bool,
+    ) -> Result<bool, EngineServiceError> {
+        if !value.is_finite() {
+            return Ok(false);
+        }
+        let project = self.bus.project();
+        let active = project.tracks().iter().any(|track| {
+            track.automation().iter().any(|lane| {
+                lane.target() == &target && lane.state() == &AutomationLaneState::Active
+            })
+        });
+        if !active {
+            return Ok(false);
+        }
+        let write = if end {
+            AutomationWrite::TouchEnd
+        } else {
+            AutomationWrite::Touch
+        };
+        let event = match &target {
+            AutomationTarget::TrackFader { track } => {
+                if !(-120.0..=24.0).contains(&value) {
+                    return Ok(false);
+                }
+                RtEvent::SetParam {
+                    track: *track,
+                    parameter: crate::RtTrackParameter::GainDb,
+                    value,
+                    write: Some(write),
+                }
+            }
+            AutomationTarget::TrackPan { track } => {
+                if !(-1.0..=1.0).contains(&value) {
+                    return Ok(false);
+                }
+                RtEvent::SetParam {
+                    track: *track,
+                    parameter: crate::RtTrackParameter::Pan,
+                    value,
+                    write: Some(write),
+                }
+            }
+            AutomationTarget::Plugin {
+                instance_id,
+                plugin_id,
+                param_id,
+                ..
+            } => {
+                let effect = project
+                    .tracks()
+                    .iter()
+                    .flat_map(|track| track.chain())
+                    .find(|effect| effect.id() == *instance_id && effect.plugin_id() == plugin_id);
+                let Some(_effect) = effect else {
+                    return Ok(false);
+                };
+                let parameter = match plugin_id.backend {
+                    PluginBackendKind::BuiltIn => {
+                        if !self
+                            .runtime
+                            .automation_parameter_is_latency_safe(*instance_id, param_id)
+                        {
+                            return Ok(false);
+                        }
+                        let valid = float_core::builtin_effect_parameters(&plugin_id.id)
+                            .and_then(|catalog| {
+                                catalog.iter().find(|metadata| metadata.id == param_id)
+                            })
+                            .is_some_and(|metadata| (metadata.min..=metadata.max).contains(&value));
+                        let Some(parameter) = RtPluginParameter::from_builtin_id(param_id) else {
+                            return Ok(false);
+                        };
+                        if !valid {
+                            return Ok(false);
+                        }
+                        parameter
+                    }
+                    PluginBackendKind::Clap => {
+                        let parameter_id = match (plugin_id.id.as_str(), param_id.as_str()) {
+                            ("dev.floatdaw.self-eq", "low_gain_db") => Some(0),
+                            ("dev.floatdaw.self-eq", "mid_gain_db") => Some(1),
+                            ("dev.floatdaw.self-eq", "mid_frequency_hz") => Some(2),
+                            ("dev.floatdaw.self-eq", "high_gain_db") => Some(3),
+                            ("dev.floatdaw.self-comp", "threshold_db") => Some(0),
+                            ("dev.floatdaw.self-comp", "ratio") => Some(1),
+                            ("dev.floatdaw.self-comp", "attack_ms") => Some(2),
+                            ("dev.floatdaw.self-comp", "release_ms") => Some(3),
+                            ("dev.floatdaw.self-comp", "makeup_gain_db") => Some(4),
+                            _ => None,
+                        };
+                        let Some(parameter_id) = parameter_id else {
+                            return Ok(false);
+                        };
+                        let catalog = match plugin_id.id.as_str() {
+                            "dev.floatdaw.self-eq" => float_dsp::EQ_PARAMETERS,
+                            "dev.floatdaw.self-comp" => float_dsp::COMPRESSOR_PARAMETERS,
+                            _ => return Ok(false),
+                        };
+                        let valid = catalog
+                            .iter()
+                            .find(|metadata| metadata.id == param_id)
+                            .is_some_and(|metadata| (metadata.min..=metadata.max).contains(&value));
+                        if !valid {
+                            return Ok(false);
+                        }
+                        RtPluginParameter::ClapParamId(parameter_id)
+                    }
+                    PluginBackendKind::Au | PluginBackendKind::Vst3 => {
+                        let raw = param_id
+                            .strip_prefix("vst3:")
+                            .or_else(|| param_id.strip_prefix("au:"))
+                            .unwrap_or(param_id);
+                        let Ok(id) = raw.parse::<u32>() else {
+                            return Ok(false);
+                        };
+                        let metadata_map = self.runtime.plugin_parameters();
+                        let Some(metadata) = metadata_map
+                            .get(instance_id)
+                            .and_then(|items| items.iter().find(|item| item.id == id))
+                        else {
+                            return Ok(false);
+                        };
+                        let valid = if plugin_id.backend == PluginBackendKind::Au {
+                            (metadata.min_plain..=metadata.max_plain).contains(&value)
+                        } else {
+                            (0.0..=1.0).contains(&value)
+                        };
+                        if !valid {
+                            return Ok(false);
+                        }
+                        if plugin_id.backend == PluginBackendKind::Au {
+                            RtPluginParameter::AuParamId(id)
+                        } else {
+                            RtPluginParameter::Vst3ParamId(id)
+                        }
+                    }
+                };
+                RtEvent::SetPluginParam {
+                    instance: *instance_id,
+                    parameter,
+                    value,
+                    write,
+                }
+            }
+        };
+        self.runtime.event_sender().send(
+            1,
+            BlockEvent {
+                sample_offset: 0,
+                event,
+            },
+        )?;
+        Ok(true)
     }
 
     /// Plays one note on a built-in or sandboxed instrument for audition, off the timeline.
@@ -6315,6 +6475,12 @@ enum ServiceRequest {
         value: f64,
         response: mpsc::SyncSender<bool>,
     },
+    PreviewAutomationValue {
+        target: AutomationTarget,
+        value: f64,
+        end: bool,
+        response: mpsc::SyncSender<bool>,
+    },
     TriggerInstrumentNote {
         instance: InstanceId,
         note: u8,
@@ -7271,6 +7437,27 @@ impl EngineServiceThread {
             .map_err(|_| EngineServiceThreadError::Disconnected)
     }
 
+    /// Auditions an active automation target without changing project history.
+    pub fn preview_automation_value(
+        &self,
+        target: AutomationTarget,
+        value: f64,
+        end: bool,
+    ) -> Result<bool, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::PreviewAutomationValue {
+                target,
+                value,
+                end,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
     /// Plays one note on a built-in instrument for audition.
     pub fn trigger_instrument_note(
         &self,
@@ -8031,6 +8218,21 @@ fn service_thread_loop(
                     !project_edits_frozen
                         && service.preview_effect_parameter(instance, &parameter, value),
                 );
+            }
+            ServiceRequest::PreviewAutomationValue {
+                target,
+                value,
+                end,
+                response,
+            } => {
+                let result = if project_edits_frozen {
+                    false
+                } else {
+                    service
+                        .preview_automation_value(target, value, end)
+                        .unwrap_or(false)
+                };
+                let _ = response.send(result);
             }
             ServiceRequest::TriggerInstrumentNote {
                 instance,

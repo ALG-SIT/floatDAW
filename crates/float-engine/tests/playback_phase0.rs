@@ -3428,6 +3428,7 @@ fn track_fader_and_pan_automation_change_rendered_mix_sample_by_sample() {
                 Command::SetAutomationCurve(SetAutomationCurve {
                     target: fader_target,
                     point_index: 0,
+                    expected: None,
                     curve: CurveShape::Bezier { tension: 0.5 },
                 }),
             ],
@@ -3554,6 +3555,19 @@ fn automation_touch_latch_and_suspend_follow_lane_priority() {
     )
     .unwrap();
     let mut service = EngineService::new(bus, media_map(&[(media, 1, &source)]), 16).unwrap();
+    let automation_target = service.snapshot().project().tracks()[0].automation()[0]
+        .target()
+        .clone();
+    assert!(
+        service
+            .preview_automation_value(automation_target.clone(), 6.0, false)
+            .unwrap()
+    );
+    assert!(
+        service
+            .preview_automation_value(automation_target, 0.0, true)
+            .unwrap()
+    );
     for (sample_offset, value, write) in [
         (0, -6.0, AutomationWrite::Suspend),
         (1, 0.0, AutomationWrite::Resume),

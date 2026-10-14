@@ -1371,8 +1371,15 @@ fn track_automation_curve_command_is_undoable_and_uses_musical_lane_default() {
         Batch::new(
             "Set curve",
             vec![Command::SetAutomationCurve(SetAutomationCurve {
-                target,
+                target: target.clone(),
                 point_index: 0,
+                expected: Some(float_core::AutomationPoint {
+                    at: ClipPlacement::Absolute {
+                        start: SampleTime::new(0).unwrap(),
+                    },
+                    value: -6.0,
+                    curve: CurveShape::Linear,
+                }),
                 curve: CurveShape::Hold,
             })],
         ),
@@ -1383,6 +1390,30 @@ fn track_automation_curve_command_is_undoable_and_uses_musical_lane_default() {
         bus.project().tracks()[0].automation()[0].points()[0].curve,
         CurveShape::Hold
     );
+    let current_revision = bus.revision();
+    let stale = bus.apply_batch(
+        Batch::new(
+            "Stale curve edit",
+            vec![Command::SetAutomationCurve(SetAutomationCurve {
+                target: target.clone(),
+                point_index: 0,
+                expected: Some(float_core::AutomationPoint {
+                    at: ClipPlacement::Absolute {
+                        start: SampleTime::new(0).unwrap(),
+                    },
+                    value: -6.0,
+                    curve: CurveShape::Linear,
+                }),
+                curve: CurveShape::Bezier { tension: 0.5 },
+            })],
+        ),
+        user_context(3, permissive_policy(16)),
+    );
+    assert!(matches!(
+        stale,
+        Err(float_core::CommandError::AutomationPointConflict { point_index: 0 })
+    ));
+    assert_eq!(bus.revision(), current_revision);
     bus.undo(&permissive_policy(16), false).unwrap();
     assert_eq!(
         bus.project().tracks()[0].automation()[0].points()[0].curve,

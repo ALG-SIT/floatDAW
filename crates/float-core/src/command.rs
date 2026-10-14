@@ -306,6 +306,55 @@ pub enum CommandError {
     Time(#[from] TimeModelError),
 }
 
+#[cfg(test)]
+mod midi_clip_local_origin_tests {
+    use super::*;
+    use crate::MidiEventKind;
+
+    fn midi() -> MidiClipContent {
+        MidiClipContent {
+            notes: vec![Note::new(
+                BeatTick::new(80).unwrap(),
+                BeatTick::new(40).unwrap(),
+                60,
+                100,
+            )],
+            events: vec![MidiEvent::new(
+                BeatTick::new(120).unwrap(),
+                MidiEventKind::ControlChange {
+                    controller: 1,
+                    value: 64,
+                },
+            )],
+            local_start: BeatTick::new(40).unwrap(),
+            local_len: BeatTick::new(240).unwrap(),
+        }
+    }
+
+    #[test]
+    fn split_rebases_right_notes_and_events_once_to_zero_origin() {
+        let mut left = midi();
+        let mut right = left.clone();
+        split_midi(&mut left, &mut right, 60).unwrap();
+        assert_eq!(left.notes[0].start, BeatTick::new(40).unwrap());
+        assert_eq!(left.notes[0].len, BeatTick::new(20).unwrap());
+        assert_eq!(right.notes[0].start, BeatTick::ZERO);
+        assert_eq!(right.notes[0].len, BeatTick::new(20).unwrap());
+        assert_eq!(right.events[0].at, BeatTick::new(20).unwrap());
+        assert_eq!(right.local_start, BeatTick::ZERO);
+    }
+
+    #[test]
+    fn start_trim_rebases_notes_and_events_once_to_zero_origin() {
+        let mut midi = midi();
+        trim_midi_start(&mut midi, 60).unwrap();
+        assert_eq!(midi.notes[0].start, BeatTick::ZERO);
+        assert_eq!(midi.notes[0].len, BeatTick::new(20).unwrap());
+        assert_eq!(midi.events[0].at, BeatTick::new(20).unwrap());
+        assert_eq!(midi.local_start, BeatTick::ZERO);
+    }
+}
+
 /// v2 §3.2 / v3 §3.3: stable command vocabulary used by policy and capability queries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -1132,6 +1181,9 @@ pub struct SetAutomationCurve {
     pub target: String,
     /// Point whose outgoing segment receives the shape.
     pub point_index: usize,
+    /// Optional exact point snapshot required before changing its outgoing curve.
+    #[serde(default)]
+    pub expected: Option<AutomationPoint>,
     /// New outgoing segment shape.
     pub curve: CurveShape,
 }
@@ -2435,11 +2487,20 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
             lane.points_mut().remove(command.point_index);
         }
         Command::SetAutomationCurve(command) => {
-            find_lane_mut(project, &command.target)?
+            let point = find_lane_mut(project, &command.target)?
                 .points_mut()
                 .get_mut(command.point_index)
-                .ok_or(CommandError::InvalidAutomationTarget)?
-                .curve = command.curve;
+                .ok_or(CommandError::InvalidAutomationTarget)?;
+            if command
+                .expected
+                .as_ref()
+                .is_some_and(|expected| expected != point)
+            {
+                return Err(CommandError::AutomationPointConflict {
+                    point_index: command.point_index,
+                });
+            }
+            point.curve = command.curve;
         }
         Command::ClearAutomation(command) => {
             if command.range.is_some() {
@@ -3256,8 +3317,18 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
         }
         Command::SetAutomationCurve(command) => {
             let lane = find_lane(project, &command.target)?;
-            if command.point_index >= lane.points().len() {
+            let point = lane.points().get(command.point_index);
+            if point.is_none() {
                 return Err(CommandError::InvalidAutomationTarget);
+            }
+            if command
+                .expected
+                .as_ref()
+                .is_some_and(|expected| Some(expected) != point)
+            {
+                return Err(CommandError::AutomationPointConflict {
+                    point_index: command.point_index,
+                });
             }
         }
         Command::ClearAutomation(command) => {
@@ -5020,17 +5091,21 @@ fn split_midi(
     right: &mut MidiClipContent,
     split: i64,
 ) -> Result<(), CommandError> {
-    let split_tick = BeatTick::new(split)?;
+    BeatTick::new(split)?;
     let mut left_notes = Vec::new();
     let mut right_notes = Vec::new();
     for note in &left.notes {
-        let start = note.start.get();
+        let start = note.start.get().checked_sub(left.local_start.get()).ok_or(
+            TimeModelError::ArithmeticOverflow {
+                kind: "MIDI local position",
+            },
+        )?;
         let end = start.saturating_add(note.len.get());
         if start < split {
             let len = end.min(split) - start;
             if len > 0 {
                 left_notes.push(Note {
-                    start: note.start,
+                    start: BeatTick::new(start)?,
                     len: BeatTick::new(len)?,
                     key: note.key,
                     velocity: note.velocity,
@@ -5056,21 +5131,34 @@ fn split_midi(
     let mut left_events = Vec::new();
     let mut right_events = Vec::new();
     for event in &left.events {
-        if event.at.get() < split {
-            left_events.push(*event);
+        let at = event.at.get().checked_sub(left.local_start.get()).ok_or(
+            TimeModelError::ArithmeticOverflow {
+                kind: "MIDI local position",
+            },
+        )?;
+        if at < split {
+            left_events.push(MidiEvent {
+                at: BeatTick::new(at)?,
+                kind: event.kind,
+                channel: event.channel,
+            });
         } else {
             right_events.push(MidiEvent {
-                at: BeatTick::new(event.at.get() - split)?,
+                at: BeatTick::new(at - split)?,
                 kind: event.kind,
                 channel: event.channel,
             });
         }
     }
     left.events = left_events;
+    left.local_start = BeatTick::ZERO;
     right.events = right_events;
     left.local_len = BeatTick::new(left.local_len.get().min(split))?;
     right.notes = right_notes;
-    right.local_start = right.local_start.checked_add(split_tick.get())?;
+    // Notes and events above were rebased to the new clip's zero origin. Keep
+    // local_start aligned with that coordinate system instead of adding the
+    // split a second time.
+    right.local_start = BeatTick::ZERO;
     right.local_len = BeatTick::new(right.local_len.get().saturating_sub(split))?;
     Ok(())
 }
@@ -5078,11 +5166,15 @@ fn split_midi(
 fn trim_midi_start(midi: &mut MidiClipContent, removed: i64) -> Result<(), CommandError> {
     let mut notes = Vec::new();
     for note in &midi.notes {
-        let start = note.start.get();
+        let start = note.start.get().checked_sub(midi.local_start.get()).ok_or(
+            TimeModelError::ArithmeticOverflow {
+                kind: "MIDI local position",
+            },
+        )?;
         let end = start.saturating_add(note.len.get());
         if end > removed {
             notes.push(Note {
-                start: BeatTick::new(start.saturating_sub(removed))?,
+                start: BeatTick::new(start.max(removed) - removed)?,
                 len: BeatTick::new(end - start.max(removed))?,
                 key: note.key,
                 velocity: note.velocity,
@@ -5091,19 +5183,24 @@ fn trim_midi_start(midi: &mut MidiClipContent, removed: i64) -> Result<(), Comma
         }
     }
     midi.notes = notes;
-    midi.events = midi
-        .events
-        .iter()
-        .filter(|event| event.at.get() >= removed)
-        .map(|event| {
-            Ok(MidiEvent {
-                at: BeatTick::new(event.at.get() - removed)?,
+    let mut events = Vec::new();
+    for event in &midi.events {
+        let at = event.at.get().checked_sub(midi.local_start.get()).ok_or(
+            TimeModelError::ArithmeticOverflow {
+                kind: "MIDI local position",
+            },
+        )?;
+        if at >= removed {
+            events.push(MidiEvent {
+                at: BeatTick::new(at - removed)?,
                 kind: event.kind,
                 channel: event.channel,
-            })
-        })
-        .collect::<Result<Vec<_>, CommandError>>()?;
-    midi.local_start = midi.local_start.checked_add(removed)?;
+            });
+        }
+    }
+    midi.events = events;
+    // Notes and events were shifted to the trimmed clip's zero origin.
+    midi.local_start = BeatTick::ZERO;
     midi.local_len = BeatTick::new(midi.local_len.get().saturating_sub(removed))?;
     Ok(())
 }

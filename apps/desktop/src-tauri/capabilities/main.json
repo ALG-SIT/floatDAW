@@ -15,6 +15,7 @@
     "allow-consolidate-clips",
     "allow-apply-internal-arrangement-batch",
     "allow-preview-track-param",
+    "allow-preview-automation-value",
     "allow-query-state",
     "allow-get-plugin-bus-layouts",
     "allow-reinstantiate-plugins",

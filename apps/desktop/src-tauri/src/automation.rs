@@ -281,6 +281,7 @@ pub const METHODS: &[&str] = &[
     "redo",
     "confirm_destructive",
     "preview_track_param",
+    "preview_automation_value",
     "reinstantiate_plugins",
     "subscribe_events",
     "import_media",
@@ -397,6 +398,7 @@ fn method_params() -> Value {
         "list_project_templates":[],
         "get_plugin_editor_state":["instance_id","known_revision?","known_generation?"],
         "get_plugin_editor_meters":["instance_id"],
+        "preview_automation_value":["target","value","end"],
         "preview_plugin_editor_parameter":["instance_id","param_id","value"],
         "trigger_instrument_note":["instance_id","note","velocity"],
         "load_instrument_sample":["instance_id","slot","path"],
@@ -783,6 +785,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         "apply_internal_arrangement_batch" => {
             ok(facade.apply_internal_arrangement_batch(param(params, "batch")?)?)
         }
+        "preview_automation_value" => ok(facade.preview_automation_value(param(params, "target")?, param(params, "value")?, param(params, "end")?).map_err(|error| error.to_string())?),
         "preview_track_param" => {
             let applied = facade.preview_track_param(
                 param::<TrackId>(params, "track")?,

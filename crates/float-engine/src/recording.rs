@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use float_core::{
     AddClip, AddMediaAsset, ApplyContext, AudioClipContent, Batch, BeatTick, ClipContent,
@@ -65,7 +65,7 @@ pub struct RecordingStatus {
     pub received_note: Option<u8>,
     /// Captured timeline frames used by the growing preview.
     pub preview_frames: u64,
-    /// Total samples dropped by a full input ring.
+    /// Lost audio samples, or MIDI events for a MIDI take (legacy field name).
     pub dropped_samples: u64,
     /// Count-in length in bars (0, 1, or 2).
     pub count_in_bars: u8,
@@ -94,6 +94,36 @@ pub struct AudioCaptureMonitor {
     dropped: Arc<AtomicU64>,
     peak_bits: Arc<AtomicU32>,
     captured_samples: Arc<AtomicU64>,
+}
+
+/// Shared gate that starts audio retention at the remaining count-in boundary.
+#[derive(Clone)]
+pub struct AudioCaptureGate {
+    armed: Arc<AtomicBool>,
+    samples_to_skip: Arc<AtomicU64>,
+}
+
+impl AudioCaptureGate {
+    /// Creates a disabled gate; callbacks discard input until it is armed.
+    pub fn new() -> Self {
+        Self {
+            armed: Arc::new(AtomicBool::new(false)),
+            samples_to_skip: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Starts capture after this many input frames have passed.
+    pub fn arm(&self, samples_to_skip: u64) {
+        self.samples_to_skip
+            .store(samples_to_skip, Ordering::Relaxed);
+        self.armed.store(true, Ordering::Release);
+    }
+}
+
+impl Default for AudioCaptureGate {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AudioCaptureMonitor {
@@ -163,6 +193,26 @@ impl AudioInputSink {
                 usize::try_from(samples_to_skip.min(input.len() as u64)).unwrap_or(input.len());
             samples_to_skip = samples_to_skip.saturating_sub(skipped as u64);
             self.push(&input[skipped..]);
+        })
+    }
+
+    /// Converts this producer into a callback controlled by a shared count-in gate.
+    pub fn into_capture_gated_callback(self, gate: AudioCaptureGate) -> crate::RtInputCallback {
+        let mut sink = self;
+        let channels = sink.channels as u64;
+        let mut remaining = 0_u64;
+        let mut observed_armed = false;
+        Box::new(move |input| {
+            if !observed_armed {
+                if !gate.armed.load(Ordering::Acquire) {
+                    return;
+                }
+                remaining = gate.samples_to_skip.load(Ordering::Relaxed);
+                observed_armed = true;
+            }
+            let skip = remaining.saturating_mul(channels).min(input.len() as u64) as usize;
+            remaining = remaining.saturating_sub((skip as u64) / channels.max(1));
+            sink.push(&input[skip..]);
         })
     }
 }
@@ -343,9 +393,51 @@ pub struct MidiInputEvent {
 /// Lock-free MIDI callback producer.
 pub struct MidiInputSink {
     producer: Producer<MidiInputEvent>,
+    monitoring: Option<Producer<MidiInputEvent>>,
+    monitor_dropped: Arc<AtomicU64>,
+    monitor_overflowed: Arc<AtomicBool>,
+    capture_gate: MidiCaptureGate,
     dropped: Arc<AtomicU64>,
     received_note: Arc<AtomicU32>,
     latest_sample: Arc<AtomicU64>,
+}
+
+/// Shared control for MIDI capture timing while monitoring remains active.
+#[derive(Clone)]
+pub struct MidiCaptureGate {
+    enabled: Arc<AtomicBool>,
+    origin_sample: Arc<AtomicU64>,
+    samples_to_skip: Arc<AtomicU64>,
+}
+
+impl MidiCaptureGate {
+    /// Creates a disabled gate, used while a MIDI input is armed but not recording.
+    pub fn new_disabled() -> Self {
+        Self {
+            enabled: Arc::new(AtomicBool::new(false)),
+            origin_sample: Arc::new(AtomicU64::new(0)),
+            samples_to_skip: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Sets the input-clock origin and remaining count-in before enabling capture.
+    pub fn arm(&self, origin_sample: u64, samples_to_skip: u64) {
+        self.origin_sample.store(origin_sample, Ordering::Relaxed);
+        self.samples_to_skip
+            .store(samples_to_skip, Ordering::Relaxed);
+        self.enabled.store(true, Ordering::Release);
+    }
+
+    /// Disables recording retention while keeping live monitoring active.
+    pub fn disable(&self) {
+        self.enabled.store(false, Ordering::Release);
+    }
+}
+
+impl Default for MidiCaptureGate {
+    fn default() -> Self {
+        Self::new_disabled()
+    }
 }
 
 /// Shared lock-free MIDI activity observation handle.
@@ -373,7 +465,27 @@ impl MidiCaptureMonitor {
 
 impl MidiInputSink {
     /// Pushes one already timestamped short MIDI message without allocation or locking.
-    pub fn push(&mut self, event: MidiInputEvent) {
+    pub fn push(&mut self, mut event: MidiInputEvent) {
+        if let Some(monitoring) = &mut self.monitoring
+            && !self.monitor_overflowed.load(Ordering::Acquire)
+            && monitoring.push(event).is_err()
+        {
+            self.monitor_dropped.fetch_add(1, Ordering::Relaxed);
+            self.monitor_overflowed.store(true, Ordering::Release);
+        }
+        if !self.capture_gate.enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let origin = self.capture_gate.origin_sample.load(Ordering::Relaxed);
+        if event.sample_offset < origin {
+            return;
+        }
+        let relative = event.sample_offset - origin;
+        let skipped = self.capture_gate.samples_to_skip.load(Ordering::Relaxed);
+        if relative < skipped {
+            return;
+        }
+        event.sample_offset = relative - skipped;
         self.latest_sample
             .store(event.sample_offset, Ordering::Release);
         if event.status & 0xf0 == 0x90 && event.data2 != 0 {
@@ -383,6 +495,97 @@ impl MidiInputSink {
         if self.producer.push(event).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Enables or disables recording retention while live monitoring remains active.
+    pub fn set_capture_enabled(&mut self, enabled: bool) {
+        if enabled {
+            self.capture_gate.arm(0, 0);
+        } else {
+            self.capture_gate.disable();
+        }
+    }
+
+    /// Returns shared capture timing control before this sink is moved into a callback.
+    pub fn capture_gate(&self) -> MidiCaptureGate {
+        self.capture_gate.clone()
+    }
+
+    /// Discards the recording prefix while retaining live monitor messages.
+    pub fn skip_recording_prefix(&mut self, samples: u64) {
+        self.capture_gate.arm(0, samples);
+    }
+
+    /// Creates an independent bounded monitor queue; the MIDI callback never blocks.
+    pub fn live_monitor<F>(&mut self, forward: F) -> Result<MidiLiveMonitor, RecordingError>
+    where
+        F: FnMut(MidiInputEvent) + Send + 'static,
+    {
+        self.live_monitor_with_capacity(4096, forward)
+    }
+
+    /// Creates a live-monitor queue with an explicit bounded capacity.
+    pub fn live_monitor_with_capacity<F>(
+        &mut self,
+        capacity: usize,
+        mut forward: F,
+    ) -> Result<MidiLiveMonitor, RecordingError>
+    where
+        F: FnMut(MidiInputEvent) + Send + 'static,
+    {
+        if capacity == 0 {
+            return Err(RecordingError::InvalidConfiguration(
+                "MIDI monitor capacity must be non-zero",
+            ));
+        }
+        let (producer, mut consumer) = RingBuffer::new(capacity);
+        self.monitoring = Some(producer);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let dropped = Arc::clone(&self.monitor_dropped);
+        let overflowed = Arc::clone(&self.monitor_overflowed);
+        let worker = std::thread::Builder::new()
+            .name("float-midi-monitor".to_owned())
+            .spawn(move || {
+                let mut held = [[0_u16; 128]; 16];
+                let mut sustained = [[0_u16; 128]; 16];
+                let mut sustain = [false; 16];
+                let prior_drops = dropped.load(Ordering::Acquire);
+                'monitor: loop {
+                    let current_drops = dropped.load(Ordering::Acquire);
+                    if overflowed.load(Ordering::Acquire) || current_drops != prior_drops {
+                        // Once the bounded queue overflows, discard its stale suffix and
+                        // permanently fail closed for this monitor lifetime.
+                        while consumer.pop().is_ok() {}
+                        release_live_notes(&mut held, &mut sustained, &mut sustain, &mut forward);
+                        break;
+                    }
+                    while let Ok(event) = consumer.pop() {
+                        if overflowed.load(Ordering::Acquire) {
+                            while consumer.pop().is_ok() {}
+                            release_live_notes(
+                                &mut held,
+                                &mut sustained,
+                                &mut sustain,
+                                &mut forward,
+                            );
+                            break 'monitor;
+                        }
+                        track_live_midi_event(event, &mut held, &mut sustained, &mut sustain);
+                        forward(event);
+                    }
+                    if worker_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                release_live_notes(&mut held, &mut sustained, &mut sustain, &mut forward);
+            })
+            .map_err(|_| RecordingError::InvalidConfiguration("could not start MIDI monitor"))?;
+        Ok(MidiLiveMonitor {
+            stop,
+            worker: Some(worker),
+        })
     }
 
     /// Returns a lock-free MIDI activity monitor.
@@ -395,16 +598,109 @@ impl MidiInputSink {
     }
 }
 
+/// Owns a non-RT live-monitor forwarding thread and releases held notes when stopped.
+pub struct MidiLiveMonitor {
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+fn track_live_midi_event(
+    event: MidiInputEvent,
+    held: &mut [[u16; 128]; 16],
+    sustained: &mut [[u16; 128]; 16],
+    sustain: &mut [bool; 16],
+) {
+    let channel = usize::from(event.status & 0x0f);
+    match event.status & 0xf0 {
+        0x90 if event.data2 != 0 => {
+            let count = &mut held[channel][usize::from(event.data1)];
+            *count = count.saturating_add(1);
+        }
+        0x80 | 0x90 => {
+            let key = usize::from(event.data1);
+            if held[channel][key] != 0 {
+                held[channel][key] -= 1;
+                if sustain[channel] {
+                    sustained[channel][key] = sustained[channel][key].saturating_add(1);
+                }
+            }
+        }
+        0xb0 if event.data1 == 64 => {
+            let down = event.data2 >= 64;
+            if sustain[channel] && !down {
+                sustained[channel].fill(0);
+            }
+            sustain[channel] = down;
+        }
+        _ => {}
+    }
+}
+
+fn release_live_notes(
+    held: &mut [[u16; 128]; 16],
+    sustained: &mut [[u16; 128]; 16],
+    sustain: &mut [bool; 16],
+    forward: &mut impl FnMut(MidiInputEvent),
+) {
+    for (channel, down) in sustain.iter_mut().enumerate() {
+        if *down {
+            forward(MidiInputEvent {
+                sample_offset: 0,
+                status: 0xb0 | channel as u8,
+                data1: 64,
+                data2: 0,
+            });
+            *down = false;
+        }
+    }
+    for channel in 0..16 {
+        for key in 0..128 {
+            let count = held[channel][key].saturating_add(sustained[channel][key]);
+            for _ in 0..count {
+                forward(MidiInputEvent {
+                    sample_offset: 0,
+                    status: 0x80 | channel as u8,
+                    data1: key as u8,
+                    data2: 0,
+                });
+            }
+            held[channel][key] = 0;
+            sustained[channel][key] = 0;
+        }
+    }
+}
+
+impl Drop for MidiLiveMonitor {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 /// Service-side MIDI ring consumer.
 pub struct MidiRecordingWriter {
     consumer: Consumer<MidiInputEvent>,
     events: Vec<MidiInputEvent>,
     dropped: Arc<AtomicU64>,
+    max_retained_events: usize,
 }
 
 impl MidiRecordingWriter {
+    /// Maximum retained events per take, bounding non-RT event storage.
+    pub const MAX_RETAINED_EVENTS: usize = 1_000_000;
+
     /// Creates a bounded MIDI input ring.
     pub fn create(capacity: usize) -> Result<(MidiInputSink, Self), RecordingError> {
+        Self::create_with_limit(capacity, Self::MAX_RETAINED_EVENTS)
+    }
+
+    /// Creates a bounded MIDI input ring with a per-take retention limit.
+    pub fn create_with_limit(
+        capacity: usize,
+        max_retained_events: usize,
+    ) -> Result<(MidiInputSink, Self), RecordingError> {
         if capacity == 0 {
             return Err(RecordingError::InvalidConfiguration(
                 "MIDI ring capacity must be non-zero",
@@ -412,17 +708,24 @@ impl MidiRecordingWriter {
         }
         let (producer, consumer) = RingBuffer::new(capacity);
         let dropped = Arc::new(AtomicU64::new(0));
+        let capture_gate = MidiCaptureGate::new_disabled();
+        capture_gate.arm(0, 0);
         Ok((
             MidiInputSink {
                 producer,
+                monitoring: None,
+                monitor_dropped: Arc::new(AtomicU64::new(0)),
+                monitor_overflowed: Arc::new(AtomicBool::new(false)),
+                capture_gate,
                 dropped: Arc::clone(&dropped),
                 received_note: Arc::new(AtomicU32::new(u32::MAX)),
                 latest_sample: Arc::new(AtomicU64::new(0)),
             },
             Self {
                 consumer,
-                events: Vec::with_capacity(capacity),
+                events: Vec::with_capacity(capacity.min(max_retained_events)),
                 dropped,
+                max_retained_events,
             },
         ))
     }
@@ -430,7 +733,11 @@ impl MidiRecordingWriter {
     /// Drains received events outside the MIDI callback.
     pub fn drain(&mut self) {
         while let Ok(event) = self.consumer.pop() {
-            self.events.push(event);
+            if self.events.len() < self.max_retained_events {
+                self.events.push(event);
+            } else {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -444,6 +751,21 @@ impl MidiRecordingWriter {
 /// RAII MIDI input connection backed by `midir`.
 pub struct MidiInputStream {
     _connection: MidiInputConnection<()>,
+    started: std::time::Instant,
+    sample_rate: u32,
+}
+
+impl MidiInputStream {
+    /// Returns callback-clock samples elapsed since this connection opened.
+    pub fn elapsed_samples(&self) -> u64 {
+        self.started
+            .elapsed()
+            .as_micros()
+            .saturating_mul(u128::from(self.sample_rate))
+            .checked_div(1_000_000)
+            .unwrap_or(u128::MAX)
+            .min(u128::from(u64::MAX)) as u64
+    }
 }
 
 /// Lists MIDI input ports using stable index-prefixed identifiers.
@@ -476,21 +798,20 @@ pub fn open_midi_input(
     let port = ports
         .get(port_index)
         .ok_or_else(|| RecordingError::Midi("MIDI input port not found".to_owned()))?;
+    if sample_rate == 0 {
+        return Err(RecordingError::InvalidConfiguration(
+            "MIDI sample rate must be non-zero",
+        ));
+    }
+    let started = std::time::Instant::now();
     let connection = input
         .connect(
             port,
             "float-record",
-            move |timestamp_us, message, _| {
-                let status = message.first().copied().unwrap_or_default();
-                let required = if status & 0xf0 == 0xd0 { 2 } else { 3 };
-                if message.len() >= required {
-                    sink.push(MidiInputEvent {
-                        sample_offset: timestamp_us.saturating_mul(u64::from(sample_rate))
-                            / 1_000_000,
-                        status,
-                        data1: message[1],
-                        data2: message.get(2).copied().unwrap_or_default(),
-                    });
+            move |_timestamp_us, message, _| {
+                let timestamp_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                if let Some(event) = short_midi_event(message, timestamp_us, sample_rate) {
+                    sink.push(event);
                 }
             },
             (),
@@ -498,6 +819,35 @@ pub fn open_midi_input(
         .map_err(|error| RecordingError::Midi(error.to_string()))?;
     Ok(MidiInputStream {
         _connection: connection,
+        started,
+        sample_rate,
+    })
+}
+
+/// Parses a channel message with timestamps measured from input connection start.
+/// System messages and malformed data bytes are excluded from the recording domain.
+pub fn short_midi_event(
+    message: &[u8],
+    timestamp_us: u64,
+    sample_rate: u32,
+) -> Option<MidiInputEvent> {
+    let status = *message.first()?;
+    if !(0x80..0xf0).contains(&status) || sample_rate == 0 {
+        return None;
+    }
+    let required = if matches!(status & 0xf0, 0xc0 | 0xd0) {
+        2
+    } else {
+        3
+    };
+    if message.len() < required || message[1..required].iter().any(|byte| *byte > 127) {
+        return None;
+    }
+    Some(MidiInputEvent {
+        sample_offset: timestamp_us.saturating_mul(u64::from(sample_rate)) / 1_000_000,
+        status,
+        data1: message[1],
+        data2: if required == 3 { message[2] } else { 0 },
     })
 }
 
@@ -776,5 +1126,166 @@ impl EngineService {
             })],
         );
         Ok(self.apply_batch(batch, context)?)
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    #[test]
+    fn audio_capture_gate_skips_only_the_remaining_preroll() {
+        let path =
+            std::env::temp_dir().join(format!("float-recording-gate-{}.wav", uuid::Uuid::new_v4()));
+        let (sink, writer) = AudioRecordingWriter::create(&path, 48_000, 1, 8).unwrap();
+        let monitor = sink.monitor();
+        let gate = AudioCaptureGate::new();
+        let mut callback = sink.into_capture_gated_callback(gate.clone());
+        callback(&[1.0, 2.0]);
+        assert_eq!(monitor.captured_samples(), 0);
+        gate.arm(2);
+        callback(&[3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(monitor.captured_samples(), 2);
+        let recorded = writer.finish().unwrap();
+        assert_eq!(recorded.frames, 2);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn two_byte_messages_and_system_rejection() {
+        assert_eq!(
+            short_midi_event(&[0xc0, 42], 500_000, 48_000)
+                .unwrap()
+                .sample_offset,
+            24_000
+        );
+        assert_eq!(short_midi_event(&[0xd0, 70], 0, 48_000).unwrap().data2, 0);
+        assert!(short_midi_event(&[0x90, 60], 0, 48_000).is_none());
+        assert!(short_midi_event(&[0xf0, 1, 2], 0, 48_000).is_none());
+        assert!(short_midi_event(&[0x90, 128, 60], 0, 48_000).is_none());
+    }
+    #[test]
+    fn count_in_discard_preserves_monitor_and_releases_held_notes() {
+        let (mut sink, writer) = MidiRecordingWriter::create(16).unwrap();
+        sink.skip_recording_prefix(48_000);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let monitor = sink
+            .live_monitor(move |event| {
+                let _ = tx.send(event);
+            })
+            .unwrap();
+        sink.push(MidiInputEvent {
+            sample_offset: 24_000,
+            status: 0x90,
+            data1: 60,
+            data2: 90,
+        });
+        sink.push(MidiInputEvent {
+            sample_offset: 72_000,
+            status: 0xc0,
+            data1: 4,
+            data2: 0,
+        });
+        drop(monitor);
+        let monitored: Vec<_> = rx.try_iter().collect();
+        assert_eq!(monitored.len(), 3);
+        assert_eq!(monitored.last().unwrap().status, 0x80);
+        let (recorded, dropped) = writer.finish();
+        assert_eq!(dropped, 0);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].sample_offset, 24_000);
+    }
+
+    #[test]
+    fn midi_retention_limit_counts_discarded_events() {
+        let (mut sink, mut writer) = MidiRecordingWriter::create_with_limit(8, 2).unwrap();
+        for index in 0..5 {
+            sink.push(MidiInputEvent {
+                sample_offset: index,
+                status: 0xb0,
+                data1: 1,
+                data2: 2,
+            });
+        }
+        writer.drain();
+        let (events, dropped) = writer.finish();
+        assert_eq!(events.len(), 2);
+        assert_eq!(dropped, 3);
+    }
+
+    #[test]
+    fn midi_live_monitor_releases_duplicate_sustained_voices_on_overflow() {
+        let (mut sink, _writer) = MidiRecordingWriter::create(8).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let callback_count = Arc::new(AtomicU64::new(0));
+        let callback_count_worker = Arc::clone(&callback_count);
+        let monitor = sink
+            .live_monitor_with_capacity(2, move |event| {
+                let _ = tx.send(event);
+                if callback_count_worker.fetch_add(1, Ordering::Relaxed) == 2 {
+                    let _ = entered_tx.send(());
+                    let _ = resume_rx.recv();
+                }
+            })
+            .unwrap();
+        sink.push(MidiInputEvent {
+            sample_offset: 0,
+            status: 0x90,
+            data1: 60,
+            data2: 90,
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+        sink.push(MidiInputEvent {
+            sample_offset: 1,
+            status: 0x90,
+            data1: 60,
+            data2: 90,
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+        sink.push(MidiInputEvent {
+            sample_offset: 2,
+            status: 0xb0,
+            data1: 64,
+            data2: 127,
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        sink.push(MidiInputEvent {
+            sample_offset: 3,
+            status: 0x80,
+            data1: 60,
+            data2: 0,
+        });
+        sink.push(MidiInputEvent {
+            sample_offset: 4,
+            status: 0x90,
+            data1: 61,
+            data2: 90,
+        });
+        sink.push(MidiInputEvent {
+            sample_offset: 5,
+            status: 0x90,
+            data1: 62,
+            data2: 90,
+        });
+        resume_tx.send(()).unwrap();
+        drop(monitor);
+        let monitored: Vec<_> = rx.try_iter().collect();
+        assert!(
+            monitored
+                .iter()
+                .any(|event| event.status & 0xf0 == 0xb0 && event.data1 == 64 && event.data2 == 0)
+        );
+        assert_eq!(
+            monitored
+                .iter()
+                .filter(|event| event.status & 0xf0 == 0x80 && event.data1 == 60)
+                .count(),
+            2,
+            "both same-key voices must be released after sustain is reset"
+        );
     }
 }

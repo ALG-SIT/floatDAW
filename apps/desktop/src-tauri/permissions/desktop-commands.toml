@@ -534,3 +534,8 @@ commands.allow = ["list_partner_memory"]
 identifier = "allow-review-partner-memory"
 description = "Approves, edits, or removes one AI Partner preference."
 commands.allow = ["review_partner_memory"]
+
+[[permission]]
+identifier = "allow-preview-automation-value"
+description = "Allow bounded audition of an active automation lane during a gesture."
+commands.allow = ["preview_automation_value"]

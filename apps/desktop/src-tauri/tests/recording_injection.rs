@@ -299,3 +299,67 @@ fn recording_before_play_defers_vendor_capture_and_rejects_complete_handoff() {
     assert!(!facade.query_state().unwrap().plugin_state_capture_deferred);
     runtime.close_session().unwrap();
 }
+
+#[test]
+fn injected_midi_is_audible_during_stopped_transport_recording() {
+    let directory = tempfile::tempdir().unwrap();
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot(
+        &directory.path().join("midi-monitor.floatproj"),
+        directory.path(),
+    );
+    let track = add_track(&facade, TrackKind::Midi);
+    facade
+        .apply_batch(Batch::new(
+            "Monitor instrument",
+            vec![Command::InsertEffect(float_core::InsertEffect {
+                track,
+                instance: float_core::InstanceId::from_uuid(uuid::Uuid::new_v4()),
+                plugin_id: "builtin:float.synth".into(),
+                at: 0,
+            })],
+        ))
+        .unwrap();
+    facade
+        .arm_recording(Some(track), Some("midi-inject".to_owned()), 0)
+        .unwrap();
+    let revision = facade.query_state().unwrap().revision;
+    facade.start_recording().unwrap();
+    facade
+        .inject_midi(vec![InjectedMidiEvent::note_on(0, 60, 100, 0.0)])
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut heard = false;
+    while std::time::Instant::now() < deadline {
+        if facade
+            .query_track_meters()
+            .unwrap()
+            .iter()
+            .any(|meter| meter.track_id == track && meter.peak_l > 0.001)
+        {
+            heard = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        heard,
+        "MIDI monitor must produce audio while timeline is stopped"
+    );
+    assert_eq!(facade.query_state().unwrap().revision, revision);
+    let preview_before = facade.query_state().unwrap();
+    assert!(!preview_before.transport.playing);
+    std::thread::sleep(Duration::from_millis(60));
+    let preview_after = facade.query_state().unwrap();
+    assert!(
+        preview_after.recording.preview_frames > preview_before.recording.preview_frames,
+        "recording preview clock should advance while transport is stopped"
+    );
+    assert!(!preview_after.transport.playing);
+    facade
+        .inject_midi(vec![InjectedMidiEvent::note_off(0, 60, 100.0)])
+        .unwrap();
+    facade.stop_recording().unwrap();
+    runtime.close_session().unwrap();
+}
