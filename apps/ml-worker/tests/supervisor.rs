@@ -69,6 +69,17 @@ fn fixture_job(proxy_hash: &str) -> EmbeddingJob {
     }
 }
 
+fn dynamic_embedding_model_path() -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "float-ml-dynamic-embedding-{}-{stamp}.onnx",
+        std::process::id()
+    ))
+}
+
 fn denoise_job() -> DenoiseJob {
     let mut samples = vec![0.01; 480];
     for (index, sample) in samples.iter_mut().enumerate().take(240).skip(120) {
@@ -173,6 +184,57 @@ fn embedding_job_round_trips_over_ipc_with_fixture_model() {
     assert!(matches!(output.ep_id.as_str(), "CoreML" | "CPU"));
     assert!(!output.cache_hit);
     assert!((output.vector[0] - 4.5).abs() < 0.001);
+}
+
+#[test]
+fn production_sized_pcm_uses_bounded_file_transfer_and_reaches_worker() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let model_path = dynamic_embedding_model_path();
+    let script = r#"
+import sys
+import onnx
+from onnx import TensorProto, helper
+audio = helper.make_tensor_value_info("audio", TensorProto.FLOAT, [1, "samples"])
+embedding = helper.make_tensor_value_info("embedding", TensorProto.FLOAT, [1])
+node = helper.make_node("ReduceMean", ["audio"], ["embedding"], axes=[1], keepdims=0)
+graph = helper.make_graph([node], "dynamic_embedding_fixture", [audio], [embedding])
+model = helper.make_model(graph, producer_name="float-ml-test", opset_imports=[helper.make_operatorsetid("", 11)])
+model.ir_version = 10
+onnx.checker.check_model(model)
+onnx.save(model, sys.argv[1])
+"#;
+    let status = std::process::Command::new(training_python(&workspace_root))
+        .arg("-c")
+        .arg(script)
+        .arg(&model_path)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "could not build dynamic embedding fixture"
+    );
+
+    let mut supervisor = MlWorkerSupervisor::new(config());
+    let output = supervisor
+        .embed(EmbeddingJob {
+            model: EmbeddingModelSpec {
+                model_id: "dynamic-fixture".to_owned(),
+                model_version: "1".to_owned(),
+                model_path: model_path.clone(),
+            },
+            input: EmbeddingInput::Pcm {
+                // Serialized PCM exceeds the 1 MiB IPC frame limit.
+                samples: vec![0.25; 300_000],
+                sample_rate_hz: 48_000,
+                channels: 2,
+                proxy_hash: "production-sized-pcm".to_owned(),
+            },
+        })
+        .unwrap();
+    assert_eq!(output.vector.len(), 1);
+    assert!((output.vector[0] - 0.25).abs() < 0.001);
+    supervisor.shutdown().unwrap();
+    std::fs::remove_file(model_path).unwrap();
 }
 
 #[test]
