@@ -1296,9 +1296,20 @@ impl PolySynth {
     pub fn has_live_notes(&self) -> bool {
         self.voices.iter().any(|voice| {
             let note = voice.note.load(Ordering::Acquire);
-            note != SYNTH_VOICE_FREE
-                && voice.scope.load(Ordering::Acquire) & 16 != 0
-                && (note == SYNTH_VOICE_RESERVED || voice.key_down.load(Ordering::Acquire))
+            if note == SYNTH_VOICE_FREE || voice.scope.load(Ordering::Acquire) & 16 == 0 {
+                return false;
+            }
+            if note == SYNTH_VOICE_RESERVED {
+                return true;
+            }
+            if voice.key_down.load(Ordering::Acquire) {
+                return true;
+            }
+            self.sustain_pedal.load(Ordering::Acquire)
+                && !matches!(
+                    EnvelopeStage::from_u8(voice.stage.load(Ordering::Acquire)),
+                    EnvelopeStage::Release | EnvelopeStage::Off
+                )
         })
     }
 
@@ -4240,6 +4251,20 @@ mod tests {
             synth.process_frame(&mut left, &mut right);
         }
         assert_eq!(synth.active_voice_count(), 0);
+        assert!(!synth.has_live_notes());
+    }
+
+    #[test]
+    fn sustain_held_live_voice_remains_visible_after_key_up() {
+        let synth = PolySynth::new(48_000);
+        synth.note_on_scoped(60, 100, 16);
+        synth.control_change(64, 127);
+        synth.note_off_scoped(60, 16);
+
+        assert!(!synth.voices[0].key_down.load(Ordering::Acquire));
+        assert!(synth.has_live_notes());
+
+        synth.control_change(64, 0);
         assert!(!synth.has_live_notes());
     }
 
