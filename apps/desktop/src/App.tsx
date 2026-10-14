@@ -4681,7 +4681,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             <nav className="deck-tabs" role="tablist" aria-label={t("layout.editorDetailPanels")}>
               {availableBottomTabs.map(tab => <button role="tab" aria-selected={bottomOpen && activeBottomTab === tab} aria-controls="bottom-editor-content" key={tab} className={bottomOpen && activeBottomTab === tab ? "active" : ""} onClick={() => openBottomTab(tab)}>{{ mixer: t("tabs.mixer"), device: t("tabs.device"), piano: t("tabs.piano") }[tab]}</button>)}
             </nav>
-            <button ref={bottomToggleRef} className="dock-toggle" aria-controls="bottom-editor-content" aria-expanded={bottomOpen} aria-label={t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} title={`${t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} (⌘/Ctrl+J)`} onClick={() => setBottomOpen(open => !open)}><Icon name={bottomOpen ? "arrowDown" : "arrowUp"} /></button>
+            <button ref={bottomToggleRef} className="dock-toggle" aria-controls="bottom-editor-content" aria-expanded={bottomOpen} aria-label={t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} title={`${t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} (${shortcutHint("editor") ?? "⌘J"})`} onClick={() => setBottomOpen(open => !open)}><Icon name={bottomOpen ? "arrowDown" : "arrowUp"} /></button>
           </div>
           <div id="bottom-editor-content" className="dock-content" hidden={!bottomOpen}>
           {activeBottomTab === "mixer" && <div className="mixer-strips">
