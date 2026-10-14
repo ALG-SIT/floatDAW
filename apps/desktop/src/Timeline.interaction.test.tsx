@@ -371,7 +371,7 @@ it("refuses to apply a curve from a context menu after its point changes", async
   expect(apply).not.toHaveBeenCalled();
 });
 
-it("keeps the pointer-down point snapshot and target when a lane rerenders during the gesture", async () => {
+it("ends and clears an active automation drag when its target changes", async () => {
   const expected = { at: { type: "absolute" as const, start: 48_000 }, value: 0.25, curve: { curve: "hold" as const } };
   const originalLane: TrackDetail["automation"][number] = {
     id: "lane", target: { instance_id: "original-instance", stable_slot_id: "slot", plugin_id: { backend: "vst3", id: "vst3:original" }, param_id: "gain" },
@@ -393,25 +393,26 @@ it("keeps the pointer-down point snapshot and target when a lane rerenders durin
   container = document.querySelector<HTMLElement>(".timeline-container")!;
   const initialSvg = container.querySelector<SVGSVGElement>(".automation-lane svg")!;
   const circle = initialSvg.querySelector("circle")!;
-  await act(async () => circle.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 0, clientY: 20 })));
+  vi.mocked(invoke).mockClear();
+  await act(async () => {
+    circle.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 0, clientY: 20 }));
+    initialSvg.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 50, clientY: 30 }));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  });
   await act(async () => renderLane(replacementLane));
   const updatedSvg = container.querySelector<SVGSVGElement>(".automation-lane svg")!;
   await act(async () => {
     updatedSvg.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 50, clientY: 30 }));
     updatedSvg.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 100, clientY: 40 }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
   });
 
-  expect(apply).toHaveBeenCalledTimes(1);
-  expect(apply.mock.calls[0][0].commands).toEqual([{
-    kind: "update_automation_point",
-    payload: {
-      target: "original-instance:gain",
-      point_index: 0,
-      expected,
-      at: { type: "absolute", start: expect.any(Number) },
-      value: expect.any(Number),
-    },
-  }]);
+  expect(apply).not.toHaveBeenCalled();
+  const previewCalls = vi.mocked(invoke).mock.calls
+    .filter(([command]) => command === "preview_automation_value")
+    .map(([, args]) => args as { target: { instance_id: string }; end: boolean });
+  expect(previewCalls.some((call) => call.target.instance_id === "original-instance" && call.end)).toBe(true);
+  expect(previewCalls.some((call) => call.target.instance_id === "replacement-instance")).toBe(false);
 });
 
 it("does not start an automation drag on secondary click before deleting the point", async () => {

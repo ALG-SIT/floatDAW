@@ -498,6 +498,7 @@ export const ja: Record<MessageKey, string> = {
   "piano.expressionLanes": "MIDI表現レーン",
   "piano.controllerLane": "CC / ピッチベンド",
   "piano.delete": "削除",
+  "piano.pasteNoRoom": "このクリップには、コピーしたMIDIデータを重複せずに貼り付ける場所がありません。",
   "piano.quantize": "クオンタイズ",
   "piano.transposeUp": "半音上げる",
   "piano.transposeDown": "半音下げる",

@@ -13,6 +13,7 @@ import {
   midiValueToY,
   yToMidiValue,
   isNoteSelected,
+  findNonCollidingPasteShift,
   getNotesInRubberband,
   isBlackKey,
   TICKS_PER_QUARTER,
@@ -60,6 +61,24 @@ function deferred<T>() {
 }
 
 describe("PianoRoll Coordinates and Helpers", () => {
+  it("moves a pasted group by one shared grid quantum to avoid value-identical note IDs", () => {
+    const notes = [
+      { start: 0, len: 120, key: 60, velocity: 90 },
+      { start: 240, len: 120, key: 64, velocity: 80 },
+    ];
+    expect(findNonCollidingPasteShift(notes, notes, 0, 0, 960, 120)).toBe(120);
+    expect(findNonCollidingPasteShift(notes, notes, 960, 0, 960, 120)).toBe(960);
+  });
+
+  it("returns no paste shift when every in-bounds group placement collides", () => {
+    const note = { start: 0, len: 120, key: 60, velocity: 90 };
+    expect(findNonCollidingPasteShift([note], [
+      note,
+      { ...note, start: 120 },
+      { ...note, start: 240 },
+    ], 0, 0, 240, 120)).toBeNull();
+  });
+
   describe("Coordinate conversion", () => {
     it("subtracts an absolute clip start from the project playhead", () => {
       const viewport = {
@@ -219,6 +238,9 @@ describe("PianoRoll Coordinates and Helpers", () => {
       await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "v", metaKey: true, bubbles: true, cancelable: true })));
       expect(onApplyBatch).toHaveBeenCalledWith(expect.objectContaining({ commands: [expect.objectContaining({ kind: "add_notes" })] }));
       expect(onApplyBatch.mock.calls.at(-1)?.[0].label).toBe("Paste MIDI data");
+      const pasted = onApplyBatch.mock.calls.at(-1)?.[0].commands[0];
+      expect(pasted).toMatchObject({ kind: "add_notes" });
+      if (pasted?.kind === "add_notes") expect(pasted.payload.notes[0].start).toBeGreaterThan(0);
       await act(async () => root.unmount());
       host.remove();
     });
@@ -321,6 +343,81 @@ describe("PianoRoll Coordinates and Helpers", () => {
       applyGate.resolve(true);
       await act(async () => { await Promise.resolve(); });
       expect(host.querySelectorAll(".grid-note.selected")).toHaveLength(1);
+      await act(async () => root.unmount()); host.remove();
+    });
+
+    it("does not replace a same-clip selection changed while a paste is pending", async () => {
+      const host = document.createElement("div"); document.body.append(host);
+      const root = createRoot(host);
+      const applyGate = deferred<boolean>();
+      const onApplyBatch = vi.fn((_batch: Batch) => applyGate.promise);
+      const props = { busy: false, onApplyBatch, playheadSample: 0, playing: false, sampleRate: 48_000,
+        tempoBpm: 120, tempoChanges: [], snapMode: "off" as const, onSnapModeChange: () => {} };
+      const notes = [
+        { start: 0, len: DEFAULT_NOTE_LEN, key: 127, velocity: 96 },
+        { start: TICKS_PER_QUARTER * 2, len: DEFAULT_NOTE_LEN, key: 60, velocity: 80 },
+      ];
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll clip={makeMidiClip(notes)} {...props} /></I18nProvider>));
+      const editor = host.querySelector<HTMLElement>(".piano-roll-container")!;
+      const area = host.querySelector<HTMLElement>(".grid-notes-area")!;
+      const firstNote = host.querySelector<HTMLElement>(".grid-note")!;
+      await act(async () => area.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0,
+        clientX: Number.parseFloat(firstNote.style.left) + 4, clientY: Number.parseFloat(firstNote.style.top) + 4 })));
+      await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "c", ctrlKey: true, bubbles: true, cancelable: true })));
+      await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "v", ctrlKey: true, bubbles: true, cancelable: true })));
+      await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "a", ctrlKey: true, bubbles: true, cancelable: true })));
+      applyGate.resolve(true);
+      await act(async () => { await Promise.resolve(); });
+      expect(host.querySelectorAll(".grid-note.selected")).toHaveLength(2);
+      await act(async () => root.unmount()); host.remove();
+    });
+
+    it("does not clear a same-clip selection changed while a cut is pending", async () => {
+      const host = document.createElement("div"); document.body.append(host);
+      const root = createRoot(host);
+      const applyGate = deferred<boolean>();
+      const onApplyBatch = vi.fn((_batch: Batch) => applyGate.promise);
+      const notes = [
+        { start: 0, len: DEFAULT_NOTE_LEN, key: 127, velocity: 96 },
+        { start: TICKS_PER_QUARTER * 2, len: DEFAULT_NOTE_LEN, key: 60, velocity: 80 },
+      ];
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
+        clip={makeMidiClip(notes)} busy={false} onApplyBatch={onApplyBatch} playheadSample={0} playing={false}
+        sampleRate={48_000} tempoBpm={120} tempoChanges={[]} snapMode="off" onSnapModeChange={() => {}}
+      /></I18nProvider>));
+      const editor = host.querySelector<HTMLElement>(".piano-roll-container")!;
+      const area = host.querySelector<HTMLElement>(".grid-notes-area")!;
+      const firstNote = host.querySelector<HTMLElement>(".grid-note")!;
+      await act(async () => area.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0,
+        clientX: Number.parseFloat(firstNote.style.left) + 4, clientY: Number.parseFloat(firstNote.style.top) + 4 })));
+      await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "x", ctrlKey: true, bubbles: true, cancelable: true })));
+      await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "a", ctrlKey: true, bubbles: true, cancelable: true })));
+      applyGate.resolve(true);
+      await act(async () => { await Promise.resolve(); });
+      expect(host.querySelectorAll(".grid-note.selected")).toHaveLength(2);
+      await act(async () => root.unmount()); host.remove();
+    });
+
+    it("shows feedback and sends no batch when the clip has no non-colliding paste destination", async () => {
+      const host = document.createElement("div"); document.body.append(host);
+      const root = createRoot(host);
+      const onApplyBatch = vi.fn();
+      const clip = makeMidiClip([{ start: 0, len: DEFAULT_NOTE_LEN, key: 127, velocity: 96 }]);
+      clip.extent = { type: "musical", len: DEFAULT_NOTE_LEN };
+      clip.content.type === "midi" && (clip.content.value.local_len = DEFAULT_NOTE_LEN);
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
+        clip={clip} busy={false} onApplyBatch={onApplyBatch} playheadSample={0} playing={false} sampleRate={48_000}
+        tempoBpm={120} tempoChanges={[]} snapMode="off" onSnapModeChange={() => {}}
+      /></I18nProvider>));
+      const area = host.querySelector<HTMLElement>(".grid-notes-area")!;
+      const editor = host.querySelector<HTMLElement>(".piano-roll-container")!;
+      const note = host.querySelector<HTMLElement>(".grid-note")!;
+      await act(async () => area.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0,
+        clientX: Number.parseFloat(note.style.left) + 4, clientY: Number.parseFloat(note.style.top) + 4 })));
+      await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "c", ctrlKey: true, bubbles: true, cancelable: true })));
+      await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "v", ctrlKey: true, bubbles: true, cancelable: true })));
+      expect(onApplyBatch).not.toHaveBeenCalled();
+      expect(host.querySelector('[role="status"]')?.textContent).toContain("No non-overlapping space");
       await act(async () => root.unmount()); host.remove();
     });
 

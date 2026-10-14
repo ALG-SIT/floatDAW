@@ -498,6 +498,7 @@ export const en = {
   "piano.expressionLanes": "MIDI expression lanes",
   "piano.controllerLane": "CC / Pitch Bend",
   "piano.delete": "Delete",
+  "piano.pasteNoRoom": "No non-overlapping space remains in this clip for the copied MIDI data.",
   "piano.quantize": "Quantize",
   "piano.transposeUp": "Transpose +1",
   "piano.transposeDown": "Transpose -1",

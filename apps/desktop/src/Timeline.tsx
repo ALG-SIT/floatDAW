@@ -1480,10 +1480,23 @@ const AutomationLaneView = ({
       const laneChanged = laneRef.current.id !== previewLane.id
         || JSON.stringify(laneRef.current.target) !== JSON.stringify(previewLane.target);
       const shouldEndPreview = !laneChanged && dragRef.current !== null && previewStartedRef.current;
-      if (!laneChanged) {
+      if (laneChanged) {
+        const shouldCancelOldTarget = dragRef.current !== null && previewStartedRef.current;
         dragRef.current = null;
         previewStartedRef.current = false;
+        setDraggedPoints(null);
+        if (shouldCancelOldTarget) {
+          void previewer.cancel(current, async (value) => {
+            await invoke("preview_automation_value", { target: previewLane.target, value, end: true });
+          }).finally(() => previewer.dispose());
+        } else {
+          previewer.dispose();
+        }
+        previewRef.current = null;
+        return;
       }
+      dragRef.current = null;
+      previewStartedRef.current = false;
       if (shouldEndPreview) {
         void previewer.cancel(current, async (value) => {
           await invoke("preview_automation_value", { target: previewLane.target, value, end: true });

@@ -1,6 +1,6 @@
 import { Icon } from "./components/Icon";
 import { useState, useEffect, useLayoutEffect, useId, useRef, useMemo, useCallback, useSyncExternalStore, memo } from "react";
-import type { KeyboardEvent, MouseEvent, RefObject } from "react";
+import type { KeyboardEvent, MouseEvent, RefObject, SetStateAction } from "react";
 import type { CSSProperties } from "react";
 import type { Batch, ClipDetail, MidiNote, TempoChange, MeterSegment, Command, MidiEvent, MidiEventKind } from "./types";
 import { type SnapMode } from "./arrangementEditing";
@@ -196,6 +196,47 @@ export function isNoteSelected(note: MidiNote, selectedNotes: MidiNote[]): boole
   );
 }
 
+function noteValueKey(note: MidiNote): string {
+  return `${note.start}:${note.len}:${note.key}:${note.velocity}:${note.channel ?? 0}`;
+}
+
+export function findNonCollidingPasteShift(
+  pastedNotes: MidiNote[],
+  existingNotes: MidiNote[],
+  requestedShift: number,
+  minimumShift: number,
+  maximumShift: number,
+  quantum: number,
+): number | null {
+  const lower = Math.ceil(minimumShift);
+  const upper = Math.floor(maximumShift);
+  if (lower > upper) return null;
+  const initial = Math.max(lower, Math.min(upper, Math.round(requestedShift)));
+  const existing = new Set(existingNotes.map(noteValueKey));
+  const collidingShifts = new Set<number>();
+  for (const pasted of pastedNotes) {
+    for (const note of existingNotes) {
+      if (pasted.len === note.len && pasted.key === note.key && pasted.velocity === note.velocity
+        && (pasted.channel ?? 0) === (note.channel ?? 0)) {
+        collidingShifts.add(note.start - pasted.start);
+      }
+    }
+  }
+  const step = Math.max(1, Math.round(quantum));
+  const isFree = (shift: number) => shift >= lower && shift <= upper
+    && pastedNotes.every((note) => !existing.has(noteValueKey({ ...note, start: note.start + shift })));
+  if (isFree(initial)) return initial;
+  // Every collision forbids one exact shift, so at most N+1 grid candidates
+  // need checking before either a free destination is found or bounds run out.
+  for (let distance = 1; distance <= collidingShifts.size + 1; distance++) {
+    const forward = initial + distance * step;
+    if (isFree(forward)) return forward;
+    const backward = initial - distance * step;
+    if (isFree(backward)) return backward;
+  }
+  return null;
+}
+
 export function getNotesInRubberband(
   notes: MidiNote[],
   startTick: number,
@@ -335,7 +376,13 @@ const PianoRollBody = memo(function PianoRollBody({
   const [hoverKey, setHoverKey] = useState<number | null>(null);
   const [hoverZone, setHoverZone] = useState<"none" | "body" | "resize">("none");
   const [zoomY, setZoomY] = useState(18); // pixels per key (short lower panel shows ~11 rows)
-  const [selectedNotes, setSelectedNotes] = useState<MidiNote[]>([]);
+  const selectionCommitEpochRef = useRef(0);
+  const [selectedNotes, setSelectedNotesState] = useState<MidiNote[]>([]);
+  const setSelectedNotes = useCallback((next: SetStateAction<MidiNote[]>) => {
+    selectionCommitEpochRef.current += 1;
+    setSelectedNotesState(next);
+  }, []);
+  const [pasteFeedback, setPasteFeedback] = useState<string | null>(null);
   const [lastNoteLen, setLastNoteLen] = useState(DEFAULT_NOTE_LEN);
   const [followPlayhead, setFollowPlayhead] = useState(true);
   const [toolMode, setToolMode] = useState<"select" | "draw">("draw");
@@ -372,7 +419,6 @@ const PianoRollBody = memo(function PianoRollBody({
   const [rubberbandStart, setRubberbandStart] = useState<{ x: number; y: number } | null>(null);
   const [rubberbandCurrent, setRubberbandCurrent] = useState<{ x: number; y: number } | null>(null);
 
-  const selectionCommitEpochRef = useRef(0);
   const selectionClipIdRef = useRef(clip.clip_id);
   useLayoutEffect(() => {
     if (selectionClipIdRef.current === clip.clip_id) return;
@@ -649,6 +695,7 @@ const PianoRollBody = memo(function PianoRollBody({
           }
         } else if (clipboardRef.current) {
           const clipboard = clipboardRef.current;
+          setPasteFeedback(null);
           const commands: Command[] = [];
           const endPositions = [
             ...(clipboard.notes ?? []).map((note) => note.start + note.len),
@@ -659,7 +706,15 @@ const PianoRollBody = memo(function PianoRollBody({
           const maxShift = clipLen - maxEnd;
           let pastedNotes: MidiNote[] | undefined;
           if (maxShift >= minShift) {
-            const shift = Math.max(minShift, Math.min(maxShift, pasteTickRef.current - clipboard.origin));
+            const requestedShift = pasteTickRef.current - clipboard.origin;
+            const shift = clipboard.notes?.length
+              ? findNonCollidingPasteShift(clipboard.notes, notes, requestedShift, minShift, maxShift,
+                snapMode === "off" ? DEFAULT_NOTE_LEN : getSnapTicks(snapMode))
+              : Math.max(minShift, Math.min(maxShift, requestedShift));
+            if (shift === null) {
+              setPasteFeedback(t("piano.pasteNoRoom"));
+              return;
+            }
             if (clipboard.notes?.length) {
               const notes = clipboard.notes.map((note) => ({ ...note, start: note.start + shift }));
               commands.push({ kind: "add_notes", payload: { clip: clip.clip_id, notes } });
@@ -669,6 +724,8 @@ const PianoRollBody = memo(function PianoRollBody({
               const events = clipboard.events.map((event) => ({ ...event, at: event.at + shift, kind: { ...event.kind } }));
               commands.push({ kind: "add_midi_events", payload: { clip: clip.clip_id, events } });
             }
+          } else {
+            setPasteFeedback(t("piano.pasteNoRoom"));
           }
           if (commands.length) {
             const originClipId = clip.clip_id;
@@ -1687,6 +1744,7 @@ const PianoRollBody = memo(function PianoRollBody({
         </div>
         </details>
       </div>
+      {pasteFeedback && <div className="piano-paste-feedback" role="status" aria-live="polite">{pasteFeedback}</div>}
 
       {/* 2. Main Scroll Workspace */}
       <div
