@@ -25,6 +25,8 @@ pub const SAMPLER_VOICE_COUNT: usize = 16;
 
 /// Sentinel stored in a voice that owns no zone.
 const VOICE_FREE: u8 = u8::MAX;
+/// Sentinel stored while a control-side owner initializes a replacement voice.
+const VOICE_RESERVED: u8 = u8::MAX - 1;
 
 /// Amplitude below which a released voice is considered finished.
 const SILENCE_LEVEL: f64 = 1.0e-5;
@@ -304,13 +306,13 @@ impl SamplerVoice {
         }
     }
 
-    fn free(&self) {
-        self.zone.store(VOICE_FREE, Ordering::Release);
+    fn clear_state(&self) {
         self.stage
             .store(EnvelopeStage::Off as u8, Ordering::Relaxed);
         self.level.store(0.0_f64.to_bits(), Ordering::Relaxed);
         self.position.store(0.0_f64.to_bits(), Ordering::Relaxed);
         self.key_down.store(false, Ordering::Relaxed);
+        self.pending_release_generation.store(0, Ordering::Relaxed);
         self.filter_left_band
             .store(0.0_f64.to_bits(), Ordering::Relaxed);
         self.filter_left_low
@@ -319,6 +321,16 @@ impl SamplerVoice {
             .store(0.0_f64.to_bits(), Ordering::Relaxed);
         self.filter_right_low
             .store(0.0_f64.to_bits(), Ordering::Relaxed);
+    }
+
+    fn reserve_for_reuse(&self) {
+        self.zone.store(VOICE_RESERVED, Ordering::Release);
+        self.clear_state();
+    }
+
+    fn free(&self) {
+        self.zone.store(VOICE_FREE, Ordering::Release);
+        self.clear_state();
     }
 }
 
@@ -546,7 +558,7 @@ impl Sampler {
         let Some(voice) = claimed else {
             return;
         };
-        voice.free();
+        voice.reserve_for_reuse();
         voice.generation.fetch_add(1, Ordering::Relaxed);
         voice.note.store(note, Ordering::Relaxed);
         voice.scope.store(scope, Ordering::Relaxed);
@@ -586,8 +598,10 @@ impl Sampler {
                 .iter()
                 .enumerate()
                 .filter(|(index, voice)| {
+                    let zone = voice.zone.load(Ordering::Acquire);
                     attempted & (1 << index) == 0
-                        && voice.zone.load(Ordering::Acquire) != VOICE_FREE
+                        && zone != VOICE_FREE
+                        && zone != VOICE_RESERVED
                         && voice.note.load(Ordering::Acquire) == note
                         && voice.scope.load(Ordering::Acquire) == scope
                         && voice.key_down.load(Ordering::Acquire)
@@ -616,7 +630,9 @@ impl Sampler {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            let identity_matches = voice.zone.load(Ordering::Acquire) != VOICE_FREE
+            let zone = voice.zone.load(Ordering::Acquire);
+            let identity_matches = zone != VOICE_FREE
+                && zone != VOICE_RESERVED
                 && voice.note.load(Ordering::Acquire) == note
                 && voice.scope.load(Ordering::Acquire) == scope
                 && voice.key_down.load(Ordering::Acquire)
@@ -628,7 +644,9 @@ impl Sampler {
             }
             return identity_matches;
         }
-        let matched = voice.zone.load(Ordering::Acquire) != VOICE_FREE
+        let zone = voice.zone.load(Ordering::Acquire);
+        let matched = zone != VOICE_FREE
+            && zone != VOICE_RESERVED
             && voice.note.load(Ordering::Acquire) == note
             && voice.scope.load(Ordering::Acquire) == scope
             && voice.key_down.load(Ordering::Acquire)
@@ -648,9 +666,11 @@ impl Sampler {
     /// Returns whether a live-scope voice is held by its key or the sustain pedal.
     pub fn has_live_notes(&self) -> bool {
         self.voices.iter().any(|voice| {
-            if voice.zone.load(Ordering::Acquire) == VOICE_FREE
-                || voice.scope.load(Ordering::Acquire) & 0x10 == 0
-            {
+            let zone = voice.zone.load(Ordering::Acquire);
+            if zone == VOICE_RESERVED {
+                return true;
+            }
+            if zone == VOICE_FREE || voice.scope.load(Ordering::Acquire) & 0x10 == 0 {
                 return false;
             }
             if voice.key_down.load(Ordering::Acquire) {
@@ -699,6 +719,7 @@ impl Sampler {
                 let voice_scope = voice.scope.load(Ordering::Acquire);
                 let generation = voice.generation.load(Ordering::Acquire);
                 if zone != VOICE_FREE
+                    && zone != VOICE_RESERVED
                     && voice_scope == scope
                     && !voice.key_down.load(Ordering::Acquire)
                 {
@@ -714,7 +735,9 @@ impl Sampler {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            if voice.zone.load(Ordering::Acquire) != VOICE_FREE
+            let zone = voice.zone.load(Ordering::Acquire);
+            if zone != VOICE_FREE
+                && zone != VOICE_RESERVED
                 && voice.scope.load(Ordering::Acquire) == scope
                 && voice.generation.load(Ordering::Acquire) == generation
                 && !voice.key_down.load(Ordering::Acquire)
@@ -727,7 +750,9 @@ impl Sampler {
             }
             return;
         }
-        if voice.zone.load(Ordering::Acquire) != VOICE_FREE
+        let zone = voice.zone.load(Ordering::Acquire);
+        if zone != VOICE_FREE
+            && zone != VOICE_RESERVED
             && voice.scope.load(Ordering::Acquire) == scope
             && voice.generation.load(Ordering::Acquire) == generation
             && !voice.key_down.load(Ordering::Acquire)
@@ -742,7 +767,9 @@ impl Sampler {
 
     fn all_notes_off_scoped(&self, scope: u8) {
         for voice in &self.voices {
-            if voice.zone.load(Ordering::Acquire) != VOICE_FREE
+            let zone = voice.zone.load(Ordering::Acquire);
+            if zone != VOICE_FREE
+                && zone != VOICE_RESERVED
                 && voice.scope.load(Ordering::Acquire) == scope
                 && voice.key_down.load(Ordering::Acquire)
             {
@@ -772,7 +799,10 @@ impl Sampler {
     pub fn active_voice_count(&self) -> usize {
         self.voices
             .iter()
-            .filter(|voice| voice.zone.load(Ordering::Acquire) != VOICE_FREE)
+            .filter(|voice| {
+                let zone = voice.zone.load(Ordering::Acquire);
+                zone != VOICE_FREE && zone != VOICE_RESERVED
+            })
             .count()
     }
 
@@ -798,6 +828,11 @@ impl Sampler {
             {
                 continue;
             }
+            let index = voice.zone.load(Ordering::Acquire);
+            if index == VOICE_FREE || index == VOICE_RESERVED {
+                voice.processing.store(false, Ordering::Release);
+                continue;
+            }
             let generation = voice.generation.load(Ordering::Acquire);
             let pending_release = voice.pending_release_generation.swap(0, Ordering::AcqRel);
             if pending_release != 0 && pending_release == generation {
@@ -807,11 +842,6 @@ impl Sampler {
                         .stage
                         .store(EnvelopeStage::Release as u8, Ordering::Release);
                 }
-            }
-            let index = voice.zone.load(Ordering::Acquire);
-            if index == VOICE_FREE {
-                voice.processing.store(false, Ordering::Release);
-                continue;
             }
             let zone = &self.zones[usize::from(index)];
             let Some(sample) = zone.sample.as_ref() else {
@@ -1188,6 +1218,52 @@ mod tests {
         assert!(sampler.has_live_notes());
         sampler.note_off_scoped(60, 0x10 | 9);
         assert!(!sampler.has_live_notes());
+    }
+
+    #[test]
+    fn reserved_live_voice_is_visible_until_its_scope_is_published() {
+        let sampler = sampler_with(0, test_sample(4_096));
+        let voice = &sampler.voices[0];
+        assert!(
+            voice
+                .processing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        );
+        voice.reserve_for_reuse();
+        voice.generation.fetch_add(1, Ordering::Relaxed);
+        // During this window the new scope and note have not been published.
+        assert_eq!(voice.scope.load(Ordering::Acquire), 0);
+        assert!(sampler.has_live_notes());
+        voice.processing.store(false, Ordering::Release);
+
+        // The callback recognizes the reservation marker without treating it
+        // as a zone index, and leaves the reserved voice untouched.
+        render(&sampler, 1);
+        assert_eq!(sampler.active_voice_count(), 0);
+        assert_eq!(voice.zone.load(Ordering::Acquire), VOICE_RESERVED);
+        assert!(sampler.has_live_notes());
+
+        assert!(
+            voice
+                .processing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        );
+        voice.note.store(60, Ordering::Relaxed);
+        voice.scope.store(16, Ordering::Relaxed);
+        voice
+            .velocity
+            .store((100.0_f64 / 127.0).to_bits(), Ordering::Relaxed);
+        voice
+            .stage
+            .store(EnvelopeStage::Attack as u8, Ordering::Relaxed);
+        voice.key_down.store(true, Ordering::Relaxed);
+        voice.zone.store(0, Ordering::Release);
+        voice.processing.store(false, Ordering::Release);
+
+        assert_eq!(sampler.active_voice_count(), 1);
+        assert!(sampler.has_live_notes());
     }
 
     #[test]
