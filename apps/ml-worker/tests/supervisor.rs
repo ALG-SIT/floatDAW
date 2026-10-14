@@ -238,6 +238,58 @@ onnx.save(model, sys.argv[1])
 }
 
 #[test]
+fn oversized_dynamic_embedding_output_is_structured_and_worker_stays_available() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let model_path = dynamic_embedding_model_path();
+    let script = r#"
+import sys
+import onnx
+from onnx import TensorProto, helper
+audio = helper.make_tensor_value_info("audio", TensorProto.FLOAT, [1, "samples"])
+embedding = helper.make_tensor_value_info("embedding", TensorProto.FLOAT, [1, "samples"])
+node = helper.make_node("Identity", ["audio"], ["embedding"])
+graph = helper.make_graph([node], "oversized_embedding_fixture", [audio], [embedding])
+model = helper.make_model(graph, producer_name="float-ml-test", opset_imports=[helper.make_operatorsetid("", 11)])
+model.ir_version = 10
+onnx.checker.check_model(model)
+onnx.save(model, sys.argv[1])
+"#;
+    let status = std::process::Command::new(training_python(&workspace_root))
+        .arg("-c")
+        .arg(script)
+        .arg(&model_path)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "could not build oversized-output embedding fixture"
+    );
+
+    let mut supervisor = MlWorkerSupervisor::new(config());
+    let result = supervisor.embed(EmbeddingJob {
+        model: EmbeddingModelSpec {
+            model_id: "oversized-dynamic-fixture".to_owned(),
+            model_version: "1".to_owned(),
+            model_path: model_path.clone(),
+        },
+        input: EmbeddingInput::Pcm {
+            samples: vec![0.25; 100_000],
+            sample_rate_hz: 48_000,
+            channels: 1,
+            proxy_hash: "oversized-output".to_owned(),
+        },
+    });
+    assert!(matches!(
+        result,
+        Err(MlError::Protocol(message)) if message.contains("embedding output exceeds limit")
+    ));
+    assert_eq!(supervisor.health(), WorkerHealth::Available);
+    supervisor.heartbeat().unwrap();
+    supervisor.shutdown().unwrap();
+    std::fs::remove_file(model_path).unwrap();
+}
+
+#[test]
 fn embedding_pads_partial_fixed_width_tail_without_discounting_constant_signal() {
     let mut supervisor = MlWorkerSupervisor::new(config());
     let mut full_window = fixture_job("tail-full-window");

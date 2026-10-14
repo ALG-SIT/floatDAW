@@ -1765,7 +1765,14 @@ impl DesktopFacade {
                     (record_start_sample, remaining_count_in) =
                         capture_start_timing(&self.service.transport(), start_sample, count_in);
                     let origin = stream.as_ref().map_or(0, MidiInputStream::elapsed_samples);
-                    capture_gate.arm(origin, remaining_count_in);
+                    capture_gate.arm(
+                        origin,
+                        if injected_source {
+                            0
+                        } else {
+                            remaining_count_in
+                        },
+                    );
                     controller.active = Some(ActiveRecording::Midi {
                         _stream: stream,
                         injected,
