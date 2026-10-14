@@ -469,6 +469,7 @@ fn detached_editor_commits_one_gesture_rejects_stale_values_and_supports_undo() 
         ))
         .unwrap();
     let before = facade.plugin_editor_state(instance).unwrap();
+    assert_eq!(before.sample_rate, 48_000);
     assert!(
         facade
             .plugin_editor_state_if_changed(

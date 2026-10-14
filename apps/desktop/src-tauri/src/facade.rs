@@ -62,9 +62,71 @@ pub(crate) fn advance_musical_bars(
     Ok(cursor)
 }
 
+fn midi_channel_event(
+    track: TrackId,
+    message: float_engine::MidiInputEvent,
+) -> Option<float_engine::RtEvent> {
+    let family = message.status & 0xf0;
+    if !(0x80..=0xe0).contains(&family) || message.data1 > 0x7f || message.data2 > 0x7f {
+        return None;
+    }
+    Some(float_engine::RtEvent::MidiChannelMessage {
+        track,
+        status: message.status,
+        data1: message.data1,
+        data2: message.data2,
+    })
+}
+
+#[cfg(test)]
+mod midi_channel_event_tests {
+    use super::*;
+
+    fn message(status: u8, data1: u8, data2: u8) -> float_engine::MidiInputEvent {
+        float_engine::MidiInputEvent {
+            sample_offset: 0,
+            status,
+            data1,
+            data2,
+        }
+    }
+
+    #[test]
+    fn preserves_channel_voice_status_and_payload_for_note_and_program_messages() {
+        let track = TrackId::from_uuid(Uuid::from_u128(0xabc));
+        assert_eq!(
+            midi_channel_event(track, message(0x93, 60, 100)),
+            Some(float_engine::RtEvent::MidiChannelMessage {
+                track,
+                status: 0x93,
+                data1: 60,
+                data2: 100,
+            })
+        );
+        assert_eq!(
+            midi_channel_event(track, message(0xc2, 12, 0)),
+            Some(float_engine::RtEvent::MidiChannelMessage {
+                track,
+                status: 0xc2,
+                data1: 12,
+                data2: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_system_status_and_invalid_channel_data() {
+        let track = TrackId::from_uuid(Uuid::from_u128(0xabd));
+        assert!(midi_channel_event(track, message(0xf8, 0, 0)).is_none());
+        assert!(midi_channel_event(track, message(0x90, 0x80, 1)).is_none());
+    }
+}
+
 /// JSON waveform response carrying explicit covered source bounds.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PeakQueryView {
+    /// Number of channels available in the source media.
+    pub channels: u16,
     pub data: Vec<f32>,
     pub start_frame: u64,
     pub end_frame: u64,
@@ -1182,7 +1244,9 @@ impl DesktopFacade {
                 }
                 (_, Some(monitor)) => {
                     controller.status.received_note = monitor.received_note();
-                    controller.status.dropped_samples = monitor.dropped_events();
+                    controller.status.dropped_samples = monitor
+                        .dropped_events()
+                        .saturating_add(monitor.monitor_dropped_events());
                 }
                 (None, None) => {}
             }
@@ -1369,39 +1433,26 @@ impl DesktopFacade {
         track: TrackId,
     ) -> Result<float_engine::MidiLiveMonitor, DesktopError> {
         let monitor_service = Arc::clone(&self.service);
-        sink.live_monitor(move |message| {
-            let event = match message.status & 0xf0 {
-                0x90 if message.data2 != 0 => float_engine::RtEvent::NoteOn {
-                    track,
-                    key: message.data1,
-                    velocity: message.data2,
-                },
-                0x80 | 0x90 => float_engine::RtEvent::NoteOff {
-                    track,
-                    key: message.data1,
-                },
-                0xb0 => float_engine::RtEvent::ControlChange {
-                    track,
-                    controller: message.data1,
-                    value: message.data2,
-                },
-                0xe0 => float_engine::RtEvent::PitchBend {
-                    track,
-                    value: u16::from(message.data1) | (u16::from(message.data2) << 7),
-                },
-                0xd0 => float_engine::RtEvent::ChannelPressure {
-                    track,
-                    value: message.data1,
-                },
-                _ => return,
+        sink.live_monitor_fallible(move |message| {
+            let Some(event) = midi_channel_event(track, message) else {
+                return float_engine::MidiMonitorForwardResult::Accepted;
             };
-            let _ = monitor_service.send_event(
+            match monitor_service.send_event(
                 1,
                 float_engine::BlockEvent {
                     sample_offset: 0,
                     event,
                 },
-            );
+            ) {
+                Ok(()) => float_engine::MidiMonitorForwardResult::Accepted,
+                Err(float_engine::EngineServiceThreadError::Disconnected) => {
+                    float_engine::MidiMonitorForwardResult::Unavailable
+                }
+                Err(_) => {
+                    let _ = monitor_service.release_live_midi(track);
+                    float_engine::MidiMonitorForwardResult::Unavailable
+                }
+            }
         })
         .map_err(DesktopError::from)
     }
@@ -1714,7 +1765,9 @@ impl DesktopFacade {
         controller.capture_clock_sample_rate = snapshot.project().meta().sample_rate();
         controller.status.dropped_samples = match controller.active.as_ref() {
             Some(ActiveRecording::Audio { monitor, .. }) => monitor.dropped_samples(),
-            Some(ActiveRecording::Midi { monitor, .. }) => monitor.dropped_events(),
+            Some(ActiveRecording::Midi { monitor, .. }) => monitor
+                .dropped_events()
+                .saturating_add(monitor.monitor_dropped_events()),
             None => 0,
         };
         controller.status.recording = true;
@@ -3021,6 +3074,7 @@ impl DesktopFacade {
             .map(|bytes| f32::from_le_bytes(*bytes))
             .collect();
         Ok(PeakQueryView {
+            channels: result.channels,
             data,
             start_frame: result.start_frame,
             end_frame: result.end_frame,
@@ -4478,6 +4532,8 @@ pub struct PluginEditorState {
     pub enabled: bool,
     /// Revision of every project-derived field in this response.
     pub revision: u64,
+    /// Project sample rate used by the live plug-in graph.
+    pub sample_rate: u32,
     /// Editable parameters for this instance only.
     pub parameters: Vec<PluginEditorParameter>,
     /// ADR-0090: media this instance plays, one entry per pad or zone.
@@ -4869,6 +4925,7 @@ impl DesktopFacade {
             plugin_id: effect.plugin_id().clone(),
             enabled: effect.enabled(),
             revision: snapshot.revision().get(),
+            sample_rate: snapshot.project().meta().sample_rate(),
             parameters,
             media_slots,
         })

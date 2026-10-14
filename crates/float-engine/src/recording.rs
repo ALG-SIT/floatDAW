@@ -395,6 +395,7 @@ pub struct MidiInputSink {
     producer: Producer<MidiInputEvent>,
     monitoring: Option<Producer<MidiInputEvent>>,
     monitor_dropped: Arc<AtomicU64>,
+    monitor_forward_failures: Arc<AtomicU64>,
     monitor_overflowed: Arc<AtomicBool>,
     capture_gate: MidiCaptureGate,
     dropped: Arc<AtomicU64>,
@@ -444,8 +445,21 @@ impl Default for MidiCaptureGate {
 #[derive(Clone)]
 pub struct MidiCaptureMonitor {
     dropped: Arc<AtomicU64>,
+    monitor_dropped: Arc<AtomicU64>,
     received_note: Arc<AtomicU32>,
     latest_sample: Arc<AtomicU64>,
+    forward_failures: Arc<AtomicU64>,
+}
+
+/// Result of forwarding one live MIDI event to the audio service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MidiMonitorForwardResult {
+    /// The service accepted the event.
+    Accepted,
+    /// The bounded event queue is temporarily full; retry outside the MIDI callback.
+    Retry,
+    /// The service is unavailable, so forwarding cannot recover.
+    Unavailable,
 }
 
 impl MidiCaptureMonitor {
@@ -460,6 +474,14 @@ impl MidiCaptureMonitor {
     /// Returns dropped MIDI event count.
     pub fn dropped_events(&self) -> u64 {
         self.dropped.load(Ordering::Acquire)
+    }
+    /// Returns events lost while forwarding live MIDI to the audio service.
+    pub fn monitor_dropped_events(&self) -> u64 {
+        self.monitor_dropped.load(Ordering::Acquire)
+    }
+    /// Returns live-monitor events that could not be forwarded to the audio service.
+    pub fn forward_failures(&self) -> u64 {
+        self.forward_failures.load(Ordering::Acquire)
     }
 }
 
@@ -517,11 +539,14 @@ impl MidiInputSink {
     }
 
     /// Creates an independent bounded monitor queue; the MIDI callback never blocks.
-    pub fn live_monitor<F>(&mut self, forward: F) -> Result<MidiLiveMonitor, RecordingError>
+    pub fn live_monitor<F>(&mut self, mut forward: F) -> Result<MidiLiveMonitor, RecordingError>
     where
         F: FnMut(MidiInputEvent) + Send + 'static,
     {
-        self.live_monitor_with_capacity(4096, forward)
+        self.live_monitor_fallible(move |event| {
+            forward(event);
+            MidiMonitorForwardResult::Accepted
+        })
     }
 
     /// Creates a live-monitor queue with an explicit bounded capacity.
@@ -532,6 +557,32 @@ impl MidiInputSink {
     ) -> Result<MidiLiveMonitor, RecordingError>
     where
         F: FnMut(MidiInputEvent) + Send + 'static,
+    {
+        self.live_monitor_fallible_with_capacity(capacity, move |event| {
+            forward(event);
+            MidiMonitorForwardResult::Accepted
+        })
+    }
+
+    /// Creates a monitor whose non-RT worker retries temporarily rejected service events.
+    pub fn live_monitor_fallible<F>(
+        &mut self,
+        forward: F,
+    ) -> Result<MidiLiveMonitor, RecordingError>
+    where
+        F: FnMut(MidiInputEvent) -> MidiMonitorForwardResult + Send + 'static,
+    {
+        self.live_monitor_fallible_with_capacity(4096, forward)
+    }
+
+    /// Creates a fallible live monitor with an explicit bounded queue capacity.
+    pub fn live_monitor_fallible_with_capacity<F>(
+        &mut self,
+        capacity: usize,
+        mut forward: F,
+    ) -> Result<MidiLiveMonitor, RecordingError>
+    where
+        F: FnMut(MidiInputEvent) -> MidiMonitorForwardResult + Send + 'static,
     {
         if capacity == 0 {
             return Err(RecordingError::InvalidConfiguration(
@@ -544,6 +595,7 @@ impl MidiInputSink {
         let worker_stop = Arc::clone(&stop);
         let dropped = Arc::clone(&self.monitor_dropped);
         let overflowed = Arc::clone(&self.monitor_overflowed);
+        let forward_failures = Arc::clone(&self.monitor_forward_failures);
         let worker = std::thread::Builder::new()
             .name("float-midi-monitor".to_owned())
             .spawn(move || {
@@ -557,7 +609,13 @@ impl MidiInputSink {
                         // Once the bounded queue overflows, discard its stale suffix and
                         // permanently fail closed for this monitor lifetime.
                         while consumer.pop().is_ok() {}
-                        release_live_notes(&mut held, &mut sustained, &mut sustain, &mut forward);
+                        release_live_notes(
+                            &mut held,
+                            &mut sustained,
+                            &mut sustain,
+                            &mut forward,
+                            &forward_failures,
+                        );
                         break;
                     }
                     while let Ok(event) = consumer.pop() {
@@ -568,18 +626,38 @@ impl MidiInputSink {
                                 &mut sustained,
                                 &mut sustain,
                                 &mut forward,
+                                &forward_failures,
                             );
                             break 'monitor;
                         }
-                        track_live_midi_event(event, &mut held, &mut sustained, &mut sustain);
-                        forward(event);
+                        if forward_with_retry(event, &mut forward) {
+                            track_live_midi_event(event, &mut held, &mut sustained, &mut sustain);
+                        } else {
+                            dropped.fetch_add(1, Ordering::Relaxed);
+                            overflowed.store(true, Ordering::Release);
+                            forward_failures.fetch_add(1, Ordering::Relaxed);
+                            release_live_notes(
+                                &mut held,
+                                &mut sustained,
+                                &mut sustain,
+                                &mut forward,
+                                &forward_failures,
+                            );
+                            break 'monitor;
+                        }
                     }
                     if worker_stop.load(Ordering::Acquire) {
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
-                release_live_notes(&mut held, &mut sustained, &mut sustain, &mut forward);
+                release_live_notes(
+                    &mut held,
+                    &mut sustained,
+                    &mut sustain,
+                    &mut forward,
+                    &forward_failures,
+                );
             })
             .map_err(|_| RecordingError::InvalidConfiguration("could not start MIDI monitor"))?;
         Ok(MidiLiveMonitor {
@@ -592,8 +670,10 @@ impl MidiInputSink {
     pub fn monitor(&self) -> MidiCaptureMonitor {
         MidiCaptureMonitor {
             dropped: Arc::clone(&self.dropped),
+            monitor_dropped: Arc::clone(&self.monitor_dropped),
             received_note: Arc::clone(&self.received_note),
             latest_sample: Arc::clone(&self.latest_sample),
+            forward_failures: Arc::clone(&self.monitor_forward_failures),
         }
     }
 }
@@ -640,34 +720,75 @@ fn release_live_notes(
     held: &mut [[u16; 128]; 16],
     sustained: &mut [[u16; 128]; 16],
     sustain: &mut [bool; 16],
-    forward: &mut impl FnMut(MidiInputEvent),
-) {
+    forward: &mut impl FnMut(MidiInputEvent) -> MidiMonitorForwardResult,
+    failures: &AtomicU64,
+) -> bool {
     for (channel, down) in sustain.iter_mut().enumerate() {
         if *down {
-            forward(MidiInputEvent {
+            let event = MidiInputEvent {
                 sample_offset: 0,
                 status: 0xb0 | channel as u8,
                 data1: 64,
                 data2: 0,
-            });
+            };
+            if !forward_with_retry(event, forward) {
+                failures.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
             *down = false;
         }
     }
     for channel in 0..16 {
         for key in 0..128 {
-            let count = held[channel][key].saturating_add(sustained[channel][key]);
-            for _ in 0..count {
-                forward(MidiInputEvent {
+            while held[channel][key] != 0 {
+                let event = MidiInputEvent {
                     sample_offset: 0,
                     status: 0x80 | channel as u8,
                     data1: key as u8,
                     data2: 0,
-                });
+                };
+                if !forward_with_retry(event, forward) {
+                    failures.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                held[channel][key] -= 1;
             }
-            held[channel][key] = 0;
-            sustained[channel][key] = 0;
+            while sustained[channel][key] != 0 {
+                let event = MidiInputEvent {
+                    sample_offset: 0,
+                    status: 0x80 | channel as u8,
+                    data1: key as u8,
+                    data2: 0,
+                };
+                if !forward_with_retry(event, forward) {
+                    failures.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                sustained[channel][key] -= 1;
+            }
         }
     }
+    true
+}
+
+const MAX_FORWARD_RETRIES: usize = 25;
+const FORWARD_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(2);
+
+fn forward_with_retry(
+    event: MidiInputEvent,
+    forward: &mut impl FnMut(MidiInputEvent) -> MidiMonitorForwardResult,
+) -> bool {
+    for attempt in 0..=MAX_FORWARD_RETRIES {
+        match forward(event) {
+            MidiMonitorForwardResult::Accepted => return true,
+            MidiMonitorForwardResult::Unavailable => return false,
+            MidiMonitorForwardResult::Retry if attempt < MAX_FORWARD_RETRIES => {
+                std::thread::sleep(FORWARD_RETRY_DELAY);
+            }
+            MidiMonitorForwardResult::Retry => return false,
+        }
+    }
+    false
 }
 
 impl Drop for MidiLiveMonitor {
@@ -715,6 +836,7 @@ impl MidiRecordingWriter {
                 producer,
                 monitoring: None,
                 monitor_dropped: Arc::new(AtomicU64::new(0)),
+                monitor_forward_failures: Arc::new(AtomicU64::new(0)),
                 monitor_overflowed: Arc::new(AtomicBool::new(false)),
                 capture_gate,
                 dropped: Arc::clone(&dropped),
@@ -804,12 +926,26 @@ pub fn open_midi_input(
         ));
     }
     let started = std::time::Instant::now();
+    let callback_started = started;
+    let mut backend_origin_us = None;
+    let mut elapsed_origin_us = 0;
+    let mut last_timestamp_us = 0;
     let connection = input
         .connect(
             port,
             "float-record",
-            move |_timestamp_us, message, _| {
-                let timestamp_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            move |backend_timestamp_us, message, _| {
+                let elapsed_us = callback_started
+                    .elapsed()
+                    .as_micros()
+                    .min(u128::from(u64::MAX)) as u64;
+                let timestamp_us = normalize_backend_timestamp(
+                    backend_timestamp_us,
+                    elapsed_us,
+                    &mut backend_origin_us,
+                    &mut elapsed_origin_us,
+                    &mut last_timestamp_us,
+                );
                 if let Some(event) = short_midi_event(message, timestamp_us, sample_rate) {
                     sink.push(event);
                 }
@@ -822,6 +958,23 @@ pub fn open_midi_input(
         started,
         sample_rate,
     })
+}
+
+fn normalize_backend_timestamp(
+    backend_timestamp_us: u64,
+    connection_elapsed_us: u64,
+    backend_origin_us: &mut Option<u64>,
+    elapsed_origin_us: &mut u64,
+    last_timestamp_us: &mut u64,
+) -> u64 {
+    let origin = *backend_origin_us.get_or_insert_with(|| {
+        *elapsed_origin_us = connection_elapsed_us;
+        backend_timestamp_us
+    });
+    let normalized = elapsed_origin_us.saturating_add(backend_timestamp_us.saturating_sub(origin));
+    let normalized = normalized.max(*last_timestamp_us);
+    *last_timestamp_us = normalized;
+    normalized
 }
 
 /// Parses a channel message with timestamps measured from input connection start.
@@ -1164,6 +1317,53 @@ mod input_tests {
         assert!(short_midi_event(&[0xf0, 1, 2], 0, 48_000).is_none());
         assert!(short_midi_event(&[0x90, 128, 60], 0, 48_000).is_none());
     }
+
+    #[test]
+    fn backend_timestamps_map_to_connection_elapsed_and_clamp_backwards_values() {
+        let (mut backend_origin, mut elapsed_origin, mut last) = (None, 0, 0);
+        assert_eq!(
+            normalize_backend_timestamp(
+                9_000_000,
+                240_000,
+                &mut backend_origin,
+                &mut elapsed_origin,
+                &mut last
+            ),
+            240_000
+        );
+        assert_eq!(
+            normalize_backend_timestamp(
+                9_012_000,
+                410_000,
+                &mut backend_origin,
+                &mut elapsed_origin,
+                &mut last
+            ),
+            252_000,
+            "backend event intervals must ignore callback scheduling delay"
+        );
+        assert_eq!(
+            normalize_backend_timestamp(
+                9_006_000,
+                500_000,
+                &mut backend_origin,
+                &mut elapsed_origin,
+                &mut last
+            ),
+            252_000,
+            "backwards backend timestamps must not move the sample clock backwards"
+        );
+        assert_eq!(
+            normalize_backend_timestamp(
+                9_020_000,
+                600_000,
+                &mut backend_origin,
+                &mut elapsed_origin,
+                &mut last
+            ),
+            260_000
+        );
+    }
     #[test]
     fn count_in_discard_preserves_monitor_and_releases_held_notes() {
         let (mut sink, writer) = MidiRecordingWriter::create(16).unwrap();
@@ -1194,6 +1394,89 @@ mod input_tests {
         assert_eq!(dropped, 0);
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].sample_offset, 24_000);
+    }
+
+    #[test]
+    fn live_monitor_retries_rejected_note_off_before_advancing_its_ledger() {
+        let (mut sink, _writer) = MidiRecordingWriter::create(8).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rejected_note_offs = Arc::new(AtomicU64::new(0));
+        let callback_rejections = Arc::clone(&rejected_note_offs);
+        let monitor = sink
+            .live_monitor_fallible(move |event| {
+                if event.status & 0xf0 == 0x80
+                    && callback_rejections.fetch_add(1, Ordering::Relaxed) < 2
+                {
+                    return MidiMonitorForwardResult::Retry;
+                }
+                let _ = tx.send(event);
+                MidiMonitorForwardResult::Accepted
+            })
+            .unwrap();
+        let activity = sink.monitor();
+        sink.push(MidiInputEvent {
+            sample_offset: 0,
+            status: 0x90,
+            data1: 60,
+            data2: 100,
+        });
+        sink.push(MidiInputEvent {
+            sample_offset: 10,
+            status: 0x80,
+            data1: 60,
+            data2: 0,
+        });
+        let on = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+        let off = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+        drop(monitor);
+
+        assert_eq!(on.status & 0xf0, 0x90);
+        assert_eq!(off.status & 0xf0, 0x80);
+        assert_eq!(rejected_note_offs.load(Ordering::Relaxed), 3);
+        assert_eq!(activity.forward_failures(), 0);
+        assert!(
+            rx.try_recv().is_err(),
+            "accepted note-off must clear the held ledger"
+        );
+    }
+
+    #[test]
+    fn unavailable_monitor_forwarding_records_the_drop_and_cleans_up_held_notes() {
+        let (mut sink, _writer) = MidiRecordingWriter::create(8).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let monitor = sink
+            .live_monitor_fallible(move |event| {
+                if event.status & 0xf0 == 0x80 {
+                    return MidiMonitorForwardResult::Unavailable;
+                }
+                let _ = tx.send(event);
+                MidiMonitorForwardResult::Accepted
+            })
+            .unwrap();
+        let activity = sink.monitor();
+        sink.push(MidiInputEvent {
+            sample_offset: 0,
+            status: 0x90,
+            data1: 62,
+            data2: 100,
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(1))
+                .unwrap()
+                .status,
+            0x90
+        );
+        sink.push(MidiInputEvent {
+            sample_offset: 10,
+            status: 0x80,
+            data1: 62,
+            data2: 0,
+        });
+        drop(monitor);
+
+        assert_eq!(activity.monitor_dropped_events(), 1);
+        assert!(activity.forward_failures() >= 2);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

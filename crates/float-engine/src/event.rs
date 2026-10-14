@@ -115,6 +115,17 @@ pub enum RtEvent {
         /// Touch, latch, or suspend behavior.
         write: AutomationWrite,
     },
+    /// A short channel message preserving the input channel and program selection.
+    MidiChannelMessage {
+        /// Direct compiled-track target.
+        track: TrackId,
+        /// MIDI channel status byte.
+        status: u8,
+        /// First seven-bit data byte.
+        data1: u8,
+        /// Second seven-bit data byte, zero for two-byte messages.
+        data2: u8,
+    },
     /// MIDI note-on at a block-local sample.
     NoteOn {
         /// Direct compiled-track target.
@@ -220,6 +231,9 @@ pub enum EventQueueError {
         /// Rejected value.
         value: f64,
     },
+    /// The live MIDI payload is not a supported seven-bit channel message.
+    #[error("invalid live MIDI channel message")]
+    InvalidMidiMessage,
     /// Every preallocated per-parameter overflow mailbox was assigned.
     #[error("RT event overflow mailboxes are exhausted")]
     OverflowMailboxesExhausted,
@@ -241,6 +255,18 @@ impl RtEventSender {
                 block_frames,
             });
         }
+        if let RtEvent::MidiChannelMessage {
+            status,
+            data1,
+            data2,
+            ..
+        } = event.event
+            && (!matches!(status & 0xf0, 0x80 | 0x90 | 0xb0 | 0xc0 | 0xd0 | 0xe0)
+                || data1 > 127
+                || data2 > 127)
+        {
+            return Err(EventQueueError::InvalidMidiMessage);
+        }
         match event.event {
             RtEvent::SetParam {
                 parameter, value, ..
@@ -258,6 +284,7 @@ impl RtEventSender {
             | RtEvent::NoteOff { .. }
             | RtEvent::PitchBend { .. }
             | RtEvent::ControlChange { .. }
+            | RtEvent::MidiChannelMessage { .. }
             | RtEvent::ChannelPressure { .. } => {}
         }
         match self.producer.push(event) {
@@ -269,6 +296,7 @@ impl RtEventSender {
                         | RtEvent::NoteOff { .. }
                         | RtEvent::PitchBend { .. }
                         | RtEvent::ControlChange { .. }
+                        | RtEvent::MidiChannelMessage { .. }
                         | RtEvent::ChannelPressure { .. }
                 ) {
                     return Err(EventQueueError::OverflowMailboxesExhausted);
@@ -442,6 +470,7 @@ impl LatestSetParamSlot {
             | RtEvent::NoteOff { .. }
             | RtEvent::PitchBend { .. }
             | RtEvent::ControlChange { .. }
+            | RtEvent::MidiChannelMessage { .. }
             | RtEvent::ChannelPressure { .. } => return,
         };
         self.sequence.fetch_add(1, Ordering::AcqRel);
@@ -537,6 +566,7 @@ fn overflow_key(event: BlockEvent) -> Option<OverflowKey> {
         | RtEvent::NoteOff { .. }
         | RtEvent::PitchBend { .. }
         | RtEvent::ControlChange { .. }
+        | RtEvent::MidiChannelMessage { .. }
         | RtEvent::ChannelPressure { .. } => None,
     }
 }
@@ -910,6 +940,34 @@ const fn builtin_parameter_name(id: u8) -> Option<&'static str> {
 #[cfg(test)]
 mod builtin_parameter_tests {
     use super::*;
+
+    #[test]
+    fn live_channel_messages_validate_and_fail_explicitly_on_queue_overflow() {
+        let (mut sender, _receiver) = event_queue(1);
+        let track = TrackId::from_uuid(Uuid::from_u128(17));
+        let event = |status, data1, data2| BlockEvent {
+            sample_offset: 0,
+            event: RtEvent::MidiChannelMessage {
+                track,
+                status,
+                data1,
+                data2,
+            },
+        };
+        assert_eq!(
+            sender.send(1, event(0xf8, 0, 0)),
+            Err(EventQueueError::InvalidMidiMessage)
+        );
+        assert_eq!(
+            sender.send(1, event(0x99, 128, 0)),
+            Err(EventQueueError::InvalidMidiMessage)
+        );
+        sender.send(1, event(0xc9, 7, 0)).unwrap();
+        assert_eq!(
+            sender.send(1, event(0x89, 60, 0)),
+            Err(EventQueueError::OverflowMailboxesExhausted)
+        );
+    }
 
     #[test]
     fn every_registered_builtin_parameter_round_trips_through_the_rt_code() {

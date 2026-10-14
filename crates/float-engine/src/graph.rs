@@ -2029,7 +2029,15 @@ impl GraphCompiler {
                 sample_rate: project.meta().sample_rate(),
                 processors,
                 instrument_processors,
-                audition_active: AtomicBool::new(false),
+                live_notes: (0..TIMELINE_MIDI_NOTE_STATES)
+                    .map(|_| AtomicU16::new(0))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+                live_midi_reset: AtomicU8::new(0),
+                live_reset_controls: (0..external_midi_processors.len())
+                    .map(|_| AtomicU8::new(0))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
                 external_midi_processors,
                 timeline_midi_ledgers,
                 resume_after_stop: AtomicBool::new(false),
@@ -3377,6 +3385,16 @@ impl CompiledGraph {
         false
     }
 
+    /// Requests a fail-closed MIDI reset without depending on the bounded event queue.
+    /// The callback drains stale live events and releases voices using its existing buffers.
+    pub fn request_live_midi_reset(&self, track_id: TrackId) -> bool {
+        let Some(track) = self.tracks.iter().find(|track| track.id == track_id) else {
+            return false;
+        };
+        track.request_live_reset();
+        true
+    }
+
     /// Writes an uncommitted built-in parameter value for audition during an editor gesture.
     ///
     /// Refuses (returns false) when the instance is not a built-in processor in this
@@ -3591,6 +3609,14 @@ impl CompiledGraph {
             if let Some(chain) = &track.hosted_chain {
                 let _ = chain.begin_block(frames);
             }
+            if track.live_midi_reset.load(Ordering::Acquire) == 1 && track.reset_live_midi(0) {
+                let _ = track.live_midi_reset.compare_exchange(
+                    1,
+                    2,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
         }
         if self.timeline_release_pending.load(Ordering::Acquire) {
             let mut pending = false;
@@ -3783,6 +3809,12 @@ impl CompiledGraph {
             for track in &self.tracks {
                 track.resume_after_stop.store(false, Ordering::Release);
             }
+        }
+        for track in &self.tracks {
+            let _ =
+                track
+                    .live_midi_reset
+                    .compare_exchange(2, 0, Ordering::AcqRel, Ordering::Acquire);
         }
         first_failure
     }
@@ -4315,35 +4347,59 @@ impl CompiledGraph {
                 key,
                 velocity,
             } => {
-                if let Some(track) = self.tracks.iter().find(|candidate| candidate.id == track) {
-                    track.audition_active.store(true, Ordering::Release);
-                    for &processor in &track.instrument_processors {
-                        track.processors[processor].note_on(key.min(127), velocity.min(127));
-                    }
-                    for &processor in &track.external_midi_processors {
-                        let _ = track.processors[processor].note_on_external(
-                            track.hosted_chain.as_ref(),
-                            key.min(127),
-                            velocity.min(127),
-                            0,
-                            event.sample_offset,
-                        );
-                    }
-                }
+                self.apply_live_note(
+                    track,
+                    0,
+                    key.min(127),
+                    velocity.min(127),
+                    event.sample_offset,
+                );
             }
             RtEvent::NoteOff { track, key } => {
-                if let Some(track) = self.tracks.iter().find(|candidate| candidate.id == track) {
-                    for &processor in &track.instrument_processors {
-                        track.processors[processor].note_off(key.min(127));
-                    }
-                    for &processor in &track.external_midi_processors {
-                        let _ = track.processors[processor].note_off_external(
-                            track.hosted_chain.as_ref(),
-                            key.min(127),
-                            0,
-                            event.sample_offset,
-                        );
-                    }
+                self.apply_live_note(track, 0, key.min(127), 0, event.sample_offset);
+            }
+            RtEvent::MidiChannelMessage {
+                track,
+                status,
+                data1,
+                data2,
+            } => {
+                let channel = status & 0x0f;
+                let key = data1.min(127);
+                let value = data2.min(127);
+                match status & 0xf0 {
+                    0x90 => self.apply_live_note(track, channel, key, value, event.sample_offset),
+                    0x80 => self.apply_live_note(track, channel, key, 0, event.sample_offset),
+                    0xb0 => self.apply_midi_event_on_channel(
+                        track,
+                        channel,
+                        MidiEventKind::ControlChange {
+                            controller: key,
+                            value,
+                        },
+                        event.sample_offset,
+                    ),
+                    0xc0 => self.apply_midi_event_on_channel(
+                        track,
+                        channel,
+                        MidiEventKind::ProgramChange { program: key },
+                        event.sample_offset,
+                    ),
+                    0xd0 => self.apply_midi_event_on_channel(
+                        track,
+                        channel,
+                        MidiEventKind::ChannelPressure { value: key },
+                        event.sample_offset,
+                    ),
+                    0xe0 => self.apply_midi_event_on_channel(
+                        track,
+                        channel,
+                        MidiEventKind::PitchBend {
+                            value: u16::from(key) | (u16::from(value) << 7),
+                        },
+                        event.sample_offset,
+                    ),
+                    _ => {}
                 }
             }
             RtEvent::PitchBend { track, value } => self.apply_midi_event(
@@ -4375,24 +4431,93 @@ impl CompiledGraph {
         }
     }
 
-    fn apply_midi_event(&self, track_id: TrackId, kind: MidiEventKind, sample_offset: u32) {
-        let Some(track) = self
-            .tracks
-            .iter()
-            .find(|candidate| candidate.id == track_id)
-        else {
+    fn apply_live_note(
+        &self,
+        track_id: TrackId,
+        channel: u8,
+        key: u8,
+        velocity: u8,
+        sample_offset: u32,
+    ) {
+        let Some(track) = self.tracks.iter().find(|track| track.id == track_id) else {
             return;
         };
+        if track.live_midi_reset.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        let count = &track.live_notes[usize::from(channel) * 128 + usize::from(key)];
+        if velocity != 0 {
+            count.store(
+                count.load(Ordering::Relaxed).saturating_add(1),
+                Ordering::Relaxed,
+            );
+            for &processor in &track.instrument_processors {
+                track.processors[processor].note_on(key, velocity);
+            }
+            for &processor in &track.external_midi_processors {
+                let sent = track.processors[processor].note_on_external(
+                    track.hosted_chain.as_ref(),
+                    key,
+                    velocity,
+                    channel,
+                    sample_offset,
+                );
+                if !sent {
+                    track.request_live_reset();
+                }
+            }
+        } else {
+            count.store(
+                count.load(Ordering::Relaxed).saturating_sub(1),
+                Ordering::Relaxed,
+            );
+            for &processor in &track.instrument_processors {
+                track.processors[processor].note_off(key);
+            }
+            for &processor in &track.external_midi_processors {
+                let sent = track.processors[processor].note_off_external(
+                    track.hosted_chain.as_ref(),
+                    key,
+                    channel,
+                    sample_offset,
+                );
+                if !sent {
+                    track.request_live_reset();
+                }
+            }
+        }
+    }
+
+    fn apply_midi_event(&self, track_id: TrackId, kind: MidiEventKind, sample_offset: u32) {
+        self.apply_midi_event_on_channel(track_id, 0, kind, sample_offset);
+    }
+
+    fn apply_midi_event_on_channel(
+        &self,
+        track_id: TrackId,
+        channel: u8,
+        kind: MidiEventKind,
+        sample_offset: u32,
+    ) {
+        let Some(track) = self.tracks.iter().find(|track| track.id == track_id) else {
+            return;
+        };
+        if track.live_midi_reset.load(Ordering::Acquire) != 0 {
+            return;
+        }
         for &processor in &track.instrument_processors {
             track.processors[processor].midi_event(kind);
         }
         for &processor in &track.external_midi_processors {
-            track.processors[processor].midi_event_external(
+            let sent = track.processors[processor].midi_event_external(
                 track.hosted_chain.as_ref(),
                 kind,
-                0,
+                channel,
                 sample_offset,
             );
+            if !sent {
+                track.request_live_reset();
+            }
         }
     }
 
@@ -4537,7 +4662,11 @@ struct CompiledTrack {
     sample_rate: u32,
     processors: Vec<CompiledProcessor>,
     instrument_processors: Vec<usize>,
-    audition_active: AtomicBool,
+    /// Counts live key presses by channel; updated by the single RT event consumer.
+    live_notes: Box<[AtomicU16]>,
+    /// 0 normal, 1 reset requested, 2 reset complete until this chunk drains old events.
+    live_midi_reset: AtomicU8,
+    live_reset_controls: Box<[AtomicU8]>,
     external_midi_processors: Vec<usize>,
     /// Per-processor timeline note/sustain ledger. Retained foreign processors
     /// share this bounded atomic state across graph generations so a later Stop
@@ -4760,6 +4889,74 @@ impl CompiledTrack {
         pending
     }
 
+    fn request_live_reset(&self) {
+        if self.live_midi_reset.load(Ordering::Acquire) == 0 {
+            for progress in &self.live_reset_controls {
+                progress.store(0, Ordering::Relaxed);
+            }
+            self.live_midi_reset.store(1, Ordering::Release);
+        }
+    }
+
+    fn reset_live_midi(&self, sample_offset: u32) -> bool {
+        for &processor in &self.instrument_processors {
+            self.processors[processor].reset_instrument();
+        }
+        let mut budget = STOP_RELEASE_EVENT_BUDGET;
+        for (index, &processor) in self.external_midi_processors.iter().enumerate() {
+            let progress = &self.live_reset_controls[index];
+            while progress.load(Ordering::Relaxed) < 32 {
+                let next = progress.load(Ordering::Relaxed);
+                let channel = next / 2;
+                let controller = if next.is_multiple_of(2) { 64 } else { 123 };
+                if budget == 0
+                    || !self.processors[processor].midi_event_external(
+                        self.hosted_chain.as_ref(),
+                        MidiEventKind::ControlChange {
+                            controller,
+                            value: 0,
+                        },
+                        channel,
+                        sample_offset,
+                    )
+                {
+                    return false;
+                }
+                budget -= 1;
+                progress.store(next + 1, Ordering::Relaxed);
+            }
+        }
+        for channel in 0..16_u8 {
+            for key in 0..128_u8 {
+                let count = &self.live_notes[usize::from(channel) * 128 + usize::from(key)];
+                while count.load(Ordering::Relaxed) != 0 {
+                    for &processor in &self.external_midi_processors {
+                        if budget == 0
+                            || !self.processors[processor].note_off_external(
+                                self.hosted_chain.as_ref(),
+                                key,
+                                channel,
+                                sample_offset,
+                            )
+                        {
+                            return false;
+                        }
+                        budget -= 1;
+                    }
+                    // No external sends still needs a bounded operation count.
+                    if self.external_midi_processors.is_empty() {
+                        if budget == 0 {
+                            return false;
+                        }
+                        budget -= 1;
+                    }
+                    count.store(count.load(Ordering::Relaxed) - 1, Ordering::Relaxed);
+                }
+            }
+        }
+        true
+    }
+
     fn note_ons_at(&self, sample: i64) -> &[CompiledMidiNote] {
         let range = equal_sample_range_by(&self.midi_notes, sample, |note| note.start_sample);
         &self.midi_notes[range]
@@ -4847,7 +5044,10 @@ impl CompiledTrack {
     ) {
         if discontinuous {
             if !self.resume_after_stop.load(Ordering::Acquire)
-                && !self.audition_active.load(Ordering::Acquire)
+                && !self
+                    .live_notes
+                    .iter()
+                    .any(|count| count.load(Ordering::Relaxed) != 0)
             {
                 for &processor in &self.instrument_processors {
                     self.processors[processor].reset_instrument();
@@ -7767,6 +7967,149 @@ mod stop_release_queue_tests {
                 .iter()
                 .all(|count| count.load(Ordering::Relaxed) == 0)
         );
+    }
+
+    #[test]
+    fn live_note_ledger_clears_after_final_matching_channel_release() {
+        let graph = builtin_midi_graph();
+        let track = &graph.tracks[0];
+        for status in [0x99, 0x99, 0x89] {
+            graph.apply_event(BlockEvent {
+                sample_offset: 0,
+                event: RtEvent::MidiChannelMessage {
+                    track: track.id,
+                    status,
+                    data1: 60,
+                    data2: 100,
+                },
+            });
+        }
+        assert_eq!(track.live_notes[9 * 128 + 60].load(Ordering::Relaxed), 1);
+        graph.apply_event(BlockEvent {
+            sample_offset: 0,
+            event: RtEvent::MidiChannelMessage {
+                track: track.id,
+                status: 0x90,
+                data1: 60,
+                data2: 0,
+            },
+        });
+        assert_eq!(track.live_notes[9 * 128 + 60].load(Ordering::Relaxed), 1);
+        graph.apply_event(BlockEvent {
+            sample_offset: 0,
+            event: RtEvent::MidiChannelMessage {
+                track: track.id,
+                status: 0x89,
+                data1: 60,
+                data2: 0,
+            },
+        });
+        assert!(
+            track
+                .live_notes
+                .iter()
+                .all(|count| count.load(Ordering::Relaxed) == 0)
+        );
+    }
+
+    #[test]
+    fn monitor_reset_drains_stale_notes_even_when_event_queue_is_full() {
+        let graph = builtin_midi_graph();
+        let track = graph.tracks[0].id;
+        graph.apply_live_note(track, 0, 60, 110, 0);
+        let (mut sender, mut receiver) = crate::event::event_queue(1);
+        sender
+            .send(
+                128,
+                BlockEvent {
+                    sample_offset: 0,
+                    event: RtEvent::NoteOn {
+                        track,
+                        key: 61,
+                        velocity: 110,
+                    },
+                },
+            )
+            .unwrap();
+        assert!(
+            sender
+                .send(
+                    128,
+                    BlockEvent {
+                        sample_offset: 0,
+                        event: RtEvent::NoteOff { track, key: 60 }
+                    }
+                )
+                .is_err()
+        );
+        assert!(graph.request_live_midi_reset(track));
+        graph.set_timeline_idle(true);
+        let mut output = [0.0; 256];
+        graph.render_block(
+            0,
+            &mut output,
+            &mut receiver,
+            TransportRenderContext {
+                playing: false,
+                recording: false,
+                loop_enabled: false,
+                loop_start: 0,
+                loop_end: 0,
+                timeline_epoch: 0,
+            },
+        );
+        assert!(output.iter().all(|sample| *sample == 0.0));
+        assert!(
+            graph.tracks[0]
+                .live_notes
+                .iter()
+                .all(|count| count.load(Ordering::Relaxed) == 0)
+        );
+        assert_eq!(graph.tracks[0].live_midi_reset.load(Ordering::Acquire), 0);
+        graph.apply_live_note(track, 0, 62, 110, 0);
+        graph.render_block(
+            0,
+            &mut output,
+            &mut receiver,
+            TransportRenderContext {
+                playing: false,
+                recording: false,
+                loop_enabled: false,
+                loop_start: 0,
+                loop_end: 0,
+                timeline_epoch: 0,
+            },
+        );
+        assert!(output.iter().any(|sample| sample.abs() > 1.0e-6));
+    }
+
+    #[test]
+    fn live_program_and_controllers_keep_external_midi_channel() {
+        let graph = external_midi_graph();
+        let track = &graph.tracks[0];
+        let processor = track.external_midi_processors[0];
+        let CompiledProcessorKind::SandboxGain(chain) = &track.processors[processor].processor
+        else {
+            panic!("sandbox fixture");
+        };
+        for (status, data1, data2) in [(0xc9, 7, 0), (0xb9, 64, 127), (0xe9, 4, 65)] {
+            graph.apply_event(BlockEvent {
+                sample_offset: 3,
+                event: RtEvent::MidiChannelMessage {
+                    track: track.id,
+                    status,
+                    data1,
+                    data2,
+                },
+            });
+        }
+        let events = chain.queued_midi_events_for_test();
+        for data in [[0xc9, 7, 0], [0xb9, 64, 127], [0xe9, 4, 65]] {
+            assert!(events.contains(&float_plugin_sandbox::SandboxMidiEvent {
+                sample_offset: 3,
+                data
+            }));
+        }
     }
 
     #[test]

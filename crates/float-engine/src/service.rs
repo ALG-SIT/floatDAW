@@ -479,6 +479,8 @@ impl Drop for StemExportPublication {
 /// Peak bytes plus the source interval actually covered after media-bound clamping.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PeakQueryResult {
+    /// Number of channels in the source media.
+    pub channels: u16,
     /// Interleaved little-endian min/max f32 pairs.
     pub data: Vec<u8>,
     /// First covered source frame.
@@ -567,6 +569,9 @@ pub enum EngineServiceError {
     /// The selected bus stem target was absent from the compiled offline graph.
     #[error("offline stem target {0:?} is missing from the compiled graph")]
     OfflineRenderTargetMissing(TrackId),
+    /// The live MIDI reset target no longer exists in the current graph.
+    #[error("live MIDI reset target {0:?} is missing from the current graph")]
+    LiveMidiResetTargetMissing(TrackId),
     /// Plug-ins that would sound in the export could not start; nothing was written.
     #[error(
         "export_plugins_unavailable: {}",
@@ -3689,6 +3694,7 @@ impl EngineService {
                 result.extend_from_slice(&value.to_le_bytes());
             }
             return Some(PeakQueryResult {
+                channels: buffer.channels(),
                 data: result,
                 start_frame: covered_start,
                 end_frame: covered_end,
@@ -3705,6 +3711,7 @@ impl EngineService {
         let bins = bins as usize;
         if bins == 0 {
             return Some(PeakQueryResult {
+                channels: buffer.channels(),
                 data: Vec::new(),
                 start_frame: covered_start,
                 end_frame: covered_end,
@@ -3714,6 +3721,7 @@ impl EngineService {
         if start >= end {
             let zeros = vec![0u8; bins * 8];
             return Some(PeakQueryResult {
+                channels: buffer.channels(),
                 data: zeros,
                 start_frame: covered_start,
                 end_frame: covered_end,
@@ -3747,6 +3755,7 @@ impl EngineService {
             result.extend_from_slice(&max_val.to_le_bytes());
         }
         Some(PeakQueryResult {
+            channels: buffer.channels(),
             data: result,
             start_frame: covered_start,
             end_frame: covered_end,
@@ -3806,6 +3815,100 @@ fn kind_to_snake_case(kind: float_core::CommandKind) -> String {
 /// Convenience constructor for a user-originated execute context.
 pub fn service_user_context(timestamp: i64, policy: CommandPolicy) -> ApplyContext {
     ApplyContext::execute(Actor::User, Timestamp::new(timestamp), policy)
+}
+
+#[cfg(test)]
+mod peak_query_channel_count_tests {
+    use super::*;
+
+    #[test]
+    fn peak_query_reports_source_channel_count_for_mono_and_stereo_media() {
+        let sample_rate = 48_000;
+        let project = Project::new(
+            float_core::ProjectMeta::new(
+                1,
+                float_core::ProjectId::from_uuid(uuid::Uuid::from_u128(0x901)),
+                sample_rate,
+                float_core::TempoMap::constant(sample_rate, 120.0).unwrap(),
+                float_core::TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+            Vec::new(),
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        for (seed, channels) in [(0x902, 1_u16), (0x903, 2_u16)] {
+            let media_id = MediaId::from_uuid(uuid::Uuid::from_u128(seed));
+            let media = PlaybackMedia::from([(
+                media_id,
+                float_media::MediaBuffer::new(
+                    Arc::<[f32]>::from(vec![0.25; 8 * usize::from(channels)]),
+                    channels,
+                    sample_rate,
+                )
+                .unwrap(),
+            )]);
+            let service = EngineService::new(CommandBus::new(project.clone()), media, 16).unwrap();
+            let result = service
+                .query_peaks_with_coverage(media_id, 0, 0, 8, 2)
+                .unwrap();
+            assert_eq!(result.channels, channels);
+            service.shutdown().unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod live_midi_reset_service_tests {
+    use super::*;
+
+    #[test]
+    fn service_thread_forwards_live_midi_reset_to_current_graph() {
+        let sample_rate = 48_000;
+        let track_id = TrackId::from_uuid(uuid::Uuid::from_u128(0x911));
+        let mut effect = float_core::EffectInstance::new(
+            InstanceId::from_uuid(uuid::Uuid::from_u128(0x912)),
+            float_core::PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.synth".into(),
+            },
+            "Synth",
+            0,
+        );
+        effect.set_param("gain_db".into(), 0.0);
+        let track = float_core::Track::from_parts(
+            track_id,
+            float_core::TrackKind::Midi,
+            "Live MIDI",
+            Vec::new(),
+            vec![effect],
+            Vec::new(),
+            float_core::TrackMixState::default(),
+        );
+        let project = Project::new(
+            float_core::ProjectMeta::new(
+                1,
+                float_core::ProjectId::from_uuid(uuid::Uuid::from_u128(0x910)),
+                sample_rate,
+                float_core::TempoMap::constant(sample_rate, 120.0).unwrap(),
+                float_core::TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+            vec![track],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let engine =
+            EngineService::new(CommandBus::new(project), PlaybackMedia::new(), 16).unwrap();
+        let (service, processor) = EngineServiceThread::spawn(engine).unwrap();
+
+        service.release_live_midi(track_id).unwrap();
+
+        drop(processor);
+        service.shutdown().unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -6558,6 +6661,10 @@ enum ServiceRequest {
         event: BlockEvent,
         response: mpsc::SyncSender<Result<(), EventQueueError>>,
     },
+    ReleaseLiveMidi {
+        track: TrackId,
+        response: mpsc::SyncSender<Result<(), EngineServiceError>>,
+    },
     Save {
         project_dir: PathBuf,
         app_version: String,
@@ -7238,6 +7345,18 @@ impl EngineServiceThread {
             .recv()
             .map_err(|_| EngineServiceThreadError::Disconnected)?
             .map_err(EngineServiceError::from)?;
+        Ok(())
+    }
+
+    /// Requests an RT-side reset that releases live MIDI notes after an event was rejected.
+    pub fn release_live_midi(&self, track: TrackId) -> Result<(), EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::ReleaseLiveMidi { track, response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??;
         Ok(())
     }
 
@@ -8384,6 +8503,13 @@ fn service_thread_loop(
                 response,
             } => {
                 let _ = response.send(service.event_sender().send(block_frames, event));
+            }
+            ServiceRequest::ReleaseLiveMidi { track, response } => {
+                let queued = service.runtime.request_live_midi_reset(track);
+                let result = queued
+                    .then_some(())
+                    .ok_or(EngineServiceError::LiveMidiResetTargetMissing(track));
+                let _ = response.send(result);
             }
             ServiceRequest::Save {
                 project_dir,

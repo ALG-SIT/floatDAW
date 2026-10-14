@@ -335,6 +335,11 @@ impl PlaybackRuntime {
         &mut self.event_sender
     }
 
+    /// Requests an RT-side clear of held live-MIDI state on the current graph.
+    pub fn request_live_midi_reset(&self, track: float_core::TrackId) -> bool {
+        self.graph.current.get().request_live_midi_reset(track)
+    }
+
     /// Moves the single RT processor into an audio backend callback.
     pub fn take_rt_processor(&mut self) -> Option<RtProcessor> {
         let output_tap = self.output_tap_sink.take();
