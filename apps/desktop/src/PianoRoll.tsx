@@ -626,8 +626,14 @@ const PianoRollBody = memo(function PianoRollBody({
             const commands: Command[] = [];
             if (selectedNotes.length) commands.push({ kind: "delete_notes", payload: { clip: clip.clip_id, notes: selectedNotes } });
             if (selectedEventIndices.length) commands.push({ kind: "delete_midi_events", payload: { clip: clip.clip_id, indices: selectedEventIndices } });
-            if (commands.length) onApplyBatch({ label: t("cmd.deleteMidiNotes"), commands });
-            setSelectedNotes([]); setSelectedEventIndices([]);
+            if (commands.length) {
+              void Promise.resolve(onApplyBatch({ label: t("cmd.deleteMidiNotes"), commands })).then((applied) => {
+                if (applied !== false) {
+                  setSelectedNotes([]);
+                  setSelectedEventIndices([]);
+                }
+              });
+            }
           }
         } else if (clipboardRef.current) {
           const clipboard = clipboardRef.current;

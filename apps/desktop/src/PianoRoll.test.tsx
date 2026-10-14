@@ -242,6 +242,29 @@ describe("PianoRoll Coordinates and Helpers", () => {
       await act(async () => root.unmount()); host.remove();
     });
 
+    it("preserves the selected MIDI notes when a cut is rejected", async () => {
+      const host = document.createElement("div"); document.body.append(host);
+      const root = createRoot(host);
+      let accepted = false;
+      const onApplyBatch = vi.fn(async (_batch: Batch) => accepted);
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
+        clip={makeMidiClip([{ start: 0, len: DEFAULT_NOTE_LEN, key: 127, velocity: 96 }])}
+        busy={false} onApplyBatch={onApplyBatch} playheadSample={0} playing={false} sampleRate={48_000}
+        tempoBpm={120} tempoChanges={[]} snapMode="off" onSnapModeChange={() => {}}
+      /></I18nProvider>));
+      const area = host.querySelector<HTMLElement>(".grid-notes-area")!;
+      await act(async () => area.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 4, clientY: 4 })));
+      const editor = host.querySelector<HTMLElement>(".piano-roll-container")!;
+      await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "x", ctrlKey: true, bubbles: true, cancelable: true })));
+      expect(onApplyBatch).toHaveBeenCalledWith(expect.objectContaining({ commands: [expect.objectContaining({ kind: "delete_notes" })] }));
+      expect(host.querySelectorAll(".grid-note.selected")).toHaveLength(1);
+
+      accepted = true;
+      await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "x", ctrlKey: true, bubbles: true, cancelable: true })));
+      expect(host.querySelectorAll(".grid-note.selected")).toHaveLength(0);
+      await act(async () => root.unmount()); host.remove();
+    });
+
     it("refreshes note virtualization when the scrolled workspace is resized", async () => {
       let notifyResize: (() => void) | null = null;
       class TestResizeObserver {

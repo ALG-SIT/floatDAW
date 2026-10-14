@@ -123,7 +123,7 @@ export function EqDevice({ ctl, meters, sampleRate }: { ctl: DeviceController; m
       const next = clamp(ctl.value(GAIN_PARAM[band]) + (direction === "up" ? stepDb : -stepDb), -EQ_GAIN_RANGE_DB, EQ_GAIN_RANGE_DB);
       return { [GAIN_PARAM[band]]: Math.round(next * 10) / 10 };
     }
-    if (band === "low") return null;
+    if (band !== "mid") return null;
     const factor = fine ? 1.01 : coarse ? 1.25 : 1.05;
     const hz = settings.midFrequencyHz * (direction === "right" ? factor : 1 / factor);
     return { mid_frequency_hz: Math.round(clamp(hz, EQ_MID_FREQUENCY_MIN_HZ, EQ_MID_FREQUENCY_MAX_HZ)) };

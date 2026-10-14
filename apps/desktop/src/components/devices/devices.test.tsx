@@ -358,6 +358,21 @@ describe("built-in device editors", () => {
     expect(commits[0].value).toBeGreaterThan(0);
   });
 
+  it("does not change mid frequency from horizontal keys on the high-gain node", async () => {
+    await render("float.eq");
+    const node = container.querySelector("[data-band='high']") as SVGGElement;
+    await act(async () => {
+      node.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+      node.dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowLeft", bubbles: true }));
+      node.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      node.dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowRight", bubbles: true }));
+      await vi.advanceTimersByTimeAsync(40);
+    });
+    expect(state.parameters.find((parameter) => parameter.id === "mid_frequency_hz")?.value).toBe(1000);
+    expect(calls("preview_plugin_editor_parameter").some((args) => (args as { paramId: string }).paramId === "mid_frequency_hz")).toBe(false);
+    expect(calls("set_plugin_editor_parameter").some((args) => (args as { paramId: string }).paramId === "mid_frequency_hz")).toBe(false);
+  });
+
   it("restores the committed sound and shows the rollback banner when a gesture is rejected", async () => {
     await render("float.eq");
     const base = mockInvoke.getMockImplementation()!;
