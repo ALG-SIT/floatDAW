@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use float_core::{AddTrack, Batch, Command, TrackId, TrackKind};
+use float_core::{AddTrack, Batch, Command, SetEffectParam, TrackId, TrackKind};
 use float_desktop::AudioMode;
 use float_desktop::boot::{
     BackupPolicy, BootOptions, BootedRuntime, NonInteractivePrompter, UncleanShutdownPolicy,
@@ -214,6 +214,43 @@ fn midi_injection_records_notes_without_hardware() {
 }
 
 #[test]
+fn finalized_midi_take_survives_a_failed_track_commit_and_can_be_retried() {
+    let directory = tempfile::tempdir().unwrap();
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot(
+        &directory.path().join("midi-retry.floatproj"),
+        directory.path(),
+    );
+    let track = add_track(&facade, TrackKind::Midi);
+    facade
+        .arm_recording(Some(track), Some("midi-inject".to_owned()), 0)
+        .unwrap();
+    facade.start_recording().unwrap();
+    facade
+        .inject_midi(vec![
+            InjectedMidiEvent::note_on(0, 60, 100, 0.0),
+            InjectedMidiEvent::note_off(0, 60, 100.0),
+        ])
+        .unwrap();
+    facade.undo(true).unwrap();
+
+    assert!(facade.stop_recording().is_err());
+    assert!(!facade.query_state().unwrap().recording.recording);
+    facade.redo(true).unwrap();
+    facade.stop_recording().unwrap();
+
+    let state = facade.query_state().unwrap();
+    let midi_track = state
+        .tracks
+        .iter()
+        .find(|item| item.track_id == track)
+        .unwrap();
+    assert_eq!(midi_track.clips.len(), 1);
+    runtime.close_session().unwrap();
+}
+
+#[test]
 fn legacy_recording_status_defaults_independent_monitor_metrics() {
     let mut legacy = serde_json::to_value(float_engine::RecordingStatus::default()).unwrap();
     legacy
@@ -255,8 +292,8 @@ fn midi_drop_count_is_exact_and_resets_for_the_next_take() {
     events.extend((2..MIDI_RING_CAPACITY + 1).map(|_| InjectedMidiEvent {
         at_ms: Some(0.0),
         sample_offset: Some(0),
-        status: 0xf8,
-        data1: 0,
+        status: 0xa0,
+        data1: 60,
         data2: 0,
     }));
     facade.inject_midi(events).unwrap();
@@ -332,15 +369,23 @@ fn injected_midi_is_audible_during_stopped_transport_recording() {
         directory.path(),
     );
     let track = add_track(&facade, TrackKind::Midi);
+    let instance = float_core::InstanceId::from_uuid(uuid::Uuid::new_v4());
     facade
         .apply_batch(Batch::new(
             "Monitor instrument",
-            vec![Command::InsertEffect(float_core::InsertEffect {
-                track,
-                instance: float_core::InstanceId::from_uuid(uuid::Uuid::new_v4()),
-                plugin_id: "builtin:float.synth".into(),
-                at: 0,
-            })],
+            vec![
+                Command::InsertEffect(float_core::InsertEffect {
+                    track,
+                    instance,
+                    plugin_id: "builtin:float.synth".into(),
+                    at: 0,
+                }),
+                Command::SetEffectParam(SetEffectParam {
+                    instance,
+                    param_id: "release_ms".to_owned(),
+                    value: 1.0,
+                }),
+            ],
         ))
         .unwrap();
     facade
@@ -349,7 +394,17 @@ fn injected_midi_is_audible_during_stopped_transport_recording() {
     let revision = facade.query_state().unwrap().revision;
     facade.start_recording().unwrap();
     facade
-        .inject_midi(vec![InjectedMidiEvent::note_on(0, 60, 100, 0.0)])
+        .inject_midi(vec![
+            InjectedMidiEvent {
+                at_ms: Some(0.0),
+                sample_offset: None,
+                status: 0xa0,
+                data1: 60,
+                data2: 80,
+            },
+            InjectedMidiEvent::note_on(0, 60, 100, 0.0),
+            InjectedMidiEvent::note_off(0, 60, 500.0),
+        ])
         .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     let mut heard = false;
@@ -368,6 +423,15 @@ fn injected_midi_is_audible_during_stopped_transport_recording() {
     assert!(
         heard,
         "MIDI monitor must produce audio while timeline is stopped"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        facade
+            .query_track_meters()
+            .unwrap()
+            .iter()
+            .any(|meter| meter.track_id == track && meter.peak_l > 0.001),
+        "polyphonic aftertouch must be ignored, and a future note-off must not be forwarded early"
     );
     assert_eq!(facade.query_state().unwrap().revision, revision);
     let preview_before = facade.query_state().unwrap();

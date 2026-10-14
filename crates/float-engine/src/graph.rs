@@ -1665,9 +1665,15 @@ impl GraphCompiler {
                 match processor {
                     Ok(processor) => {
                         let latency_samples = processor.latency_samples();
-                        let timeline_midi_ledger = processor
-                            .is_instrument()
-                            .then(|| Arc::new(TimelineMidiLedger::new()));
+                        let timeline_midi_ledger = processor.is_instrument().then(|| {
+                            pool.entries
+                                .get(&effect.id())
+                                .filter(|entry| Arc::ptr_eq(&entry.processor, &processor))
+                                .and_then(|entry| {
+                                    entry.timeline_midi_ledger.as_ref().map(Arc::clone)
+                                })
+                                .unwrap_or_else(|| Arc::new(TimelineMidiLedger::new()))
+                        });
                         processors.push(CompiledProcessor {
                             instance_id: effect.id(),
                             plugin_id: effect.plugin_id().id.clone(),
@@ -2034,6 +2040,7 @@ impl GraphCompiler {
                     .collect::<Vec<_>>()
                     .into_boxed_slice(),
                 live_midi_reset: AtomicU8::new(0),
+                live_builtin_reset_done: AtomicBool::new(false),
                 pending_builtin_midi_reset: AtomicBool::new(false),
                 live_reset_controls: (0..external_midi_processors.len())
                     .map(|_| AtomicU8::new(0))
@@ -2437,6 +2444,10 @@ impl CompiledGraph {
                                 .remove(&processor.instance_id)
                                 .unwrap_or_default(),
                             processor: Arc::clone(builtin),
+                            timeline_midi_ledger: processor
+                                .timeline_midi_ledger
+                                .as_ref()
+                                .map(Arc::clone),
                         },
                     );
                 }
@@ -4667,6 +4678,7 @@ struct CompiledTrack {
     live_notes: Box<[AtomicU16]>,
     /// 0 normal, 1 reset requested, 2 reset complete until this chunk drains old events.
     live_midi_reset: AtomicU8,
+    live_builtin_reset_done: AtomicBool,
     pending_builtin_midi_reset: AtomicBool,
     live_reset_controls: Box<[AtomicU8]>,
     external_midi_processors: Vec<usize>,
@@ -4899,6 +4911,7 @@ impl CompiledTrack {
 
     fn request_live_reset(&self) {
         if self.live_midi_reset.load(Ordering::Acquire) == 0 {
+            self.live_builtin_reset_done.store(false, Ordering::Relaxed);
             for progress in &self.live_reset_controls {
                 progress.store(0, Ordering::Relaxed);
             }
@@ -4907,8 +4920,17 @@ impl CompiledTrack {
     }
 
     fn reset_live_midi(&self, sample_offset: u32) -> bool {
-        for &processor in &self.instrument_processors {
-            self.processors[processor].reset_instrument();
+        if !self.live_builtin_reset_done.swap(true, Ordering::AcqRel) {
+            for &processor in &self.instrument_processors {
+                self.processors[processor].reset_instrument();
+                self.clear_timeline_notes(processor);
+                if let Some(ledger) = &self.timeline_midi_ledgers[processor] {
+                    ledger.sustain.store(0, Ordering::Relaxed);
+                }
+            }
+            // Built-in panic resets all voices. Force a same-block timeline
+            // chase so continuous playback immediately restores committed notes.
+            self.last_midi_sample.store(i64::MIN, Ordering::Release);
         }
         let mut budget = STOP_RELEASE_EVENT_BUDGET;
         for (index, &processor) in self.external_midi_processors.iter().enumerate() {
@@ -5552,6 +5574,7 @@ struct PooledProcessor {
     /// a different instrument, so the processor cannot be adopted.
     media_slots: Vec<Option<float_core::MediaId>>,
     processor: Arc<RtPluginProcessor>,
+    timeline_midi_ledger: Option<Arc<TimelineMidiLedger>>,
 }
 
 impl BuiltinProcessorPool {
@@ -7662,7 +7685,7 @@ mod stop_release_queue_tests {
         assert_eq!(playing.flags & TRANSPORT_FLAG_CYCLING, 0);
     }
 
-    fn builtin_midi_graph() -> CompiledGraph {
+    fn builtin_midi_project() -> Project {
         let sample_rate = 48_000;
         let effect = EffectInstance::new(
             InstanceId::from_uuid(uuid::Uuid::from_u128(0x5_703)),
@@ -7696,8 +7719,12 @@ mod stop_release_queue_tests {
             Vec::new(),
         )
         .unwrap();
+        project
+    }
+
+    fn builtin_midi_graph() -> CompiledGraph {
         GraphCompiler::default()
-            .compile(&project, &PlaybackMedia::new(), 1)
+            .compile(&builtin_midi_project(), &PlaybackMedia::new(), 1)
             .unwrap()
     }
 
@@ -8003,6 +8030,103 @@ mod stop_release_queue_tests {
     }
 
     #[test]
+    fn live_panic_rechases_timeline_once_even_when_external_cleanup_retries() {
+        let mut graph = builtin_midi_graph();
+        let track = &mut graph.tracks[0];
+        let processor = track.instrument_processors[0];
+        track.midi_notes.push(CompiledMidiNote {
+            clip_id: float_core::ClipId::from_uuid(uuid::Uuid::new_v4()),
+            start_sample: 0,
+            end_sample: 100_000,
+            key: 60,
+            velocity: 90,
+            channel: 0,
+            frequency_hz: 261.6256,
+            muted: AtomicBool::new(false),
+        });
+        track.dispatch_builtin_midi(0, true, false);
+        track.processors[processor].note_on_scoped(64, 100, 0, true);
+        track.request_live_reset();
+        assert!(track.reset_live_midi(0));
+        assert_eq!(track.last_midi_sample.load(Ordering::Acquire), i64::MIN);
+        track.dispatch_builtin_midi(1, true, true);
+        let CompiledProcessorKind::BuiltIn(plugin) = &track.processors[processor].processor else {
+            panic!("builtin");
+        };
+        let RtPluginProcessor::Synth(synth) = plugin.as_ref() else {
+            panic!("synth");
+        };
+        assert_eq!(synth.active_voice_count(), 1);
+        assert!(synth.has_voice_for_note(60));
+        assert!(!synth.has_live_notes());
+        assert!(track.reset_live_midi(0));
+        assert_eq!(
+            synth.active_voice_count(),
+            1,
+            "cleanup retries must not reset the chased timeline voice"
+        );
+    }
+
+    #[test]
+    fn reused_builtin_keeps_timeline_ledger_while_live_voice_is_held() {
+        for keep_timeline_note in [false, true] {
+            let project = builtin_midi_project();
+            let compiler = GraphCompiler::default();
+            let old = compiler
+                .compile(&project, &PlaybackMedia::new(), 1)
+                .unwrap();
+            let track = &old.tracks[0];
+            let processor = track.instrument_processors[0];
+            track.processors[processor].note_on_scoped(64, 100, 0, true);
+            track.processors[processor].note_on_scoped(60, 90, 0, false);
+            track.record_timeline_note(processor, 0, 60, true);
+            let ledger = track.timeline_midi_ledgers[processor].as_ref().unwrap();
+            let pool = old.builtin_processor_pool(&project);
+            let mut new = compiler
+                .compile_reusing(&project, &PlaybackMedia::new(), 2, &pool)
+                .unwrap();
+            let track = &mut new.tracks[0];
+            let processor = track.instrument_processors[0];
+            assert!(Arc::ptr_eq(
+                ledger,
+                track.timeline_midi_ledgers[processor].as_ref().unwrap()
+            ));
+            if keep_timeline_note {
+                track.midi_notes.push(CompiledMidiNote {
+                    clip_id: float_core::ClipId::from_uuid(uuid::Uuid::new_v4()),
+                    start_sample: 0,
+                    end_sample: 100_000,
+                    key: 60,
+                    velocity: 90,
+                    channel: 0,
+                    frequency_hz: 261.6256,
+                    muted: AtomicBool::new(false),
+                });
+            }
+            track.dispatch_builtin_midi(1, true, true);
+            let CompiledProcessorKind::BuiltIn(plugin) = &track.processors[processor].processor
+            else {
+                panic!("builtin");
+            };
+            let RtPluginProcessor::Synth(synth) = plugin.as_ref() else {
+                panic!("synth");
+            };
+            for _ in 0..48_000 {
+                synth.process_frame(&mut 0.0, &mut 0.0);
+            }
+            assert!(synth.has_live_notes());
+            assert_eq!(
+                synth.active_voice_count(),
+                if keep_timeline_note { 2 } else { 1 }
+            );
+            assert_eq!(
+                ledger.note_counts[60].load(Ordering::Relaxed),
+                u32::from(keep_timeline_note)
+            );
+        }
+    }
+
+    #[test]
     fn seek_releases_timeline_voices_while_a_live_key_remains_held() {
         let graph = builtin_midi_graph();
         let track = &graph.tracks[0];
@@ -8075,6 +8199,46 @@ mod stop_release_queue_tests {
         for _ in 0..2048 {
             synth.process_frame(&mut 0.0, &mut 0.0);
         }
+        assert_eq!(synth.active_voice_count(), 0);
+    }
+
+    #[test]
+    fn seek_and_loop_wrap_preserve_a_sustain_held_live_synth_voice() {
+        let graph = builtin_midi_graph();
+        let track = &graph.tracks[0];
+        let processor = track.instrument_processors[0];
+        track.processors[processor].note_on_scoped(60, 100, 0, true);
+        track.processors[processor].midi_event(MidiEventKind::ControlChange {
+            controller: 64,
+            value: 127,
+        });
+        track.processors[processor].note_off_scoped(60, 0, true);
+
+        let CompiledProcessorKind::BuiltIn(plugin) = &track.processors[processor].processor else {
+            panic!("builtin fixture");
+        };
+        let RtPluginProcessor::Synth(synth) = plugin.as_ref() else {
+            panic!("synth fixture");
+        };
+        assert!(synth.has_live_notes(), "CC64 keeps the key-up voice held");
+        assert_eq!(synth.active_voice_count(), 1);
+
+        // A discontinuous source sample models both a seek and a loop wrap.
+        track.dispatch_builtin_midi(1_000, false, true);
+        track.dispatch_builtin_midi(0, false, true);
+        assert!(synth.has_live_notes());
+        assert_eq!(synth.active_voice_count(), 1);
+        assert!(
+            !track.pending_builtin_midi_reset.load(Ordering::Acquire),
+            "a live sustain-held voice must not queue an instrument reset"
+        );
+
+        track.processors[processor].midi_event(MidiEventKind::ControlChange {
+            controller: 64,
+            value: 0,
+        });
+        assert!(!synth.has_live_notes());
+        track.dispatch_builtin_midi(1_000, false, true);
         assert_eq!(synth.active_voice_count(), 0);
     }
 

@@ -67,7 +67,13 @@ fn midi_channel_event(
     message: float_engine::MidiInputEvent,
 ) -> Option<float_engine::RtEvent> {
     let family = message.status & 0xf0;
-    if !(0x80..=0xe0).contains(&family) || message.data1 > 0x7f || message.data2 > 0x7f {
+    // Polyphonic key pressure (0xA0) is outside the engine's RtEvent MIDI
+    // contract. Ignore it here so an unsupported controller message does not
+    // fail closed and stop monitoring later notes for the armed take.
+    if !matches!(family, 0x80 | 0x90 | 0xb0 | 0xc0 | 0xd0 | 0xe0)
+        || message.data1 > 0x7f
+        || message.data2 > 0x7f
+    {
         return None;
     }
     Some(float_engine::RtEvent::MidiChannelMessage {
@@ -119,6 +125,13 @@ mod midi_channel_event_tests {
         let track = TrackId::from_uuid(Uuid::from_u128(0xabd));
         assert!(midi_channel_event(track, message(0xf8, 0, 0)).is_none());
         assert!(midi_channel_event(track, message(0x90, 0x80, 1)).is_none());
+    }
+
+    #[test]
+    fn ignores_unsupported_polyphonic_aftertouch_without_disabling_later_notes() {
+        let track = TrackId::from_uuid(Uuid::from_u128(0xabe));
+        assert!(midi_channel_event(track, message(0xa0, 60, 100)).is_none());
+        assert!(midi_channel_event(track, message(0x90, 60, 100)).is_some());
     }
 }
 
@@ -1369,6 +1382,10 @@ impl DesktopFacade {
         input_source: Option<String>,
         count_in_bars: u8,
     ) -> Result<RecordingStatus, DesktopError> {
+        let _operation = self
+            .recording_operation
+            .lock()
+            .map_err(|_| DesktopError::StateLock)?;
         if count_in_bars > 2 {
             return Err(
                 RecordingError::InvalidConfiguration("count-in must be 0, 1, or 2 bars").into(),
@@ -1431,9 +1448,10 @@ impl DesktopFacade {
         &self,
         sink: &mut float_engine::MidiInputSink,
         track: TrackId,
+        timestamp_sample_rate: Option<u32>,
     ) -> Result<float_engine::MidiLiveMonitor, DesktopError> {
         let monitor_service = Arc::clone(&self.service);
-        sink.live_monitor_fallible(move |message| {
+        let forward = move |message| {
             let Some(event) = midi_channel_event(track, message) else {
                 return float_engine::MidiMonitorForwardResult::Accepted;
             };
@@ -1453,8 +1471,12 @@ impl DesktopFacade {
                     float_engine::MidiMonitorForwardResult::Unavailable
                 }
             }
-        })
-        .map_err(DesktopError::from)
+        };
+        let monitor = match timestamp_sample_rate {
+            Some(sample_rate) => sink.live_monitor_fallible_with_sample_rate(sample_rate, forward),
+            None => sink.live_monitor_fallible(forward),
+        };
+        monitor.map_err(DesktopError::from)
     }
 
     fn create_armed_midi_monitor(
@@ -1467,7 +1489,7 @@ impl DesktopFacade {
         sink.set_capture_enabled(false);
         let capture_gate = sink.capture_gate();
         let monitor = sink.monitor();
-        let live = self.midi_live_monitor(&mut sink, track)?;
+        let live = self.midi_live_monitor(&mut sink, track, None)?;
         let stream = float_engine::open_midi_input(index, sample_rate, sink)?;
         Ok(ArmedMidiMonitor {
             _stream: stream,
@@ -1481,6 +1503,9 @@ impl DesktopFacade {
     fn restore_armed_midi_monitor(&self) -> Result<(), DesktopError> {
         let (track, index) = {
             let controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
+            if controller.armed_midi.is_some() {
+                return Ok(());
+            }
             let Some(track) = controller.status.armed_track else {
                 return Ok(());
             };
@@ -1711,27 +1736,32 @@ impl DesktopFacade {
                     let (mut sink, writer) = MidiRecordingWriter::create(65_536)?;
                     let capture_gate = sink.capture_gate();
                     sink.set_capture_enabled(false);
-                    let live_monitor = self.midi_live_monitor(&mut sink, track)?;
+                    let injected_source =
+                        controller.status.input_source.as_deref() == Some("midi-inject");
+                    let live_monitor = self.midi_live_monitor(
+                        &mut sink,
+                        track,
+                        injected_source.then_some(sample_rate),
+                    )?;
                     let monitor = sink.monitor();
-                    let (stream, injected) =
-                        if controller.status.input_source.as_deref() == Some("midi-inject") {
-                            (
-                                None,
-                                Some(Arc::new(InjectedMidiInput::new(sink, sample_rate))),
-                            )
-                        } else {
-                            let index = controller
-                                .status
-                                .input_source
-                                .as_deref()
-                                .and_then(|id| id.strip_prefix("midir:"))
-                                .and_then(|value| value.parse().ok())
-                                .unwrap_or(0);
-                            (
-                                Some(float_engine::open_midi_input(index, sample_rate, sink)?),
-                                None,
-                            )
-                        };
+                    let (stream, injected) = if injected_source {
+                        (
+                            None,
+                            Some(Arc::new(InjectedMidiInput::new(sink, sample_rate))),
+                        )
+                    } else {
+                        let index = controller
+                            .status
+                            .input_source
+                            .as_deref()
+                            .and_then(|id| id.strip_prefix("midir:"))
+                            .and_then(|value| value.parse().ok())
+                            .unwrap_or(0);
+                        (
+                            Some(float_engine::open_midi_input(index, sample_rate, sink)?),
+                            None,
+                        )
+                    };
                     (record_start_sample, remaining_count_in) =
                         capture_start_timing(&self.service.transport(), start_sample, count_in);
                     let origin = stream.as_ref().map_or(0, MidiInputStream::elapsed_samples);
@@ -1895,6 +1925,7 @@ impl DesktopFacade {
             .pending
             .is_some()
         {
+            self.restore_armed_midi_monitor()?;
             return self.commit_pending_recording_take(context, expected_revision);
         }
         // Obtain the immutable project before removing the only recoverable capture

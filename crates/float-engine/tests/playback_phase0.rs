@@ -3515,6 +3515,67 @@ fn track_fader_and_pan_automation_change_rendered_mix_sample_by_sample() {
 }
 
 #[test]
+fn automation_preview_rejects_cleared_lane_without_runtime_write() {
+    let media = media_id(719);
+    let source = [0.1_f32; 4];
+    let track = audio_track(
+        719,
+        vec![audio_clip(719, media, 0, 0, 4)],
+        TrackMixState::default(),
+    );
+    let target = format!("track:{}:fader", track_id(719).as_uuid());
+    let mut bus = CommandBus::new(build_project(vec![track], &[media]));
+    bus.apply_batch(
+        Batch::new(
+            "Create and clear lane",
+            vec![
+                Command::AddAutomationPoint(AddAutomationPoint {
+                    target: target.clone(),
+                    at: ClipPlacement::Absolute {
+                        start: SampleTime::new(0).unwrap(),
+                    },
+                    value: 0.0,
+                    curve: None,
+                }),
+                Command::ClearAutomation(float_core::ClearAutomation {
+                    target,
+                    range: None,
+                }),
+            ],
+        ),
+        ApplyContext::execute(
+            Actor::User,
+            Timestamp::new(1),
+            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 32),
+        )
+        .with_confirmation(true),
+    )
+    .unwrap();
+    let mut service = EngineService::new(bus, media_map(&[(media, 1, &source)]), 16).unwrap();
+    let snapshot = service.snapshot();
+    let lane = &snapshot.project().tracks()[0].automation()[0];
+    assert!(lane.points().is_empty());
+    let target = lane.target().clone();
+    assert!(
+        !service
+            .preview_automation_value(target.clone(), 12.0, false)
+            .unwrap()
+    );
+    assert!(
+        !service
+            .preview_automation_value(target, 12.0, true)
+            .unwrap()
+    );
+    let (audio, service) = render(service, 0, 1, 4);
+    assert!(
+        audio
+            .iter()
+            .all(|sample| sample.to_bits() == 0.1_f32.to_bits())
+    );
+    service.shutdown().unwrap();
+}
+
+#[test]
 fn automation_touch_latch_and_suspend_follow_lane_priority() {
     let media = media_id(711);
     let source = [0.1_f32; 4];
