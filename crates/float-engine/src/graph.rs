@@ -1933,16 +1933,56 @@ impl GraphCompiler {
                             source_start,
                             source_len,
                             buffer: buffer.clone(),
-                            cursor: buffer
-                                .cursor(
-                                    if clip.reversed {
-                                        source_start.saturating_add(source_len.saturating_sub(1))
-                                    } else {
-                                        source_start
-                                    },
-                                    clip.reversed,
+                            cursor: if precompiled.is_some() || buffer.is_resident() {
+                                None
+                            } else if let Some(reader) =
+                                pool.clip_readers.get(&clip.id).filter(|reader| {
+                                    reader.buffer.shares_storage_with(buffer)
+                                        && reader.timeline_start == timeline_start
+                                        && reader.timeline_len == timeline_len
+                                        && reader.source_start == source_start
+                                        && reader.source_len == source_len
+                                        && reader.reversed == clip.reversed
+                                        && reader.looped == audio.looped
+                                })
+                            {
+                                Some(reader.cursor.clone())
+                            } else {
+                                let relative = pool
+                                    .transport_sample
+                                    .and_then(|sample| {
+                                        usize::try_from(
+                                            sample
+                                                .saturating_sub(i64::from(
+                                                    pool.track_delays
+                                                        .get(&track.id())
+                                                        .copied()
+                                                        .unwrap_or(0),
+                                                ))
+                                                .saturating_sub(timeline_start),
+                                        )
+                                        .ok()
+                                    })
+                                    .unwrap_or(0);
+                                let relative = if audio.looped && source_len != 0 {
+                                    relative % source_len
+                                } else {
+                                    relative.min(source_len.saturating_sub(1))
+                                };
+                                let source_relative = if clip.reversed {
+                                    source_len.saturating_sub(1).saturating_sub(relative)
+                                } else {
+                                    relative
+                                };
+                                Some(
+                                    buffer
+                                        .cursor(
+                                            source_start.saturating_add(source_relative),
+                                            clip.reversed,
+                                        )
+                                        .map_err(|_| GraphCompileError::MediaReadAhead)?,
                                 )
-                                .map_err(|_| GraphCompileError::MediaReadAhead)?,
+                            },
                             precompiled,
                             channels: buffer.channels(),
                             gain_bits: AtomicU32::new(db_to_gain(clip.gain.get()).to_bits()),
@@ -2158,6 +2198,7 @@ impl GraphCompiler {
         let graph = CompiledGraph {
             generation,
             parameter_revision: AtomicU64::new(0),
+            last_rendered_timeline_sample: AtomicI64::new(i64::MIN),
             tracks,
             sends,
             port_routes,
@@ -2220,6 +2261,7 @@ pub type PluginParameterMap =
 pub struct CompiledGraph {
     generation: u64,
     parameter_revision: AtomicU64,
+    last_rendered_timeline_sample: AtomicI64,
     tracks: Vec<CompiledTrack>,
     sends: Vec<CompiledSend>,
     /// Sends with at least one plug-in bus endpoint.
@@ -2479,9 +2521,39 @@ impl CompiledGraph {
                 }
             }
         }
+        let clip_readers = self
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .filter_map(|clip| {
+                clip.cursor.as_ref().map(|cursor| {
+                    (
+                        clip.id,
+                        PooledClipReader {
+                            buffer: clip.buffer.clone(),
+                            cursor: cursor.clone(),
+                            timeline_start: clip.timeline_start,
+                            timeline_len: clip.timeline_len,
+                            source_start: clip.source_start,
+                            source_len: clip.source_len,
+                            reversed: clip.reversed.load(Ordering::Acquire),
+                            looped: clip.looped,
+                        },
+                    )
+                })
+            })
+            .collect();
+        let sample = self.last_rendered_timeline_sample.load(Ordering::Acquire);
         BuiltinProcessorPool {
             entries,
             foreign,
+            clip_readers,
+            transport_sample: (sample != i64::MIN).then_some(sample),
+            track_delays: self
+                .tracks
+                .iter()
+                .map(|track| (track.id, track.compensated_delay.load(Ordering::Acquire)))
+                .collect(),
             allow_foreign_mutable_updates: false,
         }
     }
@@ -3349,7 +3421,7 @@ impl CompiledGraph {
                     && match &processor.processor {
                         CompiledProcessorKind::BuiltIn(instrument) => instrument.is_instrument(),
                         CompiledProcessorKind::SandboxGain(chain) => chain.is_instrument(),
-                        CompiledProcessorKind::Hosted { .. } => true,
+                        CompiledProcessorKind::Hosted { .. } => false,
                     }
             })
     }
@@ -3406,24 +3478,7 @@ impl CompiledGraph {
                         velocity,
                         note_on: velocity != 0,
                     }),
-                CompiledProcessorKind::Hosted { .. } => {
-                    if velocity == 0 {
-                        processor.note_off_external(
-                            track.hosted_chain.as_ref(),
-                            note.min(127),
-                            0,
-                            0,
-                        )
-                    } else {
-                        processor.note_on_external(
-                            track.hosted_chain.as_ref(),
-                            note.min(127),
-                            velocity.min(127),
-                            0,
-                            0,
-                        )
-                    }
-                }
+                CompiledProcessorKind::Hosted { .. } => false,
                 _ => false,
             };
         }
@@ -3632,6 +3687,12 @@ impl CompiledGraph {
         transport: TransportRenderContext,
         master_sum_target: Option<usize>,
     ) -> Option<InstanceId> {
+        self.last_rendered_timeline_sample.store(
+            timeline_start
+                .saturating_add((output.len() / 2).saturating_sub(1) as u64)
+                .min(i64::MAX as u64) as i64,
+            Ordering::Release,
+        );
         let offline = events.is_none();
         let transport_info = self.transport_info(timeline_start, transport);
         output.fill(0.0);
@@ -5596,8 +5657,22 @@ fn atomic_max_f32(target: &std::sync::atomic::AtomicU32, value: f32) {
 #[derive(Default)]
 pub struct BuiltinProcessorPool {
     entries: HashMap<InstanceId, PooledProcessor>,
+    clip_readers: HashMap<float_core::ClipId, PooledClipReader>,
+    transport_sample: Option<i64>,
+    track_delays: HashMap<TrackId, u32>,
     foreign: HashMap<InstanceId, PooledForeignProcessor>,
     allow_foreign_mutable_updates: bool,
+}
+
+struct PooledClipReader {
+    buffer: MediaBuffer,
+    cursor: MediaCursor,
+    timeline_start: i64,
+    timeline_len: usize,
+    source_start: usize,
+    source_len: usize,
+    reversed: bool,
+    looped: bool,
 }
 
 struct PooledForeignProcessor {
@@ -6773,7 +6848,7 @@ struct CompiledClip {
     source_start: usize,
     source_len: usize,
     buffer: MediaBuffer,
-    cursor: MediaCursor,
+    cursor: Option<MediaCursor>,
     precompiled: Option<Arc<Vec<f32>>>,
     channels: u16,
     gain_bits: AtomicU32,
@@ -7017,11 +7092,17 @@ impl CompiledClip {
             };
             (source_left, source_right)
         } else {
-            let source_left = self.cursor.sample_at(source_frame, 0);
+            let sample = |channel| {
+                self.cursor.as_ref().map_or_else(
+                    || self.buffer.sample_at(source_frame, channel),
+                    |cursor| cursor.sample_at(source_frame, channel),
+                )
+            };
+            let source_left = sample(0);
             let source_right = if channels == 1 {
                 source_left
             } else {
-                self.cursor.sample_at(source_frame, 1)
+                sample(1)
             };
             (source_left, source_right)
         };
@@ -7767,6 +7848,20 @@ mod stop_release_queue_tests {
         GraphCompiler::default()
             .compile(&builtin_midi_project(), &PlaybackMedia::new(), 1)
             .unwrap()
+    }
+
+    #[test]
+    fn hosted_effects_reject_instrument_audition() {
+        let mut graph = builtin_midi_graph();
+        let processor = &mut graph.tracks[0].processors[0];
+        let instance = processor.instance_id;
+        processor.processor = CompiledProcessorKind::Hosted {
+            chain_index: 0,
+            kind: HostedProcessorKind::Eq,
+        };
+        assert!(!graph.can_trigger_instrument_note(instance));
+        assert!(!graph.dispatch_instrument_note(instance, 60, 100));
+        assert!(!graph.dispatch_instrument_note(instance, 60, 0));
     }
 
     #[test]
@@ -8562,8 +8657,8 @@ mod offline_streaming_media_tests {
     #[test]
     fn offline_audio_clip_matches_resident_media_after_streaming_ring_seek() {
         const SAMPLE_RATE: u32 = 48_000;
-        const SOURCE_FRAMES: usize = 16_384;
-        const SEEK_FRAME: u64 = 8_192;
+        const SOURCE_FRAMES: usize = 65_536;
+        const SEEK_FRAME: u64 = 32_768;
         const RENDER_START: u64 = 512;
         const RENDER_FRAMES: usize = 128;
 
@@ -8702,6 +8797,95 @@ mod offline_streaming_media_tests {
         assert_eq!(
             underrun_delta, 0,
             "offline reads must bypass the RT read-ahead ring"
+        );
+
+        // Prime the actual clip-local cursor beyond the usual 16K window, then
+        // publish a structurally rebuilt graph at the next callback boundary.
+        let cursor = streaming_graph.tracks[0].clips[0].cursor.as_ref().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while cursor.sample_at(SEEK_FRAME as usize, 0) != seek_sample {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let (_, mut receiver) = crate::event_queue(8);
+        let transport = crate::TransportRenderContext {
+            playing: true,
+            recording: false,
+            loop_enabled: false,
+            loop_start: 0,
+            loop_end: 0,
+            timeline_epoch: 0,
+        };
+        let mut block = [0.0_f32; 256];
+        streaming_graph.render_block(SEEK_FRAME, &mut block, &mut receiver, transport);
+        let mut pool = streaming_graph.builtin_processor_pool(&project);
+        let rebuilt = compiler
+            .compile_reusing(
+                &project,
+                &PlaybackMedia::from([(media_id, streaming.clone())]),
+                2,
+                &pool,
+            )
+            .unwrap();
+        let before = streaming.underruns();
+        rebuilt.render_block(SEEK_FRAME + 128, &mut block, &mut receiver, transport);
+        assert!(block.iter().all(|sample| *sample > 0.0));
+        assert_eq!(
+            streaming.underruns(),
+            before,
+            "rebuild must reuse the active clip window"
+        );
+
+        // If the old reader cannot be reused, initialize from the active playhead.
+        pool.clip_readers.clear();
+        let replacement = compiler
+            .compile_reusing(
+                &project,
+                &PlaybackMedia::from([(media_id, streaming.clone())]),
+                3,
+                &pool,
+            )
+            .unwrap();
+        assert_eq!(
+            replacement.tracks[0].clips[0]
+                .cursor
+                .as_ref()
+                .unwrap()
+                .sample_at(SEEK_FRAME as usize + 128, 0),
+            streaming.samples()[SEEK_FRAME as usize + 128]
+        );
+
+        let clip_id = project.tracks()[0].clips()[0].id;
+        let mut bus = float_core::CommandBus::new(project.clone());
+        bus.apply_batch(
+            float_core::Batch::new(
+                "Pitch",
+                vec![float_core::Command::SetClipPitch(
+                    float_core::SetClipPitch {
+                        clip: clip_id,
+                        semitones: 3.0,
+                    },
+                )],
+            ),
+            float_core::ApplyContext::execute(
+                float_core::Actor::User,
+                float_core::Timestamp::new(1),
+                float_core::CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 8),
+            ),
+        )
+        .unwrap();
+        let transformed = compiler
+            .compile_reusing(
+                bus.project(),
+                &PlaybackMedia::from([(media_id, streaming.clone())]),
+                4,
+                &pool,
+            )
+            .unwrap();
+        assert!(transformed.tracks[0].clips[0].precompiled.is_some());
+        assert!(
+            transformed.tracks[0].clips[0].cursor.is_none(),
+            "precompiled audio must not allocate another read-ahead window"
         );
     }
 }

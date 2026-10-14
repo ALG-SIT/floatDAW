@@ -214,6 +214,66 @@ fn midi_injection_records_notes_without_hardware() {
 }
 
 #[test]
+fn count_in_keeps_take_relative_injected_note_and_requested_clip_placement() {
+    let directory = tempfile::tempdir().unwrap();
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot(
+        &directory.path().join("midi-count-in.floatproj"),
+        directory.path(),
+    );
+    let track = add_track(&facade, TrackKind::Midi);
+    let requested_start = 200_000_u64;
+    facade
+        .transport_control(float_desktop::TransportAction::Seek {
+            sample: requested_start,
+        })
+        .unwrap();
+    let before = facade.query_state().unwrap();
+    facade
+        .arm_recording(Some(track), Some("midi-inject".to_owned()), 1)
+        .unwrap();
+    facade.start_recording().unwrap();
+    facade
+        .inject_midi(vec![
+            InjectedMidiEvent::note_on(0, 60, 100, 0.0),
+            InjectedMidiEvent::note_off(0, 60, 100.0),
+        ])
+        .unwrap();
+    facade.stop_recording().unwrap();
+
+    let state = facade.query_state().unwrap();
+    let clip = &state
+        .tracks
+        .iter()
+        .find(|item| item.track_id == track)
+        .unwrap()
+        .clips[0];
+    let expected_start = float_core::BeatTick::new(
+        (requested_start as f64 * before.tempo_bpm * float_core::TICKS_PER_QUARTER as f64
+            / (f64::from(before.sample_rate) * 60.0))
+            .round() as i64,
+    )
+    .unwrap();
+    assert_eq!(
+        clip.placement,
+        float_core::ClipPlacement::Musical {
+            start: expected_start
+        },
+        "count-in must not move the clip to the preroll position"
+    );
+    match &clip.content {
+        float_core::ClipContent::Midi(content) => {
+            assert_eq!(content.notes.len(), 1);
+            assert_eq!(content.notes[0].start, float_core::BeatTick::ZERO);
+            assert_eq!(content.notes[0].key, 60);
+        }
+        other => panic!("expected MIDI clip, got {other:?}"),
+    }
+    runtime.close_session().unwrap();
+}
+
+#[test]
 fn finalized_midi_take_survives_a_failed_track_commit_and_can_be_retried() {
     let directory = tempfile::tempdir().unwrap();
     let BootedRuntime {

@@ -237,6 +237,19 @@ impl MediaBuffer {
         }
     }
 
+    /// Checks whether two buffers refer to the same immutable source storage.
+    pub fn shares_storage_with(&self, other: &Self) -> bool {
+        match (&self.storage, &other.storage) {
+            (MediaStorage::Resident(left), MediaStorage::Resident(right)) => {
+                Arc::ptr_eq(left, right)
+            }
+            (MediaStorage::Streaming(left), MediaStorage::Streaming(right)) => {
+                Arc::ptr_eq(left, right)
+            }
+            _ => false,
+        }
+    }
+
     /// Creates a playback cursor for one clip.
     pub fn cursor(&self, initial_frame: usize, reversed: bool) -> Result<MediaCursor, MediaError> {
         let streaming = match &self.storage {
