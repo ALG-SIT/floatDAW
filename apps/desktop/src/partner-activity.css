@@ -61,3 +61,278 @@
 }
 .chat-messages-list .chat-message.role-model .partner-live-plan + .partner-activity,
 .chat-messages-list .chat-message.role-model .partner-decision-summary + .partner-activity { margin-top: 4px; }
+
+/* Unified Partner chat surface: messages and composer live in one seamless sheet instead of
+   two separate bordered boxes. */
+.song-map-shell .partner-panel {
+  gap: 0;
+}
+.song-map-shell .partner-panel > .section-heading {
+  padding: 4px 2px 6px;
+  border-bottom: 1px solid var(--line-soft);
+  margin-bottom: 4px;
+}
+.song-map-shell .partner-panel > .section-heading h2 {
+  font-size: 13px;
+  font-weight: 600;
+}
+.song-map-shell .partner-panel > .section-heading span {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.song-map-shell .partner-panel .partner-content-scroll {
+  padding: 0;
+  gap: 0;
+  background: var(--surface-1);
+  border-left: 1px solid var(--line-soft);
+  border-right: 1px solid var(--line-soft);
+  border-top: 1px solid var(--line-soft);
+  border-radius: 12px 12px 0 0;
+}
+.song-map-shell .partner-panel .chat-messages-list {
+  border: 0;
+  border-radius: 12px 12px 0 0;
+  background: transparent;
+  padding: 12px 10px 8px;
+  gap: 14px;
+  margin: 0;
+}
+.song-map-shell .partner-panel .ai-chat-composer {
+  border: 1px solid var(--line-soft);
+  border-top: 1px solid var(--line-soft);
+  border-radius: 0 0 12px 12px;
+  background: var(--surface-1);
+  padding: 8px 10px 10px;
+  margin: 0 0 2px;
+  gap: 6px;
+}
+.song-map-shell .partner-panel .ai-chat-target {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  font-size: 10.5px;
+}
+.song-map-shell .partner-panel .ai-chat-target b {
+  font-size: 9.5px;
+  color: var(--text-secondary);
+}
+.song-map-shell .partner-panel .ai-scope-select select {
+  border-color: var(--line-soft);
+  background: var(--surface-1);
+  border-radius: 5px;
+  padding: 2px 18px 2px 6px;
+  font-size: 10.5px;
+}
+.song-map-shell .partner-panel .ai-chat-composer textarea {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-0);
+  padding: 9px 42px 9px 11px;
+  font-size: 13px;
+  line-height: 1.45;
+  transition: border-color 120ms ease, box-shadow 120ms ease, background-color 120ms ease;
+}
+.song-map-shell .partner-panel .ai-chat-composer textarea:focus,
+.song-map-shell .partner-panel .ai-chat-composer textarea:focus-visible {
+  outline: none;
+  background: var(--surface-1);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.song-map-shell .partner-panel .ai-not-configured {
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  background: var(--surface-2);
+  padding: 16px 14px;
+  margin: 10px;
+}
+.song-map-shell .partner-panel .partner-work-candidate {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--surface-2);
+}
+.song-map-shell .add-track-row {
+  padding: 5px 6px;
+  gap: 4px;
+  min-height: 0;
+}
+.song-map-shell .add-track-row button {
+  min-height: 24px;
+  padding: 2px 4px;
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+/* Message hierarchy & response typography */
+.chat-messages-list .chat-message.role-user {
+  align-self: flex-end;
+  max-width: 88%;
+  padding: 8px 12px;
+  border-radius: 12px 12px 3px 12px;
+  background: color-mix(in srgb, var(--accent-soft) 65%, var(--surface-2));
+  border: 1px solid color-mix(in srgb, var(--selected-border) 45%, var(--line-soft));
+  color: var(--text-primary);
+}
+.chat-messages-list .chat-message.role-user .chat-message-meta {
+  display: none;
+}
+.chat-messages-list .chat-message.role-model {
+  padding: 4px 2px 8px;
+  border-bottom: 1px solid color-mix(in srgb, var(--line-soft) 70%, transparent);
+}
+.chat-messages-list .chat-message.role-model:last-of-type {
+  border-bottom: 0;
+}
+.chat-messages-list .chat-message.role-model > .chat-message-meta {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--text-secondary);
+  opacity: 0.85;
+  margin-bottom: 6px;
+}
+
+/* Activity steps and live plan inside a model response */
+.chat-messages-list .partner-live-plan {
+  margin: 4px 0 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+.chat-messages-list .partner-activity {
+  margin: 4px 0 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--surface-2) 60%, transparent);
+}
+.chat-messages-list .partner-activity-narration {
+  padding: 2px 0;
+  color: var(--text-primary);
+  font-size: 12.5px;
+}
+
+/* Markdown tables and rich blocks */
+.markdown-message {
+  font-size: 13px;
+  line-height: 1.55;
+}
+.markdown-message p {
+  margin: 0 0 8px;
+}
+.markdown-message ul,
+.markdown-message ol {
+  margin: 6px 0 10px;
+  padding-left: 18px;
+}
+.markdown-message li {
+  margin: 3px 0;
+}
+.markdown-message .markdown-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 8px 0 10px;
+  font-size: 11.5px;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.markdown-message .markdown-table th,
+.markdown-message .markdown-table td {
+  padding: 5px 8px;
+  text-align: left;
+  border-bottom: 1px solid var(--line-soft);
+}
+.markdown-message .markdown-table th {
+  background: var(--surface-2);
+  color: var(--text-secondary);
+  font-weight: 600;
+  font-size: 11px;
+}
+.markdown-message .markdown-table tr:last-child td {
+  border-bottom: 0;
+}
+.markdown-message code {
+  border: 1px solid var(--line-soft);
+  border-radius: 4px;
+  padding: 1px 5px;
+  background: var(--surface-2);
+  font-size: 0.88em;
+}
+.Partner-run-summary,
+.partner-run-summary {
+  margin-top: 6px;
+  padding: 5px 8px;
+  border: 0;
+  border-left: 2px solid var(--line-strong);
+  border-radius: 0 4px 4px 0;
+  background: color-mix(in srgb, var(--surface-2) 55%, transparent);
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+/* Empty state suggestion cards */
+.partner-panel .chat-empty-note {
+  padding: 18px 8px 12px;
+  text-align: left;
+  justify-items: stretch;
+  gap: 10px;
+}
+.partner-panel .chat-empty-note p {
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.partner-panel .partner-suggestion {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: 9px;
+  padding: 9px 11px;
+  background: var(--surface-2);
+  font-size: 12px;
+  line-height: 1.35;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.partner-panel .partner-suggestion::after {
+  content: "↗";
+  color: var(--text-secondary);
+  font-size: 11px;
+  flex: 0 0 auto;
+}
+.partner-panel .partner-suggestion:hover,
+.partner-panel .partner-suggestion:focus-visible {
+  background: color-mix(in srgb, var(--accent-soft) 45%, var(--surface-2));
+  border-color: var(--selected-border);
+}
+
+/* Transport tempo input affordance & Piano Roll action bar */
+.song-map-shell .tempo-control input {
+  border: 1px solid transparent;
+  border-radius: 5px;
+  padding: 1px 4px;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+.song-map-shell .tempo-control input:hover,
+.song-map-shell .tempo-control input:focus {
+  background: var(--surface-2);
+  border-color: var(--line);
+}
+.song-map-shell .proposal-card {
+  border: 1px solid var(--selected-border);
+  border-radius: 10px;
+  padding: 10px;
+  background: var(--surface-2);
+}
+.song-map-shell .proposal-card .card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  border-top: 1px solid var(--line-soft);
+}

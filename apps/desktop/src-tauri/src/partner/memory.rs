@@ -233,7 +233,11 @@ pub(crate) fn add_candidate(
     {
         return Err("This run already proposed a preference.".to_owned());
     }
-    if store.items.iter().any(|item| item.text == text) {
+    if store
+        .items
+        .iter()
+        .any(|item| item.text == text && item.scope == scope)
+    {
         return Err("The same preference is already stored.".to_owned());
     }
     if store.items.len() >= MAX_ITEMS {
@@ -255,11 +259,18 @@ pub(crate) fn add_candidate(
     Ok(item)
 }
 
-/// Returns the stored preference with exactly this text, if any. A repeated
-/// request to remember it is then already satisfied without a new candidate.
-pub(crate) fn find_stored(path: &Path, text: &str) -> Option<PreferenceItem> {
+/// Returns the stored preference with exactly this text and scope, if any. A
+/// repeated request to remember it is then already satisfied without a new candidate.
+pub(crate) fn find_stored(
+    path: &Path,
+    text: &str,
+    scope: &PreferenceScope,
+) -> Option<PreferenceItem> {
     let text = text.trim();
-    load(path).items.into_iter().find(|item| item.text == text)
+    load(path)
+        .items
+        .into_iter()
+        .find(|item| item.text == text && &item.scope == scope)
 }
 
 /// Applies a user decision to one item: approve (optionally with edited text),
@@ -307,6 +318,47 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identical_text_is_deduplicated_only_within_the_same_scope() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = memory_path(directory.path());
+        let text = "ボーカルを少し前に出す";
+        let scopes = [
+            PreferenceScope::Global,
+            PreferenceScope::Project {
+                project_key: "song-a".into(),
+            },
+            PreferenceScope::Project {
+                project_key: "song-b".into(),
+            },
+        ];
+        for scope in &scopes {
+            assert!(find_stored(&path, text, scope).is_none());
+            let item = add_candidate(
+                &path,
+                text,
+                scope.clone(),
+                text,
+                &[text],
+                uuid::Uuid::new_v4(),
+            )
+            .unwrap();
+            assert_eq!(find_stored(&path, text, scope).unwrap().id, item.id);
+            assert!(
+                add_candidate(
+                    &path,
+                    text,
+                    scope.clone(),
+                    text,
+                    &[text],
+                    uuid::Uuid::new_v4()
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(load(&path).items.len(), scopes.len());
+    }
 
     #[test]
     fn failed_replacement_removes_the_temporary_file() {

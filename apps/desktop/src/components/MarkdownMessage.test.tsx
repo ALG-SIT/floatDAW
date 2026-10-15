@@ -24,4 +24,38 @@ describe("MarkdownMessage", () => {
     expect(html).not.toContain("<script>");
     expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
   });
+
+  it("preserves snake_case identifiers without mangling into italics", () => {
+    const html = renderToString(
+      <MarkdownMessage>{"Updated set_track_mix and create_midi_part with _real emphasis_ here."}</MarkdownMessage>,
+    );
+    expect(html).toContain("set_track_mix");
+    expect(html).toContain("create_midi_part");
+    expect(html).toContain("<em>real emphasis</em>");
+    expect(html).not.toContain("<em>track</em>");
+  });
+
+  it("renders markdown tables and ordered list start numbers", () => {
+    const html = renderToString(
+      <MarkdownMessage>{"| Track | Gain |\n| --- | --- |\n| Drums | -3.0 dB |\n\n3. Third step\n4. Fourth step"}</MarkdownMessage>,
+    );
+    expect(html).toContain('<table class="markdown-table">');
+    expect(html).toContain("<th>Track</th>");
+    expect(html).toContain("<td>Drums</td>");
+    expect(html).toContain('<ol start="3">');
+  });
+
+  it("keeps literal pipes and code inside table cells", () => {
+    const html = renderToString(
+      <MarkdownMessage>{"| Pattern | Meaning |\n| --- | --- |\n| a\\|b | Either |\n| `c|d` | Code |"}</MarkdownMessage>,
+    );
+    expect(html).toContain("<td>a|b</td><td>Either</td>");
+    expect(html).toContain("<td><code>c|d</code></td><td>Code</td>");
+  });
+
+  it("preserves musical sharps in headings and strips spaced closing hashes", () => {
+    const html = renderToString(<MarkdownMessage>{"## Key C#\n## Lead F# ##"}</MarkdownMessage>);
+    expect(html).toContain("<h2>Key C#</h2>");
+    expect(html).toContain("<h2>Lead F#</h2>");
+  });
 });

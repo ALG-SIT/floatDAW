@@ -10,8 +10,72 @@ function safeHref(value: string): string | null {
   return null;
 }
 
+function isWordChar(ch: string | undefined): boolean {
+  return Boolean(ch && /[\p{L}\p{N}]/u.test(ch));
+}
+
 function findClosing(text: string, marker: string, start: number): number {
-  return text.indexOf(marker, start + marker.length);
+  let pos = start + marker.length;
+  while (pos < text.length) {
+    const idx = text.indexOf(marker, pos);
+    if (idx === -1) return -1;
+    if ((marker === "_" || marker === "__") && isWordChar(text[idx + marker.length])) {
+      pos = idx + 1;
+      continue;
+    }
+    return idx;
+  }
+  return -1;
+}
+
+function isTableRow(line: string): boolean {
+  const trimmed = line.trim();
+  return trimmed.includes("|") && !trimmed.startsWith("```") && trimmed.replace(/\|/g, "").trim().length > 0;
+}
+
+function isTableSeparator(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|")) return false;
+  const cells = splitTableRow(trimmed);
+  return cells.length > 0 && cells.every((cell) => /^:?-{2,}:?$/.test(cell.trim()));
+}
+
+function splitTableRow(line: string): string[] {
+  const trimmed = line.trim();
+  const cells: string[] = [];
+  let cell = "";
+  let cursor = 0;
+  while (cursor < trimmed.length) {
+    const ch = trimmed[cursor];
+    if (ch === "\\" && cursor + 1 < trimmed.length) {
+      const next = trimmed[cursor + 1];
+      cell += next === "|" ? next : ch + next;
+      cursor += 2;
+      continue;
+    }
+    if (ch === "`") {
+      let end = cursor;
+      while (trimmed[end] === "`") end += 1;
+      const marker = trimmed.slice(cursor, end);
+      const close = trimmed.indexOf(marker, end);
+      if (close !== -1) {
+        cell += trimmed.slice(cursor, close + marker.length).replace(/\\\|/g, "|");
+        cursor = close + marker.length;
+        continue;
+      }
+    }
+    if (ch === "|") {
+      cells.push(cell.trim());
+      cell = "";
+    } else {
+      cell += ch;
+    }
+    cursor += 1;
+  }
+  cells.push(cell.trim());
+  if (trimmed.startsWith("|") && cells[0] === "") cells.shift();
+  if (trimmed.endsWith("|") && cells[cells.length - 1] === "") cells.pop();
+  return cells;
 }
 
 function renderInline(text: string, keyPrefix: string): ReactNode[] {
@@ -32,13 +96,13 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
     if (at === "`") {
       marker = "`";
       kind = "code";
-    } else if (text.startsWith("**", cursor) || text.startsWith("__", cursor)) {
+    } else if (text.startsWith("**", cursor) || (text.startsWith("__", cursor) && !isWordChar(text[cursor - 1]))) {
       marker = text.slice(cursor, cursor + 2);
       kind = "strong";
     } else if (text.startsWith("~~", cursor)) {
       marker = "~~";
       kind = "strike";
-    } else if (at === "*" || at === "_") {
+    } else if (at === "*" || (at === "_" && !isWordChar(text[cursor - 1]))) {
       marker = at;
       kind = "emphasis";
     } else if (at === "[") {
@@ -126,12 +190,12 @@ export function MarkdownMessage({ children }: MarkdownMessageProps) {
       continue;
     }
 
-    const heading = line.match(/^\s*(#{1,6})\s+(.+?)\s*#*\s*$/);
+    const heading = line.match(/^\s*(#{1,6})\s+(.+?)\s*$/);
     if (heading) {
       const level = heading[1].length;
       const headingTags: ElementType[] = ["h1", "h2", "h3", "h4", "h5", "h6"];
       const Heading = headingTags[level - 1];
-      blocks.push(<Heading key={`block-${key++}`}>{renderInline(heading[2], `heading-${key}`)}</Heading>);
+      blocks.push(<Heading key={`block-${key++}`}>{renderInline(heading[2].replace(/\s+#+$/, ""), `heading-${key}`)}</Heading>);
       index += 1;
       continue;
     }
@@ -139,6 +203,40 @@ export function MarkdownMessage({ children }: MarkdownMessageProps) {
     if (/^\s*(---+|\*\*\*+|___+)\s*$/.test(line)) {
       blocks.push(<hr key={`block-${key++}`} />);
       index += 1;
+      continue;
+    }
+
+    if (isTableRow(line) && index + 1 < lines.length && isTableSeparator(lines[index + 1])) {
+      const headers = splitTableRow(line);
+      index += 2;
+      const rows: string[][] = [];
+      while (index < lines.length && isTableRow(lines[index]) && !isTableSeparator(lines[index])) {
+        rows.push(splitTableRow(lines[index]));
+        index += 1;
+      }
+      const tableKey = key++;
+      blocks.push(
+        <table key={`block-${tableKey}`} className="markdown-table">
+          <thead>
+            <tr>
+              {headers.map((header, colIdx) => (
+                <th key={`th-${tableKey}-${colIdx}`}>{renderInline(header, `th-${tableKey}-${colIdx}`)}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row, rowIdx) => (
+              <tr key={`tr-${tableKey}-${rowIdx}`}>
+                {headers.map((_, colIdx) => (
+                  <td key={`td-${tableKey}-${rowIdx}-${colIdx}`}>
+                    {renderInline(row[colIdx] ?? "", `td-${tableKey}-${rowIdx}-${colIdx}`)}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>,
+      );
       continue;
     }
 
@@ -153,9 +251,10 @@ export function MarkdownMessage({ children }: MarkdownMessageProps) {
     }
 
     const unordered = line.match(/^\s*[-*+]\s+(.+)$/);
-    const ordered = line.match(/^\s*\d+[.)]\s+(.+)$/);
+    const ordered = line.match(/^\s*(\d+)[.)]\s+(.+)$/);
     if (unordered || ordered) {
       const items: string[] = [];
+      const startNum = ordered ? Number.parseInt(ordered[1], 10) : 1;
       const pattern = ordered ? /^\s*\d+[.)]\s+(.+)$/ : /^\s*[-*+]\s+(.+)$/;
       while (index < lines.length) {
         const item = lines[index].match(pattern);
@@ -165,7 +264,7 @@ export function MarkdownMessage({ children }: MarkdownMessageProps) {
       }
       const List = ordered ? "ol" : "ul";
       blocks.push(
-        <List key={`block-${key++}`}>
+        <List key={`block-${key++}`} {...(ordered && startNum !== 1 ? { start: startNum } : {})}>
           {items.map((item, itemIndex) => <li key={`${key}-${itemIndex}`}>{renderInline(item, `item-${key}-${itemIndex}`)}</li>)}
         </List>,
       );
@@ -174,7 +273,12 @@ export function MarkdownMessage({ children }: MarkdownMessageProps) {
 
     const paragraph: string[] = [line];
     index += 1;
-    while (index < lines.length && lines[index].trim() && !isBlockStart(lines[index])) {
+    while (
+      index < lines.length
+      && lines[index].trim()
+      && !isBlockStart(lines[index])
+      && !(isTableRow(lines[index]) && index + 1 < lines.length && isTableSeparator(lines[index + 1]))
+    ) {
       paragraph.push(lines[index]);
       index += 1;
     }

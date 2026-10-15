@@ -1498,3 +1498,47 @@ fn float_drums_parts_warn_about_notes_that_hit_no_pad() {
     );
     assert!(synth.warnings.iter().all(|w| !w.contains("Float Drums")));
 }
+
+#[test]
+fn write_notes_defaults_mode_to_append_and_project_summary_includes_pitch_metadata() {
+    let project = part(&empty(), "Lead", "1-2", "1:1 C4 1 96\n1:3 E4 1 96\n");
+    let (next, edit) = apply(
+        &project,
+        "write_notes",
+        json!({"track": "Lead", "bars": "2", "notes": "2:1 G4 1 96"}),
+    );
+    assert!(edit.summary.contains("append"));
+    let summary = read(&next, "project_summary", json!({}));
+    let track = &summary["tracks"][0];
+    assert_eq!(track["note_count"], json!(3));
+    assert_eq!(track["pitch_range"], json!({"low": "C4", "high": "G4"}));
+    assert_eq!(track["pitch_classes"], json!(["C", "E", "G"]));
+}
+
+#[test]
+fn master_track_resolves_by_role_alias_and_missing_master_gives_creation_hint() {
+    let missing = read_music_state(
+        "inspect_track",
+        json!({"track": "Master"}),
+        &empty(),
+        &sounds(),
+    )
+    .unwrap_err();
+    assert!(
+        missing.hint().unwrap_or_default().contains("add_track"),
+        "{missing:?}"
+    );
+
+    let master_id = TrackId::from_uuid(Uuid::from_u128(0x99 << 120));
+    let master = Track::new(master_id, TrackKind::Master, "Main Out");
+    let project = Project::new(
+        meta(four_four()),
+        vec![master],
+        MixerState::new(Some(master_id)),
+        Vec::new(),
+    )
+    .unwrap();
+    let inspected = read(&project, "inspect_track", json!({"track": "Master"}));
+    assert_eq!(inspected["track"]["name"], json!("Main Out"));
+    assert_eq!(inspected["track"]["kind"], json!("master"));
+}

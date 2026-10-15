@@ -236,6 +236,44 @@ pub(crate) fn visible_shared_tool(method: &str) -> bool {
     !HIDDEN_SHARED_TOOLS.contains(&method) && !HARNESS_TOOLS.contains(&method)
 }
 
+/// Translates common Japanese production terms into English search keywords so
+/// `find_tools` works even when a model writes a Japanese query.
+fn expand_japanese_query_keywords(query: &str) -> Vec<&'static str> {
+    const SYNONYMS: &[(&str, &[&str])] = &[
+        ("テンポ", &["tempo", "bpm"]),
+        ("拍子", &["meter", "signature"]),
+        ("録音", &["record", "recording", "arm", "inject"]),
+        ("書き出し", &["export", "render"]),
+        ("エクスポート", &["export", "render"]),
+        ("読み込み", &["import", "load"]),
+        ("インポート", &["import", "media"]),
+        ("履歴", &["history"]),
+        ("オートメーション", &["automation"]),
+        (
+            "サンプラー",
+            &["sampler", "sample", "factory", "instrument"],
+        ),
+        ("ドラム", &["drum", "kit"]),
+        ("プリセット", &["preset", "plugin", "factory"]),
+        ("スキーマ", &["schema", "command"]),
+        ("マーカー", &["marker"]),
+        ("セクション", &["marker", "section"]),
+        ("ループ", &["loop", "transport"]),
+        ("再生", &["play", "transport"]),
+        ("停止", &["stop", "transport"]),
+        ("分割", &["split", "clip"]),
+        ("移動", &["move", "clip"]),
+        ("削除", &["delete", "remove"]),
+    ];
+    let mut extras = Vec::new();
+    for (ja, en_words) in SYNONYMS {
+        if query.contains(ja) {
+            extras.extend_from_slice(en_words);
+        }
+    }
+    extras
+}
+
 /// Ranks catalog entries for a `find_tools` query by word overlap with their
 /// name and description. Returns at most `limit` matches, best first.
 pub(crate) fn search_tools<'a>(
@@ -243,12 +281,18 @@ pub(crate) fn search_tools<'a>(
     catalog: &'a [float_tools::AgentToolDescription],
     limit: usize,
 ) -> Vec<&'a float_tools::AgentToolDescription> {
-    let words = query
+    let mut words = query
         .to_lowercase()
         .split(|character: char| !character.is_alphanumeric())
         .filter(|word| word.len() >= 3)
         .map(|word| word.trim_end_matches('s').to_owned())
         .collect::<Vec<_>>();
+    for extra in expand_japanese_query_keywords(query) {
+        let normalized = extra.trim_end_matches('s').to_owned();
+        if !words.contains(&normalized) {
+            words.push(normalized);
+        }
+    }
     if words.is_empty() {
         return Vec::new();
     }
@@ -308,6 +352,14 @@ mod tests {
         assert_eq!(found, ["set_tempo_map"]);
         assert_eq!(
             search_tools("recordings", &catalog, 5)[0].method,
+            "start_recording"
+        );
+        assert_eq!(
+            search_tools("テンポ", &catalog, 5)[0].method,
+            "set_tempo_map"
+        );
+        assert_eq!(
+            search_tools("録音", &catalog, 5)[0].method,
             "start_recording"
         );
         assert!(search_tools("a", &catalog, 5).is_empty());
