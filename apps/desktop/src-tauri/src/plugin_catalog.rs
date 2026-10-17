@@ -7,7 +7,7 @@ use float_plugin::{
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -90,6 +90,44 @@ struct CatalogState {
     started: Option<std::time::Instant>,
     cache_path: Option<PathBuf>,
     disabled: Vec<String>,
+    next_subscription_id: u64,
+    subscribers: Vec<(u64, std::sync::mpsc::SyncSender<()>)>,
+}
+
+/// Receives coalesced catalog-change notifications without retaining the manager lock.
+pub(crate) struct PluginCatalogSubscription {
+    receiver: std::sync::mpsc::Receiver<()>,
+    state: Weak<Mutex<CatalogState>>,
+    id: u64,
+}
+
+impl PluginCatalogSubscription {
+    /// Waits for a catalog-change notification without retaining the manager lock.
+    pub(crate) fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<(), std::sync::mpsc::RecvTimeoutError> {
+        self.receiver.recv_timeout(timeout)
+    }
+
+    /// Reads the latest catalog after consuming a coalesced notification.
+    pub(crate) fn latest_snapshot(&self) -> Option<PluginCatalogSnapshot> {
+        let state = self.state.upgrade()?;
+        let state = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(snapshot_of(&state))
+    }
+}
+
+impl Drop for PluginCatalogSubscription {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.upgrade()
+            && let Ok(mut state) = state.lock()
+        {
+            state.subscribers.retain(|(id, _)| *id != self.id);
+        }
+    }
 }
 
 /// Thread-safe manager for app-level plug-in discovery and preferences.
@@ -118,6 +156,8 @@ impl Default for CatalogState {
             started: None,
             cache_path: None,
             disabled: Vec::new(),
+            next_subscription_id: 1,
+            subscribers: Vec::new(),
         }
     }
 }
@@ -140,37 +180,41 @@ impl PluginCatalogManager {
         config_dir: &std::path::Path,
         disabled: &[String],
     ) -> Result<(), String> {
-        let mut state = self.lock_state();
-        if state.cache_path.is_none() {
-            let path = config_dir.join("plugin-catalog.json");
-            // Cap the read itself: metadata alone cannot bound allocation.
-            let mut bounded = Vec::new();
-            if let Ok(file) = std::fs::File::open(&path)
-                && file
-                    .take(MAX_CACHE_BYTES + 1)
-                    .read_to_end(&mut bounded)
-                    .is_ok()
-                && bounded.len() as u64 <= MAX_CACHE_BYTES
-                && let Ok(plugins) = serde_json::from_slice::<Vec<PluginCatalogEntry>>(&bounded)
-            {
-                state.plugins = plugins;
-                state.status.phase = PluginScanPhase::Ready;
-                state.status.discovered = state.plugins.len();
+        let publication = {
+            let mut state = self.lock_state();
+            if state.cache_path.is_none() {
+                let path = config_dir.join("plugin-catalog.json");
+                // Cap the read itself: metadata alone cannot bound allocation.
+                let mut bounded = Vec::new();
+                if let Ok(file) = std::fs::File::open(&path)
+                    && file
+                        .take(MAX_CACHE_BYTES + 1)
+                        .read_to_end(&mut bounded)
+                        .is_ok()
+                    && bounded.len() as u64 <= MAX_CACHE_BYTES
+                    && let Ok(plugins) = serde_json::from_slice::<Vec<PluginCatalogEntry>>(&bounded)
+                {
+                    state.plugins = plugins;
+                    state.status.phase = PluginScanPhase::Ready;
+                    state.status.discovered = state.plugins.len();
+                }
+                state.cache_path = Some(path);
             }
-            state.cache_path = Some(path);
-        }
-        state.disabled = disabled.to_vec();
-        for entry in &mut state.plugins {
-            entry.enabled = !disabled.contains(&entry.id);
-            if entry
-                .bundle_path
-                .as_ref()
-                .is_some_and(|path| !path.exists())
-            {
-                entry.available = false;
-                entry.availability_reason = Some("plugin bundle is no longer installed".into());
+            state.disabled = disabled.to_vec();
+            for entry in &mut state.plugins {
+                entry.enabled = !disabled.contains(&entry.id);
+                if entry
+                    .bundle_path
+                    .as_ref()
+                    .is_some_and(|path| !path.exists())
+                {
+                    entry.available = false;
+                    entry.availability_reason = Some("plugin bundle is no longer installed".into());
+                }
             }
-        }
+            state.subscribers.clone()
+        };
+        notify_subscribers(publication);
         Ok(())
     }
 
@@ -187,9 +231,24 @@ impl PluginCatalogManager {
                     .to_owned(),
             );
         }
-        PluginCatalogSnapshot {
-            plugins: state.plugins.clone(),
-            status: state.status.clone(),
+        snapshot_of(&state)
+    }
+
+    /// Subscribes to catalog changes. The initial state is signaled immediately.
+    pub(crate) fn subscribe(&self) -> PluginCatalogSubscription {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let id = {
+            let mut state = self.lock_state();
+            let id = state.next_subscription_id;
+            state.next_subscription_id = state.next_subscription_id.saturating_add(1);
+            state.subscribers.push((id, sender.clone()));
+            id
+        };
+        let _ = sender.try_send(());
+        PluginCatalogSubscription {
+            receiver,
+            state: Arc::downgrade(&self.state),
+            id,
         }
     }
 
@@ -235,11 +294,16 @@ impl PluginCatalogManager {
                         Err(error) => Some(error),
                     };
                     // Show fast discovery immediately while isolated VST3 children run.
-                    if let Ok(mut state) = manager.state.lock()
-                        && state.status.scan_id == scan_id
-                    {
+                    let interim = manager.state.lock().ok().and_then(|mut state| {
+                        if state.status.scan_id != scan_id {
+                            return None;
+                        }
                         state.plugins = catalog_entries(descriptors.clone(), &state.disabled);
                         state.status.discovered = state.plugins.len();
+                        Some(state.subscribers.clone())
+                    });
+                    if let Some(subscribers) = interim {
+                        notify_subscribers(subscribers);
                     }
                     let report = Vst3Backend.scan_catalog(&vst3_paths, Duration::from_secs(27));
                     descriptors.extend(report.plugins);
@@ -308,6 +372,9 @@ impl PluginCatalogManager {
                     }
                 }
                 state.started = None;
+                let publication = state.subscribers.clone();
+                drop(state);
+                notify_subscribers(publication);
             })
             .map_err(|error| {
                 state.started = None;
@@ -320,29 +387,68 @@ impl PluginCatalogManager {
 
     /// Updates enablement for one stable identifier in the in-memory catalog.
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<(), String> {
-        let mut state = self.lock_state();
-        let Some(entry) = state.plugins.iter_mut().find(|entry| entry.id == id) else {
-            return Err("plugin is not present in the catalog".to_owned());
+        let publication = {
+            let mut state = self.lock_state();
+            let Some(entry) = state.plugins.iter_mut().find(|entry| entry.id == id) else {
+                return Err("plugin is not present in the catalog".to_owned());
+            };
+            entry.enabled = enabled;
+            // Keep the disabled list in sync so a scan that completes afterwards
+            // rebuilds entries with the same preference instead of clobbering it.
+            if enabled {
+                state.disabled.retain(|candidate| candidate != id);
+            } else if !state.disabled.iter().any(|candidate| candidate == id) {
+                state.disabled.push(id.to_owned());
+            }
+            state.subscribers.clone()
         };
-        entry.enabled = enabled;
-        // Keep the disabled list in sync so a scan that completes afterwards
-        // rebuilds entries with the same preference instead of clobbering it.
-        if enabled {
-            state.disabled.retain(|candidate| candidate != id);
-        } else if !state.disabled.iter().any(|candidate| candidate == id) {
-            state.disabled.push(id.to_owned());
-        }
+        notify_subscribers(publication);
         Ok(())
     }
 
     /// Applies persisted disabled identifiers to an already loaded catalog.
     pub fn apply_disabled(&self, disabled: &[String]) -> Result<(), String> {
-        let mut state = self.lock_state();
-        state.disabled = disabled.to_vec();
-        for entry in &mut state.plugins {
-            entry.enabled = !disabled.iter().any(|id| id == &entry.id);
-        }
+        let publication = {
+            let mut state = self.lock_state();
+            state.disabled = disabled.to_vec();
+            for entry in &mut state.plugins {
+                entry.enabled = !disabled.iter().any(|id| id == &entry.id);
+            }
+            state.subscribers.clone()
+        };
+        notify_subscribers(publication);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_test_catalog(&self, plugins: Vec<PluginCatalogEntry>) {
+        let subscribers = {
+            let mut state = self.lock_state();
+            state.plugins = plugins;
+            state.status.phase = PluginScanPhase::Ready;
+            state.status.discovered = state.plugins.len();
+            state.subscribers.clone()
+        };
+        notify_subscribers(subscribers);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn subscriber_count_for_test(&self) -> usize {
+        self.lock_state().subscribers.len()
+    }
+}
+
+fn snapshot_of(state: &CatalogState) -> PluginCatalogSnapshot {
+    PluginCatalogSnapshot {
+        plugins: state.plugins.clone(),
+        status: state.status.clone(),
+    }
+}
+
+fn notify_subscribers(subscribers: Vec<(u64, std::sync::mpsc::SyncSender<()>)>) {
+    for (_, subscriber) in subscribers {
+        // A queued token already guarantees that the receiver can read current state.
+        let _ = subscriber.try_send(());
     }
 }
 
@@ -478,6 +584,38 @@ mod tests {
         let manager = PluginCatalogManager::default();
         manager.restore_cache(temporary.path(), &[]).unwrap();
         assert!(manager.snapshot().plugins.is_empty());
+    }
+
+    #[test]
+    fn catalog_subscription_coalesces_changes_and_reads_the_latest_snapshot() {
+        let manager = PluginCatalogManager::default();
+        let subscription = manager.subscribe();
+        subscription
+            .recv_timeout(Duration::from_millis(10))
+            .unwrap();
+        for index in 0..100 {
+            manager.publish_test_catalog(vec![PluginCatalogEntry {
+                id: "vst3:fixture".into(),
+                backend: BackendKind::Vst3,
+                name: format!("Fixture {index}"),
+                role: PluginCapability::Instrument,
+                available: true,
+                availability_reason: None,
+                enabled: true,
+                bundle_path: None,
+            }]);
+        }
+
+        subscription
+            .recv_timeout(Duration::from_millis(10))
+            .unwrap();
+        let latest = subscription.latest_snapshot().unwrap();
+        assert_eq!(latest.plugins[0].name, "Fixture 99");
+        assert!(matches!(latest.status.phase, PluginScanPhase::Ready));
+        assert!(matches!(
+            subscription.recv_timeout(Duration::from_millis(10)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
     }
 
     #[test]

@@ -563,11 +563,12 @@ fn search_sounds(
     let query_words = query.to_lowercase();
     let mut results: Vec<_> = plugin_sound_library::list_captured_sounds(config_dir)
         .into_iter()
-        .filter(|(manifest, _)| {
+        .filter(|(manifest, directory)| {
             if manifest.status == "ready" {
                 plugin_sound_library::is_ready(config_dir, &manifest.sound_id)
             } else {
                 args.include_unready
+                    && plugin_sound_library::read_state(directory, &manifest.state_hash).is_ok()
             }
         })
         .filter(|(manifest, _)| {
@@ -701,7 +702,9 @@ fn index_sounds(config_dir: &Path, args: IndexSoundsArgs) -> ToolResult<Value> {
     let mut indexed = Vec::new();
     let mut failures = Vec::new();
     for (manifest, _) in candidates {
-        let Some(path) = plugin_sound_library::preview_path(config_dir, &manifest.sound_id) else {
+        let Some((path, source_preview_hash)) =
+            plugin_sound_library::preview_snapshot(config_dir, &manifest.sound_id)
+        else {
             failures.push(json!({"sound_id":manifest.sound_id,"reason":"preview_unavailable"}));
             continue;
         };
@@ -709,6 +712,7 @@ fn index_sounds(config_dir: &Path, args: IndexSoundsArgs) -> ToolResult<Value> {
             Ok(embedding) => match plugin_sound_library::update_embedding(
                 config_dir,
                 &manifest.sound_id,
+                &source_preview_hash,
                 embedding,
             ) {
                 Ok(()) => indexed.push(manifest.sound_id),
@@ -1193,7 +1197,7 @@ mod tests {
     }
 
     #[test]
-    fn unready_sounds_are_opt_in_metadata_only_search_results() {
+    fn valid_state_only_unready_sounds_are_opt_in_metadata_search_results() {
         let dir = tempfile::tempdir().unwrap();
         plugin_sound_library::store_captured_sound(
             dir.path(),
@@ -1252,6 +1256,104 @@ mod tests {
             Value::Null
         );
         assert_eq!(visible["search"]["semantic"], false);
+    }
+
+    #[test]
+    fn state_only_unready_sounds_with_missing_state_are_not_search_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let stored = plugin_sound_library::store_captured_sound(
+            dir.path(),
+            plugin_sound_library::CaptureInput {
+                plugin_id: "vst3:5653544E694B386B6F6E74616B742038".into(),
+                plugin_name: "Fixture Synth".into(),
+                vendor: Some("Fixture Audio".into()),
+                format: "vst3".into(),
+                plugin_version: None,
+                sound_name: Some("Warm Pad".into()),
+                state: vec![7, 8, 9],
+                audio: Vec::new(),
+                sample_rate: 48_000,
+                channels: 2,
+                probe: plugin_sound_library::ProbeInfo {
+                    version: "probe-v1".into(),
+                    conditions: json!({"notes": [60]}),
+                    status: "needs_probe".into(),
+                    error_class: None,
+                },
+                analysis: Value::Null,
+                embedding: None,
+            },
+        )
+        .unwrap();
+        let state_path = dir
+            .path()
+            .join(plugin_sound_library::CAPTURED_DIR)
+            .join(&stored.sound_id)
+            .join("state.bin");
+        std::fs::remove_file(state_path).unwrap();
+
+        let result = search_sounds(
+            &[],
+            dir.path(),
+            SearchSoundsArgs {
+                query: "warm pad".into(),
+                limit: Some(10),
+                numeric_filters: None,
+                include_unready: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(result["total"], 0);
+        assert_eq!(result["returned"], 0);
+    }
+
+    #[test]
+    fn state_only_unready_sounds_with_corrupt_state_are_not_search_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let stored = plugin_sound_library::store_captured_sound(
+            dir.path(),
+            plugin_sound_library::CaptureInput {
+                plugin_id: "vst3:5653544E694B386B6F6E74616B742038".into(),
+                plugin_name: "Fixture Synth".into(),
+                vendor: Some("Fixture Audio".into()),
+                format: "vst3".into(),
+                plugin_version: None,
+                sound_name: Some("Warm Pad".into()),
+                state: vec![10, 11, 12],
+                audio: Vec::new(),
+                sample_rate: 48_000,
+                channels: 2,
+                probe: plugin_sound_library::ProbeInfo {
+                    version: "probe-v1".into(),
+                    conditions: json!({"notes": [60]}),
+                    status: "needs_probe".into(),
+                    error_class: None,
+                },
+                analysis: Value::Null,
+                embedding: None,
+            },
+        )
+        .unwrap();
+        let state_path = dir
+            .path()
+            .join(plugin_sound_library::CAPTURED_DIR)
+            .join(&stored.sound_id)
+            .join("state.bin");
+        std::fs::write(state_path, b"corrupt state blob").unwrap();
+
+        let result = search_sounds(
+            &[],
+            dir.path(),
+            SearchSoundsArgs {
+                query: "warm pad".into(),
+                limit: Some(10),
+                numeric_filters: None,
+                include_unready: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(result["total"], 0);
+        assert_eq!(result["returned"], 0);
     }
 
     #[test]

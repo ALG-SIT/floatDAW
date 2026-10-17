@@ -255,6 +255,11 @@ impl SoundCaptureWorker {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+
+    /// Reports whether shutdown has disabled new capture jobs.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for SoundCaptureWorker {
@@ -354,7 +359,9 @@ fn capture(config_dir: &std::path::Path, job: &Job, cancelled: &AtomicBool) -> R
     {
         return Ok(true);
     }
-    let Some(path) = plugin_sound_library::preview_path(config_dir, &sound_id) else {
+    let Some((path, source_preview_hash)) =
+        plugin_sound_library::preview_snapshot(config_dir, &sound_id)
+    else {
         return Err(());
     };
     match crate::sound_embedding::embed_audio_cancellable_for(config_dir, &path, cancelled) {
@@ -362,8 +369,13 @@ fn capture(config_dir: &std::path::Path, job: &Job, cancelled: &AtomicBool) -> R
             if cancelled.load(Ordering::Acquire) {
                 return Ok(false);
             }
-            plugin_sound_library::update_embedding(config_dir, &sound_id, vector)
-                .map_err(|_| ())?;
+            plugin_sound_library::update_embedding(
+                config_dir,
+                &sound_id,
+                &source_preview_hash,
+                vector,
+            )
+            .map_err(|_| ())?;
             Ok(true)
         }
         Err(_) => Ok(false),

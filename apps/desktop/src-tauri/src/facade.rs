@@ -3322,6 +3322,7 @@ impl DesktopFacade {
         {
             return self;
         }
+        let catalog_subscription = catalog.subscribe();
         self.sound_capture = crate::sound_capture::SoundCaptureWorker::new(
             config_dir,
             catalog,
@@ -3329,6 +3330,16 @@ impl DesktopFacade {
         )
         .ok()
         .map(Arc::new);
+        if let Some(worker) = &self.sound_capture {
+            let worker = Arc::downgrade(worker);
+            let service = Arc::downgrade(&self.service);
+            let project_dir = self.project_dir.clone();
+            let _ = std::thread::Builder::new()
+                .name("float-sound-catalog-watch".to_owned())
+                .spawn(move || {
+                    sound_catalog_watch(catalog_subscription, worker, service, project_dir);
+                });
+        }
         if let Ok((_, revision)) = self.project_snapshot() {
             self.enqueue_saved_plugin_sounds(revision.get());
         }
@@ -3944,6 +3955,177 @@ mod loaded_sound_capture_tests {
             })],
         );
         assert_eq!(newly_loaded_instruments(&batch), [instance]);
+    }
+
+    #[test]
+    fn catalog_publication_requeues_the_current_saved_plugin_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let catalog = crate::plugin_catalog::PluginCatalogManager::default();
+        let booted = crate::boot::boot_runtime(
+            &crate::boot::BootOptions {
+                project_dir: directory.path().join("project"),
+                force_new: true,
+                app_version: "sound-catalog-test".into(),
+                config_dir: config_dir.clone(),
+                work_root: directory.path().join("work"),
+                audio: crate::runtime::AudioMode::Null,
+                plugin_catalog: Some(catalog.clone()),
+            },
+            &crate::boot::NonInteractivePrompter {
+                on_unclean: crate::boot::UncleanShutdownPolicy::Discard,
+                on_backup: crate::boot::BackupPolicy::Abort,
+            },
+        )
+        .unwrap();
+        assert!(catalog.snapshot().plugins.is_empty());
+        let plugin_id = "vst3:0123456789ABCDEF0123456789ABCDEF";
+        let track = TrackId::from_uuid(uuid::Uuid::new_v4());
+        let instance = InstanceId::from_uuid(uuid::Uuid::new_v4());
+        let state = b"persisted plugin state after boot";
+        let state_ref =
+            float_persist::store_plugin_state(booted.facade.project_dir(), state).unwrap();
+        booted
+            .facade
+            .apply_batch(Batch::new(
+                "Prepare saved instrument state",
+                vec![
+                    Command::AddTrack(AddTrack {
+                        id: track,
+                        kind: TrackKind::Midi,
+                        name: "Saved instrument".into(),
+                    }),
+                    Command::InsertEffect(float_core::InsertEffect {
+                        track,
+                        instance,
+                        plugin_id: plugin_id.into(),
+                        at: 0,
+                    }),
+                    Command::LoadPluginPreset(float_core::LoadPluginPreset {
+                        instance,
+                        preset_ref: state_ref.hash,
+                        clear_parameter_overrides: true,
+                    }),
+                ],
+            ))
+            .unwrap();
+        booted.facade.save_project().unwrap();
+        assert!(crate::plugin_sound_library::list_captured_sounds(&config_dir).is_empty());
+        // An unrelated unsaved edit must not make the already persisted state blob
+        // ineligible for backfill when the catalog becomes usable.
+        booted
+            .facade
+            .apply_batch(Batch::new(
+                "Rename track while catalog scans",
+                vec![Command::RenameTrack(float_core::RenameTrack {
+                    track,
+                    name: "Renamed saved instrument".into(),
+                })],
+            ))
+            .unwrap();
+
+        catalog.publish_test_catalog(vec![crate::plugin_catalog::PluginCatalogEntry {
+            id: plugin_id.into(),
+            backend: float_plugin::BackendKind::Vst3,
+            name: "Unavailable fixture instrument".into(),
+            role: float_plugin::PluginCapability::Instrument,
+            available: true,
+            availability_reason: None,
+            enabled: true,
+            bundle_path: None,
+        }]);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let captured = loop {
+            if let Some(captured) = crate::plugin_sound_library::list_captured_sounds(&config_dir)
+                .into_iter()
+                .find(|(manifest, _)| {
+                    manifest.plugin_id == plugin_id
+                        && manifest.state_hash == blake3::hash(state).to_hex().as_str()
+                })
+            {
+                break captured;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "catalog publication did not queue saved state; capture={}, saved={:?}, current={:?}, catalog={:?}",
+                booted.facade.plugin_sound_capture_status(),
+                booted.facade.saved_state.lock().unwrap().revision,
+                booted.facade.service.snapshot().unwrap().revision().get(),
+                catalog.snapshot().status.phase
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(
+            crate::plugin_sound_library::read_state(&captured.1, &captured.0.state_hash).unwrap(),
+            state
+        );
+        assert!(matches!(
+            catalog.snapshot().status.phase,
+            crate::plugin_catalog::PluginScanPhase::Ready
+        ));
+        booted.facade.shutdown_sound_capture();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while catalog.subscriber_count_for_test() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "catalog watcher retained its subscription after cancellation"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        booted.runtime.close_session().unwrap();
+    }
+}
+
+fn sound_catalog_watch(
+    subscription: crate::plugin_catalog::PluginCatalogSubscription,
+    worker_weak: std::sync::Weak<crate::sound_capture::SoundCaptureWorker>,
+    service: std::sync::Weak<EngineServiceThread>,
+    project_dir: PathBuf,
+) {
+    loop {
+        let Some(worker) = worker_weak.upgrade() else {
+            return;
+        };
+        if worker.is_cancelled() {
+            return;
+        }
+        drop(worker);
+        match subscription.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(()) => {
+                let Some(snapshot) = subscription.latest_snapshot() else {
+                    return;
+                };
+                let has_usable_instrument = snapshot.plugins.iter().any(|entry| {
+                    entry.available
+                        && entry.enabled
+                        && entry.role == float_plugin::PluginCapability::Instrument
+                        && matches!(
+                            entry.backend,
+                            float_plugin::BackendKind::Vst3 | float_plugin::BackendKind::Au
+                        )
+                });
+                if !has_usable_instrument {
+                    continue;
+                }
+                let Some(worker) = worker_weak.upgrade() else {
+                    return;
+                };
+                if worker.is_cancelled() {
+                    continue;
+                }
+                let Some(service) = service.upgrade() else {
+                    return;
+                };
+                let Ok(snapshot) = service.snapshot() else {
+                    continue;
+                };
+                worker.enqueue(project_dir.clone(), snapshot.project());
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        }
     }
 }
 

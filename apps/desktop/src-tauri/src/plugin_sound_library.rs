@@ -297,8 +297,8 @@ pub(crate) fn has_embedding_for_space(
     })
 }
 
-/// Returns the private local WAV path for an already ready captured sound.
-pub(crate) fn preview_path(config_dir: &Path, sound_id: &str) -> Option<PathBuf> {
+/// Returns a verified preview path and its content hash as one snapshot.
+pub(crate) fn preview_snapshot(config_dir: &Path, sound_id: &str) -> Option<(PathBuf, String)> {
     if !valid_hash(sound_id) {
         return None;
     }
@@ -318,18 +318,24 @@ pub(crate) fn preview_path(config_dir: &Path, sound_id: &str) -> Option<PathBuf>
         return None;
     }
     let wav = read_bounded(&path, MAX_PREVIEW_BYTES).ok()?;
-    (blake3::hash(&wav).to_hex().as_str() == hash).then_some(path)
+    (blake3::hash(&wav).to_hex().as_str() == hash).then(|| (path, hash.clone()))
 }
 
-/// Attaches a validated audio vector after the preview WAV has been committed.
+/// Returns the private local WAV path for an already ready captured sound.
+pub(crate) fn preview_path(config_dir: &Path, sound_id: &str) -> Option<PathBuf> {
+    preview_snapshot(config_dir, sound_id).map(|(path, _)| path)
+}
+
+/// Attaches a validated audio vector if its source preview has not changed.
 pub(crate) fn update_embedding(
     config_dir: &Path,
     sound_id: &str,
+    source_preview_hash: &str,
     embedding: SoundEmbedding,
 ) -> Result<(), CaptureError> {
     validate_embedding(&embedding)?;
-    if !valid_hash(sound_id) {
-        return Err(CaptureError::Invalid("sound identifier"));
+    if !valid_hash(sound_id) || !valid_hash(source_preview_hash) {
+        return Err(CaptureError::Invalid("sound or preview identifier"));
     }
     let directory = config_dir.join(CAPTURED_DIR).join(sound_id);
     let root = config_dir.join(CAPTURED_DIR);
@@ -339,6 +345,9 @@ pub(crate) fn update_embedding(
     if manifest.sound_id != sound_id || manifest.status != "ready" {
         return Err(CaptureError::Invalid("sound is not ready for embedding"));
     }
+    if manifest.preview_hash.as_deref() != Some(source_preview_hash) {
+        return Err(CaptureError::Invalid("preview changed during embedding"));
+    }
     let state = read_state(&directory, &manifest.state_hash)?;
     if state.is_empty() {
         return Err(CaptureError::Invalid("state is empty"));
@@ -346,7 +355,7 @@ pub(crate) fn update_embedding(
     let path = preview_path(config_dir, sound_id)
         .ok_or(CaptureError::Invalid("preview WAV is unavailable"))?;
     let wav = read_bounded(&path, MAX_PREVIEW_BYTES)?;
-    if Some(blake3::hash(&wav).to_hex().to_string()) != manifest.preview_hash {
+    if blake3::hash(&wav).to_hex().as_str() != source_preview_hash {
         return Err(CaptureError::Invalid("preview WAV digest mismatch"));
     }
     manifest.embedding = Some(embedding);
@@ -740,11 +749,22 @@ fn upsert_preview(
 }
 
 fn sync_file(path: &Path) -> std::io::Result<()> {
-    std::fs::File::open(path)?.sync_all()
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .sync_all()
 }
 
 fn sync_dir(path: &Path) -> std::io::Result<()> {
-    std::fs::File::open(path)?.sync_all()
+    #[cfg(unix)]
+    {
+        std::fs::File::open(path)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -786,6 +806,18 @@ mod tests {
 
     fn directory(config_dir: &Path, sound_id: &str) -> PathBuf {
         config_dir.join(CAPTURED_DIR).join(sound_id)
+    }
+
+    #[test]
+    fn sync_file_uses_write_access_without_changing_existing_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("already-written.bin");
+        let expected = b"keep these captured bytes intact";
+        std::fs::write(&path, expected).unwrap();
+
+        sync_file(&path).unwrap();
+
+        assert_eq!(std::fs::read(path).unwrap(), expected);
     }
 
     #[test]
@@ -851,9 +883,15 @@ mod tests {
         let mut sound = input();
         sound.embedding = None;
         let stored = store_captured_sound(dir.path(), sound).unwrap();
-        let path = preview_path(dir.path(), &stored.sound_id).unwrap();
+        let (path, source_preview_hash) = preview_snapshot(dir.path(), &stored.sound_id).unwrap();
         let embedding = input().embedding.unwrap();
-        update_embedding(dir.path(), &stored.sound_id, embedding.clone()).unwrap();
+        update_embedding(
+            dir.path(),
+            &stored.sound_id,
+            &source_preview_hash,
+            embedding.clone(),
+        )
+        .unwrap();
         let sound_dir = directory(dir.path(), &stored.sound_id);
         let manifest = read_manifest(&sound_dir).unwrap();
         assert_eq!(manifest.embedding, Some(embedding));
@@ -863,6 +901,45 @@ mod tests {
             [1, 2, 3, 4]
         );
         assert!(is_ready(dir.path(), &stored.sound_id));
+    }
+
+    #[test]
+    fn embedding_from_old_preview_is_rejected_after_preview_recapture() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut original = input();
+        original.embedding = None;
+        let stored = store_captured_sound(dir.path(), original).unwrap();
+        let (old_preview, old_hash) = preview_snapshot(dir.path(), &stored.sound_id).unwrap();
+        std::fs::remove_file(old_preview).unwrap();
+
+        let mut recaptured_audio = input();
+        recaptured_audio.embedding = None;
+        recaptured_audio.audio = vec![0.4, -0.4, 0.5, -0.5];
+        let recaptured = store_captured_sound(dir.path(), recaptured_audio).unwrap();
+        assert_eq!(recaptured.sound_id, stored.sound_id);
+        assert_ne!(recaptured.preview_hash.as_deref(), Some(old_hash.as_str()));
+
+        let sound_dir = directory(dir.path(), &stored.sound_id);
+        assert!(
+            update_embedding(
+                dir.path(),
+                &stored.sound_id,
+                &old_hash,
+                input().embedding.clone().unwrap(),
+            )
+            .is_err()
+        );
+        let mut manifest = read_manifest(&sound_dir).unwrap();
+        assert_eq!(manifest.preview_hash, recaptured.preview_hash);
+        assert!(manifest.embedding.is_none());
+
+        let (new_preview, new_hash) = preview_snapshot(dir.path(), &stored.sound_id).unwrap();
+        assert_eq!(new_hash, recaptured.preview_hash.unwrap());
+        assert!(new_preview.exists());
+        let embedding = input().embedding.unwrap();
+        update_embedding(dir.path(), &stored.sound_id, &new_hash, embedding.clone()).unwrap();
+        manifest = read_manifest(&sound_dir).unwrap();
+        assert_eq!(manifest.embedding, Some(embedding));
     }
 
     #[test]
