@@ -13,6 +13,31 @@ pub struct NativePluginEditor {
 }
 
 impl NativePluginEditor {
+    /// Reads an idle, settled instrument state for the local sound library.
+    ///
+    /// The caller must defer this non-RT operation during playback/recording.
+    /// A concurrent vendor edit invalidates the capture instead of publishing
+    /// a state attributed to the wrong sound. This never changes the project.
+    pub fn capture_sound_library_state(
+        &self,
+        transport: &crate::TransportControl,
+    ) -> Result<Vec<u8>, SandboxError> {
+        let _idle = transport
+            .begin_plugin_state_capture()
+            .ok_or(SandboxError::Unhealthy)?;
+        if !self.chain.is_instrument() {
+            return Err(SandboxError::Unhealthy);
+        }
+        let token = self
+            .chain
+            .editor_capture_token()
+            .ok_or(SandboxError::Unhealthy)?;
+        let state = self.chain.save_state()?;
+        if !self.chain.editor_capture_token_is_current(token) {
+            return Err(SandboxError::Unhealthy);
+        }
+        Ok(state)
+    }
     /// Opens or focuses the child-owned native view.
     pub fn open(&self, title: &str) -> Result<(i32, i32), SandboxError> {
         self.chain.attach_editor_consumer();

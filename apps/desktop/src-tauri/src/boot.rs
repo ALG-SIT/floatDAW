@@ -218,6 +218,9 @@ pub fn boot_runtime<P: StartupPrompter>(
         );
         let drafts = DraftStore::default();
         let catalog = options.plugin_catalog.clone().unwrap_or_default();
+        // Restore installed identities before the sound worker inspects saved
+        // project states. Headless startup has no UI catalog request to do this.
+        let _ = catalog.restore_cache(&options.config_dir, &settings.plugins.disabled);
         let tool_api = Arc::new(configure_ml(
             ToolApi::new_with_draft_store(
                 Arc::clone(&service),
@@ -256,7 +259,8 @@ pub fn boot_runtime<P: StartupPrompter>(
             initial_saved_revision,
             backend,
         )
-        .with_container(location.container.clone());
+        .with_container(location.container.clone())
+        .with_sound_library(options.config_dir.clone(), catalog.clone());
         let adapter = Arc::new(crate::agent_adapter::DesktopAgentAdapter::new(
             facade.clone(),
             catalog.clone(),

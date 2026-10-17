@@ -4,6 +4,7 @@
 #[derive(Clone, Debug)]
 pub struct EngineSaveResult {
     persisted: float_persist::SaveResult,
+    saved_plugin_states: Vec<(float_core::PluginId, float_core::StateBlobRef)>,
     /// Service-assigned completion order, independent of project revision.
     pub capture_outcome_sequence: u64,
     /// Vendor state capture was deferred; stop and save to capture editor-only changes.
@@ -17,6 +18,28 @@ impl EngineSaveResult {
     pub fn manifest(&self) -> &float_persist::CurrentManifest {
         self.persisted.manifest()
     }
+
+    /// Returns the exact plug-in state references written with this saved project snapshot.
+    pub fn saved_plugin_states(&self) -> &[(float_core::PluginId, float_core::StateBlobRef)] {
+        &self.saved_plugin_states
+    }
+}
+
+fn plugin_state_refs(
+    project: &float_core::Project,
+) -> Vec<(float_core::PluginId, float_core::StateBlobRef)> {
+    project
+        .tracks()
+        .iter()
+        .flat_map(|track| track.chain())
+        .filter(|effect| effect.plugin_id().backend != float_core::PluginBackendKind::BuiltIn)
+        .filter_map(|effect| {
+            effect
+                .state_ref()
+                .cloned()
+                .map(|state_ref| (effect.plugin_id().clone(), state_ref))
+        })
+        .collect()
 }
 
 /// Per-request autosave outcome. An autosave is not a manual save commit point.
@@ -3339,9 +3362,11 @@ impl EngineService {
             self.bus.revision(),
             app_version,
         )?;
+        let saved_plugin_states = plugin_state_refs(self.bus.project());
         self.capture_outcome_sequence = self.capture_outcome_sequence.saturating_add(1);
         Ok(EngineSaveResult {
             persisted,
+            saved_plugin_states,
             capture_outcome_sequence: self.capture_outcome_sequence,
             plugin_state_capture_deferred,
             plugin_state_capture_incomplete,
@@ -6574,6 +6599,12 @@ enum ServiceRequest {
         context: ApplyContext,
         response: mpsc::SyncSender<Result<CommitResult, EngineServiceError>>,
     },
+    ApplyWithSnapshot {
+        batch: Batch,
+        expected_revision: Option<ProjectRevision>,
+        context: ApplyContext,
+        response: mpsc::SyncSender<Result<(CommitResult, EngineSnapshot), EngineServiceError>>,
+    },
     PreviewTrackParam {
         track: TrackId,
         value: TrackParam,
@@ -7094,6 +7125,30 @@ impl EngineServiceThread {
         self.requests
             .send(ServiceRequest::Apply {
                 batch,
+                context,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??)
+    }
+
+    /// Commits a batch and returns its exact post-commit snapshot before another request runs.
+    ///
+    /// This keeps callers from associating commit metadata with a later project revision. When
+    /// `expected_revision` is present, the usual revision fence is applied.
+    pub fn apply_batch_and_snapshot(
+        &self,
+        batch: Batch,
+        expected_revision: Option<ProjectRevision>,
+        context: ApplyContext,
+    ) -> Result<(CommitResult, EngineSnapshot), EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::ApplyWithSnapshot {
+                batch,
+                expected_revision,
                 context,
                 response,
             })
@@ -8323,6 +8378,25 @@ fn service_thread_loop(
                     Err(EngineServiceError::ProjectEditsFrozen)
                 } else {
                     service.apply_batch(batch, context)
+                };
+                let _ = response.send(result);
+            }
+            ServiceRequest::ApplyWithSnapshot {
+                batch,
+                expected_revision,
+                context,
+                response,
+            } => {
+                let result = if project_edits_frozen {
+                    Err(EngineServiceError::ProjectEditsFrozen)
+                } else {
+                    let committed = match expected_revision {
+                        Some(expected_revision) => {
+                            service.apply_batch_at_revision(batch, expected_revision, context)
+                        }
+                        None => service.apply_batch(batch, context),
+                    };
+                    committed.map(|committed| (committed, service.snapshot()))
                 };
                 let _ = response.send(result);
             }
@@ -9715,6 +9789,75 @@ mod async_plugin_capture_tests {
             float_persist::load_project(dir.path())
                 .into_loaded()
                 .is_some()
+        );
+        drop(rt);
+        service.shutdown_shared().unwrap();
+    }
+
+    #[test]
+    fn save_result_keeps_its_exact_plugin_refs_after_a_later_commit() {
+        let (mut engine, _, instances) = fixture();
+        let saved_state = b"snapshot captured by first save".to_vec();
+        let saved_hash = blake3::hash(&saved_state).to_hex().to_string();
+        let captured_instances = instances.clone();
+        engine.capture_job_override =
+            Some(Box::new(move || crate::graph::ExternalPluginStateCapture {
+                states: captured_instances
+                    .into_iter()
+                    .map(|instance| (instance, saved_state.clone()))
+                    .collect(),
+                failed_instances: Vec::new(),
+                sandbox_boundaries: Vec::new(),
+            }));
+        let (service, rt) = EngineServiceThread::spawn(engine).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let saved = service.save_project(dir.path(), "capture-test").unwrap();
+        let saved_refs = saved.saved_plugin_states().to_vec();
+        assert_eq!(saved_refs.len(), instances.len());
+        assert!(
+            saved_refs
+                .iter()
+                .all(|(_, state_ref)| state_ref.hash == saved_hash)
+        );
+        let persisted = float_persist::load_project(dir.path())
+            .into_loaded()
+            .unwrap();
+        let persisted_refs = plugin_state_refs(persisted.project());
+        assert_eq!(persisted_refs, saved_refs);
+
+        let later_hash = blake3::hash(b"state from a later edit")
+            .to_hex()
+            .to_string();
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+        service
+            .apply_batch(
+                Batch::new(
+                    "advance project after save",
+                    vec![Command::LoadPluginPreset(float_core::LoadPluginPreset {
+                        instance: instances[0],
+                        preset_ref: later_hash.clone(),
+                        clear_parameter_overrides: false,
+                    })],
+                ),
+                service_user_context(12, policy),
+            )
+            .unwrap();
+        let current = service.snapshot().unwrap();
+        let current_ref = current
+            .project()
+            .tracks()
+            .iter()
+            .flat_map(|track| track.chain())
+            .find(|effect| effect.id() == instances[0])
+            .unwrap()
+            .state_ref()
+            .unwrap();
+        assert_eq!(current_ref.hash, later_hash);
+        assert!(
+            saved
+                .saved_plugin_states()
+                .iter()
+                .all(|(_, state_ref)| state_ref.hash == saved_hash)
         );
         drop(rt);
         service.shutdown_shared().unwrap();

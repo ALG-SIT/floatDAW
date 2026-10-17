@@ -1033,6 +1033,7 @@ pub struct DesktopFacade {
     prior_history: Arc<Vec<PriorHistoryEntryView>>,
     prior_history_truncated: bool,
     preview_audio_cache: Arc<Mutex<PreviewAudioCache>>,
+    sound_capture: Option<Arc<crate::sound_capture::SoundCaptureWorker>>,
 }
 
 /// One instrument's atomic zone replacement, fenced to the revision it was planned against.
@@ -1213,6 +1214,7 @@ impl DesktopFacade {
             prior_history: Arc::new(prior_history),
             prior_history_truncated: audit.truncated,
             preview_audio_cache: Arc::new(Mutex::new(HashMap::new())),
+            sound_capture: None,
         }
     }
 
@@ -2286,6 +2288,7 @@ impl DesktopFacade {
 
     /// v3 §8 Phase 1: writes one rotating autosave generation.
     pub fn autosave(&self, sequence: u64) -> Result<PathBuf, DesktopError> {
+        let _save = self.save_lock.lock().map_err(|_| DesktopError::StateLock)?;
         let result = self.service.autosave_project_status(
             &self.project_dir,
             self.app_version.clone(),
@@ -2355,9 +2358,32 @@ impl DesktopFacade {
         expected_revision: ProjectRevision,
         context: ApplyContext,
     ) -> Result<CommitView, DesktopError> {
-        let result = self
-            .service
-            .apply_batch_at_revision(batch, expected_revision, context)?;
+        self.apply_batch_with_context_named_sound(batch, expected_revision, context, None)
+    }
+
+    /// Commits a single named preset load and binds its known name to the exact
+    /// plug-in state captured from that same committed snapshot.
+    pub(crate) fn apply_batch_with_context_named_sound(
+        &self,
+        batch: Batch,
+        expected_revision: ProjectRevision,
+        context: ApplyContext,
+        sound_name: Option<String>,
+    ) -> Result<CommitView, DesktopError> {
+        let state_refs = newly_loaded_plugin_states(&batch);
+        let result = if state_refs.is_empty() || self.sound_capture.is_none() {
+            self.service
+                .apply_batch_at_revision(batch, expected_revision, context)?
+        } else {
+            let (result, snapshot) =
+                self.service
+                    .apply_batch_and_snapshot(batch, Some(expected_revision), context)?;
+            self.learn_loaded_plugin_sounds_with_name(
+                bind_committed_plugin_states(state_refs, snapshot.project()),
+                sound_name,
+            );
+            result
+        };
         Ok(CommitView::from(result))
     }
 
@@ -2386,14 +2412,27 @@ impl DesktopFacade {
         if let Some(action_id) = action_id {
             context = context.with_action_id(action_id);
         }
-        let result = if let Some(base_revision) = base_revision {
-            self.service.apply_batch_at_revision(
-                batch,
-                ProjectRevision::new(base_revision),
-                context,
-            )?
+        let state_refs = newly_loaded_plugin_states(&batch);
+        let result = if state_refs.is_empty() || self.sound_capture.is_none() {
+            if let Some(base_revision) = base_revision {
+                self.service.apply_batch_at_revision(
+                    batch,
+                    ProjectRevision::new(base_revision),
+                    context,
+                )?
+            } else {
+                self.service.apply_batch(batch, context)?
+            }
         } else {
-            self.service.apply_batch(batch, context)?
+            let expected_revision = base_revision.map(ProjectRevision::new);
+            let (result, snapshot) =
+                self.service
+                    .apply_batch_and_snapshot(batch, expected_revision, context)?;
+            self.learn_loaded_plugin_sounds(bind_committed_plugin_states(
+                state_refs,
+                snapshot.project(),
+            ));
+            result
         };
         Ok(CommitView::from(result))
     }
@@ -3299,7 +3338,139 @@ impl DesktopFacade {
             .saved_production_fingerprint
             .lock()
             .map_err(|_| DesktopError::StateLock)? = Some(production_fingerprint);
+        if !result.plugin_state_capture_deferred && !result.plugin_state_capture_incomplete {
+            self.enqueue_saved_plugin_sounds(result.saved_plugin_states());
+        }
         Ok(result)
+    }
+
+    pub(crate) fn with_sound_library(
+        mut self,
+        config_dir: PathBuf,
+        catalog: crate::plugin_catalog::PluginCatalogManager,
+    ) -> Self {
+        if std::env::var_os("FLOAT_DISABLE_SOUND_CAPTURE").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            return self;
+        }
+        let catalog_subscription = catalog.subscribe();
+        self.sound_capture = crate::sound_capture::SoundCaptureWorker::new(
+            config_dir,
+            catalog,
+            Arc::clone(&self.save_lock),
+        )
+        .ok()
+        .map(Arc::new);
+        if let Some(worker) = &self.sound_capture {
+            let worker = Arc::downgrade(worker);
+            let service = Arc::downgrade(&self.service);
+            let project_dir = self.project_dir.clone();
+            let _ = std::thread::Builder::new()
+                .name("float-sound-catalog-watch".to_owned())
+                .spawn(move || {
+                    sound_catalog_watch(catalog_subscription, worker, service, project_dir);
+                });
+        }
+        if let Ok((project, _)) = self.project_snapshot()
+            && let Some(worker) = &self.sound_capture
+        {
+            worker.enqueue(self.project_dir.clone(), &project);
+        }
+        self
+    }
+
+    fn enqueue_saved_plugin_sounds(
+        &self,
+        saved_states: &[(float_core::PluginId, float_core::StateBlobRef)],
+    ) {
+        if let Some(worker) = &self.sound_capture {
+            for (plugin_id, state_ref) in saved_states {
+                worker.enqueue_committed_plugin_state_named(
+                    self.project_dir.clone(),
+                    plugin_id.clone(),
+                    state_ref.clone(),
+                    None,
+                );
+            }
+        }
+    }
+
+    pub(crate) fn plugin_sound_capture_status(&self) -> serde_json::Value {
+        self.sound_capture.as_ref().map_or_else(
+            || serde_json::json!({"enabled":false}),
+            |worker| worker.status(),
+        )
+    }
+
+    pub(crate) fn learn_closed_plugin_sound(
+        &self,
+        instance: InstanceId,
+        editor: float_engine::NativePluginEditor,
+    ) {
+        if let Some(worker) = &self.sound_capture
+            && let Ok(snapshot) = self.service.snapshot()
+            && !self.service.transport().is_playing()
+            && !self.service.transport().is_recording()
+            && matches!(self.native_plugin_editor(instance), Ok(Some(current)) if current.same_processor(&editor))
+            && let Some(effect) = snapshot
+                .project()
+                .tracks()
+                .iter()
+                .flat_map(|track| track.chain())
+                .find(|effect| effect.id() == instance)
+        {
+            worker.enqueue_native(effect.plugin_id().clone(), editor, self.service.transport());
+        }
+    }
+
+    fn learn_loaded_plugin_sounds(
+        &self,
+        loaded_states: Vec<(float_core::PluginId, float_core::StateBlobRef)>,
+    ) {
+        self.learn_loaded_plugin_sounds_with_name(loaded_states, None);
+    }
+
+    fn learn_loaded_plugin_sounds_with_name(
+        &self,
+        loaded_states: Vec<(float_core::PluginId, float_core::StateBlobRef)>,
+        sound_name: Option<String>,
+    ) {
+        if loaded_states.is_empty() {
+            return;
+        }
+        if let Some(worker) = &self.sound_capture {
+            for (plugin_id, state_ref) in loaded_states {
+                worker.enqueue_committed_plugin_state_named(
+                    self.project_dir.clone(),
+                    plugin_id,
+                    state_ref,
+                    sound_name.clone(),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn learn_named_plugin_sound(
+        &self,
+        plugin_id: float_core::PluginId,
+        state_ref: float_core::StateBlobRef,
+        sound_name: String,
+    ) {
+        if let Some(worker) = &self.sound_capture {
+            worker.enqueue_committed_plugin_state_named(
+                self.project_dir.clone(),
+                plugin_id,
+                state_ref,
+                Some(sound_name),
+            );
+        }
+    }
+
+    pub(crate) fn shutdown_sound_capture(&self) {
+        if let Some(worker) = &self.sound_capture {
+            worker.cancel();
+        }
     }
 
     /// Whether this session edits a directory-form project that can be converted.
@@ -3825,6 +3996,453 @@ pub(crate) fn now_timestamp() -> Timestamp {
         .map(|duration| duration.as_millis())
         .unwrap_or(0);
     Timestamp::new(i64::try_from(millis).unwrap_or(i64::MAX))
+}
+
+fn newly_loaded_plugin_states(batch: &Batch) -> Vec<(InstanceId, float_core::StateBlobRef)> {
+    let mut states = Vec::<(InstanceId, float_core::StateBlobRef)>::new();
+    for command in &batch.commands {
+        if let Command::LoadPluginPreset(load) = command {
+            let state_ref = float_core::StateBlobRef {
+                hash: load.preset_ref.clone(),
+            };
+            if let Some((_, existing)) = states
+                .iter_mut()
+                .find(|(instance, _)| *instance == load.instance)
+            {
+                // If a batch loads multiple presets into one instance, only its
+                // final committed state is audible and eligible for capture.
+                *existing = state_ref;
+            } else {
+                states.push((load.instance, state_ref));
+            }
+        }
+    }
+    states
+}
+
+fn bind_committed_plugin_states(
+    states: Vec<(InstanceId, float_core::StateBlobRef)>,
+    project: &Project,
+) -> Vec<(float_core::PluginId, float_core::StateBlobRef)> {
+    states
+        .into_iter()
+        .filter_map(|(instance, state_ref)| {
+            project
+                .tracks()
+                .iter()
+                .flat_map(|track| track.chain())
+                .find(|effect| effect.id() == instance)
+                .map(|effect| (effect.plugin_id().clone(), state_ref))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod loaded_sound_capture_tests {
+    use super::*;
+
+    #[test]
+    fn preset_loads_retain_the_exact_final_state_for_each_instance() {
+        let instance = InstanceId::from_uuid(Uuid::new_v4());
+        let other_instance = InstanceId::from_uuid(Uuid::new_v4());
+        let batch = Batch::new(
+            "Load captured sound",
+            vec![
+                Command::LoadPluginPreset(float_core::LoadPluginPreset {
+                    instance,
+                    preset_ref: "first-state-hash".into(),
+                    clear_parameter_overrides: true,
+                }),
+                Command::LoadPluginPreset(float_core::LoadPluginPreset {
+                    instance,
+                    preset_ref: "final-state-hash".into(),
+                    clear_parameter_overrides: true,
+                }),
+                Command::LoadPluginPreset(float_core::LoadPluginPreset {
+                    instance: other_instance,
+                    preset_ref: "other-state-hash".into(),
+                    clear_parameter_overrides: true,
+                }),
+            ],
+        );
+        assert_eq!(
+            newly_loaded_plugin_states(&batch),
+            [
+                (
+                    instance,
+                    float_core::StateBlobRef {
+                        hash: "final-state-hash".into()
+                    }
+                ),
+                (
+                    other_instance,
+                    float_core::StateBlobRef {
+                        hash: "other-state-hash".into()
+                    }
+                )
+            ]
+        );
+    }
+
+    #[test]
+    fn concurrent_preset_commit_does_not_replace_the_state_queued_for_capture() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let catalog = crate::plugin_catalog::PluginCatalogManager::default();
+        let plugin_id = "vst3:0123456789ABCDEF0123456789ABCDEF";
+        catalog.publish_test_catalog(vec![crate::plugin_catalog::PluginCatalogEntry {
+            id: plugin_id.into(),
+            backend: float_plugin::BackendKind::Vst3,
+            name: "Unavailable fixture instrument".into(),
+            role: float_plugin::PluginCapability::Instrument,
+            available: true,
+            availability_reason: None,
+            enabled: true,
+            bundle_path: None,
+        }]);
+        let booted = crate::boot::boot_runtime(
+            &crate::boot::BootOptions {
+                project_dir: directory.path().join("project"),
+                force_new: true,
+                app_version: "preset-capture-race-test".into(),
+                config_dir: config_dir.clone(),
+                work_root: directory.path().join("work"),
+                audio: crate::runtime::AudioMode::Null,
+                plugin_catalog: Some(catalog.clone()),
+            },
+            &crate::boot::NonInteractivePrompter {
+                on_unclean: crate::boot::UncleanShutdownPolicy::Discard,
+                on_backup: crate::boot::BackupPolicy::Abort,
+            },
+        )
+        .unwrap();
+
+        let track = TrackId::from_uuid(Uuid::new_v4());
+        let instance = InstanceId::from_uuid(Uuid::new_v4());
+        booted
+            .facade
+            .apply_batch(Batch::new(
+                "Insert fixture instrument",
+                vec![
+                    Command::AddTrack(AddTrack {
+                        id: track,
+                        kind: TrackKind::Midi,
+                        name: "Preset race fixture".into(),
+                    }),
+                    Command::InsertEffect(float_core::InsertEffect {
+                        track,
+                        instance,
+                        plugin_id: plugin_id.into(),
+                        at: 0,
+                    }),
+                ],
+            ))
+            .unwrap();
+
+        let first_state = b"first committed preset state";
+        let first_ref =
+            float_persist::store_plugin_state(booted.facade.project_dir(), first_state).unwrap();
+        let first_batch = Batch::new(
+            "Load first preset",
+            vec![Command::LoadPluginPreset(float_core::LoadPluginPreset {
+                instance,
+                preset_ref: first_ref.hash.clone(),
+                clear_parameter_overrides: false,
+            })],
+        );
+        let (_, first_revision) = booted.facade.project_snapshot().unwrap();
+        let (first_commit, first_snapshot) = booted
+            .facade
+            .service
+            .apply_batch_and_snapshot(
+                first_batch.clone(),
+                Some(first_revision),
+                user_context(PermissionLevel::ExecuteSafe, false),
+            )
+            .unwrap();
+        assert_eq!(first_snapshot.revision(), first_commit.revision());
+        let captured_from_first_commit = bind_committed_plugin_states(
+            newly_loaded_plugin_states(&first_batch),
+            first_snapshot.project(),
+        );
+
+        let second_state = b"second concurrent preset state";
+        let second_ref =
+            float_persist::store_plugin_state(booted.facade.project_dir(), second_state).unwrap();
+        let second_batch = Batch::new(
+            "Load second preset before first enqueue",
+            vec![Command::LoadPluginPreset(float_core::LoadPluginPreset {
+                instance,
+                preset_ref: second_ref.hash.clone(),
+                clear_parameter_overrides: false,
+            })],
+        );
+        let (second_commit, second_snapshot) = booted
+            .facade
+            .service
+            .apply_batch_and_snapshot(
+                second_batch,
+                None,
+                user_context(PermissionLevel::ExecuteSafe, false),
+            )
+            .unwrap();
+        assert_eq!(second_snapshot.revision(), second_commit.revision());
+        assert!(
+            booted
+                .facade
+                .service
+                .apply_batch_and_snapshot(
+                    Batch::new(
+                        "Reject stale edit",
+                        vec![Command::RenameTrack(float_core::RenameTrack {
+                            track,
+                            name: "must remain unchanged".into(),
+                        })],
+                    ),
+                    Some(first_revision),
+                    user_context(PermissionLevel::ExecuteSafe, false),
+                )
+                .is_err()
+        );
+
+        // Simulate the post-commit enqueue for the first operation after a later
+        // preset has already replaced the same instance's project state_ref.
+        let repeat_as_background_save = captured_from_first_commit.clone();
+        booted.facade.learn_loaded_plugin_sounds_with_name(
+            captured_from_first_commit,
+            Some("Warm Lead".to_owned()),
+        );
+        let expected_hash = blake3::hash(first_state).to_hex().to_string();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let captured = loop {
+            if let Some(captured) = crate::plugin_sound_library::list_captured_sounds(&config_dir)
+                .into_iter()
+                .find(|(manifest, _)| manifest.state_hash == expected_hash)
+            {
+                break captured;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "first committed state was not captured; status={}",
+                booted.facade.plugin_sound_capture_status()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(
+            crate::plugin_sound_library::read_state(&captured.1, &captured.0.state_hash).unwrap(),
+            first_state
+        );
+        assert_eq!(captured.0.name, "Warm Lead");
+        booted
+            .facade
+            .learn_loaded_plugin_sounds(repeat_as_background_save);
+        let repeat_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = booted.facade.plugin_sound_capture_status();
+            if status["pending"] == 0 && status["active"] == false {
+                break;
+            }
+            assert!(
+                Instant::now() < repeat_deadline,
+                "background duplicate capture did not settle: {status}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let recaptured = crate::plugin_sound_library::list_captured_sounds(&config_dir)
+            .into_iter()
+            .find(|(manifest, _)| manifest.state_hash == expected_hash)
+            .expect("named committed state remains captured");
+        assert_eq!(recaptured.0.name, "Warm Lead");
+        assert!(
+            !crate::plugin_sound_library::list_captured_sounds(&config_dir)
+                .iter()
+                .any(|(manifest, _)| manifest.state_hash
+                    == blake3::hash(second_state).to_hex().as_str())
+        );
+        booted.facade.shutdown_sound_capture();
+        booted.runtime.close_session().unwrap();
+    }
+
+    #[test]
+    fn catalog_publication_requeues_the_current_saved_plugin_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let catalog = crate::plugin_catalog::PluginCatalogManager::default();
+        let booted = crate::boot::boot_runtime(
+            &crate::boot::BootOptions {
+                project_dir: directory.path().join("project"),
+                force_new: true,
+                app_version: "sound-catalog-test".into(),
+                config_dir: config_dir.clone(),
+                work_root: directory.path().join("work"),
+                audio: crate::runtime::AudioMode::Null,
+                plugin_catalog: Some(catalog.clone()),
+            },
+            &crate::boot::NonInteractivePrompter {
+                on_unclean: crate::boot::UncleanShutdownPolicy::Discard,
+                on_backup: crate::boot::BackupPolicy::Abort,
+            },
+        )
+        .unwrap();
+        assert!(catalog.snapshot().plugins.is_empty());
+        let plugin_id = "vst3:0123456789ABCDEF0123456789ABCDEF";
+        let track = TrackId::from_uuid(uuid::Uuid::new_v4());
+        let instance = InstanceId::from_uuid(uuid::Uuid::new_v4());
+        let state = b"persisted plugin state after boot";
+        let state_ref =
+            float_persist::store_plugin_state(booted.facade.project_dir(), state).unwrap();
+        booted
+            .facade
+            .apply_batch(Batch::new(
+                "Prepare saved instrument state",
+                vec![
+                    Command::AddTrack(AddTrack {
+                        id: track,
+                        kind: TrackKind::Midi,
+                        name: "Saved instrument".into(),
+                    }),
+                    Command::InsertEffect(float_core::InsertEffect {
+                        track,
+                        instance,
+                        plugin_id: plugin_id.into(),
+                        at: 0,
+                    }),
+                    Command::LoadPluginPreset(float_core::LoadPluginPreset {
+                        instance,
+                        preset_ref: state_ref.hash,
+                        clear_parameter_overrides: true,
+                    }),
+                ],
+            ))
+            .unwrap();
+        booted.facade.save_project().unwrap();
+        assert!(crate::plugin_sound_library::list_captured_sounds(&config_dir).is_empty());
+        // An unrelated unsaved edit must not make the already persisted state blob
+        // ineligible for backfill when the catalog becomes usable.
+        booted
+            .facade
+            .apply_batch(Batch::new(
+                "Rename track while catalog scans",
+                vec![Command::RenameTrack(float_core::RenameTrack {
+                    track,
+                    name: "Renamed saved instrument".into(),
+                })],
+            ))
+            .unwrap();
+
+        catalog.publish_test_catalog(vec![crate::plugin_catalog::PluginCatalogEntry {
+            id: plugin_id.into(),
+            backend: float_plugin::BackendKind::Vst3,
+            name: "Unavailable fixture instrument".into(),
+            role: float_plugin::PluginCapability::Instrument,
+            available: true,
+            availability_reason: None,
+            enabled: true,
+            bundle_path: None,
+        }]);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let captured = loop {
+            if let Some(captured) = crate::plugin_sound_library::list_captured_sounds(&config_dir)
+                .into_iter()
+                .find(|(manifest, _)| {
+                    manifest.plugin_id == plugin_id
+                        && manifest.state_hash == blake3::hash(state).to_hex().as_str()
+                })
+            {
+                break captured;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "catalog publication did not queue saved state; capture={}, saved={:?}, current={:?}, catalog={:?}",
+                booted.facade.plugin_sound_capture_status(),
+                booted.facade.saved_state.lock().unwrap().revision,
+                booted.facade.service.snapshot().unwrap().revision().get(),
+                catalog.snapshot().status.phase
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(
+            crate::plugin_sound_library::read_state(&captured.1, &captured.0.state_hash).unwrap(),
+            state
+        );
+        assert!(matches!(
+            catalog.snapshot().status.phase,
+            crate::plugin_catalog::PluginScanPhase::Ready
+        ));
+        booted.facade.shutdown_sound_capture();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while catalog.subscriber_count_for_test() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "catalog watcher retained its subscription after cancellation"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        booted.runtime.close_session().unwrap();
+    }
+}
+
+fn sound_catalog_watch(
+    subscription: crate::plugin_catalog::PluginCatalogSubscription,
+    worker_weak: std::sync::Weak<crate::sound_capture::SoundCaptureWorker>,
+    service: std::sync::Weak<EngineServiceThread>,
+    project_dir: PathBuf,
+) {
+    let Some(worker) = worker_weak.upgrade() else {
+        return;
+    };
+    if worker.is_cancelled() {
+        return;
+    }
+    worker.retry_pending_native();
+    drop(worker);
+    loop {
+        let Some(worker) = worker_weak.upgrade() else {
+            return;
+        };
+        if worker.is_cancelled() {
+            return;
+        }
+        drop(worker);
+        match subscription.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(()) => {
+                let Some(snapshot) = subscription.latest_snapshot() else {
+                    return;
+                };
+                let Some(worker) = worker_weak.upgrade() else {
+                    return;
+                };
+                if worker.is_cancelled() {
+                    return;
+                }
+                worker.retry_pending_native();
+                let has_usable_instrument = snapshot.plugins.iter().any(|entry| {
+                    entry.available
+                        && entry.enabled
+                        && entry.role == float_plugin::PluginCapability::Instrument
+                        && matches!(
+                            entry.backend,
+                            float_plugin::BackendKind::Vst3 | float_plugin::BackendKind::Au
+                        )
+                });
+                if !has_usable_instrument {
+                    continue;
+                }
+                let Some(service) = service.upgrade() else {
+                    return;
+                };
+                let Ok(snapshot) = service.snapshot() else {
+                    continue;
+                };
+                worker.enqueue(project_dir.clone(), snapshot.project());
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
 }
 
 fn batch_is_destructive(batch: &Batch) -> bool {
