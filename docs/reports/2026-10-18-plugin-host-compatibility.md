@@ -65,6 +65,22 @@ Kontakt 8 VST3のUIからインストール済み音源 `40 Soft Keys`（`40s Ve
 
 frozen v3 desktop/helper/scanner（SHA-256はそれぞれ `81fb1aa85ff526ffc25a20ebb88d08ccde27ae6ed28cde8e5796269dae2bbac4`、`e88bb78fc870b39d30266d7ae4e16c86c4f71b3855797909daf6d73068261c8e`、`13a770bb263f025c188a53d12fff84893f9f51c6c49d575e32b7b0545d401305`）で、24楽器をNullBackend・48 kHz・256 frame条件で1回ずつ試験した。9件は音声・RT・healthのstrict gateを通過し、15件は失敗した。strict passはApple AUMIDISynth、AUSampler、DLSMusicDevice、CUBE、Note Expression Synth、Note Expression Synth With UI、UADx PolyMAX Synth、Vital、VST3 Host Checker。失敗15件のうちAttracktive、Flow Motion Stereo、Massive Xは、音声・healthは成立したがその2秒RT計測中にplugin underrunが増えた性能のみの失敗だった。その他の失敗には無音音源とoffline render失敗を含む。個別判定、状態、音声計測値は `/private/tmp/float-plugin-audit-20261018-final-matrix/matrix.json` と同ディレクトリの各 `report.json` にある。
 
+以下に初期状態で失敗した15ケースを示す。MIDIノートだけでは音を生成しないgeneratorや空のrackを、ホストの故障と同一視しない。
+
+| 対象 | 観測した失敗 | 条件・切り分け |
+| --- | --- | --- |
+| AUAudioFilePlayer、AUNetReceive、AUScheduledSoundPlayer | 無音 | ファイル、ネットワーク、scheduled入力を用意していないaugn |
+| AUSpeechSynthesis | offline renderエラー | 読み上げテキストを用意していないaugn |
+| ADSR Sample Manager | offline renderエラー | 初期状態。サンプル未割り当て |
+| Komplete Kontrol、Kontakt 7、Kontakt 8 | 無音 | 初期rackが空。Kontakt 8はUIで音源を読み込んだ状態の復元・発音に別試験で成功 |
+| Piapro Studio NT2 | 無音 | UIに歌声ライブラリ認証画面 |
+| StudioVerse Instruments Stereo | 無音 | 初期chainとライブラリwelcome/login画面 |
+| USYNTH | 無音 | UIにaccount/trial案内。既存NKSの読み込みも別試験でstate restore失敗 |
+| VoiSona Song Editor | 無音 | 初期状態で歌唱データなし。UIに更新案内 |
+| Attracktive、Flow Motion Stereo、Massive X | plugin underrun増加 | 音声はfiniteかつ非無音、health Available。再試行結果は以下に記載 |
+
+USYNTHのNKS「A Damn Driver」（preset ID `3440b761c9ba17be`）では読み込みCommandがcommitされた後、runtime healthが`plugin_state_load_failed`になった。結果は `/private/tmp/float-usynth-preset-20261018-final/report.json` にある。初期状態の認証案内だけから、このstate restore失敗の原因をライセンスと断定しない。
+
 この3製品を同じfrozen v3 binaryと専用configのコピーで、他のworkspace testが動作中に各1回再試験すると、3/3がstrict passだった。before/after RTのplugin underrun deltaとengine xrun deltaは全て0、healthはAvailable、音声はfiniteかつnonzeroだった。実行ログは `/private/tmp/float-plugin-audit-20261018-current-load-rerun/` に保存した。
 
 release helperでも同じ3製品を各1回測定した。`cargo build --release -p float-plugin-sandbox --bin float-plugin-host --offline` で現在のソースからrelease helperを作り、frozen v3 bin directoryのコピー内でhelperだけを置き換えた。desktopはdebug v3（SHA-256 `81fb1aa85ff526ffc25a20ebb88d08ccde27ae6ed28cde8e5796269dae2bbac4`）、release helperはSHA-256 `4f70e97b418d2d11311cd1add6714502c8bedde630b82df99a5d76610ffd4a66`、scannerはfrozen v3（SHA-256 `13a770bb263f025c188a53d12fff84893f9f51c6c49d575e32b7b0545d401305`）。frozen matrixのscan cacheとcatalogを専用configへコピーして使用した。3/3 strict passで、before/after captureのplugin underrun deltaとengine xrun deltaは全て0、healthはAvailable、音声はfiniteかつnonzeroだった。RT callback p99はAttracktive 140/65 µs、Flow Motion 55/67 µs、Massive X 73/74 µs。Massive Xのcallback worstはbefore 479 µs、after 1.04 msだったがxrun・plugin underrunは増えなかった。個別reportは `/private/tmp/float-plugin-audit-20261018-release-helper/results/` にある。
