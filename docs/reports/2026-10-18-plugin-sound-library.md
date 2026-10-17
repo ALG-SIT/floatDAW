@@ -70,19 +70,17 @@ v6のopen画面は `/private/tmp/float-plugin-audit-20261018-ui/vital-auto-captu
 
 カタログ通知、推論元WAVのhash検査、状態だけの検索候補の検査、ファイル同期を修正したビルドでも、AUSamplerの全受け入れ経路が成功した。登録はcompleted 1、failed 0、embedding unavailable 0で、別インスタンスの192,000 samplesはfinite、peak 0.17125、RMS 0.06056だった。結果とbinary hashは `/private/tmp/float-sound-library-20261018-v10-au/report.json` にある。
 
-AU識別子の大文字・小文字の区別と、検索候補の状態hash検証を修正した最新ビルドでも、AUSamplerの自動登録、768次元検索、数値filter、古いrevisionの拒否、別インスタンスへの復元・発音が成功した。結果とbinary hashは `/private/tmp/float-sound-library-20261018-v7-au/report.json` にある。
-
-ローカル品質ゲートは以下のとおりである。ログは `/private/tmp/float-final-gates-20261018/` に保存した。
+ローカル品質ゲートは以下のとおりである。Rustゲートのログは `/private/tmp/float-final-gates-final6/` に保存した。実行開始後の変更はPython検証スクリプトとレポートだけで、Rustのソースは同じである。
 
 | チェック | 結果 |
 | --- | --- |
 | `cargo fmt --all -- --check` | 成功 |
 | `cargo clippy --workspace --all-targets --offline -- -D warnings` | 成功 |
-| `cargo test --workspace --offline -- --test-threads=1` | 1,562 passed、0 failed、16 ignored |
+| `cargo test --workspace --offline -- --test-threads=1` | 1,575 passed、0 failed、16 ignored |
 | `npm ci`、`npm run build`、`npm test` | 成功。Vitest 784件、Node 12件 |
 | training pytest | 11 passed、1 skipped |
-| Python embedding／matrix protocol tests | 8 passed |
+| Python embedding／matrix／host protocol tests | 20 passed |
 | `scripts/agent_accept.sh` | 成功。peak 0.5、49,152 frames、discontinuities 0 |
 | `scripts/plugin_degrade_matrix.sh` | 15組み合わせ成功。peak 0.5、drop 0、nonfinite 0 |
 
-workspaceの並列テストではML worker supervisorの起動期限を越える失敗が発生した。単独直列で21/21、workspace直列でも全件成功した。並列実行の結果は成功に含めない。実機やlive serviceを前提とするignored testは実行対象から分けた。workspaceテスト後に追加したAgent APIの2件は、desktopの対象テスト、fmt、Clippyで成功した。
+workspaceの並列テストではML worker supervisorの起動期限を越える失敗が発生した。単独直列で21/21、workspace直列でも全件成功した。並列実行の結果は成功に含めない。実機やlive serviceを前提とするignored testは実行対象から分けた。
