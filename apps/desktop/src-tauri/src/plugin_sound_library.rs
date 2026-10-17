@@ -14,6 +14,7 @@ const MAX_STATE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 3 * 1024 * 1024;
 const MAX_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_AUDIO_FRAMES: usize = 48_000 * 30;
+const MAX_RESOLVED_ALIAS_HOPS: usize = 8;
 
 /// Conditions used to generate the standard MIDI audition and its analysis.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -471,6 +472,75 @@ pub(crate) fn read_manifest(directory: &Path) -> Result<SoundManifest, CaptureEr
     let manifest: SoundManifest = serde_json::from_slice(&bytes)?;
     validate_manifest(directory, &manifest)?;
     Ok(manifest)
+}
+
+/// Looks up a sound by its stable ID, following validated catalog-alias markers.
+///
+/// Search omits resolved aliases, but callers may still hold an ID returned
+/// before catalog resolution. Such IDs resolve to the canonical manifest only
+/// when each alias and target contain the same verified state.
+pub(crate) fn captured_sound_by_id(
+    config_dir: &Path,
+    sound_id: &str,
+) -> Option<(SoundManifest, PathBuf)> {
+    if !valid_hash(sound_id) {
+        return None;
+    }
+    let root = config_dir.join(CAPTURED_DIR);
+    let mut current_id = sound_id.to_owned();
+    let mut visited = std::collections::HashSet::new();
+
+    for hop in 0..=MAX_RESOLVED_ALIAS_HOPS {
+        if !visited.insert(current_id.clone()) {
+            return None;
+        }
+        let directory = root.join(&current_id);
+        let manifest = read_manifest(&directory).ok()?;
+        if manifest.sound_id != current_id {
+            return None;
+        }
+
+        let condition_target = manifest.probe.conditions["resolved_to"]
+            .as_str()
+            .map(str::to_owned);
+        let marker_path = directory.join("resolved-to");
+        let marker_target = match read_bounded(&marker_path, 64) {
+            Ok(bytes) => Some(String::from_utf8(bytes).ok()?),
+            Err(CaptureError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return None,
+        };
+        if let (Some(condition), Some(marker)) = (&condition_target, &marker_target)
+            && condition != marker
+        {
+            return None;
+        }
+        let Some(target_id) = marker_target.or(condition_target) else {
+            return Some((manifest, directory));
+        };
+        if hop == MAX_RESOLVED_ALIAS_HOPS
+            || manifest.format != "vst3"
+            || manifest.probe.conditions["needs_catalog"] != true
+            || !valid_hash(&target_id)
+            || target_id == current_id
+        {
+            return None;
+        }
+
+        // IDs from a marker are syntax-checked before they become a path. Verify
+        // the alias and destination blobs at each hop so a forged marker cannot
+        // redirect an old ID to another state.
+        let target_directory = root.join(&target_id);
+        let target_manifest = read_manifest(&target_directory).ok()?;
+        if target_manifest.sound_id != target_id
+            || manifest.state_hash != target_manifest.state_hash
+            || read_state(&directory, &manifest.state_hash).ok()?
+                != read_state(&target_directory, &target_manifest.state_hash).ok()?
+        {
+            return None;
+        }
+        current_id = target_id;
+    }
+    None
 }
 
 /// Lists valid, ready captured sounds without exposing their local paths.
@@ -1318,6 +1388,17 @@ mod tests {
         let listed = list_captured_sounds(config_dir.path());
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].0.sound_id, canonical.sound_id);
+        let (resolved, resolved_dir) =
+            captured_sound_by_id(config_dir.path(), &alias.sound_id).unwrap();
+        assert_eq!(resolved.sound_id, canonical.sound_id);
+        assert_eq!(
+            resolved_dir,
+            directory(config_dir.path(), &canonical.sound_id)
+        );
+        assert_eq!(
+            read_state(&resolved_dir, &resolved.state_hash).unwrap(),
+            pending.state
+        );
         let alias_dir = config_dir.path().join(CAPTURED_DIR).join(&alias.sound_id);
         assert_eq!(
             read_bounded(&alias_dir.join("resolved-to"), 64).unwrap(),
@@ -1327,6 +1408,71 @@ mod tests {
             read_state(&alias_dir, &alias.state_hash).unwrap(),
             pending.state
         );
+    }
+
+    #[test]
+    fn resolved_alias_lookup_fails_closed_for_bad_paths_and_cycles() {
+        let config_dir = tempfile::tempdir().unwrap();
+        let mut pending = input();
+        pending.plugin_id = "vst3:/Library/Audio/Plug-Ins/VST3/Pending.vst3".into();
+        pending.format = "vst3".into();
+        pending.probe.status = "needs_probe".into();
+        pending.probe.conditions = json!({"capture_pending":true,"needs_catalog":true});
+        pending.audio.clear();
+        pending.analysis = Value::Null;
+        let first = store_captured_sound(config_dir.path(), pending.clone()).unwrap();
+        pending.plugin_id = "vst3:/Library/Audio/Plug-Ins/VST3/PendingOther.vst3".into();
+        let second = store_captured_sound(config_dir.path(), pending).unwrap();
+        assert_ne!(first.sound_id, second.sound_id);
+
+        let first_dir = directory(config_dir.path(), &first.sound_id);
+        std::fs::write(first_dir.join("resolved-to"), b"../../outside").unwrap();
+        assert!(captured_sound_by_id(config_dir.path(), &first.sound_id).is_none());
+
+        std::fs::write(first_dir.join("resolved-to"), second.sound_id.as_bytes()).unwrap();
+        std::fs::write(
+            directory(config_dir.path(), &second.sound_id).join("resolved-to"),
+            first.sound_id.as_bytes(),
+        )
+        .unwrap();
+        assert!(captured_sound_by_id(config_dir.path(), &first.sound_id).is_none());
+    }
+
+    #[test]
+    fn resolved_alias_lookup_rejects_chains_over_the_hop_limit() {
+        let config_dir = tempfile::tempdir().unwrap();
+        let mut aliases = Vec::new();
+        for index in 0..=MAX_RESOLVED_ALIAS_HOPS {
+            let mut pending = input();
+            pending.plugin_id = format!("vst3:/Library/Audio/Plug-Ins/VST3/Pending{index}.vst3");
+            pending.format = "vst3".into();
+            pending.probe.status = "needs_probe".into();
+            pending.probe.conditions = json!({"capture_pending":true,"needs_catalog":true});
+            pending.audio.clear();
+            pending.analysis = Value::Null;
+            aliases.push(store_captured_sound(config_dir.path(), pending).unwrap());
+        }
+        let mut canonical_input = input();
+        canonical_input.plugin_id = "vst3:0123456789abcdef0123456789abcdef".into();
+        canonical_input.format = "vst3".into();
+        let canonical = store_captured_sound(config_dir.path(), canonical_input).unwrap();
+        for pair in aliases.windows(2) {
+            std::fs::write(
+                directory(config_dir.path(), &pair[0].sound_id).join("resolved-to"),
+                pair[1].sound_id.as_bytes(),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            directory(
+                config_dir.path(),
+                &aliases[MAX_RESOLVED_ALIAS_HOPS].sound_id,
+            )
+            .join("resolved-to"),
+            canonical.sound_id.as_bytes(),
+        )
+        .unwrap();
+        assert!(captured_sound_by_id(config_dir.path(), &aliases[0].sound_id).is_none());
     }
 
     #[test]

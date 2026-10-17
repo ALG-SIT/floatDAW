@@ -3339,7 +3339,7 @@ impl DesktopFacade {
             .lock()
             .map_err(|_| DesktopError::StateLock)? = Some(production_fingerprint);
         if !result.plugin_state_capture_deferred && !result.plugin_state_capture_incomplete {
-            self.enqueue_saved_plugin_sounds(revision);
+            self.enqueue_saved_plugin_sounds(result.saved_plugin_states());
         }
         Ok(result)
     }
@@ -3372,18 +3372,27 @@ impl DesktopFacade {
                     sound_catalog_watch(catalog_subscription, worker, service, project_dir);
                 });
         }
-        if let Ok((_, revision)) = self.project_snapshot() {
-            self.enqueue_saved_plugin_sounds(revision.get());
+        if let Ok((project, _)) = self.project_snapshot()
+            && let Some(worker) = &self.sound_capture
+        {
+            worker.enqueue(self.project_dir.clone(), &project);
         }
         self
     }
 
-    fn enqueue_saved_plugin_sounds(&self, saved_revision: u64) {
-        if let Some(worker) = &self.sound_capture
-            && let Ok((project, revision)) = self.project_snapshot()
-            && revision.get() == saved_revision
-        {
-            worker.enqueue(self.project_dir.clone(), &project);
+    fn enqueue_saved_plugin_sounds(
+        &self,
+        saved_states: &[(float_core::PluginId, float_core::StateBlobRef)],
+    ) {
+        if let Some(worker) = &self.sound_capture {
+            for (plugin_id, state_ref) in saved_states {
+                worker.enqueue_committed_plugin_state_named(
+                    self.project_dir.clone(),
+                    plugin_id.clone(),
+                    state_ref.clone(),
+                    None,
+                );
+            }
         }
     }
 

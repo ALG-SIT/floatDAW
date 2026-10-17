@@ -705,12 +705,7 @@ fn search_sounds_with_embedding(
 }
 
 fn find_captured(config_dir: &Path, sound_id: &str) -> Option<(SoundManifest, PathBuf)> {
-    if sound_id.len() != 64 || !sound_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    plugin_sound_library::list_captured_sounds(config_dir)
-        .into_iter()
-        .find(|(manifest, _)| manifest.sound_id == sound_id)
+    plugin_sound_library::captured_sound_by_id(config_dir, sound_id)
 }
 
 fn get_sound(
