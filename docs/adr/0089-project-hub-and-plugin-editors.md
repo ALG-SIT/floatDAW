@@ -21,6 +21,8 @@ Factoryテンプレートとサンプルは変更せず、複製して新しい�
 
 外部プラグインはADR-0015に従ってインスタンスごとに隔離する。macOSではプラグイン childがNSApplication、NSWindow、プラグイン ネイティブ viewを所有し、main スレッドでネイティブ イベント loopを処理する。audio ワーカーはこのloopを実行しない。Parent processのNSView addressをchildへ送らない。process境界を越えるcontrol messageは、open、focus、close、size、状態など上限のあるものに限定する。
 
+macOSのプラグイン helperにはHardened Runtimeを適用し、外部プラグインを読み込むためのlibrary validation例外と、unsigned executable memoryの例外をhelperだけに付与する。PolyMAX SynthとUSYNTHは、後者がない署名済みhelperでコード署名無効ページによるSIGKILLを受け、raw helperと例外付きhelperでは同じclass IDの起動・エディター表示・終了に成功した。プラグインはchild process内で動作するため、この例外はmain applicationへ付与しない。unsigned executable memoryは`MAP_JIT`を使わない実行可能メモリーを許す。実行可能領域を必要とする第三者コードはchildに限って許可し、main applicationの保護は維持する。
+
 内蔵エディターとgeneric エディターは制限されたapplication windowで表示する。エディターを閉じてもプロセッサーは停止しない。インスタンス削除またはプロジェクト終了時には、プロセッサー teardown前にviewを閉じる。
 
 ネイティブ GUIのパラメーター 操作は検証し、既存パラメーター Command経由で反映する。一つの操作を一つの履歴 operationにまとめる。パラメーター以外の状態はnon-RT側で取得し、既存state-blob/preset機構でコミットする。編集を拒否した場合はコミット済み状態へ戻す。エディター表示のためだけにプラグイン インスタンスを複製しない。

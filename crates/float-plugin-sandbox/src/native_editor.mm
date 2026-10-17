@@ -300,12 +300,32 @@ void float_native_editor_pump(void) {
     // Fallback for activation notifications that this manual pump delivers late.
     float_native_refresh_stacking(true);
     NSApplication *application = [NSApplication sharedApplication];
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:0.0];
-    NSEvent *event = [application nextEventMatchingMask:NSEventMaskAny
-                                               untilDate:deadline
-                                                  inMode:NSDefaultRunLoopMode
-                                                 dequeue:YES];
-    if (event) [application sendEvent:event];
+    NSTimeInterval waitSeconds = 0.0;
+    for (NSWindow *window in application.windows) {
+        if (float_native_is_editor_window(window) && [window isVisible]) {
+            // JUCE editors use AppKit run-loop timers to drive OpenGL drawing.
+            // An immediate poll starves those callbacks even though the child
+            // continues servicing the run loop elsewhere between commands.
+            // Bound the wait to the child command poll interval; hidden and
+            // audio-only children keep the zero-wait path.
+            waitSeconds = 0.01;
+            break;
+        }
+    }
+    if (waitSeconds > 0.0) {
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:waitSeconds];
+        NSEvent *event = [application nextEventMatchingMask:NSEventMaskAny
+                                                   untilDate:deadline
+                                                      inMode:NSDefaultRunLoopMode
+                                                     dequeue:YES];
+        if (event) [application sendEvent:event];
+    } else {
+        NSEvent *event = [application nextEventMatchingMask:NSEventMaskAny
+                                                   untilDate:[NSDate dateWithTimeIntervalSinceNow:0.0]
+                                                      inMode:NSDefaultRunLoopMode
+                                                     dequeue:YES];
+        if (event) [application sendEvent:event];
+    }
     [application updateWindows];
 }
 

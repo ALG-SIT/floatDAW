@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { assertFreshGuiBuild, createGuiBundle, recordGuiBuild, signGuiBundle } from "./launch-gui.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -151,6 +151,42 @@ test("helper is signed before verification, with timestamp only for a signing id
     assert.equal(calls[0][1].includes("--timestamp"), identity !== "-");
     assert.deepEqual(calls[1][1], ["--verify", "--deep", "--strict", "/tmp/FloatPluginHost.app"]);
   }
+});
+
+test("only the plugin helper receives the unsigned executable memory entitlement", () => {
+  const helperEntitlementsPath = new URL("./plugin-host.entitlements.plist", import.meta.url);
+  const helperEntitlements = readFileSync(helperEntitlementsPath, "utf8");
+  assert.match(helperEntitlements, /<key>com\.apple\.security\.cs\.disable-library-validation<\/key>\s*<true\/>/);
+  assert.match(helperEntitlements, /<key>com\.apple\.security\.cs\.allow-unsigned-executable-memory<\/key>\s*<true\/>/);
+
+  const mainEntitlementsPath = new URL("./main-app.entitlements.plist", import.meta.url);
+  const mainEntitlements = readFileSync(mainEntitlementsPath, "utf8");
+  assert.match(mainEntitlements, /<key>com\.apple\.security\.cs\.disable-library-validation<\/key>\s*<true\/>/);
+  assert.doesNotMatch(mainEntitlements, /com\.apple\.security\.cs\.allow-unsigned-executable-memory/);
+
+  const tauriConfigPath = new URL("../src-tauri/tauri.conf.json", import.meta.url);
+  const tauriConfig = JSON.parse(readFileSync(tauriConfigPath, "utf8"));
+  const configuredEntitlements = new URL(
+    tauriConfig.bundle.macOS.entitlements,
+    tauriConfigPath,
+  );
+  assert.equal(configuredEntitlements.pathname, mainEntitlementsPath.pathname);
+  assert.ok(existsSync(configuredEntitlements), "Tauri must use the main-app entitlement plist");
+
+  const calls = [];
+  signGuiBundle({
+    bundle: "/tmp/FloatDAW.app",
+    helper: "/tmp/FloatDAW.app/Contents/Helpers/FloatPluginHost.app",
+    desktopDir: "/workspace/apps/desktop",
+    execute: (command, args) => calls.push({ command, args }),
+  });
+
+  const helperSign = calls.find(({ args }) => args.includes("--entitlements"));
+  assert.ok(helperSign, "the helper must be signed with its dedicated entitlements");
+  assert.equal(helperSign.args[helperSign.args.indexOf("--entitlements") + 1], "/workspace/apps/desktop/scripts/plugin-host.entitlements.plist");
+  const mainSign = calls.find(({ args }) => args.at(-1) === "/tmp/FloatDAW.app" && args.includes("--sign"));
+  assert.ok(mainSign, "the main application must be signed");
+  assert.equal(mainSign.args.includes("--entitlements"), false, "the main application must not receive helper entitlements");
 });
 
 

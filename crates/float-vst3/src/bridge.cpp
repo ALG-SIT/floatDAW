@@ -2395,7 +2395,67 @@ int32_t float_vst3_view_attached_native(IPlugView* view, void* parent, const cha
     } else if (platform_type && std::strcmp(platform_type, "UIView") == 0) {
         type = kPlatformTypeUIView;
     }
+    // Do not hand a platform handle to a view that explicitly rejects this
+    // native embedding API. Some vendor views assume attached() is only called
+    // after this capability check and may initialize platform resources there.
+    if (view->isPlatformTypeSupported(type) != kResultTrue) return 2;
     return view->attached(parent, type) == kResultOk ? 1 : 0;
+}
+
+int32_t float_vst3_test_platform_support_precedes_attach() {
+    class View final : public IPlugView {
+    public:
+        tresult support_result = kResultFalse;
+        int support_calls = 0;
+        int attached_calls = 0;
+        uint32 refs = 1;
+        tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
+            if (!obj) return kInvalidArgument;
+            *obj = nullptr;
+            if (FUnknownPrivate::iidEqual(iid, IPlugView::iid) ||
+                FUnknownPrivate::iidEqual(iid, FUnknown::iid)) {
+                *obj = static_cast<IPlugView*>(this);
+                addRef();
+                return kResultOk;
+            }
+            return kNoInterface;
+        }
+        uint32 PLUGIN_API addRef() override { return ++refs; }
+        uint32 PLUGIN_API release() override { return --refs; }
+        tresult PLUGIN_API isPlatformTypeSupported(FIDString) override {
+            ++support_calls;
+            return support_result;
+        }
+        tresult PLUGIN_API attached(void*, FIDString) override {
+            ++attached_calls;
+            return kResultOk;
+        }
+        tresult PLUGIN_API removed() override { return kResultOk; }
+        tresult PLUGIN_API onWheel(float) override { return kResultFalse; }
+        tresult PLUGIN_API onKeyDown(char16, int16, int16) override { return kResultFalse; }
+        tresult PLUGIN_API onKeyUp(char16, int16, int16) override { return kResultFalse; }
+        tresult PLUGIN_API getSize(ViewRect*) override { return kNotImplemented; }
+        tresult PLUGIN_API onSize(ViewRect*) override { return kResultOk; }
+        tresult PLUGIN_API onFocus(TBool) override { return kResultOk; }
+        tresult PLUGIN_API setFrame(IPlugFrame*) override { return kResultOk; }
+        tresult PLUGIN_API canResize() override { return kResultFalse; }
+        tresult PLUGIN_API checkSizeConstraint(ViewRect*) override { return kResultFalse; }
+    } view;
+
+    if (float_vst3_view_attached_native(&view, nullptr, "NSView") != 2 ||
+        view.support_calls != 1 || view.attached_calls != 0 || view.refs != 1) {
+        return 0;
+    }
+    view.support_result = kResultTrue;
+    if (float_vst3_view_attached_native(&view, nullptr, "NSView") != 1 ||
+        view.support_calls != 2 || view.attached_calls != 1 || view.refs != 1) {
+        return 0;
+    }
+    view.support_result = kNotImplemented;
+    return float_vst3_view_attached_native(&view, nullptr, "NSView") == 2 &&
+                   view.support_calls == 3 && view.attached_calls == 1 && view.refs == 1
+               ? 1
+               : 0;
 }
 
 int32_t float_vst3_view_removed(IPlugView* view) {
