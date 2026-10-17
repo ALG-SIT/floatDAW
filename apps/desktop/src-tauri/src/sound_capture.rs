@@ -5,7 +5,8 @@ use crate::plugin_sound_library::{self, CaptureInput, ProbeInfo};
 use float_core::{PluginBackendKind, Project, StateBlobRef};
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -25,6 +26,7 @@ struct Job {
     name: String,
     bundle_path: Option<PathBuf>,
     key: String,
+    resolve_alias: Option<String>,
 }
 
 enum Source {
@@ -79,7 +81,7 @@ impl SoundCaptureWorker {
                         status.active = true;
                     }
                     let result = capture(&config_dir, &job, &worker_cancelled);
-                    if result.is_err() {
+                    if !capture_result_is_complete(&result) {
                         worker_seen
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -142,46 +144,75 @@ impl SoundCaptureWorker {
                 let Some(state_ref) = effect.state_ref().cloned() else {
                     continue;
                 };
-                let qualified = crate::agent_music_operations::qualified_id(effect.plugin_id());
-                let Some(entry) = canonical_catalog_entry(
-                    &qualified,
-                    effect.plugin_id().backend,
+                self.enqueue_effect_state(
+                    project_dir.clone(),
+                    effect.plugin_id(),
+                    state_ref,
                     &catalog.plugins,
-                ) else {
-                    continue;
-                };
-                // A generator that needs scheduled files/text is not a MIDI sound.
-                if qualified.starts_with("au:augn:") {
-                    continue;
-                }
-                let canonical_id = entry.id.clone();
-                let key = plugin_sound_library::capture_id(
-                    &canonical_id,
-                    &state_ref.hash,
-                    float_engine::PLUGIN_SOUND_PROBE_VERSION,
                 );
-                let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-                if !seen.insert(key.clone()) {
-                    continue;
-                }
-                let job = Job {
-                    source: Source::Saved {
-                        project_dir: project_dir.clone(),
-                        state_ref,
-                    },
-                    plugin: plugin_id_from_entry(effect.plugin_id().backend, entry),
-                    name: entry.name.clone(),
-                    bundle_path: entry.bundle_path.clone(),
-                    key: key.clone(),
-                };
-                // Count before sending so a fast receiver cannot underflow progress.
-                let mut status = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-                status.pending += 1;
-                if self.sender.try_send(Some(job)).is_err() {
-                    status.pending -= 1;
-                    seen.remove(&key);
-                }
             }
+        }
+    }
+
+    /// Enqueues a state blob and plug-in identity captured from the same committed preset batch.
+    pub(crate) fn enqueue_committed_plugin_state(
+        &self,
+        project_dir: PathBuf,
+        plugin_id: float_core::PluginId,
+        state_ref: StateBlobRef,
+    ) {
+        if self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let catalog = self.catalog.snapshot();
+        self.enqueue_effect_state(project_dir, &plugin_id, state_ref, &catalog.plugins);
+    }
+
+    fn enqueue_effect_state(
+        &self,
+        project_dir: PathBuf,
+        plugin_id: &float_core::PluginId,
+        state_ref: StateBlobRef,
+        catalog: &[crate::plugin_catalog::PluginCatalogEntry],
+    ) {
+        if !matches!(
+            plugin_id.backend,
+            PluginBackendKind::Vst3 | PluginBackendKind::Au
+        ) {
+            return;
+        }
+        let qualified = crate::agent_music_operations::qualified_id(plugin_id);
+        if qualified.starts_with("au:augn:") {
+            return;
+        }
+        let Some(entry) = canonical_catalog_entry(&qualified, plugin_id.backend, catalog) else {
+            return;
+        };
+        let key = plugin_sound_library::capture_id(
+            &entry.id,
+            &state_ref.hash,
+            float_engine::PLUGIN_SOUND_PROBE_VERSION,
+        );
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.insert(key.clone()) {
+            return;
+        }
+        let job = Job {
+            source: Source::Saved {
+                project_dir,
+                state_ref,
+            },
+            plugin: plugin_id_from_entry(plugin_id.backend, entry),
+            name: entry.name.clone(),
+            bundle_path: entry.bundle_path.clone(),
+            key: key.clone(),
+            resolve_alias: None,
+        };
+        let mut status = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        status.pending += 1;
+        if self.sender.try_send(Some(job)).is_err() {
+            status.pending -= 1;
+            seen.remove(&key);
         }
     }
 
@@ -199,11 +230,6 @@ impl SoundCaptureWorker {
             return;
         }
         let catalog = self.catalog.snapshot();
-        let Some(entry) = canonical_catalog_entry(&qualified, plugin.backend, &catalog.plugins)
-        else {
-            return;
-        };
-        let plugin = plugin_id_from_entry(plugin.backend, entry);
         let state = {
             let _save = match self.save_lock.lock() {
                 Ok(guard) => guard,
@@ -217,18 +243,106 @@ impl SoundCaptureWorker {
                 Err(_) => return,
             }
         };
-        CaptureQueue {
+        let queue = CaptureQueue {
             sender: &self.sender,
             progress: &self.progress,
             seen: &self.seen,
             config_dir: &self.config_dir,
-        }
-        .publish_native_snapshot(
-            plugin,
+        };
+        let Some(entry) = canonical_catalog_entry(&qualified, plugin.backend, &catalog.plugins)
+        else {
+            queue.store_native_snapshot(plugin, "Pending instrument".to_owned(), None, state, true);
+            return;
+        };
+        queue.publish_native_snapshot(
+            plugin_id_from_entry(plugin.backend, entry),
             entry.name.clone(),
             entry.bundle_path.clone(),
             state,
         );
+    }
+
+    /// Retries retained native snapshots after a catalog scan discovers their instrument.
+    pub(crate) fn retry_pending_native(&self) {
+        if self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let catalog = self.catalog.snapshot();
+        let mut pending = plugin_sound_library::list_captured_sounds(&self.config_dir)
+            .into_iter()
+            .filter(|(manifest, _)| manifest.probe.conditions["capture_pending"] == true)
+            .filter_map(|(manifest, _)| {
+                let backend = match manifest.format.as_str() {
+                    "vst3" => PluginBackendKind::Vst3,
+                    "au" => PluginBackendKind::Au,
+                    _ => return None,
+                };
+                let entry =
+                    canonical_catalog_entry(&manifest.plugin_id, backend, &catalog.plugins)?;
+                let canonical_sound_id = plugin_sound_library::capture_id(
+                    &entry.id,
+                    &manifest.state_hash,
+                    float_engine::PLUGIN_SOUND_PROBE_VERSION,
+                );
+                Some((manifest, backend, entry.clone(), canonical_sound_id))
+            })
+            .collect::<Vec<_>>();
+        pending.sort_by_key(|(manifest, _, _, canonical_id)| manifest.sound_id == *canonical_id);
+        for (manifest, backend, entry, canonical_sound_id) in pending {
+            let state_hash = manifest.state_hash.clone();
+            let canonical_ready =
+                plugin_sound_library::is_ready(&self.config_dir, &canonical_sound_id);
+            let has_active_embedding = canonical_ready
+                && crate::sound_embedding::active_audio_space_for(&self.config_dir).is_ok_and(
+                    |space| {
+                        plugin_sound_library::has_embedding_for_space(
+                            &self.config_dir,
+                            &canonical_sound_id,
+                            &space,
+                        )
+                    },
+                );
+            let Some((sound_id, key, resolve_alias)) = pending_native_target(
+                &manifest.sound_id,
+                &canonical_sound_id,
+                canonical_ready,
+                has_active_embedding,
+            ) else {
+                let _ = plugin_sound_library::mark_capture_embedding_present(
+                    &self.config_dir,
+                    &canonical_sound_id,
+                );
+                if manifest.sound_id != canonical_sound_id {
+                    let _ = plugin_sound_library::mark_capture_resolved(
+                        &self.config_dir,
+                        &manifest.sound_id,
+                        &canonical_sound_id,
+                    );
+                }
+                continue;
+            };
+            let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let job = Job {
+                source: Source::Captured {
+                    sound_id,
+                    state_hash,
+                },
+                plugin: plugin_id_from_entry(backend, &entry),
+                name: entry.name.clone(),
+                bundle_path: entry.bundle_path.clone(),
+                key: key.clone(),
+                resolve_alias,
+            };
+            let mut status = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+            status.pending += 1;
+            if self.sender.try_send(Some(job)).is_err() {
+                status.pending -= 1;
+                seen.remove(&key);
+            }
+        }
     }
 
     pub(crate) fn status(&self) -> Value {
@@ -269,19 +383,47 @@ impl Drop for SoundCaptureWorker {
 }
 
 fn capture(config_dir: &std::path::Path, job: &Job, cancelled: &AtomicBool) -> Result<bool, ()> {
-    let state = match &job.source {
+    let (state, captured_manifest) = match &job.source {
         Source::Saved {
             project_dir,
             state_ref,
-        } => float_persist::load_plugin_state(project_dir, state_ref).map_err(|_| ())?,
+        } => (load_plugin_state_bounded(project_dir, state_ref)?, None),
         Source::Captured {
             sound_id,
             state_hash,
-        } => plugin_sound_library::load_captured_state(config_dir, sound_id, state_hash)
-            .map_err(|_| ())?,
+        } => {
+            let directory = config_dir
+                .join(plugin_sound_library::CAPTURED_DIR)
+                .join(sound_id);
+            (
+                plugin_sound_library::load_captured_state(config_dir, sound_id, state_hash)
+                    .map_err(|_| ())?,
+                Some(plugin_sound_library::read_manifest(&directory).map_err(|_| ())?),
+            )
+        }
     };
-    let (sound_id, mut input) =
+    let (calculated_sound_id, mut input) =
         capture_input(&job.plugin, &job.name, job.bundle_path.as_deref(), state);
+    let pending_source_id = captured_manifest
+        .as_ref()
+        .map(|manifest| manifest.sound_id.clone());
+    let capture_pending = captured_manifest
+        .as_ref()
+        .is_some_and(|manifest| manifest.probe.conditions["capture_pending"] == true);
+    if let Some(manifest) = captured_manifest.as_ref() {
+        if manifest.plugin_id == input.plugin_id {
+            input.plugin_name = manifest.plugin_name.clone();
+            input.vendor = manifest.vendor.clone();
+            input.sound_name = Some(manifest.name.clone());
+        }
+        if let Some(conditions) = input.probe.conditions.as_object_mut() {
+            conditions.remove("needs_catalog");
+            if capture_pending {
+                conditions.insert("capture_pending".to_owned(), json!(true));
+            }
+        }
+    }
+    let sound_id = calculated_sound_id;
     if matches!(&job.source, Source::Saved { .. })
         && !plugin_sound_library::is_ready(config_dir, &sound_id)
     {
@@ -357,6 +499,13 @@ fn capture(config_dir: &std::path::Path, job: &Job, cancelled: &AtomicBool) -> R
             plugin_sound_library::has_embedding_for_space(config_dir, &sound_id, &space)
         })
     {
+        finalize_pending_capture(
+            config_dir,
+            &sound_id,
+            capture_pending,
+            pending_source_id.as_deref(),
+            job.resolve_alias.as_deref(),
+        )?;
         return Ok(true);
     }
     let Some((path, source_preview_hash)) =
@@ -376,9 +525,90 @@ fn capture(config_dir: &std::path::Path, job: &Job, cancelled: &AtomicBool) -> R
                 vector,
             )
             .map_err(|_| ())?;
+            finalize_pending_capture(
+                config_dir,
+                &sound_id,
+                capture_pending || job.resolve_alias.is_some(),
+                pending_source_id.as_deref(),
+                job.resolve_alias.as_deref(),
+            )?;
             Ok(true)
         }
         Err(_) => Ok(false),
+    }
+}
+
+fn finalize_pending_capture(
+    config_dir: &Path,
+    sound_id: &str,
+    pending: bool,
+    source_alias: Option<&str>,
+    queued_alias: Option<&str>,
+) -> Result<(), ()> {
+    if !pending && source_alias.is_none() && queued_alias.is_none() {
+        return Ok(());
+    }
+    plugin_sound_library::mark_capture_embedding_present(config_dir, sound_id).map_err(|_| ())?;
+    for alias in [source_alias, queued_alias].into_iter().flatten() {
+        if alias != sound_id {
+            plugin_sound_library::mark_capture_resolved(config_dir, alias, sound_id)
+                .map_err(|_| ())?;
+        }
+    }
+    Ok(())
+}
+
+fn load_plugin_state_bounded(project_dir: &Path, state_ref: &StateBlobRef) -> Result<Vec<u8>, ()> {
+    const MAX_PLUGIN_STATE_BYTES: u64 = 64 * 1024 * 1024;
+    if state_ref.hash.len() != 64
+        || !state_ref
+            .hash
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return Err(());
+    }
+    let path = project_dir
+        .join(float_persist::PLUGIN_STATE_DIR)
+        .join(&state_ref.hash);
+    let file = std::fs::File::open(path).map_err(|_| ())?;
+    if file.metadata().map_err(|_| ())?.len() > MAX_PLUGIN_STATE_BYTES {
+        return Err(());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PLUGIN_STATE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ())?;
+    if bytes.is_empty()
+        || bytes.len() as u64 > MAX_PLUGIN_STATE_BYTES
+        || blake3::hash(&bytes).to_hex().as_str() != state_ref.hash
+    {
+        return Err(());
+    }
+    Ok(bytes)
+}
+
+fn capture_result_is_complete(result: &Result<bool, ()>) -> bool {
+    matches!(result, Ok(true))
+}
+
+fn pending_native_target(
+    source_id: &str,
+    canonical_id: &str,
+    canonical_ready: bool,
+    has_active_embedding: bool,
+) -> Option<(String, String, Option<String>)> {
+    if has_active_embedding {
+        return None;
+    }
+    if canonical_ready {
+        Some((
+            canonical_id.to_owned(),
+            canonical_id.to_owned(),
+            (source_id != canonical_id).then(|| source_id.to_owned()),
+        ))
+    } else {
+        Some((source_id.to_owned(), source_id.to_owned(), None))
     }
 }
 
@@ -435,6 +665,27 @@ struct CaptureQueue<'a> {
 }
 
 impl CaptureQueue<'_> {
+    fn store_native_snapshot(
+        &self,
+        plugin: float_core::PluginId,
+        name: String,
+        bundle_path: Option<PathBuf>,
+        state: Vec<u8>,
+        needs_catalog: bool,
+    ) -> Option<(String, String)> {
+        let (sound_id, mut input) = capture_input(&plugin, &name, bundle_path.as_deref(), state);
+        input.probe.conditions["capture_pending"] = json!(true);
+        input.probe.conditions["needs_catalog"] = json!(needs_catalog);
+        let state_hash = blake3::hash(&input.state).to_hex().to_string();
+        if plugin_sound_library::load_captured_state(self.config_dir, &sound_id, &state_hash)
+            .is_err()
+            && plugin_sound_library::store_captured_sound(self.config_dir, input).is_err()
+        {
+            return None;
+        }
+        Some((sound_id, state_hash))
+    }
+
     fn publish_native_snapshot(
         &self,
         plugin: float_core::PluginId,
@@ -442,15 +693,16 @@ impl CaptureQueue<'_> {
         bundle_path: Option<PathBuf>,
         state: Vec<u8>,
     ) -> bool {
-        let (sound_id, input) = capture_input(&plugin, &name, bundle_path.as_deref(), state);
-        let state_hash = blake3::hash(&input.state).to_hex().to_string();
         // Publish state before checking the content-keyed probe deduplication set.
-        if plugin_sound_library::load_captured_state(self.config_dir, &sound_id, &state_hash)
-            .is_err()
-            && plugin_sound_library::store_captured_sound(self.config_dir, input).is_err()
-        {
+        let Some((sound_id, state_hash)) = self.store_native_snapshot(
+            plugin.clone(),
+            name.clone(),
+            bundle_path.clone(),
+            state,
+            false,
+        ) else {
             return false;
-        }
+        };
         let key = sound_id.clone();
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         if !seen.insert(key.clone()) {
@@ -466,6 +718,7 @@ impl CaptureQueue<'_> {
             name,
             bundle_path,
             key: key.clone(),
+            resolve_alias: None,
         };
         let mut status = self.progress.lock().unwrap_or_else(|e| e.into_inner());
         status.pending += 1;
@@ -590,6 +843,185 @@ mod tests {
             captured_state
         );
         assert_eq!(live_state[0], 99);
+    }
+
+    #[test]
+    fn native_snapshot_is_persisted_for_catalog_retry_without_a_probe_job() {
+        let config_dir = tempfile::tempdir().unwrap();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let progress = Mutex::new(Progress::default());
+        let seen = Mutex::new(HashSet::new());
+        let plugin = float_core::PluginId {
+            backend: PluginBackendKind::Vst3,
+            id: "/Library/Audio/Plug-Ins/VST3/Pending.vst3".into(),
+        };
+        let bytes = vec![8, 5, 3, 1];
+        let state_hash = blake3::hash(&bytes).to_hex().to_string();
+        let queue = CaptureQueue {
+            sender: &sender,
+            progress: &progress,
+            seen: &seen,
+            config_dir: config_dir.path(),
+        };
+
+        let (sound_id, stored_hash) = queue
+            .store_native_snapshot(
+                plugin,
+                "Pending instrument".into(),
+                None,
+                bytes.clone(),
+                true,
+            )
+            .unwrap();
+        let manifest = plugin_sound_library::read_manifest(
+            &config_dir
+                .path()
+                .join(plugin_sound_library::CAPTURED_DIR)
+                .join(&sound_id),
+        )
+        .unwrap();
+        assert_eq!(stored_hash, state_hash);
+        assert_eq!(manifest.probe.conditions["capture_pending"], true);
+        assert_eq!(manifest.probe.conditions["needs_catalog"], true);
+        assert_eq!(
+            plugin_sound_library::load_captured_state(config_dir.path(), &sound_id, &state_hash)
+                .unwrap(),
+            bytes
+        );
+        assert!(receiver.try_recv().is_err());
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn saved_state_reads_are_bounded_and_hash_verified() {
+        let project_dir = tempfile::tempdir().unwrap();
+        let blob_dir = project_dir.path().join(float_persist::PLUGIN_STATE_DIR);
+        std::fs::create_dir_all(&blob_dir).unwrap();
+        let bytes = b"saved plugin state";
+        let hash = blake3::hash(bytes).to_hex().to_string();
+        std::fs::write(blob_dir.join(&hash), bytes).unwrap();
+        assert_eq!(
+            load_plugin_state_bounded(project_dir.path(), &StateBlobRef { hash: hash.clone() })
+                .unwrap(),
+            bytes
+        );
+        assert!(
+            load_plugin_state_bounded(
+                project_dir.path(),
+                &StateBlobRef {
+                    hash: "f".repeat(64)
+                }
+            )
+            .is_err()
+        );
+
+        let oversize_hash = "a".repeat(64);
+        let oversized = std::fs::File::create(blob_dir.join(&oversize_hash)).unwrap();
+        oversized.set_len(64 * 1024 * 1024 + 1).unwrap();
+        assert!(
+            load_plugin_state_bounded(
+                project_dir.path(),
+                &StateBlobRef {
+                    hash: oversize_hash
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn embedding_degraded_results_do_not_permanently_dedupe_capture() {
+        assert!(capture_result_is_complete(&Ok(true)));
+        assert!(!capture_result_is_complete(&Ok(false)));
+        assert!(!capture_result_is_complete(&Err(())));
+    }
+
+    #[test]
+    fn ready_preview_without_embedding_retries_canonical_state_and_keeps_alias() {
+        let selected = pending_native_target("alias-id", "canonical-id", true, false).unwrap();
+        assert_eq!(selected.0, "canonical-id");
+        assert_eq!(selected.1, "canonical-id");
+        assert_eq!(selected.2.as_deref(), Some("alias-id"));
+        assert!(pending_native_target("same", "same", true, true).is_none());
+        assert_eq!(
+            pending_native_target("alias-id", "canonical-id", false, false)
+                .unwrap()
+                .0,
+            "alias-id"
+        );
+    }
+
+    #[test]
+    fn worker_retries_cached_ready_sound_after_embedding_is_unavailable() {
+        let config_dir = tempfile::tempdir().unwrap();
+        let catalog = PluginCatalogManager::default();
+        let entry = fixture();
+        catalog.publish_test_catalog(vec![entry.clone()]);
+        let plugin = float_core::PluginId {
+            backend: PluginBackendKind::Vst3,
+            id: entry.id.trim_start_matches("vst3:").to_owned(),
+        };
+        let state = vec![9, 8, 7, 6];
+        let (sound_id, mut input) = capture_input(&plugin, &entry.name, None, state.clone());
+        input.probe.status = "ready".to_owned();
+        input.probe.conditions["capture_pending"] = json!(true);
+        input.audio = vec![0.1, -0.1, 0.2, -0.2];
+        input.analysis = json!({"peak":0.2,"rms":0.158});
+        let stored = plugin_sound_library::store_captured_sound(config_dir.path(), input).unwrap();
+        assert_eq!(stored.sound_id, sound_id);
+        assert!(stored.ready);
+
+        let worker = SoundCaptureWorker::new(
+            config_dir.path().to_path_buf(),
+            catalog,
+            Arc::new(Mutex::new(())),
+        )
+        .unwrap();
+        for expected_completed in 1..=2 {
+            worker.retry_pending_native();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let status = worker.status();
+                if status["completed"].as_u64() == Some(expected_completed)
+                    && status["pending"].as_u64() == Some(0)
+                    && status["active"] == false
+                {
+                    assert_eq!(status["embedding_unavailable"], expected_completed);
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "capture did not settle: {status}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let manifest = plugin_sound_library::read_manifest(
+            &config_dir
+                .path()
+                .join(plugin_sound_library::CAPTURED_DIR)
+                .join(&sound_id),
+        )
+        .unwrap();
+        assert_eq!(
+            manifest.state_hash,
+            blake3::hash(&state).to_hex().to_string()
+        );
+        assert_eq!(manifest.probe.conditions["capture_pending"], true);
+        assert_eq!(manifest.status, "ready");
+        assert!(manifest.embedding.is_none());
+        assert_eq!(manifest.preview_hash, stored.preview_hash);
+        assert_eq!(
+            plugin_sound_library::load_captured_state(
+                config_dir.path(),
+                &sound_id,
+                &manifest.state_hash,
+            )
+            .unwrap(),
+            state
+        );
+        worker.cancel();
+        assert!(worker.is_cancelled());
     }
 
     #[test]

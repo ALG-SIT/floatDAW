@@ -25,7 +25,7 @@ fn scan_slot_expired(started: Option<std::time::Instant>) -> bool {
 }
 
 /// A catalog entry exposed to the projectless shell.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PluginCatalogEntry {
     /// Stable backend-qualified identifier.
     pub id: String,
@@ -46,7 +46,7 @@ pub struct PluginCatalogEntry {
 }
 
 /// Scan lifecycle state returned by the stable IPC contract.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginScanPhase {
     /// No scan has run yet.
@@ -62,7 +62,7 @@ pub enum PluginScanPhase {
 }
 
 /// Progress and failure information for plug-in discovery.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginScanStatus {
     /// Current lifecycle phase.
     pub phase: PluginScanPhase,
@@ -182,6 +182,7 @@ impl PluginCatalogManager {
     ) -> Result<(), String> {
         let publication = {
             let mut state = self.lock_state();
+            let mut changed = false;
             if state.cache_path.is_none() {
                 let path = config_dir.join("plugin-catalog.json");
                 // Cap the read itself: metadata alone cannot bound allocation.
@@ -195,6 +196,7 @@ impl PluginCatalogManager {
                     && let Ok(plugins) = serde_json::from_slice::<Vec<PluginCatalogEntry>>(&bounded)
                 {
                     state.plugins = plugins;
+                    changed = true;
                     state.status.phase = PluginScanPhase::Ready;
                     state.status.discovered = state.plugins.len();
                 }
@@ -202,17 +204,29 @@ impl PluginCatalogManager {
             }
             state.disabled = disabled.to_vec();
             for entry in &mut state.plugins {
-                entry.enabled = !disabled.contains(&entry.id);
+                let enabled = !disabled.contains(&entry.id);
+                if entry.enabled != enabled {
+                    entry.enabled = enabled;
+                    changed = true;
+                }
                 if entry
                     .bundle_path
                     .as_ref()
                     .is_some_and(|path| !path.exists())
                 {
-                    entry.available = false;
-                    entry.availability_reason = Some("plugin bundle is no longer installed".into());
+                    let reason = "plugin bundle is no longer installed";
+                    if entry.available || entry.availability_reason.as_deref() != Some(reason) {
+                        entry.available = false;
+                        entry.availability_reason = Some(reason.into());
+                        changed = true;
+                    }
                 }
             }
-            state.subscribers.clone()
+            if changed {
+                state.subscribers.clone()
+            } else {
+                Vec::new()
+            }
         };
         notify_subscribers(publication);
         Ok(())
@@ -392,6 +406,7 @@ impl PluginCatalogManager {
             let Some(entry) = state.plugins.iter_mut().find(|entry| entry.id == id) else {
                 return Err("plugin is not present in the catalog".to_owned());
             };
+            let changed = entry.enabled != enabled;
             entry.enabled = enabled;
             // Keep the disabled list in sync so a scan that completes afterwards
             // rebuilds entries with the same preference instead of clobbering it.
@@ -400,7 +415,11 @@ impl PluginCatalogManager {
             } else if !state.disabled.iter().any(|candidate| candidate == id) {
                 state.disabled.push(id.to_owned());
             }
-            state.subscribers.clone()
+            if changed {
+                state.subscribers.clone()
+            } else {
+                Vec::new()
+            }
         };
         notify_subscribers(publication);
         Ok(())
@@ -411,10 +430,17 @@ impl PluginCatalogManager {
         let publication = {
             let mut state = self.lock_state();
             state.disabled = disabled.to_vec();
+            let mut changed = false;
             for entry in &mut state.plugins {
-                entry.enabled = !disabled.iter().any(|id| id == &entry.id);
+                let enabled = !disabled.iter().any(|id| id == &entry.id);
+                changed |= entry.enabled != enabled;
+                entry.enabled = enabled;
             }
-            state.subscribers.clone()
+            if changed {
+                state.subscribers.clone()
+            } else {
+                Vec::new()
+            }
         };
         notify_subscribers(publication);
         Ok(())
@@ -584,6 +610,50 @@ mod tests {
         let manager = PluginCatalogManager::default();
         manager.restore_cache(temporary.path(), &[]).unwrap();
         assert!(manager.snapshot().plugins.is_empty());
+    }
+
+    #[test]
+    fn unchanged_cache_restore_does_not_publish_repeated_catalog_events() {
+        let temporary = tempfile::tempdir().unwrap();
+        let manager = PluginCatalogManager::default();
+        let subscription = manager.subscribe();
+        subscription
+            .recv_timeout(Duration::from_millis(10))
+            .unwrap();
+
+        manager.restore_cache(temporary.path(), &[]).unwrap();
+        manager.restore_cache(temporary.path(), &[]).unwrap();
+        assert!(matches!(
+            subscription.recv_timeout(Duration::from_millis(10)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+
+        let nonempty = tempfile::tempdir().unwrap();
+        let plugins = catalog_entries(
+            vec![PluginDescriptor::effect(
+                PluginId {
+                    backend: BackendKind::BuiltIn,
+                    id: "float.eq".to_owned(),
+                },
+                "Float EQ",
+            )],
+            &[],
+        );
+        save_catalog(&nonempty.path().join("plugin-catalog.json"), &plugins).unwrap();
+        let populated = PluginCatalogManager::default();
+        let populated_subscription = populated.subscribe();
+        populated_subscription
+            .recv_timeout(Duration::from_millis(10))
+            .unwrap();
+        populated.restore_cache(nonempty.path(), &[]).unwrap();
+        populated_subscription
+            .recv_timeout(Duration::from_millis(10))
+            .unwrap();
+        populated.restore_cache(nonempty.path(), &[]).unwrap();
+        assert!(matches!(
+            populated_subscription.recv_timeout(Duration::from_millis(10)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
     }
 
     #[test]

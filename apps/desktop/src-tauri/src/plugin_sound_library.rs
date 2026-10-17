@@ -359,6 +359,11 @@ pub(crate) fn update_embedding(
         return Err(CaptureError::Invalid("preview WAV digest mismatch"));
     }
     manifest.embedding = Some(embedding);
+    if let Some(conditions) = manifest.probe.conditions.as_object_mut()
+        && conditions.contains_key("capture_pending")
+    {
+        conditions.insert("capture_pending".to_owned(), serde_json::Value::Bool(false));
+    }
     let pending = directory.join(format!(".manifest.{}.tmp", uuid::Uuid::new_v4()));
     write_synced(&pending, &serde_json::to_vec_pretty(&manifest)?)?;
     std::fs::rename(&pending, directory.join("manifest.json"))?;
@@ -396,10 +401,17 @@ pub(crate) fn read_stored(directory: &Path) -> Result<StoredSound, CaptureError>
 }
 
 fn stored_from_manifest(manifest: SoundManifest) -> Result<StoredSound, CaptureError> {
+    let plugin_id = if manifest.probe.conditions["needs_catalog"] == true
+        && manifest.plugin_id.contains(['/', '\\'])
+    {
+        "vst3:pending-catalog".to_owned()
+    } else {
+        manifest.plugin_id.clone()
+    };
     Ok(StoredSound {
         sound_id: manifest.sound_id,
         name: manifest.name,
-        plugin_id: manifest.plugin_id,
+        plugin_id,
         plugin_name: manifest.plugin_name,
         ready: manifest.status == "ready",
         probe: manifest.probe,
@@ -431,10 +443,96 @@ pub(crate) fn list_captured_sounds(config_dir: &Path) -> Vec<(SoundManifest, Pat
             }
             let directory = entry.path();
             let manifest = read_manifest(&directory).ok()?;
+            if manifest.probe.conditions["resolved_to"].is_string() {
+                return None;
+            }
+            if read_bounded(&directory.join("resolved-to"), 64)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .is_some_and(|id| valid_hash(&id))
+            {
+                return None;
+            }
             (directory.file_name()?.to_string_lossy() == manifest.sound_id)
                 .then_some((manifest, directory))
         })
         .collect()
+}
+
+/// Marks a retained state-only catalog alias as resolved after its canonical sound is ready.
+pub(crate) fn mark_capture_resolved(
+    config_dir: &Path,
+    sound_id: &str,
+    canonical_sound_id: &str,
+) -> Result<(), CaptureError> {
+    if !valid_hash(sound_id) || !valid_hash(canonical_sound_id) {
+        return Err(CaptureError::Invalid("sound identifier"));
+    }
+    if sound_id == canonical_sound_id {
+        return Ok(());
+    }
+    let root = config_dir.join(CAPTURED_DIR);
+    let _lock = sound_lock(&root, sound_id)?;
+    let directory = root.join(sound_id);
+    let manifest = read_manifest(&directory)?;
+    let marker = directory.join("resolved-to");
+    if marker.exists() {
+        let resolved = read_bounded(&marker, 64)?;
+        return if resolved == canonical_sound_id.as_bytes() {
+            Ok(())
+        } else {
+            Err(CaptureError::Invalid("capture alias already resolved"))
+        };
+    }
+    if manifest.probe.conditions["needs_catalog"] != true {
+        return Err(CaptureError::Invalid(
+            "source is not a pending catalog alias",
+        ));
+    }
+    if manifest.state_hash != read_manifest(&root.join(canonical_sound_id))?.state_hash
+        || !is_ready(config_dir, canonical_sound_id)
+        || read_state(&directory, &manifest.state_hash)?
+            != read_state(&root.join(canonical_sound_id), &manifest.state_hash)?
+    {
+        return Err(CaptureError::Invalid(
+            "canonical capture does not match state",
+        ));
+    }
+    let pending = directory.join("resolved-to.pending");
+    write_synced(&pending, canonical_sound_id.as_bytes())?;
+    std::fs::rename(&pending, marker)?;
+    sync_dir(&directory)?;
+    Ok(())
+}
+
+/// Clears native capture retry status when a matching active-space vector already exists.
+pub(crate) fn mark_capture_embedding_present(
+    config_dir: &Path,
+    sound_id: &str,
+) -> Result<(), CaptureError> {
+    if !valid_hash(sound_id) {
+        return Err(CaptureError::Invalid("sound identifier"));
+    }
+    let root = config_dir.join(CAPTURED_DIR);
+    let _lock = sound_lock(&root, sound_id)?;
+    let directory = root.join(sound_id);
+    let mut manifest = read_manifest(&directory)?;
+    if manifest.status != "ready" || !is_ready(config_dir, sound_id) || manifest.embedding.is_none()
+    {
+        return Err(CaptureError::Invalid("capture embedding is not ready"));
+    }
+    if manifest.probe.conditions["capture_pending"] != true {
+        return Ok(());
+    }
+    let Some(conditions) = manifest.probe.conditions.as_object_mut() else {
+        return Err(CaptureError::Invalid("capture conditions are invalid"));
+    };
+    conditions.insert("capture_pending".to_owned(), serde_json::Value::Bool(false));
+    let pending = directory.join(format!(".manifest.{}.tmp", uuid::Uuid::new_v4()));
+    write_synced(&pending, &serde_json::to_vec_pretty(&manifest)?)?;
+    std::fs::rename(&pending, directory.join("manifest.json"))?;
+    sync_dir(&directory)?;
+    Ok(())
 }
 
 /// Reads opaque state and verifies its declared digest.
@@ -472,6 +570,9 @@ fn valid_hash(value: &str) -> bool {
 }
 
 fn validate_manifest(directory: &Path, manifest: &SoundManifest) -> Result<(), CaptureError> {
+    let pending_vst3_alias = manifest.format == "vst3"
+        && manifest.probe.status == "needs_probe"
+        && manifest.probe.conditions["needs_catalog"] == true;
     let identity_ok = matches!(manifest.format.as_str(), "vst3" | "au")
         && (manifest.format == "vst3") == manifest.plugin_id.starts_with("vst3:")
         && (manifest.format == "au") == manifest.plugin_id.starts_with("au:")
@@ -479,8 +580,19 @@ fn validate_manifest(directory: &Path, manifest: &SoundManifest) -> Result<(), C
         && !manifest
             .plugin_id
             .bytes()
-            .any(|byte| byte.is_ascii_control() || matches!(byte, b'/' | b'\\'));
+            .any(|byte| byte.is_ascii_control())
+        && (!manifest.plugin_id.contains(['/', '\\']) || pending_vst3_alias);
     let canonical_vst3 = manifest.format != "vst3"
+        || (pending_vst3_alias
+            && manifest
+                .plugin_id
+                .strip_prefix("vst3:")
+                .is_some_and(|alias| {
+                    !alias.is_empty()
+                        && alias.len() <= 250
+                        && !alias.contains('\\')
+                        && !alias.bytes().any(|byte| byte.is_ascii_control())
+                }))
         || manifest
             .plugin_id
             .strip_prefix("vst3:")
@@ -587,17 +699,19 @@ fn validate(input: &CaptureInput) -> Result<(), CaptureError> {
             "plugin identity, probe version, or state",
         ));
     }
+    let pending_vst3_alias = input.format == "vst3"
+        && input.probe.status == "needs_probe"
+        && input.probe.conditions["needs_catalog"] == true;
     if !matches!(input.format.as_str(), "vst3" | "au")
         || !(input.plugin_id.starts_with("vst3:") || input.plugin_id.starts_with("au:"))
         || (input.format == "vst3") != input.plugin_id.starts_with("vst3:")
-        || input
-            .plugin_id
-            .bytes()
-            .any(|byte| byte.is_ascii_control() || matches!(byte, b'/' | b'\\'))
+        || (input.plugin_id.bytes().any(|byte| byte.is_ascii_control())
+            || (input.plugin_id.contains(['/', '\\']) && !pending_vst3_alias))
     {
         return Err(CaptureError::Invalid("backend-qualified plugin identity"));
     }
     if input.format == "vst3"
+        && !pending_vst3_alias
         && !input.plugin_id.strip_prefix("vst3:").is_some_and(|class| {
             class.len() == 32 && class.bytes().all(|byte| byte.is_ascii_hexdigit())
         })
@@ -882,6 +996,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut sound = input();
         sound.embedding = None;
+        sound.probe.conditions["capture_pending"] = serde_json::Value::Bool(true);
         let stored = store_captured_sound(dir.path(), sound).unwrap();
         let (path, source_preview_hash) = preview_snapshot(dir.path(), &stored.sound_id).unwrap();
         let embedding = input().embedding.unwrap();
@@ -895,6 +1010,7 @@ mod tests {
         let sound_dir = directory(dir.path(), &stored.sound_id);
         let manifest = read_manifest(&sound_dir).unwrap();
         assert_eq!(manifest.embedding, Some(embedding));
+        assert_eq!(manifest.probe.conditions["capture_pending"], false);
         assert!(std::fs::read(path).unwrap().len() > 44);
         assert_eq!(
             read_state(&sound_dir, &stored.state_hash).unwrap(),
@@ -1049,6 +1165,59 @@ mod tests {
             read_state(&directory(dir.path(), &stored.sound_id), &stored.state_hash).unwrap(),
             [1, 2, 3, 4]
         );
+    }
+
+    #[test]
+    fn pending_vst3_bundle_alias_stays_private_and_resolves_to_canonical_sound() {
+        let config_dir = tempfile::tempdir().unwrap();
+        let mut pending = input();
+        pending.plugin_id = "vst3:/Library/Audio/Plug-Ins/VST3/Test.vst3".into();
+        pending.format = "vst3".into();
+        pending.probe.status = "needs_probe".into();
+        pending.probe.conditions = serde_json::json!({
+            "capture_pending": true,
+            "needs_catalog": true
+        });
+        pending.audio.clear();
+        pending.analysis = Value::Null;
+        let alias = store_captured_sound(config_dir.path(), pending.clone()).unwrap();
+        assert!(!alias.ready);
+        assert_eq!(
+            read_stored(&config_dir.path().join(CAPTURED_DIR).join(&alias.sound_id))
+                .unwrap()
+                .plugin_id,
+            "vst3:pending-catalog"
+        );
+
+        let mut canonical = input();
+        canonical.plugin_id = "vst3:0123456789abcdef0123456789abcdef".into();
+        canonical.format = "vst3".into();
+        canonical.state = pending.state.clone();
+        let canonical = store_captured_sound(config_dir.path(), canonical).unwrap();
+        mark_capture_resolved(config_dir.path(), &alias.sound_id, &canonical.sound_id).unwrap();
+
+        let listed = list_captured_sounds(config_dir.path());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0.sound_id, canonical.sound_id);
+        let alias_dir = config_dir.path().join(CAPTURED_DIR).join(&alias.sound_id);
+        assert_eq!(
+            read_bounded(&alias_dir.join("resolved-to"), 64).unwrap(),
+            canonical.sound_id.as_bytes()
+        );
+        assert_eq!(
+            read_state(&alias_dir, &alias.state_hash).unwrap(),
+            pending.state
+        );
+    }
+
+    #[test]
+    fn resolving_a_canonical_sound_to_itself_does_not_hide_it() {
+        let config_dir = tempfile::tempdir().unwrap();
+        let stored = store_captured_sound(config_dir.path(), input()).unwrap();
+        mark_capture_resolved(config_dir.path(), &stored.sound_id, &stored.sound_id).unwrap();
+        let listed = list_captured_sounds(config_dir.path());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0.sound_id, stored.sound_id);
     }
 
     #[test]

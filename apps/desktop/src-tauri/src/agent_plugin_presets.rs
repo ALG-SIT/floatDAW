@@ -438,10 +438,17 @@ fn sound_summary(
     plugin_usable: bool,
     preview_ready: bool,
 ) -> Value {
+    let plugin_id = if manifest.probe.conditions["needs_catalog"] == true
+        && manifest.plugin_id.contains(['/', '\\'])
+    {
+        "vst3:pending-catalog"
+    } else {
+        &manifest.plugin_id
+    };
     json!({
         "sound_id": manifest.sound_id,
         "name": manifest.name,
-        "plugin_id": manifest.plugin_id,
+        "plugin_id": plugin_id,
         "plugin": manifest.plugin_name,
         "vendor": manifest.vendor,
         "format": manifest.format,
@@ -525,6 +532,22 @@ fn search_sounds(
     config_dir: &Path,
     args: SearchSoundsArgs,
 ) -> ToolResult<Value> {
+    search_sounds_with_embedding(plugins, config_dir, args, |query| {
+        crate::sound_embedding::embed_text_for(config_dir, query)
+    })
+}
+
+fn search_sounds_with_embedding(
+    plugins: &[PluginCatalogEntry],
+    config_dir: &Path,
+    args: SearchSoundsArgs,
+    embed_text: impl FnOnce(
+        &str,
+    ) -> Result<
+        crate::sound_embedding::SoundEmbedding,
+        crate::sound_embedding::SoundEmbeddingError,
+    >,
+) -> ToolResult<Value> {
     let query = args.query.trim();
     if query.is_empty() || query.len() > 4_000 {
         return Err(invalid(
@@ -555,28 +578,64 @@ fn search_sounds(
         }
     }
 
-    let embedded = crate::sound_embedding::embed_text_for(config_dir, query);
-    let (query_embedding, degraded_reason) = match embedded {
-        Ok(embedding) => (Some(embedding), None),
-        Err(error) => (None, Some(error.code)),
-    };
-    let query_words = query.to_lowercase();
-    let mut results: Vec<_> = plugin_sound_library::list_captured_sounds(config_dir)
+    let candidates: Vec<_> = plugin_sound_library::list_captured_sounds(config_dir)
         .into_iter()
-        .filter(|(manifest, directory)| {
-            if manifest.status == "ready" {
+        .filter_map(|(manifest, directory)| {
+            if !args
+                .numeric_filters
+                .as_ref()
+                .is_none_or(|filters| matches_numeric_filters(&manifest, filters))
+            {
+                return None;
+            }
+            let ready = manifest.status == "ready";
+            let eligible = if manifest.status == "ready" {
                 plugin_sound_library::is_ready(config_dir, &manifest.sound_id)
             } else {
                 args.include_unready
-                    && plugin_sound_library::read_state(directory, &manifest.state_hash).is_ok()
+                    && plugin_sound_library::read_state(&directory, &manifest.state_hash).is_ok()
+            };
+            eligible.then_some((manifest, ready))
+        })
+        .collect();
+
+    let mut degraded_reason = None;
+    let query_embedding = if candidates
+        .iter()
+        .any(|(manifest, ready)| *ready && manifest.embedding.is_some())
+    {
+        match crate::sound_embedding::active_audio_space_for(config_dir) {
+            Ok(space)
+                if candidates.iter().any(|(manifest, ready)| {
+                    *ready
+                        && manifest
+                            .embedding
+                            .as_ref()
+                            .is_some_and(|embedding| embedding.matches_space(&space))
+                }) =>
+            {
+                match embed_text(query) {
+                    Ok(embedding) => Some(embedding),
+                    Err(error) => {
+                        degraded_reason = Some(error.code);
+                        None
+                    }
+                }
             }
-        })
-        .filter(|(manifest, _)| {
-            args.numeric_filters
-                .as_ref()
-                .is_none_or(|filters| matches_numeric_filters(manifest, filters))
-        })
-        .filter_map(|(manifest, directory)| {
+            Ok(_) => None,
+            Err(error) => {
+                degraded_reason = Some(error.code);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let query_words = query.to_lowercase();
+    let mut results: Vec<_> = candidates
+        .into_iter()
+        .filter_map(|(manifest, ready)| {
             let text_match = format!(
                 "{} {} {} {}",
                 manifest.name,
@@ -588,7 +647,7 @@ fn search_sounds(
             let lexical = query_words
                 .split_whitespace()
                 .all(|word| text_match.contains(word));
-            let similarity = (manifest.status == "ready")
+            let similarity = ready
                 .then_some(())
                 .and(query_embedding.as_ref())
                 .and_then(|query| {
@@ -598,7 +657,7 @@ fn search_sounds(
                         .then(|| cosine_similarity(&query.vector, &saved.vector))?
                 });
             let semantic = similarity.is_some();
-            (semantic || lexical).then_some((manifest, directory, similarity, lexical))
+            (semantic || lexical).then_some((manifest, ready, similarity, lexical))
         })
         .collect();
     results.sort_by(|left, right| {
@@ -616,12 +675,12 @@ fn search_sounds(
     let page: Vec<_> = results
         .iter()
         .take(limit)
-        .map(|(manifest, _directory, score, _)| {
+        .map(|(manifest, ready, score, _)| {
             sound_summary(
                 manifest,
                 *score,
                 plugin_usable(&manifest.plugin_id, plugins),
-                plugin_sound_library::is_ready(config_dir, &manifest.sound_id),
+                *ready,
             )
         })
         .collect();
@@ -1237,7 +1296,7 @@ mod tests {
         .unwrap();
         assert_eq!(hidden["total"], 0);
 
-        let visible = search_sounds(
+        let visible = search_sounds_with_embedding(
             &[],
             dir.path(),
             SearchSoundsArgs {
@@ -1246,6 +1305,7 @@ mod tests {
                 numeric_filters: None,
                 include_unready: true,
             },
+            |_| panic!("state-only search must not start embedding inference"),
         )
         .unwrap();
         assert_eq!(visible["total"], 1);
@@ -1256,6 +1316,176 @@ mod tests {
             Value::Null
         );
         assert_eq!(visible["search"]["semantic"], false);
+    }
+
+    #[test]
+    fn search_skips_embedding_without_a_compatible_ready_vector() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vector = vec![0.0; 768];
+        vector[0] = 1.0;
+        let stored = plugin_sound_library::store_captured_sound(
+            dir.path(),
+            plugin_sound_library::CaptureInput {
+                plugin_id: "vst3:5653544E694B386B6F6E74616B742038".into(),
+                plugin_name: "Fixture Synth".into(),
+                vendor: Some("Fixture Audio".into()),
+                format: "vst3".into(),
+                plugin_version: None,
+                sound_name: Some("Warm Pad".into()),
+                state: vec![4, 5, 6],
+                audio: (0..64)
+                    .map(|sample| (sample as f32 * 0.1).sin() * 0.25)
+                    .flat_map(|sample| [sample, sample])
+                    .collect(),
+                sample_rate: 48_000,
+                channels: 2,
+                probe: plugin_sound_library::ProbeInfo {
+                    version: "probe-v1".into(),
+                    conditions: json!({"notes": [60]}),
+                    status: "ready".into(),
+                    error_class: None,
+                },
+                analysis: Value::Null,
+                embedding: Some(crate::sound_embedding::SoundEmbedding {
+                    space_profile: "float-sound-search-v1".into(),
+                    vector,
+                    model_id: "different-model".into(),
+                    revision: "immutable-test-revision".into(),
+                    dimensions: 768,
+                    normalization: "l2".into(),
+                    prompt: None,
+                    preprocessing: Some("fixture".into()),
+                }),
+            },
+        )
+        .unwrap();
+        assert!(stored.ready);
+
+        let result = search_sounds_with_embedding(
+            &[],
+            dir.path(),
+            SearchSoundsArgs {
+                query: "warm pad".into(),
+                limit: Some(10),
+                numeric_filters: None,
+                include_unready: false,
+            },
+            |_| panic!("a vector from another space must not start inference"),
+        )
+        .unwrap();
+        assert_eq!(result["total"], 1);
+        assert_eq!(result["sounds"][0]["sound_id"], stored.sound_id);
+        assert_eq!(
+            result["sounds"][0]["embedding_cosine_similarity"],
+            Value::Null
+        );
+        assert_eq!(result["search"]["semantic"], false);
+        assert_eq!(
+            result["search"]["reason"],
+            "no_captured_vectors_in_matching_embedding_space"
+        );
+    }
+
+    #[test]
+    fn empty_search_does_not_start_embedding_inference() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = search_sounds_with_embedding(
+            &[],
+            dir.path(),
+            SearchSoundsArgs {
+                query: "warm pad".into(),
+                limit: Some(10),
+                numeric_filters: None,
+                include_unready: false,
+            },
+            |_| panic!("an empty library must not start inference"),
+        )
+        .unwrap();
+        assert_eq!(result["total"], 0);
+        assert_eq!(result["search"]["semantic"], false);
+        assert_eq!(
+            result["search"]["reason"],
+            "no_captured_vectors_in_matching_embedding_space"
+        );
+    }
+
+    #[test]
+    fn search_uses_embeddings_when_a_ready_vector_matches_the_active_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = dir.path().join("sound-library");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::write(
+            runtime_dir.join("embedding-runtime.json"),
+            json!({
+                "python": "/usr/bin/python3",
+                "model_id": "test-model",
+                "revision": "0123456789abcdef0123456789abcdef01234567",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let space = crate::sound_embedding::active_audio_space_for(dir.path()).unwrap();
+        let mut vector = vec![0.0; space.dimensions];
+        vector[0] = 1.0;
+        let embedding = crate::sound_embedding::SoundEmbedding {
+            space_profile: space.profile,
+            vector,
+            model_id: space.model_id,
+            revision: space.revision,
+            dimensions: space.dimensions,
+            normalization: space.normalization,
+            prompt: Some("search_query".into()),
+            preprocessing: None,
+        };
+        plugin_sound_library::store_captured_sound(
+            dir.path(),
+            plugin_sound_library::CaptureInput {
+                plugin_id: "vst3:5653544E694B386B6F6E74616B742038".into(),
+                plugin_name: "Fixture Synth".into(),
+                vendor: Some("Fixture Audio".into()),
+                format: "vst3".into(),
+                plugin_version: None,
+                sound_name: Some("Warm Pad".into()),
+                state: vec![14, 15, 16],
+                audio: (0..64)
+                    .map(|sample| (sample as f32 * 0.1).sin() * 0.25)
+                    .flat_map(|sample| [sample, sample])
+                    .collect(),
+                sample_rate: 48_000,
+                channels: 2,
+                probe: plugin_sound_library::ProbeInfo {
+                    version: "probe-v1".into(),
+                    conditions: json!({"notes": [60]}),
+                    status: "ready".into(),
+                    error_class: None,
+                },
+                analysis: Value::Null,
+                embedding: Some(embedding.clone()),
+            },
+        )
+        .unwrap();
+        let calls = std::cell::Cell::new(0);
+
+        let result = search_sounds_with_embedding(
+            &[],
+            dir.path(),
+            SearchSoundsArgs {
+                query: "bright bell".into(),
+                limit: Some(10),
+                numeric_filters: None,
+                include_unready: false,
+            },
+            |_| {
+                calls.set(calls.get() + 1);
+                Ok(embedding)
+            },
+        )
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(result["total"], 1);
+        assert_eq!(result["sounds"][0]["name"], "Warm Pad");
+        assert_eq!(result["sounds"][0]["embedding_cosine_similarity"], 1.0);
+        assert_eq!(result["search"]["semantic"], true);
     }
 
     #[test]
@@ -1403,6 +1633,38 @@ mod tests {
         au.backend = float_plugin::BackendKind::Au;
         assert!(plugin_usable(&au.id, std::slice::from_ref(&au)));
         assert!(!plugin_usable("au:aufx:abcd:EFGH", &[au]));
+    }
+
+    #[test]
+    fn sound_summary_redacts_unresolved_pending_catalog_paths() {
+        let manifest = plugin_sound_library::SoundManifest {
+            version: 1,
+            sound_id: "fixture".into(),
+            name: "Warm Pad".into(),
+            plugin_id: "vst3:/private/Library/Audio/Plug-Ins/VST3/Fixture.vst3".into(),
+            plugin_name: "Fixture Synth".into(),
+            vendor: Some("Fixture Audio".into()),
+            format: "vst3".into(),
+            plugin_version: None,
+            state_hash: "state-hash".into(),
+            preview_hash: None,
+            preview_file: None,
+            sample_rate: 48_000,
+            channels: 2,
+            frames: 0,
+            probe: plugin_sound_library::ProbeInfo {
+                version: "probe-v1".into(),
+                conditions: json!({"needs_catalog": true}),
+                status: "needs_catalog".into(),
+                error_class: None,
+            },
+            analysis: Value::Null,
+            embedding: None,
+            status: "needs_catalog".into(),
+        };
+        let summary = sound_summary(&manifest, None, false, false);
+        assert_eq!(summary["plugin_id"], "vst3:pending-catalog");
+        assert!(!summary["plugin_usable"].as_bool().unwrap());
     }
 
     #[test]

@@ -6574,6 +6574,12 @@ enum ServiceRequest {
         context: ApplyContext,
         response: mpsc::SyncSender<Result<CommitResult, EngineServiceError>>,
     },
+    ApplyWithSnapshot {
+        batch: Batch,
+        expected_revision: Option<ProjectRevision>,
+        context: ApplyContext,
+        response: mpsc::SyncSender<Result<(CommitResult, EngineSnapshot), EngineServiceError>>,
+    },
     PreviewTrackParam {
         track: TrackId,
         value: TrackParam,
@@ -7094,6 +7100,30 @@ impl EngineServiceThread {
         self.requests
             .send(ServiceRequest::Apply {
                 batch,
+                context,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??)
+    }
+
+    /// Commits a batch and returns its exact post-commit snapshot before another request runs.
+    ///
+    /// This keeps callers from associating commit metadata with a later project revision. When
+    /// `expected_revision` is present, the usual revision fence is applied.
+    pub fn apply_batch_and_snapshot(
+        &self,
+        batch: Batch,
+        expected_revision: Option<ProjectRevision>,
+        context: ApplyContext,
+    ) -> Result<(CommitResult, EngineSnapshot), EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::ApplyWithSnapshot {
+                batch,
+                expected_revision,
                 context,
                 response,
             })
@@ -8323,6 +8353,25 @@ fn service_thread_loop(
                     Err(EngineServiceError::ProjectEditsFrozen)
                 } else {
                     service.apply_batch(batch, context)
+                };
+                let _ = response.send(result);
+            }
+            ServiceRequest::ApplyWithSnapshot {
+                batch,
+                expected_revision,
+                context,
+                response,
+            } => {
+                let result = if project_edits_frozen {
+                    Err(EngineServiceError::ProjectEditsFrozen)
+                } else {
+                    let committed = match expected_revision {
+                        Some(expected_revision) => {
+                            service.apply_batch_at_revision(batch, expected_revision, context)
+                        }
+                        None => service.apply_batch(batch, context),
+                    };
+                    committed.map(|committed| (committed, service.snapshot()))
                 };
                 let _ = response.send(result);
             }
