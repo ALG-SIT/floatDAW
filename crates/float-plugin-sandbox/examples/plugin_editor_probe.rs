@@ -183,6 +183,56 @@ fn validate_capture_args(
     }
 }
 
+#[derive(Debug, PartialEq)]
+struct RenderedAudioMetrics {
+    peak: f32,
+    rms: f64,
+    sample_count: usize,
+}
+
+#[derive(Debug, PartialEq)]
+enum RenderedAudioError {
+    NonFiniteSample,
+    NonFiniteMetrics,
+    Silent,
+}
+
+impl std::fmt::Display for RenderedAudioError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonFiniteSample => formatter.write_str("MIDI note produced non-finite samples"),
+            Self::NonFiniteMetrics => formatter.write_str("MIDI note produced non-finite metrics"),
+            Self::Silent => formatter.write_str("MIDI note produced no measurable audio"),
+        }
+    }
+}
+
+impl std::error::Error for RenderedAudioError {}
+
+fn analyze_rendered_audio(samples: &[f32]) -> Result<RenderedAudioMetrics, RenderedAudioError> {
+    let mut peak = 0.0_f32;
+    let mut square_sum = 0.0_f64;
+    for &sample in samples {
+        if !sample.is_finite() {
+            return Err(RenderedAudioError::NonFiniteSample);
+        }
+        peak = peak.max(sample.abs());
+        square_sum += f64::from(sample) * f64::from(sample);
+    }
+    let rms = (square_sum / samples.len().max(1) as f64).sqrt();
+    if !peak.is_finite() || !square_sum.is_finite() || !rms.is_finite() {
+        return Err(RenderedAudioError::NonFiniteMetrics);
+    }
+    if peak <= 1.0e-6 || rms <= 1.0e-8 {
+        return Err(RenderedAudioError::Silent);
+    }
+    Ok(RenderedAudioMetrics {
+        peak,
+        rms,
+        sample_count: samples.len(),
+    })
+}
+
 fn render_midi_note(
     chain: &SandboxGainChain,
     started: Instant,
@@ -236,9 +286,7 @@ fn render_midi_note(
             )
         })
         .collect();
-    let mut peak = 0.0_f32;
-    let mut square_sum = 0.0_f64;
-    let mut sample_count = 0_u64;
+    let mut rendered_samples = Vec::with_capacity(FRAMES * NOTE_BLOCKS * 4);
     let mut ready_blocks = 0_u64;
     for block_index in 0..NOTE_BLOCKS * 2 {
         if block_index == 0 {
@@ -277,9 +325,7 @@ fn render_midi_note(
         for (_, channels, left, right) in &output_data {
             for frame in 0..FRAMES {
                 for sample in [left[frame], if *channels == 2 { right[frame] } else { 0.0 }] {
-                    peak = peak.max(sample.abs());
-                    square_sum += f64::from(sample) * f64::from(sample);
-                    sample_count += 1;
+                    rendered_samples.push(sample);
                 }
             }
         }
@@ -287,18 +333,15 @@ fn render_midi_note(
             return Err("plug-in health changed during MIDI audio render".into());
         }
     }
-    let rms = (square_sum / sample_count.max(1) as f64).sqrt();
+    let metrics = analyze_rendered_audio(&rendered_samples)?;
     emit(
         "midi_audio",
         started,
         json!({"note": "C4", "velocity": 100, "frames": FRAMES * NOTE_BLOCKS * 2,
-            "peak": peak, "rms": rms, "sample_count": sample_count,
+            "peak": metrics.peak, "rms": metrics.rms, "sample_count": metrics.sample_count,
             "ready_blocks": ready_blocks, "underruns": chain.underrun_count(),
             "health": format!("{:?}", chain.poll_health())}),
     );
-    if peak <= 1.0e-6 || rms <= 1.0e-8 {
-        return Err("MIDI note produced no measurable audio".into());
-    }
     Ok(())
 }
 
@@ -419,7 +462,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{require_capture_trigger_consumed, validate_capture_args};
+    use super::{
+        RenderedAudioError, RenderedAudioMetrics, analyze_rendered_audio,
+        require_capture_trigger_consumed, validate_capture_args,
+    };
     use std::path::Path;
 
     #[test]
@@ -464,5 +510,47 @@ mod tests {
     #[test]
     fn capture_args_can_both_be_absent() {
         assert_eq!(validate_capture_args(false, false), Ok(()));
+    }
+
+    #[test]
+    fn rendered_audio_rejects_nan_and_both_infinities() {
+        for sample in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                analyze_rendered_audio(&[sample]),
+                Err(RenderedAudioError::NonFiniteSample)
+            );
+        }
+    }
+
+    #[test]
+    fn rendered_audio_rejects_non_finite_sample_mixed_with_finite_audio() {
+        assert_eq!(
+            analyze_rendered_audio(&[0.25, -0.5, f32::NAN, 0.75]),
+            Err(RenderedAudioError::NonFiniteSample)
+        );
+    }
+
+    #[test]
+    fn rendered_audio_accepts_finite_audible_samples() {
+        assert_eq!(
+            analyze_rendered_audio(&[0.25, -0.5, 0.75]),
+            Ok(RenderedAudioMetrics {
+                peak: 0.75,
+                rms: (0.875_f64 / 3.0).sqrt(),
+                sample_count: 3,
+            })
+        );
+    }
+
+    #[test]
+    fn rendered_audio_rejects_silence_and_threshold_boundary() {
+        assert_eq!(
+            analyze_rendered_audio(&[0.0, 0.0]),
+            Err(RenderedAudioError::Silent)
+        );
+        assert_eq!(
+            analyze_rendered_audio(&[1.0e-6]),
+            Err(RenderedAudioError::Silent)
+        );
     }
 }
