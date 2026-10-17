@@ -70,7 +70,7 @@ v6のopen画面は `/private/tmp/float-plugin-audit-20261018-ui/vital-auto-captu
 
 カタログ通知、推論元WAVのhash検査、状態だけの検索候補の検査、ファイル同期を修正したビルドでも、AUSamplerの全受け入れ経路が成功した。登録はcompleted 1、failed 0、embedding unavailable 0で、別インスタンスの192,000 samplesはfinite、peak 0.17125、RMS 0.06056だった。結果とbinary hashは `/private/tmp/float-sound-library-20261018-v10-au/report.json` にある。
 
-ローカル品質ゲートは以下のとおりである。Rustゲートのログは `/private/tmp/float-final-gates-final6/` に保存した。実行開始後の変更はPython検証スクリプトとレポートだけで、Rustのソースは同じである。
+基準ビルドのローカル品質ゲートは以下のとおりである。Rustゲートのログは `/private/tmp/float-final-gates-final6/` に保存した。追加レビュー修正後のソースとは分けて記録する。
 
 | チェック | 結果 |
 | --- | --- |
@@ -79,8 +79,13 @@ v6のopen画面は `/private/tmp/float-plugin-audit-20261018-ui/vital-auto-captu
 | `cargo test --workspace --offline -- --test-threads=1` | 1,575 passed、0 failed、16 ignored |
 | `npm ci`、`npm run build`、`npm test` | 成功。Vitest 784件、Node 12件 |
 | training pytest | 11 passed、1 skipped |
-| Python embedding／matrix／host protocol tests | 20 passed |
+| Python embedding／matrix／host protocol tests | 23 passed |
 | `scripts/agent_accept.sh` | 成功。peak 0.5、49,152 frames、discontinuities 0 |
 | `scripts/plugin_degrade_matrix.sh` | 15組み合わせ成功。peak 0.5、drop 0、nonfinite 0 |
 
 workspaceの並列テストではML worker supervisorの起動期限を越える失敗が発生した。単独直列で21/21、workspace直列でも全件成功した。並列実行の結果は成功に含めない。実機やlive serviceを前提とするignored testは実行対象から分けた。
+
+
+名前付きプリセットを使うv12のVital受け入れでは、登録名が`Imported sound acceptance`と一致し、768次元の意味検索、数値filter、古いrevisionの拒否、新規インスタンスへの復元が成功した。復元音は192,000 samples、peak 0.35833946、RMS 0.07259263で全てfiniteだった。結果は `/private/tmp/float-sound-library-20261018-v12-vital-named/report.json` にある。
+
+同じruntime内で推論環境を復旧する検証では、Python不在でも状態と試聴音が残り、通常保存で再試行して768次元ベクトルを登録できた。互換ベクトルのないメタデータ検索は0.066秒で返り、Pythonを起動しなかった。結果は `/private/tmp/float-sound-recovery-20261018-v12/report.json` にある。モデル不在の名前検索でも同じ音色名を返し、プロジェクトrevisionを変更しなかった（`/private/tmp/float-named-metadata-20261018-v12/report.json`）。

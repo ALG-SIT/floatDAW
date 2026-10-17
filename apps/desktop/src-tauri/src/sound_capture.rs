@@ -1,10 +1,13 @@
-//! A bounded background queue for learning audible, saved instrument states.
+//! A background queue for learning audible, saved instrument states.
+//!
+//! The backlog stores state references and small plug-in metadata only; state blobs and rendered
+//! previews remain on disk. A single worker drains the queue without blocking startup scans.
 
 use crate::plugin_catalog::PluginCatalogManager;
 use crate::plugin_sound_library::{self, CaptureInput, ProbeInfo};
 use float_core::{PluginBackendKind, Project, StateBlobRef};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,8 +46,10 @@ enum Source {
 
 /// One worker per open runtime; it never retains the live façade or audio graph.
 pub(crate) struct SoundCaptureWorker {
-    sender: mpsc::SyncSender<Option<Job>>,
+    wake: mpsc::SyncSender<()>,
+    queue: Arc<Mutex<VecDeque<Job>>>,
     seen: Arc<Mutex<HashSet<String>>>,
+    completed_keys: Arc<Mutex<VecDeque<String>>>,
     progress: Arc<Mutex<Progress>>,
     cancelled: Arc<AtomicBool>,
     catalog: PluginCatalogManager,
@@ -58,53 +63,80 @@ impl SoundCaptureWorker {
         catalog: PluginCatalogManager,
         save_lock: Arc<Mutex<()>>,
     ) -> std::io::Result<Self> {
-        let (sender, receiver) = mpsc::sync_channel::<Option<Job>>(32);
+        let (wake, receiver) = mpsc::sync_channel::<()>(1);
+        let queue = Arc::new(Mutex::new(VecDeque::<Job>::new()));
         let progress = Arc::new(Mutex::new(Progress::default()));
         let seen = Arc::new(Mutex::new(HashSet::new()));
+        let completed_keys = Arc::new(Mutex::new(VecDeque::new()));
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_config_dir = config_dir.clone();
         let worker_progress = Arc::clone(&progress);
         let worker_seen = Arc::clone(&seen);
+        let worker_completed_keys = Arc::clone(&completed_keys);
+        let worker_queue = Arc::clone(&queue);
         let worker_cancelled = Arc::clone(&cancelled);
         std::thread::Builder::new()
             .name("float-sound-library".to_owned())
             .spawn(move || {
-                while let Ok(job) = receiver.recv() {
-                    let Some(job) = job else {
-                        break;
-                    };
-                    if worker_cancelled.load(Ordering::Acquire) {
-                        break;
-                    }
-                    {
-                        let mut status = worker_progress.lock().unwrap_or_else(|e| e.into_inner());
-                        status.pending = status.pending.saturating_sub(1);
-                        status.active = true;
-                    }
-                    let result = capture(&config_dir, &job, &worker_cancelled);
-                    if !capture_result_is_complete(&result) {
-                        worker_seen
+                while receiver.recv().is_ok() {
+                    loop {
+                        if worker_cancelled.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let job = worker_queue
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .remove(&job.key);
+                            .pop_front();
+                        let Some(job) = job else { break };
+                        {
+                            let mut status =
+                                worker_progress.lock().unwrap_or_else(|e| e.into_inner());
+                            status.pending = status.pending.saturating_sub(1);
+                            status.active = true;
+                        }
+                        let result = capture(&config_dir, &job, &worker_cancelled);
+                        if capture_result_is_complete(&result) {
+                            if job.key.contains(":named:") {
+                                worker_seen
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&job.key);
+                            } else {
+                                remember_completed_key(
+                                    &worker_seen,
+                                    &worker_completed_keys,
+                                    &job.key,
+                                );
+                            }
+                        } else {
+                            worker_seen
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&job.key);
+                        }
+                        let mut status = worker_progress.lock().unwrap_or_else(|e| e.into_inner());
+                        status.active = false;
+                        match result {
+                            Ok(embedded) => {
+                                status.completed += 1;
+                                status.embedding_unavailable += usize::from(!embedded);
+                            }
+                            Err(()) => {
+                                status.failed += 1;
+                                // Failed captures can be retried by the next explicit save.
+                            }
+                        }
                     }
-                    let mut status = worker_progress.lock().unwrap_or_else(|e| e.into_inner());
-                    status.active = false;
-                    match result {
-                        Ok(embedded) => {
-                            status.completed += 1;
-                            status.embedding_unavailable += usize::from(!embedded);
-                        }
-                        Err(()) => {
-                            status.failed += 1;
-                            // Failed captures can be retried by the next explicit save.
-                        }
+                    if worker_cancelled.load(Ordering::Acquire) {
+                        break;
                     }
                 }
             })?;
         Ok(Self {
-            sender,
+            wake,
+            queue,
             seen,
+            completed_keys,
             progress,
             cancelled,
             catalog,
@@ -198,12 +230,14 @@ impl SoundCaptureWorker {
         let Some(entry) = canonical_catalog_entry(&qualified, plugin_id.backend, catalog) else {
             return;
         };
-        let key = plugin_sound_library::capture_id(
+        let content_key = plugin_sound_library::capture_id(
             &entry.id,
             &state_ref.hash,
             float_engine::PLUGIN_SOUND_PROBE_VERSION,
         );
+        let key = space_scoped_key(&self.config_dir, &content_key);
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        evict_stale_space_keys(&mut seen, &self.completed_keys, &content_key, &key);
         let Some(dedupe_key) = capture_dedupe_key(&mut seen, &key, sound_name.as_deref()) else {
             return;
         };
@@ -219,10 +253,13 @@ impl SoundCaptureWorker {
             key: dedupe_key.clone(),
             resolve_alias: None,
         };
-        let mut status = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-        status.pending += 1;
-        if self.sender.try_send(Some(job)).is_err() {
-            status.pending -= 1;
+        if !submit_job(
+            &self.queue,
+            &self.wake,
+            &self.progress,
+            &self.cancelled,
+            job,
+        ) {
             seen.remove(&dedupe_key);
         }
     }
@@ -255,10 +292,13 @@ impl SoundCaptureWorker {
             }
         };
         let queue = CaptureQueue {
-            sender: &self.sender,
+            wake: &self.wake,
+            queue: &self.queue,
             progress: &self.progress,
             seen: &self.seen,
+            completed_keys: &self.completed_keys,
             config_dir: &self.config_dir,
+            cancelled: &self.cancelled,
         };
         let Some(entry) = canonical_catalog_entry(&qualified, plugin.backend, &catalog.plugins)
         else {
@@ -313,7 +353,7 @@ impl SoundCaptureWorker {
                         )
                     },
                 );
-            let Some((sound_id, key, resolve_alias)) = pending_native_target(
+            let Some((sound_id, content_key, resolve_alias)) = pending_native_target(
                 &manifest.sound_id,
                 &canonical_sound_id,
                 canonical_ready,
@@ -332,7 +372,9 @@ impl SoundCaptureWorker {
                 }
                 continue;
             };
+            let key = space_scoped_key(&self.config_dir, &content_key);
             let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            evict_stale_space_keys(&mut seen, &self.completed_keys, &content_key, &key);
             if !seen.insert(key.clone()) {
                 continue;
             }
@@ -348,10 +390,13 @@ impl SoundCaptureWorker {
                 key: key.clone(),
                 resolve_alias,
             };
-            let mut status = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-            status.pending += 1;
-            if self.sender.try_send(Some(job)).is_err() {
-                status.pending -= 1;
+            if !submit_job(
+                &self.queue,
+                &self.wake,
+                &self.progress,
+                &self.cancelled,
+                job,
+            ) {
                 seen.remove(&key);
             }
         }
@@ -366,8 +411,14 @@ impl SoundCaptureWorker {
     }
 
     pub(crate) fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        let _ = self.sender.try_send(None);
+        cancel_queued_jobs(
+            &self.queue,
+            &self.seen,
+            &self.completed_keys,
+            &self.progress,
+            &self.wake,
+            &self.cancelled,
+        );
         let deadline = Instant::now() + Duration::from_millis(250);
         while Instant::now() < deadline {
             let active = self
@@ -612,6 +663,24 @@ fn capture_result_is_complete(result: &Result<bool, ()>) -> bool {
     matches!(result, Ok(true))
 }
 
+const MAX_COMPLETED_DEDUPE_KEYS: usize = 4096;
+
+fn remember_completed_key(
+    seen: &Mutex<HashSet<String>>,
+    completed: &Mutex<VecDeque<String>>,
+    key: &str,
+) {
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    let mut completed = completed.lock().unwrap_or_else(|e| e.into_inner());
+    completed.retain(|previous| previous != key);
+    completed.push_back(key.to_owned());
+    while completed.len() > MAX_COMPLETED_DEDUPE_KEYS {
+        if let Some(expired) = completed.pop_front() {
+            seen.remove(&expired);
+        }
+    }
+}
+
 fn capture_dedupe_key(
     seen: &mut HashSet<String>,
     key: &str,
@@ -623,6 +692,34 @@ fn capture_dedupe_key(
     let name = sound_name.filter(|name| !name.trim().is_empty())?;
     let named_key = format!("{key}:named:{}", blake3::hash(name.as_bytes()).to_hex());
     seen.insert(named_key.clone()).then_some(named_key)
+}
+
+fn space_scoped_key(config_dir: &Path, content_key: &str) -> String {
+    let identity = match crate::sound_embedding::active_audio_space_for(config_dir) {
+        Ok(space) => format!(
+            "{}\0{}\0{}\0{}\0{}",
+            space.model_id, space.revision, space.profile, space.dimensions, space.normalization
+        ),
+        Err(error) => format!("unavailable\0{}", error.code),
+    };
+    format!(
+        "{content_key}:space:{}",
+        blake3::hash(identity.as_bytes()).to_hex()
+    )
+}
+
+fn evict_stale_space_keys(
+    seen: &mut HashSet<String>,
+    completed: &Mutex<VecDeque<String>>,
+    content_key: &str,
+    active_key: &str,
+) {
+    let prefix = format!("{content_key}:space:");
+    seen.retain(|key| !key.starts_with(&prefix) || key.starts_with(active_key));
+    completed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|key| !key.starts_with(&prefix) || key.starts_with(active_key));
 }
 
 fn pending_native_target(
@@ -691,10 +788,13 @@ fn capture_input(
 }
 
 struct CaptureQueue<'a> {
-    sender: &'a mpsc::SyncSender<Option<Job>>,
+    wake: &'a mpsc::SyncSender<()>,
+    queue: &'a Mutex<VecDeque<Job>>,
     progress: &'a Mutex<Progress>,
     seen: &'a Mutex<HashSet<String>>,
+    completed_keys: &'a Mutex<VecDeque<String>>,
     config_dir: &'a std::path::Path,
+    cancelled: &'a AtomicBool,
 }
 
 impl CaptureQueue<'_> {
@@ -736,8 +836,9 @@ impl CaptureQueue<'_> {
         ) else {
             return false;
         };
-        let key = sound_id.clone();
+        let key = space_scoped_key(self.config_dir, &sound_id);
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        evict_stale_space_keys(&mut seen, self.completed_keys, &sound_id, &key);
         if !seen.insert(key.clone()) {
             return false;
         }
@@ -754,11 +855,7 @@ impl CaptureQueue<'_> {
             key: key.clone(),
             resolve_alias: None,
         };
-        let mut status = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-        status.pending += 1;
-        if self.sender.try_send(Some(job)).is_err() {
-            status.pending -= 1;
-            drop(status);
+        if !submit_job(self.queue, self.wake, self.progress, self.cancelled, job) {
             self.seen
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -768,6 +865,49 @@ impl CaptureQueue<'_> {
             true
         }
     }
+}
+
+fn submit_job(
+    queue: &Mutex<VecDeque<Job>>,
+    wake: &mpsc::SyncSender<()>,
+    progress: &Mutex<Progress>,
+    cancelled: &AtomicBool,
+    job: Job,
+) -> bool {
+    let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+    if cancelled.load(Ordering::Acquire) {
+        return false;
+    }
+    let mut status = progress.lock().unwrap_or_else(|e| e.into_inner());
+    queue.push_back(job);
+    status.pending = status.pending.saturating_add(1);
+    match wake.try_send(()) {
+        Ok(()) | Err(mpsc::TrySendError::Full(())) => true,
+        Err(mpsc::TrySendError::Disconnected(())) => {
+            queue.pop_back();
+            status.pending = status.pending.saturating_sub(1);
+            false
+        }
+    }
+}
+
+fn cancel_queued_jobs(
+    queue: &Mutex<VecDeque<Job>>,
+    seen: &Mutex<HashSet<String>>,
+    completed_keys: &Mutex<VecDeque<String>>,
+    progress: &Mutex<Progress>,
+    wake: &mpsc::SyncSender<()>,
+    cancelled: &AtomicBool,
+) {
+    cancelled.store(true, Ordering::Release);
+    queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    progress.lock().unwrap_or_else(|e| e.into_inner()).pending = 0;
+    seen.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    completed_keys
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    let _ = wake.try_send(());
 }
 
 fn canonical_catalog_entry<'a>(
@@ -835,12 +975,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_state_is_published_before_queue_full_can_drop_probe_job() {
+    fn native_state_backlog_survives_a_full_wake_channel() {
         let config_dir = tempfile::tempdir().unwrap();
-        let (sender, _receiver) = mpsc::sync_channel(1);
-        sender.try_send(None).unwrap();
+        let (wake, _receiver) = mpsc::sync_channel(1);
+        wake.try_send(()).unwrap();
         let progress = Mutex::new(Progress::default());
         let seen = Mutex::new(HashSet::new());
+        let completed_keys = Mutex::new(VecDeque::new());
+        let queue = Mutex::new(VecDeque::new());
+        let cancelled = AtomicBool::new(false);
         let plugin = float_core::PluginId {
             backend: PluginBackendKind::Au,
             id: "aufx:test:vend".into(),
@@ -849,10 +992,13 @@ mod tests {
         let captured_state = live_state.clone();
 
         let queued = CaptureQueue {
-            sender: &sender,
+            wake: &wake,
+            queue: &queue,
             progress: &progress,
             seen: &seen,
+            completed_keys: &completed_keys,
             config_dir: config_dir.path(),
+            cancelled: &cancelled,
         }
         .publish_native_snapshot(
             plugin,
@@ -862,9 +1008,10 @@ mod tests {
         );
         live_state[0] = 99;
 
-        assert!(!queued);
-        assert_eq!(progress.lock().unwrap().pending, 0);
-        assert!(seen.lock().unwrap().is_empty());
+        assert!(queued);
+        assert_eq!(progress.lock().unwrap().pending, 1);
+        assert_eq!(queue.lock().unwrap().len(), 1);
+        assert_eq!(seen.lock().unwrap().len(), 1);
         let sound_id = plugin_sound_library::capture_id(
             "au:aufx:test:vend",
             blake3::hash(&captured_state).to_hex().as_str(),
@@ -880,11 +1027,134 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_wakeup_race_cannot_leave_pending_jobs() {
+        let (wake, receiver) = mpsc::sync_channel(1);
+        let queue = Mutex::new(VecDeque::new());
+        let seen = Mutex::new(HashSet::new());
+        let completed_keys = Mutex::new(VecDeque::new());
+        let progress = Mutex::new(Progress::default());
+        let cancelled = AtomicBool::new(false);
+        let (queued, queued_rx) = mpsc::sync_channel(1);
+        let producer_queue = &queue;
+        let producer_wake = &wake;
+        let producer_progress = &progress;
+        let producer_cancelled = &cancelled;
+        std::thread::scope(|scope| {
+            let producer = scope.spawn(|| {
+                for index in 0..128 {
+                    let key = format!("state-{index}");
+                    let job = Job {
+                        source: Source::Saved {
+                            project_dir: PathBuf::new(),
+                            state_ref: StateBlobRef {
+                                hash: String::new(),
+                            },
+                        },
+                        plugin: float_core::PluginId {
+                            backend: PluginBackendKind::Vst3,
+                            id: "fixture".to_owned(),
+                        },
+                        name: "fixture".to_owned(),
+                        sound_name: None,
+                        bundle_path: None,
+                        key,
+                        resolve_alias: None,
+                    };
+                    let _ = submit_job(
+                        producer_queue,
+                        producer_wake,
+                        producer_progress,
+                        producer_cancelled,
+                        job,
+                    );
+                    if index == 0 {
+                        queued.send(()).unwrap();
+                    }
+                }
+            });
+            queued_rx.recv().unwrap();
+            cancel_queued_jobs(&queue, &seen, &completed_keys, &progress, &wake, &cancelled);
+            producer.join().unwrap();
+        });
+        assert!(queue.lock().unwrap().is_empty());
+        assert_eq!(progress.lock().unwrap().pending, 0);
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(receiver.try_recv().is_ok());
+    }
+
+    #[test]
+    fn metadata_backlog_accepts_more_jobs_than_wake_capacity() {
+        let (wake, receiver) = mpsc::sync_channel(1);
+        let queue = Mutex::new(VecDeque::new());
+        let progress = Mutex::new(Progress::default());
+        let cancelled = AtomicBool::new(false);
+        for index in 0..40 {
+            let job = Job {
+                source: Source::Saved {
+                    project_dir: PathBuf::new(),
+                    state_ref: StateBlobRef {
+                        hash: index.to_string(),
+                    },
+                },
+                plugin: float_core::PluginId {
+                    backend: PluginBackendKind::Vst3,
+                    id: "fixture".to_owned(),
+                },
+                name: "fixture".to_owned(),
+                sound_name: None,
+                bundle_path: None,
+                key: format!("key-{index}"),
+                resolve_alias: None,
+            };
+            assert!(submit_job(&queue, &wake, &progress, &cancelled, job));
+        }
+        assert_eq!(receiver.try_iter().count(), 1);
+        assert_eq!(queue.lock().unwrap().len(), 40);
+        assert_eq!(progress.lock().unwrap().pending, 40);
+        queue.lock().unwrap().clear();
+        progress.lock().unwrap().pending = 0;
+    }
+
+    #[test]
+    fn completed_dedupe_keys_are_bounded_and_space_switch_drops_stale_fifo_entries() {
+        let seen = Mutex::new(HashSet::new());
+        let completed = Mutex::new(VecDeque::new());
+        for index in 0..=MAX_COMPLETED_DEDUPE_KEYS {
+            let key = format!("content-{index}:space:a");
+            seen.lock().unwrap().insert(key.clone());
+            remember_completed_key(&seen, &completed, &key);
+        }
+        assert_eq!(completed.lock().unwrap().len(), MAX_COMPLETED_DEDUPE_KEYS);
+        assert!(!seen.lock().unwrap().contains("content-0:space:a"));
+
+        let content = "content-last";
+        let active_key = format!("{content}:space:b");
+        {
+            let mut seen = seen.lock().unwrap();
+            seen.insert(format!("{content}:space:a"));
+            seen.insert(active_key.clone());
+            evict_stale_space_keys(&mut seen, &completed, content, &active_key);
+        }
+        assert!(!seen.lock().unwrap().contains(&format!("{content}:space:a")));
+        assert!(seen.lock().unwrap().contains(&active_key));
+        assert!(
+            !completed
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|key| key.starts_with(&format!("{content}:space:a")))
+        );
+    }
+
+    #[test]
     fn native_snapshot_is_persisted_for_catalog_retry_without_a_probe_job() {
         let config_dir = tempfile::tempdir().unwrap();
-        let (sender, receiver) = mpsc::sync_channel(1);
+        let (wake, _receiver) = mpsc::sync_channel(1);
         let progress = Mutex::new(Progress::default());
         let seen = Mutex::new(HashSet::new());
+        let queue_backlog = Mutex::new(VecDeque::new());
+        let completed_keys = Mutex::new(VecDeque::new());
+        let cancelled = AtomicBool::new(false);
         let plugin = float_core::PluginId {
             backend: PluginBackendKind::Vst3,
             id: "/Library/Audio/Plug-Ins/VST3/Pending.vst3".into(),
@@ -892,10 +1162,13 @@ mod tests {
         let bytes = vec![8, 5, 3, 1];
         let state_hash = blake3::hash(&bytes).to_hex().to_string();
         let queue = CaptureQueue {
-            sender: &sender,
+            wake: &wake,
+            queue: &queue_backlog,
             progress: &progress,
             seen: &seen,
+            completed_keys: &completed_keys,
             config_dir: config_dir.path(),
+            cancelled: &cancelled,
         };
 
         let (sound_id, stored_hash) = queue
@@ -922,7 +1195,7 @@ mod tests {
                 .unwrap(),
             bytes
         );
-        assert!(receiver.try_recv().is_err());
+        assert!(queue_backlog.lock().unwrap().is_empty());
         assert!(seen.lock().unwrap().is_empty());
     }
 
@@ -1082,20 +1355,228 @@ mod tests {
     }
 
     #[test]
+    fn worker_reindexes_cached_preview_when_runtime_space_changes_and_changes_back() {
+        let config_dir = tempfile::tempdir().unwrap();
+        let project_dir = tempfile::tempdir().unwrap();
+        let entry = fixture();
+        let plugin = float_core::PluginId {
+            backend: PluginBackendKind::Vst3,
+            id: entry.id.trim_start_matches("vst3:").to_owned(),
+        };
+        let state = vec![3, 1, 4, 1, 5];
+        let state_hash = blake3::hash(&state).to_hex().to_string();
+        let sound_id = plugin_sound_library::capture_id(
+            &entry.id,
+            &state_hash,
+            float_engine::PLUGIN_SOUND_PROBE_VERSION,
+        );
+        let mut input = capture_input(&plugin, &entry.name, None, state.clone()).1;
+        input.probe.status = "ready".to_owned();
+        input.audio = vec![0.1, -0.1, 0.2, -0.2];
+        input.analysis = json!({"peak":0.2,"rms":0.158});
+        input.embedding = Some(crate::sound_embedding::SoundEmbedding {
+            space_profile: "float-sound-search-v1".to_owned(),
+            vector: vec![1.0 / 768.0_f32.sqrt(); 768],
+            model_id: "test-model".to_owned(),
+            revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            dimensions: 768,
+            normalization: "l2".to_owned(),
+            prompt: None,
+            preprocessing: Some("audio16kmono".to_owned()),
+        });
+        let stored = plugin_sound_library::store_captured_sound(config_dir.path(), input).unwrap();
+        assert!(stored.ready);
+
+        let state_dir = project_dir.path().join(float_persist::PLUGIN_STATE_DIR);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(state_dir.join(&state_hash), &state).unwrap();
+        let state_ref = StateBlobRef {
+            hash: state_hash.clone(),
+        };
+        let catalog = PluginCatalogManager::default();
+        catalog.publish_test_catalog(vec![entry]);
+        write_invalid_runtime(
+            config_dir.path(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        );
+        let worker = SoundCaptureWorker::new(
+            config_dir.path().to_path_buf(),
+            catalog,
+            Arc::new(Mutex::new(())),
+        )
+        .unwrap();
+
+        worker.enqueue_committed_plugin_state_named(
+            project_dir.path().to_path_buf(),
+            plugin.clone(),
+            state_ref.clone(),
+            None,
+        );
+        wait_for_completed(&worker, 1);
+        assert_eq!(worker.status()["embedding_unavailable"], 0);
+
+        write_invalid_runtime(
+            config_dir.path(),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        );
+        worker.enqueue_committed_plugin_state_named(
+            project_dir.path().to_path_buf(),
+            plugin.clone(),
+            state_ref.clone(),
+            None,
+        );
+        wait_for_completed(&worker, 2);
+        assert_eq!(worker.status()["embedding_unavailable"], 1);
+        let (_, preview_hash) =
+            plugin_sound_library::preview_snapshot(config_dir.path(), &sound_id).unwrap();
+        plugin_sound_library::update_embedding(
+            config_dir.path(),
+            &sound_id,
+            &preview_hash,
+            crate::sound_embedding::SoundEmbedding {
+                space_profile: "float-sound-search-v1".to_owned(),
+                vector: vec![1.0 / 768.0_f32.sqrt(); 768],
+                model_id: "test-model".to_owned(),
+                revision: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                dimensions: 768,
+                normalization: "l2".to_owned(),
+                prompt: None,
+                preprocessing: Some("audio16kmono".to_owned()),
+            },
+        )
+        .unwrap();
+
+        write_invalid_runtime(
+            config_dir.path(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        );
+        worker.enqueue_committed_plugin_state_named(
+            project_dir.path().to_path_buf(),
+            plugin,
+            state_ref,
+            None,
+        );
+        wait_for_completed(&worker, 3);
+        assert_eq!(worker.status()["embedding_unavailable"], 2);
+        let manifest = plugin_sound_library::read_manifest(
+            &config_dir
+                .path()
+                .join(plugin_sound_library::CAPTURED_DIR)
+                .join(sound_id),
+        )
+        .unwrap();
+        assert_eq!(
+            manifest.embedding.unwrap().revision,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        );
+        worker.cancel();
+    }
+
+    #[test]
+    fn worker_drains_more_than_channel_capacity_of_cached_state_refs() {
+        let config_dir = tempfile::tempdir().unwrap();
+        let project_dir = tempfile::tempdir().unwrap();
+        let entry = fixture();
+        let plugin = float_core::PluginId {
+            backend: PluginBackendKind::Vst3,
+            id: entry.id.trim_start_matches("vst3:").to_owned(),
+        };
+        let revision = "cccccccccccccccccccccccccccccccccccccccc";
+        write_invalid_runtime(config_dir.path(), revision);
+        let state_dir = project_dir.path().join(float_persist::PLUGIN_STATE_DIR);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let catalog = PluginCatalogManager::default();
+        catalog.publish_test_catalog(vec![entry]);
+        let worker = SoundCaptureWorker::new(
+            config_dir.path().to_path_buf(),
+            catalog,
+            Arc::new(Mutex::new(())),
+        )
+        .unwrap();
+
+        for index in 0..40_u8 {
+            let state = vec![index, index.wrapping_add(1), 7, 9];
+            let state_hash = blake3::hash(&state).to_hex().to_string();
+            std::fs::write(state_dir.join(&state_hash), &state).unwrap();
+            let mut input = capture_input(&plugin, "Kontakt 8", None, state).1;
+            input.probe.status = "ready".to_owned();
+            input.audio = vec![0.1, -0.1, 0.2, -0.2];
+            input.analysis = json!({"peak":0.2,"rms":0.158});
+            input.embedding = Some(crate::sound_embedding::SoundEmbedding {
+                space_profile: "float-sound-search-v1".to_owned(),
+                vector: vec![1.0 / 768.0_f32.sqrt(); 768],
+                model_id: "test-model".to_owned(),
+                revision: revision.to_owned(),
+                dimensions: 768,
+                normalization: "l2".to_owned(),
+                prompt: None,
+                preprocessing: Some("audio16kmono".to_owned()),
+            });
+            plugin_sound_library::store_captured_sound(config_dir.path(), input).unwrap();
+            worker.enqueue_committed_plugin_state_named(
+                project_dir.path().to_path_buf(),
+                plugin.clone(),
+                StateBlobRef { hash: state_hash },
+                None,
+            );
+        }
+        wait_for_completed(&worker, 40);
+        assert_eq!(worker.status()["pending"], 0);
+        assert_eq!(worker.status()["failed"], 0);
+        worker.cancel();
+    }
+
+    fn write_invalid_runtime(config_dir: &Path, revision: &str) {
+        let runtime_dir = config_dir.join("sound-library");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::write(
+            runtime_dir.join("embedding-runtime.json"),
+            format!(
+                "{{\"python\":\"/definitely/missing/float-embedding-python\",\"model_id\":\"test-model\",\"revision\":\"{revision}\",\"timeout_seconds\":1}}"
+            ),
+        )
+        .unwrap();
+    }
+
+    fn wait_for_completed(worker: &SoundCaptureWorker, expected: u64) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = worker.status();
+            if status["completed"].as_u64() == Some(expected)
+                && status["pending"] == 0
+                && status["active"] == false
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "capture did not settle: {status}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
     fn successive_native_states_from_one_instance_are_saved_and_deduped_by_content() {
         let config_dir = tempfile::tempdir().unwrap();
-        let (sender, receiver) = mpsc::sync_channel(4);
+        let (wake, _receiver) = mpsc::sync_channel(1);
         let progress = Mutex::new(Progress::default());
         let seen = Mutex::new(HashSet::new());
+        let queue_backlog = Mutex::new(VecDeque::new());
+        let completed_keys = Mutex::new(VecDeque::new());
+        let cancelled = AtomicBool::new(false);
         let plugin = float_core::PluginId {
             backend: PluginBackendKind::Au,
             id: "aufx:test:vend".into(),
         };
         let queue = CaptureQueue {
-            sender: &sender,
+            wake: &wake,
+            queue: &queue_backlog,
             progress: &progress,
             seen: &seen,
+            completed_keys: &completed_keys,
             config_dir: config_dir.path(),
+            cancelled: &cancelled,
         };
         let state_a = vec![1, 2, 3, 4];
         let state_b = vec![4, 3, 2, 1];
@@ -1134,7 +1615,7 @@ mod tests {
                 *state
             );
         }
-        assert_eq!(receiver.try_iter().count(), 2);
+        assert_eq!(queue_backlog.lock().unwrap().len(), 2);
         assert_eq!(progress.lock().unwrap().pending, 2);
         assert_eq!(seen.lock().unwrap().len(), 2);
     }

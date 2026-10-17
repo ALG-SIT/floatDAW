@@ -634,7 +634,6 @@ fn validate_manifest(directory: &Path, manifest: &SoundManifest) -> Result<(), C
                 .is_some_and(|alias| {
                     !alias.is_empty()
                         && alias.len() <= 250
-                        && !alias.contains('\\')
                         && !alias.bytes().any(|byte| byte.is_ascii_control())
                 }))
         || manifest
@@ -1260,6 +1259,31 @@ mod tests {
             read_state(&directory(dir.path(), &stored.sound_id), &stored.state_hash).unwrap(),
             [1, 2, 3, 4]
         );
+    }
+
+    #[test]
+    fn windows_pending_alias_survives_reads_without_exposing_its_path() {
+        let config_dir = tempfile::tempdir().unwrap();
+        let mut pending = input();
+        pending.plugin_id = r"vst3:C:\Program Files\Common Files\VST3\Test.vst3".into();
+        pending.format = "vst3".into();
+        pending.probe.status = "needs_probe".into();
+        pending.probe.conditions = serde_json::json!({
+            "capture_pending": true, "needs_catalog": true
+        });
+        pending.audio.clear();
+        let stored = store_captured_sound(config_dir.path(), pending.clone()).unwrap();
+        assert_eq!(stored.plugin_id, "vst3:pending-catalog");
+        let listed = list_captured_sounds(config_dir.path());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0.plugin_id, pending.plugin_id);
+        assert_eq!(
+            read_state(&listed[0].1, &stored.state_hash).unwrap(),
+            pending.state
+        );
+
+        pending.plugin_id.push('\n');
+        assert!(store_captured_sound(config_dir.path(), pending).is_err());
     }
 
     #[test]
