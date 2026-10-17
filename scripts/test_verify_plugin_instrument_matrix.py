@@ -1,10 +1,13 @@
 """Regression tests for the installed plug-in matrix's safety gates."""
 import importlib.util
+import os
 from pathlib import Path
 import plistlib
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -63,6 +66,50 @@ class MatrixScriptTests(unittest.TestCase):
     def test_timed_out_case_process_is_terminated(self):
         with self.assertRaises(subprocess.TimeoutExpired):
             matrix.run_case([sys.executable, '-c', 'import time; time.sleep(10)'], env={}, timeout=0.1)
+
+    def test_timed_out_case_kills_term_ignoring_pipe_closed_grandchild(self):
+        with tempfile.TemporaryDirectory() as temp:
+            pid_path = Path(temp) / 'grandchild.pid'
+            child_code = (
+                'import os,pathlib,signal,sys,time; '
+                'signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+                'pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(60)'
+            )
+            parent_code = '\n'.join([
+                'import pathlib, subprocess, sys, time',
+                f'child = subprocess.Popen([sys.executable, "-c", {child_code!r}, sys.argv[1]], '
+                'stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)',
+                'deadline = time.monotonic() + 5',
+                'while not pathlib.Path(sys.argv[1]).exists() and time.monotonic() < deadline:',
+                '    time.sleep(0.01)',
+                'time.sleep(60)',
+            ])
+            with self.assertRaises(subprocess.TimeoutExpired):
+                matrix.run_case(
+                    [sys.executable, '-c', parent_code, str(pid_path)],
+                    env={}, timeout=1, termination_grace=0.2,
+                )
+
+            grandchild_pid = int(pid_path.read_text())
+            try:
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    state = subprocess.run(
+                        ['ps', '-o', 'stat=', '-p', str(grandchild_pid)],
+                        text=True, capture_output=True, check=False,
+                    ).stdout.strip()
+                    if not state or state.startswith('Z'):
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(
+                    not state or state.startswith('Z'),
+                    f'SIGTERM-ignoring grandchild remained alive with state {state!r}',
+                )
+            finally:
+                try:
+                    os.kill(grandchild_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
     def test_realtime_classification_rejects_silence_and_plugin_underruns(self):
         base = {'non_finite': 0, 'dropped_samples': 0, 'peak': 0.2, 'rms': 0.03,
