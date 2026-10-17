@@ -35,7 +35,18 @@ def bundle_vendor(plugin):
     return None
 
 
-def run_case(argv, *, env, timeout):
+def process_group_exists(pgid):
+    """Return whether any process remains in the verifier's private group."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def run_case(argv, *, env, timeout, termination_grace=10):
     """Run one verifier in a private process group so timeout cleanup is scoped."""
     child = subprocess.Popen(argv, env=env, text=True, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, start_new_session=True)
@@ -45,10 +56,37 @@ def run_case(argv, *, env, timeout):
     except subprocess.TimeoutExpired:
         try:
             os.killpg(child.pid, signal.SIGTERM)
-            child.communicate(timeout=10)
+        except ProcessLookupError:
+            pass
+        deadline = time.monotonic() + termination_grace
+        while process_group_exists(child.pid) and time.monotonic() < deadline:
+            try:
+                child.communicate(timeout=min(0.05, max(0.001, deadline - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                pass
+            if process_group_exists(child.pid):
+                time.sleep(0.01)
+        if process_group_exists(child.pid):
+            # communicate() can return as soon as the group leader exits even
+            # while a descendant that closed the pipes is still alive.
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        try:
+            child.communicate(timeout=5)
         except subprocess.TimeoutExpired:
-            os.killpg(child.pid, signal.SIGKILL)
-            child.communicate()
+            # As a final guard, reap the direct child even if a process escaped
+            # the private group while retaining one of the captured pipes.
+            if child.poll() is None:
+                child.kill()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            for stream in (child.stdout, child.stderr):
+                if stream is not None:
+                    stream.close()
         raise
 
 
