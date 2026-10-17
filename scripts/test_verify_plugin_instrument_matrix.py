@@ -58,6 +58,32 @@ class MatrixScriptTests(unittest.TestCase):
             'results': [{'status': 'pass'}],
         }))
 
+    def test_unavailable_matrix_rows_fail_while_disabled_rows_are_allowed(self):
+        self.assertFalse(matrix.matrix_passed({
+            'scan_status': {'phase': 'ready'},
+            'summary': {'pass': 1},
+            'results': [{'status': 'pass'}, {'status': 'unavailable'}],
+        }))
+        self.assertTrue(matrix.matrix_passed({
+            'scan_status': {'phase': 'ready'},
+            'summary': {'pass': 1, 'disabled': 1},
+            'results': [{'status': 'pass'}, {'status': 'disabled'}],
+        }))
+
+    def test_process_group_zombies_do_not_count_as_live_processes(self):
+        with patch.object(matrix.os, 'killpg'), patch.object(
+                matrix.subprocess, 'run',
+                return_value=subprocess.CompletedProcess(
+                    ['ps'], 0, stdout='4242 Z\n', stderr='')):
+            self.assertFalse(matrix.process_group_exists(4242))
+
+    def test_process_group_with_a_live_member_still_exists(self):
+        with patch.object(matrix.os, 'killpg'), patch.object(
+                matrix.subprocess, 'run',
+                return_value=subprocess.CompletedProcess(
+                    ['ps'], 0, stdout='4242 Z\n4242 S\n', stderr='')):
+            self.assertTrue(matrix.process_group_exists(4242))
+
     def test_vendor_does_not_infer_company_from_bundle_identifier(self):
         with tempfile.TemporaryDirectory() as temp:
             bundle = Path(temp) / 'Example.vst3'
