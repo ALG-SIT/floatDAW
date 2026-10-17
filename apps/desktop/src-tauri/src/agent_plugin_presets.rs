@@ -3,6 +3,7 @@
 use crate::facade::{DesktopError, DesktopFacade};
 use crate::plugin_catalog::PluginCatalogEntry;
 use crate::plugin_presets::{self, PluginPreset, PresetHeader, PresetSource};
+use crate::plugin_sound_library::{self, SoundManifest};
 use float_core::{ApplyContext, Batch, Command, InstanceId, LoadPluginPreset, ProjectRevision};
 use float_tools::{AgentToolDescription, ToolError, ToolErrorCode, ToolResult};
 use schemars::JsonSchema;
@@ -54,6 +55,64 @@ struct SaveArgs {
     expected_revision: u64,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SearchSoundsArgs {
+    /// Natural-language description of the desired sound.
+    query: String,
+    /// Maximum number of matching sounds to return.
+    #[serde(default)]
+    limit: Option<usize>,
+    /// Optional numeric ranges keyed by analysis field, each with `min` and/or `max`.
+    #[serde(default)]
+    numeric_filters: Option<std::collections::BTreeMap<String, NumericRange>>,
+    /// Include saved states that have not produced a verified preview yet.
+    #[serde(default)]
+    include_unready: bool,
+}
+
+#[derive(Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NumericRange {
+    #[serde(default)]
+    min: Option<f64>,
+    #[serde(default)]
+    max: Option<f64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SoundIdArgs {
+    /// Stable `sound_id` returned by search_plugin_sounds.
+    sound_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct LoadSoundArgs {
+    /// Plug-in instance to receive the captured sound.
+    instance_id: InstanceId,
+    /// Stable `sound_id` returned by search_plugin_sounds.
+    sound_id: String,
+    /// Current project revision returned by query_state.
+    expected_revision: u64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CaptureStatusArgs {}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct IndexSoundsArgs {
+    /// Maximum number of ready sounds to index in this call (1-4).
+    #[serde(default)]
+    limit: Option<usize>,
+    /// Number of candidates to skip before indexing.
+    #[serde(default)]
+    offset: Option<usize>,
+}
+
 fn description<T: JsonSchema>(name: &str, description: &str) -> AgentToolDescription {
     AgentToolDescription {
         method: name.to_owned(),
@@ -77,13 +136,37 @@ pub(crate) fn descriptions() -> Vec<AgentToolDescription> {
             "save_plugin_preset",
             "Save the current sound of a third-party VST3 plug-in instance under a name so it can be loaded later without opening the plug-in window. Use it after the user chose a sound in a sample player such as Kontakt.",
         ),
+        description::<SearchSoundsArgs>(
+            "search_plugin_sounds",
+            "Search captured third-party plug-in sounds by natural-language description and optional numeric audio-analysis ranges. Set include_unready to discover saved states without a verified preview; those results use metadata matching only and are not audible-ready sounds. Semantic search requires the query and saved audio vectors to share the exact embedding space.",
+        ),
+        description::<SoundIdArgs>(
+            "get_plugin_sound",
+            "Get sound metadata, readiness, measurement conditions, audio analysis, and the preview identifier for one captured plug-in sound.",
+        ),
+        description::<LoadSoundArgs>(
+            "load_plugin_sound",
+            "Load a captured AU or VST3 sound into a matching project plug-in instance as one revision-checked, undoable edit.",
+        ),
+        description::<CaptureStatusArgs>(
+            "get_plugin_sound_capture_status",
+            "Get local plug-in sound capture queue counts, completion counts, and cancellation state.",
+        ),
+        description::<IndexSoundsArgs>(
+            "index_plugin_sounds",
+            "Compute or refresh local audio-search vectors for up to four captured sounds. This updates only the local search index, not the project or plug-in state.",
+        ),
     ]
 }
 
 pub(crate) fn requires_execution(method: &str) -> Option<bool> {
     Some(match method {
         "list_plugin_presets" => false,
-        "load_plugin_preset" | "save_plugin_preset" => true,
+        "load_plugin_preset"
+        | "save_plugin_preset"
+        | "load_plugin_sound"
+        | "index_plugin_sounds" => true,
+        "search_plugin_sounds" | "get_plugin_sound" | "get_plugin_sound_capture_status" => false,
         _ => return None,
     })
 }
@@ -185,6 +268,14 @@ pub(crate) fn call(
         "list_plugin_presets" => list(plugins, config_dir, decode(params)?),
         "load_plugin_preset" => load(facade, plugins, config_dir, decode(params)?, context),
         "save_plugin_preset" => save(facade, plugins, config_dir, decode(params)?, context),
+        "search_plugin_sounds" => search_sounds(plugins, config_dir, decode(params)?),
+        "get_plugin_sound" => get_sound(plugins, config_dir, decode(params)?),
+        "index_plugin_sounds" => index_sounds(config_dir, decode(params)?),
+        "load_plugin_sound" => load_sound(facade, plugins, config_dir, decode(params)?, context),
+        "get_plugin_sound_capture_status" => {
+            let _: CaptureStatusArgs = decode(params)?;
+            Ok(facade.plugin_sound_capture_status())
+        }
         _ => Err(ToolError::new(
             ToolErrorCode::NotFound,
             "Unknown plug-in sound operation.",
@@ -211,7 +302,7 @@ fn plugin_filter<'a>(
 }
 
 /// Resolves bundle-path IDs used by older projects to a VST3 class ID.
-fn canonical_plugin_id(id: &str, plugins: &[PluginCatalogEntry]) -> ToolResult<String> {
+pub(crate) fn canonical_plugin_id(id: &str, plugins: &[PluginCatalogEntry]) -> ToolResult<String> {
     let Some(class) = id.strip_prefix("vst3:") else {
         return Ok(id.to_owned());
     };
@@ -341,6 +432,379 @@ fn list(plugins: &[PluginCatalogEntry], config_dir: &Path, args: ListArgs) -> To
     Ok(result)
 }
 
+fn sound_summary(
+    manifest: &SoundManifest,
+    embedding_match: Option<f32>,
+    plugin_usable: bool,
+    preview_ready: bool,
+) -> Value {
+    json!({
+        "sound_id": manifest.sound_id,
+        "name": manifest.name,
+        "plugin_id": manifest.plugin_id,
+        "plugin": manifest.plugin_name,
+        "vendor": manifest.vendor,
+        "format": manifest.format,
+        "plugin_version": manifest.plugin_version,
+        "status": manifest.status,
+        "ready": preview_ready,
+        "preview_ready": preview_ready,
+        "plugin_usable": plugin_usable,
+        "preview_id": manifest.sound_id,
+        "preview": {"sample_rate": manifest.sample_rate, "channels": manifest.channels, "frames": manifest.frames, "hash": manifest.preview_hash},
+        "state_hash": manifest.state_hash,
+        "analysis": manifest.analysis,
+        "probe": manifest.probe,
+        "embedding_cosine_similarity": embedding_match,
+    })
+}
+
+fn numeric_value(value: &Value, path: &str) -> Option<f64> {
+    path.split('.')
+        .try_fold(value, |current, part| current.get(part))?
+        .as_f64()
+        .filter(|number| number.is_finite())
+}
+
+fn matches_numeric_filters(
+    manifest: &SoundManifest,
+    filters: &std::collections::BTreeMap<String, NumericRange>,
+) -> bool {
+    filters.iter().all(|(field, range)| {
+        let Some(value) = numeric_value(&manifest.analysis, field) else {
+            return false;
+        };
+        range.min.is_none_or(|min| value >= min) && range.max.is_none_or(|max| value <= max)
+    })
+}
+
+fn cosine_similarity(left: &[f32], right: &[f32]) -> Option<f32> {
+    if left.is_empty() || left.len() != right.len() {
+        return None;
+    }
+    let (mut dot, mut left_norm, mut right_norm) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for (&a, &b) in left.iter().zip(right) {
+        if !a.is_finite() || !b.is_finite() {
+            return None;
+        }
+        dot += f64::from(a) * f64::from(b);
+        left_norm += f64::from(a) * f64::from(a);
+        right_norm += f64::from(b) * f64::from(b);
+    }
+    if left_norm <= f64::EPSILON || right_norm <= f64::EPSILON {
+        return None;
+    }
+    Some((dot / (left_norm.sqrt() * right_norm.sqrt())) as f32)
+}
+
+fn plugin_usable(plugin_id: &str, plugins: &[PluginCatalogEntry]) -> bool {
+    plugins.iter().any(|plugin| {
+        plugin_ids_match(&plugin.id, plugin_id)
+            && plugin.available
+            && plugin.enabled
+            && plugin.role == float_plugin::PluginCapability::Instrument
+    })
+}
+
+/// Compares canonical backend IDs according to the identifier rules of that backend.
+fn plugin_ids_match(left: &str, right: &str) -> bool {
+    match (left.split_once(':'), right.split_once(':')) {
+        (Some((left_backend, _)), Some((right_backend, _)))
+            if left_backend.eq_ignore_ascii_case("vst3")
+                && right_backend.eq_ignore_ascii_case("vst3") =>
+        {
+            left.eq_ignore_ascii_case(right)
+        }
+        (Some(("au", _)), Some(("au", _))) => left == right,
+        _ => left == right,
+    }
+}
+
+fn search_sounds(
+    plugins: &[PluginCatalogEntry],
+    config_dir: &Path,
+    args: SearchSoundsArgs,
+) -> ToolResult<Value> {
+    let query = args.query.trim();
+    if query.is_empty() || query.len() > 4_000 {
+        return Err(invalid(
+            "query",
+            "Give a sound description of at most 4000 bytes.",
+        ));
+    }
+    let limit = args.limit.unwrap_or(10);
+    if !(1..=MAX_LIMIT).contains(&limit) {
+        return Err(invalid(
+            "limit",
+            format!("limit must be between 1 and {MAX_LIMIT}."),
+        ));
+    }
+    if let Some(filters) = &args.numeric_filters {
+        for (field, range) in filters {
+            if field.trim().is_empty()
+                || range.min.is_some_and(|v| !v.is_finite())
+                || range.max.is_some_and(|v| !v.is_finite())
+                || (range.min.is_none() && range.max.is_none())
+                || range.min.zip(range.max).is_some_and(|(min, max)| min > max)
+            {
+                return Err(invalid(
+                    "numeric_filters",
+                    "Numeric filter ranges must be finite and ordered.",
+                ));
+            }
+        }
+    }
+
+    let embedded = crate::sound_embedding::embed_text_for(config_dir, query);
+    let (query_embedding, degraded_reason) = match embedded {
+        Ok(embedding) => (Some(embedding), None),
+        Err(error) => (None, Some(error.code)),
+    };
+    let query_words = query.to_lowercase();
+    let mut results: Vec<_> = plugin_sound_library::list_captured_sounds(config_dir)
+        .into_iter()
+        .filter(|(manifest, _)| {
+            if manifest.status == "ready" {
+                plugin_sound_library::is_ready(config_dir, &manifest.sound_id)
+            } else {
+                args.include_unready
+            }
+        })
+        .filter(|(manifest, _)| {
+            args.numeric_filters
+                .as_ref()
+                .is_none_or(|filters| matches_numeric_filters(manifest, filters))
+        })
+        .filter_map(|(manifest, directory)| {
+            let text_match = format!(
+                "{} {} {} {}",
+                manifest.name,
+                manifest.plugin_name,
+                manifest.vendor.as_deref().unwrap_or(""),
+                manifest.analysis
+            )
+            .to_lowercase();
+            let lexical = query_words
+                .split_whitespace()
+                .all(|word| text_match.contains(word));
+            let similarity = (manifest.status == "ready")
+                .then_some(())
+                .and(query_embedding.as_ref())
+                .and_then(|query| {
+                    let saved = manifest.embedding.as_ref()?;
+                    saved
+                        .same_space(query)
+                        .then(|| cosine_similarity(&query.vector, &saved.vector))?
+                });
+            let semantic = similarity.is_some();
+            (semantic || lexical).then_some((manifest, directory, similarity, lexical))
+        })
+        .collect();
+    results.sort_by(|left, right| {
+        right
+            .2
+            .unwrap_or(-2.0)
+            .total_cmp(&left.2.unwrap_or(-2.0))
+            .then_with(|| right.3.cmp(&left.3))
+            .then_with(|| left.0.name.to_lowercase().cmp(&right.0.name.to_lowercase()))
+    });
+    let semantic_count = results
+        .iter()
+        .filter(|(_, _, score, _)| score.is_some())
+        .count();
+    let page: Vec<_> = results
+        .iter()
+        .take(limit)
+        .map(|(manifest, _directory, score, _)| {
+            sound_summary(
+                manifest,
+                *score,
+                plugin_usable(&manifest.plugin_id, plugins),
+                plugin_sound_library::is_ready(config_dir, &manifest.sound_id),
+            )
+        })
+        .collect();
+    let semantic = semantic_count > 0;
+    let reason = if semantic {
+        Value::Null
+    } else if let Some(reason) = degraded_reason {
+        json!(reason)
+    } else {
+        json!("no_captured_vectors_in_matching_embedding_space")
+    };
+    Ok(json!({
+        "total": results.len(),
+        "returned": page.len(),
+        "sounds": page,
+        "search": {"semantic": semantic, "degraded": !semantic, "reason": reason,
+            "model_id": query_embedding.as_ref().map(|v| &v.model_id),
+            "model_revision": query_embedding.as_ref().map(|v| &v.revision),
+            "normalization": query_embedding.as_ref().map(|v| &v.normalization),
+            "similarity_metric": if semantic { "cosine_similarity" } else { "metadata_match" }},
+    }))
+}
+
+fn find_captured(config_dir: &Path, sound_id: &str) -> Option<(SoundManifest, PathBuf)> {
+    if sound_id.len() != 64 || !sound_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    plugin_sound_library::list_captured_sounds(config_dir)
+        .into_iter()
+        .find(|(manifest, _)| manifest.sound_id == sound_id)
+}
+
+fn get_sound(
+    plugins: &[PluginCatalogEntry],
+    config_dir: &Path,
+    args: SoundIdArgs,
+) -> ToolResult<Value> {
+    let (manifest, _) = find_captured(config_dir, args.sound_id.trim()).ok_or_else(|| {
+        ToolError::new(
+            ToolErrorCode::NotFound,
+            "No captured sound has this sound_id.",
+        )
+        .with_detail("field", json!("sound_id"))
+    })?;
+    let mut result = sound_summary(
+        &manifest,
+        None,
+        plugin_usable(&manifest.plugin_id, plugins),
+        plugin_sound_library::is_ready(config_dir, &manifest.sound_id),
+    );
+    result["search"] =
+        json!({"semantic": false, "degraded": true, "reason": "single_sound_lookup"});
+    Ok(result)
+}
+
+fn index_sounds(config_dir: &Path, args: IndexSoundsArgs) -> ToolResult<Value> {
+    let limit = args.limit.unwrap_or(4);
+    if !(1..=4).contains(&limit) {
+        return Err(invalid("limit", "limit must be between 1 and 4."));
+    }
+    let offset = args.offset.unwrap_or(0);
+    if offset > 1_000_000 {
+        return Err(invalid("offset", "offset must not exceed 1000000."));
+    }
+    let mut available = plugin_sound_library::list_captured_sounds(config_dir)
+        .into_iter()
+        .filter(|(manifest, _)| {
+            manifest.status == "ready"
+                && plugin_sound_library::is_ready(config_dir, &manifest.sound_id)
+        })
+        .collect::<Vec<_>>();
+    available.sort_by(|left, right| left.0.sound_id.cmp(&right.0.sound_id));
+    let candidates = available
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .collect::<Vec<_>>();
+    let mut indexed = Vec::new();
+    let mut failures = Vec::new();
+    for (manifest, _) in candidates {
+        let Some(path) = plugin_sound_library::preview_path(config_dir, &manifest.sound_id) else {
+            failures.push(json!({"sound_id":manifest.sound_id,"reason":"preview_unavailable"}));
+            continue;
+        };
+        match crate::sound_embedding::embed_audio_for(config_dir, &path) {
+            Ok(embedding) => match plugin_sound_library::update_embedding(
+                config_dir,
+                &manifest.sound_id,
+                embedding,
+            ) {
+                Ok(()) => indexed.push(manifest.sound_id),
+                Err(_) => failures
+                    .push(json!({"sound_id":manifest.sound_id,"reason":"index_update_failed"})),
+            },
+            Err(error) => failures.push(json!({"sound_id":manifest.sound_id,"reason":error.code})),
+        }
+    }
+    Ok(json!({
+        "indexed": indexed.len(),
+        "indexed_sound_ids": indexed,
+        "failed": failures.len(),
+        "failures": failures,
+        "limit": limit,
+        "offset": offset,
+    }))
+}
+
+fn load_sound(
+    facade: &DesktopFacade,
+    plugins: &[PluginCatalogEntry],
+    config_dir: &Path,
+    args: LoadSoundArgs,
+    context: ApplyContext,
+) -> ToolResult<Value> {
+    let (manifest, directory) =
+        find_captured(config_dir, args.sound_id.trim()).ok_or_else(|| {
+            ToolError::new(
+                ToolErrorCode::NotFound,
+                "No captured sound has this sound_id.",
+            )
+            .with_detail("field", json!("sound_id"))
+        })?;
+    let (project, _) = facade.project_snapshot().map_err(map_error)?;
+    let effect = project
+        .tracks()
+        .iter()
+        .flat_map(|track| track.chain())
+        .find(|effect| effect.id() == args.instance_id)
+        .ok_or_else(|| invalid("instance_id", "No plug-in instance has this ID."))?;
+    let instance_plugin = canonical_plugin_id(
+        &crate::agent_music_operations::qualified_id(effect.plugin_id()),
+        plugins,
+    )?;
+    if !plugin_ids_match(&instance_plugin, &manifest.plugin_id) {
+        return Err(invalid(
+            "sound_id",
+            format!(
+                "This sound is for {}, but the instance runs another plug-in.",
+                manifest.plugin_name
+            ),
+        ));
+    }
+    let state =
+        plugin_sound_library::read_state(&directory, &manifest.state_hash).map_err(|_| {
+            ToolError::new(
+                ToolErrorCode::NotAvailable,
+                "The captured sound state could not be verified.",
+            )
+        })?;
+    let state_ref =
+        float_persist::store_plugin_state(facade.project_dir(), &state).map_err(desktop_error)?;
+    let commit = facade
+        .apply_batch_with_context(
+            Batch::new(
+                format!("Load sound \"{}\"", manifest.name),
+                vec![Command::LoadPluginPreset(LoadPluginPreset {
+                    instance: args.instance_id,
+                    preset_ref: state_ref.hash,
+                    clear_parameter_overrides: true,
+                })],
+            ),
+            ProjectRevision::new(args.expected_revision),
+            context.clone(),
+        )
+        .map_err(map_error)?;
+    let save_result = facade.save_project_result_with_context(Some(context));
+    let saved = save_result.is_ok();
+    let response_revision = save_result
+        .as_ref()
+        .map(|result| result.manifest().project_revision().get())
+        .unwrap_or(commit.revision);
+    Ok(json!({
+        "outcome": if saved { "committed" } else { "committed_save_failed" },
+        "summary": format!("Loaded captured sound \"{}\" into {}.", manifest.name, manifest.plugin_name),
+        "sound_id": manifest.sound_id,
+        "preview_ready": plugin_sound_library::is_ready(config_dir, &manifest.sound_id),
+        "status": manifest.status,
+        "probe_error": manifest.probe.error_class,
+        "history_entry_id": serde_json::to_value(commit.history_entry_id).unwrap_or(Value::Null),
+        "base_revision": args.expected_revision,
+        "revision": response_revision,
+    }))
+}
+
 fn find_header(config_dir: &Path, preset_id: &str) -> Option<PresetHeader> {
     let find = |headers: Vec<PresetHeader>| {
         headers
@@ -409,16 +873,19 @@ fn load(
             context.clone(),
         )
         .map_err(map_error)?;
-    let saved = facade
-        .save_project_result_with_context(Some(context.clone()))
-        .is_ok();
+    let save_result = facade.save_project_result_with_context(Some(context.clone()));
+    let saved = save_result.is_ok();
+    let response_revision = save_result
+        .as_ref()
+        .map(|result| result.manifest().project_revision().get())
+        .unwrap_or(commit.revision);
     Ok(json!({
         "outcome": if saved { "committed" } else { "committed_save_failed" },
         "summary": format!("Loaded \"{}\" into {}.", preset.name, preset.plugin_name),
         "preset": {"preset_id": preset.preset_id, "name": preset.name, "plugin": preset.plugin_name},
         "history_entry_id": serde_json::to_value(commit.history_entry_id).unwrap_or(Value::Null),
         "base_revision": args.expected_revision,
-        "revision": commit.revision,
+        "revision": response_revision,
     }))
 }
 
@@ -714,5 +1181,187 @@ mod tests {
         assert!(!result.contains(path));
         let result = serde_json::to_string(&desktop_error(std::io::Error::other(path))).unwrap();
         assert!(!result.contains(path));
+    }
+
+    #[test]
+    fn semantic_similarity_is_raw_cosine_and_requires_usable_vectors() {
+        assert_eq!(cosine_similarity(&[1.0, 0.0], &[0.0, 2.0]), Some(0.0));
+        assert_eq!(cosine_similarity(&[1.0, 0.0], &[2.0, 0.0]), Some(1.0));
+        assert_eq!(cosine_similarity(&[0.0, 0.0], &[1.0, 0.0]), None);
+        assert_eq!(cosine_similarity(&[1.0], &[1.0, 0.0]), None);
+        assert_eq!(cosine_similarity(&[f32::NAN], &[1.0]), None);
+    }
+
+    #[test]
+    fn unready_sounds_are_opt_in_metadata_only_search_results() {
+        let dir = tempfile::tempdir().unwrap();
+        plugin_sound_library::store_captured_sound(
+            dir.path(),
+            plugin_sound_library::CaptureInput {
+                plugin_id: "vst3:5653544E694B386B6F6E74616B742038".into(),
+                plugin_name: "Fixture Synth".into(),
+                vendor: Some("Fixture Audio".into()),
+                format: "vst3".into(),
+                plugin_version: None,
+                sound_name: Some("Warm Pad".into()),
+                state: vec![1, 2, 3],
+                audio: Vec::new(),
+                sample_rate: 48_000,
+                channels: 2,
+                probe: plugin_sound_library::ProbeInfo {
+                    version: "probe-v1".into(),
+                    conditions: json!({"notes": [60]}),
+                    status: "needs_probe".into(),
+                    error_class: None,
+                },
+                analysis: Value::Null,
+                embedding: None,
+            },
+        )
+        .unwrap();
+
+        let hidden = search_sounds(
+            &[],
+            dir.path(),
+            SearchSoundsArgs {
+                query: "warm pad".into(),
+                limit: Some(10),
+                numeric_filters: None,
+                include_unready: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(hidden["total"], 0);
+
+        let visible = search_sounds(
+            &[],
+            dir.path(),
+            SearchSoundsArgs {
+                query: "warm pad".into(),
+                limit: Some(10),
+                numeric_filters: None,
+                include_unready: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(visible["total"], 1);
+        assert_eq!(visible["sounds"][0]["status"], "needs_probe");
+        assert_eq!(visible["sounds"][0]["ready"], false);
+        assert_eq!(
+            visible["sounds"][0]["embedding_cosine_similarity"],
+            Value::Null
+        );
+        assert_eq!(visible["search"]["semantic"], false);
+    }
+
+    #[test]
+    fn captured_sound_operations_have_read_and_write_permissions() {
+        assert_eq!(requires_execution("search_plugin_sounds"), Some(false));
+        assert_eq!(requires_execution("get_plugin_sound"), Some(false));
+        assert_eq!(requires_execution("load_plugin_sound"), Some(true));
+        assert_eq!(requires_execution("index_plugin_sounds"), Some(true));
+        let names: Vec<_> = descriptions().into_iter().map(|tool| tool.method).collect();
+        assert!(names.iter().any(|name| name == "search_plugin_sounds"));
+        assert!(names.iter().any(|name| name == "get_plugin_sound"));
+        assert!(names.iter().any(|name| name == "load_plugin_sound"));
+        assert!(names.iter().any(|name| name == "index_plugin_sounds"));
+    }
+
+    #[test]
+    fn sound_index_requests_are_bounded_and_plugin_usability_is_catalog_scoped() {
+        let result = index_sounds(
+            Path::new("/nonexistent"),
+            IndexSoundsArgs {
+                limit: Some(5),
+                offset: None,
+            },
+        );
+        assert!(result.is_err());
+        let available = catalog("vst3:5653544E694B386B6F6E74616B742038", "/x.vst3");
+        assert!(plugin_usable(
+            &available.id,
+            std::slice::from_ref(&available)
+        ));
+        let mut disabled = available;
+        disabled.enabled = false;
+        let disabled_id = disabled.id.clone();
+        assert!(!plugin_usable(&disabled_id, &[disabled]));
+    }
+
+    #[test]
+    fn plugin_id_matching_uses_backend_identity_rules() {
+        assert!(plugin_ids_match(
+            "vst3:5653544E694B386B6F6E74616B742038",
+            "VST3:5653544E694B386B6F6E74616B742038"
+        ));
+        assert!(plugin_ids_match("au:aufx:Abcd:EFGH", "au:aufx:Abcd:EFGH"));
+        assert!(!plugin_ids_match("au:aufx:Abcd:EFGH", "au:aufx:abcd:EFGH"));
+
+        let mut au = catalog("au:aufx:Abcd:EFGH", "/unused");
+        au.backend = float_plugin::BackendKind::Au;
+        assert!(plugin_usable(&au.id, std::slice::from_ref(&au)));
+        assert!(!plugin_usable("au:aufx:abcd:EFGH", &[au]));
+    }
+
+    #[test]
+    fn search_does_not_report_ready_sound_when_state_blob_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = plugin_sound_library::CaptureInput {
+            plugin_id: "vst3:5653544E694B386B6F6E74616B742038".into(),
+            plugin_name: "Fixture Synth".into(),
+            vendor: Some("Fixture Audio".into()),
+            format: "vst3".into(),
+            plugin_version: None,
+            sound_name: Some("Warm Pad".into()),
+            state: vec![1, 2, 3],
+            audio: (0..512)
+                .map(|sample| (sample as f32 * 0.1).sin() * 0.25)
+                .flat_map(|sample| [sample, sample])
+                .collect(),
+            sample_rate: 48_000,
+            channels: 2,
+            probe: plugin_sound_library::ProbeInfo {
+                version: "probe-v1".into(),
+                conditions: json!({"notes": [60]}),
+                status: "ready".into(),
+                error_class: None,
+            },
+            analysis: Value::Null,
+            embedding: None,
+        };
+        let stored = plugin_sound_library::store_captured_sound(dir.path(), input.clone()).unwrap();
+        assert!(stored.ready);
+        let state_path = dir
+            .path()
+            .join(plugin_sound_library::CAPTURED_DIR)
+            .join(&stored.sound_id)
+            .join("state.bin");
+        std::fs::write(&state_path, b"corrupted").unwrap();
+
+        let details = get_sound(
+            &[],
+            dir.path(),
+            SoundIdArgs {
+                sound_id: stored.sound_id.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(details["status"], "ready");
+        assert_eq!(details["ready"], false);
+        assert_eq!(details["preview_ready"], false);
+
+        let result = search_sounds(
+            &[],
+            dir.path(),
+            SearchSoundsArgs {
+                query: "warm pad".into(),
+                limit: Some(10),
+                numeric_filters: None,
+                include_unready: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(result["total"], 0);
+        assert_eq!(result["returned"], 0);
     }
 }

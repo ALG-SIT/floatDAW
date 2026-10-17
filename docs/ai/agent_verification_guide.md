@@ -205,8 +205,37 @@ python3 scripts/verify_installed_headless.py --install-root '/Applications/Float
 # Windows: python scripts/verify_installed_headless.py --install-root 'C:\actual-install-dir' --output tmp/installed-acceptance
 ```
 
-この検証スクリプトだけはPythonを使う。製品のheadless操作にはPythonは不要。
+この検証スクリプトはPythonを使う。基本的なheadless操作にはPythonは不要。
+EmbeddingGemma 2を使う音色検索には、後述する専用のPython runtimeを使う。
 インストール済みの4バイナリのみを使い、異なるcwdでSDK能力、ガイド／スキーマ、
 MIDI作成、preview、RT capture、save/restartを検証する。`--plugin-id`で実音源も指定できる。
 保存するレポートにdiscovery tokenを含めない。Windows Release workflowはNSISの
 実インストール後に同じ検証を実行する。
+
+## 外部楽器の互換性と音色ライブラリ
+
+インストール済みのAU／VST3楽器を検証するときは、同じビルドの`floatctl`、
+`float-desktop`、`float-plugin-host`、`float-vst3-scanner`を専用フォルダーにコピーして使う。
+Cargoのテストがビルド先のhelperを置き換えても、測定条件が変わらないようにする。
+
+```sh
+python3 scripts/verify_plugin_instrument_matrix.py --bin-dir /tmp/float-audit-bin --output /tmp/float-plugin-matrix
+```
+
+各ケースは新しいプロジェクトでMIDIを鳴らし、offline preview、マスター出力capture、
+状態の保存、runtimeの終了と再起動を確認する。音が出ること、health、xrun／underrunを
+別々に記録する。空のサンプラーや認証前の音源が無音でも、発音成功として数えない。
+`augn`のファイル再生・受信・音声合成には、それぞれの入力条件が必要である。
+製品のネイティブUIは`float-plugin-sandbox`の`plugin_editor_probe` exampleで別に確認する。
+
+音色の自動登録と検索には、[EmbeddingGemma 2のローカル設定](../embeddinggemma2-local-setup.md)を用意し、次を実行する。
+
+```sh
+python3 scripts/verify_sound_library.py --bin-dir /tmp/float-audit-bin --output /tmp/float-sound-acceptance --seed-config /tmp/float-plugin-matrix/catalog-scan/config --embedding-config '/path/to/sound-library/embedding-runtime.json'
+```
+
+この検証は初回保存からの状態・試聴音・分析・768次元ベクトルの作成、数値範囲での絞り込み、
+revision検査、別インスタンスへのheadless読み込みと発音を確認する。
+`--plugin-id`で対象を変え、UIだけで音源を読み込める製品は画面操作と状態取得も別に確認する。
+モデルがない場合はメタデータ検索へ切り替わるため、semantic検索の受け入れとは分ける。
+音色ライブラリの構成とAgent operationは[ADR-0112](../adr/0112-captured-plugin-sound-search.md)に示す。

@@ -1416,6 +1416,7 @@ fn supervise(
     if close_error {
         Err("plugin editor could not be closed")
     } else {
+        facade.learn_closed_plugin_sound(instance, editor.clone());
         Ok(())
     }
 }

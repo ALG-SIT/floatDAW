@@ -1033,6 +1033,7 @@ pub struct DesktopFacade {
     prior_history: Arc<Vec<PriorHistoryEntryView>>,
     prior_history_truncated: bool,
     preview_audio_cache: Arc<Mutex<PreviewAudioCache>>,
+    sound_capture: Option<Arc<crate::sound_capture::SoundCaptureWorker>>,
 }
 
 /// One instrument's atomic zone replacement, fenced to the revision it was planned against.
@@ -1213,6 +1214,7 @@ impl DesktopFacade {
             prior_history: Arc::new(prior_history),
             prior_history_truncated: audit.truncated,
             preview_audio_cache: Arc::new(Mutex::new(HashMap::new())),
+            sound_capture: None,
         }
     }
 
@@ -2286,6 +2288,7 @@ impl DesktopFacade {
 
     /// v3 §8 Phase 1: writes one rotating autosave generation.
     pub fn autosave(&self, sequence: u64) -> Result<PathBuf, DesktopError> {
+        let _save = self.save_lock.lock().map_err(|_| DesktopError::StateLock)?;
         let result = self.service.autosave_project_status(
             &self.project_dir,
             self.app_version.clone(),
@@ -2355,9 +2358,11 @@ impl DesktopFacade {
         expected_revision: ProjectRevision,
         context: ApplyContext,
     ) -> Result<CommitView, DesktopError> {
+        let sounds = newly_loaded_instruments(&batch);
         let result = self
             .service
             .apply_batch_at_revision(batch, expected_revision, context)?;
+        self.learn_loaded_plugin_sounds(sounds);
         Ok(CommitView::from(result))
     }
 
@@ -2386,6 +2391,7 @@ impl DesktopFacade {
         if let Some(action_id) = action_id {
             context = context.with_action_id(action_id);
         }
+        let sounds = newly_loaded_instruments(&batch);
         let result = if let Some(base_revision) = base_revision {
             self.service.apply_batch_at_revision(
                 batch,
@@ -2395,6 +2401,7 @@ impl DesktopFacade {
         } else {
             self.service.apply_batch(batch, context)?
         };
+        self.learn_loaded_plugin_sounds(sounds);
         Ok(CommitView::from(result))
     }
 
@@ -3299,7 +3306,87 @@ impl DesktopFacade {
             .saved_production_fingerprint
             .lock()
             .map_err(|_| DesktopError::StateLock)? = Some(production_fingerprint);
+        if !result.plugin_state_capture_deferred && !result.plugin_state_capture_incomplete {
+            self.enqueue_saved_plugin_sounds(revision);
+        }
         Ok(result)
+    }
+
+    pub(crate) fn with_sound_library(
+        mut self,
+        config_dir: PathBuf,
+        catalog: crate::plugin_catalog::PluginCatalogManager,
+    ) -> Self {
+        if std::env::var_os("FLOAT_DISABLE_SOUND_CAPTURE").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            return self;
+        }
+        self.sound_capture = crate::sound_capture::SoundCaptureWorker::new(
+            config_dir,
+            catalog,
+            Arc::clone(&self.save_lock),
+        )
+        .ok()
+        .map(Arc::new);
+        if let Ok((_, revision)) = self.project_snapshot() {
+            self.enqueue_saved_plugin_sounds(revision.get());
+        }
+        self
+    }
+
+    fn enqueue_saved_plugin_sounds(&self, saved_revision: u64) {
+        if let Some(worker) = &self.sound_capture
+            && let Ok((project, revision)) = self.project_snapshot()
+            && revision.get() == saved_revision
+        {
+            worker.enqueue(self.project_dir.clone(), &project);
+        }
+    }
+
+    pub(crate) fn plugin_sound_capture_status(&self) -> serde_json::Value {
+        self.sound_capture.as_ref().map_or_else(
+            || serde_json::json!({"enabled":false}),
+            |worker| worker.status(),
+        )
+    }
+
+    pub(crate) fn learn_closed_plugin_sound(
+        &self,
+        instance: InstanceId,
+        editor: float_engine::NativePluginEditor,
+    ) {
+        if let Some(worker) = &self.sound_capture
+            && let Ok(snapshot) = self.service.snapshot()
+            && !self.service.transport().is_playing()
+            && !self.service.transport().is_recording()
+            && matches!(self.native_plugin_editor(instance), Ok(Some(current)) if current.same_processor(&editor))
+            && let Some(effect) = snapshot
+                .project()
+                .tracks()
+                .iter()
+                .flat_map(|track| track.chain())
+                .find(|effect| effect.id() == instance)
+        {
+            worker.enqueue_native(effect.plugin_id().clone(), editor, self.service.transport());
+        }
+    }
+
+    fn learn_loaded_plugin_sounds(&self, instances: Vec<InstanceId>) {
+        if instances.is_empty() {
+            return;
+        }
+        if let Some(worker) = &self.sound_capture
+            && let Ok((project, _revision)) = self.project_snapshot()
+        {
+            worker.enqueue_instances(self.project_dir.clone(), &project, &instances);
+        }
+    }
+
+    pub(crate) fn shutdown_sound_capture(&self) {
+        if let Some(worker) = &self.sound_capture {
+            worker.cancel();
+        }
     }
 
     /// Whether this session edits a directory-form project that can be converted.
@@ -3825,6 +3912,39 @@ pub(crate) fn now_timestamp() -> Timestamp {
         .map(|duration| duration.as_millis())
         .unwrap_or(0);
     Timestamp::new(i64::try_from(millis).unwrap_or(i64::MAX))
+}
+
+fn newly_loaded_instruments(batch: &Batch) -> Vec<InstanceId> {
+    batch
+        .commands
+        .iter()
+        .filter_map(|command| match command {
+            // Preset loads already commit an opaque state reference. Capture that exact blob
+            // asynchronously; reading the live editor here can reserve the transport and race
+            // the immediate project save that follows the load.
+            Command::LoadPluginPreset(load) => Some(load.instance),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod loaded_sound_capture_tests {
+    use super::*;
+
+    #[test]
+    fn preset_loads_select_exact_saved_state_capture_targets() {
+        let instance = InstanceId::from_uuid(Uuid::new_v4());
+        let batch = Batch::new(
+            "Load captured sound",
+            vec![Command::LoadPluginPreset(float_core::LoadPluginPreset {
+                instance,
+                preset_ref: "captured-state-hash".into(),
+                clear_parameter_overrides: true,
+            })],
+        );
+        assert_eq!(newly_loaded_instruments(&batch), [instance]);
+    }
 }
 
 fn batch_is_destructive(batch: &Batch) -> bool {

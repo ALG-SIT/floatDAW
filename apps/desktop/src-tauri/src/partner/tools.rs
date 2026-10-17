@@ -34,6 +34,10 @@ pub(crate) const INITIAL_SHARED_TOOLS: &[&str] = &[
     "set_effect_params",
     "list_plugin_presets",
     "load_plugin_preset",
+    "search_plugin_sounds",
+    "get_plugin_sound",
+    "get_plugin_sound_capture_status",
+    "load_plugin_sound",
 ];
 
 /// Music operations that change the project. In Draft mode the loop compiles
@@ -87,6 +91,9 @@ const DRAFT_SAFE_READS: &[&str] = &[
     "get_factory_instrument_catalog",
     "get_plugin_catalog",
     "get_plugin_scan_status",
+    "search_plugin_sounds",
+    "get_plugin_sound",
+    "get_plugin_sound_capture_status",
 ];
 
 /// Prefixes of shared operations that never change the project or files.
@@ -118,6 +125,7 @@ pub(crate) fn allowed_in_draft_mode(method: &str) -> bool {
 /// Whether a shared operation only reads (never changes the project or files).
 pub(crate) fn is_read_only(method: &str) -> bool {
     MUSIC_READ_TOOLS.contains(&method)
+        || DRAFT_SAFE_READS.contains(&method)
         || READ_ONLY_PREFIXES
             .iter()
             .any(|prefix| method.starts_with(prefix))
@@ -377,6 +385,11 @@ mod tests {
         assert!(!allowed_in_draft_mode("start_recording"));
         assert!(!allowed_in_draft_mode("export_audio"));
         assert!(!allowed_in_draft_mode("load_factory_instrument"));
+        assert!(allowed_in_draft_mode("search_plugin_sounds"));
+        assert!(allowed_in_draft_mode("get_plugin_sound"));
+        assert!(allowed_in_draft_mode("get_plugin_sound_capture_status"));
+        assert!(!allowed_in_draft_mode("index_plugin_sounds"));
+        assert!(!allowed_in_draft_mode("load_plugin_sound"));
     }
 
     #[test]
@@ -392,7 +405,26 @@ mod tests {
             assert!(!visible_shared_tool(method), "{method}");
         }
         assert!(is_read_only("get_track_detail"));
+        assert!(is_read_only("search_plugin_sounds"));
+        assert!(is_read_only("get_plugin_sound"));
+        assert!(is_read_only("get_plugin_sound_capture_status"));
+        assert!(!is_read_only("load_plugin_sound"));
+        assert!(!is_read_only("index_plugin_sounds"));
+        assert!(!allowed_in_draft_mode("index_plugin_sounds"));
         assert!(!is_read_only("import_media_new_track"));
+    }
+
+    #[test]
+    fn captured_sound_operations_are_shared_from_the_start() {
+        for method in [
+            "search_plugin_sounds",
+            "get_plugin_sound",
+            "get_plugin_sound_capture_status",
+            "load_plugin_sound",
+        ] {
+            assert!(INITIAL_SHARED_TOOLS.contains(&method), "{method}");
+            assert!(visible_shared_tool(method), "{method}");
+        }
     }
 
     #[test]

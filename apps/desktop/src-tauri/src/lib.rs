@@ -38,11 +38,14 @@ mod partner;
 pub mod plugin_catalog;
 mod plugin_editors;
 mod plugin_presets;
+mod plugin_sound_library;
 mod runtime;
 /// Secure storage for credentials and API keys.
 pub mod secrets;
 /// Application settings management.
 pub mod settings;
+mod sound_capture;
+mod sound_embedding;
 mod webview_tuning;
 /// Debounced single-worker persistence for the main-window geometry.
 mod window_geometry;
@@ -546,13 +549,15 @@ impl DesktopRuntime {
 }
 
 impl DesktopRuntime {
-    /// Stops all background import work before the project is released.
+    /// Stops project-writing imports and the sound-library probe worker before release.
     ///
     /// Must run before `close_session`: once the guard is gone another process may open the
     /// project, and an import worker still writing proxies or peaks into it would corrupt
-    /// media the new owner is reading.
+    /// media the new owner is reading. Sound probes are cancelled without joining their
+    /// potentially slow isolated renderer; they only retain the app-level sound library.
     pub fn shutdown_imports(&self) {
         self.facade.shutdown_imports();
+        self.facade.shutdown_sound_capture();
     }
 
     /// Stops runtime-owned workers and retires plugin hosts before releasing the project lock.
@@ -565,7 +570,10 @@ impl DesktopRuntime {
             .shutdown_lock
             .lock()
             .map_err(|error| format!("runtime shutdown lock poisoned: {error}"))?;
-        self.facade.shutdown_imports();
+        // Stop both project-writing imports and the independent plug-in probe worker before
+        // releasing the engine or session lock. Cancellation waits at most 250 ms for an
+        // active worker; isolated probes cannot mutate the live project.
+        self.shutdown_imports();
         // A single-file project's working copy is only scratch space once everything is
         // packed; keep it whenever unsaved work (or a handed-off session) may need it.
         let discard_working_copy = release_session
@@ -1896,6 +1904,82 @@ fn spawn_event_pump<S: EventSink>(
 #[cfg(test)]
 mod startup_tests {
     use super::*;
+
+    #[test]
+    fn headless_boot_restores_catalog_before_background_sound_learning() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config");
+        std::fs::create_dir(&config).unwrap();
+        let id = "vst3:00112233445566778899AABBCCDDEEFF";
+        std::fs::write(
+            config.join("plugin-catalog.json"),
+            serde_json::to_vec(&vec![crate::plugin_catalog::PluginCatalogEntry {
+                id: id.into(),
+                name: "Cached instrument".into(),
+                backend: float_plugin::BackendKind::Vst3,
+                role: float_plugin::PluginCapability::Instrument,
+                available: true,
+                availability_reason: None,
+                enabled: true,
+                bundle_path: None,
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+        let booted = boot_runtime(
+            &BootOptions {
+                project_dir: directory.path().join("catalog-boot"),
+                force_new: true,
+                app_version: "test".into(),
+                config_dir: config,
+                work_root: directory.path().join("work"),
+                audio: AudioMode::Null,
+                plugin_catalog: None,
+            },
+            &crate::boot::NonInteractivePrompter::default(),
+        )
+        .unwrap();
+        // No catalog/Agent request has run: saved-state learning must already
+        // have the installed identities it needs to select instrument states.
+        assert!(
+            booted
+                .runtime
+                .catalog
+                .snapshot()
+                .plugins
+                .iter()
+                .any(|p| p.id == id)
+        );
+        booted.runtime.shutdown().unwrap();
+    }
+
+    #[test]
+    fn runtime_shutdown_cancels_the_sound_capture_worker() {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot_runtime(
+            &BootOptions {
+                project_dir: directory.path().join("sound-capture-shutdown.floatproj"),
+                force_new: true,
+                app_version: "test".into(),
+                config_dir: directory.path().join("config"),
+                work_root: directory.path().join("work"),
+                audio: AudioMode::Null,
+                plugin_catalog: None,
+            },
+            &crate::boot::NonInteractivePrompter::default(),
+        )
+        .unwrap();
+        let runtime = booted.runtime;
+        assert_eq!(
+            runtime.facade.plugin_sound_capture_status()["enabled"],
+            true
+        );
+        runtime.shutdown().unwrap();
+        assert_eq!(
+            runtime.facade.plugin_sound_capture_status()["cancelled"],
+            true
+        );
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
