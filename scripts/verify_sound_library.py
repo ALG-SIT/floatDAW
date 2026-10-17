@@ -123,6 +123,12 @@ def main():
                          or (p.parent / 'state.bin').read_bytes() == source_state), None)
         assert selected, 'the exact imported UI state was not retained'
         manifest = json.loads(selected.read_text())
+        if source_state is not None:
+            assert manifest['name'] == 'Imported sound acceptance', (
+                'imported preset name was not retained by the captured sound',
+                manifest['name'],
+            )
+            report['imported_state_name'] = manifest['name']
         assert manifest['status'] == 'ready', manifest['probe']
         assert manifest['frames'] == 576_000 and manifest['channels'] == 2
         assert manifest['analysis']['peak'] > 0 and manifest['analysis']['rms'] > 0

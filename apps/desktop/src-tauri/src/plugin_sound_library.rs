@@ -1,4 +1,7 @@
 //! Content-addressed captured plug-in sounds and their audition artifacts.
+//!
+//! Manifest publication uses Rust's `std::fs::rename`, which replaces existing
+//! destination files on Windows too: <https://doc.rust-lang.org/std/fs/fn.rename.html>.
 
 use crate::sound_embedding::SoundEmbedding;
 use serde::{Deserialize, Serialize};
@@ -167,6 +170,21 @@ pub(crate) fn store_captured_sound(
             return Err(CaptureError::Invalid("content key collision"));
         }
         if existing.status == "ready" && is_ready(config_dir, &sound_id) {
+            if let Some(name) = input
+                .sound_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                && existing.name != name
+            {
+                let mut updated = existing;
+                updated.name = name.to_owned();
+                let pending = directory.join("manifest.pending.json");
+                write_synced(&pending, &serde_json::to_vec_pretty(&updated)?)?;
+                std::fs::rename(&pending, directory.join("manifest.json"))?;
+                sync_dir(&directory)?;
+                return stored_from_manifest(updated);
+            }
             return stored_from_manifest(existing);
         }
         return upsert_preview(directory, existing, input, state_hash);
@@ -398,6 +416,32 @@ fn validate_embedding(embedding: &SoundEmbedding) -> Result<(), CaptureError> {
 pub(crate) fn read_stored(directory: &Path) -> Result<StoredSound, CaptureError> {
     let manifest = read_manifest(directory)?;
     stored_from_manifest(manifest)
+}
+
+/// Updates a known preset label without replacing its captured state or preview.
+pub(crate) fn set_captured_sound_name(
+    config_dir: &Path,
+    sound_id: &str,
+    name: &str,
+) -> Result<(), CaptureError> {
+    let name = name.trim();
+    if !valid_hash(sound_id) || name.is_empty() || name.len() > 1024 {
+        return Err(CaptureError::Invalid("sound identifier or name"));
+    }
+    let root = config_dir.join(CAPTURED_DIR);
+    let _lock = sound_lock(&root, sound_id)?;
+    let directory = root.join(sound_id);
+    let mut manifest = read_manifest(&directory)?;
+    read_state(&directory, &manifest.state_hash)?;
+    if manifest.name == name {
+        return Ok(());
+    }
+    manifest.name = name.to_owned();
+    let pending = directory.join(format!(".manifest.{}.tmp", uuid::Uuid::new_v4()));
+    write_synced(&pending, &serde_json::to_vec_pretty(&manifest)?)?;
+    std::fs::rename(&pending, directory.join("manifest.json"))?;
+    sync_dir(&directory)?;
+    Ok(())
 }
 
 fn stored_from_manifest(manifest: SoundManifest) -> Result<StoredSound, CaptureError> {
@@ -690,6 +734,10 @@ fn validate(input: &CaptureInput) -> Result<(), CaptureError> {
         || input.plugin_name.trim().is_empty()
         || input.plugin_id.len() > 256
         || input.plugin_name.len() > 512
+        || input
+            .sound_name
+            .as_deref()
+            .is_some_and(|name| name.trim().len() > 1024)
         || input.probe.version.trim().is_empty()
         || input.probe.version.len() > 128
         || input.state.is_empty()
@@ -767,11 +815,15 @@ fn write_preview(
     if input.audio.iter().any(|sample| !sample.is_finite()) {
         return Ok((None, None, "unavailable"));
     }
+    // Match float-dsp's -60 dBFS full-span silence threshold. A plug-in that
+    // returns only idle noise at or below this level must not become a ready
+    // audition preview.
+    const SILENCE_PEAK_THRESHOLD: f32 = 0.001;
     if input.audio.is_empty()
         || input
             .audio
             .iter()
-            .all(|sample| sample.abs() <= f32::EPSILON)
+            .all(|sample| sample.abs() <= SILENCE_PEAK_THRESHOLD)
     {
         return Ok((None, None, "silent"));
     }
@@ -972,6 +1024,49 @@ mod tests {
         let mut mismatch = input();
         mismatch.format = "vst3".into();
         assert!(matches!(validate(&mismatch), Err(CaptureError::Invalid(_))));
+    }
+
+    #[test]
+    fn rejects_full_span_idle_noise_at_minus_sixty_dbfs_but_accepts_audible_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idle_noise = input();
+        idle_noise.audio = (0..4_800)
+            .map(|sample| if sample % 2 == 0 { 0.001 } else { -0.001 })
+            .collect();
+        idle_noise.sample_rate = 48_000;
+        idle_noise.channels = 1;
+        let silent = store_captured_sound(dir.path(), idle_noise).unwrap();
+        assert!(!silent.ready);
+        assert_eq!(silent.probe.status, "silent");
+        assert!(silent.preview_hash.is_none());
+
+        let audible = store_captured_sound(dir.path(), input()).unwrap();
+        assert!(audible.ready);
+        assert_eq!(audible.probe.status, "ready");
+        assert!(audible.preview_hash.is_some());
+    }
+
+    #[test]
+    fn explicit_name_updates_ready_sound_and_background_probe_preserves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut initial = input();
+        initial.sound_name = None;
+        let stored = store_captured_sound(dir.path(), initial.clone()).unwrap();
+        assert!(stored.ready);
+
+        let mut named = initial.clone();
+        named.sound_name = Some("User Preset Name".into());
+        let updated = store_captured_sound(dir.path(), named).unwrap();
+        assert_eq!(updated.name, "User Preset Name");
+
+        let mut oversized = initial.clone();
+        oversized.sound_name = Some("x".repeat(1025));
+        assert!(store_captured_sound(dir.path(), oversized).is_err());
+
+        let background = store_captured_sound(dir.path(), initial).unwrap();
+        assert_eq!(background.name, "User Preset Name");
+        let manifest = read_manifest(&directory(dir.path(), &stored.sound_id)).unwrap();
+        assert_eq!(manifest.name, "User Preset Name");
     }
 
     #[test]

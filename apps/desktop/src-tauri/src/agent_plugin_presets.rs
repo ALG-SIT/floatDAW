@@ -923,7 +923,7 @@ fn load(
     let state_ref =
         float_persist::store_plugin_state(facade.project_dir(), &state).map_err(desktop_error)?;
     let commit = facade
-        .apply_batch_with_context(
+        .apply_batch_with_context_named_sound(
             Batch::new(
                 format!("Load sound \"{}\"", preset.name),
                 vec![Command::LoadPluginPreset(LoadPluginPreset {
@@ -934,6 +934,7 @@ fn load(
             ),
             ProjectRevision::new(args.expected_revision),
             context.clone(),
+            Some(preset.name.clone()),
         )
         .map_err(map_error)?;
     let save_result = facade.save_project_result_with_context(Some(context.clone()));
@@ -1083,6 +1084,11 @@ fn save(
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Err(name_taken()),
         Err(error) => return Err(desktop_error(error)),
     }
+    facade.learn_named_plugin_sound(
+        captured_effect.plugin_id().clone(),
+        state_ref.clone(),
+        args.name.trim().to_owned(),
+    );
     headers(config_dir, true);
     Ok(json!({
         "preset_id": plugin_presets::preset_id(&path),

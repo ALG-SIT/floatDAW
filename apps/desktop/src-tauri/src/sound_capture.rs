@@ -24,6 +24,7 @@ struct Job {
     source: Source,
     plugin: float_core::PluginId,
     name: String,
+    sound_name: Option<String>,
     bundle_path: Option<PathBuf>,
     key: String,
     resolve_alias: Option<String>,
@@ -148,24 +149,32 @@ impl SoundCaptureWorker {
                     project_dir.clone(),
                     effect.plugin_id(),
                     state_ref,
+                    None,
                     &catalog.plugins,
                 );
             }
         }
     }
 
-    /// Enqueues a state blob and plug-in identity captured from the same committed preset batch.
-    pub(crate) fn enqueue_committed_plugin_state(
+    /// Enqueues a committed preset state together with its known preset name.
+    pub(crate) fn enqueue_committed_plugin_state_named(
         &self,
         project_dir: PathBuf,
         plugin_id: float_core::PluginId,
         state_ref: StateBlobRef,
+        sound_name: Option<String>,
     ) {
         if self.cancelled.load(Ordering::Acquire) {
             return;
         }
         let catalog = self.catalog.snapshot();
-        self.enqueue_effect_state(project_dir, &plugin_id, state_ref, &catalog.plugins);
+        self.enqueue_effect_state(
+            project_dir,
+            &plugin_id,
+            state_ref,
+            sound_name,
+            &catalog.plugins,
+        );
     }
 
     fn enqueue_effect_state(
@@ -173,6 +182,7 @@ impl SoundCaptureWorker {
         project_dir: PathBuf,
         plugin_id: &float_core::PluginId,
         state_ref: StateBlobRef,
+        sound_name: Option<String>,
         catalog: &[crate::plugin_catalog::PluginCatalogEntry],
     ) {
         if !matches!(
@@ -194,9 +204,9 @@ impl SoundCaptureWorker {
             float_engine::PLUGIN_SOUND_PROBE_VERSION,
         );
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        if !seen.insert(key.clone()) {
+        let Some(dedupe_key) = capture_dedupe_key(&mut seen, &key, sound_name.as_deref()) else {
             return;
-        }
+        };
         let job = Job {
             source: Source::Saved {
                 project_dir,
@@ -204,15 +214,16 @@ impl SoundCaptureWorker {
             },
             plugin: plugin_id_from_entry(plugin_id.backend, entry),
             name: entry.name.clone(),
+            sound_name,
             bundle_path: entry.bundle_path.clone(),
-            key: key.clone(),
+            key: dedupe_key.clone(),
             resolve_alias: None,
         };
         let mut status = self.progress.lock().unwrap_or_else(|e| e.into_inner());
         status.pending += 1;
         if self.sender.try_send(Some(job)).is_err() {
             status.pending -= 1;
-            seen.remove(&key);
+            seen.remove(&dedupe_key);
         }
     }
 
@@ -332,6 +343,7 @@ impl SoundCaptureWorker {
                 },
                 plugin: plugin_id_from_entry(backend, &entry),
                 name: entry.name.clone(),
+                sound_name: None,
                 bundle_path: entry.bundle_path.clone(),
                 key: key.clone(),
                 resolve_alias,
@@ -404,6 +416,7 @@ fn capture(config_dir: &std::path::Path, job: &Job, cancelled: &AtomicBool) -> R
     };
     let (calculated_sound_id, mut input) =
         capture_input(&job.plugin, &job.name, job.bundle_path.as_deref(), state);
+    input.sound_name = job.sound_name.clone();
     let pending_source_id = captured_manifest
         .as_ref()
         .map(|manifest| manifest.sound_id.clone());
@@ -414,7 +427,6 @@ fn capture(config_dir: &std::path::Path, job: &Job, cancelled: &AtomicBool) -> R
         if manifest.plugin_id == input.plugin_id {
             input.plugin_name = manifest.plugin_name.clone();
             input.vendor = manifest.vendor.clone();
-            input.sound_name = Some(manifest.name.clone());
         }
         if let Some(conditions) = input.probe.conditions.as_object_mut() {
             conditions.remove("needs_catalog");
@@ -424,6 +436,14 @@ fn capture(config_dir: &std::path::Path, job: &Job, cancelled: &AtomicBool) -> R
         }
     }
     let sound_id = calculated_sound_id;
+    if let Some(name) = job.sound_name.as_deref() {
+        match plugin_sound_library::set_captured_sound_name(config_dir, &sound_id, name) {
+            Ok(()) => {}
+            Err(plugin_sound_library::CaptureError::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(()),
+        }
+    }
     if matches!(&job.source, Source::Saved { .. })
         && !plugin_sound_library::is_ready(config_dir, &sound_id)
     {
@@ -592,6 +612,19 @@ fn capture_result_is_complete(result: &Result<bool, ()>) -> bool {
     matches!(result, Ok(true))
 }
 
+fn capture_dedupe_key(
+    seen: &mut HashSet<String>,
+    key: &str,
+    sound_name: Option<&str>,
+) -> Option<String> {
+    if seen.insert(key.to_owned()) {
+        return Some(key.to_owned());
+    }
+    let name = sound_name.filter(|name| !name.trim().is_empty())?;
+    let named_key = format!("{key}:named:{}", blake3::hash(name.as_bytes()).to_hex());
+    seen.insert(named_key.clone()).then_some(named_key)
+}
+
 fn pending_native_target(
     source_id: &str,
     canonical_id: &str,
@@ -716,6 +749,7 @@ impl CaptureQueue<'_> {
             },
             plugin,
             name,
+            sound_name: None,
             bundle_path,
             key: key.clone(),
             resolve_alias: None,
@@ -937,6 +971,22 @@ mod tests {
     }
 
     #[test]
+    fn explicit_name_requeues_state_once_after_generic_capture() {
+        let mut seen = HashSet::new();
+        assert_eq!(
+            capture_dedupe_key(&mut seen, "state", None),
+            Some("state".into())
+        );
+        let named = capture_dedupe_key(&mut seen, "state", Some("Warm Pad")).unwrap();
+        assert_ne!(named, "state");
+        assert_eq!(
+            capture_dedupe_key(&mut seen, "state", Some("Warm Pad")),
+            None
+        );
+        assert!(capture_dedupe_key(&mut seen, "state", Some("Bright Keys")).is_some());
+    }
+
+    #[test]
     fn ready_preview_without_embedding_retries_canonical_state_and_keeps_alias() {
         let selected = pending_native_target("alias-id", "canonical-id", true, false).unwrap();
         assert_eq!(selected.0, "canonical-id");
@@ -954,6 +1004,13 @@ mod tests {
     #[test]
     fn worker_retries_cached_ready_sound_after_embedding_is_unavailable() {
         let config_dir = tempfile::tempdir().unwrap();
+        let runtime_dir = config_dir.path().join("sound-library");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::write(
+            runtime_dir.join("embedding-runtime.json"),
+            r#"{"python":"/definitely/missing/float-embedding-python","timeout_seconds":1}"#,
+        )
+        .unwrap();
         let catalog = PluginCatalogManager::default();
         let entry = fixture();
         catalog.publish_test_catalog(vec![entry.clone()]);

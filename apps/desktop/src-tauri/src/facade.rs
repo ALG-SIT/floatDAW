@@ -2358,6 +2358,18 @@ impl DesktopFacade {
         expected_revision: ProjectRevision,
         context: ApplyContext,
     ) -> Result<CommitView, DesktopError> {
+        self.apply_batch_with_context_named_sound(batch, expected_revision, context, None)
+    }
+
+    /// Commits a single named preset load and binds its known name to the exact
+    /// plug-in state captured from that same committed snapshot.
+    pub(crate) fn apply_batch_with_context_named_sound(
+        &self,
+        batch: Batch,
+        expected_revision: ProjectRevision,
+        context: ApplyContext,
+        sound_name: Option<String>,
+    ) -> Result<CommitView, DesktopError> {
         let state_refs = newly_loaded_plugin_states(&batch);
         let result = if state_refs.is_empty() || self.sound_capture.is_none() {
             self.service
@@ -2366,10 +2378,10 @@ impl DesktopFacade {
             let (result, snapshot) =
                 self.service
                     .apply_batch_and_snapshot(batch, Some(expected_revision), context)?;
-            self.learn_loaded_plugin_sounds(bind_committed_plugin_states(
-                state_refs,
-                snapshot.project(),
-            ));
+            self.learn_loaded_plugin_sounds_with_name(
+                bind_committed_plugin_states(state_refs, snapshot.project()),
+                sound_name,
+            );
             result
         };
         Ok(CommitView::from(result))
@@ -3407,17 +3419,42 @@ impl DesktopFacade {
         &self,
         loaded_states: Vec<(float_core::PluginId, float_core::StateBlobRef)>,
     ) {
+        self.learn_loaded_plugin_sounds_with_name(loaded_states, None);
+    }
+
+    fn learn_loaded_plugin_sounds_with_name(
+        &self,
+        loaded_states: Vec<(float_core::PluginId, float_core::StateBlobRef)>,
+        sound_name: Option<String>,
+    ) {
         if loaded_states.is_empty() {
             return;
         }
         if let Some(worker) = &self.sound_capture {
             for (plugin_id, state_ref) in loaded_states {
-                worker.enqueue_committed_plugin_state(
+                worker.enqueue_committed_plugin_state_named(
                     self.project_dir.clone(),
                     plugin_id,
                     state_ref,
+                    sound_name.clone(),
                 );
             }
+        }
+    }
+
+    pub(crate) fn learn_named_plugin_sound(
+        &self,
+        plugin_id: float_core::PluginId,
+        state_ref: float_core::StateBlobRef,
+        sound_name: String,
+    ) {
+        if let Some(worker) = &self.sound_capture {
+            worker.enqueue_committed_plugin_state_named(
+                self.project_dir.clone(),
+                plugin_id,
+                state_ref,
+                Some(sound_name),
+            );
         }
     }
 
@@ -4162,9 +4199,11 @@ mod loaded_sound_capture_tests {
 
         // Simulate the post-commit enqueue for the first operation after a later
         // preset has already replaced the same instance's project state_ref.
-        booted
-            .facade
-            .learn_loaded_plugin_sounds(captured_from_first_commit);
+        let repeat_as_background_save = captured_from_first_commit.clone();
+        booted.facade.learn_loaded_plugin_sounds_with_name(
+            captured_from_first_commit,
+            Some("Warm Lead".to_owned()),
+        );
         let expected_hash = blake3::hash(first_state).to_hex().to_string();
         let deadline = Instant::now() + Duration::from_secs(10);
         let captured = loop {
@@ -4185,6 +4224,27 @@ mod loaded_sound_capture_tests {
             crate::plugin_sound_library::read_state(&captured.1, &captured.0.state_hash).unwrap(),
             first_state
         );
+        assert_eq!(captured.0.name, "Warm Lead");
+        booted
+            .facade
+            .learn_loaded_plugin_sounds(repeat_as_background_save);
+        let repeat_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = booted.facade.plugin_sound_capture_status();
+            if status["pending"] == 0 && status["active"] == false {
+                break;
+            }
+            assert!(
+                Instant::now() < repeat_deadline,
+                "background duplicate capture did not settle: {status}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let recaptured = crate::plugin_sound_library::list_captured_sounds(&config_dir)
+            .into_iter()
+            .find(|(manifest, _)| manifest.state_hash == expected_hash)
+            .expect("named committed state remains captured");
+        assert_eq!(recaptured.0.name, "Warm Lead");
         assert!(
             !crate::plugin_sound_library::list_captured_sounds(&config_dir)
                 .iter()
