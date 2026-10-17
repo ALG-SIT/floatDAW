@@ -60,6 +60,99 @@ def save_project_after_plugin_state_change(call):
     return call('save_project', timeout=PLUGIN_STATE_TIMEOUT_SECONDS)
 
 
+def process_descendants(parent_pid):
+    """Return the PIDs in a process tree rooted at an owned launcher process."""
+    rows = subprocess.check_output(
+        ['ps', '-axo', 'pid=,ppid='], text=True).splitlines()
+    processes = []
+    for row in rows:
+        fields = row.split()
+        if len(fields) == 2:
+            processes.append((int(fields[0]), int(fields[1])))
+    descendants = {parent_pid}
+    for _ in range(len(processes)):
+        children = {pid for pid, ppid in processes if ppid in descendants}
+        if children.issubset(descendants):
+            break
+        descendants.update(children)
+    return sorted(descendants - {parent_pid})
+
+
+def terminate_process_tree(parent_pid, grace_seconds=3):
+    """Stop only descendants created by the specified failed launcher."""
+    descendants = process_descendants(parent_pid)
+    pids = [*descendants, parent_pid]
+    for pid in [*reversed(descendants), parent_pid]:
+        try:
+            os.kill(pid, 15)
+        except ProcessLookupError:
+            pass
+    deadline = time.monotonic() + grace_seconds
+    remaining = list(pids)
+    while remaining and time.monotonic() < deadline:
+        remaining = [pid for pid in remaining if _process_is_alive(pid)]
+        if remaining:
+            time.sleep(0.05)
+    for pid in remaining:
+        try:
+            os.kill(pid, 9)
+        except ProcessLookupError:
+            pass
+    return pids
+
+
+def _process_is_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def launch_runtime(command, env, stderr, timeout=PLUGIN_STATE_TIMEOUT_SECONDS,
+                   cleanup_descendants=terminate_process_tree):
+    """Launch floatctl and clean up any detached runtime if startup fails."""
+    process = subprocess.Popen(
+        command, env=env, stdout=subprocess.PIPE, stderr=stderr, text=True)
+    stdout = ''
+    try:
+        stdout, _ = process.communicate(timeout=timeout)
+        if process.returncode:
+            raise RuntimeError(f'floatctl launch exited with status {process.returncode}')
+        discovery = json.loads(stdout)
+        if not isinstance(discovery.get('pid'), int):
+            raise RuntimeError('runtime launch did not return a process ID')
+        return discovery
+    except BaseException as error:
+        # floatctl normally remains the runtime's parent until it prints the
+        # discovery record. If it exits abnormally after detaching, clean up
+        # the reported runtime PID directly as well as the launcher tree.
+        partial_stdout = getattr(error, 'output', None) or stdout
+        if isinstance(partial_stdout, bytes):
+            partial_stdout = partial_stdout.decode(errors='replace')
+        cleanup_pids = {process.pid}
+        try:
+            discovery = json.loads(partial_stdout)
+            runtime_pid = discovery.get('pid') if isinstance(discovery, dict) else None
+            if isinstance(runtime_pid, int):
+                cleanup_pids.add(runtime_pid)
+        except (TypeError, ValueError):
+            pass
+        for pid in cleanup_pids:
+            try:
+                cleanup_descendants(pid)
+            except Exception:
+                pass
+        if process.poll() is None:
+            process.kill()
+        try:
+            process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        raise
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bin-dir', type=Path, required=True)
@@ -90,6 +183,7 @@ def main():
               'host_binary_sha256': hashlib.sha256((binaries / 'float-plugin-host').read_bytes()).hexdigest(),
               'scanner_binary_sha256': hashlib.sha256((binaries / 'float-vst3-scanner').read_bytes()).hexdigest()}
     launched = False
+    owned_runtime_pids = set()
     report['lifecycle'] = []
     observed_child_pids = set()
     active_runtime_pid = None
@@ -159,8 +253,15 @@ def main():
         if new:
             command.append('--new-project')
         with (out / 'runtime.log').open('a') as log:
-            discovery = json.loads(subprocess.check_output(command, env=env, text=True, stderr=log, timeout=60))
+            discovery = launch_runtime(
+                command,
+                env,
+                log,
+                PLUGIN_STATE_TIMEOUT_SECONDS,
+                terminate_process_tree,
+            )
             active_runtime_pid = discovery['pid']
+            owned_runtime_pids.add(discovery['pid'])
             return {'pid': discovery['pid']}  # Never persist the per-launch bearer token.
 
     def shutdown(pid):
@@ -187,6 +288,7 @@ def main():
                                     'sandbox_pids_after_shutdown': remaining,
                                     'shutdown_seconds': time.monotonic() - shutdown_started})
         active_runtime_pid = None
+        owned_runtime_pids.discard(pid)
         if remaining:
             raise RuntimeError(f'sandbox child process remained after shutdown: {remaining}')
 
@@ -332,6 +434,12 @@ def main():
             except Exception as error:
                 report['shutdown_error'] = str(error)
                 report['passed'] = False
+                for pid in tuple(owned_runtime_pids):
+                    try:
+                        terminate_process_tree(pid)
+                    except Exception:
+                        pass
+                    owned_runtime_pids.discard(pid)
         if report['lifecycle'] and hasattr(os, 'uname') and os.uname().sysname == 'Darwin':
             time.sleep(1)  # macOS writes child crash reports after process exit.
         report['sandbox_crashes'] = sandbox_crash_reports()

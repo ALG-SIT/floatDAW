@@ -5378,7 +5378,10 @@ fn detach_view_before_window_drop(
     drop_window();
 }
 
-#[cfg(feature = "vst3-child")]
+#[cfg(any(
+    all(feature = "vst3-child", any(target_os = "macos", windows)),
+    all(test, feature = "vst3-child")
+))]
 fn finish_vst3_view_attach(
     attached: &mut bool,
     result: Result<(), float_vst3::Vst3Error>,
