@@ -41,6 +41,10 @@ Appleの説明では `allow-jit` はMAP_JITで割り当てたJITコード実行�
 - [Apple: Allow Unsigned Executable Memory Entitlement](https://developer.apple.com/documentation/BundleResources/Entitlements/com.apple.security.cs.allow-unsigned-executable-memory)
 - DiagnosticReports: `~/Library/Logs/DiagnosticReports/float-plugin-host-2026-10-18-034106.ips`, `float-plugin-host-2026-10-18-034112.ips`, `float-plugin-host-2026-10-18-034235.ips`
 
+Tauri本体は`main-app.entitlements.plist`、nested helperは`plugin-host.entitlements.plist`で署名する。本体には従来の`disable-library-validation`だけを維持し、実行メモリ例外を付けない。`tauri.conf.json`が本体用plistを参照することも回帰テストで検査する。
+
+既知のfrozen binaryを専用targetへ明示的にstageし、`tauri bundle --debug --bundles app`で実際のbundleを生成した。`codesign --verify --deep --strict`が成功し、`codesign --display --entitlements :-`で本体は`disable-library-validation`のみ、nested helperは同keyと`allow-unsigned-executable-memory`を持つことを確認した。bundleは `/private/tmp/float-host-entitlement-bundle-20261018/Float DAW.app` に保存した。
+
 ### JUCE editorが黒くなる描画不具合
 
 CUBEはAX要素が存在し操作可能なのに画面が全面黒だった。CUBE自身のstandalone版とSteinberg SDK `editorhost`では正常描画し、Float helperでhidden-first、layer-backedの順序を変えても黒表示が続いた。表示中のAppKit pumpを期限なしの即時pollから、bounded 10 ms `nextEventMatchingMask` waitに変えたところCUBEの描画が回復し、初回とreopenで確認した。非表示/headless editorは従来どおり待たない。これはJUCE/AppKit描画イベントがmanual pumpで進まない問題の修正である。
