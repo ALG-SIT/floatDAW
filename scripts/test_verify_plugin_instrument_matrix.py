@@ -32,6 +32,22 @@ class MatrixScriptTests(unittest.TestCase):
         self.assertEqual([plugin['id'] for plugin in eligible], ['au:a'])
         self.assertEqual({plugin['id'] for plugin in unavailable}, {'au:disabled', 'vst3:unavailable'})
 
+    def test_matrix_requires_a_completed_catalog_scan_even_when_rows_are_empty_or_pass(self):
+        self.assertFalse(matrix.matrix_passed({
+            'scan_status': {'phase': 'failed'}, 'summary': {}, 'results': [],
+        }))
+        self.assertFalse(matrix.matrix_passed({
+            'scan_status': {'phase': 'failed'}, 'summary': {'pass': 2},
+            'results': [{'status': 'pass'}, {'status': 'pass'}],
+        }))
+        self.assertFalse(matrix.matrix_passed({
+            'scan_status': {'phase': 'scanning'}, 'summary': {}, 'results': [],
+        }))
+        self.assertTrue(matrix.matrix_passed({
+            'scan_status': {'phase': 'ready'}, 'summary': {'pass': 1},
+            'results': [{'status': 'pass'}],
+        }))
+
     def test_vendor_does_not_infer_company_from_bundle_identifier(self):
         with tempfile.TemporaryDirectory() as temp:
             bundle = Path(temp) / 'Example.vst3'

@@ -15,6 +15,11 @@ import time
 import subprocess
 import uuid
 
+DEFAULT_CALL_TIMEOUT_SECONDS = 45
+# The sandbox restore path is allowed 90 seconds; leave a bounded margin for
+# command dispatch and project persistence around a preset restore.
+PLUGIN_STATE_TIMEOUT_SECONDS = 150
+
 
 def classify_realtime_capture(capture, health_before, health_after):
     """Separate audible output, host health, and real-time performance gates."""
@@ -26,6 +31,33 @@ def classify_realtime_capture(capture, health_before, health_after):
     capture['passed'] = (capture['audio_passed'] and capture['performance_passed']
                        and capture['host_health_passed'])
     return capture
+
+
+def load_requested_preset(call, instance_id, plugin_id, revision, preset_id=None,
+                          preset_query=None):
+    """Load an explicit preset ID directly, or search when only a query was given."""
+    preset_search = None
+    selected_id = preset_id
+    if preset_query is not None:
+        preset_search = call('agent_call', {'method': 'list_plugin_presets', 'params': {
+            'plugin': plugin_id, 'query': preset_query, 'limit': 10}})
+        matches = [preset for preset in preset_search.get('presets', [])
+                   if preset.get('plugin_id', '').casefold() == plugin_id.casefold()]
+        selected = matches[0] if matches else None
+        if selected is None:
+            raise RuntimeError('no existing compatible preset matched the requested query')
+        selected_id = selected['preset_id']
+    if selected_id is None:
+        raise ValueError('preset_id or preset_query is required')
+    preset_load = call('agent_call', {'method': 'load_plugin_preset', 'params': {
+        'instance_id': instance_id, 'preset_id': selected_id,
+        'expected_revision': revision}}, timeout=PLUGIN_STATE_TIMEOUT_SECONDS)
+    return preset_search, preset_load
+
+
+def save_project_after_plugin_state_change(call):
+    """Save after a plug-in state transition with the sandbox restore bound."""
+    return call('save_project', timeout=PLUGIN_STATE_TIMEOUT_SECONDS)
 
 
 def main():
@@ -110,11 +142,11 @@ def main():
                       if len(fields := row.strip().split(maxsplit=1)) == 2
                       and Path(fields[1]).name == 'float-plugin-host')
 
-    def call(method, params=None):
+    def call(method, params=None, timeout=DEFAULT_CALL_TIMEOUT_SECONDS):
         if active_runtime_pid is not None:
             observed_child_pids.update(plugin_host_descendants(active_runtime_pid))
         result = subprocess.run([cli, '--project', str(project), method, json.dumps(params or {})],
-                                env=env, capture_output=True, text=True, timeout=45)
+                                env=env, capture_output=True, text=True, timeout=timeout)
         if active_runtime_pid is not None:
             observed_child_pids.update(plugin_host_descendants(active_runtime_pid))
         if result.returncode:
@@ -234,18 +266,10 @@ def main():
                 'events':[],'local_start':0,'local_len':7680000}}}})
         call('apply_batch', {'batch':{'label':'Installed plugin verification','commands':commands}})
         if args.preset_id or args.preset_query:
-            preset_list = call('agent_call', {'method': 'list_plugin_presets', 'params': {
-                'plugin': args.plugin_id, 'query': args.preset_query, 'limit': 10}})
-            report['preset_search'] = preset_list
-            matches = [p for p in preset_list.get('presets', [])
-                       if p.get('plugin_id', '').casefold() == args.plugin_id.casefold()]
-            selected = next((p for p in matches if p.get('preset_id') == args.preset_id), None) if args.preset_id else (matches[0] if matches else None)
-            if selected is None:
-                raise RuntimeError('no existing compatible preset matched the requested preset selection')
             state_before_preset = call('state')
-            report['preset_load'] = call('agent_call', {'method': 'load_plugin_preset', 'params': {
-                'instance_id': instance, 'preset_id': selected['preset_id'],
-                'expected_revision': state_before_preset['revision']}})
+            report['preset_search'], report['preset_load'] = load_requested_preset(
+                call, instance, args.plugin_id, state_before_preset['revision'],
+                preset_id=args.preset_id, preset_query=args.preset_query)
         report['editor'] = call('get_plugin_editor_state', {'instance_id':instance})
         if args.parameter:
             parameter_id, raw_value = args.parameter.split('=', 1)
@@ -265,7 +289,7 @@ def main():
         report['initial_health_transient'] = report['health_before'][0]['status'] != 'available'
         report['before'] = render('before')
         report['rt_before'] = capture_realtime('before')
-        call('save_project')
+        save_project_after_plugin_state_change(call)
         saved = call('state')
         report['saved_effect'] = next(e for t in saved['tracks'] for e in t['effects'] if e['id']==instance)
         if report['saved_effect']['state_ref'] is None:
