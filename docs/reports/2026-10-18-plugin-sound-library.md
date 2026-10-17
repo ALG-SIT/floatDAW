@@ -44,6 +44,8 @@ Agonic Droneの1位は、同じプリセットから保存された別のstate-h
 
 この起動検証で、headless起動時にはカタログの復元がUI要求まで遅れるため、自動登録対象を選べない問題も再現した。boot内で音色workerを構築する前にカタログを復元し、UI操作なしでも保存済み楽器を登録する。
 
+カタログとscan cacheを含まない新規configでも、保存済みAUSamplerプロジェクトを開き、スキャン後に自動登録できた。起動直後の登録件数は0、カタログ更新後は1で、failureとembedding unavailableは0だった。状態blobは元の保存内容と一致し、12秒の試聴音、数値分析、768次元ベクトルを保持した。プロジェクトrevisionは5のままで、保存操作は行っていない。結果は `/private/tmp/float-sound-cold-catalog-20261018-v10/report.json` にある。このスキャンは196件を公開し、SDKの1候補を検査できず最終phaseはfailedだった。音色登録は利用可能な楽器の公開を契機とし、スキャン全体の成功とは分けて判定した。
+
 ## UIを閉じたときの自動登録
 
 専用の一時プロジェクトへVitalを挿入し、実際のエディタを開いて画面を確認した。close後に `get_plugin_sound_capture_status` が `completed: 1`、`pending: 0`、`failed: 0`、`embedding_unavailable: 0` を返した。新規configにsound manifest、12秒のpreview audio、768次元のEmbeddingGemma 2 vectorが作成された。manifestのprobe状態は `ready` で、previewは48 kHz・stereo・576,000 framesである。
@@ -65,6 +67,8 @@ v6のopen画面は `/private/tmp/float-plugin-audit-20261018-ui/vital-auto-captu
 導入方法は[ローカル検索の準備](../embeddinggemma2-local-setup.md)、保存・検索の契約は[ADR-0112](../adr/0112-captured-plugin-sound-search.md)に示す。
 
 ## 最終チェック
+
+カタログ通知、推論元WAVのhash検査、状態だけの検索候補の検査、ファイル同期を修正したビルドでも、AUSamplerの全受け入れ経路が成功した。登録はcompleted 1、failed 0、embedding unavailable 0で、別インスタンスの192,000 samplesはfinite、peak 0.17125、RMS 0.06056だった。結果とbinary hashは `/private/tmp/float-sound-library-20261018-v10-au/report.json` にある。
 
 AU識別子の大文字・小文字の区別と、検索候補の状態hash検証を修正した最新ビルドでも、AUSamplerの自動登録、768次元検索、数値filter、古いrevisionの拒否、別インスタンスへの復元・発音が成功した。結果とbinary hashは `/private/tmp/float-sound-library-20261018-v7-au/report.json` にある。
 
