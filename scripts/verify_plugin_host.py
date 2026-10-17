@@ -16,6 +16,18 @@ import subprocess
 import uuid
 
 
+def classify_realtime_capture(capture, health_before, health_after):
+    """Separate audible output, host health, and real-time performance gates."""
+    capture['plugin_underrun_delta'] = health_after.get('underruns', 0) - health_before.get('underruns', 0)
+    capture['audio_passed'] = (capture['non_finite'] == 0 and capture['dropped_samples'] == 0
+                               and capture['peak'] > 0 and capture['rms'] > 0)
+    capture['performance_passed'] = capture['xrun_delta'] == 0 and capture['plugin_underrun_delta'] == 0
+    capture['host_health_passed'] = health_after.get('status') == 'available'
+    capture['passed'] = (capture['audio_passed'] and capture['performance_passed']
+                       and capture['host_health_passed'])
+    return capture
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bin-dir', type=Path, required=True)
@@ -23,15 +35,23 @@ def main():
     parser.add_argument('--plugin-id', required=True)
     parser.add_argument('--role', choices=['instrument', 'effect'], required=True)
     parser.add_argument('--parameter', help='Optional parameter ID=value to verify via CommandBus and reload')
+    parser.add_argument('--scan-seconds', type=int, default=180,
+                        help='Bounded catalog scan budget before instantiation')
+    parser.add_argument('--config-dir', type=Path,
+                        help='Reuse a dedicated audit config directory and its scanner cache')
+    presets = parser.add_mutually_exclusive_group()
+    presets.add_argument('--preset-id', help='Load an existing preset_id returned by list_plugin_presets')
+    presets.add_argument('--preset-query', help='Find and load the first existing preset matching these words')
     args = parser.parse_args()
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    config = out / 'config'
-    config.mkdir()
+    config = args.config_dir.resolve() if args.config_dir else out / 'config'
+    config.mkdir(parents=True, exist_ok=True)
     project = out / 'verification.floatproj'
     binaries = args.bin_dir.resolve()
     cli = str(binaries / 'floatctl')
-    env = dict(os.environ, FLOAT_CONFIG_DIR=str(config), FLOAT_PLUGIN_HOST=str(binaries / 'float-plugin-host'))
+    env = dict(os.environ, FLOAT_CONFIG_DIR=str(config), FLOAT_PLUGIN_HOST=str(binaries / 'float-plugin-host'),
+               FLOAT_DISABLE_SOUND_CAPTURE='1')
     report = {'plugin_id': args.plugin_id, 'role': args.role, 'backend': 'NullBackend',
               'binary_sha256': hashlib.sha256((binaries / 'float-desktop').read_bytes()).hexdigest(),
               'sample_rate': 48000, 'passed': False,
@@ -155,27 +175,52 @@ def main():
         call('transport_control', {'action': {'action': 'stop'}})
         call('transport_control', {'action': {'action': 'seek', 'sample': 0}})
         before = call('runtime_metrics')
+        health_before = call('state')
+        before_health = next((h for t in health_before['tracks'] for h in t['plugin_health']
+                              if h['instance_id'] == instance), {})
+        transport_before = health_before.get('transport')
         call('capture_start', {'path': str(out / f'{name}-rt.wav')})
+        capture_started = time.monotonic()
         try:
             call('transport_control', {'action': {'action': 'play'}})
             time.sleep(2)
         finally:
             call('transport_control', {'action': {'action': 'stop'}})
             capture = call('capture_stop')
+        capture['wall_seconds'] = time.monotonic() - capture_started
         after = call('runtime_metrics')
         capture['xrun_delta'] = after['engine']['xrun_count'] - before['engine']['xrun_count']
         capture['runtime_metrics'] = after
         state = call('state')
+        capture['transport_before'] = transport_before
+        capture['transport_after'] = state.get('transport')
+        capture['captured_frames'] = capture.get('frames', capture.get('sample_frames'))
         capture['plugin_health'] = [h for t in state['tracks'] for h in t['plugin_health'] if h['instance_id'] == instance]
-        capture['passed'] = (capture['non_finite'] == 0 and capture['dropped_samples'] == 0
-                             and capture['peak'] > 0 and capture['rms'] > 0
-                             and len(capture['plugin_health']) == 1
-                             and capture['plugin_health'][0]['status'] == 'available')
-        return capture
+        after_health = capture['plugin_health'][0] if capture['plugin_health'] else {}
+        return classify_realtime_capture(capture, before_health, after_health)
 
     try:
         report['launch'] = launch(True)
         launched = True
+        # Plugin IDs are only meaningful after the host's own scanner has
+        # discovered them. A caller-provided ID alone is not evidence that the
+        # DAW can load the installed bundle.
+        cached_catalog = call('get_plugin_catalog') if args.config_dir else None
+        if cached_catalog and cached_catalog.get('status', {}).get('phase') == 'ready':
+            report['catalog'] = cached_catalog
+            report['catalog_source'] = 'shared_ready_cache'
+        else:
+            report['catalog'] = json.loads(subprocess.check_output(
+                [cli, '--project', str(project), 'scan-plugins', '--seconds', str(args.scan_seconds)],
+                env=env, text=True, stderr=subprocess.STDOUT, timeout=args.scan_seconds + 30))
+            report['catalog_source'] = 'runtime_scan'
+        candidate = next((plugin for plugin in report['catalog'].get('plugins', [])
+                          if plugin.get('id') == args.plugin_id), None)
+        report['catalog_plugin'] = candidate
+        if candidate is None or not candidate.get('available') or not candidate.get('enabled'):
+            raise RuntimeError('requested plugin is absent, unavailable, or disabled in the scanned catalog')
+        if args.role == 'instrument' and candidate.get('role') != 'instrument':
+            raise RuntimeError(f"requested instrument has catalog role {candidate.get('role')!r}")
         track, instance, clip = (str(uuid.uuid4()) for _ in range(3))
         commands = [{'kind':'add_track','payload':{'id':track,'kind':'midi','name':'Plugin verification'}}]
         if args.role == 'effect':
@@ -188,6 +233,19 @@ def main():
                 'notes':[{'start':n*960000,'len':720000,'key':60+n%3*4,'velocity':64} for n in range(8)],
                 'events':[],'local_start':0,'local_len':7680000}}}})
         call('apply_batch', {'batch':{'label':'Installed plugin verification','commands':commands}})
+        if args.preset_id or args.preset_query:
+            preset_list = call('agent_call', {'method': 'list_plugin_presets', 'params': {
+                'plugin': args.plugin_id, 'query': args.preset_query, 'limit': 10}})
+            report['preset_search'] = preset_list
+            matches = [p for p in preset_list.get('presets', [])
+                       if p.get('plugin_id', '').casefold() == args.plugin_id.casefold()]
+            selected = next((p for p in matches if p.get('preset_id') == args.preset_id), None) if args.preset_id else (matches[0] if matches else None)
+            if selected is None:
+                raise RuntimeError('no existing compatible preset matched the requested preset selection')
+            state_before_preset = call('state')
+            report['preset_load'] = call('agent_call', {'method': 'load_plugin_preset', 'params': {
+                'instance_id': instance, 'preset_id': selected['preset_id'],
+                'expected_revision': state_before_preset['revision']}})
         report['editor'] = call('get_plugin_editor_state', {'instance_id':instance})
         if args.parameter:
             parameter_id, raw_value = args.parameter.split('=', 1)
@@ -230,7 +288,17 @@ def main():
             and report['rt_before']['passed'] and report['rt_after']['passed']
             and all(report[key]['finite'] and report[key]['peak']>0 and report[key]['rms']>0 for key in ('before','after')))
         if not report['passed']:
-            report['error'] = 'plugin unavailable or silent/non-finite after save/reload'
+            problems = []
+            if not report['health_after'] or report['health_after'][0].get('status') != 'available':
+                problems.append('plugin health degraded after save/reload')
+            if not report['rt_before']['audio_passed'] or not report['rt_after']['audio_passed']:
+                problems.append('real-time audio was silent, non-finite, or dropped samples')
+            if not report['rt_before']['performance_passed'] or not report['rt_after']['performance_passed']:
+                problems.append('real-time xrun or plugin underrun increased')
+            if not all(report[key]['finite'] and report[key]['peak'] > 0 and report[key]['rms'] > 0
+                       for key in ('before', 'after')):
+                problems.append('offline render was silent or non-finite')
+            report['error'] = '; '.join(problems) or 'plugin lifecycle acceptance failed'
     except Exception as error:
         report['error'] = str(error)
     finally:

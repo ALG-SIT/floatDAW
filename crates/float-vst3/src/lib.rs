@@ -942,7 +942,22 @@ impl Vst3View {
         }
     }
 
-    fn clear_native_frame(&self) -> bool {
+    /// Clears the host frame after an attachment attempt that never succeeded.
+    ///
+    /// Unlike [`Self::removed`], this does not tell the plug-in that an attached
+    /// view was removed. Hosts should use it when platform negotiation rejects
+    /// a view before `IPlugView::attached` is called.
+    pub fn clear_native_frame(&self) -> Result<(), Vst3Error> {
+        if self.clear_native_frame_inner() {
+            Ok(())
+        } else {
+            Err(Vst3Error::Runtime {
+                reason: "failed to clear native editor frame".to_owned(),
+            })
+        }
+    }
+
+    fn clear_native_frame_inner(&self) -> bool {
         let frame = self.frame.replace(std::ptr::null_mut());
         if frame.is_null() {
             return true;
@@ -975,6 +990,10 @@ impl Vst3View {
         };
         if ok == 1 {
             Ok(())
+        } else if ok == 2 {
+            Err(Vst3Error::UnsupportedEditorPlatform {
+                platform: platform_type.to_owned(),
+            })
         } else {
             Err(Vst3Error::Runtime {
                 reason: "failed to attach view".to_owned(),
@@ -986,7 +1005,7 @@ impl Vst3View {
     pub fn removed(&self) -> Result<(), Vst3Error> {
         // SAFETY: raw is a valid IPlugView.
         let ok = unsafe { ffi::float_vst3_view_removed(self.raw) };
-        let frame_cleared = self.clear_native_frame();
+        let frame_cleared = self.clear_native_frame_inner();
         if ok == 1 && frame_cleared {
             Ok(())
         } else {
@@ -1000,7 +1019,7 @@ impl Vst3View {
 impl Drop for Vst3View {
     fn drop(&mut self) {
         if !self.raw.is_null() {
-            let _ = self.clear_native_frame();
+            let _ = self.clear_native_frame_inner();
             // SAFETY: raw was returned by float_vst3_view_create and is owned by this wrapper.
             unsafe { ffi::float_vst3_view_destroy(self.raw) };
         }
@@ -1037,6 +1056,12 @@ pub enum Vst3Error {
     UnsupportedBusLayout {
         /// Human-readable layout reason.
         reason: &'static str,
+    },
+    /// The plug-in editor does not support the host's native embedding type.
+    #[error("VST3 editor does not support the {platform} platform view")]
+    UnsupportedEditorPlatform {
+        /// Native platform view type requested by the host.
+        platform: String,
     },
 }
 
@@ -2263,6 +2288,19 @@ mod tests {
     #[test]
     fn editor_frame_deactivation_releases_resize_context() {
         assert!(ffi::editor_frame_contract());
+    }
+
+    #[cfg(float_vst3_sdk_bridge)]
+    #[test]
+    fn editor_platform_is_checked_before_native_attach() {
+        unsafe extern "C" {
+            fn float_vst3_test_platform_support_precedes_attach() -> std::os::raw::c_int;
+        }
+        // SAFETY: the bridge probe uses a local mock view and balances its interface references.
+        assert_eq!(
+            unsafe { float_vst3_test_platform_support_precedes_attach() },
+            1
+        );
     }
 
     #[cfg(float_vst3_sdk_bridge)]

@@ -1257,14 +1257,35 @@ fn read_ready_with_timeout(
     });
     let (reader, line) = match receiver.recv_timeout(timeout) {
         Ok(Ok(ready)) => ready,
-        Ok(Err(error)) => {
-            let status = child.try_wait().ok().flatten();
-            let _ = child.kill();
-            let final_status = child.wait().ok().or(status);
-            return Err(SandboxError::SharedMemory(format!(
-                "sandbox exited before ready ({final_status:?}): {error}"
-            )));
-        }
+        Ok(Err(error)) => match wait_for_child_exit(&mut child, SANDBOX_STARTUP_EXIT_GRACE) {
+            Ok(Some(status)) => {
+                return Err(SandboxError::SharedMemory(format!(
+                    "sandbox exited before ready ({}): {error}",
+                    describe_exit_status(status)
+                )));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let status = child.wait().ok();
+                return Err(SandboxError::SharedMemory(format!(
+                    "sandbox closed stdout before ready but remained alive beyond the {} ms exit grace; forced termination ({})",
+                    SANDBOX_STARTUP_EXIT_GRACE.as_millis(),
+                    status
+                        .map(describe_exit_status)
+                        .unwrap_or_else(|| "exit status unavailable".to_owned())
+                )));
+            }
+            Err(wait_error) => {
+                let _ = child.kill();
+                let status = child.wait().ok();
+                return Err(SandboxError::SharedMemory(format!(
+                    "sandbox closed stdout before ready; could not inspect child exit ({wait_error}); forced termination ({})",
+                    status
+                        .map(describe_exit_status)
+                        .unwrap_or_else(|| "exit status unavailable".to_owned())
+                )));
+            }
+        },
         Err(_) => {
             let _ = child.kill();
             let _ = child.wait();
@@ -1281,7 +1302,33 @@ fn read_ready_with_timeout(
     Ok((child, stdin, reader, line))
 }
 
+fn wait_for_child_exit(
+    child: &mut Child,
+    grace: Duration,
+) -> io::Result<Option<std::process::ExitStatus>> {
+    let deadline = Instant::now() + grace;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(5).min(remaining));
+    }
+}
+
+fn describe_exit_status(status: std::process::ExitStatus) -> String {
+    status
+        .code()
+        .map(|code| format!("exit code {code}"))
+        .unwrap_or_else(|| format!("signal termination ({status:?})"))
+}
+
 const SANDBOX_CONTROL_TIMEOUT: Duration = Duration::from_millis(750);
+/// Grace allowed for a child to finish after closing its startup protocol pipe.
+const SANDBOX_STARTUP_EXIT_GRACE: Duration = Duration::from_millis(500);
 /// Restoring a sample-player state reloads its instrument (Kontakt reads the
 /// .nki and its sample headers synchronously), which takes tens of seconds for
 /// large libraries.
@@ -5331,6 +5378,34 @@ fn detach_view_before_window_drop(
     drop_window();
 }
 
+#[cfg(feature = "vst3-child")]
+fn finish_vst3_view_attach(
+    attached: &mut bool,
+    result: Result<(), float_vst3::Vst3Error>,
+    detach_view: impl FnOnce(),
+    clear_frame: impl FnOnce(),
+) -> Result<(), float_vst3::Vst3Error> {
+    match result {
+        Ok(()) => {
+            *attached = true;
+            Ok(())
+        }
+        Err(error @ float_vst3::Vst3Error::UnsupportedEditorPlatform { .. }) => {
+            // Platform preflight rejected the view before attached() ran. Drop
+            // the IPlugFrame reference without sending an unmatched removed().
+            clear_frame();
+            Err(error)
+        }
+        Err(error) => {
+            // Preserve the existing cleanup for a plug-in that was actually
+            // asked to attach and then rejected the host view.
+            *attached = true;
+            detach_view_before_window_drop(attached, detach_view, || {});
+            Err(error)
+        }
+    }
+}
+
 /// Tracks whether an IPlugView is attached to its child-owned native content view.
 #[cfg(feature = "vst3-child")]
 struct AttachedVst3View {
@@ -5403,11 +5478,17 @@ impl AttachedVst3View {
             let scale = native_editor::NativeEditor::scale_factor_raw(frame_context);
             let _ = self.view.set_content_scale_factor(scale);
         }
-        self.attached = true;
-        if let Err(error) = self.view.attached_to_native_view(native_view) {
-            self.detach();
-            return Err(error);
-        }
+        let view = &self.view;
+        finish_vst3_view_attach(
+            &mut self.attached,
+            view.attached_to_native_view(native_view),
+            || {
+                let _ = view.removed();
+            },
+            || {
+                let _ = view.clear_native_frame();
+            },
+        )?;
         // Yamaha and other views finalize their scaled size only after attach.
         // Bitmap-hosted views receive 1.0 because Windows owns their stretching.
         #[cfg(windows)]
@@ -5557,6 +5638,58 @@ mod vst3_native_view_lifecycle_tests {
             ["removed", "window_drop", "second_window_drop"]
         );
         assert!(!attached);
+    }
+
+    #[cfg(feature = "vst3-child")]
+    #[test]
+    fn unsupported_view_releases_frame_without_unmatched_removed() {
+        let mut attached = false;
+        let events = std::cell::RefCell::new(Vec::new());
+        let result = finish_vst3_view_attach(
+            &mut attached,
+            Err(float_vst3::Vst3Error::UnsupportedEditorPlatform {
+                platform: "NSView".to_owned(),
+            }),
+            || events.borrow_mut().push("removed"),
+            || events.borrow_mut().push("frame_release"),
+        );
+        assert!(matches!(
+            result,
+            Err(float_vst3::Vst3Error::UnsupportedEditorPlatform { .. })
+        ));
+        assert_eq!(*events.borrow(), ["frame_release"]);
+        assert!(!attached);
+    }
+
+    #[cfg(feature = "vst3-child")]
+    #[test]
+    fn successful_and_rejected_attach_keep_the_existing_removal_lifecycle() {
+        let mut attached = false;
+        let events = std::cell::RefCell::new(Vec::new());
+        assert!(finish_vst3_view_attach(&mut attached, Ok(()), || {}, || {}).is_ok());
+        assert!(attached);
+        detach_view_before_window_drop(
+            &mut attached,
+            || events.borrow_mut().push("removed"),
+            || events.borrow_mut().push("window_drop"),
+        );
+        assert_eq!(*events.borrow(), ["removed", "window_drop"]);
+
+        let mut attached = false;
+        let result = finish_vst3_view_attach(
+            &mut attached,
+            Err(float_vst3::Vst3Error::Runtime {
+                reason: "attach rejected".to_owned(),
+            }),
+            || events.borrow_mut().push("attach_rejection_cleanup"),
+            || events.borrow_mut().push("unexpected_frame_only_cleanup"),
+        );
+        assert!(result.is_err());
+        assert!(!attached);
+        assert_eq!(
+            *events.borrow(),
+            ["removed", "window_drop", "attach_rejection_cleanup"]
+        );
     }
 }
 

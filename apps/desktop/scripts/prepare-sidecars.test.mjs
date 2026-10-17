@@ -153,6 +153,28 @@ test("helper is signed before verification, with timestamp only for a signing id
   }
 });
 
+test("only the plugin helper receives the unsigned executable memory entitlement", () => {
+  const helperEntitlementsPath = new URL("./plugin-host.entitlements.plist", import.meta.url);
+  const helperEntitlements = readFileSync(helperEntitlementsPath, "utf8");
+  assert.match(helperEntitlements, /<key>com\.apple\.security\.cs\.disable-library-validation<\/key>\s*<true\/>/);
+  assert.match(helperEntitlements, /<key>com\.apple\.security\.cs\.allow-unsigned-executable-memory<\/key>\s*<true\/>/);
+
+  const calls = [];
+  signGuiBundle({
+    bundle: "/tmp/FloatDAW.app",
+    helper: "/tmp/FloatDAW.app/Contents/Helpers/FloatPluginHost.app",
+    desktopDir: "/workspace/apps/desktop",
+    execute: (command, args) => calls.push({ command, args }),
+  });
+
+  const helperSign = calls.find(({ args }) => args.includes("--entitlements"));
+  assert.ok(helperSign, "the helper must be signed with its dedicated entitlements");
+  assert.equal(helperSign.args[helperSign.args.indexOf("--entitlements") + 1], "/workspace/apps/desktop/scripts/plugin-host.entitlements.plist");
+  const mainSign = calls.find(({ args }) => args.at(-1) === "/tmp/FloatDAW.app" && args.includes("--sign"));
+  assert.ok(mainSign, "the main application must be signed");
+  assert.equal(mainSign.args.includes("--entitlements"), false, "the main application must not receive helper entitlements");
+});
+
 
 test("GUI development bundle owns main and helper identities with source provenance", () => {
   const root = mkdtempSync(join(tmpdir(), "float-gui-bundle-"));
