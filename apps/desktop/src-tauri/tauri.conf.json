@@ -61,7 +61,7 @@
     "longDescription": "Float DAW is a desktop digital audio workstation whose UI and AI agents issue the same Command objects through a single validating CommandBus.",
     "macOS": {
       "signingIdentity": "-",
-      "entitlements": "../scripts/plugin-host.entitlements.plist"
+      "entitlements": "../scripts/main-app.entitlements.plist"
     },
     "windows": {
       "webviewInstallMode": {

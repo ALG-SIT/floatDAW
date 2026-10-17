@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { assertFreshGuiBuild, createGuiBundle, recordGuiBuild, signGuiBundle } from "./launch-gui.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -158,6 +158,20 @@ test("only the plugin helper receives the unsigned executable memory entitlement
   const helperEntitlements = readFileSync(helperEntitlementsPath, "utf8");
   assert.match(helperEntitlements, /<key>com\.apple\.security\.cs\.disable-library-validation<\/key>\s*<true\/>/);
   assert.match(helperEntitlements, /<key>com\.apple\.security\.cs\.allow-unsigned-executable-memory<\/key>\s*<true\/>/);
+
+  const mainEntitlementsPath = new URL("./main-app.entitlements.plist", import.meta.url);
+  const mainEntitlements = readFileSync(mainEntitlementsPath, "utf8");
+  assert.match(mainEntitlements, /<key>com\.apple\.security\.cs\.disable-library-validation<\/key>\s*<true\/>/);
+  assert.doesNotMatch(mainEntitlements, /com\.apple\.security\.cs\.allow-unsigned-executable-memory/);
+
+  const tauriConfigPath = new URL("../src-tauri/tauri.conf.json", import.meta.url);
+  const tauriConfig = JSON.parse(readFileSync(tauriConfigPath, "utf8"));
+  const configuredEntitlements = new URL(
+    tauriConfig.bundle.macOS.entitlements,
+    tauriConfigPath,
+  );
+  assert.equal(configuredEntitlements.pathname, mainEntitlementsPath.pathname);
+  assert.ok(existsSync(configuredEntitlements), "Tauri must use the main-app entitlement plist");
 
   const calls = [];
   signGuiBundle({
