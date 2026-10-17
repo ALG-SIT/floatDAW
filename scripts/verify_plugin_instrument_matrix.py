@@ -2,6 +2,7 @@
 """Scan installed instrument plug-ins, then run isolated host lifecycle audits."""
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,11 @@ import signal
 import subprocess
 import sys
 import time
+
+HOST_SCRIPT = Path(__file__).with_name('verify_plugin_host.py')
+HOST_SPEC = importlib.util.spec_from_file_location('verify_plugin_host', HOST_SCRIPT)
+host = importlib.util.module_from_spec(HOST_SPEC)
+HOST_SPEC.loader.exec_module(host)
 
 
 def run(argv, *, env, timeout=240):
@@ -46,14 +52,155 @@ def process_group_exists(pgid):
     return True
 
 
+def running_process_ids(pids):
+    requested = sorted(set(pids))
+    if not requested:
+        return set()
+    result = subprocess.run(
+        ['ps', '-o', 'pid=,stat=', '-p', ','.join(map(str, requested))],
+        text=True, capture_output=True, check=False,
+    )
+    if result.returncode:
+        alive = set()
+        for pid in requested:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            except PermissionError:
+                pass
+            alive.add(pid)
+        return alive
+    alive = set()
+    for row in result.stdout.splitlines():
+        fields = row.split(maxsplit=1)
+        if len(fields) == 2 and not fields[1].startswith('Z'):
+            alive.add(int(fields[0]))
+    return alive
+
+
+def process_is_running(pid):
+    return pid in running_process_ids([pid])
+
+
+def wait_for_processes_exit(pids, timeout):
+    pids = set(pids)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not running_process_ids(pids):
+            return True
+        time.sleep(0.05)
+    return not running_process_ids(pids)
+
+
+def wait_for_owned_runtime_exit(pid, owned_pids, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        owned_pids.update(host.process_descendants(pid))
+        if not running_process_ids(owned_pids):
+            return True
+        time.sleep(0.05)
+    owned_pids.update(host.process_descendants(pid))
+    return not running_process_ids(owned_pids)
+
+
+def wait_for_process_group_exit(pgid, timeout):
+    deadline = time.monotonic() + timeout
+    while process_group_exists(pgid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return not process_group_exists(pgid)
+
+
+def terminate_owned_processes(pids, grace_seconds=3, reap_timeout=5):
+    """Stop captured owned PIDs, escalating only after a bounded grace period."""
+    owned = sorted(set(pids))
+    for pid in owned:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    if wait_for_processes_exit(owned, grace_seconds):
+        return []
+    remaining = sorted(running_process_ids(owned))
+    for pid in remaining:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    wait_for_processes_exit(remaining, reap_timeout)
+    return sorted(running_process_ids(remaining))
+
+
+def shutdown_catalog_runtime(cli, project, env, pid, *, exit_timeout=20,
+                             termination_grace=3):
+    """Wait for shutdown to exit; reap the owned runtime tree before reuse."""
+    owned = {pid, *host.process_descendants(pid)}
+    shutdown_error = None
+    try:
+        run([cli, '--project', str(project), 'shutdown'], env=env, timeout=30)
+    except Exception as error:
+        shutdown_error = error
+    if not wait_for_owned_runtime_exit(pid, owned, exit_timeout):
+        owned.update(host.process_descendants(pid))
+        remaining = terminate_owned_processes(owned, termination_grace)
+        if remaining:
+            raise RuntimeError(f'catalog runtime processes remained after cleanup: {remaining}')
+    if shutdown_error is not None:
+        raise shutdown_error
+
+
+def run_with_cleanup(action, cleanup):
+    """Run an action and always clean up, preserving the original failure."""
+    try:
+        result = action()
+    except BaseException as error:
+        try:
+            cleanup()
+        except Exception as cleanup_error:
+            if hasattr(error, 'add_note'):
+                error.add_note(f'cleanup also failed: {cleanup_error}')
+        raise
+    cleanup()
+    return result
+
+
+def launch_catalog_runtime(cli, project, env, timeout=60):
+    command = [cli, 'launch', '--project', str(project), '--new-project',
+               '--no-audio', '--http-port', '0']
+    return host.launch_runtime(
+        command, env, stderr=subprocess.PIPE, timeout=timeout,
+        cleanup_descendants=host.terminate_process_tree,
+    )
+
+
+def run_catalog_scan(cli, project, env, scan_seconds, *, launch_timeout=60,
+                     exit_timeout=20, termination_grace=3):
+    launch = launch_catalog_runtime(cli, project, env, timeout=launch_timeout)
+    return run_with_cleanup(
+        lambda: run(
+            [cli, '--project', str(project), 'scan-plugins', '--seconds', str(scan_seconds)],
+            env=env, timeout=scan_seconds + 30,
+        ),
+        lambda: shutdown_catalog_runtime(
+            cli, project, env, launch['pid'], exit_timeout=exit_timeout,
+            termination_grace=termination_grace,
+        ),
+    )
+
+
 def run_case(argv, *, env, timeout, termination_grace=10):
     """Run one verifier in a private process group so timeout cleanup is scoped."""
     child = subprocess.Popen(argv, env=env, text=True, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, start_new_session=True)
     try:
         stdout, stderr = child.communicate(timeout=timeout)
+        if process_group_exists(child.pid):
+            group_stopped = terminate_process_group(child.pid, termination_grace)
+            if not group_stopped:
+                raise RuntimeError('verifier process group remained after SIGKILL')
+            raise RuntimeError('verifier left a process in its private process group')
         return child.returncode, stdout, stderr
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as timeout_error:
         try:
             os.killpg(child.pid, signal.SIGTERM)
         except ProcessLookupError:
@@ -87,7 +234,26 @@ def run_case(argv, *, env, timeout, termination_grace=10):
             for stream in (child.stdout, child.stderr):
                 if stream is not None:
                     stream.close()
+        if not wait_for_process_group_exit(child.pid, 5):
+            raise RuntimeError('verifier process group remained after SIGKILL') from timeout_error
         raise
+
+
+def terminate_process_group(pgid, grace_seconds):
+    """Terminate any descendants left in a completed verifier's process group."""
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + grace_seconds
+    while process_group_exists(pgid) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    if process_group_exists(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    return wait_for_process_group_exit(pgid, 5)
 
 
 def select_candidates(catalog_plugins, limit=None):
@@ -125,11 +291,7 @@ def main():
     scan_env = dict(env, FLOAT_CONFIG_DIR=str(scan_dir / 'config'))
     Path(scan_env['FLOAT_CONFIG_DIR']).mkdir()
     project = scan_dir / 'scan.floatproj'
-    launch = run([cli, 'launch', '--project', str(project), '--new-project', '--no-audio', '--http-port', '0'], env=scan_env)
-    try:
-        catalog = run([cli, '--project', str(project), 'scan-plugins', '--seconds', str(args.scan_seconds)], env=scan_env, timeout=args.scan_seconds + 30)
-    finally:
-        run([cli, '--project', str(project), 'shutdown'], env=scan_env, timeout=30)
+    catalog = run_catalog_scan(cli, project, scan_env, args.scan_seconds)
     (out / 'catalog.json').write_text(json.dumps(catalog, indent=2))
     available_plugins, unavailable_plugins = select_candidates(catalog.get('plugins', []), args.limit)
     report = {'catalog_count': len(catalog.get('plugins', [])), 'instrument_count': len(available_plugins),

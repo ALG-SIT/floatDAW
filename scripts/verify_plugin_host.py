@@ -266,6 +266,8 @@ def main():
 
     def shutdown(pid):
         nonlocal active_runtime_pid
+        owned_children = process_descendants(pid)
+        owned_runtime_pids.update(owned_children)
         child_pids = plugin_host_descendants(pid)
         observed_child_pids.update(child_pids)
         shutdown_started = time.monotonic()
@@ -288,9 +290,15 @@ def main():
                                     'sandbox_pids_after_shutdown': remaining,
                                     'shutdown_seconds': time.monotonic() - shutdown_started})
         active_runtime_pid = None
-        owned_runtime_pids.discard(pid)
-        if remaining:
-            raise RuntimeError(f'sandbox child process remained after shutdown: {remaining}')
+        owned_remaining = [owned_pid for owned_pid in owned_children
+                           if _process_is_alive(owned_pid)]
+        report['lifecycle'][-1]['owned_processes_after_shutdown'] = owned_remaining
+        if remaining or owned_remaining:
+            raise RuntimeError(
+                f'sandbox processes remained after shutdown: {sorted(set(remaining + owned_remaining))}'
+            )
+        for owned_pid in (pid, *owned_children, *process_descendants(pid)):
+            owned_runtime_pids.discard(owned_pid)
 
     def render(name):
         result = call('render_preview', {'range': {'start_sample': 0, 'end_sample': 96000}})

@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).with_name('verify_plugin_instrument_matrix.py')
@@ -22,6 +23,12 @@ HOST_SPEC.loader.exec_module(host)
 
 
 class MatrixScriptTests(unittest.TestCase):
+    @staticmethod
+    def _cleanup_child(process):
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=2)
+
     def test_select_candidates_excludes_non_external_and_unusable_and_limits_after_filter(self):
         plugins = [
             {'id': 'builtin:inst', 'backend': 'built_in', 'role': 'instrument', 'available': True, 'enabled': True, 'name': 'built-in'},
@@ -110,6 +117,96 @@ class MatrixScriptTests(unittest.TestCase):
                     os.kill(grandchild_pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+    def test_normal_case_return_cleans_private_process_group_residue(self):
+        with tempfile.TemporaryDirectory() as temp:
+            pid_path = Path(temp) / 'grandchild.pid'
+            child_code = (
+                'import os,pathlib,signal,sys,time; '
+                'signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+                'pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(60)'
+            )
+            parent_code = '\n'.join([
+                'import pathlib, subprocess, sys, time',
+                f'subprocess.Popen([sys.executable, "-c", {child_code!r}, sys.argv[1]], '
+                'stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)',
+                'deadline = time.monotonic() + 5',
+                'while not pathlib.Path(sys.argv[1]).exists() and time.monotonic() < deadline:',
+                '    time.sleep(0.01)',
+            ])
+            with self.assertRaisesRegex(RuntimeError, 'left a process'):
+                matrix.run_case(
+                    [sys.executable, '-c', parent_code, str(pid_path)],
+                    env={}, timeout=5, termination_grace=0.2,
+                )
+            grandchild_pid = int(pid_path.read_text())
+            self.assertFalse(matrix.process_is_running(grandchild_pid))
+
+    def test_scan_failure_still_reaps_successfully_launched_runtime(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ready_path = Path(temp) / 'runtime-ready'
+            runtime_code = (
+                'import pathlib,signal,sys,time; '
+                'signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+                'pathlib.Path(sys.argv[1]).write_text("ready"); time.sleep(60)'
+            )
+            runtime = subprocess.Popen(
+                [sys.executable, '-c', runtime_code, str(ready_path)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            self.addCleanup(self._cleanup_child, runtime)
+            deadline = time.monotonic() + 5
+            while not ready_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(ready_path.exists())
+
+            def command(argv, *, env, timeout):
+                if argv[-1] == 'shutdown':
+                    return {'acknowledged': True}
+                raise RuntimeError('catalog scan failed')
+
+            with patch.object(matrix, 'launch_catalog_runtime',
+                              return_value={'pid': runtime.pid}), \
+                    patch.object(matrix, 'run', side_effect=command):
+                with self.assertRaisesRegex(RuntimeError, 'catalog scan failed'):
+                    matrix.run_catalog_scan(
+                        'floatctl', Path(temp) / 'scan.floatproj', {}, 3,
+                        exit_timeout=0.1, termination_grace=0.1,
+                    )
+
+            self.assertFalse(matrix.process_is_running(runtime.pid))
+            runtime.wait(timeout=2)
+
+    def test_shutdown_ack_waits_for_slow_runtime_exit_before_reuse(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ready_path = Path(temp) / 'runtime-ready'
+            runtime_code = (
+                'import pathlib,signal,sys,time; '
+                'signal.signal(signal.SIGTERM, lambda *_: (time.sleep(0.2), sys.exit(0))); '
+                'pathlib.Path(sys.argv[1]).write_text("ready"); time.sleep(60)'
+            )
+            runtime = subprocess.Popen(
+                [sys.executable, '-c', runtime_code, str(ready_path)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            self.addCleanup(self._cleanup_child, runtime)
+            deadline = time.monotonic() + 5
+            while not ready_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(ready_path.exists())
+
+            def acknowledged_shutdown(argv, *, env, timeout):
+                os.kill(runtime.pid, signal.SIGTERM)
+                return {'acknowledged': True}
+
+            with patch.object(matrix, 'run', side_effect=acknowledged_shutdown):
+                matrix.shutdown_catalog_runtime(
+                    'floatctl', Path(temp) / 'scan.floatproj', {}, runtime.pid,
+                    exit_timeout=1, termination_grace=0.1,
+                )
+
+            self.assertFalse(matrix.process_is_running(runtime.pid))
+            runtime.wait(timeout=2)
 
     def test_realtime_classification_rejects_silence_and_plugin_underruns(self):
         base = {'non_finite': 0, 'dropped_samples': 0, 'peak': 0.2, 'rms': 0.03,
