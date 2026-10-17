@@ -1,6 +1,8 @@
 import importlib.util
 from pathlib import Path
+import subprocess
 import unittest
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location(
     "verify_plugin_host", Path(__file__).with_name("verify_plugin_host.py"))
@@ -48,6 +50,71 @@ class VerifyPluginHostPresetTests(unittest.TestCase):
         self.assertEqual(params["params"]["expected_revision"], 23)
         self.assertEqual(timeout, verify_plugin_host.PLUGIN_STATE_TIMEOUT_SECONDS)
         self.assertGreater(timeout, 90)
+
+
+class VerifyPluginHostLaunchTests(unittest.TestCase):
+    class FakeProcess:
+        pid = 1234
+
+        def __init__(self, stdout='', returncode=0, timeout=False):
+            self.stdout = stdout
+            self.returncode = returncode
+            self.timeout = timeout
+            self.timeouts = []
+            self.killed = False
+
+        def communicate(self, timeout=None):
+            self.timeouts.append(timeout)
+            if self.timeout and len(self.timeouts) == 1:
+                raise subprocess.TimeoutExpired('floatctl launch', timeout)
+            return self.stdout, None
+
+        def poll(self):
+            return self.returncode if not self.timeout or self.killed else None
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+
+        def wait(self):
+            return self.returncode
+
+    def test_launch_uses_restore_bound_and_records_owned_runtime(self):
+        process = self.FakeProcess('{"pid": 9876}')
+        with patch.object(verify_plugin_host.subprocess, 'Popen', return_value=process):
+            discovery = verify_plugin_host.launch_runtime(['floatctl', 'launch'], {}, None)
+
+        self.assertEqual(process.timeouts, [verify_plugin_host.PLUGIN_STATE_TIMEOUT_SECONDS])
+        self.assertEqual(discovery, {'pid': 9876})
+
+    def test_launch_timeout_cleans_runtime_descendants_and_launcher(self):
+        process = self.FakeProcess(timeout=True)
+        cleaned = []
+        with patch.object(verify_plugin_host.subprocess, 'Popen', return_value=process):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                verify_plugin_host.launch_runtime(
+                    ['floatctl', 'launch'], {}, None,
+                    cleanup_descendants=lambda pid: cleaned.append(pid),
+                )
+
+        self.assertEqual(cleaned, [process.pid])
+        self.assertTrue(process.killed)
+        self.assertEqual(process.timeouts, [
+            verify_plugin_host.PLUGIN_STATE_TIMEOUT_SECONDS, 5
+        ])
+
+    def test_launch_failure_cleans_runtime_descendants(self):
+        process = self.FakeProcess('{"pid": 9876}', returncode=2)
+        cleaned = []
+        with patch.object(verify_plugin_host.subprocess, 'Popen', return_value=process):
+            with self.assertRaisesRegex(RuntimeError, 'status 2'):
+                verify_plugin_host.launch_runtime(
+                    ['floatctl', 'launch'], {}, None,
+                    cleanup_descendants=lambda pid: cleaned.append(pid),
+                )
+
+        self.assertEqual(cleaned, [process.pid, 9876])
+        self.assertFalse(process.killed)
 
     def test_query_lists_then_loads_first_compatible_result(self):
         calls = []
