@@ -61,6 +61,15 @@ def select_candidates(catalog_plugins, limit=None):
     return available[:limit] if limit else available, unavailable
 
 
+def matrix_passed(report):
+    """A matrix is only successful after discovery completed and every case passed."""
+    status = report.get('scan_status')
+    scan_ready = isinstance(status, dict) and status.get('phase') == 'ready'
+    summary = report.get('summary', {})
+    return (scan_ready and summary.get('fail', 0) == 0 and
+            summary.get('timeout', 0) == 0)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bin-dir', type=Path, required=True)
@@ -140,11 +149,14 @@ def main():
                          ensure_ascii=False), flush=True)
     report['summary'] = {status: sum(1 for row in report['results'] if row['status'] == status)
                          for status in sorted({row['status'] for row in report['results']})}
+    report['scan_passed'] = (isinstance(report['scan_status'], dict) and
+                             report['scan_status'].get('phase') == 'ready')
     report['vendor_summary'] = {vendor: sum(1 for row in report['results'] if row.get('vendor') == vendor)
                                 for vendor in sorted({row.get('vendor') for row in report['results'] if row.get('vendor')})}
     (out / 'matrix.json').write_text(json.dumps(report, indent=2))
-    print(json.dumps({'matrix': str(out / 'matrix.json'), 'summary': report['summary']}, ensure_ascii=False))
-    return 0 if report['summary'].get('fail', 0) == 0 and report['summary'].get('timeout', 0) == 0 else 1
+    print(json.dumps({'matrix': str(out / 'matrix.json'), 'summary': report['summary'],
+                      'scan_passed': report['scan_passed']}, ensure_ascii=False))
+    return 0 if matrix_passed(report) else 1
 
 
 if __name__ == '__main__':

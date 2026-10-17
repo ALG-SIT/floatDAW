@@ -65,6 +65,8 @@ Kontakt 8 VST3のUIからインストール済み音源 `40 Soft Keys`（`40s Ve
 
 frozen v3 desktop/helper/scanner（SHA-256はそれぞれ `81fb1aa85ff526ffc25a20ebb88d08ccde27ae6ed28cde8e5796269dae2bbac4`、`e88bb78fc870b39d30266d7ae4e16c86c4f71b3855797909daf6d73068261c8e`、`13a770bb263f025c188a53d12fff84893f9f51c6c49d575e32b7b0545d401305`）で、24楽器をNullBackend・48 kHz・256 frame条件で1回ずつ試験した。9件は音声・RT・healthのstrict gateを通過し、15件は失敗した。strict passはApple AUMIDISynth、AUSampler、DLSMusicDevice、CUBE、Note Expression Synth、Note Expression Synth With UI、UADx PolyMAX Synth、Vital、VST3 Host Checker。失敗15件のうちAttracktive、Flow Motion Stereo、Massive Xは、音声・healthは成立したがその2秒RT計測中にplugin underrunが増えた性能のみの失敗だった。その他の失敗には無音音源とoffline render失敗を含む。個別判定、状態、音声計測値は `/private/tmp/float-plugin-audit-20261018-final-matrix/matrix.json` と同ディレクトリの各 `report.json` にある。
 
+このscanは196件を返し、商用楽器14製品も含む一方、SDKの候補`again-simple.vst3`を検査できずphaseは`failed`だった。matrix全体の成功にはphase `ready`も要求し、部分的なcatalogの試験成功だけを全体成功にしない。
+
 以下に初期状態で失敗した15ケースを示す。MIDIノートだけでは音を生成しないgeneratorや空のrackを、ホストの故障と同一視しない。
 
 | 対象 | 観測した失敗 | 条件・切り分け |

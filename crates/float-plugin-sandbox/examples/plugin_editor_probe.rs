@@ -9,7 +9,7 @@ use float_plugin_sandbox::{
 };
 use serde_json::{Value, json};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 #[derive(Debug)]
@@ -84,6 +84,7 @@ fn parse_args() -> Result<Args, String> {
     if backend == "au" && class_id.is_some() {
         return Err("--class-id is only valid with --backend vst3".to_owned());
     }
+    validate_capture_args(capture_state.is_some(), capture_trigger.is_some())?;
     Ok(Args {
         backend,
         host: host.ok_or_else(|| "--host is required".to_owned())?,
@@ -114,18 +115,21 @@ fn hold_and_report(
     hold: Duration,
     capture_state: Option<&PathBuf>,
     capture_trigger: Option<&PathBuf>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<bool, Box<dyn std::error::Error>> {
     let until = Instant::now() + hold;
+    let mut capture_trigger_consumed = false;
     while Instant::now() < until {
         std::thread::sleep(
             Duration::from_millis(500).min(until.saturating_duration_since(Instant::now())),
         );
         if let (Some(state_path), Some(trigger_path)) = (capture_state, capture_trigger)
+            && !capture_trigger_consumed
             && trigger_path.exists()
         {
             std::fs::remove_file(trigger_path)?;
             let state = chain.save_state()?;
             std::fs::write(state_path, &state)?;
+            capture_trigger_consumed = true;
             emit(
                 "state_captured",
                 started,
@@ -154,7 +158,29 @@ fn hold_and_report(
             .into());
         }
     }
-    Ok(())
+    Ok(capture_trigger_consumed)
+}
+
+fn require_capture_trigger_consumed(
+    trigger_path: Option<&Path>,
+    consumed: bool,
+) -> Result<(), &'static str> {
+    if trigger_path.is_some() && !consumed {
+        Err("capture_trigger_not_consumed")
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_capture_args(
+    has_capture_state: bool,
+    has_capture_trigger: bool,
+) -> Result<(), &'static str> {
+    if has_capture_trigger && !has_capture_state {
+        Err("--capture-trigger requires --capture-state")
+    } else {
+        Ok(())
+    }
 }
 
 fn render_midi_note(
@@ -322,7 +348,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         started,
         json!({"reported_size": {"width": open.0, "height": open.1}, "status": chain.editor_status()?}),
     );
-    hold_and_report(
+    let trigger_consumed = hold_and_report(
         &chain,
         "open",
         true,
@@ -331,6 +357,16 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         args.capture_state.as_ref(),
         args.capture_trigger.as_ref(),
     )?;
+    if let Err(code) =
+        require_capture_trigger_consumed(args.capture_trigger.as_deref(), trigger_consumed)
+    {
+        emit(
+            "capture_failed",
+            started,
+            json!({"error": code, "trigger": args.capture_trigger}),
+        );
+        return Err(code.into());
+    }
 
     if args.capture_trigger.is_none()
         && let Some(path) = &args.capture_state
@@ -378,5 +414,55 @@ fn main() {
             eprintln!("{error}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{require_capture_trigger_consumed, validate_capture_args};
+    use std::path::Path;
+
+    #[test]
+    fn zero_hold_without_a_capture_fails_the_capture_postcondition() {
+        assert_eq!(
+            require_capture_trigger_consumed(Some(Path::new("capture.trigger")), false),
+            Err("capture_trigger_not_consumed")
+        );
+    }
+
+    #[test]
+    fn consumed_capture_trigger_satisfies_the_postcondition() {
+        assert_eq!(
+            require_capture_trigger_consumed(Some(Path::new("capture.trigger")), true),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn capture_without_a_trigger_does_not_require_trigger_consumption() {
+        assert_eq!(require_capture_trigger_consumed(None, false), Ok(()));
+    }
+
+    #[test]
+    fn state_only_capture_remains_valid() {
+        assert_eq!(validate_capture_args(true, false), Ok(()));
+    }
+
+    #[test]
+    fn trigger_requires_a_state_output_path() {
+        assert_eq!(
+            validate_capture_args(false, true),
+            Err("--capture-trigger requires --capture-state")
+        );
+    }
+
+    #[test]
+    fn state_and_trigger_are_valid_together() {
+        assert_eq!(validate_capture_args(true, true), Ok(()));
+    }
+
+    #[test]
+    fn capture_args_can_both_be_absent() {
+        assert_eq!(validate_capture_args(false, false), Ok(()));
     }
 }
