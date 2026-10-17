@@ -42,14 +42,28 @@ def bundle_vendor(plugin):
 
 
 def process_group_exists(pgid):
-    """Return whether any process remains in the verifier's private group."""
+    """Return whether a live (non-zombie) process remains in the private group."""
     try:
         os.killpg(pgid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
+        # The group exists but cannot be signalled; still inspect process states
+        # so a zombie-only Linux group does not keep cleanup waiting forever.
+        pass
+    result = subprocess.run(
+        ['ps', '-A', '-o', 'pgid=,stat='],
+        text=True, capture_output=True, check=False,
+    )
+    if result.returncode:
+        # Fail closed when the platform cannot provide process-state evidence.
         return True
-    return True
+    for row in result.stdout.splitlines():
+        fields = row.split(maxsplit=1)
+        if len(fields) == 2 and fields[0].isdigit() and int(fields[0]) == pgid:
+            if not fields[1].startswith('Z'):
+                return True
+    return False
 
 
 def running_process_ids(pids):
@@ -270,8 +284,11 @@ def matrix_passed(report):
     status = report.get('scan_status')
     scan_ready = isinstance(status, dict) and status.get('phase') == 'ready'
     summary = report.get('summary', {})
+    rows = report.get('results', [])
     return (scan_ready and summary.get('fail', 0) == 0 and
-            summary.get('timeout', 0) == 0)
+            summary.get('unavailable', 0) == 0 and
+            summary.get('timeout', 0) == 0 and
+            not any(row.get('status') == 'unavailable' for row in rows))
 
 
 def main():

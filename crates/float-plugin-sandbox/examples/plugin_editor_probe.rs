@@ -20,6 +20,7 @@ struct Args {
     bundle: Option<PathBuf>,
     class_id: Option<String>,
     hold: Duration,
+    note_duration_ms: u64,
     capture_state: Option<PathBuf>,
     capture_trigger: Option<PathBuf>,
     restore_state: Option<PathBuf>,
@@ -27,7 +28,7 @@ struct Args {
 }
 
 fn usage() -> &'static str {
-    "usage: plugin_editor_probe --backend au --host PATH --au-id TYPE:SUBTYPE:MANUFACTURER [--hold SECONDS] [--capture-state PATH] [--capture-trigger PATH] [--restore-state PATH] [--play-note]\n       plugin_editor_probe --backend vst3 --host PATH --bundle PATH [--class-id HEX32] [--hold SECONDS] [--capture-state PATH] [--capture-trigger PATH] [--restore-state PATH] [--play-note]"
+    "usage: plugin_editor_probe --backend au --host PATH --au-id TYPE:SUBTYPE:MANUFACTURER [--hold SECONDS] [--play-note] [--note-duration-ms MS] [--capture-state PATH] [--capture-trigger PATH] [--restore-state PATH]\n       plugin_editor_probe --backend vst3 --host PATH --bundle PATH [--class-id HEX32] [--hold SECONDS] [--play-note] [--note-duration-ms MS] [--capture-state PATH] [--capture-trigger PATH] [--restore-state PATH]"
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -37,6 +38,7 @@ fn parse_args() -> Result<Args, String> {
     let mut bundle = None;
     let mut class_id = None;
     let mut hold_seconds = 5_u64;
+    let mut note_duration_ms = 2_000_u64;
     let mut capture_state = None;
     let mut capture_trigger = None;
     let mut restore_state = None;
@@ -56,6 +58,13 @@ fn parse_args() -> Result<Args, String> {
                     .ok_or_else(value)?
                     .parse()
                     .map_err(|_| "--hold must be an integer number of seconds".to_owned())?;
+            }
+            "--note-duration-ms" => {
+                note_duration_ms = args
+                    .next()
+                    .ok_or_else(value)?
+                    .parse()
+                    .map_err(|_| "--note-duration-ms must be an integer".to_owned())?;
             }
             "--capture-state" => {
                 capture_state = Some(PathBuf::from(args.next().ok_or_else(value)?))
@@ -78,6 +87,7 @@ fn parse_args() -> Result<Args, String> {
     if hold_seconds > 3600 {
         return Err("--hold must be at most 3600 seconds".to_owned());
     }
+    validate_note_duration_ms(note_duration_ms)?;
     if (backend == "au") != au_id.is_some() || (backend == "vst3") != bundle.is_some() {
         return Err(usage().to_owned());
     }
@@ -92,6 +102,7 @@ fn parse_args() -> Result<Args, String> {
         bundle,
         class_id,
         hold: Duration::from_secs(hold_seconds),
+        note_duration_ms,
         capture_state,
         capture_trigger,
         restore_state,
@@ -183,6 +194,14 @@ fn validate_capture_args(
     }
 }
 
+fn validate_note_duration_ms(note_duration_ms: u64) -> Result<(), String> {
+    if !(1..=30_000).contains(&note_duration_ms) {
+        Err("--note-duration-ms must be between 1 and 30000".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
 #[derive(Debug, PartialEq)]
 struct RenderedAudioMetrics {
     peak: f32,
@@ -233,12 +252,21 @@ fn analyze_rendered_audio(samples: &[f32]) -> Result<RenderedAudioMetrics, Rende
     })
 }
 
+fn note_blocks_for_duration_ms(note_duration_ms: u64) -> usize {
+    const FRAMES_PER_MILLISECOND_AT_48_KHZ: u64 = 48;
+    note_duration_ms
+        .saturating_mul(FRAMES_PER_MILLISECOND_AT_48_KHZ)
+        .div_ceil(DEFAULT_SANDBOX_BLOCK_FRAMES as u64)
+        .max(1) as usize
+}
+
 fn render_midi_note(
     chain: &SandboxGainChain,
     started: Instant,
+    note_duration_ms: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     const FRAMES: usize = DEFAULT_SANDBOX_BLOCK_FRAMES;
-    const NOTE_BLOCKS: usize = 24;
+    let note_blocks = note_blocks_for_duration_ms(note_duration_ms);
     let input_data: Vec<_> = chain
         .input_bus_descriptors()
         .iter()
@@ -286,9 +314,9 @@ fn render_midi_note(
             )
         })
         .collect();
-    let mut rendered_samples = Vec::with_capacity(FRAMES * NOTE_BLOCKS * 4);
+    let mut rendered_samples = Vec::with_capacity(FRAMES * note_blocks * 4);
     let mut ready_blocks = 0_u64;
-    for block_index in 0..NOTE_BLOCKS * 2 {
+    for block_index in 0..note_blocks * 2 {
         if block_index == 0 {
             if !chain.push_note_event(SandboxNoteEvent {
                 channel: 0,
@@ -299,7 +327,7 @@ fn render_midi_note(
             }) {
                 return Err("MIDI note-on queue is full".into());
             }
-        } else if block_index == NOTE_BLOCKS
+        } else if block_index == note_blocks
             && !chain.push_note_event(SandboxNoteEvent {
                 channel: 0,
                 sample_offset: 0,
@@ -337,7 +365,8 @@ fn render_midi_note(
     emit(
         "midi_audio",
         started,
-        json!({"note": "C4", "velocity": 100, "frames": FRAMES * NOTE_BLOCKS * 2,
+        json!({"note": "C4", "velocity": 100, "note_duration_ms": note_duration_ms,
+            "tail_duration_ms": note_duration_ms, "frames": FRAMES * note_blocks * 2,
             "peak": metrics.peak, "rms": metrics.rms, "sample_count": metrics.sample_count,
             "ready_blocks": ready_blocks, "underruns": chain.underrun_count(),
             "health": format!("{:?}", chain.poll_health())}),
@@ -423,7 +452,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     if args.play_note {
-        render_midi_note(&chain, started)?;
+        render_midi_note(&chain, started, args.note_duration_ms)?;
     }
 
     chain.close_editor()?;
@@ -464,7 +493,8 @@ fn main() {
 mod tests {
     use super::{
         RenderedAudioError, RenderedAudioMetrics, analyze_rendered_audio,
-        require_capture_trigger_consumed, validate_capture_args,
+        note_blocks_for_duration_ms, require_capture_trigger_consumed, validate_capture_args,
+        validate_note_duration_ms,
     };
     use std::path::Path;
 
@@ -510,6 +540,21 @@ mod tests {
     #[test]
     fn capture_args_can_both_be_absent() {
         assert_eq!(validate_capture_args(false, false), Ok(()));
+    }
+
+    #[test]
+    fn note_duration_uses_sufficient_sustain_and_tail_blocks() {
+        assert_eq!(note_blocks_for_duration_ms(1), 1);
+        assert_eq!(note_blocks_for_duration_ms(64), 24);
+        assert_eq!(note_blocks_for_duration_ms(2_000), 750);
+    }
+
+    #[test]
+    fn note_duration_is_bounded_and_nonzero() {
+        assert!(validate_note_duration_ms(1).is_ok());
+        assert!(validate_note_duration_ms(30_000).is_ok());
+        assert!(validate_note_duration_ms(0).is_err());
+        assert!(validate_note_duration_ms(30_001).is_err());
     }
 
     #[test]
