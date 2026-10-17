@@ -2317,6 +2317,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 | "clear_instrument_sample"
                 | "load_factory_drum_kit"
                 | "load_factory_instrument"
+                | "load_plugin_sound"
                 | "load_plugin_preset"
                 | "save_plugin_preset"
         ) {
@@ -4349,6 +4350,7 @@ fn commits_project(method: &str) -> bool {
             | "clear_instrument_sample"
             | "load_factory_drum_kit"
             | "load_factory_instrument"
+            | "load_plugin_sound"
             | "load_plugin_preset"
             | "stop_recording"
     )

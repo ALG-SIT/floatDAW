@@ -4322,6 +4322,105 @@ fn guarded_shared_sample_loads_use_and_advance_the_authorized_revision() {
 }
 
 #[test]
+fn guarded_plugin_sound_load_binds_revision_records_edit_and_verifies_completion() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let plugin_id = "vst3:0123456789ABCDEF0123456789ABCDEF";
+    let track = float_core::TrackId::from_uuid(uuid::Uuid::new_v4());
+    let instance = float_core::InstanceId::from_uuid(uuid::Uuid::new_v4());
+    booted
+        .facade
+        .apply_batch(float_core::Batch::new(
+            "Create drums",
+            vec![
+                float_core::Command::AddTrack(float_core::AddTrack {
+                    id: track,
+                    kind: float_core::TrackKind::Midi,
+                    name: "Drums".into(),
+                }),
+                float_core::Command::InsertEffect(float_core::InsertEffect {
+                    track,
+                    instance,
+                    plugin_id: plugin_id.into(),
+                    at: 0,
+                }),
+            ],
+        ))
+        .unwrap();
+    let stored = crate::plugin_sound_library::store_captured_sound(
+        directory.path(),
+        crate::plugin_sound_library::CaptureInput {
+            plugin_id: plugin_id.into(),
+            plugin_name: "Fixture Instrument".into(),
+            vendor: Some("Fixture Vendor".into()),
+            format: "vst3".into(),
+            plugin_version: None,
+            sound_name: Some("Loaded kit".into()),
+            state: vec![1, 2, 3, 4],
+            audio: vec![0.1, -0.1, 0.2, -0.2],
+            sample_rate: 48_000,
+            channels: 2,
+            probe: crate::plugin_sound_library::ProbeInfo {
+                version: "probe-1".into(),
+                conditions: json!({"notes": [60]}),
+                status: "ready".into(),
+                error_class: None,
+            },
+            analysis: json!({"peak": 0.2, "rms": 0.158}),
+            embedding: None,
+        },
+    )
+    .unwrap();
+    let start = booted.facade.revision().unwrap();
+    let provider = ScriptedProvider::new(vec![
+        call("find_tools", json!({"query": "load captured plugin sound"})),
+        calls(vec![(
+            "load_plugin_sound",
+            json!({
+                "instance_id": instance,
+                "sound_id": stored.sound_id,
+                "expected_revision": 999_999,
+            }),
+        )]),
+        finish("Loaded the captured drum sound."),
+    ]);
+
+    let result = run_scripted_messages_with_route_and_config(
+        &booted.facade,
+        &provider,
+        vec![AiChatRole {
+            role: "user".into(),
+            content: "Unless a Missing track exists, load the captured sound into Drums".into(),
+        }],
+        RoutePlan {
+            no_change_guard: track_exists_guard("Missing", true),
+            ..edit_route()
+        },
+        Some(directory.path()),
+    );
+
+    let artifact = run_artifact(&result);
+    assert_eq!(artifact.status, "partial", "{}", artifact.content);
+    assert_eq!(artifact.content["completion_outcome"], "complete");
+    assert_eq!(artifact.content["edits"].as_array().unwrap().len(), 1);
+    assert!(artifact.content["verification"].is_object());
+    assert_eq!(artifact.content["verification"]["unavailable"], true);
+    assert_eq!(booted.facade.revision().unwrap(), start + 1);
+    let requests = provider.requests.lock().unwrap();
+    assert!(
+        requests[2].1.iter().any(|message| matches!(
+            message,
+            HarnessMessage::ToolResult { name, is_error: false, content, .. }
+                if name == "load_plugin_sound" && content.contains("committed")
+        )),
+        "the harness must bind the guarded revision and accept the committed sound load\n{:#?}",
+        requests[2].1
+    );
+    drop(requests);
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
 fn partner_sound_save_binds_the_authorized_revision() {
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());

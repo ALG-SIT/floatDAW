@@ -159,11 +159,14 @@ pub(crate) fn store_captured_sound(
     if directory.is_dir() {
         let existing =
             read_manifest(&directory).map_err(|_| CaptureError::Invalid("existing manifest"))?;
+        if existing.state_hash != state_hash {
+            return Err(CaptureError::Invalid("content key collision"));
+        }
         let old_state = read_state(&directory, &existing.state_hash)?;
         if old_state != input.state {
             return Err(CaptureError::Invalid("content key collision"));
         }
-        if existing.status == "ready" {
+        if existing.status == "ready" && is_ready(config_dir, &sound_id) {
             return stored_from_manifest(existing);
         }
         return upsert_preview(directory, existing, input, state_hash);
@@ -228,7 +231,13 @@ pub(crate) fn store_captured_sound(
 /// Derives the stable sound key without reading or writing the library.
 pub(crate) fn capture_id(plugin_id: &str, state_hash: &str, probe_version: &str) -> String {
     let mut key = blake3::Hasher::new();
-    key.update(plugin_id.to_ascii_lowercase().as_bytes());
+    let canonical_id = match plugin_id.split_once(':') {
+        Some((backend, _)) if backend.eq_ignore_ascii_case("vst3") => {
+            plugin_id.to_ascii_lowercase()
+        }
+        _ => plugin_id.to_owned(),
+    };
+    key.update(canonical_id.as_bytes());
     key.update(&[0]);
     key.update(state_hash.as_bytes());
     key.update(&[0]);
@@ -658,8 +667,35 @@ fn write_preview(
     sync_file(&staging)?;
     let hash = blake3::hash(&std::fs::read(&staging)?).to_hex().to_string();
     let file = format!("preview-{hash}.wav");
-    std::fs::rename(staging, directory.join(&file))?;
+    publish_preview(&staging, &directory.join(&file), &hash)?;
     Ok((Some(hash), Some(file), "ready"))
+}
+
+fn publish_preview(staging: &Path, destination: &Path, expected_hash: &str) -> std::io::Result<()> {
+    if destination.exists() {
+        let existing_matches = read_bounded(destination, MAX_PREVIEW_BYTES)
+            .is_ok_and(|bytes| blake3::hash(&bytes).to_hex().as_str() == expected_hash);
+        if existing_matches {
+            return std::fs::remove_file(staging);
+        }
+
+        let backup = destination.with_file_name(format!(
+            ".{}.{}.damaged",
+            destination
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::rename(destination, &backup)?;
+        if let Err(error) = std::fs::rename(staging, destination) {
+            let _ = std::fs::rename(&backup, destination);
+            return Err(error);
+        }
+        std::fs::remove_file(backup)?;
+        return Ok(());
+    }
+    std::fs::rename(staging, destination)
 }
 
 fn normalized_probe(mut probe: ProbeInfo, status: &str) -> ProbeInfo {
@@ -939,11 +975,70 @@ mod tests {
     }
 
     #[test]
-    fn content_key_uses_case_insensitive_canonical_plugin_identity() {
+    fn content_key_case_folds_vst3_but_preserves_au_identity_case() {
         let state = blake3::hash(&[1, 2, 3]).to_hex().to_string();
         assert_eq!(
             capture_id("vst3:ABCDEF", &state, "probe-v1"),
             capture_id("VST3:abcdef", &state, "probe-v1")
         );
+        assert_ne!(
+            capture_id("au:aufx:Test:vend", &state, "probe-v1"),
+            capture_id("au:aufx:test:vend", &state, "probe-v1")
+        );
+    }
+
+    #[test]
+    fn same_state_from_case_distinct_au_components_is_stored_separately() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = store_captured_sound(dir.path(), input()).unwrap();
+        let mut other_au = input();
+        other_au.plugin_id = "au:aufx:Test:vend".into();
+        let second = store_captured_sound(dir.path(), other_au).unwrap();
+
+        assert_ne!(first.sound_id, second.sound_id);
+        assert_eq!(first.state_hash, second.state_hash);
+        assert!(is_ready(dir.path(), &first.sound_id));
+        assert!(is_ready(dir.path(), &second.sound_id));
+    }
+
+    #[test]
+    fn re_registering_ready_sound_repairs_missing_or_damaged_preview() {
+        for damage in ["missing", "truncated", "corrupt"] {
+            let dir = tempfile::tempdir().unwrap();
+            let original = store_captured_sound(dir.path(), input()).unwrap();
+            let path = preview_path(dir.path(), &original.sound_id).unwrap();
+            match damage {
+                "missing" => std::fs::remove_file(&path).unwrap(),
+                "truncated" => std::fs::write(&path, b"RIFF").unwrap(),
+                "corrupt" => std::fs::write(&path, b"not a wav file").unwrap(),
+                _ => unreachable!(),
+            }
+            assert!(!is_ready(dir.path(), &original.sound_id), "{damage}");
+
+            let repaired = store_captured_sound(dir.path(), input()).unwrap();
+            assert_eq!(repaired.sound_id, original.sound_id, "{damage}");
+            assert!(repaired.ready, "{damage}");
+            assert!(is_ready(dir.path(), &repaired.sound_id), "{damage}");
+            let repaired_path = preview_path(dir.path(), &repaired.sound_id).unwrap();
+            assert_eq!(
+                blake3::hash(&std::fs::read(repaired_path).unwrap())
+                    .to_hex()
+                    .as_str(),
+                repaired.preview_hash.as_deref().unwrap(),
+                "{damage}"
+            );
+        }
+    }
+
+    #[test]
+    fn corrupt_state_is_not_treated_as_a_healthy_ready_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = store_captured_sound(dir.path(), input()).unwrap();
+        let state_path = directory(dir.path(), &original.sound_id).join("state.bin");
+        std::fs::write(state_path, b"corrupt state").unwrap();
+
+        assert!(!is_ready(dir.path(), &original.sound_id));
+        assert!(store_captured_sound(dir.path(), input()).is_err());
+        assert!(!is_ready(dir.path(), &original.sound_id));
     }
 }
