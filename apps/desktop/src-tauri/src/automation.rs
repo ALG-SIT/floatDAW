@@ -428,6 +428,13 @@ fn method_params() -> Value {
     );
     object.insert("get_project_storage".to_owned(), json!([]));
     object.insert("convert_project_to_single_file".to_owned(), json!(["path"]));
+    object.insert("list_loop_library".to_owned(), json!([]));
+    object.insert("search_loop_library".to_owned(), json!(["query", "limit?"]));
+    object.insert("get_loop_library_index_status".to_owned(), json!([]));
+    object.insert("inspect_loop_library_item".to_owned(), json!(["id"]));
+    object.insert("refresh_loop_library_index".to_owned(), json!([]));
+    object.insert("add_loop_folder".to_owned(), json!(["folder"]));
+    object.insert("remove_loop_folder".to_owned(), json!(["folder"]));
     object.insert("ai_secret_source".to_owned(), json!(["provider"]));
     object.insert(
         "save_jev_secret".to_owned(),
@@ -1021,14 +1028,11 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             let folder: PathBuf = param(params, "folder")
                 .map_err(|_| RpcError::new("unavailable in automation; pass folder"))?;
             let path = ctx.settings_path();
-            crate::settings::update_settings(&path, |settings| {
-                if !settings.library.loop_folders.contains(&folder) {
-                    settings.library.loop_folders.push(folder);
-                }
-                Ok(())
-            })?;
+            let changed = crate::settings::add_loop_folder(&path, folder)?;
             let settings = crate::settings::load_settings(&path)?;
-            if let Some(config_dir) = path.parent() { let _ = crate::loop_search::request_refresh(config_dir, true); }
+            if let Some(config_dir) = path.parent() {
+                crate::loop_search::refresh_after_folder_change(config_dir, changed);
+            }
             ok(crate::loop_search::list_approved_library(&settings))
         }
         "remove_loop_folder" => {
@@ -2108,5 +2112,29 @@ mod framing_tests {
         assert!(write_line(&writer, &json!({"id": 2, "result": true})));
         // Keep the socket open: success must come from an explicit frame flush.
         receive.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod method_params_tests {
+    use super::*;
+
+    #[test]
+    fn describe_publishes_loop_library_parameter_contracts() {
+        let params = method_params();
+        let expected = [
+            ("list_loop_library", json!([])),
+            ("search_loop_library", json!(["query", "limit?"])),
+            ("get_loop_library_index_status", json!([])),
+            ("inspect_loop_library_item", json!(["id"])),
+            ("refresh_loop_library_index", json!([])),
+            ("add_loop_folder", json!(["folder"])),
+            ("remove_loop_folder", json!(["folder"])),
+        ];
+
+        for (method, contract) in expected {
+            assert!(METHODS.contains(&method), "{method} must be discoverable");
+            assert_eq!(params[method], contract, "incorrect params for {method}");
+        }
     }
 }

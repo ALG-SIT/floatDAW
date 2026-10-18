@@ -99,6 +99,17 @@ def main():
                                           text=True, capture_output=True, env=env, timeout=90, check=True)
         report['pid'] = json.loads(launched_response.stdout)['pid']
         launched = True
+        discovery = call('describe')
+        for method, parameters in {
+            'search_loop_library': ['query', 'limit?'],
+            'inspect_loop_library_item': ['id'],
+            'get_loop_library_index_status': [],
+            'refresh_loop_library_index': [],
+            'add_loop_folder': ['folder'],
+            'remove_loop_folder': ['folder'],
+        }.items():
+            assert discovery['params'][method] == parameters, (method, discovery['params'].get(method))
+        report['loop_rpc_parameters_discoverable'] = True
         if args.verify_automatic_retry:
             deadline = time.monotonic() + 30
             while time.monotonic() < deadline:
@@ -137,6 +148,12 @@ def main():
         else:
             raise RuntimeError('read-only index progress did not reach idle')
         report['index_status'] = progress
+        unchanged_index_stamp = index_path.stat().st_mtime_ns
+        assert len(call('add_loop_folder', {'folder': str(library)})) == 4
+        time.sleep(1.25)
+        assert not agent('get_loop_library_index_status')['indexing']
+        assert index_path.stat().st_mtime_ns == unchanged_index_stamp, 'duplicate folder registration refreshed the index'
+        report['duplicate_folder_does_not_refresh'] = True
         assert call('state')['revision'] == before['revision']
         report['forced_refresh'] = refreshed
         results = agent('search_loop_library', {'query': 'deep bass sound', 'limit': 3})

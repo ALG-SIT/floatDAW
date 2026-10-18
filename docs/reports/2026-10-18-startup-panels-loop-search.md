@@ -15,9 +15,9 @@
 | `npm ci` | 成功 |
 | `npm run build` | 成功。既存のdynamic importとchunk sizeの警告あり |
 | `npm test` | Vitest 795件、sidecar 12件成功 |
-| `CI=1 FLOAT_UI_TEST_PORT=1451 npx playwright test --workers=1` | 94件成功、最終実行の再試行0件 |
+| `CI=1 FLOAT_UI_TEST_PORT=1451 npx playwright test --workers=1` | 95件成功、最終実行の再試行0件 |
 | `cargo fmt --all -- --check` | 成功 |
-| `cargo test --workspace` | 成功。隔離子プロセスを含む集計1,638件、16件ignored |
+| `cargo test --workspace` | 成功。隔離子プロセスを含む集計1,642件、16件ignored |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 成功 |
 | `training_venv/bin/python -m pytest training` | 11件成功、1件skip |
 | `python3 -m unittest scripts/test_sound_embedding_worker.py` | 7件成功 |
@@ -29,7 +29,7 @@
 | `python3 -m unittest discover -s scripts -p test_ci_changes.py` | 6件成功 |
 | `cargo check -p float-desktop -p float-tools -p float-plugin -p float-plugin-sandbox --bins` | macOSで成功 |
 
-ブラウザーテストでは、ドラッグ開始位置のずれ、ポインターのキャンセル、幅の保存、狭い画面での上限、タブの矢印・Home・End操作と選択スタイルを確認した。初期の全体実行で要素のdetachが発生したケースは単独再実行で成功した。並列実行で一時失敗した3件も、1 workerで全94件を再実行して成功した。最終実行の再試行は0件だった。
+ブラウザーテストでは、ドラッグ開始位置のずれ、ポインターのキャンセル、幅の保存、狭い画面での上限、タブの矢印・Home・End操作と選択スタイルを確認した。初期の全体実行で要素のdetachが発生したケースは単独再実行で成功した。並列実行で一時失敗した3件も、1 workerで全95件を再実行して成功した。最終実行の再試行は0件だった。
 
 ## 実モデルによるループの取り込み
 
@@ -140,4 +140,11 @@ Loopsの登録解除には`remove_loop_folder`を使い、専用コマンドが�
 
 実モデルの最新確認は`tmp/pr46-round7-loop-acceptance/report.json`へ保存した。許可root外のsymlinkは一覧に現れず、変更済み音声のinspectだけで再解析が予約され、検索や明示更新なしで新しいstampとembeddingを取得できた。続く取り込み・出力・Undo、query-only障害のretry、キャッシュ再利用、登録解除後の再起動と元WAVの保持も成功した。出力は48,896 frames、peak 0.448656、RMS 0.111073、dropped 0、非有限0だった。変更検出の検証では合成WAVを別の合成WAVへ置き換えており、前述の固定入力による測定とは比較しない。
 
-最新ソースの全体確認はworkspaceテスト（隔離子プロセスを含む集計1,638件、16件ignored）、fmt、workspace Clippy、UI build、Vitest 795件、sidecar 12件、Playwright 94件が成功した。最終のPlaywright実行は再試行0件だった。
+
+## 追加操作の取消とAPI自己説明
+
+キャンセルと同じ実体フォルダーの重複選択では、設定ファイルの再保存、索引更新、現在の検索結果の破棄を行わない。UIは操作前後の最新設定を比較し、変更がある場合だけ再検索する。`describe.params`はsearchの`query`と任意の`limit`、inspectの`id`、引数なしの更新・進捗・一覧、headlessのフォルダー追加・解除の`folder`を返す。
+
+実モデルの`tmp/pr46-round8-loop-acceptance/report.json`で自己説明の引数が一致し、重複登録後に索引の更新時刻とidle状態が変わらないことを確認した。変更済み素材の再解析、取り込み・出力・Undo、cache再利用、外部symlink除外、登録解除後の再起動も成功した。出力は48,640 frames、peak 0.448656、RMS 0.109703、dropped 0、非有限0だった。
+
+最新ソースはworkspaceテスト（隔離子プロセスを含む集計1,642件、16件ignored）、fmt、workspace Clippy、UI build、Vitest 795件、sidecar 12件、Playwright 95件が成功した。

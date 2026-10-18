@@ -381,6 +381,75 @@ test("adding a loop folder refreshes an already completed Browser query", async 
   expect(state.queries).toEqual(["pads", "pads"]);
 });
 
+test("cancelled or duplicate folder add preserves the current semantic results", async ({ page }) => {
+  await installTauriFixture(page);
+  await page.addInitScript(() => {
+    const internals = window.__TAURI_INTERNALS__!;
+    const invoke = internals.invoke;
+    const folders = ["/audio/loops"];
+    let settingsCalls = 0;
+    let addCalls = 0;
+    let searchCalls = 0;
+    let statusCalls = 0;
+    let refreshCalls = 0;
+    const entry = { id: "existing-loop", name: "Existing loop", path: "/audio/loops/existing.wav", folder: "/audio/loops", tags: ["pads"] };
+    const semanticResult = {
+      ...entry,
+      name: "Preserved semantic match",
+      score: 0.95,
+      semantic: true,
+      analysis: { description: "A retrieved loop that should remain visible" },
+    };
+    Object.assign(window, { __noOpFolderAddState: () => ({ settingsCalls, addCalls, searchCalls, statusCalls, refreshCalls }) });
+    internals.invoke = async (command, args) => {
+      if (command === "get_app_settings") {
+        settingsCalls += 1;
+        const current = await invoke(command, args) as { library: { loop_folders: string[] }; [key: string]: unknown };
+        return { ...current, library: { ...current.library, loop_folders: [...folders] } };
+      }
+      if (command === "list_loop_library") return [entry];
+      if (command === "add_loop_folder") {
+        addCalls += 1;
+        return [entry];
+      }
+      if (command === "search_loop_library") {
+        searchCalls += 1;
+        return { results: [semanticResult], semantic_available: true, index: { indexing: false, retry_pending: false } };
+      }
+      if (command === "get_loop_library_index_status") {
+        statusCalls += 1;
+        return { indexing: false, total: 1, embedded: 1, last_error: null, retry_pending: false, retry_after_seconds: null };
+      }
+      if (command === "refresh_loop_library_index") {
+        refreshCalls += 1;
+        return { queued: true, indexing: false };
+      }
+      return invoke(command, args);
+    };
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: /^Empty project/ }).click();
+  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  await page.getByRole("tab", { name: "Loops", exact: true }).click();
+  await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
+  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
+  await expect(page.getByText("Preserved semantic match", { exact: true })).toBeVisible();
+  const readState = () => page.evaluate(() => (window as Window & { __noOpFolderAddState: () => { settingsCalls: number; addCalls: number; searchCalls: number; statusCalls: number; refreshCalls: number } }).__noOpFolderAddState());
+  const before = await readState();
+
+  await page.getByText("Folders", { exact: true }).click();
+  await page.getByRole("button", { name: "Add folder", exact: true }).click();
+  await expect.poll(async () => (await readState()).addCalls).toBe(1);
+  await expect.poll(async () => (await readState()).settingsCalls).toBeGreaterThan(before.settingsCalls);
+  await expect(page.getByText("Preserved semantic match", { exact: true })).toBeVisible();
+
+  const after = await readState();
+  expect(after.searchCalls).toBe(before.searchCalls);
+  expect(after.statusCalls).toBe(before.statusCalls);
+  expect(after.refreshCalls).toBe(0);
+});
+
 test("adding a folder during an in-flight semantic search queues a fresh query after index status settles", async ({ page }) => {
   await installTauriFixture(page);
   await page.addInitScript(() => {

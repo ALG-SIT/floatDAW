@@ -301,6 +301,13 @@ pub(crate) fn request_refresh(config_dir: &Path, force: bool) -> Value {
     json!({"queued": queued, "indexing": INDEXING.load(Ordering::Acquire) || REFRESH_REQUESTED.load(Ordering::Acquire), "total": index.entries.len(), "embedded": index.entries.iter().filter(|item| item.embedding.is_some()).count(), "last_error": index.last_error})
 }
 
+/// Queues a forced refresh only after a folder registration changed settings.
+pub(crate) fn refresh_after_folder_change(config_dir: &Path, changed: bool) {
+    if changed {
+        let _ = request_refresh(config_dir, true);
+    }
+}
+
 fn index_needs_refresh(config_dir: &Path, index: &LoopIndex) -> bool {
     if has_capacity_failure(index) {
         return false;
@@ -1321,6 +1328,24 @@ mod tests {
     use super::*;
 
     static SEARCH_TEST_GUARD: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn unchanged_folder_registration_does_not_queue_refresh() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        struct RestoreRefreshRequested(bool);
+        impl Drop for RestoreRefreshRequested {
+            fn drop(&mut self) {
+                REFRESH_REQUESTED.store(self.0, Ordering::Release);
+            }
+        }
+        let previous = REFRESH_REQUESTED.swap(false, Ordering::AcqRel);
+        let _restore = RestoreRefreshRequested(previous);
+        let directory = tempfile::tempdir().unwrap();
+
+        refresh_after_folder_change(directory.path(), false);
+
+        assert!(!REFRESH_REQUESTED.load(Ordering::Acquire));
+    }
 
     struct RestoreTimeoutBackoff(Option<Instant>);
 

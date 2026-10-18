@@ -3958,8 +3958,16 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
   const addLoopFolder = async () => {
     try {
-      setLoopEntries(await invoke<LoopEntry[]>("add_loop_folder"));
-      setAppSettings(await invoke<AppSettings>("get_app_settings"));
+      const settingsBefore = await invoke<AppSettings>("get_app_settings");
+      const entries = await invoke<LoopEntry[]>("add_loop_folder");
+      const settingsAfter = await invoke<AppSettings>("get_app_settings");
+      setLoopEntries(entries);
+      setAppSettings(settingsAfter);
+      const foldersBefore = new Set(settingsBefore.library.loop_folders);
+      const foldersAfter = new Set(settingsAfter.library.loop_folders);
+      const foldersChanged = foldersBefore.size !== foldersAfter.size
+        || [...foldersBefore].some((folder) => !foldersAfter.has(folder));
+      if (!foldersChanged) return;
       invalidateLoopSearch();
       await resumeLatestSemanticLoopSearch();
     } catch (error) {

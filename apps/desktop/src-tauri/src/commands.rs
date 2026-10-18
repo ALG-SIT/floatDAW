@@ -1855,17 +1855,13 @@ pub async fn add_loop_folder(
     run_service_call("add_loop_folder", move || {
         let selected = app.dialog().file().blocking_pick_folder();
         let path = config_dir.join("settings.json");
+        let mut changed = false;
         if let Some(selected) = selected {
             let selected = selected.into_path().map_err(error_string)?;
-            crate::settings::update_settings(&path, |settings| {
-                if !settings.library.loop_folders.contains(&selected) {
-                    settings.library.loop_folders.push(selected);
-                }
-                Ok(())
-            })?;
+            changed = crate::settings::add_loop_folder(&path, selected)?;
         }
         let settings = crate::settings::load_settings(&path)?;
-        let _ = crate::loop_search::request_refresh(&config_dir, true);
+        crate::loop_search::refresh_after_folder_change(&config_dir, changed);
         Ok(crate::loop_search::list_approved_library(&settings))
     })
     .await

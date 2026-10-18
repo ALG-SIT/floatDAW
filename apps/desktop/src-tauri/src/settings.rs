@@ -515,6 +515,29 @@ where
     })
 }
 
+/// Adds a loop folder only when it is not already registered by path or canonical path.
+/// Returns whether settings changed, leaving the settings file untouched for duplicates.
+pub fn add_loop_folder(path: &Path, folder: std::path::PathBuf) -> Result<bool, String> {
+    with_path_lock(path, || {
+        let mut settings = load_settings(path)?;
+        let canonical_folder = folder.canonicalize().ok();
+        let already_registered = settings.library.loop_folders.iter().any(|existing| {
+            existing == &folder
+                || canonical_folder.as_ref().is_some_and(|canonical| {
+                    existing
+                        .canonicalize()
+                        .is_ok_and(|existing_canonical| existing_canonical == *canonical)
+                })
+        });
+        if already_registered {
+            return Ok(false);
+        }
+        settings.library.loop_folders.push(folder);
+        atomic_save_settings_locked(path, &settings)?;
+        Ok(true)
+    })
+}
+
 /// Updates only the sections owned by the settings panel, preserving independently
 /// edited library folders, plug-in preferences and recent projects from disk.
 pub fn update_panel_settings(path: &Path, requested: &AppSettings) -> Result<(), String> {
@@ -731,6 +754,56 @@ mod tests {
         );
         assert!(paths.contains(at_limit.to_str().unwrap()));
         assert!(paths.contains(beyond_parent_limit.to_str().unwrap()));
+    }
+
+    #[test]
+    fn add_loop_folder_duplicate_does_not_rewrite_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        let library = directory.path().join("loops");
+        std::fs::create_dir(&library).unwrap();
+        let mut settings = AppSettings::default();
+        settings.library.loop_folders.push(library.clone());
+        save_settings(&settings_path, &settings).unwrap();
+        let original_bytes = std::fs::read(&settings_path).unwrap();
+        let original_modified = std::fs::metadata(&settings_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+
+        assert!(!add_loop_folder(&settings_path, library.clone()).unwrap());
+        assert_eq!(std::fs::read(&settings_path).unwrap(), original_bytes);
+        assert_eq!(
+            std::fs::metadata(&settings_path)
+                .unwrap()
+                .modified()
+                .unwrap(),
+            original_modified
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_loop_folder_treats_canonical_alias_as_duplicate() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        let library = directory.path().join("loops");
+        let alias = directory.path().join("loops-alias");
+        std::fs::create_dir(&library).unwrap();
+        symlink(&library, &alias).unwrap();
+        let mut settings = AppSettings::default();
+        settings.library.loop_folders.push(library.clone());
+        save_settings(&settings_path, &settings).unwrap();
+        let original_bytes = std::fs::read(&settings_path).unwrap();
+
+        assert!(!add_loop_folder(&settings_path, alias).unwrap());
+        assert_eq!(std::fs::read(&settings_path).unwrap(), original_bytes);
+        assert_eq!(
+            load_settings(&settings_path).unwrap().library.loop_folders,
+            [library]
+        );
     }
 
     #[test]
