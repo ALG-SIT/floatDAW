@@ -91,7 +91,7 @@ export function StartupShell({
         if (!active) return;
         setPluginScanStatus(status);
         setPluginScanChecked(true);
-        if (status.phase === "scanning" || status.phase === "idle") {
+        if (status.worker_running || status.phase === "scanning" || status.phase === "idle") {
           timer = setTimeout(() => void poll(), 250);
         }
       } catch {
@@ -361,7 +361,10 @@ export function StartupShell({
         />
       );
     }
-    return <App skipProjectStart={skipProjectStartOnReady || (startupState.non_interactive ?? false)} />;
+    return <App
+      skipProjectStart={skipProjectStartOnReady || (startupState.non_interactive ?? false)}
+      pluginCatalogVersion={pluginScanStatus ? `${pluginScanStatus.scan_id}:${pluginScanStatus.phase}:${pluginScanStatus.discovered}:${Boolean(pluginScanStatus.worker_running)}` : undefined}
+    />;
   }
 
   if (!disablePolling && !pluginScanDismissed && pluginScanStatus?.phase === "scanning") {

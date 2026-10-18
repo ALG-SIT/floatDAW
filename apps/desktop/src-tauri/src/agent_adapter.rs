@@ -1030,6 +1030,7 @@ mod plugin_catalog_page_tests {
                 scan_id: 3,
                 discovered: 320,
                 stage: None,
+                worker_running: false,
                 error: None,
             },
         }

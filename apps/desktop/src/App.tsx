@@ -1421,7 +1421,7 @@ function MediaIssuesBanner({
   );
 }
 
-export default function App({ skipProjectStart = false }: { skipProjectStart?: boolean } = {}) {
+export default function App({ skipProjectStart = false, pluginCatalogVersion }: { skipProjectStart?: boolean; pluginCatalogVersion?: string } = {}) {
   const auditionSchedulerRef = useRef<AuditionScheduler | null>(null);
   if (!auditionSchedulerRef.current) {
     auditionSchedulerRef.current = new AuditionScheduler((instanceId, note, velocity) => {
@@ -2109,13 +2109,17 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   }, []);
 
   useEffect(() => {
+    if (pluginCatalogVersion !== undefined) void refreshExpensiveMetadata();
+  }, [pluginCatalogVersion, refreshExpensiveMetadata]);
+
+  useEffect(() => {
     if (!pluginCatalogScanActive) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const poll = async () => {
       const status = await invoke<PluginScanStatus>("get_plugin_scan_status").catch(() => null);
       if (cancelled) return;
-      if (status?.phase === "scanning") {
+      if (status?.worker_running || status?.phase === "scanning") {
         timer = setTimeout(() => void poll(), 800);
         return;
       }

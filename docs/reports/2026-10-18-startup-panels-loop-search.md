@@ -14,7 +14,7 @@
 | --- | --- |
 | `npm ci` | 成功 |
 | `npm run build` | 成功。既存のdynamic importとchunk sizeの警告あり |
-| `npm test` | Vitest 790件、sidecar 12件成功 |
+| `npm test` | Vitest 792件、sidecar 12件成功 |
 | `CI=1 FLOAT_UI_TEST_PORT=1451 npx playwright test` | 77件成功、最終実行の再試行0件 |
 | `cargo fmt --all -- --check` | 成功 |
 | `cargo test --workspace` | 1,606件成功、16件ignored |
@@ -71,3 +71,9 @@ python3 scripts/verify_loop_search.py --bin-dir target/debug --embedding-config 
 GitHub Actionsの[run 39111780652](https://github.com/maluyuu/floatAIDAW/actions/runs/39111780652)はアカウントの支払いまたは利用上限により、ジョブ開始前に失敗した。CIの選別テスト、Rustの書式・lint・テスト、Python、UI、Miri、headless受け入れ、実画面レイアウトをこのMacで確認した。Windows／Linux固有のネイティブビルドはこのMacでの成功へ含めない。
 
 レイアウト検査は起動スキャンが終わるまで待ち、部分結果の画面では「DAWへ進む」を操作してから編集領域を測定する。検証用の相対パスは作業ディレクトリーが変わる前に絶対パスへ解決する。
+
+## レビュー指摘の回帰確認
+
+検索時のファイル照合をランキングにも適用し、変更済みの音声に古い解析やベクトルを返さない。検索語の推論に失敗した場合は、その構造化エラーを縮退理由へ返す。バックグラウンド推論のタイムアウトでは後続バッチを停止し、自動再試行に5分の間隔を設ける。
+
+プラグインの部分カタログを統合するときは現在の無効化設定を再適用する。`worker_running`で表示期限と実ワーカーの終了を区別し、「DAWへ進む」の後も状態取得と終了時のカタログ更新を続ける。Vitestでは期限超過後のポーリング、Playwrightでは実際の編集画面のBrowserへ新しいプラグインが現れることを確認した。

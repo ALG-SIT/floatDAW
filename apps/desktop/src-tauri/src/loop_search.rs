@@ -17,6 +17,7 @@ static REFRESH_REQUESTED: AtomicBool = AtomicBool::new(true);
 static INDEXING: AtomicBool = AtomicBool::new(false);
 static LAST_UNAVAILABLE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 static LAST_BUSY: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static LAST_TIMEOUT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct EmbeddingFailureCache {
@@ -70,18 +71,32 @@ pub(crate) fn request_refresh(config_dir: &Path, force: bool) -> Value {
         .lock()
         .ok()
         .and_then(|last| *last)
-        .is_some_and(|last| last.elapsed() < std::time::Duration::from_secs(300));
+        .is_some_and(|last| retry_cooldown_active(last, std::time::Duration::from_secs(300)));
     let busy_recently = LAST_BUSY
         .get_or_init(|| Mutex::new(None))
         .lock()
         .ok()
         .and_then(|last| *last)
-        .is_some_and(|last| last.elapsed() < std::time::Duration::from_secs(10));
-    if force || !INDEXING.load(Ordering::Acquire) && !unavailable_recently && !busy_recently {
+        .is_some_and(|last| retry_cooldown_active(last, std::time::Duration::from_secs(10)));
+    let timeout_recently = LAST_TIMEOUT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|last| *last)
+        .is_some_and(|last| retry_cooldown_active(last, std::time::Duration::from_secs(300)));
+    if force
+        || !INDEXING.load(Ordering::Acquire)
+            && !unavailable_recently
+            && !busy_recently
+            && !timeout_recently
+    {
         if force && let Ok(mut last) = LAST_UNAVAILABLE.get_or_init(|| Mutex::new(None)).lock() {
             *last = None;
         }
         if force && let Ok(mut last) = LAST_BUSY.get_or_init(|| Mutex::new(None)).lock() {
+            *last = None;
+        }
+        if force && let Ok(mut last) = LAST_TIMEOUT.get_or_init(|| Mutex::new(None)).lock() {
             *last = None;
         }
         REFRESH_REQUESTED.store(true, Ordering::Release);
@@ -204,17 +219,21 @@ fn refresh_with_settings(config_dir: &Path, settings: &AppSettings) -> Result<Va
         }
         if let Some(error) = batch_error {
             index.last_error = Some(format!("{}: {}", error.code, error.message));
-            if matches!(
-                error.code.as_str(),
-                "not_available" | "configuration_invalid" | "configuration_unavailable" | "busy"
-            ) {
-                if error.code == "not_available"
-                    && let Ok(mut last) = LAST_UNAVAILABLE.get_or_init(|| Mutex::new(None)).lock()
+            if is_terminal_worker_error(&error.code) {
+                if matches!(
+                    error.code.as_str(),
+                    "not_available" | "configuration_invalid" | "configuration_unavailable"
+                ) && let Ok(mut last) = LAST_UNAVAILABLE.get_or_init(|| Mutex::new(None)).lock()
                 {
                     *last = Some(Instant::now());
                 }
                 if error.code == "busy"
                     && let Ok(mut last) = LAST_BUSY.get_or_init(|| Mutex::new(None)).lock()
+                {
+                    *last = Some(Instant::now());
+                }
+                if error.code == "timeout"
+                    && let Ok(mut last) = LAST_TIMEOUT.get_or_init(|| Mutex::new(None)).lock()
                 {
                     *last = Some(Instant::now());
                 }
@@ -323,6 +342,84 @@ fn embed_resilient(
         }
         Err(error) => (vec![None], vec![Some(error.clone())], Some(error)),
     }
+}
+
+fn is_terminal_worker_error(code: &str) -> bool {
+    matches!(
+        code,
+        "not_available"
+            | "configuration_invalid"
+            | "configuration_unavailable"
+            | "busy"
+            | "timeout"
+    )
+}
+
+fn retry_cooldown_active(last_failure: Instant, cooldown: std::time::Duration) -> bool {
+    last_failure.elapsed() < cooldown
+}
+
+fn query_embedding_for_search(
+    approved: &[&IndexedLoop],
+    active_space: Result<
+        crate::sound_embedding::SoundEmbeddingSpace,
+        crate::sound_embedding::SoundEmbeddingError,
+    >,
+    embed_text: impl FnOnce() -> Result<
+        crate::sound_embedding::SoundEmbedding,
+        crate::sound_embedding::SoundEmbeddingError,
+    >,
+) -> Result<
+    Option<crate::sound_embedding::SoundEmbedding>,
+    crate::sound_embedding::SoundEmbeddingError,
+> {
+    match active_space {
+        Ok(space) => {
+            let has_compatible_audio = approved.iter().any(|item| {
+                item.embedding
+                    .as_ref()
+                    .is_some_and(|embedding| embedding.matches_space(&space))
+            });
+            if has_compatible_audio {
+                embed_text().map(Some)
+            } else {
+                Ok(None)
+            }
+        }
+        Err(error) if approved.iter().any(|item| item.embedding.is_some()) => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
+fn search_degradation(
+    semantic_available: bool,
+    indexing: bool,
+    query_error: Option<&crate::sound_embedding::SoundEmbeddingError>,
+    index_error: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    if semantic_available {
+        return (None, None);
+    }
+    if let Some(error) = query_error {
+        return (Some(error.code.clone()), Some(error.message.clone()));
+    }
+    if let Some(error) = index_error {
+        let (code, message) = error.split_once(": ").unwrap_or(("index_error", error));
+        return (Some(code.to_owned()), Some(message.to_owned()));
+    }
+    if indexing {
+        return (
+            Some("indexing".to_owned()),
+            Some("Loop embeddings are still being indexed".to_owned()),
+        );
+    }
+    (
+        Some("no_embeddings".to_owned()),
+        Some(
+            "No compatible audio embeddings are available; showing filename and tag matches"
+                .to_owned(),
+        ),
+    )
 }
 
 fn needs_embedding_refresh(
@@ -526,18 +623,14 @@ pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Val
         .iter()
         .filter(|item| is_approved_and_current(item, &approved_roots))
         .collect::<Vec<_>>();
-    let query_space = crate::sound_embedding::active_audio_space_for(config_dir).ok();
-    let can_embed_query = approved.iter().any(|item| {
-        item.embedding.as_ref().is_some_and(|embedding| {
-            query_space
-                .as_ref()
-                .is_some_and(|space| embedding.matches_space(space))
-        })
-    });
-    let query_embedding = if can_embed_query {
-        crate::sound_embedding::embed_text_for(config_dir, query).ok()
-    } else {
-        None
+    let query_embedding_result = query_embedding_for_search(
+        &approved,
+        crate::sound_embedding::active_audio_space_for(config_dir),
+        || crate::sound_embedding::embed_text_for(config_dir, query),
+    );
+    let (query_embedding, query_embedding_error) = match query_embedding_result {
+        Ok(embedding) => (embedding, None),
+        Err(error) => (None, Some(error)),
     };
     let embedded_count = approved
         .iter()
@@ -549,7 +642,7 @@ pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Val
         .split_whitespace()
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    let mut ranked = index.entries.into_iter().filter(|item| approved_roots.iter().any(|root| Path::new(&item.entry.path).canonicalize().is_ok_and(|path| path.starts_with(root)))).map(|item| {
+    let mut ranked = approved.into_iter().cloned().map(|item| {
         let text = format!("{} {} {}", item.entry.name, item.entry.path, item.entry.tags.join(" ")).to_lowercase();
         let lexical = terms.iter().filter(|term| text.contains(term.as_str())).count() as f32 / terms.len().max(1) as f32;
         let semantic = query_embedding.as_ref().and_then(|query| item.embedding.as_ref().filter(|candidate| candidate.matches_space(&crate::sound_embedding::SoundEmbeddingSpace::from(query))).map(|candidate| query.vector.iter().zip(&candidate.vector).map(|(a,b)| a*b).sum::<f32>()));
@@ -571,29 +664,12 @@ pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Val
     // Query embedding can take several seconds. Read the atomic state at the
     // end so callers can continue polling only while indexing is still active.
     let indexing = INDEXING.load(Ordering::Acquire) || REFRESH_REQUESTED.load(Ordering::Acquire);
-    let degrade_reason = if semantic_available {
-        None
-    } else if let Some(reason) = index.last_error.as_deref() {
-        Some(reason)
-    } else if indexing {
-        Some("Loop embeddings are still being indexed")
-    } else {
-        Some("No compatible audio embeddings are available; showing filename and tag matches")
-    };
-    let degrade_code = index
-        .last_error
-        .as_deref()
-        .and_then(|error| error.split_once(':').map(|(code, _)| code.to_owned()))
-        .or_else(|| {
-            (!semantic_available).then(|| {
-                if indexing {
-                    "indexing"
-                } else {
-                    "no_embeddings"
-                }
-                .to_owned()
-            })
-        });
+    let (degrade_code, degrade_reason) = search_degradation(
+        semantic_available,
+        indexing,
+        query_embedding_error.as_ref(),
+        index.last_error.as_deref(),
+    );
     Ok(
         json!({"query": query, "semantic_available": semantic_available, "degraded": !semantic_available, "degrade_code": degrade_code, "degrade_reason": degrade_reason, "results": ranked, "index": {"total": approved_total, "embedded": embedded_count, "indexing": indexing, "last_error": index.last_error}}),
     )
@@ -629,6 +705,35 @@ pub(crate) fn inspect(config_dir: &Path, id: &str) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    static SEARCH_TEST_GUARD: Mutex<()> = Mutex::new(());
+
+    #[cfg(unix)]
+    struct RestoreTimeoutBackoff(Option<Instant>);
+
+    #[cfg(unix)]
+    impl RestoreTimeoutBackoff {
+        fn clear() -> Self {
+            let mut last = LAST_TIMEOUT
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .unwrap();
+            let prior = *last;
+            *last = None;
+            Self(prior)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for RestoreTimeoutBackoff {
+        fn drop(&mut self) {
+            if let Ok(mut last) = LAST_TIMEOUT.get_or_init(|| Mutex::new(None)).lock() {
+                *last = self.0;
+            }
+        }
+    }
 
     fn test_embedding() -> crate::sound_embedding::SoundEmbedding {
         let mut vector = vec![0.0; 768];
@@ -692,6 +797,166 @@ mod tests {
         });
         assert_eq!(results.len(), 1);
         assert_eq!(results[0]["semantic"], true);
+    }
+
+    #[test]
+    fn public_search_excludes_changed_file_snapshot_before_ranking() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path();
+        let root = config_dir.join("approved-loops");
+        std::fs::create_dir(&root).unwrap();
+        let audio_path = root.join("warm-bass-loop.wav");
+        std::fs::write(&audio_path, b"current replacement bytes").unwrap();
+        let settings_path = config_dir.join("settings.json");
+        let mut settings = AppSettings::default();
+        settings.library.loop_folders.push(root.clone());
+        std::fs::write(&settings_path, serde_json::to_vec(&settings).unwrap()).unwrap();
+
+        let stale = IndexedLoop {
+            entry: LoopEntry {
+                id: "stale-loop".to_owned(),
+                name: "warm-bass-loop".to_owned(),
+                path: audio_path.to_string_lossy().into_owned(),
+                folder: root.to_string_lossy().into_owned(),
+                tags: vec!["warm".to_owned(), "bass".to_owned()],
+            },
+            // Deliberately represent bytes from before the file was replaced.
+            size: 1,
+            modified_ns: 1,
+            embedding: Some(test_embedding()),
+            analysis: json!({"description":"stale audio analysis"}),
+            embedding_failure: None,
+        };
+        let index_path = config_dir.join(INDEX_FILE);
+        let index = LoopIndex {
+            version: INDEX_VERSION,
+            entries: vec![stale],
+            last_error: None,
+        };
+        write_index(&index_path, &index).unwrap();
+
+        // Prevent the search's normal refresh request from racing this snapshot
+        // assertion; search still runs through the public API and validates the
+        // on-disk index against the configured root and current file stamp.
+        REFRESH_REQUESTED.store(false, Ordering::Release);
+        INDEXING.store(true, Ordering::Release);
+        let response = search(config_dir, "warm bass", 20).unwrap();
+        INDEXING.store(false, Ordering::Release);
+        REFRESH_REQUESTED.store(false, Ordering::Release);
+
+        assert_eq!(response["results"].as_array().unwrap().len(), 0);
+        assert_eq!(response["index"]["total"], 0);
+    }
+
+    #[test]
+    fn query_embedding_failure_is_preserved_for_degraded_search() {
+        let embedding = test_embedding();
+        let item = IndexedLoop {
+            entry: LoopEntry {
+                id: "loop:1".to_owned(),
+                name: "Loop".to_owned(),
+                path: "/tmp/loop.wav".to_owned(),
+                folder: "/tmp".to_owned(),
+                tags: vec![],
+            },
+            size: 128,
+            modified_ns: 10,
+            embedding: Some(embedding.clone()),
+            analysis: Value::Null,
+            embedding_failure: None,
+        };
+        let approved = [&item];
+        let space = crate::sound_embedding::SoundEmbeddingSpace::from(&embedding);
+        let failure = crate::sound_embedding::SoundEmbeddingError {
+            code: "not_available".to_owned(),
+            message: "local text model is unavailable".to_owned(),
+        };
+        let result = query_embedding_for_search(&approved, Ok(space), || Err(failure.clone()));
+        let error = result.unwrap_err();
+        let (code, reason) =
+            search_degradation(false, false, Some(&error), Some("indexing: pending"));
+        assert_eq!(code.as_deref(), Some("not_available"));
+        assert_eq!(reason.as_deref(), Some("local text model is unavailable"));
+    }
+
+    #[test]
+    fn timeout_is_a_terminal_worker_error_with_a_retry_cooldown() {
+        assert!(is_terminal_worker_error("timeout"));
+        assert!(is_terminal_worker_error("busy"));
+        assert!(!is_terminal_worker_error("invalid_input"));
+        assert!(retry_cooldown_active(
+            Instant::now(),
+            std::time::Duration::from_secs(300)
+        ));
+        assert!(!retry_cooldown_active(
+            Instant::now() - std::time::Duration::from_secs(301),
+            std::time::Duration::from_secs(300)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_stops_after_the_first_timed_out_audio_batch() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        let _restore_timeout = RestoreTimeoutBackoff::clear();
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path();
+        let root = config_dir.join("loops");
+        std::fs::create_dir(&root).unwrap();
+        for index in 0..8 {
+            std::fs::write(
+                root.join(format!("loop-{index}.wav")),
+                b"invalid wav fixture",
+            )
+            .unwrap();
+        }
+
+        let counter_path = config_dir.join("worker-invocations.txt");
+        let python_path = config_dir.join("fake-python");
+        std::fs::write(
+            &python_path,
+            format!(
+                "#!/bin/sh\nprintf 'invoked\\n' >> '{}'\nexec /bin/sleep 5\n",
+                counter_path.display()
+            ),
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&python_path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&python_path, permissions).unwrap();
+        let runtime_config = config_dir.join("sound-library/embedding-runtime.json");
+        std::fs::create_dir_all(runtime_config.parent().unwrap()).unwrap();
+        std::fs::write(
+            &runtime_config,
+            serde_json::to_vec(&json!({
+                "python": python_path,
+                "model_id": "google/embeddinggemma-2",
+                "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b",
+                "timeout_seconds": 1
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut settings = AppSettings::default();
+        settings.library.loop_folders.push(root);
+        let response = refresh_with_settings(config_dir, &settings).unwrap();
+
+        assert_eq!(response["total"], 8);
+        assert_eq!(
+            response["last_error"].as_str().unwrap().split(':').next(),
+            Some("timeout")
+        );
+        let invocations = std::fs::read_to_string(counter_path).unwrap();
+        assert_eq!(invocations.lines().count(), 1);
+        let last_timeout = LAST_TIMEOUT.get().unwrap().lock().unwrap();
+        assert!(
+            last_timeout.is_some_and(|last| retry_cooldown_active(
+                last,
+                std::time::Duration::from_secs(300)
+            ))
+        );
     }
 
     #[test]

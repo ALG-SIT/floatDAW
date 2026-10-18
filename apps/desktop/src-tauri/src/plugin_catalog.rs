@@ -82,6 +82,8 @@ pub struct PluginScanStatus {
     pub discovered: usize,
     /// Current scan activity while a scan is in progress.
     pub stage: Option<PluginScanStage>,
+    /// Whether the original scan worker is still active, including after its timeout.
+    pub worker_running: bool,
     /// Failure or timeout detail safe for the UI.
     pub error: Option<String>,
 }
@@ -164,6 +166,7 @@ impl Default for CatalogState {
                 scan_id: 0,
                 discovered: 0,
                 stage: None,
+                worker_running: false,
                 error: None,
             },
             started: None,
@@ -329,7 +332,12 @@ impl PluginCatalogManager {
                             return None;
                         }
                         let mut plugins = catalog_entries(descriptors.clone(), &state.disabled);
-                        merge_previous_partial_vst3(&mut plugins, &previous_plugins, &[]);
+                        merge_previous_partial_vst3(
+                            &mut plugins,
+                            &previous_plugins,
+                            &[],
+                            &state.disabled,
+                        );
                         state.plugins = plugins;
                         state.status.discovered = state.plugins.len();
                         state.status.stage = Some(PluginScanStage::Validating);
@@ -358,7 +366,12 @@ impl PluginCatalogManager {
                     Ok(Ok((descriptors, failures, timed_out, uninspected, au_error))) => {
                         let mut plugins = catalog_entries(descriptors, &state.disabled);
                         if timed_out {
-                            merge_previous_partial_vst3(&mut plugins, &previous_plugins, &failures);
+                            merge_previous_partial_vst3(
+                                &mut plugins,
+                                &previous_plugins,
+                                &failures,
+                                &state.disabled,
+                            );
                         }
                         for failure in &failures {
                             let id = format!("vst3:{}", failure.bundle.display());
@@ -490,9 +503,11 @@ impl PluginCatalogManager {
 }
 
 fn snapshot_of(state: &CatalogState) -> PluginCatalogSnapshot {
+    let mut status = state.status.clone();
+    status.worker_running = state.started.is_some();
     PluginCatalogSnapshot {
         plugins: state.plugins.clone(),
-        status: state.status.clone(),
+        status,
     }
 }
 
@@ -558,23 +573,22 @@ fn merge_previous_partial_vst3(
     plugins: &mut Vec<PluginCatalogEntry>,
     previous: &[PluginCatalogEntry],
     failures: &[PluginScanFailure],
+    disabled: &[String],
 ) {
-    plugins.extend(
-        previous
-            .iter()
-            .filter(|entry| {
-                entry.backend == BackendKind::Vst3
-                    && entry.available
-                    && entry.bundle_path.as_ref().is_some_and(|bundle| {
-                        bundle.exists()
-                            && !failures.iter().any(|failure| {
-                                failure.bundle == *bundle
-                                    && !failure.reason.starts_with("scan deadline exceeded")
-                            })
-                    })
-            })
-            .cloned(),
-    );
+    plugins.extend(previous.iter().filter_map(|entry| {
+        let bundle = entry.bundle_path.as_ref()?;
+        (entry.backend == BackendKind::Vst3
+            && entry.available
+            && bundle.exists()
+            && !failures.iter().any(|failure| {
+                failure.bundle == *bundle && !failure.reason.starts_with("scan deadline exceeded")
+            }))
+        .then(|| {
+            let mut entry = entry.clone();
+            entry.enabled = !disabled.iter().any(|id| id == &entry.id);
+            entry
+        })
+    }));
     plugins.sort_by(|left, right| left.id.cmp(&right.id));
     plugins.dedup_by(|left, right| left.id == right.id);
 }
@@ -825,13 +839,13 @@ mod tests {
 
         // The live progress snapshot must retain the last successful VST3
         // catalog while fast backends are published.
-        merge_previous_partial_vst3(&mut interim, &previous, &[]);
+        merge_previous_partial_vst3(&mut interim, &previous, &[], &[]);
         assert_eq!(interim.len(), 3);
 
         // A timeout keeps verified bundles that were not inspected, but drops
         // bundles which actually failed validation.
         let mut timed_out = Vec::new();
-        merge_previous_partial_vst3(&mut timed_out, &previous, &failures);
+        merge_previous_partial_vst3(&mut timed_out, &previous, &failures, &[]);
 
         assert_eq!(
             timed_out
@@ -840,6 +854,49 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["vst3:retained"]
         );
+    }
+
+    #[test]
+    fn partial_vst3_merge_respects_disable_changes_made_during_scan() {
+        let temporary = tempfile::tempdir().unwrap();
+        let bundle = temporary.path().join("Plugin.vst3");
+        std::fs::write(&bundle, b"plugin bundle").unwrap();
+        let previous = PluginCatalogEntry {
+            id: "vst3:plugin".into(),
+            backend: BackendKind::Vst3,
+            name: "Plugin".into(),
+            role: PluginCapability::Effect,
+            available: true,
+            availability_reason: None,
+            enabled: true,
+            bundle_path: Some(bundle),
+        };
+        let manager = PluginCatalogManager::default();
+        manager.publish_test_catalog(vec![previous.clone()]);
+
+        // A manual disable made after the scan captured `previous_plugins`
+        // must win when an interim or timeout snapshot merges that old entry.
+        manager.set_enabled("vst3:plugin", false).unwrap();
+        let disabled = manager.state.lock().unwrap().disabled.clone();
+        let mut interim = Vec::new();
+        merge_previous_partial_vst3(
+            &mut interim,
+            std::slice::from_ref(&previous),
+            &[],
+            &disabled,
+        );
+        assert_eq!(interim.len(), 1);
+        assert!(!interim[0].enabled);
+
+        let mut timed_out = Vec::new();
+        merge_previous_partial_vst3(
+            &mut timed_out,
+            std::slice::from_ref(&previous),
+            &[],
+            &disabled,
+        );
+        assert_eq!(timed_out.len(), 1);
+        assert!(!timed_out[0].enabled);
     }
 
     #[test]
@@ -902,6 +959,23 @@ mod tests {
             error.contains("wait for it to finish or restart the app"),
             "unexpected timeout message: {error}"
         );
+    }
+
+    #[test]
+    fn scan_status_reports_worker_alive_until_it_exits_after_timeout() {
+        let manager = PluginCatalogManager::default();
+        {
+            let mut state = manager.state.lock().unwrap();
+            state.status.phase = PluginScanPhase::Scanning;
+            state.started = Some(std::time::Instant::now() - SCAN_TIMEOUT - Duration::from_secs(1));
+        }
+
+        let timed_out = manager.snapshot().status;
+        assert_eq!(timed_out.phase, PluginScanPhase::TimedOut);
+        assert!(timed_out.worker_running);
+
+        manager.state.lock().unwrap().started = None;
+        assert!(!manager.snapshot().status.worker_running);
     }
 
     #[test]

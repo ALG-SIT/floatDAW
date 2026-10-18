@@ -27,6 +27,10 @@ const DEFAULT_PREFERENCES: PluginSettings = {
   disabled: [],
 };
 
+function isPluginScanRunning(status: PluginScanStatus): boolean {
+  return status.phase === "scanning" || status.worker_running === true;
+}
+
 export function PluginsSettingsSection({
   settings,
   onInsertPlugin,
@@ -69,7 +73,7 @@ export function PluginsSettingsSection({
       const snapshot = await invoke<PluginCatalogSnapshot>("get_plugin_catalog");
       if (!activeRef.current) return;
       setCatalog(snapshot);
-      if (snapshot.status.phase === "scanning") {
+      if (isPluginScanRunning(snapshot.status)) {
         setIsScanning(true);
       } else {
         setIsScanning(false);
@@ -122,7 +126,7 @@ export function PluginsSettingsSection({
 
         setCatalog((prev) => (prev ? { ...prev, status } : null));
 
-        if (status.phase === "scanning") {
+        if (isPluginScanRunning(status)) {
           pollTimerRef.current = setTimeout(() => {
             void poll();
           }, pollIntervalMs);
@@ -282,7 +286,7 @@ export function PluginsSettingsSection({
       {/* Top action / scan status bar */}
       <div className="plugins-top-bar">
         <div className="plugins-scan-info">
-          {scanStatus?.phase === "scanning" && (
+          {scanStatus && isPluginScanRunning(scanStatus) && (
             <div className="plugins-scanning-indicator">
               <span className="plugins-spinner" />
               <span>{t("plugins.scanning", { count: scanStatus.discovered })}</span>
@@ -299,7 +303,7 @@ export function PluginsSettingsSection({
               <span>{t("plugins.statusFailed", { message: scanStatus.error ?? "" })}</span>
             </div>
           )}
-          {scanStatus?.phase === "timed_out" && (
+          {scanStatus?.phase === "timed_out" && !scanStatus.worker_running && (
             <div className="plugins-status-failed">
               <Icon name="alert" />
               <span>{t("plugins.statusTimedOut")}</span>

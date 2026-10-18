@@ -291,6 +291,62 @@ describe("PluginsSettingsSection", () => {
     }));
   });
 
+  it("continues polling after a UI timeout while the scan worker is still running", async () => {
+    let catalogLoads = 0;
+    let statusPolls = 0;
+    const onPluginCatalogChange = vi.fn();
+
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_plugin_catalog") {
+        catalogLoads += 1;
+        if (catalogLoads === 1) {
+          return {
+            plugins: [],
+            status: { phase: "timed_out", worker_running: true, scan_id: 5, discovered: 2, stage: "validating", error: "status request timed out" },
+          };
+        }
+        return {
+          ...defaultCatalog,
+          status: { phase: "ready", worker_running: false, scan_id: 5, discovered: 4, stage: null, error: null },
+        };
+      }
+      if (cmd === "get_app_settings") return { plugins: { vst3_paths: [], clap_paths: [], disabled: [] } };
+      if (cmd === "get_plugin_scan_status") {
+        statusPolls += 1;
+        if (statusPolls === 1) {
+          return { phase: "timed_out", worker_running: true, scan_id: 5, discovered: 3, stage: "validating", error: "status request timed out" };
+        }
+        return { phase: "ready", worker_running: false, scan_id: 5, discovered: 4, stage: null, error: null };
+      }
+      return null;
+    });
+
+    await renderSection({ onPluginCatalogChange });
+    expect(container.textContent).toContain("Scanning…");
+    expect(container.textContent).not.toContain("timed out");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(statusPolls).toBe(1);
+    expect(catalogLoads).toBe(1);
+    expect(container.textContent).toContain("Scanning…");
+    expect(container.textContent).not.toContain("timed out");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+
+    expect(statusPolls).toBe(2);
+    expect(catalogLoads).toBe(2);
+    expect(container.textContent).toContain("Catalog ready (4 plugins)");
+    expect(container.textContent).toContain("Pro-Q 3");
+    expect(onPluginCatalogChange).toHaveBeenLastCalledWith(expect.objectContaining({
+      plugins: defaultCatalog.plugins,
+      status: expect.objectContaining({ phase: "ready", worker_running: false }),
+    }));
+  });
+
   it("shows visible error on scan failure and timeout with retry option", async () => {
     mockInvoke.mockImplementation(async (cmd) => {
       if (cmd === "get_plugin_catalog") {
