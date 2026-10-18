@@ -37,6 +37,10 @@ pub(crate) const INITIAL_SHARED_TOOLS: &[&str] = &[
     "search_plugin_sounds",
     "get_plugin_sound",
     "get_plugin_sound_capture_status",
+    "search_loop_library",
+    "get_loop_library_index_status",
+    "inspect_loop_library_item",
+    "refresh_loop_library_index",
     "load_plugin_sound",
 ];
 
@@ -82,9 +86,10 @@ const HIDDEN_SHARED_TOOLS: &[&str] = &[
     "redo",
 ];
 
-/// Shared operations that read catalogs and schemas, not project state, so
-/// their answers are the same for the Draft and the committed project.
-const DRAFT_SAFE_READS: &[&str] = &[
+/// Shared operations that use app-level catalogs, schemas, or configured sound
+/// libraries without reading or changing the current project, so they are
+/// equally safe in Draft mode.
+const DRAFT_SAFE_OPERATIONS: &[&str] = &[
     "get_command_schema",
     "get_agent_tool_schema",
     "get_capabilities",
@@ -94,6 +99,14 @@ const DRAFT_SAFE_READS: &[&str] = &[
     "search_plugin_sounds",
     "get_plugin_sound",
     "get_plugin_sound_capture_status",
+    // Refreshes only the derived, app-owned loop index; it never edits project
+    // state or the user's source audio files.
+    "refresh_loop_library_index",
+    // Searches and inspects the configured library without changing the
+    // current project or its source files.
+    "search_loop_library",
+    "get_loop_library_index_status",
+    "inspect_loop_library_item",
 ];
 
 /// Prefixes of shared operations that never change the project or files.
@@ -119,13 +132,13 @@ const READ_ONLY_PREFIXES: &[&str] = &[
 pub(crate) fn allowed_in_draft_mode(method: &str) -> bool {
     MUSIC_EDIT_TOOLS.contains(&method)
         || MUSIC_READ_TOOLS.contains(&method)
-        || DRAFT_SAFE_READS.contains(&method)
+        || DRAFT_SAFE_OPERATIONS.contains(&method)
 }
 
-/// Whether a shared operation only reads (never changes the project or files).
+/// Whether a shared operation avoids project edits and user-source-file changes.
 pub(crate) fn is_read_only(method: &str) -> bool {
     MUSIC_READ_TOOLS.contains(&method)
-        || DRAFT_SAFE_READS.contains(&method)
+        || DRAFT_SAFE_OPERATIONS.contains(&method)
         || READ_ONLY_PREFIXES
             .iter()
             .any(|prefix| method.starts_with(prefix))
@@ -388,6 +401,10 @@ mod tests {
         assert!(allowed_in_draft_mode("search_plugin_sounds"));
         assert!(allowed_in_draft_mode("get_plugin_sound"));
         assert!(allowed_in_draft_mode("get_plugin_sound_capture_status"));
+        assert!(allowed_in_draft_mode("refresh_loop_library_index"));
+        assert!(allowed_in_draft_mode("search_loop_library"));
+        assert!(allowed_in_draft_mode("get_loop_library_index_status"));
+        assert!(allowed_in_draft_mode("inspect_loop_library_item"));
         assert!(!allowed_in_draft_mode("index_plugin_sounds"));
         assert!(!allowed_in_draft_mode("load_plugin_sound"));
     }
@@ -408,6 +425,10 @@ mod tests {
         assert!(is_read_only("search_plugin_sounds"));
         assert!(is_read_only("get_plugin_sound"));
         assert!(is_read_only("get_plugin_sound_capture_status"));
+        assert!(is_read_only("refresh_loop_library_index"));
+        assert!(is_read_only("search_loop_library"));
+        assert!(is_read_only("get_loop_library_index_status"));
+        assert!(is_read_only("inspect_loop_library_item"));
         assert!(!is_read_only("load_plugin_sound"));
         assert!(!is_read_only("index_plugin_sounds"));
         assert!(!allowed_in_draft_mode("index_plugin_sounds"));
@@ -425,6 +446,15 @@ mod tests {
             assert!(INITIAL_SHARED_TOOLS.contains(&method), "{method}");
             assert!(visible_shared_tool(method), "{method}");
         }
+    }
+
+    #[test]
+    fn loop_index_refresh_is_shared_and_uses_the_safe_cache_permission() {
+        let method = "refresh_loop_library_index";
+        assert!(INITIAL_SHARED_TOOLS.contains(&method));
+        assert!(visible_shared_tool(method));
+        assert!(is_read_only(method));
+        assert!(allowed_in_draft_mode(method));
     }
 
     #[test]

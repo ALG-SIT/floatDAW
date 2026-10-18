@@ -4,6 +4,8 @@ import type { MessageKey } from "./en";
 /** Spanish UI dictionary. Keys must exactly match the English dictionary. */
 export const es: Record<MessageKey, string> = {
   ...en,
+  "browser.semanticRetryingFallback": "La búsqueda por sonido no está disponible temporalmente; se muestran coincidencias de nombres y etiquetas mientras se reintenta el índice.",
+  "browser.loopIndexRefreshFailed": "No se pudo actualizar el índice de loops. Se volverá a intentar en segundo plano y se muestran los resultados ya obtenidos.",
   "automation.curveMenu": "Curva del punto de automatización",
   "automation.curve": "Curva",
   "automation.curveLinear": "Lineal",
@@ -684,6 +686,14 @@ export const es: Record<MessageKey, string> = {
   "browser.instrument": "Instrumento",
   "browser.loops": "Bucles",
   "browser.loopLibrary": "Biblioteca de bucles",
+
+  "browser.refreshLoops": "Actualizar loops",
+  "browser.loopFolders": "Carpetas",
+  "browser.addFolder": "Añadir carpeta",
+  "browser.removeFolder": "Quitar carpeta",
+  "browser.removeFolderNamed": "Quitar la carpeta {folder}",
+  "browser.noLoopFolders": "No hay carpetas registradas.",
+  "browser.loopIndexCapacityExceeded": "Se alcanzó el límite del índice de loops. Abre Carpetas, quita carpetas del índice y selecciona Actualizar loops. Los archivos de audio no se eliminan.",
   "browser.chooseLoopFolder": "Elegir una carpeta de bucles WAV",
   "browser.previewLoop": "Escuchar {name}",
   "browser.addLoop": "Añadir {name} a la línea de tiempo",
@@ -1286,4 +1296,11 @@ export const es: Record<MessageKey, string> = {
   "hub.startupErrorUnknown": "An unexpected error occurred during startup.",
   "aiSettings.partnerReasoningTitle": "Let the Partner think (reasoning models only)",
   "aiSettings.partnerReasoningBody": "Shows what the Partner is thinking in the Partner panel in real time. Responses become slower.",
+
+  "hub.pluginScanTitle": "Scanning installed plug-ins…",
+  "hub.pluginScanChecking": "Checking installed plug-ins…",
+  "hub.pluginScanProgress": "{count} plug-ins found…",
+  "hub.pluginScanIssue": "Plug-in scan needs attention",
+  "hub.pluginScanContinue": "Continue to DAW",
+
 };

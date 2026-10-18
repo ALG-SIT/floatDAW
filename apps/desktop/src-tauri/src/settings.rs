@@ -250,57 +250,100 @@ impl Default for AppSettings {
 
 /// Recursively indexes user-approved WAV folders without mutating projects.
 pub fn index_loop_library(settings: &AppSettings) -> Vec<LoopEntry> {
-    let mut entries = Vec::new();
+    let mut walker = LoopLibraryWalker::default();
     for folder in &settings.library.loop_folders {
-        collect_wav_entries(folder, folder, 0, &mut entries);
-    }
-    entries.sort_by_key(|entry| entry.name.to_lowercase());
-    entries
-}
-
-fn collect_wav_entries(root: &Path, current: &Path, depth: u8, entries: &mut Vec<LoopEntry>) {
-    if depth > 8 {
-        return;
-    }
-    let Ok(children) = fs::read_dir(current) else {
-        return;
-    };
-    for child in children.flatten() {
-        let path = child.path();
-        if path.is_dir() {
-            collect_wav_entries(root, &path, depth + 1, entries);
-            continue;
-        }
-        let is_wav = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| {
-                extension.eq_ignore_ascii_case("wav") || extension.eq_ignore_ascii_case("wave")
-            });
-        if !is_wav {
-            continue;
-        }
-        let Some(path_string) = path.to_str().map(str::to_owned) else {
+        let Ok(canonical_root) = folder.canonicalize() else {
             continue;
         };
-        let name = path
-            .file_stem()
-            .and_then(|value| value.to_str())
-            .unwrap_or("Loop")
-            .to_owned();
-        let tags = name
-            .split(|character: char| !character.is_alphanumeric())
-            .filter(|tag| !tag.is_empty())
-            .map(str::to_lowercase)
-            .collect();
-        let id = format!("loop:{:016x}", stable_path_hash(path_string.as_bytes()));
-        entries.push(LoopEntry {
-            id,
-            name,
-            path: path_string,
-            folder: root.to_string_lossy().into_owned(),
-            tags,
-        });
+        walker.collect(folder, folder, &canonical_root, &canonical_root, 0);
+    }
+    walker
+        .entries
+        .sort_by_key(|entry| entry.name.to_lowercase());
+    walker.entries
+}
+
+#[derive(Default)]
+struct LoopLibraryWalker {
+    entries: Vec<LoopEntry>,
+    visited_directories: std::collections::HashMap<std::path::PathBuf, u8>,
+    visited_files: std::collections::HashSet<std::path::PathBuf>,
+}
+
+impl LoopLibraryWalker {
+    fn collect(
+        &mut self,
+        root: &Path,
+        current: &Path,
+        canonical_root: &Path,
+        canonical_current: &Path,
+        depth: u8,
+    ) {
+        if depth > 8 || !canonical_current.starts_with(canonical_root) {
+            return;
+        }
+        if self
+            .visited_directories
+            .get(canonical_current)
+            .is_some_and(|previous_depth| *previous_depth <= depth)
+        {
+            return;
+        }
+        self.visited_directories
+            .insert(canonical_current.to_path_buf(), depth);
+        let Ok(children) = fs::read_dir(current) else {
+            return;
+        };
+        for child in children.flatten() {
+            let path = child.path();
+            if path.is_dir() {
+                let Ok(canonical_directory) = path.canonicalize() else {
+                    continue;
+                };
+                if canonical_directory.starts_with(canonical_root) {
+                    self.collect(root, &path, canonical_root, &canonical_directory, depth + 1);
+                }
+                continue;
+            }
+            let is_wav = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| {
+                    extension.eq_ignore_ascii_case("wav") || extension.eq_ignore_ascii_case("wave")
+                });
+            if !is_wav {
+                continue;
+            }
+            let Ok(canonical_file) = path.canonicalize() else {
+                continue;
+            };
+            if !canonical_file.starts_with(canonical_root)
+                || !self.visited_files.insert(canonical_file)
+            {
+                continue;
+            }
+            let Some(path_string) = path.to_str().map(str::to_owned) else {
+                continue;
+            };
+            let name = path
+                .file_stem()
+                .and_then(|value| value.to_str())
+                .unwrap_or("Loop")
+                .to_owned();
+            let tags = name
+                .split(|character: char| !character.is_alphanumeric())
+                .filter(|tag| !tag.is_empty())
+                .map(str::to_lowercase)
+                .collect();
+            let id = format!("loop:{:016x}", stable_path_hash(path_string.as_bytes()));
+            self.entries.push(LoopEntry {
+                id,
+                name,
+                path: path_string,
+                folder: root.to_string_lossy().into_owned(),
+                tags,
+            });
+        }
     }
 }
 
@@ -472,6 +515,29 @@ where
     })
 }
 
+/// Adds a loop folder only when it is not already registered by path or canonical path.
+/// Returns whether settings changed, leaving the settings file untouched for duplicates.
+pub fn add_loop_folder(path: &Path, folder: std::path::PathBuf) -> Result<bool, String> {
+    with_path_lock(path, || {
+        let mut settings = load_settings(path)?;
+        let canonical_folder = folder.canonicalize().ok();
+        let already_registered = settings.library.loop_folders.iter().any(|existing| {
+            existing == &folder
+                || canonical_folder.as_ref().is_some_and(|canonical| {
+                    existing
+                        .canonicalize()
+                        .is_ok_and(|existing_canonical| existing_canonical == *canonical)
+                })
+        });
+        if already_registered {
+            return Ok(false);
+        }
+        settings.library.loop_folders.push(folder);
+        atomic_save_settings_locked(path, &settings)?;
+        Ok(true)
+    })
+}
+
 /// Updates only the sections owned by the settings panel, preserving independently
 /// edited library folders, plug-in preferences and recent projects from disk.
 pub fn update_panel_settings(path: &Path, requested: &AppSettings) -> Result<(), String> {
@@ -623,6 +689,121 @@ mod tests {
         let path = dir.path().join("settings.json");
         let loaded = load_settings(&path).unwrap();
         assert_eq!(loaded, AppSettings::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loop_library_walker_skips_external_symlinks_cycles_and_duplicate_roots() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("approved");
+        let nested = root.join("nested");
+        let outside = directory.path().join("outside");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let inside_wav = nested.join("inside.wav");
+        std::fs::write(&inside_wav, b"metadata-only fixture").unwrap();
+        std::fs::write(outside.join("outside.wav"), b"metadata-only fixture").unwrap();
+        symlink(&root, nested.join("cycle")).unwrap();
+        symlink(&outside, root.join("outside-alias")).unwrap();
+
+        let mut settings = AppSettings::default();
+        settings
+            .library
+            .loop_folders
+            .extend([root.clone(), nested.clone()]);
+
+        let entries = index_loop_library(&settings);
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, inside_wav.to_string_lossy());
+    }
+
+    #[test]
+    fn nested_loop_root_gets_its_own_depth_budget_without_duplicate_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("approved");
+        let mut nested_root = root.clone();
+        for depth in 1..=8 {
+            nested_root = nested_root.join(format!("level-{depth}"));
+        }
+        let deeper = nested_root.join("depth-nine");
+        std::fs::create_dir_all(&deeper).unwrap();
+        let at_limit = nested_root.join("at-limit.wav");
+        let beyond_parent_limit = deeper.join("beyond-parent-limit.wav");
+        std::fs::write(&at_limit, b"metadata-only fixture").unwrap();
+        std::fs::write(&beyond_parent_limit, b"metadata-only fixture").unwrap();
+
+        let mut settings = AppSettings::default();
+        settings
+            .library
+            .loop_folders
+            .extend([root, nested_root.clone()]);
+
+        let entries = index_loop_library(&settings);
+        let paths = entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<std::collections::HashSet<_>>();
+
+        assert_eq!(
+            entries.len(),
+            2,
+            "re-walking a nested root must not duplicate files"
+        );
+        assert!(paths.contains(at_limit.to_str().unwrap()));
+        assert!(paths.contains(beyond_parent_limit.to_str().unwrap()));
+    }
+
+    #[test]
+    fn add_loop_folder_duplicate_does_not_rewrite_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        let library = directory.path().join("loops");
+        std::fs::create_dir(&library).unwrap();
+        let mut settings = AppSettings::default();
+        settings.library.loop_folders.push(library.clone());
+        save_settings(&settings_path, &settings).unwrap();
+        let original_bytes = std::fs::read(&settings_path).unwrap();
+        let original_modified = std::fs::metadata(&settings_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+
+        assert!(!add_loop_folder(&settings_path, library.clone()).unwrap());
+        assert_eq!(std::fs::read(&settings_path).unwrap(), original_bytes);
+        assert_eq!(
+            std::fs::metadata(&settings_path)
+                .unwrap()
+                .modified()
+                .unwrap(),
+            original_modified
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_loop_folder_treats_canonical_alias_as_duplicate() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        let library = directory.path().join("loops");
+        let alias = directory.path().join("loops-alias");
+        std::fs::create_dir(&library).unwrap();
+        symlink(&library, &alias).unwrap();
+        let mut settings = AppSettings::default();
+        settings.library.loop_folders.push(library.clone());
+        save_settings(&settings_path, &settings).unwrap();
+        let original_bytes = std::fs::read(&settings_path).unwrap();
+
+        assert!(!add_loop_folder(&settings_path, alias).unwrap());
+        assert_eq!(std::fs::read(&settings_path).unwrap(), original_bytes);
+        assert_eq!(
+            load_settings(&settings_path).unwrap().library.loop_folders,
+            [library]
+        );
     }
 
     #[test]

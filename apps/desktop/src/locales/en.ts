@@ -1012,6 +1012,19 @@ export const en = {
   "browser.previewLoop": "Preview {name}",
   "browser.addLoop": "Add {name} to the timeline",
   "browser.audioLoop": "Audio loop",
+  "browser.semanticSearch": "Semantic search",
+  "browser.semanticSearchOn": "Semantic search on",
+  "browser.refreshLoops": "Refresh loops",
+  "browser.loopFolders": "Folders",
+  "browser.addFolder": "Add folder",
+  "browser.removeFolder": "Remove folder",
+  "browser.removeFolderNamed": "Remove folder {folder}",
+  "browser.noLoopFolders": "No folders registered.",
+  "browser.searchingLoops": "Searching loops…",
+  "browser.semanticUnavailable": "Semantic search is unavailable offline; showing filename and tag matches.",
+  "browser.semanticRetryingFallback": "Sound search is temporarily unavailable; showing filename and tag matches while the index retries.",
+  "browser.loopIndexRefreshFailed": "Loop index refresh failed. Retrying in the background; showing results already retrieved.",
+  "browser.loopIndexCapacityExceeded": "Loop index capacity reached. Open Folders, remove folders from the index, then choose Refresh loops. Audio files are not deleted.",
   "aiDock.label": "Ask Float AI",
   "aiDock.placeholder": "e.g. Compose an 8-bar chorus and check the mix",
   "aiDock.target": "Target",
@@ -1484,6 +1497,12 @@ export const en = {
   "hub.startupErrorUnknown": "An unexpected error occurred during startup.",
   "aiSettings.partnerReasoningTitle": "Let the Partner think (reasoning models only)",
   "aiSettings.partnerReasoningBody": "Shows what the Partner is thinking in the Partner panel in real time. Responses become slower.",
+  "hub.pluginScanTitle": "Scanning installed plug-ins…",
+  "hub.pluginScanChecking": "Checking installed plug-ins…",
+  "hub.pluginScanProgress": "{count} plug-ins found…",
+  "hub.pluginScanIssue": "Plug-in scan needs attention",
+  "hub.pluginScanContinue": "Continue to DAW",
+
 } as const;
 
 export type MessageKey = keyof typeof en;

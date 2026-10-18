@@ -9,7 +9,11 @@ import type { ProjectTemplateEntry, StartupState } from "../types";
 
 // Mock App component so App editor mount can be asserted easily
 vi.mock("../App", () => ({
-  default: ({ skipProjectStart }: { skipProjectStart?: boolean }) => <div data-testid="daw-app-editor" data-skip-start={String(skipProjectStart)}>DAW App Editor Mounted</div>,
+  default: ({ skipProjectStart, pluginCatalogVersion }: { skipProjectStart?: boolean; pluginCatalogVersion?: string }) => (
+    <div data-testid="daw-app-editor" data-skip-start={String(skipProjectStart)} data-plugin-catalog-version={pluginCatalogVersion}>
+      DAW App Editor Mounted
+    </div>
+  ),
 }));
 
 // Mock Tauri invoke
@@ -121,6 +125,87 @@ describe("StartupShell", () => {
 
     expect(container.querySelector('[data-testid="daw-app-editor"]')).not.toBeNull();
     expect(container.textContent).toContain("DAW App Editor Mounted");
+  });
+
+  it("shows plug-in scan progress before mounting the editor", async () => {
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_startup_state") {
+        return { phase: "ready", error: null } as StartupState;
+      }
+      if (cmd === "get_plugin_scan_status") {
+        return { phase: "scanning", scan_id: 1, discovered: 3, stage: null, error: null };
+      }
+      return null;
+    });
+
+    await renderShell();
+
+    expect(container.querySelector('[data-testid="plugin-scan-startup"]')).not.toBeNull();
+    expect(container.textContent).toContain("3 plug-ins found");
+    expect(container.querySelector('[data-testid="daw-app-editor"]')).toBeNull();
+  });
+
+  it("shows a timeout and lets the user continue into the editor", async () => {
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_startup_state") {
+        return { phase: "ready", error: null } as StartupState;
+      }
+      if (cmd === "get_plugin_scan_status") {
+        return { phase: "timed_out", scan_id: 1, discovered: 2, stage: null, error: "Scan exceeded the deadline" };
+      }
+      return null;
+    });
+
+    await renderShell();
+
+    expect(container.textContent).toContain("Scan exceeded the deadline");
+    const continueButton = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Continue to DAW"),
+    );
+    await act(async () => continueButton?.click());
+    expect(container.querySelector('[data-testid="daw-app-editor"]')).not.toBeNull();
+  });
+
+  it("continues polling a timed-out scan worker after Continue and updates the catalog version", async () => {
+    vi.useFakeTimers();
+    try {
+      let statusPolls = 0;
+      mockInvoke.mockImplementation(async (cmd) => {
+        if (cmd === "get_startup_state") return { phase: "ready", error: null } as StartupState;
+        if (cmd === "get_plugin_scan_status") {
+          statusPolls += 1;
+          if (statusPolls === 1) {
+            return { phase: "timed_out", worker_running: true, scan_id: 9, discovered: 2, stage: "validating", error: "Scan exceeded the deadline" };
+          }
+          return { phase: "timed_out", worker_running: false, scan_id: 9, discovered: 4, stage: null, error: "Scan exceeded the deadline" };
+        }
+        return null;
+      });
+
+      await renderShell();
+      expect(container.textContent).toContain("Scan exceeded the deadline");
+      const continueButton = Array.from(container.querySelectorAll("button")).find((button) =>
+        button.textContent?.includes("Continue to DAW"),
+      );
+      await act(async () => continueButton?.click());
+      const editor = container.querySelector('[data-testid="daw-app-editor"]');
+      expect(editor?.getAttribute("data-plugin-catalog-version")).toBe("9:timed_out:2:true");
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(250);
+      });
+      expect(statusPolls).toBe(2);
+      expect(container.querySelector('[data-testid="daw-app-editor"]')?.getAttribute("data-plugin-catalog-version"))
+        .toBe("9:timed_out:4:false");
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+      expect(statusPolls).toBe(2);
+    } finally {
+      await act(async () => { root.unmount(); });
+      vi.useRealTimers();
+    }
   });
 
   it("renders Error view when startup state is error", async () => {

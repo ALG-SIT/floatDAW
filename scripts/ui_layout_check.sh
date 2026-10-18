@@ -34,6 +34,8 @@ else
   mkdir -p "$WORK_DIR"
   CREATED_WORK=0
 fi
+# The browser helper runs from apps/desktop, so preserve the caller's work path.
+WORK_DIR=$(cd "$WORK_DIR" && pwd)
 
 PROJECT="$WORK_DIR/project"
 CONFIG="$WORK_DIR/config"
@@ -86,6 +88,18 @@ FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" apply_batch \
 
 floatui open >/dev/null
 OPENED=1
+
+# Startup scanning may still be active after the headless transport becomes ready.
+# Exercise the real progress view, including its explicit degraded continuation.
+floatui --timeout 60000 eval '(async () => {
+  const deadline = Date.now() + 45000;
+  while (!document.querySelector(".app-shell")) {
+    const continueButton = document.querySelector("[data-testid=plugin-scan-startup] button");
+    if (continueButton instanceof HTMLButtonElement && !continueButton.disabled) continueButton.click();
+    if (Date.now() >= deadline) throw new Error("Startup did not reveal the editor before the layout gate deadline");
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+})()' >/dev/null
 
 # 1. Open Mixer explicitly: the current initial dock is Clip, not Mixer.
 floatui eval '(async () => {

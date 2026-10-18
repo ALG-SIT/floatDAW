@@ -331,6 +331,10 @@ pub const METHODS: &[&str] = &[
     "get_app_settings",
     "set_app_settings",
     "list_loop_library",
+    "search_loop_library",
+    "get_loop_library_index_status",
+    "inspect_loop_library_item",
+    "refresh_loop_library_index",
     "add_loop_folder",
     "remove_loop_folder",
     "output_devices",
@@ -424,6 +428,13 @@ fn method_params() -> Value {
     );
     object.insert("get_project_storage".to_owned(), json!([]));
     object.insert("convert_project_to_single_file".to_owned(), json!(["path"]));
+    object.insert("list_loop_library".to_owned(), json!([]));
+    object.insert("search_loop_library".to_owned(), json!(["query", "limit?"]));
+    object.insert("get_loop_library_index_status".to_owned(), json!([]));
+    object.insert("inspect_loop_library_item".to_owned(), json!(["id"]));
+    object.insert("refresh_loop_library_index".to_owned(), json!([]));
+    object.insert("add_loop_folder".to_owned(), json!(["folder"]));
+    object.insert("remove_loop_folder".to_owned(), json!(["folder"]));
     object.insert("ai_secret_source".to_owned(), json!(["provider"]));
     object.insert(
         "save_jev_secret".to_owned(),
@@ -987,21 +998,42 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         }
         "list_loop_library" => {
             let settings = crate::settings::load_settings(&ctx.settings_path())?;
-            ok(crate::settings::index_loop_library(&settings))
+            ok(crate::loop_search::list_approved_library(&settings))
+        }
+        "search_loop_library" => {
+            let query: String = param(params, "query")?;
+            let limit: Option<usize> = param_opt(params, "limit")?;
+            let settings_path = ctx.settings_path();
+            let config_dir = settings_path.parent().ok_or_else(|| RpcError::new("settings path unavailable"))?;
+            ok(crate::loop_search::search(config_dir, &query, limit.unwrap_or(20)).map_err(RpcError::new)?)
+        }
+        "get_loop_library_index_status" => {
+            let settings_path = ctx.settings_path();
+            let config_dir = settings_path.parent().ok_or_else(|| RpcError::new("settings path unavailable"))?;
+            ok(crate::loop_search::get_loop_library_index_status(config_dir))
+        }
+        "inspect_loop_library_item" => {
+            let id: String = param(params, "id")?;
+            let settings_path = ctx.settings_path();
+            let config_dir = settings_path.parent().ok_or_else(|| RpcError::new("settings path unavailable"))?;
+            ok(crate::loop_search::inspect(config_dir, &id).map_err(RpcError::new)?)
+        }
+        "refresh_loop_library_index" => {
+            let settings_path = ctx.settings_path();
+            let config_dir = settings_path.parent().ok_or_else(|| RpcError::new("settings path unavailable"))?;
+            ok(crate::loop_search::request_refresh(config_dir, true))
         }
         "add_loop_folder" => {
             // The GUI opens a folder picker; automation passes the folder explicitly.
             let folder: PathBuf = param(params, "folder")
                 .map_err(|_| RpcError::new("unavailable in automation; pass folder"))?;
             let path = ctx.settings_path();
-            crate::settings::update_settings(&path, |settings| {
-                if !settings.library.loop_folders.contains(&folder) {
-                    settings.library.loop_folders.push(folder);
-                }
-                Ok(())
-            })?;
+            let changed = crate::settings::add_loop_folder(&path, folder)?;
             let settings = crate::settings::load_settings(&path)?;
-            ok(crate::settings::index_loop_library(&settings))
+            if let Some(config_dir) = path.parent() {
+                crate::loop_search::refresh_after_folder_change(config_dir, changed);
+            }
+            ok(crate::loop_search::list_approved_library(&settings))
         }
         "remove_loop_folder" => {
             let folder: String = param(params, "folder")?;
@@ -1014,7 +1046,8 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                 Ok(())
             })?;
             let settings = crate::settings::load_settings(&path)?;
-            ok(crate::settings::index_loop_library(&settings))
+            if let Some(config_dir) = path.parent() { let _ = crate::loop_search::request_refresh(config_dir, true); }
+            ok(crate::loop_search::list_approved_library(&settings))
         }
         "output_devices" => {
             use float_engine::AudioBackendAdapter;
@@ -2079,5 +2112,29 @@ mod framing_tests {
         assert!(write_line(&writer, &json!({"id": 2, "result": true})));
         // Keep the socket open: success must come from an explicit frame flush.
         receive.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod method_params_tests {
+    use super::*;
+
+    #[test]
+    fn describe_publishes_loop_library_parameter_contracts() {
+        let params = method_params();
+        let expected = [
+            ("list_loop_library", json!([])),
+            ("search_loop_library", json!(["query", "limit?"])),
+            ("get_loop_library_index_status", json!([])),
+            ("inspect_loop_library_item", json!(["id"])),
+            ("refresh_loop_library_index", json!([])),
+            ("add_loop_folder", json!(["folder"])),
+            ("remove_loop_folder", json!(["folder"])),
+        ];
+
+        for (method, contract) in expected {
+            assert!(METHODS.contains(&method), "{method} must be discoverable");
+            assert_eq!(params[method], contract, "incorrect params for {method}");
+        }
     }
 }

@@ -4,6 +4,8 @@ import type { MessageKey } from "./en";
 /** Turkish UI dictionary. Keys must exactly match the English dictionary. */
 export const tr: Record<MessageKey, string> = {
   ...en,
+  "browser.semanticRetryingFallback": "Ses içeriği araması geçici olarak kullanılamıyor; dizin yeniden denerken dosya adı ve etiket eşleşmeleri gösteriliyor.",
+  "browser.loopIndexRefreshFailed": "Döngü dizini güncellenemedi. Arka planda yeniden denenecek ve alınmış sonuçlar gösterilecek.",
   "automation.curveMenu": "Otomasyon noktası eğrisi",
   "automation.curve": "Eğri",
   "automation.curveLinear": "Doğrusal",
@@ -684,6 +686,14 @@ export const tr: Record<MessageKey, string> = {
   "browser.instrument": "Enstrüman",
   "browser.loops": "Döngüler",
   "browser.loopLibrary": "Döngü kitaplığı",
+
+  "browser.refreshLoops": "Döngüleri yenile",
+  "browser.loopFolders": "Klasörler",
+  "browser.addFolder": "Klasör ekle",
+  "browser.removeFolder": "Klasörü kaldır",
+  "browser.removeFolderNamed": "{folder} klasörünü kaldır",
+  "browser.noLoopFolders": "Kayıtlı klasör yok.",
+  "browser.loopIndexCapacityExceeded": "Döngü dizini kapasitesine ulaşıldı. Klasörler'i açıp dizinden bazı klasörleri kaldırın, ardından Döngüleri yenile'yi seçin. Ses dosyaları silinmez.",
   "browser.chooseLoopFolder": "WAV döngüleri içeren bir klasör seçin",
   "browser.previewLoop": "{name} ön dinle",
   "browser.addLoop": "{name} öğesini zaman çizelgesine ekle",
@@ -1265,4 +1275,11 @@ export const tr: Record<MessageKey, string> = {
   "hub.startupErrorUnknown": "An unexpected error occurred during startup.",
   "aiSettings.partnerReasoningTitle": "Let the Partner think (reasoning models only)",
   "aiSettings.partnerReasoningBody": "Shows what the Partner is thinking in the Partner panel in real time. Responses become slower.",
+
+  "hub.pluginScanTitle": "Scanning installed plug-ins…",
+  "hub.pluginScanChecking": "Checking installed plug-ins…",
+  "hub.pluginScanProgress": "{count} plug-ins found…",
+  "hub.pluginScanIssue": "Plug-in scan needs attention",
+  "hub.pluginScanContinue": "Continue to DAW",
+
 };

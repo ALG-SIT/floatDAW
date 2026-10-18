@@ -72,3 +72,4 @@
 | [ADR-0110: AIパートナーのハーネス](0110-partner-harness.md) | `0110-partner-harness.md` |
 | [ADR-0111: 外部プラグインの音色を画面を開かずに読み込む](0111-plugin-sounds-without-ui.md) | `0111-plugin-sounds-without-ui.md` |
 | [ADR-0112: 読み込んだプラグイン音色の保存と音声検索](0112-captured-plugin-sound-search.md) | `0112-captured-plugin-sound-search.md` |
+| [ADR-0113: ループのローカル検索とパネルの共通操作](0113-loop-library-search-and-docked-workspace.md) | `0113-loop-library-search-and-docked-workspace.md` |

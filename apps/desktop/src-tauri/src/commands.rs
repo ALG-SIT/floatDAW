@@ -1792,9 +1792,59 @@ pub async fn list_loop_library(
     let config_dir = crate::config_dir_for_app(&app)?;
     run_service_call("list_loop_library", move || {
         let settings = crate::settings::load_settings(&config_dir.join("settings.json"))?;
-        Ok(crate::settings::index_loop_library(&settings))
+        Ok(crate::loop_search::list_approved_library(&settings))
     })
     .await
+}
+
+/// Performs offline semantic and filename search over the configured loop folders.
+#[tauri::command]
+pub async fn search_loop_library(
+    app: tauri::AppHandle,
+    query: String,
+    limit: Option<usize>,
+) -> Result<serde_json::Value, String> {
+    let config_dir = crate::config_dir_for_app(&app)?;
+    run_service_call("search_loop_library", move || {
+        crate::loop_search::search(&config_dir, &query, limit.unwrap_or(20))
+    })
+    .await
+}
+
+/// Reads loop-index progress without queuing indexing or running inference.
+#[tauri::command]
+pub async fn get_loop_library_index_status(
+    app: tauri::AppHandle,
+) -> Result<serde_json::Value, String> {
+    let config_dir = crate::config_dir_for_app(&app)?;
+    run_service_call("get_loop_library_index_status", move || {
+        Ok(crate::loop_search::get_loop_library_index_status(
+            &config_dir,
+        ))
+    })
+    .await
+}
+
+/// Returns analyzed metadata for a loop selected from the configured library.
+#[tauri::command]
+pub async fn inspect_loop_library_item(
+    app: tauri::AppHandle,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    let config_dir = crate::config_dir_for_app(&app)?;
+    run_service_call("inspect_loop_library_item", move || {
+        crate::loop_search::inspect(&config_dir, &id)
+    })
+    .await
+}
+
+/// Refreshes changed loop files in the persistent local search index.
+#[tauri::command]
+pub async fn refresh_loop_library_index(
+    app: tauri::AppHandle,
+) -> Result<serde_json::Value, String> {
+    let config_dir = crate::config_dir_for_app(&app)?;
+    Ok(crate::loop_search::request_refresh(&config_dir, true))
 }
 
 #[tauri::command]
@@ -1805,17 +1855,14 @@ pub async fn add_loop_folder(
     run_service_call("add_loop_folder", move || {
         let selected = app.dialog().file().blocking_pick_folder();
         let path = config_dir.join("settings.json");
+        let mut changed = false;
         if let Some(selected) = selected {
             let selected = selected.into_path().map_err(error_string)?;
-            crate::settings::update_settings(&path, |settings| {
-                if !settings.library.loop_folders.contains(&selected) {
-                    settings.library.loop_folders.push(selected);
-                }
-                Ok(())
-            })?;
+            changed = crate::settings::add_loop_folder(&path, selected)?;
         }
         let settings = crate::settings::load_settings(&path)?;
-        Ok(crate::settings::index_loop_library(&settings))
+        crate::loop_search::refresh_after_folder_change(&config_dir, changed);
+        Ok(crate::loop_search::list_approved_library(&settings))
     })
     .await
 }
@@ -1836,7 +1883,8 @@ pub async fn remove_loop_folder(
             Ok(())
         })?;
         let settings = crate::settings::load_settings(&path)?;
-        Ok(crate::settings::index_loop_library(&settings))
+        let _ = crate::loop_search::request_refresh(&config_dir, true);
+        Ok(crate::loop_search::list_approved_library(&settings))
     })
     .await
 }

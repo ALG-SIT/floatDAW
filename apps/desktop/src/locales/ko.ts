@@ -4,6 +4,8 @@ import type { MessageKey } from "./en";
 /** Korean UI dictionary. Keys must exactly match the English dictionary. */
 export const ko: Record<MessageKey, string> = {
   ...en,
+  "browser.semanticRetryingFallback": "소리 내용 검색을 일시적으로 사용할 수 없습니다. 색인을 다시 시도하는 동안 파일 이름과 태그로 검색합니다.",
+  "browser.loopIndexRefreshFailed": "루프 색인을 업데이트하지 못했습니다. 백그라운드에서 다시 시도하며 이미 가져온 결과를 표시합니다.",
   "automation.curveMenu": "오토메이션 포인트 곡선",
   "automation.curve": "곡선",
   "automation.curveLinear": "선형",
@@ -686,7 +688,16 @@ export const ko: Record<MessageKey, string> = {
   "projectStart.guideTrack": "곡 아이디어", "projectStart.guideMarkersUndo": "가이드 곡 구간 추가",
   "projectStart.markerIntro": "인트로 · 루프나 악기 추가", "projectStart.markerVerse": "벌스 · 파트 녹음", "projectStart.markerChorus": "코러스 · 소리 쌓기",
   "browser.add": "추가", "browser.addToProject": "프로젝트에 추가", "browser.record": "녹음", "browser.file": "파일", "browser.instrument": "악기", "browser.loops": "루프",
-  "browser.loopLibrary": "루프 라이브러리", "browser.chooseLoopFolder": "WAV 루프 폴더 선택", "browser.previewLoop": "{name} 미리 듣기", "browser.addLoop": "{name} 타임라인에 추가", "browser.audioLoop": "오디오 루프",
+  "browser.loopLibrary": "루프 라이브러리",
+  "browser.refreshLoops": "루프 새로고침",
+  "browser.loopFolders": "폴더",
+  "browser.addFolder": "폴더 추가",
+  "browser.removeFolder": "폴더 제거",
+  "browser.removeFolderNamed": "폴더 {folder} 제거",
+  "browser.noLoopFolders": "등록된 폴더가 없습니다.",
+  "browser.loopIndexCapacityExceeded": "루프 색인 용량에 도달했습니다. 폴더를 열어 색인에서 일부 폴더를 제거한 다음 루프 새로고침을 선택하세요. 오디오 파일은 삭제되지 않습니다.",
+  "browser.chooseLoopFolder": "WAV 루프 폴더 선택", "browser.previewLoop": "{name} 미리 듣기", "browser.addLoop": "{name} 타임라인에 추가", "browser.audioLoop": "오디오 루프",
+  "browser.semanticSearch": "소리 내용으로 검색", "browser.semanticSearchOn": "소리 내용 검색 켜짐", "browser.searchingLoops": "루프 검색 중…", "browser.semanticUnavailable": "오프라인에서는 의미 검색을 사용할 수 없어 파일 이름과 태그로 검색합니다.",
   "aiDock.label": "Float AI에게 요청", "aiDock.placeholder": "예: 보컬을 조금 앞으로", "aiDock.target": "대상", "aiDock.noTarget": "트랙 또는 클립 선택", "aiDock.projectTarget": "프로젝트 · 새 트랙", "aiDock.newTrackName": "AI 아이디어", "aiDock.plan": "계획 만들기", "aiDock.openPlans": "AI 계획 열기",
   "aiDock.chooseTarget": "AI 계획 전에 트랙이나 클립을 선택하세요.", "aiDock.planReady": "{target}에 대한 검증된 계획을 확인할 수 있습니다.",
   "partner.planTitle": "편집 가능한 계획", "partner.strength": "강도", "partner.updatePlan": "계획 업데이트 및 재검증", "partner.retry": "현재 프로젝트에서 다시 시도", "partner.cancel": "취소", "partner.stop": "중지", "partner.discardDraft": "초안 폐기",
@@ -1214,4 +1225,10 @@ export const ko: Record<MessageKey, string> = {
   "hub.startupErrorUnknown": "An unexpected error occurred during startup.",
   "aiSettings.partnerReasoningTitle": "Let the Partner think (reasoning models only)",
   "aiSettings.partnerReasoningBody": "Shows what the Partner is thinking in the Partner panel in real time. Responses become slower.",
+  "hub.pluginScanTitle": "Scanning installed plug-ins…",
+  "hub.pluginScanChecking": "Checking installed plug-ins…",
+  "hub.pluginScanProgress": "{count} plug-ins found…",
+  "hub.pluginScanIssue": "Plug-in scan needs attention",
+  "hub.pluginScanContinue": "Continue to DAW",
+
 };

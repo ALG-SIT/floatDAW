@@ -52,3 +52,9 @@ Tauri イベント loopをblocking dialogより先に開始し、frontend初期�
 - **`.setup()`内でTauri async dialog APIを使う:** ランタイム構築が`.setup()`内に残り、既存の同期startup意味論の維持が複雑になる。frontend Commandとmanaged 状態のraceも解決しない。
 - **ready イベントだけを送る:** listener登録前にイベントが発行されるとfrontendが取りこぼす。pull式Commandなら繰り返し呼べる。
 - **loading UI付きでWebViewをすぐ表示する:** ランタイム依存invokeを各call siteで個別にguardしないとraceする。readiness gateをmount時に一元化する。
+
+## 起動時のプラグインスキャン
+
+起動ワーカーはプロジェクトを開く前に、アプリ共通のプラグインカタログを復元してバックグラウンドスキャンを開始する。VST3スキャナーはbundleのfingerprintがキャッシュと一致するプラグインを再検証せず、新規または変更されたbundleだけを隔離プロセスで検証する。スキャン中のカタログは最後に確認したVST3項目を保持し、タイムアウト時も検証済みの未調査項目を残す。
+
+デスクトップの起動画面はスキャン段階と検出件数を表示する。失敗またはタイムアウトした場合は理由を示し、利用者がDAWを開ける。ヘッドレス起動も同じカタログマネージャを使うため、AIや自動化クライアントは起動直後から検索状態と完了状態を取得できる。

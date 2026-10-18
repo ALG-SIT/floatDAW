@@ -6,11 +6,13 @@ use float_plugin::{
 };
 use serde::{Deserialize, Serialize};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
+const SCAN_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(25);
+const SCAN_LOCK_TIMEOUT_PREFIX: &str = "plugin catalog scan lock wait timed out";
 
 /// Maximum catalog cache accepted from disk; larger files are ignored.
 const MAX_CACHE_BYTES: u64 = 8 * 1024 * 1024;
@@ -61,6 +63,16 @@ pub enum PluginScanPhase {
     TimedOut,
 }
 
+/// Current startup scan activity, suitable for a short progress label.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginScanStage {
+    /// Enumerating installed bundle locations and fast backends.
+    Discovering,
+    /// Checking VST3 bundle fingerprints and validating new or changed bundles.
+    Validating,
+}
+
 /// Progress and failure information for plug-in discovery.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginScanStatus {
@@ -70,6 +82,10 @@ pub struct PluginScanStatus {
     pub scan_id: u64,
     /// Number of descriptors discovered so far.
     pub discovered: usize,
+    /// Current scan activity while a scan is in progress.
+    pub stage: Option<PluginScanStage>,
+    /// Whether the original scan worker is still active, including after its timeout.
+    pub worker_running: bool,
     /// Failure or timeout detail safe for the UI.
     pub error: Option<String>,
 }
@@ -151,6 +167,8 @@ impl Default for CatalogState {
                 phase: PluginScanPhase::Idle,
                 scan_id: 0,
                 discovered: 0,
+                stage: None,
+                worker_running: false,
                 error: None,
             },
             started: None,
@@ -186,19 +204,12 @@ impl PluginCatalogManager {
             if state.cache_path.is_none() {
                 let path = config_dir.join("plugin-catalog.json");
                 // Cap the read itself: metadata alone cannot bound allocation.
-                let mut bounded = Vec::new();
-                if let Ok(file) = std::fs::File::open(&path)
-                    && file
-                        .take(MAX_CACHE_BYTES + 1)
-                        .read_to_end(&mut bounded)
-                        .is_ok()
-                    && bounded.len() as u64 <= MAX_CACHE_BYTES
-                    && let Ok(plugins) = serde_json::from_slice::<Vec<PluginCatalogEntry>>(&bounded)
-                {
+                if let Some(plugins) = read_catalog(&path) {
                     state.plugins = plugins;
                     changed = true;
                     state.status.phase = PluginScanPhase::Ready;
                     state.status.discovered = state.plugins.len();
+                    state.status.stage = None;
                 }
                 state.cache_path = Some(path);
             }
@@ -272,6 +283,14 @@ impl PluginCatalogManager {
     /// rejected — even past the reporting deadline, because the worker is
     /// uncancellable and launching another would leak threads without bound.
     pub fn start_scan(&self, settings: &crate::settings::PluginSettings) -> Result<u64, String> {
+        self.start_scan_with_lock_timeout(settings, SCAN_TIMEOUT)
+    }
+
+    fn start_scan_with_lock_timeout(
+        &self,
+        settings: &crate::settings::PluginSettings,
+        lock_wait_timeout: Duration,
+    ) -> Result<u64, String> {
         let mut state = self.lock_state();
         if state.started.is_some() {
             if scan_slot_expired(state.started) {
@@ -288,47 +307,78 @@ impl PluginCatalogManager {
         let scan_id = state.status.scan_id;
         state.status.phase = PluginScanPhase::Scanning;
         state.status.discovered = 0;
+        state.status.stage = Some(PluginScanStage::Discovering);
         state.status.error = None;
         state.started = Some(std::time::Instant::now());
         let manager = self.clone();
         let vst3_paths = settings.vst3_paths.clone();
         let clap_paths = settings.clap_paths.clone();
         state.disabled = settings.disabled.clone();
+        let previous_plugins = state.plugins.clone();
+        let cache_path = state.cache_path.clone();
         std::thread::Builder::new()
             .name("float-plugin-scan".to_owned())
             .spawn(move || {
-                let result = std::panic::catch_unwind(|| {
-                    let mut descriptors = BuiltInBackend.scan(&[]);
-                    descriptors.extend(ClapBackend.scan(&clap_paths));
-                    let au_error = match AuBackend.scan_detailed() {
-                        Ok(plugins) => {
-                            descriptors.extend(plugins);
-                            None
-                        }
-                        Err(error) => Some(error),
-                    };
-                    // Show fast discovery immediately while isolated VST3 children run.
-                    let interim = manager.state.lock().ok().and_then(|mut state| {
-                        if state.status.scan_id != scan_id {
-                            return None;
-                        }
-                        state.plugins = catalog_entries(descriptors.clone(), &state.disabled);
-                        state.status.discovered = state.plugins.len();
-                        Some(state.subscribers.clone())
-                    });
-                    if let Some(subscribers) = interim {
-                        notify_subscribers(subscribers);
+                let mut scan_lock = None;
+                let (previous_plugins, result) = match cache_path
+                    .as_deref()
+                    .map(|path| acquire_catalog_scan_lock(path, lock_wait_timeout))
+                    .transpose()
+                {
+                    Err(error) => (previous_plugins, Ok(Err(error))),
+                    Ok(lock) => {
+                        scan_lock = lock;
+                        // Another process may have completed a newer scan after
+                        // this manager restored its startup cache. Read it only
+                        // after acquiring the process lock to avoid overwriting
+                        // that complete catalog with stale partial VST3 entries.
+                        let previous_plugins =
+                            latest_scan_catalog(cache_path.as_deref(), previous_plugins);
+                        let result = std::panic::catch_unwind(|| {
+                            let mut descriptors = BuiltInBackend.scan(&[]);
+                            descriptors.extend(ClapBackend.scan(&clap_paths));
+                            let au_error = match AuBackend.scan_detailed() {
+                                Ok(plugins) => {
+                                    descriptors.extend(plugins);
+                                    None
+                                }
+                                Err(error) => Some(error),
+                            };
+                            // Show fast discovery immediately while isolated VST3 children run.
+                            let interim = manager.state.lock().ok().and_then(|mut state| {
+                                if state.status.scan_id != scan_id {
+                                    return None;
+                                }
+                                let mut plugins =
+                                    catalog_entries(descriptors.clone(), &state.disabled);
+                                merge_previous_partial_vst3(
+                                    &mut plugins,
+                                    &previous_plugins,
+                                    &[],
+                                    &state.disabled,
+                                );
+                                state.plugins = plugins;
+                                state.status.discovered = state.plugins.len();
+                                state.status.stage = Some(PluginScanStage::Validating);
+                                Some(state.subscribers.clone())
+                            });
+                            if let Some(subscribers) = interim {
+                                notify_subscribers(subscribers);
+                            }
+                            let report =
+                                Vst3Backend.scan_catalog(&vst3_paths, Duration::from_secs(27));
+                            descriptors.extend(report.plugins);
+                            Ok::<_, String>((
+                                descriptors,
+                                report.failures,
+                                report.timed_out,
+                                report.uninspected,
+                                au_error,
+                            ))
+                        });
+                        (previous_plugins, result)
                     }
-                    let report = Vst3Backend.scan_catalog(&vst3_paths, Duration::from_secs(27));
-                    descriptors.extend(report.plugins);
-                    Ok::<_, String>((
-                        descriptors,
-                        report.failures,
-                        report.timed_out,
-                        report.uninspected,
-                        au_error,
-                    ))
-                });
+                };
                 let Ok(mut state) = manager.state.lock() else {
                     return;
                 };
@@ -339,26 +389,14 @@ impl PluginCatalogManager {
                     Ok(Ok((descriptors, failures, timed_out, uninspected, au_error))) => {
                         let mut plugins = catalog_entries(descriptors, &state.disabled);
                         if timed_out {
-                            merge_previous_partial_vst3(&mut plugins, &state.plugins, &failures);
+                            merge_previous_partial_vst3(
+                                &mut plugins,
+                                &previous_plugins,
+                                &failures,
+                                &state.disabled,
+                            );
                         }
-                        for failure in &failures {
-                            let id = format!("vst3:{}", failure.bundle.display());
-                            plugins.push(PluginCatalogEntry {
-                                enabled: !state.disabled.contains(&id),
-                                id,
-                                backend: BackendKind::Vst3,
-                                name: failure
-                                    .bundle
-                                    .file_stem()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .into_owned(),
-                                role: PluginCapability::Effect,
-                                available: false,
-                                availability_reason: Some(failure.reason.clone()),
-                                bundle_path: Some(failure.bundle.clone()),
-                            });
-                        }
+                        append_scan_failures(&mut plugins, &failures, &state.disabled);
                         state.status.phase = if timed_out {
                             PluginScanPhase::TimedOut
                         } else if failures.is_empty() && au_error.is_none() {
@@ -369,30 +407,40 @@ impl PluginCatalogManager {
                         state.status.error =
                             scan_error_message(timed_out, uninspected, failures.len(), au_error);
                         state.status.discovered = plugins.len();
+                        state.status.stage = None;
                         state.plugins = plugins;
                         if let Some(path) = &state.cache_path {
                             let _ = save_catalog(path, &state.plugins);
                         }
                     }
                     Ok(Err(error)) => {
-                        state.status.phase = PluginScanPhase::Failed;
+                        state.status.phase = if error.starts_with(SCAN_LOCK_TIMEOUT_PREFIX) {
+                            PluginScanPhase::TimedOut
+                        } else {
+                            PluginScanPhase::Failed
+                        };
+                        state.status.stage = None;
                         state.status.error = Some(error);
                         state.started = None;
                     }
                     Err(_) => {
                         state.status.phase = PluginScanPhase::Failed;
+                        state.status.stage = None;
                         state.status.error =
                             Some("plugin scanner terminated unexpectedly".to_owned());
                     }
                 }
                 state.started = None;
+                state.status.stage = None;
                 let publication = state.subscribers.clone();
                 drop(state);
+                drop(scan_lock);
                 notify_subscribers(publication);
             })
             .map_err(|error| {
                 state.started = None;
                 state.status.phase = PluginScanPhase::Failed;
+                state.status.stage = None;
                 state.status.error = Some(format!("could not start plugin scanner: {error}"));
                 format!("could not start plugin scanner: {error}")
             })?;
@@ -453,6 +501,7 @@ impl PluginCatalogManager {
             state.plugins = plugins;
             state.status.phase = PluginScanPhase::Ready;
             state.status.discovered = state.plugins.len();
+            state.status.stage = None;
             state.subscribers.clone()
         };
         notify_subscribers(subscribers);
@@ -465,9 +514,11 @@ impl PluginCatalogManager {
 }
 
 fn snapshot_of(state: &CatalogState) -> PluginCatalogSnapshot {
+    let mut status = state.status.clone();
+    status.worker_running = state.started.is_some();
     PluginCatalogSnapshot {
         plugins: state.plugins.clone(),
-        status: state.status.clone(),
+        status,
     }
 }
 
@@ -475,6 +526,62 @@ fn notify_subscribers(subscribers: Vec<(u64, std::sync::mpsc::SyncSender<()>)>) 
     for (_, subscriber) in subscribers {
         // A queued token already guarantees that the receiver can read current state.
         let _ = subscriber.try_send(());
+    }
+}
+
+fn read_catalog(path: &Path) -> Option<Vec<PluginCatalogEntry>> {
+    let mut bounded = Vec::new();
+    let file = std::fs::File::open(path).ok()?;
+    file.take(MAX_CACHE_BYTES + 1)
+        .read_to_end(&mut bounded)
+        .ok()?;
+    if bounded.len() as u64 > MAX_CACHE_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&bounded).ok()
+}
+
+fn latest_scan_catalog(
+    cache_path: Option<&Path>,
+    in_memory_fallback: Vec<PluginCatalogEntry>,
+) -> Vec<PluginCatalogEntry> {
+    cache_path
+        .and_then(read_catalog)
+        .unwrap_or(in_memory_fallback)
+}
+
+/// Locks the app-wide catalog across desktop and headless processes.
+///
+/// The wait is bounded by the scan reporting deadline. Callers must not hold
+/// the manager state mutex while waiting.
+fn acquire_catalog_scan_lock(path: &Path, timeout: Duration) -> Result<std::fs::File, String> {
+    let parent = path.parent().ok_or("catalog directory unavailable")?;
+    std::fs::create_dir_all(parent).map_err(|_| "catalog directory unavailable")?;
+    let lock_path = path.with_extension("lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .map_err(|_| "plugin catalog scan lock is unavailable")?;
+    let started = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let elapsed = started.elapsed();
+                if elapsed >= timeout {
+                    return Err(format!(
+                        "{SCAN_LOCK_TIMEOUT_PREFIX}; another app instance may still be scanning"
+                    ));
+                }
+                std::thread::sleep(SCAN_LOCK_RETRY_INTERVAL.min(timeout - elapsed));
+            }
+            Err(std::fs::TryLockError::Error(_)) => {
+                return Err("plugin catalog scan lock could not be acquired".to_owned());
+            }
+        }
     }
 }
 
@@ -533,25 +640,58 @@ fn merge_previous_partial_vst3(
     plugins: &mut Vec<PluginCatalogEntry>,
     previous: &[PluginCatalogEntry],
     failures: &[PluginScanFailure],
+    disabled: &[String],
 ) {
-    plugins.extend(
-        previous
-            .iter()
-            .filter(|entry| {
-                entry.backend == BackendKind::Vst3
-                    && entry.available
-                    && entry.bundle_path.as_ref().is_some_and(|bundle| {
-                        bundle.exists()
-                            && !failures.iter().any(|failure| {
-                                failure.bundle == *bundle
-                                    && !failure.reason.starts_with("scan deadline exceeded")
-                            })
-                    })
-            })
-            .cloned(),
-    );
+    plugins.extend(previous.iter().filter_map(|entry| {
+        let bundle = entry.bundle_path.as_ref()?;
+        (entry.backend == BackendKind::Vst3
+            && entry.available
+            && bundle.exists()
+            && !failures.iter().any(|failure| {
+                failure.bundle == *bundle && !failure.reason.starts_with("scan deadline exceeded")
+            }))
+        .then(|| {
+            let mut entry = entry.clone();
+            entry.enabled = !disabled.iter().any(|id| id == &entry.id);
+            entry
+        })
+    }));
     plugins.sort_by(|left, right| left.id.cmp(&right.id));
     plugins.dedup_by(|left, right| left.id == right.id);
+}
+
+fn append_scan_failures(
+    plugins: &mut Vec<PluginCatalogEntry>,
+    failures: &[PluginScanFailure],
+    disabled: &[String],
+) {
+    for failure in failures {
+        let retained_after_timeout = failure.reason.starts_with("scan deadline exceeded")
+            && plugins.iter().any(|entry| {
+                entry.backend == BackendKind::Vst3
+                    && entry.available
+                    && entry.bundle_path.as_ref() == Some(&failure.bundle)
+            });
+        if retained_after_timeout {
+            continue;
+        }
+        let id = format!("vst3:{}", failure.bundle.display());
+        plugins.push(PluginCatalogEntry {
+            enabled: !disabled.iter().any(|disabled_id| disabled_id == &id),
+            id,
+            backend: BackendKind::Vst3,
+            name: failure
+                .bundle
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            role: PluginCapability::Effect,
+            available: false,
+            availability_reason: Some(failure.reason.clone()),
+            bundle_path: Some(failure.bundle.clone()),
+        });
+    }
 }
 
 fn scan_error_message(
@@ -610,6 +750,137 @@ mod tests {
         let manager = PluginCatalogManager::default();
         manager.restore_cache(temporary.path(), &[]).unwrap();
         assert!(manager.snapshot().plugins.is_empty());
+    }
+
+    #[test]
+    fn cross_process_scan_lock_refreshes_complete_catalog_and_timeout_does_not_write_stale_cache() {
+        const CHILD_ENV: &str = "FLOAT_PLUGIN_CATALOG_LOCK_TEST_CHILD";
+        if let Some(cache_path) = std::env::var_os(CHILD_ENV) {
+            let cache_path = PathBuf::from(cache_path);
+            let bundle_dir =
+                PathBuf::from(std::env::var_os("FLOAT_PLUGIN_CATALOG_BUNDLE_DIR").unwrap());
+            let ready_path = PathBuf::from(std::env::var_os("FLOAT_PLUGIN_CATALOG_READY").unwrap());
+            let release_path =
+                PathBuf::from(std::env::var_os("FLOAT_PLUGIN_CATALOG_RELEASE").unwrap());
+            let _lock = acquire_catalog_scan_lock(&cache_path, Duration::from_secs(5)).unwrap();
+            std::fs::write(&ready_path, b"locked").unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while !release_path.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(release_path.exists(), "parent did not release child scan");
+            let complete = vec![
+                test_vst3_entry("complete-a", bundle_dir.join("CompleteA.vst3")),
+                test_vst3_entry("complete-b", bundle_dir.join("CompleteB.vst3")),
+            ];
+            save_catalog(&cache_path, &complete).unwrap();
+            return;
+        }
+
+        let temporary = tempfile::tempdir().unwrap();
+        let config_dir = temporary.path();
+        let cache_path = config_dir.join("plugin-catalog.json");
+        let bundle_dir = config_dir.join("bundles");
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+        let partial = vec![test_vst3_entry(
+            "partial-a",
+            bundle_dir.join("PartialA.vst3"),
+        )];
+        std::fs::write(bundle_dir.join("PartialA.vst3"), b"partial").unwrap();
+        std::fs::write(bundle_dir.join("CompleteA.vst3"), b"complete a").unwrap();
+        std::fs::write(bundle_dir.join("CompleteB.vst3"), b"complete b").unwrap();
+        save_catalog(&cache_path, &partial).unwrap();
+
+        let ready_path = config_dir.join("child-ready");
+        let release_path = config_dir.join("child-release");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("plugin_catalog::tests::cross_process_scan_lock_refreshes_complete_catalog_and_timeout_does_not_write_stale_cache")
+            .arg("--nocapture")
+            .env(CHILD_ENV, &cache_path)
+            .env("FLOAT_PLUGIN_CATALOG_BUNDLE_DIR", &bundle_dir)
+            .env("FLOAT_PLUGIN_CATALOG_READY", &ready_path)
+            .env("FLOAT_PLUGIN_CATALOG_RELEASE", &release_path)
+            .spawn()
+            .unwrap();
+        let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ready_path.exists() && std::time::Instant::now() < ready_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ready_path.exists(), "child did not acquire scan lock");
+
+        let manager = PluginCatalogManager::default();
+        manager.restore_cache(config_dir, &[]).unwrap();
+        manager
+            .start_scan_with_lock_timeout(
+                &crate::settings::PluginSettings::default(),
+                Duration::from_millis(75),
+            )
+            .unwrap();
+        let worker_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let completed_status = loop {
+            let status = manager.snapshot().status;
+            if !status.worker_running {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < worker_deadline,
+                "lock timeout worker stuck"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(completed_status.phase, PluginScanPhase::TimedOut);
+        assert!(
+            completed_status
+                .error
+                .as_deref()
+                .unwrap()
+                .starts_with(SCAN_LOCK_TIMEOUT_PREFIX)
+        );
+        assert_eq!(manager.snapshot().plugins, partial);
+        assert_eq!(read_catalog(&cache_path).unwrap(), partial);
+
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let (fresh_tx, fresh_rx) = std::sync::mpsc::channel();
+        let waiting_path = cache_path.clone();
+        std::thread::spawn(move || {
+            waiting_tx.send(()).unwrap();
+            let _lock = acquire_catalog_scan_lock(&waiting_path, Duration::from_secs(5)).unwrap();
+            fresh_tx
+                .send(latest_scan_catalog(Some(&waiting_path), Vec::new()))
+                .unwrap();
+        });
+        waiting_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(matches!(
+            fresh_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        std::fs::write(&release_path, b"publish complete catalog").unwrap();
+        assert!(child.wait().unwrap().success());
+        let fresh = fresh_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut retained = Vec::new();
+        merge_previous_partial_vst3(&mut retained, &fresh, &[], &[]);
+        assert_eq!(
+            retained
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["vst3:complete-a", "vst3:complete-b"]
+        );
+    }
+
+    fn test_vst3_entry(id: &str, bundle_path: PathBuf) -> PluginCatalogEntry {
+        PluginCatalogEntry {
+            id: format!("vst3:{id}"),
+            backend: BackendKind::Vst3,
+            name: id.to_owned(),
+            role: PluginCapability::Effect,
+            available: true,
+            availability_reason: None,
+            enabled: true,
+            bundle_path: Some(bundle_path),
+        }
     }
 
     #[test]
@@ -748,7 +1019,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_rescan_keeps_previously_verified_uninspected_entries() {
+    fn scan_progress_and_timeout_keep_previously_verified_uninspected_entries() {
         let temporary = tempfile::tempdir().unwrap();
         let retained_bundle = temporary.path().join("Retained.vst3");
         let rejected_bundle = temporary.path().join("Rejected.vst3");
@@ -786,17 +1057,141 @@ mod tests {
                 reason: "plugin scanner terminated unexpectedly".into(),
             },
         ];
-        let mut current = Vec::new();
+        let built_in = catalog_entries(
+            vec![PluginDescriptor::effect(
+                float_plugin::PluginId {
+                    backend: BackendKind::BuiltIn,
+                    id: "float.eq".to_owned(),
+                },
+                "Float EQ",
+            )],
+            &[],
+        );
+        let mut interim = built_in;
 
-        merge_previous_partial_vst3(&mut current, &previous, &failures);
+        // The live progress snapshot must retain the last successful VST3
+        // catalog while fast backends are published.
+        merge_previous_partial_vst3(&mut interim, &previous, &[], &[]);
+        assert_eq!(interim.len(), 3);
+
+        // A timeout keeps verified bundles that were not inspected, but drops
+        // bundles which actually failed validation.
+        let mut timed_out = Vec::new();
+        merge_previous_partial_vst3(&mut timed_out, &previous, &failures, &[]);
 
         assert_eq!(
-            current
+            timed_out
                 .iter()
                 .map(|entry| entry.id.as_str())
                 .collect::<Vec<_>>(),
             ["vst3:retained"]
         );
+    }
+
+    #[test]
+    fn timeout_placeholder_does_not_duplicate_retained_available_bundle_classes() {
+        let temporary = tempfile::tempdir().unwrap();
+        let bundle = temporary.path().join("MultiClass.vst3");
+        std::fs::write(&bundle, b"plugin bundle").unwrap();
+        let previous = ["instrument", "effect"]
+            .into_iter()
+            .map(|class| PluginCatalogEntry {
+                id: format!("vst3:{class}"),
+                backend: BackendKind::Vst3,
+                name: format!("MultiClass {class}"),
+                role: PluginCapability::Effect,
+                available: true,
+                availability_reason: None,
+                enabled: true,
+                bundle_path: Some(bundle.clone()),
+            })
+            .collect::<Vec<_>>();
+        let timed_out = [PluginScanFailure {
+            bundle: bundle.clone(),
+            reason: "scan deadline exceeded".into(),
+        }];
+
+        // A cached bundle may expose multiple plugin classes. Keep each
+        // available class and omit the conflicting unavailable placeholder.
+        let mut partial = Vec::new();
+        merge_previous_partial_vst3(&mut partial, &previous, &timed_out, &[]);
+        append_scan_failures(&mut partial, &timed_out, &[]);
+        assert_eq!(partial.len(), 2);
+        assert!(partial.iter().all(|entry| entry.available));
+        assert_eq!(
+            partial
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["vst3:effect", "vst3:instrument"]
+        );
+
+        // Without a verified cached class, the timeout placeholder explains
+        // why the bundle is currently unavailable.
+        let mut first_scan = Vec::new();
+        append_scan_failures(&mut first_scan, &timed_out, &[]);
+        assert_eq!(first_scan.len(), 1);
+        assert!(!first_scan[0].available);
+        assert_eq!(
+            first_scan[0].availability_reason.as_deref(),
+            Some("scan deadline exceeded")
+        );
+
+        // A hard validation failure invalidates cached availability and keeps
+        // the unavailable placeholder as the sole entry for that bundle.
+        let hard_failure = [PluginScanFailure {
+            bundle: bundle.clone(),
+            reason: "plugin scanner terminated unexpectedly".into(),
+        }];
+        let mut rejected = Vec::new();
+        merge_previous_partial_vst3(&mut rejected, &previous, &hard_failure, &[]);
+        append_scan_failures(&mut rejected, &hard_failure, &[]);
+        assert_eq!(rejected.len(), 1);
+        assert!(!rejected[0].available);
+        assert_eq!(rejected[0].bundle_path.as_ref(), Some(&bundle));
+    }
+
+    #[test]
+    fn partial_vst3_merge_respects_disable_changes_made_during_scan() {
+        let temporary = tempfile::tempdir().unwrap();
+        let bundle = temporary.path().join("Plugin.vst3");
+        std::fs::write(&bundle, b"plugin bundle").unwrap();
+        let previous = PluginCatalogEntry {
+            id: "vst3:plugin".into(),
+            backend: BackendKind::Vst3,
+            name: "Plugin".into(),
+            role: PluginCapability::Effect,
+            available: true,
+            availability_reason: None,
+            enabled: true,
+            bundle_path: Some(bundle),
+        };
+        let manager = PluginCatalogManager::default();
+        manager.publish_test_catalog(vec![previous.clone()]);
+
+        // A manual disable made after the scan captured `previous_plugins`
+        // must win when an interim or timeout snapshot merges that old entry.
+        manager.set_enabled("vst3:plugin", false).unwrap();
+        let disabled = manager.state.lock().unwrap().disabled.clone();
+        let mut interim = Vec::new();
+        merge_previous_partial_vst3(
+            &mut interim,
+            std::slice::from_ref(&previous),
+            &[],
+            &disabled,
+        );
+        assert_eq!(interim.len(), 1);
+        assert!(!interim[0].enabled);
+
+        let mut timed_out = Vec::new();
+        merge_previous_partial_vst3(
+            &mut timed_out,
+            std::slice::from_ref(&previous),
+            &[],
+            &disabled,
+        );
+        assert_eq!(timed_out.len(), 1);
+        assert!(!timed_out[0].enabled);
     }
 
     #[test]
@@ -859,6 +1254,23 @@ mod tests {
             error.contains("wait for it to finish or restart the app"),
             "unexpected timeout message: {error}"
         );
+    }
+
+    #[test]
+    fn scan_status_reports_worker_alive_until_it_exits_after_timeout() {
+        let manager = PluginCatalogManager::default();
+        {
+            let mut state = manager.state.lock().unwrap();
+            state.status.phase = PluginScanPhase::Scanning;
+            state.started = Some(std::time::Instant::now() - SCAN_TIMEOUT - Duration::from_secs(1));
+        }
+
+        let timed_out = manager.snapshot().status;
+        assert_eq!(timed_out.phase, PluginScanPhase::TimedOut);
+        assert!(timed_out.worker_running);
+
+        manager.state.lock().unwrap().started = None;
+        assert!(!manager.snapshot().status.worker_running);
     }
 
     #[test]

@@ -4,6 +4,8 @@ import type { MessageKey } from "./en";
 /** Vietnamese UI dictionary. Keys must exactly match the English dictionary. */
 export const vi: Record<MessageKey, string> = {
   ...en,
+  "browser.semanticRetryingFallback": "Tìm kiếm theo âm thanh tạm thời không khả dụng; đang hiển thị kết quả theo tên tệp và thẻ trong khi chỉ mục thử lại.",
+  "browser.loopIndexRefreshFailed": "Không thể cập nhật chỉ mục loop. Sẽ thử lại trong nền và hiển thị các kết quả đã tải.",
   "automation.curveMenu": "Đường cong điểm tự động hóa",
   "automation.curve": "Đường cong",
   "automation.curveLinear": "Tuyến tính",
@@ -684,6 +686,14 @@ export const vi: Record<MessageKey, string> = {
   "browser.instrument": "Nhạc cụ",
   "browser.loops": "Loop",
   "browser.loopLibrary": "Thư viện loop",
+
+  "browser.refreshLoops": "Làm mới loop",
+  "browser.loopFolders": "Thư mục",
+  "browser.addFolder": "Thêm thư mục",
+  "browser.removeFolder": "Xóa thư mục",
+  "browser.removeFolderNamed": "Xóa thư mục {folder}",
+  "browser.noLoopFolders": "Chưa có thư mục nào được đăng ký.",
+  "browser.loopIndexCapacityExceeded": "Đã đạt giới hạn dung lượng chỉ mục loop. Mở Thư mục, xóa bớt thư mục khỏi chỉ mục rồi chọn Làm mới loop. Các tệp âm thanh sẽ không bị xóa.",
   "browser.chooseLoopFolder": "Chọn thư mục chứa loop WAV",
   "browser.previewLoop": "Nghe thử {name}",
   "browser.addLoop": "Thêm {name} vào dòng thời gian",
@@ -1285,4 +1295,10 @@ export const vi: Record<MessageKey, string> = {
   "hub.startupErrorUnknown": "An unexpected error occurred during startup.",
   "aiSettings.partnerReasoningTitle": "Let the Partner think (reasoning models only)",
   "aiSettings.partnerReasoningBody": "Shows what the Partner is thinking in the Partner panel in real time. Responses become slower.",
+  "hub.pluginScanTitle": "Scanning installed plug-ins…",
+  "hub.pluginScanChecking": "Checking installed plug-ins…",
+  "hub.pluginScanProgress": "{count} plug-ins found…",
+  "hub.pluginScanIssue": "Plug-in scan needs attention",
+  "hub.pluginScanContinue": "Continue to DAW",
+
 };

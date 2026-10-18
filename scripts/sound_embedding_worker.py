@@ -21,6 +21,7 @@ MAX_SOURCE_SAMPLES = 8_000_000
 TARGET_AUDIO_RMS = 0.1
 MAX_AUDIO_GAIN = 10 ** (24 / 20)
 MAX_AUDIO_PEAK = 0.98
+MAX_AUDIO_BATCH = 4
 
 
 class WorkerError(Exception):
@@ -120,11 +121,16 @@ def handle(request: dict) -> dict:
         raise WorkerError("not_available", f"NumPy unavailable: {type(exc).__name__}") from exc
 
     operation = request.get("operation")
-    if operation not in ("embed_audio", "embed_text"):
+    if operation not in ("embed_audio", "embed_audio_batch", "embed_text"):
         raise WorkerError("invalid_input", "unsupported operation")
-    audio_input = operation == "embed_audio"
+    audio_input = operation in ("embed_audio", "embed_audio_batch")
     prompt = None
-    if audio_input:
+    if operation == "embed_audio_batch":
+        paths = request.get("paths")
+        if not isinstance(paths, list) or not paths or len(paths) > MAX_AUDIO_BATCH:
+            raise WorkerError("invalid_input", "audio batch must contain 1 to 4 paths")
+        payload = [{"audio": {"array": _audio(path), "sampling_rate": 16000}} for path in paths]
+    elif audio_input:
         payload = {"audio": {"array": _audio(request.get("path", "")), "sampling_rate": 16000}}
         preprocessing = (
             "soundfile-f32; arithmetic-mean-mono-with-phase-cancel-fallback-to-max-energy-channel; "
@@ -143,7 +149,27 @@ def handle(request: dict) -> dict:
         kwargs = {"convert_to_numpy": True, "normalize_embeddings": False, "show_progress_bar": False}
         if prompt:
             kwargs["prompt_name"] = prompt
+        if operation == "embed_audio_batch":
+            # Bound MPS and CPU working memory when the indexer supplies long clips.
+            kwargs["batch_size"] = min(2, len(payload))
+            raw_vectors = np.asarray(model.encode(payload, **kwargs), dtype=np.float32)
+            if raw_vectors.shape != (len(payload), DIMENSIONS):
+                raise WorkerError("invalid_model_output", "model returned invalid batch vectors")
+            vectors = []
+            for raw_vector in raw_vectors:
+                norm = float(np.linalg.norm(raw_vector))
+                if not np.isfinite(raw_vector).all() or not np.isfinite(norm) or norm <= 1e-12:
+                    raise WorkerError("invalid_model_output", "model returned an invalid embedding vector")
+                vectors.append((raw_vector / norm).tolist())
+            return {"ok": True, "embeddings": [
+                {"space_profile": SPACE_PROFILE, "vector": vector, "model_id": model_id,
+                 "revision": revision, "dimensions": DIMENSIONS, "normalization": "l2",
+                 "prompt": None, "preprocessing": "soundfile-f32; arithmetic-mean-mono-with-phase-cancel-fallback-to-max-energy-channel; soxr-HQ-16000Hz; rms=-20dBFS; max-gain=24dB; peak<=0.98; Gemma-audio"}
+                for vector in vectors
+            ]}
         vector = np.asarray(model.encode(payload, **kwargs), dtype=np.float32).reshape(-1)
+    except WorkerError:
+        raise
     except Exception as exc:
         raise WorkerError("inference_failed", f"embedding inference failed: {type(exc).__name__}") from exc
     if vector.shape != (DIMENSIONS,) or not np.isfinite(vector).all():

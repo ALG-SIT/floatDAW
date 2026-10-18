@@ -4,6 +4,8 @@ import type { MessageKey } from "./en";
 /** German UI dictionary. Keys must exactly match the English dictionary. */
 export const de: Record<MessageKey, string> = {
   ...en,
+  "browser.semanticRetryingFallback": "Die Klangsuche ist vorübergehend nicht verfügbar. Dateinamen- und Schlagworttreffer werden angezeigt, während der Index es erneut versucht.",
+  "browser.loopIndexRefreshFailed": "Der Loop-Index konnte nicht aktualisiert werden. Im Hintergrund wird es erneut versucht; bereits abgerufene Ergebnisse werden angezeigt.",
   "automation.curveMenu": "Kurve des Automationspunkts",
   "automation.curve": "Kurve",
   "automation.curveLinear": "Linear",
@@ -688,7 +690,15 @@ export const de: Record<MessageKey, string> = {
   "projectStart.guideTrack": "Songidee", "projectStart.guideMarkersUndo": "Geführte Songabschnitte hinzufügen",
   "projectStart.markerIntro": "Intro · Loop oder Instrument hinzufügen", "projectStart.markerVerse": "Strophe · Part aufnehmen", "projectStart.markerChorus": "Refrain · Sound aufbauen",
   "browser.add": "Hinzufügen", "browser.addToProject": "Zum Projekt hinzufügen", "browser.record": "Aufnehmen", "browser.file": "Datei", "browser.instrument": "Instrument", "browser.loops": "Loops",
-  "browser.loopLibrary": "Loop-Bibliothek", "browser.chooseLoopFolder": "Ordner mit WAV-Loops auswählen", "browser.previewLoop": "{name} vorhören", "browser.addLoop": "{name} zur Timeline hinzufügen", "browser.audioLoop": "Audio-Loop",
+  "browser.loopLibrary": "Loop-Bibliothek",
+  "browser.refreshLoops": "Loops aktualisieren",
+  "browser.loopFolders": "Ordner",
+  "browser.addFolder": "Ordner hinzufügen",
+  "browser.removeFolder": "Ordner entfernen",
+  "browser.removeFolderNamed": "Ordner {folder} entfernen",
+  "browser.noLoopFolders": "Keine Ordner registriert.",
+  "browser.loopIndexCapacityExceeded": "Die Kapazität des Loop-Index ist erreicht. Öffne Ordner, entferne Ordner aus dem Index und wähle dann Loops aktualisieren. Audiodateien werden nicht gelöscht.",
+  "browser.chooseLoopFolder": "Ordner mit WAV-Loops auswählen", "browser.previewLoop": "{name} vorhören", "browser.addLoop": "{name} zur Timeline hinzufügen", "browser.audioLoop": "Audio-Loop",
   "aiDock.label": "Float AI fragen", "aiDock.placeholder": "z. B. Gesang etwas nach vorne bringen", "aiDock.target": "Ziel", "aiDock.noTarget": "Spur oder Clip auswählen", "aiDock.projectTarget": "Projekt · neue Spur", "aiDock.newTrackName": "KI-Idee", "aiDock.plan": "Plan erstellen", "aiDock.openPlans": "KI-Pläne öffnen",
   "aiDock.chooseTarget": "Wähle vor dem KI-Plan eine Spur oder einen Clip.", "aiDock.planReady": "Ein geprüfter Plan für {target} ist bereit.",
   "partner.planTitle": "Bearbeitbarer Plan", "partner.strength": "Stärke", "partner.updatePlan": "Plan aktualisieren und erneut prüfen", "partner.retry": "Im aktuellen Projekt erneut versuchen", "partner.cancel": "Abbrechen", "partner.stop": "Stopp", "partner.discardDraft": "Entwurf verwerfen",
@@ -1318,4 +1328,11 @@ export const de: Record<MessageKey, string> = {
   "hub.startupErrorUnknown": "An unexpected error occurred during startup.",
   "aiSettings.partnerReasoningTitle": "Let the Partner think (reasoning models only)",
   "aiSettings.partnerReasoningBody": "Shows what the Partner is thinking in the Partner panel in real time. Responses become slower.",
+
+  "hub.pluginScanTitle": "Scanning installed plug-ins…",
+  "hub.pluginScanChecking": "Checking installed plug-ins…",
+  "hub.pluginScanProgress": "{count} plug-ins found…",
+  "hub.pluginScanIssue": "Plug-in scan needs attention",
+  "hub.pluginScanContinue": "Continue to DAW",
+
 };

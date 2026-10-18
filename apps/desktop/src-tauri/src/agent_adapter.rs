@@ -20,10 +20,50 @@ use std::sync::{Arc, Mutex};
 #[serde(deny_unknown_fields)]
 struct EmptyArgs {}
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct LoopSearchArgs {
+    /// Natural-language description or filename keywords.
+    query: String,
+    /// Maximum result count (1-100, default 20).
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct LoopInspectArgs {
+    /// Stable loop ID returned by search_loop_library.
+    id: String,
+}
+
 /// Default and maximum page sizes for the agent plug-in catalog. A full
 /// catalog of several hundred plug-ins does not fit an agent's context.
 const DEFAULT_PLUGIN_CATALOG_LIMIT: usize = 50;
 const MAX_PLUGIN_CATALOG_LIMIT: usize = 200;
+const READ_ONLY_AGENT_METHODS: &[&str] = &[
+    "get_plugin_catalog",
+    "get_plugin_scan_status",
+    "get_import_status",
+    "get_export_status",
+    "search_loop_library",
+    "get_loop_library_index_status",
+    "inspect_loop_library_item",
+    "refresh_loop_library_index",
+    "capture_status",
+    "analyze_audio_file",
+];
+
+fn loop_index_refresh_description() -> AgentToolDescription {
+    description::<EmptyArgs>(
+        "refresh_loop_library_index",
+        "Force a background refresh of the local loop search index and return its current indexing status.",
+    )
+}
+
+fn shared_method_requires_execution(method: &str) -> bool {
+    !READ_ONLY_AGENT_METHODS.contains(&method)
+}
 
 /// Plug-in role filter for `get_plugin_catalog`.
 #[derive(Clone, Copy, Deserialize, JsonSchema)]
@@ -499,6 +539,19 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                 "Read installed plug-ins and scan status. Filter by query, role, or usable_only; results are paged (default 50, use next_offset for more).",
             ),
             description::<EmptyArgs>("get_plugin_scan_status", "Read plug-in discovery progress."),
+            description::<LoopSearchArgs>(
+                "search_loop_library",
+                "Search user-approved local loop folders by natural-language audio description and filename. Returns local source paths, similarity scores and measured audio metadata. Import a chosen path with import_media_new_track or import_media_to_track.",
+            ),
+            description::<EmptyArgs>(
+                "get_loop_library_index_status",
+                "Read loop indexing progress and retry state without running inference or requesting a refresh.",
+            ),
+            description::<LoopInspectArgs>(
+                "inspect_loop_library_item",
+                "Read analyzed format, duration, level and source details for a loop returned by search_loop_library.",
+            ),
+            loop_index_refresh_description(),
             description::<EmptyArgs>(
                 "start_plugin_scan",
                 "Start the app-wide isolated plug-in discovery scan.",
@@ -562,15 +615,7 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
         if let Some(required) = crate::agent_plugin_presets::requires_execution(method) {
             return required;
         }
-        !matches!(
-            method,
-            "get_plugin_catalog"
-                | "get_plugin_scan_status"
-                | "get_import_status"
-                | "get_export_status"
-                | "capture_status"
-                | "analyze_audio_file"
-        )
+        shared_method_requires_execution(method)
     }
 
     fn save_project(&self) -> Option<ToolResult<Value>> {
@@ -664,6 +709,30 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                 });
         }
         match method {
+            "search_loop_library" => {
+                let args: LoopSearchArgs = decode(params)?;
+                let result = crate::loop_search::search(
+                    &self.config_dir,
+                    &args.query,
+                    args.limit.unwrap_or(20),
+                )
+                .map_err(desktop_error)?;
+                Ok(result)
+            }
+            "get_loop_library_index_status" => {
+                let _: EmptyArgs = decode(params)?;
+                Ok(crate::loop_search::get_loop_library_index_status(
+                    &self.config_dir,
+                ))
+            }
+            "inspect_loop_library_item" => {
+                let args: LoopInspectArgs = decode(params)?;
+                crate::loop_search::inspect(&self.config_dir, &args.id).map_err(desktop_error)
+            }
+            "refresh_loop_library_index" => {
+                let _: EmptyArgs = decode(params)?;
+                Ok(crate::loop_search::request_refresh(&self.config_dir, true))
+            }
             "analyze_audio_file" => {
                 let args: AnalyzeAudioFileArgs = decode(params)?;
                 serde_json::to_value(analyze_audio_file(&args.path, args.kind, args.range)?)
@@ -884,6 +953,90 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
 }
 
 #[cfg(test)]
+mod loop_index_agent_api_tests {
+    use super::*;
+
+    #[test]
+    fn loop_index_refresh_is_described_and_does_not_require_project_execution() {
+        let description = loop_index_refresh_description();
+        assert_eq!(description.method, "refresh_loop_library_index");
+        assert!(description.description.contains("background refresh"));
+        assert!(description.parameters.is_object());
+        assert!(!shared_method_requires_execution(
+            "refresh_loop_library_index"
+        ));
+        assert!(shared_method_requires_execution("import_media_new_track"));
+        assert!(!shared_method_requires_execution(
+            "get_loop_library_index_status"
+        ));
+    }
+
+    #[test]
+    fn read_only_agent_can_force_loop_index_refresh_without_project_revision_change() {
+        const CHILD_ENV: &str = "FLOAT_LOOP_REFRESH_READ_ONLY_TEST_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let test_binary = std::env::current_exe().unwrap();
+            let mut child = std::process::Command::new(test_binary)
+                .arg("--exact")
+                .arg("agent_adapter::loop_index_agent_api_tests::read_only_agent_can_force_loop_index_refresh_without_project_revision_change")
+                .arg("--nocapture")
+                .env(CHILD_ENV, "1")
+                .spawn()
+                .unwrap();
+            assert!(child.wait().unwrap().success());
+            return;
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path().join("config");
+        let booted = crate::boot::boot_runtime(
+            &crate::boot::BootOptions {
+                project_dir: directory.path().join("refresh-test.floatproj"),
+                force_new: true,
+                app_version: "test".into(),
+                config_dir: config_dir.clone(),
+                work_root: directory.path().join("work"),
+                audio: crate::AudioMode::Null,
+                plugin_catalog: None,
+            },
+            &crate::boot::NonInteractivePrompter::default(),
+        )
+        .unwrap();
+        let runtime = booted.runtime;
+        let api = float_tools::ToolApi::new_with_draft_store(
+            Arc::clone(&runtime._service),
+            "loop-index-read-only-test",
+            float_core::PermissionLevel::ReadOnly,
+            None,
+            float_tools::DraftStore::default(),
+        );
+        let adapter: Arc<dyn SharedAgentAdapter> = runtime.agent_adapter.clone();
+        api.install_agent_adapter(&adapter);
+        let before = runtime._service.snapshot().unwrap().revision().get();
+
+        let status = api
+            .agent_call("get_loop_library_index_status", json!({}))
+            .unwrap();
+        assert!(status["indexing"].is_boolean());
+        assert!(status["total"].is_number());
+        assert!(status["embedded"].is_number());
+        assert!(status["retry_pending"].is_boolean());
+
+        let response = api
+            .agent_call("refresh_loop_library_index", json!({}))
+            .unwrap();
+
+        assert_eq!(response["queued"], true);
+        assert!(response["indexing"].is_boolean());
+        assert!(response["total"].is_number());
+        let after = runtime._service.snapshot().unwrap().revision().get();
+        assert_eq!(after, before);
+
+        runtime.shutdown().unwrap();
+    }
+}
+
+#[cfg(test)]
 mod audio_file_tests {
     use super::*;
 
@@ -988,6 +1141,8 @@ mod plugin_catalog_page_tests {
                 phase: PluginScanPhase::Ready,
                 scan_id: 3,
                 discovered: 320,
+                stage: None,
+                worker_running: false,
                 error: None,
             },
         }

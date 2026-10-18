@@ -72,6 +72,7 @@ describe("PluginsSettingsSection", () => {
       phase: "ready",
       scan_id: 1,
       discovered: 4,
+      stage: null,
       error: null,
     },
   };
@@ -194,7 +195,7 @@ describe("PluginsSettingsSection", () => {
       if (cmd === "get_plugin_catalog") {
         return {
           plugins: [defaultCatalog.plugins[0], midiEffect],
-          status: { phase: "ready", scan_id: 7, discovered: 2, error: null },
+          status: { phase: "ready", scan_id: 7, discovered: 2, stage: null, error: null },
         } satisfies PluginCatalogSnapshot;
       }
       if (cmd === "get_app_settings") {
@@ -220,7 +221,7 @@ describe("PluginsSettingsSection", () => {
       if (cmd === "get_plugin_catalog") {
         return {
           plugins: [],
-          status: { phase: "idle", scan_id: 0, discovered: 0, error: null },
+          status: { phase: "idle", scan_id: 0, discovered: 0, stage: null, error: null },
         };
       }
       if (cmd === "get_app_settings") return { plugins: { vst3_paths: [], clap_paths: [], disabled: [] } };
@@ -243,22 +244,22 @@ describe("PluginsSettingsSection", () => {
       if (cmd === "get_plugin_catalog") {
         return {
           plugins: currentPhase === "ready" ? defaultCatalog.plugins : [],
-          status: { phase: currentPhase, scan_id: 1, discovered, error: null },
+          status: { phase: currentPhase, scan_id: 1, discovered, stage: null, error: null },
         };
       }
       if (cmd === "get_app_settings") return { plugins: { vst3_paths: [], clap_paths: [], disabled: [] } };
       if (cmd === "start_plugin_scan") {
         currentPhase = "scanning";
         discovered = 2;
-        return { phase: "scanning", scan_id: 2, discovered: 2, error: null };
+        return { phase: "scanning", scan_id: 2, discovered: 2, stage: null, error: null };
       }
       if (cmd === "get_plugin_scan_status") {
         if (currentPhase === "scanning") {
           currentPhase = "ready";
           discovered = 4;
-          return { phase: "ready", scan_id: 2, discovered: 4, error: null };
+          return { phase: "ready", scan_id: 2, discovered: 4, stage: null, error: null };
         }
-        return { phase: currentPhase, scan_id: 2, discovered, error: null };
+        return { phase: currentPhase, scan_id: 2, discovered, stage: null, error: null };
       }
       return null;
     });
@@ -290,12 +291,68 @@ describe("PluginsSettingsSection", () => {
     }));
   });
 
+  it("continues polling after a UI timeout while the scan worker is still running", async () => {
+    let catalogLoads = 0;
+    let statusPolls = 0;
+    const onPluginCatalogChange = vi.fn();
+
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_plugin_catalog") {
+        catalogLoads += 1;
+        if (catalogLoads === 1) {
+          return {
+            plugins: [],
+            status: { phase: "timed_out", worker_running: true, scan_id: 5, discovered: 2, stage: "validating", error: "status request timed out" },
+          };
+        }
+        return {
+          ...defaultCatalog,
+          status: { phase: "ready", worker_running: false, scan_id: 5, discovered: 4, stage: null, error: null },
+        };
+      }
+      if (cmd === "get_app_settings") return { plugins: { vst3_paths: [], clap_paths: [], disabled: [] } };
+      if (cmd === "get_plugin_scan_status") {
+        statusPolls += 1;
+        if (statusPolls === 1) {
+          return { phase: "timed_out", worker_running: true, scan_id: 5, discovered: 3, stage: "validating", error: "status request timed out" };
+        }
+        return { phase: "ready", worker_running: false, scan_id: 5, discovered: 4, stage: null, error: null };
+      }
+      return null;
+    });
+
+    await renderSection({ onPluginCatalogChange });
+    expect(container.textContent).toContain("Scanning…");
+    expect(container.textContent).not.toContain("timed out");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(statusPolls).toBe(1);
+    expect(catalogLoads).toBe(1);
+    expect(container.textContent).toContain("Scanning…");
+    expect(container.textContent).not.toContain("timed out");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+
+    expect(statusPolls).toBe(2);
+    expect(catalogLoads).toBe(2);
+    expect(container.textContent).toContain("Catalog ready (4 plugins)");
+    expect(container.textContent).toContain("Pro-Q 3");
+    expect(onPluginCatalogChange).toHaveBeenLastCalledWith(expect.objectContaining({
+      plugins: defaultCatalog.plugins,
+      status: expect.objectContaining({ phase: "ready", worker_running: false }),
+    }));
+  });
+
   it("shows visible error on scan failure and timeout with retry option", async () => {
     mockInvoke.mockImplementation(async (cmd) => {
       if (cmd === "get_plugin_catalog") {
         return {
           plugins: [],
-          status: { phase: "failed", scan_id: 1, discovered: 0, error: "Scanner terminated unexpectedly" },
+          status: { phase: "failed", scan_id: 1, discovered: 0, stage: null, error: "Scanner terminated unexpectedly" },
         };
       }
       if (cmd === "get_app_settings") return { plugins: { vst3_paths: [], clap_paths: [], disabled: [] } };
@@ -329,7 +386,7 @@ describe("PluginsSettingsSection", () => {
   it("surfaces a scan status polling failure instead of pretending the scan finished", async () => {
     mockInvoke.mockImplementation(async (cmd) => {
       if (cmd === "get_plugin_catalog") {
-        return { plugins: [], status: { phase: "scanning", scan_id: 1, discovered: 0, error: null } };
+        return { plugins: [], status: { phase: "scanning", scan_id: 1, discovered: 0, stage: null, error: null } };
       }
       if (cmd === "get_app_settings") return { plugins: { vst3_paths: [], clap_paths: [], disabled: [] } };
       if (cmd === "get_plugin_scan_status") throw new Error("scan status unavailable");

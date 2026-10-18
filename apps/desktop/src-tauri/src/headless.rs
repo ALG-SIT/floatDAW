@@ -112,7 +112,9 @@ pub fn run_headless(args: &LaunchArgs) -> Result<(), Box<dyn std::error::Error>>
         } else {
             AudioMode::Device
         },
-        plugin_catalog: None,
+        // Keep the projectless catalog available to the shared agent API and
+        // start the same background discovery pass used by the desktop shell.
+        plugin_catalog: Some(crate::plugin_catalog::PluginCatalogManager::default()),
     };
     let prompter = NonInteractivePrompter {
         on_unclean: args.on_unclean,

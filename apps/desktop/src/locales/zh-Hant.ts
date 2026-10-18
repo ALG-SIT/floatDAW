@@ -4,6 +4,8 @@ import type { MessageKey } from "./en";
 /** Traditional Chinese UI dictionary. Keys must exactly match the English dictionary. */
 export const zhHant: Record<MessageKey, string> = {
   ...en,
+  "browser.semanticRetryingFallback": "聲音內容搜尋暫時無法使用；索引重試期間會顯示檔名和標籤比對結果。",
+  "browser.loopIndexRefreshFailed": "循環索引更新失敗。將在背景重試，並顯示已取得的結果。",
   "automation.curveMenu": "自動化點曲線",
   "automation.curve": "曲線",
   "automation.curveLinear": "線性",
@@ -684,10 +686,22 @@ export const zhHant: Record<MessageKey, string> = {
   "browser.instrument": "樂器",
   "browser.loops": "循環樂段",
   "browser.loopLibrary": "循環樂段資料庫",
+
+  "browser.refreshLoops": "更新循環樂段",
+  "browser.loopFolders": "資料夾",
+  "browser.addFolder": "新增資料夾",
+  "browser.removeFolder": "移除資料夾",
+  "browser.removeFolderNamed": "移除資料夾 {folder}",
+  "browser.noLoopFolders": "尚未登錄任何資料夾。",
+  "browser.loopIndexCapacityExceeded": "循環樂段索引已達容量上限。開啟「資料夾」，從索引中移除部分資料夾，再選擇「更新循環樂段」。音訊檔案不會被刪除。",
   "browser.chooseLoopFolder": "選擇 WAV 循環樂段檔案夾",
   "browser.previewLoop": "試聽 {name}",
   "browser.addLoop": "將 {name} 加入時間軸",
   "browser.audioLoop": "音訊循環樂段",
+  "browser.semanticSearch": "依聲音內容搜尋",
+  "browser.semanticSearchOn": "聲音內容搜尋已啟用",
+  "browser.searchingLoops": "正在搜尋循環樂段…",
+  "browser.semanticUnavailable": "離線時無法進行聲音語意搜尋，目前依檔名和標籤顯示結果。",
   "aiDock.label": "詢問 Float AI",
   "aiDock.placeholder": "例如：讓人聲稍微往前一點",
   "aiDock.target": "目標",
@@ -1224,4 +1238,10 @@ export const zhHant: Record<MessageKey, string> = {
   "hub.startupErrorUnknown": "An unexpected error occurred during startup.",
   "aiSettings.partnerReasoningTitle": "Let the Partner think (reasoning models only)",
   "aiSettings.partnerReasoningBody": "Shows what the Partner is thinking in the Partner panel in real time. Responses become slower.",
+  "hub.pluginScanTitle": "正在掃描已安裝的外掛…",
+  "hub.pluginScanChecking": "正在檢查已安裝的外掛…",
+  "hub.pluginScanProgress": "已找到 {count} 個外掛…",
+  "hub.pluginScanIssue": "外掛掃描需要處理",
+  "hub.pluginScanContinue": "繼續進入 DAW",
+
 };

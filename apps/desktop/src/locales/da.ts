@@ -4,6 +4,8 @@ import type { MessageKey } from "./en";
 /** Danish UI dictionary. Keys must exactly match the English dictionary. */
 export const da: Record<MessageKey, string> = {
   ...en,
+  "browser.semanticRetryingFallback": "Lydsøgning er midlertidigt utilgængelig; viser filnavn- og tagmatch, mens indekset prøver igen.",
+  "browser.loopIndexRefreshFailed": "Loop-indekset kunne ikke opdateres. Der prøves igen i baggrunden, og allerede hentede resultater vises.",
   "automation.curveMenu": "Automationspunktets kurve",
   "automation.curve": "Kurve",
   "automation.curveLinear": "Lineær",
@@ -684,6 +686,13 @@ export const da: Record<MessageKey, string> = {
   "browser.instrument": "Instrument",
   "browser.loops": "Loops",
   "browser.loopLibrary": "Loopbibliotek",
+  "browser.refreshLoops": "Opdater loops",
+  "browser.loopFolders": "Mapper",
+  "browser.addFolder": "Tilføj mappe",
+  "browser.removeFolder": "Fjern mappe",
+  "browser.removeFolderNamed": "Fjern mappen {folder}",
+  "browser.noLoopFolders": "Ingen mapper er registreret.",
+  "browser.loopIndexCapacityExceeded": "Loop-indeksets kapacitet er nået. Åbn Mapper, fjern mapper fra indekset, og vælg derefter Opdater loops. Lydfilerne slettes ikke.",
   "browser.chooseLoopFolder": "Vælg en mappe med WAV-loops",
   "browser.previewLoop": "Lyt til {name}",
   "browser.addLoop": "Føj {name} til tidslinjen",
@@ -1326,4 +1335,11 @@ export const da: Record<MessageKey, string> = {
   "hub.startupErrorUnknown": "An unexpected error occurred during startup.",
   "aiSettings.partnerReasoningTitle": "Let the Partner think (reasoning models only)",
   "aiSettings.partnerReasoningBody": "Shows what the Partner is thinking in the Partner panel in real time. Responses become slower.",
+
+  "hub.pluginScanTitle": "Scanning installed plug-ins…",
+  "hub.pluginScanChecking": "Checking installed plug-ins…",
+  "hub.pluginScanProgress": "{count} plug-ins found…",
+  "hub.pluginScanIssue": "Plug-in scan needs attention",
+  "hub.pluginScanContinue": "Continue to DAW",
+
 };

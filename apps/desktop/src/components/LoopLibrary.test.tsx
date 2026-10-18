@@ -278,4 +278,114 @@ describe("LoopLibrary", () => {
     expect(previewBtnPlaying.querySelector('[data-icon="stop"]')).not.toBeNull();
     expect(previewBtnPlaying.querySelector('[data-icon="play"]')).toBeNull();
   });
+
+  it("shows semantic results, imports the selected source, and reports degraded search", async () => {
+    const onImport = vi.fn();
+    const entry = makeEntries(1)[0];
+    const semanticResult = {
+      ...entry,
+      name: "Dusty break",
+      score: 0.91,
+      semantic: false,
+      analysis: { description: "2.0s, 16 kHz, punchy low drums" },
+    };
+    const props = await renderLibrary({
+      entries: [entry],
+      query: "dusty vinyl drums",
+      semanticResults: [semanticResult],
+      onSemanticSearch: vi.fn(),
+      semanticSearchNotice: "Semantic search is unavailable offline.",
+      onImport,
+    });
+    const modeButton = container.querySelector(".loop-library-search-mode button") as HTMLButtonElement;
+    await act(async () => modeButton.click());
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 350)));
+
+    expect(container.textContent).toContain("Dusty break");
+    expect(container.textContent).toContain("punchy low drums");
+    expect(container.textContent).toContain("Semantic search is unavailable offline.");
+    const importButton = container.querySelector(".loop-entry button:last-child") as HTMLButtonElement;
+    await act(async () => importButton.click());
+    expect(onImport).toHaveBeenCalledWith(semanticResult.path);
+    expect(props.onSemanticSearch).toHaveBeenCalledWith("dusty vinyl drums");
+  });
+
+  it("shows indexed semantic results when the local folder has no entries", async () => {
+    const entry = {
+      ...makeEntries(1)[0],
+      name: "Newly indexed ambient loop",
+      score: 0.94,
+      semantic: true,
+      analysis: { description: "Warm pads with a slow attack" },
+    };
+    await renderLibrary({
+      entries: [],
+      query: "ambient texture",
+      semanticResults: [entry],
+      onSemanticSearch: vi.fn(),
+    });
+
+    await act(async () => {
+      (container.querySelector(".loop-library-search-mode button") as HTMLButtonElement).click();
+    });
+
+    expect(container.textContent).toContain("Newly indexed ambient loop");
+    expect(container.textContent).toContain("Warm pads with a slow attack");
+    expect(container.querySelector(".loop-library-empty")).toBeNull();
+    expect(container.querySelectorAll(".loop-entry")).toHaveLength(1);
+  });
+
+  it("defers semantic index polling while any search is busy, then resumes", async () => {
+    vi.useFakeTimers();
+    try {
+      const onSemanticSearch = vi.fn();
+      const props = {
+        entries: makeEntries(1),
+        query: "ambient",
+        semanticResults: [],
+        semanticSearchPending: true,
+        semanticSearchBusy: true,
+        onSemanticSearch,
+      };
+      await renderLibrary(props);
+      await act(async () => {
+        (container.querySelector(".loop-library-search-mode button") as HTMLButtonElement).click();
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      expect(onSemanticSearch).toHaveBeenCalledTimes(1);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+      expect(onSemanticSearch).toHaveBeenCalledTimes(1);
+
+      await renderLibrary({ ...props, semanticSearchBusy: false });
+      await act(async () => { await vi.advanceTimersByTimeAsync(1499); });
+      expect(onSemanticSearch).toHaveBeenCalledTimes(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(onSemanticSearch).toHaveBeenCalledTimes(2);
+      expect(onSemanticSearch).toHaveBeenLastCalledWith("ambient");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("exposes a refresh-index action and disables it while refresh is pending", async () => {
+    const onRefreshIndex = vi.fn();
+    const props = {
+      entries: [],
+      query: "",
+      onRefreshIndex,
+      refreshIndexBusy: false,
+    };
+    await renderLibrary(props);
+    const refreshButton = Array.from(container.querySelectorAll("button"))
+      .find((button) => button.textContent === "Refresh loops") as HTMLButtonElement;
+    expect(refreshButton).toBeTruthy();
+    expect(refreshButton.disabled).toBe(false);
+    await act(async () => { refreshButton.click(); });
+    expect(onRefreshIndex).toHaveBeenCalledTimes(1);
+
+    await renderLibrary({ ...props, refreshIndexBusy: true });
+    expect(Array.from(container.querySelectorAll("button"))
+      .find((button) => button.textContent === "Refresh loops")?.disabled).toBe(true);
+  });
 });

@@ -91,6 +91,25 @@ PowerShell のネイティブ引数 quoting を避ける場合、JSON-lines の
 Windows では Git Bash から実行する（PowerShell からは Git の bash.exe を指定できる）。
 ゴールデン回帰は `cargo test -p float-engine --test golden_render_0082`。
 
+## ローカルループの検索と利用
+
+設定したLoopフォルダのWAVをローカルで解析し、`sound-library/loop-index.json`へ増分保存する。サイズと更新時刻が変わらず、現在のモデル空間に合うベクトルがある音源は再処理しない。新規音源や変更音源は4件ずつ読み込み、Gemmaへの推論は2件ずつ行う。GemmaモデルのID・revision・前処理が変わるとベクトルを作り直す。音声解析は最大60秒または16 Miサンプルを対象にし、結果に`truncated`と`analyzed_seconds`を含める。Gemmaが使えない場合はファイル名とタグで検索し、音声の意味による一致として報告しない。
+
+```powershell
+target/debug/floatctl.exe --project P refresh_loop_library_index '{}'
+target/debug/floatctl.exe --project P get_loop_library_index_status '{}'
+target/debug/floatctl.exe --project P search_loop_library '{"query":"warm dusty vinyl drum break","limit":10}'
+target/debug/floatctl.exe --project P inspect_loop_library_item '{"id":"loop:<id>"}'
+# 検索結果のpathを使い、通常のimport_media_new_trackへ接続する。
+target/debug/floatctl.exe --project P import_media_new_track '{"path":"<result path>","start_sample":0,"job_id":"loop-search-import-1"}'
+target/debug/floatctl.exe --project P get_import_status '{"job_id":"loop-search-import-1"}'
+target/debug/floatctl.exe --project P state
+```
+
+`search_loop_library`は保存済みindexから候補を検索し、バックグラウンド更新中は`index.indexing=true`を返す。`refresh_loop_library_index`は更新をキューへ入れ、直ちに現在の件数を返す。結果は設定済みfolderの実体パスに属する音源だけに絞る。AI Partnerは検索結果の`path`と`analysis.description`を確認して選択し、revisionを検査する通常のimport toolでプロジェクトへ追加する。
+
+更新中は`get_loop_library_index_status`で件数と`indexing`、`retry_pending`、失敗理由を確認する。この読み取りは索引更新もテキスト推論も起動しない。更新と再試行待ちが終わったら、同じ検索語で候補を取得する。
+
 ## 外部プラグイン（VST3）
 
 SDK の取得とリファレンスプラグインのビルドは `docs/windows_build.md` を参照。
@@ -239,3 +258,11 @@ revision検査、別インスタンスへのheadless読み込みと発音を確�
 `--plugin-id`で対象を変え、UIだけで音源を読み込める製品は画面操作と状態取得も別に確認する。
 モデルがない場合はメタデータ検索へ切り替わるため、semantic検索の受け入れとは分ける。
 音色ライブラリの構成とAgent operationは[ADR-0112](../adr/0112-captured-plugin-sound-search.md)に示す。
+
+## ループ検索の実モデル受け入れ
+
+```sh
+python3 scripts/verify_loop_search.py --bin-dir target/debug --embedding-config '/path/to/sound-library/embedding-runtime.json' --output tmp/loop-acceptance
+```
+
+この検証は生成したWAVと独立した設定を使い、音声ベクトル、数値解析、共通Agent APIでの検索、素材の取り込み、Undoを確認する。検索順位の一般的な精度は、この少数の素材だけでは評価しない。構成は[ADR-0113](../adr/0113-loop-library-search-and-docked-workspace.md)に示す。

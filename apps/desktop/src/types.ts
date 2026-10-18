@@ -1026,8 +1026,11 @@ export type PluginScanPhase = "idle" | "scanning" | "ready" | "failed" | "timed_
 
 export interface PluginScanStatus {
   phase: PluginScanPhase;
+  /** The scan worker may remain active after the reporting deadline. */
+  worker_running?: boolean;
   scan_id: number;
   discovered: number;
+  stage: "discovering" | "validating" | null;
   error: string | null;
 }
 

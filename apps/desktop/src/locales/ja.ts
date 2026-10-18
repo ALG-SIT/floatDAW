@@ -4,6 +4,8 @@ import type { MessageKey } from "./en";
 /** Japanese UI dictionary. Keys must exactly match the English dictionary. */
 export const ja: Record<MessageKey, string> = {
   ...en,
+  "browser.semanticRetryingFallback": "音の内容による検索は一時的に利用できません。索引の再試行中はファイル名とタグで検索します。",
+  "browser.loopIndexRefreshFailed": "ループ索引の更新に失敗しました。バックグラウンドで再試行し、取得済みの結果を表示します。",
   "automation.curveMenu": "オートメーションポイントのカーブ",
   "automation.curve": "カーブ",
   "automation.curveLinear": "リニア",
@@ -763,6 +765,17 @@ export const ja: Record<MessageKey, string> = {
   "browser.previewLoop": "{name}を試聴",
   "browser.addLoop": "{name}をタイムラインへ追加",
   "browser.audioLoop": "オーディオループ",
+  "browser.semanticSearch": "音の内容で検索",
+  "browser.semanticSearchOn": "音の内容で検索中",
+  "browser.refreshLoops": "ループを更新",
+  "browser.loopFolders": "フォルダー",
+  "browser.addFolder": "フォルダーを追加",
+  "browser.removeFolder": "登録解除",
+  "browser.removeFolderNamed": "{folder}を登録解除",
+  "browser.noLoopFolders": "フォルダーは登録されていません。",
+  "browser.searchingLoops": "ループを検索しています…",
+  "browser.semanticUnavailable": "オフラインでは音の内容による検索を使えません。ファイル名とタグで検索します。",
+  "browser.loopIndexCapacityExceeded": "ループ索引の容量上限です。「フォルダー」で登録を一部解除してから「ループを更新」を実行してください。音声ファイルは削除されません。",
   "aiDock.label": "Float AIに頼む",
   "aiDock.placeholder": "例：8小節のサビを作り、音のバランスも確認して",
   "aiDock.target": "対象",
@@ -1479,4 +1492,10 @@ export const ja: Record<MessageKey, string> = {
   "hub.startupErrorUnknown": "起動中に予期しないエラーが発生しました。",
   "aiSettings.partnerReasoningTitle": "パートナーに考えさせる(思考に対応したモデルのみ)",
   "aiSettings.partnerReasoningBody": "考えている内容をパートナー欄にリアルタイムで表示します。応答は遅くなります。",
+  "hub.pluginScanTitle": "インストール済みプラグインをスキャンしています…",
+  "hub.pluginScanChecking": "プラグインを確認しています…",
+  "hub.pluginScanProgress": "プラグインを{count}個検出しました…",
+  "hub.pluginScanIssue": "プラグインスキャンを完了できませんでした",
+  "hub.pluginScanContinue": "DAWを開く",
+
 };

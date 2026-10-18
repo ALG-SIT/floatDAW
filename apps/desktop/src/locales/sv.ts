@@ -4,6 +4,8 @@ import type { MessageKey } from "./en";
 /** Swedish UI dictionary. Keys must exactly match the English dictionary. */
 export const sv: Record<MessageKey, string> = {
   ...en,
+  "browser.semanticRetryingFallback": "Ljudsökning är tillfälligt otillgänglig. Visar filnamns- och taggträffar medan indexet försöker igen.",
+  "browser.loopIndexRefreshFailed": "Loopindexet kunde inte uppdateras. Ett nytt försök görs i bakgrunden och redan hämtade resultat visas.",
   "automation.curveMenu": "Automationspunktets kurva",
   "automation.curve": "Kurva",
   "automation.curveLinear": "Linjär",
@@ -684,10 +686,22 @@ export const sv: Record<MessageKey, string> = {
   "browser.instrument": "Instrument",
   "browser.loops": "Loopar",
   "browser.loopLibrary": "Loopbibliotek",
+
+  "browser.refreshLoops": "Uppdatera loopar",
+  "browser.loopFolders": "Mappar",
+  "browser.addFolder": "Lägg till mapp",
+  "browser.removeFolder": "Ta bort mapp",
+  "browser.removeFolderNamed": "Ta bort mappen {folder}",
+  "browser.noLoopFolders": "Inga mappar har registrerats.",
+  "browser.loopIndexCapacityExceeded": "Loopindexet har nått sin kapacitet. Öppna Mappar, ta bort mappar från indexet och välj sedan Uppdatera loopar. Ljudfilerna tas inte bort.",
   "browser.chooseLoopFolder": "Välj en mapp med WAV-loopar",
   "browser.previewLoop": "Lyssna på {name}",
   "browser.addLoop": "Lägg till {name} på tidslinjen",
   "browser.audioLoop": "Ljudloop",
+  "browser.semanticSearch": "Sök efter ljudinnehåll",
+  "browser.semanticSearchOn": "Ljudsökning på",
+  "browser.searchingLoops": "Söker efter loopar…",
+  "browser.semanticUnavailable": "Semantisk sökning är inte tillgänglig offline. Visar filnamn och taggar.",
   "aiDock.label": "Fråga Float AI",
   "aiDock.placeholder": "t.ex. Lyft fram sången lite",
   "aiDock.target": "Mål",
@@ -1285,4 +1299,10 @@ export const sv: Record<MessageKey, string> = {
   "hub.startupErrorUnknown": "An unexpected error occurred during startup.",
   "aiSettings.partnerReasoningTitle": "Let the Partner think (reasoning models only)",
   "aiSettings.partnerReasoningBody": "Shows what the Partner is thinking in the Partner panel in real time. Responses become slower.",
+  "hub.pluginScanTitle": "Söker efter installerade insticksprogram…",
+  "hub.pluginScanChecking": "Kontrollerar installerade insticksprogram…",
+  "hub.pluginScanProgress": "{count} insticksprogram hittades…",
+  "hub.pluginScanIssue": "Sökningen efter insticksprogram behöver åtgärdas",
+  "hub.pluginScanContinue": "Fortsätt till DAW",
+
 };

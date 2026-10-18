@@ -32,6 +32,7 @@ pub mod headless;
 pub mod jev_router;
 /// Launch argument parsing.
 pub mod launch;
+mod loop_search;
 mod native_plugin_editors;
 mod partner;
 /// Projectless plug-in catalog and discovery lifecycle.
@@ -1269,6 +1270,10 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::start_plugin_scan,
         commands::get_plugin_scan_status,
         commands::set_plugin_preferences,
+        commands::search_loop_library,
+        commands::get_loop_library_index_status,
+        commands::inspect_loop_library_item,
+        commands::refresh_loop_library_index,
         commands::apply_batch,
         commands::preview_track_param,
         commands::preview_automation_value,
@@ -1381,6 +1386,10 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::start_plugin_scan,
         commands::get_plugin_scan_status,
         commands::set_plugin_preferences,
+        commands::search_loop_library,
+        commands::get_loop_library_index_status,
+        commands::inspect_loop_library_item,
+        commands::refresh_loop_library_index,
         commands::apply_batch,
         commands::preview_track_param,
         commands::preview_automation_value,
@@ -1517,6 +1526,23 @@ fn initialize_desktop_runtime(
         Some("float-desktop-startup"),
         "desktop startup must not run on the main thread"
     );
+
+    // Discover installed plug-ins as soon as the startup worker begins, before
+    // project selection or engine construction. Catalog restore is cheap and
+    // preserves the last known entries while changed/new VST3 bundles are
+    // inspected in the catalog's isolated background worker.
+    let config_dir = config_dir_for_app(&app).map_err(std::io::Error::other)?;
+    if let Some(catalog) = app.try_state::<crate::plugin_catalog::PluginCatalogManager>() {
+        let settings = crate::settings::load_settings(&config_dir.join("settings.json"))
+            .unwrap_or_else(|_| crate::settings::AppSettings::default());
+        let _ = catalog.restore_cache(&config_dir, &settings.plugins.disabled);
+        // A scan may already be active if another startup path requested it;
+        // never create a second scanner worker.
+        let _ = catalog.start_scan(&settings.plugins);
+    }
+
+    // Background loop indexing shares this startup worker and config root.
+    crate::loop_search::start_background_indexer(config_dir.clone());
 
     if args.project.is_none() {
         launch_document.set_state(StartupPhase::Hub, None);

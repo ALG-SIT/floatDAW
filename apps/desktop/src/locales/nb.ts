@@ -4,6 +4,8 @@ import type { MessageKey } from "./en";
 /** Norwegian Bokmål UI dictionary. Keys must exactly match the English dictionary. */
 export const nb: Record<MessageKey, string> = {
   ...en,
+  "browser.semanticRetryingFallback": "Lydsøk er midlertidig utilgjengelig. Viser filnavn- og taggtreff mens indeksen prøver på nytt.",
+  "browser.loopIndexRefreshFailed": "Kunne ikke oppdatere loopindeksen. Prøver på nytt i bakgrunnen og viser resultatene som allerede er hentet.",
   "automation.curveMenu": "Automasjonspunktkurve",
   "automation.curve": "Kurve",
   "automation.curveLinear": "Lineær",
@@ -684,10 +686,22 @@ export const nb: Record<MessageKey, string> = {
   "browser.instrument": "Instrument",
   "browser.loops": "Looper",
   "browser.loopLibrary": "Loopbibliotek",
+
+  "browser.refreshLoops": "Oppdater looper",
+  "browser.loopFolders": "Mapper",
+  "browser.addFolder": "Legg til mappe",
+  "browser.removeFolder": "Fjern mappe",
+  "browser.removeFolderNamed": "Fjern mappen {folder}",
+  "browser.noLoopFolders": "Ingen mapper er registrert.",
+  "browser.loopIndexCapacityExceeded": "Kapasiteten for loopindeksen er nådd. Åpne Mapper, fjern mapper fra indeksen, og velg deretter Oppdater looper. Lydfilene slettes ikke.",
   "browser.chooseLoopFolder": "Velg en mappe med WAV-looper",
   "browser.previewLoop": "Lytt på {name}",
   "browser.addLoop": "Legg {name} til på tidslinjen",
   "browser.audioLoop": "Lydloop",
+  "browser.semanticSearch": "Søk etter lydinnhold",
+  "browser.semanticSearchOn": "Lydinnholdssøk på",
+  "browser.searchingLoops": "Søker etter looper…",
+  "browser.semanticUnavailable": "Semantisk søk er utilgjengelig uten nett. Viser filnavn og tagger.",
   "aiDock.label": "Spør Float AI",
   "aiDock.placeholder": "f.eks. Løft vokalen litt frem",
   "aiDock.target": "Mål",
@@ -1285,4 +1299,11 @@ export const nb: Record<MessageKey, string> = {
   "hub.startupErrorUnknown": "An unexpected error occurred during startup.",
   "aiSettings.partnerReasoningTitle": "Let the Partner think (reasoning models only)",
   "aiSettings.partnerReasoningBody": "Shows what the Partner is thinking in the Partner panel in real time. Responses become slower.",
+
+  "hub.pluginScanTitle": "Skanner installerte programtillegg…",
+  "hub.pluginScanChecking": "Kontrollerer installerte programtillegg…",
+  "hub.pluginScanProgress": "{count} programtillegg funnet…",
+  "hub.pluginScanIssue": "Programtilleggsskanningen trenger oppmerksomhet",
+  "hub.pluginScanContinue": "Fortsett til DAW",
+
 };

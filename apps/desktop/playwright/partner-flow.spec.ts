@@ -338,7 +338,7 @@ test("clamps the stored context width to the viewport and restores it on a wider
   await expect(separator).toHaveAttribute("aria-valuenow", "422");
 });
 
-test("a wide Library overlay does not shrink or rewrite a 600px context dock", async ({ page }) => {
+test("embedded Library preserves the saved context width when the viewport is constrained", async ({ page }) => {
   await installTauriFixture(page);
   await page.setViewportSize({ width: 1400, height: 900 });
   await page.addInitScript(() => {
@@ -354,12 +354,21 @@ test("a wide Library overlay does not shrink or rewrite a 600px context dock", a
   const separator = page.locator(".resizer-right");
   await expect(pane).toBeVisible();
   await expect(page.locator(".browser-pane")).toBeVisible();
-  await expect(separator).toHaveAttribute("aria-valuenow", "600");
-  await expect(separator).toHaveAttribute("aria-valuemax", "600");
+  await expect(separator).toHaveAttribute("aria-valuenow", "464");
+  await expect(separator).toHaveAttribute("aria-valuemax", "464");
+  expect(await page.evaluate(() => localStorage.getItem("float-context-width"))).toBe("600");
+
+  const [browserBox, editorBox, paneBox] = await Promise.all([
+    page.locator(".browser-pane").boundingBox(), page.locator(".editor-pane").boundingBox(), pane.boundingBox(),
+  ]);
+  expect(browserBox).not.toBeNull(); expect(editorBox).not.toBeNull(); expect(paneBox).not.toBeNull();
+  expect(browserBox!.x + browserBox!.width).toBeLessThanOrEqual(editorBox!.x);
+  expect(editorBox!.x + editorBox!.width).toBeLessThanOrEqual(paneBox!.x);
+  expect(editorBox!.width).toBeGreaterThanOrEqual(520);
 
   await separator.focus();
   await separator.press("ArrowLeft");
-  await expect(separator).toHaveAttribute("aria-valuenow", "600");
+  await expect(separator).toHaveAttribute("aria-valuenow", "464");
   expect(await page.evaluate(() => localStorage.getItem("float-context-width"))).toBe("600");
 
   const box = await separator.boundingBox();
@@ -368,7 +377,7 @@ test("a wide Library overlay does not shrink or rewrite a 600px context dock", a
   await page.mouse.down();
   await page.mouse.move(box!.x - 10, box!.y + 100);
   await page.mouse.up();
-  await expect(separator).toHaveAttribute("aria-valuenow", "600");
+  await expect(separator).toHaveAttribute("aria-valuenow", "464");
   expect(await page.evaluate(() => localStorage.getItem("float-context-width"))).toBe("600");
 });
 
@@ -377,7 +386,8 @@ test("command-palette Library opens without reserving the hidden context dock at
   await page.setViewportSize({ width: 960, height: 800 });
   await page.goto("/");
   const emptyProjectButton = page.getByRole("button", { name: /^Empty project/ });
-  if (await emptyProjectButton.count()) await emptyProjectButton.click();
+  await expect(emptyProjectButton).toBeVisible();
+  await emptyProjectButton.click();
 
   const partnerToggle = page.getByRole("button", { name: "AI Partner", exact: true });
   const contextPane = page.locator(".ai-pane");
