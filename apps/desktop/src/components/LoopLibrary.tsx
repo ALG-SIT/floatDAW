@@ -16,6 +16,10 @@ export interface LoopLibraryProps {
   semanticSearchBusy?: boolean;
   semanticSearchPending?: boolean;
   semanticSearchNotice?: string;
+  onRefreshIndex?(): void;
+  refreshIndexBusy?: boolean;
+  loopFolders?: string[];
+  onRemoveFolder?(folder: string): void;
 }
 
 export interface SemanticLoopResult extends LoopEntry {
@@ -38,6 +42,10 @@ export function LoopLibrary({
   semanticSearchBusy = false,
   semanticSearchPending = false,
   semanticSearchNotice,
+  onRefreshIndex,
+  refreshIndexBusy = false,
+  loopFolders = [],
+  onRemoveFolder,
 }: LoopLibraryProps) {
   const { t } = useI18n();
   const [page, setPage] = useState(1);
@@ -91,10 +99,25 @@ export function LoopLibrary({
 
   return (
     <div className="loop-library">
-      {onSemanticSearch && <div className="loop-library-search-mode">
-        <button type="button" aria-pressed={semanticMode} onClick={() => setSemanticMode((enabled) => !enabled)}>
+      {(onSemanticSearch || onRefreshIndex) && <div className="loop-library-search-mode">
+        {onSemanticSearch && <button type="button" aria-pressed={semanticMode} onClick={() => setSemanticMode((enabled) => !enabled)}>
           {semanticMode ? t("browser.semanticSearchOn") : t("browser.semanticSearch")}
-        </button>
+        </button>}
+        {onRefreshIndex && <button type="button" disabled={refreshIndexBusy} onClick={onRefreshIndex}>{t("browser.refreshLoops")}</button>}
+        {onChooseFolder && onRemoveFolder && <details className="loop-library-folders">
+          <summary>{t("browser.loopFolders")}</summary>
+          <div className="loop-library-folder-controls">
+            <button type="button" disabled={refreshIndexBusy} onClick={onChooseFolder}>{t("browser.addFolder")}</button>
+            {loopFolders.length === 0 ? <small>{t("browser.noLoopFolders")}</small> : loopFolders.map((folder) => (
+              <div className="loop-library-folder-row" key={folder}>
+                <span title={folder}>{folder.split(/[\\/]/).filter(Boolean).at(-1) || folder}</span>
+                <button type="button" disabled={refreshIndexBusy} aria-label={t("browser.removeFolderNamed", { folder })} onClick={() => onRemoveFolder(folder)}>
+                  {t("browser.removeFolder")}
+                </button>
+              </div>
+            ))}
+          </div>
+        </details>}
         {semanticMode && semanticSearchBusy && <small role="status">{t("browser.searchingLoops")}</small>}
         {semanticMode && semanticSearchNotice && <small role="status">{semanticSearchNotice}</small>}
       </div>}

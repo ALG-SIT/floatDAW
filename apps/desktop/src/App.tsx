@@ -1438,23 +1438,49 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   useEffect(() => { appSettingsRef.current = appSettings; }, [appSettings]);
   const [showProjectStart, setShowProjectStart] = useState(!skipProjectStart);
   const [loopEntries, setLoopEntries] = useState<LoopEntry[]>([]);
-  const [loopSearch, setLoopSearch] = useState<{ query: string; results: SemanticLoopResult[]; semantic_available: boolean; index?: { indexing: boolean } } | null>(null);
+  const [loopSearch, setLoopSearch] = useState<{ query: string; results: SemanticLoopResult[]; semantic_available: boolean; degrade_code?: string; index?: { indexing: boolean } } | null>(null);
   const [loopSearchBusy, setLoopSearchBusy] = useState<string | null>(null);
+  const [loopIndexRefreshBusy, setLoopIndexRefreshBusy] = useState(false);
+  const loopIndexRefreshActiveRef = useRef(false);
   const loopSearchEpoch = useRef(0);
-  useEffect(() => () => { loopSearchEpoch.current += 1; }, []);
+  const loopSearchActiveRef = useRef(false);
+  const queuedLoopSearchRef = useRef<{ query: string; epoch: number } | null>(null);
+  useEffect(() => () => {
+    loopSearchEpoch.current += 1;
+    queuedLoopSearchRef.current = null;
+  }, []);
   const searchLoops = useCallback((query: string) => {
+    const normalizedQuery = query.trim();
+    if (!normalizedQuery) return;
     const epoch = ++loopSearchEpoch.current;
-    setLoopSearchBusy(query);
-    void invoke<{ results: SemanticLoopResult[]; semantic_available: boolean; index?: { indexing: boolean } }>("search_loop_library", { query, limit: 100 })
-      .then(result => {
-        if (epoch === loopSearchEpoch.current) setLoopSearch({ query, ...result });
-      })
-      .catch(error => {
-        if (epoch === loopSearchEpoch.current) dispatch({ type: "error", error: errorMessage(error) });
-      })
-      .finally(() => {
-        if (epoch === loopSearchEpoch.current) setLoopSearchBusy(null);
-      });
+    queuedLoopSearchRef.current = { query: normalizedQuery, epoch };
+    setLoopSearchBusy(normalizedQuery);
+
+    const runNextSearch = async (): Promise<void> => {
+      if (loopSearchActiveRef.current) return;
+      const request = queuedLoopSearchRef.current;
+      if (!request) return;
+      queuedLoopSearchRef.current = null;
+      loopSearchActiveRef.current = true;
+      try {
+        const result = await invoke<{ results: SemanticLoopResult[]; semantic_available: boolean; degrade_code?: string; index?: { indexing: boolean } }>(
+          "search_loop_library",
+          { query: request.query, limit: 100 },
+        );
+        if (request.epoch === loopSearchEpoch.current) setLoopSearch({ query: request.query, ...result });
+      } catch (error) {
+        if (request.epoch === loopSearchEpoch.current) dispatch({ type: "error", error: errorMessage(error) });
+      } finally {
+        loopSearchActiveRef.current = false;
+        if (queuedLoopSearchRef.current) {
+          void runNextSearch();
+        } else {
+          setLoopSearchBusy(current => current === request.query ? null : current);
+        }
+      }
+    };
+
+    void runNextSearch();
   }, []);
 
   const [aiPrompt, setAiPrompt] = useState("");
@@ -3878,11 +3904,51 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const addLoopFolder = async () => {
     try {
       setLoopEntries(await invoke<LoopEntry[]>("add_loop_folder"));
+      setAppSettings(await invoke<AppSettings>("get_app_settings"));
       void invoke("refresh_loop_library_index").catch(() => undefined);
     } catch (error) {
       dispatch({ type: "error", error: errorMessage(error) });
     }
   };
+  const refreshLoopIndex = useCallback(async () => {
+    if (loopIndexRefreshActiveRef.current) return;
+    loopIndexRefreshActiveRef.current = true;
+    setLoopIndexRefreshBusy(true);
+    try {
+      await invoke("refresh_loop_library_index");
+      setLoopEntries(await invoke<LoopEntry[]>("list_loop_library"));
+      const query = browserQuery.trim();
+      if (query) searchLoops(query);
+    } catch (error) {
+      dispatch({ type: "error", error: errorMessage(error) });
+    } finally {
+      loopIndexRefreshActiveRef.current = false;
+      setLoopIndexRefreshBusy(false);
+    }
+  }, [browserQuery, searchLoops]);
+  const removeLoopFolder = useCallback(async (folder: string) => {
+    if (loopIndexRefreshActiveRef.current) return;
+    loopIndexRefreshActiveRef.current = true;
+    setLoopIndexRefreshBusy(true);
+    try {
+      const current = await invoke<AppSettings>("get_app_settings");
+      const next: AppSettings = {
+        ...current,
+        library: { ...current.library, loop_folders: current.library.loop_folders.filter((path) => path !== folder) },
+      };
+      await invoke("set_app_settings", { settings: next, applyAudio: false });
+      setAppSettings(next);
+      setLoopEntries(await invoke<LoopEntry[]>("list_loop_library"));
+      await invoke("refresh_loop_library_index");
+      const query = browserQuery.trim();
+      if (query) searchLoops(query);
+    } catch (error) {
+      dispatch({ type: "error", error: errorMessage(error) });
+    } finally {
+      loopIndexRefreshActiveRef.current = false;
+      setLoopIndexRefreshBusy(false);
+    }
+  }, [browserQuery, searchLoops]);
   const normalizedBrowserQuery = browserQuery.trim().toLocaleLowerCase();
   const filteredTracks = normalizedBrowserQuery
     ? tracks.filter((track) => `${track.name} ${track.kind}`.toLocaleLowerCase().includes(normalizedBrowserQuery))
@@ -4057,9 +4123,19 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               entries={loopEntries}
               semanticResults={loopSearch?.query === browserQuery.trim() ? loopSearch.results : undefined}
               onSemanticSearch={searchLoops}
-              semanticSearchNotice={loopSearch?.query === browserQuery.trim() && !loopSearch.semantic_available ? t(loopSearch.index?.indexing ? "browser.searchingLoops" : "browser.semanticUnavailable") : undefined}
-              semanticSearchBusy={loopSearchBusy === browserQuery.trim()}
-              semanticSearchPending={loopSearch?.query === browserQuery.trim() && loopSearch.index?.indexing === true}
+              semanticSearchNotice={loopSearch?.query === browserQuery.trim()
+                ? loopSearch.degrade_code === "index_capacity_exceeded"
+                  ? t("browser.loopIndexCapacityExceeded")
+                  : !loopSearch.semantic_available
+                    ? t(loopSearch.index?.indexing ? "browser.searchingLoops" : "browser.semanticUnavailable")
+                    : undefined
+                : undefined}
+              semanticSearchBusy={loopSearchBusy !== null}
+              semanticSearchPending={loopSearch?.query === browserQuery.trim() && (loopSearch.index?.indexing === true || loopSearch.degrade_code === "busy")}
+              onRefreshIndex={() => void refreshLoopIndex()}
+              refreshIndexBusy={loopIndexRefreshBusy}
+              loopFolders={appSettings?.library.loop_folders ?? []}
+              onRemoveFolder={(folder) => void removeLoopFolder(folder)}
               query={browserQuery}
               playingPreview={playingPreview}
               onChooseFolder={() => void addLoopFolder()}

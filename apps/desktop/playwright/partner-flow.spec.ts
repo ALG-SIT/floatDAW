@@ -386,7 +386,8 @@ test("command-palette Library opens without reserving the hidden context dock at
   await page.setViewportSize({ width: 960, height: 800 });
   await page.goto("/");
   const emptyProjectButton = page.getByRole("button", { name: /^Empty project/ });
-  if (await emptyProjectButton.count()) await emptyProjectButton.click();
+  await expect(emptyProjectButton).toBeVisible();
+  await emptyProjectButton.click();
 
   const partnerToggle = page.getByRole("button", { name: "AI Partner", exact: true });
   const contextPane = page.locator(".ai-pane");
