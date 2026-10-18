@@ -539,3 +539,18 @@ commands.allow = ["review_partner_memory"]
 identifier = "allow-preview-automation-value"
 description = "Allow bounded audition of an active automation lane during a gesture."
 commands.allow = ["preview_automation_value"]
+
+[[permission]]
+identifier = "allow-search-loop-library"
+description = "Allow search_loop_library for the main editor."
+commands.allow = ["search_loop_library"]
+
+[[permission]]
+identifier = "allow-inspect-loop-library-item"
+description = "Allow inspect_loop_library_item for the main editor."
+commands.allow = ["inspect_loop_library_item"]
+
+[[permission]]
+identifier = "allow-refresh-loop-library-index"
+description = "Allow refresh_loop_library_index for the main editor."
+commands.allow = ["refresh_loop_library_index"]

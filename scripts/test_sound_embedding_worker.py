@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 try:
     import numpy as np
@@ -25,6 +26,28 @@ SPEC.loader.exec_module(worker)
 
 
 class WorkerPreprocessingTests(unittest.TestCase):
+    @unittest.skipIf(np is None or sf is None, "audio preprocessing dependencies are not installed")
+    def test_audio_batch_loads_model_once_and_returns_one_vector_per_path(self):
+        class FakeModel:
+            def encode(self, payload, **kwargs):
+                self.batch_size = kwargs["batch_size"]
+                return np.tile(np.array([[1.0] + [0.0] * 767], dtype=np.float32), (len(payload), 1))
+
+        with tempfile.TemporaryDirectory() as directory:
+            paths = []
+            for index in range(3):
+                path = Path(directory) / f"loop-{index}.wav"
+                tone = np.sin(2 * np.pi * (220 + index * 110) * np.arange(1600) / 16000).astype(np.float32)
+                sf.write(path, tone, 16000, subtype="FLOAT")
+                paths.append(str(path))
+            model = FakeModel()
+            with patch.object(worker, "_load_model", return_value=(model, worker.MODEL_ID, worker.DEFAULT_REVISION)) as load_model:
+                response = worker.handle({"operation": "embed_audio_batch", "paths": paths})
+            load_model.assert_called_once()
+            self.assertEqual(len(response["embeddings"]), 3)
+            self.assertEqual(model.batch_size, 2)
+            self.assertTrue(all(item["vector"][0] == 1.0 for item in response["embeddings"]))
+
     @unittest.skipIf(np is None or sf is None, "audio preprocessing dependencies are not installed")
     def test_stereo_audio_is_downmixed_and_resampled_to_16khz(self):
         with tempfile.TemporaryDirectory() as directory:

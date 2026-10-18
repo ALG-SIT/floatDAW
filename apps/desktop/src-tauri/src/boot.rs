@@ -143,6 +143,8 @@ pub fn boot_runtime<P: StartupPrompter>(
             }
         };
     let project_dir = &location.work_dir;
+    let catalog = options.plugin_catalog.clone().unwrap_or_default();
+    let should_scan_catalog = options.plugin_catalog.is_some();
 
     // v3 §8 Phase 1: unclean shutdown detection + autosave recovery proposal.
     let (session_guard, session_state) =
@@ -172,6 +174,16 @@ pub fn boot_runtime<P: StartupPrompter>(
         let settings_path = options.config_dir.join("settings.json");
         let settings = crate::settings::load_settings(&settings_path)
             .unwrap_or_else(|_| crate::settings::AppSettings::default());
+        // Restore and scan before the engine inspects saved plug-in states. GUI
+        // startup may already have completed its scan while the hub was open;
+        // opening a project must not start the same discovery pass again.
+        let _ = catalog.restore_cache(&options.config_dir, &settings.plugins.disabled);
+        if should_scan_catalog {
+            crate::loop_search::start_background_indexer(options.config_dir.clone());
+            if catalog.snapshot().status.scan_id == 0 {
+                let _ = catalog.start_scan(&settings.plugins);
+            }
+        }
         let (service, rt, decision) = open_project_service_with_plugin_exclusions(
             project_dir,
             &options.app_version,
@@ -217,10 +229,6 @@ pub fn boot_runtime<P: StartupPrompter>(
             Arc::clone(&service),
         );
         let drafts = DraftStore::default();
-        let catalog = options.plugin_catalog.clone().unwrap_or_default();
-        // Restore installed identities before the sound worker inspects saved
-        // project states. Headless startup has no UI catalog request to do this.
-        let _ = catalog.restore_cache(&options.config_dir, &settings.plugins.disabled);
         let tool_api = Arc::new(configure_ml(
             ToolApi::new_with_draft_store(
                 Arc::clone(&service),

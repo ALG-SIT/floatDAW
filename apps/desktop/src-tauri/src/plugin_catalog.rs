@@ -61,6 +61,16 @@ pub enum PluginScanPhase {
     TimedOut,
 }
 
+/// Current startup scan activity, suitable for a short progress label.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginScanStage {
+    /// Enumerating installed bundle locations and fast backends.
+    Discovering,
+    /// Checking VST3 bundle fingerprints and validating new or changed bundles.
+    Validating,
+}
+
 /// Progress and failure information for plug-in discovery.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginScanStatus {
@@ -70,6 +80,8 @@ pub struct PluginScanStatus {
     pub scan_id: u64,
     /// Number of descriptors discovered so far.
     pub discovered: usize,
+    /// Current scan activity while a scan is in progress.
+    pub stage: Option<PluginScanStage>,
     /// Failure or timeout detail safe for the UI.
     pub error: Option<String>,
 }
@@ -151,6 +163,7 @@ impl Default for CatalogState {
                 phase: PluginScanPhase::Idle,
                 scan_id: 0,
                 discovered: 0,
+                stage: None,
                 error: None,
             },
             started: None,
@@ -199,6 +212,7 @@ impl PluginCatalogManager {
                     changed = true;
                     state.status.phase = PluginScanPhase::Ready;
                     state.status.discovered = state.plugins.len();
+                    state.status.stage = None;
                 }
                 state.cache_path = Some(path);
             }
@@ -288,12 +302,14 @@ impl PluginCatalogManager {
         let scan_id = state.status.scan_id;
         state.status.phase = PluginScanPhase::Scanning;
         state.status.discovered = 0;
+        state.status.stage = Some(PluginScanStage::Discovering);
         state.status.error = None;
         state.started = Some(std::time::Instant::now());
         let manager = self.clone();
         let vst3_paths = settings.vst3_paths.clone();
         let clap_paths = settings.clap_paths.clone();
         state.disabled = settings.disabled.clone();
+        let previous_plugins = state.plugins.clone();
         std::thread::Builder::new()
             .name("float-plugin-scan".to_owned())
             .spawn(move || {
@@ -312,8 +328,11 @@ impl PluginCatalogManager {
                         if state.status.scan_id != scan_id {
                             return None;
                         }
-                        state.plugins = catalog_entries(descriptors.clone(), &state.disabled);
+                        let mut plugins = catalog_entries(descriptors.clone(), &state.disabled);
+                        merge_previous_partial_vst3(&mut plugins, &previous_plugins, &[]);
+                        state.plugins = plugins;
                         state.status.discovered = state.plugins.len();
+                        state.status.stage = Some(PluginScanStage::Validating);
                         Some(state.subscribers.clone())
                     });
                     if let Some(subscribers) = interim {
@@ -339,7 +358,7 @@ impl PluginCatalogManager {
                     Ok(Ok((descriptors, failures, timed_out, uninspected, au_error))) => {
                         let mut plugins = catalog_entries(descriptors, &state.disabled);
                         if timed_out {
-                            merge_previous_partial_vst3(&mut plugins, &state.plugins, &failures);
+                            merge_previous_partial_vst3(&mut plugins, &previous_plugins, &failures);
                         }
                         for failure in &failures {
                             let id = format!("vst3:{}", failure.bundle.display());
@@ -369,6 +388,7 @@ impl PluginCatalogManager {
                         state.status.error =
                             scan_error_message(timed_out, uninspected, failures.len(), au_error);
                         state.status.discovered = plugins.len();
+                        state.status.stage = None;
                         state.plugins = plugins;
                         if let Some(path) = &state.cache_path {
                             let _ = save_catalog(path, &state.plugins);
@@ -376,16 +396,19 @@ impl PluginCatalogManager {
                     }
                     Ok(Err(error)) => {
                         state.status.phase = PluginScanPhase::Failed;
+                        state.status.stage = None;
                         state.status.error = Some(error);
                         state.started = None;
                     }
                     Err(_) => {
                         state.status.phase = PluginScanPhase::Failed;
+                        state.status.stage = None;
                         state.status.error =
                             Some("plugin scanner terminated unexpectedly".to_owned());
                     }
                 }
                 state.started = None;
+                state.status.stage = None;
                 let publication = state.subscribers.clone();
                 drop(state);
                 notify_subscribers(publication);
@@ -393,6 +416,7 @@ impl PluginCatalogManager {
             .map_err(|error| {
                 state.started = None;
                 state.status.phase = PluginScanPhase::Failed;
+                state.status.stage = None;
                 state.status.error = Some(format!("could not start plugin scanner: {error}"));
                 format!("could not start plugin scanner: {error}")
             })?;
@@ -453,6 +477,7 @@ impl PluginCatalogManager {
             state.plugins = plugins;
             state.status.phase = PluginScanPhase::Ready;
             state.status.discovered = state.plugins.len();
+            state.status.stage = None;
             state.subscribers.clone()
         };
         notify_subscribers(subscribers);
@@ -748,7 +773,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_rescan_keeps_previously_verified_uninspected_entries() {
+    fn scan_progress_and_timeout_keep_previously_verified_uninspected_entries() {
         let temporary = tempfile::tempdir().unwrap();
         let retained_bundle = temporary.path().join("Retained.vst3");
         let rejected_bundle = temporary.path().join("Rejected.vst3");
@@ -786,12 +811,30 @@ mod tests {
                 reason: "plugin scanner terminated unexpectedly".into(),
             },
         ];
-        let mut current = Vec::new();
+        let built_in = catalog_entries(
+            vec![PluginDescriptor::effect(
+                float_plugin::PluginId {
+                    backend: BackendKind::BuiltIn,
+                    id: "float.eq".to_owned(),
+                },
+                "Float EQ",
+            )],
+            &[],
+        );
+        let mut interim = built_in;
 
-        merge_previous_partial_vst3(&mut current, &previous, &failures);
+        // The live progress snapshot must retain the last successful VST3
+        // catalog while fast backends are published.
+        merge_previous_partial_vst3(&mut interim, &previous, &[]);
+        assert_eq!(interim.len(), 3);
+
+        // A timeout keeps verified bundles that were not inspected, but drops
+        // bundles which actually failed validation.
+        let mut timed_out = Vec::new();
+        merge_previous_partial_vst3(&mut timed_out, &previous, &failures);
 
         assert_eq!(
-            current
+            timed_out
                 .iter()
                 .map(|entry| entry.id.as_str())
                 .collect::<Vec<_>>(),

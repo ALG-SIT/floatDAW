@@ -331,6 +331,9 @@ pub const METHODS: &[&str] = &[
     "get_app_settings",
     "set_app_settings",
     "list_loop_library",
+    "search_loop_library",
+    "inspect_loop_library_item",
+    "refresh_loop_library_index",
     "add_loop_folder",
     "remove_loop_folder",
     "output_devices",
@@ -989,6 +992,24 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             let settings = crate::settings::load_settings(&ctx.settings_path())?;
             ok(crate::settings::index_loop_library(&settings))
         }
+        "search_loop_library" => {
+            let query: String = param(params, "query")?;
+            let limit: Option<usize> = param_opt(params, "limit")?;
+            let settings_path = ctx.settings_path();
+            let config_dir = settings_path.parent().ok_or_else(|| RpcError::new("settings path unavailable"))?;
+            ok(crate::loop_search::search(config_dir, &query, limit.unwrap_or(20)).map_err(RpcError::new)?)
+        }
+        "inspect_loop_library_item" => {
+            let id: String = param(params, "id")?;
+            let settings_path = ctx.settings_path();
+            let config_dir = settings_path.parent().ok_or_else(|| RpcError::new("settings path unavailable"))?;
+            ok(crate::loop_search::inspect(config_dir, &id).map_err(RpcError::new)?)
+        }
+        "refresh_loop_library_index" => {
+            let settings_path = ctx.settings_path();
+            let config_dir = settings_path.parent().ok_or_else(|| RpcError::new("settings path unavailable"))?;
+            ok(crate::loop_search::request_refresh(config_dir, true))
+        }
         "add_loop_folder" => {
             // The GUI opens a folder picker; automation passes the folder explicitly.
             let folder: PathBuf = param(params, "folder")
@@ -1001,6 +1022,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                 Ok(())
             })?;
             let settings = crate::settings::load_settings(&path)?;
+            if let Some(config_dir) = path.parent() { let _ = crate::loop_search::request_refresh(config_dir, true); }
             ok(crate::settings::index_loop_library(&settings))
         }
         "remove_loop_folder" => {
@@ -1014,6 +1036,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                 Ok(())
             })?;
             let settings = crate::settings::load_settings(&path)?;
+            if let Some(config_dir) = path.parent() { let _ = crate::loop_search::request_refresh(config_dir, true); }
             ok(crate::settings::index_loop_library(&settings))
         }
         "output_devices" => {

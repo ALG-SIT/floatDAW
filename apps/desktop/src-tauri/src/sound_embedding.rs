@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 const EMBEDDING_DIMENSIONS: usize = 768;
+const MAX_AUDIO_BATCH: usize = 4;
 const SPACE_PROFILE: &str = "float-sound-search-v1";
-const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(180);
 const WORKER_SOURCE: &str = include_str!("../../../../scripts/sound_embedding_worker.py");
 static EMBEDDING_WORKER_GATE: OnceLock<Mutex<()>> = OnceLock::new();
@@ -163,6 +164,36 @@ pub(crate) fn embed_audio_for(
     embed_audio_with_cancel(config_dir, path, None)
 }
 
+/// Embeds a bounded batch of local audio files with one model initialization.
+pub(crate) fn embed_audio_batch_for(
+    config_dir: &Path,
+    paths: &[PathBuf],
+) -> Result<Vec<SoundEmbedding>, SoundEmbeddingError> {
+    if paths.is_empty() || paths.len() > MAX_AUDIO_BATCH {
+        return Err(error(
+            "invalid_input",
+            "audio batch must contain 1 to 4 files",
+        ));
+    }
+    let mut canonical = Vec::with_capacity(paths.len());
+    for path in paths {
+        if !path.is_file() {
+            return Err(error("invalid_input", "audio file does not exist"));
+        }
+        canonical.push(
+            path.canonicalize()
+                .map_err(|_| error("invalid_input", "audio path cannot be resolved"))?,
+        );
+    }
+    request_batch_for(
+        config_dir,
+        serde_json::json!({
+            "operation": "embed_audio_batch",
+            "paths": canonical.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(),
+        }),
+    )
+}
+
 /// Embeds audio with cooperative child-process cancellation for background capture.
 pub(crate) fn embed_audio_cancellable_for(
     config_dir: &Path,
@@ -242,14 +273,44 @@ fn request_for_cancelable(
     }
     let _worker_guard = acquire_worker_gate()?;
     let runtime = resolve_runtime(config_dir)?;
-    request_with_timeout(
+    let mut embeddings = request_with_timeout(
         request,
         runtime.python,
         runtime.model_id,
         runtime.revision,
         runtime.timeout,
         cancelled,
-    )
+    )?;
+    if embeddings.len() != 1 {
+        return Err(error(
+            "invalid_model_output",
+            "embedding worker returned an unexpected vector count",
+        ));
+    }
+    Ok(embeddings.remove(0))
+}
+
+fn request_batch_for(
+    config_dir: &Path,
+    request: serde_json::Value,
+) -> Result<Vec<SoundEmbedding>, SoundEmbeddingError> {
+    let _worker_guard = acquire_worker_gate()?;
+    let runtime = resolve_runtime(config_dir)?;
+    let embeddings = request_with_timeout(
+        request,
+        runtime.python,
+        runtime.model_id,
+        runtime.revision,
+        runtime.timeout,
+        None,
+    )?;
+    if embeddings.is_empty() || embeddings.len() > MAX_AUDIO_BATCH {
+        return Err(error(
+            "invalid_model_output",
+            "embedding worker returned an unexpected vector count",
+        ));
+    }
+    Ok(embeddings)
 }
 
 fn resolve_runtime(config_dir: &Path) -> Result<ResolvedRuntime, SoundEmbeddingError> {
@@ -393,7 +454,7 @@ fn request_with_timeout(
     revision: String,
     timeout: Duration,
     cancelled: Option<&AtomicBool>,
-) -> Result<SoundEmbedding, SoundEmbeddingError> {
+) -> Result<Vec<SoundEmbedding>, SoundEmbeddingError> {
     if cancelled.is_some_and(|token| token.load(Ordering::Acquire)) {
         return Err(error("cancelled", "embedding request was cancelled"));
     }
@@ -505,20 +566,28 @@ fn request_with_timeout(
             )
         }));
     }
-    let embedding = envelope.embedding.ok_or_else(|| {
-        error(
-            "invalid_model_output",
-            "embedding worker omitted its vector",
-        )
-    })?;
-    embedding.validate()?;
-    Ok(embedding)
+    let embeddings = envelope
+        .embeddings
+        .or_else(|| envelope.embedding.map(|embedding| vec![embedding]))
+        .ok_or_else(|| {
+            error(
+                "invalid_model_output",
+                "embedding worker omitted its vector",
+            )
+        })?;
+    for embedding in &embeddings {
+        embedding.validate()?;
+    }
+    Ok(embeddings)
 }
 
 #[derive(Deserialize)]
 struct WorkerResponse {
     ok: bool,
+    #[serde(default)]
     embedding: Option<SoundEmbedding>,
+    #[serde(default)]
+    embeddings: Option<Vec<SoundEmbedding>>,
     error: Option<SoundEmbeddingError>,
 }
 

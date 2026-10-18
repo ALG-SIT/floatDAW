@@ -20,6 +20,23 @@ use std::sync::{Arc, Mutex};
 #[serde(deny_unknown_fields)]
 struct EmptyArgs {}
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct LoopSearchArgs {
+    /// Natural-language description or filename keywords.
+    query: String,
+    /// Maximum result count (1-100, default 20).
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct LoopInspectArgs {
+    /// Stable loop ID returned by search_loop_library.
+    id: String,
+}
+
 /// Default and maximum page sizes for the agent plug-in catalog. A full
 /// catalog of several hundred plug-ins does not fit an agent's context.
 const DEFAULT_PLUGIN_CATALOG_LIMIT: usize = 50;
@@ -499,6 +516,14 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                 "Read installed plug-ins and scan status. Filter by query, role, or usable_only; results are paged (default 50, use next_offset for more).",
             ),
             description::<EmptyArgs>("get_plugin_scan_status", "Read plug-in discovery progress."),
+            description::<LoopSearchArgs>(
+                "search_loop_library",
+                "Search user-approved local loop folders by natural-language audio description and filename. Returns local source paths, similarity scores and measured audio metadata. Import a chosen path with import_media_new_track or import_media_to_track.",
+            ),
+            description::<LoopInspectArgs>(
+                "inspect_loop_library_item",
+                "Read analyzed format, duration, level and source details for a loop returned by search_loop_library.",
+            ),
             description::<EmptyArgs>(
                 "start_plugin_scan",
                 "Start the app-wide isolated plug-in discovery scan.",
@@ -568,6 +593,8 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                 | "get_plugin_scan_status"
                 | "get_import_status"
                 | "get_export_status"
+                | "search_loop_library"
+                | "inspect_loop_library_item"
                 | "capture_status"
                 | "analyze_audio_file"
         )
@@ -664,6 +691,20 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                 });
         }
         match method {
+            "search_loop_library" => {
+                let args: LoopSearchArgs = decode(params)?;
+                let result = crate::loop_search::search(
+                    &self.config_dir,
+                    &args.query,
+                    args.limit.unwrap_or(20),
+                )
+                .map_err(desktop_error)?;
+                Ok(result)
+            }
+            "inspect_loop_library_item" => {
+                let args: LoopInspectArgs = decode(params)?;
+                crate::loop_search::inspect(&self.config_dir, &args.id).map_err(desktop_error)
+            }
             "analyze_audio_file" => {
                 let args: AnalyzeAudioFileArgs = decode(params)?;
                 serde_json::to_value(analyze_audio_file(&args.path, args.kind, args.range)?)
@@ -988,6 +1029,7 @@ mod plugin_catalog_page_tests {
                 phase: PluginScanPhase::Ready,
                 scan_id: 3,
                 discovered: 320,
+                stage: None,
                 error: None,
             },
         }

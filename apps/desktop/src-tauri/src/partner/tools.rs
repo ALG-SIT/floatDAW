@@ -37,6 +37,8 @@ pub(crate) const INITIAL_SHARED_TOOLS: &[&str] = &[
     "search_plugin_sounds",
     "get_plugin_sound",
     "get_plugin_sound_capture_status",
+    "search_loop_library",
+    "inspect_loop_library_item",
     "load_plugin_sound",
 ];
 
@@ -126,6 +128,7 @@ pub(crate) fn allowed_in_draft_mode(method: &str) -> bool {
 pub(crate) fn is_read_only(method: &str) -> bool {
     MUSIC_READ_TOOLS.contains(&method)
         || DRAFT_SAFE_READS.contains(&method)
+        || matches!(method, "search_loop_library" | "inspect_loop_library_item")
         || READ_ONLY_PREFIXES
             .iter()
             .any(|prefix| method.starts_with(prefix))

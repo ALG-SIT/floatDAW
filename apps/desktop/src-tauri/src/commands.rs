@@ -1797,6 +1797,42 @@ pub async fn list_loop_library(
     .await
 }
 
+/// Performs offline semantic and filename search over the configured loop folders.
+#[tauri::command]
+pub async fn search_loop_library(
+    app: tauri::AppHandle,
+    query: String,
+    limit: Option<usize>,
+) -> Result<serde_json::Value, String> {
+    let config_dir = crate::config_dir_for_app(&app)?;
+    run_service_call("search_loop_library", move || {
+        crate::loop_search::search(&config_dir, &query, limit.unwrap_or(20))
+    })
+    .await
+}
+
+/// Returns analyzed metadata for a loop selected from the configured library.
+#[tauri::command]
+pub async fn inspect_loop_library_item(
+    app: tauri::AppHandle,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    let config_dir = crate::config_dir_for_app(&app)?;
+    run_service_call("inspect_loop_library_item", move || {
+        crate::loop_search::inspect(&config_dir, &id)
+    })
+    .await
+}
+
+/// Refreshes changed loop files in the persistent local search index.
+#[tauri::command]
+pub async fn refresh_loop_library_index(
+    app: tauri::AppHandle,
+) -> Result<serde_json::Value, String> {
+    let config_dir = crate::config_dir_for_app(&app)?;
+    Ok(crate::loop_search::request_refresh(&config_dir, true))
+}
+
 #[tauri::command]
 pub async fn add_loop_folder(
     app: tauri::AppHandle,
@@ -1815,6 +1851,7 @@ pub async fn add_loop_folder(
             })?;
         }
         let settings = crate::settings::load_settings(&path)?;
+        let _ = crate::loop_search::request_refresh(&config_dir, true);
         Ok(crate::settings::index_loop_library(&settings))
     })
     .await
@@ -1836,6 +1873,7 @@ pub async fn remove_loop_folder(
             Ok(())
         })?;
         let settings = crate::settings::load_settings(&path)?;
+        let _ = crate::loop_search::request_refresh(&config_dir, true);
         Ok(crate::settings::index_loop_library(&settings))
     })
     .await
