@@ -15,9 +15,9 @@
 | `npm ci` | 成功 |
 | `npm run build` | 成功。既存のdynamic importとchunk sizeの警告あり |
 | `npm test` | Vitest 795件、sidecar 12件成功 |
-| `CI=1 FLOAT_UI_TEST_PORT=1451 npx playwright test --workers=1` | 88件成功、最終実行の再試行0件 |
+| `CI=1 FLOAT_UI_TEST_PORT=1451 npx playwright test --workers=1` | 89件成功、最終実行の再試行0件 |
 | `cargo fmt --all -- --check` | 成功 |
-| `cargo test --workspace` | 成功。隔離子プロセスを含む集計1,629件、16件ignored |
+| `cargo test --workspace` | 成功。隔離子プロセスを含む集計1,631件、16件ignored |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 成功 |
 | `training_venv/bin/python -m pytest training` | 11件成功、1件skip |
 | `python3 -m unittest scripts/test_sound_embedding_worker.py` | 7件成功 |
@@ -29,7 +29,7 @@
 | `python3 -m unittest discover -s scripts -p test_ci_changes.py` | 6件成功 |
 | `cargo check -p float-desktop -p float-tools -p float-plugin -p float-plugin-sandbox --bins` | macOSで成功 |
 
-ブラウザーテストでは、ドラッグ開始位置のずれ、ポインターのキャンセル、幅の保存、狭い画面での上限、タブの矢印・Home・End操作と選択スタイルを確認した。初期の全体実行で要素のdetachが発生したケースは単独再実行で成功した。並列実行で一時失敗した3件も、1 workerで全87件を再実行して成功した。最終実行の再試行は0件だった。
+ブラウザーテストでは、ドラッグ開始位置のずれ、ポインターのキャンセル、幅の保存、狭い画面での上限、タブの矢印・Home・End操作と選択スタイルを確認した。初期の全体実行で要素のdetachが発生したケースは単独再実行で成功した。並列実行で一時失敗した3件も、1 workerで全89件を再実行して成功した。最終実行の再試行は0件だった。
 
 ## 実モデルによるループの取り込み
 
@@ -86,7 +86,6 @@ GitHub Actionsの[run 39111780652](https://github.com/maluyuu/floatAIDAW/actions
 
 並行した全体テストの先行実行で、VST3の隔離子プロセスが起動期限を超えたケースが1件あった。最終の全体実行ではsandboxの86件を含めて成功し、そのケースの単独再実行も成功した。期限の緩和やテストの無効化は行っていない。
 
-Agent APIへ公開した明示更新を含め、`verify_loop_search.py`を`tmp/pr46-round2-loop-acceptance`で再実行した。`refresh_loop_library_index`が受付状態を返し、プロジェクトのrevisionを変えずに検索・取り込み・Undoまで成功した。追加後のUI全体はVitest 795件、sidecar 12件、Playwright 79件が成功した。
 
 ## 容量上限とバックグラウンド復旧
 
@@ -114,7 +113,6 @@ python3 scripts/verify_loop_search.py --bin-dir target/debug --embedding-config 
 
 ブラウザーの回帰9件で、索引更新中の検索推論を抑えること、再試行待ちの継続、連続した使用中応答からの復帰、フォルダー追加後の同じ検索語の更新、モデル不在時の候補と案内を確認した。プラグインカタログ18件には親子プロセスのロック試験を含み、期限超過時に古いカタログを保存しないことと、ロック取得後に他プロセスの検証済み結果を読み直すことを確認した。Python workerの7件では、不正なshape、非有限値、ゼロベクトルを`invalid_model_output`として保持し、予期しない推論例外を`inference_failed`へ変換することを確認した。
 
-最終修正後もworkspaceテスト（隔離子プロセスを含む集計1,629件、16件ignored）、Clippy、UIビルド、Vitest 795件、sidecar 12件、Playwright 87件が成功した。実モデルの再確認は`tmp/pr46-round4-loop-acceptance/report.json`へ保存した。進捗APIはtotal 4、embedded 3、indexing false、retry_pending falseを返し、取り込み・Undo・キャッシュ再利用が成功した。出力は48,896 frames、peak 0.428654、RMS 0.111303、dropped 0、非有限0だった。headless標準受け入れは52,480 frames、peak 0.5、discontinuities 0、実バックエンドのレイアウト検査ははみ出し0件だった。
 
 ## 検索と更新の排他・重複排除
 
@@ -122,4 +120,13 @@ python3 scripts/verify_loop_search.py --bin-dir target/debug --embedding-config 
 
 実モデルで同じ索引への検索が更新や再試行を予約しないことも確認した（`tmp/pr46-round5-loop-acceptance/report.json`）。検索・解析情報取得・取り込み・Undo・再起動後のキャッシュ再利用が成功し、出力は49,408 frames、peak 0.428654、RMS 0.112760、dropped 0、非有限0だった。登録フォルダーの列挙とfile stampの照合は検索時に行うため、大規模ライブラリーでの応答時間はその所要時間も含めて測定する。
 
-上記の修正後、workspace全体テスト、Clippy、fmt、UI build、Vitest 795件、sidecar 12件、Playwright 88件が成功した。
+
+## 検索環境の復旧とフォルダー登録解除
+
+推論失敗の期限管理を検索語と索引更新で共通化し、モデル不在・設定エラー・不正出力・使用中・時間超過を同じ規則で扱う。音声ベクトルが保存済みの状態でPythonを使えなくした場合も、検索応答に再試行待ちを返す。ループ検索21件で全terminal codeと修復後の同一検索を確認した。
+
+Loopsの登録解除には`remove_loop_folder`を使い、専用コマンドが返す一覧と再取得した設定を画面へ反映する。実モデルの検証（`tmp/pr46-round6-loop-acceptance/report.json`）では、検索語の推論だけが失敗した際のretry状態、明示更新後の復旧、フォルダー登録解除後の再起動を確認した。再起動後の登録フォルダーとループ一覧は空で、元のWAV 4件は残った。取り込み・Undo・出力確認も成功し、48,384 frames、peak 0.428654、RMS 0.108834、dropped 0、非有限0だった。
+
+期限超過したプラグインbundleの検証済みclassを保持する場合は、同じbundleの利用不可placeholderを追加しない。複数classの保持、未登録bundleの初回期限超過、通常の検証失敗を回帰テストで確認した。
+
+最終の全体確認はworkspaceテスト（隔離子プロセスを含む集計1,631件、16件ignored）、fmt、workspace Clippy、UI build、Vitest 795件、sidecar 12件、Playwright 89件が成功した。検索中のフォルダー追加も再検索対象に含め、古い応答の破棄と再試行待ちの後に新しい結果が表示されることを確認した。

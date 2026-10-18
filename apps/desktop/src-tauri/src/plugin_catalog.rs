@@ -396,24 +396,7 @@ impl PluginCatalogManager {
                                 &state.disabled,
                             );
                         }
-                        for failure in &failures {
-                            let id = format!("vst3:{}", failure.bundle.display());
-                            plugins.push(PluginCatalogEntry {
-                                enabled: !state.disabled.contains(&id),
-                                id,
-                                backend: BackendKind::Vst3,
-                                name: failure
-                                    .bundle
-                                    .file_stem()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .into_owned(),
-                                role: PluginCapability::Effect,
-                                available: false,
-                                availability_reason: Some(failure.reason.clone()),
-                                bundle_path: Some(failure.bundle.clone()),
-                            });
-                        }
+                        append_scan_failures(&mut plugins, &failures, &state.disabled);
                         state.status.phase = if timed_out {
                             PluginScanPhase::TimedOut
                         } else if failures.is_empty() && au_error.is_none() {
@@ -675,6 +658,40 @@ fn merge_previous_partial_vst3(
     }));
     plugins.sort_by(|left, right| left.id.cmp(&right.id));
     plugins.dedup_by(|left, right| left.id == right.id);
+}
+
+fn append_scan_failures(
+    plugins: &mut Vec<PluginCatalogEntry>,
+    failures: &[PluginScanFailure],
+    disabled: &[String],
+) {
+    for failure in failures {
+        let retained_after_timeout = failure.reason.starts_with("scan deadline exceeded")
+            && plugins.iter().any(|entry| {
+                entry.backend == BackendKind::Vst3
+                    && entry.available
+                    && entry.bundle_path.as_ref() == Some(&failure.bundle)
+            });
+        if retained_after_timeout {
+            continue;
+        }
+        let id = format!("vst3:{}", failure.bundle.display());
+        plugins.push(PluginCatalogEntry {
+            enabled: !disabled.iter().any(|disabled_id| disabled_id == &id),
+            id,
+            backend: BackendKind::Vst3,
+            name: failure
+                .bundle
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            role: PluginCapability::Effect,
+            available: false,
+            availability_reason: Some(failure.reason.clone()),
+            bundle_path: Some(failure.bundle.clone()),
+        });
+    }
 }
 
 fn scan_error_message(
@@ -1069,6 +1086,69 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["vst3:retained"]
         );
+    }
+
+    #[test]
+    fn timeout_placeholder_does_not_duplicate_retained_available_bundle_classes() {
+        let temporary = tempfile::tempdir().unwrap();
+        let bundle = temporary.path().join("MultiClass.vst3");
+        std::fs::write(&bundle, b"plugin bundle").unwrap();
+        let previous = ["instrument", "effect"]
+            .into_iter()
+            .map(|class| PluginCatalogEntry {
+                id: format!("vst3:{class}"),
+                backend: BackendKind::Vst3,
+                name: format!("MultiClass {class}"),
+                role: PluginCapability::Effect,
+                available: true,
+                availability_reason: None,
+                enabled: true,
+                bundle_path: Some(bundle.clone()),
+            })
+            .collect::<Vec<_>>();
+        let timed_out = [PluginScanFailure {
+            bundle: bundle.clone(),
+            reason: "scan deadline exceeded".into(),
+        }];
+
+        // A cached bundle may expose multiple plugin classes. Keep each
+        // available class and omit the conflicting unavailable placeholder.
+        let mut partial = Vec::new();
+        merge_previous_partial_vst3(&mut partial, &previous, &timed_out, &[]);
+        append_scan_failures(&mut partial, &timed_out, &[]);
+        assert_eq!(partial.len(), 2);
+        assert!(partial.iter().all(|entry| entry.available));
+        assert_eq!(
+            partial
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["vst3:effect", "vst3:instrument"]
+        );
+
+        // Without a verified cached class, the timeout placeholder explains
+        // why the bundle is currently unavailable.
+        let mut first_scan = Vec::new();
+        append_scan_failures(&mut first_scan, &timed_out, &[]);
+        assert_eq!(first_scan.len(), 1);
+        assert!(!first_scan[0].available);
+        assert_eq!(
+            first_scan[0].availability_reason.as_deref(),
+            Some("scan deadline exceeded")
+        );
+
+        // A hard validation failure invalidates cached availability and keeps
+        // the unavailable placeholder as the sole entry for that bundle.
+        let hard_failure = [PluginScanFailure {
+            bundle: bundle.clone(),
+            reason: "plugin scanner terminated unexpectedly".into(),
+        }];
+        let mut rejected = Vec::new();
+        merge_previous_partial_vst3(&mut rejected, &previous, &hard_failure, &[]);
+        append_scan_failures(&mut rejected, &hard_failure, &[]);
+        assert_eq!(rejected.len(), 1);
+        assert!(!rejected[0].available);
+        assert_eq!(rejected[0].bundle_path.as_ref(), Some(&bundle));
     }
 
     #[test]

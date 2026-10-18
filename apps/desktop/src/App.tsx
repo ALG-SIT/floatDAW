@@ -3914,7 +3914,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
   const addLoopFolder = async () => {
     const query = browserQuery.trim();
-    const rerunSearch = Boolean(query && loopSearch?.query === query);
+    const rerunSearch = Boolean(query && (
+      loopSearch?.query === query
+      || loopSearchBusy === query
+      || queuedLoopSearchRef.current?.query === query
+    ));
     try {
       setLoopEntries(await invoke<LoopEntry[]>("add_loop_folder"));
       setAppSettings(await invoke<AppSettings>("get_app_settings"));
@@ -3953,15 +3957,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     loopIndexRefreshActiveRef.current = true;
     setLoopIndexRefreshBusy(true);
     try {
-      const current = await invoke<AppSettings>("get_app_settings");
-      const next: AppSettings = {
-        ...current,
-        library: { ...current.library, loop_folders: current.library.loop_folders.filter((path) => path !== folder) },
-      };
-      await invoke("set_app_settings", { settings: next, applyAudio: false });
-      setAppSettings(next);
-      setLoopEntries(await invoke<LoopEntry[]>("list_loop_library"));
-      await invoke("refresh_loop_library_index");
+      const entries = await invoke<LoopEntry[]>("remove_loop_folder", { folder });
+      setLoopEntries(entries);
+      setAppSettings(await invoke<AppSettings>("get_app_settings"));
       invalidateLoopSearch();
       const query = browserQuery.trim();
       if (query) {

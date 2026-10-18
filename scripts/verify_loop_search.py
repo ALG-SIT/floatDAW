@@ -169,6 +169,25 @@ def main():
         undone = call('state')
         assert len(undone['tracks']) == len(before['tracks'])
         report['undo_revision'] = undone['revision']
+        healthy_runtime = runtime_path.read_text()
+        unavailable_query_runtime = json.loads(healthy_runtime)
+        unavailable_query_runtime['python'] = str(config / 'missing-query-python')
+        runtime_path.write_text(json.dumps(unavailable_query_runtime))
+        failed_query = agent('search_loop_library', {'query': 'deep bass sound', 'limit': 3})
+        assert not failed_query['semantic_available'], failed_query
+        assert failed_query['degrade_code'] == 'not_available', failed_query
+        assert failed_query['index']['retry_pending'], failed_query
+        runtime_path.write_text(healthy_runtime)
+        agent('refresh_loop_library_index')
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            progress = agent('get_loop_library_index_status')
+            if not progress['indexing'] and not progress['retry_pending']:
+                break
+            time.sleep(0.25)
+        else:
+            raise RuntimeError('repaired query runtime did not clear retry after explicit refresh')
+        report['query_runtime_failure_exposes_retry'] = True
         call('shutdown')
         launched = False
         exit_deadline = time.monotonic() + 10
@@ -188,8 +207,8 @@ def main():
         expected_hash = vector_hash(cached)
         previous_mtime = index_path.stat().st_mtime_ns
         warm_start = time.monotonic()
-        subprocess.run([cli, 'launch', '--project', str(project), '--no-audio', '--http-port', '0'],
-                       text=True, capture_output=True, env=env, timeout=90, check=True)
+        warm_launch = subprocess.run([cli, 'launch', '--project', str(project), '--no-audio', '--http-port', '0'],
+                                     text=True, capture_output=True, env=env, timeout=90, check=True)
         launched = True
         deadline = time.monotonic() + 30
         while index_path.stat().st_mtime_ns == previous_mtime and time.monotonic() < deadline:
@@ -199,6 +218,27 @@ def main():
         report['warm_restart_seconds'] = round(time.monotonic() - warm_start, 3)
         report['cached_vectors_reused_without_python'] = True
         (config / 'sound-library/embedding-runtime.json').write_text(json.dumps(saved_runtime))
+        assert call('remove_loop_folder', {'folder': str(library)}) == []
+        assert call('get_app_settings')['library']['loop_folders'] == []
+        assert len(list(library.glob('*.wav'))) == 4, 'unregistering deleted source audio'
+        call('shutdown')
+        launched = False
+        warm_pid = json.loads(warm_launch.stdout)['pid']
+        exit_deadline = time.monotonic() + 10
+        while time.monotonic() < exit_deadline:
+            try:
+                os.kill(warm_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        subprocess.run([cli, 'launch', '--project', str(project), '--no-audio', '--http-port', '0'],
+                       text=True, capture_output=True, env=env, timeout=90, check=True)
+        launched = True
+        assert call('get_app_settings')['library']['loop_folders'] == []
+        assert call('list_loop_library') == []
+        assert len(list(library.glob('*.wav'))) == 4
+        report['folder_removal_persisted_after_restart'] = True
+        report['source_audio_preserved_after_unregister'] = True
         report['passed'] = True
     finally:
         if launched:

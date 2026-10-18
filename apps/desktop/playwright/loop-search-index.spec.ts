@@ -290,6 +290,126 @@ test("adding a loop folder refreshes an already completed Browser query", async 
   expect(state.queries).toEqual(["pads", "pads"]);
 });
 
+test("adding a folder during an in-flight semantic search queues a fresh query after index status settles", async ({ page }) => {
+  await installTauriFixture(page);
+  await page.addInitScript(() => {
+    const internals = window.__TAURI_INTERNALS__!;
+    const invoke = internals.invoke;
+    let searchCalls = 0;
+    let statusCalls = 0;
+    let addCalls = 0;
+    let refreshCalls = 0;
+    let folders = ["/audio/loops"];
+    let resolveFirstSearch: ((value: unknown) => void) | null = null;
+    const queries: string[] = [];
+    const newFolderEntry = {
+      id: "new-folder-entry",
+      name: "New pack pad",
+      path: "/audio/loops/new-pack/new-pad.wav",
+      folder: "/audio/loops/new-pack",
+      tags: ["pads"],
+    };
+    const staleResult = {
+      id: "stale-before-folder-add",
+      name: "Stale result before folder add",
+      path: "/audio/loops/stale.wav",
+      folder: "/audio/loops",
+      tags: ["pads"],
+      score: 0.70,
+      semantic: true,
+      analysis: { description: "This result belongs to the invalidated request" },
+    };
+    const provisionalResult = {
+      id: "provisional-during-index-retry",
+      name: "Provisional result while index retries",
+      path: "/audio/loops/provisional.wav",
+      folder: "/audio/loops",
+      tags: ["pads"],
+      score: 0.81,
+      semantic: true,
+      analysis: { description: "Cached semantic result" },
+    };
+    const finalResult = {
+      ...provisionalResult,
+      id: "new-folder-final-result",
+      name: "Result from newly added folder",
+      path: "/audio/loops/new-pack/new-pad.wav",
+      folder: "/audio/loops/new-pack",
+      score: 0.98,
+      analysis: { description: "Found after indexing the new folder" },
+    };
+    Object.assign(window, {
+      __inFlightFolderAddState: () => ({ searchCalls, statusCalls, addCalls, refreshCalls, queries, folders: [...folders] }),
+      __releaseFirstFolderAddSearch: () => resolveFirstSearch?.({ results: [staleResult], semantic_available: true, index: { indexing: false, retry_pending: false } }),
+    });
+    internals.invoke = async (command, args) => {
+      if (command === "get_app_settings") {
+        const current = await invoke(command, args) as { library: { loop_folders: string[] }; [key: string]: unknown };
+        return { ...current, library: { ...current.library, loop_folders: [...folders] } };
+      }
+      if (command === "get_loop_library_index_status") {
+        statusCalls += 1;
+        if (statusCalls === 3) return { indexing: false, total: 2, embedded: 1, last_error: "busy", retry_pending: true, retry_after_seconds: 1 };
+        return { indexing: false, total: 2, embedded: 2, last_error: null, retry_pending: false, retry_after_seconds: null };
+      }
+      if (command === "list_loop_library") {
+        return [{ id: "existing-pad", name: "Existing pad", path: "/audio/loops/existing-pad.wav", folder: "/audio/loops", tags: ["pads"] }];
+      }
+      if (command === "add_loop_folder") {
+        addCalls += 1;
+        folders = ["/audio/loops", "/audio/loops/new-pack"];
+        return [newFolderEntry];
+      }
+      if (command === "refresh_loop_library_index") {
+        refreshCalls += 1;
+        return { queued: true, indexing: false };
+      }
+      if (command === "search_loop_library") {
+        searchCalls += 1;
+        queries.push(String(args?.query ?? ""));
+        if (searchCalls === 1) {
+          return await new Promise((resolve) => { resolveFirstSearch = resolve; });
+        }
+        if (searchCalls === 2) {
+          return { results: [provisionalResult], semantic_available: true, index: { indexing: false, retry_pending: true, retry_after_seconds: 1 } };
+        }
+        return { results: [finalResult], semantic_available: true, index: { indexing: false, retry_pending: false, retry_after_seconds: null } };
+      }
+      return invoke(command, args);
+    };
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: /^Empty project/ }).click();
+  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  await page.getByRole("tab", { name: "Loops", exact: true }).click();
+  await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
+  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
+
+  const readState = () => page.evaluate(() => (window as Window & { __inFlightFolderAddState: () => { searchCalls: number; statusCalls: number; addCalls: number; refreshCalls: number; queries: string[]; folders: string[] } }).__inFlightFolderAddState());
+  await expect.poll(async () => (await readState()).searchCalls).toBe(1);
+  await page.getByText("Folders", { exact: true }).click();
+  await page.getByRole("button", { name: "Add folder", exact: true }).click();
+  await expect.poll(async () => (await readState()).statusCalls).toBeGreaterThanOrEqual(2);
+  expect((await readState()).searchCalls).toBe(1);
+
+  await page.evaluate(() => (window as Window & { __releaseFirstFolderAddSearch: () => void }).__releaseFirstFolderAddSearch());
+  await expect(page.getByText("Stale result before folder add", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("Provisional result while index retries", { exact: true })).toBeVisible();
+  await expect.poll(async () => (await readState()).statusCalls).toBeGreaterThanOrEqual(3);
+  expect((await readState()).searchCalls).toBe(2);
+  await expect(page.getByText("Result from newly added folder", { exact: true })).toBeVisible({ timeout: 8000 });
+
+  const state = await readState();
+  expect(state.searchCalls).toBe(3);
+  expect(state.statusCalls).toBeGreaterThanOrEqual(4);
+  expect(state.addCalls).toBe(1);
+  expect(state.refreshCalls).toBe(1);
+  expect(state.queries).toEqual(["pads", "pads", "pads"]);
+  expect(state.folders).toEqual(["/audio/loops", "/audio/loops/new-pack"]);
+  await expect(page.getByText("Stale result before folder add", { exact: true })).toHaveCount(0);
+});
+
 test("semantic Browser search retries after the shared embedding worker reports busy", async ({ page }) => {
   await installTauriFixture(page);
   await page.addInitScript(() => {
@@ -504,7 +624,7 @@ test("Refresh loops forces an index refresh and repeats the current Browser quer
   expect(state.searchQueries).toEqual(["pads", "pads"]);
 });
 
-test("removing a loop folder updates settings and force-refreshes the current query", async ({ page }) => {
+test("removing a loop folder persists through its command and refreshes the current query", async ({ page }) => {
   await installTauriFixture(page);
   await page.addInitScript(() => {
     const internals = window.__TAURI_INTERNALS__!;
@@ -515,7 +635,7 @@ test("removing a loop folder updates settings and force-refreshes the current qu
       library: { loop_folders: ["/audio/loops/remove-me", "/audio/loops/keep"] },
       ai: { provider: null, endpoint: null, model: null, timeout_seconds: null, cloud_consent: false, jev_enabled: false, jev_endpoint: "https://api.typesafe.ai/v1/systemone", jev_model: "jev-latest", jev_cloud_consent: false },
     };
-    const setCalls: Array<{ settings: typeof settings; applyAudio: boolean }> = [];
+    const removeCalls: string[] = [];
     let refreshCalls = 0;
     const queries: string[] = [];
     const result = {
@@ -528,16 +648,16 @@ test("removing a loop folder updates settings and force-refreshes the current qu
       semantic: true,
       analysis: { description: "A soft pad from the remaining folder" },
     };
-    Object.assign(window, { __loopFolderState: () => ({ setCalls, refreshCalls, queries }) });
+    Object.assign(window, { __loopFolderState: () => ({ removeCalls, folders: [...settings.library.loop_folders], refreshCalls, queries }) });
     internals.invoke = async (command, args) => {
       if (command === "get_app_settings") return structuredClone(settings);
-      if (command === "set_app_settings") {
-        const next = args?.settings as typeof settings;
-        setCalls.push({ settings: structuredClone(next), applyAudio: Boolean(args?.applyAudio) });
-        settings.library = structuredClone(next.library);
-        return null;
+      if (command === "remove_loop_folder") {
+        const folder = String(args?.folder ?? "");
+        removeCalls.push(folder);
+        settings.library.loop_folders = settings.library.loop_folders.filter((candidate) => candidate !== folder);
+        refreshCalls += 1;
+        return [{ id: "remaining-entry", name: "Soft pad", path: "/audio/loops/keep/soft-pad.wav", folder: "/audio/loops/keep", tags: ["pads"] }];
       }
-      if (command === "list_loop_library") return [];
       if (command === "refresh_loop_library_index") {
         refreshCalls += 1;
         return { queued: true, indexing: true };
@@ -579,11 +699,12 @@ test("removing a loop folder updates settings and force-refreshes the current qu
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.getByRole("button", { name: "Remove folder /audio/loops/remove-me", exact: true }).click();
   await expect(page.getByText("Remaining loop folder result", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Remove folder /audio/loops/remove-me", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Remove folder /audio/loops/keep", exact: true })).toBeVisible();
 
-  const state = await page.evaluate(() => (window as Window & { __loopFolderState: () => { setCalls: Array<{ settings: { library: { loop_folders: string[] } }; applyAudio: boolean }>; refreshCalls: number; queries: string[] } }).__loopFolderState());
-  expect(state.setCalls).toHaveLength(1);
-  expect(state.setCalls[0].settings.library.loop_folders).toEqual(["/audio/loops/keep"]);
-  expect(state.setCalls[0].applyAudio).toBe(false);
+  const state = await page.evaluate(() => (window as Window & { __loopFolderState: () => { removeCalls: string[]; folders: string[]; refreshCalls: number; queries: string[] } }).__loopFolderState());
+  expect(state.removeCalls).toEqual(["/audio/loops/remove-me"]);
+  expect(state.folders).toEqual(["/audio/loops/keep"]);
   expect(state.refreshCalls).toBe(1);
   expect(state.queries).toEqual(["pads", "pads"]);
 });

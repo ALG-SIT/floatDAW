@@ -392,30 +392,7 @@ fn refresh_with_settings_using_budget(
         if let Some(error) = batch_error {
             index.last_error = Some(format!("{}: {}", error.code, error.message));
             if is_terminal_worker_error(&error.code) {
-                if matches!(
-                    error.code.as_str(),
-                    "not_available" | "configuration_invalid" | "configuration_unavailable"
-                ) && let Ok(mut last) = LAST_UNAVAILABLE.get_or_init(|| Mutex::new(None)).lock()
-                {
-                    *last = Some(Instant::now());
-                }
-                if error.code == "busy"
-                    && let Ok(mut last) = LAST_BUSY.get_or_init(|| Mutex::new(None)).lock()
-                {
-                    *last = Some(Instant::now());
-                }
-                if error.code == "timeout"
-                    && let Ok(mut last) = LAST_TIMEOUT.get_or_init(|| Mutex::new(None)).lock()
-                {
-                    *last = Some(Instant::now());
-                }
-                if error.code == "invalid_model_output"
-                    && let Ok(mut last) = LAST_INVALID_MODEL_OUTPUT
-                        .get_or_init(|| Mutex::new(None))
-                        .lock()
-                {
-                    *last = Some(Instant::now());
-                }
+                record_terminal_worker_failure(&error.code, Instant::now());
                 // A missing runtime affects every file; one batch failure is enough.
                 let current_paths = chunk
                     .iter()
@@ -548,6 +525,24 @@ fn is_terminal_worker_error(code: &str) -> bool {
             | "timeout"
             | "invalid_model_output"
     )
+}
+
+fn record_terminal_worker_failure(code: &str, now: Instant) -> bool {
+    let deadline = match code {
+        "not_available" | "configuration_invalid" | "configuration_unavailable" => {
+            &LAST_UNAVAILABLE
+        }
+        "busy" => &LAST_BUSY,
+        "timeout" => &LAST_TIMEOUT,
+        "invalid_model_output" => &LAST_INVALID_MODEL_OUTPUT,
+        _ => return false,
+    };
+    let mut last = deadline
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *last = Some(now);
+    true
 }
 
 fn retry_cooldown_active(last_failure: Instant, cooldown: std::time::Duration) -> bool {
@@ -1134,16 +1129,7 @@ pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Val
         Err(error) => (None, Some(error)),
     };
     if let Some(error) = query_embedding_error.as_ref() {
-        let retry_state = match error.code.as_str() {
-            "busy" => Some(&LAST_BUSY),
-            "timeout" => Some(&LAST_TIMEOUT),
-            _ => None,
-        };
-        if let Some(last) = retry_state
-            && let Ok(mut last) = last.get_or_init(|| Mutex::new(None)).lock()
-        {
-            *last = Some(Instant::now());
-        }
+        record_terminal_worker_failure(&error.code, Instant::now());
     }
     let embedded_count = approved
         .iter()
@@ -1257,6 +1243,46 @@ mod tests {
                 .lock()
             {
                 *last = self.0;
+            }
+        }
+    }
+
+    struct RestoreRetryDeadlines([Option<Instant>; 4]);
+
+    impl RestoreRetryDeadlines {
+        fn clear() -> Self {
+            let prior = [
+                &LAST_UNAVAILABLE,
+                &LAST_BUSY,
+                &LAST_TIMEOUT,
+                &LAST_INVALID_MODEL_OUTPUT,
+            ]
+            .map(|deadline| {
+                let mut last = deadline.get_or_init(|| Mutex::new(None)).lock().unwrap();
+                let prior = *last;
+                *last = None;
+                prior
+            });
+            Self(prior)
+        }
+    }
+
+    impl Drop for RestoreRetryDeadlines {
+        fn drop(&mut self) {
+            for (deadline, value) in [
+                &LAST_UNAVAILABLE,
+                &LAST_BUSY,
+                &LAST_TIMEOUT,
+                &LAST_INVALID_MODEL_OUTPUT,
+            ]
+            .into_iter()
+            .zip(self.0)
+            {
+                let mut last = deadline
+                    .get_or_init(|| Mutex::new(None))
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *last = value;
             }
         }
     }
@@ -1557,6 +1583,83 @@ mod tests {
             search_degradation(false, false, Some(&error), Some("indexing: pending"));
         assert_eq!(code.as_deref(), Some("not_available"));
         assert_eq!(reason.as_deref(), Some("local text model is unavailable"));
+    }
+
+    #[test]
+    fn query_failures_for_compatible_audio_vectors_share_terminal_retry_cooldowns() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        let _restore = RestoreRetryDeadlines::clear();
+        let embedding = test_embedding();
+        let item = IndexedLoop {
+            entry: LoopEntry {
+                id: "loop:recovery".to_owned(),
+                name: "Fresh audio vector".to_owned(),
+                path: "/tmp/fresh-audio.wav".to_owned(),
+                folder: "/tmp".to_owned(),
+                tags: Vec::new(),
+            },
+            size: 64,
+            modified_ns: 1,
+            embedding: Some(embedding.clone()),
+            analysis: Value::Null,
+            embedding_failure: None,
+        };
+        let approved = [&item];
+        let audio_space = crate::sound_embedding::SoundEmbeddingSpace::from(&embedding);
+        let cases = [
+            ("not_available", &LAST_UNAVAILABLE),
+            ("configuration_invalid", &LAST_UNAVAILABLE),
+            ("configuration_unavailable", &LAST_UNAVAILABLE),
+            ("busy", &LAST_BUSY),
+            ("timeout", &LAST_TIMEOUT),
+            ("invalid_model_output", &LAST_INVALID_MODEL_OUTPUT),
+        ];
+
+        for (code, expected_deadline) in cases {
+            clear_retry_deadlines();
+            let error = crate::sound_embedding::SoundEmbeddingError {
+                code: code.to_owned(),
+                message: format!("{code} during query-only text inference"),
+            };
+            let query_result =
+                query_embedding_for_search(&approved, Ok(audio_space.clone()), || {
+                    Err(error.clone())
+                });
+            assert_eq!(query_result.unwrap_err().code, code);
+            assert!(record_terminal_worker_failure(code, Instant::now()));
+
+            let (retry_pending, retry_after) = retry_status(Instant::now());
+            assert!(retry_pending, "{code} must schedule an automatic retry");
+            assert!(retry_after.is_some());
+            assert!(
+                expected_deadline
+                    .get_or_init(|| Mutex::new(None))
+                    .lock()
+                    .unwrap()
+                    .is_some()
+            );
+
+            // A repaired runtime can answer the same query; clearing the
+            // shared failure state makes the unchanged query eligible again.
+            clear_retry_deadlines();
+            let recovered = query_embedding_for_search(&approved, Ok(audio_space.clone()), || {
+                Ok(embedding.clone())
+            })
+            .unwrap();
+            assert!(recovered.is_some());
+            assert!(!retry_status(Instant::now()).0);
+        }
+
+        clear_retry_deadlines();
+        let item_error = crate::sound_embedding::SoundEmbeddingError {
+            code: "invalid_input".to_owned(),
+            message: "one unreadable audio file".to_owned(),
+        };
+        assert!(!record_terminal_worker_failure(
+            &item_error.code,
+            Instant::now()
+        ));
+        assert!(!retry_status(Instant::now()).0);
     }
 
     #[test]
