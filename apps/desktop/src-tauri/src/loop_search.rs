@@ -131,6 +131,21 @@ pub(crate) fn refresh(config_dir: &Path) -> Result<Value, String> {
 }
 
 fn refresh_with_settings(config_dir: &Path, settings: &AppSettings) -> Result<Value, String> {
+    refresh_with_settings_using(config_dir, settings, embed_resilient)
+}
+
+fn refresh_with_settings_using(
+    config_dir: &Path,
+    settings: &AppSettings,
+    mut embed_batch: impl FnMut(
+        &Path,
+        &[(LoopEntry, u64, u128)],
+    ) -> (
+        Vec<Option<crate::sound_embedding::SoundEmbedding>>,
+        Vec<Option<crate::sound_embedding::SoundEmbeddingError>>,
+        Option<crate::sound_embedding::SoundEmbeddingError>,
+    ),
+) -> Result<Value, String> {
     let path = config_dir.join(INDEX_FILE);
     let mut index = read_index(&path);
     let previous = index
@@ -181,7 +196,7 @@ fn refresh_with_settings(config_dir: &Path, settings: &AppSettings) -> Result<Va
             });
         }
         publish_progress(&path, &mut index, &kept)?;
-        let (vectors, item_errors, batch_error) = embed_resilient(config_dir, chunk);
+        let (vectors, item_errors, batch_error) = embed_batch(config_dir, chunk);
         for (((entry, _, _), embedding), item_error) in chunk.iter().zip(vectors).zip(item_errors) {
             embedded += usize::from(embedding.is_some());
             if let Some(stored) = kept
@@ -705,15 +720,11 @@ pub(crate) fn inspect(config_dir: &Path, id: &str) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
 
     static SEARCH_TEST_GUARD: Mutex<()> = Mutex::new(());
 
-    #[cfg(unix)]
     struct RestoreTimeoutBackoff(Option<Instant>);
 
-    #[cfg(unix)]
     impl RestoreTimeoutBackoff {
         fn clear() -> Self {
             let mut last = LAST_TIMEOUT
@@ -726,7 +737,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     impl Drop for RestoreTimeoutBackoff {
         fn drop(&mut self) {
             if let Ok(mut last) = LAST_TIMEOUT.get_or_init(|| Mutex::new(None)).lock() {
@@ -895,7 +905,6 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)]
     #[test]
     fn refresh_stops_after_the_first_timed_out_audio_batch() {
         let _guard = SEARCH_TEST_GUARD.lock().unwrap();
@@ -912,44 +921,28 @@ mod tests {
             .unwrap();
         }
 
-        let counter_path = config_dir.join("worker-invocations.txt");
-        let python_path = config_dir.join("fake-python");
-        std::fs::write(
-            &python_path,
-            format!(
-                "#!/bin/sh\nprintf 'invoked\\n' >> '{}'\nexec /bin/sleep 5\n",
-                counter_path.display()
-            ),
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&python_path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&python_path, permissions).unwrap();
-        let runtime_config = config_dir.join("sound-library/embedding-runtime.json");
-        std::fs::create_dir_all(runtime_config.parent().unwrap()).unwrap();
-        std::fs::write(
-            &runtime_config,
-            serde_json::to_vec(&json!({
-                "python": python_path,
-                "model_id": "google/embeddinggemma-2",
-                "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b",
-                "timeout_seconds": 1
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
         let mut settings = AppSettings::default();
         settings.library.loop_folders.push(root);
-        let response = refresh_with_settings(config_dir, &settings).unwrap();
+        let mut embed_calls = 0;
+        let response = refresh_with_settings_using(config_dir, &settings, |_config_dir, chunk| {
+            embed_calls += 1;
+            (
+                vec![None; chunk.len()],
+                vec![None; chunk.len()],
+                Some(crate::sound_embedding::SoundEmbeddingError {
+                    code: "timeout".to_owned(),
+                    message: "worker exceeded its test time limit".to_owned(),
+                }),
+            )
+        })
+        .unwrap();
 
         assert_eq!(response["total"], 8);
         assert_eq!(
             response["last_error"].as_str().unwrap().split(':').next(),
             Some("timeout")
         );
-        let invocations = std::fs::read_to_string(counter_path).unwrap();
-        assert_eq!(invocations.lines().count(), 1);
+        assert_eq!(embed_calls, 1);
         let last_timeout = LAST_TIMEOUT.get().unwrap().lock().unwrap();
         assert!(
             last_timeout.is_some_and(|last| retry_cooldown_active(

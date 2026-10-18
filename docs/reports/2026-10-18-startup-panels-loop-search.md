@@ -15,9 +15,9 @@
 | `npm ci` | 成功 |
 | `npm run build` | 成功。既存のdynamic importとchunk sizeの警告あり |
 | `npm test` | Vitest 792件、sidecar 12件成功 |
-| `CI=1 FLOAT_UI_TEST_PORT=1451 npx playwright test` | 77件成功、最終実行の再試行0件 |
+| `CI=1 FLOAT_UI_TEST_PORT=1451 npx playwright test` | 78件成功、最終実行の再試行0件 |
 | `cargo fmt --all -- --check` | 成功 |
-| `cargo test --workspace` | 1,606件成功、16件ignored |
+| `cargo test --workspace` | 1,606件成功、16件ignored。追加の回帰6件も対象crateで成功 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 成功 |
 | `training_venv/bin/python -m pytest training` | 11件成功、1件skip |
 | `python3 -m unittest scripts/test_sound_embedding_worker.py` | 5件成功 |
@@ -29,7 +29,7 @@
 | `python3 -m unittest discover -s scripts -p test_ci_changes.py` | 6件成功 |
 | `cargo check -p float-desktop -p float-tools -p float-plugin -p float-plugin-sandbox --bins` | macOSで成功 |
 
-ブラウザーテストでは、ドラッグ開始位置のずれ、ポインターのキャンセル、幅の保存、狭い画面での上限、タブの矢印・Home・End操作と選択スタイルを確認した。初期の全体実行で要素のdetachが発生したケースは単独再実行で成功した。最終の全77件は再試行なしで成功した。
+ブラウザーテストでは、ドラッグ開始位置のずれ、ポインターのキャンセル、幅の保存、狭い画面での上限、タブの矢印・Home・End操作と選択スタイルを確認した。初期の全体実行で要素のdetachが発生したケースは単独再実行で成功した。最終の全78件は再試行なしで成功した。
 
 ## 実モデルによるループの取り込み
 
@@ -74,6 +74,8 @@ GitHub Actionsの[run 39111780652](https://github.com/maluyuu/floatAIDAW/actions
 
 ## レビュー指摘の回帰確認
 
-検索時のファイル照合をランキングにも適用し、変更済みの音声に古い解析やベクトルを返さない。検索語の推論に失敗した場合は、その構造化エラーを縮退理由へ返す。バックグラウンド推論のタイムアウトでは後続バッチを停止し、自動再試行に5分の間隔を設ける。
+ループ検索の回帰10件とプラグインカタログ17件が成功した。タイムアウト試験では8件の素材に対し、最初のバッチ失敗後に埋め込み呼び出しが増えないことを検査する。検索時のファイル照合をランキングにも適用し、変更済みの音声に古い解析やベクトルを返さない。検索語の推論に失敗した場合は、その構造化エラーを縮退理由へ返す。バックグラウンド推論のタイムアウトでは後続バッチを停止し、自動再試行に5分の間隔を設ける。
 
 プラグインの部分カタログを統合するときは現在の無効化設定を再適用する。`worker_running`で表示期限と実ワーカーの終了を区別し、「DAWへ進む」の後も状態取得と終了時のカタログ更新を続ける。Vitestでは期限超過後のポーリング、Playwrightでは実際の編集画面のBrowserへ新しいプラグインが現れることを確認した。
+
+修正後に実モデルの受け入れも再実行した（`tmp/pr46-review-loop-acceptance/report.json`）。3件のベクトル取得22.189秒、検索4.884秒、キャッシュ再利用0.054秒。取り込みとUndoが成功し、出力peak 0.428654、RMS 0.110446、dropped 0、非有限サンプル0だった。プラグイン欠如時の15条件と実バックエンドのレイアウト検査も再実行し、すべて成功した。
