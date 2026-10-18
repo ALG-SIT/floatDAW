@@ -79,7 +79,7 @@ describe("AI partner panel layout regressions", () => {
   it("mutes Partner chimes while an independent audio preview is playing", () => {
     expect(appSource).toContain("isPartnerMagicAudioBusy(");
     expect(appSource).toContain("playingPreview !== null");
-    expect(appSource).toContain("if (audioRef.current !== audio) return;");
+    expect(appSource).toContain("if (previewRequestRef.current !== request) return;");
   });
 
   it("keeps live announcements short and excludes elapsed timers and plan changes", () => {

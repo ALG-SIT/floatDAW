@@ -65,6 +65,7 @@
     "allow-get-app-settings",
     "allow-set-app-settings",
     "allow-list-loop-library",
+    "allow-read-audio-preview",
     "allow-search-loop-library",
     "allow-inspect-loop-library-item",
     "allow-refresh-loop-library-index",

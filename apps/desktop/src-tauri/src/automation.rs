@@ -331,6 +331,7 @@ pub const METHODS: &[&str] = &[
     "get_app_settings",
     "set_app_settings",
     "list_loop_library",
+    "read_audio_preview",
     "search_loop_library",
     "get_loop_library_index_status",
     "inspect_loop_library_item",
@@ -429,6 +430,7 @@ fn method_params() -> Value {
     object.insert("get_project_storage".to_owned(), json!([]));
     object.insert("convert_project_to_single_file".to_owned(), json!(["path"]));
     object.insert("list_loop_library".to_owned(), json!([]));
+    object.insert("read_audio_preview".to_owned(), json!(["path"]));
     object.insert("search_loop_library".to_owned(), json!(["query", "limit?"]));
     object.insert("get_loop_library_index_status".to_owned(), json!([]));
     object.insert("inspect_loop_library_item".to_owned(), json!(["id"]));
@@ -999,6 +1001,11 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         "list_loop_library" => {
             let settings = crate::settings::load_settings(&ctx.settings_path())?;
             ok(crate::loop_search::list_approved_library(&settings))
+        }
+        "read_audio_preview" => {
+            let path: String = param(params, "path")?;
+            ok(crate::commands::read_audio_preview_bytes(std::path::Path::new(&path))
+                .map_err(RpcError::new)?)
         }
         "search_loop_library" => {
             let query: String = param(params, "query")?;

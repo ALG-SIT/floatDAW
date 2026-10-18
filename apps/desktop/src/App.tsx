@@ -286,6 +286,30 @@ export function isPrimaryShortcut(event: Pick<KeyboardEvent, "ctrlKey" | "metaKe
   return (event.ctrlKey || event.metaKey) && event.key.toLocaleLowerCase() === key.toLocaleLowerCase();
 }
 
+const PREVIEW_MIME_TYPES: Record<string, string> = {
+  wav: "audio/wav",
+  wave: "audio/wav",
+  aif: "audio/aiff",
+  aiff: "audio/aiff",
+  aifc: "audio/aiff",
+  flac: "audio/flac",
+  mp3: "audio/mpeg",
+  m4a: "audio/mp4",
+  mp4: "audio/mp4",
+  alac: "audio/mp4",
+  aac: "audio/aac",
+  caf: "audio/x-caf",
+};
+
+function previewMimeType(path: string): string {
+  const extension = path.split(".").pop()?.toLowerCase() ?? "";
+  return PREVIEW_MIME_TYPES[extension] ?? "application/octet-stream";
+}
+
+function closeAudioContext(context: AudioContext | null): void {
+  if (context && context.state !== "closed") void context.close().catch(() => {});
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -1965,48 +1989,54 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   }, []);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const previewUrlRef = useRef<string | null>(null);
+  // Bumped on every play/stop so a slow file read cannot start a superseded preview.
+  const previewRequestRef = useRef(0);
+  const releasePreviewAudio = () => {
+    audioRef.current?.pause();
+    audioRef.current = null;
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current);
+      previewUrlRef.current = null;
+    }
+  };
+  const stopPreview = () => {
+    previewRequestRef.current += 1;
+    releasePreviewAudio();
+    setPlayingPreview(null);
+  };
   const playFilePreview = async (path: string) => {
-    let requestedAudio: HTMLAudioElement | null = null;
+    stopPreview();
+    const request = previewRequestRef.current;
+    setPlayingPreview(path);
     try {
-      if (audioRef.current) {
-        audioRef.current.pause();
-        audioRef.current = null;
-        setPlayingPreview(null);
-      }
-      const { convertFileSrc } = await import("@tauri-apps/api/core");
-      const srcUrl = convertFileSrc(path);
-      const audio = new Audio(srcUrl);
-      requestedAudio = audio;
+      // The webview has no asset-protocol scope; read the bytes over IPC and play a blob URL.
+      const bytes = await invoke<ArrayBuffer>("read_audio_preview", { path });
+      if (previewRequestRef.current !== request) return;
+      const url = URL.createObjectURL(new Blob([bytes], { type: previewMimeType(path) }));
+      const audio = new Audio(url);
       audioRef.current = audio;
-      setPlayingPreview(path);
+      previewUrlRef.current = url;
       const finishPreview = () => {
-        if (audioRef.current !== audio) return;
-        audioRef.current = null;
-        setPlayingPreview(null);
+        if (previewRequestRef.current !== request) return;
+        stopPreview();
       };
       audio.onended = finishPreview;
       audio.onerror = () => {
+        console.error("Audio playback error:", audio.error?.message ?? audio.error?.code);
         finishPreview();
-        console.error("Audio playback error");
       };
       await audio.play();
     } catch (e) {
       console.error("Failed to play preview:", e);
-      if (requestedAudio && audioRef.current === requestedAudio) {
-        requestedAudio.pause();
-        audioRef.current = null;
-        setPlayingPreview(null);
-      }
+      if (previewRequestRef.current === request) stopPreview();
     }
   };
-
-  const stopPreview = () => {
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current = null;
-    }
-    setPlayingPreview(null);
+  const togglePreview = (path: string) => {
+    if (playingPreview === path) stopPreview();
+    else void playFilePreview(path);
   };
+  useEffect(() => releasePreviewAudio, []);
 
 
   const layoutsProjectPath = ui.project?.project_path;
@@ -3342,42 +3372,59 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 </article>
   );
 
+  const draftPreviewContextRef = useRef<AudioContext | null>(null);
+  useEffect(() => () => closeAudioContext(draftPreviewContextRef.current), []);
   const playPreview = useCallback(
     async (draftId: string, target: "base" | "proposed") => {
       const comparison = previews[draftId];
       const preview = comparison?.[target];
       if (!comparison || !preview) return;
-      const payload = await invoke<ArrayBuffer | Uint8Array | number[]>("get_preview_audio", {
-        draftId,
-        target,
-        range: preview.range,
-      });
-      const audio = decodePreviewPcm(payload);
+      // Create and resume the context inside the click: WebKit keeps contexts created
+      // after an await suspended. Starting A or B replaces the previous comparison.
+      closeAudioContext(draftPreviewContextRef.current);
       const context = new AudioContext({ sampleRate: ui.project?.sample_rate });
-      const frames = Math.floor(audio.length / 2);
-      const buffer = context.createBuffer(2, frames, ui.project?.sample_rate ?? 48_000);
-      const left = buffer.getChannelData(0);
-      const right = buffer.getChannelData(1);
-      for (let frame = 0; frame < frames; frame += 1) {
-        left[frame] = audio[frame * 2] ?? 0;
-        right[frame] = audio[frame * 2 + 1] ?? 0;
-      }
-      const source = context.createBufferSource();
-      source.buffer = buffer;
-      const gain = context.createGain();
-      if (loudnessMatchedPreview) {
-        const baseLufs = comparison.base.analysis.loudness?.integrated_lufs;
-        const proposedLufs = comparison.proposed.analysis.loudness?.integrated_lufs;
-        const currentLufs = preview.analysis.loudness?.integrated_lufs;
-        if (baseLufs != null && proposedLufs != null && currentLufs != null) {
-          const targetLufs = Math.min(baseLufs, proposedLufs);
-          gain.gain.value = 10 ** ((targetLufs - currentLufs) / 20);
+      draftPreviewContextRef.current = context;
+      const release = () => {
+        if (draftPreviewContextRef.current === context) draftPreviewContextRef.current = null;
+        closeAudioContext(context);
+      };
+      try {
+        await context.resume();
+        const payload = await invoke<ArrayBuffer | Uint8Array | number[]>("get_preview_audio", {
+          draftId,
+          target,
+          range: preview.range,
+        });
+        if (draftPreviewContextRef.current !== context) return;
+        const audio = decodePreviewPcm(payload);
+        const frames = Math.floor(audio.length / 2);
+        const buffer = context.createBuffer(2, frames, ui.project?.sample_rate ?? 48_000);
+        const left = buffer.getChannelData(0);
+        const right = buffer.getChannelData(1);
+        for (let frame = 0; frame < frames; frame += 1) {
+          left[frame] = audio[frame * 2] ?? 0;
+          right[frame] = audio[frame * 2 + 1] ?? 0;
         }
+        const source = context.createBufferSource();
+        source.buffer = buffer;
+        const gain = context.createGain();
+        if (loudnessMatchedPreview) {
+          const baseLufs = comparison.base.analysis.loudness?.integrated_lufs;
+          const proposedLufs = comparison.proposed.analysis.loudness?.integrated_lufs;
+          const currentLufs = preview.analysis.loudness?.integrated_lufs;
+          if (baseLufs != null && proposedLufs != null && currentLufs != null) {
+            const targetLufs = Math.min(baseLufs, proposedLufs);
+            gain.gain.value = 10 ** ((targetLufs - currentLufs) / 20);
+          }
+        }
+        source.connect(gain);
+        gain.connect(context.destination);
+        source.addEventListener("ended", release);
+        source.start();
+      } catch (error) {
+        release();
+        dispatch({ type: "error", error: errorMessage(error) });
       }
-      source.connect(gain);
-      gain.connect(context.destination);
-      source.addEventListener("ended", () => void context.close());
-      source.start();
     },
     [loudnessMatchedPreview, previews, ui.project?.sample_rate],
   );
@@ -4201,7 +4248,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               query={browserQuery}
               playingPreview={playingPreview}
               onChooseFolder={() => void addLoopFolder()}
-              onPreview={(path) => void playFilePreview(path)}
+              onPreview={togglePreview}
               onImport={(path) => void importFiles([path], selectedTrack?.kind === "audio" ? selectedTrack.track_id : null, transport?.position_sample ?? 0)}
             />
           </>}

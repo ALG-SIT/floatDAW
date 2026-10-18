@@ -92,6 +92,7 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "get_app_settings",
     "set_app_settings",
     "list_loop_library",
+    "read_audio_preview",
     "search_loop_library",
     "inspect_loop_library_item",
     "refresh_loop_library_index",

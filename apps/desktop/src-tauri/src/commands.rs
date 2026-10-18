@@ -1797,6 +1797,50 @@ pub async fn list_loop_library(
     .await
 }
 
+const PREVIEW_AUDIO_EXTENSIONS: &[&str] = &[
+    "wav", "wave", "aif", "aiff", "aifc", "flac", "mp3", "m4a", "mp4", "aac", "alac", "caf",
+];
+const MAX_PREVIEW_AUDIO_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Reads a local audio file for browser-side preview playback.
+///
+/// The webview has no asset-protocol scope, so previews receive the encoded
+/// file bytes over IPC instead. Only audio extensions are readable and the
+/// size is bounded so this cannot become a general file-read channel.
+#[tauri::command]
+pub async fn read_audio_preview(path: String) -> Result<tauri::ipc::Response, String> {
+    let bytes = run_service_call("read_audio_preview", move || {
+        read_audio_preview_bytes(std::path::Path::new(&path))
+    })
+    .await?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+pub(crate) fn read_audio_preview_bytes(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    if !path.is_absolute() {
+        return Err("Preview path must be absolute".to_owned());
+    }
+    let canonical = path
+        .canonicalize()
+        .map_err(|_| "Preview file does not exist".to_owned())?;
+    let extension = canonical
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !PREVIEW_AUDIO_EXTENSIONS.contains(&extension.as_str()) {
+        return Err("Preview file is not a supported audio format".to_owned());
+    }
+    let metadata = std::fs::metadata(&canonical).map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err("Preview path is not a file".to_owned());
+    }
+    if metadata.len() > MAX_PREVIEW_AUDIO_BYTES {
+        return Err("Preview file is too large".to_owned());
+    }
+    std::fs::read(&canonical).map_err(|error| error.to_string())
+}
+
 /// Performs offline semantic and filename search over the configured loop folders.
 #[tauri::command]
 pub async fn search_loop_library(
@@ -3470,6 +3514,23 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
     use uuid::Uuid;
+
+    #[test]
+    fn audio_preview_reads_only_absolute_audio_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let loop_path = directory.path().join("Loop.WAV");
+        std::fs::write(&loop_path, b"RIFF").unwrap();
+        assert_eq!(read_audio_preview_bytes(&loop_path).unwrap(), b"RIFF");
+
+        let secret = directory.path().join("settings.json");
+        std::fs::write(&secret, b"{}").unwrap();
+        assert!(read_audio_preview_bytes(&secret).is_err());
+        assert!(read_audio_preview_bytes(std::path::Path::new("Loop.WAV")).is_err());
+        assert!(read_audio_preview_bytes(&directory.path().join("missing.wav")).is_err());
+        let folder = directory.path().join("folder.wav");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(read_audio_preview_bytes(&folder).is_err());
+    }
 
     #[test]
     fn undo_redo_confirmation_retry_matches_structured_command_error() {

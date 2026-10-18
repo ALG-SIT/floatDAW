@@ -276,6 +276,11 @@ description = "Allows the main editor to index user-approved WAV loop folders."
 commands.allow = ["list_loop_library"]
 
 [[permission]]
+identifier = "allow-read-audio-preview"
+description = "Allows the main editor to read a bounded local audio file for preview playback."
+commands.allow = ["read_audio_preview"]
+
+[[permission]]
 identifier = "allow-add-loop-folder"
 description = "Allows the main editor to select and index one loop-library folder."
 commands.allow = ["add_loop_folder"]
