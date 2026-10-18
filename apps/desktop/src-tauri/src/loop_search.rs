@@ -1388,6 +1388,36 @@ fn bound_analysis_diagnostics(analysis: &mut float_dsp::AnalysisSummary) -> (usi
 /// already drops 38% of hi-hat and 19% of ambient-pad matches.
 const MIN_SEMANTIC_SIMILARITY: f64 = 0.56;
 
+struct RankedLoop<'a> {
+    item: &'a IndexedLoop,
+    score: f32,
+    semantic_similarity: Option<f32>,
+    lexical: f32,
+    ordinal: usize,
+}
+
+fn ranked_loop_order(left: &RankedLoop<'_>, right: &RankedLoop<'_>) -> std::cmp::Ordering {
+    right
+        .score
+        .partial_cmp(&left.score)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then_with(|| left.ordinal.cmp(&right.ordinal))
+}
+
+/// Keeps the first `limit` results in the same descending, stable order as a full sort.
+fn retain_top_k<T>(
+    items: &mut Vec<T>,
+    limit: usize,
+    compare: impl Fn(&T, &T) -> std::cmp::Ordering,
+) {
+    if items.len() > limit {
+        items.select_nth_unstable_by(limit, &compare);
+        items.truncate(limit);
+    }
+    items.sort_by(compare);
+}
+
+#[cfg(test)]
 fn is_relevant_result(item: &Value) -> bool {
     item["lexical"]
         .as_f64()
@@ -1467,21 +1497,71 @@ pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Val
         .split_whitespace()
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    let mut ranked = approved.into_iter().map(|item| {
-        let text = format!("{} {} {}", item.entry.name, item.entry.path, item.entry.tags.join(" ")).to_lowercase();
-        let lexical = terms.iter().filter(|term| text.contains(term.as_str())).count() as f32 / terms.len().max(1) as f32;
-        let semantic = query_embedding.as_ref().and_then(|query| item.embedding.as_ref().filter(|candidate| candidate.matches_space(&crate::sound_embedding::SoundEmbeddingSpace::from(query))).map(|candidate| query.vector.iter().zip(&candidate.vector).map(|(a,b)| a*b).sum::<f32>()));
-        let score = semantic.map_or(lexical, |score| score * 0.85 + lexical * 0.15);
-        json!({"id": item.entry.id, "name": item.entry.name, "path": item.entry.path, "folder": item.entry.folder, "tags": item.entry.tags, "score": score, "semantic": semantic.is_some(), "similarity": semantic, "lexical": lexical, "analysis": item.analysis})
-    }).collect::<Vec<_>>();
-    ranked.sort_by(|left, right| {
-        right["score"]
-            .as_f64()
-            .partial_cmp(&left["score"].as_f64())
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    ranked.retain(is_relevant_result);
-    ranked.truncate(limit.clamp(1, 100));
+    let mut ranked = approved
+        .into_iter()
+        .enumerate()
+        .filter_map(|(ordinal, item)| {
+            let text = format!(
+                "{} {} {}",
+                item.entry.name,
+                item.entry.path,
+                item.entry.tags.join(" ")
+            )
+            .to_lowercase();
+            let lexical = terms
+                .iter()
+                .filter(|term| text.contains(term.as_str()))
+                .count() as f32
+                / terms.len().max(1) as f32;
+            let semantic = query_embedding.as_ref().and_then(|query| {
+                item.embedding
+                    .as_ref()
+                    .filter(|candidate| {
+                        candidate.matches_space(&crate::sound_embedding::SoundEmbeddingSpace::from(
+                            query,
+                        ))
+                    })
+                    .map(|candidate| {
+                        query
+                            .vector
+                            .iter()
+                            .zip(&candidate.vector)
+                            .map(|(a, b)| a * b)
+                            .sum::<f32>()
+                    })
+            });
+            let score = semantic.map_or(lexical, |score| score * 0.85 + lexical * 0.15);
+            let relevant = lexical > 0.0
+                || semantic
+                    .is_some_and(|similarity| f64::from(similarity) >= MIN_SEMANTIC_SIMILARITY);
+            relevant.then_some(RankedLoop {
+                item,
+                score,
+                semantic_similarity: semantic,
+                lexical,
+                ordinal,
+            })
+        })
+        .collect::<Vec<_>>();
+    retain_top_k(&mut ranked, limit.clamp(1, 100), ranked_loop_order);
+    let ranked = ranked
+        .into_iter()
+        .map(|candidate| {
+            let item = candidate.item;
+            json!({
+                "id": item.entry.id,
+                "name": item.entry.name,
+                "path": item.entry.path,
+                "folder": item.entry.folder,
+                "tags": item.entry.tags,
+                "score": candidate.score,
+                "semantic": candidate.semantic_similarity.is_some(),
+                "similarity": candidate.semantic_similarity,
+                "lexical": candidate.lexical,
+                "analysis": item.analysis,
+            })
+        })
+        .collect::<Vec<_>>();
     let semantic_available = query_embedding.is_some();
     // Query embedding can take several seconds. Read the atomic state at the
     // end so callers can continue polling only while indexing is still active.
@@ -1531,6 +1611,65 @@ mod tests {
     use super::*;
 
     static SEARCH_TEST_GUARD: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn top_k_matches_full_stable_sort_with_ties() {
+        let values = (0..500)
+            .map(|ordinal| (((ordinal * 37) % 23) as f32 / 23.0, ordinal))
+            .collect::<Vec<_>>();
+        let order = |left: &(f32, usize), right: &(f32, usize)| {
+            right
+                .0
+                .partial_cmp(&left.0)
+                .unwrap()
+                .then_with(|| left.1.cmp(&right.1))
+        };
+        let mut expected = values.clone();
+        expected.sort_by(order);
+        expected.truncate(47);
+        let mut actual = values;
+        retain_top_k(&mut actual, 47, order);
+        assert_eq!(actual, expected);
+    }
+
+    /// Run with `cargo test -p float-desktop top_k_ranking_microbenchmark -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "repeatable ranking microbenchmark; run explicitly when changing top-k ranking"]
+    fn top_k_ranking_microbenchmark() {
+        let values = (0..40_000)
+            .map(|ordinal| (((ordinal * 7_919) % 100_003) as f32 / 100_003.0, ordinal))
+            .collect::<Vec<_>>();
+        let order = |left: &(f32, usize), right: &(f32, usize)| {
+            right
+                .0
+                .partial_cmp(&left.0)
+                .unwrap()
+                .then_with(|| left.1.cmp(&right.1))
+        };
+        let mut full_samples = Vec::with_capacity(15);
+        let mut top_k_samples = Vec::with_capacity(15);
+        for _ in 0..15 {
+            let mut full = values.clone();
+            let started = Instant::now();
+            full.sort_by(order);
+            full.truncate(100);
+            full_samples.push(started.elapsed());
+
+            let mut top_k = values.clone();
+            let started = Instant::now();
+            retain_top_k(&mut top_k, 100, order);
+            top_k_samples.push(started.elapsed());
+            assert_eq!(top_k, full);
+        }
+        full_samples.sort_unstable();
+        top_k_samples.sort_unstable();
+        eprintln!(
+            "40k candidates, top 100, 15 runs: full-sort median {:?}; top-k median {:?}; speedup {:.2}x",
+            full_samples[7],
+            top_k_samples[7],
+            full_samples[7].as_secs_f64() / top_k_samples[7].as_secs_f64(),
+        );
+    }
 
     #[test]
     fn unchanged_folder_registration_does_not_queue_refresh() {
