@@ -797,6 +797,37 @@ mod tests {
     }
 
     #[test]
+    fn index_write_replaces_an_existing_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let index_path = directory.path().join(INDEX_FILE);
+        let old_index = LoopIndex {
+            version: INDEX_VERSION,
+            entries: Vec::new(),
+            last_error: Some("old snapshot".to_owned()),
+        };
+        let new_index = LoopIndex {
+            version: INDEX_VERSION,
+            entries: Vec::new(),
+            last_error: Some("new snapshot".to_owned()),
+        };
+
+        write_index(&index_path, &old_index).unwrap();
+        write_index(&index_path, &new_index).unwrap();
+
+        assert_eq!(
+            read_index(&index_path).last_error.as_deref(),
+            Some("new snapshot")
+        );
+        assert!(
+            !index_path
+                .parent()
+                .unwrap()
+                .join("loop-index.pending.json")
+                .exists()
+        );
+    }
+
+    #[test]
     fn loop_results_with_no_lexical_or_semantic_score_are_removed() {
         let fallback = json!({"score": 0.0, "semantic": false});
         let relevant = json!({"score": -0.1, "semantic": true});

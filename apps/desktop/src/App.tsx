@@ -4059,7 +4059,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               onSemanticSearch={searchLoops}
               semanticSearchNotice={loopSearch?.query === browserQuery.trim() && !loopSearch.semantic_available ? t(loopSearch.index?.indexing ? "browser.searchingLoops" : "browser.semanticUnavailable") : undefined}
               semanticSearchBusy={loopSearchBusy === browserQuery.trim()}
-              semanticSearchPending={loopSearch?.query === browserQuery.trim() && !loopSearch.semantic_available && loopSearch.index?.indexing === true}
+              semanticSearchPending={loopSearch?.query === browserQuery.trim() && loopSearch.index?.indexing === true}
               query={browserQuery}
               playingPreview={playingPreview}
               onChooseFolder={() => void addLoopFolder()}

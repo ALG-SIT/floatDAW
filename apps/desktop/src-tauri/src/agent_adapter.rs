@@ -41,6 +41,28 @@ struct LoopInspectArgs {
 /// catalog of several hundred plug-ins does not fit an agent's context.
 const DEFAULT_PLUGIN_CATALOG_LIMIT: usize = 50;
 const MAX_PLUGIN_CATALOG_LIMIT: usize = 200;
+const READ_ONLY_AGENT_METHODS: &[&str] = &[
+    "get_plugin_catalog",
+    "get_plugin_scan_status",
+    "get_import_status",
+    "get_export_status",
+    "search_loop_library",
+    "inspect_loop_library_item",
+    "refresh_loop_library_index",
+    "capture_status",
+    "analyze_audio_file",
+];
+
+fn loop_index_refresh_description() -> AgentToolDescription {
+    description::<EmptyArgs>(
+        "refresh_loop_library_index",
+        "Force a background refresh of the local loop search index and return its current indexing status.",
+    )
+}
+
+fn shared_method_requires_execution(method: &str) -> bool {
+    !READ_ONLY_AGENT_METHODS.contains(&method)
+}
 
 /// Plug-in role filter for `get_plugin_catalog`.
 #[derive(Clone, Copy, Deserialize, JsonSchema)]
@@ -524,6 +546,7 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                 "inspect_loop_library_item",
                 "Read analyzed format, duration, level and source details for a loop returned by search_loop_library.",
             ),
+            loop_index_refresh_description(),
             description::<EmptyArgs>(
                 "start_plugin_scan",
                 "Start the app-wide isolated plug-in discovery scan.",
@@ -587,17 +610,7 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
         if let Some(required) = crate::agent_plugin_presets::requires_execution(method) {
             return required;
         }
-        !matches!(
-            method,
-            "get_plugin_catalog"
-                | "get_plugin_scan_status"
-                | "get_import_status"
-                | "get_export_status"
-                | "search_loop_library"
-                | "inspect_loop_library_item"
-                | "capture_status"
-                | "analyze_audio_file"
-        )
+        shared_method_requires_execution(method)
     }
 
     fn save_project(&self) -> Option<ToolResult<Value>> {
@@ -704,6 +717,10 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
             "inspect_loop_library_item" => {
                 let args: LoopInspectArgs = decode(params)?;
                 crate::loop_search::inspect(&self.config_dir, &args.id).map_err(desktop_error)
+            }
+            "refresh_loop_library_index" => {
+                let _: EmptyArgs = decode(params)?;
+                Ok(crate::loop_search::request_refresh(&self.config_dir, true))
             }
             "analyze_audio_file" => {
                 let args: AnalyzeAudioFileArgs = decode(params)?;
@@ -921,6 +938,65 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                 "Unknown desktop operation.",
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod loop_index_agent_api_tests {
+    use super::*;
+
+    #[test]
+    fn loop_index_refresh_is_described_and_does_not_require_project_execution() {
+        let description = loop_index_refresh_description();
+        assert_eq!(description.method, "refresh_loop_library_index");
+        assert!(description.description.contains("background refresh"));
+        assert!(description.parameters.is_object());
+        assert!(!shared_method_requires_execution(
+            "refresh_loop_library_index"
+        ));
+        assert!(shared_method_requires_execution("import_media_new_track"));
+    }
+
+    #[test]
+    fn read_only_agent_can_force_loop_index_refresh_without_project_revision_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path().join("config");
+        let booted = crate::boot::boot_runtime(
+            &crate::boot::BootOptions {
+                project_dir: directory.path().join("refresh-test.floatproj"),
+                force_new: true,
+                app_version: "test".into(),
+                config_dir: config_dir.clone(),
+                work_root: directory.path().join("work"),
+                audio: crate::AudioMode::Null,
+                plugin_catalog: None,
+            },
+            &crate::boot::NonInteractivePrompter::default(),
+        )
+        .unwrap();
+        let runtime = booted.runtime;
+        let api = float_tools::ToolApi::new_with_draft_store(
+            Arc::clone(&runtime._service),
+            "loop-index-read-only-test",
+            float_core::PermissionLevel::ReadOnly,
+            None,
+            float_tools::DraftStore::default(),
+        );
+        let adapter: Arc<dyn SharedAgentAdapter> = runtime.agent_adapter.clone();
+        api.install_agent_adapter(&adapter);
+        let before = runtime._service.snapshot().unwrap().revision().get();
+
+        let response = api
+            .agent_call("refresh_loop_library_index", json!({}))
+            .unwrap();
+
+        assert_eq!(response["queued"], true);
+        assert!(response["indexing"].is_boolean());
+        assert!(response["total"].is_number());
+        let after = runtime._service.snapshot().unwrap().revision().get();
+        assert_eq!(after, before);
+
+        runtime.shutdown().unwrap();
     }
 }
 

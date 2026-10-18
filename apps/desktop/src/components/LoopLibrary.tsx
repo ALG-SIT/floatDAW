@@ -75,6 +75,7 @@ export function LoopLibrary({
       return matchName || matchPath || matchTags;
     });
   }, [entries, normalizedQuery, semanticMode, semanticResults]);
+  const hasSelectedSemanticResults = semanticMode && semanticResults !== undefined;
 
   const totalPages = Math.max(1, Math.ceil(filteredEntries.length / PAGE_SIZE));
   const currentPage = Math.min(Math.max(1, page), totalPages);
@@ -97,7 +98,7 @@ export function LoopLibrary({
         {semanticMode && semanticSearchBusy && <small role="status">{t("browser.searchingLoops")}</small>}
         {semanticMode && semanticSearchNotice && <small role="status">{semanticSearchNotice}</small>}
       </div>}
-      {entries.length === 0 ? (
+      {entries.length === 0 && !hasSelectedSemanticResults ? (
         <button
           type="button"
           className="loop-library-empty"

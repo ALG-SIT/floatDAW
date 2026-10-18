@@ -309,4 +309,29 @@ describe("LoopLibrary", () => {
     expect(onImport).toHaveBeenCalledWith(semanticResult.path);
     expect(props.onSemanticSearch).toHaveBeenCalledWith("dusty vinyl drums");
   });
+
+  it("shows indexed semantic results when the local folder has no entries", async () => {
+    const entry = {
+      ...makeEntries(1)[0],
+      name: "Newly indexed ambient loop",
+      score: 0.94,
+      semantic: true,
+      analysis: { description: "Warm pads with a slow attack" },
+    };
+    await renderLibrary({
+      entries: [],
+      query: "ambient texture",
+      semanticResults: [entry],
+      onSemanticSearch: vi.fn(),
+    });
+
+    await act(async () => {
+      (container.querySelector(".loop-library-search-mode button") as HTMLButtonElement).click();
+    });
+
+    expect(container.textContent).toContain("Newly indexed ambient loop");
+    expect(container.textContent).toContain("Warm pads with a slow attack");
+    expect(container.querySelector(".loop-library-empty")).toBeNull();
+    expect(container.querySelectorAll(".loop-entry")).toHaveLength(1);
+  });
 });

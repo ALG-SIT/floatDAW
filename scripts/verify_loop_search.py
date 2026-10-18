@@ -90,6 +90,10 @@ def main():
         report['initial_index_seconds'] = round(time.monotonic() - start, 3)
         report['indexed'] = sum(item.get('embedding') is not None for item in index['entries'])
         before = call('state')
+        refreshed = agent('refresh_loop_library_index')
+        assert refreshed['queued'] is True, refreshed
+        assert call('state')['revision'] == before['revision']
+        report['forced_refresh'] = refreshed
         results = agent('search_loop_library', {'query': 'deep bass sound', 'limit': 3})
         assert results['semantic_available'] and results['results'], results
         assert any(item['semantic'] for item in results['results']), results
