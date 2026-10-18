@@ -959,6 +959,20 @@ mod loop_index_agent_api_tests {
 
     #[test]
     fn read_only_agent_can_force_loop_index_refresh_without_project_revision_change() {
+        const CHILD_ENV: &str = "FLOAT_LOOP_REFRESH_READ_ONLY_TEST_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let test_binary = std::env::current_exe().unwrap();
+            let mut child = std::process::Command::new(test_binary)
+                .arg("--exact")
+                .arg("agent_adapter::loop_index_agent_api_tests::read_only_agent_can_force_loop_index_refresh_without_project_revision_change")
+                .arg("--nocapture")
+                .env(CHILD_ENV, "1")
+                .spawn()
+                .unwrap();
+            assert!(child.wait().unwrap().success());
+            return;
+        }
+
         let directory = tempfile::tempdir().unwrap();
         let config_dir = directory.path().join("config");
         let booted = crate::boot::boot_runtime(
