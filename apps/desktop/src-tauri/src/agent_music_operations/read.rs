@@ -128,7 +128,7 @@ fn project_summary(project: &Project, sounds: &SoundCatalog) -> Value {
                 ClipPlacement::Musical { start } => start.get(),
                 ClipPlacement::Absolute { start } => tempo.sample_to_beat(start).get(),
             };
-            json!({"name": marker.name, "bar": grid.locate(tick).bar})
+            json!({"marker_id": marker.id, "name": marker.name, "bar": grid.locate(tick).bar, "start_tick": tick, "position": marker.position})
         })
         .collect();
     let mut track_values = Vec::new();

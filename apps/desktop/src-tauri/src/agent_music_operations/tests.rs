@@ -1542,3 +1542,29 @@ fn master_track_resolves_by_role_alias_and_missing_master_gives_creation_hint() 
     assert_eq!(inspected["track"]["name"], json!("Main Out"));
     assert_eq!(inspected["track"]["kind"], json!("master"));
 }
+
+#[test]
+fn project_summary_exposes_exact_section_marker_identity_and_position() {
+    let marker_id = float_core::MarkerId::from_uuid(Uuid::from_u128(88));
+    let position = float_core::ClipPlacement::Absolute {
+        start: float_core::SampleTime::new(240_000).unwrap(),
+    };
+    let project = Project::with_markers_and_creative_intents(
+        meta(mixed_meter()),
+        Vec::new(),
+        MixerState::default(),
+        Vec::new(),
+        vec![float_core::Marker {
+            id: marker_id,
+            name: "Chorus".into(),
+            position,
+        }],
+        Vec::new(),
+    )
+    .unwrap();
+    let summary = read(&project, "project_summary", json!({}));
+    assert_eq!(summary["markers"][0]["marker_id"], json!(marker_id));
+    assert_eq!(summary["markers"][0]["position"], json!(position));
+    assert_eq!(summary["markers"][0]["start_tick"], json!(10 * Q));
+    assert_eq!(summary["markers"][0]["bar"], json!(3));
+}

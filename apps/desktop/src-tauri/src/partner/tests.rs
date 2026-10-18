@@ -4676,6 +4676,12 @@ fn system_prompt_asks_for_a_sentence_before_tool_calls() {
     );
     let system = provider.system_instructions.lock().unwrap()[0].clone();
     assert!(system.contains("Before each group of tool calls, write one short sentence"));
+    assert!(system.contains("## Song sections"));
+    assert!(system.contains("Reuse matching existing sections"));
+    assert!(system.contains(
+        "A mix, instrument, or parameter adjustment does not authorize reorganizing sections"
+    ));
+    assert!(system.contains("960000 ticks per quarter note"));
     booted.runtime.close_session().unwrap();
 }
 

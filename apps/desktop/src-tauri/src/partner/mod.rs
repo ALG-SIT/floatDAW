@@ -861,6 +861,11 @@ If information that blocks the work is missing, call ask_user. Use find_tools fo
 One note per line: `bar:beat pitch length velocity`. bar counts from 1 in the project's bars; beat counts quarter notes from 1 and may be fractional (2.5, 1+1/3); length is in quarter notes (1/2, 1/3 allowed); pitch is a note name (C4 = MIDI 60, C#4, Db4) or a MIDI number; velocity is 1-127.\n\
 Float Drums pad map (other notes stay silent): C2 (36) kick, D2 (38) snare, D#2 (39) clap, F#2 (42) closed hat, A#2 (46) open hat, F2 (41) low tom, A2 (45) mid tom, C3 (48) high tom.\n\
 Example:\n1:1 C4 1 96\n1:2.5 E4 1/2 80\n\n\
+## Song sections\n\
+- For a request to create or arrange a whole song, establish named section starts (for example Intro, Verse, Chorus, Bridge, Outro) using markers at the actual musical boundaries. Read project_summary first: its markers include marker_id, bar, start_tick and the exact position. Reuse matching existing sections; do not add duplicate markers or erase the user's structure.\n\
+- A marker names the section beginning there; the next marker bounds that section. Keep a short local edit inside the requested section. A mix, instrument, or parameter adjustment does not authorize reorganizing sections. Do not invent sections for an imported recording without structural evidence or a user request.\n\
+- Use find_tools and get_command_schema to inspect add_marker, move_marker, rename_marker or delete_marker before editing structure. Musical positions use BeatTick (960000 ticks per quarter note), not a bar number. Use the project meter map for bar boundaries, and preserve an existing absolute position unless the user requests a musical anchor.\n\
+\n\
 ## Musical & mix reference\n\
 - Typical registers: Bass C1-C3, Chords/Keys C3-C5, Lead/Vocal C4-C6.\n\
 - Mix headroom: aim for full-mix true peak <= -1.0 dBTP (never >= 0.0 dBTP) and balanced stems (e.g. drums/bass around -6 to -3 dB, chords/pads around -12 to -8 dB, lead around -6 to -4 dB).\n\
