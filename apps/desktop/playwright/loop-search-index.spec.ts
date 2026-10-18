@@ -151,6 +151,65 @@ test("index status polling waits for indexing and retry backoff before rerunning
   expect(state.statusCalls).toBeGreaterThanOrEqual(4);
 });
 
+test("search response retry_pending waits for an idle index and reruns the same query", async ({ page }) => {
+  await installTauriFixture(page);
+  await page.addInitScript(() => {
+    const internals = window.__TAURI_INTERNALS__!;
+    const invoke = internals.invoke;
+    let searchCalls = 0;
+    let statusCalls = 0;
+    Object.assign(window, { __searchRetryState: () => ({ searchCalls, statusCalls }) });
+    const temporaryResult = {
+      id: "loop-retry-pending",
+      name: "Cached semantic match",
+      path: "/audio/loops/cached.wav",
+      folder: "/audio/loops",
+      tags: ["pads"],
+      score: 0.81,
+      semantic: true,
+      analysis: { description: "Available while the index refreshes" },
+    };
+    const finalResult = {
+      ...temporaryResult,
+      id: "loop-retry-complete",
+      name: "Match after index retry",
+      path: "/audio/loops/refreshed.wav",
+      score: 0.96,
+      analysis: { description: "Found after the retry completed" },
+    };
+    internals.invoke = async (command, args) => {
+      if (command === "get_loop_library_index_status") {
+        statusCalls += 1;
+        if (statusCalls === 2) return { indexing: false, total: 8, embedded: 7, last_error: "busy", retry_pending: true, retry_after_seconds: 1 };
+        return { indexing: false, total: 8, embedded: 8, last_error: null, retry_pending: false, retry_after_seconds: null };
+      }
+      if (command === "search_loop_library") {
+        searchCalls += 1;
+        return searchCalls === 1
+          ? { results: [temporaryResult], semantic_available: true, index: { indexing: false, retry_pending: true, retry_after_seconds: 1 } }
+          : { results: [finalResult], semantic_available: true, index: { indexing: false, retry_pending: false, retry_after_seconds: null } };
+      }
+      return invoke(command, args);
+    };
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: /^Empty project/ }).click();
+  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  await page.getByRole("tab", { name: "Loops", exact: true }).click();
+  await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
+  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
+
+  await expect(page.getByText("Cached semantic match", { exact: true })).toBeVisible();
+  const readState = () => page.evaluate(() => (window as Window & { __searchRetryState: () => { searchCalls: number; statusCalls: number } }).__searchRetryState());
+  await expect.poll(async () => (await readState()).statusCalls).toBeGreaterThanOrEqual(2);
+  expect((await readState()).searchCalls).toBe(1);
+  await expect(page.getByText("Match after index retry", { exact: true })).toBeVisible({ timeout: 8000 });
+  const state = await readState();
+  expect(state.searchCalls).toBe(2);
+  expect(state.statusCalls).toBeGreaterThanOrEqual(3);
+});
+
 test("adding a loop folder refreshes an already completed Browser query", async ({ page }) => {
   await installTauriFixture(page);
   await page.addInitScript(() => {

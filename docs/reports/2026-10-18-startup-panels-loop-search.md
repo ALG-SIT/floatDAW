@@ -15,9 +15,9 @@
 | `npm ci` | 成功 |
 | `npm run build` | 成功。既存のdynamic importとchunk sizeの警告あり |
 | `npm test` | Vitest 795件、sidecar 12件成功 |
-| `CI=1 FLOAT_UI_TEST_PORT=1451 npx playwright test --workers=1` | 87件成功、最終実行の再試行0件 |
+| `CI=1 FLOAT_UI_TEST_PORT=1451 npx playwright test --workers=1` | 88件成功、最終実行の再試行0件 |
 | `cargo fmt --all -- --check` | 成功 |
-| `cargo test --workspace` | 成功。隔離子プロセスを含む集計1,624件、16件ignored |
+| `cargo test --workspace` | 成功。隔離子プロセスを含む集計1,629件、16件ignored |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 成功 |
 | `training_venv/bin/python -m pytest training` | 11件成功、1件skip |
 | `python3 -m unittest scripts/test_sound_embedding_worker.py` | 7件成功 |
@@ -114,4 +114,12 @@ python3 scripts/verify_loop_search.py --bin-dir target/debug --embedding-config 
 
 ブラウザーの回帰9件で、索引更新中の検索推論を抑えること、再試行待ちの継続、連続した使用中応答からの復帰、フォルダー追加後の同じ検索語の更新、モデル不在時の候補と案内を確認した。プラグインカタログ18件には親子プロセスのロック試験を含み、期限超過時に古いカタログを保存しないことと、ロック取得後に他プロセスの検証済み結果を読み直すことを確認した。Python workerの7件では、不正なshape、非有限値、ゼロベクトルを`invalid_model_output`として保持し、予期しない推論例外を`inference_failed`へ変換することを確認した。
 
-最終修正後もworkspaceテスト（隔離子プロセスを含む集計1,624件、16件ignored）、Clippy、UIビルド、Vitest 795件、sidecar 12件、Playwright 87件が成功した。実モデルの再確認は`tmp/pr46-round4-loop-acceptance/report.json`へ保存した。進捗APIはtotal 4、embedded 3、indexing false、retry_pending falseを返し、取り込み・Undo・キャッシュ再利用が成功した。出力は48,896 frames、peak 0.428654、RMS 0.111303、dropped 0、非有限0だった。headless標準受け入れは52,480 frames、peak 0.5、discontinuities 0、実バックエンドのレイアウト検査ははみ出し0件だった。
+最終修正後もworkspaceテスト（隔離子プロセスを含む集計1,629件、16件ignored）、Clippy、UIビルド、Vitest 795件、sidecar 12件、Playwright 87件が成功した。実モデルの再確認は`tmp/pr46-round4-loop-acceptance/report.json`へ保存した。進捗APIはtotal 4、embedded 3、indexing false、retry_pending falseを返し、取り込み・Undo・キャッシュ再利用が成功した。出力は48,896 frames、peak 0.428654、RMS 0.111303、dropped 0、非有限0だった。headless標準受け入れは52,480 frames、peak 0.5、discontinuities 0、実バックエンドのレイアウト検査ははみ出し0件だった。
+
+## 検索と更新の排他・重複排除
+
+検索応答にも最新の再試行待ちを含め、候補が返る場合も索引更新を追跡する。検索と更新が同じ排他を使い、音声解析が先に実行中ならテキスト推論を省いて進捗を返す。最新の索引では検索のたびに更新を予約せず、新規・削除・ファイル変更・モデル空間の差分だけを対象にする。重複する登録フォルダーを実体パスでまとめ、フォルダー順序や別名のパスに依存しないIDを使う。不正なモデル出力とembedding件数の不一致ではバッチ分割と後続チャンクを止め、5分後に再試行する。対象20件とブラウザー88件が成功した。
+
+実モデルで同じ索引への検索が更新や再試行を予約しないことも確認した（`tmp/pr46-round5-loop-acceptance/report.json`）。検索・解析情報取得・取り込み・Undo・再起動後のキャッシュ再利用が成功し、出力は49,408 frames、peak 0.428654、RMS 0.112760、dropped 0、非有限0だった。登録フォルダーの列挙とfile stampの照合は検索時に行うため、大規模ライブラリーでの応答時間はその所要時間も含めて測定する。
+
+上記の修正後、workspace全体テスト、Clippy、fmt、UI build、Vitest 795件、sidecar 12件、Playwright 88件が成功した。

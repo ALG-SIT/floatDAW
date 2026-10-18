@@ -132,6 +132,8 @@ def main():
         report['forced_refresh'] = refreshed
         results = agent('search_loop_library', {'query': 'deep bass sound', 'limit': 3})
         assert results['semantic_available'] and results['results'], results
+        assert not results['index']['indexing'], 'search queued an unchanged library refresh'
+        assert not results['index']['retry_pending'], results
         assert any(item['semantic'] for item in results['results']), results
         chosen = next(item for item in results['results'] if item['semantic'])
         details = agent('inspect_loop_library_item', {'id': chosen['id']})

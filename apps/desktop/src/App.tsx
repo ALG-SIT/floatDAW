@@ -1438,7 +1438,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   useEffect(() => { appSettingsRef.current = appSettings; }, [appSettings]);
   const [showProjectStart, setShowProjectStart] = useState(!skipProjectStart);
   const [loopEntries, setLoopEntries] = useState<LoopEntry[]>([]);
-  const [loopSearch, setLoopSearch] = useState<{ query: string; results: SemanticLoopResult[]; semantic_available: boolean; degrade_code?: string; index?: { indexing: boolean } } | null>(null);
+  const [loopSearch, setLoopSearch] = useState<{ query: string; results: SemanticLoopResult[]; semantic_available: boolean; degrade_code?: string; index?: { indexing: boolean; retry_pending?: boolean; retry_after_seconds?: number | null } } | null>(null);
   const [loopSearchBusy, setLoopSearchBusy] = useState<string | null>(null);
   const [loopIndexStatus, setLoopIndexStatus] = useState<LoopLibraryIndexStatus | null>(null);
   const [loopIndexRefreshBusy, setLoopIndexRefreshBusy] = useState(false);
@@ -1469,7 +1469,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       queuedLoopSearchRef.current = null;
       loopSearchActiveRef.current = true;
       try {
-        const result = await invoke<{ results: SemanticLoopResult[]; semantic_available: boolean; degrade_code?: string; index?: { indexing: boolean } }>(
+        const result = await invoke<{ results: SemanticLoopResult[]; semantic_available: boolean; degrade_code?: string; index?: { indexing: boolean; retry_pending?: boolean; retry_after_seconds?: number | null } }>(
           "search_loop_library",
           { query: request.query, limit: 100 },
         );
@@ -4161,7 +4161,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   ? t("browser.semanticRetryingFallback")
                   : undefined}
               semanticSearchBusy={loopSearchBusy !== null}
-              semanticSearchPending={(loopSearch?.query === browserQuery.trim() && (loopSearch.index?.indexing === true || loopSearch.degrade_code === "busy")) || loopIndexStatus?.indexing === true || loopIndexStatus?.retry_pending === true}
+              semanticSearchPending={(loopSearch?.query === browserQuery.trim() && (loopSearch.index?.indexing === true || loopSearch.index?.retry_pending === true || loopSearch.degrade_code === "busy")) || loopIndexStatus?.indexing === true || loopIndexStatus?.retry_pending === true}
               onPollIndex={pollLoopIndexStatus}
               onRefreshIndex={() => void refreshLoopIndex()}
               refreshIndexBusy={loopIndexRefreshBusy}

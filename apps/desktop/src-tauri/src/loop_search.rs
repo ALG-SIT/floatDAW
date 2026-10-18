@@ -18,6 +18,7 @@ static INDEXING: AtomicBool = AtomicBool::new(false);
 static LAST_UNAVAILABLE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 static LAST_BUSY: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 static LAST_TIMEOUT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static LAST_INVALID_MODEL_OUTPUT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct EmbeddingFailureCache {
@@ -66,7 +67,7 @@ pub(crate) fn start_background_indexer(config_dir: PathBuf) {
 }
 
 fn retry_after_cooldown(config_dir: &Path, now: Instant) {
-    let (unavailable, busy, timeout) = (
+    let (unavailable, busy, timeout, invalid_model_output) = (
         *LAST_UNAVAILABLE
             .get_or_init(|| Mutex::new(None))
             .lock()
@@ -79,8 +80,12 @@ fn retry_after_cooldown(config_dir: &Path, now: Instant) {
             .get_or_init(|| Mutex::new(None))
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        *LAST_INVALID_MODEL_OUTPUT
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
     );
-    if !retry_tick_should_rearm(now, unavailable, busy, timeout, false) {
+    if !retry_tick_should_rearm(now, unavailable, busy, timeout, invalid_model_output, false) {
         return;
     }
     if has_capacity_failure(&read_index(&config_dir.join(INDEX_FILE))) {
@@ -98,7 +103,12 @@ fn has_capacity_failure(index: &LoopIndex) -> bool {
 }
 
 fn clear_retry_deadlines() {
-    for deadline in [&LAST_UNAVAILABLE, &LAST_BUSY, &LAST_TIMEOUT] {
+    for deadline in [
+        &LAST_UNAVAILABLE,
+        &LAST_BUSY,
+        &LAST_TIMEOUT,
+        &LAST_INVALID_MODEL_OUTPUT,
+    ] {
         if let Ok(mut last) = deadline.get_or_init(|| Mutex::new(None)).lock() {
             *last = None;
         }
@@ -110,6 +120,7 @@ fn retry_tick_should_rearm(
     unavailable: Option<Instant>,
     busy: Option<Instant>,
     timeout: Option<Instant>,
+    invalid_model_output: Option<Instant>,
     capacity_failure: bool,
 ) -> bool {
     if capacity_failure {
@@ -119,6 +130,7 @@ fn retry_tick_should_rearm(
         (unavailable, std::time::Duration::from_secs(300)),
         (busy, std::time::Duration::from_secs(10)),
         (timeout, std::time::Duration::from_secs(300)),
+        (invalid_model_output, std::time::Duration::from_secs(300)),
     ];
     let mut saw_failure = false;
     for (last, cooldown) in retries {
@@ -153,14 +165,24 @@ pub(crate) fn request_refresh(config_dir: &Path, force: bool) -> Value {
         .ok()
         .and_then(|last| *last)
         .is_some_and(|last| retry_cooldown_active(last, std::time::Duration::from_secs(300)));
+    let invalid_model_output_recently = LAST_INVALID_MODEL_OUTPUT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|last| *last)
+        .is_some_and(|last| retry_cooldown_active(last, std::time::Duration::from_secs(300)));
     let index = read_index(&config_dir.join(INDEX_FILE));
     let capacity_failure = has_capacity_failure(&index);
-    if force
-        || !capacity_failure
-            && !INDEXING.load(Ordering::Acquire)
-            && !unavailable_recently
-            && !busy_recently
-            && !timeout_recently
+    let needs_refresh = force || index_needs_refresh(config_dir, &index);
+    let mut queued = false;
+    if needs_refresh
+        && (force
+            || !capacity_failure
+                && !INDEXING.load(Ordering::Acquire)
+                && !unavailable_recently
+                && !busy_recently
+                && !timeout_recently
+                && !invalid_model_output_recently)
     {
         if force && let Ok(mut last) = LAST_UNAVAILABLE.get_or_init(|| Mutex::new(None)).lock() {
             *last = None;
@@ -171,9 +193,52 @@ pub(crate) fn request_refresh(config_dir: &Path, force: bool) -> Value {
         if force && let Ok(mut last) = LAST_TIMEOUT.get_or_init(|| Mutex::new(None)).lock() {
             *last = None;
         }
+        if force
+            && let Ok(mut last) = LAST_INVALID_MODEL_OUTPUT
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+        {
+            *last = None;
+        }
         REFRESH_REQUESTED.store(true, Ordering::Release);
+        queued = true;
     }
-    json!({"queued": true, "indexing": INDEXING.load(Ordering::Acquire) || REFRESH_REQUESTED.load(Ordering::Acquire), "total": index.entries.len(), "embedded": index.entries.iter().filter(|item| item.embedding.is_some()).count(), "last_error": index.last_error})
+    json!({"queued": queued, "indexing": INDEXING.load(Ordering::Acquire) || REFRESH_REQUESTED.load(Ordering::Acquire), "total": index.entries.len(), "embedded": index.entries.iter().filter(|item| item.embedding.is_some()).count(), "last_error": index.last_error})
+}
+
+fn index_needs_refresh(config_dir: &Path, index: &LoopIndex) -> bool {
+    if has_capacity_failure(index) {
+        return false;
+    }
+    let Ok(settings) = crate::settings::load_settings(&config_dir.join("settings.json")) else {
+        return false;
+    };
+    let canonical_roots = settings
+        .library
+        .loop_folders
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .collect::<Vec<_>>();
+    let current = approved_loop_entries(
+        crate::settings::index_loop_library(&settings),
+        &canonical_roots,
+    );
+    if current.len() != index.entries.len() {
+        return true;
+    }
+    let previous = index
+        .entries
+        .iter()
+        .map(|item| (item.entry.path.as_str(), item))
+        .collect::<std::collections::HashMap<_, _>>();
+    let active_space = crate::sound_embedding::active_audio_space_for(config_dir).ok();
+    current.iter().any(|entry| {
+        let Some(old) = previous.get(entry.path.as_str()) else {
+            return true;
+        };
+        let (size, modified_ns) = file_stamp(Path::new(&entry.path));
+        needs_embedding_refresh(old, size, modified_ns, active_space.as_ref())
+    })
 }
 
 /// Refreshes changed files and embeds new audio in bounded batches.
@@ -344,6 +409,13 @@ fn refresh_with_settings_using_budget(
                 {
                     *last = Some(Instant::now());
                 }
+                if error.code == "invalid_model_output"
+                    && let Ok(mut last) = LAST_INVALID_MODEL_OUTPUT
+                        .get_or_init(|| Mutex::new(None))
+                        .lock()
+                {
+                    *last = Some(Instant::now());
+                }
                 // A missing runtime affects every file; one batch failure is enough.
                 let current_paths = chunk
                     .iter()
@@ -393,14 +465,32 @@ fn embed_resilient(
     Vec<Option<crate::sound_embedding::SoundEmbeddingError>>,
     Option<crate::sound_embedding::SoundEmbeddingError>,
 ) {
+    embed_resilient_using(items, &mut |chunk| {
+        let paths = chunk
+            .iter()
+            .map(|item| PathBuf::from(&item.0.path))
+            .collect::<Vec<_>>();
+        crate::sound_embedding::embed_audio_batch_for(config_dir, &paths)
+    })
+}
+
+fn embed_resilient_using(
+    items: &[(LoopEntry, u64, u128)],
+    embed_once: &mut impl FnMut(
+        &[(LoopEntry, u64, u128)],
+    ) -> Result<
+        Vec<crate::sound_embedding::SoundEmbedding>,
+        crate::sound_embedding::SoundEmbeddingError,
+    >,
+) -> (
+    Vec<Option<crate::sound_embedding::SoundEmbedding>>,
+    Vec<Option<crate::sound_embedding::SoundEmbeddingError>>,
+    Option<crate::sound_embedding::SoundEmbeddingError>,
+) {
     if items.is_empty() {
         return (Vec::new(), Vec::new(), None);
     }
-    let paths = items
-        .iter()
-        .map(|item| PathBuf::from(&item.0.path))
-        .collect::<Vec<_>>();
-    match crate::sound_embedding::embed_audio_batch_for(config_dir, &paths) {
+    match embed_once(items) {
         Ok(vectors) if vectors.len() == items.len() => (
             vectors.into_iter().map(Some).collect(),
             vec![None; items.len()],
@@ -417,28 +507,25 @@ fn embed_resilient(
                 Some(error),
             )
         }
-        Err(error)
-            if matches!(
-                error.code.as_str(),
-                "not_available"
-                    | "configuration_invalid"
-                    | "configuration_unavailable"
-                    | "busy"
-                    | "timeout"
-            ) =>
-        {
-            (
-                vec![None; items.len()],
-                vec![None; items.len()],
-                Some(error),
-            )
-        }
+        Err(error) if is_terminal_worker_error(&error.code) => (
+            vec![None; items.len()],
+            vec![None; items.len()],
+            Some(error),
+        ),
         Err(error) if items.len() > 1 => {
             let middle = items.len() / 2;
             let (mut left, mut left_item_errors, left_error) =
-                embed_resilient(config_dir, &items[..middle]);
+                embed_resilient_using(&items[..middle], embed_once);
+            if left_error
+                .as_ref()
+                .is_some_and(|error| is_terminal_worker_error(&error.code))
+            {
+                left.extend(vec![None; items.len() - middle]);
+                left_item_errors.extend(vec![None; items.len() - middle]);
+                return (left, left_item_errors, left_error);
+            }
             let (right, right_item_errors, right_error) =
-                embed_resilient(config_dir, &items[middle..]);
+                embed_resilient_using(&items[middle..], embed_once);
             left.extend(right);
             left_item_errors.extend(right_item_errors);
             (
@@ -459,6 +546,7 @@ fn is_terminal_worker_error(code: &str) -> bool {
             | "configuration_unavailable"
             | "busy"
             | "timeout"
+            | "invalid_model_output"
     )
 }
 
@@ -589,6 +677,7 @@ fn is_approved_loop_path(path: &Path, canonical_roots: &[PathBuf]) -> bool {
 }
 
 fn approved_loop_entries(entries: Vec<LoopEntry>, canonical_roots: &[PathBuf]) -> Vec<LoopEntry> {
+    let mut seen = std::collections::HashSet::new();
     entries
         .into_iter()
         .filter_map(|mut entry| {
@@ -599,12 +688,37 @@ fn approved_loop_entries(entries: Vec<LoopEntry>, canonical_roots: &[PathBuf]) -
             {
                 return None;
             }
+            if !seen.insert(canonical.clone()) {
+                return None;
+            }
             // Persist and hand to the decoder the canonical in-root path, so
             // an approved symlink alias cannot later be retargeted elsewhere.
-            entry.path = canonical.to_string_lossy().into_owned();
+            let canonical_path = canonical.to_string_lossy().into_owned();
+            entry.id = format!(
+                "loop:{:016x}",
+                canonical_path_hash(canonical_path.as_bytes())
+            );
+            entry.folder = canonical_roots
+                .iter()
+                .filter(|root| canonical.starts_with(root))
+                .min_by_key(|root| root.components().count())
+                .map_or_else(
+                    || entry.folder.clone(),
+                    |root| root.to_string_lossy().into_owned(),
+                );
+            entry.path = canonical_path;
             Some(entry)
         })
         .collect()
+}
+
+fn canonical_path_hash(bytes: &[u8]) -> u64 {
+    let mut value = 0xcbf29ce484222325_u64;
+    for byte in bytes {
+        value ^= u64::from(*byte);
+        value = value.wrapping_mul(0x100000001b3);
+    }
+    value
 }
 
 const MAX_INDEX_BYTES: u64 = 128 * 1024 * 1024;
@@ -702,6 +816,14 @@ fn retry_status(now: Instant) -> (bool, Option<u64>) {
         ),
         (
             LAST_TIMEOUT
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .ok()
+                .and_then(|last| *last),
+            std::time::Duration::from_secs(300),
+        ),
+        (
+            LAST_INVALID_MODEL_OUTPUT
                 .get_or_init(|| Mutex::new(None))
                 .lock()
                 .ok()
@@ -976,7 +1098,15 @@ pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Val
     if query.trim().is_empty() || query.chars().count() > 4096 {
         return Err("query must contain 1 to 4096 characters".to_owned());
     }
-    let _progress = request_refresh(config_dir, false);
+    // Refresh only when the persisted snapshot is stale. If an audio batch
+    // already owns the gate, keep this request metadata-only so a text query
+    // cannot preempt the indexer's shared embedding worker.
+    let _refresh = request_refresh(config_dir, false);
+    let embedding_gate = match INDEX_GATE.get_or_init(|| Mutex::new(())).try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+    };
     let settings = crate::settings::load_settings(&config_dir.join("settings.json"))?;
     let index = read_index(&config_dir.join(INDEX_FILE));
     let approved_roots = settings
@@ -990,15 +1120,31 @@ pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Val
         .iter()
         .filter(|item| is_approved_and_current(item, &approved_roots))
         .collect::<Vec<_>>();
-    let query_embedding_result = query_embedding_for_search(
-        &approved,
-        crate::sound_embedding::active_audio_space_for(config_dir),
-        || crate::sound_embedding::embed_text_for(config_dir, query),
-    );
+    let query_embedding_result = if embedding_gate.is_some() {
+        query_embedding_for_search(
+            &approved,
+            crate::sound_embedding::active_audio_space_for(config_dir),
+            || crate::sound_embedding::embed_text_for(config_dir, query),
+        )
+    } else {
+        Ok(None)
+    };
     let (query_embedding, query_embedding_error) = match query_embedding_result {
         Ok(embedding) => (embedding, None),
         Err(error) => (None, Some(error)),
     };
+    if let Some(error) = query_embedding_error.as_ref() {
+        let retry_state = match error.code.as_str() {
+            "busy" => Some(&LAST_BUSY),
+            "timeout" => Some(&LAST_TIMEOUT),
+            _ => None,
+        };
+        if let Some(last) = retry_state
+            && let Ok(mut last) = last.get_or_init(|| Mutex::new(None)).lock()
+        {
+            *last = Some(Instant::now());
+        }
+    }
     let embedded_count = approved
         .iter()
         .filter(|item| item.embedding.is_some())
@@ -1030,15 +1176,16 @@ pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Val
     let semantic_available = query_embedding.is_some();
     // Query embedding can take several seconds. Read the atomic state at the
     // end so callers can continue polling only while indexing is still active.
-    let indexing = INDEXING.load(Ordering::Acquire) || REFRESH_REQUESTED.load(Ordering::Acquire);
+    let live_status = get_loop_library_index_status(config_dir);
+    let indexing = live_status["indexing"].as_bool().unwrap_or(false) || embedding_gate.is_none();
     let (degrade_code, degrade_reason) = search_degradation(
         semantic_available,
         indexing,
         query_embedding_error.as_ref(),
-        index.last_error.as_deref(),
+        live_status["last_error"].as_str(),
     );
     Ok(
-        json!({"query": query, "semantic_available": semantic_available, "degraded": !semantic_available, "degrade_code": degrade_code, "degrade_reason": degrade_reason, "results": ranked, "index": {"total": approved_total, "embedded": embedded_count, "indexing": indexing, "last_error": index.last_error}}),
+        json!({"query": query, "semantic_available": semantic_available, "degraded": !semantic_available, "degrade_code": degrade_code, "degrade_reason": degrade_reason, "results": ranked, "index": {"total": approved_total, "embedded": embedded_count, "indexing": indexing, "last_error": live_status["last_error"], "retry_pending": live_status["retry_pending"], "retry_after_seconds": live_status["retry_after_seconds"]}}),
     )
 }
 
@@ -1086,6 +1233,31 @@ mod tests {
             let prior = *last;
             *last = None;
             Self(prior)
+        }
+    }
+
+    struct RestoreInvalidModelBackoff(Option<Instant>);
+
+    impl RestoreInvalidModelBackoff {
+        fn clear() -> Self {
+            let mut last = LAST_INVALID_MODEL_OUTPUT
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .unwrap();
+            let prior = *last;
+            *last = None;
+            Self(prior)
+        }
+    }
+
+    impl Drop for RestoreInvalidModelBackoff {
+        fn drop(&mut self) {
+            if let Ok(mut last) = LAST_INVALID_MODEL_OUTPUT
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+            {
+                *last = self.0;
+            }
         }
     }
 
@@ -1388,6 +1560,279 @@ mod tests {
     }
 
     #[test]
+    fn public_search_propagates_retry_state_after_query_embedding() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        struct RestoreState {
+            indexer_started: bool,
+            refresh_requested: bool,
+            busy: Option<Instant>,
+        }
+        impl Drop for RestoreState {
+            fn drop(&mut self) {
+                INDEXER_STARTED.store(self.indexer_started, Ordering::Release);
+                REFRESH_REQUESTED.store(self.refresh_requested, Ordering::Release);
+                if let Ok(mut last) = LAST_BUSY.get_or_init(|| Mutex::new(None)).lock() {
+                    *last = self.busy;
+                }
+            }
+        }
+        let _restore = RestoreState {
+            indexer_started: INDEXER_STARTED.swap(true, Ordering::AcqRel),
+            refresh_requested: REFRESH_REQUESTED.swap(false, Ordering::AcqRel),
+            busy: {
+                let mut last = LAST_BUSY.get_or_init(|| Mutex::new(None)).lock().unwrap();
+                let previous = *last;
+                *last = Some(Instant::now());
+                previous
+            },
+        };
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("settings.json"),
+            serde_json::to_vec(&AppSettings::default()).unwrap(),
+        )
+        .unwrap();
+
+        let response = search(directory.path(), "warm bass", 20).unwrap();
+
+        assert_eq!(response["index"]["indexing"], false);
+        assert_eq!(response["index"]["retry_pending"], true);
+        assert!(response["index"]["retry_after_seconds"].as_u64().is_some());
+    }
+
+    #[test]
+    fn search_does_not_requeue_a_fresh_snapshot_on_repeated_queries() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        struct RestoreState {
+            indexer_started: bool,
+            refresh_requested: bool,
+        }
+        impl Drop for RestoreState {
+            fn drop(&mut self) {
+                INDEXER_STARTED.store(self.indexer_started, Ordering::Release);
+                REFRESH_REQUESTED.store(self.refresh_requested, Ordering::Release);
+            }
+        }
+        let _restore = RestoreState {
+            indexer_started: INDEXER_STARTED.swap(true, Ordering::AcqRel),
+            refresh_requested: REFRESH_REQUESTED.swap(false, Ordering::AcqRel),
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path();
+        let root = config_dir.join("loops");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("warm-bass.wav");
+        std::fs::write(&path, b"indexed audio").unwrap();
+        let mut settings = AppSettings::default();
+        settings.library.loop_folders.push(root.clone());
+        std::fs::write(
+            config_dir.join("settings.json"),
+            serde_json::to_vec(&settings).unwrap(),
+        )
+        .unwrap();
+        let (size, modified_ns) = file_stamp(&path);
+        let entry = approved_loop_entries(
+            crate::settings::index_loop_library(&settings),
+            &[root.canonicalize().unwrap()],
+        )
+        .remove(0);
+        write_index(
+            &config_dir.join(INDEX_FILE),
+            &LoopIndex {
+                version: INDEX_VERSION,
+                entries: vec![IndexedLoop {
+                    entry,
+                    size,
+                    modified_ns,
+                    embedding: Some(test_embedding()),
+                    analysis: json!({"description":"warm bass"}),
+                    embedding_failure: None,
+                }],
+                last_error: None,
+            },
+        )
+        .unwrap();
+
+        let first = search(config_dir, "warm", 20).unwrap();
+        let second = search(config_dir, "warm", 20).unwrap();
+
+        assert_eq!(first["index"]["indexing"], false);
+        assert_eq!(second["index"]["indexing"], false);
+        assert!(!REFRESH_REQUESTED.load(Ordering::Acquire));
+
+        let gate = INDEX_GATE.get_or_init(|| Mutex::new(())).lock().unwrap();
+        let deferred = search(config_dir, "warm", 20).unwrap();
+        assert_eq!(deferred["semantic_available"], false);
+        assert_eq!(deferred["index"]["indexing"], true);
+        drop(gate);
+
+        assert!(!index_needs_refresh(
+            config_dir,
+            &read_index(&config_dir.join(INDEX_FILE))
+        ));
+
+        std::fs::write(&path, b"replacement bytes with changed stamp").unwrap();
+        assert!(index_needs_refresh(
+            config_dir,
+            &read_index(&config_dir.join(INDEX_FILE))
+        ));
+    }
+
+    #[test]
+    fn refresh_and_public_search_deduplicate_overlapping_loop_roots() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        struct RestoreState {
+            indexer_started: bool,
+            refresh_requested: bool,
+        }
+        impl Drop for RestoreState {
+            fn drop(&mut self) {
+                INDEXER_STARTED.store(self.indexer_started, Ordering::Release);
+                REFRESH_REQUESTED.store(self.refresh_requested, Ordering::Release);
+            }
+        }
+        let _restore = RestoreState {
+            indexer_started: INDEXER_STARTED.swap(true, Ordering::AcqRel),
+            refresh_requested: REFRESH_REQUESTED.swap(false, Ordering::AcqRel),
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path();
+        let parent = config_dir.join("loops");
+        let child = parent.join("nested");
+        std::fs::create_dir_all(&child).unwrap();
+        let audio_path = child.join("warm-bass.wav");
+        std::fs::write(&audio_path, b"loop bytes").unwrap();
+        let mut settings = AppSettings::default();
+        settings
+            .library
+            .loop_folders
+            .extend([parent.clone(), child.clone()]);
+        std::fs::write(
+            config_dir.join("settings.json"),
+            serde_json::to_vec(&settings).unwrap(),
+        )
+        .unwrap();
+        let mut embedded_paths = Vec::new();
+
+        let refreshed = refresh_with_settings_using(config_dir, &settings, |_config_dir, chunk| {
+            embedded_paths.extend(chunk.iter().map(|item| item.0.path.clone()));
+            (
+                vec![Some(test_embedding()); chunk.len()],
+                vec![None; chunk.len()],
+                None,
+            )
+        })
+        .unwrap();
+        let index = read_index(&config_dir.join(INDEX_FILE));
+        let searched = search(config_dir, "warm", 20).unwrap();
+
+        let mut reversed_settings = settings.clone();
+        reversed_settings.library.loop_folders.reverse();
+        let reversed_entry = approved_loop_entries(
+            crate::settings::index_loop_library(&reversed_settings),
+            &[
+                parent.canonicalize().unwrap(),
+                child.canonicalize().unwrap(),
+            ],
+        )
+        .remove(0);
+
+        assert_eq!(
+            embedded_paths,
+            [audio_path.canonicalize().unwrap().to_string_lossy()]
+        );
+        assert_eq!(refreshed["total"], 1);
+        assert_eq!(index.entries.len(), 1);
+        assert_eq!(reversed_entry.id, index.entries[0].entry.id);
+        let result_ids = searched["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(result_ids.len(), 1);
+        assert_eq!(result_ids[0], index.entries[0].entry.id);
+    }
+
+    #[test]
+    fn invalid_model_output_is_terminal_for_batch_split_and_refresh_pass() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        let _restore_invalid = RestoreInvalidModelBackoff::clear();
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path();
+        let root = config_dir.join("loops");
+        std::fs::create_dir(&root).unwrap();
+        for index in 0..8 {
+            std::fs::write(root.join(format!("loop-{index}.wav")), b"audio").unwrap();
+        }
+        let mut settings = AppSettings::default();
+        settings.library.loop_folders.push(root);
+        let mut embed_calls = 0;
+
+        let response = refresh_with_settings_using(config_dir, &settings, |_config_dir, chunk| {
+            embed_resilient_using(chunk, &mut |_| {
+                embed_calls += 1;
+                Ok(Vec::new())
+            })
+        })
+        .unwrap();
+
+        assert_eq!(embed_calls, 1);
+        assert_eq!(response["total"], 8);
+        assert!(
+            response["last_error"]
+                .as_str()
+                .unwrap()
+                .starts_with("invalid_model_output:")
+        );
+        let last_failure = LAST_INVALID_MODEL_OUTPUT.get().unwrap().lock().unwrap();
+        assert!(last_failure.is_some());
+        drop(last_failure);
+        let status = get_loop_library_index_status(config_dir);
+        assert_eq!(status["retry_pending"], true);
+        assert!(status["retry_after_seconds"].as_u64().is_some());
+    }
+
+    #[test]
+    fn embed_resilient_does_not_split_invalid_model_output_or_unexpected_count() {
+        let entries = (0..4)
+            .map(|index| {
+                (
+                    LoopEntry {
+                        id: format!("loop:{index}"),
+                        name: format!("loop-{index}"),
+                        path: format!("/tmp/loop-{index}.wav"),
+                        folder: "/tmp".to_owned(),
+                        tags: Vec::new(),
+                    },
+                    1,
+                    1,
+                )
+            })
+            .collect::<Vec<_>>();
+        let failure = crate::sound_embedding::SoundEmbeddingError {
+            code: "invalid_model_output".to_owned(),
+            message: "worker produced non-finite vectors".to_owned(),
+        };
+        let mut calls = 0;
+        let (_, _, batch_error) = embed_resilient_using(&entries, &mut |_| {
+            calls += 1;
+            Err(failure.clone())
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(batch_error.unwrap().code, "invalid_model_output");
+
+        let mut count_calls = 0;
+        let (_, _, count_error) = embed_resilient_using(&entries, &mut |_| {
+            count_calls += 1;
+            Ok(Vec::new())
+        });
+        assert_eq!(count_calls, 1);
+        assert_eq!(count_error.unwrap().code, "invalid_model_output");
+        assert!(is_terminal_worker_error("invalid_model_output"));
+    }
+
+    #[test]
     fn timeout_is_a_terminal_worker_error_with_a_retry_cooldown() {
         assert!(is_terminal_worker_error("timeout"));
         assert!(is_terminal_worker_error("busy"));
@@ -1410,11 +1855,13 @@ mod tests {
             Some(now - std::time::Duration::from_secs(299)),
             None,
             None,
+            None,
             false,
         ));
         assert!(retry_tick_should_rearm(
             now,
             Some(now - std::time::Duration::from_secs(300)),
+            None,
             None,
             None,
             false,
@@ -1424,12 +1871,14 @@ mod tests {
             None,
             Some(now - std::time::Duration::from_secs(9)),
             None,
+            None,
             false,
         ));
         assert!(retry_tick_should_rearm(
             now,
             None,
             Some(now - std::time::Duration::from_secs(10)),
+            None,
             None,
             false,
         ));
@@ -1438,9 +1887,26 @@ mod tests {
             None,
             Some(now - std::time::Duration::from_secs(60)),
             None,
+            None,
             true,
         ));
-        assert!(!retry_tick_should_rearm(now, None, None, None, false));
+        assert!(!retry_tick_should_rearm(now, None, None, None, None, false));
+        assert!(!retry_tick_should_rearm(
+            now,
+            None,
+            None,
+            None,
+            Some(now - std::time::Duration::from_secs(299)),
+            false,
+        ));
+        assert!(retry_tick_should_rearm(
+            now,
+            None,
+            None,
+            None,
+            Some(now - std::time::Duration::from_secs(300)),
+            false,
+        ));
     }
 
     #[test]
@@ -1621,7 +2087,7 @@ mod tests {
         assert_eq!(
             entries
                 .iter()
-                .map(|entry| entry.id.as_str())
+                .map(|entry| entry.name.as_str())
                 .collect::<Vec<_>>(),
             ["inside"]
         );
