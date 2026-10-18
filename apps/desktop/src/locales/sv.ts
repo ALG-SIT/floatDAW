@@ -5,6 +5,7 @@ import type { MessageKey } from "./en";
 export const sv: Record<MessageKey, string> = {
   ...en,
   "browser.semanticRetryingFallback": "Ljudsökning är tillfälligt otillgänglig. Visar filnamns- och taggträffar medan indexet försöker igen.",
+  "browser.loopIndexRefreshFailed": "Loopindexet kunde inte uppdateras. Ett nytt försök görs i bakgrunden och redan hämtade resultat visas.",
   "automation.curveMenu": "Automationspunktets kurva",
   "automation.curve": "Kurva",
   "automation.curveLinear": "Linjär",

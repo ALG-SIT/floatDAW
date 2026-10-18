@@ -5,6 +5,7 @@ import type { MessageKey } from "./en";
 export const ko: Record<MessageKey, string> = {
   ...en,
   "browser.semanticRetryingFallback": "소리 내용 검색을 일시적으로 사용할 수 없습니다. 색인을 다시 시도하는 동안 파일 이름과 태그로 검색합니다.",
+  "browser.loopIndexRefreshFailed": "루프 색인을 업데이트하지 못했습니다. 백그라운드에서 다시 시도하며 이미 가져온 결과를 표시합니다.",
   "automation.curveMenu": "오토메이션 포인트 곡선",
   "automation.curve": "곡선",
   "automation.curveLinear": "선형",

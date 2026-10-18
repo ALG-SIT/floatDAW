@@ -37,16 +37,27 @@ impl float_tools::SharedAgentAdapter for MutatingAgentSpy {
 fn headless_rpc(
     test: impl FnOnce(&float_desktop::DesktopFacade, &float_desktop::automation::AutomationContext),
 ) {
+    headless_rpc_with_config(|facade, context, _config_dir| test(facade, context));
+}
+
+fn headless_rpc_with_config(
+    test: impl FnOnce(
+        &float_desktop::DesktopFacade,
+        &float_desktop::automation::AutomationContext,
+        &std::path::Path,
+    ),
+) {
     use float_desktop::automation::{AutomationConfig, AutomationServer};
     use float_desktop::boot::{BootOptions, NonInteractivePrompter, boot_runtime};
     let directory = tempfile::tempdir().unwrap();
     let project = directory.path().join("rpc.floatproj");
+    let config_dir = directory.path().join("config");
     let booted = boot_runtime(
         &BootOptions {
             project_dir: project.clone(),
             force_new: true,
             app_version: "test".into(),
-            config_dir: directory.path().join("config"),
+            config_dir: config_dir.clone(),
             work_root: directory.path().join("work"),
             audio: float_desktop::AudioMode::Null,
             plugin_catalog: None,
@@ -62,13 +73,13 @@ fn headless_rpc(
             dir: project.join(".floatdaw"),
             http_port: Some(0),
             project_dir: project,
-            config_dir: directory.path().join("config"),
+            config_dir: config_dir.clone(),
             mirror_sink: None,
             app_handle: None,
         },
     )
     .unwrap();
-    test(&booted.facade, &server.context());
+    test(&booted.facade, &server.context(), &config_dir);
     drop(server);
     runtime.shutdown().unwrap();
 }
@@ -735,6 +746,109 @@ fn headless_loop_index_status_is_readable_without_refresh_parameters() {
         assert!(status["retry_pending"].is_boolean());
         assert!(status["last_error"].is_null() || status["last_error"].is_string());
         assert!(status["retry_after_seconds"].is_null() || status["retry_after_seconds"].is_u64());
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn headless_loop_listing_and_search_share_ids_and_reject_symlink_escapes() {
+    use float_desktop::automation::dispatch;
+    use serde_json::json;
+    use std::os::unix::fs::symlink;
+    use std::time::Duration;
+
+    headless_rpc_with_config(|_, ctx, config_dir| {
+        let approved = config_dir.join("approved-loops");
+        let nested = approved.join("nested");
+        let outside = config_dir.join("outside-loops");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let inside_wav = nested.join("warm-bass.wav");
+        let outside_wav = outside.join("hidden-bass.wav");
+        std::fs::write(
+            &inside_wav,
+            b"not a decodable wave; listing is metadata-only",
+        )
+        .unwrap();
+        std::fs::write(&outside_wav, b"not a decodable wave").unwrap();
+        symlink(&outside, approved.join("external-alias")).unwrap();
+
+        let mut settings =
+            float_desktop::settings::load_settings(&config_dir.join("settings.json")).unwrap();
+        settings
+            .library
+            .loop_folders
+            .extend([approved.clone(), nested.clone()]);
+        float_desktop::settings::save_settings(&config_dir.join("settings.json"), &settings)
+            .unwrap();
+        let walked = float_desktop::settings::index_loop_library(&settings);
+        assert_eq!(
+            walked.len(),
+            1,
+            "the outside symlink and overlapping root must not be walked twice"
+        );
+        assert!(
+            walked
+                .iter()
+                .all(|entry| !entry.path.contains("outside-loops"))
+        );
+
+        let listed = dispatch(ctx, "list_loop_library", &json!({})).unwrap();
+        let listed = listed.as_array().unwrap();
+        assert_eq!(listed.len(), 1, "overlapping roots must be deduplicated");
+        assert_eq!(
+            listed[0]["path"],
+            inside_wav
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .as_ref()
+        );
+        assert!(listed[0]["id"].as_str().unwrap().starts_with("loop:"));
+        assert!(
+            !listed[0]["path"]
+                .as_str()
+                .unwrap()
+                .contains("outside-loops")
+        );
+
+        // The first search asks the background worker to create the persistent
+        // snapshot. Wait only for indexing, not model recovery; a missing local
+        // runtime still leaves the lexical result available.
+        let _ = dispatch(
+            ctx,
+            "search_loop_library",
+            &json!({"query":"warm", "limit":20}),
+        )
+        .unwrap();
+        let mut status = json!({});
+        for _ in 0..200 {
+            status = dispatch(ctx, "get_loop_library_index_status", &json!({})).unwrap();
+            if status["total"].as_u64().unwrap_or_default() == 1
+                && status["indexing"].as_bool() == Some(false)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(status["total"], 1);
+        assert!(!status["indexing"].as_bool().unwrap());
+
+        let searched = dispatch(
+            ctx,
+            "search_loop_library",
+            &json!({"query":"warm", "limit":20}),
+        )
+        .unwrap();
+        let results = searched["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["id"], listed[0]["id"]);
+        assert!(
+            !results[0]["path"]
+                .as_str()
+                .unwrap()
+                .contains("outside-loops")
+        );
     });
 }
 

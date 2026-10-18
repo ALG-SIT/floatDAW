@@ -12,6 +12,8 @@ export interface LoopLibraryProps {
   onImport(path: string): void;
   onChooseFolder(): void;
   semanticResults?: SemanticLoopResult[];
+  semanticMode?: boolean;
+  onSemanticModeChange?(enabled: boolean): void;
   onSemanticSearch?(query: string): void;
   semanticSearchBusy?: boolean;
   semanticSearchPending?: boolean;
@@ -48,6 +50,8 @@ export function LoopLibrary({
   onImport,
   onChooseFolder,
   semanticResults,
+  semanticMode: controlledSemanticMode,
+  onSemanticModeChange,
   onSemanticSearch,
   semanticSearchBusy = false,
   semanticSearchPending = false,
@@ -61,7 +65,12 @@ export function LoopLibrary({
   const { t } = useI18n();
   const [page, setPage] = useState(1);
   const [prevQuery, setPrevQuery] = useState(query);
-  const [semanticMode, setSemanticMode] = useState(false);
+  const [internalSemanticMode, setInternalSemanticMode] = useState(false);
+  const semanticMode = controlledSemanticMode ?? internalSemanticMode;
+  const setSemanticMode = (enabled: boolean) => {
+    if (controlledSemanticMode === undefined) setInternalSemanticMode(enabled);
+    onSemanticModeChange?.(enabled);
+  };
 
   useEffect(() => {
     if (!semanticMode || !onSemanticSearch || !query.trim()) return;
@@ -156,7 +165,7 @@ export function LoopLibrary({
   return (
     <div className="loop-library">
       {(onSemanticSearch || onRefreshIndex) && <div className="loop-library-search-mode">
-        {onSemanticSearch && <button type="button" aria-pressed={semanticMode} onClick={() => setSemanticMode((enabled) => !enabled)}>
+        {onSemanticSearch && <button type="button" aria-pressed={semanticMode} onClick={() => setSemanticMode(!semanticMode)}>
           {semanticMode ? t("browser.semanticSearchOn") : t("browser.semanticSearch")}
         </button>}
         {onRefreshIndex && <button type="button" disabled={refreshIndexBusy} onClick={onRefreshIndex}>{t("browser.refreshLoops")}</button>}

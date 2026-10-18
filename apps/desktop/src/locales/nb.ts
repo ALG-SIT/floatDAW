@@ -5,6 +5,7 @@ import type { MessageKey } from "./en";
 export const nb: Record<MessageKey, string> = {
   ...en,
   "browser.semanticRetryingFallback": "Lydsøk er midlertidig utilgjengelig. Viser filnavn- og taggtreff mens indeksen prøver på nytt.",
+  "browser.loopIndexRefreshFailed": "Kunne ikke oppdatere loopindeksen. Prøver på nytt i bakgrunnen og viser resultatene som allerede er hentet.",
   "automation.curveMenu": "Automasjonspunktkurve",
   "automation.curve": "Kurve",
   "automation.curveLinear": "Lineær",

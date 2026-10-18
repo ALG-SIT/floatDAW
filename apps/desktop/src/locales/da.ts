@@ -5,6 +5,7 @@ import type { MessageKey } from "./en";
 export const da: Record<MessageKey, string> = {
   ...en,
   "browser.semanticRetryingFallback": "Lydsøgning er midlertidigt utilgængelig; viser filnavn- og tagmatch, mens indekset prøver igen.",
+  "browser.loopIndexRefreshFailed": "Loop-indekset kunne ikke opdateres. Der prøves igen i baggrunden, og allerede hentede resultater vises.",
   "automation.curveMenu": "Automationspunktets kurve",
   "automation.curve": "Kurve",
   "automation.curveLinear": "Lineær",

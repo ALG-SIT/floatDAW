@@ -991,7 +991,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         }
         "list_loop_library" => {
             let settings = crate::settings::load_settings(&ctx.settings_path())?;
-            ok(crate::settings::index_loop_library(&settings))
+            ok(crate::loop_search::list_approved_library(&settings))
         }
         "search_loop_library" => {
             let query: String = param(params, "query")?;
@@ -1029,7 +1029,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             })?;
             let settings = crate::settings::load_settings(&path)?;
             if let Some(config_dir) = path.parent() { let _ = crate::loop_search::request_refresh(config_dir, true); }
-            ok(crate::settings::index_loop_library(&settings))
+            ok(crate::loop_search::list_approved_library(&settings))
         }
         "remove_loop_folder" => {
             let folder: String = param(params, "folder")?;
@@ -1043,7 +1043,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             })?;
             let settings = crate::settings::load_settings(&path)?;
             if let Some(config_dir) = path.parent() { let _ = crate::loop_search::request_refresh(config_dir, true); }
-            ok(crate::settings::index_loop_library(&settings))
+            ok(crate::loop_search::list_approved_library(&settings))
         }
         "output_devices" => {
             use float_engine::AudioBackendAdapter;

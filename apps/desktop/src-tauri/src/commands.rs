@@ -1792,7 +1792,7 @@ pub async fn list_loop_library(
     let config_dir = crate::config_dir_for_app(&app)?;
     run_service_call("list_loop_library", move || {
         let settings = crate::settings::load_settings(&config_dir.join("settings.json"))?;
-        Ok(crate::settings::index_loop_library(&settings))
+        Ok(crate::loop_search::list_approved_library(&settings))
     })
     .await
 }
@@ -1866,7 +1866,7 @@ pub async fn add_loop_folder(
         }
         let settings = crate::settings::load_settings(&path)?;
         let _ = crate::loop_search::request_refresh(&config_dir, true);
-        Ok(crate::settings::index_loop_library(&settings))
+        Ok(crate::loop_search::list_approved_library(&settings))
     })
     .await
 }
@@ -1888,7 +1888,7 @@ pub async fn remove_loop_folder(
         })?;
         let settings = crate::settings::load_settings(&path)?;
         let _ = crate::loop_search::request_refresh(&config_dir, true);
-        Ok(crate::settings::index_loop_library(&settings))
+        Ok(crate::loop_search::list_approved_library(&settings))
     })
     .await
 }

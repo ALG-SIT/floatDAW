@@ -5,6 +5,7 @@ import type { MessageKey } from "./en";
 export const ja: Record<MessageKey, string> = {
   ...en,
   "browser.semanticRetryingFallback": "音の内容による検索は一時的に利用できません。索引の再試行中はファイル名とタグで検索します。",
+  "browser.loopIndexRefreshFailed": "ループ索引の更新に失敗しました。バックグラウンドで再試行し、取得済みの結果を表示します。",
   "automation.curveMenu": "オートメーションポイントのカーブ",
   "automation.curve": "カーブ",
   "automation.curveLinear": "リニア",

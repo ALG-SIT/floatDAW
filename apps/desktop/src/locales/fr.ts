@@ -5,6 +5,7 @@ import type { MessageKey } from "./en";
 export const fr: Record<MessageKey, string> = {
   ...en,
   "browser.semanticRetryingFallback": "La recherche sonore est temporairement indisponible ; les résultats par nom de fichier et étiquette s’affichent pendant la nouvelle tentative de l’index.",
+  "browser.loopIndexRefreshFailed": "Échec de la mise à jour de l’index des boucles. Nouvelle tentative en arrière-plan ; les résultats déjà obtenus restent affichés.",
   "automation.curveMenu": "Courbe du point d’automation",
   "automation.curve": "Courbe",
   "automation.curveLinear": "Linéaire",

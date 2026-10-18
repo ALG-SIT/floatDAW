@@ -15,9 +15,9 @@
 | `npm ci` | 成功 |
 | `npm run build` | 成功。既存のdynamic importとchunk sizeの警告あり |
 | `npm test` | Vitest 795件、sidecar 12件成功 |
-| `CI=1 FLOAT_UI_TEST_PORT=1451 npx playwright test --workers=1` | 89件成功、最終実行の再試行0件 |
+| `CI=1 FLOAT_UI_TEST_PORT=1451 npx playwright test --workers=1` | 94件成功、最終実行の再試行0件 |
 | `cargo fmt --all -- --check` | 成功 |
-| `cargo test --workspace` | 成功。隔離子プロセスを含む集計1,631件、16件ignored |
+| `cargo test --workspace` | 成功。隔離子プロセスを含む集計1,638件、16件ignored |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 成功 |
 | `training_venv/bin/python -m pytest training` | 11件成功、1件skip |
 | `python3 -m unittest scripts/test_sound_embedding_worker.py` | 7件成功 |
@@ -29,7 +29,7 @@
 | `python3 -m unittest discover -s scripts -p test_ci_changes.py` | 6件成功 |
 | `cargo check -p float-desktop -p float-tools -p float-plugin -p float-plugin-sandbox --bins` | macOSで成功 |
 
-ブラウザーテストでは、ドラッグ開始位置のずれ、ポインターのキャンセル、幅の保存、狭い画面での上限、タブの矢印・Home・End操作と選択スタイルを確認した。初期の全体実行で要素のdetachが発生したケースは単独再実行で成功した。並列実行で一時失敗した3件も、1 workerで全89件を再実行して成功した。最終実行の再試行は0件だった。
+ブラウザーテストでは、ドラッグ開始位置のずれ、ポインターのキャンセル、幅の保存、狭い画面での上限、タブの矢印・Home・End操作と選択スタイルを確認した。初期の全体実行で要素のdetachが発生したケースは単独再実行で成功した。並列実行で一時失敗した3件も、1 workerで全94件を再実行して成功した。最終実行の再試行は0件だった。
 
 ## 実モデルによるループの取り込み
 
@@ -129,4 +129,15 @@ Loopsの登録解除には`remove_loop_folder`を使い、専用コマンドが�
 
 期限超過したプラグインbundleの検証済みclassを保持する場合は、同じbundleの利用不可placeholderを追加しない。複数classの保持、未登録bundleの初回期限超過、通常の検証失敗を回帰テストで確認した。
 
-最終の全体確認はworkspaceテスト（隔離子プロセスを含む集計1,631件、16件ignored）、fmt、workspace Clippy、UI build、Vitest 795件、sidecar 12件、Playwright 89件が成功した。検索中のフォルダー追加も再検索対象に含め、古い応答の破棄と再試行待ちの後に新しい結果が表示されることを確認した。
+
+## 一覧・非同期検索・失敗状態の統一
+
+通常の一覧とフォルダー追加・解除の戻り値を、意味検索と同じcanonical pathの検査へ統一した。headless dispatchで外部フォルダーへのsymlinkを除外し、重複rootを1件へまとめ、一覧と検索結果のIDが一致することを確認した。walkerは既訪問ディレクトリーの最小深さとファイルを記録し、循環を防ぎながら、深い子フォルダーを個別登録した場合はそこからの深さ予算で探索する。
+
+フォルダー操作中に入力が変わった場合は完了時の最新検索語を使い、意味検索の解除・検索語の消去・Loopsの非表示では検索を復帰させない。無効化するキューのbusy表示も解除し、フォルダー追加後の二重refreshを除いた。索引更新に失敗した場合は取得済みの候補を保ち、再試行の案内を全16言語で表示する。
+
+バックグラウンド更新の失敗は安全な固定codeへ変換し、status sidecarを書けない場合も状態APIで取得できる。容量エラーの保護、5分後の再試行、明示更新、成功時のエラー解除を回帰テストで確認した。詳細取得で音声の変更を検出した場合も再解析を予約し、許可root外では処理を起動しない。
+
+実モデルの最新確認は`tmp/pr46-round7-loop-acceptance/report.json`へ保存した。許可root外のsymlinkは一覧に現れず、変更済み音声のinspectだけで再解析が予約され、検索や明示更新なしで新しいstampとembeddingを取得できた。続く取り込み・出力・Undo、query-only障害のretry、キャッシュ再利用、登録解除後の再起動と元WAVの保持も成功した。出力は48,896 frames、peak 0.448656、RMS 0.111073、dropped 0、非有限0だった。変更検出の検証では合成WAVを別の合成WAVへ置き換えており、前述の固定入力による測定とは比較しない。
+
+最新ソースの全体確認はworkspaceテスト（隔離子プロセスを含む集計1,638件、16件ignored）、fmt、workspace Clippy、UI build、Vitest 795件、sidecar 12件、Playwright 94件が成功した。最終のPlaywright実行は再試行0件だった。

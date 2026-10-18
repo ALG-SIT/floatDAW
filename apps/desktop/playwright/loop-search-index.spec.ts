@@ -1,7 +1,95 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { installTauriFixture } from "./tauriFixture";
 
 test.use({ launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
+
+async function installDeferredFolderAddFixture(page: Page) {
+  await installTauriFixture(page);
+  await page.addInitScript(() => {
+    const internals = window.__TAURI_INTERNALS__!;
+    const invoke = internals.invoke;
+    let searchCalls = 0;
+    let statusCalls = 0;
+    let settingsCalls = 0;
+    let addCalls = 0;
+    let rustRefreshRequests = 0;
+    let uiRefreshCalls = 0;
+    let folders = ["/audio/loops"];
+    let releaseAdd: (() => void) | null = null;
+    let releaseFirstSearch: (() => void) | null = null;
+    const queries: string[] = [];
+    const existingEntry = { id: "existing-pad", name: "Existing pad", path: "/audio/loops/existing-pad.wav", folder: "/audio/loops", tags: ["pads"] };
+    const addedEntry = { id: "new-pack-pad", name: "New pack pad", path: "/audio/loops/new-pack/new-pad.wav", folder: "/audio/loops/new-pack", tags: ["pads"] };
+    const staleResult = {
+      ...existingEntry,
+      id: "stale-pad-result",
+      name: "Stale pads result",
+      score: 0.7,
+      semantic: true,
+      analysis: { description: "This result must be discarded" },
+    };
+    const newResult = {
+      ...addedEntry,
+      id: "new-pack-semantic-result",
+      score: 0.99,
+      semantic: true,
+      analysis: { description: "Found in the newly added folder" },
+    };
+    Object.assign(window, {
+      __deferredFolderState: () => ({ searchCalls, statusCalls, settingsCalls, addCalls, rustRefreshRequests, uiRefreshCalls, queries: [...queries], folders: [...folders] }),
+      __releaseDeferredFolderAdd: () => releaseAdd?.(),
+      __releaseDeferredFolderSearch: () => releaseFirstSearch?.(),
+    });
+    internals.invoke = async (command, args) => {
+      if (command === "get_app_settings") {
+        settingsCalls += 1;
+        const current = await invoke(command, args) as { library: { loop_folders: string[] }; [key: string]: unknown };
+        return { ...current, library: { ...current.library, loop_folders: [...folders] } };
+      }
+      if (command === "list_loop_library") return [existingEntry];
+      if (command === "get_loop_library_index_status") {
+        statusCalls += 1;
+        return { indexing: false, total: folders.length, embedded: folders.length, last_error: null, retry_pending: false, retry_after_seconds: null };
+      }
+      if (command === "add_loop_folder") {
+        addCalls += 1;
+        return await new Promise((resolve) => {
+          releaseAdd = () => {
+            folders = ["/audio/loops", "/audio/loops/new-pack"];
+            rustRefreshRequests += 1;
+            resolve([addedEntry]);
+          };
+        });
+      }
+      if (command === "refresh_loop_library_index") {
+        uiRefreshCalls += 1;
+        return { queued: true, indexing: false };
+      }
+      if (command === "search_loop_library") {
+        searchCalls += 1;
+        queries.push(String(args?.query ?? ""));
+        if (searchCalls === 1) {
+          return await new Promise((resolve) => {
+            releaseFirstSearch = () => resolve({ results: [staleResult], semantic_available: true, index: { indexing: false, retry_pending: false } });
+          });
+        }
+        return { results: [newResult], semantic_available: true, index: { indexing: false, retry_pending: false } };
+      }
+      return invoke(command, args);
+    };
+  });
+}
+
+async function openLoopBrowser(page: Page) {
+  await page.goto("/");
+  await page.getByRole("button", { name: /^Empty project/ }).click();
+  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  await page.getByRole("tab", { name: "Loops", exact: true }).click();
+}
+
+async function readDeferredFolderState(page: Page) {
+  return page.evaluate(() => (window as Window & { __deferredFolderState: () => { searchCalls: number; statusCalls: number; settingsCalls: number; addCalls: number; rustRefreshRequests: number; uiRefreshCalls: number; queries: string[]; folders: string[] } }).__deferredFolderState());
+}
 
 test("semantic search shows local loop matches and a safe retry notice when embeddings are unavailable", async ({ page }) => {
   await installTauriFixture(page);
@@ -217,7 +305,8 @@ test("adding a loop folder refreshes an already completed Browser query", async 
     const invoke = internals.invoke;
     const queries: string[] = [];
     let addCalls = 0;
-    let refreshCalls = 0;
+    let rustRefreshRequests = 0;
+    let uiRefreshCalls = 0;
     let folders = ["/audio/loops/new-pack"];
     const oldResult = {
       id: "loop-before-folder-add",
@@ -246,7 +335,7 @@ test("adding a loop folder refreshes an already completed Browser query", async 
       folder: "/audio/loops/new-pack",
       tags: ["pads"],
     };
-    Object.assign(window, { __addFolderSearchState: () => ({ queries: [...queries], addCalls, refreshCalls }) });
+    Object.assign(window, { __addFolderSearchState: () => ({ queries: [...queries], addCalls, rustRefreshRequests, uiRefreshCalls }) });
     internals.invoke = async (command, args) => {
       if (command === "get_app_settings") {
         const current = await invoke(command, args) as { library: { loop_folders: string[] }; [key: string]: unknown };
@@ -254,11 +343,12 @@ test("adding a loop folder refreshes an already completed Browser query", async 
       }
       if (command === "add_loop_folder") {
         addCalls += 1;
+        rustRefreshRequests += 1;
         folders = ["/audio/loops", "/audio/loops/new-pack"];
         return [addedEntry];
       }
       if (command === "refresh_loop_library_index") {
-        refreshCalls += 1;
+        uiRefreshCalls += 1;
         return { queued: true, indexing: false };
       }
       if (command === "get_loop_library_index_status") return { indexing: false, total: 2, embedded: 2, last_error: null, retry_pending: false };
@@ -284,9 +374,10 @@ test("adding a loop folder refreshes an already completed Browser query", async 
   await page.getByRole("button", { name: "Add folder", exact: true }).click();
 
   await expect(page.getByText("New loop from added folder", { exact: true })).toBeVisible();
-  const state = await page.evaluate(() => (window as Window & { __addFolderSearchState: () => { queries: string[]; addCalls: number; refreshCalls: number } }).__addFolderSearchState());
+  const state = await page.evaluate(() => (window as Window & { __addFolderSearchState: () => { queries: string[]; addCalls: number; rustRefreshRequests: number; uiRefreshCalls: number } }).__addFolderSearchState());
   expect(state.addCalls).toBe(1);
-  expect(state.refreshCalls).toBe(1);
+  expect(state.rustRefreshRequests).toBe(1);
+  expect(state.uiRefreshCalls).toBe(0);
   expect(state.queries).toEqual(["pads", "pads"]);
 });
 
@@ -298,7 +389,8 @@ test("adding a folder during an in-flight semantic search queues a fresh query a
     let searchCalls = 0;
     let statusCalls = 0;
     let addCalls = 0;
-    let refreshCalls = 0;
+    let rustRefreshRequests = 0;
+    let uiRefreshCalls = 0;
     let folders = ["/audio/loops"];
     let resolveFirstSearch: ((value: unknown) => void) | null = null;
     const queries: string[] = [];
@@ -339,7 +431,7 @@ test("adding a folder during an in-flight semantic search queues a fresh query a
       analysis: { description: "Found after indexing the new folder" },
     };
     Object.assign(window, {
-      __inFlightFolderAddState: () => ({ searchCalls, statusCalls, addCalls, refreshCalls, queries, folders: [...folders] }),
+      __inFlightFolderAddState: () => ({ searchCalls, statusCalls, addCalls, rustRefreshRequests, uiRefreshCalls, queries, folders: [...folders] }),
       __releaseFirstFolderAddSearch: () => resolveFirstSearch?.({ results: [staleResult], semantic_available: true, index: { indexing: false, retry_pending: false } }),
     });
     internals.invoke = async (command, args) => {
@@ -357,11 +449,12 @@ test("adding a folder during an in-flight semantic search queues a fresh query a
       }
       if (command === "add_loop_folder") {
         addCalls += 1;
+        rustRefreshRequests += 1;
         folders = ["/audio/loops", "/audio/loops/new-pack"];
         return [newFolderEntry];
       }
       if (command === "refresh_loop_library_index") {
-        refreshCalls += 1;
+        uiRefreshCalls += 1;
         return { queued: true, indexing: false };
       }
       if (command === "search_loop_library") {
@@ -386,7 +479,7 @@ test("adding a folder during an in-flight semantic search queues a fresh query a
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
   await page.getByRole("button", { name: "Semantic search", exact: true }).click();
 
-  const readState = () => page.evaluate(() => (window as Window & { __inFlightFolderAddState: () => { searchCalls: number; statusCalls: number; addCalls: number; refreshCalls: number; queries: string[]; folders: string[] } }).__inFlightFolderAddState());
+  const readState = () => page.evaluate(() => (window as Window & { __inFlightFolderAddState: () => { searchCalls: number; statusCalls: number; addCalls: number; rustRefreshRequests: number; uiRefreshCalls: number; queries: string[]; folders: string[] } }).__inFlightFolderAddState());
   await expect.poll(async () => (await readState()).searchCalls).toBe(1);
   await page.getByText("Folders", { exact: true }).click();
   await page.getByRole("button", { name: "Add folder", exact: true }).click();
@@ -404,10 +497,107 @@ test("adding a folder during an in-flight semantic search queues a fresh query a
   expect(state.searchCalls).toBe(3);
   expect(state.statusCalls).toBeGreaterThanOrEqual(4);
   expect(state.addCalls).toBe(1);
-  expect(state.refreshCalls).toBe(1);
+  expect(state.rustRefreshRequests).toBe(1);
+  expect(state.uiRefreshCalls).toBe(0);
   expect(state.queries).toEqual(["pads", "pads", "pads"]);
   expect(state.folders).toEqual(["/audio/loops", "/audio/loops/new-pack"]);
   await expect(page.getByText("Stale result before folder add", { exact: true })).toHaveCount(0);
+});
+
+test("folder add resumes only the latest query when the search changes while the picker is open", async ({ page }) => {
+  await installDeferredFolderAddFixture(page);
+  await openLoopBrowser(page);
+  await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
+  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
+  await expect.poll(async () => (await readDeferredFolderState(page)).searchCalls).toBe(1);
+
+  await page.getByText("Folders", { exact: true }).click();
+  await page.getByRole("button", { name: "Add folder", exact: true }).click();
+  await expect.poll(async () => (await readDeferredFolderState(page)).addCalls).toBe(1);
+  const search = page.getByRole("searchbox", { name: "Search plugins, loops and project files" });
+  await search.fill("kick");
+  await expect.poll(async () => (await readDeferredFolderState(page)).statusCalls).toBeGreaterThanOrEqual(2);
+  expect((await readDeferredFolderState(page)).searchCalls).toBe(1);
+
+  await page.evaluate(() => (window as Window & { __releaseDeferredFolderAdd: () => void }).__releaseDeferredFolderAdd());
+  await expect.poll(async () => (await readDeferredFolderState(page)).statusCalls).toBeGreaterThanOrEqual(3);
+  expect((await readDeferredFolderState(page)).searchCalls).toBe(1);
+  await page.evaluate(() => (window as Window & { __releaseDeferredFolderSearch: () => void }).__releaseDeferredFolderSearch());
+
+  await expect(page.getByText("New pack pad", { exact: true })).toBeVisible();
+  await expect(page.getByText("Stale pads result", { exact: true })).toHaveCount(0);
+  const state = await readDeferredFolderState(page);
+  expect(state.queries).toEqual(["pads", "kick"]);
+  expect(state.rustRefreshRequests).toBe(1);
+  expect(state.uiRefreshCalls).toBe(0);
+});
+
+test("folder add does not revive a queued search after semantic mode is turned off", async ({ page }) => {
+  await installDeferredFolderAddFixture(page);
+  await openLoopBrowser(page);
+  await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
+  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
+  await expect.poll(async () => (await readDeferredFolderState(page)).searchCalls).toBe(1);
+  await page.getByText("Folders", { exact: true }).click();
+  await page.getByRole("button", { name: "Add folder", exact: true }).click();
+  await expect.poll(async () => (await readDeferredFolderState(page)).addCalls).toBe(1);
+  const settingsCallsBeforeCompletion = (await readDeferredFolderState(page)).settingsCalls;
+  const search = page.getByRole("searchbox", { name: "Search plugins, loops and project files" });
+  await search.fill("kick");
+  await expect.poll(async () => (await readDeferredFolderState(page)).statusCalls).toBeGreaterThanOrEqual(2);
+  await page.getByRole("button", { name: "Semantic search on", exact: true }).click();
+
+  await page.evaluate(() => (window as Window & { __releaseDeferredFolderAdd: () => void }).__releaseDeferredFolderAdd());
+  await expect.poll(async () => (await readDeferredFolderState(page)).settingsCalls).toBeGreaterThan(settingsCallsBeforeCompletion);
+  await page.evaluate(() => (window as Window & { __releaseDeferredFolderSearch: () => void }).__releaseDeferredFolderSearch());
+  await search.fill("");
+  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
+  await expect(page.getByText("Searching loops…", { exact: true })).toHaveCount(0);
+  const state = await readDeferredFolderState(page);
+  expect(state.searchCalls).toBe(1);
+  expect(state.queries).toEqual(["pads"]);
+});
+
+test("folder add with an empty query clears queued search state without starting inference", async ({ page }) => {
+  await installDeferredFolderAddFixture(page);
+  await openLoopBrowser(page);
+  const search = page.getByRole("searchbox", { name: "Search plugins, loops and project files" });
+  await search.fill("pads");
+  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
+  await expect.poll(async () => (await readDeferredFolderState(page)).searchCalls).toBe(1);
+  await page.getByText("Folders", { exact: true }).click();
+  await page.getByRole("button", { name: "Add folder", exact: true }).click();
+  await expect.poll(async () => (await readDeferredFolderState(page)).addCalls).toBe(1);
+  await search.fill("kick");
+  await expect.poll(async () => (await readDeferredFolderState(page)).statusCalls).toBeGreaterThanOrEqual(2);
+  await search.fill("");
+
+  await page.evaluate(() => (window as Window & { __releaseDeferredFolderAdd: () => void }).__releaseDeferredFolderAdd());
+  await expect(page.getByText("New pack pad", { exact: true })).toBeVisible();
+  await page.evaluate(() => (window as Window & { __releaseDeferredFolderSearch: () => void }).__releaseDeferredFolderSearch());
+  await expect(page.getByText("Searching loops…", { exact: true })).toHaveCount(0);
+  const state = await readDeferredFolderState(page);
+  expect(state.searchCalls).toBe(1);
+  expect(state.queries).toEqual(["pads"]);
+});
+
+test("folder add does not resume semantic search after the Loops component unmounts", async ({ page }) => {
+  await installDeferredFolderAddFixture(page);
+  await openLoopBrowser(page);
+  await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
+  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
+  await expect.poll(async () => (await readDeferredFolderState(page)).searchCalls).toBe(1);
+  await page.getByText("Folders", { exact: true }).click();
+  await page.getByRole("button", { name: "Add folder", exact: true }).click();
+  await expect.poll(async () => (await readDeferredFolderState(page)).addCalls).toBe(1);
+  await page.getByRole("tab", { name: "Project", exact: true }).click();
+
+  await page.evaluate(() => (window as Window & { __releaseDeferredFolderAdd: () => void }).__releaseDeferredFolderAdd());
+  await expect(page.getByRole("tabpanel", { name: "Project" })).toBeVisible();
+  await page.evaluate(() => (window as Window & { __releaseDeferredFolderSearch: () => void }).__releaseDeferredFolderSearch());
+  const state = await readDeferredFolderState(page);
+  expect(state.searchCalls).toBe(1);
+  expect(state.queries).toEqual(["pads"]);
 });
 
 test("semantic Browser search retries after the shared embedding worker reports busy", async ({ page }) => {
@@ -558,6 +748,58 @@ test("reports a loop index capacity limit even when cached semantic search still
 
   await expect(page.getByText("Loop index capacity reached. Open Folders, remove folders from the index, then choose Refresh loops. Audio files are not deleted.", { exact: true })).toBeVisible();
   await expect(page.getByText(/internal detail|private\/plugin-scan/)).toHaveCount(0);
+});
+
+test("keeps retrieved semantic results visible when a background index refresh fails", async ({ page }) => {
+  await installTauriFixture(page);
+  await page.addInitScript(() => {
+    const internals = window.__TAURI_INTERNALS__!;
+    const invoke = internals.invoke;
+    let statusCalls = 0;
+    internals.invoke = async (command, args) => {
+      if (command === "get_loop_library_index_status") {
+        statusCalls += 1;
+        if (statusCalls === 1) return { indexing: false, total: 1, embedded: 1, last_error: null, retry_pending: false, retry_after_seconds: null };
+        return {
+          indexing: false,
+          total: 1,
+          embedded: 1,
+          last_error: "index_refresh_failed: loop library refresh failed",
+          retry_pending: true,
+          retry_after_seconds: 30,
+        };
+      }
+      if (command === "search_loop_library") {
+        return {
+          results: [{
+            id: "cached-semantic-loop",
+            name: "Retrieved semantic result",
+            path: "/audio/loops/retrieved.wav",
+            folder: "/audio/loops",
+            tags: ["pads"],
+            score: 0.97,
+            semantic: true,
+            analysis: { description: "A warm pad loop" },
+          }],
+          semantic_available: true,
+          index: { indexing: false, retry_pending: true, retry_after_seconds: 30 },
+        };
+      }
+      return invoke(command, args);
+    };
+  });
+
+  await page.goto("/");
+  const emptyProject = page.getByRole("button", { name: /^Empty project/ });
+  await expect(emptyProject).toBeVisible();
+  await emptyProject.click();
+  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  await page.getByRole("tab", { name: "Loops", exact: true }).click();
+  await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
+  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
+
+  await expect(page.getByText("Retrieved semantic result", { exact: true })).toBeVisible();
+  await expect(page.getByText("Loop index refresh failed. Retrying in the background; showing results already retrieved.", { exact: true })).toBeVisible();
 });
 
 test("Refresh loops forces an index refresh and repeats the current Browser query", async ({ page }) => {

@@ -5,6 +5,7 @@ import type { MessageKey } from "./en";
 export const zhHant: Record<MessageKey, string> = {
   ...en,
   "browser.semanticRetryingFallback": "聲音內容搜尋暫時無法使用；索引重試期間會顯示檔名和標籤比對結果。",
+  "browser.loopIndexRefreshFailed": "循環索引更新失敗。將在背景重試，並顯示已取得的結果。",
   "automation.curveMenu": "自動化點曲線",
   "automation.curve": "曲線",
   "automation.curveLinear": "線性",

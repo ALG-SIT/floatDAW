@@ -5,6 +5,7 @@ import type { MessageKey } from "./en";
 export const vi: Record<MessageKey, string> = {
   ...en,
   "browser.semanticRetryingFallback": "Tìm kiếm theo âm thanh tạm thời không khả dụng; đang hiển thị kết quả theo tên tệp và thẻ trong khi chỉ mục thử lại.",
+  "browser.loopIndexRefreshFailed": "Không thể cập nhật chỉ mục loop. Sẽ thử lại trong nền và hiển thị các kết quả đã tải.",
   "automation.curveMenu": "Đường cong điểm tự động hóa",
   "automation.curve": "Đường cong",
   "automation.curveLinear": "Tuyến tính",

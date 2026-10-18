@@ -5,6 +5,7 @@ import type { MessageKey } from "./en";
 export const de: Record<MessageKey, string> = {
   ...en,
   "browser.semanticRetryingFallback": "Die Klangsuche ist vorübergehend nicht verfügbar. Dateinamen- und Schlagworttreffer werden angezeigt, während der Index es erneut versucht.",
+  "browser.loopIndexRefreshFailed": "Der Loop-Index konnte nicht aktualisiert werden. Im Hintergrund wird es erneut versucht; bereits abgerufene Ergebnisse werden angezeigt.",
   "automation.curveMenu": "Kurve des Automationspunkts",
   "automation.curve": "Kurve",
   "automation.curveLinear": "Linear",

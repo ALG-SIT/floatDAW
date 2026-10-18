@@ -56,6 +56,11 @@ def main():
             wav.setparams((1, 2, rate, len(samples), 'NONE', 'not compressed'))
             wav.writeframes(struct.pack('<' + 'h' * len(samples), *samples))
     (library / 'broken.wav').write_bytes(b'not a wave')
+    outside = out / 'outside-library'
+    outside.mkdir()
+    shutil.copyfile(library / 'keys.wav', outside / 'outside-only.wav')
+    if os.name != 'nt':
+        (library / 'outside-link').symlink_to(outside, target_is_directory=True)
     env = dict(os.environ, FLOAT_CONFIG_DIR=str(config), FLOAT_DISABLE_SOUND_CAPTURE='1')
     cli = str(args.bin_dir.resolve() / 'floatctl')
     report = {'passed': False, 'sample_rate': rate, 'loop_seconds': 4, 'valid_files': 3, 'invalid_files': 1}
@@ -115,6 +120,10 @@ def main():
             index = wait_index()
         report['initial_index_seconds'] = round(time.monotonic() - start, 3)
         report['indexed'] = sum(item.get('embedding') is not None for item in index['entries'])
+        listed = call('list_loop_library')
+        assert len(listed) == 4, listed
+        assert not any('outside-only' in item['name'] for item in listed), listed
+        report['list_excludes_outside_symlink'] = os.name != 'nt'
         before = call('state')
         refreshed = agent('refresh_loop_library_index')
         assert refreshed['queued'] is True, refreshed
@@ -140,6 +149,29 @@ def main():
         assert details['analysis']['analysis']['spectrum'] is not None, details
         assert details['analysis']['analysis']['loudness'] is not None, details
         assert call('state')['revision'] == before['revision']
+        chosen_path = Path(chosen['path'])
+        replacement = next(path for path in (library / 'keys.wav', library / 'bass.wav') if path != chosen_path)
+        shutil.copyfile(replacement, chosen_path)
+        try:
+            agent('inspect_loop_library_item', {'id': chosen['id']})
+        except RuntimeError:
+            pass
+        else:
+            raise RuntimeError('inspection accepted stale audio metadata')
+        expected_stamp = chosen_path.stat()
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            refreshed_index = json.loads(index_path.read_text())
+            refreshed_item = next(item for item in refreshed_index['entries'] if item['entry']['id'] == chosen['id'])
+            if (refreshed_item['size'] == expected_stamp.st_size
+                    and refreshed_item['modified_ns'] == expected_stamp.st_mtime_ns
+                    and refreshed_item.get('embedding') is not None):
+                break
+            time.sleep(0.25)
+        else:
+            raise RuntimeError('inspection did not queue changed audio for reindexing')
+        details = agent('inspect_loop_library_item', {'id': chosen['id']})
+        report['changed_inspection_queues_refresh_without_search'] = True
         report['retrieved'] = [{'name': item['name'], 'score': item['score'], 'semantic': item['semantic']} for item in results['results']]
         report['analysis'] = details['analysis']
         job = str(uuid.uuid4())

@@ -5,6 +5,7 @@ import type { MessageKey } from "./en";
 export const nl: Record<MessageKey, string> = {
   ...en,
   "browser.semanticRetryingFallback": "Zoeken op geluid is tijdelijk niet beschikbaar. Bestandsnaam- en tagresultaten worden getoond terwijl de index opnieuw probeert.",
+  "browser.loopIndexRefreshFailed": "De loopindex kon niet worden bijgewerkt. Er wordt op de achtergrond opnieuw geprobeerd; opgehaalde resultaten blijven zichtbaar.",
   "automation.curveMenu": "Automatiseringspuntcurve",
   "automation.curve": "Curve",
   "automation.curveLinear": "Lineair",

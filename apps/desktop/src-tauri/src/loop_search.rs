@@ -19,6 +19,16 @@ static LAST_UNAVAILABLE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 static LAST_BUSY: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 static LAST_TIMEOUT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 static LAST_INVALID_MODEL_OUTPUT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static LAST_REFRESH_FAILURE: OnceLock<Mutex<Option<BackgroundRefreshFailure>>> = OnceLock::new();
+const REFRESH_FAILURE_CODE: &str = "index_refresh_failed";
+const REFRESH_FAILURE_MESSAGE: &str = "index_refresh_failed: loop library refresh failed";
+const REFRESH_FAILURE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(300);
+
+#[derive(Clone)]
+struct BackgroundRefreshFailure {
+    config_dir: PathBuf,
+    failed_at: Instant,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct EmbeddingFailureCache {
@@ -55,7 +65,8 @@ pub(crate) fn start_background_indexer(config_dir: PathBuf) {
             loop {
                 if REFRESH_REQUESTED.swap(false, Ordering::AcqRel) {
                     INDEXING.store(true, Ordering::Release);
-                    let _ = refresh(&config_dir);
+                    let result = refresh(&config_dir);
+                    record_background_refresh_result(&config_dir, &result);
                     INDEXING.store(false, Ordering::Release);
                 } else {
                     retry_after_cooldown(&config_dir, Instant::now());
@@ -85,11 +96,21 @@ fn retry_after_cooldown(config_dir: &Path, now: Instant) {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()),
     );
-    if !retry_tick_should_rearm(now, unavailable, busy, timeout, invalid_model_output, false) {
+    let refresh_failure = background_refresh_failure_at(config_dir);
+    if !retry_tick_should_rearm(
+        now,
+        unavailable,
+        busy,
+        timeout,
+        invalid_model_output,
+        refresh_failure,
+        false,
+    ) {
         return;
     }
     if has_capacity_failure(&read_index(&config_dir.join(INDEX_FILE))) {
         clear_retry_deadlines();
+        clear_background_refresh_failure(config_dir);
         return;
     }
     clear_retry_deadlines();
@@ -115,12 +136,79 @@ fn clear_retry_deadlines() {
     }
 }
 
+fn background_refresh_failure_at(config_dir: &Path) -> Option<Instant> {
+    LAST_REFRESH_FAILURE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .filter(|failure| failure.config_dir == config_dir)
+        .map(|failure| failure.failed_at)
+}
+
+fn record_background_refresh_result(config_dir: &Path, result: &Result<Value, String>) {
+    match result {
+        Ok(_) => clear_background_refresh_failure(config_dir),
+        Err(error) if error_code(error) == Some("index_capacity_exceeded") => {
+            // Capacity has its own durable status and must never be replaced by
+            // this generic transient error.
+            clear_background_refresh_failure(config_dir);
+        }
+        Err(_) => {
+            let index_path = config_dir.join(INDEX_FILE);
+            if has_capacity_failure(&read_index(&index_path)) {
+                return;
+            }
+            *LAST_REFRESH_FAILURE
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some(BackgroundRefreshFailure {
+                    config_dir: config_dir.to_path_buf(),
+                    failed_at: Instant::now(),
+                });
+            let _ = write_index_status(
+                &index_path,
+                &LoopIndexStatus {
+                    last_error: REFRESH_FAILURE_MESSAGE.to_owned(),
+                },
+            );
+        }
+    }
+}
+
+fn clear_background_refresh_failure(config_dir: &Path) {
+    let mut failure = LAST_REFRESH_FAILURE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if failure
+        .as_ref()
+        .is_some_and(|current| current.config_dir == config_dir)
+    {
+        *failure = None;
+    }
+    drop(failure);
+
+    let index_path = config_dir.join(INDEX_FILE);
+    if read_index_status(&index_path)
+        .is_some_and(|status| error_code(&status.last_error) == Some(REFRESH_FAILURE_CODE))
+    {
+        let _ = clear_index_status(&index_path);
+    }
+}
+
+fn error_code(error: &str) -> Option<&str> {
+    error.split_once(':').map(|(code, _)| code)
+}
+
 fn retry_tick_should_rearm(
     now: Instant,
     unavailable: Option<Instant>,
     busy: Option<Instant>,
     timeout: Option<Instant>,
     invalid_model_output: Option<Instant>,
+    refresh_failure: Option<Instant>,
     capacity_failure: bool,
 ) -> bool {
     if capacity_failure {
@@ -131,6 +219,7 @@ fn retry_tick_should_rearm(
         (busy, std::time::Duration::from_secs(10)),
         (timeout, std::time::Duration::from_secs(300)),
         (invalid_model_output, std::time::Duration::from_secs(300)),
+        (refresh_failure, REFRESH_FAILURE_COOLDOWN),
     ];
     let mut saw_failure = false;
     for (last, cooldown) in retries {
@@ -171,6 +260,8 @@ pub(crate) fn request_refresh(config_dir: &Path, force: bool) -> Value {
         .ok()
         .and_then(|last| *last)
         .is_some_and(|last| retry_cooldown_active(last, std::time::Duration::from_secs(300)));
+    let refresh_failure_recently = background_refresh_failure_at(config_dir)
+        .is_some_and(|last| retry_cooldown_active(last, REFRESH_FAILURE_COOLDOWN));
     let index = read_index(&config_dir.join(INDEX_FILE));
     let capacity_failure = has_capacity_failure(&index);
     let needs_refresh = force || index_needs_refresh(config_dir, &index);
@@ -182,7 +273,8 @@ pub(crate) fn request_refresh(config_dir: &Path, force: bool) -> Value {
                 && !unavailable_recently
                 && !busy_recently
                 && !timeout_recently
-                && !invalid_model_output_recently)
+                && !invalid_model_output_recently
+                && !refresh_failure_recently)
     {
         if force && let Ok(mut last) = LAST_UNAVAILABLE.get_or_init(|| Mutex::new(None)).lock() {
             *last = None;
@@ -200,6 +292,9 @@ pub(crate) fn request_refresh(config_dir: &Path, force: bool) -> Value {
         {
             *last = None;
         }
+        if force {
+            clear_background_refresh_failure(config_dir);
+        }
         REFRESH_REQUESTED.store(true, Ordering::Release);
         queued = true;
     }
@@ -213,16 +308,7 @@ fn index_needs_refresh(config_dir: &Path, index: &LoopIndex) -> bool {
     let Ok(settings) = crate::settings::load_settings(&config_dir.join("settings.json")) else {
         return false;
     };
-    let canonical_roots = settings
-        .library
-        .loop_folders
-        .iter()
-        .filter_map(|root| root.canonicalize().ok())
-        .collect::<Vec<_>>();
-    let current = approved_loop_entries(
-        crate::settings::index_loop_library(&settings),
-        &canonical_roots,
-    );
+    let current = list_approved_library(&settings);
     if current.len() != index.entries.len() {
         return true;
     }
@@ -305,16 +391,10 @@ fn refresh_with_settings_using_budget(
         .drain(..)
         .map(|item| (item.entry.path.clone(), item))
         .collect::<std::collections::HashMap<_, _>>();
-    let entries = crate::settings::index_loop_library(settings);
-    // Enforce the configured-folder boundary before reading audio, not only
-    // when returning search results. The directory walker can encounter a
-    // symlink that resolves outside an approved root.
-    let approved_roots = settings
-        .library
-        .loop_folders
-        .iter()
-        .filter_map(|root| root.canonicalize().ok())
-        .collect::<Vec<_>>();
+    // Apply the configured-folder boundary before reading audio. The shared
+    // listing helper also canonicalizes IDs and removes aliases consistently
+    // with the UI and headless list operations.
+    let entries = list_approved_library(settings);
     let active_space = crate::sound_embedding::active_audio_space_for(config_dir).ok();
     if active_space.is_some()
         || index
@@ -326,7 +406,7 @@ fn refresh_with_settings_using_budget(
     }
     let mut kept = Vec::with_capacity(entries.len());
     let mut pending = Vec::new();
-    for entry in approved_loop_entries(entries, &approved_roots) {
+    for entry in entries {
         let (size, modified_ns) = file_stamp(Path::new(&entry.path));
         if let Some(mut old) = previous.get(&entry.path).cloned()
             && !needs_embedding_refresh(&old, size, modified_ns, active_space.as_ref())
@@ -707,6 +787,23 @@ fn approved_loop_entries(entries: Vec<LoopEntry>, canonical_roots: &[PathBuf]) -
         .collect()
 }
 
+/// Lists unique WAV files whose canonical paths remain inside configured loop roots.
+///
+/// The returned IDs and paths match semantic search results, so GUI, headless,
+/// and Agent callers can pass a listed item directly to inspection or import.
+pub(crate) fn list_approved_library(settings: &AppSettings) -> Vec<LoopEntry> {
+    let canonical_roots = settings
+        .library
+        .loop_folders
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .collect::<Vec<_>>();
+    approved_loop_entries(
+        crate::settings::index_loop_library(settings),
+        &canonical_roots,
+    )
+}
+
 fn canonical_path_hash(bytes: &[u8]) -> u64 {
     let mut value = 0xcbf29ce484222325_u64;
     for byte in bytes {
@@ -766,16 +863,24 @@ pub(crate) fn get_loop_library_index_status(config_dir: &Path) -> Value {
         .last_error
         .as_deref()
         .is_some_and(|error| error.starts_with("index_capacity_exceeded: "));
+    let background_failure_active = background_refresh_failure_at(config_dir).is_some();
+    let last_error = if capacity_failure {
+        summary.last_error.as_deref()
+    } else if background_failure_active {
+        Some(REFRESH_FAILURE_MESSAGE)
+    } else {
+        summary.last_error.as_deref()
+    };
     let (retry_pending, retry_after_seconds) = if capacity_failure {
         (false, None)
     } else {
-        retry_status(Instant::now())
+        retry_status(Instant::now(), Some(config_dir))
     };
     json!({
         "indexing": INDEXING.load(Ordering::Acquire) || REFRESH_REQUESTED.load(Ordering::Acquire),
         "total": summary.total,
         "embedded": summary.embedded,
-        "last_error": summary.last_error,
+        "last_error": last_error,
         "retry_pending": retry_pending,
         "retry_after_seconds": retry_after_seconds,
     })
@@ -791,7 +896,14 @@ fn metadata_stamp(path: &Path) -> Option<(u64, Option<u128>)> {
     Some((metadata.len(), modified_ns))
 }
 
-fn retry_status(now: Instant) -> (bool, Option<u64>) {
+fn retry_status(now: Instant, config_dir: Option<&Path>) -> (bool, Option<u64>) {
+    let refresh_failure = LAST_REFRESH_FAILURE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .filter(|failure| config_dir.is_none_or(|path| failure.config_dir == path))
+        .map(|failure| failure.failed_at);
     let deadlines = [
         (
             LAST_UNAVAILABLE
@@ -825,6 +937,7 @@ fn retry_status(now: Instant) -> (bool, Option<u64>) {
                 .and_then(|last| *last),
             std::time::Duration::from_secs(300),
         ),
+        (refresh_failure, REFRESH_FAILURE_COOLDOWN),
     ];
     let remaining = deadlines
         .into_iter()
@@ -1195,6 +1308,7 @@ pub(crate) fn inspect(config_dir: &Path, id: &str) -> Result<Value, String> {
         return Err("loop was not found in the approved library".to_owned());
     }
     if !stamp_matches(&item) {
+        let _ = request_refresh(config_dir, false);
         return Err("loop metadata is being refreshed; retry inspection shortly".to_owned());
     }
     Ok(
@@ -1284,6 +1398,27 @@ mod tests {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 *last = value;
             }
+        }
+    }
+
+    struct RestoreBackgroundRefreshFailure(Option<BackgroundRefreshFailure>);
+
+    impl RestoreBackgroundRefreshFailure {
+        fn clear() -> Self {
+            let mut failure = LAST_REFRESH_FAILURE
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Self(failure.take())
+        }
+    }
+
+    impl Drop for RestoreBackgroundRefreshFailure {
+        fn drop(&mut self) {
+            *LAST_REFRESH_FAILURE
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = self.0.take();
         }
     }
 
@@ -1628,7 +1763,7 @@ mod tests {
             assert_eq!(query_result.unwrap_err().code, code);
             assert!(record_terminal_worker_failure(code, Instant::now()));
 
-            let (retry_pending, retry_after) = retry_status(Instant::now());
+            let (retry_pending, retry_after) = retry_status(Instant::now(), None);
             assert!(retry_pending, "{code} must schedule an automatic retry");
             assert!(retry_after.is_some());
             assert!(
@@ -1647,7 +1782,7 @@ mod tests {
             })
             .unwrap();
             assert!(recovered.is_some());
-            assert!(!retry_status(Instant::now()).0);
+            assert!(!retry_status(Instant::now(), None).0);
         }
 
         clear_retry_deadlines();
@@ -1659,7 +1794,7 @@ mod tests {
             &item_error.code,
             Instant::now()
         ));
-        assert!(!retry_status(Instant::now()).0);
+        assert!(!retry_status(Instant::now(), None).0);
     }
 
     #[test]
@@ -1959,11 +2094,13 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
         ));
         assert!(retry_tick_should_rearm(
             now,
             Some(now - std::time::Duration::from_secs(300)),
+            None,
             None,
             None,
             None,
@@ -1975,12 +2112,14 @@ mod tests {
             Some(now - std::time::Duration::from_secs(9)),
             None,
             None,
+            None,
             false,
         ));
         assert!(retry_tick_should_rearm(
             now,
             None,
             Some(now - std::time::Duration::from_secs(10)),
+            None,
             None,
             None,
             false,
@@ -1991,11 +2130,33 @@ mod tests {
             Some(now - std::time::Duration::from_secs(60)),
             None,
             None,
+            None,
             true,
         ));
-        assert!(!retry_tick_should_rearm(now, None, None, None, None, false));
+        assert!(!retry_tick_should_rearm(
+            now, None, None, None, None, None, false
+        ));
         assert!(!retry_tick_should_rearm(
             now,
+            None,
+            None,
+            None,
+            Some(now - std::time::Duration::from_secs(299)),
+            None,
+            false,
+        ));
+        assert!(retry_tick_should_rearm(
+            now,
+            None,
+            None,
+            None,
+            Some(now - std::time::Duration::from_secs(300)),
+            None,
+            false,
+        ));
+        assert!(!retry_tick_should_rearm(
+            now,
+            None,
             None,
             None,
             None,
@@ -2007,9 +2168,85 @@ mod tests {
             None,
             None,
             None,
+            None,
             Some(now - std::time::Duration::from_secs(300)),
             false,
         ));
+    }
+
+    #[test]
+    fn background_refresh_errors_publish_safe_status_retry_and_clear_on_success() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        let _restore_deadlines = RestoreRetryDeadlines::clear();
+        let _restore_failure = RestoreBackgroundRefreshFailure::clear();
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path();
+        let representative_errors = [
+            "settings unavailable at /private/user/settings.json",
+            "loop index lock is unavailable: /private/user/sound-library/loop-index.lock",
+            "loop index could not be published: /private/user/sound-library/loop-index.json",
+        ];
+
+        for detail in representative_errors {
+            record_background_refresh_result(config_dir, &Err(detail.to_owned()));
+            let status = get_loop_library_index_status(config_dir);
+            assert_eq!(status["last_error"], REFRESH_FAILURE_MESSAGE);
+            assert_eq!(status["retry_pending"], true);
+            assert!(status["retry_after_seconds"].as_u64().is_some());
+            let persisted = read_index_status(&config_dir.join(INDEX_FILE)).unwrap();
+            assert_eq!(persisted.last_error, REFRESH_FAILURE_MESSAGE);
+            assert!(!persisted.last_error.contains("/private/user"));
+        }
+
+        record_background_refresh_result(config_dir, &Ok(json!({"indexed": 1})));
+        assert!(read_index_status(&config_dir.join(INDEX_FILE)).is_none());
+        let status = get_loop_library_index_status(config_dir);
+        assert_eq!(status["last_error"], Value::Null);
+        assert_eq!(status["retry_pending"], false);
+    }
+
+    #[test]
+    fn background_refresh_error_uses_memory_status_when_sidecar_cannot_be_written() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        let _restore_deadlines = RestoreRetryDeadlines::clear();
+        let _restore_failure = RestoreBackgroundRefreshFailure::clear();
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path();
+        let status_path = index_status_path(&config_dir.join(INDEX_FILE));
+        std::fs::create_dir_all(&status_path).unwrap();
+
+        record_background_refresh_result(
+            config_dir,
+            &Err("loop index could not be written".into()),
+        );
+
+        let status = get_loop_library_index_status(config_dir);
+        assert_eq!(status["last_error"], REFRESH_FAILURE_MESSAGE);
+        assert_eq!(status["retry_pending"], true);
+        assert!(status["retry_after_seconds"].as_u64().is_some());
+    }
+
+    #[test]
+    fn background_refresh_error_never_replaces_capacity_status() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        let _restore_deadlines = RestoreRetryDeadlines::clear();
+        let _restore_failure = RestoreBackgroundRefreshFailure::clear();
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path();
+        write_index_status(
+            &config_dir.join(INDEX_FILE),
+            &LoopIndexStatus {
+                last_error: INDEX_CAPACITY_ERROR.to_owned(),
+            },
+        )
+        .unwrap();
+
+        record_background_refresh_result(config_dir, &Err("settings unavailable".into()));
+
+        let status = get_loop_library_index_status(config_dir);
+        assert_eq!(status["last_error"], INDEX_CAPACITY_ERROR);
+        assert_eq!(status["retry_pending"], false);
+        assert!(background_refresh_failure_at(config_dir).is_none());
     }
 
     #[test]
@@ -2122,6 +2359,94 @@ mod tests {
 
         std::fs::write(&path, b"replacement audio with a different size").unwrap();
         assert!(!is_approved_and_current(&item, &approved_roots));
+    }
+
+    #[test]
+    fn inspect_queues_refresh_only_for_approved_changed_files() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        let _restore_retry = RestoreRetryDeadlines::clear();
+        struct RestoreRefreshState {
+            indexer_started: bool,
+            refresh_requested: bool,
+            indexing: bool,
+        }
+        impl Drop for RestoreRefreshState {
+            fn drop(&mut self) {
+                INDEXER_STARTED.store(self.indexer_started, Ordering::Release);
+                REFRESH_REQUESTED.store(self.refresh_requested, Ordering::Release);
+                INDEXING.store(self.indexing, Ordering::Release);
+            }
+        }
+        let _restore_state = RestoreRefreshState {
+            indexer_started: INDEXER_STARTED.swap(true, Ordering::AcqRel),
+            refresh_requested: REFRESH_REQUESTED.swap(false, Ordering::AcqRel),
+            indexing: INDEXING.swap(false, Ordering::AcqRel),
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path();
+        let approved_root = config_dir.join("approved-loops");
+        std::fs::create_dir(&approved_root).unwrap();
+        let approved_file = approved_root.join("approved.wav");
+        std::fs::write(&approved_file, b"original bytes").unwrap();
+        let mut settings = AppSettings::default();
+        settings.library.loop_folders.push(approved_root.clone());
+        std::fs::write(
+            config_dir.join("settings.json"),
+            serde_json::to_vec(&settings).unwrap(),
+        )
+        .unwrap();
+        let mut approved_entry = list_approved_library(&settings).remove(0);
+        let (old_size, old_modified_ns) = file_stamp(&approved_file);
+        std::fs::write(&approved_file, b"replacement bytes with new length").unwrap();
+        write_index(
+            &config_dir.join(INDEX_FILE),
+            &LoopIndex {
+                version: INDEX_VERSION,
+                entries: vec![IndexedLoop {
+                    entry: approved_entry.clone(),
+                    size: old_size,
+                    modified_ns: old_modified_ns,
+                    embedding: None,
+                    analysis: Value::Null,
+                    embedding_failure: None,
+                }],
+                last_error: None,
+            },
+        )
+        .unwrap();
+
+        let error = inspect(config_dir, &approved_entry.id).unwrap_err();
+        assert!(error.contains("retry inspection shortly"));
+        assert!(REFRESH_REQUESTED.load(Ordering::Acquire));
+
+        REFRESH_REQUESTED.store(false, Ordering::Release);
+        let outside_root = config_dir.join("outside-loops");
+        std::fs::create_dir(&outside_root).unwrap();
+        let outside_file = outside_root.join("outside.wav");
+        std::fs::write(&outside_file, b"outside replacement bytes").unwrap();
+        approved_entry.id = "outside-loop".to_owned();
+        approved_entry.path = outside_file.to_string_lossy().into_owned();
+        approved_entry.folder = outside_root.to_string_lossy().into_owned();
+        let (outside_size, outside_modified_ns) = file_stamp(&outside_file);
+        write_index(
+            &config_dir.join(INDEX_FILE),
+            &LoopIndex {
+                version: INDEX_VERSION,
+                entries: vec![IndexedLoop {
+                    entry: approved_entry,
+                    size: outside_size.saturating_sub(1),
+                    modified_ns: outside_modified_ns,
+                    embedding: None,
+                    analysis: Value::Null,
+                    embedding_failure: None,
+                }],
+                last_error: None,
+            },
+        )
+        .unwrap();
+
+        assert!(inspect(config_dir, "outside-loop").is_err());
+        assert!(!REFRESH_REQUESTED.load(Ordering::Acquire));
     }
 
     #[test]

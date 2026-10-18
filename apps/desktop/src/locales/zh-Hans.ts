@@ -5,6 +5,7 @@ import type { MessageKey } from "./en";
 export const zhHans: Record<MessageKey, string> = {
   ...en,
   "browser.semanticRetryingFallback": "声音内容搜索暂时不可用；索引重试期间将显示文件名和标签匹配结果。",
+  "browser.loopIndexRefreshFailed": "循环索引更新失败。将在后台重试，并显示已获取的结果。",
   "automation.curveMenu": "自动化点曲线",
   "automation.curve": "曲线",
   "automation.curveLinear": "线性",

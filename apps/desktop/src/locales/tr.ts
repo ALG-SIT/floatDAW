@@ -5,6 +5,7 @@ import type { MessageKey } from "./en";
 export const tr: Record<MessageKey, string> = {
   ...en,
   "browser.semanticRetryingFallback": "Ses içeriği araması geçici olarak kullanılamıyor; dizin yeniden denerken dosya adı ve etiket eşleşmeleri gösteriliyor.",
+  "browser.loopIndexRefreshFailed": "Döngü dizini güncellenemedi. Arka planda yeniden denenecek ve alınmış sonuçlar gösterilecek.",
   "automation.curveMenu": "Otomasyon noktası eğrisi",
   "automation.curve": "Eğri",
   "automation.curveLinear": "Doğrusal",
