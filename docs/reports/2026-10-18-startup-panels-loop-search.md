@@ -23,6 +23,11 @@
 | `python3 -m unittest scripts/test_sound_embedding_worker.py` | 5件成功 |
 | `scripts/agent_accept.sh --work tmp/startup-layout-loop-acceptance --keep` | 成功。peak 0.5、48,896 frames、dropped 0、discontinuities 0 |
 | `scripts/plugin_degrade_matrix.sh` | 15条件すべて成功 |
+| `CARGO_TARGET_DIR=tmp/pr46-miri-target cargo +nightly-2026-06-11 miri test -p float-engine --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact` | 1件成功 |
+| `python3 scripts/shared_production_accept.py --work tmp/pr46-shared-production --keep` | 成功。制作sessionの保存と再読み込みを確認 |
+| `scripts/ui_layout_check.sh --work tmp/pr46-ui-layout-fixed --keep` | 成功。Mixerとdevice chainのはみ出し0件 |
+| `python3 -m unittest discover -s scripts -p test_ci_changes.py` | 6件成功 |
+| `cargo check -p float-desktop -p float-tools -p float-plugin -p float-plugin-sandbox --bins` | macOSで成功 |
 
 ブラウザーテストでは、ドラッグ開始位置のずれ、ポインターのキャンセル、幅の保存、狭い画面での上限、タブの矢印・Home・End操作と選択スタイルを確認した。初期の全体実行で要素のdetachが発生したケースは単独再実行で成功した。最終の全77件は再試行なしで成功した。
 
@@ -60,3 +65,9 @@ python3 scripts/verify_loop_search.py --bin-dir target/debug --embedding-config 
 新しい検証専用設定では、インストール済みプラグインの初回スキャンが既存の27秒のVST3予算を超えた。カタログ82件を保持し、未検査のVST3候補73件を示す画面からDAWへ進めた。この結果を全プラグインの検証成功として数えない。大量の新規プラグインがある初回は、設定画面から再スキャンして検証キャッシュを蓄積する。
 
 音声出力はNullBackendで確認した。実オーディオ機器、MIDI機器、ネイティブWKWebView固有の描画とベンダー全製品の動作は、この変更の確認範囲に含めない。
+
+## CIをローカルで代替する範囲
+
+GitHub Actionsの[run 39111780652](https://github.com/maluyuu/floatAIDAW/actions/runs/39111780652)はアカウントの支払いまたは利用上限により、ジョブ開始前に失敗した。CIの選別テスト、Rustの書式・lint・テスト、Python、UI、Miri、headless受け入れ、実画面レイアウトをこのMacで確認した。Windows／Linux固有のネイティブビルドはこのMacでの成功へ含めない。
+
+レイアウト検査は起動スキャンが終わるまで待ち、部分結果の画面では「DAWへ進む」を操作してから編集領域を測定する。検証用の相対パスは作業ディレクトリーが変わる前に絶対パスへ解決する。
