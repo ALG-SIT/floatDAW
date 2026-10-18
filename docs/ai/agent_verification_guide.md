@@ -224,8 +224,7 @@ python3 scripts/verify_installed_headless.py --install-root '/Applications/Float
 # Windows: python scripts/verify_installed_headless.py --install-root 'C:\actual-install-dir' --output tmp/installed-acceptance
 ```
 
-この検証スクリプトはPythonを使う。基本的なheadless操作にはPythonは不要。
-EmbeddingGemma 2を使う音色検索には、後述する専用のPython runtimeを使う。
+この検証スクリプトはPythonを使う。headless操作とEmbeddingGemma 2による音色検索には、Pythonは不要である。
 インストール済みの4バイナリのみを使い、異なるcwdでSDK能力、ガイド／スキーマ、
 MIDI作成、preview、RT capture、save/restartを検証する。`--plugin-id`で実音源も指定できる。
 保存するレポートにdiscovery tokenを含めない。Windows Release workflowはNSISの

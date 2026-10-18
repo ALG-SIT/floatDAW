@@ -61,7 +61,7 @@ npm ci
 npm run tauri dev
 ```
 
-Rust 1.89以上、Node.js 22、npmと、OSに応じたTauriのビルド環境を使う。セットアップ、配布ビルド、テストは[開発ガイド](docs/development.md)にまとめている。Windowsの梱包は[Windowsビルドガイド](docs/windows_build.md)を参照する。
+Rustは`rust-toolchain.toml`で指定した1.97.0をrustupで自動選択する。Node.js 22、npmと、OSに応じたTauriのビルド環境を使う。セットアップ、配布ビルド、テストは[開発ガイド](docs/development.md)にまとめている。Windowsの梱包は[Windowsビルドガイド](docs/windows_build.md)を参照する。
 
 ## 設計と開発
 

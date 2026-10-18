@@ -1,0 +1,2 @@
+# candle 0.11 needs a newer toolchain than the rest of the workspace.
+msrv = "1.97"

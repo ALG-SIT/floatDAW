@@ -1,46 +1,41 @@
 # EmbeddingGemma 2 ローカル検索の準備
 
-音声と自然言語検索語を同じ768次元ベクトル空間へ変換します。推論workerはPythonで実行し、音声コールバックと別の処理として扱います。アプリはモデルを自動取得せず、HubとTransformersのoffline modeを有効にしてキャッシュ済みモデルだけを読み込みます。
+Float DAWは、音声と自然言語の検索語を、EmbeddingGemma 2で同じ768次元のベクトル空間へ変換する。推論はアプリのプロセス内でRust（candle）により行い、Pythonは使わない。GPU（Metal）を優先し、GPUでモデルを読み込めない場合や推論に失敗した場合はCPUで計算する。推論は音声コールバックとは別のスレッドで行う。アプリはモデルを自動で取得せず、ローカルに置いたモデルファイルだけを読み込む。
 
-## 初回セットアップ
+## モデルの配置
 
-EmbeddingGemma 2は[Googleのmodel card](https://ai.google.dev/gemma/docs/embeddinggemma/model_card_2)に記載されたApache 2.0で提供されます。Apple Silicon対応のPython 3.12を用意し、専用venvへ推論依存を導入します。venvと設定はGUIアプリとheadless runtimeが共有するApplication Supportへ保存します。
+EmbeddingGemma 2は、[Googleのmodel card](https://ai.google.dev/gemma/docs/embeddinggemma/model_card_2)に記載されたApache 2.0で提供される。Float DAWが使うrevisionは`914f7f89142e33e77833254d9c9b90c3cef7303b`である。
 
-    APP_SUPPORT="$HOME/Library/Application Support/com.floatdaw.desktop"
-    VENV="$APP_SUPPORT/sound-search-runtime/venv"
-    python3 -m venv "$VENV"
-    "$VENV/bin/pip" install -r training/requirements-embeddinggemma.txt
-    HF_HUB_OFFLINE=0 TRANSFORMERS_OFFLINE=0 "$VENV/bin/python" -c 'import torch; from sentence_transformers import SentenceTransformer; SentenceTransformer("google/embeddinggemma-2", revision="914f7f89142e33e77833254d9c9b90c3cef7303b", device="mps" if torch.backends.mps.is_available() else "cpu", config_kwargs={"vision_config": None}, model_kwargs={"dtype": torch.float32})'
+アプリは、Hugging Faceのキャッシュにあるこのrevisionのsnapshotを自動で見つける。探す場所は、`HF_HUB_CACHE`、`HF_HOME/hub`、`~/.cache/huggingface/hub`の順である。キャッシュへ取得するには、Hugging Faceにログインしてモデルの利用条件に同意した状態で、次のコマンドを実行する。
 
-最後のコマンドは対象revisionをローカルで確認し、必要なモデルファイルがない場合だけ取得します。アプリ実行中のモデル取得は無効です。
+    hf download google/embeddinggemma-2 --revision 914f7f89142e33e77833254d9c9b90c3cef7303b
 
-設定ファイルは次の場所に置きます。
+キャッシュ以外の場所に置く場合は、`config.json`、`model.safetensors`、`tokenizer.json`、`config_sentence_transformers.json`、`processor_config.json`を含むディレクトリを、次の設定ファイルの`model_dir`に指定する。
 
     ~/Library/Application Support/com.floatdaw.desktop/sound-library/embedding-runtime.json
 
-headless runtimeでFLOAT_CONFIG_DIRに別の場所を指定した場合、GUIアプリもその場所を使うように同じファイルを配置します。次の手順は既存ファイルを上書きしない設定作成例です。
+設定ファイルの例を示す。どの項目も省略できる。
 
-    APP_SUPPORT="$HOME/Library/Application Support/com.floatdaw.desktop"
-    VENV="$APP_SUPPORT/sound-search-runtime/venv"
-    CONFIG="$APP_SUPPORT/sound-library/embedding-runtime.json"
-    mkdir -p "$(dirname "$CONFIG")"
-    if [ ! -e "$CONFIG" ]; then
-      python3 - "$CONFIG" "$VENV/bin/python" <<'PY'
-    import json, os, sys
-    path, python = sys.argv[1:]
-    data = {
-        "python": python,
-        "model_id": "google/embeddinggemma-2",
-        "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b",
-        "timeout_seconds": 180,
+    {
+      "model_dir": "/Volumes/Models/embeddinggemma-2",
+      "device": "auto",
+      "model_id": "google/embeddinggemma-2",
+      "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b"
     }
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        json.dump(data, stream, indent=2)
-        stream.write("\n")
-    PY
-    fi
 
-設定JSONではpythonを必須にし、model_id、revision、timeout_secondsは省略できます。timeoutは1〜600秒です。設定値よりFLOAT_EMBEDDING_PYTHON、FLOAT_EMBEDDINGGEMMA_MODEL、FLOAT_EMBEDDINGGEMMA_REVISION、FLOAT_EMBEDDING_TIMEOUT_SECSを優先します。
+`model_dir`は絶対パスで書く。`device`は`auto`（GPU、使えなければCPU）か`cpu`である。設定値よりも環境変数`FLOAT_EMBEDDING_MODEL_DIR`、`FLOAT_EMBEDDING_DEVICE`、`FLOAT_EMBEDDINGGEMMA_MODEL`、`FLOAT_EMBEDDINGGEMMA_REVISION`を優先する。以前のPython版の設定にあった`python`と`timeout_seconds`は読み込めるが、使わない。headless runtimeで`FLOAT_CONFIG_DIR`に別の場所を指定した場合は、その場所の`sound-library`に同じファイルを置く。
 
-EmbeddingGemma workerは同時に1件だけ動きます。2件目以降はbusyとして返ります。依存関係またはrevisionがローカルにない場合はnot_availableとして返し、ネットワークへ接続しません。
+## 動作
+
+モデルは最初の要求で読み込み、2分間使われなければメモリから解放する。f32で読み込み、画像側のtowerは読み込まないため、使用メモリは約2.3 GBである。推論は同時に1件ずつ行い、検索語の推論は索引作成の次のバッチより先に処理する。モデルファイルがない場合は`not_available`を返し、ネットワークへ接続しない。
+
+M4 Maxでの測定値を表1に示す。ベクトルは、Python版（sentence-transformers）で計算したものとcos類似度0.9999以上で一致する。
+
+表1　1ファイルあたりの推論時間（2〜30秒のループ24件）
+
+| デバイス | 推論時間 | モデルの読み込み |
+| --- | --- | --- |
+| GPU（Metal） | 約80 ms | 約0.8秒 |
+| CPU | 約470〜790 ms | 約0.5秒 |
+
+ビルドにはRust 1.97以降が必要である（candle 0.11がaarch64のf16 NEON命令を使うため）。

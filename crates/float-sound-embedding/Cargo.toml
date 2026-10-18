@@ -1,0 +1,31 @@
+[package]
+name = "float-sound-embedding"
+version.workspace = true
+edition.workspace = true
+# candle 0.11 uses aarch64 f16 NEON intrinsics stabilized after the workspace minimum.
+rust-version = "1.97"
+license.workspace = true
+description = "In-process EmbeddingGemma 2 audio and text embeddings for sound search"
+
+[lints]
+workspace = true
+
+[dependencies]
+candle = { package = "candle-core", version = "0.11" }
+candle-nn = "0.11"
+hound.workspace = true
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+rubato.workspace = true
+rustfft = "6"
+serde.workspace = true
+serde_json.workspace = true
+symphonia.workspace = true
+thiserror.workspace = true
+tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+candle = { package = "candle-core", version = "0.11", features = ["metal"] }
+candle-nn = { version = "0.11", features = ["metal"] }
+
+[dev-dependencies]
+tempfile = "3"

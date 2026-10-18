@@ -1281,7 +1281,7 @@ mod tests {
         std::fs::create_dir_all(&runtime_dir).unwrap();
         std::fs::write(
             runtime_dir.join("embedding-runtime.json"),
-            r#"{"python":"/definitely/missing/float-embedding-python","timeout_seconds":1}"#,
+            r#"{"model_dir":"/definitely/missing/float-embedding-model"}"#,
         )
         .unwrap();
         let catalog = PluginCatalogManager::default();
@@ -1532,7 +1532,7 @@ mod tests {
         std::fs::write(
             runtime_dir.join("embedding-runtime.json"),
             format!(
-                "{{\"python\":\"/definitely/missing/float-embedding-python\",\"model_id\":\"test-model\",\"revision\":\"{revision}\",\"timeout_seconds\":1}}"
+                "{{\"model_dir\":\"/definitely/missing/float-embedding-model\",\"model_id\":\"test-model\",\"revision\":\"{revision}\"}}"
             ),
         )
         .unwrap();

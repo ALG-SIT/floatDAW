@@ -1,9 +1,0 @@
-# Dedicated environment for scripts/sound_embedding_worker.py.
-# Use a Python release supported by the installed PyTorch/macOS architecture.
-sentence-transformers==6.1.0
-torch==2.14.1
-torchvision==0.29.1
-transformers==5.19.0
-pillow==12.3.0
-soundfile==0.14.0
-soxr==1.1.0

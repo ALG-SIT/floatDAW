@@ -1,26 +1,53 @@
 //! Local-only audio and text embeddings for sound-library search.
 //!
-//! These synchronous helpers must only run on a bounded background task, never
-//! on the audio thread. The Python process is deliberately short-lived so model
-//! initialization and inference cannot leak into RT callbacks.
+//! EmbeddingGemma 2 runs in this process through `float-sound-embedding` (candle,
+//! Metal first, CPU fallback). These synchronous helpers must only run on a bounded
+//! background task, never on the audio thread. The loaded model is shared by every
+//! caller and released after it has been idle for a while.
 
-use std::io::{Read, Write};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use float_sound_embedding::preprocess::{self, PreparedAudio};
+use float_sound_embedding::{DevicePreference, Embedder, EngineError};
 use serde::{Deserialize, Serialize};
 
 const EMBEDDING_DIMENSIONS: usize = 768;
-const MAX_AUDIO_BATCH: usize = 4;
+/// Files per index batch. Each batch is decoded on worker threads while the
+/// previous one runs on the GPU, and progress is published per batch.
+pub(crate) const MAX_AUDIO_BATCH: usize = 16;
 const SPACE_PROFILE: &str = "float-sound-search-v1";
-const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(180);
-const WORKER_SOURCE: &str = include_str!("../../../../scripts/sound_embedding_worker.py");
-static EMBEDDING_WORKER_GATE: OnceLock<Mutex<()>> = OnceLock::new();
+const DEFAULT_MODEL_ID: &str = "google/embeddinggemma-2";
+const DEFAULT_REVISION: &str = "914f7f89142e33e77833254d9c9b90c3cef7303b";
+/// The model (about 2.3 GB in f32 without the vision tower) is dropped after this
+/// long without a request, so an idle DAW does not keep it resident.
+const IDLE_UNLOAD: Duration = Duration::from_secs(120);
+/// GPU copies of the model used for index batches (see `Embedder::ensure_gpu_streams`).
+const INDEX_GPU_STREAMS: usize = 2;
+static ENGINE: Mutex<Option<LoadedEngine>> = Mutex::new(None);
+static IDLE_WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+static LAST_EMBEDDING_DEVICE: Mutex<Option<String>> = Mutex::new(None);
+/// Text queries waiting for the model. Index batches yield to them so a search
+/// is answered between batches instead of after the whole library.
+static QUERY_WAITERS: AtomicUsize = AtomicUsize::new(0);
+const QUERY_GATE_WAIT: Duration = Duration::from_secs(60);
+const BATCH_GATE_WAIT: Duration = Duration::from_secs(600);
+const GATE_POLL: Duration = Duration::from_millis(5);
+const MAX_CACHED_QUERIES: usize = 64;
+/// Text vectors keyed by model id, revision, and query text.
+type QueryCache = HashMap<(String, String, String), SoundEmbedding>;
+static QUERY_CACHE: OnceLock<Mutex<QueryCache>> = OnceLock::new();
+
+struct LoadedEngine {
+    model_dir: PathBuf,
+    preference: DevicePreference,
+    embedder: Embedder,
+    last_used: Instant,
+}
 
 /// A normalized sound or text vector with identity needed for safe comparison.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -127,8 +154,8 @@ impl From<&SoundEmbedding> for SoundEmbeddingSpace {
 }
 
 struct ResolvedRuntime {
-    python: PathBuf,
-    timeout: Duration,
+    model_dir: Option<PathBuf>,
+    preference: DevicePreference,
     model_id: String,
     revision: String,
 }
@@ -143,6 +170,21 @@ impl ResolvedRuntime {
             normalization: "l2".to_owned(),
         }
     }
+
+    fn embedding(&self, vector: Vec<f32>, prompt: Option<&str>) -> SoundEmbedding {
+        SoundEmbedding {
+            space_profile: SPACE_PROFILE.to_owned(),
+            vector,
+            model_id: self.model_id.clone(),
+            revision: self.revision.clone(),
+            dimensions: EMBEDDING_DIMENSIONS,
+            normalization: "l2".to_owned(),
+            prompt: prompt.map(str::to_owned),
+            preprocessing: prompt
+                .is_none()
+                .then(|| preprocess::PREPROCESSING_PROFILE.to_owned()),
+        }
+    }
 }
 
 /// Resolves the active audio-vector identity using the same settings as inference.
@@ -152,11 +194,10 @@ pub(crate) fn active_audio_space_for(
     Ok(resolve_runtime(config_dir)?.space())
 }
 
-/// Embeds a local audio file using the cached EmbeddingGemma 2 model.
+/// Embeds a local audio file using the local EmbeddingGemma 2 model.
 ///
-/// The caller must schedule this work away from real-time audio and apply its
-/// own concurrency bound. Missing Python dependencies or a missing cached model
-/// return a structured `not_available` error without network access.
+/// The caller must schedule this work away from real-time audio. A missing
+/// local model returns a structured `not_available` error without network access.
 pub(crate) fn embed_audio_for(
     config_dir: &Path,
     path: &Path,
@@ -164,37 +205,7 @@ pub(crate) fn embed_audio_for(
     embed_audio_with_cancel(config_dir, path, None)
 }
 
-/// Embeds a bounded batch of local audio files with one model initialization.
-pub(crate) fn embed_audio_batch_for(
-    config_dir: &Path,
-    paths: &[PathBuf],
-) -> Result<Vec<SoundEmbedding>, SoundEmbeddingError> {
-    if paths.is_empty() || paths.len() > MAX_AUDIO_BATCH {
-        return Err(error(
-            "invalid_input",
-            "audio batch must contain 1 to 4 files",
-        ));
-    }
-    let mut canonical = Vec::with_capacity(paths.len());
-    for path in paths {
-        if !path.is_file() {
-            return Err(error("invalid_input", "audio file does not exist"));
-        }
-        canonical.push(
-            path.canonicalize()
-                .map_err(|_| error("invalid_input", "audio path cannot be resolved"))?,
-        );
-    }
-    request_batch_for(
-        config_dir,
-        serde_json::json!({
-            "operation": "embed_audio_batch",
-            "paths": canonical.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(),
-        }),
-    )
-}
-
-/// Embeds audio with cooperative child-process cancellation for background capture.
+/// Embeds audio, stopping before inference when background capture is cancelled.
 pub(crate) fn embed_audio_cancellable_for(
     config_dir: &Path,
     path: &Path,
@@ -208,29 +219,88 @@ fn embed_audio_with_cancel(
     path: &Path,
     cancelled: Option<&AtomicBool>,
 ) -> Result<SoundEmbedding, SoundEmbeddingError> {
-    if cancelled.is_some_and(|token| token.load(Ordering::Acquire)) {
+    let is_cancelled = || cancelled.is_some_and(|token| token.load(Ordering::Acquire));
+    if is_cancelled() {
         return Err(error("cancelled", "embedding request was cancelled"));
     }
+    let prepared = prepare_audio(path)?;
+    if is_cancelled() {
+        return Err(error("cancelled", "embedding request was cancelled"));
+    }
+    let mut embeddings = embed_prepared_batch(config_dir, std::slice::from_ref(&prepared))?;
+    embeddings.remove(0)
+}
+
+/// Decodes and preprocesses one audio file on the calling thread (CPU only).
+///
+/// Index refreshes call this from several threads at once while the model
+/// embeds the previous batch.
+pub(crate) fn prepare_audio(path: &Path) -> Result<PreparedAudio, SoundEmbeddingError> {
     if !path.is_file() {
         return Err(error("invalid_input", "audio file does not exist"));
     }
-    let path = path
-        .canonicalize()
-        .map_err(|_| error("invalid_input", "audio path cannot be resolved"))?;
-    request_for_cancelable(
-        config_dir,
-        serde_json::json!({
-            "operation": "embed_audio",
-            "path": path.to_string_lossy().into_owned()
-        }),
-        cancelled,
-    )
+    preprocess::prepare_file(path).map_err(|failure| error("invalid_input", &failure.message()))
+}
+
+/// Embeds preprocessed files with the shared model, one vector per file.
+///
+/// The outer error stops the whole batch (model missing or failing on every
+/// device); the inner result is per file. Batches wait while a search query is
+/// queued.
+pub(crate) fn embed_prepared_batch(
+    config_dir: &Path,
+    files: &[PreparedAudio],
+) -> Result<Vec<Result<SoundEmbedding, SoundEmbeddingError>>, SoundEmbeddingError> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let runtime = resolve_runtime(config_dir)?;
+    let mut engine = wait_for_worker_gate(BATCH_GATE_WAIT, true)?;
+    let embedder = loaded_embedder(&mut engine, &runtime)?;
+    // Index batches run on two GPU copies; a missing second copy only costs speed.
+    let _ = embedder.ensure_gpu_streams(INDEX_GPU_STREAMS);
+    let windows = files
+        .iter()
+        .flat_map(|file| file.segments.iter().map(Vec::as_slice))
+        .collect::<Vec<_>>();
+    match embedder.embed_audio(&windows) {
+        Ok((vectors, device)) => {
+            record_device(device.name());
+            let mut offset = 0;
+            Ok(files
+                .iter()
+                .map(|file| {
+                    let count = file.segments.len();
+                    let file_vectors = &vectors[offset..offset + count];
+                    offset += count;
+                    float_sound_embedding::engine::mean_of_windows(file_vectors)
+                        .map(|vector| runtime.embedding(vector, None))
+                        .map_err(engine_error)
+                })
+                .collect())
+        }
+        Err(failure) if files.len() > 1 => {
+            // Isolate the file that fails instead of losing the whole batch.
+            drop(failure);
+            Ok(files
+                .iter()
+                .map(|file| {
+                    let windows = file.segments.iter().map(Vec::as_slice).collect::<Vec<_>>();
+                    let (vectors, device) = embedder.embed_audio(&windows).map_err(engine_error)?;
+                    record_device(device.name());
+                    float_sound_embedding::engine::mean_of_windows(&vectors)
+                        .map(|vector| runtime.embedding(vector, None))
+                        .map_err(engine_error)
+                })
+                .collect())
+        }
+        Err(failure) => Ok(vec![Err(engine_error(failure))]),
+    }
 }
 
 /// Embeds a natural-language retrieval query in the model's shared audio space.
 ///
-/// The caller must schedule this work away from real-time audio and apply its
-/// own concurrency bound.
+/// The caller must schedule this work away from real-time audio.
 pub(crate) fn embed_text_for(
     config_dir: &Path,
     text: &str,
@@ -241,76 +311,82 @@ pub(crate) fn embed_text_for(
             "text must contain 1 to 4096 characters",
         ));
     }
-    request_for(
-        config_dir,
-        serde_json::json!({ "operation": "embed_text", "text": text }),
-    )
+    let runtime = resolve_runtime(config_dir)?;
+    // Search re-runs the same query while the index grows; text vectors are
+    // deterministic for one model revision, so reuse them.
+    let key = (
+        runtime.model_id.clone(),
+        runtime.revision.clone(),
+        text.to_owned(),
+    );
+    let cache = QUERY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(cached) = cache.lock().ok().and_then(|cache| cache.get(&key).cloned()) {
+        return Ok(cached);
+    }
+    let waiting = QueryWaiter::register();
+    let mut engine = wait_for_worker_gate(QUERY_GATE_WAIT, false)?;
+    drop(waiting);
+    let embedder = loaded_embedder(&mut engine, &runtime)?;
+    let (vector, device) = embedder.embed_query(text).map_err(engine_error)?;
+    record_device(device.name());
+    let embedding = runtime.embedding(vector, Some("Retrieval-query"));
+    embedding.validate()?;
+    if let Ok(mut cache) = cache.lock() {
+        if cache.len() >= MAX_CACHED_QUERIES {
+            cache.clear();
+        }
+        cache.insert(key, embedding.clone());
+    }
+    Ok(embedding)
+}
+
+struct QueryWaiter;
+
+impl QueryWaiter {
+    fn register() -> Self {
+        QUERY_WAITERS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for QueryWaiter {
+    fn drop(&mut self) {
+        QUERY_WAITERS.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RuntimeConfig {
-    python: PathBuf,
+    /// Directory holding `config.json`, `model.safetensors`, and `tokenizer.json`.
+    /// Defaults to the revision's snapshot in the Hugging Face cache.
+    model_dir: Option<PathBuf>,
+    /// `auto` (GPU, then CPU) or `cpu`.
+    device: Option<String>,
     model_id: Option<String>,
     revision: Option<String>,
+    /// Interpreter of the former Python worker; accepted so existing files still load.
+    #[serde(default)]
+    #[allow(dead_code)]
+    python: Option<PathBuf>,
+    /// Former worker time limit; in-process inference has no subprocess to stop.
+    #[serde(default)]
+    #[allow(dead_code)]
     timeout_seconds: Option<u64>,
 }
 
-fn request_for(
-    config_dir: &Path,
-    request: serde_json::Value,
-) -> Result<SoundEmbedding, SoundEmbeddingError> {
-    request_for_cancelable(config_dir, request, None)
+/// Device (`metal` or `cpu`) that served the most recent successful embedding.
+pub(crate) fn last_embedding_device() -> Option<String> {
+    LAST_EMBEDDING_DEVICE
+        .lock()
+        .ok()
+        .and_then(|device| device.clone())
 }
 
-fn request_for_cancelable(
-    config_dir: &Path,
-    request: serde_json::Value,
-    cancelled: Option<&AtomicBool>,
-) -> Result<SoundEmbedding, SoundEmbeddingError> {
-    if cancelled.is_some_and(|token| token.load(Ordering::Acquire)) {
-        return Err(error("cancelled", "embedding request was cancelled"));
+fn record_device(device: &str) {
+    if let Ok(mut last) = LAST_EMBEDDING_DEVICE.lock() {
+        *last = Some(device.to_owned());
     }
-    let _worker_guard = acquire_worker_gate()?;
-    let runtime = resolve_runtime(config_dir)?;
-    let mut embeddings = request_with_timeout(
-        request,
-        runtime.python,
-        runtime.model_id,
-        runtime.revision,
-        runtime.timeout,
-        cancelled,
-    )?;
-    if embeddings.len() != 1 {
-        return Err(error(
-            "invalid_model_output",
-            "embedding worker returned an unexpected vector count",
-        ));
-    }
-    Ok(embeddings.remove(0))
-}
-
-fn request_batch_for(
-    config_dir: &Path,
-    request: serde_json::Value,
-) -> Result<Vec<SoundEmbedding>, SoundEmbeddingError> {
-    let _worker_guard = acquire_worker_gate()?;
-    let runtime = resolve_runtime(config_dir)?;
-    let embeddings = request_with_timeout(
-        request,
-        runtime.python,
-        runtime.model_id,
-        runtime.revision,
-        runtime.timeout,
-        None,
-    )?;
-    if embeddings.is_empty() || embeddings.len() > MAX_AUDIO_BATCH {
-        return Err(error(
-            "invalid_model_output",
-            "embedding worker returned an unexpected vector count",
-        ));
-    }
-    Ok(embeddings)
 }
 
 fn resolve_runtime(config_dir: &Path) -> Result<ResolvedRuntime, SoundEmbeddingError> {
@@ -318,34 +394,6 @@ fn resolve_runtime(config_dir: &Path) -> Result<ResolvedRuntime, SoundEmbeddingE
     if let Some(config) = &runtime_config {
         validate_runtime_config(config)?;
     }
-    let python = std::env::var_os("FLOAT_EMBEDDING_PYTHON")
-        .map(PathBuf::from)
-        .or_else(|| runtime_config.as_ref().map(|config| config.python.clone()))
-        .unwrap_or_else(|| PathBuf::from("python3"));
-    let env_timeout = std::env::var("FLOAT_EMBEDDING_TIMEOUT_SECS")
-        .ok()
-        .map(|value| value.parse::<u64>())
-        .transpose()
-        .map_err(|_| {
-            error(
-                "configuration_invalid",
-                "embedding timeout override must be an integer",
-            )
-        })?;
-    let timeout_seconds = env_timeout
-        .or_else(|| {
-            runtime_config
-                .as_ref()
-                .and_then(|config| config.timeout_seconds)
-        })
-        .unwrap_or(DEFAULT_TIMEOUT.as_secs());
-    if !(1..=600).contains(&timeout_seconds) {
-        return Err(error(
-            "configuration_invalid",
-            "embedding timeout must be between 1 and 600 seconds",
-        ));
-    }
-    let timeout = Duration::from_secs(timeout_seconds);
     let model_id = std::env::var("FLOAT_EMBEDDINGGEMMA_MODEL")
         .ok()
         .or_else(|| {
@@ -353,7 +401,7 @@ fn resolve_runtime(config_dir: &Path) -> Result<ResolvedRuntime, SoundEmbeddingE
                 .as_ref()
                 .and_then(|config| config.model_id.clone())
         })
-        .unwrap_or_else(|| "google/embeddinggemma-2".to_owned());
+        .unwrap_or_else(|| DEFAULT_MODEL_ID.to_owned());
     let revision = std::env::var("FLOAT_EMBEDDINGGEMMA_REVISION")
         .ok()
         .or_else(|| {
@@ -361,35 +409,193 @@ fn resolve_runtime(config_dir: &Path) -> Result<ResolvedRuntime, SoundEmbeddingE
                 .as_ref()
                 .and_then(|config| config.revision.clone())
         })
-        .unwrap_or_else(|| "914f7f89142e33e77833254d9c9b90c3cef7303b".to_owned());
+        .unwrap_or_else(|| DEFAULT_REVISION.to_owned());
     if model_id.trim().is_empty() || !is_immutable_revision(&revision) {
         return Err(error(
             "configuration_invalid",
             "embedding model id or revision override is invalid",
         ));
     }
+    let preference = match std::env::var("FLOAT_EMBEDDING_DEVICE").ok().or_else(|| {
+        runtime_config
+            .as_ref()
+            .and_then(|config| config.device.clone())
+    }) {
+        Some(device) if device == "cpu" => DevicePreference::Cpu,
+        _ => DevicePreference::Auto,
+    };
+    let model_dir = std::env::var_os("FLOAT_EMBEDDING_MODEL_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            runtime_config
+                .as_ref()
+                .and_then(|config| config.model_dir.clone())
+        });
     Ok(ResolvedRuntime {
-        python,
-        timeout,
+        model_dir,
+        preference,
         model_id,
         revision,
     })
 }
 
-fn acquire_worker_gate() -> Result<MutexGuard<'static, ()>, SoundEmbeddingError> {
-    acquire_gate(EMBEDDING_WORKER_GATE.get_or_init(|| Mutex::new(())))
+/// Snapshot directory of `model_id` at `revision` in the local Hugging Face cache.
+fn cached_model_dir(model_id: &str, revision: &str) -> Option<PathBuf> {
+    // Unit tests stay hermetic: a developer's cached model must not turn
+    // "model unavailable" tests into multi-gigabyte inference runs.
+    if cfg!(test) {
+        return None;
+    }
+    let hub = std::env::var_os("HF_HUB_CACHE")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HF_HOME").map(|home| PathBuf::from(home).join("hub")))
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache/huggingface/hub"))
+        })?;
+    let directory = hub
+        .join(format!("models--{}", model_id.replace('/', "--")))
+        .join("snapshots")
+        .join(revision);
+    directory.is_dir().then_some(directory)
 }
 
-fn acquire_gate(gate: &Mutex<()>) -> Result<MutexGuard<'_, ()>, SoundEmbeddingError> {
+fn loaded_embedder<'a>(
+    engine: &'a mut MutexGuard<'static, Option<LoadedEngine>>,
+    runtime: &ResolvedRuntime,
+) -> Result<&'a mut Embedder, SoundEmbeddingError> {
+    let model_dir = runtime
+        .model_dir
+        .clone()
+        .or_else(|| cached_model_dir(&runtime.model_id, &runtime.revision))
+        .ok_or_else(|| {
+            error(
+                "not_available",
+                "local EmbeddingGemma 2 model is not installed",
+            )
+        })?;
+    let reusable = engine.as_ref().is_some_and(|loaded| {
+        loaded.model_dir == model_dir && loaded.preference == runtime.preference
+    });
+    if !reusable {
+        **engine = None;
+        let embedder = Embedder::load(&model_dir, runtime.preference).map_err(engine_error)?;
+        **engine = Some(LoadedEngine {
+            model_dir,
+            preference: runtime.preference,
+            embedder,
+            last_used: Instant::now(),
+        });
+        start_idle_watcher();
+    }
+    let loaded = engine.as_mut().expect("engine was loaded above");
+    loaded.last_used = Instant::now();
+    Ok(&mut loaded.embedder)
+}
+
+/// Releases the model once nobody has used it for [`IDLE_UNLOAD`].
+fn start_idle_watcher() {
+    if IDLE_WATCHER_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = thread::Builder::new()
+        .name("float-embedding-idle".to_owned())
+        .spawn(|| {
+            loop {
+                thread::sleep(Duration::from_secs(15));
+                if let Ok(mut engine) = ENGINE.try_lock()
+                    && engine
+                        .as_ref()
+                        .is_some_and(|loaded| loaded.last_used.elapsed() >= IDLE_UNLOAD)
+                {
+                    *engine = None;
+                }
+            }
+        });
+    if spawned.is_err() {
+        IDLE_WATCHER_STARTED.store(false, Ordering::Release);
+    }
+}
+
+fn engine_error(failure: EngineError) -> SoundEmbeddingError {
+    match failure {
+        EngineError::MissingModel(_) => error(
+            "not_available",
+            "local EmbeddingGemma 2 model files are incomplete",
+        ),
+        EngineError::Load(_) => error(
+            "not_available",
+            "local EmbeddingGemma 2 model could not be loaded",
+        ),
+        EngineError::Inference(_) => error("inference_failed", "embedding inference failed"),
+        EngineError::InvalidOutput => error(
+            "invalid_model_output",
+            "model returned an invalid embedding",
+        ),
+        EngineError::InvalidInput(message) => error("invalid_input", message),
+    }
+}
+
+fn validate_runtime_config(config: &RuntimeConfig) -> Result<(), SoundEmbeddingError> {
+    if config
+        .model_dir
+        .as_ref()
+        .is_some_and(|directory| !directory.is_absolute())
+        || config
+            .device
+            .as_deref()
+            .is_some_and(|device| !matches!(device, "auto" | "cpu"))
+        || config
+            .model_id
+            .as_ref()
+            .is_some_and(|model_id| model_id.trim().is_empty())
+        || config
+            .revision
+            .as_ref()
+            .is_some_and(|revision| !is_immutable_revision(revision))
+    {
+        return Err(error(
+            "configuration_invalid",
+            "embedding runtime configuration is invalid",
+        ));
+    }
+    Ok(())
+}
+
+fn is_immutable_revision(revision: &str) -> bool {
+    revision.len() == 40
+        && revision
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Waits for the shared model. Index batches also wait while a text query is
+/// queued; a still-blocked gate after `max_wait` reports `busy`.
+fn wait_for_worker_gate(
+    max_wait: Duration,
+    yield_to_queries: bool,
+) -> Result<MutexGuard<'static, Option<LoadedEngine>>, SoundEmbeddingError> {
+    let started = Instant::now();
+    loop {
+        if !yield_to_queries || QUERY_WAITERS.load(Ordering::Acquire) == 0 {
+            match acquire_gate(&ENGINE) {
+                Err(busy) if busy.code == "busy" && started.elapsed() < max_wait => {}
+                result => return result,
+            }
+        } else if started.elapsed() >= max_wait {
+            return Err(error("busy", "another embedding request is running"));
+        }
+        thread::sleep(GATE_POLL);
+    }
+}
+
+fn acquire_gate<T>(gate: &Mutex<T>) -> Result<MutexGuard<'_, T>, SoundEmbeddingError> {
     match gate.try_lock() {
         Ok(guard) => Ok(guard),
         Err(std::sync::TryLockError::WouldBlock) => {
             Err(error("busy", "another embedding request is running"))
         }
-        Err(std::sync::TryLockError::Poisoned(_)) => Err(error(
-            "worker_failed",
-            "embedding worker gate is unavailable",
-        )),
+        // A panic inside inference leaves no partial state worth protecting.
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
     }
 }
 
@@ -416,179 +622,6 @@ fn load_runtime_config(config_dir: &Path) -> Result<Option<RuntimeConfig>, Sound
             "embedding runtime configuration cannot be read",
         )),
     }
-}
-
-fn validate_runtime_config(config: &RuntimeConfig) -> Result<(), SoundEmbeddingError> {
-    if !config.python.is_absolute()
-        || config
-            .timeout_seconds
-            .is_some_and(|seconds| !(1..=600).contains(&seconds))
-        || config
-            .model_id
-            .as_ref()
-            .is_some_and(|model| model.trim().is_empty())
-        || config
-            .revision
-            .as_ref()
-            .is_some_and(|revision| !is_immutable_revision(revision))
-    {
-        return Err(error(
-            "configuration_invalid",
-            "embedding runtime settings have invalid values",
-        ));
-    }
-    Ok(())
-}
-
-fn is_immutable_revision(revision: &str) -> bool {
-    revision.len() == 40
-        && revision
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn request_with_timeout(
-    request: serde_json::Value,
-    python: PathBuf,
-    model_id: String,
-    revision: String,
-    timeout: Duration,
-    cancelled: Option<&AtomicBool>,
-) -> Result<Vec<SoundEmbedding>, SoundEmbeddingError> {
-    if cancelled.is_some_and(|token| token.load(Ordering::Acquire)) {
-        return Err(error("cancelled", "embedding request was cancelled"));
-    }
-    let serialized = serde_json::to_vec(&request)
-        .map_err(|_| error("invalid_input", "embedding request could not be encoded"))?;
-    let mut child = Command::new(python)
-        .arg("-c")
-        .arg(WORKER_SOURCE)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .env("HF_HUB_OFFLINE", "1")
-        .env("TRANSFORMERS_OFFLINE", "1")
-        .env("HF_HUB_DISABLE_TELEMETRY", "1")
-        .env("FLOAT_EMBEDDINGGEMMA_MODEL", model_id)
-        .env("FLOAT_EMBEDDINGGEMMA_REVISION", revision)
-        .spawn()
-        .map_err(|_| {
-            error(
-                "not_available",
-                "configured Python interpreter could not be started",
-            )
-        })?;
-
-    let stdout = child.stdout.take().ok_or_else(|| {
-        let _ = child.kill();
-        let _ = child.wait();
-        error("worker_failed", "embedding worker output is unavailable")
-    })?;
-    let reader = thread::spawn(move || {
-        let mut output = Vec::with_capacity(4096);
-        let mut buffer = [0_u8; 4096];
-        let mut oversized = false;
-        let mut stream = stdout;
-        loop {
-            let count = stream.read(&mut buffer).map_err(|_| ())?;
-            if count == 0 {
-                break;
-            }
-            let remaining = MAX_RESPONSE_BYTES.saturating_sub(output.len());
-            output.extend_from_slice(&buffer[..count.min(remaining)]);
-            oversized |= count > remaining;
-        }
-        if oversized { Err(()) } else { Ok(output) }
-    });
-
-    if let Some(mut stdin) = child.stdin.take()
-        && stdin.write_all(&serialized).is_err()
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = reader.join();
-        return Err(error(
-            "worker_failed",
-            "embedding worker did not accept the request",
-        ));
-    }
-
-    let started = Instant::now();
-    let status = loop {
-        if cancelled.is_some_and(|token| token.load(Ordering::Acquire)) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = reader.join();
-            return Err(error("cancelled", "embedding request was cancelled"));
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < timeout => thread::sleep(Duration::from_millis(20)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return Err(error("timeout", "embedding worker exceeded its time limit"));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return Err(error(
-                    "worker_failed",
-                    "embedding worker status could not be read",
-                ));
-            }
-        }
-    };
-    let output = reader
-        .join()
-        .map_err(|_| error("worker_failed", "embedding worker output reader failed"))?
-        .map_err(|_| {
-            error(
-                "invalid_model_output",
-                "embedding worker response exceeded the size limit",
-            )
-        })?;
-    if !status.success() {
-        return Err(error(
-            "worker_failed",
-            "embedding worker exited unsuccessfully",
-        ));
-    }
-    let envelope: WorkerResponse = serde_json::from_slice(&output)
-        .map_err(|_| error("worker_failed", "embedding worker returned invalid JSON"))?;
-    if !envelope.ok {
-        return Err(envelope.error.unwrap_or_else(|| {
-            error(
-                "worker_failed",
-                "embedding worker returned an unspecified error",
-            )
-        }));
-    }
-    let embeddings = envelope
-        .embeddings
-        .or_else(|| envelope.embedding.map(|embedding| vec![embedding]))
-        .ok_or_else(|| {
-            error(
-                "invalid_model_output",
-                "embedding worker omitted its vector",
-            )
-        })?;
-    for embedding in &embeddings {
-        embedding.validate()?;
-    }
-    Ok(embeddings)
-}
-
-#[derive(Deserialize)]
-struct WorkerResponse {
-    ok: bool,
-    #[serde(default)]
-    embedding: Option<SoundEmbedding>,
-    #[serde(default)]
-    embeddings: Option<Vec<SoundEmbedding>>,
-    error: Option<SoundEmbeddingError>,
 }
 
 fn error(code: &str, message: &str) -> SoundEmbeddingError {
@@ -659,20 +692,57 @@ mod tests {
         let runtime_dir = directory.path().join("sound-library");
         std::fs::create_dir_all(&runtime_dir).unwrap();
         let path = runtime_dir.join("embedding-runtime.json");
+        // Files written for the former Python worker keep loading.
         std::fs::write(
             &path,
             r#"{"python":"/opt/embedding/bin/python","revision":"914f7f89142e33e77833254d9c9b90c3cef7303b","timeout_seconds":42}"#,
         )
         .unwrap();
+        let legacy = load_runtime_config(directory.path()).unwrap().unwrap();
+        assert!(validate_runtime_config(&legacy).is_ok());
+        std::fs::write(
+            &path,
+            r#"{"model_dir":"/opt/models/embeddinggemma-2","device":"cpu"}"#,
+        )
+        .unwrap();
         let config = load_runtime_config(directory.path()).unwrap().unwrap();
-        assert_eq!(config.python, PathBuf::from("/opt/embedding/bin/python"));
-        assert_eq!(config.timeout_seconds, Some(42));
-        assert!(validate_runtime_config(&config).is_ok());
-        std::fs::write(&path, r#"{"python":"python3","timeout_seconds":0}"#).unwrap();
-        let invalid = load_runtime_config(directory.path()).unwrap().unwrap();
         assert_eq!(
-            validate_runtime_config(&invalid).unwrap_err().code,
-            "configuration_invalid"
+            config.model_dir,
+            Some(PathBuf::from("/opt/models/embeddinggemma-2"))
+        );
+        assert!(validate_runtime_config(&config).is_ok());
+        for invalid in [
+            r#"{"model_dir":"relative/model"}"#,
+            r#"{"device":"npu"}"#,
+            r#"{"revision":"main"}"#,
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            let config = load_runtime_config(directory.path()).unwrap().unwrap();
+            assert_eq!(
+                validate_runtime_config(&config).unwrap_err().code,
+                "configuration_invalid",
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_local_model_is_not_available() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime_dir = directory.path().join("sound-library");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        let model_dir = directory.path().join("no-model");
+        std::fs::create_dir(&model_dir).unwrap();
+        std::fs::write(
+            runtime_dir.join("embedding-runtime.json"),
+            serde_json::json!({"model_dir": model_dir}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            embed_text_for(directory.path(), "warm pad")
+                .unwrap_err()
+                .code,
+            "not_available"
         );
     }
 
@@ -683,86 +753,18 @@ mod tests {
         assert_eq!(acquire_gate(&gate).unwrap_err().code, "busy");
     }
 
-    #[cfg(unix)]
     #[test]
-    fn timed_out_worker_is_killed_and_reaped() {
-        let directory = tempfile::tempdir().unwrap();
-        let pid_path = directory.path().join("worker.pid");
-        let executable = directory.path().join("slow-python");
-        let pid_literal = serde_json::to_string(&pid_path.to_string_lossy()).unwrap();
-        std::fs::write(
-            &executable,
-            format!(
-                "#!/usr/bin/env python3\nfrom pathlib import Path\nimport os, time\nPath({pid_literal}).write_text(str(os.getpid()))\nprint('ready', flush=True)\ntime.sleep(60)\n"
-            ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        let result = request_with_timeout(
-            serde_json::json!({ "operation": "embed_text", "text": "timeout test" }),
-            executable,
-            "google/embeddinggemma-2".into(),
-            "914f7f89142e33e77833254d9c9b90c3cef7303b".into(),
-            Duration::from_secs(2),
-            None,
+    fn index_batches_yield_the_worker_to_queued_queries() {
+        let waiting = QueryWaiter::register();
+        let blocked = wait_for_worker_gate(Duration::from_millis(60), true);
+        assert_eq!(
+            blocked.err().map(|error| error.code).as_deref(),
+            Some("busy")
         );
-        assert_eq!(result.unwrap_err().code, "timeout");
-        let pid = std::fs::read_to_string(pid_path).unwrap();
-        let alive = std::process::Command::new("kill")
-            .args(["-0", pid.trim()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-        assert!(!alive, "timed-out embedding worker must be reaped");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn cancelled_worker_is_killed_and_reaped() {
-        let directory = tempfile::tempdir().unwrap();
-        let pid_path = directory.path().join("worker.pid");
-        let executable = directory.path().join("slow-python");
-        let pid_literal = serde_json::to_string(&pid_path.to_string_lossy()).unwrap();
-        std::fs::write(
-            &executable,
-            format!(
-                "#!/usr/bin/env python3\nfrom pathlib import Path\nimport os, time\nPath({pid_literal}).write_text(str(os.getpid()))\nprint('ready', flush=True)\ntime.sleep(60)\n"
-            ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
-        let trigger = std::sync::Arc::clone(&cancelled);
-        let pid_file = pid_path.clone();
-        let cancel_thread = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !pid_file.exists() && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(5));
-            }
-            trigger.store(true, Ordering::Release);
-        });
-        let result = request_with_timeout(
-            serde_json::json!({ "operation": "embed_text", "text": "cancel test" }),
-            executable,
-            "google/embeddinggemma-2".into(),
-            "914f7f89142e33e77833254d9c9b90c3cef7303b".into(),
-            Duration::from_secs(30),
-            Some(&cancelled),
-        );
-        cancel_thread.join().unwrap();
-        assert_eq!(result.unwrap_err().code, "cancelled");
-        let pid = std::fs::read_to_string(pid_path).unwrap();
-        let alive = std::process::Command::new("kill")
-            .args(["-0", pid.trim()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-        assert!(!alive, "cancelled embedding worker must be reaped");
+        // Other tests may hold the shared gate for a real worker run.
+        let query = wait_for_worker_gate(Duration::from_secs(120), false).unwrap();
+        drop(query);
+        drop(waiting);
+        assert!(wait_for_worker_gate(Duration::from_secs(120), true).is_ok());
     }
 }

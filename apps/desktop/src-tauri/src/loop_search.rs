@@ -30,11 +30,50 @@ struct BackgroundRefreshFailure {
     failed_at: Instant,
 }
 
+/// Live counters of the running or last refresh, for the progress display.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IndexProgress {
+    config_dir: PathBuf,
+    /// Loops in the registered folders.
+    library_total: usize,
+    /// Loops whose vectorization finished, including rejected files.
+    processed: usize,
+    embedded: usize,
+    failed: usize,
+}
+
+static INDEX_PROGRESS: Mutex<Option<IndexProgress>> = Mutex::new(None);
+/// Rewriting a large index after every batch costs more than the batch, so
+/// intermediate snapshots are written at most this often.
+const PROGRESS_PUBLISH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn set_index_progress(progress: IndexProgress) {
+    *INDEX_PROGRESS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(progress);
+}
+
+fn index_progress_for(config_dir: &Path) -> Option<IndexProgress> {
+    INDEX_PROGRESS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .filter(|progress| progress.config_dir == config_dir)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct EmbeddingFailureCache {
     code: String,
     space: String,
+    /// Worker generation that rejected the file. Older rejections are retried
+    /// because the worker gained support for inputs it once refused.
+    #[serde(default)]
+    worker: u32,
 }
+
+/// Version 1 embeds audio longer than 60 s from evenly spaced windows; version 2
+/// decodes WAVs with odd-sized metadata chunks that the first decoder rejected.
+const EMBEDDING_WORKER_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct IndexedLoop {
@@ -360,9 +399,16 @@ pub(crate) fn refresh(config_dir: &Path) -> Result<Value, String> {
 }
 
 fn refresh_with_settings(config_dir: &Path, settings: &AppSettings) -> Result<Value, String> {
-    refresh_with_settings_using(config_dir, settings, embed_resilient)
+    refresh_with_settings_using_budget(
+        config_dir,
+        settings,
+        MAX_INDEX_BYTES as usize,
+        |entry| crate::sound_embedding::prepare_audio(Path::new(&entry.path)),
+        embed_prepared,
+    )
 }
 
+#[cfg(test)]
 fn refresh_with_settings_using(
     config_dir: &Path,
     settings: &AppSettings,
@@ -375,16 +421,25 @@ fn refresh_with_settings_using(
         Option<crate::sound_embedding::SoundEmbeddingError>,
     ),
 ) -> Result<Value, String> {
-    refresh_with_settings_using_budget(config_dir, settings, MAX_INDEX_BYTES as usize, embed_batch)
+    let mut embed_batch = embed_batch;
+    refresh_with_settings_using_budget(
+        config_dir,
+        settings,
+        MAX_INDEX_BYTES as usize,
+        |_| (),
+        |config_dir, chunk, _prepared: Vec<()>| embed_batch(config_dir, chunk),
+    )
 }
 
-fn refresh_with_settings_using_budget(
+fn refresh_with_settings_using_budget<P: Send>(
     config_dir: &Path,
     settings: &AppSettings,
     max_index_bytes: usize,
+    prepare: impl Fn(&LoopEntry) -> P + Sync,
     mut embed_batch: impl FnMut(
         &Path,
         &[(LoopEntry, u64, u128)],
+        Vec<P>,
     ) -> (
         Vec<Option<crate::sound_embedding::SoundEmbedding>>,
         Vec<Option<crate::sound_embedding::SoundEmbeddingError>>,
@@ -425,181 +480,271 @@ fn refresh_with_settings_using_budget(
         }
     }
     let mut embedded = 0usize;
-    // Four source files cap decoded temporary PCM at 128 MiB even when each
-    // WAV reaches the worker's 8-million-sample input limit.
-    for chunk in pending.chunks(4) {
-        // Publish metadata before inference so a large library becomes searchable incrementally.
-        for (entry, size, modified_ns) in chunk {
-            kept.push(IndexedLoop {
-                entry: entry.clone(),
-                size: *size,
-                modified_ns: *modified_ns,
-                embedding: None,
-                analysis: analyze_file(Path::new(&entry.path)),
-                embedding_failure: None,
-            });
-        }
-        publish_progress_with_limit(&path, &mut index, &kept, max_index_bytes)?;
-        let (vectors, item_errors, batch_error) = embed_batch(config_dir, chunk);
-        for (((entry, _, _), embedding), item_error) in chunk.iter().zip(vectors).zip(item_errors) {
-            embedded += usize::from(embedding.is_some());
-            if let Some(stored) = kept
-                .iter_mut()
-                .find(|stored| stored.entry.path == entry.path)
-            {
-                stored.embedding = embedding;
-                stored.embedding_failure = if stored.embedding.is_some() {
-                    None
-                } else {
-                    item_error
-                        .filter(|error| error.code == "invalid_input")
-                        .map(|error| EmbeddingFailureCache {
-                            code: error.code,
-                            space: active_space.as_ref().map_or_else(String::new, space_key),
-                        })
-                };
-            }
-        }
-        // Do not publish a vector for bytes different from the ones that were
-        // embedded. A later refresh retries entries with a missing vector.
-        for (entry, size, modified_ns) in chunk {
-            let (current_size, current_modified_ns) = file_stamp(Path::new(&entry.path));
-            if (current_size != *size || current_modified_ns != *modified_ns)
-                && let Some(stored) = kept
-                    .iter_mut()
-                    .find(|stored| stored.entry.path == entry.path)
-            {
-                stored.size = current_size;
-                stored.modified_ns = current_modified_ns;
-                stored.embedding = None;
-                stored.embedding_failure = None;
-                stored.analysis = analyze_file(Path::new(&entry.path));
-            }
-        }
-        if let Some(error) = batch_error {
-            index.last_error = Some(format!("{}: {}", error.code, error.message));
-            if is_terminal_worker_error(&error.code) {
-                record_terminal_worker_failure(&error.code, Instant::now());
-                // A missing runtime affects every file; one batch failure is enough.
-                let current_paths = chunk
-                    .iter()
-                    .map(|item| item.0.path.clone())
-                    .collect::<std::collections::HashSet<_>>();
-                let kept_paths = kept
-                    .iter()
-                    .map(|stored| stored.entry.path.clone())
-                    .collect::<std::collections::HashSet<_>>();
-                let remaining = pending
-                    .iter()
-                    .filter(|item| {
-                        !current_paths.contains(&item.0.path) && !kept_paths.contains(&item.0.path)
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
-                for (entry, size, modified_ns) in &remaining {
-                    kept.push(IndexedLoop {
-                        entry: entry.clone(),
-                        size: *size,
-                        modified_ns: *modified_ns,
-                        embedding: None,
-                        analysis: analyze_file(Path::new(&entry.path)),
-                        embedding_failure: None,
-                    });
+    let mut progress = IndexProgress {
+        config_dir: config_dir.to_path_buf(),
+        library_total: kept.len() + pending.len(),
+        processed: kept.len(),
+        embedded: kept.iter().filter(|item| item.embedding.is_some()).count(),
+        failed: kept
+            .iter()
+            .filter(|item| item.embedding.is_none() && item.embedding_failure.is_some())
+            .count(),
+    };
+    set_index_progress(progress.clone());
+    let mut last_publish: Option<Instant> = None;
+    // Decoding, analysis, and preprocessing of the next batches run on worker
+    // threads while the model embeds the current one, so the GPU does not wait
+    // for file reads. The channel holds two prepared batches to bound memory.
+    let batch = crate::sound_embedding::MAX_AUDIO_BATCH;
+    let pending_ref = &pending;
+    let prepare_ref = &prepare;
+    std::thread::scope(|scope| -> Result<(), String> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(2);
+        scope.spawn(move || {
+            let workers = prefetch_workers();
+            for (chunk_index, chunk) in pending_ref.chunks(batch).enumerate() {
+                let prepared = prepare_chunk(chunk, workers, prepare_ref);
+                if sender.send((chunk_index, prepared)).is_err() {
+                    break;
                 }
+            }
+        });
+        for (chunk_index, prepared) in receiver {
+            let chunk = &pending[chunk_index * batch..][..prepared.len()];
+            let (analyses, prepared): (Vec<_>, Vec<_>) = prepared.into_iter().unzip();
+            // Publish metadata before inference so a large library becomes searchable incrementally.
+            for ((entry, size, modified_ns), analysis) in chunk.iter().zip(analyses) {
+                kept.push(IndexedLoop {
+                    entry: entry.clone(),
+                    size: *size,
+                    modified_ns: *modified_ns,
+                    embedding: None,
+                    analysis,
+                    embedding_failure: None,
+                });
+            }
+            if last_publish.is_none_or(|last| last.elapsed() >= PROGRESS_PUBLISH_INTERVAL) {
                 publish_progress_with_limit(&path, &mut index, &kept, max_index_bytes)?;
-                break;
+                last_publish = Some(Instant::now());
+            }
+            let (vectors, item_errors, batch_error) = embed_batch(config_dir, chunk, prepared);
+            for (((entry, _, _), embedding), item_error) in
+                chunk.iter().zip(vectors).zip(item_errors)
+            {
+                embedded += usize::from(embedding.is_some());
+                // This chunk was appended last, so search from the end.
+                if let Some(stored) = kept
+                    .iter_mut()
+                    .rev()
+                    .find(|stored| stored.entry.path == entry.path)
+                {
+                    stored.embedding = embedding;
+                    stored.embedding_failure = if stored.embedding.is_some() {
+                        None
+                    } else {
+                        item_error
+                            .filter(|error| error.code == "invalid_input")
+                            .map(|error| EmbeddingFailureCache {
+                                code: error.code,
+                                space: active_space.as_ref().map_or_else(String::new, space_key),
+                                worker: EMBEDDING_WORKER_VERSION,
+                            })
+                    };
+                }
+            }
+            // Do not publish a vector for bytes different from the ones that were
+            // embedded. A later refresh retries entries with a missing vector.
+            for (entry, size, modified_ns) in chunk {
+                let (current_size, current_modified_ns) = file_stamp(Path::new(&entry.path));
+                if (current_size != *size || current_modified_ns != *modified_ns)
+                    && let Some(stored) = kept
+                        .iter_mut()
+                        .find(|stored| stored.entry.path == entry.path)
+                {
+                    stored.size = current_size;
+                    stored.modified_ns = current_modified_ns;
+                    stored.embedding = None;
+                    stored.embedding_failure = None;
+                    stored.analysis = analyze_file(Path::new(&entry.path));
+                }
+            }
+            if let Some(error) = batch_error {
+                index.last_error = Some(format!("{}: {}", error.code, error.message));
+                if is_terminal_worker_error(&error.code) {
+                    record_terminal_worker_failure(&error.code, Instant::now());
+                    // A missing runtime affects every file; one batch failure is enough.
+                    let current_paths = chunk
+                        .iter()
+                        .map(|item| item.0.path.clone())
+                        .collect::<std::collections::HashSet<_>>();
+                    let kept_paths = kept
+                        .iter()
+                        .map(|stored| stored.entry.path.clone())
+                        .collect::<std::collections::HashSet<_>>();
+                    let remaining = pending
+                        .iter()
+                        .filter(|item| {
+                            !current_paths.contains(&item.0.path)
+                                && !kept_paths.contains(&item.0.path)
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    for (entry, size, modified_ns) in &remaining {
+                        kept.push(IndexedLoop {
+                            entry: entry.clone(),
+                            size: *size,
+                            modified_ns: *modified_ns,
+                            embedding: None,
+                            analysis: analyze_file(Path::new(&entry.path)),
+                            embedding_failure: None,
+                        });
+                    }
+                    publish_progress_with_limit(&path, &mut index, &kept, max_index_bytes)?;
+                    break;
+                }
+            }
+            let finished = &kept[kept.len() - chunk.len()..];
+            progress.processed += chunk.len();
+            progress.embedded += finished
+                .iter()
+                .filter(|item| item.embedding.is_some())
+                .count();
+            progress.failed += finished
+                .iter()
+                .filter(|item| item.embedding.is_none() && item.embedding_failure.is_some())
+                .count();
+            set_index_progress(progress.clone());
+            if last_publish.is_none_or(|last| last.elapsed() >= PROGRESS_PUBLISH_INTERVAL) {
+                publish_progress_with_limit(&path, &mut index, &kept, max_index_bytes)?;
+                last_publish = Some(Instant::now());
             }
         }
-        publish_progress_with_limit(&path, &mut index, &kept, max_index_bytes)?;
-    }
+        Ok(())
+    })?;
     kept.sort_by_key(|item| item.entry.name.to_lowercase());
     index.version = INDEX_VERSION;
     index.entries = kept;
     publish_index_with_limit(&path, &mut index, max_index_bytes)?;
+    let final_embedded = index
+        .entries
+        .iter()
+        .filter(|item| item.embedding.is_some())
+        .count();
+    let final_failed = index
+        .entries
+        .iter()
+        .filter(|item| item.embedding.is_none() && item.embedding_failure.is_some())
+        .count();
+    // A worker outage leaves loops without vectors; they stay unprocessed.
+    set_index_progress(IndexProgress {
+        config_dir: config_dir.to_path_buf(),
+        library_total: index.entries.len(),
+        processed: final_embedded + final_failed,
+        embedded: final_embedded,
+        failed: final_failed,
+    });
     Ok(
         json!({"total": index.entries.len(), "embedded": embedded, "indexed": index.entries.iter().filter(|item| item.embedding.is_some()).count(), "last_error": index.last_error}),
     )
 }
 
-fn embed_resilient(
+type PreparedLoop = Result<
+    float_sound_embedding::preprocess::PreparedAudio,
+    crate::sound_embedding::SoundEmbeddingError,
+>;
+
+/// Embeds one prepared batch. Unreadable files fail individually; a model that
+/// is missing or busy stops the batch with a terminal error.
+fn embed_prepared(
     config_dir: &Path,
-    items: &[(LoopEntry, u64, u128)],
+    chunk: &[(LoopEntry, u64, u128)],
+    prepared: Vec<PreparedLoop>,
 ) -> (
     Vec<Option<crate::sound_embedding::SoundEmbedding>>,
     Vec<Option<crate::sound_embedding::SoundEmbeddingError>>,
     Option<crate::sound_embedding::SoundEmbeddingError>,
 ) {
-    embed_resilient_using(items, &mut |chunk| {
-        let paths = chunk
-            .iter()
-            .map(|item| PathBuf::from(&item.0.path))
-            .collect::<Vec<_>>();
-        crate::sound_embedding::embed_audio_batch_for(config_dir, &paths)
-    })
+    let mut vectors = vec![None; chunk.len()];
+    let mut errors = vec![None; chunk.len()];
+    let mut ready_positions = Vec::new();
+    let mut ready = Vec::new();
+    for (position, item) in prepared.into_iter().enumerate() {
+        match item {
+            Ok(audio) => {
+                ready_positions.push(position);
+                ready.push(audio);
+            }
+            Err(error) => errors[position] = Some(error),
+        }
+    }
+    let mut batch_error = errors.iter().flatten().next().cloned();
+    if ready.is_empty() {
+        return (vectors, errors, batch_error);
+    }
+    match crate::sound_embedding::embed_prepared_batch(config_dir, &ready) {
+        Ok(results) => {
+            for (position, result) in ready_positions.into_iter().zip(results) {
+                match result {
+                    Ok(embedding) => vectors[position] = Some(embedding),
+                    Err(error) => {
+                        // One file's bad output is retried on the next refresh; it must not
+                        // stop the whole refresh the way a missing model does.
+                        if !is_terminal_worker_error(&error.code) {
+                            batch_error.get_or_insert_with(|| error.clone());
+                        }
+                        errors[position] = Some(error);
+                    }
+                }
+            }
+        }
+        Err(error) => batch_error = Some(error),
+    }
+    (vectors, errors, batch_error)
 }
 
-fn embed_resilient_using(
-    items: &[(LoopEntry, u64, u128)],
-    embed_once: &mut impl FnMut(
-        &[(LoopEntry, u64, u128)],
-    ) -> Result<
-        Vec<crate::sound_embedding::SoundEmbedding>,
-        crate::sound_embedding::SoundEmbeddingError,
-    >,
-) -> (
-    Vec<Option<crate::sound_embedding::SoundEmbedding>>,
-    Vec<Option<crate::sound_embedding::SoundEmbeddingError>>,
-    Option<crate::sound_embedding::SoundEmbeddingError>,
-) {
-    if items.is_empty() {
-        return (Vec::new(), Vec::new(), None);
-    }
-    match embed_once(items) {
-        Ok(vectors) if vectors.len() == items.len() => (
-            vectors.into_iter().map(Some).collect(),
-            vec![None; items.len()],
-            None,
-        ),
-        Ok(_) => {
-            let error = crate::sound_embedding::SoundEmbeddingError {
-                code: "invalid_model_output".to_owned(),
-                message: "model returned an unexpected number of embeddings".to_owned(),
-            };
-            (
-                vec![None; items.len()],
-                vec![Some(error.clone()); items.len()],
-                Some(error),
-            )
+/// Threads that decode and analyze upcoming files. A few cores stay free for the
+/// audio engine and UI while a large library is indexed.
+fn prefetch_workers() -> usize {
+    std::thread::available_parallelism()
+        .map_or(2, |cores| cores.get().saturating_sub(4))
+        .clamp(2, 6)
+}
+
+/// Analyzes and prepares one batch in parallel, keeping the input order.
+fn prepare_chunk<P: Send>(
+    chunk: &[(LoopEntry, u64, u128)],
+    workers: usize,
+    prepare: &(impl Fn(&LoopEntry) -> P + Sync),
+) -> Vec<(Value, P)> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots = chunk
+        .iter()
+        .map(|_| Mutex::new(None))
+        .collect::<Vec<Mutex<Option<(Value, P)>>>>();
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(chunk.len()) {
+            scope.spawn(|| {
+                loop {
+                    let position = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((entry, _, _)) = chunk.get(position) else {
+                        break;
+                    };
+                    let result = (analyze_file(Path::new(&entry.path)), prepare(entry));
+                    *slots[position]
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
+                }
+            });
         }
-        Err(error) if is_terminal_worker_error(&error.code) => (
-            vec![None; items.len()],
-            vec![None; items.len()],
-            Some(error),
-        ),
-        Err(error) if items.len() > 1 => {
-            let middle = items.len() / 2;
-            let (mut left, mut left_item_errors, left_error) =
-                embed_resilient_using(&items[..middle], embed_once);
-            if left_error
-                .as_ref()
-                .is_some_and(|error| is_terminal_worker_error(&error.code))
-            {
-                left.extend(vec![None; items.len() - middle]);
-                left_item_errors.extend(vec![None; items.len() - middle]);
-                return (left, left_item_errors, left_error);
-            }
-            let (right, right_item_errors, right_error) =
-                embed_resilient_using(&items[middle..], embed_once);
-            left.extend(right);
-            left_item_errors.extend(right_item_errors);
-            (
-                left,
-                left_item_errors,
-                left_error.or(right_error).or(Some(error)),
-            )
-        }
-        Err(error) => (vec![None], vec![Some(error.clone())], Some(error)),
-    }
+    });
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .expect("every slot is filled by a prefetch worker")
+        })
+        .collect()
 }
 
 fn is_terminal_worker_error(code: &str) -> bool {
@@ -718,6 +863,7 @@ fn needs_embedding_refresh(
         || old.embedding.is_none() && {
             !old.embedding_failure.as_ref().is_some_and(|failure| {
                 failure.code == "invalid_input"
+                    && failure.worker >= EMBEDDING_WORKER_VERSION
                     && active_space.is_none_or(|space| failure.space == space_key(space))
             })
         }
@@ -820,10 +966,11 @@ fn canonical_path_hash(bytes: &[u8]) -> u64 {
     value
 }
 
-const MAX_INDEX_BYTES: u64 = 128 * 1024 * 1024;
+// About 12.5 KiB per loop (vector JSON plus analysis), so ~40,000 loops.
+const MAX_INDEX_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_INDEX_STATUS_BYTES: u64 = 4 * 1024;
 const INDEX_CAPACITY_ERROR: &str =
-    "index_capacity_exceeded: loop library index exceeds 128 MiB; some loops are not indexed";
+    "index_capacity_exceeded: loop library index exceeds 512 MiB; some loops are not indexed";
 static INDEX_STATUS_CACHE: OnceLock<Mutex<Option<CachedLoopIndexStatus>>> = OnceLock::new();
 
 struct CachedLoopIndexStatus {
@@ -832,7 +979,25 @@ struct CachedLoopIndexStatus {
     status_stamp: Option<(u64, Option<u128>)>,
     total: usize,
     embedded: usize,
+    failed: usize,
     last_error: Option<String>,
+}
+
+/// Counts against all registered loops; the persisted snapshot lags a running refresh.
+fn vectorization_progress(config_dir: &Path, summary: &CachedLoopIndexStatus) -> Value {
+    let progress = index_progress_for(config_dir).unwrap_or(IndexProgress {
+        config_dir: config_dir.to_path_buf(),
+        library_total: summary.total,
+        processed: summary.embedded + summary.failed,
+        embedded: summary.embedded,
+        failed: summary.failed,
+    });
+    json!({
+        "total": progress.library_total,
+        "processed": progress.processed,
+        "embedded": progress.embedded,
+        "failed": progress.failed,
+    })
 }
 
 /// Reads cached loop-index counters without requesting work or running text inference.
@@ -862,6 +1027,11 @@ pub(crate) fn get_loop_library_index_status(config_dir: &Path) -> Value {
                 .iter()
                 .filter(|item| item.embedding.is_some())
                 .count(),
+            failed: index
+                .entries
+                .iter()
+                .filter(|item| item.embedding.is_none() && item.embedding_failure.is_some())
+                .count(),
             last_error: index.last_error,
         });
     }
@@ -887,6 +1057,8 @@ pub(crate) fn get_loop_library_index_status(config_dir: &Path) -> Value {
         "indexing": INDEXING.load(Ordering::Acquire) || REFRESH_REQUESTED.load(Ordering::Acquire),
         "total": summary.total,
         "embedded": summary.embedded,
+        "vectorization": vectorization_progress(config_dir, summary),
+        "embedding_device": crate::sound_embedding::last_embedding_device(),
         "last_error": last_error,
         "retry_pending": retry_pending,
         "retry_after_seconds": retry_after_seconds,
@@ -1208,22 +1380,60 @@ fn bound_analysis_diagnostics(analysis: &mut float_dsp::AnalysisSummary) -> (usi
     (silence_count, clipping_count, truncated)
 }
 
+/// Lowest text-to-audio cosine kept for a loop that has no name or tag match.
+///
+/// EmbeddingGemma 2 compresses query-to-loop cosines into about 0.51-0.74.
+/// Measured on 174 loops and 28 labelled queries, 0.56 keeps 99% of relevant
+/// loops (worst query 89%) while removing the clearly unrelated tail; 0.58
+/// already drops 38% of hi-hat and 19% of ambient-pad matches.
+const MIN_SEMANTIC_SIMILARITY: f64 = 0.56;
+
+fn is_relevant_result(item: &Value) -> bool {
+    item["lexical"]
+        .as_f64()
+        .is_some_and(|lexical| lexical > 0.0)
+        || item["similarity"]
+            .as_f64()
+            .is_some_and(|similarity| similarity >= MIN_SEMANTIC_SIMILARITY)
+}
+
+type IndexStamp = Option<(u64, Option<u128>)>;
+type ParsedIndexCache = Option<(PathBuf, (IndexStamp, IndexStamp), std::sync::Arc<LoopIndex>)>;
+static PARSED_INDEX_CACHE: Mutex<ParsedIndexCache> = Mutex::new(None);
+
+/// Parses the index only when its file or status sidecar changed; a large
+/// library index takes far longer to parse than to rank.
+fn read_index_cached(path: &Path) -> std::sync::Arc<LoopIndex> {
+    let key = (
+        metadata_stamp(path),
+        metadata_stamp(&index_status_path(path)),
+    );
+    let mut cache = PARSED_INDEX_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((cached_path, cached_key, index)) = cache.as_ref()
+        && cached_path == path
+        && *cached_key == key
+        && key.0.is_some()
+    {
+        return index.clone();
+    }
+    let index = std::sync::Arc::new(read_index(path));
+    *cache = Some((path.to_path_buf(), key, index.clone()));
+    index
+}
+
 /// Searches indexed loops by semantic similarity and filename metadata.
 pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Value, String> {
     if query.trim().is_empty() || query.chars().count() > 4096 {
         return Err("query must contain 1 to 4096 characters".to_owned());
     }
-    // Refresh only when the persisted snapshot is stale. If an audio batch
-    // already owns the gate, keep this request metadata-only so a text query
-    // cannot preempt the indexer's shared embedding worker.
+    // Refresh only when the persisted snapshot is stale. The query is embedded
+    // even while the indexer runs: the worker serves queued text queries
+    // between audio batches, so search uses every vector embedded so far.
     let _refresh = request_refresh(config_dir, false);
-    let embedding_gate = match INDEX_GATE.get_or_init(|| Mutex::new(())).try_lock() {
-        Ok(guard) => Some(guard),
-        Err(std::sync::TryLockError::WouldBlock) => None,
-        Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-    };
     let settings = crate::settings::load_settings(&config_dir.join("settings.json"))?;
-    let index = read_index(&config_dir.join(INDEX_FILE));
+    let index = read_index_cached(&config_dir.join(INDEX_FILE));
     let approved_roots = settings
         .library
         .loop_folders
@@ -1235,15 +1445,11 @@ pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Val
         .iter()
         .filter(|item| is_approved_and_current(item, &approved_roots))
         .collect::<Vec<_>>();
-    let query_embedding_result = if embedding_gate.is_some() {
-        query_embedding_for_search(
-            &approved,
-            crate::sound_embedding::active_audio_space_for(config_dir),
-            || crate::sound_embedding::embed_text_for(config_dir, query),
-        )
-    } else {
-        Ok(None)
-    };
+    let query_embedding_result = query_embedding_for_search(
+        &approved,
+        crate::sound_embedding::active_audio_space_for(config_dir),
+        || crate::sound_embedding::embed_text_for(config_dir, query),
+    );
     let (query_embedding, query_embedding_error) = match query_embedding_result {
         Ok(embedding) => (embedding, None),
         Err(error) => (None, Some(error)),
@@ -1261,12 +1467,12 @@ pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Val
         .split_whitespace()
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    let mut ranked = approved.into_iter().cloned().map(|item| {
+    let mut ranked = approved.into_iter().map(|item| {
         let text = format!("{} {} {}", item.entry.name, item.entry.path, item.entry.tags.join(" ")).to_lowercase();
         let lexical = terms.iter().filter(|term| text.contains(term.as_str())).count() as f32 / terms.len().max(1) as f32;
         let semantic = query_embedding.as_ref().and_then(|query| item.embedding.as_ref().filter(|candidate| candidate.matches_space(&crate::sound_embedding::SoundEmbeddingSpace::from(query))).map(|candidate| query.vector.iter().zip(&candidate.vector).map(|(a,b)| a*b).sum::<f32>()));
         let score = semantic.map_or(lexical, |score| score * 0.85 + lexical * 0.15);
-        json!({"id": item.entry.id, "name": item.entry.name, "path": item.entry.path, "folder": item.entry.folder, "tags": item.entry.tags, "score": score, "semantic": semantic.is_some(), "analysis": item.analysis})
+        json!({"id": item.entry.id, "name": item.entry.name, "path": item.entry.path, "folder": item.entry.folder, "tags": item.entry.tags, "score": score, "semantic": semantic.is_some(), "similarity": semantic, "lexical": lexical, "analysis": item.analysis})
     }).collect::<Vec<_>>();
     ranked.sort_by(|left, right| {
         right["score"]
@@ -1274,16 +1480,13 @@ pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Val
             .partial_cmp(&left["score"].as_f64())
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    ranked.retain(|item| {
-        item["semantic"].as_bool().unwrap_or(false)
-            || item["score"].as_f64().is_some_and(|score| score > 0.0)
-    });
+    ranked.retain(is_relevant_result);
     ranked.truncate(limit.clamp(1, 100));
     let semantic_available = query_embedding.is_some();
     // Query embedding can take several seconds. Read the atomic state at the
     // end so callers can continue polling only while indexing is still active.
     let live_status = get_loop_library_index_status(config_dir);
-    let indexing = live_status["indexing"].as_bool().unwrap_or(false) || embedding_gate.is_none();
+    let indexing = live_status["indexing"].as_bool().unwrap_or(false);
     let (degrade_code, degrade_reason) = search_degradation(
         semantic_available,
         indexing,
@@ -1471,6 +1674,69 @@ mod tests {
     }
 
     #[test]
+    fn weak_semantic_matches_are_dropped_unless_the_name_matches() {
+        assert!(is_relevant_result(
+            &json!({"similarity": 0.56, "lexical": 0.0})
+        ));
+        assert!(!is_relevant_result(
+            &json!({"similarity": 0.55, "lexical": 0.0})
+        ));
+        assert!(is_relevant_result(
+            &json!({"similarity": 0.40, "lexical": 0.5})
+        ));
+        assert!(is_relevant_result(
+            &json!({"similarity": null, "lexical": 1.0})
+        ));
+        assert!(!is_relevant_result(
+            &json!({"similarity": null, "lexical": 0.0})
+        ));
+    }
+
+    #[test]
+    fn refresh_reports_progress_against_every_registered_loop() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path();
+        let root = config_dir.join("loops");
+        std::fs::create_dir(&root).unwrap();
+        for index in 0..20 {
+            std::fs::write(root.join(format!("loop-{index:02}.wav")), b"bytes").unwrap();
+        }
+        let mut settings = AppSettings::default();
+        settings.library.loop_folders.push(root);
+        let mut snapshots = Vec::new();
+
+        refresh_with_settings_using(config_dir, &settings, |config_dir, chunk| {
+            snapshots.push(index_progress_for(config_dir).unwrap());
+            let rejected = chunk.len() - 1;
+            let mut vectors = vec![Some(test_embedding()); chunk.len()];
+            vectors[rejected] = None;
+            let mut errors = vec![None; chunk.len()];
+            errors[rejected] = Some(crate::sound_embedding::SoundEmbeddingError {
+                code: "invalid_input".to_owned(),
+                message: "unreadable".to_owned(),
+            });
+            (vectors, errors, None)
+        })
+        .unwrap();
+
+        assert_eq!(snapshots.len(), 2);
+        assert_eq!(snapshots[0].library_total, 20);
+        assert_eq!(snapshots[0].processed, 0);
+        assert_eq!(snapshots[1].processed, 16);
+        assert_eq!(snapshots[1].embedded, 15);
+        assert_eq!(snapshots[1].failed, 1);
+        let done = index_progress_for(config_dir).unwrap();
+        assert_eq!((done.library_total, done.processed), (20, 20));
+        assert_eq!((done.embedded, done.failed), (18, 2));
+        let status = get_loop_library_index_status(config_dir);
+        assert_eq!(
+            status["vectorization"],
+            json!({"total": 20, "processed": 20, "embedded": 18, "failed": 2})
+        );
+    }
+
+    #[test]
     fn loop_analysis_reports_spectrum_and_sample_limits() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("warm-bass.wav");
@@ -1617,7 +1883,10 @@ mod tests {
             config_dir,
             &settings,
             budget,
-            |_config_dir, chunk| (vec![None; chunk.len()], vec![None; chunk.len()], None),
+            |_| (),
+            |_config_dir, chunk, _prepared| {
+                (vec![None; chunk.len()], vec![None; chunk.len()], None)
+            },
         );
 
         assert_eq!(result.unwrap_err(), INDEX_CAPACITY_ERROR);
@@ -1923,10 +2192,15 @@ mod tests {
         assert_eq!(second["index"]["indexing"], false);
         assert!(!REFRESH_REQUESTED.load(Ordering::Acquire));
 
+        // A running refresh no longer turns search metadata-only; the query
+        // waits for the worker between batches instead.
         let gate = INDEX_GATE.get_or_init(|| Mutex::new(())).lock().unwrap();
-        let deferred = search(config_dir, "warm", 20).unwrap();
-        assert_eq!(deferred["semantic_available"], false);
-        assert_eq!(deferred["index"]["indexing"], true);
+        let during_refresh = search(config_dir, "warm", 20).unwrap();
+        assert_eq!(during_refresh["index"]["indexing"], false);
+        assert_eq!(
+            during_refresh["semantic_available"],
+            first["semantic_available"]
+        );
         drop(gate);
 
         assert!(!index_needs_refresh(
@@ -2033,10 +2307,15 @@ mod tests {
         let mut embed_calls = 0;
 
         let response = refresh_with_settings_using(config_dir, &settings, |_config_dir, chunk| {
-            embed_resilient_using(chunk, &mut |_| {
-                embed_calls += 1;
-                Ok(Vec::new())
-            })
+            embed_calls += 1;
+            (
+                vec![None; chunk.len()],
+                vec![None; chunk.len()],
+                Some(crate::sound_embedding::SoundEmbeddingError {
+                    code: "invalid_model_output".to_owned(),
+                    message: "model returned non-finite vectors".to_owned(),
+                }),
+            )
         })
         .unwrap();
 
@@ -2057,8 +2336,8 @@ mod tests {
     }
 
     #[test]
-    fn embed_resilient_does_not_split_invalid_model_output_or_unexpected_count() {
-        let entries = (0..4)
+    fn prepared_batches_keep_order_and_fail_unreadable_files_individually() {
+        let entries = (0..5)
             .map(|index| {
                 (
                     LoopEntry {
@@ -2073,25 +2352,29 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        let failure = crate::sound_embedding::SoundEmbeddingError {
-            code: "invalid_model_output".to_owned(),
-            message: "worker produced non-finite vectors".to_owned(),
+        let prepared = prepare_chunk(&entries, 3, &|entry: &LoopEntry| entry.id.clone());
+        assert_eq!(
+            prepared
+                .iter()
+                .map(|(_, id)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["loop:0", "loop:1", "loop:2", "loop:3", "loop:4"]
+        );
+        let unreadable = crate::sound_embedding::SoundEmbeddingError {
+            code: "invalid_input".to_owned(),
+            message: "audio file cannot be decoded".to_owned(),
         };
-        let mut calls = 0;
-        let (_, _, batch_error) = embed_resilient_using(&entries, &mut |_| {
-            calls += 1;
-            Err(failure.clone())
-        });
-        assert_eq!(calls, 1);
-        assert_eq!(batch_error.unwrap().code, "invalid_model_output");
-
-        let mut count_calls = 0;
-        let (_, _, count_error) = embed_resilient_using(&entries, &mut |_| {
-            count_calls += 1;
-            Ok(Vec::new())
-        });
-        assert_eq!(count_calls, 1);
-        assert_eq!(count_error.unwrap().code, "invalid_model_output");
+        let (vectors, errors, batch_error) = embed_prepared(
+            Path::new("/nonexistent-config"),
+            &entries[..2],
+            vec![Err(unreadable.clone()), Err(unreadable.clone())],
+        );
+        assert_eq!(vectors, vec![None, None]);
+        assert_eq!(
+            errors,
+            vec![Some(unreadable.clone()), Some(unreadable.clone())]
+        );
+        assert_eq!(batch_error, Some(unreadable));
         assert!(is_terminal_worker_error("invalid_model_output"));
     }
 
@@ -2347,7 +2630,11 @@ mod tests {
         item.embedding_failure = Some(EmbeddingFailureCache {
             code: "invalid_input".to_owned(),
             space: space_key(&space),
+            worker: 0,
         });
+        // A rejection from an older worker generation is retried once.
+        assert!(needs_embedding_refresh(&item, 128, 10, Some(&space)));
+        item.embedding_failure.as_mut().unwrap().worker = EMBEDDING_WORKER_VERSION;
         assert!(!needs_embedding_refresh(&item, 128, 10, Some(&space)));
         assert!(needs_embedding_refresh(&item, 129, 10, Some(&space)));
         let other_space = crate::sound_embedding::SoundEmbeddingSpace {

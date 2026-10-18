@@ -53,6 +53,7 @@ float-media = { path = "../../../crates/float-media" }
 float-plugin = { path = "../../../crates/float-plugin" }
 float-ml = { path = "../../../crates/float-ml" }
 float-persist = { path = "../../../crates/float-persist" }
+float-sound-embedding = { path = "../../../crates/float-sound-embedding" }
 float-tools = { path = "../../../crates/float-tools" }
 hound.workspace = true
 rubato.workspace = true

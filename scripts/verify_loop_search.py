@@ -37,7 +37,7 @@ def main():
     runtime_config = runtime_path.read_text()
     if args.verify_automatic_retry:
         unavailable_config = json.loads(runtime_config)
-        unavailable_config['python'] = str(config / 'missing-python')
+        unavailable_config['model_dir'] = str(config / 'missing-model')
         runtime_path.write_text(json.dumps(unavailable_config))
     (config / 'settings.json').write_text(json.dumps({'general': {'language': 'en'}, 'audio': {'metronome_volume': 1.0}, 'library': {'loop_folders': [str(library)]}}))
     rate = 16000
@@ -220,9 +220,11 @@ def main():
         report['undo_revision'] = undone['revision']
         healthy_runtime = runtime_path.read_text()
         unavailable_query_runtime = json.loads(healthy_runtime)
-        unavailable_query_runtime['python'] = str(config / 'missing-query-python')
+        unavailable_query_runtime['model_dir'] = str(config / 'missing-query-model')
         runtime_path.write_text(json.dumps(unavailable_query_runtime))
-        failed_query = agent('search_loop_library', {'query': 'deep bass sound', 'limit': 3})
+        # Query vectors are cached per model revision, so use a query the
+        # healthy runtime never embedded to reach the broken interpreter.
+        failed_query = agent('search_loop_library', {'query': 'uncached deep sub rumble', 'limit': 3})
         assert not failed_query['semantic_available'], failed_query
         assert failed_query['degrade_code'] == 'not_available', failed_query
         assert failed_query['index']['retry_pending'], failed_query

@@ -4,7 +4,7 @@ Float DAWの開発者向けに、起動、配布ビルド、品質ゲートを�
 
 ## 必要な環境
 
-- Rust 1.89以上（edition 2024）と`rustfmt` / `clippy`
+- rustupとRust 1.97.0（edition 2024）、`rustfmt` / `clippy`。`rust-toolchain.toml`で自動選択する
 - Node.js 22とnpm
 - Tauri 2が要求するOS別のビルド環境
   - macOS: Xcode Command Line Tools
@@ -34,6 +34,8 @@ cd apps/desktop
 npm ci
 npm run tauri dev
 ```
+
+音声検索用の`float-sound-embedding`とCandleにはRust 1.97以上が必要である。rustupはリポジトリ内のサブディレクトリでも指定したツールチェーンを選択し、未導入なら初回にダウンロードする。OS全体のデフォルトツールチェーンを変更する必要はない。
 
 初回のRustビルドには時間がかかる。OSからマイク、オーディオデバイス、MIDIデバイスへのアクセス許可を求められる場合がある。
 
