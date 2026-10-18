@@ -332,6 +332,7 @@ pub const METHODS: &[&str] = &[
     "set_app_settings",
     "list_loop_library",
     "search_loop_library",
+    "get_loop_library_index_status",
     "inspect_loop_library_item",
     "refresh_loop_library_index",
     "add_loop_folder",
@@ -998,6 +999,11 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             let settings_path = ctx.settings_path();
             let config_dir = settings_path.parent().ok_or_else(|| RpcError::new("settings path unavailable"))?;
             ok(crate::loop_search::search(config_dir, &query, limit.unwrap_or(20)).map_err(RpcError::new)?)
+        }
+        "get_loop_library_index_status" => {
+            let settings_path = ctx.settings_path();
+            let config_dir = settings_path.parent().ok_or_else(|| RpcError::new("settings path unavailable"))?;
+            ok(crate::loop_search::get_loop_library_index_status(config_dir))
         }
         "inspect_loop_library_item" => {
             let id: String = param(params, "id")?;

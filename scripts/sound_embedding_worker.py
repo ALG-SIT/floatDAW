@@ -168,6 +168,8 @@ def handle(request: dict) -> dict:
                 for vector in vectors
             ]}
         vector = np.asarray(model.encode(payload, **kwargs), dtype=np.float32).reshape(-1)
+    except WorkerError:
+        raise
     except Exception as exc:
         raise WorkerError("inference_failed", f"embedding inference failed: {type(exc).__name__}") from exc
     if vector.shape != (DIMENSIONS,) or not np.isfinite(vector).all():

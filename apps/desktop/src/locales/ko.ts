@@ -4,6 +4,7 @@ import type { MessageKey } from "./en";
 /** Korean UI dictionary. Keys must exactly match the English dictionary. */
 export const ko: Record<MessageKey, string> = {
   ...en,
+  "browser.semanticRetryingFallback": "소리 내용 검색을 일시적으로 사용할 수 없습니다. 색인을 다시 시도하는 동안 파일 이름과 태그로 검색합니다.",
   "automation.curveMenu": "오토메이션 포인트 곡선",
   "automation.curve": "곡선",
   "automation.curveLinear": "선형",

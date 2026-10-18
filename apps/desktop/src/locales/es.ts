@@ -4,6 +4,7 @@ import type { MessageKey } from "./en";
 /** Spanish UI dictionary. Keys must exactly match the English dictionary. */
 export const es: Record<MessageKey, string> = {
   ...en,
+  "browser.semanticRetryingFallback": "La búsqueda por sonido no está disponible temporalmente; se muestran coincidencias de nombres y etiquetas mientras se reintenta el índice.",
   "automation.curveMenu": "Curva del punto de automatización",
   "automation.curve": "Curva",
   "automation.curveLinear": "Lineal",

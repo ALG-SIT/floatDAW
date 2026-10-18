@@ -611,6 +611,116 @@ const MAX_INDEX_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_INDEX_STATUS_BYTES: u64 = 4 * 1024;
 const INDEX_CAPACITY_ERROR: &str =
     "index_capacity_exceeded: loop library index exceeds 128 MiB; some loops are not indexed";
+static INDEX_STATUS_CACHE: OnceLock<Mutex<Option<CachedLoopIndexStatus>>> = OnceLock::new();
+
+struct CachedLoopIndexStatus {
+    index_path: PathBuf,
+    index_stamp: Option<(u64, Option<u128>)>,
+    status_stamp: Option<(u64, Option<u128>)>,
+    total: usize,
+    embedded: usize,
+    last_error: Option<String>,
+}
+
+/// Reads cached loop-index counters without requesting work or running text inference.
+pub(crate) fn get_loop_library_index_status(config_dir: &Path) -> Value {
+    let index_path = config_dir.join(INDEX_FILE);
+    let status_path = index_status_path(&index_path);
+    let index_stamp = metadata_stamp(&index_path);
+    let status_stamp = metadata_stamp(&status_path);
+    let mut cached = INDEX_STATUS_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let needs_reload = cached.as_ref().is_none_or(|summary| {
+        summary.index_path != index_path
+            || summary.index_stamp != index_stamp
+            || summary.status_stamp != status_stamp
+    });
+    if needs_reload {
+        let index = read_index(&index_path);
+        *cached = Some(CachedLoopIndexStatus {
+            index_path,
+            index_stamp,
+            status_stamp,
+            total: index.entries.len(),
+            embedded: index
+                .entries
+                .iter()
+                .filter(|item| item.embedding.is_some())
+                .count(),
+            last_error: index.last_error,
+        });
+    }
+    let summary = cached.as_ref().expect("loop index summary is initialized");
+    let capacity_failure = summary
+        .last_error
+        .as_deref()
+        .is_some_and(|error| error.starts_with("index_capacity_exceeded: "));
+    let (retry_pending, retry_after_seconds) = if capacity_failure {
+        (false, None)
+    } else {
+        retry_status(Instant::now())
+    };
+    json!({
+        "indexing": INDEXING.load(Ordering::Acquire) || REFRESH_REQUESTED.load(Ordering::Acquire),
+        "total": summary.total,
+        "embedded": summary.embedded,
+        "last_error": summary.last_error,
+        "retry_pending": retry_pending,
+        "retry_after_seconds": retry_after_seconds,
+    })
+}
+
+fn metadata_stamp(path: &Path) -> Option<(u64, Option<u128>)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified_ns = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos());
+    Some((metadata.len(), modified_ns))
+}
+
+fn retry_status(now: Instant) -> (bool, Option<u64>) {
+    let deadlines = [
+        (
+            LAST_UNAVAILABLE
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .ok()
+                .and_then(|last| *last),
+            std::time::Duration::from_secs(300),
+        ),
+        (
+            LAST_BUSY
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .ok()
+                .and_then(|last| *last),
+            std::time::Duration::from_secs(10),
+        ),
+        (
+            LAST_TIMEOUT
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .ok()
+                .and_then(|last| *last),
+            std::time::Duration::from_secs(300),
+        ),
+    ];
+    let remaining = deadlines
+        .into_iter()
+        .filter_map(|(last, cooldown)| {
+            let elapsed = now.saturating_duration_since(last?);
+            (elapsed < cooldown).then_some(cooldown - elapsed)
+        })
+        .max();
+    (
+        remaining.is_some(),
+        remaining.map(|duration| duration.as_secs().max(1)),
+    )
+}
 
 #[derive(Serialize, Deserialize)]
 struct LoopIndexStatus {
@@ -1075,6 +1185,37 @@ mod tests {
                 .exists()
         );
         assert!(!index_status_path(&index_path).exists());
+    }
+
+    #[test]
+    fn index_status_reads_progress_without_requesting_refresh() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        struct RestoreRefreshRequested(bool);
+        impl Drop for RestoreRefreshRequested {
+            fn drop(&mut self) {
+                REFRESH_REQUESTED.store(self.0, Ordering::Release);
+            }
+        }
+        let previous_refresh_requested = REFRESH_REQUESTED.swap(false, Ordering::AcqRel);
+        let _restore = RestoreRefreshRequested(previous_refresh_requested);
+        let directory = tempfile::tempdir().unwrap();
+        let index_path = directory.path().join(INDEX_FILE);
+        let index = LoopIndex {
+            version: INDEX_VERSION,
+            entries: Vec::new(),
+            last_error: None,
+        };
+        write_index(&index_path, &index).unwrap();
+
+        let first = get_loop_library_index_status(directory.path());
+        let second = get_loop_library_index_status(directory.path());
+
+        assert_eq!(first["indexing"], false);
+        assert_eq!(first["total"], 0);
+        assert_eq!(first["embedded"], 0);
+        assert!(first["retry_pending"].is_boolean());
+        assert_eq!(first, second);
+        assert!(!REFRESH_REQUESTED.load(Ordering::Acquire));
     }
 
     #[test]

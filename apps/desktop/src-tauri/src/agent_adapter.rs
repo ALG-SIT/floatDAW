@@ -47,6 +47,7 @@ const READ_ONLY_AGENT_METHODS: &[&str] = &[
     "get_import_status",
     "get_export_status",
     "search_loop_library",
+    "get_loop_library_index_status",
     "inspect_loop_library_item",
     "refresh_loop_library_index",
     "capture_status",
@@ -542,6 +543,10 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                 "search_loop_library",
                 "Search user-approved local loop folders by natural-language audio description and filename. Returns local source paths, similarity scores and measured audio metadata. Import a chosen path with import_media_new_track or import_media_to_track.",
             ),
+            description::<EmptyArgs>(
+                "get_loop_library_index_status",
+                "Read loop indexing progress and retry state without running inference or requesting a refresh.",
+            ),
             description::<LoopInspectArgs>(
                 "inspect_loop_library_item",
                 "Read analyzed format, duration, level and source details for a loop returned by search_loop_library.",
@@ -713,6 +718,12 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                 )
                 .map_err(desktop_error)?;
                 Ok(result)
+            }
+            "get_loop_library_index_status" => {
+                let _: EmptyArgs = decode(params)?;
+                Ok(crate::loop_search::get_loop_library_index_status(
+                    &self.config_dir,
+                ))
             }
             "inspect_loop_library_item" => {
                 let args: LoopInspectArgs = decode(params)?;
@@ -955,6 +966,9 @@ mod loop_index_agent_api_tests {
             "refresh_loop_library_index"
         ));
         assert!(shared_method_requires_execution("import_media_new_track"));
+        assert!(!shared_method_requires_execution(
+            "get_loop_library_index_status"
+        ));
     }
 
     #[test]
@@ -999,6 +1013,14 @@ mod loop_index_agent_api_tests {
         let adapter: Arc<dyn SharedAgentAdapter> = runtime.agent_adapter.clone();
         api.install_agent_adapter(&adapter);
         let before = runtime._service.snapshot().unwrap().revision().get();
+
+        let status = api
+            .agent_call("get_loop_library_index_status", json!({}))
+            .unwrap();
+        assert!(status["indexing"].is_boolean());
+        assert!(status["total"].is_number());
+        assert!(status["embedded"].is_number());
+        assert!(status["retry_pending"].is_boolean());
 
         let response = api
             .agent_call("refresh_loop_library_index", json!({}))

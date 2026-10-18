@@ -15,12 +15,12 @@
 | `npm ci` | 成功 |
 | `npm run build` | 成功。既存のdynamic importとchunk sizeの警告あり |
 | `npm test` | Vitest 795件、sidecar 12件成功 |
-| `CI=1 FLOAT_UI_TEST_PORT=1451 npx playwright test --workers=1` | 84件成功、最終実行の再試行0件 |
+| `CI=1 FLOAT_UI_TEST_PORT=1451 npx playwright test --workers=1` | 87件成功、最終実行の再試行0件 |
 | `cargo fmt --all -- --check` | 成功 |
-| `cargo test --workspace` | 成功。隔離子プロセスを含む集計1,620件、16件ignored |
+| `cargo test --workspace` | 成功。隔離子プロセスを含む集計1,624件、16件ignored |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 成功 |
 | `training_venv/bin/python -m pytest training` | 11件成功、1件skip |
-| `python3 -m unittest scripts/test_sound_embedding_worker.py` | 5件成功 |
+| `python3 -m unittest scripts/test_sound_embedding_worker.py` | 7件成功 |
 | `scripts/agent_accept.sh --work tmp/pr46-final-agent-accept --keep` | 成功。peak 0.5、49,152 frames、dropped 0、discontinuities 0 |
 | `scripts/plugin_degrade_matrix.sh` | 15条件すべて成功 |
 | `CARGO_TARGET_DIR=tmp/pr46-miri-target cargo +nightly-2026-06-11 miri test -p float-engine --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact` | 1件成功 |
@@ -29,7 +29,7 @@
 | `python3 -m unittest discover -s scripts -p test_ci_changes.py` | 6件成功 |
 | `cargo check -p float-desktop -p float-tools -p float-plugin -p float-plugin-sandbox --bins` | macOSで成功 |
 
-ブラウザーテストでは、ドラッグ開始位置のずれ、ポインターのキャンセル、幅の保存、狭い画面での上限、タブの矢印・Home・End操作と選択スタイルを確認した。初期の全体実行で要素のdetachが発生したケースは単独再実行で成功した。並列実行で一時失敗した3件も、1 workerで全84件を再実行して成功した。最終実行の再試行は0件だった。
+ブラウザーテストでは、ドラッグ開始位置のずれ、ポインターのキャンセル、幅の保存、狭い画面での上限、タブの矢印・Home・End操作と選択スタイルを確認した。初期の全体実行で要素のdetachが発生したケースは単独再実行で成功した。並列実行で一時失敗した3件も、1 workerで全87件を再実行して成功した。最終実行の再試行は0件だった。
 
 ## 実モデルによるループの取り込み
 
@@ -107,3 +107,11 @@ python3 scripts/verify_loop_search.py --bin-dir target/debug --embedding-config 
 ## ビルド成果物の再生成
 
 検証中にSSD上のarchive作成がI/Oエラーになり、一時的にビルドディレクトリーへのアクセスも失敗した。ソース差分をMac側へ退避し、実行中のCargoを停止してから`cargo clean -p float-desktop`で対象パッケージの生成物だけを再生成した。依存クレートのキャッシュ、ソース、プロジェクト実データは保持した。SSDの空きは約8.7 GiBから128 GiBへ回復し、その後のdesktopビルド、workspaceテスト、Clippy、headless受け入れ、実モデル検証が成功した。
+
+## 推論と競合しない進捗確認
+
+`get_loop_library_index_status`をTauri、headless、共通Agent API、Partnerへ公開した。更新中と再試行待ちはこの読み取りだけを行い、完了後に最新の検索語で候補を取得する。索引とstatus sidecarのサイズ・更新時刻が変わらない場合は件数を再利用する。フォルダー追加後も完了済みの検索を更新する。モデルが使えない場合は再試行の案内と名前・タグによる候補を表示し、内部エラー本文を画面に出さない。
+
+ブラウザーの回帰9件で、索引更新中の検索推論を抑えること、再試行待ちの継続、連続した使用中応答からの復帰、フォルダー追加後の同じ検索語の更新、モデル不在時の候補と案内を確認した。プラグインカタログ18件には親子プロセスのロック試験を含み、期限超過時に古いカタログを保存しないことと、ロック取得後に他プロセスの検証済み結果を読み直すことを確認した。Python workerの7件では、不正なshape、非有限値、ゼロベクトルを`invalid_model_output`として保持し、予期しない推論例外を`inference_failed`へ変換することを確認した。
+
+最終修正後もworkspaceテスト（隔離子プロセスを含む集計1,624件、16件ignored）、Clippy、UIビルド、Vitest 795件、sidecar 12件、Playwright 87件が成功した。実モデルの再確認は`tmp/pr46-round4-loop-acceptance/report.json`へ保存した。進捗APIはtotal 4、embedded 3、indexing false、retry_pending falseを返し、取り込み・Undo・キャッシュ再利用が成功した。出力は48,896 frames、peak 0.428654、RMS 0.111303、dropped 0、非有限0だった。headless標準受け入れは52,480 frames、peak 0.5、discontinuities 0、実バックエンドのレイアウト検査ははみ出し0件だった。

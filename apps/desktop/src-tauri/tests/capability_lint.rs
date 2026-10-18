@@ -95,6 +95,7 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "search_loop_library",
     "inspect_loop_library_item",
     "refresh_loop_library_index",
+    "get_loop_library_index_status",
     "add_loop_folder",
     "remove_loop_folder",
     "output_devices",

@@ -723,6 +723,22 @@ fn shared_production_operations_match_in_process_and_headless() {
 }
 
 #[test]
+fn headless_loop_index_status_is_readable_without_refresh_parameters() {
+    use float_desktop::automation::dispatch;
+    use serde_json::json;
+
+    headless_rpc(|_, ctx| {
+        let status = dispatch(ctx, "get_loop_library_index_status", &json!({})).unwrap();
+        assert!(status["indexing"].is_boolean());
+        assert!(status["total"].is_u64());
+        assert!(status["embedded"].is_u64());
+        assert!(status["retry_pending"].is_boolean());
+        assert!(status["last_error"].is_null() || status["last_error"].is_string());
+        assert!(status["retry_after_seconds"].is_null() || status["retry_after_seconds"].is_u64());
+    });
+}
+
+#[test]
 fn readonly_principal_rejects_persistent_sound_and_recording_before_dispatch() {
     use float_core::{
         MixerState, PermissionLevel, Project, ProjectId, ProjectMeta, TempoMap, TimeSignature,

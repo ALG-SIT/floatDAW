@@ -4,6 +4,7 @@ import type { MessageKey } from "./en";
 /** Dutch UI dictionary. Keys must exactly match the English dictionary. */
 export const nl: Record<MessageKey, string> = {
   ...en,
+  "browser.semanticRetryingFallback": "Zoeken op geluid is tijdelijk niet beschikbaar. Bestandsnaam- en tagresultaten worden getoond terwijl de index opnieuw probeert.",
   "automation.curveMenu": "Automatiseringspuntcurve",
   "automation.curve": "Curve",
   "automation.curveLinear": "Lineair",

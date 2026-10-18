@@ -1811,6 +1811,20 @@ pub async fn search_loop_library(
     .await
 }
 
+/// Reads loop-index progress without queuing indexing or running inference.
+#[tauri::command]
+pub async fn get_loop_library_index_status(
+    app: tauri::AppHandle,
+) -> Result<serde_json::Value, String> {
+    let config_dir = crate::config_dir_for_app(&app)?;
+    run_service_call("get_loop_library_index_status", move || {
+        Ok(crate::loop_search::get_loop_library_index_status(
+            &config_dir,
+        ))
+    })
+    .await
+}
+
 /// Returns analyzed metadata for a loop selected from the configured library.
 #[tauri::command]
 pub async fn inspect_loop_library_item(

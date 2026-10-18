@@ -68,6 +68,7 @@
     "allow-search-loop-library",
     "allow-inspect-loop-library-item",
     "allow-refresh-loop-library-index",
+    "allow-get-loop-library-index-status",
     "allow-add-loop-folder",
     "allow-remove-loop-folder",
     "dialog:allow-save",

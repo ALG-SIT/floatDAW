@@ -118,6 +118,16 @@ def main():
         before = call('state')
         refreshed = agent('refresh_loop_library_index')
         assert refreshed['queued'] is True, refreshed
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            progress = agent('get_loop_library_index_status')
+            assert progress['total'] >= 3 and progress['embedded'] == 3, progress
+            if not progress['indexing'] and not progress['retry_pending']:
+                break
+            time.sleep(0.25)
+        else:
+            raise RuntimeError('read-only index progress did not reach idle')
+        report['index_status'] = progress
         assert call('state')['revision'] == before['revision']
         report['forced_refresh'] = refreshed
         results = agent('search_loop_library', {'query': 'deep bass sound', 'limit': 3})

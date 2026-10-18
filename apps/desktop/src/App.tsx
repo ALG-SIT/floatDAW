@@ -49,7 +49,7 @@ import { AuditionScheduler } from "./auditionScheduler";
 import { normalizeClipGainFromPeaks } from "./clipNormalize";
 import { TrackSends, sendRouteKey } from "./components/TrackSends";
 import { ChannelStripInserts } from "./components/ChannelStripInserts";
-import { LoopLibrary, type SemanticLoopResult } from "./components/LoopLibrary";
+import { LoopLibrary, type LoopLibraryIndexStatus, type SemanticLoopResult } from "./components/LoopLibrary";
 import {
   BrowserPluginResults,
   filterCatalogPlugins,
@@ -1440,6 +1440,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const [loopEntries, setLoopEntries] = useState<LoopEntry[]>([]);
   const [loopSearch, setLoopSearch] = useState<{ query: string; results: SemanticLoopResult[]; semantic_available: boolean; degrade_code?: string; index?: { indexing: boolean } } | null>(null);
   const [loopSearchBusy, setLoopSearchBusy] = useState<string | null>(null);
+  const [loopIndexStatus, setLoopIndexStatus] = useState<LoopLibraryIndexStatus | null>(null);
   const [loopIndexRefreshBusy, setLoopIndexRefreshBusy] = useState(false);
   const loopIndexRefreshActiveRef = useRef(false);
   const loopSearchEpoch = useRef(0);
@@ -1448,6 +1449,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   useEffect(() => () => {
     loopSearchEpoch.current += 1;
     queuedLoopSearchRef.current = null;
+  }, []);
+  const pollLoopIndexStatus = useCallback(async () => {
+    const status = await invoke<LoopLibraryIndexStatus>("get_loop_library_index_status");
+    setLoopIndexStatus(status);
+    return status;
   }, []);
   const searchLoops = useCallback((query: string) => {
     const normalizedQuery = query.trim();
@@ -1481,6 +1487,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     };
 
     void runNextSearch();
+  }, []);
+  const invalidateLoopSearch = useCallback(() => {
+    loopSearchEpoch.current += 1;
+    queuedLoopSearchRef.current = null;
+    setLoopSearch(null);
   }, []);
 
   const [aiPrompt, setAiPrompt] = useState("");
@@ -3902,10 +3913,17 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   };
 
   const addLoopFolder = async () => {
+    const query = browserQuery.trim();
+    const rerunSearch = Boolean(query && loopSearch?.query === query);
     try {
       setLoopEntries(await invoke<LoopEntry[]>("add_loop_folder"));
       setAppSettings(await invoke<AppSettings>("get_app_settings"));
-      void invoke("refresh_loop_library_index").catch(() => undefined);
+      invalidateLoopSearch();
+      await invoke("refresh_loop_library_index");
+      if (rerunSearch) {
+        const status = await pollLoopIndexStatus();
+        if (!status.indexing && !status.retry_pending) searchLoops(query);
+      }
     } catch (error) {
       dispatch({ type: "error", error: errorMessage(error) });
     }
@@ -3917,15 +3935,19 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     try {
       await invoke("refresh_loop_library_index");
       setLoopEntries(await invoke<LoopEntry[]>("list_loop_library"));
+      invalidateLoopSearch();
       const query = browserQuery.trim();
-      if (query) searchLoops(query);
+      if (query) {
+        const status = await pollLoopIndexStatus();
+        if (!status.indexing && !status.retry_pending) searchLoops(query);
+      }
     } catch (error) {
       dispatch({ type: "error", error: errorMessage(error) });
     } finally {
       loopIndexRefreshActiveRef.current = false;
       setLoopIndexRefreshBusy(false);
     }
-  }, [browserQuery, searchLoops]);
+  }, [browserQuery, invalidateLoopSearch, pollLoopIndexStatus, searchLoops]);
   const removeLoopFolder = useCallback(async (folder: string) => {
     if (loopIndexRefreshActiveRef.current) return;
     loopIndexRefreshActiveRef.current = true;
@@ -3940,15 +3962,19 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       setAppSettings(next);
       setLoopEntries(await invoke<LoopEntry[]>("list_loop_library"));
       await invoke("refresh_loop_library_index");
+      invalidateLoopSearch();
       const query = browserQuery.trim();
-      if (query) searchLoops(query);
+      if (query) {
+        const status = await pollLoopIndexStatus();
+        if (!status.indexing && !status.retry_pending) searchLoops(query);
+      }
     } catch (error) {
       dispatch({ type: "error", error: errorMessage(error) });
     } finally {
       loopIndexRefreshActiveRef.current = false;
       setLoopIndexRefreshBusy(false);
     }
-  }, [browserQuery, searchLoops]);
+  }, [browserQuery, invalidateLoopSearch, pollLoopIndexStatus, searchLoops]);
   const normalizedBrowserQuery = browserQuery.trim().toLocaleLowerCase();
   const filteredTracks = normalizedBrowserQuery
     ? tracks.filter((track) => `${track.name} ${track.kind}`.toLocaleLowerCase().includes(normalizedBrowserQuery))
@@ -4126,12 +4152,17 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               semanticSearchNotice={loopSearch?.query === browserQuery.trim()
                 ? loopSearch.degrade_code === "index_capacity_exceeded"
                   ? t("browser.loopIndexCapacityExceeded")
-                  : !loopSearch.semantic_available
+                  : loopIndexStatus?.retry_pending && loopIndexStatus.last_error
+                    ? t("browser.semanticRetryingFallback")
+                    : !loopSearch.semantic_available
                     ? t(loopSearch.index?.indexing ? "browser.searchingLoops" : "browser.semanticUnavailable")
                     : undefined
-                : undefined}
+                : loopIndexStatus?.retry_pending && loopIndexStatus.last_error
+                  ? t("browser.semanticRetryingFallback")
+                  : undefined}
               semanticSearchBusy={loopSearchBusy !== null}
-              semanticSearchPending={loopSearch?.query === browserQuery.trim() && (loopSearch.index?.indexing === true || loopSearch.degrade_code === "busy")}
+              semanticSearchPending={(loopSearch?.query === browserQuery.trim() && (loopSearch.index?.indexing === true || loopSearch.degrade_code === "busy")) || loopIndexStatus?.indexing === true || loopIndexStatus?.retry_pending === true}
+              onPollIndex={pollLoopIndexStatus}
               onRefreshIndex={() => void refreshLoopIndex()}
               refreshIndexBusy={loopIndexRefreshBusy}
               loopFolders={appSettings?.library.loop_folders ?? []}

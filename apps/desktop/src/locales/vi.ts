@@ -4,6 +4,7 @@ import type { MessageKey } from "./en";
 /** Vietnamese UI dictionary. Keys must exactly match the English dictionary. */
 export const vi: Record<MessageKey, string> = {
   ...en,
+  "browser.semanticRetryingFallback": "Tìm kiếm theo âm thanh tạm thời không khả dụng; đang hiển thị kết quả theo tên tệp và thẻ trong khi chỉ mục thử lại.",
   "automation.curveMenu": "Đường cong điểm tự động hóa",
   "automation.curve": "Đường cong",
   "automation.curveLinear": "Tuyến tính",

@@ -4,6 +4,7 @@ import type { MessageKey } from "./en";
 /** Swedish UI dictionary. Keys must exactly match the English dictionary. */
 export const sv: Record<MessageKey, string> = {
   ...en,
+  "browser.semanticRetryingFallback": "Ljudsökning är tillfälligt otillgänglig. Visar filnamns- och taggträffar medan indexet försöker igen.",
   "automation.curveMenu": "Automationspunktets kurva",
   "automation.curve": "Kurva",
   "automation.curveLinear": "Linjär",

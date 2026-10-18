@@ -1022,6 +1022,7 @@ export const en = {
   "browser.noLoopFolders": "No folders registered.",
   "browser.searchingLoops": "Searching loops…",
   "browser.semanticUnavailable": "Semantic search is unavailable offline; showing filename and tag matches.",
+  "browser.semanticRetryingFallback": "Sound search is temporarily unavailable; showing filename and tag matches while the index retries.",
   "browser.loopIndexCapacityExceeded": "Loop index capacity reached. Open Folders, remove folders from the index, then choose Refresh loops. Audio files are not deleted.",
   "aiDock.label": "Ask Float AI",
   "aiDock.placeholder": "e.g. Compose an 8-bar chorus and check the mix",

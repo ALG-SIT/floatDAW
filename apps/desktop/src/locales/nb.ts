@@ -4,6 +4,7 @@ import type { MessageKey } from "./en";
 /** Norwegian Bokmål UI dictionary. Keys must exactly match the English dictionary. */
 export const nb: Record<MessageKey, string> = {
   ...en,
+  "browser.semanticRetryingFallback": "Lydsøk er midlertidig utilgjengelig. Viser filnavn- og taggtreff mens indeksen prøver på nytt.",
   "automation.curveMenu": "Automasjonspunktkurve",
   "automation.curve": "Kurve",
   "automation.curveLinear": "Lineær",

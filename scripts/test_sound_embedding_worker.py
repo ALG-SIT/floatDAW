@@ -26,6 +26,36 @@ SPEC.loader.exec_module(worker)
 
 
 class WorkerPreprocessingTests(unittest.TestCase):
+    @unittest.skipIf(np is None, "NumPy is not installed")
+    def test_batch_invalid_model_outputs_preserve_error_code(self):
+        outputs = [
+            np.ones((1, worker.DIMENSIONS - 1), dtype=np.float32),
+            np.full((1, worker.DIMENSIONS), np.nan, dtype=np.float32),
+            np.full((1, worker.DIMENSIONS), np.inf, dtype=np.float32),
+            np.zeros((1, worker.DIMENSIONS), dtype=np.float32),
+        ]
+        for output in outputs:
+            with self.subTest(shape=output.shape, first=output.flat[0]):
+                with patch.object(worker, "_audio", return_value=np.ones(1600)), patch.object(
+                    worker, "_load_model"
+                ) as load_model:
+                    load_model.return_value = (unittest.mock.Mock(), worker.MODEL_ID, worker.DEFAULT_REVISION)
+                    load_model.return_value[0].encode.return_value = output
+                    with self.assertRaises(worker.WorkerError) as error:
+                        worker.handle({"operation": "embed_audio_batch", "paths": ["loop.wav"]})
+                self.assertEqual(error.exception.code, "invalid_model_output")
+
+    @unittest.skipIf(np is None, "NumPy is not installed")
+    def test_batch_unexpected_inference_failure_is_structured(self):
+        with patch.object(worker, "_audio", return_value=np.ones(1600)), patch.object(
+            worker, "_load_model"
+        ) as load_model:
+            load_model.return_value = (unittest.mock.Mock(), worker.MODEL_ID, worker.DEFAULT_REVISION)
+            load_model.return_value[0].encode.side_effect = RuntimeError("device unavailable")
+            with self.assertRaises(worker.WorkerError) as error:
+                worker.handle({"operation": "embed_audio_batch", "paths": ["loop.wav"]})
+        self.assertEqual(error.exception.code, "inference_failed")
+
     @unittest.skipIf(np is None or sf is None, "audio preprocessing dependencies are not installed")
     def test_audio_batch_loads_model_once_and_returns_one_vector_per_path(self):
         class FakeModel:

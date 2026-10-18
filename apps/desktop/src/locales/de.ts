@@ -4,6 +4,7 @@ import type { MessageKey } from "./en";
 /** German UI dictionary. Keys must exactly match the English dictionary. */
 export const de: Record<MessageKey, string> = {
   ...en,
+  "browser.semanticRetryingFallback": "Die Klangsuche ist vorübergehend nicht verfügbar. Dateinamen- und Schlagworttreffer werden angezeigt, während der Index es erneut versucht.",
   "automation.curveMenu": "Kurve des Automationspunkts",
   "automation.curve": "Kurve",
   "automation.curveLinear": "Linear",

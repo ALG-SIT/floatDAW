@@ -4,6 +4,7 @@ import type { MessageKey } from "./en";
 /** Traditional Chinese UI dictionary. Keys must exactly match the English dictionary. */
 export const zhHant: Record<MessageKey, string> = {
   ...en,
+  "browser.semanticRetryingFallback": "聲音內容搜尋暫時無法使用；索引重試期間會顯示檔名和標籤比對結果。",
   "automation.curveMenu": "自動化點曲線",
   "automation.curve": "曲線",
   "automation.curveLinear": "線性",

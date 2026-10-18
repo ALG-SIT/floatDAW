@@ -3,6 +3,46 @@ import { installTauriFixture } from "./tauriFixture";
 
 test.use({ launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
 
+test("semantic search shows local loop matches and a safe retry notice when embeddings are unavailable", async ({ page }) => {
+  await installTauriFixture(page);
+  await page.addInitScript(() => {
+    const internals = window.__TAURI_INTERNALS__!;
+    const invoke = internals.invoke;
+    let searchCalls = 0;
+    const localLoop = {
+      id: "loop-local-rain",
+      name: "Rain on Glass",
+      path: "/audio/loops/rain-glass.wav",
+      folder: "/audio/loops",
+      tags: ["rain", "texture"],
+    };
+    Object.assign(window, { __unavailableLoopSearchCalls: () => searchCalls });
+    internals.invoke = async (command, args) => {
+      if (command === "list_loop_library") return [localLoop];
+      if (command === "get_loop_library_index_status") {
+        return { indexing: false, total: 1, embedded: 0, last_error: "not_available: private worker detail", retry_pending: true, retry_after_seconds: 300 };
+      }
+      if (command === "search_loop_library") {
+        searchCalls += 1;
+        return { results: [], semantic_available: false, degrade_code: "not_available", index: { indexing: false } };
+      }
+      return invoke(command, args);
+    };
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: /^Empty project/ }).click();
+  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  await page.getByRole("tab", { name: "Loops", exact: true }).click();
+  await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("rain");
+  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
+
+  await expect(page.getByText("Rain on Glass", { exact: true })).toBeVisible();
+  await expect(page.getByText("Sound search is temporarily unavailable; showing filename and tag matches while the index retries.", { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => (window as Window & { __unavailableLoopSearchCalls: () => number }).__unavailableLoopSearchCalls())).toBe(0);
+  await expect(page.getByText("private worker detail", { exact: true })).toHaveCount(0);
+});
+
 test("semantic Browser search keeps polling an available index until new loops appear", async ({ page }) => {
   await installTauriFixture(page);
   await page.addInitScript(() => {
@@ -56,13 +96,149 @@ test("semantic Browser search keeps polling an available index until new loops a
   await expect(page.getByText("Shimmering glass pad with a long tail", { exact: true })).toBeVisible();
 });
 
+test("index status polling waits for indexing and retry backoff before rerunning semantic search", async ({ page }) => {
+  await installTauriFixture(page);
+  await page.addInitScript(() => {
+    const internals = window.__TAURI_INTERNALS__!;
+    const invoke = internals.invoke;
+    let searchCalls = 0;
+    let statusCalls = 0;
+    Object.assign(window, { __indexStatusState: () => ({ searchCalls, statusCalls }) });
+    const result = {
+      id: "loop-after-index-idle",
+      name: "Result after index becomes idle",
+      path: "/audio/loops/after-index.wav",
+      folder: "/audio/loops",
+      tags: ["ambient"],
+      score: 0.95,
+      semantic: true,
+      analysis: { description: "Available after indexing finishes" },
+    };
+    internals.invoke = async (command, args) => {
+      if (command === "get_loop_library_index_status") {
+        statusCalls += 1;
+        if (statusCalls === 2) return { indexing: true, total: 10, embedded: 8, last_error: null, retry_pending: false };
+        if (statusCalls === 3) return { indexing: false, total: 10, embedded: 8, last_error: null, retry_pending: true, retry_after_seconds: 1 };
+        return { indexing: false, total: 10, embedded: 10, last_error: null, retry_pending: false, retry_after_seconds: null };
+      }
+      if (command === "search_loop_library") {
+        searchCalls += 1;
+        return searchCalls === 1
+          ? { results: [], semantic_available: true, index: { indexing: true } }
+          : { results: [result], semantic_available: true, index: { indexing: false } };
+      }
+      return invoke(command, args);
+    };
+  });
+
+  await page.goto("/");
+  const emptyProject = page.getByRole("button", { name: /^Empty project/ });
+  await expect(emptyProject).toBeVisible();
+  await emptyProject.click();
+  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  await page.getByRole("tab", { name: "Loops", exact: true }).click();
+  await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("ambient");
+  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
+
+  const readState = () => page.evaluate(() => (window as Window & { __indexStatusState: () => { searchCalls: number; statusCalls: number } }).__indexStatusState());
+  await expect.poll(async () => (await readState()).statusCalls).toBeGreaterThanOrEqual(2);
+  expect((await readState()).searchCalls).toBe(1);
+  await expect.poll(async () => (await readState()).statusCalls).toBeGreaterThanOrEqual(3);
+  expect((await readState()).searchCalls).toBe(1);
+  await expect(page.getByText("Result after index becomes idle", { exact: true })).toBeVisible({ timeout: 8000 });
+  const state = await readState();
+  expect(state.searchCalls).toBe(2);
+  expect(state.statusCalls).toBeGreaterThanOrEqual(4);
+});
+
+test("adding a loop folder refreshes an already completed Browser query", async ({ page }) => {
+  await installTauriFixture(page);
+  await page.addInitScript(() => {
+    const internals = window.__TAURI_INTERNALS__!;
+    const invoke = internals.invoke;
+    const queries: string[] = [];
+    let addCalls = 0;
+    let refreshCalls = 0;
+    let folders = ["/audio/loops/new-pack"];
+    const oldResult = {
+      id: "loop-before-folder-add",
+      name: "Existing loop result",
+      path: "/audio/loops/existing.wav",
+      folder: "/audio/loops",
+      tags: ["pads"],
+      score: 0.82,
+      semantic: true,
+      analysis: { description: "Already indexed" },
+    };
+    const newResult = {
+      id: "loop-after-folder-add",
+      name: "New loop from added folder",
+      path: "/audio/loops/new-pack/new-pad.wav",
+      folder: "/audio/loops/new-pack",
+      tags: ["pads"],
+      score: 0.97,
+      semantic: true,
+      analysis: { description: "Found after adding a folder" },
+    };
+    const addedEntry = {
+      id: "new-pad-entry",
+      name: "New pad",
+      path: "/audio/loops/new-pack/new-pad.wav",
+      folder: "/audio/loops/new-pack",
+      tags: ["pads"],
+    };
+    Object.assign(window, { __addFolderSearchState: () => ({ queries: [...queries], addCalls, refreshCalls }) });
+    internals.invoke = async (command, args) => {
+      if (command === "get_app_settings") {
+        const current = await invoke(command, args) as { library: { loop_folders: string[] }; [key: string]: unknown };
+        return { ...current, library: { loop_folders: [...folders] } };
+      }
+      if (command === "add_loop_folder") {
+        addCalls += 1;
+        folders = ["/audio/loops", "/audio/loops/new-pack"];
+        return [addedEntry];
+      }
+      if (command === "refresh_loop_library_index") {
+        refreshCalls += 1;
+        return { queued: true, indexing: false };
+      }
+      if (command === "get_loop_library_index_status") return { indexing: false, total: 2, embedded: 2, last_error: null, retry_pending: false };
+      if (command === "list_loop_library") return [addedEntry];
+      if (command === "search_loop_library") {
+        queries.push(String(args?.query ?? ""));
+        return { results: [queries.length === 1 ? oldResult : newResult], semantic_available: true, index: { indexing: false } };
+      }
+      return invoke(command, args);
+    };
+  });
+
+  await page.goto("/");
+  const emptyProject = page.getByRole("button", { name: /^Empty project/ });
+  await expect(emptyProject).toBeVisible();
+  await emptyProject.click();
+  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  await page.getByRole("tab", { name: "Loops", exact: true }).click();
+  await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
+  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
+  await expect(page.getByText("Existing loop result", { exact: true })).toBeVisible();
+  await page.getByText("Folders", { exact: true }).click();
+  await page.getByRole("button", { name: "Add folder", exact: true }).click();
+
+  await expect(page.getByText("New loop from added folder", { exact: true })).toBeVisible();
+  const state = await page.evaluate(() => (window as Window & { __addFolderSearchState: () => { queries: string[]; addCalls: number; refreshCalls: number } }).__addFolderSearchState());
+  expect(state.addCalls).toBe(1);
+  expect(state.refreshCalls).toBe(1);
+  expect(state.queries).toEqual(["pads", "pads"]);
+});
+
 test("semantic Browser search retries after the shared embedding worker reports busy", async ({ page }) => {
   await installTauriFixture(page);
   await page.addInitScript(() => {
     const internals = window.__TAURI_INTERNALS__!;
     const invoke = internals.invoke;
     let searchCalls = 0;
-    Object.assign(window, { __busyLoopSearchCalls: () => searchCalls });
+    let statusCalls = 0;
+    Object.assign(window, { __busyLoopSearchCalls: () => ({ searchCalls, statusCalls }) });
     const result = {
       id: "loop-after-busy",
       name: "Search result after worker freed",
@@ -74,9 +250,14 @@ test("semantic Browser search retries after the shared embedding worker reports 
       analysis: { description: "Found after another embedding task finished" },
     };
     internals.invoke = async (command, args) => {
+      if (command === "get_loop_library_index_status") {
+        statusCalls += 1;
+        if (statusCalls === 3) return { indexing: true, total: 10, embedded: 8, last_error: null, retry_pending: false };
+        return { indexing: false, total: 10, embedded: 8, last_error: null, retry_pending: false };
+      }
       if (command === "search_loop_library") {
         searchCalls += 1;
-        return searchCalls === 1
+        return searchCalls < 3
           ? { query: String(args?.query ?? ""), results: [], semantic_available: true, degrade_code: "busy", index: { indexing: false } }
           : { query: String(args?.query ?? ""), results: [result], semantic_available: true, index: { indexing: false } };
       }
@@ -94,7 +275,9 @@ test("semantic Browser search retries after the shared embedding worker reports 
   await page.getByRole("button", { name: "Semantic search", exact: true }).click();
 
   await expect(page.getByText("Search result after worker freed", { exact: true })).toBeVisible({ timeout: 8000 });
-  await expect.poll(() => page.evaluate(() => (window as Window & { __busyLoopSearchCalls: () => number }).__busyLoopSearchCalls())).toBeGreaterThanOrEqual(2);
+  const state = await page.evaluate(() => (window as Window & { __busyLoopSearchCalls: () => { searchCalls: number; statusCalls: number } }).__busyLoopSearchCalls());
+  expect(state.searchCalls).toBe(3);
+  expect(state.statusCalls).toBeGreaterThanOrEqual(4);
 });
 
 test("a query typed during an in-flight search runs after it and supersedes its results", async ({ page }) => {

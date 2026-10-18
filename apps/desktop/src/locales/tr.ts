@@ -4,6 +4,7 @@ import type { MessageKey } from "./en";
 /** Turkish UI dictionary. Keys must exactly match the English dictionary. */
 export const tr: Record<MessageKey, string> = {
   ...en,
+  "browser.semanticRetryingFallback": "Ses içeriği araması geçici olarak kullanılamıyor; dizin yeniden denerken dosya adı ve etiket eşleşmeleri gösteriliyor.",
   "automation.curveMenu": "Otomasyon noktası eğrisi",
   "automation.curve": "Eğri",
   "automation.curveLinear": "Doğrusal",

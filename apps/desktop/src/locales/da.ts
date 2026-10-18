@@ -4,6 +4,7 @@ import type { MessageKey } from "./en";
 /** Danish UI dictionary. Keys must exactly match the English dictionary. */
 export const da: Record<MessageKey, string> = {
   ...en,
+  "browser.semanticRetryingFallback": "Lydsøgning er midlertidigt utilgængelig; viser filnavn- og tagmatch, mens indekset prøver igen.",
   "automation.curveMenu": "Automationspunktets kurve",
   "automation.curve": "Kurve",
   "automation.curveLinear": "Lineær",

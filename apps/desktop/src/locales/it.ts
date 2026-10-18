@@ -4,6 +4,7 @@ import type { MessageKey } from "./en";
 /** Italian UI dictionary. Keys must exactly match the English dictionary. */
 export const it: Record<MessageKey, string> = {
   ...en,
+  "browser.semanticRetryingFallback": "La ricerca per contenuto audio non è temporaneamente disponibile; mostro le corrispondenze per nome file e tag mentre l’indice riprova.",
   "automation.curveMenu": "Curva del punto di automazione",
   "automation.curve": "Curva",
   "automation.curveLinear": "Lineare",

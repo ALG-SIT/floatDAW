@@ -4,6 +4,7 @@ import type { MessageKey } from "./en";
 /** French UI dictionary. Keys must exactly match the English dictionary. */
 export const fr: Record<MessageKey, string> = {
   ...en,
+  "browser.semanticRetryingFallback": "La recherche sonore est temporairement indisponible ; les résultats par nom de fichier et étiquette s’affichent pendant la nouvelle tentative de l’index.",
   "automation.curveMenu": "Courbe du point d’automation",
   "automation.curve": "Courbe",
   "automation.curveLinear": "Linéaire",

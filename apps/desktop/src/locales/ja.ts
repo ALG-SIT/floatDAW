@@ -4,6 +4,7 @@ import type { MessageKey } from "./en";
 /** Japanese UI dictionary. Keys must exactly match the English dictionary. */
 export const ja: Record<MessageKey, string> = {
   ...en,
+  "browser.semanticRetryingFallback": "音の内容による検索は一時的に利用できません。索引の再試行中はファイル名とタグで検索します。",
   "automation.curveMenu": "オートメーションポイントのカーブ",
   "automation.curve": "カーブ",
   "automation.curveLinear": "リニア",

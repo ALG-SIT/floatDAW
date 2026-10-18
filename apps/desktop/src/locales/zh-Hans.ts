@@ -4,6 +4,7 @@ import type { MessageKey } from "./en";
 /** Simplified Chinese UI dictionary. Keys must exactly match the English dictionary. */
 export const zhHans: Record<MessageKey, string> = {
   ...en,
+  "browser.semanticRetryingFallback": "声音内容搜索暂时不可用；索引重试期间将显示文件名和标签匹配结果。",
   "automation.curveMenu": "自动化点曲线",
   "automation.curve": "曲线",
   "automation.curveLinear": "线性",

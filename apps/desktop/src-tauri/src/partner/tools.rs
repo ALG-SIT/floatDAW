@@ -38,6 +38,7 @@ pub(crate) const INITIAL_SHARED_TOOLS: &[&str] = &[
     "get_plugin_sound",
     "get_plugin_sound_capture_status",
     "search_loop_library",
+    "get_loop_library_index_status",
     "inspect_loop_library_item",
     "refresh_loop_library_index",
     "load_plugin_sound",
@@ -104,6 +105,7 @@ const DRAFT_SAFE_OPERATIONS: &[&str] = &[
     // Searches and inspects the configured library without changing the
     // current project or its source files.
     "search_loop_library",
+    "get_loop_library_index_status",
     "inspect_loop_library_item",
 ];
 
@@ -401,6 +403,7 @@ mod tests {
         assert!(allowed_in_draft_mode("get_plugin_sound_capture_status"));
         assert!(allowed_in_draft_mode("refresh_loop_library_index"));
         assert!(allowed_in_draft_mode("search_loop_library"));
+        assert!(allowed_in_draft_mode("get_loop_library_index_status"));
         assert!(allowed_in_draft_mode("inspect_loop_library_item"));
         assert!(!allowed_in_draft_mode("index_plugin_sounds"));
         assert!(!allowed_in_draft_mode("load_plugin_sound"));
@@ -424,6 +427,7 @@ mod tests {
         assert!(is_read_only("get_plugin_sound_capture_status"));
         assert!(is_read_only("refresh_loop_library_index"));
         assert!(is_read_only("search_loop_library"));
+        assert!(is_read_only("get_loop_library_index_status"));
         assert!(is_read_only("inspect_loop_library_item"));
         assert!(!is_read_only("load_plugin_sound"));
         assert!(!is_read_only("index_plugin_sounds"));

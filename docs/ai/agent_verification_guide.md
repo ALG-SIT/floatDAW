@@ -97,6 +97,7 @@ Windows では Git Bash から実行する（PowerShell からは Git の bash.e
 
 ```powershell
 target/debug/floatctl.exe --project P refresh_loop_library_index '{}'
+target/debug/floatctl.exe --project P get_loop_library_index_status '{}'
 target/debug/floatctl.exe --project P search_loop_library '{"query":"warm dusty vinyl drum break","limit":10}'
 target/debug/floatctl.exe --project P inspect_loop_library_item '{"id":"loop:<id>"}'
 # 検索結果のpathを使い、通常のimport_media_new_trackへ接続する。
@@ -106,6 +107,8 @@ target/debug/floatctl.exe --project P state
 ```
 
 `search_loop_library`は保存済みindexから候補を検索し、バックグラウンド更新中は`index.indexing=true`を返す。`refresh_loop_library_index`は更新をキューへ入れ、直ちに現在の件数を返す。結果は設定済みfolderの実体パスに属する音源だけに絞る。AI Partnerは検索結果の`path`と`analysis.description`を確認して選択し、revisionを検査する通常のimport toolでプロジェクトへ追加する。
+
+更新中は`get_loop_library_index_status`で件数と`indexing`、`retry_pending`、失敗理由を確認する。この読み取りは索引更新もテキスト推論も起動しない。更新と再試行待ちが終わったら、同じ検索語で候補を取得する。
 
 ## 外部プラグイン（VST3）
 

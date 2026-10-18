@@ -16,10 +16,20 @@ export interface LoopLibraryProps {
   semanticSearchBusy?: boolean;
   semanticSearchPending?: boolean;
   semanticSearchNotice?: string;
+  onPollIndex?(): Promise<LoopLibraryIndexStatus>;
   onRefreshIndex?(): void;
   refreshIndexBusy?: boolean;
   loopFolders?: string[];
   onRemoveFolder?(folder: string): void;
+}
+
+export interface LoopLibraryIndexStatus {
+  indexing: boolean;
+  total: number;
+  embedded: number;
+  last_error: string | null;
+  retry_pending: boolean;
+  retry_after_seconds?: number | null;
 }
 
 export interface SemanticLoopResult extends LoopEntry {
@@ -42,6 +52,7 @@ export function LoopLibrary({
   semanticSearchBusy = false,
   semanticSearchPending = false,
   semanticSearchNotice,
+  onPollIndex,
   onRefreshIndex,
   refreshIndexBusy = false,
   loopFolders = [],
@@ -54,15 +65,60 @@ export function LoopLibrary({
 
   useEffect(() => {
     if (!semanticMode || !onSemanticSearch || !query.trim()) return;
-    const timeout = window.setTimeout(() => onSemanticSearch(query.trim()), 300);
-    return () => window.clearTimeout(timeout);
-  }, [onSemanticSearch, query, semanticMode]);
+    let cancelled = false;
+    let retryTimer: number | null = null;
+    const run = async () => {
+      if (cancelled) return;
+      if (onPollIndex) {
+        try {
+          const status = await onPollIndex();
+          if (cancelled) return;
+          if (status.indexing || status.retry_pending) return;
+        } catch {
+          if (!cancelled) retryTimer = window.setTimeout(() => void run(), 1500);
+          return;
+        }
+      }
+      if (!cancelled) onSemanticSearch(query.trim());
+    };
+    const timeout = window.setTimeout(() => {
+      void run();
+    }, 300);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeout);
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+    };
+  }, [onPollIndex, onSemanticSearch, query, semanticMode]);
 
   useEffect(() => {
     if (!semanticMode || !semanticSearchPending || semanticSearchBusy || !onSemanticSearch || !query.trim()) return;
-    const timeout = window.setTimeout(() => onSemanticSearch(query.trim()), 1500);
-    return () => window.clearTimeout(timeout);
-  }, [onSemanticSearch, query, semanticMode, semanticSearchPending, semanticSearchBusy]);
+    let cancelled = false;
+    let timeout: number | null = null;
+    const poll = async () => {
+      if (!onPollIndex) {
+        onSemanticSearch(query.trim());
+        return;
+      }
+      try {
+        const status = await onPollIndex();
+        if (cancelled) return;
+        if (status.indexing || status.retry_pending) {
+          timeout = window.setTimeout(() => void poll(), 1500);
+        } else {
+          onSemanticSearch(query.trim());
+          timeout = window.setTimeout(() => void poll(), 1500);
+        }
+      } catch {
+        if (!cancelled) timeout = window.setTimeout(() => void poll(), 1500);
+      }
+    };
+    timeout = window.setTimeout(() => void poll(), 1500);
+    return () => {
+      cancelled = true;
+      if (timeout !== null) window.clearTimeout(timeout);
+    };
+  }, [onPollIndex, onSemanticSearch, query, semanticMode, semanticSearchPending, semanticSearchBusy]);
 
   if (query !== prevQuery) {
     setPrevQuery(query);
@@ -118,7 +174,7 @@ export function LoopLibrary({
             ))}
           </div>
         </details>}
-        {semanticMode && semanticSearchBusy && <small role="status">{t("browser.searchingLoops")}</small>}
+        {semanticMode && (semanticSearchBusy || semanticSearchPending) && <small role="status">{t("browser.searchingLoops")}</small>}
         {semanticMode && semanticSearchNotice && <small role="status">{semanticSearchNotice}</small>}
       </div>}
       {entries.length === 0 && !hasSelectedSemanticResults ? (
