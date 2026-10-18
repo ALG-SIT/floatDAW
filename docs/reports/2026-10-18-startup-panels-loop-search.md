@@ -14,22 +14,22 @@
 | --- | --- |
 | `npm ci` | 成功 |
 | `npm run build` | 成功。既存のdynamic importとchunk sizeの警告あり |
-| `npm test` | Vitest 793件、sidecar 12件成功 |
-| `CI=1 FLOAT_UI_TEST_PORT=1451 npx playwright test` | 79件成功、最終実行の再試行0件 |
+| `npm test` | Vitest 795件、sidecar 12件成功 |
+| `CI=1 FLOAT_UI_TEST_PORT=1451 npx playwright test --workers=1` | 84件成功、最終実行の再試行0件 |
 | `cargo fmt --all -- --check` | 成功 |
-| `cargo test --workspace` | 1,612件成功、16件ignored |
+| `cargo test --workspace` | 成功。隔離子プロセスを含む集計1,620件、16件ignored |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 成功 |
 | `training_venv/bin/python -m pytest training` | 11件成功、1件skip |
 | `python3 -m unittest scripts/test_sound_embedding_worker.py` | 5件成功 |
-| `scripts/agent_accept.sh --work tmp/startup-layout-loop-acceptance --keep` | 成功。peak 0.5、48,896 frames、dropped 0、discontinuities 0 |
+| `scripts/agent_accept.sh --work tmp/pr46-final-agent-accept --keep` | 成功。peak 0.5、49,152 frames、dropped 0、discontinuities 0 |
 | `scripts/plugin_degrade_matrix.sh` | 15条件すべて成功 |
 | `CARGO_TARGET_DIR=tmp/pr46-miri-target cargo +nightly-2026-06-11 miri test -p float-engine --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact` | 1件成功 |
 | `python3 scripts/shared_production_accept.py --work tmp/pr46-shared-production --keep` | 成功。制作sessionの保存と再読み込みを確認 |
-| `scripts/ui_layout_check.sh --work tmp/pr46-ui-layout-fixed --keep` | 成功。Mixerとdevice chainのはみ出し0件 |
+| `scripts/ui_layout_check.sh --work tmp/pr46-final-layout --keep` | 成功。Mixerとdevice chainのはみ出し0件 |
 | `python3 -m unittest discover -s scripts -p test_ci_changes.py` | 6件成功 |
 | `cargo check -p float-desktop -p float-tools -p float-plugin -p float-plugin-sandbox --bins` | macOSで成功 |
 
-ブラウザーテストでは、ドラッグ開始位置のずれ、ポインターのキャンセル、幅の保存、狭い画面での上限、タブの矢印・Home・End操作と選択スタイルを確認した。初期の全体実行で要素のdetachが発生したケースは単独再実行で成功した。最終の全79件は再試行なしで成功した。
+ブラウザーテストでは、ドラッグ開始位置のずれ、ポインターのキャンセル、幅の保存、狭い画面での上限、タブの矢印・Home・End操作と選択スタイルを確認した。初期の全体実行で要素のdetachが発生したケースは単独再実行で成功した。並列実行で一時失敗した3件も、1 workerで全84件を再実行して成功した。最終実行の再試行は0件だった。
 
 ## 実モデルによるループの取り込み
 
@@ -72,7 +72,7 @@ GitHub Actionsの[run 39111780652](https://github.com/maluyuu/floatAIDAW/actions
 
 レイアウト検査は起動スキャンが終わるまで待ち、部分結果の画面では「DAWへ進む」を操作してから編集領域を測定する。検証用の相対パスは作業ディレクトリーが変わる前に絶対パスへ解決する。
 
-## レビュー指摘の回帰確認
+## 検索と索引更新の回帰確認
 
 ループ検索の回帰10件とプラグインカタログ17件が成功した。タイムアウト試験では8件の素材に対し、最初のバッチ失敗後に埋め込み呼び出しが増えないことを検査する。検索時のファイル照合をランキングにも適用し、変更済みの音声に古い解析やベクトルを返さない。検索語の推論に失敗した場合は、その構造化エラーを縮退理由へ返す。バックグラウンド推論のタイムアウトでは後続バッチを停止し、自動再試行に5分の間隔を設ける。
 
@@ -86,4 +86,24 @@ GitHub Actionsの[run 39111780652](https://github.com/maluyuu/floatAIDAW/actions
 
 並行した全体テストの先行実行で、VST3の隔離子プロセスが起動期限を超えたケースが1件あった。最終の全体実行ではsandboxの86件を含めて成功し、そのケースの単独再実行も成功した。期限の緩和やテストの無効化は行っていない。
 
-Agent APIへ公開した明示更新を含め、`verify_loop_search.py`を`tmp/pr46-round2-loop-acceptance`で再実行した。`refresh_loop_library_index`が受付状態を返し、プロジェクトのrevisionを変えずに検索・取り込み・Undoまで成功した。追加後のUI全体はVitest 793件、sidecar 12件、Playwright 79件が成功した。
+Agent APIへ公開した明示更新を含め、`verify_loop_search.py`を`tmp/pr46-round2-loop-acceptance`で再実行した。`refresh_loop_library_index`が受付状態を返し、プロジェクトのrevisionを変えずに検索・取り込み・Undoまで成功した。追加後のUI全体はVitest 795件、sidecar 12件、Playwright 79件が成功した。
+
+## 容量上限とバックグラウンド復旧
+
+索引の読み書きに共通の128 MiB上限を設けた。書き込みは上限付きのバッファーへ直列化し、超過した場合は最後の有効な索引を保持する。容量不足は4 KiB以下のstatus sidecarへ記録し、検索可能なベクトルが残る場合も警告を返す。診断区間はJSON化前に各256件へ制限し、元の件数と`diagnostics_truncated`を返す。容量不足の自動再試行を止め、Loopsの「フォルダー」から登録を減らして「ループを更新」で再開できる。登録解除は元の音声を削除しない。
+
+推論環境が使えない場合、設定エラー、タイムアウトは5分後、使用中の場合は10秒後にworker自身が再試行する。失敗がない待機中は索引を読まない。検索要求は直列化し、入力が変わった場合は最後のクエリーを処理する。外部の推論要求と競合した`busy`応答も再検索する。PartnerのDraftからも検索・解析情報取得・明示更新を使える。
+
+自動再試行の実プロセス検証は次のコマンドで再現できる。
+
+```sh
+python3 scripts/verify_loop_search.py --bin-dir target/debug --embedding-config '<config>/sound-library/embedding-runtime.json' --output tmp/pr46-automatic-retry-acceptance --verify-automatic-retry
+```
+
+存在しないPythonを指定して`not_available`を確認し、正しい設定へ戻した。検索・更新要求を送らずに待ち、修復から312.366秒で3件のベクトルを取得した。続いてAgent APIの明示更新、検索、解析情報取得、取り込み、音声出力、Undo、再起動後のキャッシュ再利用が成功した。出力は49,152 frames、peak 0.428654、RMS 0.111768、dropped 0、非有限サンプル0だった。この実行は他の検証と並行しており、待機を含む時間を前述の単独測定とは比較しない。
+
+フォルダー管理の画面は`tmp/ux-review/loop-folder-management.png`へ保存した。1280pxと1180pxのviewportで、登録解除と追加のボタンがブラウザー領域内に収まり、通知や検索結果と重ならないことを確認した。追加ラベルは全16ロケールへ翻訳し、Vitest 795件とsidecar 12件が成功した。
+
+## ビルド成果物の再生成
+
+検証中にSSD上のarchive作成がI/Oエラーになり、一時的にビルドディレクトリーへのアクセスも失敗した。ソース差分をMac側へ退避し、実行中のCargoを停止してから`cargo clean -p float-desktop`で対象パッケージの生成物だけを再生成した。依存クレートのキャッシュ、ソース、プロジェクト実データは保持した。SSDの空きは約8.7 GiBから128 GiBへ回復し、その後のdesktopビルド、workspaceテスト、Clippy、headless受け入れ、実モデル検証が成功した。
