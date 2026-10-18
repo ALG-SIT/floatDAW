@@ -40,6 +40,30 @@ it("renders transient arm state and filters the audio input selector", () => {
   expect(html).toContain('max="6"');
 });
 
+it("reorders tracks through the existing track drag payload", async () => {
+  const onReorder = vi.fn();
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  await act(async () => root.render(<I18nProvider initialLanguage="en"><TrackHeader
+    {...defaultProps} index={2} onReorder={onReorder}
+  /></I18nProvider>));
+  const header = host.querySelector<HTMLElement>(".track-header")!;
+  const values = new Map<string, string>();
+  const dataTransfer = {
+    effectAllowed: "", dropEffect: "",
+    setData: (type: string, value: string) => values.set(type, value),
+    getData: (type: string) => values.get(type) ?? "",
+  };
+  await act(async () => header.dispatchEvent(Object.assign(new Event("dragstart", { bubbles: true, cancelable: true }), { dataTransfer })));
+  expect(values.get("application/x-float-track-id")).toBe(track.track_id);
+  values.set("application/x-float-track-id", "source-track");
+  await act(async () => header.dispatchEvent(Object.assign(new Event("drop", { bubbles: true, cancelable: true }), { dataTransfer })));
+  expect(onReorder).toHaveBeenCalledExactlyOnceWith("source-track", 2);
+  await act(async () => root.unmount());
+  host.remove();
+});
+
 it("normalizes Default Input to null when changing the track input", async () => {
   const onInputSource = vi.fn();
   const host = document.createElement("div");

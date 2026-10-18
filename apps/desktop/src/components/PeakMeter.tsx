@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 
 import { useTrackMeter } from "../meteringStore";
@@ -28,6 +28,10 @@ export default function PeakMeter({ trackId, level: propLevel, orientation = "ve
   const [hold, setHold] = useState(0);
   const clipTimer = useRef<number | undefined>(undefined);
   const latestLevel = useRef(level);
+  const lastLevel = useRef<[number, number] | null>(null);
+  const levelIsFalling = useRef<[boolean, boolean]>([false, false]);
+  const lastHold = useRef<number | null>(null);
+  const holdIsFalling = useRef(false);
   latestLevel.current = level;
 
   useEffect(() => {
@@ -55,10 +59,37 @@ export default function PeakMeter({ trackId, level: propLevel, orientation = "ve
     return () => window.clearInterval(timer);
   }, []);
 
+  useLayoutEffect(() => {
+    if (!level) {
+      lastLevel.current = null;
+      levelIsFalling.current = [false, false];
+    } else if (!lastLevel.current || level[0] !== lastLevel.current[0] || level[1] !== lastLevel.current[1]) {
+      levelIsFalling.current = lastLevel.current
+        ? [level[0] < lastLevel.current[0], level[1] < lastLevel.current[1]]
+        : [false, false];
+      lastLevel.current = [level[0], level[1]];
+    }
+    if (lastHold.current !== hold) {
+      holdIsFalling.current = lastHold.current !== null && hold < lastHold.current;
+      lastHold.current = hold;
+    }
+  }, [level, hold]);
+
   if (!level) return null;
 
   const pct = (v: number) => `${Math.max(0, Math.min(100, ((20 * Math.log10(Math.max(v, .001)) + 60) / 60) * 100))}%`;
   const axis = orientation === "vertical" ? "height" : "width";
+  const holdAxis = orientation === "vertical" ? "bottom" : "left";
+  const levelChanged = lastLevel.current !== null
+    && (level[0] !== lastLevel.current[0] || level[1] !== lastLevel.current[1]);
+  const holdChanged = lastHold.current !== null && hold !== lastHold.current;
+  const levelTransition = (index: 0 | 1) => {
+    const falling = levelChanged ? level[index] < lastLevel.current![index] : levelIsFalling.current[index];
+    return falling ? `${axis} 80ms linear` : "none";
+  };
+  const holdTransition = (holdChanged ? hold < lastHold.current! : holdIsFalling.current)
+    ? `${holdAxis} 100ms linear`
+    : "none";
   const reset = () => { setClip(false); setHold(0); window.clearTimeout(clipTimer.current); };
 
   return <button
@@ -66,7 +97,7 @@ export default function PeakMeter({ trackId, level: propLevel, orientation = "ve
     title={t("peakmeter.resetTitle")}
     onClick={(e) => { e.stopPropagation(); reset(); }}
   >
-    <i style={{ [axis]: pct(level[0]) }} /><i style={{ [axis]: pct(level[1]) }} />
-    <b className="peak-meter-hold" style={{ [orientation === "vertical" ? "bottom" : "left"]: pct(hold) }} />
+    <i style={{ [axis]: pct(level[0]), transition: levelTransition(0) }} /><i style={{ [axis]: pct(level[1]), transition: levelTransition(1) }} />
+    <b className="peak-meter-hold" style={{ [holdAxis]: pct(hold), transition: holdTransition }} />
   </button>;
 }

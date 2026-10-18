@@ -1,0 +1,80 @@
+.tempo-map-body {
+  display: grid;
+  gap: 8px;
+  align-items: stretch;
+  width: 100%;
+}
+
+.tempo-map-list {
+  display: grid;
+  gap: 5px;
+  width: 100%;
+}
+
+.tempo-map-entry {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 5px;
+  width: 100%;
+  padding: 5px 6px;
+  box-sizing: border-box;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  background: var(--surface-1);
+}
+
+.tempo-map-entry > button:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+.tempo-map-entry form,
+.tempo-map-add {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: end;
+  gap: 7px;
+  width: 100%;
+}
+
+.tempo-map-entry.editing,
+.tempo-map-add {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.tempo-map-entry label,
+.tempo-map-add label {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.tempo-map-entry input,
+.tempo-map-add input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.tempo-map-entry form > button,
+.tempo-map-add > button {
+  min-width: 0;
+}
+
+.tempo-map-entry form > .tempo-map-error,
+.tempo-map-add > .tempo-map-error {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 360px) {
+  .tempo-map-entry {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .tempo-map-entry > button:first-child {
+    grid-column: 1 / -1;
+  }
+}

@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useLayoutEffect, useRef } from "react";
 import { useI18n } from "../i18n";
 import { formatLevelReadout, NO_READING } from "./dbMapping";
 import { MasterMeterView } from "../types";
@@ -28,6 +28,34 @@ export default function MasterMeter() {
 
   // -14 LUFS line position
   const targetLufsLine = lufsToPct(-14);
+  const barHeights = {
+    momentary: lufsToPct(lufsM),
+    shortterm: lufsToPct(lufsS),
+    integrated: lufsToPct(lufsI),
+  };
+  const lastBarHeights = useRef<typeof barHeights | null>(null);
+  const barIsFalling = useRef({ momentary: false, shortterm: false, integrated: false });
+  const priorBarHeights = lastBarHeights.current;
+  const barHeightsChanged = priorBarHeights !== null &&
+    (barHeights.momentary !== priorBarHeights.momentary
+      || barHeights.shortterm !== priorBarHeights.shortterm
+      || barHeights.integrated !== priorBarHeights.integrated);
+  useLayoutEffect(() => {
+    if (barHeightsChanged) {
+      barIsFalling.current = {
+        momentary: barHeights.momentary < priorBarHeights!.momentary,
+        shortterm: barHeights.shortterm < priorBarHeights!.shortterm,
+        integrated: barHeights.integrated < priorBarHeights!.integrated,
+      };
+    } else if (priorBarHeights === null) {
+      barIsFalling.current = { momentary: false, shortterm: false, integrated: false };
+    }
+    lastBarHeights.current = barHeights;
+  }, [barHeights.momentary, barHeights.shortterm, barHeights.integrated]);
+  const downwardTransition = (key: keyof typeof barHeights, duration: number) =>
+    (barHeightsChanged ? barHeights[key] < priorBarHeights![key] : barIsFalling.current[key])
+      ? `height ${duration}ms linear`
+      : "none";
 
   return (
     <div className="master-meter-container">
@@ -54,7 +82,7 @@ export default function MasterMeter() {
         <div className="lufs-bar-wrapper" title={`${t("metering.lufs_m")}: ${formatDb(lufsM)}`}>
           <span className="bar-label">M</span>
           <div className="lufs-bar-bg">
-            <div className="lufs-bar-fill momentary" style={{ height: `${lufsToPct(lufsM)}%` }} />
+            <div className="lufs-bar-fill momentary" style={{ height: `${barHeights.momentary}%`, transition: downwardTransition("momentary", 100) }} />
             <div className="lufs-target-line" style={{ bottom: `${targetLufsLine}%` }} title={t("metering.target")} />
           </div>
         </div>
@@ -62,7 +90,7 @@ export default function MasterMeter() {
         <div className="lufs-bar-wrapper" title={`${t("metering.lufs_s")}: ${formatLoudness(lufsS)}`}>
           <span className="bar-label">S</span>
           <div className="lufs-bar-bg">
-            <div className="lufs-bar-fill shortterm" style={{ height: `${lufsToPct(lufsS)}%` }} />
+            <div className="lufs-bar-fill shortterm" style={{ height: `${barHeights.shortterm}%`, transition: downwardTransition("shortterm", 120) }} />
             <div className="lufs-target-line" style={{ bottom: `${targetLufsLine}%` }} />
           </div>
         </div>
@@ -70,7 +98,7 @@ export default function MasterMeter() {
         <div className="lufs-bar-wrapper" title={`${t("metering.lufs_i")}: ${formatLoudness(lufsI)}`}>
           <span className="bar-label">I</span>
           <div className="lufs-bar-bg">
-            <div className="lufs-bar-fill integrated" style={{ height: `${lufsToPct(lufsI)}%` }} />
+            <div className="lufs-bar-fill integrated" style={{ height: `${barHeights.integrated}%`, transition: downwardTransition("integrated", 180) }} />
             <div className="lufs-target-line" style={{ bottom: `${targetLufsLine}%` }} />
           </div>
         </div>

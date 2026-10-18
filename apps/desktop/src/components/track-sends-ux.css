@@ -1,0 +1,57 @@
+.mixer-sends,
+.device-sends-panel {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sends-list,
+.device-sends-list {
+  min-width: 0;
+  overflow-x: hidden;
+}
+
+.mixer-send-item,
+.device-send-item {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.send-item-header {
+  align-items: flex-start;
+  min-width: 0;
+}
+
+.send-dest-name {
+  min-width: 0;
+  overflow: visible;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  line-height: 1.35;
+}
+
+.send-unavailable-badge {
+  margin-top: 1px;
+}
+
+.send-multibus-selectors,
+.send-port-field,
+.send-port-select,
+.send-controls,
+.add-send-wrapper,
+.add-send-select {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.send-port-select,
+.add-send-select {
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mixer-send-item .send-controls {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}

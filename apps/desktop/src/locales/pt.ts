@@ -4,6 +4,10 @@ import type { MessageKey } from "./en";
 /** Portuguese (Brazilian) UI dictionary. Keys must exactly match the English dictionary. */
 export const pt: Record<MessageKey, string> = {
   ...en,
+  "settings.tabEditing": "Edição",
+  "settings.editorPreferencesDescription": "Estas definições aplicam-se à área de edição neste dispositivo.",
+  "settings.editorSnapModeDescription": "Escolha a grelha predefinida para mover e posicionar clips.",
+  "settings.editorFollowPlayheadDescription": "Desloque a linha temporal para manter o cursor visível durante a reprodução.",
   "browser.semanticRetryingFallback": "A busca por som está temporariamente indisponível; exibindo resultados por nome de arquivo e etiquetas enquanto o índice tenta novamente.",
   "browser.loopIndexRefreshFailed": "Falha ao atualizar o índice de loops. Uma nova tentativa será feita em segundo plano; os resultados já obtidos continuam visíveis.",
   "automation.curveMenu": "Curva do ponto de automação",

@@ -4,6 +4,10 @@ import type { MessageKey } from "./en";
 /** Spanish UI dictionary. Keys must exactly match the English dictionary. */
 export const es: Record<MessageKey, string> = {
   ...en,
+  "settings.tabEditing": "Edición",
+  "settings.editorPreferencesDescription": "Estos ajustes se aplican al espacio de edición de este dispositivo.",
+  "settings.editorSnapModeDescription": "Elige la cuadrícula predeterminada para mover y colocar clips.",
+  "settings.editorFollowPlayheadDescription": "Desplaza la línea de tiempo para mantener visible el cabezal durante la reproducción.",
   "browser.semanticRetryingFallback": "La búsqueda por sonido no está disponible temporalmente; se muestran coincidencias de nombres y etiquetas mientras se reintenta el índice.",
   "browser.loopIndexRefreshFailed": "No se pudo actualizar el índice de loops. Se volverá a intentar en segundo plano y se muestran los resultados ya obtenidos.",
   "automation.curveMenu": "Curva del punto de automatización",

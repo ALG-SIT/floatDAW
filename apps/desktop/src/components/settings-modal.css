@@ -1,0 +1,101 @@
+.settings-dialog.settings-modal-shell {
+  min-width: 0;
+  width: min(860px, calc(100vw - 32px));
+  max-height: min(760px, calc(100dvh - 32px));
+  display: flex;
+  flex-direction: column;
+}
+
+.settings-modal-layout {
+  display: grid;
+  grid-template-columns: 176px minmax(0, 1fr);
+  gap: 20px;
+  min-height: 0;
+  flex: 1;
+}
+
+.settings-modal-layout > .settings-tabs {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  min-width: 0;
+  padding-right: 12px;
+  border-right: 1px solid var(--line);
+}
+
+.settings-modal-layout > .settings-tabs button {
+  flex: 0 0 auto;
+  min-height: 38px;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  text-align: left;
+  white-space: normal;
+}
+
+.settings-modal-layout > .settings-tabs button.active {
+  border-color: var(--line-soft);
+  background: var(--surface-2);
+  color: var(--text-primary);
+}
+
+.settings-content {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  padding: 2px 4px 4px 0;
+}
+
+.settings-content > .settings-section,
+.settings-content > .plugins-settings-section {
+  min-width: 0;
+}
+
+.settings-content .export-field > label {
+  color: var(--text-primary);
+}
+
+.settings-content .settings-actual {
+  padding: 8px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--text-secondary);
+  opacity: 1;
+}
+
+.settings-feedback {
+  min-height: 20px;
+}
+
+.settings-feedback > :empty {
+  display: none;
+}
+
+@media (max-width: 640px) {
+  .settings-dialog.settings-modal-shell {
+    width: calc(100vw - 20px);
+    max-height: calc(100dvh - 20px);
+    padding: 14px;
+  }
+
+  .settings-modal-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+
+  .settings-modal-layout > .settings-tabs {
+    flex-direction: row;
+    overflow-x: auto;
+    padding: 0 0 8px;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .settings-modal-layout > .settings-tabs button {
+    flex: 0 0 auto;
+    min-height: 34px;
+    text-align: center;
+  }
+}

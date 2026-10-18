@@ -4,6 +4,10 @@ import type { MessageKey } from "./en";
 /** Vietnamese UI dictionary. Keys must exactly match the English dictionary. */
 export const vi: Record<MessageKey, string> = {
   ...en,
+  "settings.tabEditing": "Chỉnh sửa",
+  "settings.editorPreferencesDescription": "Các thiết lập này áp dụng cho vùng chỉnh sửa trên thiết bị này.",
+  "settings.editorSnapModeDescription": "Chọn lưới mặc định để di chuyển và đặt đoạn âm thanh.",
+  "settings.editorFollowPlayheadDescription": "Cuộn dòng thời gian để giữ đầu phát hiển thị khi phát.",
   "browser.semanticRetryingFallback": "Tìm kiếm theo âm thanh tạm thời không khả dụng; đang hiển thị kết quả theo tên tệp và thẻ trong khi chỉ mục thử lại.",
   "browser.loopIndexRefreshFailed": "Không thể cập nhật chỉ mục loop. Sẽ thử lại trong nền và hiển thị các kết quả đã tải.",
   "automation.curveMenu": "Đường cong điểm tự động hóa",

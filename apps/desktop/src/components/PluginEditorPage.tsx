@@ -1,3 +1,5 @@
+import { handleNativeTextEdit } from "../nativeTextEdit";
+import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "../i18n";
@@ -265,6 +267,15 @@ export function PluginEditorPage({
   pollIntervalMs = 500,
   meterIntervalMs = 50,
 }: PluginEditorPageProps) {
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void listen<string>("float://native-menu-action", event => {
+      if (!cancelled) handleNativeTextEdit(event.payload);
+    }).then(stop => { if (cancelled) stop(); else unlisten = stop; }).catch(() => undefined);
+    return () => { cancelled = true; unlisten?.(); };
+  }, []);
+
   const { t } = useI18n();
 
   const [state, setState] = useState<PluginEditorState | null>(null);

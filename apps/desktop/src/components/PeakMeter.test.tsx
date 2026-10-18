@@ -5,6 +5,7 @@ import React from "react";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import PeakMeter from "./PeakMeter";
+import { resetMeteringForTest, updateMetering } from "../meteringStore";
 
 // React 19 flags act() usage through this global.
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -61,13 +62,49 @@ describe("PeakMeter clip indication", () => {
   it("holds the peak marker above a level that has already fallen away", () => {
     const view = mount([0.9, 0.9]);
     const holdWidth = () => (view.meter().querySelector(".peak-meter-hold") as HTMLElement).style.left;
+    expect((view.meter().querySelector("i") as HTMLElement).style.transition).toBe("none");
+    expect((view.meter().querySelector(".peak-meter-hold") as HTMLElement).style.transition).toBe("none");
     const loud = holdWidth();
 
     view.render([0.001, 0.001]);
+    expect((view.meter().querySelector("i") as HTMLElement).style.transition).toBe("width 80ms linear");
+    expect((view.meter().querySelector(".peak-meter-hold") as HTMLElement).style.transition).toBe("left 100ms linear");
     const afterOneDrop = holdWidth();
     expect(afterOneDrop).not.toEqual("0%");
     expect(parseFloat(afterOneDrop)).toBeLessThan(parseFloat(loud));
     view.unmount();
+  });
+
+  it("shows rising levels immediately and eases only falling levels", () => {
+    const view = mount([0.3, 0.4]);
+    const levels = () => Array.from(view.meter().querySelectorAll("i")) as HTMLElement[];
+    expect(levels().every((level) => level.style.transition === "none")).toBe(true);
+
+    view.render([0.1, 0.2]);
+    expect(levels().map((level) => level.style.transition)).toEqual([
+      "width 80ms linear",
+      "width 80ms linear",
+    ]);
+
+    view.render([0.8, 0.9]);
+    expect(levels().every((level) => level.style.transition === "none")).toBe(true);
+    view.unmount();
+  });
+
+  it("keeps hook order when a track meter appears and disappears", () => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    act(() => root.render(<PeakMeter trackId="track-1" />));
+    expect(host.querySelector(".peak-meter")).toBeNull();
+
+    act(() => updateMetering({ tracks: { "track-1": [0.4, 0.5] } }));
+    expect(host.querySelector(".peak-meter")).not.toBeNull();
+    act(() => updateMetering({ tracks: {} }));
+    expect(host.querySelector(".peak-meter")).toBeNull();
+
+    act(() => root.unmount());
+    resetMeteringForTest();
   });
 
   it("decays a held peak to silence even when no new level tuple arrives", () => {

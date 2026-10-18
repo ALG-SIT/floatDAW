@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { PeakData } from "./renderer";
 import { garbageCollectPeakCache, needsPeakRequest } from "./peakCache";
+import { peakQueryPlan } from "./waveform";
 
 const peak = (startFrame: number, endFrame: number, bins = 100): PeakData => ({
   data: new Float32Array(bins * 2), startFrame, endFrame, bins, mediaId: "media-a",
@@ -33,5 +34,29 @@ describe("timeline peak cache", () => {
     expect(garbageCollectPeakCache(cache, pending, new Set(["live"]))).toEqual(["deleted"]);
     expect([...cache.keys()]).toEqual(["live"]);
     expect([...pending.keys()]).toEqual(["live"]);
+  });
+
+  it("reuses overscan coverage for small scrolls and refetches outside coverage or at higher zoom", () => {
+    const first = peakQueryPlan(0, 1_000_000, -1_000, 10_000, 640)!;
+    const cachedPeak: PeakData = {
+      data: new Float32Array(first.bins * 2),
+      bins: first.bins,
+      startFrame: first.startFrame,
+      endFrame: first.endFrame,
+      mediaId: "media-a",
+    };
+    const cache = new Map([["clip", cachedPeak]]);
+    const request = (plan: NonNullable<ReturnType<typeof peakQueryPlan>>) => ({
+      clipId: "clip", mediaId: "media-a", ...plan,
+    });
+
+    const smallScroll = peakQueryPlan(0, 1_000_000, -1_100, 10_000, 640)!;
+    expect(needsPeakRequest(cache, request(smallScroll))).toBe(false);
+
+    const outsideOverscan = peakQueryPlan(0, 1_000_000, -2_000, 10_000, 640)!;
+    expect(needsPeakRequest(cache, request(outsideOverscan))).toBe(true);
+
+    const zoomedIn = peakQueryPlan(0, 1_000_000, -1_000, 20_000, 640)!;
+    expect(needsPeakRequest(cache, request(zoomedIn))).toBe(true);
   });
 });

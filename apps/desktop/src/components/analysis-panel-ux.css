@@ -1,0 +1,27 @@
+.analysis-panel > .analysis-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: stretch;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: var(--surface-1);
+}
+
+.analysis-panel > .analysis-controls .analysis-run {
+  min-height: 38px;
+  justify-self: stretch;
+  font-weight: 650;
+}
+
+.analysis-panel > .analysis-controls .analysis-scope {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: 100%;
+}
+
+.analysis-panel > .analysis-controls .analysis-scope button {
+  min-width: 0;
+  white-space: normal;
+}

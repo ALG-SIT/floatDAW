@@ -6,6 +6,9 @@ export interface PeakQueryPlan {
   startFrame: number;
   endFrame: number;
   bins: number;
+  visibleStartFrame: number;
+  visibleEndFrame: number;
+  visibleBins: number;
 }
 
 export interface WaveformColumn {
@@ -15,18 +18,66 @@ export interface WaveformColumn {
   max: number;
 }
 
-/** Builds the one-cache-entry/full-source-range query invariant. */
+/** Builds a peak query for the visible source segment plus a scroll-stable overscan. */
 export function peakQueryPlan(
   sourceStart: number,
   sourceLength: number,
-  clipWidthCss: number,
+  fullX: number,
+  fullW: number,
+  viewportWidthPx: number,
+  devicePixelRatio = 1,
+  overscanCss = 128,
 ): PeakQueryPlan | null {
   if (!Number.isSafeInteger(sourceStart) || !Number.isSafeInteger(sourceLength)
-    || sourceStart < 0 || sourceLength <= 0 || clipWidthCss <= 0) return null;
+    || !Number.isSafeInteger(sourceStart + sourceLength) || sourceStart < 0 || sourceLength <= 0
+    || !Number.isFinite(fullX) || !Number.isFinite(fullW) || fullW <= 0
+    || !Number.isFinite(viewportWidthPx) || viewportWidthPx <= 0
+    || !Number.isFinite(devicePixelRatio) || devicePixelRatio <= 0
+    || !Number.isFinite(overscanCss) || overscanCss < 0) return null;
+  const clipEndX = fullX + fullW;
+  const visibleStartX = Math.max(0, fullX);
+  const visibleEndX = Math.min(viewportWidthPx, clipEndX);
+  if (visibleEndX <= visibleStartX) return null;
+  const overscanPx = overscanCss * devicePixelRatio;
+  const queryStartX = Math.max(fullX, visibleStartX - overscanPx);
+  const queryEndX = Math.min(clipEndX, visibleEndX + overscanPx);
+  const frameAt = (x: number) => sourceStart + ((x - fullX) / fullW) * sourceLength;
+  const sourceEnd = sourceStart + sourceLength;
+  const visibleStartFrame = Math.max(sourceStart, Math.floor(frameAt(visibleStartX)));
+  const visibleEndFrame = Math.min(sourceEnd, Math.ceil(frameAt(visibleEndX)));
+  const startFrame = Math.max(sourceStart, Math.floor(frameAt(queryStartX)));
+  const endFrame = Math.min(sourceEnd, Math.ceil(frameAt(queryEndX)));
+  if (endFrame <= startFrame || visibleEndFrame <= visibleStartFrame) return null;
+  const queryPixelWidth = queryEndX - queryStartX;
+  return {
+    startFrame,
+    endFrame,
+    // One bin per physical pixel keeps the visible portion crisp. A bounded
+    // overscan means small scrolls reuse the same cache entry.
+    bins: Math.max(4, Math.min(MAX_PEAK_BINS, Math.ceil(queryPixelWidth))),
+    visibleStartFrame,
+    visibleEndFrame,
+    visibleBins: Math.max(1, Math.ceil(visibleEndX - visibleStartX)),
+  };
+}
+
+/** Queries one complete source pass at the resolution used by a repeated clip. */
+export function loopedPeakQueryPlan(
+  sourceStart: number,
+  sourceLength: number,
+  periodWidthPx: number,
+): PeakQueryPlan | null {
+  if (!Number.isSafeInteger(sourceStart) || !Number.isSafeInteger(sourceLength)
+    || !Number.isSafeInteger(sourceStart + sourceLength) || sourceStart < 0 || sourceLength <= 0
+    || !Number.isFinite(periodWidthPx) || periodWidthPx <= 0) return null;
+  const bins = Math.max(4, Math.min(MAX_PEAK_BINS, Math.ceil(periodWidthPx)));
   return {
     startFrame: sourceStart,
     endFrame: sourceStart + sourceLength,
-    bins: Math.max(4, Math.min(MAX_PEAK_BINS, Math.ceil(clipWidthCss / 2))),
+    bins,
+    visibleStartFrame: sourceStart,
+    visibleEndFrame: sourceStart + sourceLength,
+    visibleBins: bins,
   };
 }
 

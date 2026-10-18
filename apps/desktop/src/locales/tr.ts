@@ -4,6 +4,10 @@ import type { MessageKey } from "./en";
 /** Turkish UI dictionary. Keys must exactly match the English dictionary. */
 export const tr: Record<MessageKey, string> = {
   ...en,
+  "settings.tabEditing": "Düzenleme",
+  "settings.editorPreferencesDescription": "Bu ayarlar bu cihazdaki düzenleme alanına uygulanır.",
+  "settings.editorSnapModeDescription": "Klipleri taşıma ve yerleştirme için varsayılan ızgarayı seçin.",
+  "settings.editorFollowPlayheadDescription": "Çalma sırasında oynatma imlecini görünür tutmak için zaman çizelgesini kaydırın.",
   "browser.semanticRetryingFallback": "Ses içeriği araması geçici olarak kullanılamıyor; dizin yeniden denerken dosya adı ve etiket eşleşmeleri gösteriliyor.",
   "browser.loopIndexRefreshFailed": "Döngü dizini güncellenemedi. Arka planda yeniden denenecek ve alınmış sonuçlar gösterilecek.",
   "automation.curveMenu": "Otomasyon noktası eğrisi",

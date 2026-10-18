@@ -1,3 +1,4 @@
+import { handleNativeTextEdit } from "./nativeTextEdit";
 import { ClipPreview } from "./components/ClipPreview";
 import { availableBottomTabsFor, resolveBottomTab, type BottomTab } from "./bottomTabs";
 import { PanelTabs } from "./components/PanelTabs";
@@ -29,7 +30,7 @@ import {
 import { initialUiState, reduceUiState } from "./state";
 import Timeline, { TimelineRef } from "./Timeline";
 import { PianoRoll } from "./PianoRoll";
-import { SNAP_MODES, type SnapMode } from "./arrangementEditing";
+import { type SnapMode } from "./arrangementEditing";
 import Fader from "./components/Fader";
 import Knob, { formatPan } from "./components/Knob";
 import PeakMeter from "./components/PeakMeter";
@@ -38,6 +39,7 @@ import SpectrumAnalyzer from "./components/SpectrumAnalyzer";
 import TrackHeader from "./components/TrackHeader";
 import { trackColor } from "./components/trackColors";
 import { RealtimeParamPreview } from "./realtimeParamPreview";
+import { readEditorPreferences, writeSnapMode, subscribeEditorPreferences } from "./editorPreferences";
 import SettingsModal from "./components/SettingsModal";
 import { applyThemePreference } from "./theme";
 import { SaveTemplateModal } from "./components/SaveTemplateModal";
@@ -72,6 +74,7 @@ export { SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 import { formatMessage, resolveLanguage, useI18n } from "./i18n";
 import type { MessageKey } from "./locales/en";
 import { describeExportError } from "./exportErrors";
+import { EXPORT_FORMATS, exportFormatFromPath, withExportExtension, normalizeExportOptions, type ExportFileFormat } from "./exportFormat";
 
 export interface ChatMessage {
   id: string;
@@ -197,7 +200,6 @@ import { EmptyTimelinePrompt } from "./components/EmptyTimelinePrompt";
 import { MarkdownMessage } from "./components/MarkdownMessage";
 import { useModalFocus } from "./useModalFocus";
 import { TransportOptions } from "./components/TransportOptions";
-import { AudioEventHistory } from "./components/AudioEventHistory";
 import { ContextInspector } from "./components/ContextInspector";
 import type { InspectorSelection } from "./components/ContextInspector";
 import { buildAbstractTrackBatch } from "./components/ContextInspector";
@@ -1454,6 +1456,18 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   }
   useEffect(() => () => auditionSchedulerRef.current?.dispose(), []);
   const [ui, dispatch] = useReducer(reduceUiState, initialUiState);
+  const nativeMenuActions = useRef<Record<string, () => void>>({});
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void listen<string>("float://native-menu-action", event => {
+      if (cancelled) return;
+      if (handleNativeTextEdit(event.payload)) return;
+      if (!document.querySelector('[role="dialog"][aria-modal="true"]')) nativeMenuActions.current[event.payload]?.();
+    }).then(stop => { if (cancelled) stop(); else unlisten = stop; }).catch(() => undefined);
+    return () => { cancelled = true; unlisten?.(); };
+  }, []);
+
   const timelineRef = useRef<TimelineRef | null>(null);
   const pendingTimelineSource = useRef<"ui" | "keyboard">("ui");
   const { t, setLanguage } = useI18n();
@@ -1693,9 +1707,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           <strong>{entry.label}</strong>
           <span title={entry.actor.type === "ai" ? entry.actor.session_id : undefined}>{actorLabel(entry, t)}{clock ? ` · ${clock}` : ""}</span>
         </div>
-        <small>
-          {t("history.changesCount", { count: entry.diff_summary.change_count })} · {t("history.revertsLabel", { label: entry.undo_label })}
-        </small>
+        <details className="history-entry-details"><summary>{t("history.changesCount", { count: entry.diff_summary.change_count })}</summary><p>{t("history.revertsLabel", { label: entry.undo_label })}</p><small>{entry.diff_summary.operations.join(", ")}</small></details>
       </article>
     );
   };
@@ -1711,17 +1723,12 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const [lastSelectedClipId, setLastSelectedClipId] = useState<string | null>(null);
   // Snap defaults to the zoom-adaptive grid so drags land on musical positions;
   // the user's choice is remembered across sessions.
-  const [snapMode, setSnapModeState] = useState<SnapMode>(() => {
-    try {
-      const saved = localStorage.getItem("float-snap-mode");
-      if (saved && SNAP_MODES.includes(saved as SnapMode)) return saved as SnapMode;
-    } catch { /* storage unavailable: fall back to the default */ }
-    return "auto";
-  });
+  const [snapMode, setSnapModeState] = useState<SnapMode>(() => readEditorPreferences().snapMode);
   const setSnapMode = useCallback((mode: SnapMode) => {
     setSnapModeState(mode);
-    try { localStorage.setItem("float-snap-mode", mode); } catch { /* best effort */ }
+    writeSnapMode(mode);
   }, []);
+  useEffect(() => subscribeEditorPreferences(preferences => setSnapModeState(preferences.snapMode)), []);
   const [previews, setPreviews] = useState<Record<string, ComparePreviewResult>>({});
   const [loudnessMatchedPreview, setLoudnessMatchedPreview] = useState(true);
   const [parameterMetadata, setParameterMetadata] = useState<ParameterMetadata[]>([]);
@@ -1776,7 +1783,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   // the side-panel slot. Contextual actions must therefore reveal the dock;
   // otherwise a successful action changes an invisible panel.
   const revealContextPanel = useCallback(
-    (tab: "partner" | "inspector") => {
+    (tab: "partner" | "inspector" | "history" | "analysis") => {
       panelOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       setContextTab(tab);
       setContextOpen(true);
@@ -1879,6 +1886,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     browserQueryRef.current = query;
     setBrowserQuery(query);
   };
+  const [forceNewInstrumentTrack, setForceNewInstrumentTrack] = useState(false);
   const [browserTab, setBrowserTab] = useState<"add" | "project" | "loops" | "sections">("add");
   const loopLibraryActiveRef = useRef(false);
   const loopLibraryLifecycleEpoch = useRef(0);
@@ -1904,7 +1912,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const [bottomOpen, setBottomOpen] = useState(true);
   const bottomToggleRef = useRef<HTMLButtonElement>(null);
   const openBottomTab = useCallback((tab: BottomTab) => {
-    setBottomTab(tab);
+    setBottomTab(tab === "device" ? "mixer" : tab);
     setBottomOpen(true);
   }, []);
 
@@ -1928,6 +1936,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     is_stem: false,
     tail_seconds: 2,
   });
+  const [exportFileFormat, setExportFileFormat] = useState<ExportFileFormat>("wav");
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgressReceived, setExportProgressReceived] = useState(false);
@@ -2553,7 +2562,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       });
 
       await invoke("export_audio", {
-        config: exportConfig,
+        config: { ...normalizeExportOptions(exportConfig, exportFileFormat), output_path: withExportExtension(exportConfig.output_path, exportFileFormat) },
       });
     } catch (error) {
       unlisten?.();
@@ -2567,7 +2576,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         degraded: false,
       });
     }
-  }, [exportConfig]);
+  }, [exportConfig, exportFileFormat]);
 
   const armTrack = useCallback(async (track: TrackDetail, source?: string | null) => {
     const current = ui.project?.recording;
@@ -2696,13 +2705,13 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   );
 
   const handleInsertPluginFromCatalog = useCallback(
-    (plugin: PluginCatalogEntry) => {
+    (plugin: PluginCatalogEntry, forceNewTrack = false) => {
       const currentSelectedTrack = tracks.find((track) => track.track_id === selectedTrackId) ?? null;
       if (!canInsertCatalogPlugin(plugin, currentSelectedTrack, tracks)) return;
       const instanceId = crypto.randomUUID();
 
       if (plugin.role === "instrument") {
-        if (currentSelectedTrack && currentSelectedTrack.kind === "midi") {
+        if (!forceNewTrack && currentSelectedTrack && currentSelectedTrack.kind === "midi") {
           void applyBatch(
             makeInsertOrReplaceInstrumentCommand(
               currentSelectedTrack,
@@ -2920,6 +2929,12 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     }
   }, [refreshExpensiveMetadata, ui.project]);
 
+  const [meteringVisible, setMeteringVisible] = useState(() => typeof document === "undefined" || !document.hidden);
+  useEffect(() => {
+    const updateVisibility = () => setMeteringVisible(!document.hidden);
+    document.addEventListener("visibilitychange", updateVisibility);
+    return () => document.removeEventListener("visibilitychange", updateVisibility);
+  }, []);
   // Meter taps report actual output, including plugin previews and tails while stopped.
   useEffect(() => {
     const handle = startAsyncPoll(
@@ -2933,8 +2948,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         return { levels, master, gainReduction, spectrum };
       },
       {
-        intervalMs: 100,
-        enabled: true,
+        intervalMs: 33,
+        enabled: meteringVisible,
         onSuccess: ({ levels, master, gainReduction, spectrum }) => {
           const update: Partial<import("./meteringStore").MeteringData> = {};
           if (levels) update.tracks = Object.fromEntries(levels.map((level) => [level.track_id, [level.peak_l, level.peak_r]]));
@@ -2946,7 +2961,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       }
     );
     return () => handle.stop();
-  }, []);
+  }, [meteringVisible]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -3655,11 +3670,12 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     hasTracks: tracks.length > 0,
     hasSelectedTrack: !!selectedTrack,
     selectedClipIsMidi: selectedClip?.clip.content.type === "midi",
+    hasSelectedClip: !!selectedClip,
   });
   const activeBottomTab = resolveBottomTab(bottomTab, availableBottomTabs);
   useEffect(() => {
     const target = pendingPluginHealthTargetRef.current;
-    if (!target || activeBottomTab !== "device" || selectedTrack?.track_id !== target.trackId) return;
+    if (!target || activeBottomTab !== "mixer" || selectedTrack?.track_id !== target.trackId) return;
     const card = pluginHealthCardsRef.current.get(target.effectId);
     if (!card) return;
     pendingPluginHealthTargetRef.current = null;
@@ -4062,6 +4078,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     group, label: options.label ?? t(labelKey), keywords: defaultT(labelKey), icon, action, shortcut: options.shortcut, disabled: options.disabled,
   });
   const isPlaying = (transport ?? ui.project?.transport)?.playing ?? false;
+  const cannotSwitchProject = ui.busy || isExporting || isCaptureActive || !!importActivity || aiGenerating || !!ui.project?.recording.recording || recordingTakePending;
   const paletteCommands = [
     paletteItem("transport", isPlaying ? "transport.stop" : "transport.play", isPlaying ? "stop" : "play", () => void controlTransport(isPlaying ? "stop" : "play"), { shortcut: shortcutHint("play") }),
     paletteItem("transport", "transport.record", "record", () => void toggleRecording(), { shortcut: shortcutHint("record"), disabled: !ui.project?.recording.recording && !recordingTakePending && !recordTargetTrack }),
@@ -4081,6 +4098,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     paletteItem("view", "shortcuts.toggleEditor", "collapse", () => setBottomOpen(open => !open), { shortcut: shortcutHint("editor") }),
     paletteItem("view", browserOpen ? "cmd.hideLibraryBrowser" : "cmd.showLibraryBrowser", "sidebar", () => setLibraryOpen(!browserOpen), { shortcut: shortcutHint("browser") }),
     paletteItem("view", "shortcuts.title", "keyboard", () => setShowShortcutsHelp(true), { shortcut: shortcutHint("help") }),
+    paletteItem("app", "hub.backToHub", "home", () => { if (!cannotSwitchProject) void run(() => invoke("return_to_startup_hub")); }, { disabled: cannotSwitchProject }),
     paletteItem("app", "cmd.saveProject", "save", () => void saveProject(), { shortcut: shortcutHint("save") }),
     ...(projectIsDirectory ? [paletteItem("app", "cmd.convertToSingleFile", "save", () => void convertToSingleFile())] : []),
     paletteItem("app", "app.saveAsTemplate", "template", () => setShowSaveTemplate(true)),
@@ -4095,6 +4113,23 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     app: t("shortcuts.groupApp"),
     partner: t("palette.partnerRequestMeta"),
   })[group];
+  nativeMenuActions.current = {
+    "project.return_to_hub": () => { if (!cannotSwitchProject) void run(() => invoke("return_to_startup_hub")); },
+    "project.new": () => { if (!cannotSwitchProject) void run(() => invoke("return_to_startup_hub")); },
+    "project.open": () => { if (!cannotSwitchProject) void run(() => invoke("return_to_startup_hub")); },
+    "project.save": () => { if (!ui.busy) void saveProject(); },
+    "edit.undo": () => { if (!ui.busy && ui.project?.can_undo) void run(() => invoke("undo")); },
+    "edit.redo": () => { if (!ui.busy && ui.project?.can_redo) void run(() => invoke("redo")); },
+    "transport.play": () => { if (!ui.busy) void controlTransport(transport?.playing ? "stop" : "play"); },
+    "transport.stop": () => { void controlTransport("stop"); },
+    "transport.record": () => { if (!ui.busy) void toggleRecording(); },
+    "view.toggle_left_sidebar": () => setLibraryOpen(!browserOpen),
+    "view.toggle_right_sidebar": () => contextDockVisible ? closeContext() : revealContextPanel(contextTab),
+    "view.toggle_bottom_panel": () => setBottomOpen(open => !open),
+    "view.partner": () => revealContextPanel("partner"),
+    "view.settings": () => { void openSettings(); },
+    "help.shortcuts": () => setShowShortcutsHelp(true),
+  };
   const renameTrack = (track: TrackDetail, name: string) => void applyBatch({ label: t("cmd.renameTrackNamed", { track: track.name }), commands: [{ kind: "rename_track", payload: { track: track.track_id, name } }] });
 
   const commitEffectParam = (
@@ -4171,7 +4206,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             <span className="eyebrow">{t("browser.library")}</span>
             <h2>{t("browser.title")}</h2>
           </div>
-          <CloseButton className="pane-close-btn" label={t("browser.close")} onClick={() => { setBrowserOpen(false); browserToggleRef.current?.focus(); }} />
+          <button type="button" className="pane-close-btn icon-button" aria-label={t("browser.close")} title={t("browser.close")} onClick={() => { setBrowserOpen(false); browserToggleRef.current?.focus(); }}><Icon name="sidebarClose" /></button>
           <label className="search-field">
             <Icon name="search" />
             <input
@@ -4195,6 +4230,15 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             onAdd={name => applyBatch({ label: t("cmd.addSectionNamed", { name }), commands: [{ kind: "add_marker", payload: { marker_id: crypto.randomUUID(), name, position: { type: "absolute", start: transport?.position_sample ?? 0 } } }] })} />}
           {browserTab === "add" && <>
           <p className="tree-label">{t("browser.addToProject")}</p>
+          <p className="browser-target-hint">{t(!forceNewInstrumentTrack && selectedTrack?.kind === "midi" ? "browser.instrumentTargetSelected" : "browser.instrumentTargetNew", { name: selectedTrack?.name ?? "" })}</p>
+          <p className="browser-target-hint">{t(selectedTrack?.kind === "audio" ? "browser.audioTargetSelected" : "browser.audioTargetNew", { name: selectedTrack?.name ?? "" })}</p>
+          <p className="browser-target-hint">{t("tabs.device")} → {selectedTrack?.name ?? tracks[0]?.name ?? t("track.selectTrackPrompt")}</p>
+          {selectedTrack?.kind === "midi" && <label className="instrument-destination">{t("browser.instrumentDestination")}
+            <select value={forceNewInstrumentTrack ? "new" : "selected"} onChange={event => setForceNewInstrumentTrack(event.target.value === "new")}>
+              <option value="selected">{t("browser.instrumentTargetSelected", { name: selectedTrack.name })}</option>
+              <option value="new">{t("browser.instrumentTargetNew")}</option>
+            </select>
+          </label>}
           <div className="add-surface" aria-label={t("browser.addToProject")}>
             <button onClick={() => void startRecordingFromEmpty()}><Icon name="record" /><strong>{t("browser.record")}</strong></button>
             <button onClick={() => void chooseAndImportAudio()}><Icon name="fileAudio" /><strong>{t("browser.file")}</strong></button>
@@ -4203,69 +4247,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               builtinEntries={builtinInstruments}
               catalog={pluginNames}
               trigger={<><Icon name="instrument" /><strong>{t("browser.instrument")}</strong></>}
-              onInsert={handleInsertPluginFromCatalog}
+              onInsert={plugin => handleInsertPluginFromCatalog(plugin, forceNewInstrumentTrack)}
             />
             <button onClick={() => setBrowserTab("loops")}><Icon name="loop" /><strong>{t("browser.loops")}</strong></button>
           </div>
-          <BrowserPluginResults
-            catalog={pluginNames}
-            query={browserQuery}
-            canInsert={(plugin) => canInsertCatalogPlugin(plugin, selectedTrack, tracks)}
-            onInsert={handleInsertPluginFromCatalog}
-          />
-          {normalizedBrowserQuery && filterCatalogPlugins(pluginNames, browserQuery).length === 0 && <p className="browser-empty-state" role="status">{t("browser.noMatches")}</p>}
-          </>}
-          {browserTab === "loops" && <>
-            <p className="tree-label">{t("browser.loopLibrary")}</p>
-            {loopEntries.length > 0 && <button className="browser-folder-add" disabled={ui.busy} onClick={() => void addLoopFolder()}><Icon name="folderOpen" />{t("browser.chooseLoopFolder")}</button>}
-            <LoopLibrary
-              entries={loopEntries}
-              semanticResults={loopSearch?.query === browserQuery.trim() ? loopSearch.results : undefined}
-              onSemanticSearch={searchLoops}
-              semanticSearchNotice={loopSearch?.query === browserQuery.trim()
-                ? loopSearch.degrade_code === "index_capacity_exceeded"
-                  ? t("browser.loopIndexCapacityExceeded")
-                  : loopIndexRefreshFailed
-                    ? t("browser.loopIndexRefreshFailed")
-                  : loopIndexStatus?.retry_pending && loopIndexStatus.last_error
-                    ? t("browser.semanticRetryingFallback")
-                    : !loopSearch.semantic_available
-                    ? t(loopSearch.index?.indexing ? "browser.searchingLoops" : "browser.semanticUnavailable")
-                    : undefined
-                : loopIndexRefreshFailed
-                  ? t("browser.loopIndexRefreshFailed")
-                  : loopIndexStatus?.retry_pending && loopIndexStatus.last_error
-                    ? t("browser.semanticRetryingFallback")
-                    : undefined}
-              semanticSearchBusy={loopSearchBusy !== null}
-              semanticSearchPending={(loopSearch?.query === browserQuery.trim() && (loopSearch.index?.indexing === true || loopSearch.index?.retry_pending === true || loopSearch.degrade_code === "busy")) || loopIndexStatus?.indexing === true || loopIndexStatus?.retry_pending === true}
-              onPollIndex={pollLoopIndexStatus}
-              indexStatus={loopIndexStatus}
-              onRefreshIndex={() => void refreshLoopIndex()}
-              refreshIndexBusy={loopIndexRefreshBusy}
-              loopFolders={appSettings?.library.loop_folders ?? []}
-              onRemoveFolder={(folder) => void removeLoopFolder(folder)}
-              query={browserQuery}
-              playingPreview={playingPreview}
-              onChooseFolder={() => void addLoopFolder()}
-              onPreview={togglePreview}
-              onImport={(path) => void importFiles([path], selectedTrack?.kind === "audio" ? selectedTrack.track_id : null, transport?.position_sample ?? 0)}
-            />
-          </>}
-          {browserTab === "project" && <>
-          <p className="tree-label">{t("browser.projectTracks")}</p>
-          {filteredTracks.length === 0 ? <p className="browser-empty-state" role="status">{t(normalizedBrowserQuery ? "browser.noMatches" : "browser.noTracks")}</p> : filteredTracks.map((track, index) => (
-            <button className="tree-item" key={track.track_id} onClick={() => {
-              setSelectedTrackId(track.track_id);
-              setSelectedClipIds(new Set());
-              setLastSelectedClipId(null);
-              revealContextPanel("inspector");
-            }}>
-              <i style={{ background: `hsl(${184 + index * 38} 54% 56%)` }} />
-              <span><strong>{track.name}</strong><small>{t(TRACK_KIND_KEYS[track.kind])} · {t("browser.clipsCount", { count: track.clips.length })}</small></span>
-              <b>{track.effects.length}</b>
-            </button>
-          ))}
           <p className="tree-label">{t("browser.previewTitle")}</p>
           <div className="preview-list">
             <div className="preview-toolbar">
@@ -4367,6 +4352,66 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               </div>
             )}
           </div>
+
+          <BrowserPluginResults
+            catalog={pluginNames}
+            query={browserQuery}
+            canInsert={(plugin) => canInsertCatalogPlugin(plugin, selectedTrack, tracks)}
+            onInsert={plugin => handleInsertPluginFromCatalog(plugin, forceNewInstrumentTrack)}
+          />
+          {normalizedBrowserQuery && filterCatalogPlugins(pluginNames, browserQuery).length === 0 && <p className="browser-empty-state" role="status">{t("browser.noMatches")}</p>}
+          </>}
+          {browserTab === "loops" && <>
+            <p className="tree-label">{t("browser.loopLibrary")}</p>
+            {loopEntries.length > 0 && <button className="browser-folder-add" disabled={ui.busy} onClick={() => void addLoopFolder()}><Icon name="folderOpen" />{t("browser.chooseLoopFolder")}</button>}
+            <LoopLibrary
+              entries={loopEntries}
+              semanticResults={loopSearch?.query === browserQuery.trim() ? loopSearch.results : undefined}
+              onSemanticSearch={searchLoops}
+              semanticSearchNotice={loopSearch?.query === browserQuery.trim()
+                ? loopSearch.degrade_code === "index_capacity_exceeded"
+                  ? t("browser.loopIndexCapacityExceeded")
+                  : loopIndexRefreshFailed
+                    ? t("browser.loopIndexRefreshFailed")
+                  : loopIndexStatus?.retry_pending && loopIndexStatus.last_error
+                    ? t("browser.semanticRetryingFallback")
+                    : !loopSearch.semantic_available
+                    ? t(loopSearch.index?.indexing ? "browser.searchingLoops" : "browser.semanticUnavailable")
+                    : undefined
+                : loopIndexRefreshFailed
+                  ? t("browser.loopIndexRefreshFailed")
+                  : loopIndexStatus?.retry_pending && loopIndexStatus.last_error
+                    ? t("browser.semanticRetryingFallback")
+                    : undefined}
+              semanticSearchBusy={loopSearchBusy !== null}
+              semanticSearchPending={(loopSearch?.query === browserQuery.trim() && (loopSearch.index?.indexing === true || loopSearch.index?.retry_pending === true || loopSearch.degrade_code === "busy")) || loopIndexStatus?.indexing === true || loopIndexStatus?.retry_pending === true}
+              onPollIndex={pollLoopIndexStatus}
+              indexStatus={loopIndexStatus}
+              onRefreshIndex={() => void refreshLoopIndex()}
+              refreshIndexBusy={loopIndexRefreshBusy}
+              loopFolders={appSettings?.library.loop_folders ?? []}
+              onRemoveFolder={(folder) => void removeLoopFolder(folder)}
+              query={browserQuery}
+              playingPreview={playingPreview}
+              onChooseFolder={() => void addLoopFolder()}
+              onPreview={togglePreview}
+              onImport={(path) => void importFiles([path], selectedTrack?.kind === "audio" ? selectedTrack.track_id : null, transport?.position_sample ?? 0)}
+            />
+          </>}
+          {browserTab === "project" && <>
+          <p className="tree-label">{t("browser.projectTracks")}</p>
+          {filteredTracks.length === 0 ? <p className="browser-empty-state" role="status">{t(normalizedBrowserQuery ? "browser.noMatches" : "browser.noTracks")}</p> : filteredTracks.map((track, index) => (
+            <button className="tree-item" key={track.track_id} onClick={() => {
+              setSelectedTrackId(track.track_id);
+              setSelectedClipIds(new Set());
+              setLastSelectedClipId(null);
+              revealContextPanel("inspector");
+            }}>
+              <i style={{ background: `hsl(${184 + index * 38} 54% 56%)` }} />
+              <span><strong>{track.name}</strong><small>{t(TRACK_KIND_KEYS[track.kind])} · {t("browser.clipsCount", { count: track.clips.length })}</small></span>
+              <b>{track.effects.length}</b>
+            </button>
+          ))}
           </>}
         </div>
       </aside>
@@ -4380,19 +4425,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         <header className="topbar">
           <div>
             <button ref={browserToggleRef} className="library-toggle" title={t("browser.title")} aria-label={t("browser.title")} aria-expanded={browserOpen} onClick={() => setLibraryOpen(!browserOpen)}><Icon name="sidebar" /><span className="sr-only">{t("browser.title")}</span></button>
+            <button className="project-hub-button" title={t("hub.backToHub")} aria-label={t("hub.backToHub")} disabled={cannotSwitchProject} onClick={() => void run(() => invoke("return_to_startup_hub"))}><Icon name="home" /></button>
             <div className="brand-row"><h1>Float</h1><span role="status" title={isCaptureActive ? t("topbar.pluginStateCapturingHelp") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncompleteHelp") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePendingHelp") : undefined} className={`project-state${ui.project.has_unsaved_changes || ui.project.plugin_state_capture_incomplete || ui.project.plugin_state_capture_deferred ? " project-state-unsaved" : ""}`}>{isSaving || isCaptureActive ? t("app.saving") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncomplete") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePending") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
           </div>
           <div className="topbar-actions">
-            <button className="assist-toggle" title={t("partner.title")} aria-label={t("partner.title")} aria-expanded={contextDockVisible && contextTab === "partner"} onClick={() => contextDockVisible && contextTab === "partner" ? closeContext() : revealContextPanel("partner")}><Icon name="partner" /><span className="sr-only">{t("partner.title")}</span></button>
-            <button className="details-toggle" title={t("song.details")} aria-label={t("song.details")} aria-expanded={contextDockVisible && contextTab === "inspector"} onClick={() => contextDockVisible && contextTab === "inspector" ? closeContext() : revealContextPanel("inspector")}><Icon name="mix" /></button>
-            <button
-              disabled={ui.busy || !!importActivity}
-              onClick={() => void chooseAndImportAudio()}
-              title={t("app.import")}
-              aria-label={t("app.import")}
-            >
-              <Icon name="importFile" /><span className="sr-only">{t("app.import")}</span>
-            </button>
+            <button className="context-toggle" title={t("layout.contextPanels")} aria-label={t("layout.contextPanels")} aria-expanded={contextDockVisible} onClick={() => contextDockVisible ? closeContext() : revealContextPanel(contextTab)}><Icon name="sidebarRight" /></button>
             <button
               disabled={ui.busy}
               onClick={() => void saveProject()}
@@ -4492,15 +4529,16 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             title={`${t("transport.loop")} (${shortcutHint("loop")})${(transport?.loop_end ?? 0) <= (transport?.loop_start ?? 0) ? ` · ${t("transport.loopRangeHint")}` : ""}`}>
             <Icon name="loop" /><span className="sr-only">{t("transport.loop")}</span>
           </button>
-          <TransportOptions label={t("song.tools")}>
-          <div className="transport-options-popover">
             <button
-              className={transport?.metronome_enabled ? "active" : ""}
+              className={`transport-metronome${transport?.metronome_enabled ? " active" : ""}`}
+              disabled={ui.busy || isCaptureActive}
               onClick={() => void toggleMetronome()}
               aria-pressed={transport?.metronome_enabled ?? false} title={t("transport.metronome")}
             >
               <Icon name="metronome" /><span className="sr-only">{t("transport.metronome")}</span>
             </button>
+          <TransportOptions label={t("song.tools")}>
+          <div className="transport-options-popover">
             <EffectParamSlider name={t("transport.metronomeVolume")} paramId="metronome" minimum={0} maximum={1} step={0.01}
               value={transport?.metronome_volume ?? 1} defaultValue={1} onCommit={(_id, value) => updateMetronomeVolume(value)} />
           <label className="count-in-control">{t("transport.countIn")} <select value={ui.project.recording.count_in_bars} disabled={ui.project.recording.recording} onChange={event => void invoke("arm_recording", { track: ui.project?.recording.armed_track ?? null, inputSource: ui.project?.recording.input_source ?? null, countInBars: Number(event.target.value) }).then(refresh)}><option value={0}>{t("transport.countInOff")}</option><option value={1}>{t("transport.countInOneBar")}</option><option value={2}>{t("transport.countInTwoBars")}</option></select></label>
@@ -4549,6 +4587,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             <div className="transport-options-popover tempo-map-panel">
               <strong className="tempo-map-title">{t("tempomap.title")}</strong>
             <TempoMapEditor
+              meterSegments={ui.project.meter_segments}
               changes={ui.project.tempo_changes}
               busy={ui.busy}
               currentBpm={ui.project.tempo_bpm}
@@ -4766,10 +4805,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           <div className="dock-header">
             <PanelTabs<BottomTab> className="deck-tabs" label={t("layout.editorDetailPanels")} idPrefix="bottom"
               active={bottomOpen ? activeBottomTab : null} onSelect={openBottomTab} controls="bottom-editor-content"
-              tabs={availableBottomTabs.map(id => ({ id, label: { mixer: t("tabs.mixer"), device: t("tabs.device"), piano: t("tabs.piano") }[id] }))} />
-            <button ref={bottomToggleRef} className="dock-toggle" aria-controls="bottom-editor-content" aria-expanded={bottomOpen} aria-label={t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} title={`${t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} (${shortcutHint("editor") ?? "⌘J"})`} onClick={() => setBottomOpen(open => !open)}><Icon name={bottomOpen ? "arrowDown" : "arrowUp"} /></button>
+              tabs={availableBottomTabs.map(id => ({ id, label: { mixer: t("tabs.mixer"), device: t("tabs.device"), piano: t("tabs.piano"), clip: t("tabs.clip") }[id] }))} />
+            <button ref={bottomToggleRef} className="dock-toggle" aria-controls="bottom-editor-content" aria-expanded={bottomOpen} aria-label={t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} title={`${t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} (${shortcutHint("editor") ?? "⌘J"})`} onClick={() => setBottomOpen(open => !open)}><Icon name="panelBottom" /></button>
           </div>
-          <div id="bottom-editor-content" className="dock-content" hidden={!bottomOpen}>
+          <div id="bottom-editor-content" className={`dock-content${activeBottomTab === "mixer" ? " mixer-with-chain" : ""}`} hidden={!bottomOpen}>
           {activeBottomTab === "mixer" && <div className="mixer-strips">
             {[...tracks].sort((a,b) => Number(a.kind === "master" || a.kind === "bus") - Number(b.kind === "master" || b.kind === "bus")).map((track, index) => <article key={track.track_id} className={`channel-strip${track.kind === "master" ? " master-strip" : ""}${selectedTrackId === track.track_id ? " selected" : ""}`} style={{ borderTopColor: trackColor(index) }} onClick={() => {
               setSelectedTrackId(track.track_id);
@@ -4844,7 +4883,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               )}
             </article>)}
           </div>}
-          {activeBottomTab === "device" && (!selectedTrack ? <div className="dock-empty">{t("track.selectTrackPrompt")}</div> : (
+          {activeBottomTab === "mixer" && (!selectedTrack ? <div className="dock-empty">{t("track.selectTrackPrompt")}</div> : (
             <div className="device-dock-container">
               <DeviceChain
                 effects={selectedTrack.effects}
@@ -4932,6 +4971,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               )}
             </div>
           ))}
+          {activeBottomTab === "clip" && selectedClip && <section className="clip-detail-dock" aria-label={t("tabs.clip")}>
+            <ClipPreview key={selectedClip.clip.clip_id} clip={selectedClip.clip} timebase={songMap(ui.project).timebase} />
+            <ClipInspector key={`${selectedClip.clip.clip_id}-${ui.project.revision}`} clip={selectedClip.clip} trackName={selectedClip.track.name} clipLabel={clipBarLabel(selectedClip.clip, songMap(ui.project).timebase, t)} sampleRate={ui.project.sample_rate} busy={ui.busy} onApplyBatch={batch => applyBatch(batch)} />
+          </section>}
           {activeBottomTab === "piano" && (selectedClip?.clip.content.type === "midi" ? (
             <PianoRoll
               clip={selectedClip.clip}
@@ -4975,7 +5018,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               { id: "inspector", label: t("context.tabInspector") }, { id: "partner", label: t("context.tabPartner") },
               { id: "history", label: t("context.tabHistory") }, { id: "analysis", label: t("context.tabAnalysis") },
             ]} />
-          <CloseButton className="context-close" label={t("song.close")} onClick={closeContext} />
+          <button type="button" className="context-close icon-button" aria-label={t("song.close")} title={t("song.close")} onClick={closeContext}><Icon name="sidebarRightClose" /></button>
         </div>
 {contextTab === "analysis" && <AnalysisPanel
           revision={ui.project?.revision ?? 0}
@@ -5230,9 +5273,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         {contextTab === "inspector" && (
           <div id="context-panel-inspector" role="tabpanel" aria-labelledby="context-tab-inspector"><ContextInspector
             selection={(
-              selectedClip
-                ? { kind: "clip", track: selectedClip.track, clip: selectedClip.clip }
-                : selectedTrack
+              selectedTrack
                 ? { kind: "track", track: selectedTrack }
                 : { kind: "none" }
             ) satisfies InspectorSelection}
@@ -5246,12 +5287,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             }}
             onOpenPartner={() => revealContextPanel("partner")}
             onShowDeviceChain={() => { openBottomTab("device"); closeContext(); }}
-            clipDetail={selectedClip ? (
-              <>
-                <ClipPreview key={selectedClip.clip.clip_id} clip={selectedClip.clip} timebase={songMap(ui.project).timebase} />
-                <ClipInspector key={`${selectedClip.clip.clip_id}-${ui.project.revision}`} clip={selectedClip.clip} trackName={selectedClip.track.name} clipLabel={clipBarLabel(selectedClip.clip, songMap(ui.project).timebase, t)} sampleRate={ui.project.sample_rate} busy={ui.busy} onApplyBatch={batch => applyBatch(batch)} />
-              </>
-            ) : undefined}
                         terminologyMode={appSettings?.general.terminology_mode ?? "friendly"}
           /></div>
         )}
@@ -5342,7 +5377,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         </div>
         <button type="button" className="audio-backend-status" title={backend?.detail || t("settings.tabAudio")} onClick={() => void openSettings()}>
           {t(backend?.state === "running" ? "statusbar.audioActive" : backend?.state === "transport_only" ? "statusbar.audioUnavailable" : "statusbar.audioStarting")}
-        </button><span title={t("statusbar.sampleRate")}>{ui.project.sample_rate / 1000} kHz</span><AudioEventHistory events={backend?.events ?? []} />
+        </button><span title={t("statusbar.sampleRate")}>{ui.project.sample_rate / 1000} kHz</span>
         <div className="session-activity">
           {ui.busy && !isSaving && <span role="status" className="command-activity"><ProgressIndicator label={t("app.applying")} />{t("app.applying")}</span>}
         {importActivity && <div className="import-activity" role="status" aria-live="polite">
@@ -5445,7 +5480,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                     type="text"
                     id="export-output-path"
                     value={exportConfig.output_path}
-                    onChange={(e) => setExportConfig({ ...exportConfig, output_path: e.target.value })}
+                    onChange={(e) => { const path = e.target.value; const format = exportFormatFromPath(path); setExportConfig(normalizeExportOptions({ ...exportConfig, output_path: path }, format ?? exportFileFormat)); if (format) setExportFileFormat(format); }}
                     placeholder={t("export.outputPathPlaceholder")}
                     disabled={isExporting}
                   />
@@ -5457,11 +5492,12 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                         const res = await invoke<string | null>("plugin:dialog|save", {
                           options: {
                             title: t("export.selectPath"),
-                            filters: [{ name: t("export.wavAudioFilter"), extensions: ["wav"] }]
+                            defaultPath: withExportExtension(exportConfig.output_path || "mixdown", exportFileFormat),
+                            filters: [{ name: exportFileFormat.toUpperCase(), extensions: [exportFileFormat] }]
                           }
                         });
                         if (res) {
-                          setExportConfig({ ...exportConfig, output_path: res });
+                          setExportConfig({ ...exportConfig, output_path: withExportExtension(res, exportFileFormat) });
                         }
                       } catch (e) {
                         console.error("Failed to open save dialog:", e);
@@ -5474,6 +5510,15 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               </div>
 
               <div className="export-field">
+                <label htmlFor="export-format">{t("export.format")}</label>
+                <select id="export-format" value={exportFileFormat} disabled={isExporting} onChange={event => {
+                  const format = EXPORT_FORMATS.find(item => item === event.target.value);
+                  if (!format) return;
+                  setExportFileFormat(format);
+                  setExportConfig(current => normalizeExportOptions({ ...current, output_path: withExportExtension(current.output_path, format) }, format));
+                }}>{EXPORT_FORMATS.map(format => <option key={format} value={format}>{format.toUpperCase()}</option>)}</select>
+              </div>
+              <div className="export-field">
                 <label htmlFor="export-sample-rate">{t("export.sampleRate")}</label>
                 <select
                   id="export-sample-rate"
@@ -5483,8 +5528,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 >
                   <option value={44100}>44.1 kHz</option>
                   <option value={48000}>48.0 kHz</option>
-                  <option value={88200}>88.2 kHz</option>
-                  <option value={96000}>96.0 kHz</option>
+                  <option value={88200} disabled={exportFileFormat === "mp3"}>88.2 kHz</option>
+                  <option value={96000} disabled={exportFileFormat === "mp3"}>96.0 kHz</option>
                 </select>
               </div>
 
@@ -5494,11 +5539,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   id="export-bit-depth"
                   value={exportConfig.bits_per_sample}
                   onChange={(e) => setExportConfig({ ...exportConfig, bits_per_sample: parseInt(e.target.value) })}
-                  disabled={isExporting}
+                  disabled={isExporting || ["mp3", "m4a", "aac"].includes(exportFileFormat)}
                 >
                   <option value={16}>{t("export.bit16")}</option>
                   <option value={24}>{t("export.bit24")}</option>
-                  <option value={32}>{t("export.bit32")}</option>
+                  <option value={32} disabled={exportFileFormat === "flac"}>{t("export.bit32")}</option>
                 </select>
               </div>
 

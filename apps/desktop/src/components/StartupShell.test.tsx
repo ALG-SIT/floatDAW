@@ -142,10 +142,12 @@ describe("StartupShell", () => {
 
     expect(container.querySelector('[data-testid="plugin-scan-startup"]')).not.toBeNull();
     expect(container.textContent).toContain("3 plug-ins found");
+    expect(container.textContent).toContain("Float");
+    expect(container.querySelector('[role="progressbar"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="daw-app-editor"]')).toBeNull();
   });
 
-  it("shows a timeout and lets the user continue into the editor", async () => {
+  it("continues into the editor after a scan timeout without blocking on a repeated error", async () => {
     mockInvoke.mockImplementation(async (cmd) => {
       if (cmd === "get_startup_state") {
         return { phase: "ready", error: null } as StartupState;
@@ -158,15 +160,11 @@ describe("StartupShell", () => {
 
     await renderShell();
 
-    expect(container.textContent).toContain("Scan exceeded the deadline");
-    const continueButton = Array.from(container.querySelectorAll("button")).find((button) =>
-      button.textContent?.includes("Continue to DAW"),
-    );
-    await act(async () => continueButton?.click());
+    expect(container.textContent).not.toContain("Scan exceeded the deadline");
     expect(container.querySelector('[data-testid="daw-app-editor"]')).not.toBeNull();
   });
 
-  it("continues polling a timed-out scan worker after Continue and updates the catalog version", async () => {
+  it("continues polling a timed-out scan worker and updates the catalog without a blocking notice", async () => {
     vi.useFakeTimers();
     try {
       let statusPolls = 0;
@@ -183,11 +181,7 @@ describe("StartupShell", () => {
       });
 
       await renderShell();
-      expect(container.textContent).toContain("Scan exceeded the deadline");
-      const continueButton = Array.from(container.querySelectorAll("button")).find((button) =>
-        button.textContent?.includes("Continue to DAW"),
-      );
-      await act(async () => continueButton?.click());
+      expect(container.textContent).not.toContain("Scan exceeded the deadline");
       const editor = container.querySelector('[data-testid="daw-app-editor"]');
       expect(editor?.getAttribute("data-plugin-catalog-version")).toBe("9:timed_out:2:true");
 

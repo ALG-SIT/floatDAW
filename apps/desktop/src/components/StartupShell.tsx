@@ -1,7 +1,9 @@
+import { handleNativeTextEdit } from "../nativeTextEdit";
 import { useCallback, useEffect, useRef, useState } from "react";
 import App from "../App";
 import { StartupHub } from "./StartupHub";
 import { Icon } from "./Icon";
+import { ProgressIndicator } from "./ProgressIndicator";
 import { useI18n } from "../i18n";
 import type {
   ProjectTemplateEntry,
@@ -11,6 +13,7 @@ import type {
   StartupState,
 } from "../types";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 export interface StartupShellProps {
   /** Optional initial state for testing or overrides */
@@ -62,7 +65,6 @@ export function StartupShell({
   const [skipProjectStartOnReady, setSkipProjectStartOnReady] = useState(false);
   const [pluginScanStatus, setPluginScanStatus] = useState<PluginScanStatus | null>(null);
   const [pluginScanChecked, setPluginScanChecked] = useState(false);
-  const [pluginScanDismissed, setPluginScanDismissed] = useState(false);
 
   const [loadingSlow, setLoadingSlow] = useState(false);
   useEffect(() => {
@@ -345,21 +347,28 @@ export function StartupShell({
     scheduleNext(1000);
   }, [clearTimer, scheduleNext]);
 
+  useEffect(() => {
+    if (startupState.phase !== "hub" || busy) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void listen<string>("float://native-menu-action", event => {
+      if (cancelled || handleNativeTextEdit(event.payload) || document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      if (event.payload === "project.new" || event.payload === "project.open") {
+        void handleChooseProject({ kind: event.payload === "project.new" ? "new" : "open" });
+      } else if (event.payload === "view.settings") {
+        document.querySelector<HTMLButtonElement>(".startup-hub-settings-btn")?.click();
+      }
+    }).then(stop => { if (cancelled) stop(); else unlisten = stop; }).catch(() => undefined);
+    return () => { cancelled = true; unlisten?.(); };
+  }, [startupState.phase, busy, handleChooseProject]);
+
   // 1. Ready phase -> Mount the full existing DAW App!
   if (startupState.phase === "ready") {
     if (!disablePolling && !pluginScanChecked) {
       return <PluginScanStartupView status={null} />;
     }
-    if (!pluginScanDismissed && pluginScanStatus?.phase === "scanning") {
+    if (pluginScanStatus?.phase === "scanning") {
       return <PluginScanStartupView status={pluginScanStatus} />;
-    }
-    if (!pluginScanDismissed && (pluginScanStatus?.phase === "failed" || pluginScanStatus?.phase === "timed_out")) {
-      return (
-        <PluginScanStartupView
-          status={pluginScanStatus}
-          onContinue={() => setPluginScanDismissed(true)}
-        />
-      );
     }
     return <App
       skipProjectStart={skipProjectStartOnReady || (startupState.non_interactive ?? false)}
@@ -367,18 +376,9 @@ export function StartupShell({
     />;
   }
 
-  if (!disablePolling && !pluginScanDismissed && pluginScanStatus?.phase === "scanning") {
+  if (!disablePolling && pluginScanStatus?.phase === "scanning") {
     return <PluginScanStartupView status={pluginScanStatus} />;
   }
-  if (!disablePolling && !pluginScanDismissed && (pluginScanStatus?.phase === "failed" || pluginScanStatus?.phase === "timed_out")) {
-    return (
-      <PluginScanStartupView
-        status={pluginScanStatus}
-        onContinue={() => setPluginScanDismissed(true)}
-      />
-    );
-  }
-
   // 2. Loading phase -> Elegant loading screen without fake cancel
   if (startupState.phase === "loading") {
     const loadingMessage =
@@ -395,7 +395,9 @@ export function StartupShell({
           <div className="startup-loading-spinner" aria-hidden="true">
             <Icon name="loader" size={28} />
           </div>
+          <h1 className="startup-brand">Float</h1>
           <h2>{loadingMessage}</h2>
+          <ProgressIndicator variant="bar" label={loadingMessage} />
           <p className="startup-loading-hint" role="status">
             {t(loadingSlow ? "hub.loadingSlow" : "hub.loadingEngine")}
           </p>
@@ -476,6 +478,8 @@ function PluginScanStartupView({
             <Icon name="loader" size={28} />
           </div>
         )}
+        <h1 className="startup-brand">Float</h1>
+        {!finishedWithIssue && <ProgressIndicator variant="bar" label={t("hub.pluginScanTitle")} />}
         <h2>
           {finishedWithIssue
             ? t("hub.pluginScanIssue")

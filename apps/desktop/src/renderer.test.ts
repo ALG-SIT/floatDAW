@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { beatTickToSample, clipToPixels, meterPosition, nearestBarTick, sampleToBeatTick, type Viewport } from "./renderer";
+import { barPositionToTick, beatTickToSample, clipToPixels, meterPosition, nearestBarTick, sampleToBeatTick, tickToBarPosition, type Viewport } from "./renderer";
 import type { ClipDetail } from "./types";
 import projectionContract from "./fixtures/time_projection_contract.json";
 
@@ -46,6 +46,36 @@ describe("clipToPixels", () => {
     }
     expect(nearestBarTick(6_900_000, meters)).toBe(5_760_000);
     expect(nearestBarTick(7_300_000, meters)).toBe(8_640_000);
+    for (const item of projectionContract.meter_cases) {
+      expect(barPositionToTick(tickToBarPosition(item.tick, meters), meters)).toBe(item.tick);
+    }
+  });
+
+  it("roundtrips fractional positions inside an incomplete bar before a meter change", () => {
+    const meters = [
+      { id: "4-4", start_beat: 0, time_signature: { numerator: 4, denominator: 4 } },
+      { id: "3-4", start_beat: 5 * 960_000, time_signature: { numerator: 3, denominator: 4 } },
+    ];
+    const partialBarTick = 4 * 960_000 + 480_000;
+    expect(tickToBarPosition(partialBarTick, meters)).toBe(2.5);
+    expect(barPositionToTick(2.5, meters)).toBe(partialBarTick);
+    expect(tickToBarPosition(5 * 960_000, meters)).toBe(3);
+    expect(barPositionToTick(3, meters)).toBe(5 * 960_000);
+  });
+
+  it("uses the last meter segment when multiple changes share a tick", () => {
+    const meters = [
+      { id: "initial", start_beat: 0, time_signature: { numerator: 4, denominator: 4 } },
+      { id: "same-tick-final", start_beat: 0, time_signature: { numerator: 3, denominator: 4 } },
+      { id: "next", start_beat: 3 * 960_000, time_signature: { numerator: 6, denominator: 8 } },
+    ];
+    expect(barPositionToTick(2, meters)).toBe(2_880_000);
+    expect(tickToBarPosition(2_880_000, meters)).toBe(2);
+    // The meter change starts bar 2 because the preceding 3/4 bar ends here.
+    expect(tickToBarPosition(3 * 960_000, meters)).toBe(2);
+    expect(meterPosition(3 * 960_000 + 480_000, meters)).toEqual({
+      bar: 2, beat: 2, isBar: false,
+    });
   });
 
   it("preserves the full clip geometry while clipping its visible rectangle", () => {

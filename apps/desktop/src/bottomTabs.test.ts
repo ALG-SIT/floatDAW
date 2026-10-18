@@ -12,19 +12,15 @@ describe("bottom dock tab availability", () => {
     expect(availableBottomTabsFor({ hasTracks: true, hasSelectedTrack: false, selectedClipIsMidi: false })).toEqual(["mixer"]);
   });
 
-  it("adds device for a selected track and piano only for a selected MIDI clip", () => {
-    expect(availableBottomTabsFor({ hasTracks: true, hasSelectedTrack: true, selectedClipIsMidi: false })).toEqual(["mixer", "device"]);
-    expect(availableBottomTabsFor({ hasTracks: true, hasSelectedTrack: true, selectedClipIsMidi: true })).toEqual(["mixer", "device", "piano"]);
-  });
-
-  it("never offers a clip tab (clip details live in the inspector)", () => {
-    const all: string[] = availableBottomTabsFor({ hasTracks: true, hasSelectedTrack: true, selectedClipIsMidi: true });
-    expect(all).not.toContain("clip");
+  it("combines the device chain with the mixer and offers clip details for a selection", () => {
+    expect(availableBottomTabsFor({ hasTracks: true, hasSelectedTrack: true, selectedClipIsMidi: false })).toEqual(["mixer"]);
+    expect(availableBottomTabsFor({ hasTracks: true, hasSelectedTrack: true, hasSelectedClip: true, selectedClipIsMidi: false })).toEqual(["mixer", "clip"]);
+    expect(availableBottomTabsFor({ hasTracks: true, hasSelectedTrack: true, hasSelectedClip: true, selectedClipIsMidi: true })).toEqual(["mixer", "clip", "piano"]);
   });
 
   it("falls back to the first available tab, or null when none", () => {
     expect(resolveBottomTab("piano", ["mixer", "device"])).toBe("mixer");
-    expect(resolveBottomTab("device", ["mixer", "device"])).toBe("device");
+    expect(resolveBottomTab("device", ["mixer", "device"])).toBe("mixer");
     expect(resolveBottomTab("piano", [])).toBeNull();
   });
 });

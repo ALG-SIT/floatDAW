@@ -178,3 +178,13 @@
 .ai-pane .context-header { display: flex; align-items: stretch; gap: 0; min-height: 0; padding: 0 4px 0 16px; margin: 0 -16px 12px; border-bottom: 1px solid var(--line); }
 .ai-pane .context-header .context-tabs { position: static; flex: 1 1 auto; min-width: 0; margin: 0; border-bottom: 0; background: transparent; }
 .ai-pane .context-header .context-close { flex: 0 0 auto; align-self: center; margin-left: 4px; }
+
+/* Channel strips and the selected track's devices remain visible together. */
+.dock-content.mixer-with-chain { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(280px, 1fr); overflow: hidden; }
+.dock-content.mixer-with-chain[hidden] { display: none; }
+.dock-content.mixer-with-chain > .mixer-strips { height: 100%; min-height: 0; overflow: auto; }
+.dock-content.mixer-with-chain > .device-dock-container { min-width: 0; min-height: 0; height: 100%; overflow: auto; border-top: 0; border-left: 1px solid var(--line); }
+@media (max-width: 760px) {
+  .dock-content.mixer-with-chain { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(220px, 1fr) auto; overflow: auto; }
+  .dock-content.mixer-with-chain > .device-dock-container { height: auto; min-height: 160px; border-left: 0; border-top: 1px solid var(--line); }
+}

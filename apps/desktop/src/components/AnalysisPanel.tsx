@@ -11,6 +11,7 @@ import {
   type AnalysisScope,
 } from "../analysisStore";
 import type { ProjectAnalysisResult } from "../types";
+import "./analysis-panel-ux.css";
 import {
   LOUDNESS_TARGETS,
   TRUE_PEAK_CEILING_DBTP,
@@ -116,6 +117,18 @@ export function AnalysisPanel({ revision, loop, tracks }: AnalysisPanelProps) {
       aria-labelledby="context-tab-analysis"
     >
       <div className="analysis-controls">
+        <button
+          type="button"
+          className={`analysis-run${stale ? " prominent" : ""}`}
+          disabled={status === "loading"}
+          onClick={analyze}
+        >
+          {status === "loading"
+            ? t("analysis.analyzing")
+            : result
+              ? t("analysis.reanalyze")
+              : t("analysis.analyze")}
+        </button>
         <div className="analysis-scope" role="group" aria-label={t("analysis.scope")}>
           <button
             type="button"
@@ -136,18 +149,6 @@ export function AnalysisPanel({ revision, loop, tracks }: AnalysisPanelProps) {
             {t("analysis.scopeLoop")}
           </button>
         </div>
-        <button
-          type="button"
-          className={`analysis-run${stale ? " prominent" : ""}`}
-          disabled={status === "loading"}
-          onClick={analyze}
-        >
-          {status === "loading"
-            ? t("analysis.analyzing")
-            : result
-              ? t("analysis.reanalyze")
-              : t("analysis.analyze")}
-        </button>
       </div>
 
       {status === "loading" && (

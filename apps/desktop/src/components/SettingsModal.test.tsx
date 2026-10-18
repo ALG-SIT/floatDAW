@@ -87,6 +87,7 @@ describe("SettingsModal", () => {
   let root: ReturnType<typeof createRoot>;
 
   beforeEach(() => {
+    localStorage.clear();
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -124,6 +125,7 @@ describe("SettingsModal", () => {
       root.unmount();
     });
     container.remove();
+    localStorage.clear();
   });
 
   it("renders English labels with en language", () => {
@@ -135,6 +137,8 @@ describe("SettingsModal", () => {
     expect(html).toContain("Friendly (results)");
     expect(html).toContain('aria-modal="true"');
     expect(html).toContain('role="tablist"');
+    expect(html).toContain("settings-modal-layout");
+    expect(html).toContain("settings-content");
   });
 
   it("renders Japanese labels with ja language", () => {
@@ -146,6 +150,42 @@ describe("SettingsModal", () => {
 
     const audioHtml = renderServerString("ja", { initialTab: "audio" });
     expect(audioHtml).toContain("プロジェクトのサンプルレート");
+  });
+
+  it("exposes persistent snap and playhead-follow defaults in the editing tab", async () => {
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLanguage="en">
+          <SettingsModal
+            settings={settings}
+            outputDevices={outputDevices}
+            inputDevices={inputDevices}
+            initialTab="editing"
+            onChangeLanguage={() => undefined}
+            onChangeTerminology={() => undefined}
+            onChangeTheme={() => undefined}
+            onChangeAudio={() => undefined}
+            onApplyAudio={() => undefined}
+            onChangeAi={() => undefined}
+            onClose={() => undefined}
+          />
+        </I18nProvider>,
+      );
+    });
+
+    const snapMode = container.querySelector<HTMLSelectElement>("#settings-editor-snap");
+    const followPlayhead = container.querySelector<HTMLInputElement>("#settings-follow-playhead");
+    expect(snapMode?.value).toBe("auto");
+    expect(snapMode?.options.length).toBe(13);
+    expect(followPlayhead?.checked).toBe(true);
+
+    act(() => {
+      snapMode!.value = "1/16";
+      snapMode!.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    act(() => followPlayhead!.click());
+    expect(localStorage.getItem("float-snap-mode")).toBe("1/16");
+    expect(localStorage.getItem("float-follow-playhead")).toBe("false");
   });
 
   it("lists output devices and marks the default", () => {
@@ -450,6 +490,7 @@ describe("SettingsModal", () => {
 
     const generalTab = container.querySelector("button[data-tab='general']") as HTMLButtonElement;
     const audioTab = container.querySelector("button[data-tab='audio']") as HTMLButtonElement;
+    const editingTab = container.querySelector("button[data-tab='editing']") as HTMLButtonElement;
     const pluginsTab = container.querySelector("button[data-tab='plugins']") as HTMLButtonElement;
     const aiTab = container.querySelector("button[data-tab='ai']") as HTMLButtonElement;
     const integrationsTab = container.querySelector("button[data-tab='integrations']") as HTMLButtonElement;
@@ -465,7 +506,13 @@ describe("SettingsModal", () => {
     expect(audioTab.getAttribute("aria-selected")).toBe("true");
     expect(document.activeElement).toBe(audioTab);
 
-    // ArrowDown -> plugins
+    // ArrowDown -> editing
+    act(() => {
+      tabList.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    expect(editingTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(editingTab);
+
     act(() => {
       tabList.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
     });

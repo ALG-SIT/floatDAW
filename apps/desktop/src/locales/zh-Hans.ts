@@ -4,6 +4,10 @@ import type { MessageKey } from "./en";
 /** Simplified Chinese UI dictionary. Keys must exactly match the English dictionary. */
 export const zhHans: Record<MessageKey, string> = {
   ...en,
+  "settings.tabEditing": "编辑",
+  "settings.editorPreferencesDescription": "这些设置适用于此设备上的编辑工作区。",
+  "settings.editorSnapModeDescription": "选择移动和放置片段时使用的默认网格。",
+  "settings.editorFollowPlayheadDescription": "播放时滚动时间线，使播放头保持可见。",
   "browser.semanticRetryingFallback": "声音内容搜索暂时不可用；索引重试期间将显示文件名和标签匹配结果。",
   "browser.loopIndexRefreshFailed": "循环索引更新失败。将在后台重试，并显示已获取的结果。",
   "automation.curveMenu": "自动化点曲线",

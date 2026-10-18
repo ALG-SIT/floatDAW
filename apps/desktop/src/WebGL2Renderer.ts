@@ -233,6 +233,9 @@ export class WebGL2Renderer implements TimelineRenderer {
     this.pushQuad(0, 0, vp.widthPx, rulerHeight, palette.rulerBg, vp);
 
     const contentY = rulerHeight;
+    // Give unused space below the last lane the same alternating background
+    // used by the timeline lanes instead of leaving a flat WebGL clear region.
+    this.pushQuad(0, contentY, vp.widthPx, Math.max(0, vp.heightPx - contentY), palette.laneSep, vp);
     let visibleClips = 0;
     let visibleAudioClips = 0;
     for (let ti = 0; ti < tracks.length; ti++) {

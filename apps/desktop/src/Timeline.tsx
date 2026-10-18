@@ -1,3 +1,4 @@
+import { readEditorPreferences, writeFollowPlayhead, subscribeEditorPreferences } from "./editorPreferences";
 import { Icon } from "./components/Icon";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
@@ -34,7 +35,7 @@ import {
 } from "./renderer";
 import type { Batch, ClipDetail, TrackDetail, MarkerDetail, TempoChange, MeterSegment, ParameterMetadata, ClipPlacement, DurationValue, AutomationLane, AutomationPoint } from "./types";
 import { drawTimelineRuler, WebGL2Renderer } from "./WebGL2Renderer";
-import { peakQueryPlan } from "./waveform";
+import { loopedPeakQueryPlan, peakQueryPlan } from "./waveform";
 import { garbageCollectPeakCache, needsPeakRequest } from "./peakCache";
 import { useI18n } from "./i18n";
 import { scheduleRaf } from "./rafLoop";
@@ -69,6 +70,10 @@ const MIN_TIMELINE_CONTENT_HEIGHT_PX = 360;
 const RESIZE_EDGE_PX = 8;
 const MIN_SAMPLES_PER_PIXEL = 1;
 const MAX_SAMPLES_PER_PIXEL = 48_000 * 60;
+
+export function timelineContentHeight(availableContentHeight: number, tracksHeight: number): number {
+  return Math.max(MIN_TIMELINE_CONTENT_HEIGHT_PX, availableContentHeight, tracksHeight);
+}
 
 interface Props {
   tracks: TrackDetail[];
@@ -194,6 +199,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const stickyRulerRef = useRef<HTMLCanvasElement>(null);
   const stickyRulerContextRef = useRef<CanvasRenderingContext2D | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const toolbarRef = useRef<HTMLDivElement>(null);
   const horizontalScrollRef = useRef<HTMLDivElement>(null);
   const rendererRef = useRef<WebGL2Renderer | null>(null);
   const peaksRef = useRef<Map<string, PeakData>>(new Map());
@@ -237,12 +243,14 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     };
   }, [menuOpen]);
   const [dropTarget, setDropTarget] = useState<{ top: number; height: number; trackId: string | null } | null>(null);
-  const [followPlayhead, setFollowPlayhead] = useState(true);
+  const [followPlayhead, setFollowPlayhead] = useState(() => readEditorPreferences().followPlayhead);
+  useEffect(() => subscribeEditorPreferences(preferences => setFollowPlayhead(preferences.followPlayhead)), []);
   const [markerDrag, setMarkerDrag] = useState<{ id: string; startX: number; originalSample: number; altPressed?: boolean } | null>(null);
   const [markerDragDelta, setMarkerDragDelta] = useState<number>(0);
   const [peakVersion, setPeakVersion] = useState(0);
   const [peakError, setPeakError] = useState<string | null>(null);
   const [surfaceVersion, setSurfaceVersion] = useState(0);
+  const [viewportContentHeight, setViewportContentHeight] = useState(0);
   // The WebGL/2D canvases bake theme colors into each frame, so a theme switch needs a redraw.
   const [themeVersion, setThemeVersion] = useState(0);
   useEffect(() => {
@@ -380,6 +388,30 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   }, []);
 
   useEffect(() => {
+    const timeline = containerRef.current;
+    const viewport = timeline?.closest<HTMLElement>(".timeline-viewport");
+    if (!timeline || !viewport) return;
+
+    const measure = () => {
+      const nextHeight = Math.max(0, viewport.clientHeight
+        - (toolbarRef.current?.offsetHeight ?? 0)
+        - (horizontalScrollRef.current?.offsetHeight ?? 0));
+      setViewportContentHeight((current) => Math.abs(current - nextHeight) > 1 ? nextHeight : current);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", measure);
+      return () => window.removeEventListener("resize", measure);
+    }
+
+    // Observe the fixed-height viewport, not the canvas/container whose size is
+    // derived from this measurement, so resizing the timeline cannot loop.
+    const observer = new ResizeObserver(measure);
+    observer.observe(viewport);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
     const liveClipIds = new Set(tracks.flatMap((track) => track.clips.map((clip) => clip.clip_id)));
     for (const clipId of garbageCollectPeakCache(peaksRef.current, pendingPeaksRef.current, liveClipIds)) {
       rendererRef.current?.deletePeaks(clipId);
@@ -389,15 +421,25 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const loadVisiblePeaks = useCallback((vp: Viewport) => {
     for (let ti = 0; ti < tracks.length; ti++) {
       for (const clip of tracks[ti].clips) {
-        if (clip.content.type !== "audio" || pendingPeaksRef.current.has(clip.clip_id)
-          || !clipToPixels(clip, ti, vp)) continue;
-        const fullWidthCss = clipLengthSamples(clip, vp) / view.samplesPerPixel;
-        const plan = peakQueryPlan(clip.content.value.source_start, clip.content.value.source_len, fullWidthCss);
+        if (clip.content.type !== "audio" || pendingPeaksRef.current.has(clip.clip_id)) continue;
+        const geometry = clipToPixels(clip, ti, vp);
+        if (!geometry) continue;
+        const source = clip.content.value;
+        const sourcePass = source.stretch.type === "rate"
+          ? source.source_len * source.stretch.value : source.source_len;
+        const clipSamples = clipLengthSamples(clip, vp);
+        const isRepeated = source.looped === true && sourcePass > 0 && clipSamples > 0;
+        const periodWidthPx = isRepeated ? geometry.fullW * sourcePass / clipSamples : 0;
+        const plan = isRepeated
+          ? loopedPeakQueryPlan(source.source_start, source.source_len, periodWidthPx)
+          : peakQueryPlan(source.source_start, source.source_len, geometry.fullX, geometry.fullW, vp.widthPx, vp.dpr);
         if (!plan) continue;
-        const { startFrame: sourceStart, endFrame: sourceEnd, bins } = plan;
+        const { startFrame: sourceStart, endFrame: sourceEnd, bins,
+          visibleStartFrame, visibleEndFrame, visibleBins } = plan;
         if (!needsPeakRequest(peaksRef.current, {
           clipId: clip.clip_id, mediaId: clip.content.value.media_id,
           startFrame: sourceStart, endFrame: sourceEnd, bins,
+          visibleStartFrame, visibleEndFrame, visibleBins,
         })) continue;
         const mediaId = clip.content.value.media_id;
         const requestToken = `${mediaId}:${sourceStart}:${sourceEnd}:${bins}:${crypto.randomUUID()}`;
@@ -1046,7 +1088,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     },
   }));
 
-  const totalHeight = Math.max(MIN_TIMELINE_CONTENT_HEIGHT_PX, trackLayouts.length > 0 ? trackLayouts[trackLayouts.length - 1].top + trackLayouts[trackLayouts.length - 1].height : RULER_HEIGHT_PX);
+  const tracksHeight = trackLayouts.length > 0 ? trackLayouts[trackLayouts.length - 1].top + trackLayouts[trackLayouts.length - 1].height : RULER_HEIGHT_PX;
+  const totalHeight = timelineContentHeight(viewportContentHeight, tracksHeight);
   const visibleSamples = view.samplesPerPixel * (glRef.current?.clientWidth ?? 1);
   const maxScroll = Math.max(0, projectEnd - visibleSamples);
   const visibleWidth = glRef.current?.clientWidth ?? 1;
@@ -1066,11 +1109,11 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const playheadVisible = playheadLeft >= 0 && playheadLeft <= (glRef.current?.clientWidth ?? 0);
 
   return <div className="timeline-editor">
-    <div className="timeline-toolbar">
+    <div ref={toolbarRef} className="timeline-toolbar">
       <button onClick={() => zoom(1.2)} aria-label={t("timeline.zoomOut")}><Icon name="minus" /></button>
       <button onClick={() => zoom(1 / 1.2)} aria-label={t("timeline.zoomIn")}><Icon name="plus" /></button>
       <button onClick={fit}>{t("timeline.fit")}</button>
-      <button className={followPlayhead ? "active" : ""} onClick={() => setFollowPlayhead((value) => !value)}>{t("timeline.follow")}</button>
+      <button className={followPlayhead ? "active" : ""} onClick={() => { const value = !followPlayhead; setFollowPlayhead(value); writeFollowPlayhead(value); }}>{t("timeline.follow")}</button>
       <label className="timeline-snap">{t("timeline.snap")}<select aria-label={t("timeline.snap")} value={snapMode} onChange={event => onSnapModeChange(event.target.value as SnapMode)}>
         <option value="off">{t("timeline.snapOff")}</option><option value="bar">{t("timeline.snapBar")}</option>
         {(["1/2", "1/4", "1/8", "1/16", "1/32", "1/2t", "1/4t", "1/8t", "1/16t"] as const).map(mode => <option key={mode} value={mode}>{mode}</option>)}

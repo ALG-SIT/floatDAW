@@ -4,6 +4,10 @@ import type { MessageKey } from "./en";
 /** Danish UI dictionary. Keys must exactly match the English dictionary. */
 export const da: Record<MessageKey, string> = {
   ...en,
+  "settings.tabEditing": "Redigering",
+  "settings.editorPreferencesDescription": "Disse indstillinger gælder redigeringsområdet på denne enhed.",
+  "settings.editorSnapModeDescription": "Vælg standardgitteret til at flytte og placere klip.",
+  "settings.editorFollowPlayheadDescription": "Rul tidslinjen, så afspilningshovedet forbliver synligt under afspilning.",
   "browser.semanticRetryingFallback": "Lydsøgning er midlertidigt utilgængelig; viser filnavn- og tagmatch, mens indekset prøver igen.",
   "browser.loopIndexRefreshFailed": "Loop-indekset kunne ikke opdateres. Der prøves igen i baggrunden, og allerede hentede resultater vises.",
   "automation.curveMenu": "Automationspunktets kurve",

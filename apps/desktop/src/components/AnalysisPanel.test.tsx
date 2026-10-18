@@ -101,6 +101,9 @@ describe("AnalysisPanel", () => {
   it("shows an empty prompt before any analysis and does not call the backend", async () => {
     await render();
     expect(container.textContent).toContain("Render the mix offline");
+    const controls = container.querySelector(".analysis-controls");
+    expect(controls?.firstElementChild?.textContent).toBe("Analyze mix");
+    expect(controls?.lastElementChild?.getAttribute("aria-label")).toBe("Analysis range");
     expect(mockInvoke).not.toHaveBeenCalledWith("analyze_project", expect.anything());
   });
 

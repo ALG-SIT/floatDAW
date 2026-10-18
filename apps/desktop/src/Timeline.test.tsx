@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { renderToString } from "react-dom/server";
-import Timeline from "./Timeline";
+import Timeline, { timelineContentHeight } from "./Timeline";
 import type { ClipDetail, TrackDetail } from "./types";
 
 function clip(clipId: string, start: number, len: number): ClipDetail {
@@ -32,6 +32,18 @@ describe("Timeline split rendering", () => {
 
     expect((html.match(/class="timeline-region"/g) ?? [])).toHaveLength(2);
     expect((html.match(/role="option"/g) ?? [])).toHaveLength(2);
+  });
+});
+
+describe("Timeline viewport sizing", () => {
+  it("fills the available viewport below the toolbar and horizontal scrollbar", () => {
+    const availableContentHeight = 820 - 30 - 14;
+    expect(timelineContentHeight(availableContentHeight, 48)).toBe(776);
+  });
+
+  it("keeps taller track layouts scrollable and preserves the minimum height", () => {
+    expect(timelineContentHeight(400, 620)).toBe(620);
+    expect(timelineContentHeight(280, 48)).toBe(360);
   });
 });
 

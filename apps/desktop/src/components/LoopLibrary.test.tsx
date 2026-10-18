@@ -418,7 +418,7 @@ describe("LoopLibrary", () => {
     };
     await renderLibrary(props);
     const refreshButton = Array.from(container.querySelectorAll("button"))
-      .find((button) => button.textContent === "Refresh loops") as HTMLButtonElement;
+      .find((button) => button.getAttribute("aria-label") === "Refresh loops") as HTMLButtonElement;
     expect(refreshButton).toBeTruthy();
     expect(refreshButton.disabled).toBe(false);
     await act(async () => { refreshButton.click(); });
@@ -426,6 +426,6 @@ describe("LoopLibrary", () => {
 
     await renderLibrary({ ...props, refreshIndexBusy: true });
     expect(Array.from(container.querySelectorAll("button"))
-      .find((button) => button.textContent === "Refresh loops")?.disabled).toBe(true);
+      .find((button) => button.getAttribute("aria-label") === "Refresh loops")?.disabled).toBe(true);
   });
 });

@@ -10,6 +10,7 @@ import type {
   SendRoute,
   TrackDetail,
 } from "../types";
+import "./track-sends-ux.css";
 
 export interface TrackSendsProps {
   track: TrackDetail;

@@ -10,13 +10,22 @@ import { CloseButton } from "./CloseButton";
 import PartnerMemorySettings from "./PartnerMemorySettings";
 import { parseThemePreference } from "../theme";
 import type { ThemePreference } from "../theme";
+import { SNAP_MODES, type SnapMode } from "../arrangementEditing";
+import {
+  readEditorPreferences,
+  subscribeEditorPreferences,
+  writeFollowPlayhead,
+  writeSnapMode,
+} from "../editorPreferences";
+import "./settings-modal.css";
 
 const SAMPLE_RATES = [44100, 48000, 96000] as const;
 const BUFFER_SIZES = [64, 128, 256, 512, 1024, 2048] as const;
+const TABS: SettingsTab[] = ["general", "audio", "editing", "plugins", "ai", "integrations"];
 
 type CredentialSource = "missing" | "session" | "keychain" | "development_env";
 
-export type SettingsTab = "general" | "audio" | "plugins" | "ai" | "integrations";
+export type SettingsTab = "general" | "editing" | "audio" | "plugins" | "ai" | "integrations";
 
 type AiProviderId = "ollama" | "lm_studio" | "gemini";
 
@@ -42,9 +51,7 @@ export interface SettingsModalProps {
   onPluginScanStarted?: () => void;
 }
 
-const TABS: SettingsTab[] = ["general", "audio", "plugins", "ai", "integrations"];
-
-/** App-level settings dialog: General (language), Audio (device/rates), Plugins, and AI. */
+/** App-level settings dialog for general, editing, audio, plugin, integration, and AI settings. */
 export default function SettingsModal({
   settings,
   outputDevices,
@@ -68,6 +75,7 @@ export default function SettingsModal({
 }: SettingsModalProps) {
   const { language, t } = useI18n();
   const [tab, setTab] = useState<SettingsTab>(initialTab ?? "general");
+  const [editorPreferences, setEditorPreferences] = useState(readEditorPreferences);
   const audio = settings.audio;
   const dialogRef = useRef<HTMLDivElement>(null);
 
@@ -98,6 +106,8 @@ export default function SettingsModal({
   const [testError, setTestError] = useState<string | null>(null);
   // Only local servers have a user-chosen address; Gemini always uses Google's official endpoint.
   const usesLocalEndpoint = ai.provider === "ollama" || ai.provider === "lm_studio";
+
+  useEffect(() => subscribeEditorPreferences(setEditorPreferences), []);
 
   const checkSecret = async (provider: string | null) => {
     if (!provider) {
@@ -286,7 +296,7 @@ export default function SettingsModal({
     <div className="export-dialog-backdrop" onClick={() => !busy && onClose()}>
       <div
         ref={dialogRef}
-        className="export-dialog-content settings-dialog"
+        className="export-dialog-content settings-dialog settings-modal-shell"
         role="dialog"
         aria-modal="true"
         aria-labelledby="settings-dialog-title"
@@ -297,6 +307,7 @@ export default function SettingsModal({
           <h3 id="settings-dialog-title">{t("settings.title")}</h3>
           <CloseButton label={t("settings.close")} disabled={busy} onClick={onClose} />
         </div>
+        <div className="settings-modal-layout">
         <div
           className="settings-tabs"
           role="tablist"
@@ -322,6 +333,16 @@ export default function SettingsModal({
             onClick={() => setTab("audio")}
           >
             {t("settings.tabAudio")}
+          </button>
+          <button
+            role="tab"
+            data-tab="editing"
+            aria-selected={tab === "editing"}
+            aria-controls="settings-editing-panel"
+            className={tab === "editing" ? "active" : ""}
+            onClick={() => setTab("editing")}
+          >
+            {t("settings.tabEditing")}
           </button>
           <button
             role="tab"
@@ -355,6 +376,7 @@ export default function SettingsModal({
           </button>
         </div>
 
+        <div className="settings-content">
         {tab === "general" && (
           <div className="settings-section" id="settings-general-panel" role="tabpanel">
             <div className="export-field">
@@ -493,6 +515,42 @@ export default function SettingsModal({
                 {t("settings.applyAudio")}
               </button>
             </div>
+          </div>
+        )}
+
+        {tab === "editing" && (
+          <div className="settings-section" id="settings-editing-panel" role="tabpanel">
+            <p className="settings-hint">{t("settings.editorPreferencesDescription")}</p>
+            <div className="export-field">
+              <label htmlFor="settings-editor-snap">{t("timeline.snap")}</label>
+              <select
+                id="settings-editor-snap"
+                value={editorPreferences.snapMode}
+                onChange={(event) => setEditorPreferences(writeSnapMode(event.target.value as SnapMode))}
+              >
+                {SNAP_MODES.map((mode) => (
+                  <option key={mode} value={mode}>
+                    {mode === "off" ? t("timeline.snapOff")
+                      : mode === "bar" ? t("timeline.snapBar")
+                        : mode === "beat" ? t("timeline.snapBeat")
+                          : mode === "auto" ? t("timeline.snapAuto") : mode}
+                  </option>
+                ))}
+              </select>
+              <small>{t("settings.editorSnapModeDescription")}</small>
+            </div>
+            <label className="settings-check-row settings-editor-toggle" htmlFor="settings-follow-playhead">
+              <span>
+                {t("timeline.follow")}
+                <small>{t("settings.editorFollowPlayheadDescription")}</small>
+              </span>
+              <input
+                id="settings-follow-playhead"
+                type="checkbox"
+                checked={editorPreferences.followPlayhead}
+                onChange={(event) => setEditorPreferences(writeFollowPlayhead(event.target.checked))}
+              />
+            </label>
           </div>
         )}
 
@@ -725,6 +783,8 @@ export default function SettingsModal({
         <div className="settings-feedback">
           {testError || error ? <p className="export-error" role="alert">{testError || error}</p>
             : <p className="settings-notice" role="status">{testResult || notice || ""}</p>}
+        </div>
+        </div>
         </div>
       </div>
     </div>

@@ -74,9 +74,65 @@ export interface Viewport {
 }
 
 function normalizedMeterSegments(segments?: MeterSegment[]): MeterSegment[] {
-  return segments?.length ? segments : [{
+  const source = segments?.length ? segments : [{
     id: "default", start_beat: 0, time_signature: { numerator: 4, denominator: 4 },
   }];
+  const normalized = [...source].sort((a, b) => a.start_beat - b.start_beat);
+  return normalized.filter((segment, index) => index === normalized.length - 1
+    || segment.start_beat !== normalized[index + 1].start_beat);
+}
+
+function meterBarLengthTicks(segment: MeterSegment): number {
+  return TICKS_PER_QUARTER * 4 / segment.time_signature.denominator * segment.time_signature.numerator;
+}
+
+function barsBeforeMeterSegment(index: number, map: MeterSegment[]): number {
+  let bars = 0;
+  for (let candidate = 0; candidate < index; candidate++) {
+    const segment = map[candidate];
+    const next = map[candidate + 1];
+    bars += Math.ceil((next.start_beat - segment.start_beat) / meterBarLengthTicks(segment));
+  }
+  return bars;
+}
+
+/** Converts a one-based fractional bar position to a BeatTick using the project meter map. */
+export function barPositionToTick(barPosition: number, segments?: MeterSegment[]): number {
+  if (!Number.isFinite(barPosition) || barPosition < 1) return 0;
+  const map = normalizedMeterSegments(segments);
+  let barsBefore = 0;
+  for (let index = 0; index < map.length; index++) {
+    const segment = map[index];
+    const next = map[index + 1];
+    const barTicks = meterBarLengthTicks(segment);
+    const segmentBars = next ? Math.ceil((next.start_beat - segment.start_beat) / barTicks) : Infinity;
+    const localPosition = barPosition - barsBefore - 1;
+    if (!next || localPosition < segmentBars) {
+      const localBar = Math.floor(Math.max(0, localPosition));
+      const fraction = Math.max(0, localPosition - localBar);
+      const tick = segment.start_beat + localBar * barTicks;
+      const availableTicks = next ? Math.min(barTicks, Math.max(0, next.start_beat - tick)) : barTicks;
+      return Math.min(next?.start_beat ?? Infinity, tick + fraction * availableTicks);
+    }
+    barsBefore += segmentBars;
+  }
+  return 0;
+}
+
+/** Converts a BeatTick to its one-based fractional bar position across partial bars and meter changes. */
+export function tickToBarPosition(tick: number, segments?: MeterSegment[]): number {
+  const map = normalizedMeterSegments(segments);
+  const normalizedTick = Math.max(0, tick);
+  const index = meterSegmentIndexAt(normalizedTick, map);
+  const segment = map[index];
+  const barTicks = meterBarLengthTicks(segment);
+  const local = normalizedTick - segment.start_beat;
+  const localBar = Math.floor(local / barTicks);
+  const barStart = segment.start_beat + localBar * barTicks;
+  const next = map[index + 1];
+  const availableTicks = next ? Math.min(barTicks, next.start_beat - barStart) : barTicks;
+  const fraction = availableTicks > 0 ? (normalizedTick - barStart) / availableTicks : 0;
+  return barsBeforeMeterSegment(index, map) + localBar + 1 + fraction;
 }
 
 function meterSegmentIndexAt(tick: number, map: MeterSegment[]): number {
@@ -93,8 +149,7 @@ export function nearestBarTick(tick: number, segments?: MeterSegment[]): number 
   const map = normalizedMeterSegments(segments);
   const index = meterSegmentIndexAt(tick, map);
   const segment = map[index];
-  const beatTicks = TICKS_PER_QUARTER * 4 / segment.time_signature.denominator;
-  const barTicks = beatTicks * segment.time_signature.numerator;
+  const barTicks = meterBarLengthTicks(segment);
   const local = Math.round((tick - segment.start_beat) / barTicks);
   const candidate = Math.max(segment.start_beat, segment.start_beat + local * barTicks);
   const next = map[index + 1]?.start_beat;
@@ -106,17 +161,10 @@ export function nearestBarTick(tick: number, segments?: MeterSegment[]): number 
 export function meterPosition(tick: number, segments?: MeterSegment[]): { bar: number; beat: number; isBar: boolean } {
   const map = normalizedMeterSegments(segments);
   const index = meterSegmentIndexAt(tick, map);
-  let precedingBars = 0;
-  for (let candidate = 0; candidate < index; candidate++) {
-    const segment = map[candidate];
-    const next = map[candidate + 1];
-    const beatTicks = TICKS_PER_QUARTER * 4 / segment.time_signature.denominator;
-    const barTicks = beatTicks * segment.time_signature.numerator;
-    precedingBars += Math.ceil((next.start_beat - segment.start_beat) / barTicks);
-  }
+  const precedingBars = barsBeforeMeterSegment(index, map);
   const segment = map[index];
   const beatTicks = TICKS_PER_QUARTER * 4 / segment.time_signature.denominator;
-  const barTicks = beatTicks * segment.time_signature.numerator;
+  const barTicks = meterBarLengthTicks(segment);
   const local = Math.max(0, tick - segment.start_beat);
   return {
     bar: precedingBars + Math.floor(local / barTicks) + 1,

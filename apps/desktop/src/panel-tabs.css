@@ -7,3 +7,7 @@
 .app-shell .context-header .panel-tabs, .app-shell .dock-header .panel-tabs { flex: 1 1 0; border-bottom: 0; }
 .app-shell .dock-header .panel-tabs [role="tab"] { flex: 0 0 auto; }
 .app-shell .browser-pane .song-sections { max-height: none; border: 0; margin: 0; padding: 8px 0; overflow: visible; }
+
+/* Keep the tab underline inside the dock header. */
+.app-shell .dock-header { flex-basis: 38px; min-height: 38px; overflow: visible; }
+.app-shell .dock-header .panel-tabs { align-self: stretch; }

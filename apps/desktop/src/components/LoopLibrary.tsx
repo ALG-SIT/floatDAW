@@ -157,7 +157,7 @@ export function LoopLibrary({
         {progress.failed > 0 && <small>{t("browser.vectorizationFailed", { count: progress.failed })}</small>}
       </div>}
       {(onSemanticSearch || onRefreshIndex) && <div className="loop-library-search-mode">
-        {onRefreshIndex && <button type="button" disabled={refreshIndexBusy} onClick={onRefreshIndex}>{t("browser.refreshLoops")}</button>}
+        {onRefreshIndex && <button type="button" disabled={refreshIndexBusy} onClick={onRefreshIndex} aria-label={t("browser.refreshLoops")} title={t("browser.refreshLoops")}><Icon name="refresh" /></button>}
         {onChooseFolder && onRemoveFolder && <details className="loop-library-folders">
           <summary>{t("browser.loopFolders")}</summary>
           <div className="loop-library-folder-controls">

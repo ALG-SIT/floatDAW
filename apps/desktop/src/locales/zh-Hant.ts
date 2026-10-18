@@ -4,6 +4,10 @@ import type { MessageKey } from "./en";
 /** Traditional Chinese UI dictionary. Keys must exactly match the English dictionary. */
 export const zhHant: Record<MessageKey, string> = {
   ...en,
+  "settings.tabEditing": "編輯",
+  "settings.editorPreferencesDescription": "這些設定適用於此裝置上的編輯工作區。",
+  "settings.editorSnapModeDescription": "選擇移動和放置片段時使用的預設格線。",
+  "settings.editorFollowPlayheadDescription": "播放時捲動時間軸，讓播放游標保持可見。",
   "browser.semanticRetryingFallback": "聲音內容搜尋暫時無法使用；索引重試期間會顯示檔名和標籤比對結果。",
   "browser.loopIndexRefreshFailed": "循環索引更新失敗。將在背景重試，並顯示已取得的結果。",
   "automation.curveMenu": "自動化點曲線",

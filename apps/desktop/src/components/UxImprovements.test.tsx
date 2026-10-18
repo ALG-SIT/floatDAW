@@ -104,13 +104,19 @@ describe("tempo map editor", () => {
     const addButton = Array.from(container.querySelectorAll("button")).find(button => button.textContent === t("tempomap.addChange"))!;
     await act(async () => addButton.click());
     const [beat, bpm] = Array.from(container.querySelectorAll<HTMLInputElement>(".tempo-map-add input"));
-    expect(beat.value).toBe("16");
+    expect(beat.value).toBe("5");
     await act(async () => typeInto(bpm, "999"));
     await act(async () => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
     expect(onAdd).not.toHaveBeenCalled();
     expect(container.querySelector('[role="alert"]')?.textContent).toBe(t("tempomap.invalid"));
 
     await act(async () => typeInto(bpm, "96"));
+    await act(async () => typeInto(beat, "0.5"));
+    await act(async () => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    expect(onAdd).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(t("tempomap.invalid"));
+
+    await act(async () => typeInto(beat, "5"));
     await act(async () => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
     expect(onAdd).toHaveBeenCalledWith(16, 96);
     expect(container.querySelector(".tempo-map-add")).toBeNull();
@@ -135,12 +141,13 @@ describe("tempo map precision", () => {
       onAdd={vi.fn()} onSetBpm={vi.fn()} onMove={onMove} onDelete={vi.fn()} />));
     await act(async () => Array.from(container.querySelectorAll("button")).find(button => button.textContent === t("tempomap.move"))!.click());
     const input = container.querySelector<HTMLInputElement>(".tempo-map-entry.editing input")!;
-    expect(input.value).toBe("4.125");
+    expect(Number(input.value)).toBeCloseTo(2.03125, 8);
     expect(input.step).toBe("any");
     expect(input.checkValidity()).toBe(true);
     await act(async () => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
     expect(onMove).toHaveBeenCalledWith("t1", 4.125);
   });
+
 });
 
 describe("undo notice", () => {
