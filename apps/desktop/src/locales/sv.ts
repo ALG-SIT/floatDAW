@@ -688,6 +688,10 @@ export const sv: Record<MessageKey, string> = {
   "browser.previewLoop": "Lyssna på {name}",
   "browser.addLoop": "Lägg till {name} på tidslinjen",
   "browser.audioLoop": "Ljudloop",
+  "browser.semanticSearch": "Sök efter ljudinnehåll",
+  "browser.semanticSearchOn": "Ljudsökning på",
+  "browser.searchingLoops": "Söker efter loopar…",
+  "browser.semanticUnavailable": "Semantisk sökning är inte tillgänglig offline. Visar filnamn och taggar.",
   "aiDock.label": "Fråga Float AI",
   "aiDock.placeholder": "t.ex. Lyft fram sången lite",
   "aiDock.target": "Mål",
@@ -1285,4 +1289,10 @@ export const sv: Record<MessageKey, string> = {
   "hub.startupErrorUnknown": "An unexpected error occurred during startup.",
   "aiSettings.partnerReasoningTitle": "Let the Partner think (reasoning models only)",
   "aiSettings.partnerReasoningBody": "Shows what the Partner is thinking in the Partner panel in real time. Responses become slower.",
+  "hub.pluginScanTitle": "Söker efter installerade insticksprogram…",
+  "hub.pluginScanChecking": "Kontrollerar installerade insticksprogram…",
+  "hub.pluginScanProgress": "{count} insticksprogram hittades…",
+  "hub.pluginScanIssue": "Sökningen efter insticksprogram behöver åtgärdas",
+  "hub.pluginScanContinue": "Fortsätt till DAW",
+
 };

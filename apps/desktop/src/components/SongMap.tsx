@@ -55,7 +55,7 @@ export function SectionNavigator({ project, selectedId, onSelect, busy, onAdd }:
       try { if (await onAdd(name.trim())) { setName(''); setAdding(false); addButton.current?.focus(); } }
       finally { gate.current = false; setPending(false); }
     }}>
-      <label>{t('song.name')}<input autoFocus value={name} onChange={event => setName(event.target.value)} onKeyDown={event => { if (event.key === 'Escape') { setAdding(false); addButton.current?.focus(); } }} /></label>
+      <label>{t('song.name')}<input autoFocus value={name} onChange={event => setName(event.target.value)} onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setAdding(false); addButton.current?.focus(); } }} /></label>
       <small>{t('song.atPlayhead')}</small>
       <button disabled={busy || pending || !name.trim()} type="submit">{pending ? t('app.saving') : t('song.add')}</button>
     </form>}

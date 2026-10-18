@@ -110,6 +110,7 @@ describe("SettingsModal", () => {
             phase: "ready",
             scan_id: null,
             discovered: 1,
+            stage: null,
             error: null,
           },
         };

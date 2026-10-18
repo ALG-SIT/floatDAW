@@ -688,6 +688,10 @@ export const zhHans: Record<MessageKey, string> = {
   "browser.previewLoop": "试听 {name}",
   "browser.addLoop": "将 {name} 添加到时间线",
   "browser.audioLoop": "音频循环乐段",
+  "browser.semanticSearch": "按声音内容搜索",
+  "browser.semanticSearchOn": "声音内容搜索已启用",
+  "browser.searchingLoops": "正在搜索循环乐段…",
+  "browser.semanticUnavailable": "离线时无法进行声音语义搜索，当前按文件名和标签显示结果。",
   "aiDock.label": "询问 Float AI",
   "aiDock.placeholder": "例如：让人声稍微靠前一点",
   "aiDock.target": "目标",
@@ -1224,4 +1228,11 @@ export const zhHans: Record<MessageKey, string> = {
   "hub.startupErrorUnknown": "An unexpected error occurred during startup.",
   "aiSettings.partnerReasoningTitle": "Let the Partner think (reasoning models only)",
   "aiSettings.partnerReasoningBody": "Shows what the Partner is thinking in the Partner panel in real time. Responses become slower.",
+
+  "hub.pluginScanTitle": "正在扫描已安装的插件…",
+  "hub.pluginScanChecking": "正在检查已安装的插件…",
+  "hub.pluginScanProgress": "已找到 {count} 个插件…",
+  "hub.pluginScanIssue": "插件扫描需要处理",
+  "hub.pluginScanContinue": "继续进入 DAW",
+
 };

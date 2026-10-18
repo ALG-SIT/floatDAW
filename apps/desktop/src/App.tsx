@@ -1,6 +1,8 @@
 import { ClipPreview } from "./components/ClipPreview";
 import { availableBottomTabsFor, resolveBottomTab, type BottomTab } from "./bottomTabs";
-import { SongOverview, SectionNavigator } from "./components/SongMap";
+import { PanelTabs } from "./components/PanelTabs";
+import { PanelSplitter } from "./components/PanelSplitter";
+import { SectionNavigator } from "./components/SongMap";
 import { songMap, type SongSection } from "./songMap";
 import { applySectionSelection } from "./sectionSelection";
 import { ProgressIndicator } from "./components/ProgressIndicator";
@@ -47,7 +49,7 @@ import { AuditionScheduler } from "./auditionScheduler";
 import { normalizeClipGainFromPeaks } from "./clipNormalize";
 import { TrackSends, sendRouteKey } from "./components/TrackSends";
 import { ChannelStripInserts } from "./components/ChannelStripInserts";
-import { LoopLibrary } from "./components/LoopLibrary";
+import { LoopLibrary, type SemanticLoopResult } from "./components/LoopLibrary";
 import {
   BrowserPluginResults,
   filterCatalogPlugins,
@@ -1436,6 +1438,25 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   useEffect(() => { appSettingsRef.current = appSettings; }, [appSettings]);
   const [showProjectStart, setShowProjectStart] = useState(!skipProjectStart);
   const [loopEntries, setLoopEntries] = useState<LoopEntry[]>([]);
+  const [loopSearch, setLoopSearch] = useState<{ query: string; results: SemanticLoopResult[]; semantic_available: boolean; index?: { indexing: boolean } } | null>(null);
+  const [loopSearchBusy, setLoopSearchBusy] = useState<string | null>(null);
+  const loopSearchEpoch = useRef(0);
+  useEffect(() => () => { loopSearchEpoch.current += 1; }, []);
+  const searchLoops = useCallback((query: string) => {
+    const epoch = ++loopSearchEpoch.current;
+    setLoopSearchBusy(query);
+    void invoke<{ results: SemanticLoopResult[]; semantic_available: boolean; index?: { indexing: boolean } }>("search_loop_library", { query, limit: 100 })
+      .then(result => {
+        if (epoch === loopSearchEpoch.current) setLoopSearch({ query, ...result });
+      })
+      .catch(error => {
+        if (epoch === loopSearchEpoch.current) dispatch({ type: "error", error: errorMessage(error) });
+      })
+      .finally(() => {
+        if (epoch === loopSearchEpoch.current) setLoopSearchBusy(null);
+      });
+  }, []);
+
   const [aiPrompt, setAiPrompt] = useState("");
   const aiPromptRef = useRef<HTMLTextAreaElement>(null);
   const imeComposingRef = useRef(false);
@@ -1735,124 +1756,28 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     }
   }, [windowHeight, bottomHeight]);
 
-  const leftResizingRef = useRef(false);
-  const rightResizingRef = useRef(false);
-  const bottomResizingRef = useRef(false);
-
-  const handleLeftPointerDown = useCallback((e: React.PointerEvent) => {
-    e.preventDefault();
-    leftResizingRef.current = true;
-    document.body.style.cursor = "ew-resize";
-    document.body.style.userSelect = "none";
-  }, []);
-
-  const handleRightPointerDown = useCallback((e: React.PointerEvent) => {
-    e.preventDefault();
-    rightResizingRef.current = true;
-    document.body.style.cursor = "ew-resize";
-    document.body.style.userSelect = "none";
-  }, []);
-
-  const handleBottomPointerDown = useCallback((e: React.PointerEvent) => {
-    e.preventDefault();
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch (err) {
-      console.warn("setPointerCapture failed", err);
-    }
-    bottomResizingRef.current = true;
-    document.body.style.cursor = "ns-resize";
-    document.body.style.userSelect = "none";
-  }, []);
-
-  const handleBottomPointerUpOrCancel = useCallback((e: React.PointerEvent) => {
-    try {
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      }
-    } catch (err) {
-      // ignore
-    }
-    bottomResizingRef.current = false;
-    document.body.style.cursor = "";
-    document.body.style.userSelect = "";
-  }, []);
-
   const isNarrow = windowWidth <= 1366;
-
-  const resizeStateRef = useRef({ browserOpen, browserWidth, contextWidth, isNarrow, bottomHeight });
-  useEffect(() => {
-    resizeStateRef.current = { browserOpen, browserWidth, contextWidth, isNarrow, bottomHeight };
-  }, [browserOpen, browserWidth, contextWidth, isNarrow, bottomHeight]);
-
-  useEffect(() => {
-    const handlePointerMove = (e: PointerEvent) => {
-      const { contextWidth: cWidth, isNarrow: narrow } = resizeStateRef.current;
-      if (leftResizingRef.current) {
-        const newWidth = calculateBrowserWidth(e.clientX, narrow ? 0 : cWidth, window.innerWidth);
-        setBrowserWidth(newWidth);
-        localStorage.setItem("float-browser-width", String(newWidth));
-      } else if (rightResizingRef.current) {
-        const newWidth = calculateContextWidth(e.clientX, 0, window.innerWidth);
-        if (newWidth !== constrainContextWidth(cWidth, window.innerWidth)) {
-          setContextWidth(newWidth);
-          localStorage.setItem("float-context-width", String(newWidth));
-        }
-      } else if (bottomResizingRef.current) {
-        const newHeight = window.innerHeight - e.clientY;
-        const editorPane = document.querySelector(".editor-pane");
-        const editorHeight = editorPane ? editorPane.getBoundingClientRect().height : window.innerHeight;
-        const clampedHeight = clampBottomHeight(newHeight, editorHeight);
-        setBottomHeight(clampedHeight);
-        localStorage.setItem("float-bottom-height", String(clampedHeight));
-      }
-    };
-
-    const handlePointerUpOrCancel = () => {
-      if (leftResizingRef.current || rightResizingRef.current || bottomResizingRef.current) {
-        leftResizingRef.current = false;
-        rightResizingRef.current = false;
-        bottomResizingRef.current = false;
-        document.body.style.cursor = "";
-        document.body.style.userSelect = "";
-      }
-    };
-
-    window.addEventListener("pointermove", handlePointerMove);
-    window.addEventListener("pointerup", handlePointerUpOrCancel);
-    window.addEventListener("pointercancel", handlePointerUpOrCancel);
-    window.addEventListener("blur", handlePointerUpOrCancel);
-    return () => {
-      window.removeEventListener("pointermove", handlePointerMove);
-      window.removeEventListener("pointerup", handlePointerUpOrCancel);
-      window.removeEventListener("pointercancel", handlePointerUpOrCancel);
-      window.removeEventListener("blur", handlePointerUpOrCancel);
-      if (leftResizingRef.current || rightResizingRef.current || bottomResizingRef.current) {
-        document.body.style.cursor = "";
-        document.body.style.userSelect = "";
-      }
-    };
-  }, []);
 
   const handleLeftKeyDown = useCallback((e: React.KeyboardEvent) => {
     let nextWidth = browserWidth;
     if (e.key === "ArrowLeft") {
       nextWidth = Math.max(150, browserWidth - 10);
     } else if (e.key === "ArrowRight") {
-      nextWidth = calculateBrowserWidth(browserWidth + 10, isNarrow ? 0 : contextWidth, window.innerWidth);
+      nextWidth = calculateBrowserWidth(browserWidth + 10, isNarrow || !contextOpen ? 0 : constrainContextWidth(contextWidth, window.innerWidth - browserWidth - 8), window.innerWidth - (isNarrow || !contextOpen ? 8 : 16));
     } else {
       return;
     }
     e.preventDefault();
     setBrowserWidth(nextWidth);
     localStorage.setItem("float-browser-width", String(nextWidth));
-  }, [browserWidth, contextWidth, isNarrow]);
+  }, [browserWidth, contextWidth, contextOpen, isNarrow]);
 
   const handleRightKeyDown = useCallback((e: React.KeyboardEvent) => {
-    const currentWidth = constrainContextWidth(contextWidth, window.innerWidth);
+    const availableWidth = window.innerWidth - (browserOpen && !isNarrow ? browserWidth + 8 : 0);
+    const currentWidth = constrainContextWidth(contextWidth, availableWidth);
     let nextWidth = currentWidth;
     if (e.key === "ArrowLeft") {
-      nextWidth = calculateContextWidth(window.innerWidth - (currentWidth + 10), 0, window.innerWidth);
+      nextWidth = constrainContextWidth(currentWidth + 10, availableWidth);
     } else if (e.key === "ArrowRight") {
       nextWidth = Math.max(200, currentWidth - 10);
     } else {
@@ -1862,7 +1787,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     if (nextWidth === currentWidth) return;
     setContextWidth(nextWidth);
     localStorage.setItem("float-context-width", String(nextWidth));
-  }, [contextWidth]);
+  }, [contextWidth, browserWidth, browserOpen, isNarrow]);
 
   const handleBottomKeyDown = useCallback((e: React.KeyboardEvent) => {
     const editorPane = document.querySelector(".editor-pane");
@@ -1883,7 +1808,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [browserQuery, setBrowserQuery] = useState("");
-  const [browserTab, setBrowserTab] = useState<"add" | "project" | "loops">("add");
+  const [browserTab, setBrowserTab] = useState<"add" | "project" | "loops" | "sections">("add");
   const browserSearchRef = useRef<HTMLInputElement | null>(null);
   const browserToggleRef = useRef<HTMLButtonElement | null>(null);
   const [importActivity, setImportActivity] = useState<null | {
@@ -3949,6 +3874,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const addLoopFolder = async () => {
     try {
       setLoopEntries(await invoke<LoopEntry[]>("add_loop_folder"));
+      void invoke("refresh_loop_library_index").catch(() => undefined);
     } catch (error) {
       dispatch({ type: "error", error: errorMessage(error) });
     }
@@ -4025,10 +3951,11 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   }
 
   const contextDockVisible = contextOpen && !(browserOpen && isNarrow);
-  const displayedContextWidth = constrainContextWidth(contextWidth, windowWidth);
-  const displayedContextMaxWidth = constrainContextWidth(600, windowWidth);
-  const columns = contextDockVisible ? `minmax(0, 1fr) 8px ${displayedContextWidth}px` : "minmax(0, 1fr)";
-  const showLeftResizer = false;
+  const contextAvailableWidth = windowWidth - (browserOpen ? browserWidth + 8 : 0);
+  const displayedContextWidth = constrainContextWidth(contextWidth, contextAvailableWidth);
+  const displayedContextMaxWidth = constrainContextWidth(600, contextAvailableWidth);
+  const columns = `${browserOpen ? `${browserWidth}px 8px` : "0px 0px"} minmax(0, 1fr) ${contextDockVisible ? `8px ${displayedContextWidth}px` : "0px 0px"}`;
+  const showLeftResizer = browserOpen;
   const showRightResizer = contextDockVisible;
   const sections = songMap(ui.project).sections;
   const visibleSectionId = sections.some(section => section.id === selectedSectionId) ? selectedSectionId : null;
@@ -4089,26 +4016,14 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             {browserQuery ? <button type="button" className="browser-search-clear" aria-label={t("plugins.clearSearch")} onClick={() => { setBrowserQuery(""); browserSearchRef.current?.focus(); }}><Icon name="close" size={14} /></button> : <kbd>{primaryShortcutLabel("F")}</kbd>}
           </label>
         </div>
-        <nav className="browser-tabs" role="tablist" aria-label={t("browser.categoriesAriaLabel")} onKeyDown={(event) => {
-          if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-          event.preventDefault();
-          event.stopPropagation();
-          const tabs = ["add", "project", "loops"] as const;
-          const current = tabs.indexOf(browserTab);
-          const next = tabs[(current + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
-          setBrowserTab(next);
-          event.currentTarget.querySelectorAll<HTMLButtonElement>("[role=tab]")[tabs.indexOf(next)]?.focus();
-        }}>
-          {([
-            ["add", t("browser.add")],
-            ["project", t("browser.tabProject")],
-            ["loops", t("browser.loops")],
-          ] as const).map(([tab, label]) => (
-            <button id={`browser-tab-${tab}`} aria-controls="browser-results" key={tab} type="button" role="tab" aria-selected={browserTab === tab} tabIndex={browserTab === tab ? 0 : -1}
-              className={browserTab === tab ? "active" : ""} onClick={() => setBrowserTab(tab)}>{label}</button>
-          ))}
-        </nav>
-        <div id="browser-results" className="browser-tree" role="tabpanel" aria-labelledby={`browser-tab-${browserTab}`} aria-label={browserTab === "add" ? t("browser.add") : browserTab === "project" ? t("browser.tabProject") : t("browser.loops")}>
+        <PanelTabs<typeof browserTab> className="browser-tabs" label={t("browser.categoriesAriaLabel")} idPrefix="browser"
+          active={browserTab} onSelect={setBrowserTab} controls="browser-results" tabs={[
+            { id: "add", label: t("browser.add") }, { id: "project", label: t("browser.tabProject") },
+            { id: "loops", label: t("browser.loops") }, { id: "sections", label: t("song.sections") },
+          ]} />
+        <div id="browser-results" className="browser-tree" role="tabpanel" aria-labelledby={`browser-tab-${browserTab}`} aria-label={browserTab === "add" ? t("browser.add") : browserTab === "project" ? t("browser.tabProject") : browserTab === "sections" ? t("song.sections") : t("browser.loops")}>
+          {browserTab === "sections" && <SectionNavigator project={ui.project} selectedId={visibleSectionId} onSelect={selectSection} busy={ui.busy}
+            onAdd={name => applyBatch({ label: t("cmd.addSectionNamed", { name }), commands: [{ kind: "add_marker", payload: { marker_id: crypto.randomUUID(), name, position: { type: "absolute", start: transport?.position_sample ?? 0 } } }] })} />}
           {browserTab === "add" && <>
           <p className="tree-label">{t("browser.addToProject")}</p>
           <div className="add-surface" aria-label={t("browser.addToProject")}>
@@ -4136,6 +4051,11 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             {loopEntries.length > 0 && <button className="browser-folder-add" disabled={ui.busy} onClick={() => void addLoopFolder()}><Icon name="folderOpen" />{t("browser.chooseLoopFolder")}</button>}
             <LoopLibrary
               entries={loopEntries}
+              semanticResults={loopSearch?.query === browserQuery.trim() ? loopSearch.results : undefined}
+              onSemanticSearch={searchLoops}
+              semanticSearchNotice={loopSearch?.query === browserQuery.trim() && !loopSearch.semantic_available ? t(loopSearch.index?.indexing ? "browser.searchingLoops" : "browser.semanticUnavailable") : undefined}
+              semanticSearchBusy={loopSearchBusy === browserQuery.trim()}
+              semanticSearchPending={loopSearch?.query === browserQuery.trim() && !loopSearch.semantic_available && loopSearch.index?.indexing === true}
               query={browserQuery}
               playingPreview={playingPreview}
               onChooseFolder={() => void addLoopFolder()}
@@ -4262,27 +4182,18 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         </div>
       </aside>
 
-      <div
-        role="separator"
-        aria-orientation="vertical"
-        aria-valuemin={150}
-        aria-valuemax={400}
-        aria-valuenow={browserWidth}
-        className="resizer-left"
-        style={{ display: showLeftResizer ? "block" : "none" }}
-        onPointerDown={handleLeftPointerDown}
-        tabIndex={0}
-        onKeyDown={handleLeftKeyDown}
-      />
+      <PanelSplitter orientation="vertical" label={t("browser.title")} value={browserWidth} min={150} max={400}
+        className="resizer-left" hidden={!showLeftResizer} onKeyDown={handleLeftKeyDown}
+        onResize={value => { const width = calculateBrowserWidth(value, contextDockVisible ? displayedContextWidth : 0, windowWidth - (contextDockVisible ? 16 : 8)); setBrowserWidth(width); localStorage.setItem("float-browser-width", String(width)); }} />
 
       <section className="editor-pane">
         <div className="workspace-toolbar">
         <header className="topbar">
           <div>
+            <button ref={browserToggleRef} className="library-toggle" title={t("browser.title")} aria-label={t("browser.title")} aria-expanded={browserOpen} onClick={() => setLibraryOpen(!browserOpen)}><Icon name="sidebar" /><span className="sr-only">{t("browser.title")}</span></button>
             <div className="brand-row"><h1>Float</h1><span role="status" title={isCaptureActive ? t("topbar.pluginStateCapturingHelp") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncompleteHelp") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePendingHelp") : undefined} className={`project-state${ui.project.has_unsaved_changes || ui.project.plugin_state_capture_incomplete || ui.project.plugin_state_capture_deferred ? " project-state-unsaved" : ""}`}>{isSaving || isCaptureActive ? t("app.saving") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncomplete") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePending") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
           </div>
           <div className="topbar-actions">
-            <button ref={browserToggleRef} className="library-toggle" title={t("browser.title")} aria-label={t("browser.title")} aria-expanded={browserOpen} onClick={() => setLibraryOpen(!browserOpen)}><Icon name="sidebar" /><span className="sr-only">{t("browser.title")}</span></button>
             <button className="assist-toggle" title={t("partner.title")} aria-label={t("partner.title")} aria-expanded={contextDockVisible && contextTab === "partner"} onClick={() => contextDockVisible && contextTab === "partner" ? closeContext() : revealContextPanel("partner")}><Icon name="partner" /><span className="sr-only">{t("partner.title")}</span></button>
             <button className="details-toggle" title={t("song.details")} aria-label={t("song.details")} aria-expanded={contextDockVisible && contextTab === "inspector"} onClick={() => contextDockVisible && contextTab === "inspector" ? closeContext() : revealContextPanel("inspector")}><Icon name="mix" /></button>
             <button
@@ -4501,11 +4412,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         </div>
 
 
-        <SongOverview project={ui.project} selectedId={visibleSectionId} onSelect={selectSection} />
 
         <section className="timeline-section">
-          <SectionNavigator project={ui.project} selectedId={visibleSectionId} onSelect={selectSection} busy={ui.busy}
-            onAdd={name => applyBatch({ label: t("cmd.addSectionNamed", { name }), commands: [{ kind: "add_marker", payload: { marker_id: crypto.randomUUID(), name, position: { type: "absolute", start: transport?.position_sample ?? 0 } } }] })} />
           <div className="section-heading">
             <div>
               <h2>{t("arrangement.title")}</h2>
@@ -4651,20 +4559,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             </div>
           </div>
 
-        <div
-          role="separator"
-          aria-orientation="horizontal"
-          aria-valuemin={200}
-          aria-valuemax={Math.max(200, windowHeight - 300)}
-          aria-valuenow={bottomHeight}
-          aria-label={t("layout.resizerMixerEditor")}
-          className="resizer-bottom"
-          hidden={!detailVisible}
-          onPointerDown={handleBottomPointerDown}
-          onPointerUp={handleBottomPointerUpOrCancel}
-          onPointerCancel={handleBottomPointerUpOrCancel}
-          tabIndex={0}
+        <PanelSplitter orientation="horizontal" label={t("layout.resizerMixerEditor")} value={bottomHeight}
+          min={200} max={Math.max(200, windowHeight - 300)} className="resizer-bottom" hidden={!detailVisible}
           onKeyDown={handleBottomKeyDown}
+          onResize={value => { const height = clampBottomHeight(value, document.querySelector(".editor-pane")?.getBoundingClientRect().height ?? windowHeight); setBottomHeight(height); localStorage.setItem("float-bottom-height", String(height)); }}
           onDoubleClick={() => {
             // Toggle between a compact dock and a tall editing dock.
             const editorHeight = document.querySelector(".editor-pane")?.getBoundingClientRect().height ?? windowHeight;
@@ -4673,14 +4571,13 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             setBottomHeight(next);
             localStorage.setItem("float-bottom-height", String(next));
           }}
-          title={t("layout.resizerHint")}
-        />
+          title={t("layout.resizerHint")} />
 
         {availableBottomTabs.length > 0 && <section className={`bottom-dock${detailVisible ? "" : " detail-empty"}`} style={{ flex: `0 1 ${detailVisible ? bottomHeight : 40}px`, height: `${detailVisible ? bottomHeight : 40}px` }}>
           <div className="dock-header">
-            <nav className="deck-tabs" role="tablist" aria-label={t("layout.editorDetailPanels")}>
-              {availableBottomTabs.map(tab => <button role="tab" aria-selected={bottomOpen && activeBottomTab === tab} aria-controls="bottom-editor-content" key={tab} className={bottomOpen && activeBottomTab === tab ? "active" : ""} onClick={() => openBottomTab(tab)}>{{ mixer: t("tabs.mixer"), device: t("tabs.device"), piano: t("tabs.piano") }[tab]}</button>)}
-            </nav>
+            <PanelTabs<BottomTab> className="deck-tabs" label={t("layout.editorDetailPanels")} idPrefix="bottom"
+              active={bottomOpen ? activeBottomTab : null} onSelect={openBottomTab} controls="bottom-editor-content"
+              tabs={availableBottomTabs.map(id => ({ id, label: { mixer: t("tabs.mixer"), device: t("tabs.device"), piano: t("tabs.piano") }[id] }))} />
             <button ref={bottomToggleRef} className="dock-toggle" aria-controls="bottom-editor-content" aria-expanded={bottomOpen} aria-label={t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} title={`${t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} (${shortcutHint("editor") ?? "⌘J"})`} onClick={() => setBottomOpen(open => !open)}><Icon name={bottomOpen ? "arrowDown" : "arrowUp"} /></button>
           </div>
           <div id="bottom-editor-content" className="dock-content" hidden={!bottomOpen}>
@@ -4877,34 +4774,18 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
 
       </section>
 
-      <div
-        role="separator"
-        aria-orientation="vertical"
-        aria-valuemin={200}
-        aria-valuemax={displayedContextMaxWidth}
-        aria-valuenow={displayedContextWidth}
-        className="resizer-right"
-        style={{ display: showRightResizer ? "block" : "none" }}
-        onPointerDown={handleRightPointerDown}
-        tabIndex={0}
-        onKeyDown={handleRightKeyDown}
-      />
+      <PanelSplitter orientation="vertical" label={t("layout.contextPanels")} value={displayedContextWidth} min={200} max={displayedContextMaxWidth}
+        className="resizer-right" hidden={!showRightResizer} reverse onKeyDown={handleRightKeyDown}
+        onResize={value => { const width = constrainContextWidth(value, windowWidth - (browserOpen ? browserWidth + 8 : 0)); if (width === displayedContextWidth) return; setContextWidth(width); localStorage.setItem("float-context-width", String(width)); }} />
 
       <aside className="ai-pane" aria-label={t("layout.contextPanels")} hidden={!contextDockVisible}>
         <div className="context-header">
           <h2 className="sr-only">{t(`context.tab${contextTab[0].toUpperCase()}${contextTab.slice(1)}` as "context.tabInspector" | "context.tabPartner" | "context.tabHistory" | "context.tabAnalysis")}</h2>
-          <nav className="context-tabs" role="tablist" aria-label={t("layout.contextPanels")} onKeyDown={(event) => {
-            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-            event.preventDefault();
-            event.stopPropagation();
-            const tabs = ["inspector", "partner", "history", "analysis"] as const;
-            const index = tabs.indexOf(contextTab);
-            const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : (index + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length;
-            setContextTab(tabs[next]);
-            event.currentTarget.querySelectorAll<HTMLButtonElement>("[role=tab]")[next]?.focus();
-          }}>
-            {(["inspector", "partner", "history", "analysis"] as const).map((tab) => <button id={`context-tab-${tab}`} tabIndex={contextTab === tab ? 0 : -1} key={tab} role="tab" aria-selected={contextTab === tab} aria-controls={`context-panel-${tab}`} className={contextTab === tab ? "active" : ""} onClick={() => setContextTab(tab)}>{t(`context.tab${tab[0].toUpperCase()}${tab.slice(1)}` as "context.tabInspector" | "context.tabPartner" | "context.tabHistory" | "context.tabAnalysis")}</button>)}
-          </nav>
+          <PanelTabs<typeof contextTab> className="context-tabs" label={t("layout.contextPanels")} idPrefix="context"
+            active={contextTab} onSelect={setContextTab} controls={tab => `context-panel-${tab}`} tabs={[
+              { id: "inspector", label: t("context.tabInspector") }, { id: "partner", label: t("context.tabPartner") },
+              { id: "history", label: t("context.tabHistory") }, { id: "analysis", label: t("context.tabAnalysis") },
+            ]} />
           <CloseButton className="context-close" label={t("song.close")} onClick={closeContext} />
         </div>
 {contextTab === "analysis" && <AnalysisPanel

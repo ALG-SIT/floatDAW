@@ -1,0 +1,62 @@
+# 起動スキャン・パネル・ループ検索の検証
+
+## 変更した動作
+
+起動時にプラグインカタログを更新し、既存のVST3検証キャッシュを再利用する。新規・更新バンドルだけを隔離したscannerで検証する。進捗画面は探索中と検証中を表示し、失敗・時間上限では理由と「DAWへ進む」操作を示す。以前の検証済みカタログはスキャン途中とタイムアウト後も保持する。
+
+ブラウザーを左側へ埋め込み、Sectionsをブラウザーの4つ目のタブへまとめた。上側の重複した操作を削除した。左右と下のサイズ変更は`PanelSplitter`、3面のタブは`PanelTabs`を使う。押した場所からの移動量でパネル寸法を変え、タイムラインと詳細エディターの間を8pxにした。
+
+ループは登録フォルダーだけをバックグラウンドで解析する。EmbeddingGemma 2のベクトルと元音声の解析を保存し、Partnerとheadlessが同じAPIで検索・取得できる。素材を追加する操作は通常のメディア取り込みを使い、CommandBus、revision検査、Undoを維持する。方式は[ADR-0113](../adr/0113-loop-library-search-and-docked-workspace.md)に示す。
+
+## 自動チェック
+
+| チェック | 結果 |
+| --- | --- |
+| `npm ci` | 成功 |
+| `npm run build` | 成功。既存のdynamic importとchunk sizeの警告あり |
+| `npm test` | Vitest 790件、sidecar 12件成功 |
+| `CI=1 FLOAT_UI_TEST_PORT=1451 npx playwright test` | 77件成功、最終実行の再試行0件 |
+| `cargo fmt --all -- --check` | 成功 |
+| `cargo test --workspace` | 1,606件成功、16件ignored |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 成功 |
+| `training_venv/bin/python -m pytest training` | 11件成功、1件skip |
+| `python3 -m unittest scripts/test_sound_embedding_worker.py` | 5件成功 |
+| `scripts/agent_accept.sh --work tmp/startup-layout-loop-acceptance --keep` | 成功。peak 0.5、48,896 frames、dropped 0、discontinuities 0 |
+| `scripts/plugin_degrade_matrix.sh` | 15条件すべて成功 |
+
+ブラウザーテストでは、ドラッグ開始位置のずれ、ポインターのキャンセル、幅の保存、狭い画面での上限、タブの矢印・Home・End操作と選択スタイルを確認した。初期の全体実行で要素のdetachが発生したケースは単独再実行で成功した。最終の全77件は再試行なしで成功した。
+
+## 実モデルによるループの取り込み
+
+測定機はApple M4 Max、メモリー64 GiB。debugビルド、NullBackend、プロジェクト48 kHzを使った。入力は16 kHz mono、各4秒の合成WAV 3件と、壊れたWAV 1件。モデルは`google/embeddinggemma-2`、revisionは`914f7f89142e33e77833254d9c9b90c3cef7303b`。
+
+```sh
+python3 scripts/verify_loop_search.py --bin-dir target/debug --embedding-config '<config>/sound-library/embedding-runtime.json' --output tmp/loop-acceptance-20261018-4
+python3 scripts/verify_loop_search.py --bin-dir target/debug --embedding-config '<config>/sound-library/embedding-runtime.json' --output tmp/loop-acceptance-20261018-5
+```
+
+| 測定 | 1回目 | 2回目 |
+| --- | ---: | ---: |
+| 初回起動から3件のベクトル取得まで | 10.717秒 | 15.572秒 |
+| 自然言語検索の応答 | 4.730秒 | 7.512秒 |
+| キャッシュを使った再起動と索引更新 | 0.104秒 | 0.073秒 |
+| 取り込み後の出力peak | 0.428654 | 0.428654 |
+| 出力RMS | 0.110446 | 0.111303 |
+| 取りこぼしたサンプル | 0 | 0 |
+| 非有限のサンプル | 0 | 0 |
+
+検索語`deep bass sound`で音声ベクトルを使った候補を取得し、解析APIのLUFS・帯域情報を確認した。Agent APIで素材を取り込み、revision 0から1、Undoで2へ進むことと、Undoでトラック数が戻ることを確認した。マスター出力タップから1秒を取得し、両実行とも48,896 framesの非無音出力を得た。
+
+再起動時は検証専用設定のPythonパスを存在しない場所へ変え、同じモデル空間のベクトルが変わらず再利用されることを確認した。設定はその後に復元した。時間差はこの少数の合成素材での結果であり、音色検索の一般的な精度や大規模ライブラリーの処理速度には換算しない。
+
+## 実バックエンドに接続した画面
+
+`float-desktop --headless --no-audio --automation-http-port 0`を独立した設定で起動し、`floatui --project P --port 1454 open`でReact UIを接続した。ブラウザーでLoopsを開き、検索語を入力して音の内容で検索した。bass、keys、drumsの3候補と解析の説明を表示し、候補の追加ボタンから取り込めた。`floatui snapshot`と`floatctl state`はいずれもrevision 2、2 tracksだった。
+
+画像は`tmp/ux-review/real-loop-search.png`。Sections、右パネル、Mixerの共通タブを同時に写した画像は`tmp/ux-review/embedded-browser-panels.png`。実バックエンドの起動スキャン画面は`tmp/ux-review/real-startup-scan.png`。画像と生の機械ログは生成物としてGitへ含めない。
+
+## スキャンの時間上限と環境依存の確認
+
+新しい検証専用設定では、インストール済みプラグインの初回スキャンが既存の27秒のVST3予算を超えた。カタログ82件を保持し、未検査のVST3候補73件を示す画面からDAWへ進めた。この結果を全プラグインの検証成功として数えない。大量の新規プラグインがある初回は、設定画面から再スキャンして検証キャッシュを蓄積する。
+
+音声出力はNullBackendで確認した。実オーディオ機器、MIDI機器、ネイティブWKWebView固有の描画とベンダー全製品の動作は、この変更の確認範囲に含めない。

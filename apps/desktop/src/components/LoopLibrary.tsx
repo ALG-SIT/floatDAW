@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { useEffect } from "react";
 import { Icon } from "./Icon";
 import { useI18n } from "../i18n";
 import type { LoopEntry } from "../types";
@@ -10,6 +11,17 @@ export interface LoopLibraryProps {
   onPreview(path: string): void;
   onImport(path: string): void;
   onChooseFolder(): void;
+  semanticResults?: SemanticLoopResult[];
+  onSemanticSearch?(query: string): void;
+  semanticSearchBusy?: boolean;
+  semanticSearchPending?: boolean;
+  semanticSearchNotice?: string;
+}
+
+export interface SemanticLoopResult extends LoopEntry {
+  score: number;
+  semantic: boolean;
+  analysis: { description?: string } | null;
 }
 
 const PAGE_SIZE = 50;
@@ -21,10 +33,28 @@ export function LoopLibrary({
   onPreview,
   onImport,
   onChooseFolder,
+  semanticResults,
+  onSemanticSearch,
+  semanticSearchBusy = false,
+  semanticSearchPending = false,
+  semanticSearchNotice,
 }: LoopLibraryProps) {
   const { t } = useI18n();
   const [page, setPage] = useState(1);
   const [prevQuery, setPrevQuery] = useState(query);
+  const [semanticMode, setSemanticMode] = useState(false);
+
+  useEffect(() => {
+    if (!semanticMode || !onSemanticSearch || !query.trim()) return;
+    const timeout = window.setTimeout(() => onSemanticSearch(query.trim()), 300);
+    return () => window.clearTimeout(timeout);
+  }, [onSemanticSearch, query, semanticMode]);
+
+  useEffect(() => {
+    if (!semanticMode || !semanticSearchPending || semanticSearchBusy || !onSemanticSearch || !query.trim()) return;
+    const timeout = window.setTimeout(() => onSemanticSearch(query.trim()), 1500);
+    return () => window.clearTimeout(timeout);
+  }, [onSemanticSearch, query, semanticMode, semanticSearchPending, semanticSearchBusy]);
 
   if (query !== prevQuery) {
     setPrevQuery(query);
@@ -34,6 +64,7 @@ export function LoopLibrary({
   const normalizedQuery = query.trim().toLowerCase();
 
   const filteredEntries = useMemo(() => {
+    if (semanticMode && semanticResults) return semanticResults;
     if (!normalizedQuery) return entries;
     return entries.filter((loop) => {
       const matchName = loop.name.toLowerCase().includes(normalizedQuery);
@@ -43,7 +74,7 @@ export function LoopLibrary({
       );
       return matchName || matchPath || matchTags;
     });
-  }, [entries, normalizedQuery]);
+  }, [entries, normalizedQuery, semanticMode, semanticResults]);
 
   const totalPages = Math.max(1, Math.ceil(filteredEntries.length / PAGE_SIZE));
   const currentPage = Math.min(Math.max(1, page), totalPages);
@@ -59,6 +90,13 @@ export function LoopLibrary({
 
   return (
     <div className="loop-library">
+      {onSemanticSearch && <div className="loop-library-search-mode">
+        <button type="button" aria-pressed={semanticMode} onClick={() => setSemanticMode((enabled) => !enabled)}>
+          {semanticMode ? t("browser.semanticSearchOn") : t("browser.semanticSearch")}
+        </button>
+        {semanticMode && semanticSearchBusy && <small role="status">{t("browser.searchingLoops")}</small>}
+        {semanticMode && semanticSearchNotice && <small role="status">{semanticSearchNotice}</small>}
+      </div>}
       {entries.length === 0 ? (
         <button
           type="button"
@@ -108,7 +146,7 @@ export function LoopLibrary({
               </button>
               <span title={loop.path}>
                 <strong>{loop.name}</strong>
-                <small>{loop.tags.join(" · ") || t("browser.audioLoop")}</small>
+                <small>{(semanticMode ? semanticResults?.find((result) => result.id === loop.id)?.analysis?.description : undefined) || loop.tags.join(" · ") || t("browser.audioLoop")}</small>
               </span>
               <button
                 type="button"

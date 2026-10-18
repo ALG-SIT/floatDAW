@@ -763,6 +763,10 @@ export const ja: Record<MessageKey, string> = {
   "browser.previewLoop": "{name}を試聴",
   "browser.addLoop": "{name}をタイムラインへ追加",
   "browser.audioLoop": "オーディオループ",
+  "browser.semanticSearch": "音の内容で検索",
+  "browser.semanticSearchOn": "音の内容で検索中",
+  "browser.searchingLoops": "ループを検索しています…",
+  "browser.semanticUnavailable": "オフラインでは音の内容による検索を使えません。ファイル名とタグで検索します。",
   "aiDock.label": "Float AIに頼む",
   "aiDock.placeholder": "例：8小節のサビを作り、音のバランスも確認して",
   "aiDock.target": "対象",
@@ -1479,4 +1483,10 @@ export const ja: Record<MessageKey, string> = {
   "hub.startupErrorUnknown": "起動中に予期しないエラーが発生しました。",
   "aiSettings.partnerReasoningTitle": "パートナーに考えさせる(思考に対応したモデルのみ)",
   "aiSettings.partnerReasoningBody": "考えている内容をパートナー欄にリアルタイムで表示します。応答は遅くなります。",
+  "hub.pluginScanTitle": "インストール済みプラグインをスキャンしています…",
+  "hub.pluginScanChecking": "プラグインを確認しています…",
+  "hub.pluginScanProgress": "プラグインを{count}個検出しました…",
+  "hub.pluginScanIssue": "プラグインスキャンを完了できませんでした",
+  "hub.pluginScanContinue": "DAWを開く",
+
 };

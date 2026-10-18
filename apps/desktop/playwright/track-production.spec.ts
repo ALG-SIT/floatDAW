@@ -159,8 +159,11 @@ test("Gain and Pan automation choices create native CommandBus targets", async (
   });
   await page.goto("/");
   await page.getByRole("button", { name: "Voice, Toggle Automation Lane" }).click();
-  const select = page.getByRole("combobox", { name: "Select Parameter..." });
+  const openParameterPicker = async () => page.getByRole("button", { name: "Select Parameter...", exact: true }).click();
+  const select = page.getByRole("dialog", { name: "Select Parameter..." }).getByRole("combobox", { name: "Select Parameter..." });
+  await openParameterPicker();
   await select.selectOption("native:fader");
+  await openParameterPicker();
   await select.selectOption("native:pan");
   await expect.poll(async () => page.evaluate(() => window.__TAURI_INTERNALS__!.invoke("test_automation_batches"))).toMatchObject([
     { commands: [{ kind: "add_automation_point", payload: { target: "track:track-voice:fader", value: 0 } }] },

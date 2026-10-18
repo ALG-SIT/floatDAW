@@ -47,13 +47,15 @@ describe("AI partner panel layout regressions", () => {
   });
 
   it("clamps dock width on narrow viewports without overwriting the saved width", () => {
-    expect(appSource).toContain("constrainContextWidth(contextWidth, windowWidth)");
+    expect(appSource).toContain("const availableWidth = window.innerWidth - (browserOpen && !isNarrow ? browserWidth + 8 : 0)");
+    expect(appSource).toContain("const displayedContextWidth = constrainContextWidth(contextWidth, contextAvailableWidth)");
+    expect(appSource).toContain("if (width === displayedContextWidth) return;");
     expect(appSource).toContain("Math.max(200, windowWidth - minCenterWidth - separatorWidth)");
   });
 
   it("uses the same responsive visibility for the dock, grid column and resizer", () => {
     expect(appSource).toContain("const contextDockVisible = contextOpen && !(browserOpen && isNarrow)");
-    expect(appSource).toContain("const columns = contextDockVisible ?");
+    expect(appSource).toContain("const columns = `${browserOpen ?");
     expect(appSource).toContain("const showRightResizer = contextDockVisible");
     expect(appSource).toContain("if (open && windowWidth <= 1366) setContextOpen(false)");
   });

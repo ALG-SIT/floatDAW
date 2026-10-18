@@ -1028,6 +1028,7 @@ export interface PluginScanStatus {
   phase: PluginScanPhase;
   scan_id: number;
   discovered: number;
+  stage: "discovering" | "validating" | null;
   error: string | null;
 }
 

@@ -5,6 +5,7 @@ import { Icon } from "./Icon";
 import { useI18n } from "../i18n";
 import type {
   ProjectTemplateEntry,
+  PluginScanStatus,
   RecentProject,
   StartupProjectChoice,
   StartupState,
@@ -59,6 +60,9 @@ export function StartupShell({
     null,
   );
   const [skipProjectStartOnReady, setSkipProjectStartOnReady] = useState(false);
+  const [pluginScanStatus, setPluginScanStatus] = useState<PluginScanStatus | null>(null);
+  const [pluginScanChecked, setPluginScanChecked] = useState(false);
+  const [pluginScanDismissed, setPluginScanDismissed] = useState(false);
 
   const [loadingSlow, setLoadingSlow] = useState(false);
   useEffect(() => {
@@ -73,6 +77,33 @@ export function StartupShell({
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const currentPhaseRef = useRef(startupState.phase);
   currentPhaseRef.current = startupState.phase;
+
+  // The app-level catalog starts scanning on the startup worker before a
+  // project is opened. Poll its snapshot so a slow scan has a visible startup
+  // state and terminal failures/timeouts remain explicit to the user.
+  useEffect(() => {
+    if (disablePolling) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const poll = async () => {
+      try {
+        const status = await invoke<PluginScanStatus>("get_plugin_scan_status");
+        if (!active) return;
+        setPluginScanStatus(status);
+        setPluginScanChecked(true);
+        if (status.phase === "scanning" || status.phase === "idle") {
+          timer = setTimeout(() => void poll(), 250);
+        }
+      } catch {
+        if (active) setPluginScanChecked(true);
+      }
+    };
+    void poll();
+    return () => {
+      active = false;
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [disablePolling]);
 
   // Clear scheduled poll
   const clearTimer = useCallback(() => {
@@ -316,7 +347,33 @@ export function StartupShell({
 
   // 1. Ready phase -> Mount the full existing DAW App!
   if (startupState.phase === "ready") {
+    if (!disablePolling && !pluginScanChecked) {
+      return <PluginScanStartupView status={null} />;
+    }
+    if (!pluginScanDismissed && pluginScanStatus?.phase === "scanning") {
+      return <PluginScanStartupView status={pluginScanStatus} />;
+    }
+    if (!pluginScanDismissed && (pluginScanStatus?.phase === "failed" || pluginScanStatus?.phase === "timed_out")) {
+      return (
+        <PluginScanStartupView
+          status={pluginScanStatus}
+          onContinue={() => setPluginScanDismissed(true)}
+        />
+      );
+    }
     return <App skipProjectStart={skipProjectStartOnReady || (startupState.non_interactive ?? false)} />;
+  }
+
+  if (!disablePolling && !pluginScanDismissed && pluginScanStatus?.phase === "scanning") {
+    return <PluginScanStartupView status={pluginScanStatus} />;
+  }
+  if (!disablePolling && !pluginScanDismissed && (pluginScanStatus?.phase === "failed" || pluginScanStatus?.phase === "timed_out")) {
+    return (
+      <PluginScanStartupView
+        status={pluginScanStatus}
+        onContinue={() => setPluginScanDismissed(true)}
+      />
+    );
   }
 
   // 2. Loading phase -> Elegant loading screen without fake cancel
@@ -394,5 +451,51 @@ export function StartupShell({
       onClearError={() => setLastError(null)}
       busy={busy}
     />
+  );
+}
+
+function PluginScanStartupView({
+  status,
+  onContinue,
+}: {
+  status: PluginScanStatus | null;
+  onContinue?: () => void;
+}) {
+  const { t } = useI18n();
+  const phase = status?.phase;
+  const finishedWithIssue = phase === "failed" || phase === "timed_out";
+  return (
+    <div className="startup-hub-layout startup-loading-view" data-testid="plugin-scan-startup">
+      <div className="startup-loading-card">
+        <div className="startup-hub-logo-mark" aria-hidden="true">F</div>
+        {!finishedWithIssue && (
+          <div className="startup-loading-spinner" aria-hidden="true">
+            <Icon name="loader" size={28} />
+          </div>
+        )}
+        <h2>
+          {finishedWithIssue
+            ? t("hub.pluginScanIssue")
+            : status?.stage === "validating"
+              ? t("hub.pluginScanChecking")
+              : t("hub.pluginScanTitle")}
+        </h2>
+        <p className="startup-loading-hint" role="status">
+          {status?.discovered
+            ? t("hub.pluginScanProgress", { count: status.discovered })
+            : t("hub.pluginScanChecking")}
+        </p>
+        {status?.error && <p className="startup-error-detail">{status.error}</p>}
+        {onContinue && (
+          <button
+            type="button"
+            className="startup-hub-btn startup-hub-btn-primary"
+            onClick={onContinue}
+          >
+            <span>{t("hub.pluginScanContinue")}</span>
+          </button>
+        )}
+      </div>
+    </div>
   );
 }

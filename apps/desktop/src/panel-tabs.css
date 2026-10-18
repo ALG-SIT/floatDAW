@@ -1,0 +1,9 @@
+/* One tab treatment for the library, context panels and detail editor. */
+.app-shell .panel-tabs { display: flex; align-items: stretch; flex: 0 0 auto; gap: 0; min-width: 0; margin: 0; border-bottom: 1px solid var(--line); overflow-x: auto; }
+.app-shell .panel-tabs.panel-tabs [role="tab"] { display: inline-flex; align-items: center; justify-content: center; flex: 1 0 auto; min-width: 0; min-height: 34px; margin: 0; padding: 6px 9px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; box-shadow: none; background: transparent; color: var(--text-secondary); font-size: 12px; font-weight: 500; white-space: nowrap; }
+.app-shell .panel-tabs.panel-tabs [role="tab"][aria-selected="true"] { color: var(--selected-fg); background: var(--tab-active-bg); border-bottom-color: var(--accent); box-shadow: none; }
+.app-shell .panel-tabs.panel-tabs [role="tab"]:hover { color: var(--text-primary); background: var(--surface-2); }
+.app-shell .panel-tabs.panel-tabs [role="tab"]:focus-visible { outline: 2px solid var(--focus); outline-offset: -3px; }
+.app-shell .context-header .panel-tabs, .app-shell .dock-header .panel-tabs { flex: 1 1 0; border-bottom: 0; }
+.app-shell .dock-header .panel-tabs [role="tab"] { flex: 0 0 auto; }
+.app-shell .browser-pane .song-sections { max-height: none; border: 0; margin: 0; padding: 8px 0; overflow: visible; }

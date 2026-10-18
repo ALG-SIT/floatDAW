@@ -31,6 +31,10 @@ async function openSong(page: import('@playwright/test').Page) {
       return original(command, args);
     };
   });
+  await page.getByRole('button', { name: 'Browser', exact: true }).click();
+  await expect(page.locator('.song-overview')).toHaveCount(0);
+  await page.getByRole('tab', { name: 'Sections', exact: true }).click();
+  await expect(page.locator('.browser-pane .song-sections')).toBeVisible();
   await page.getByRole('navigation', { name: 'Sections', exact: true }).getByRole('button', { name: 'Chorus', exact: false }).click();
 }
 
@@ -38,7 +42,7 @@ test('section navigation reveals the real range without editing, with optional c
   const errors: string[] = []; page.on('pageerror', e => errors.push(e.message));
   await openSong(page);
   await expect(page.locator('.ai-pane')).toBeHidden();
-  await expect(page.locator('.browser-pane')).toBeHidden();
+  await expect(page.locator('.browser-pane')).toBeVisible();
   const section = page.getByRole('navigation', { name: 'Sections', exact: true }).getByRole('button', { name: /Chorus/ });
   await expect(section).toHaveAttribute('aria-current', 'location');
   // Choosing a section sets the loop to exactly that range (one command batch) and then seeks to its start.
@@ -76,6 +80,7 @@ test('compact and reduced-motion layouts keep playback, sections and edit contro
   await page.setViewportSize({ width: 760, height: 740 }); await page.emulateMedia({ reducedMotion: 'reduce' });
   await openSong(page);
   await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeInViewport();
+  await page.getByRole('button', { name: 'Close browser', exact: true }).click();
   await expect(page.getByRole('button', { name: 'AI Partner', exact: true })).toBeInViewport();
   const metrics = await page.evaluate(() => ({ width: document.documentElement.scrollWidth, viewport: innerWidth }));
   expect(metrics.width).toBeLessThanOrEqual(metrics.viewport);

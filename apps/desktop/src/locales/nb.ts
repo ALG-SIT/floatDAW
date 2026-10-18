@@ -688,6 +688,10 @@ export const nb: Record<MessageKey, string> = {
   "browser.previewLoop": "Lytt på {name}",
   "browser.addLoop": "Legg {name} til på tidslinjen",
   "browser.audioLoop": "Lydloop",
+  "browser.semanticSearch": "Søk etter lydinnhold",
+  "browser.semanticSearchOn": "Lydinnholdssøk på",
+  "browser.searchingLoops": "Søker etter looper…",
+  "browser.semanticUnavailable": "Semantisk søk er utilgjengelig uten nett. Viser filnavn og tagger.",
   "aiDock.label": "Spør Float AI",
   "aiDock.placeholder": "f.eks. Løft vokalen litt frem",
   "aiDock.target": "Mål",
@@ -1285,4 +1289,11 @@ export const nb: Record<MessageKey, string> = {
   "hub.startupErrorUnknown": "An unexpected error occurred during startup.",
   "aiSettings.partnerReasoningTitle": "Let the Partner think (reasoning models only)",
   "aiSettings.partnerReasoningBody": "Shows what the Partner is thinking in the Partner panel in real time. Responses become slower.",
+
+  "hub.pluginScanTitle": "Skanner installerte programtillegg…",
+  "hub.pluginScanChecking": "Kontrollerer installerte programtillegg…",
+  "hub.pluginScanProgress": "{count} programtillegg funnet…",
+  "hub.pluginScanIssue": "Programtilleggsskanningen trenger oppmerksomhet",
+  "hub.pluginScanContinue": "Fortsett til DAW",
+
 };

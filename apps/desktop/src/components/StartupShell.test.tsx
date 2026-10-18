@@ -123,6 +123,45 @@ describe("StartupShell", () => {
     expect(container.textContent).toContain("DAW App Editor Mounted");
   });
 
+  it("shows plug-in scan progress before mounting the editor", async () => {
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_startup_state") {
+        return { phase: "ready", error: null } as StartupState;
+      }
+      if (cmd === "get_plugin_scan_status") {
+        return { phase: "scanning", scan_id: 1, discovered: 3, stage: null, error: null };
+      }
+      return null;
+    });
+
+    await renderShell();
+
+    expect(container.querySelector('[data-testid="plugin-scan-startup"]')).not.toBeNull();
+    expect(container.textContent).toContain("3 plug-ins found");
+    expect(container.querySelector('[data-testid="daw-app-editor"]')).toBeNull();
+  });
+
+  it("shows a timeout and lets the user continue into the editor", async () => {
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_startup_state") {
+        return { phase: "ready", error: null } as StartupState;
+      }
+      if (cmd === "get_plugin_scan_status") {
+        return { phase: "timed_out", scan_id: 1, discovered: 2, stage: null, error: "Scan exceeded the deadline" };
+      }
+      return null;
+    });
+
+    await renderShell();
+
+    expect(container.textContent).toContain("Scan exceeded the deadline");
+    const continueButton = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Continue to DAW"),
+    );
+    await act(async () => continueButton?.click());
+    expect(container.querySelector('[data-testid="daw-app-editor"]')).not.toBeNull();
+  });
+
   it("renders Error view when startup state is error", async () => {
     mockInvoke.mockImplementation(async (cmd) => {
       if (cmd === "get_startup_state") {

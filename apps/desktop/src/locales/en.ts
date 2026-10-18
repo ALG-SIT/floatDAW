@@ -1012,6 +1012,10 @@ export const en = {
   "browser.previewLoop": "Preview {name}",
   "browser.addLoop": "Add {name} to the timeline",
   "browser.audioLoop": "Audio loop",
+  "browser.semanticSearch": "Semantic search",
+  "browser.semanticSearchOn": "Semantic search on",
+  "browser.searchingLoops": "Searching loops…",
+  "browser.semanticUnavailable": "Semantic search is unavailable offline; showing filename and tag matches.",
   "aiDock.label": "Ask Float AI",
   "aiDock.placeholder": "e.g. Compose an 8-bar chorus and check the mix",
   "aiDock.target": "Target",
@@ -1484,6 +1488,12 @@ export const en = {
   "hub.startupErrorUnknown": "An unexpected error occurred during startup.",
   "aiSettings.partnerReasoningTitle": "Let the Partner think (reasoning models only)",
   "aiSettings.partnerReasoningBody": "Shows what the Partner is thinking in the Partner panel in real time. Responses become slower.",
+  "hub.pluginScanTitle": "Scanning installed plug-ins…",
+  "hub.pluginScanChecking": "Checking installed plug-ins…",
+  "hub.pluginScanProgress": "{count} plug-ins found…",
+  "hub.pluginScanIssue": "Plug-in scan needs attention",
+  "hub.pluginScanContinue": "Continue to DAW",
+
 } as const;
 
 export type MessageKey = keyof typeof en;

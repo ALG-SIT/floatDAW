@@ -278,4 +278,35 @@ describe("LoopLibrary", () => {
     expect(previewBtnPlaying.querySelector('[data-icon="stop"]')).not.toBeNull();
     expect(previewBtnPlaying.querySelector('[data-icon="play"]')).toBeNull();
   });
+
+  it("shows semantic results, imports the selected source, and reports degraded search", async () => {
+    const onImport = vi.fn();
+    const entry = makeEntries(1)[0];
+    const semanticResult = {
+      ...entry,
+      name: "Dusty break",
+      score: 0.91,
+      semantic: false,
+      analysis: { description: "2.0s, 16 kHz, punchy low drums" },
+    };
+    const props = await renderLibrary({
+      entries: [entry],
+      query: "dusty vinyl drums",
+      semanticResults: [semanticResult],
+      onSemanticSearch: vi.fn(),
+      semanticSearchNotice: "Semantic search is unavailable offline.",
+      onImport,
+    });
+    const modeButton = container.querySelector(".loop-library-search-mode button") as HTMLButtonElement;
+    await act(async () => modeButton.click());
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 350)));
+
+    expect(container.textContent).toContain("Dusty break");
+    expect(container.textContent).toContain("punchy low drums");
+    expect(container.textContent).toContain("Semantic search is unavailable offline.");
+    const importButton = container.querySelector(".loop-entry button:last-child") as HTMLButtonElement;
+    await act(async () => importButton.click());
+    expect(onImport).toHaveBeenCalledWith(semanticResult.path);
+    expect(props.onSemanticSearch).toHaveBeenCalledWith("dusty vinyl drums");
+  });
 });

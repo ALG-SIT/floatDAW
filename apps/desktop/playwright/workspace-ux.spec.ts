@@ -1,8 +1,112 @@
 import { expect, test } from "@playwright/test";
 import { installTauriFixture } from "./tauriFixture";
 import type { TrackDetail } from "../src/types";
+import { mkdirSync } from "node:fs";
+import { resolve } from "node:path";
 
 test.use({ viewport: { width: 1280, height: 800 }, launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
+
+test("embedded browser reserves editor space and panel dividers preserve the pointer grab offset", async ({ page }) => {
+  await installTauriFixture(page, { tracks: [track] });
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await page.addInitScript(() => localStorage.setItem("float-browser-width", "300"));
+  await page.goto("/");
+  const emptyProjectButton = page.getByRole("button", { name: /^Empty project/ });
+  if (await emptyProjectButton.count()) await emptyProjectButton.click();
+  const browserToggle = page.getByRole("button", { name: "Browser", exact: true });
+  await browserToggle.click();
+
+  const browser = page.locator(".browser-pane");
+  const editor = page.locator(".editor-pane");
+  await expect(browser).toBeVisible();
+  await expect(browser).toHaveCSS("position", "static");
+  let [browserBox, editorBox] = await Promise.all([browser.boundingBox(), editor.boundingBox()]);
+  expect(browserBox).not.toBeNull(); expect(editorBox).not.toBeNull();
+  expect(browserBox!.x + browserBox!.width).toBeLessThanOrEqual(editorBox!.x);
+  expect(editorBox!.width).toBeGreaterThanOrEqual(520);
+
+  const leftSplitter = page.locator(".resizer-left");
+  const splitterBox = (await leftSplitter.boundingBox())!;
+  const beforeWidth = Number(await leftSplitter.getAttribute("aria-valuenow"));
+  const grabX = splitterBox.x + splitterBox.width * 0.8;
+  const grabY = splitterBox.y + splitterBox.height / 2;
+  await page.mouse.move(grabX, grabY);
+  await page.mouse.down();
+  await page.mouse.move(grabX + 20, grabY);
+  await page.mouse.up();
+  await expect(leftSplitter).toHaveAttribute("aria-valuenow", String(beforeWidth + 20));
+  expect(await page.evaluate(() => localStorage.getItem("float-browser-width"))).toBe(String(beforeWidth + 20));
+
+  await page.locator(".bottom-dock").getByRole("tab", { name: "Mixer", exact: true }).click();
+  const bottomSplitter = page.locator(".resizer-bottom");
+  const bottomDock = page.locator(".bottom-dock");
+  await expect(bottomDock).toBeVisible();
+  const [dividerBox, dockBox] = await Promise.all([bottomSplitter.boundingBox(), bottomDock.boundingBox()]);
+  const timelineBox = await page.locator(".timeline-viewport").boundingBox();
+  expect(timelineBox).not.toBeNull(); expect(dividerBox).not.toBeNull(); expect(dockBox).not.toBeNull();
+  expect(dividerBox!.height).toBe(8);
+  expect(dockBox!.y - (dividerBox!.y + dividerBox!.height)).toBe(0);
+  expect(dockBox!.y - (timelineBox!.y + timelineBox!.height)).toBe(8);
+  const screenshotPath = resolve(process.cwd(), "../..", "tmp", "ux-review", "embedded-browser-panels.png");
+  mkdirSync(resolve(screenshotPath, ".."), { recursive: true });
+  await page.screenshot({ path: screenshotPath });
+});
+
+test("shared dock tabs use roving focus, Home/End navigation and matching selected styles", async ({ page }) => {
+  await installTauriFixture(page, { tracks: [track] });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto("/");
+  const emptyProjectButton = page.getByRole("button", { name: /^Empty project/ });
+  if (await emptyProjectButton.count()) await emptyProjectButton.click();
+  await page.getByRole("button", { name: "Browser", exact: true }).click();
+
+  const browserTabs = page.locator(".browser-tabs [role=tab]");
+  await expect(browserTabs).toHaveCount(4);
+  const sectionsTab = page.getByRole("tab", { name: "Sections", exact: true });
+  await browserTabs.nth(0).focus();
+  await page.keyboard.press("End");
+  await expect(sectionsTab).toHaveAttribute("aria-selected", "true");
+  await expect(sectionsTab).toBeFocused();
+  await page.keyboard.press("ArrowLeft");
+  await expect(page.getByRole("tab", { name: "Loops", exact: true })).toBeFocused();
+  await page.keyboard.press("Home");
+  await expect(page.getByRole("tab", { name: "Add", exact: true })).toBeFocused();
+  await expect(page.getByRole("tab", { name: "Add", exact: true })).toHaveAttribute("aria-selected", "true");
+
+  await page.setViewportSize({ width: 1488, height: 1000 });
+  await page.getByRole("button", { name: "AI Partner", exact: true }).click();
+  await expect(page.locator(".context-tabs")).toBeVisible();
+  await page.locator(".bottom-dock").getByRole("tab", { name: "Mixer", exact: true }).click();
+  await page.mouse.move(640, 5);
+  const signature = async (selector: string) => page.locator(selector).evaluate(node => {
+    const style = getComputedStyle(node);
+    return [style.minHeight, style.paddingTop, style.paddingRight, style.paddingBottom, style.paddingLeft,
+      style.borderBottomWidth, style.borderBottomStyle, style.borderBottomColor, style.backgroundColor,
+      style.color, style.fontSize, style.fontWeight].join("|");
+  });
+  const browserSelector = ".browser-tabs [role=tab][aria-selected=true]";
+  const contextSelector = ".context-tabs [role=tab][aria-selected=true]";
+  const editorSelector = ".deck-tabs [role=tab][aria-selected=true]";
+  const matchingStyles = async () => {
+    const [browserStyle, contextStyle, editorStyle] = await Promise.all([signature(browserSelector), signature(contextSelector), signature(editorSelector)]);
+    return browserStyle === contextStyle && contextStyle === editorStyle;
+  };
+  await expect.poll(matchingStyles).toBe(true);
+  const browserStyle = await signature(browserSelector);
+  const contextStyle = await signature(contextSelector);
+  const editorStyle = await signature(editorSelector);
+  expect(contextStyle).toBe(browserStyle);
+  expect(editorStyle).toBe(browserStyle);
+
+  await expect(sectionsTab).toBeVisible();
+  await sectionsTab.click();
+  await expect(sectionsTab).toHaveAttribute("aria-selected", "true");
+  await expect(page.locator(".context-tabs")).toBeVisible();
+  await expect(page.locator(".bottom-dock").getByRole("tab", { name: "Mixer", exact: true })).toHaveAttribute("aria-selected", "true");
+  const screenshotPath = resolve(process.cwd(), "../..", "tmp", "ux-review", "embedded-browser-panels.png");
+  mkdirSync(resolve(screenshotPath, ".."), { recursive: true });
+  await page.screenshot({ path: screenshotPath });
+});
 
 const track: TrackDetail = {
   track_id: "piano", kind: "midi", name: "Piano", gain_db: 0, pan: 0, mute: false, solo: false,

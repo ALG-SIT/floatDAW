@@ -18,17 +18,16 @@ button.active, button[aria-pressed=true], .primary-action { background: var(--ac
 input[type=range] { accent-color: var(--accent); }
 [hidden] { display: none !important; }
 .song-map-shell { grid-template-rows: minmax(0, 1fr) 30px; height: 100dvh; padding: 0; }
-.song-map-shell > .editor-pane { grid-column: 1; grid-row: 1; padding: 0 16px; gap: 10px; }
-.song-map-shell > .resizer-left { display: none; }
+.song-map-shell > .editor-pane { grid-column: 3; grid-row: 1; padding: 0 10px; gap: 6px; }
 .song-map-shell > .browser-pane {
-  position: fixed; z-index: 35; top: 72px; bottom: 44px; width: min(400px, calc(100vw - 32px));
-  box-shadow: 0 12px 40px var(--shadow-color); background: var(--surface-1); border: 1px solid var(--line);
-  border-radius: 14px; padding: 14px; overflow: auto;
+  grid-column: 1; grid-row: 1; position: static; z-index: auto; width: auto; min-width: 0;
+  box-shadow: none; background: var(--surface-1); border: 0; border-right: 1px solid var(--line);
+  border-radius: 0; padding: 10px; overflow: hidden;
 }
-.song-map-shell > .browser-pane { left: 16px; }
-.song-map-shell > .resizer-right { grid-column: 2; grid-row: 1; width: 8px; margin: 0; }
+.song-map-shell > .resizer-left { grid-column: 2; grid-row: 1; }
+.song-map-shell > .resizer-right { grid-column: 4; grid-row: 1; }
 .song-map-shell > .ai-pane {
-  grid-column: 3; grid-row: 1; display: flex; flex-direction: column; position: static; z-index: auto;
+  grid-column: 5; grid-row: 1; display: flex; flex-direction: column; position: static; z-index: auto;
   min-width: 0; min-height: 0; width: auto; overflow: hidden; box-shadow: none; background: var(--surface-1);
   border: 0; border-left: 1px solid var(--line); border-radius: 0; padding: 0 12px 12px;
 }
@@ -327,3 +326,18 @@ body { min-width: 0; }
    full-width blur fade used to break/blur the side borders right above the target row. */
 .ai-pane .ai-chat-composer { margin-top: 0; }
 .ai-pane .ai-chat-composer::before { left: 1px; right: 1px; }
+
+/* The timeline and detail dock share one column; splitters own their full hit area. */
+.song-map-shell .editor-pane > .timeline-section { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto auto; gap: 0; }
+.song-map-shell .timeline-section > .timeline-viewport { grid-column: 1; grid-row: 1; }
+.song-map-shell .timeline-section > .resizer-bottom { grid-column: 1; grid-row: 2; }
+.song-map-shell .timeline-section > .bottom-dock { grid-column: 1; grid-row: 3; }
+.browser-pane .song-sections { flex: 0 1 auto; max-height: 35%; border-right: 0; border-bottom: 1px solid var(--line); margin-bottom: 8px; padding: 4px 0 8px; }
+.topbar > div:first-child { display: flex; align-items: center; gap: 8px; }
+.song-map-shell .panel-splitter { position: relative; margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; touch-action: none; }
+.song-map-shell .panel-splitter[aria-orientation=vertical] { width: 8px; min-width: 8px; cursor: col-resize; }
+.song-map-shell .panel-splitter[aria-orientation=horizontal] { height: 8px; min-height: 8px; cursor: row-resize; }
+.song-map-shell .panel-splitter::after { content: ""; position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); border-radius: 2px; background: var(--line); opacity: .7; transition: none; }
+.song-map-shell .panel-splitter[aria-orientation=horizontal]::after { width: 40px; height: 3px; }
+.song-map-shell .panel-splitter[aria-orientation=vertical]::after { width: 3px; height: 40px; }
+.song-map-shell .panel-splitter:hover::after, .song-map-shell .panel-splitter:focus-visible::after { background: var(--text-secondary); opacity: 1; }
