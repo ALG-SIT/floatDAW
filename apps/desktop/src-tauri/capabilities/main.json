@@ -94,6 +94,7 @@
     "allow-cancel-ai-request",
     "allow-get-startup-state",
     "allow-choose-startup-project",
+    "allow-return-to-startup-hub",
     "allow-get-recent-projects",
     "allow-remove-recent-project",
     "allow-list-project-templates",

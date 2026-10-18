@@ -199,6 +199,18 @@ fn headless_command_schema_is_discoverable_without_a_source_checkout() {
 }
 
 #[test]
+fn returning_to_startup_hub_is_registered_but_rejected_in_automation() {
+    use float_desktop::automation::{METHODS, dispatch};
+    use serde_json::json;
+
+    assert!(METHODS.contains(&"return_to_startup_hub"));
+    headless_rpc(|_, ctx| {
+        let error = dispatch(ctx, "return_to_startup_hub", &json!({})).unwrap_err();
+        assert!(error.message.contains("non-interactive mode"));
+    });
+}
+
+#[test]
 fn shutdown_reports_clean_and_discarded_state_without_paths_or_final_save() {
     use float_desktop::automation::dispatch;
     use serde_json::json;

@@ -401,6 +401,11 @@ description = "Allows the trusted main window to use choose startup project thro
 commands.allow = ["choose_startup_project"]
 
 [[permission]]
+identifier = "allow-return-to-startup-hub"
+description = "Allows the trusted main window to return to the startup hub through a guarded project handoff."
+commands.allow = ["return_to_startup_hub"]
+
+[[permission]]
 identifier = "allow-get-recent-projects"
 description = "Allows the trusted main window to use get recent projects through the application service."
 commands.allow = ["get_recent_projects"]

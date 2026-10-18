@@ -281,7 +281,7 @@ impl float_desktop::HandoffEnv for MockHandoffEnv {
     fn spawn_child(
         &self,
         _exe: &std::path::Path,
-        _project_path: &std::path::Path,
+        _project_path: Option<&std::path::Path>,
     ) -> Result<(), Self::Error> {
         self.record_call("spawn_child");
         self.spawn_child_result.clone()
@@ -297,7 +297,7 @@ impl float_desktop::HandoffEnv for MockHandoffEnv {
 fn test_execute_handoff_success() {
     let env = MockHandoffEnv::new();
     let project = std::path::Path::new("/dummy/project.floatproj");
-    let result = float_desktop::execute_handoff(&env, project);
+    let result = float_desktop::execute_handoff(&env, Some(project));
 
     assert!(result.is_ok());
     let calls = env.calls.lock().unwrap().clone();
@@ -356,7 +356,7 @@ fn test_execute_handoff_close_session_fails_restores_session() {
     let project = std::path::Path::new("/dummy/project.floatproj");
 
     assert_recoverable(
-        float_desktop::execute_handoff(&env, project),
+        float_desktop::execute_handoff(&env, Some(project)),
         "Failed to release session lock: permission denied",
     );
 
@@ -382,7 +382,7 @@ fn test_execute_handoff_close_session_fails_and_restore_fails_is_fatal() {
     let project = std::path::Path::new("/dummy/project.floatproj");
 
     assert_fatal(
-        float_desktop::execute_handoff(&env, project),
+        float_desktop::execute_handoff(&env, Some(project)),
         "Failed to release session lock: permission denied.",
     );
 
@@ -402,7 +402,7 @@ fn test_execute_handoff_current_exe_fails_restores_session() {
     let project = std::path::Path::new("/dummy/project.floatproj");
 
     assert_recoverable(
-        float_desktop::execute_handoff(&env, project),
+        float_desktop::execute_handoff(&env, Some(project)),
         "Failed to determine current executable path: not found.",
     );
 
@@ -422,7 +422,7 @@ fn test_execute_handoff_current_exe_fails_and_restore_fails_is_fatal() {
     let project = std::path::Path::new("/dummy/project.floatproj");
 
     assert_fatal(
-        float_desktop::execute_handoff(&env, project),
+        float_desktop::execute_handoff(&env, Some(project)),
         "Failed to determine current executable path: not found.",
     );
     assert_eq!(*env.exit_code.lock().unwrap(), None);
@@ -435,7 +435,7 @@ fn test_execute_handoff_spawn_fails_restores_session() {
     let project = std::path::Path::new("/dummy/project.floatproj");
 
     assert_recoverable(
-        float_desktop::execute_handoff(&env, project),
+        float_desktop::execute_handoff(&env, Some(project)),
         "Failed to spawn editor process: spawn limit reached.",
     );
 
@@ -460,7 +460,7 @@ fn test_execute_handoff_spawn_fails_and_restore_fails_is_fatal() {
     let project = std::path::Path::new("/dummy/project.floatproj");
 
     assert_fatal(
-        float_desktop::execute_handoff(&env, project),
+        float_desktop::execute_handoff(&env, Some(project)),
         "Failed to spawn editor process: spawn limit reached.",
     );
 

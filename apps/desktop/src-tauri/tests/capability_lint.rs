@@ -30,6 +30,7 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "wait_until_ready",
     "get_startup_state",
     "choose_startup_project",
+    "return_to_startup_hub",
     "get_recent_projects",
     "remove_recent_project",
     "list_project_templates",

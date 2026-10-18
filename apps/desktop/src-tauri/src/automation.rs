@@ -270,6 +270,7 @@ pub const METHODS: &[&str] = &[
     "get_plugin_scan_status",
     "set_plugin_preferences",
     "choose_startup_project",
+    "return_to_startup_hub",
     "get_recent_projects",
     "remove_recent_project",
     "apply_batch",
@@ -428,6 +429,7 @@ fn method_params() -> Value {
         json!(["id", "approve", "text?"]),
     );
     object.insert("get_project_storage".to_owned(), json!([]));
+    object.insert("return_to_startup_hub".to_owned(), json!([]));
     object.insert("convert_project_to_single_file".to_owned(), json!(["path"]));
     object.insert("list_loop_library".to_owned(), json!([]));
     object.insert("read_audio_preview".to_owned(), json!(["path"]));
@@ -507,6 +509,9 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         }),
         "choose_startup_project" => Err(RpcError::new(
             "startup hub is no longer active after project runtime is ready",
+        )),
+        "return_to_startup_hub" => Err(RpcError::new(
+            "returning to the project hub is unavailable in non-interactive mode",
         )),
         "open_plugin_editor" => {
             let app = ctx

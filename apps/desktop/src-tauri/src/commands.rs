@@ -150,6 +150,19 @@ pub async fn choose_startup_project(
     state.choose(path, kind).map_err(|error| error.to_owned())
 }
 
+/// Returns to the project hub after the user settles unsaved work.
+#[tauri::command]
+pub async fn return_to_startup_hub(app: tauri::AppHandle) -> Result<(), String> {
+    if app
+        .try_state::<std::sync::Arc<crate::LaunchDocument>>()
+        .is_some_and(|state| state.state().non_interactive)
+    {
+        return Err("returning to the project hub is unavailable in non-interactive mode".into());
+    }
+    crate::begin_return_to_startup_hub(app);
+    Ok(())
+}
+
 /// Lists projects remembered by the startup hub, including availability.
 #[tauri::command]
 pub async fn get_recent_projects(app: tauri::AppHandle) -> Result<Vec<serde_json::Value>, String> {
@@ -1719,6 +1732,11 @@ pub async fn set_app_settings(
     if saved.is_ok() {
         // Keep native title bars of every window (including plug-in editors) in step.
         crate::appearance::apply_to_windows(&window_app, theme);
+        // Rebuild native menu labels after a UI-language change. The builder reads the
+        // persisted setting and falls back to English when it is unavailable or unsupported.
+        if let Ok(menu) = crate::build_native_menu(&window_app) {
+            let _ = window_app.set_menu(menu);
+        }
     }
     saved
 }

@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Deserialize, JsonSchema)]
@@ -476,6 +477,7 @@ pub(crate) struct DesktopAgentAdapter {
     catalog: PluginCatalogManager,
     config_dir: PathBuf,
     capture: Mutex<Option<OutputCaptureSession>>,
+    handoff_active: AtomicBool,
     event_sink: Mutex<Option<Arc<dyn DynEventSink>>>,
     jobs: Arc<Mutex<AgentJobState>>,
 }
@@ -491,6 +493,7 @@ impl DesktopAgentAdapter {
             catalog,
             config_dir,
             capture: Mutex::new(None),
+            handoff_active: AtomicBool::new(false),
             event_sink: Mutex::new(None),
             jobs: Arc::new(Mutex::new(AgentJobState::default())),
         }
@@ -500,6 +503,12 @@ impl DesktopAgentAdapter {
         if let Ok(mut current) = self.event_sink.lock() {
             *current = Some(sink);
         }
+    }
+
+    pub(crate) fn set_handoff_active(&self, active: bool) -> ToolResult<()> {
+        let _capture = self.capture.lock().map_err(desktop_error)?;
+        self.handoff_active.store(active, Ordering::Release);
+        Ok(())
     }
 
     fn sink(&self) -> AdapterEventSink {
@@ -903,13 +912,19 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
             }
             "capture_start" => {
                 let args: CaptureStartArgs = decode(params)?;
+                let mut capture = self.capture.lock().map_err(desktop_error)?;
+                if self.handoff_active.load(Ordering::Acquire) {
+                    return Err(ToolError::new(
+                        ToolErrorCode::Validation,
+                        "Output capture cannot start during project handoff.",
+                    ));
+                }
                 let sample_rate = args.sample_rate.unwrap_or(
                     self.facade
                         .query_state()
                         .map_err(desktop_error)?
                         .sample_rate,
                 );
-                let mut capture = self.capture.lock().map_err(desktop_error)?;
                 if capture.is_some() {
                     return Err(ToolError::new(
                         ToolErrorCode::Validation,
@@ -1012,6 +1027,16 @@ mod loop_index_agent_api_tests {
         );
         let adapter: Arc<dyn SharedAgentAdapter> = runtime.agent_adapter.clone();
         api.install_agent_adapter(&adapter);
+        runtime.agent_adapter.set_handoff_active(true).unwrap();
+        let capture_error = runtime
+            .agent_adapter
+            .call(
+                "capture_start",
+                json!({"path": directory.path().join("must-not-start.wav")}),
+            )
+            .unwrap_err();
+        assert!(capture_error.message().contains("project handoff"));
+        runtime.agent_adapter.set_handoff_active(false).unwrap();
         let before = runtime._service.snapshot().unwrap().revision().get();
 
         let status = api

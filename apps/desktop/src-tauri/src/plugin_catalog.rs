@@ -663,7 +663,7 @@ fn merge_previous_partial_vst3(
 fn append_scan_failures(
     plugins: &mut Vec<PluginCatalogEntry>,
     failures: &[PluginScanFailure],
-    disabled: &[String],
+    _disabled: &[String],
 ) {
     for failure in failures {
         let retained_after_timeout = failure.reason.starts_with("scan deadline exceeded")
@@ -677,7 +677,9 @@ fn append_scan_failures(
         }
         let id = format!("vst3:{}", failure.bundle.display());
         plugins.push(PluginCatalogEntry {
-            enabled: !disabled.iter().any(|disabled_id| disabled_id == &id),
+            // A failed scan has no validated descriptor that could be enabled.
+            // Keep the unavailable placeholder visibly and semantically disabled.
+            enabled: false,
             id,
             backend: BackendKind::Vst3,
             name: failure
@@ -1132,6 +1134,7 @@ mod tests {
         append_scan_failures(&mut first_scan, &timed_out, &[]);
         assert_eq!(first_scan.len(), 1);
         assert!(!first_scan[0].available);
+        assert!(!first_scan[0].enabled);
         assert_eq!(
             first_scan[0].availability_reason.as_deref(),
             Some("scan deadline exceeded")
@@ -1148,6 +1151,7 @@ mod tests {
         append_scan_failures(&mut rejected, &hard_failure, &[]);
         assert_eq!(rejected.len(), 1);
         assert!(!rejected[0].available);
+        assert!(!rejected[0].enabled);
         assert_eq!(rejected[0].bundle_path.as_ref(), Some(&bundle));
     }
 
