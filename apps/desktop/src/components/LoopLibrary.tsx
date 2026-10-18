@@ -12,13 +12,12 @@ export interface LoopLibraryProps {
   onImport(path: string): void;
   onChooseFolder(): void;
   semanticResults?: SemanticLoopResult[];
-  semanticMode?: boolean;
-  onSemanticModeChange?(enabled: boolean): void;
   onSemanticSearch?(query: string): void;
   semanticSearchBusy?: boolean;
   semanticSearchPending?: boolean;
   semanticSearchNotice?: string;
   onPollIndex?(): Promise<LoopLibraryIndexStatus>;
+  indexStatus?: LoopLibraryIndexStatus | null;
   onRefreshIndex?(): void;
   refreshIndexBusy?: boolean;
   loopFolders?: string[];
@@ -32,6 +31,8 @@ export interface LoopLibraryIndexStatus {
   last_error: string | null;
   retry_pending: boolean;
   retry_after_seconds?: number | null;
+  /** Counts against every loop in the registered folders. */
+  vectorization?: { total: number; processed: number; embedded: number; failed: number };
 }
 
 export interface SemanticLoopResult extends LoopEntry {
@@ -41,6 +42,10 @@ export interface SemanticLoopResult extends LoopEntry {
 }
 
 const PAGE_SIZE = 50;
+/** Re-run the current query this often while new loops are being vectorized. */
+const INDEXING_SEARCH_INTERVAL_MS = 10_000;
+const INDEXING_STATUS_INTERVAL_MS = 2_000;
+const IDLE_STATUS_INTERVAL_MS = 30_000;
 
 export function LoopLibrary({
   entries,
@@ -50,13 +55,12 @@ export function LoopLibrary({
   onImport,
   onChooseFolder,
   semanticResults,
-  semanticMode: controlledSemanticMode,
-  onSemanticModeChange,
   onSemanticSearch,
   semanticSearchBusy = false,
   semanticSearchPending = false,
   semanticSearchNotice,
   onPollIndex,
+  indexStatus,
   onRefreshIndex,
   refreshIndexBusy = false,
   loopFolders = [],
@@ -65,69 +69,45 @@ export function LoopLibrary({
   const { t } = useI18n();
   const [page, setPage] = useState(1);
   const [prevQuery, setPrevQuery] = useState(query);
-  const [internalSemanticMode, setInternalSemanticMode] = useState(false);
-  const semanticMode = controlledSemanticMode ?? internalSemanticMode;
-  const setSemanticMode = (enabled: boolean) => {
-    if (controlledSemanticMode === undefined) setInternalSemanticMode(enabled);
-    onSemanticModeChange?.(enabled);
-  };
+  const trimmedQuery = query.trim();
 
+  // Every query is searched by sound as well as by name. Name matches show
+  // at once; the sound ranking replaces them when it arrives.
   useEffect(() => {
-    if (!semanticMode || !onSemanticSearch || !query.trim()) return;
-    let cancelled = false;
-    let retryTimer: number | null = null;
-    const run = async () => {
-      if (cancelled) return;
-      if (onPollIndex) {
-        try {
-          const status = await onPollIndex();
-          if (cancelled) return;
-          if (status.indexing || status.retry_pending) return;
-        } catch {
-          if (!cancelled) retryTimer = window.setTimeout(() => void run(), 1500);
-          return;
-        }
-      }
-      if (!cancelled) onSemanticSearch(query.trim());
-    };
-    const timeout = window.setTimeout(() => {
-      void run();
-    }, 300);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timeout);
-      if (retryTimer !== null) window.clearTimeout(retryTimer);
-    };
-  }, [onPollIndex, onSemanticSearch, query, semanticMode]);
+    if (!onSemanticSearch || !trimmedQuery) return;
+    const timeout = window.setTimeout(() => onSemanticSearch(trimmedQuery), 300);
+    return () => window.clearTimeout(timeout);
+  }, [onSemanticSearch, trimmedQuery]);
 
+  // While loops are still being vectorized, refresh the ranking so newly
+  // analyzed loops join the results. The query vector is cached server-side.
   useEffect(() => {
-    if (!semanticMode || !semanticSearchPending || semanticSearchBusy || !onSemanticSearch || !query.trim()) return;
+    if (!semanticSearchPending || semanticSearchBusy || !onSemanticSearch || !trimmedQuery) return;
+    const timeout = window.setTimeout(() => onSemanticSearch(trimmedQuery), INDEXING_SEARCH_INTERVAL_MS);
+    return () => window.clearTimeout(timeout);
+  }, [onSemanticSearch, trimmedQuery, semanticSearchPending, semanticSearchBusy, semanticResults]);
+
+  const indexing = indexStatus?.indexing === true;
+  useEffect(() => {
+    if (!onPollIndex) return;
     let cancelled = false;
     let timeout: number | null = null;
     const poll = async () => {
-      if (!onPollIndex) {
-        onSemanticSearch(query.trim());
-        return;
-      }
+      let delay = IDLE_STATUS_INTERVAL_MS;
       try {
         const status = await onPollIndex();
-        if (cancelled) return;
-        if (status.indexing || status.retry_pending) {
-          timeout = window.setTimeout(() => void poll(), 1500);
-        } else {
-          onSemanticSearch(query.trim());
-          timeout = window.setTimeout(() => void poll(), 1500);
-        }
+        if (status.indexing) delay = INDEXING_STATUS_INTERVAL_MS;
       } catch {
-        if (!cancelled) timeout = window.setTimeout(() => void poll(), 1500);
+        delay = INDEXING_STATUS_INTERVAL_MS;
       }
+      if (!cancelled) timeout = window.setTimeout(() => void poll(), delay);
     };
-    timeout = window.setTimeout(() => void poll(), 1500);
+    timeout = window.setTimeout(() => void poll(), 0);
     return () => {
       cancelled = true;
       if (timeout !== null) window.clearTimeout(timeout);
     };
-  }, [onPollIndex, onSemanticSearch, query, semanticMode, semanticSearchPending, semanticSearchBusy]);
+  }, [onPollIndex, indexing]);
 
   if (query !== prevQuery) {
     setPrevQuery(query);
@@ -137,7 +117,7 @@ export function LoopLibrary({
   const normalizedQuery = query.trim().toLowerCase();
 
   const filteredEntries = useMemo(() => {
-    if (semanticMode && semanticResults) return semanticResults;
+    if (normalizedQuery && semanticResults) return semanticResults;
     if (!normalizedQuery) return entries;
     return entries.filter((loop) => {
       const matchName = loop.name.toLowerCase().includes(normalizedQuery);
@@ -147,8 +127,15 @@ export function LoopLibrary({
       );
       return matchName || matchPath || matchTags;
     });
-  }, [entries, normalizedQuery, semanticMode, semanticResults]);
-  const hasSelectedSemanticResults = semanticMode && semanticResults !== undefined;
+  }, [entries, normalizedQuery, semanticResults]);
+  const hasSelectedSemanticResults = normalizedQuery !== "" && semanticResults !== undefined;
+  const progress = indexStatus?.vectorization;
+  const progressPercent = progress && progress.total > 0
+    ? Math.min(100, Math.floor((progress.processed / progress.total) * 100))
+    : 0;
+  // Only while a refresh runs: after a worker outage unprocessed loops wait for
+  // the retry, which the search notice already explains.
+  const showProgress = progress !== undefined && progress.total > 0 && indexStatus?.indexing === true;
 
   const totalPages = Math.max(1, Math.ceil(filteredEntries.length / PAGE_SIZE));
   const currentPage = Math.min(Math.max(1, page), totalPages);
@@ -164,10 +151,12 @@ export function LoopLibrary({
 
   return (
     <div className="loop-library">
+      {showProgress && progress && <div className="loop-library-progress" role="status">
+        <span>{t("browser.vectorizationProgress", { processed: progress.processed, total: progress.total, percent: progressPercent })}</span>
+        <progress max={progress.total} value={progress.processed} aria-label={t("browser.vectorizationLabel")} />
+        {progress.failed > 0 && <small>{t("browser.vectorizationFailed", { count: progress.failed })}</small>}
+      </div>}
       {(onSemanticSearch || onRefreshIndex) && <div className="loop-library-search-mode">
-        {onSemanticSearch && <button type="button" aria-pressed={semanticMode} onClick={() => setSemanticMode(!semanticMode)}>
-          {semanticMode ? t("browser.semanticSearchOn") : t("browser.semanticSearch")}
-        </button>}
         {onRefreshIndex && <button type="button" disabled={refreshIndexBusy} onClick={onRefreshIndex}>{t("browser.refreshLoops")}</button>}
         {onChooseFolder && onRemoveFolder && <details className="loop-library-folders">
           <summary>{t("browser.loopFolders")}</summary>
@@ -183,8 +172,8 @@ export function LoopLibrary({
             ))}
           </div>
         </details>}
-        {semanticMode && (semanticSearchBusy || semanticSearchPending) && <small role="status">{t("browser.searchingLoops")}</small>}
-        {semanticMode && semanticSearchNotice && <small role="status">{semanticSearchNotice}</small>}
+        {trimmedQuery && semanticSearchBusy && <small role="status">{t("browser.searchingLoops")}</small>}
+        {trimmedQuery && semanticSearchNotice && <small role="status">{semanticSearchNotice}</small>}
       </div>}
       {entries.length === 0 && !hasSelectedSemanticResults ? (
         <button
@@ -235,7 +224,7 @@ export function LoopLibrary({
               </button>
               <span title={loop.path}>
                 <strong>{loop.name}</strong>
-                <small>{(semanticMode ? semanticResults?.find((result) => result.id === loop.id)?.analysis?.description : undefined) || loop.tags.join(" · ") || t("browser.audioLoop")}</small>
+                <small>{(hasSelectedSemanticResults ? semanticResults?.find((result) => result.id === loop.id)?.analysis?.description : undefined) || loop.tags.join(" · ") || t("browser.audioLoop")}</small>
               </span>
               <button
                 type="button"

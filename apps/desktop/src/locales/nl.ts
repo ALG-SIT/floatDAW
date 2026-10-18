@@ -687,6 +687,9 @@ export const nl: Record<MessageKey, string> = {
   "browser.loops": "Loops",
   "browser.loopLibrary": "Loopbibliotheek",
 
+  "browser.vectorizationLabel": "Voortgang analyse loopgeluid",
+  "browser.vectorizationProgress": "Loopgeluiden analyseren: {processed} / {total} ({percent}%)",
+  "browser.vectorizationFailed": "{count} bestanden konden niet worden geanalyseerd en worden alleen op bestandsnaam gevonden.",
   "browser.refreshLoops": "Loops vernieuwen",
   "browser.loopFolders": "Mappen",
   "browser.addFolder": "Map toevoegen",

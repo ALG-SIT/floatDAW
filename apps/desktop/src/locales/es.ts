@@ -687,6 +687,9 @@ export const es: Record<MessageKey, string> = {
   "browser.loops": "Bucles",
   "browser.loopLibrary": "Biblioteca de bucles",
 
+  "browser.vectorizationLabel": "Progreso del análisis de sonido de loops",
+  "browser.vectorizationProgress": "Analizando sonidos de loops: {processed} / {total} ({percent}%)",
+  "browser.vectorizationFailed": "{count} archivos no se pudieron analizar y solo se encuentran por nombre.",
   "browser.refreshLoops": "Actualizar loops",
   "browser.loopFolders": "Carpetas",
   "browser.addFolder": "Añadir carpeta",

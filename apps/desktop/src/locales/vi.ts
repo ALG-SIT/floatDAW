@@ -687,6 +687,9 @@ export const vi: Record<MessageKey, string> = {
   "browser.loops": "Loop",
   "browser.loopLibrary": "Thư viện loop",
 
+  "browser.vectorizationLabel": "Tiến trình phân tích âm thanh loop",
+  "browser.vectorizationProgress": "Đang phân tích âm thanh loop: {processed} / {total} ({percent}%)",
+  "browser.vectorizationFailed": "{count} tệp không thể phân tích và chỉ tìm được theo tên tệp.",
   "browser.refreshLoops": "Làm mới loop",
   "browser.loopFolders": "Thư mục",
   "browser.addFolder": "Thêm thư mục",

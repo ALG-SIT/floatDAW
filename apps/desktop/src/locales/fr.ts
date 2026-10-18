@@ -687,6 +687,9 @@ export const fr: Record<MessageKey, string> = {
   "browser.loops": "Boucles",
   "browser.loopLibrary": "Bibliothèque de boucles",
 
+  "browser.vectorizationLabel": "Progression de l'analyse du son des boucles",
+  "browser.vectorizationProgress": "Analyse des sons de boucles : {processed} / {total} ({percent} %)",
+  "browser.vectorizationFailed": "{count} fichiers n'ont pas pu être analysés et ne sont trouvables que par nom.",
   "browser.refreshLoops": "Actualiser les boucles",
   "browser.loopFolders": "Dossiers",
   "browser.addFolder": "Ajouter un dossier",

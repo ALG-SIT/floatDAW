@@ -112,7 +112,13 @@ test("semantic search shows local loop matches and a safe retry notice when embe
       }
       if (command === "search_loop_library") {
         searchCalls += 1;
-        return { results: [], semantic_available: false, degrade_code: "not_available", index: { indexing: false } };
+        // The backend still returns lexical (name/path/tag) matches when the embedder is down.
+        return {
+          results: [{ ...localLoop, score: 0.4, semantic: false, similarity: null, lexical: 0.4, analysis: null }],
+          semantic_available: false,
+          degrade_code: "not_available",
+          index: { indexing: false, last_error: "not_available: private worker detail", retry_pending: true, retry_after_seconds: 300 },
+        };
       }
       return invoke(command, args);
     };
@@ -123,11 +129,10 @@ test("semantic search shows local loop matches and a safe retry notice when embe
   await page.getByRole("button", { name: "Browser", exact: true }).click();
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("rain");
-  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
 
   await expect(page.getByText("Rain on Glass", { exact: true })).toBeVisible();
   await expect(page.getByText("Sound search is temporarily unavailable; showing filename and tag matches while the index retries.", { exact: true })).toBeVisible();
-  expect(await page.evaluate(() => (window as Window & { __unavailableLoopSearchCalls: () => number }).__unavailableLoopSearchCalls())).toBe(0);
+  await expect.poll(() => page.evaluate(() => (window as Window & { __unavailableLoopSearchCalls: () => number }).__unavailableLoopSearchCalls())).toBeGreaterThanOrEqual(1);
   await expect(page.getByText("private worker detail", { exact: true })).toHaveCount(0);
 });
 
@@ -176,22 +181,24 @@ test("semantic Browser search keeps polling an available index until new loops a
   await page.getByRole("button", { name: "Browser", exact: true }).click();
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("ambient texture");
-  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
 
   await expect(page.getByText("Existing ambient bed", { exact: true })).toBeVisible();
-  await expect.poll(() => page.evaluate(() => (window as Window & { __loopSearchCalls: number }).__loopSearchCalls)).toBeGreaterThan(1);
+  // The first result reports indexing, so the search repeats on the 10 s indexing interval.
+  await expect.poll(() => page.evaluate(() => (window as Window & { __loopSearchCalls: number }).__loopSearchCalls), { timeout: 15_000 }).toBeGreaterThan(1);
   await expect(page.getByText("Newly indexed glass pad", { exact: true })).toBeVisible();
   await expect(page.getByText("Shimmering glass pad with a long tail", { exact: true })).toBeVisible();
 });
 
-test("index status polling waits for indexing and retry backoff before rerunning semantic search", async ({ page }) => {
+test("semantic search runs while the index is still building and reruns for loops that appear", async ({ page }) => {
   await installTauriFixture(page);
   await page.addInitScript(() => {
     const internals = window.__TAURI_INTERNALS__!;
     const invoke = internals.invoke;
     let searchCalls = 0;
     let statusCalls = 0;
-    Object.assign(window, { __indexStatusState: () => ({ searchCalls, statusCalls }) });
+    let indexDone = false;
+    const searchIndexingFlags: boolean[] = [];
+    Object.assign(window, { __indexStatusState: () => ({ searchCalls, statusCalls, searchIndexingFlags: [...searchIndexingFlags] }) });
     const result = {
       id: "loop-after-index-idle",
       name: "Result after index becomes idle",
@@ -205,15 +212,17 @@ test("index status polling waits for indexing and retry backoff before rerunning
     internals.invoke = async (command, args) => {
       if (command === "get_loop_library_index_status") {
         statusCalls += 1;
-        if (statusCalls === 2) return { indexing: true, total: 10, embedded: 8, last_error: null, retry_pending: false };
-        if (statusCalls === 3) return { indexing: false, total: 10, embedded: 8, last_error: null, retry_pending: true, retry_after_seconds: 1 };
-        return { indexing: false, total: 10, embedded: 10, last_error: null, retry_pending: false, retry_after_seconds: null };
+        return indexDone
+          ? { indexing: false, total: 10, embedded: 10, last_error: null, retry_pending: false, retry_after_seconds: null }
+          : { indexing: true, total: 10, embedded: 8, last_error: null, retry_pending: false, retry_after_seconds: null };
       }
       if (command === "search_loop_library") {
         searchCalls += 1;
-        return searchCalls === 1
-          ? { results: [], semantic_available: true, index: { indexing: true } }
-          : { results: [result], semantic_available: true, index: { indexing: false } };
+        // Record whether the index was still building when this search was issued.
+        searchIndexingFlags.push(!indexDone);
+        if (searchCalls === 1) return { results: [], semantic_available: true, index: { indexing: true } };
+        indexDone = true;
+        return { results: [result], semantic_available: true, index: { indexing: false } };
       }
       return invoke(command, args);
     };
@@ -226,20 +235,20 @@ test("index status polling waits for indexing and retry backoff before rerunning
   await page.getByRole("button", { name: "Browser", exact: true }).click();
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("ambient");
-  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
 
-  const readState = () => page.evaluate(() => (window as Window & { __indexStatusState: () => { searchCalls: number; statusCalls: number } }).__indexStatusState());
-  await expect.poll(async () => (await readState()).statusCalls).toBeGreaterThanOrEqual(2);
-  expect((await readState()).searchCalls).toBe(1);
-  await expect.poll(async () => (await readState()).statusCalls).toBeGreaterThanOrEqual(3);
-  expect((await readState()).searchCalls).toBe(1);
-  await expect(page.getByText("Result after index becomes idle", { exact: true })).toBeVisible({ timeout: 8000 });
+  const readState = () => page.evaluate(() => (window as Window & { __indexStatusState: () => { searchCalls: number; statusCalls: number; searchIndexingFlags: boolean[] } }).__indexStatusState());
+  // The first search is not held back by the building index.
+  await expect.poll(async () => (await readState()).searchCalls).toBe(1);
+  expect((await readState()).searchIndexingFlags).toEqual([true]);
+  // While the index is building, the same query reruns on the 10 s interval and picks up the new loop.
+  await expect(page.getByText("Result after index becomes idle", { exact: true })).toBeVisible({ timeout: 15_000 });
   const state = await readState();
   expect(state.searchCalls).toBe(2);
-  expect(state.statusCalls).toBeGreaterThanOrEqual(4);
+  expect(state.searchIndexingFlags).toEqual([true, true]);
+  expect(state.statusCalls).toBeGreaterThanOrEqual(2);
 });
 
-test("search response retry_pending waits for an idle index and reruns the same query", async ({ page }) => {
+test("search response retry_pending keeps showing cached matches and reruns the same query", async ({ page }) => {
   await installTauriFixture(page);
   await page.addInitScript(() => {
     const internals = window.__TAURI_INTERNALS__!;
@@ -286,16 +295,14 @@ test("search response retry_pending waits for an idle index and reruns the same 
   await page.getByRole("button", { name: "Browser", exact: true }).click();
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
-  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
 
   await expect(page.getByText("Cached semantic match", { exact: true })).toBeVisible();
   const readState = () => page.evaluate(() => (window as Window & { __searchRetryState: () => { searchCalls: number; statusCalls: number } }).__searchRetryState());
-  await expect.poll(async () => (await readState()).statusCalls).toBeGreaterThanOrEqual(2);
   expect((await readState()).searchCalls).toBe(1);
-  await expect(page.getByText("Match after index retry", { exact: true })).toBeVisible({ timeout: 8000 });
+  // A search that reports retry_pending keeps the query pending and reruns it on the 10 s interval.
+  await expect(page.getByText("Match after index retry", { exact: true })).toBeVisible({ timeout: 15_000 });
   const state = await readState();
   expect(state.searchCalls).toBe(2);
-  expect(state.statusCalls).toBeGreaterThanOrEqual(3);
 });
 
 test("adding a loop folder refreshes an already completed Browser query", async ({ page }) => {
@@ -368,7 +375,6 @@ test("adding a loop folder refreshes an already completed Browser query", async 
   await page.getByRole("button", { name: "Browser", exact: true }).click();
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
-  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
   await expect(page.getByText("Existing loop result", { exact: true })).toBeVisible();
   await page.getByText("Folders", { exact: true }).click();
   await page.getByRole("button", { name: "Add folder", exact: true }).click();
@@ -433,7 +439,6 @@ test("cancelled or duplicate folder add preserves the current semantic results",
   await page.getByRole("button", { name: "Browser", exact: true }).click();
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
-  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
   await expect(page.getByText("Preserved semantic match", { exact: true })).toBeVisible();
   const readState = () => page.evaluate(() => (window as Window & { __noOpFolderAddState: () => { settingsCalls: number; addCalls: number; searchCalls: number; statusCalls: number; refreshCalls: number } }).__noOpFolderAddState());
   const before = await readState();
@@ -450,7 +455,7 @@ test("cancelled or duplicate folder add preserves the current semantic results",
   expect(after.refreshCalls).toBe(0);
 });
 
-test("adding a folder during an in-flight semantic search queues a fresh query after index status settles", async ({ page }) => {
+test("adding a folder during an in-flight semantic search queues a fresh query behind it", async ({ page }) => {
   await installTauriFixture(page);
   await page.addInitScript(() => {
     const internals = window.__TAURI_INTERNALS__!;
@@ -546,7 +551,6 @@ test("adding a folder during an in-flight semantic search queues a fresh query a
   await page.getByRole("button", { name: "Browser", exact: true }).click();
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
-  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
 
   const readState = () => page.evaluate(() => (window as Window & { __inFlightFolderAddState: () => { searchCalls: number; statusCalls: number; addCalls: number; rustRefreshRequests: number; uiRefreshCalls: number; queries: string[]; folders: string[] } }).__inFlightFolderAddState());
   await expect.poll(async () => (await readState()).searchCalls).toBe(1);
@@ -558,13 +562,11 @@ test("adding a folder during an in-flight semantic search queues a fresh query a
   await page.evaluate(() => (window as Window & { __releaseFirstFolderAddSearch: () => void }).__releaseFirstFolderAddSearch());
   await expect(page.getByText("Stale result before folder add", { exact: true })).toHaveCount(0);
   await expect(page.getByText("Provisional result while index retries", { exact: true })).toBeVisible();
-  await expect.poll(async () => (await readState()).statusCalls).toBeGreaterThanOrEqual(3);
   expect((await readState()).searchCalls).toBe(2);
-  await expect(page.getByText("Result from newly added folder", { exact: true })).toBeVisible({ timeout: 8000 });
+  await expect(page.getByText("Result from newly added folder", { exact: true })).toBeVisible({ timeout: 15_000 });
 
   const state = await readState();
   expect(state.searchCalls).toBe(3);
-  expect(state.statusCalls).toBeGreaterThanOrEqual(4);
   expect(state.addCalls).toBe(1);
   expect(state.rustRefreshRequests).toBe(1);
   expect(state.uiRefreshCalls).toBe(0);
@@ -577,7 +579,6 @@ test("folder add resumes only the latest query when the search changes while the
   await installDeferredFolderAddFixture(page);
   await openLoopBrowser(page);
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
-  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
   await expect.poll(async () => (await readDeferredFolderState(page)).searchCalls).toBe(1);
 
   await page.getByText("Folders", { exact: true }).click();
@@ -585,11 +586,12 @@ test("folder add resumes only the latest query when the search changes while the
   await expect.poll(async () => (await readDeferredFolderState(page)).addCalls).toBe(1);
   const search = page.getByRole("searchbox", { name: "Search plugins, loops and project files" });
   await search.fill("kick");
-  await expect.poll(async () => (await readDeferredFolderState(page)).statusCalls).toBeGreaterThanOrEqual(2);
+  // The 300 ms debounce elapses while the first search is still in flight, so "kick" is queued.
+  await page.waitForTimeout(350);
   expect((await readDeferredFolderState(page)).searchCalls).toBe(1);
 
   await page.evaluate(() => (window as Window & { __releaseDeferredFolderAdd: () => void }).__releaseDeferredFolderAdd());
-  await expect.poll(async () => (await readDeferredFolderState(page)).statusCalls).toBeGreaterThanOrEqual(3);
+  await expect.poll(async () => (await readDeferredFolderState(page)).rustRefreshRequests).toBe(1);
   expect((await readDeferredFolderState(page)).searchCalls).toBe(1);
   await page.evaluate(() => (window as Window & { __releaseDeferredFolderSearch: () => void }).__releaseDeferredFolderSearch());
 
@@ -601,11 +603,10 @@ test("folder add resumes only the latest query when the search changes while the
   expect(state.uiRefreshCalls).toBe(0);
 });
 
-test("folder add does not revive a queued search after semantic mode is turned off", async ({ page }) => {
+test("folder add does not revive a queued search after the query is cleared", async ({ page }) => {
   await installDeferredFolderAddFixture(page);
   await openLoopBrowser(page);
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
-  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
   await expect.poll(async () => (await readDeferredFolderState(page)).searchCalls).toBe(1);
   await page.getByText("Folders", { exact: true }).click();
   await page.getByRole("button", { name: "Add folder", exact: true }).click();
@@ -613,14 +614,13 @@ test("folder add does not revive a queued search after semantic mode is turned o
   const settingsCallsBeforeCompletion = (await readDeferredFolderState(page)).settingsCalls;
   const search = page.getByRole("searchbox", { name: "Search plugins, loops and project files" });
   await search.fill("kick");
-  await expect.poll(async () => (await readDeferredFolderState(page)).statusCalls).toBeGreaterThanOrEqual(2);
-  await page.getByRole("button", { name: "Semantic search on", exact: true }).click();
+  await page.waitForTimeout(350);
+  // Clearing the query is the only way to leave search now; the toggle is gone.
+  await search.fill("");
 
   await page.evaluate(() => (window as Window & { __releaseDeferredFolderAdd: () => void }).__releaseDeferredFolderAdd());
   await expect.poll(async () => (await readDeferredFolderState(page)).settingsCalls).toBeGreaterThan(settingsCallsBeforeCompletion);
   await page.evaluate(() => (window as Window & { __releaseDeferredFolderSearch: () => void }).__releaseDeferredFolderSearch());
-  await search.fill("");
-  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
   await expect(page.getByText("Searching loops…", { exact: true })).toHaveCount(0);
   const state = await readDeferredFolderState(page);
   expect(state.searchCalls).toBe(1);
@@ -632,13 +632,12 @@ test("folder add with an empty query clears queued search state without starting
   await openLoopBrowser(page);
   const search = page.getByRole("searchbox", { name: "Search plugins, loops and project files" });
   await search.fill("pads");
-  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
   await expect.poll(async () => (await readDeferredFolderState(page)).searchCalls).toBe(1);
   await page.getByText("Folders", { exact: true }).click();
   await page.getByRole("button", { name: "Add folder", exact: true }).click();
   await expect.poll(async () => (await readDeferredFolderState(page)).addCalls).toBe(1);
   await search.fill("kick");
-  await expect.poll(async () => (await readDeferredFolderState(page)).statusCalls).toBeGreaterThanOrEqual(2);
+  await page.waitForTimeout(350);
   await search.fill("");
 
   await page.evaluate(() => (window as Window & { __releaseDeferredFolderAdd: () => void }).__releaseDeferredFolderAdd());
@@ -654,7 +653,6 @@ test("folder add does not resume semantic search after the Loops component unmou
   await installDeferredFolderAddFixture(page);
   await openLoopBrowser(page);
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
-  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
   await expect.poll(async () => (await readDeferredFolderState(page)).searchCalls).toBe(1);
   await page.getByText("Folders", { exact: true }).click();
   await page.getByRole("button", { name: "Add folder", exact: true }).click();
@@ -710,12 +708,11 @@ test("semantic Browser search retries after the shared embedding worker reports 
   await page.getByRole("button", { name: "Browser", exact: true }).click();
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("ambient");
-  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
 
-  await expect(page.getByText("Search result after worker freed", { exact: true })).toBeVisible({ timeout: 8000 });
+  // Two busy answers each keep the query pending for one 10 s interval before the third search succeeds.
+  await expect(page.getByText("Search result after worker freed", { exact: true })).toBeVisible({ timeout: 25_000 });
   const state = await page.evaluate(() => (window as Window & { __busyLoopSearchCalls: () => { searchCalls: number; statusCalls: number } }).__busyLoopSearchCalls());
   expect(state.searchCalls).toBe(3);
-  expect(state.statusCalls).toBeGreaterThanOrEqual(4);
 });
 
 test("a query typed during an in-flight search runs after it and supersedes its results", async ({ page }) => {
@@ -769,9 +766,7 @@ test("a query typed during an in-flight search runs after it and supersedes its 
   await page.getByRole("button", { name: "Browser", exact: true }).click();
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   const search = page.getByRole("searchbox", { name: "Search plugins, loops and project files" });
-  const semanticToggle = page.getByRole("button", { name: "Semantic search", exact: true });
   await search.fill("older query");
-  await semanticToggle.click();
   await expect.poll(() => page.evaluate(() => (window as Window & { __loopSearchQueries: () => string[] }).__loopSearchQueries())).toEqual(["older query"]);
 
   await search.fill("latest query");
@@ -813,7 +808,6 @@ test("reports a loop index capacity limit even when cached semantic search still
   await page.getByRole("button", { name: "Browser", exact: true }).click();
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
-  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
 
   await expect(page.getByText("Loop index capacity reached. Open Folders, remove folders from the index, then choose Refresh loops. Audio files are not deleted.", { exact: true })).toBeVisible();
   await expect(page.getByText(/internal detail|private\/plugin-scan/)).toHaveCount(0);
@@ -824,11 +818,8 @@ test("keeps retrieved semantic results visible when a background index refresh f
   await page.addInitScript(() => {
     const internals = window.__TAURI_INTERNALS__!;
     const invoke = internals.invoke;
-    let statusCalls = 0;
     internals.invoke = async (command, args) => {
       if (command === "get_loop_library_index_status") {
-        statusCalls += 1;
-        if (statusCalls === 1) return { indexing: false, total: 1, embedded: 1, last_error: null, retry_pending: false, retry_after_seconds: null };
         return {
           indexing: false,
           total: 1,
@@ -865,7 +856,6 @@ test("keeps retrieved semantic results visible when a background index refresh f
   await page.getByRole("button", { name: "Browser", exact: true }).click();
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
-  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
 
   await expect(page.getByText("Retrieved semantic result", { exact: true })).toBeVisible();
   await expect(page.getByText("Loop index refresh failed. Retrying in the background; showing results already retrieved.", { exact: true })).toBeVisible();
@@ -925,7 +915,6 @@ test("Refresh loops forces an index refresh and repeats the current Browser quer
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   const search = page.getByRole("searchbox", { name: "Search plugins, loops and project files" });
   await search.fill("pads");
-  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
   await expect(page.getByText("Before refresh", { exact: true })).toBeVisible();
 
   await page.getByRole("button", { name: "Refresh loops", exact: true }).click();
@@ -989,7 +978,6 @@ test("removing a loop folder persists through its command and refreshes the curr
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   const search = page.getByRole("searchbox", { name: "Search plugins, loops and project files" });
   await search.fill("pads");
-  await page.getByRole("button", { name: "Semantic search", exact: true }).click();
   await expect(page.getByText("Remaining loop folder result", { exact: true })).toBeVisible();
   await page.getByText("Folders", { exact: true }).click();
   const assertFolderControlsFitPane = async () => {
@@ -1018,4 +1006,36 @@ test("removing a loop folder persists through its command and refreshes the curr
   expect(state.folders).toEqual(["/audio/loops/keep"]);
   expect(state.refreshCalls).toBe(1);
   expect(state.queries).toEqual(["pads", "pads"]);
+});
+
+test("loop sound analysis progress shows while vectorizing and disappears once every loop is processed", async ({ page }) => {
+  await installTauriFixture(page);
+  await page.addInitScript(() => {
+    const internals = window.__TAURI_INTERNALS__!;
+    const invoke = internals.invoke;
+    let analysisDone = false;
+    Object.assign(window, { __finishLoopAnalysis: () => { analysisDone = true; } });
+    const loop = { id: "loop-progress", name: "Progress loop", path: "/audio/loops/progress.wav", folder: "/audio/loops", tags: ["pads"] };
+    internals.invoke = async (command, args) => {
+      if (command === "list_loop_library") return [loop];
+      if (command === "get_loop_library_index_status") {
+        return analysisDone
+          ? { indexing: false, total: 10, embedded: 9, last_error: null, retry_pending: false, vectorization: { total: 10, processed: 10, embedded: 9, failed: 1 } }
+          : { indexing: true, total: 10, embedded: 3, last_error: null, retry_pending: false, vectorization: { total: 10, processed: 4, embedded: 3, failed: 1 } };
+      }
+      return invoke(command, args);
+    };
+  });
+
+  await openLoopBrowser(page);
+  const progress = page.getByRole("status").filter({ hasText: "Analyzing loop sounds: 4 / 10 (40%)" });
+  await expect(progress).toBeVisible();
+  const bar = progress.getByRole("progressbar", { name: "Loop sound analysis progress" });
+  await expect(bar).toHaveAttribute("value", "4");
+  await expect(bar).toHaveAttribute("max", "10");
+  await expect(progress.getByText("1 files could not be analyzed and are found by name only.", { exact: true })).toBeVisible();
+
+  await page.evaluate(() => (window as Window & { __finishLoopAnalysis: () => void }).__finishLoopAnalysis());
+  await expect(page.getByText("Analyzing loop sounds", { exact: false })).toHaveCount(0, { timeout: 5_000 });
+  await expect(page.getByRole("status").filter({ hasText: "could not be analyzed" })).toHaveCount(0);
 });

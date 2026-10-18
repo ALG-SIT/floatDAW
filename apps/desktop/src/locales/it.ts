@@ -687,6 +687,9 @@ export const it: Record<MessageKey, string> = {
   "browser.loops": "Loop",
   "browser.loopLibrary": "Libreria di loop",
 
+  "browser.vectorizationLabel": "Avanzamento dell'analisi audio dei loop",
+  "browser.vectorizationProgress": "Analisi audio dei loop: {processed} / {total} ({percent}%)",
+  "browser.vectorizationFailed": "{count} file non possono essere analizzati e si trovano solo per nome.",
   "browser.refreshLoops": "Aggiorna i loop",
   "browser.loopFolders": "Cartelle",
   "browser.addFolder": "Aggiungi cartella",

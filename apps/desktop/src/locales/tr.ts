@@ -687,6 +687,9 @@ export const tr: Record<MessageKey, string> = {
   "browser.loops": "Döngüler",
   "browser.loopLibrary": "Döngü kitaplığı",
 
+  "browser.vectorizationLabel": "Döngü ses analizi ilerlemesi",
+  "browser.vectorizationProgress": "Döngü sesleri analiz ediliyor: {processed} / {total} ({percent}%)",
+  "browser.vectorizationFailed": "{count} dosya analiz edilemedi ve yalnızca dosya adına göre bulunabiliyor.",
   "browser.refreshLoops": "Döngüleri yenile",
   "browser.loopFolders": "Klasörler",
   "browser.addFolder": "Klasör ekle",

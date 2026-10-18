@@ -1856,8 +1856,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     setBrowserQuery(query);
   };
   const [browserTab, setBrowserTab] = useState<"add" | "project" | "loops" | "sections">("add");
-  const [loopSemanticMode, setLoopSemanticMode] = useState(false);
-  const loopSemanticModeRef = useRef(false);
   const loopLibraryActiveRef = useRef(false);
   const loopLibraryLifecycleEpoch = useRef(0);
   useEffect(() => {
@@ -1867,11 +1865,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       loopLibraryActiveRef.current = active;
     }
   }, [browserOpen, browserTab]);
-  const handleLoopSemanticModeChange = useCallback((enabled: boolean) => {
-    if (loopSemanticModeRef.current !== enabled) loopSearchIntentEpoch.current += 1;
-    loopSemanticModeRef.current = enabled;
-    setLoopSemanticMode(enabled);
-  }, []);
   const browserSearchRef = useRef<HTMLInputElement | null>(null);
   const browserToggleRef = useRef<HTMLButtonElement | null>(null);
   const [importActivity, setImportActivity] = useState<null | {
@@ -3940,15 +3933,14 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
   const resumeLatestSemanticLoopSearch = useCallback(async () => {
     let query = browserQueryRef.current.trim();
-    if (!query || !loopSemanticModeRef.current || !loopLibraryActiveRef.current) return;
+    if (!query || !loopLibraryActiveRef.current) return;
     const intentEpoch = loopSearchIntentEpoch.current;
     const lifecycleEpoch = loopLibraryLifecycleEpoch.current;
-    const status = await pollLoopIndexStatus();
-    if (status.indexing || status.retry_pending) return;
+    // Search runs during indexing too; loops vectorized so far are ranked by sound.
+    await pollLoopIndexStatus();
     query = browserQueryRef.current.trim();
     if (
       !query
-      || !loopSemanticModeRef.current
       || !loopLibraryActiveRef.current
       || loopSearchIntentEpoch.current !== intentEpoch
       || loopLibraryLifecycleEpoch.current !== lifecycleEpoch
@@ -4181,8 +4173,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             {loopEntries.length > 0 && <button className="browser-folder-add" disabled={ui.busy} onClick={() => void addLoopFolder()}><Icon name="folderOpen" />{t("browser.chooseLoopFolder")}</button>}
             <LoopLibrary
               entries={loopEntries}
-              semanticMode={loopSemanticMode}
-              onSemanticModeChange={handleLoopSemanticModeChange}
               semanticResults={loopSearch?.query === browserQuery.trim() ? loopSearch.results : undefined}
               onSemanticSearch={searchLoops}
               semanticSearchNotice={loopSearch?.query === browserQuery.trim()
@@ -4203,6 +4193,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               semanticSearchBusy={loopSearchBusy !== null}
               semanticSearchPending={(loopSearch?.query === browserQuery.trim() && (loopSearch.index?.indexing === true || loopSearch.index?.retry_pending === true || loopSearch.degrade_code === "busy")) || loopIndexStatus?.indexing === true || loopIndexStatus?.retry_pending === true}
               onPollIndex={pollLoopIndexStatus}
+              indexStatus={loopIndexStatus}
               onRefreshIndex={() => void refreshLoopIndex()}
               refreshIndexBusy={loopIndexRefreshBusy}
               loopFolders={appSettings?.library.loop_folders ?? []}

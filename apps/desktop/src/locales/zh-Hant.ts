@@ -687,6 +687,9 @@ export const zhHant: Record<MessageKey, string> = {
   "browser.loops": "循環樂段",
   "browser.loopLibrary": "循環樂段資料庫",
 
+  "browser.vectorizationLabel": "循環樂段聲音分析進度",
+  "browser.vectorizationProgress": "正在分析循環樂段聲音：{processed} / {total}（{percent}%）",
+  "browser.vectorizationFailed": "{count} 個檔案無法分析，只能依檔名找到。",
   "browser.refreshLoops": "更新循環樂段",
   "browser.loopFolders": "資料夾",
   "browser.addFolder": "新增資料夾",
@@ -698,8 +701,6 @@ export const zhHant: Record<MessageKey, string> = {
   "browser.previewLoop": "試聽 {name}",
   "browser.addLoop": "將 {name} 加入時間軸",
   "browser.audioLoop": "音訊循環樂段",
-  "browser.semanticSearch": "依聲音內容搜尋",
-  "browser.semanticSearchOn": "聲音內容搜尋已啟用",
   "browser.searchingLoops": "正在搜尋循環樂段…",
   "browser.semanticUnavailable": "離線時無法進行聲音語意搜尋，目前依檔名和標籤顯示結果。",
   "aiDock.label": "詢問 Float AI",

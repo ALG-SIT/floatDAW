@@ -297,8 +297,6 @@ describe("LoopLibrary", () => {
       semanticSearchNotice: "Semantic search is unavailable offline.",
       onImport,
     });
-    const modeButton = container.querySelector(".loop-library-search-mode button") as HTMLButtonElement;
-    await act(async () => modeButton.click());
     await act(async () => new Promise((resolve) => setTimeout(resolve, 350)));
 
     expect(container.textContent).toContain("Dusty break");
@@ -325,17 +323,33 @@ describe("LoopLibrary", () => {
       onSemanticSearch: vi.fn(),
     });
 
-    await act(async () => {
-      (container.querySelector(".loop-library-search-mode button") as HTMLButtonElement).click();
-    });
-
     expect(container.textContent).toContain("Newly indexed ambient loop");
     expect(container.textContent).toContain("Warm pads with a slow attack");
     expect(container.querySelector(".loop-library-empty")).toBeNull();
     expect(container.querySelectorAll(".loop-entry")).toHaveLength(1);
   });
 
-  it("defers semantic index polling while any search is busy, then resumes", async () => {
+  it("searches every query by sound and shows name matches until the ranking arrives", async () => {
+    vi.useFakeTimers();
+    try {
+      const onSemanticSearch = vi.fn();
+      const entries = makeEntries(3);
+      await renderLibrary({ entries, query: "Loop 2", onSemanticSearch });
+      expect(container.querySelector(".loop-library-search-mode button[aria-pressed]")).toBeNull();
+      expect(container.querySelectorAll(".loop-entry")).toHaveLength(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      expect(onSemanticSearch).toHaveBeenCalledWith("Loop 2");
+
+      const ranked = [{ ...entries[2], score: 0.7, semantic: true, analysis: null }];
+      await renderLibrary({ entries, query: "Loop 2", onSemanticSearch, semanticResults: ranked });
+      expect(container.textContent).toContain("Loop 3");
+      expect(container.textContent).not.toContain("Loop 2");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("re-ranks while loops are still being vectorized, waiting for a busy search", async () => {
     vi.useFakeTimers();
     try {
       const onSemanticSearch = vi.fn();
@@ -348,21 +362,47 @@ describe("LoopLibrary", () => {
         onSemanticSearch,
       };
       await renderLibrary(props);
-      await act(async () => {
-        (container.querySelector(".loop-library-search-mode button") as HTMLButtonElement).click();
-      });
       await act(async () => { await vi.advanceTimersByTimeAsync(300); });
       expect(onSemanticSearch).toHaveBeenCalledTimes(1);
 
-      await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
       expect(onSemanticSearch).toHaveBeenCalledTimes(1);
 
       await renderLibrary({ ...props, semanticSearchBusy: false });
-      await act(async () => { await vi.advanceTimersByTimeAsync(1499); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(9_999); });
       expect(onSemanticSearch).toHaveBeenCalledTimes(1);
       await act(async () => { await vi.advanceTimersByTimeAsync(1); });
       expect(onSemanticSearch).toHaveBeenCalledTimes(2);
       expect(onSemanticSearch).toHaveBeenLastCalledWith("ambient");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows vectorization progress against every registered loop", async () => {
+    vi.useFakeTimers();
+    try {
+      const status = {
+        indexing: true,
+        total: 4,
+        embedded: 3,
+        last_error: null,
+        retry_pending: false,
+        vectorization: { total: 10, processed: 4, embedded: 3, failed: 1 },
+      };
+      const onPollIndex = vi.fn().mockResolvedValue(status);
+      await renderLibrary({ entries: makeEntries(2), onPollIndex, indexStatus: status });
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(onPollIndex).toHaveBeenCalledTimes(1);
+      expect(container.textContent).toContain("Analyzing loop sounds: 4 / 10 (40%)");
+      expect(container.textContent).toContain("1 files could not be analyzed");
+      expect((container.querySelector(".loop-library-progress progress") as HTMLProgressElement).value).toBe(4);
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+      expect(onPollIndex).toHaveBeenCalledTimes(2);
+
+      const done = { ...status, indexing: false, vectorization: { total: 10, processed: 10, embedded: 9, failed: 1 } };
+      await renderLibrary({ entries: makeEntries(2), onPollIndex, indexStatus: done });
+      expect(container.querySelector(".loop-library-progress")).toBeNull();
     } finally {
       vi.useRealTimers();
     }

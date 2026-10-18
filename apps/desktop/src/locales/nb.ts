@@ -687,6 +687,9 @@ export const nb: Record<MessageKey, string> = {
   "browser.loops": "Looper",
   "browser.loopLibrary": "Loopbibliotek",
 
+  "browser.vectorizationLabel": "Fremdrift for analyse av loop-lyd",
+  "browser.vectorizationProgress": "Analyserer loop-lyd: {processed} / {total} ({percent}%)",
+  "browser.vectorizationFailed": "{count} filer kunne ikke analyseres og finnes bare på filnavn.",
   "browser.refreshLoops": "Oppdater looper",
   "browser.loopFolders": "Mapper",
   "browser.addFolder": "Legg til mappe",
@@ -698,8 +701,6 @@ export const nb: Record<MessageKey, string> = {
   "browser.previewLoop": "Lytt på {name}",
   "browser.addLoop": "Legg {name} til på tidslinjen",
   "browser.audioLoop": "Lydloop",
-  "browser.semanticSearch": "Søk etter lydinnhold",
-  "browser.semanticSearchOn": "Lydinnholdssøk på",
   "browser.searchingLoops": "Søker etter looper…",
   "browser.semanticUnavailable": "Semantisk søk er utilgjengelig uten nett. Viser filnavn og tagger.",
   "aiDock.label": "Spør Float AI",

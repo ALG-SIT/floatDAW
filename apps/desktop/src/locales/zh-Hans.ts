@@ -687,6 +687,9 @@ export const zhHans: Record<MessageKey, string> = {
   "browser.loops": "循环乐段",
   "browser.loopLibrary": "循环乐段资源库",
 
+  "browser.vectorizationLabel": "循环音频分析进度",
+  "browser.vectorizationProgress": "正在分析循环音频：{processed} / {total}（{percent}%）",
+  "browser.vectorizationFailed": "{count} 个文件无法分析，只能按文件名查找。",
   "browser.refreshLoops": "刷新循环",
   "browser.loopFolders": "文件夹",
   "browser.addFolder": "添加文件夹",
@@ -698,8 +701,6 @@ export const zhHans: Record<MessageKey, string> = {
   "browser.previewLoop": "试听 {name}",
   "browser.addLoop": "将 {name} 添加到时间线",
   "browser.audioLoop": "音频循环乐段",
-  "browser.semanticSearch": "按声音内容搜索",
-  "browser.semanticSearchOn": "声音内容搜索已启用",
   "browser.searchingLoops": "正在搜索循环乐段…",
   "browser.semanticUnavailable": "离线时无法进行声音语义搜索，当前按文件名和标签显示结果。",
   "aiDock.label": "询问 Float AI",
