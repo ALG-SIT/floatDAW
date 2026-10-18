@@ -21,7 +21,9 @@ pub use verify::{
 use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -72,6 +74,21 @@ pub enum MediaError {
     /// The f32 WAV proxy could not be encoded.
     #[error("proxy WAV encode failed: {0}")]
     ProxyEncode(String),
+    /// The requested export format needs an external encoder that is unavailable.
+    #[error("audio export format {format} requires ffmpeg; install ffmpeg or choose WAV")]
+    ExportEncoderUnavailable {
+        /// Output format name.
+        format: String,
+    },
+    /// The output extension does not name a supported audio export format.
+    #[error("unsupported export format '{extension}'; choose WAV, FLAC, MP3, M4A, or AAC")]
+    UnsupportedExportFormat {
+        /// Lowercase unsupported extension.
+        extension: String,
+    },
+    /// The external audio encoder failed while writing or finalizing the output.
+    #[error("audio export encoder failed: {0}")]
+    ExportEncode(String),
     /// A proxy needs recovery, but no original media is available to rebuild it.
     #[error("proxy cannot be recovered because its original is unavailable: {proxy_path}")]
     ProxyRecoveryUnavailable {
@@ -1338,13 +1355,20 @@ pub fn write_f32_wave_atomic(
     publish_atomically(&temp_path, path)
 }
 
-/// Bounded-memory WAV encoder for long offline renders.
+/// Bounded-memory audio encoder for long offline renders.
 ///
 /// Input arrives at the project sample rate in arbitrary interleaved blocks. When the target
 /// rate differs, the encoder retains only one resampler window and writes converted frames as
-/// soon as they are available.
+/// soon as they are available. The output extension selects WAV, FLAC, MP3, M4A, or AAC;
+/// compressed formats use an optional ffmpeg executable. Output remains hidden in a temporary
+/// directory until `finalize` completes.
 pub struct StreamingAudioExporter {
-    writer: Option<hound::WavWriter<std::io::BufWriter<std::fs::File>>>,
+    sink: Option<StreamingExportSink>,
+    output_path: PathBuf,
+    temp_path: PathBuf,
+    temp_directory: PathBuf,
+    finalized: bool,
+    format: ExportFormat,
     channels: usize,
     source_rate: u32,
     target_rate: u32,
@@ -1352,11 +1376,194 @@ pub struct StreamingAudioExporter {
     resampler: Option<FftFixedIn<f32>>,
     pending: Vec<Vec<f32>>,
     work: Vec<Vec<f32>>,
+    interleaved: Vec<f32>,
+    encoded_bytes: Vec<u8>,
     output_delay: usize,
     output_skipped: usize,
     input_frames: usize,
     output_frames: usize,
     dither: DitherGenerator,
+}
+
+enum StreamingExportSink {
+    Wav(hound::WavWriter<std::io::BufWriter<std::fs::File>>),
+    Ffmpeg { child: Child, stdin: ChildStdin },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExportFormat {
+    Wav,
+    Flac,
+    Mp3,
+    M4a,
+    Aac,
+}
+
+fn export_format(path: &Path) -> Result<ExportFormat, MediaError> {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "" | "wav" | "wave" => Ok(ExportFormat::Wav),
+        "flac" => Ok(ExportFormat::Flac),
+        "mp3" => Ok(ExportFormat::Mp3),
+        "m4a" => Ok(ExportFormat::M4a),
+        "aac" => Ok(ExportFormat::Aac),
+        _ => Err(MediaError::UnsupportedExportFormat {
+            extension: if extension.is_empty() {
+                "(none)".to_owned()
+            } else {
+                extension.clone()
+            },
+        }),
+    }
+}
+
+fn format_name(format: ExportFormat) -> &'static str {
+    match format {
+        ExportFormat::Wav => "WAV",
+        ExportFormat::Flac => "FLAC",
+        ExportFormat::Mp3 => "MP3",
+        ExportFormat::M4a => "M4A",
+        ExportFormat::Aac => "AAC",
+    }
+}
+
+fn ffmpeg_failure_message(format: ExportFormat, sample_rate: u32, channels: usize) -> String {
+    let codec = match format {
+        ExportFormat::Flac => "the FLAC encoder",
+        ExportFormat::Mp3 => "the libmp3lame encoder",
+        ExportFormat::M4a | ExportFormat::Aac => "an AAC encoder",
+        ExportFormat::Wav => "the requested encoder",
+    };
+    format!(
+        "ffmpeg could not encode {} at {sample_rate} Hz with {channels} channels; verify that this ffmpeg build includes {codec} support and choose a supported sample rate or channel layout",
+        format_name(format),
+    )
+}
+
+fn spawn_ffmpeg_exporter(
+    temp_path: &Path,
+    format: ExportFormat,
+    channels: u16,
+    sample_rate: u32,
+    bits_per_sample: u16,
+) -> Result<(Child, ChildStdin), MediaError> {
+    let mut candidates = Vec::new();
+    if let Some(configured) = std::env::var_os("FLOAT_FFMPEG_PATH") {
+        candidates.push(PathBuf::from(configured));
+    } else {
+        candidates.push(PathBuf::from("ffmpeg"));
+        candidates.extend([
+            PathBuf::from("/opt/homebrew/bin/ffmpeg"),
+            PathBuf::from("/usr/local/bin/ffmpeg"),
+            PathBuf::from("/opt/local/bin/ffmpeg"),
+        ]);
+    }
+    spawn_ffmpeg_exporter_with_candidates(
+        temp_path,
+        format,
+        channels,
+        sample_rate,
+        bits_per_sample,
+        candidates,
+    )
+}
+
+fn spawn_ffmpeg_exporter_with_candidates(
+    temp_path: &Path,
+    format: ExportFormat,
+    channels: u16,
+    sample_rate: u32,
+    bits_per_sample: u16,
+    candidates: impl IntoIterator<Item = PathBuf>,
+) -> Result<(Child, ChildStdin), MediaError> {
+    for binary in candidates {
+        let mut command = Command::new(&binary);
+        command
+            .args(["-hide_banner", "-loglevel", "error", "-f", "f32le", "-ar"])
+            .arg(sample_rate.to_string())
+            .args(["-ac"])
+            .arg(channels.to_string())
+            .args(["-i", "pipe:0", "-map_metadata", "-1", "-vn"]);
+        match format {
+            ExportFormat::Flac => {
+                if bits_per_sample == 16 {
+                    command.args([
+                        "-af",
+                        "aresample=dither_method=triangular:output_sample_bits=16",
+                    ]);
+                }
+                command.args([
+                    "-c:a",
+                    "flac",
+                    "-sample_fmt",
+                    if bits_per_sample <= 16 { "s16" } else { "s32" },
+                ]);
+                if bits_per_sample == 24 {
+                    command.args(["-bits_per_raw_sample", "24"]);
+                }
+                command.args(["-f", "flac"]);
+            }
+            ExportFormat::Mp3 => {
+                command.args(["-c:a", "libmp3lame", "-q:a", "2", "-f", "mp3"]);
+            }
+            ExportFormat::M4a => {
+                command.args(["-c:a", "aac", "-b:a", "256k", "-f", "ipod"]);
+            }
+            ExportFormat::Aac => {
+                command.args(["-c:a", "aac", "-b:a", "256k", "-f", "adts"]);
+            }
+            ExportFormat::Wav => unreachable!("WAV does not use ffmpeg"),
+        }
+        let child = command
+            .arg(temp_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        if let Ok(mut child) = child {
+            let Some(stdin) = child.stdin.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(MediaError::ExportEncode(
+                    "ffmpeg did not open its input pipe".to_owned(),
+                ));
+            };
+            return Ok((child, stdin));
+        }
+    }
+    Err(MediaError::ExportEncoderUnavailable {
+        format: match format {
+            ExportFormat::Flac => "FLAC",
+            ExportFormat::Mp3 => "MP3",
+            ExportFormat::M4a => "M4A",
+            ExportFormat::Aac => "AAC",
+            ExportFormat::Wav => "WAV",
+        }
+        .to_owned(),
+    })
+}
+
+impl Drop for StreamingAudioExporter {
+    fn drop(&mut self) {
+        if self.finalized {
+            return;
+        }
+        if let Some(sink) = self.sink.take() {
+            match sink {
+                StreamingExportSink::Wav(writer) => drop(writer),
+                StreamingExportSink::Ffmpeg { mut child, stdin } => {
+                    drop(stdin);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&self.temp_directory);
+    }
 }
 
 impl StreamingAudioExporter {
@@ -1376,21 +1583,18 @@ impl StreamingAudioExporter {
                 "Unsupported bits per sample: {bits_per_sample}"
             )));
         }
+        let format = export_format(path)?;
+        if format == ExportFormat::Flac && bits_per_sample == 32 {
+            return Err(MediaError::ExportEncode(
+                "FLAC supports 16-bit or 24-bit PCM; choose a lower bit depth".to_owned(),
+            ));
+        }
+        if format == ExportFormat::Mp3 && target_rate > 48_000 {
+            return Err(MediaError::ExportEncode(
+                "MP3 export supports sample rates up to 48 kHz; choose 48 kHz or lower".to_owned(),
+            ));
+        }
         create_parent(path)?;
-        let writer = hound::WavWriter::create(
-            path,
-            hound::WavSpec {
-                channels,
-                sample_rate: target_rate,
-                bits_per_sample,
-                sample_format: if bits_per_sample == 32 {
-                    hound::SampleFormat::Float
-                } else {
-                    hound::SampleFormat::Int
-                },
-            },
-        )
-        .map_err(|error| MediaError::ProxyEncode(error.to_string()))?;
         let channel_count = usize::from(channels);
         let resampler = (source_rate != target_rate)
             .then(|| {
@@ -1409,8 +1613,64 @@ impl StreamingAudioExporter {
             || vec![Vec::new(); channel_count],
             |resampler| resampler.output_buffer_allocate(true),
         );
+        // Isolate encoder output in a directory created atomically beside the
+        // destination so an existing symlink cannot redirect its writes.
+        let temp_directory = temp_sibling_path(path);
+        fs::create_dir(&temp_directory).map_err(|source| MediaError::Io {
+            operation: "create audio export staging directory",
+            path: temp_directory.clone(),
+            source,
+        })?;
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("wav");
+        let temp_path = temp_directory.join(format!("render.{extension}"));
+        let sink = match format {
+            ExportFormat::Wav => StreamingExportSink::Wav(
+                hound::WavWriter::create(
+                    &temp_path,
+                    hound::WavSpec {
+                        channels,
+                        sample_rate: target_rate,
+                        bits_per_sample,
+                        sample_format: if bits_per_sample == 32 {
+                            hound::SampleFormat::Float
+                        } else {
+                            hound::SampleFormat::Int
+                        },
+                    },
+                )
+                .map_err(|error| {
+                    let _ = fs::remove_dir_all(&temp_directory);
+                    MediaError::ProxyEncode(error.to_string())
+                })?,
+            ),
+            ExportFormat::Flac | ExportFormat::Mp3 | ExportFormat::M4a | ExportFormat::Aac => {
+                let spawned = spawn_ffmpeg_exporter(
+                    &temp_path,
+                    format,
+                    channels,
+                    target_rate,
+                    bits_per_sample,
+                );
+                let (child, stdin) = match spawned {
+                    Ok(spawned) => spawned,
+                    Err(error) => {
+                        let _ = fs::remove_dir_all(&temp_directory);
+                        return Err(error);
+                    }
+                };
+                StreamingExportSink::Ffmpeg { child, stdin }
+            }
+        };
         Ok(Self {
-            writer: Some(writer),
+            sink: Some(sink),
+            output_path: path.to_path_buf(),
+            temp_path,
+            temp_directory,
+            finalized: false,
+            format,
             channels: channel_count,
             source_rate,
             target_rate,
@@ -1418,6 +1678,8 @@ impl StreamingAudioExporter {
             resampler,
             pending: vec![Vec::with_capacity(RESAMPLE_CHUNK_FRAMES * 2); channel_count],
             work,
+            interleaved: Vec::with_capacity(RESAMPLE_CHUNK_FRAMES * channel_count),
+            encoded_bytes: Vec::with_capacity(RESAMPLE_CHUNK_FRAMES * channel_count * 4),
             output_delay,
             output_skipped: 0,
             input_frames: 0,
@@ -1446,7 +1708,7 @@ impl StreamingAudioExporter {
         self.process_full_windows()
     }
 
-    /// Flushes the final partial resampler window and commits the WAV header.
+    /// Flushes the final partial resampler window and atomically publishes the encoded file.
     pub fn finalize(mut self) -> Result<(), MediaError> {
         if self.resampler.is_some() {
             if !self.pending[0].is_empty() {
@@ -1482,11 +1744,41 @@ impl StreamingAudioExporter {
                 ));
             }
         }
-        self.writer
+        match self
+            .sink
             .take()
-            .expect("writer remains available until finalize")
-            .finalize()
-            .map_err(|error| MediaError::ProxyEncode(error.to_string()))
+            .expect("sink remains available until finalize")
+        {
+            StreamingExportSink::Wav(writer) => writer
+                .finalize()
+                .map_err(|error| MediaError::ProxyEncode(error.to_string()))?,
+            StreamingExportSink::Ffmpeg { mut child, stdin } => {
+                drop(stdin);
+                let status = match child.wait() {
+                    Ok(status) => status,
+                    Err(_error) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(MediaError::ExportEncode(ffmpeg_failure_message(
+                            self.format,
+                            self.target_rate,
+                            self.channels,
+                        )));
+                    }
+                };
+                if !status.success() {
+                    return Err(MediaError::ExportEncode(ffmpeg_failure_message(
+                        self.format,
+                        self.target_rate,
+                        self.channels,
+                    )));
+                }
+            }
+        }
+        publish_atomically(&self.temp_path, &self.output_path)?;
+        self.finalized = true;
+        let _ = fs::remove_dir_all(&self.temp_directory);
+        Ok(())
     }
 
     fn process_full_windows(&mut self) -> Result<(), MediaError> {
@@ -1521,39 +1813,67 @@ impl StreamingAudioExporter {
         let expected = ((self.input_frames as u128 * u128::from(self.target_rate))
             / u128::from(self.source_rate)) as usize;
         let frames = (produced - skip).min(expected.saturating_sub(self.output_frames));
+        self.interleaved.clear();
         for frame in skip..skip + frames {
             for channel in 0..self.channels {
-                self.write_sample(self.work[channel][frame])?;
+                self.interleaved.push(self.work[channel][frame]);
             }
         }
+        let interleaved = std::mem::take(&mut self.interleaved);
+        let result = self.write_audio_samples(&interleaved);
+        self.interleaved = interleaved;
+        result?;
         self.output_frames = self.output_frames.saturating_add(frames);
         Ok(())
     }
 
     fn write_samples(&mut self, samples: &[f32]) -> Result<(), MediaError> {
-        for sample in samples {
-            self.write_sample(*sample)?;
-        }
-        Ok(())
+        self.write_audio_samples(samples)
     }
 
-    fn write_sample(&mut self, sample: f32) -> Result<(), MediaError> {
-        let writer = self
-            .writer
+    fn write_audio_samples(&mut self, samples: &[f32]) -> Result<(), MediaError> {
+        match self
+            .sink
             .as_mut()
-            .expect("writer remains available until finalize");
-        match self.bits_per_sample {
-            16 => {
-                let dither = (self.dither.next_f32() + self.dither.next_f32() - 1.0) / 32768.0;
-                writer.write_sample(((sample + dither) * 32768.0).clamp(-32768.0, 32767.0) as i16)
+            .expect("sink remains available until finalize")
+        {
+            StreamingExportSink::Wav(writer) => {
+                for sample in samples {
+                    let result = match self.bits_per_sample {
+                        16 => {
+                            let dither =
+                                (self.dither.next_f32() + self.dither.next_f32() - 1.0) / 32768.0;
+                            writer.write_sample(
+                                ((sample + dither) * 32768.0).clamp(-32768.0, 32767.0) as i16,
+                            )
+                        }
+                        24 => writer.write_sample(
+                            (sample * 8_388_608.0).clamp(-8_388_608.0, 8_388_607.0) as i32,
+                        ),
+                        32 => writer.write_sample(*sample),
+                        _ => unreachable!("bit depth validated at construction"),
+                    };
+                    result.map_err(|error| MediaError::ProxyEncode(error.to_string()))?;
+                }
             }
-            24 => {
-                writer.write_sample((sample * 8_388_608.0).clamp(-8_388_608.0, 8_388_607.0) as i32)
+            StreamingExportSink::Ffmpeg { stdin, .. } => {
+                let block_samples = RESAMPLE_CHUNK_FRAMES * self.channels;
+                for chunk in samples.chunks(block_samples) {
+                    self.encoded_bytes.clear();
+                    for sample in chunk {
+                        self.encoded_bytes.extend_from_slice(&sample.to_le_bytes());
+                    }
+                    stdin.write_all(&self.encoded_bytes).map_err(|_| {
+                        MediaError::ExportEncode(ffmpeg_failure_message(
+                            self.format,
+                            self.target_rate,
+                            self.channels,
+                        ))
+                    })?;
+                }
             }
-            32 => writer.write_sample(sample),
-            _ => unreachable!("bit depth validated at construction"),
         }
-        .map_err(|error| MediaError::ProxyEncode(error.to_string()))
+        Ok(())
     }
 }
 
@@ -1714,5 +2034,87 @@ mod publish_if_absent_tests {
 
         assert!(matches!(result, Err(MediaError::Io { .. })));
         assert!(!final_path.exists());
+    }
+}
+
+#[cfg(test)]
+mod export_encoder_tests {
+    use super::*;
+
+    #[test]
+    fn reports_the_requested_format_when_ffmpeg_is_unavailable() {
+        let result = spawn_ffmpeg_exporter_with_candidates(
+            Path::new("/tmp/unused.flac"),
+            ExportFormat::Flac,
+            2,
+            48_000,
+            24,
+            [PathBuf::from("/definitely/missing/ffmpeg")],
+        );
+        assert!(matches!(
+            result,
+            Err(MediaError::ExportEncoderUnavailable { ref format }) if format == "FLAC"
+        ));
+    }
+
+    #[test]
+    fn rejects_unsupported_flac_bit_depth_before_starting_an_encoder() {
+        let dir = tempfile::tempdir().unwrap();
+        let result =
+            StreamingAudioExporter::create(&dir.path().join("output.flac"), 2, 48_000, 48_000, 32);
+        assert!(
+            matches!(result, Err(MediaError::ExportEncode(message)) if message.contains("16-bit or 24-bit"))
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn unsupported_export_extensions_name_the_available_formats() {
+        let error = export_format(Path::new("mix.ogg")).unwrap_err();
+        assert!(
+            matches!(error, MediaError::UnsupportedExportFormat { ref extension } if extension == "ogg")
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("choose WAV, FLAC, MP3, M4A, or AAC")
+        );
+    }
+
+    #[test]
+    fn mp3_rejects_sample_rates_above_48_khz_before_creating_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("mix.mp3");
+        let error = match StreamingAudioExporter::create(&output, 2, 96_000, 96_000, 24) {
+            Ok(_) => panic!("MP3 must reject sample rates above 48 kHz"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("MP3 export supports sample rates up to 48 kHz")
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn extensionless_exports_keep_the_legacy_wav_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("mixdown");
+        let mut exporter = StreamingAudioExporter::create(&output, 2, 48_000, 48_000, 16).unwrap();
+        exporter
+            .write_interleaved(&[0.25, -0.25].repeat(32))
+            .unwrap();
+        exporter.finalize().unwrap();
+        let bytes = fs::read(output).unwrap();
+        assert_eq!(&bytes[..4], b"RIFF");
+    }
+
+    #[test]
+    fn encoder_failure_messages_name_format_and_supported_requirements_without_paths() {
+        let message = ffmpeg_failure_message(ExportFormat::Mp3, 48_000, 2);
+        assert!(message.contains("MP3"));
+        assert!(message.contains("libmp3lame"));
+        assert!(!message.contains("/tmp/"));
     }
 }

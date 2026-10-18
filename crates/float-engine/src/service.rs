@@ -100,11 +100,11 @@ pub struct OfflineRender {
 /// Parameters for mixed-down or stemmed audio export.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct ExportConfig {
-    /// Output file path (usually a directory or template).
+    /// Output file path. Its extension selects WAV, FLAC, MP3, M4A, or AAC; stem filenames keep that extension.
     pub output_path: PathBuf,
     /// Target sample rate (e.g. 44100 or 48000).
     pub target_hz: u32,
-    /// Output bit depth (16 or 24).
+    /// PCM bit depth for WAV and FLAC (FLAC accepts 16 or 24); lossy codecs use their encoder defaults.
     pub bits_per_sample: u16,
     /// Timeline range kind ("all" or "loop").
     pub range_kind: String,
@@ -342,10 +342,7 @@ fn render_export_graph(
                 Ok(())
             })();
             graph.stop_processing();
-            if let Err(error) = render_result {
-                let _ = std::fs::remove_file(output_path);
-                return Err(error);
-            }
+            render_result?;
             Ok(warnings)
         },
     )
@@ -382,9 +379,13 @@ impl StemExportPublication {
     }
 
     fn stage(&mut self, destination: PathBuf) -> PathBuf {
+        let extension = destination
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("wav");
         let staged = self
             .directory
-            .join(format!("render-{}.wav", self.files.len()));
+            .join(format!("render-{}.{}", self.files.len(), extension));
         self.files.push(StemExportFile {
             staged: staged.clone(),
             destination,
@@ -2719,8 +2720,15 @@ impl EngineService {
                             .and_then(|n| n.to_str())
                             .unwrap_or("project");
 
-                        let filename =
-                            format!("{}_{}_{}.wav", project_name, sanitized_track, track_idx);
+                        let extension = config
+                            .output_path
+                            .extension()
+                            .and_then(|value| value.to_str())
+                            .unwrap_or("wav");
+                        let filename = format!(
+                            "{}_{}_{}.{}",
+                            project_name, sanitized_track, track_idx, extension
+                        );
                         let track_output_path =
                             publication.stage(config.output_path.with_file_name(filename));
 
@@ -4505,6 +4513,22 @@ mod offline_graph_cache_tests {
         assert_eq!(std::fs::read(&added).unwrap(), b"new stem");
         assert_eq!(std::fs::read(&later).unwrap(), b"later original");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn stem_staging_keeps_the_destination_audio_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut publication = StemExportPublication::new(&dir.path().join("stems.flac")).unwrap();
+        let staged = publication.stage(dir.path().join("track.mp3"));
+        assert_eq!(
+            staged.extension().and_then(|value| value.to_str()),
+            Some("mp3")
+        );
+        let extensionless = publication.stage(dir.path().join("legacy-stem"));
+        assert_eq!(
+            extensionless.extension().and_then(|value| value.to_str()),
+            Some("wav")
+        );
     }
 
     #[test]
@@ -6814,6 +6838,7 @@ pub struct EngineServiceThread {
     shutdown_failed: AtomicBool,
     transport: TransportControl,
     output_tap: crate::OutputTap,
+    export_active: Arc<AtomicBool>,
 }
 
 /// Holds the Service-thread edit gate until released or dropped.
@@ -6885,6 +6910,7 @@ impl EngineServiceThread {
             .ok_or(EngineServiceThreadError::RtAlreadyDetached)?;
         let transport = service.transport();
         let output_tap = service.output_tap();
+        let export_active = Arc::clone(&service.export_active);
         let (requests, receiver) = mpsc::channel();
         let (offline_render_requests, offline_render_receiver) = mpsc::sync_channel(1);
         let offline_render_join = thread::Builder::new()
@@ -6915,6 +6941,7 @@ impl EngineServiceThread {
                 shutdown_failed: AtomicBool::new(false),
                 transport,
                 output_tap,
+                export_active,
             },
             rt,
         ))
@@ -6949,6 +6976,11 @@ impl EngineServiceThread {
     /// Returns the master output tap handle shared with the RT processor.
     pub fn output_tap(&self) -> crate::OutputTap {
         self.output_tap.clone()
+    }
+
+    /// Whether a streaming audio export is pending or rendering.
+    pub fn export_active(&self) -> bool {
+        self.export_active.load(Ordering::Acquire)
     }
 
     /// Returns a structurally shared project/history snapshot from the Service thread.
@@ -8811,7 +8843,12 @@ fn service_thread_loop(
                 progress_callback,
                 response,
             } => {
-                let _ = response.send(service.export_audio(config, progress_callback));
+                let result = if project_edits_frozen {
+                    Err(EngineServiceError::ProjectEditGateBusy)
+                } else {
+                    service.export_audio(config, progress_callback)
+                };
+                let _ = response.send(result);
             }
             ServiceRequest::CancelExport { response } => {
                 let _ = response.send(service.cancel_export());

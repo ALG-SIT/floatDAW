@@ -230,6 +230,44 @@ fn test_audio_export_mixdown_and_stems() {
         );
     }
 
+    // The file extension selects the optional compressed encoder; WAV remains
+    // available without ffmpeg.
+    let flac_path = temp_dir.path().join("export_mixdown.flac");
+    std::fs::write(&flac_path, b"previous export").unwrap();
+    let (flac_tx, flac_rx) = std::sync::mpsc::channel();
+    service
+        .export_audio(
+            ExportConfig {
+                output_path: flac_path.clone(),
+                target_hz: 48000,
+                bits_per_sample: 24,
+                range_kind: "all".to_string(),
+                is_stem: false,
+                tail_seconds: 0.0,
+            },
+            Box::new(move |progress| {
+                let _ = flac_tx.send(progress);
+            }),
+        )
+        .unwrap();
+    let flac_result = loop {
+        let progress = flac_rx.recv().unwrap();
+        if progress.done {
+            break progress;
+        }
+    };
+    if flac_result.error.is_none() {
+        assert!(std::fs::read(&flac_path).unwrap().starts_with(b"fLaC"));
+    } else {
+        assert!(
+            flac_result
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("requires ffmpeg"))
+        );
+        assert_eq!(std::fs::read(&flac_path).unwrap(), b"previous export");
+    }
+
     // Stem export
     let stem_output_path = temp_dir.path().join("export_stem.wav");
     let stem_config = ExportConfig {
