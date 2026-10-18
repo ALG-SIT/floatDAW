@@ -24,13 +24,21 @@ def main():
     parser.add_argument('--bin-dir', type=Path, required=True)
     parser.add_argument('--embedding-config', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--verify-automatic-retry', action='store_true',
+                        help='Repair a missing runtime and verify the five-minute background retry without a search request')
     args = parser.parse_args()
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     config, library, project = out / 'config', out / 'loops', out / 'project'
     (config / 'sound-library').mkdir(parents=True)
     library.mkdir()
-    shutil.copyfile(args.embedding_config, config / 'sound-library/embedding-runtime.json')
+    runtime_path = config / 'sound-library/embedding-runtime.json'
+    shutil.copyfile(args.embedding_config, runtime_path)
+    runtime_config = runtime_path.read_text()
+    if args.verify_automatic_retry:
+        unavailable_config = json.loads(runtime_config)
+        unavailable_config['python'] = str(config / 'missing-python')
+        runtime_path.write_text(json.dumps(unavailable_config))
     (config / 'settings.json').write_text(json.dumps({'general': {'language': 'en'}, 'audio': {'metronome_volume': 1.0}, 'library': {'loop_folders': [str(library)]}}))
     rate = 16000
     rng = random.Random(20261018)
@@ -68,8 +76,8 @@ def main():
 
     index_path = config / 'sound-library/loop-index.json'
 
-    def wait_index(expected=3):
-        deadline = time.monotonic() + 240
+    def wait_index(expected=3, timeout=240):
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
                 index = json.loads(index_path.read_text())
@@ -86,7 +94,25 @@ def main():
                                           text=True, capture_output=True, env=env, timeout=90, check=True)
         report['pid'] = json.loads(launched_response.stdout)['pid']
         launched = True
-        index = wait_index()
+        if args.verify_automatic_retry:
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                try:
+                    failed = json.loads(index_path.read_text())
+                    if (failed.get('last_error') or '').startswith('not_available:'):
+                        break
+                except (FileNotFoundError, json.JSONDecodeError):
+                    pass
+                time.sleep(0.25)
+            else:
+                raise RuntimeError('missing runtime did not report not_available')
+            repaired_at = time.monotonic()
+            runtime_path.write_text(runtime_config)
+            index = wait_index(timeout=360)
+            report['automatic_retry_after_repair_seconds'] = round(time.monotonic() - repaired_at, 3)
+            report['automatic_retry_without_requests'] = True
+        else:
+            index = wait_index()
         report['initial_index_seconds'] = round(time.monotonic() - start, 3)
         report['indexed'] = sum(item.get('embedding') is not None for item in index['entries'])
         before = call('state')

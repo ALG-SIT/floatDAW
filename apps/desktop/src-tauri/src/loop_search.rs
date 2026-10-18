@@ -56,11 +56,80 @@ pub(crate) fn start_background_indexer(config_dir: PathBuf) {
                     INDEXING.store(true, Ordering::Release);
                     let _ = refresh(&config_dir);
                     INDEXING.store(false, Ordering::Release);
+                } else {
+                    retry_after_cooldown(&config_dir, Instant::now());
                 }
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }
         })
         .ok();
+}
+
+fn retry_after_cooldown(config_dir: &Path, now: Instant) {
+    let (unavailable, busy, timeout) = (
+        *LAST_UNAVAILABLE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        *LAST_BUSY
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        *LAST_TIMEOUT
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
+    if !retry_tick_should_rearm(now, unavailable, busy, timeout, false) {
+        return;
+    }
+    if has_capacity_failure(&read_index(&config_dir.join(INDEX_FILE))) {
+        clear_retry_deadlines();
+        return;
+    }
+    clear_retry_deadlines();
+    REFRESH_REQUESTED.store(true, Ordering::Release);
+}
+
+fn has_capacity_failure(index: &LoopIndex) -> bool {
+    index.last_error.as_deref().is_some_and(|error| {
+        error.split_once(':').map_or(error, |(code, _)| code) == "index_capacity_exceeded"
+    })
+}
+
+fn clear_retry_deadlines() {
+    for deadline in [&LAST_UNAVAILABLE, &LAST_BUSY, &LAST_TIMEOUT] {
+        if let Ok(mut last) = deadline.get_or_init(|| Mutex::new(None)).lock() {
+            *last = None;
+        }
+    }
+}
+
+fn retry_tick_should_rearm(
+    now: Instant,
+    unavailable: Option<Instant>,
+    busy: Option<Instant>,
+    timeout: Option<Instant>,
+    capacity_failure: bool,
+) -> bool {
+    if capacity_failure {
+        return false;
+    }
+    let retries = [
+        (unavailable, std::time::Duration::from_secs(300)),
+        (busy, std::time::Duration::from_secs(10)),
+        (timeout, std::time::Duration::from_secs(300)),
+    ];
+    let mut saw_failure = false;
+    for (last, cooldown) in retries {
+        if let Some(last) = last {
+            saw_failure = true;
+            if now.saturating_duration_since(last) < cooldown {
+                return false;
+            }
+        }
+    }
+    saw_failure
 }
 
 /// Queues an index refresh and returns its current progress counters.
@@ -84,8 +153,11 @@ pub(crate) fn request_refresh(config_dir: &Path, force: bool) -> Value {
         .ok()
         .and_then(|last| *last)
         .is_some_and(|last| retry_cooldown_active(last, std::time::Duration::from_secs(300)));
+    let index = read_index(&config_dir.join(INDEX_FILE));
+    let capacity_failure = has_capacity_failure(&index);
     if force
-        || !INDEXING.load(Ordering::Acquire)
+        || !capacity_failure
+            && !INDEXING.load(Ordering::Acquire)
             && !unavailable_recently
             && !busy_recently
             && !timeout_recently
@@ -101,7 +173,6 @@ pub(crate) fn request_refresh(config_dir: &Path, force: bool) -> Value {
         }
         REFRESH_REQUESTED.store(true, Ordering::Release);
     }
-    let index = read_index(&config_dir.join(INDEX_FILE));
     json!({"queued": true, "indexing": INDEXING.load(Ordering::Acquire) || REFRESH_REQUESTED.load(Ordering::Acquire), "total": index.entries.len(), "embedded": index.entries.iter().filter(|item| item.embedding.is_some()).count(), "last_error": index.last_error})
 }
 
@@ -137,6 +208,22 @@ fn refresh_with_settings(config_dir: &Path, settings: &AppSettings) -> Result<Va
 fn refresh_with_settings_using(
     config_dir: &Path,
     settings: &AppSettings,
+    embed_batch: impl FnMut(
+        &Path,
+        &[(LoopEntry, u64, u128)],
+    ) -> (
+        Vec<Option<crate::sound_embedding::SoundEmbedding>>,
+        Vec<Option<crate::sound_embedding::SoundEmbeddingError>>,
+        Option<crate::sound_embedding::SoundEmbeddingError>,
+    ),
+) -> Result<Value, String> {
+    refresh_with_settings_using_budget(config_dir, settings, MAX_INDEX_BYTES as usize, embed_batch)
+}
+
+fn refresh_with_settings_using_budget(
+    config_dir: &Path,
+    settings: &AppSettings,
+    max_index_bytes: usize,
     mut embed_batch: impl FnMut(
         &Path,
         &[(LoopEntry, u64, u128)],
@@ -164,7 +251,12 @@ fn refresh_with_settings_using(
         .filter_map(|root| root.canonicalize().ok())
         .collect::<Vec<_>>();
     let active_space = crate::sound_embedding::active_audio_space_for(config_dir).ok();
-    if active_space.is_some() {
+    if active_space.is_some()
+        || index
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("index_capacity_exceeded: "))
+    {
         index.last_error = None;
     }
     let mut kept = Vec::with_capacity(entries.len());
@@ -195,7 +287,7 @@ fn refresh_with_settings_using(
                 embedding_failure: None,
             });
         }
-        publish_progress(&path, &mut index, &kept)?;
+        publish_progress_with_limit(&path, &mut index, &kept, max_index_bytes)?;
         let (vectors, item_errors, batch_error) = embed_batch(config_dir, chunk);
         for (((entry, _, _), embedding), item_error) in chunk.iter().zip(vectors).zip(item_errors) {
             embedded += usize::from(embedding.is_some());
@@ -278,16 +370,16 @@ fn refresh_with_settings_using(
                         embedding_failure: None,
                     });
                 }
-                publish_progress(&path, &mut index, &kept)?;
+                publish_progress_with_limit(&path, &mut index, &kept, max_index_bytes)?;
                 break;
             }
         }
-        publish_progress(&path, &mut index, &kept)?;
+        publish_progress_with_limit(&path, &mut index, &kept, max_index_bytes)?;
     }
     kept.sort_by_key(|item| item.entry.name.to_lowercase());
     index.version = INDEX_VERSION;
     index.entries = kept;
-    write_index(&path, &index)?;
+    publish_index_with_limit(&path, &mut index, max_index_bytes)?;
     Ok(
         json!({"total": index.entries.len(), "embedded": embedded, "indexed": index.entries.iter().filter(|item| item.embedding.is_some()).count(), "last_error": index.last_error}),
     )
@@ -412,6 +504,11 @@ fn search_degradation(
     query_error: Option<&crate::sound_embedding::SoundEmbeddingError>,
     index_error: Option<&str>,
 ) -> (Option<String>, Option<String>) {
+    if let Some(error) = index_error.filter(|error| error.starts_with("index_capacity_exceeded: "))
+    {
+        let (code, message) = error.split_once(": ").unwrap_or(("index_error", error));
+        return (Some(code.to_owned()), Some(message.to_owned()));
+    }
     if semantic_available {
         return (None, None);
     }
@@ -463,14 +560,24 @@ fn space_key(space: &crate::sound_embedding::SoundEmbeddingSpace) -> String {
     )
 }
 
+#[cfg(test)]
 fn publish_progress(
     path: &Path,
     index: &mut LoopIndex,
     entries: &[IndexedLoop],
 ) -> Result<(), String> {
+    publish_progress_with_limit(path, index, entries, MAX_INDEX_BYTES as usize)
+}
+
+fn publish_progress_with_limit(
+    path: &Path,
+    index: &mut LoopIndex,
+    entries: &[IndexedLoop],
+    max_index_bytes: usize,
+) -> Result<(), String> {
     index.version = INDEX_VERSION;
     index.entries = entries.to_vec();
-    write_index(path, index)
+    publish_index_with_limit(path, index, max_index_bytes)
 }
 
 fn is_approved_loop_path(path: &Path, canonical_roots: &[PathBuf]) -> bool {
@@ -500,33 +607,152 @@ fn approved_loop_entries(entries: Vec<LoopEntry>, canonical_roots: &[PathBuf]) -
         .collect()
 }
 
-fn read_index(path: &Path) -> LoopIndex {
-    const MAX_BYTES: u64 = 128 * 1024 * 1024;
-    let mut bytes = Vec::new();
-    let Some(file) = std::fs::File::open(path).ok() else {
-        return LoopIndex::default();
-    };
-    if file.take(MAX_BYTES + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MAX_BYTES {
-        return LoopIndex::default();
-    }
-    serde_json::from_slice::<LoopIndex>(&bytes)
-        .ok()
-        .filter(|index| index.version == INDEX_VERSION)
-        .unwrap_or_default()
+const MAX_INDEX_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_INDEX_STATUS_BYTES: u64 = 4 * 1024;
+const INDEX_CAPACITY_ERROR: &str =
+    "index_capacity_exceeded: loop library index exceeds 128 MiB; some loops are not indexed";
+
+#[derive(Serialize, Deserialize)]
+struct LoopIndexStatus {
+    last_error: String,
 }
 
+struct CappedJsonBuffer {
+    bytes: Vec<u8>,
+    max_bytes: usize,
+    exceeded: bool,
+}
+
+impl std::io::Write for CappedJsonBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let remaining = self.max_bytes.saturating_sub(self.bytes.len());
+        if bytes.len() > remaining {
+            self.bytes.extend_from_slice(&bytes[..remaining]);
+            self.exceeded = true;
+            return Err(std::io::Error::other("serialized index exceeds capacity"));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn read_index(path: &Path) -> LoopIndex {
+    let mut bytes = Vec::new();
+    let mut index = if let Ok(file) = std::fs::File::open(path) {
+        if file
+            .take(MAX_INDEX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_ok()
+            && bytes.len() as u64 <= MAX_INDEX_BYTES
+        {
+            serde_json::from_slice::<LoopIndex>(&bytes)
+                .ok()
+                .filter(|index| index.version == INDEX_VERSION)
+                .unwrap_or_default()
+        } else {
+            LoopIndex::default()
+        }
+    } else {
+        LoopIndex::default()
+    };
+    if let Some(status) = read_index_status(path) {
+        index.last_error = Some(status.last_error);
+    }
+    index
+}
+
+#[cfg(test)]
 fn write_index(path: &Path, index: &LoopIndex) -> Result<(), String> {
+    write_index_with_limit(path, index, MAX_INDEX_BYTES as usize)
+}
+
+fn write_index_with_limit(path: &Path, index: &LoopIndex, max_bytes: usize) -> Result<(), String> {
+    let mut serialized = CappedJsonBuffer {
+        bytes: Vec::new(),
+        max_bytes,
+        exceeded: false,
+    };
+    if let Err(error) = serde_json::to_writer(&mut serialized, index) {
+        if serialized.exceeded {
+            return Err(INDEX_CAPACITY_ERROR.to_owned());
+        }
+        return Err(format!("loop index could not be encoded: {error}"));
+    }
     let parent = path
         .parent()
         .ok_or_else(|| "loop index path is invalid".to_owned())?;
     std::fs::create_dir_all(parent).map_err(|_| "loop index could not be created".to_owned())?;
     let temporary = parent.join("loop-index.pending.json");
-    std::fs::write(
-        &temporary,
-        serde_json::to_vec(index).map_err(|_| "loop index could not be encoded".to_owned())?,
-    )
-    .map_err(|_| "loop index could not be written".to_owned())?;
-    std::fs::rename(temporary, path).map_err(|_| "loop index could not be published".to_owned())
+    std::fs::write(&temporary, serialized.bytes)
+        .map_err(|_| "loop index could not be written".to_owned())?;
+    std::fs::rename(temporary, path).map_err(|_| "loop index could not be published".to_owned())?;
+    clear_index_status(path)
+}
+
+fn write_index_status(path: &Path, status: &LoopIndexStatus) -> Result<(), String> {
+    let serialized = serde_json::to_vec(status)
+        .map_err(|_| "loop index status could not be encoded".to_owned())?;
+    if serialized.len() as u64 > MAX_INDEX_STATUS_BYTES {
+        return Err("loop index status exceeds capacity".to_owned());
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| "loop index path is invalid".to_owned())?;
+    std::fs::create_dir_all(parent)
+        .map_err(|_| "loop index directory could not be created".to_owned())?;
+    let temporary = parent.join("loop-index.status.pending.json");
+    std::fs::write(&temporary, serialized)
+        .map_err(|_| "loop index status could not be written".to_owned())?;
+    std::fs::rename(temporary, index_status_path(path))
+        .map_err(|_| "loop index status could not be published".to_owned())
+}
+
+fn read_index_status(path: &Path) -> Option<LoopIndexStatus> {
+    let mut bytes = Vec::new();
+    let file = std::fs::File::open(index_status_path(path)).ok()?;
+    file.take(MAX_INDEX_STATUS_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_INDEX_STATUS_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn index_status_path(path: &Path) -> PathBuf {
+    path.with_file_name("loop-index.status.json")
+}
+
+fn clear_index_status(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(index_status_path(path)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("loop index status could not be cleared".to_owned()),
+    }
+}
+
+fn publish_index_with_limit(
+    path: &Path,
+    index: &mut LoopIndex,
+    max_index_bytes: usize,
+) -> Result<(), String> {
+    match write_index_with_limit(path, index, max_index_bytes) {
+        Ok(()) => Ok(()),
+        Err(error) if error == INDEX_CAPACITY_ERROR => {
+            write_index_status(
+                path,
+                &LoopIndexStatus {
+                    last_error: error.clone(),
+                },
+            )?;
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn file_stamp(path: &Path) -> (u64, u128) {
@@ -600,12 +826,14 @@ fn analyze_file(path: &Path) -> Value {
     let Some(samples) = samples else {
         return Value::Null;
     };
-    let analysis = float_dsp::analyze_interleaved(
+    let mut analysis = float_dsp::analyze_interleaved(
         &samples,
         spec.channels,
         spec.sample_rate,
         float_dsp::AnalysisKind::Full,
     );
+    let (silence_intervals, clipping_intervals, diagnostics_truncated) =
+        bound_analysis_diagnostics(&mut analysis);
     let (sum, peak) = samples
         .iter()
         .fold((0.0f64, 0.0f64), |(sum, peak), sample| {
@@ -615,8 +843,22 @@ fn analyze_file(path: &Path) -> Value {
             )
         });
     let rms = (sum / samples.len().max(1) as f64).sqrt();
-    let description = analysis.spectrum.as_ref().map(|spectrum| format!("{:.1}s, {} Hz, {} ch, RMS {:.3}, peak {:.3}, spectral centroid {:.0} Hz, low {:.1} / low-mid {:.1} / mid {:.1} / high-mid {:.1} / high {:.1} dB; {} silence and {} clipping intervals", duration, spec.sample_rate, spec.channels, rms, peak, spectrum.centroid_hz, spectrum.bands.low_db, spectrum.bands.low_mid_db, spectrum.bands.mid_db, spectrum.bands.high_mid_db, spectrum.bands.high_db, analysis.diagnostics.as_ref().map_or(0, |d| d.silence.len()), analysis.diagnostics.as_ref().map_or(0, |d| d.clipping.len()))).unwrap_or_else(|| "Audio analysis unavailable".to_owned());
-    json!({"duration_seconds": duration, "analyzed_seconds": analyzed_frames as f64 / f64::from(spec.sample_rate), "truncated": analyzed_frames < frames, "sample_rate": spec.sample_rate, "channels": spec.channels, "rms": rms, "peak": peak, "description": description, "analysis": analysis})
+    let description = analysis.spectrum.as_ref().map(|spectrum| format!("{:.1}s, {} Hz, {} ch, RMS {:.3}, peak {:.3}, spectral centroid {:.0} Hz, low {:.1} / low-mid {:.1} / mid {:.1} / high-mid {:.1} / high {:.1} dB; {} silence and {} clipping intervals", duration, spec.sample_rate, spec.channels, rms, peak, spectrum.centroid_hz, spectrum.bands.low_db, spectrum.bands.low_mid_db, spectrum.bands.mid_db, spectrum.bands.high_mid_db, spectrum.bands.high_db, silence_intervals, clipping_intervals)).unwrap_or_else(|| "Audio analysis unavailable".to_owned());
+    json!({"duration_seconds": duration, "analyzed_seconds": analyzed_frames as f64 / f64::from(spec.sample_rate), "truncated": analyzed_frames < frames, "sample_rate": spec.sample_rate, "channels": spec.channels, "rms": rms, "peak": peak, "description": description, "diagnostics_truncated": diagnostics_truncated, "silence_interval_count": silence_intervals, "clipping_interval_count": clipping_intervals, "analysis": analysis})
+}
+
+fn bound_analysis_diagnostics(analysis: &mut float_dsp::AnalysisSummary) -> (usize, usize, bool) {
+    const MAX_DIAGNOSTIC_INTERVALS: usize = 256;
+    let Some(diagnostics) = analysis.diagnostics.as_mut() else {
+        return (0, 0, false);
+    };
+    let silence_count = diagnostics.silence.len();
+    let clipping_count = diagnostics.clipping.len();
+    let truncated =
+        silence_count > MAX_DIAGNOSTIC_INTERVALS || clipping_count > MAX_DIAGNOSTIC_INTERVALS;
+    diagnostics.silence.truncate(MAX_DIAGNOSTIC_INTERVALS);
+    diagnostics.clipping.truncate(MAX_DIAGNOSTIC_INTERVALS);
+    (silence_count, clipping_count, truncated)
 }
 
 /// Searches indexed loops by semantic similarity and filename metadata.
@@ -812,6 +1054,13 @@ mod tests {
         };
 
         write_index(&index_path, &old_index).unwrap();
+        write_index_status(
+            &index_path,
+            &LoopIndexStatus {
+                last_error: INDEX_CAPACITY_ERROR.to_owned(),
+            },
+        )
+        .unwrap();
         write_index(&index_path, &new_index).unwrap();
 
         assert_eq!(
@@ -825,6 +1074,82 @@ mod tests {
                 .join("loop-index.pending.json")
                 .exists()
         );
+        assert!(!index_status_path(&index_path).exists());
+    }
+
+    #[test]
+    fn refresh_capacity_failure_preserves_snapshot_and_publishes_status() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path();
+        let loops_dir = config_dir.join("loops");
+        std::fs::create_dir(&loops_dir).unwrap();
+        let old_path = loops_dir.join("old-loop.wav");
+        let new_path = loops_dir.join("new-loop.wav");
+        std::fs::write(&old_path, b"old loop").unwrap();
+        std::fs::write(&new_path, b"new loop").unwrap();
+
+        let mut settings = AppSettings::default();
+        settings.library.loop_folders.push(loops_dir.clone());
+        let (old_size, old_modified_ns) = file_stamp(&old_path);
+        let old_index = LoopIndex {
+            version: INDEX_VERSION,
+            entries: vec![IndexedLoop {
+                entry: LoopEntry {
+                    id: "old-loop".to_owned(),
+                    name: "old-loop".to_owned(),
+                    path: old_path.to_string_lossy().into_owned(),
+                    folder: loops_dir.to_string_lossy().into_owned(),
+                    tags: Vec::new(),
+                },
+                size: old_size,
+                modified_ns: old_modified_ns,
+                embedding: Some(test_embedding()),
+                analysis: Value::Null,
+                embedding_failure: None,
+            }],
+            last_error: None,
+        };
+        let index_path = config_dir.join(INDEX_FILE);
+        write_index(&index_path, &old_index).unwrap();
+        let original_snapshot = std::fs::read(&index_path).unwrap();
+        let budget = 1;
+
+        let result = refresh_with_settings_using_budget(
+            config_dir,
+            &settings,
+            budget,
+            |_config_dir, chunk| (vec![None; chunk.len()], vec![None; chunk.len()], None),
+        );
+
+        assert_eq!(result.unwrap_err(), INDEX_CAPACITY_ERROR);
+        assert_eq!(std::fs::read(&index_path).unwrap(), original_snapshot);
+        let visible = read_index(&index_path);
+        assert_eq!(visible.entries.len(), 1);
+        assert_eq!(visible.entries[0].entry.id, "old-loop");
+        assert_eq!(visible.last_error.as_deref(), Some(INDEX_CAPACITY_ERROR));
+        let (degrade_code, _) =
+            search_degradation(true, false, None, visible.last_error.as_deref());
+        assert_eq!(degrade_code.as_deref(), Some("index_capacity_exceeded"));
+        assert!(
+            std::fs::metadata(index_status_path(&index_path))
+                .unwrap()
+                .len()
+                <= MAX_INDEX_STATUS_BYTES
+        );
+    }
+
+    #[test]
+    fn bounded_analysis_keeps_counts_when_diagnostics_are_truncated() {
+        let samples = (0..2_048)
+            .map(|frame| if frame % 4 == 3 { 0.0 } else { 1.0 })
+            .collect::<Vec<_>>();
+        let mut analysis =
+            float_dsp::analyze_interleaved(&samples, 1, 8_000, float_dsp::AnalysisKind::Full);
+        let (silence_count, clipping_count, truncated) = bound_analysis_diagnostics(&mut analysis);
+
+        assert_eq!(silence_count, 0);
+        assert_eq!(clipping_count, 512);
+        assert!(truncated);
     }
 
     #[test]
@@ -934,6 +1259,47 @@ mod tests {
             Instant::now() - std::time::Duration::from_secs(301),
             std::time::Duration::from_secs(300)
         ));
+    }
+
+    #[test]
+    fn background_retry_tick_rearms_after_backoff_without_sleeping() {
+        let now = Instant::now();
+        assert!(!retry_tick_should_rearm(
+            now,
+            Some(now - std::time::Duration::from_secs(299)),
+            None,
+            None,
+            false,
+        ));
+        assert!(retry_tick_should_rearm(
+            now,
+            Some(now - std::time::Duration::from_secs(300)),
+            None,
+            None,
+            false,
+        ));
+        assert!(!retry_tick_should_rearm(
+            now,
+            None,
+            Some(now - std::time::Duration::from_secs(9)),
+            None,
+            false,
+        ));
+        assert!(retry_tick_should_rearm(
+            now,
+            None,
+            Some(now - std::time::Duration::from_secs(10)),
+            None,
+            false,
+        ));
+        assert!(!retry_tick_should_rearm(
+            now,
+            None,
+            Some(now - std::time::Duration::from_secs(60)),
+            None,
+            true,
+        ));
+        assert!(!retry_tick_should_rearm(now, None, None, None, false));
     }
 
     #[test]
