@@ -2686,3 +2686,244 @@ mod plugin_capture_history_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod plugin_chain_reorder_tests {
+    use super::*;
+    use crate::{
+        AutomationLane, AutomationLaneId, AutomationTarget, AutomationTimebase, EffectInstance,
+        InstanceId, MixerState, PluginBackendKind, PluginBusPort, PluginId, SendRoute,
+        StateBlobRef, Track, TrackId, TrackKind, TrackMixState,
+    };
+    use uuid::Uuid;
+
+    fn fixture() -> (Project, TrackId, TrackId, Vec<EffectInstance>) {
+        let sample_rate = 48_000;
+        let meta = crate::ProjectMeta::new(
+            1,
+            crate::ProjectId::from_uuid(Uuid::from_u128(0x9_801)),
+            sample_rate,
+            crate::TempoMap::constant(sample_rate, 120.0).unwrap(),
+            crate::TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let track_id = TrackId::from_uuid(Uuid::from_u128(0x9_802));
+        let bus_id = TrackId::from_uuid(Uuid::from_u128(0x9_803));
+        let plugin_id = PluginId {
+            backend: PluginBackendKind::BuiltIn,
+            id: "float.eq".to_owned(),
+        };
+        let mut effects = (0..3)
+            .map(|index| {
+                let mut effect = EffectInstance::new(
+                    InstanceId::from_uuid(Uuid::from_u128(0x9_810 + index)),
+                    plugin_id.clone(),
+                    format!("slot-{index}"),
+                    17 + index as u32,
+                );
+                effect.set_param("mid_gain_db".to_owned(), index as f64 - 1.0);
+                effect.set_enabled(index != 1);
+                effect.set_state_ref(StateBlobRef {
+                    hash: format!("state-hash-{index}"),
+                });
+                effect
+            })
+            .collect::<Vec<_>>();
+        let first = effects[0].clone();
+        let lane = AutomationLane::new(
+            AutomationLaneId::from_uuid(Uuid::from_u128(0x9_820)),
+            AutomationTarget::Plugin {
+                instance_id: first.id(),
+                stable_slot_id: first.stable_slot_id().to_owned(),
+                plugin_id: first.plugin_id().clone(),
+                param_id: "mid_gain_db".to_owned(),
+            },
+            AutomationTimebase::Musical,
+        );
+        let track = Track::from_parts(
+            track_id,
+            TrackKind::Audio,
+            "Track",
+            Vec::new(),
+            effects.clone(),
+            vec![lane],
+            TrackMixState::default(),
+        );
+        let bus = Track::new(bus_id, TrackKind::Bus, "Bus");
+        let mixer = MixerState::with_sends(
+            None,
+            vec![SendRoute {
+                source: track_id,
+                destination: bus_id,
+                gain: crate::Db::UNITY,
+                enabled: true,
+                pre_fader: false,
+                source_output: Some(PluginBusPort {
+                    instance: first.id(),
+                    bus: 1,
+                }),
+                destination_input: None,
+            }],
+        );
+        let project = Project::new(meta, vec![track, bus], mixer, Vec::new()).unwrap();
+        (project, track_id, bus_id, std::mem::take(&mut effects))
+    }
+
+    fn safe_context(timestamp: i64) -> ApplyContext {
+        ApplyContext::execute(
+            Actor::User,
+            Timestamp::new(timestamp),
+            CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+        )
+    }
+
+    fn reorder(track: TrackId, effects: &[EffectInstance]) -> Command {
+        Command::ReorderPluginChain(crate::ReorderPluginChain {
+            track,
+            instances: effects.iter().rev().map(EffectInstance::id).collect(),
+        })
+    }
+
+    #[test]
+    fn reorders_existing_instances_and_preserves_state_references_and_routes_through_undo_redo() {
+        let (project, track_id, _, original) = fixture();
+        let mut bus = CommandBus::new(project.clone());
+        let command = reorder(track_id, &original);
+        assert_eq!(command.kind(), CommandKind::ReorderPluginChain);
+        assert_eq!(
+            crate::command_capability(command.kind()).permission_class(),
+            crate::PermissionClass::Safe
+        );
+        let diff = command.describe(&project);
+        assert_eq!(diff.changes().len(), 1);
+        assert_eq!(diff.changes()[0].operation, crate::DiffOperation::Move);
+        assert!(matches!(
+            diff.changes()[0].before,
+            Some(crate::DiffValue::EffectChain(ref chain)) if chain == &original
+        ));
+
+        bus.apply_batch(
+            Batch::new("Reorder effects", vec![command]),
+            safe_context(1),
+        )
+        .unwrap();
+        let after = bus.project().clone();
+        let reordered = after.track(track_id).unwrap().chain();
+        assert_eq!(
+            reordered.iter().map(EffectInstance::id).collect::<Vec<_>>(),
+            original
+                .iter()
+                .rev()
+                .map(EffectInstance::id)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            reordered,
+            original.iter().rev().cloned().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            after.track(track_id).unwrap().automation(),
+            project.track(track_id).unwrap().automation()
+        );
+        assert_eq!(after.mixer().sends(), project.mixer().sends());
+
+        bus.undo(
+            &CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+            false,
+        )
+        .unwrap();
+        assert_eq!(bus.project(), &project);
+        bus.redo(
+            &CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+            false,
+        )
+        .unwrap();
+        assert_eq!(bus.project(), &after);
+    }
+
+    #[test]
+    fn rejects_duplicate_missing_and_other_track_instances_atomically() {
+        let (project, track_id, bus_id, original) = fixture();
+        let ids = original.iter().map(EffectInstance::id).collect::<Vec<_>>();
+        let invalid_orders = [
+            vec![ids[0], ids[0], ids[2]],
+            vec![
+                ids[0],
+                InstanceId::from_uuid(Uuid::from_u128(0x9_899)),
+                ids[2],
+            ],
+            vec![ids[0], ids[1]],
+            vec![
+                ids[0],
+                ids[1],
+                InstanceId::from_uuid(Uuid::from_u128(0x9_899)),
+            ],
+        ];
+        let mut bus = CommandBus::new(project.clone());
+        for instances in invalid_orders {
+            let invalid = Command::ReorderPluginChain(crate::ReorderPluginChain {
+                track: track_id,
+                instances,
+            });
+            assert!(matches!(
+                invalid.validate(&project),
+                Err(crate::CommandError::InvalidPluginChainPermutation(id)) if id == track_id
+            ));
+            assert!(
+                bus.apply_batch(
+                    Batch::new(
+                        "Invalid reorder",
+                        vec![
+                            Command::RenameTrack(crate::RenameTrack {
+                                track: track_id,
+                                name: "must not commit".to_owned(),
+                            }),
+                            invalid,
+                        ],
+                    ),
+                    safe_context(1),
+                )
+                .is_err()
+            );
+            assert_eq!(bus.project(), &project);
+        }
+
+        let foreign = InstanceId::from_uuid(Uuid::from_u128(0x9_899));
+        let mut other_track = Track::new(bus_id, TrackKind::Bus, "Bus");
+        other_track.chain_mut().push(EffectInstance::new(
+            foreign,
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.eq".to_owned(),
+            },
+            "foreign-slot",
+            0,
+        ));
+        let command = Command::ReorderPluginChain(crate::ReorderPluginChain {
+            track: track_id,
+            instances: vec![ids[0], ids[1], foreign],
+        });
+        assert!(matches!(
+            command.validate(&Project::new(
+                project.meta().clone(),
+                vec![project.track(track_id).unwrap().clone(), other_track],
+                project.mixer().clone(),
+                Vec::new(),
+            ).unwrap()),
+            Err(crate::CommandError::InvalidPluginChainPermutation(id)) if id == track_id
+        ));
+    }
+
+    #[test]
+    fn command_round_trips_and_is_published_in_schema_and_catalog() {
+        let (project, track_id, _, original) = fixture();
+        let command = reorder(track_id, &original);
+        let value = serde_json::to_value(&command).unwrap();
+        assert_eq!(value["kind"], "reorder_plugin_chain");
+        assert_eq!(serde_json::from_value::<Command>(value).unwrap(), command);
+        assert!(crate::COMMAND_KINDS.contains(&CommandKind::ReorderPluginChain));
+        let schema = serde_json::to_string(&schemars::schema_for!(Command)).unwrap();
+        assert!(schema.contains("reorder_plugin_chain"));
+        assert!(command.validate(&project).is_ok());
+    }
+}

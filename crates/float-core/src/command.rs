@@ -116,6 +116,9 @@ pub enum CommandError {
     /// A track cannot contain more than one instrument.
     #[error("track {0:?} cannot contain multiple instruments")]
     MultipleInstruments(TrackId),
+    /// An effect reorder must name every current effect exactly once, all on the target track.
+    #[error("effect order for track {0:?} must be an exact permutation of its current chain")]
+    InvalidPluginChainPermutation(TrackId),
     /// A native plug-in role could not be resolved on a track containing an instrument.
     #[error(
         "plug-in role is unresolved on instrument track {0:?}; scan or retry the plug-in first"
@@ -509,6 +512,8 @@ pub enum CommandKind {
     LoadPluginPreset,
     /// Replace an effect chain.
     ReplacePluginChain,
+    /// Reorder existing effect instances without replacing their state.
+    ReorderPluginChain,
     /// Add one automation point.
     AddAutomationPoint,
     /// Update one existing automation point.
@@ -600,6 +605,7 @@ pub const COMMAND_KINDS: &[CommandKind] = &[
     CommandKind::SetPluginMedia,
     CommandKind::LoadPluginPreset,
     CommandKind::ReplacePluginChain,
+    CommandKind::ReorderPluginChain,
     CommandKind::AddAutomationPoint,
     CommandKind::UpdateAutomationPoint,
     CommandKind::DeleteAutomationPoint,
@@ -1192,6 +1198,19 @@ pub struct ReplacePluginChain {
     pub plugin_ids: Vec<String>,
 }
 
+/// Reorders a track's existing plug-in instances without replacing their state.
+///
+/// `instances` must contain every current effect instance on `track` exactly once.
+/// The command moves the persisted instances as a whole, preserving parameters,
+/// captured state references, bypass state, automation targets, and bus endpoints.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReorderPluginChain {
+    /// Track whose current chain is being reordered.
+    pub track: TrackId,
+    /// Current effect instance identifiers in the requested order.
+    pub instances: Vec<InstanceId>,
+}
+
 /// v2 §3.2: planned automation point insertion.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AddAutomationPoint {
@@ -1531,6 +1550,8 @@ pub enum Command {
     LoadPluginPreset(LoadPluginPreset),
     /// Planned chain replacement.
     ReplacePluginChain(ReplacePluginChain),
+    /// Reorder existing chain instances without replacing them.
+    ReorderPluginChain(ReorderPluginChain),
     /// Planned automation point edit.
     AddAutomationPoint(AddAutomationPoint),
     /// Update one existing automation point.
@@ -1624,6 +1645,7 @@ enum PublishedCommandSchema {
     SetPluginMedia(SetPluginMedia),
     LoadPluginPreset(LoadPluginPreset),
     ReplacePluginChain(ReplacePluginChain),
+    ReorderPluginChain(ReorderPluginChain),
     AddAutomationPoint(AddAutomationPoint),
     UpdateAutomationPoint(UpdateAutomationPoint),
     DeleteAutomationPoint(DeleteAutomationPoint),
@@ -1777,6 +1799,8 @@ pub enum DiffValue {
     MidiEvents(Vec<MidiEvent>),
     /// Full effect instance state.
     Effect(EffectInstance),
+    /// Full ordered plug-in chain for one track.
+    EffectChain(Vec<EffectInstance>),
     /// One mixer send route, including optional plugin bus endpoints.
     SendRoute(SendRoute),
     /// One effect parameter value.
@@ -2009,6 +2033,7 @@ impl_command!(SetEffectEnabled, SetEffectEnabled, SetEffectEnabled);
 impl_command!(SetPluginMedia, SetPluginMedia, SetPluginMedia);
 impl_command!(LoadPluginPreset, LoadPluginPreset, LoadPluginPreset);
 impl_command!(ReplacePluginChain, ReplacePluginChain, ReplacePluginChain);
+impl_command!(ReorderPluginChain, ReorderPluginChain, ReorderPluginChain);
 impl_command!(AddAutomationPoint, AddAutomationPoint, AddAutomationPoint);
 impl_command!(
     UpdateAutomationPoint,
@@ -2477,6 +2502,36 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
             }
             *track.chain_mut() = replacement;
         }
+        Command::ReorderPluginChain(command) => {
+            let track = project
+                .track_mut(command.track)
+                .ok_or(CommandError::TrackNotFound(command.track))?;
+            validate_plugin_chain_permutation(track.chain(), command.track, &command.instances)?;
+
+            let positions = command
+                .instances
+                .iter()
+                .map(|instance| {
+                    track
+                        .chain()
+                        .iter()
+                        .position(|effect| effect.id() == *instance)
+                        .expect("validated effect-chain permutation contains every instance")
+                })
+                .collect::<Vec<_>>();
+            let mut slots = std::mem::take(track.chain_mut())
+                .into_iter()
+                .map(Some)
+                .collect::<Vec<_>>();
+            *track.chain_mut() = positions
+                .into_iter()
+                .map(|position| {
+                    slots[position]
+                        .take()
+                        .expect("validated effect-chain permutation uses each instance once")
+                })
+                .collect();
+        }
         Command::AddAutomationPoint(command) => {
             let (track_id, target, lane_id) = resolve_automation_target(project, &command.target)?;
             let timebase = match (&target, command.at) {
@@ -2897,6 +2952,7 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
                 }
             }
         }
+        Command::ReorderPluginChain(_) => {}
         Command::AddAutomationPoint(command) => {
             require_non_empty("automation target", &command.target)?;
             let target = parse_automation_target(&command.target)?;
@@ -3337,6 +3393,10 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
             require_track(project, command.track)?;
             ensure_replaced_chain_ports_are_valid(project, command)?;
         }
+        Command::ReorderPluginChain(command) => {
+            let track = require_track(project, command.track)?;
+            validate_plugin_chain_permutation(track.chain(), command.track, &command.instances)?;
+        }
         Command::AddAutomationPoint(command) => match parse_automation_target(&command.target)? {
             ParsedAutomationTarget::Plugin { instance, .. } => {
                 find_effect(project, instance)?;
@@ -3554,6 +3614,27 @@ fn ensure_replaced_chain_ports_are_valid(
     Ok(())
 }
 
+fn validate_plugin_chain_permutation(
+    chain: &[EffectInstance],
+    track: TrackId,
+    instances: &[InstanceId],
+) -> Result<(), CommandError> {
+    if chain.len() != instances.len() {
+        return Err(CommandError::InvalidPluginChainPermutation(track));
+    }
+    for (index, instance) in instances.iter().enumerate() {
+        if instances[..index].contains(instance)
+            || !chain.iter().any(|effect| effect.id() == *instance)
+        {
+            return Err(CommandError::InvalidPluginChainPermutation(track));
+        }
+    }
+    if chain.iter().any(|effect| !instances.contains(&effect.id())) {
+        return Err(CommandError::InvalidPluginChainPermutation(track));
+    }
+    Ok(())
+}
+
 fn send_update_creates_cycle(project: &Project, update: &UpsertSend) -> bool {
     fn reaches(
         project: &Project,
@@ -3636,6 +3717,7 @@ fn command_kind(command: &Command) -> CommandKind {
         Command::SetPluginMedia(_) => CommandKind::SetPluginMedia,
         Command::LoadPluginPreset(_) => CommandKind::LoadPluginPreset,
         Command::ReplacePluginChain(_) => CommandKind::ReplacePluginChain,
+        Command::ReorderPluginChain(_) => CommandKind::ReorderPluginChain,
         Command::AddAutomationPoint(_) => CommandKind::AddAutomationPoint,
         Command::UpdateAutomationPoint(_) => CommandKind::UpdateAutomationPoint,
         Command::DeleteAutomationPoint(_) => CommandKind::DeleteAutomationPoint,
@@ -3723,6 +3805,17 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
             operation: DiffOperation::Set,
             before: project.track(command.track).cloned().map(DiffValue::Track),
             after: after.track(command.track).cloned().map(DiffValue::Track),
+            quantize_error_samples: None,
+        },
+        Command::ReorderPluginChain(command) => DiffChange {
+            target: DiffTarget::Track(command.track),
+            operation: DiffOperation::Move,
+            before: project
+                .track(command.track)
+                .map(|track| DiffValue::EffectChain(track.chain().to_vec())),
+            after: after
+                .track(command.track)
+                .map(|track| DiffValue::EffectChain(track.chain().to_vec())),
             quantize_error_samples: None,
         },
         Command::AddMediaAsset(command) => DiffChange {
@@ -4263,6 +4356,9 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
         | Command::SetPluginMedia(_)
         | Command::SetCreativeIntent(_)
         | Command::SetCreativeIntentVector(_) => 1,
+        Command::ReorderPluginChain(command) => project
+            .track(command.track)
+            .map_or(0, |track| track.chain().len()),
         Command::DeleteTrack(command) => project
             .track(command.track)
             .map_or(1, |track| 1usize.saturating_add(track.clips().len())),

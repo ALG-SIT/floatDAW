@@ -385,11 +385,11 @@ fn ai_plan_can_be_pruned_retried_cancelled_and_marked_outdated() {
 }
 
 #[test]
-fn schema_v12_capabilities_publish_embedding_analysis() {
+fn schema_v13_capabilities_publish_embedding_analysis() {
     let (_service, api) = service_and_api(PermissionLevel::ProposeOnly, "session-schema-v12");
     let capabilities = api.get_capabilities().unwrap();
-    assert_eq!(COMMAND_SCHEMA_VERSION, 12);
-    assert_eq!(capabilities.command_schema_version, 12);
+    assert_eq!(COMMAND_SCHEMA_VERSION, 13);
+    assert_eq!(capabilities.command_schema_version, 13);
     assert!(
         capabilities
             .supported_analysis_kinds
@@ -399,7 +399,7 @@ fn schema_v12_capabilities_publish_embedding_analysis() {
 }
 
 #[test]
-fn schema_v12_publishes_crossfade_as_one_command_envelope() {
+fn schema_v13_publishes_crossfade_as_one_command_envelope() {
     let schema = command_schema(CommandKind::SetCrossfade).unwrap();
     assert_eq!(schema["oneOf"].as_array().unwrap().len(), 1);
     let encoded = serde_json::to_string(&schema).unwrap();
@@ -410,7 +410,7 @@ fn schema_v12_publishes_crossfade_as_one_command_envelope() {
 }
 
 #[test]
-fn schema_v12_publishes_meter_map_commands() {
+fn schema_v13_publishes_meter_map_commands() {
     for (kind, encoded_kind) in [
         (CommandKind::SetTimeSignature, "set_time_signature"),
         (CommandKind::AddMeterChange, "add_meter_change"),
@@ -426,6 +426,20 @@ fn schema_v12_publishes_meter_map_commands() {
                 .contains(encoded_kind)
         );
     }
+}
+
+#[test]
+fn schema_v13_publishes_reorder_plugin_chain_as_a_safe_typed_command() {
+    let schema = command_schema(CommandKind::ReorderPluginChain).unwrap();
+    assert_eq!(schema["oneOf"].as_array().unwrap().len(), 1);
+    let encoded = serde_json::to_string(&schema).unwrap();
+    assert!(encoded.contains("reorder_plugin_chain"));
+    assert!(encoded.contains("instances"));
+    assert!(encoded.contains("track"));
+    assert_eq!(
+        command_capability(CommandKind::ReorderPluginChain).permission_class(),
+        float_core::PermissionClass::Safe
+    );
 }
 
 #[test]

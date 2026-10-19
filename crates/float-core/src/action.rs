@@ -240,6 +240,7 @@ fn command_label(kind: CommandKind) -> &'static str {
         SetPluginMedia => "Assign instrument sample",
         LoadPluginPreset => "Load effect preset",
         ReplacePluginChain => "Replace effects",
+        ReorderPluginChain => "Reorder effects",
         AddAutomationPoint => "Add automation point",
         UpdateAutomationPoint => "Adjust automation point",
         DeleteAutomationPoint => "Delete automation point",
@@ -302,6 +303,7 @@ fn command_scope(kind: CommandKind) -> ActionScope {
         | SetPluginMedia
         | LoadPluginPreset
         | ReplacePluginChain
+        | ReorderPluginChain
         | AddAutomationPoint
         | UpdateAutomationPoint
         | DeleteAutomationPoint
@@ -324,9 +326,14 @@ mod tests {
         assert!(ids.contains("command.set_effect_param"));
         assert!(ids.contains("command.update_automation_point"));
         assert!(ids.contains("command.delete_automation_point"));
+        assert!(ids.contains("command.reorder_plugin_chain"));
         assert_eq!(
             command_capability(CommandKind::DeleteAutomationPoint).permission_class(),
             PermissionClass::Destructive
+        );
+        assert_eq!(
+            command_capability(CommandKind::ReorderPluginChain).permission_class(),
+            PermissionClass::Safe
         );
     }
 }
