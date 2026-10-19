@@ -468,6 +468,18 @@ fn proposal_and_preview_revision_fences_are_published_and_enforced() {
             "missing schema property {field}"
         );
     }
+    assert!(
+        properties["target"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("Draft-only")
+    );
+    assert!(
+        preview_schema["description"]
+            .as_str()
+            .unwrap()
+            .contains("range only")
+    );
     let required = preview_schema["parameters"]["required"].as_array().unwrap();
     assert_eq!(required, &[json!("range")]);
     let legacy = api

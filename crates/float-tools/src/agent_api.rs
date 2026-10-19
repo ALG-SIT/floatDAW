@@ -61,12 +61,19 @@ arguments!(AnalysisArgs {
     range: Option<SampleRange>
 });
 arguments!(ProjectAnalysisArgs { range: Option<SampleRange> });
-arguments!(PreviewArgs {
+/// Render the current mix with `range` alone, or a revision-fenced draft.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PreviewArgs {
+    /// Half-open interval in project sample frames (not seconds or musical ticks).
     range: SampleRange,
+    /// Draft candidate to render. Omit for the committed current mix.
     draft_id: Option<Uuid>,
+    /// Draft-only scope. Requires both draft_id and expected_revision. Omit for the current mix; use analyze_audio for committed track/clip measurements.
     target: Option<AnalysisTarget>,
-    expected_revision: Option<u64>
-});
+    /// Required together with draft_id. Omit for the committed current mix.
+    expected_revision: Option<u64>,
+}
 arguments!(CompareArgs {
     draft_id: Uuid,
     range: SampleRange,
@@ -270,7 +277,7 @@ pub fn agent_tool_descriptions() -> Vec<AgentToolDescription> {
         ),
         entry::<PreviewArgs>(
             "render_preview",
-            "Render a bounded interval, or render one revision-fenced draft output.",
+            "Render the current committed mix by passing range only. Omit draft_id, expected_revision and target for the current mix. To render a draft, supply draft_id and expected_revision together; target is draft-only. For a committed track or clip use analyze_audio.",
         ),
         entry::<CompareArgs>(
             "compare_preview",
