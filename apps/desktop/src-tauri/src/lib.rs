@@ -768,7 +768,6 @@ pub fn run() {
     let startup_document = Arc::clone(&launch_document);
     let startup_args = args.clone();
     builder
-        .menu(build_native_menu)
         .on_menu_event(|app, event| {
             let action = event.id().as_ref();
             if NATIVE_MENU_ACTIONS.contains(&action) {
@@ -791,6 +790,9 @@ pub fn run() {
         })
         .setup(move |app| {
             let app_handle = app.handle().clone();
+            // The menu reads settings through the path resolver, which Tauri
+            // only manages after the builder's menu hook has already run.
+            app.set_menu(build_native_menu(&app_handle)?)?;
             if let Some(window) = app.get_webview_window("main") {
                 if let Some(geom) = load_window_geometry(&app_handle)
                     && geom.width.is_finite()
