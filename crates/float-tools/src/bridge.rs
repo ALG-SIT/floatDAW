@@ -722,8 +722,19 @@ mod agent_call_tests {
     /// Sends raw bytes to the bridge and returns the reply line, as an untrusted peer would.
     fn raw_exchange(endpoint: &Path, payload: &[u8]) -> BridgeReply {
         let mut stream = transport::connect(endpoint).expect("connect to bridge");
-        stream.write_all(payload).expect("send request");
-        stream.flush().expect("flush request");
+        if let Err(error) = stream.write_all(payload).and_then(|()| stream.flush()) {
+            // The peer can reject an oversized frame before the sender finishes writing it.
+            // Still read and validate its structured rejection below; all other send failures
+            // remain failures, including short/valid requests that lose their connection.
+            assert!(
+                payload.len() > MAX_BRIDGE_LINE_BYTES
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    ),
+                "send request: {error}"
+            );
+        }
         let mut line = String::new();
         BufReader::new(stream)
             .read_line(&mut line)
@@ -780,6 +791,34 @@ mod agent_call_tests {
     }
 
     #[test]
+    fn bridge_accepts_a_request_split_across_writes() {
+        let (temp, service, server, discovery) = running_bridge();
+        let mut payload = serde_json::to_vec(&BridgeEnvelope {
+            token: discovery.token,
+            session_id: "fragmented-client".to_owned(),
+            request: BridgeRequest::GetCapabilities,
+        })
+        .expect("envelope");
+        payload.push(b'\n');
+        let mut stream = transport::connect(&discovery.socket_path).expect("connect");
+        stream.write_all(&payload[..5]).expect("first fragment");
+        // Leave the connection without a complete line while the accept worker starts reading.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        stream.write_all(&payload[5..]).expect("second fragment");
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).expect("reply");
+        let reply: BridgeReply = serde_json::from_str(&line).expect("structured reply");
+        assert!(
+            reply.error.is_none(),
+            "fragmented request must remain valid"
+        );
+        assert!(reply.result.is_some());
+        drop(server);
+        service.shutdown_shared().expect("shutdown");
+        drop(temp);
+    }
+
+    #[test]
     fn bridge_rejects_a_wrong_token_and_oversized_requests() {
         let (temp, service, server, discovery) = running_bridge();
 
@@ -801,14 +840,13 @@ mod agent_call_tests {
         let oversized = vec![b'x'; MAX_BRIDGE_LINE_BYTES + 1];
         let reply = raw_exchange(&discovery.socket_path, &oversized);
         assert!(reply.result.is_none());
+        let rejection = reply.error.expect("line limit");
         assert!(
-            reply
-                .error
-                .expect("line limit")
+            rejection
                 .details()
                 .values()
                 .any(|detail| detail.to_string().contains("line limit")),
-            "oversized request must name the line limit"
+            "oversized request must name the line limit: {rejection:?}"
         );
 
         // The bridge keeps serving valid clients after rejecting bad ones.

@@ -80,6 +80,11 @@ fn accept_loop(listener: UnixListener, stop: Arc<AtomicBool>, context: BridgeCon
     while !stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _)) => {
+                // BSD/macOS inherit O_NONBLOCK from the listener. This worker uses blocking
+                // buffered reads with a timeout, so fragmented requests must wait for more data.
+                if stream.set_nonblocking(false).is_err() {
+                    continue;
+                }
                 if stream
                     .set_read_timeout(Some(Duration::from_secs(10)))
                     .is_err()
