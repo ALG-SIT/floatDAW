@@ -80,9 +80,13 @@ fn accept_loop(listener: UnixListener, stop: Arc<AtomicBool>, context: BridgeCon
     while !stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _)) => {
-                if stream
-                    .set_read_timeout(Some(Duration::from_secs(10)))
-                    .is_err()
+                // BSD-derived kernels (macOS) hand out accepted sockets that inherit the
+                // listener's O_NONBLOCK; a request spanning several reads would then fail with
+                // WouldBlock instead of waiting for the rest of its line.
+                if stream.set_nonblocking(false).is_err()
+                    || stream
+                        .set_read_timeout(Some(Duration::from_secs(10)))
+                        .is_err()
                 {
                     continue;
                 }
