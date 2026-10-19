@@ -4,6 +4,12 @@ import type { MessageKey } from "./en";
 /** French UI dictionary. Keys must exactly match the English dictionary. */
 export const fr: Record<MessageKey, string> = {
   ...en,
+  "acp.model": "Modèle",
+  "acp.modelUnavailable": "Modèle par défaut de l’agent",
+  "acp.stepCompleted": "Terminé",
+  "acp.stepFailed": "Échec",
+  "acp.stepRunning": "En cours",
+  "acp.details": "Détails",
   "acp.loginTerminal": "Terminal de connexion",
   "acp.loginInput": "Code ou saisie du terminal",
   "acp.loginSubmit": "Envoyer au terminal",

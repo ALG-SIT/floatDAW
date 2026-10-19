@@ -64,6 +64,11 @@ pub(crate) enum Request {
         connection: String,
         method_id: String,
     },
+    SetModel {
+        connection: String,
+        config_id: String,
+        value: String,
+    },
     Prompt {
         connection: String,
         text: String,
@@ -167,6 +172,7 @@ struct Connection {
     gate: Arc<Mutex<tools::Gate>>,
     session: Mutex<Option<String>>,
     initialize: Mutex<Value>,
+    config_options: Mutex<Value>,
     mcp: Mutex<Value>,
     cwd: std::path::PathBuf,
 }
@@ -234,8 +240,40 @@ impl Connection {
             .session
             .lock()
             .map_err(|_| "ACP session state unavailable")? = Some(id);
+        self.update_config(&result)?;
         Ok(result)
     }
+
+    fn update_config(&self, result: &Value) -> Result<(), String> {
+        if let Some(options) = result.get("configOptions") {
+            *self
+                .config_options
+                .lock()
+                .map_err(|_| "ACP configuration unavailable")? = options.clone();
+        }
+        Ok(())
+    }
+}
+
+// Only advertised model selectors are writable; permission/mode controls stay agent-owned.
+fn model_value_allowed(options: &Value, config_id: &str, value: &str) -> bool {
+    fn contains(options: &Value, value: &str) -> bool {
+        options.as_array().is_some_and(|options| {
+            options.iter().any(|option| {
+                option["value"].as_str() == Some(value)
+                    || (option["group"].is_string() && contains(&option["options"], value))
+            })
+        })
+    }
+    options.as_array().is_some_and(|options| {
+        options.iter().any(|option| {
+            option["id"].as_str() == Some(config_id)
+                && option["type"] == "select"
+                && (option["category"] == "model"
+                    || (option["category"].is_null() && option["id"] == "model"))
+                && contains(&option["options"], value)
+        })
+    })
 }
 
 fn rpc_error(error: &Value) -> String {
@@ -273,7 +311,13 @@ async fn receive(connection: &Connection, message: Value) -> Result<(), String> 
     if method == "_auth/status_update" {
         let status = &params["authStatus"];
         if let Some(label) = status["label"].as_str().filter(|label| label.len() <= 160) {
-            connection.event(json!({"type":"auth_status","label":label}));
+            let kind = status["kind"].as_str().filter(|kind| {
+                matches!(
+                    *kind,
+                    "none" | "account" | "api_key" | "gateway" | "external"
+                )
+            });
+            connection.event(json!({"type":"auth_status","label":label,"kind":kind}));
         }
     } else if method == "session/update" {
         let expected = connection
@@ -282,6 +326,9 @@ async fn receive(connection: &Connection, message: Value) -> Result<(), String> 
             .map_err(|_| "ACP session state unavailable")?
             .clone();
         if expected.as_deref() == params["sessionId"].as_str() {
+            if params["update"]["sessionUpdate"] == "config_option_update" {
+                connection.update_config(&params["update"])?;
+            }
             connection.event(json!({"type":"update","update":params["update"]}));
         }
     } else if method == "session/request_permission" {
@@ -385,6 +432,7 @@ async fn launch(agent: Agent, facade: &DesktopFacade) -> Result<Arc<Connection>,
         gate: Arc::new(Mutex::new(tools::Gate::default())),
         session: Mutex::new(None),
         initialize: Mutex::new(Value::Null),
+        config_options: Mutex::new(Value::Null),
         mcp: Mutex::new(Value::Null),
         cwd: workspace.path().to_owned(),
     });
@@ -529,6 +577,7 @@ async fn dispatch(
         Request::Poll { connection }
         | Request::LoginInput { connection, .. }
         | Request::Authenticate { connection, .. }
+        | Request::SetModel { connection, .. }
         | Request::Prompt { connection, .. }
         | Request::Permission { connection, .. }
         | Request::Cancel { connection }
@@ -590,6 +639,42 @@ async fn dispatch(
                 }
                 _ => Err("Login method is not supported".into()),
             };
+            connection.busy.store(false, Ordering::Release);
+            result
+        }
+        Request::SetModel {
+            config_id, value, ..
+        } => {
+            let session = connection
+                .session
+                .lock()
+                .map_err(|_| "ACP state unavailable")?
+                .clone()
+                .ok_or("Log in to the agent first")?;
+            if connection.busy.swap(true, Ordering::AcqRel) {
+                return Err("Agent is busy".into());
+            }
+            let result = async {
+                let allowed = {
+                    let options = connection
+                        .config_options
+                        .lock()
+                        .map_err(|_| "ACP configuration unavailable")?;
+                    model_value_allowed(&options, &config_id, &value)
+                };
+                if !allowed {
+                    return Err("Model is not available in this session".into());
+                }
+                let result = connection
+                    .rpc(
+                        "session/set_config_option",
+                        json!({"sessionId":session,"configId":config_id,"value":value}),
+                    )
+                    .await?;
+                connection.update_config(&result)?;
+                Ok(result)
+            }
+            .await;
             connection.busy.store(false, Ordering::Release);
             result
         }
@@ -732,12 +817,26 @@ mod tests {
                 gate: Arc::new(Mutex::new(tools::Gate::default())),
                 session: Mutex::new(Some("session".into())),
                 initialize: Mutex::new(Value::Null),
+                config_options: Mutex::new(Value::Null),
                 mcp: Mutex::new(Value::Null),
                 cwd: std::env::temp_dir(),
             }),
             receiver,
         )
     }
+    #[test]
+    fn model_selection_accepts_advertised_models_only() {
+        let options = json!([
+            {"id":"model","type":"select","category":"model","options":[{"value":"a","name":"A"},{"group":"more","options":[{"value":"b","name":"B"}]}]},
+            {"id":"mode","type":"select","category":"mode","options":[{"value":"bypassPermissions","name":"Bypass"}]}
+        ]);
+        assert!(model_value_allowed(&options, "model", "a"));
+        assert!(model_value_allowed(&options, "model", "b"));
+        assert!(!model_value_allowed(&options, "model", "invented"));
+        assert!(!model_value_allowed(&options, "mode", "bypassPermissions"));
+        assert!(!model_value_allowed(&Value::Null, "model", "a"));
+    }
+
     #[tokio::test]
     async fn permissions_require_an_active_turn_and_the_matching_session() {
         let (connection, mut outgoing) = connection();

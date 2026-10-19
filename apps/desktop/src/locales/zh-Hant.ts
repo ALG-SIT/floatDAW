@@ -4,6 +4,12 @@ import type { MessageKey } from "./en";
 /** Traditional Chinese UI dictionary. Keys must exactly match the English dictionary. */
 export const zhHant: Record<MessageKey, string> = {
   ...en,
+  "acp.model": "模型",
+  "acp.modelUnavailable": "代理程式預設模型",
+  "acp.stepCompleted": "已完成",
+  "acp.stepFailed": "失敗",
+  "acp.stepRunning": "執行中",
+  "acp.details": "詳細資料",
   "acp.loginTerminal": "代理程式登入終端機",
   "acp.loginInput": "登入代碼或終端機輸入",
   "acp.loginSubmit": "傳送至終端機",

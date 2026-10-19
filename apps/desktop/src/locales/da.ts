@@ -4,6 +4,12 @@ import type { MessageKey } from "./en";
 /** Danish UI dictionary. Keys must exactly match the English dictionary. */
 export const da: Record<MessageKey, string> = {
   ...en,
+  "acp.model": "Model",
+  "acp.modelUnavailable": "Agentens standardmodel",
+  "acp.stepCompleted": "Fuldført",
+  "acp.stepFailed": "Mislykkedes",
+  "acp.stepRunning": "I gang",
+  "acp.details": "Detaljer",
   "acp.loginTerminal": "Login-terminal",
   "acp.loginInput": "Kode eller terminalinput",
   "acp.loginSubmit": "Send til terminal",

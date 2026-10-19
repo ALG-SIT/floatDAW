@@ -1600,7 +1600,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     const viewport = chatViewportRef.current;
     if (viewport && chatScrollRef.current.follow) viewport.scrollTop = viewport.scrollHeight;
   }, [aiProgressPlan, aiProgressSummary]);
-  const [aiScopeMode, setAiScopeMode] = useState<AiScopeMode>("project");
   const [refiningDraftIds, setRefiningDraftIds] = useState<Set<string>>(() => new Set());
   // Refinements are tracked apart from `aiRequestGateRef`: that gate admits one Partner chat request,
   // while a draft can be refined (and cancelled) at the same time as a chat message is running.
@@ -3698,16 +3697,12 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     card.scrollIntoView?.({ behavior: "smooth", block: "nearest", inline: "nearest" });
     pluginHealthRetryButtonsRef.current.get(target.effectId)?.focus({ preventScroll: true });
   }, [activeBottomTab, selectedTrack?.track_id, selectedTrack?.effects]);
-  const hasAiSelection = Boolean(selectedClip || selectedTrack);
-  const effectiveAiScopeMode: AiScopeMode = aiScopeMode === "selection" && hasAiSelection ? "selection" : "project";
-  const aiScope = resolveAiScope(effectiveAiScopeMode, {
+  const aiScope = resolveAiScope("project", {
     trackId: selectedClip?.track.track_id ?? selectedTrack?.track_id,
     clipId: selectedClip?.clip.clip_id,
   });
   const aiTargetTrack = aiScope.trackId ? tracks.find((track) => track.track_id === aiScope.trackId) ?? null : null;
-  const aiTargetLabel = aiScope.clipId && selectedClip && ui.project
-    ? `${selectedClip.track.name} · ${clipBarLabel(selectedClip.clip, songMap(ui.project).timebase, t)}`
-    : aiTargetTrack?.name ?? t("aiDock.projectTarget");
+
 
   const startBeatProject = async () => {
     setShowProjectStart(false);
@@ -4934,11 +4929,20 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         />}
 
         <section hidden={contextTab !== "partner"} id="context-panel-partner" className={`partner-panel${partnerBackend !== "builtin" ? " partner-panel-acp" : ""}`} role="tabpanel">
-          <div className="section-heading">
+          <div className="section-heading partner-heading">
             <div>
               <h2>{t("partner.title")}</h2>
-              <span>{partnerBackend !== "builtin" ? (partnerBackend === "codex" ? "Codex · ACP" : "Claude Agent · ACP") : appSettings?.ai?.provider ? `${appSettings.ai.provider} (${appSettings.ai.model || t("ai.noModel")})` : t("partner.notConfigured")}</span>
+              {partnerBackend === "builtin" && <span>{appSettings?.ai?.provider ? `${appSettings.ai.provider} (${appSettings.ai.model || t("ai.noModel")})` : t("partner.notConfigured")}</span>}
             </div>
+          <label className="partner-backend"><span className="sr-only">{t("acp.backend")}</span>
+            <select name="partner-backend" value={partnerBackend} disabled={aiGenerating || externalBusy} onChange={event => {
+              const value = event.target.value;
+              if (value === "builtin" || value === "codex" || value === "claude") setPartnerBackend(value);
+            }}>
+              <option value="builtin">{t("acp.builtin")}</option><option value="codex">Codex</option><option value="claude">Claude Agent</option>
+            </select>
+          </label>
+            {partnerBackend === "builtin" && <>
             <button
               type="button"
               className={`secondary icon-button partner-magic-sound${partnerMagicSoundEnabled ? " active" : ""}`}
@@ -4950,16 +4954,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             <button className="secondary icon-button partner-settings-button" aria-label={t("partner.settings")} title={t("partner.settings")} onClick={() => setShowSettings(true)}>
               <Icon name="settings" />
             </button>
+            </>}
           </div>
 
-          <label className="partner-backend"><span>{t("acp.backend")}</span>
-            <select name="partner-backend" value={partnerBackend} disabled={aiGenerating || externalBusy} onChange={event => {
-              const value = event.target.value;
-              if (value === "builtin" || value === "codex" || value === "claude") setPartnerBackend(value);
-            }}>
-              <option value="builtin">{t("acp.builtin")}</option><option value="codex">Codex</option><option value="claude">Claude Agent</option>
-            </select>
-          </label>
           <ExternalPartnerPanel agent="codex" active={partnerBackend === "codex"} onBusy={setExternalBusy} />
           <ExternalPartnerPanel agent="claude" active={partnerBackend === "claude"} onBusy={setExternalBusy} />
           {partnerBackend === "builtin" && <>
@@ -5106,17 +5103,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   void submitAiPrompt();
                 }}
               >
-                <div className="ai-chat-target">
-                  <Icon name="target" />
-                  <span><b>{t("aiDock.target")}</b>{aiTargetLabel}</span>
-                  <label className="ai-scope-select">
-                    <span>{t("ai.scopeMode")}</span>
-                    <select aria-label={t("ai.scopeMode")} title={t(effectiveAiScopeMode === "selection" ? "ai.scopeSelectionOption" : "ai.scopeProjectOption")} value={effectiveAiScopeMode} onChange={(event) => setAiScopeMode(event.target.value as AiScopeMode)} disabled={aiGenerating}>
-                      <option value="project">{t("ai.scopeProjectOption")}</option>
-                      <option value="selection" disabled={!hasAiSelection}>{t("ai.scopeSelectionOption")}</option>
-                    </select>
-                  </label>
-                </div>
                 <div className="ai-prompt-field">
                   <label>
                     <span className="sr-only">{t("aiDock.label")}</span>

@@ -28,3 +28,20 @@ describe("ACP conversation events", () => {
     expect(cancelled.loginRunning).toBe(false);
   });
 });
+
+describe("ACP model configuration", () => {
+  it("uses live grouped choices and replaces stale options when the agent updates them", () => {
+    const config = { configOptions: [{ id: "agent-model", category: "model", type: "select", currentValue: "fast", options: [{ group: "recommended", name: "Recommended", options: [{ value: "fast", name: "Fast" }] }] }] };
+    const state = applyAcpEvents(emptyAcpView(), [update({ sessionUpdate: "config_option_update", ...config })]);
+    expect(state.model).toEqual({ id: "agent-model", current: "fast", options: [{ value: "fast", name: "Fast", group: "Recommended" }] });
+    expect(applyAcpEvents(state, [update({ sessionUpdate: "config_option_update", configOptions: [] })]).model).toBeNull();
+  });
+  it("ignores malformed model choices and preserves the reported authentication kind", () => {
+    const state = applyAcpEvents(emptyAcpView(), [
+      { type: "auth_status", kind: "account", label: "Subscription" },
+      update({ sessionUpdate: "config_option_update", configOptions: [{ id: "model", type: "select", currentValue: "missing", options: [{ value: "a", name: "A" }] }] }),
+    ]);
+    expect(state.authKind).toBe("account");
+    expect(state.model).toBeNull();
+  });
+});

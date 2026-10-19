@@ -4,6 +4,12 @@ import type { MessageKey } from "./en";
 /** Japanese UI dictionary. Keys must exactly match the English dictionary. */
 export const ja: Record<MessageKey, string> = {
   ...en,
+  "acp.model": "モデル",
+  "acp.modelUnavailable": "エージェントの既定モデル",
+  "acp.stepCompleted": "完了しました",
+  "acp.stepFailed": "失敗しました",
+  "acp.stepRunning": "実行中です",
+  "acp.details": "詳細",
   "acp.loginTerminal": "エージェントのログイン端末",
   "acp.loginInput": "ログインコード・端末への入力",
   "acp.loginSubmit": "ログイン端末に送信",

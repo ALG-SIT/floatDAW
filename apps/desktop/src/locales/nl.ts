@@ -4,6 +4,12 @@ import type { MessageKey } from "./en";
 /** Dutch UI dictionary. Keys must exactly match the English dictionary. */
 export const nl: Record<MessageKey, string> = {
   ...en,
+  "acp.model": "Model",
+  "acp.modelUnavailable": "Standaardmodel van agent",
+  "acp.stepCompleted": "Voltooid",
+  "acp.stepFailed": "Mislukt",
+  "acp.stepRunning": "Bezig",
+  "acp.details": "Details tonen",
   "acp.loginTerminal": "Aanmeldterminal",
   "acp.loginInput": "Code of terminalinvoer",
   "acp.loginSubmit": "Naar terminal sturen",

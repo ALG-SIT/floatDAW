@@ -1,23 +1,89 @@
-.partner-backend { display: flex; align-items: center; gap: 8px; padding: 8px 12px; flex-wrap: wrap; }
-.partner-backend select { min-width: 0; flex: 1; }
-.acp-panel { display: flex; flex-direction: column; min-height: 0; flex: 1; overflow: hidden; }
-.acp-panel[hidden] { display: none; }
-.acp-connection { padding: 8px 12px; overflow-y: auto; max-height: 40%; }
-.acp-connection p { margin: 0 0 8px; }
-.acp-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
-.acp-consent { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 8px; }
-.acp-consent input { flex-shrink: 0; }
-.acp-messages { min-height: 60px; flex: 1; overflow-y: auto; padding: 8px 12px; overflow-wrap: anywhere; }
-.acp-permission { padding: 12px; border-top: 1px solid var(--line); max-height: 35%; overflow-y: auto; overflow-wrap: anywhere; }
-.acp-tool { color: var(--text-secondary); font-size: 12px; }
-.acp-panel .ai-chat-composer textarea { width: 100%; resize: vertical; box-sizing: border-box; }
-.acp-panel button { white-space: normal; min-height: 32px; }
-@media (pointer: coarse) { .acp-panel button, .partner-backend select { min-height: 48px; } }
-
-.partner-panel[hidden] { display: none; }
-
-.acp-login { padding: 12px; max-height: 50%; overflow: auto; }
-.acp-login pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+/* Partner uses the DAW surface tokens in both light and dark themes. */
+.partner-panel .partner-heading { padding: 12px 12px 8px; border-bottom: 0; }
+#context-panel-partner .partner-heading h2 { font-size: 18px; line-height: 1.4; font-weight: 650; }
+.partner-backend { display: flex; align-items: center; min-width: 0; max-width: 42%; }
+.partner-backend select { width: 100%; min-width: 0; height: 34px; border: 1px solid var(--line); border-radius: 8px; padding: 0 24px 0 8px; background-color: var(--surface-1); font: inherit; }
+.acp-panel { display: flex; flex-direction: column; min-height: 0; overflow: hidden; color: var(--text-primary); font-size: 14px; line-height: 1.6; }
+.acp-panel[hidden], .partner-panel[hidden] { display: none; }
+.acp-panel button, .acp-panel select { min-height: 34px; font: inherit; }
+.acp-session-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 12px 8px; border-bottom: 1px solid var(--line); }
+.acp-session-status { color: var(--text-secondary); font-size: 12px; display: flex; gap: 6px; align-items: center; }
+.acp-session-status::before { content: ''; width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: var(--text-secondary); }
+.acp-session-status[data-connected="true"]::before { background: var(--success, #90b98a); }
+.acp-account-menu { position: relative; }
+.acp-account-menu > summary { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 6px; cursor: pointer; list-style: none; }
+.acp-account-menu > summary::-webkit-details-marker { display: none; }
+.acp-account-menu > summary:hover { background: var(--surface-2); }
+.acp-account-popover { position: absolute; top: 100%; right: 0; z-index: 10; min-width: 190px; max-width: 270px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2); box-shadow: 0 8px 24px var(--shadow-color); }
+.acp-account-popover p { margin: 0 0 8px; font-size: 12px; color: var(--text-secondary); }
+.acp-account-popover button { width: 100%; text-align: left; margin-top: 4px; }
+.acp-conversation { flex: 1; min-height: 0; overflow: auto; padding: 20px 12px; overflow-wrap: anywhere; scrollbar-gutter: stable; }
+.acp-onboarding { padding: 24px 4px; }
+.acp-onboarding > .ui-icon { color: var(--draft-accent); }
+.acp-onboarding h3 { margin: 12px 0 8px; font-size: 16px; }
+.acp-onboarding p, .acp-empty { color: var(--text-secondary); }
+.acp-consent { display: flex; align-items: flex-start; gap: 8px; margin: 20px 0; font-size: 12px; color: var(--text-secondary); }
+.acp-consent input { flex-shrink: 0; margin-top: 5px; }
+.acp-auth-methods { display: flex; flex-direction: column; gap: 6px; }
+.acp-message { display: flex; align-items: flex-start; gap: 10px; margin: 0 0 24px; }
+.acp-message > div { min-width: 0; flex: 1; }
+.acp-message p { margin: 0 0 10px; }
+.acp-message p:last-child { margin-bottom: 0; }
+.acp-message-user { justify-content: flex-end; padding-left: 28px; }
+.acp-message-user > div { flex: 0 1 auto; border-radius: 12px; padding: 10px 12px; background: var(--draft-bg, var(--accent-soft)); }
+.acp-avatar { display: grid; place-items: center; flex: 0 0 28px; height: 28px; border-radius: 50%; color: var(--draft-accent); border: 1px solid var(--line); background: var(--accent-soft); }
+.acp-progress { list-style: none; padding: 0; margin: 4px 0 24px 14px; }
+.acp-progress > li { position: relative; padding: 0 0 18px 24px; border-left: 1px solid var(--line); }
+.acp-progress > li:last-child { border-left-color: transparent; padding-bottom: 0; }
+.acp-progress > li::before { content: ''; position: absolute; left: -4px; top: 8px; width: 7px; height: 7px; border-radius: 50%; background: var(--draft-accent); }
+.acp-progress > li[data-status="failed"]::before { background: var(--danger, #d67867); }
+.acp-progress summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 28px; cursor: pointer; list-style: none; }
+.acp-progress summary::-webkit-details-marker { display: none; }
+.acp-progress summary .ui-icon { color: var(--text-secondary); flex-shrink: 0; }
+.acp-progress details[open] summary .ui-icon { transform: rotate(180deg); }
+.acp-progress p { margin: 6px 0 0; color: var(--text-secondary); font-size: 12px; }
+.acp-working { display: flex; align-items: center; gap: 8px; color: var(--text-secondary); font-size: 12px; }
+.acp-working .ui-icon { animation: acp-spin 1.4s linear infinite; }
+@keyframes acp-spin { to { transform: rotate(360deg); } }
+.acp-composer { flex-shrink: 0; margin: 0 10px 10px; padding: 10px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-1); }
+.acp-composer:focus-within { border-color: var(--draft-accent); }
+.acp-composer textarea { width: 100%; min-height: 58px; max-height: 160px; resize: vertical; box-sizing: border-box; border: 0; outline: none; background: transparent; color: var(--text-primary); font: inherit; line-height: 1.5; padding: 2px; }
+.acp-composer-toolbar { display: flex; gap: 10px; justify-content: space-between; align-items: center; margin-top: 8px; min-width: 0; }
+.acp-model { display: flex; min-width: 0; align-items: center; gap: 6px; font-size: 12px; }
+.acp-model > span { color: var(--text-secondary); flex-shrink: 0; }
+.acp-model select { min-width: 0; max-width: 190px; width: 100%; padding: 0 20px 0 6px; border-radius: 6px; border: 1px solid var(--line); color: var(--text-primary); background-color: var(--surface-1); font-size: 13px; }
+.acp-model-unavailable { font-size: 11px; color: var(--text-secondary); }
+.acp-send { display: grid; place-items: center; flex-shrink: 0; width: 36px; height: 36px; min-height: 36px; padding: 0; border: 0; border-radius: 50%; color: var(--surface-1); background: var(--draft-accent); }
+.acp-send:disabled { opacity: .4; }
+.acp-send .ui-icon { width: 18px; height: 18px; }
+.acp-permission { margin: 16px 0; padding: 12px 0; border-block: 1px solid var(--line); }
+.acp-permission pre, .acp-login pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow: auto; font-size: 12px; }
 .acp-login label { display: grid; gap: 4px; margin-bottom: 8px; }
-
-.acp-permission-detail { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; max-height: 180px; overflow: auto; }
+.acp-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.acp-panel :is(button, select, summary, input, textarea):focus-visible { outline: 2px solid var(--draft-accent); outline-offset: 3px; }
+@media (prefers-reduced-motion: reduce) { .acp-working .ui-icon { animation: none; } }
+@media (pointer: coarse) { .acp-panel button, .acp-panel select, .acp-panel summary, .partner-backend select { min-height: 44px; } }
+/* The built-in Partner shares the same quiet, connected activity treatment. */
+.partner-panel .chat-messages-list .partner-activity { padding: 0; background: transparent; }
+.partner-panel .partner-activity-list { gap: 0; }
+.partner-panel .partner-activity-step { position: relative; grid-template-columns: 14px minmax(0, 1fr); gap: 10px; padding: 0 0 16px; font-size: 13px; align-items: start; }
+.partner-panel .partner-activity-step::before { content: ''; position: absolute; top: 12px; bottom: 0; left: 6px; border-left: 1px solid var(--line); }
+.partner-panel .partner-activity-step:last-child::before { content: none; }
+.partner-panel .partner-activity-mark { width: 14px; height: 28px; color: var(--draft-accent); }
+.partner-panel .partner-step-detail { min-width: 0; }
+.partner-panel .partner-step-detail summary { display: flex; justify-content: space-between; align-items: center; gap: 8px; min-height: 28px; cursor: pointer; list-style: none; }
+.partner-panel .partner-step-detail summary::-webkit-details-marker { display: none; }
+.partner-panel .partner-step-detail summary > .ui-icon { color: var(--text-secondary); flex-shrink: 0; }
+.partner-panel .partner-step-detail[open] summary > .ui-icon { transform: rotate(180deg); }
+.partner-panel .partner-step-detail p { font-size: 12px; color: var(--text-secondary); margin: 6px 0 0; }
+.acp-message .markdown-message { font-size: 14px; line-height: 1.6; }
+/* Override the generic DAW article/heading defaults inside the conversation. */
+.partner-panel .acp-message { background: transparent; border: 0; box-shadow: none; }
+.partner-panel .acp-session-bar { border-bottom: 0; padding-top: 0; }
+.partner-panel .acp-session-bar { position: relative; }
+.partner-panel .acp-session-bar::after { content: ''; position: absolute; bottom: 0; left: 12px; right: 12px; border-bottom: 1px solid var(--line); }
+.partner-panel .partner-activity-step.is-running .partner-activity-mark .ui-icon { animation: acp-spin 1.4s linear infinite; }
+@media (prefers-reduced-motion: reduce) { .partner-panel .partner-activity-step.is-running .partner-activity-mark .ui-icon { animation: none; } }
+.partner-panel .acp-progress { margin-left: 48px; }
+.partner-panel .acp-progress summary { font-size: 14px; }
+.acp-message-user .acp-avatar { background: var(--draft-bg, var(--accent-soft)); border-color: transparent; }

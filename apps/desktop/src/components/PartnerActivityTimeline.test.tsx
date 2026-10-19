@@ -45,7 +45,7 @@ describe("PartnerActivityTimeline", () => {
     expect(steps.map((el) => el.dataset.status)).toEqual(["ok", "running"]);
     expect(steps[0].textContent).toContain("Measured the mix");
     expect(steps[1].textContent).toContain("Balancing track levels");
-    expect(container.querySelectorAll(".partner-activity-spinner")).toHaveLength(1);
+    expect(container.querySelectorAll('.partner-activity-step.is-running [data-icon="loader"]')).toHaveLength(1);
   });
 
   it("states a failed step in words", async () => {

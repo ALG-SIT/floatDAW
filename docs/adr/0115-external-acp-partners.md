@@ -58,3 +58,13 @@ ACPのツール実行許可は、エージェント自身のツールを実行�
 - [ACP端末認証](https://agentclientprotocol.com/protocol/v1/authentication)
 - [Zedの外部エージェント](https://zed.dev/docs/ai/external-agents)
 - [Claude Codeの製品組み込み条件](https://code.claude.com/docs/en/legal-and-compliance)
+
+## 会話画面とモデル選択
+
+接続後の認証方法はアカウントメニューへ収め、会話画面には接続状態とモデルの選択を置く。モデル一覧をFloat側で固定せず、ACPの`configOptions`から`category: model`のselectを読み、`session/set_config_option`で変更する。カテゴリを省略するエージェントは`id: model`を使う。選択肢と現在値は応答と`config_option_update`で同期する。接続先がモデルを公開しない場合は既定値で動作する。
+
+ホストはセッションで広告されたモデルの値だけを受け付ける。モードや許可を変更する設定は公開しない。モデル変更もプロンプトと同じbusy境界で直列化し、失敗時は直前の選択を維持する。
+
+会話のレイアウトと作業の縦型進捗表示を内蔵・外部で揃え、対象ピッカーは置かない。内蔵Partnerの依頼も曲全体を参照する。対象は依頼文で伝え、編集時のCommandBus検証とrevision検査は保つ。
+
+参照: [ACP Session Config Options](https://agentclientprotocol.com/protocol/v1/session-config-options)。

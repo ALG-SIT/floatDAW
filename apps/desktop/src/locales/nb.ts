@@ -4,6 +4,12 @@ import type { MessageKey } from "./en";
 /** Norwegian Bokmål UI dictionary. Keys must exactly match the English dictionary. */
 export const nb: Record<MessageKey, string> = {
   ...en,
+  "acp.model": "Modell",
+  "acp.modelUnavailable": "Agentens standardmodell",
+  "acp.stepCompleted": "Fullført",
+  "acp.stepFailed": "Mislyktes",
+  "acp.stepRunning": "Pågår",
+  "acp.details": "Detaljer",
   "acp.loginTerminal": "Innloggingsterminal",
   "acp.loginInput": "Kode eller terminalinndata",
   "acp.loginSubmit": "Send til terminal",

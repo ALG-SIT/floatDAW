@@ -3,6 +3,7 @@ import { useI18n } from "../i18n";
 import type { MessageKey } from "../locales/en";
 import { latestAnnouncement, type ActivityEntry, type PartnerActivity } from "../partnerActivity";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { Icon } from "./Icon";
 
 type ActivityName =
   | "InspectProject" | "ReadNotes" | "FindSound" | "MeasureMix" | "WriteMusic" | "AdjustMix"
@@ -69,7 +70,7 @@ function ThinkingBlock({ entry }: { entry: Extract<ActivityEntry, { kind: "think
   return (
     <li className={`partner-activity-thinking${entry.streaming ? " is-live" : ""}`}>
       <button type="button" className="partner-activity-thinking-toggle" aria-expanded={open} onClick={() => setUserOpen(!open)}>
-        <span className="partner-activity-chevron" aria-hidden="true">{open ? "▾" : "▸"}</span>
+        <span className="partner-activity-chevron" aria-hidden="true"><Icon name={open ? "chevronDown" : "arrowRight"} size={12} /></span>
         <span>{entry.streaming ? t("partner.activityThinking") : t("partner.activityThought")}</span>
       </button>
       {open && <div ref={bodyRef} className="partner-activity-thinking-body" data-testid="partner-thinking">{entry.text}</div>}
@@ -102,9 +103,9 @@ export default function PartnerActivityTimeline({ activity }: { activity: Partne
           return (
             <li key={entry.id} className={`partner-activity-step is-${entry.status}`} data-status={entry.status}>
               <span className="partner-activity-mark" aria-hidden="true">
-                {running ? <span className="partner-activity-spinner" /> : entry.status === "ok" ? "✓" : "!"}
+                <Icon name={running ? "loader" : "record"} size={running ? 12 : 7} />
               </span>
-              <span>{entryLabel(entry, t)}{running ? "…" : ""}</span>
+              <details className="partner-step-detail"><summary><span>{entryLabel(entry, t)}{running ? "…" : ""}</span><Icon name="chevronDown" size={14} /></summary><p>{t(running ? "acp.stepRunning" : entry.status === "ok" ? "acp.stepCompleted" : "acp.stepFailed")}</p></details>
             </li>
           );
         })}

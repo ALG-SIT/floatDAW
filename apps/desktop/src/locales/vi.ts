@@ -4,6 +4,12 @@ import type { MessageKey } from "./en";
 /** Vietnamese UI dictionary. Keys must exactly match the English dictionary. */
 export const vi: Record<MessageKey, string> = {
   ...en,
+  "acp.model": "Mô hình",
+  "acp.modelUnavailable": "Mô hình mặc định của tác nhân",
+  "acp.stepCompleted": "Đã hoàn tất",
+  "acp.stepFailed": "Thất bại",
+  "acp.stepRunning": "Đang thực hiện",
+  "acp.details": "Chi tiết",
   "acp.loginTerminal": "Thiết bị đầu cuối đăng nhập",
   "acp.loginInput": "Mã hoặc dữ liệu nhập đầu cuối",
   "acp.loginSubmit": "Gửi đến đầu cuối",

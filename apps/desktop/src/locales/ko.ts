@@ -4,6 +4,12 @@ import type { MessageKey } from "./en";
 /** Korean UI dictionary. Keys must exactly match the English dictionary. */
 export const ko: Record<MessageKey, string> = {
   ...en,
+  "acp.model": "모델",
+  "acp.modelUnavailable": "에이전트 기본 모델",
+  "acp.stepCompleted": "완료됨",
+  "acp.stepFailed": "실패함",
+  "acp.stepRunning": "진행 중",
+  "acp.details": "세부 정보",
   "acp.loginTerminal": "에이전트 로그인 터미널",
   "acp.loginInput": "로그인 코드 또는 터미널 입력",
   "acp.loginSubmit": "터미널로 보내기",

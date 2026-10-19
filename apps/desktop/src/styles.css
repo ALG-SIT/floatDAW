@@ -2531,7 +2531,7 @@ p {
 .browser-pane, .resizer-left, .editor-pane, .resizer-right, .ai-pane { grid-row: 1; }
 .partner-panel {
   display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  grid-template-rows: auto minmax(0, 1fr) auto;
   /* Fill the context pane instead of guessing the chrome height; the pane is a flex column. */
   flex: 1 1 auto;
   min-height: 0;
@@ -2540,7 +2540,7 @@ p {
   box-sizing: border-box;
   overflow: hidden;
 }
-.partner-panel.partner-panel-acp { grid-template-rows: auto auto minmax(0, 1fr); }
+.partner-panel.partner-panel-acp { grid-template-rows: auto minmax(0, 1fr); }
 .ai-pane:has(> .partner-panel) { overflow: hidden; }
 .partner-content-scroll { display: flex; flex-direction: column; min-height: 0; gap: 8px; overflow-y: auto; scrollbar-gutter: stable; padding: 4px 2px 8px; }
 .chat-message .proposal-card, .chat-message .partner-work { margin-top: 8px; }

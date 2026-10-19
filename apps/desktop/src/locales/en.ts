@@ -1,5 +1,11 @@
 /** English UI dictionary. The key set here is the source of truth (ja must match). */
 export const en = {
+  "acp.model": "Model",
+  "acp.modelUnavailable": "Agent default model",
+  "acp.stepCompleted": "Completed",
+  "acp.stepFailed": "Failed",
+  "acp.stepRunning": "In progress",
+  "acp.details": "Details",
   "acp.loginTerminal": "Agent login terminal",
   "acp.loginInput": "Login code or terminal input",
   "acp.loginSubmit": "Send to login terminal",

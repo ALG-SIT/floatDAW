@@ -10,7 +10,7 @@ const mockInvoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => mockInvoke(...args) }));
 let container: HTMLDivElement; let root: Root;
 async function mount() { await act(async () => { root.render(<I18nProvider initialLanguage="ja"><ExternalPartnerPanel agent="claude" active onBusy={() => {}} /></I18nProvider>); }); }
-function button(label: string) { const element = [...container.querySelectorAll("button")].find(b => b.textContent === label); if (!element) throw new Error(label); return element; }
+function button(label: string) { const element = [...container.querySelectorAll("button")].find(b => (b.textContent === label || b.getAttribute("aria-label") === label)); if (!element) throw new Error(label); return element; }
 beforeEach(() => { mockInvoke.mockReset(); container = document.createElement("div"); document.body.appendChild(container); root = createRoot(container); });
 afterEach(() => { act(() => root.unmount()); container.remove(); });
 describe("external Partner connection", () => {
@@ -38,4 +38,54 @@ describe("external Partner connection", () => {
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("Node.js/npm is missing");
     expect(button("Claude Agentに接続").disabled).toBe(false);
   });
+});
+
+const modelSession = { sessionId: "s", configOptions: [{ id: "model", category: "model", type: "select", currentValue: "a", options: [{ value: "a", name: "Model A" }, { value: "b", name: "Model B" }] }] };
+it("hides login choices after connecting and changes only the model acknowledged by the agent", async () => {
+  let rejectModel = true;
+  mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
+    if (request.action === "connect") return Promise.resolve({ connection: "c", initialize: { authMethods: [{ id: "login", name: "Subscription" }] }, session: modelSession, session_error: null });
+    if (request.action === "poll") return Promise.resolve({ events: [], connected: true });
+    if (request.action === "set_model") return rejectModel ? Promise.reject("Model unavailable") : Promise.resolve({ configOptions: modelSession.configOptions.map(option => ({ ...option, currentValue: "b" })) });
+    return Promise.resolve({});
+  });
+  await mount();
+  await act(async () => container.querySelector("input")?.click());
+  await act(async () => button("Claude Agentに接続").click());
+  expect(container.querySelector(".acp-sign-in")).toBeNull();
+  expect(button("Subscription").closest("details")?.open).toBe(false);
+  expect(container.querySelector('[aria-label="参照する範囲"]')).toBeNull();
+  const select = container.querySelector<HTMLSelectElement>('select[aria-label="モデル"]');
+  if (!select) throw new Error("model picker");
+  expect([...select.options].map(o => o.textContent)).toEqual(["Model A", "Model B"]);
+  await act(async () => { select.value = "b"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "set_model", connection: "c", config_id: "model", value: "b" } });
+  expect(select.value).toBe("a");
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain("Model unavailable");
+  rejectModel = false;
+  await act(async () => { select.value = "b"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  expect(select.value).toBe("b");
+  const menu = container.querySelector<HTMLDetailsElement>(".acp-account-menu");
+  const summary = menu?.querySelector("summary");
+  if (!menu || !summary) throw new Error("account menu");
+  await act(async () => { summary.click(); });
+  expect(menu.open).toBe(true);
+  const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+  await act(async () => { summary.dispatchEvent(escape); });
+  expect(menu.open).toBe(false);
+  expect(escape.defaultPrevented).toBe(true);
+});
+
+it("renders streamed tool work as a connected timeline with expandable status", async () => {
+  mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
+    if (request.action === "connect") return Promise.resolve({ connection: "c", initialize: {}, session: modelSession });
+    if (request.action === "poll") return Promise.resolve({ connected: true, events: [{ type: "update", update: { sessionUpdate: "tool_call", toolCallId: "read", title: "get_project_overview", status: "completed" } }] });
+    return Promise.resolve({});
+  });
+  await mount();
+  await act(async () => container.querySelector("input")?.click());
+  await act(async () => button("Claude Agentに接続").click());
+  expect(container.querySelectorAll(".acp-progress > li")).toHaveLength(1);
+  expect(container.querySelector(".acp-progress")?.textContent).not.toContain("get_project_overview");
+  expect(container.querySelector(".acp-progress details")?.hasAttribute("open")).toBe(false);
 });

@@ -4,6 +4,12 @@ import type { MessageKey } from "./en";
 /** Turkish UI dictionary. Keys must exactly match the English dictionary. */
 export const tr: Record<MessageKey, string> = {
   ...en,
+  "acp.model": "Model",
+  "acp.modelUnavailable": "Aracının varsayılan modeli",
+  "acp.stepCompleted": "Tamamlandı",
+  "acp.stepFailed": "Başarısız",
+  "acp.stepRunning": "Devam ediyor",
+  "acp.details": "Ayrıntılar",
   "acp.loginTerminal": "Oturum açma terminali",
   "acp.loginInput": "Kod veya terminal girdisi",
   "acp.loginSubmit": "Terminale gönder",
