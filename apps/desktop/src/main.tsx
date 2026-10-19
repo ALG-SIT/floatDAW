@@ -20,6 +20,7 @@ import "./scroll-ux.css";
 import "./analysis-panel.css";
 import "./partner-activity.css";
 import "./mixer-layout.css";
+import "./plugin-inserts.css";
 import "./panel-tabs.css";
 import "./components/SaveTemplateModal.css";
 import "./components/CommandPalette.css";

@@ -743,6 +743,7 @@ export const ja: Record<MessageKey, string> = {
   "contextInspector.track.soloLabel": "ソロ",
   "contextInspector.track.effectsCount": "{count} 個のエフェクト",
   "contextInspector.track.noEffects": "エフェクトなし",
+  "contextInspector.track.parameters": "パラメーター",
   "contextInspector.track.showDetail": "デバイスチェーンを表示 ›",
   "contextInspector.track.clipCount": "クリップ",
   "contextInspector.track.totalDuration": "合計長さ",

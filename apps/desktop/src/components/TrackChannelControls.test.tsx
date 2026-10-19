@@ -69,9 +69,12 @@ describe("TrackChannelControls", () => {
   it("renders the shared fader and pan control with variant geometry", () => {
     render();
     expect(container.querySelector(".track-channel-controls-compact")).not.toBeNull();
-    expect(container.querySelector('.fader-travel[role="slider"]')).not.toBeNull();
+    const readout = container.querySelector(".fader-value")!;
+    const fader = container.querySelector('.fader-travel[role="slider"]')!;
+    expect(readout.compareDocumentPosition(fader) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
     expect(container.querySelector('input[aria-label="Pan"]')).not.toBeNull();
     expect(container.querySelector(".peak-meter")).toBeNull();
+    expect(container.querySelector(".channel-buttons")?.previousElementSibling?.className).toBe("channel-fader");
   });
 
   it("uses the real track meter and dispatches mute/solo actions", () => {

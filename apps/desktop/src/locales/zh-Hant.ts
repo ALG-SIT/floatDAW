@@ -658,6 +658,7 @@ export const zhHant: Record<MessageKey, string> = {
   "contextInspector.track.soloLabel": "獨奏",
   "contextInspector.track.effectsCount": "{count} 個效果",
   "contextInspector.track.noEffects": "沒有效果",
+  "contextInspector.track.parameters": "參數",
   "contextInspector.track.showDetail": "顯示效果鏈 ›",
   "contextInspector.track.clipCount": "片段",
   "contextInspector.track.totalDuration": "總長度",

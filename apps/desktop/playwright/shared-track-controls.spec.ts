@@ -88,8 +88,15 @@ test("Inspector and Mixer share track controls and keep the selected channel in 
   const selectedInspector = page.locator(".browser-pane .track-channel-controls-inspector");
   await expect(selectedInspector.getByRole("button", { name: "Bass, Mute", exact: true })).toBeVisible();
 
-  const addEffect = bassStrip.getByRole("button", { name: "+ Add Effect", exact: true });
+  const addEffect = bassStrip.locator(".inserts-add-btn");
+  await expect(addEffect).toHaveAccessibleName("+ Add Effect");
+  await addEffect.scrollIntoViewIfNeeded();
+  await expect.poll(() => addEffect.evaluate(element => {
+    const rect = element.getBoundingClientRect();
+    return document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) === element;
+  })).toBe(true);
   await addEffect.click();
+  await expect(addEffect).toHaveAttribute("aria-expanded", "true");
   await expect(page.locator(".plugin-catalog-browser")).toHaveCount(1);
   await expect(page.getByRole("dialog", { name: "Effect browser", exact: true })).toBeVisible();
 });

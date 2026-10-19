@@ -136,12 +136,13 @@ test('menus, device controls, inspector and mixer remain themed and fit the comp
   await page.locator('.track-header-title strong').click();
   const deviceSection = page.locator('.ci-device-section');
   await expect(deviceSection).toBeVisible();
-  // Device cards carry no inline parameters: a power toggle, an Edit body that opens the editor, and reorder/remove actions.
+  // Compact insert rows expose power, the named editor button, and reorder/remove actions.
   const card = deviceSection.locator('.device-card').first();
   await expect(page.locator('.synth-controls')).toHaveCount(0);
   await expect(card).toBeInViewport({ ratio: 1 });
   await expect(card.locator('.device-power')).toHaveAttribute('aria-pressed', 'true');
-  await expect(card.locator('.device-card-body')).toContainText('Edit');
+  await expect(card.locator('.device-card-body')).toContainText('Float Synth');
+  await expect(card.locator('.device-card-body')).toHaveAttribute('aria-label', 'Open editor for Float Synth');
   await expect(card.locator('.device-card-body')).toBeInViewport({ ratio: 1 });
   await expect(card.locator('.device-remove')).toBeInViewport({ ratio: 1 });
   await page.screenshot({ path: '../../artifacts/theme-controls/synth.png' });
@@ -242,7 +243,9 @@ test('spectrum uses the shared light canvas palette and exposes its accessible n
   await installTauriFixture(page, { tracks: [{ ...track, track_id: 'master', name: 'Master', kind: 'master', clips: [], effects: [] }] });
   await page.goto('/');
   await page.getByRole('tab', { name: 'Mixer', exact: true }).click();
+  await page.locator('.master-detail-dock > summary').click();
   const canvas = page.getByRole('img', { name: 'Spectrum Analyzer', exact: true });
+  await canvas.scrollIntoViewIfNeeded();
   await expect(canvas).toBeVisible();
   const pixel = await canvas.evaluate(node => {
     const canvas = node as HTMLCanvasElement;

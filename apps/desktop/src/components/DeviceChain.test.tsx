@@ -32,6 +32,7 @@ describe("DeviceChain", () => {
     onRemove: vi.fn(),
     onReorder: vi.fn(),
   };
+  const originalElementFromPoint = document.elementFromPoint;
 
   function render(overrides: Partial<DeviceChainProps> = {}) {
     act(() => {
@@ -61,9 +62,10 @@ describe("DeviceChain", () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    Object.defineProperty(document, "elementFromPoint", { configurable: true, value: originalElementFromPoint });
   });
 
-  it("renders cards in order with badges, arrows and no parameter sliders", () => {
+  it("renders cards in signal order with badges and no parameter sliders", () => {
     render();
     const cards = container.querySelectorAll("article.device-card");
     expect(cards).toHaveLength(3);
@@ -74,6 +76,21 @@ describe("DeviceChain", () => {
     expect(container.querySelectorAll(".device-chain-arrow")).toHaveLength(2);
     expect(container.querySelector('input[type="range"]')).toBeNull();
     expect(container.textContent).toContain("+ Add Effect");
+  });
+
+  it("renders compact insert rows with a single editor action and a remove control", () => {
+    render({ compact: true });
+    const cards = [...container.querySelectorAll<HTMLElement>("article.device-card")];
+    expect(cards).toHaveLength(3);
+    expect(cards.every(card => card.classList.contains("device-card-compact"))).toBe(true);
+    expect(cards[0].querySelector(".device-card-name")).toBeNull();
+    expect(cards[0].querySelector(".device-card-hint")).toBeNull();
+    expect(cards[0].querySelector(".device-card-compact-editor")?.getAttribute("aria-label")).toBe("Open editor for Name a");
+    expect(cards[0].querySelector(".device-card-compact-editor")?.textContent).toBe("Name a");
+    expect(cards[0].querySelector(".device-power")).toBeTruthy();
+    expect(cards[0].querySelector(".device-remove")).toBeTruthy();
+    expect(cards[0].querySelector(".device-move-left, .device-move-right")).toBeNull();
+    expect(cards[0].getAttribute("aria-keyshortcuts")).toBe("Alt+ArrowUp Alt+ArrowDown");
   });
 
   it("opens the editor via button and double click, but not when double clicking a button", () => {
@@ -106,26 +123,63 @@ describe("DeviceChain", () => {
     expect(handlers.onRemove).toHaveBeenCalledWith(effects[1]);
   });
 
-  it("reorders with move buttons and disables them at the ends", () => {
+  it("reorders from the focused card with Alt+ArrowDown", () => {
     render();
-    const lefts = container.querySelectorAll<HTMLButtonElement>(".device-move-left");
-    const rights = container.querySelectorAll<HTMLButtonElement>(".device-move-right");
-    expect(lefts[0].disabled).toBe(true);
-    expect(rights[2].disabled).toBe(true);
-    act(() => rights[0].click());
+    const first = container.querySelectorAll<HTMLElement>("article.device-card")[0];
+    act(() => {
+      first.focus();
+      first.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", altKey: true, bubbles: true, cancelable: true }));
+    });
     expect(handlers.onReorder).toHaveBeenCalledTimes(1);
     const [order, moved] = handlers.onReorder.mock.calls[0];
     expect(order.map((item: EffectInstance) => item.id)).toEqual(["b", "a", "c"]);
     expect(moved.id).toBe("a");
   });
 
+  it("reorders by pointer drop and marks the destination", () => {
+    render();
+    const cards = container.querySelectorAll<HTMLElement>("article.device-card");
+    const rows = container.querySelectorAll<HTMLElement>("[data-pointer-reorder-index]");
+    const editor = cards[0]!.querySelector(".btn-open-plugin-editor")!;
+    Object.defineProperty(document, "elementFromPoint", { configurable: true, value: () => rows[2] });
+    const pointer = (type: string, x: number) => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperties(event, { pointerId: { value: 1 }, clientX: { value: x }, clientY: { value: 0 }, isPrimary: { value: true }, button: { value: 0 } });
+      return event;
+    };
+    act(() => editor.dispatchEvent(pointer("pointerdown", 0)));
+    act(() => container.querySelector(".device-chain-effects")!.dispatchEvent(pointer("pointermove", 5)));
+    expect(cards[2]!.classList.contains("drop-target")).toBe(true);
+    act(() => container.querySelector(".device-chain-effects")!.dispatchEvent(pointer("pointerup", 5)));
+    expect(handlers.onReorder).toHaveBeenCalledTimes(1);
+    const [order, moved] = handlers.onReorder.mock.calls[0];
+    expect(order.map((item: EffectInstance) => item.id)).toEqual(["b", "c", "a"]);
+    expect(moved.id).toBe("a");
+  });
+
+  it("cancels a pointer reorder when the source chain changes", () => {
+    render();
+    const editor = container.querySelector(".btn-open-plugin-editor")!;
+    const pointer = (type: string) => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperties(event, { pointerId: { value: 1 }, clientX: { value: type === "pointermove" ? 5 : 0 }, clientY: { value: 0 }, isPrimary: { value: true }, button: { value: 0 } });
+      return event;
+    };
+    act(() => editor.dispatchEvent(pointer("pointerdown")));
+    act(() => container.querySelector(".device-chain-effects")!.dispatchEvent(pointer("pointermove")));
+    const newEffects = effects.map(item => ({ ...item }));
+    render({ effects: newEffects });
+    act(() => container.querySelector(".device-chain-effects")!.dispatchEvent(pointer("pointerup")));
+    expect(handlers.onReorder).not.toHaveBeenCalled();
+  });
+
   it("disables chain mutations and editor opening while busy", () => {
     render({ busy: true });
     expect([...container.querySelectorAll<HTMLButtonElement>(".device-power, .device-card-actions button, .btn-open-plugin-editor")]
       .every(button => button.disabled)).toBe(true);
+    expect([...container.querySelectorAll<HTMLElement>("article.device-card")].every(card => !card.draggable)).toBe(true);
     act(() => {
       (container.querySelector(".device-remove") as HTMLButtonElement).click();
-      (container.querySelector(".device-move-right") as HTMLButtonElement).click();
       (container.querySelector(".device-power") as HTMLButtonElement).click();
     });
     expect(handlers.onRemove).not.toHaveBeenCalled();
@@ -137,5 +191,66 @@ describe("DeviceChain", () => {
     render({ effects: [] });
     expect(container.querySelector(".device-chain-empty")).toBeTruthy();
     expect(container.textContent).toContain("+ Add Effect");
+  });
+
+  it("separates compact instruments from effects and reorders effects without moving instrument slots", () => {
+    render({ compact: true, showInstrumentSection: true, instrumentControls: <button>+ Add Instrument</button> });
+    const groups = container.querySelectorAll(".plugin-insert-group");
+    expect(groups).toHaveLength(2);
+    expect(groups[0]!.textContent).toContain("Instrument");
+    expect(groups[1]!.textContent).toContain("Effect");
+    const effectRows = groups[1]!.querySelectorAll<HTMLElement>("[data-pointer-reorder-index]");
+    const editor = effectRows[0]!.querySelector(".plugin-insert-name")!;
+    Object.defineProperty(document, "elementFromPoint", { configurable: true, value: () => effectRows[1] });
+    const pointer = (type: string, x: number) => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperties(event, { pointerId: { value: 7 }, clientX: { value: x }, clientY: { value: 0 }, isPrimary: { value: true }, button: { value: 0 } });
+      return event;
+    };
+    act(() => editor.dispatchEvent(pointer("pointerdown", 0)));
+    act(() => groups[1]!.querySelector(".plugin-insert-list")!.dispatchEvent(pointer("pointermove", 5)));
+    act(() => groups[1]!.querySelector(".plugin-insert-list")!.dispatchEvent(pointer("pointerup", 5)));
+    expect(handlers.onReorder).toHaveBeenCalledTimes(1);
+    const [order] = handlers.onReorder.mock.calls[0];
+    expect(order.map((item: EffectInstance) => item.id)).toEqual(["a", "c", "b"]);
+  });
+
+  it("isolates unknown roles from ordering and preserves their slot when known effects move", () => {
+    const unknown = effect("unknown", "vendor.unregistered", "vst3");
+    const mixed = [effects[0]!, effects[1]!, unknown, effects[2]!];
+    render({
+      compact: true,
+      effects: mixed,
+      showInstrumentSection: true,
+      instrumentControls: <button type="button">+I</button>,
+      isRoleKnown: (item) => item.id !== "unknown",
+    });
+    const groups = container.querySelectorAll(".plugin-insert-group");
+    const unknownGroup = container.querySelector(".device-chain-unknown");
+    expect(unknownGroup?.getAttribute("aria-label")).toBe("Unconfirmed");
+    expect(unknownGroup?.textContent).toContain("Name unknown");
+    expect(container.querySelector(".device-chain-instruments .plugin-insert-group-header")?.textContent).not.toContain("+I");
+    const unknownRow = unknownGroup?.querySelector<HTMLElement>("[role=listitem]");
+    expect(unknownRow?.hasAttribute("data-pointer-reorder-index")).toBe(false);
+    expect(unknownRow?.getAttribute("aria-keyshortcuts")).toBeNull();
+    const effectRows = groups[2]!.querySelectorAll<HTMLElement>("[data-pointer-reorder-index]");
+    Object.defineProperty(document, "elementFromPoint", { configurable: true, value: () => effectRows[1] });
+    const pointer = (type: string, x: number) => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperties(event, { pointerId: { value: 9 }, clientX: { value: x }, clientY: { value: 0 }, isPrimary: { value: true }, button: { value: 0 } });
+      return event;
+    };
+    act(() => effectRows[0]!.querySelector(".plugin-insert-name")!.dispatchEvent(pointer("pointerdown", 0)));
+    act(() => groups[2]!.querySelector(".plugin-insert-list")!.dispatchEvent(pointer("pointermove", 5)));
+    act(() => groups[2]!.querySelector(".plugin-insert-list")!.dispatchEvent(pointer("pointerup", 5)));
+    expect(handlers.onReorder).toHaveBeenCalledTimes(1);
+    const [order, moved] = handlers.onReorder.mock.calls[0];
+    expect(order.map((item: EffectInstance) => item.id)).toEqual(["a", "c", "unknown", "b"]);
+    expect(moved.id).toBe("b");
+  });
+
+  it("shows the compact empty hint once when the chain is empty", () => {
+    render({ effects: [], compact: true });
+    expect(container.querySelectorAll(".device-chain-empty")).toHaveLength(1);
   });
 });

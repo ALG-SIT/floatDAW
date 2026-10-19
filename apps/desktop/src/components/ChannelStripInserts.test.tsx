@@ -3,7 +3,10 @@
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ChannelStripInserts, ChannelStripInsertsProps } from "./ChannelStripInserts";
+import {
+  ChannelStripInserts,
+  ChannelStripInsertsProps,
+} from "./ChannelStripInserts";
 import { I18nProvider } from "../i18n";
 import type { EffectInstance, TrackDetail } from "../types";
 
@@ -49,6 +52,26 @@ describe("ChannelStripInserts", () => {
     params: {},
   };
 
+  const instrument: EffectInstance = {
+    id: "instrument-1",
+    plugin_id: { backend: "built_in", id: "float.synth" },
+    stable_slot_id: "instrument-slot",
+    state_ref: null,
+    latency_samples: 0,
+    enabled: true,
+    params: {},
+  };
+
+  const unknownRoleEffect: EffectInstance = {
+    id: "unknown-role-1",
+    plugin_id: { backend: "clap", id: "Vendor: UnclassifiedPlugin" },
+    stable_slot_id: "unknown-slot-1",
+    state_ref: null,
+    latency_samples: 0,
+    enabled: true,
+    params: {},
+  };
+
   const catalogEffect = {
     id: "builtin:float.reverb",
     backend: "builtin" as const,
@@ -72,11 +95,14 @@ describe("ChannelStripInserts", () => {
     container.remove();
   });
 
-  async function renderComponent(props: Partial<ChannelStripInsertsProps> = {}) {
+  async function renderComponent(
+    props: Partial<ChannelStripInsertsProps> = {},
+  ) {
     const defaultProps: ChannelStripInsertsProps = {
       track: mockTrack,
       busy: false,
-      getEffectDisplayName: (eff) => eff.id === "eff-1" ? "AUMatrixReverb" : "Pro-Q 3",
+      getEffectDisplayName: (eff) =>
+        eff.id === "eff-1" ? "AUMatrixReverb" : "Pro-Q 3",
       openingPluginEditorId: null,
       catalog: [],
       builtinEffects: [],
@@ -97,18 +123,64 @@ describe("ChannelStripInserts", () => {
       root.render(
         <I18nProvider>
           <ChannelStripInserts {...defaultProps} />
-        </I18nProvider>
+        </I18nProvider>,
       );
     });
 
     return defaultProps;
   }
 
+  function dispatchPointer(element: Element, type: string, x = 0, y = 0) {
+    const event = new Event(type, { bubbles: true, cancelable: true });
+    Object.defineProperties(event, {
+      pointerId: { value: 1 },
+      isPrimary: { value: true },
+      button: { value: 0 },
+      clientX: { value: x },
+      clientY: { value: y },
+    });
+    element.dispatchEvent(event);
+    return event;
+  }
+
+  async function pointerReorder(
+    source: Element,
+    list: Element,
+    target: Element,
+  ) {
+    const previousElementFromPoint = document.elementFromPoint;
+    Object.defineProperty(document, "elementFromPoint", {
+      configurable: true,
+      value: () => target,
+    });
+    try {
+      await act(async () => {
+        dispatchPointer(source, "pointerdown", 0, 0);
+        dispatchPointer(list, "pointermove", 10, 0);
+        dispatchPointer(list, "pointerup", 10, 0);
+      });
+    } finally {
+      if (previousElementFromPoint) {
+        Object.defineProperty(document, "elementFromPoint", {
+          configurable: true,
+          value: previousElementFromPoint,
+        });
+      } else {
+        Reflect.deleteProperty(document, "elementFromPoint");
+      }
+    }
+  }
+
   it("renders empty slot when track has no effects, and calls onAddEffect when clicked", async () => {
     const onAddEffect = vi.fn();
-    await renderComponent({ track: { ...mockTrack, effects: [] }, onAddEffect });
+    await renderComponent({
+      track: { ...mockTrack, effects: [] },
+      onAddEffect,
+    });
 
-    const emptySlot = container.querySelector(".insert-slot.empty") as HTMLButtonElement | null;
+    const emptySlot = container.querySelector(
+      ".insert-slot.empty",
+    ) as HTMLButtonElement | null;
     expect(emptySlot).not.toBeNull();
     expect(emptySlot?.textContent).toContain("Empty slot");
 
@@ -122,7 +194,9 @@ describe("ChannelStripInserts", () => {
     const onAddEffect = vi.fn();
     await renderComponent({ onAddEffect });
 
-    const addBtn = container.querySelector(".inserts-add-btn") as HTMLButtonElement | null;
+    const addBtn = container.querySelector(
+      ".inserts-add-btn",
+    ) as HTMLButtonElement | null;
     expect(addBtn).not.toBeNull();
 
     await act(async () => {
@@ -132,8 +206,13 @@ describe("ChannelStripInserts", () => {
   });
 
   it("gives the instrument picker an accessible name and disables it while busy", async () => {
-    await renderComponent({ track: { ...mockTrack, kind: "midi" }, busy: true });
-    const picker = container.querySelector('button[aria-label="Instrument browser"]') as HTMLButtonElement | null;
+    await renderComponent({
+      track: { ...mockTrack, kind: "midi" },
+      busy: true,
+    });
+    const picker = container.querySelector(
+      'button[aria-label="Instrument browser"]',
+    ) as HTMLButtonElement | null;
     expect(picker).not.toBeNull();
     expect(picker?.disabled).toBe(true);
   });
@@ -151,13 +230,23 @@ describe("ChannelStripInserts", () => {
 
     // First effect: enabled
     expect(slots[0].classList.contains("bypassed")).toBe(false);
-    expect(slots[0].querySelector(".insert-name")?.textContent).toBe("AUMatrixReverb");
-    expect(slots[0].querySelector(".insert-bypass-toggle")?.getAttribute("aria-pressed")).toBe("true");
+    expect(slots[0].querySelector(".insert-name")?.textContent).toBe(
+      "AUMatrixReverb",
+    );
+    expect(
+      slots[0]
+        .querySelector(".insert-bypass-toggle")
+        ?.getAttribute("aria-pressed"),
+    ).toBe("true");
 
     // Second effect: disabled (bypassed)
     expect(slots[1].classList.contains("bypassed")).toBe(true);
     expect(slots[1].querySelector(".insert-name")?.textContent).toBe("Pro-Q 3");
-    expect(slots[1].querySelector(".insert-bypass-toggle")?.getAttribute("aria-pressed")).toBe("false");
+    expect(
+      slots[1]
+        .querySelector(".insert-bypass-toggle")
+        ?.getAttribute("aria-pressed"),
+    ).toBe("false");
   });
 
   it("calls onToggleBypass when bypass toggle button is clicked", async () => {
@@ -168,9 +257,15 @@ describe("ChannelStripInserts", () => {
       effects: [effect1],
     };
 
-    await renderComponent({ track: trackWithEffects, onToggleBypass, onOpenEditor });
+    await renderComponent({
+      track: trackWithEffects,
+      onToggleBypass,
+      onOpenEditor,
+    });
 
-    const bypassBtn = container.querySelector(".insert-bypass-toggle") as HTMLButtonElement | null;
+    const bypassBtn = container.querySelector(
+      ".insert-bypass-toggle",
+    ) as HTMLButtonElement | null;
     expect(bypassBtn).not.toBeNull();
 
     await act(async () => {
@@ -191,7 +286,9 @@ describe("ChannelStripInserts", () => {
 
     await renderComponent({ track: trackWithEffects, onOpenEditor });
 
-    const slot = container.querySelector("button.insert-name") as HTMLButtonElement | null;
+    const slot = container.querySelector(
+      "button.insert-name",
+    ) as HTMLButtonElement | null;
     expect(slot).not.toBeNull();
 
     await act(async () => {
@@ -201,39 +298,373 @@ describe("ChannelStripInserts", () => {
     expect(onOpenEditor).toHaveBeenCalledWith("track-1", "eff-1");
   });
 
-  it("reorders and removes effects using this strip's track", async () => {
-    const trackWithEffects: TrackDetail = { ...mockTrack, effects: [effect1, effect2] };
+  it("reorders effects with pointer input while preserving the instrument's chain position", async () => {
+    const trackWithEffects: TrackDetail = {
+      ...mockTrack,
+      kind: "midi",
+      effects: [effect1, instrument, effect2],
+    };
     const onReorderEffects = vi.fn();
     const onRemoveEffect = vi.fn();
-    await renderComponent({ track: trackWithEffects, onReorderEffects, onRemoveEffect });
-
-    const moveLater = container.querySelector(".insert-move-later") as HTMLButtonElement;
-    const removeFirst = container.querySelector(".insert-remove") as HTMLButtonElement;
-    await act(async () => {
-      moveLater.click();
-      removeFirst.click();
+    await renderComponent({
+      track: trackWithEffects,
+      isInstrument: (effect) => effect.plugin_id.id === "float.synth",
+      onReorderEffects,
+      onRemoveEffect,
     });
 
-    expect(onReorderEffects).toHaveBeenCalledWith(trackWithEffects, [effect2, effect1], effect1);
+    const effectGroup = container.querySelector<HTMLElement>(
+      ".effect-insert-group",
+    )!;
+    const list = effectGroup.querySelector<HTMLElement>(".plugin-insert-list")!;
+    const rows = [
+      ...effectGroup.querySelectorAll<HTMLElement>(".plugin-insert-row"),
+    ];
+    await pointerReorder(
+      rows[0].querySelector(".plugin-insert-name")!,
+      list,
+      rows[1],
+    );
+
+    expect(onReorderEffects).toHaveBeenCalledWith(
+      trackWithEffects,
+      [effect2, instrument, effect1],
+      effect1,
+    );
+    expect((rows[0] as HTMLElement).draggable).toBe(false);
+    expect(
+      container.querySelector(".insert-move-earlier, .insert-move-later"),
+    ).toBeNull();
+    const removeFirst = effectGroup.querySelector<HTMLButtonElement>(
+      ".plugin-insert-remove",
+    )!;
+    await act(async () => removeFirst.click());
     expect(onRemoveEffect).toHaveBeenCalledWith(trackWithEffects, effect1);
   });
 
+  it("keeps instruments and audio effects in separate lists and reorders instruments in-place", async () => {
+    const secondInstrument: EffectInstance = {
+      ...instrument,
+      id: "instrument-2",
+      stable_slot_id: "instrument-slot-2",
+    };
+    const track: TrackDetail = {
+      ...mockTrack,
+      kind: "midi",
+      effects: [effect1, instrument, effect2, secondInstrument],
+    };
+    const onReorderEffects = vi.fn();
+    await renderComponent({
+      track,
+      getEffectDisplayName: (effect) => effect.id,
+      isInstrument: (effect) => effect.plugin_id.id === "float.synth",
+      onReorderEffects,
+    });
+
+    const instrumentGroup = container.querySelector<HTMLElement>(
+      ".instrument-insert-group",
+    )!;
+    const effectGroup = container.querySelector<HTMLElement>(
+      ".effect-insert-group",
+    )!;
+    const instrumentRows = [
+      ...instrumentGroup.querySelectorAll<HTMLElement>(".plugin-insert-row"),
+    ];
+    expect(
+      instrumentRows.map(
+        (row) => row.querySelector(".plugin-insert-name")?.textContent,
+      ),
+    ).toEqual(["instrument-1", "instrument-2"]);
+    expect(effectGroup.querySelectorAll(".plugin-insert-row")).toHaveLength(2);
+
+    await pointerReorder(
+      instrumentRows[0]!.querySelector(".plugin-insert-name")!,
+      instrumentGroup.querySelector(".plugin-insert-list")!,
+      instrumentRows[1]!,
+    );
+
+    expect(onReorderEffects).toHaveBeenCalledWith(
+      track,
+      [effect1, secondInstrument, effect2, instrument],
+      instrument,
+    );
+  });
+
+  it("keeps unknown-role plug-ins in a non-reorderable group and preserves their chain slots", async () => {
+    const track: TrackDetail = {
+      ...mockTrack,
+      kind: "midi",
+      effects: [effect1, unknownRoleEffect, instrument, effect2],
+    };
+    const onReorderEffects = vi.fn();
+    const isKnown = (effect: EffectInstance) =>
+      effect.id !== unknownRoleEffect.id;
+    await renderComponent({
+      track,
+      getEffectDisplayName: (effect) => effect.id,
+      isInstrument: (effect) => effect.plugin_id.id === "float.synth",
+      isRoleKnown: isKnown,
+      onReorderEffects,
+    });
+
+    const unknownGroup = container.querySelector<HTMLElement>(
+      ".unknown-insert-group",
+    )!;
+    const unknownRow =
+      unknownGroup.querySelector<HTMLElement>(".plugin-insert-row")!;
+    expect(unknownGroup.getAttribute("aria-label")).toBe("Unconfirmed");
+    expect(unknownRow.querySelector(".plugin-insert-name")?.textContent).toBe(
+      "unknown-role-1",
+    );
+    expect(unknownRow.dataset.pointerReorderIndex).toBeUndefined();
+    expect(
+      unknownRow
+        .querySelector(".plugin-insert-name")
+        ?.getAttribute("aria-keyshortcuts"),
+    ).toBeNull();
+    await pointerReorder(
+      unknownRow.querySelector(".plugin-insert-name")!,
+      unknownGroup.querySelector(".plugin-insert-list")!,
+      unknownRow,
+    );
+    expect(onReorderEffects).not.toHaveBeenCalled();
+
+    const effectGroup = container.querySelector<HTMLElement>(
+      ".effect-insert-group",
+    )!;
+    const effectList = effectGroup.querySelector<HTMLElement>(
+      ".plugin-insert-list",
+    )!;
+    const effectRows = [
+      ...effectGroup.querySelectorAll<HTMLElement>(".plugin-insert-row"),
+    ];
+    await pointerReorder(
+      effectRows[0]!.querySelector(".plugin-insert-name")!,
+      effectList,
+      effectRows[1]!,
+    );
+
+    expect(onReorderEffects).toHaveBeenCalledWith(
+      track,
+      [effect2, unknownRoleEffect, instrument, effect1],
+      effect1,
+    );
+  });
+
+  it("does not offer a second instrument picker when a MIDI track has an unknown-role insert", async () => {
+    await renderComponent({
+      track: { ...mockTrack, kind: "midi", effects: [unknownRoleEffect] },
+      isRoleKnown: (effect) => effect.id !== unknownRoleEffect.id,
+    });
+
+    expect(
+      container.querySelector('button[aria-label="Instrument browser"]'),
+    ).toBeNull();
+    expect(container.querySelector(".instrument-insert-group")).not.toBeNull();
+    expect(container.querySelector(".unknown-insert-group")).not.toBeNull();
+  });
+
+  it("ignores same-row and stale-chain pointer gestures", async () => {
+    const trackWithEffects: TrackDetail = {
+      ...mockTrack,
+      effects: [effect1, effect2],
+    };
+    const onReorderEffects = vi.fn();
+    await renderComponent({ track: trackWithEffects, onReorderEffects });
+    const list = container.querySelector<HTMLElement>(
+      ".effect-insert-group .plugin-insert-list",
+    )!;
+    const rows = [
+      ...container.querySelectorAll<HTMLElement>(
+        ".effect-insert-group .plugin-insert-row",
+      ),
+    ];
+    await pointerReorder(
+      rows[0].querySelector(".plugin-insert-name")!,
+      list,
+      rows[0],
+    );
+    expect(onReorderEffects).not.toHaveBeenCalled();
+
+    await act(async () => {
+      dispatchPointer(
+        rows[0].querySelector(".plugin-insert-name")!,
+        "pointerdown",
+      );
+    });
+    await renderComponent({
+      track: { ...trackWithEffects, effects: [effect2, effect1] },
+      onReorderEffects,
+    });
+    const changedList = container.querySelector<HTMLElement>(
+      ".effect-insert-group .plugin-insert-list",
+    )!;
+    const changedRows = [
+      ...container.querySelectorAll<HTMLElement>(
+        ".effect-insert-group .plugin-insert-row",
+      ),
+    ];
+    await act(async () => {
+      dispatchPointer(changedList, "pointermove", 10, 0);
+      dispatchPointer(changedList, "pointerup", 10, 0);
+    });
+    expect(onReorderEffects).not.toHaveBeenCalled();
+  });
+
+  it("does not reorder across the instrument/effect boundary", async () => {
+    const track: TrackDetail = {
+      ...mockTrack,
+      kind: "midi",
+      effects: [effect1, instrument, effect2],
+    };
+    const onReorderEffects = vi.fn();
+    await renderComponent({
+      track,
+      isInstrument: (effect) => effect.plugin_id.id === "float.synth",
+      onReorderEffects,
+    });
+    const effectList = container.querySelector<HTMLElement>(
+      ".effect-insert-group .plugin-insert-list",
+    )!;
+    const source = container.querySelector<HTMLElement>(
+      ".effect-insert-group .plugin-insert-name",
+    )!;
+    const instrumentRow = container.querySelector<HTMLElement>(
+      ".instrument-insert-group .plugin-insert-row",
+    )!;
+    await pointerReorder(source, effectList, instrumentRow);
+    expect(onReorderEffects).not.toHaveBeenCalled();
+  });
+
+  it("does not reorder across track strips", async () => {
+    const trackA: TrackDetail = { ...mockTrack, effects: [effect1, effect2] };
+    const trackB: TrackDetail = {
+      ...mockTrack,
+      track_id: "track-2",
+      name: "Audio 2",
+      effects: [effect1, effect2],
+    };
+    const onReorderEffects = vi.fn();
+    const defaults = {
+      busy: false,
+      getEffectDisplayName: (effect: EffectInstance) => effect.id,
+      catalog: [],
+      builtinEffects: [],
+      builtinInstruments: [],
+      effectBrowserOpen: false,
+      onSetEffectBrowserOpen: vi.fn(),
+      onInsertPlugin: vi.fn(),
+      onOpenEditor: vi.fn(),
+      onToggleBypass: vi.fn(),
+      onAddEffect: vi.fn(),
+      onRemoveEffect: vi.fn(),
+      onReorderEffects,
+      isInstrument: () => false,
+    } satisfies Omit<ChannelStripInsertsProps, "track">;
+    await act(async () => {
+      root.render(
+        <I18nProvider>
+          <>
+            <ChannelStripInserts {...defaults} track={trackA} />
+            <ChannelStripInserts {...defaults} track={trackB} />
+          </>
+        </I18nProvider>,
+      );
+    });
+    const groups = [
+      ...container.querySelectorAll<HTMLElement>(".effect-insert-group"),
+    ];
+    const source = groups[0].querySelector<HTMLElement>(".plugin-insert-name")!;
+    const sourceList = groups[0].querySelector<HTMLElement>(
+      ".plugin-insert-list",
+    )!;
+    const otherTrackRow =
+      groups[1].querySelector<HTMLElement>(".plugin-insert-row")!;
+    await pointerReorder(source, sourceList, otherTrackRow);
+    expect(onReorderEffects).not.toHaveBeenCalled();
+  });
+
   it("disables all chain mutations while the project is busy", async () => {
-    const trackWithEffects: TrackDetail = { ...mockTrack, effects: [effect1, effect2] };
+    const trackWithEffects: TrackDetail = {
+      ...mockTrack,
+      effects: [effect1, effect2],
+    };
     const onRemoveEffect = vi.fn();
     const onReorderEffects = vi.fn();
-    await renderComponent({ track: trackWithEffects, busy: true, onRemoveEffect, onReorderEffects });
+    await renderComponent({
+      track: trackWithEffects,
+      busy: true,
+      onRemoveEffect,
+      onReorderEffects,
+    });
 
-    expect((container.querySelector(".inserts-add-btn") as HTMLButtonElement).disabled).toBe(true);
-    expect((container.querySelector(".insert-bypass-toggle") as HTMLButtonElement).disabled).toBe(true);
-    expect((container.querySelector(".insert-move-later") as HTMLButtonElement).disabled).toBe(true);
-    expect((container.querySelector(".insert-remove") as HTMLButtonElement).disabled).toBe(true);
+    expect(
+      (container.querySelector(".inserts-add-btn") as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      (container.querySelector(".insert-bypass-toggle") as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      (container.querySelector(".plugin-insert-row") as HTMLElement).draggable,
+    ).toBe(false);
+    expect(
+      (container.querySelector(".insert-remove") as HTMLButtonElement).disabled,
+    ).toBe(true);
     await act(async () => {
       (container.querySelector(".insert-remove") as HTMLButtonElement).click();
-      (container.querySelector(".insert-move-later") as HTMLButtonElement).click();
+      dispatchPointer(
+        container.querySelector(".plugin-insert-name")!,
+        "pointerdown",
+      );
+      dispatchPointer(
+        container.querySelector(".plugin-insert-list")!,
+        "pointermove",
+        10,
+        0,
+      );
+      dispatchPointer(
+        container.querySelector(".plugin-insert-list")!,
+        "pointerup",
+        10,
+        0,
+      );
     });
     expect(onRemoveEffect).not.toHaveBeenCalled();
     expect(onReorderEffects).not.toHaveBeenCalled();
+  });
+
+  it("supports Alt+ArrowUp and Alt+ArrowDown as accessible keyboard reorder alternatives", async () => {
+    const trackWithEffects: TrackDetail = {
+      ...mockTrack,
+      effects: [effect1, effect2],
+    };
+    const onReorderEffects = vi.fn();
+    await renderComponent({ track: trackWithEffects, onReorderEffects });
+    const firstName = container.querySelector<HTMLButtonElement>(
+      ".plugin-insert-name",
+    )!;
+    expect(firstName.getAttribute("aria-keyshortcuts")).toBe(
+      "Alt+ArrowUp Alt+ArrowDown",
+    );
+    expect(firstName.getAttribute("aria-description")).toContain("Alt+↑/↓");
+
+    await act(async () => {
+      firstName.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "ArrowDown",
+          altKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(onReorderEffects).toHaveBeenCalledWith(
+      trackWithEffects,
+      [effect2, effect1],
+      effect1,
+    );
   });
 
   it("opens the plugin catalog from this strip", async () => {
@@ -242,13 +673,21 @@ describe("ChannelStripInserts", () => {
     await renderComponent({
       track: { ...mockTrack, effects: [effect1] },
       effectBrowserOpen: true,
-      builtinEffects: [{ plugin: catalogEffect, description: "Built-in test effect" }],
+      builtinEffects: [
+        { plugin: catalogEffect, description: "Built-in test effect" },
+      ],
       onInsertPlugin,
       onSetEffectBrowserOpen,
     });
 
-    expect(container.querySelector(".inserts-add-btn")?.getAttribute("aria-expanded")).toBe("true");
-    const pluginButton = document.body.querySelector(".plugin-catalog-browser button") as HTMLButtonElement | null;
+    expect(
+      container
+        .querySelector(".inserts-add-btn")
+        ?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    const pluginButton = document.body.querySelector(
+      ".plugin-catalog-browser button",
+    ) as HTMLButtonElement | null;
     expect(pluginButton?.textContent).toContain("Float Reverb");
     await act(async () => pluginButton?.click());
     expect(onInsertPlugin).toHaveBeenCalledWith("track-1", catalogEffect);
@@ -259,21 +698,34 @@ describe("ChannelStripInserts", () => {
     const props = {
       track: { ...mockTrack, effects: [effect1] },
       effectBrowserOpen: true,
-      builtinEffects: [{ plugin: catalogEffect, description: "Built-in test effect" }],
+      builtinEffects: [
+        { plugin: catalogEffect, description: "Built-in test effect" },
+      ],
     };
     await renderComponent(props);
-    const search = document.body.querySelector<HTMLInputElement>(".plugin-browser-search")!;
+    const search = document.body.querySelector<HTMLInputElement>(
+      ".plugin-browser-search",
+    )!;
     await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      const setter = Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      )?.set;
       setter?.call(search, "reverb");
       search.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await renderComponent({ ...props, busy: true });
 
-    const retainedSearch = document.body.querySelector<HTMLInputElement>(".plugin-browser-search");
+    const retainedSearch = document.body.querySelector<HTMLInputElement>(
+      ".plugin-browser-search",
+    );
     expect(retainedSearch).not.toBeNull();
     expect(retainedSearch?.value).toBe("reverb");
-    expect(document.body.querySelector<HTMLButtonElement>(".plugin-browser-group button")?.disabled).toBe(true);
+    expect(
+      document.body.querySelector<HTMLButtonElement>(
+        ".plugin-browser-group button",
+      )?.disabled,
+    ).toBe(true);
   });
 
   it("retains the effect name while openingPluginEditorId matches", async () => {
@@ -282,11 +734,18 @@ describe("ChannelStripInserts", () => {
       effects: [effect1, effect2],
     };
 
-    await renderComponent({ track: trackWithEffects, openingPluginEditorId: "eff-1" });
+    await renderComponent({
+      track: trackWithEffects,
+      openingPluginEditorId: "eff-1",
+    });
 
     const slots = container.querySelectorAll(".insert-slot");
-    expect(slots[0].querySelector(".insert-name")?.textContent).toBe("AUMatrixReverb");
-    expect((slots[0].querySelector(".insert-name") as HTMLButtonElement).disabled).toBe(true);
+    expect(slots[0].querySelector(".insert-name")?.textContent).toBe(
+      "AUMatrixReverb",
+    );
+    expect(
+      (slots[0].querySelector(".insert-name") as HTMLButtonElement).disabled,
+    ).toBe(true);
     expect(slots[1].querySelector(".insert-name")?.textContent).toBe("Pro-Q 3");
   });
 
@@ -316,7 +775,9 @@ describe("ChannelStripInserts", () => {
     expect(slots[0].classList.contains("unhealthy")).toBe(true);
     const badge1 = slots[0].querySelector(".insert-health-badge");
     expect(badge1).not.toBeNull();
-    expect(badge1?.getAttribute("title")).toBe("Process terminated unexpectedly");
+    expect(badge1?.getAttribute("title")).toBe(
+      "Process terminated unexpectedly",
+    );
     expect(badge1?.textContent).toBe("!");
 
     // Second effect: available -> no badge
@@ -339,11 +800,15 @@ describe("ChannelStripInserts", () => {
 
     await renderComponent({ track: trackWithHealth });
 
-    const badge = container.querySelector(".insert-health-badge") as HTMLElement | null;
+    const badge = container.querySelector(
+      ".insert-health-badge",
+    ) as HTMLElement | null;
     expect(badge).not.toBeNull();
     expect(badge?.getAttribute("role")).toBe("img");
     expect(badge?.getAttribute("aria-label")).toContain("crashed");
-    expect(badge?.getAttribute("aria-label")).toContain("Process terminated unexpectedly");
+    expect(badge?.getAttribute("aria-label")).toContain(
+      "Process terminated unexpectedly",
+    );
   });
 
   it("names the bypass action with the plugin and exposes state via aria-pressed", async () => {
@@ -354,7 +819,9 @@ describe("ChannelStripInserts", () => {
 
     await renderComponent({ track: trackWithEffects });
 
-    const toggles = [...container.querySelectorAll(".insert-bypass-toggle")] as HTMLButtonElement[];
+    const toggles = [
+      ...container.querySelectorAll(".insert-bypass-toggle"),
+    ] as HTMLButtonElement[];
     expect(toggles.length).toBe(2);
     // Enabled effect: pressing bypasses it; state is machine-readable.
     expect(toggles[0].getAttribute("aria-pressed")).toBe("true");
@@ -372,9 +839,14 @@ describe("ChannelStripInserts", () => {
       effects: [effect1],
     };
 
-    await renderComponent({ track: trackWithEffects, openingPluginEditorId: "eff-1" });
+    await renderComponent({
+      track: trackWithEffects,
+      openingPluginEditorId: "eff-1",
+    });
 
-    const nameButton = container.querySelector(".insert-name") as HTMLButtonElement | null;
+    const nameButton = container.querySelector(
+      ".insert-name",
+    ) as HTMLButtonElement | null;
     expect(nameButton).not.toBeNull();
     expect(nameButton?.disabled).toBe(true);
     expect(nameButton?.getAttribute("aria-busy")).toBe("true");

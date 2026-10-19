@@ -494,7 +494,7 @@ test("footer opens retryable plug-ins at their Mixer insert slots", async ({ pag
 
   await attention.getByRole("button", { name: "Open Stalled, insert 1, in Device Chain to retry" }).click();
   const stalledStrip = page.locator(".channel-strip").filter({ has: page.getByRole("button", { name: "Stalled", exact: true }) });
-  const stalledSlot = stalledStrip.locator(".insert-slot");
+  const stalledSlot = stalledStrip.locator(".insert-slot:not(.empty)");
   await expect(stalledSlot).toHaveClass(/unhealthy/);
   await expect(stalledSlot.getByRole("button", { name: "Retry", exact: true })).toBeVisible();
   await attention.locator("summary").click();
@@ -502,7 +502,7 @@ test("footer opens retryable plug-ins at their Mixer insert slots", async ({ pag
   await attention.getByRole("button", { name: "Open Voice, insert 8, in Device Chain to retry" }).click();
   await expect(page.getByRole("tab", { name: "Mixer", exact: true })).toHaveAttribute("aria-selected", "true");
   const voiceStrip = page.locator(".channel-strip").filter({ has: page.getByRole("button", { name: "Voice", exact: true }) });
-  const targetCard = voiceStrip.locator(".insert-slot").nth(7);
+  const targetCard = voiceStrip.locator(".insert-slot:not(.empty)").nth(7);
   const retry = targetCard.getByRole("button", { name: "Retry", exact: true });
   await expect(retry).toBeVisible();
   await expect(retry).toBeFocused();

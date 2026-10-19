@@ -1,4 +1,3 @@
-import type { ReactNode } from "react";
 import { useI18n } from "../i18n";
 import type { TrackDetail } from "../types";
 import Fader from "./Fader";
@@ -22,7 +21,6 @@ export interface TrackChannelControlsProps {
   onCancelPan: () => void;
   onToggleMute: () => void;
   onToggleSolo: () => void;
-  masterExtras?: ReactNode;
 }
 
 /** Shared single-track level and state controls for the Mixer and Inspector. */
@@ -43,7 +41,6 @@ export function TrackChannelControls({
   onCancelPan,
   onToggleMute,
   onToggleSolo,
-  masterExtras,
 }: TrackChannelControlsProps) {
   const { t } = useI18n();
   const compact = variant === "compact";
@@ -63,9 +60,8 @@ export function TrackChannelControls({
         onCancel={onCancelPan}
       />
       <div className="channel-fader">
-        <Fader value={gain} onChange={onPreviewGain} onCommit={onCommitGain} onCancel={onCancelGain} />
+        <Fader value={gain} onChange={onPreviewGain} onCommit={onCommitGain} onCancel={onCancelGain} readoutPosition="above" />
         {meter && <PeakMeter trackId={track.track_id} />}
-        {masterExtras}
       </div>
       <div className="channel-buttons">
         <button

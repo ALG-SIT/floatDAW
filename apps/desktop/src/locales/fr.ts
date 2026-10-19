@@ -658,6 +658,7 @@ export const fr: Record<MessageKey, string> = {
   "contextInspector.track.soloLabel": "Solo",
   "contextInspector.track.effectsCount": "{count} effets",
   "contextInspector.track.noEffects": "Aucun effet",
+  "contextInspector.track.parameters": "Paramètres",
   "contextInspector.track.showDetail": "Afficher la chaîne d’effets ›",
   "contextInspector.track.clipCount": "Clips",
   "contextInspector.track.totalDuration": "Durée totale",

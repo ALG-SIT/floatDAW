@@ -861,6 +861,7 @@ export const en = {
   "contextInspector.track.soloLabel": "Solo",
   "contextInspector.track.effectsCount": "{count} effects",
   "contextInspector.track.noEffects": "No effects",
+  "contextInspector.track.parameters": "Parameters",
   "contextInspector.track.showDetail": "Show device chain ›",
   "contextInspector.track.clipCount": "Clips",
   "contextInspector.track.totalDuration": "Total duration",

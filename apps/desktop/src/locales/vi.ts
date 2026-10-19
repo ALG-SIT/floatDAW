@@ -658,6 +658,7 @@ export const vi: Record<MessageKey, string> = {
   "contextInspector.track.soloLabel": "Solo",
   "contextInspector.track.effectsCount": "{count} hiệu ứng",
   "contextInspector.track.noEffects": "Không có hiệu ứng",
+  "contextInspector.track.parameters": "Tham số",
   "contextInspector.track.showDetail": "Hiển thị chuỗi hiệu ứng ›",
   "contextInspector.track.clipCount": "Clip",
   "contextInspector.track.totalDuration": "Tổng thời lượng",

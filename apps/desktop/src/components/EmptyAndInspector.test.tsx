@@ -227,6 +227,40 @@ describe("ContextInspector – track selection state", () => {
     expect(html).toContain('aria-pressed="false"');
   });
 
+  it("orders insert slots, routing, output, channel controls, and the track name like a mixer strip", () => {
+    const html = renderToString(
+      <ContextInspector selection={{ kind: "track", track: makeTrack({ effects: [{ id: "eq-1", plugin_id: { backend: "built_in", id: "float.eq" }, stable_slot_id: "eq", params: {}, state_ref: null, latency_samples: 0, enabled: true }] }) }} sampleRate={48000} busy={false}
+        onApplyBatch={() => {}} onOpenPartner={() => {}} onShowDeviceChain={() => {}}
+        routingControls={<div data-testid="test-sends">Sends</div>}
+        pluginActions={{ openingEditorId: null, getDisplayName: effect => effect.plugin_id.id, isInstrument: () => false,
+          onOpenEditor: () => {}, onToggleEnabled: () => {}, onRemove: () => {}, onReorder: () => {}, onAddEffect: () => {} }} />,
+    );
+    const positions = [
+      html.indexOf('data-testid="ci-device-chain-section"'),
+      html.indexOf('data-testid="ci-track-routing"'),
+      html.indexOf('data-testid="ci-track-output"'),
+      html.indexOf('data-testid="ci-track-channel-controls"'),
+      html.indexOf('data-testid="ci-track-name"'),
+      html.indexOf('data-testid="ci-plugin-parameters"'),
+    ];
+    expect(positions.every(position => position >= 0)).toBe(true);
+    expect(positions).toEqual([...positions].sort((left, right) => left - right));
+    expect(html).toContain("Output");
+    expect(html).toContain("Master");
+    expect(html).toContain("device-card-compact");
+    expect(html).toContain('data-testid="ci-plugin-parameters"');
+    expect(html).toContain("Parameters");
+    expect(html).toContain("Sends");
+  });
+
+  it("labels the master output as stereo", () => {
+    const html = renderToString(
+      <ContextInspector selection={{ kind: "track", track: makeTrack({ kind: "master" }) }} sampleRate={48000} busy={false}
+        onApplyBatch={() => {}} onOpenPartner={() => {}} onShowDeviceChain={() => {}} />,
+    );
+    expect(html).toContain("Stereo");
+  });
+
   it("keeps optional sound-character controls collapsed by default", () => {
     const html = renderToString(
       <ContextInspector selection={{ kind: "track", track: makeTrack() }} sampleRate={48000} busy={false}
@@ -449,6 +483,8 @@ describe("ContextInspector – track selection state", () => {
     await act(async () => root.render(<ContextInspector selection={{ kind: "track", track: makeTrack({ effects: [effect] }) }}
       sampleRate={48000} busy={false} onApplyBatch={() => {}} onOpenPartner={() => {}} onShowDeviceChain={() => {}}
       parameterMetadata={parameterMetadata} onPreviewEffect={onPreviewEffect} />));
+    const parameterGroup = container.querySelector<HTMLDetailsElement>(".ci-plugin-parameters-section")!;
+    await act(async () => { parameterGroup.open = true; parameterGroup.dispatchEvent(new Event("toggle", { bubbles: false })); });
     const details = container.querySelector<HTMLDetailsElement>(".ci-plugin-parameter-details")!;
     await act(async () => { details.open = true; details.dispatchEvent(new Event("toggle", { bubbles: false })); });
     const slider = container.querySelector<HTMLInputElement>(".ci-plugin-parameter-details input.knob")!;
@@ -480,7 +516,9 @@ describe("ContextInspector – track selection state", () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>(".device-power")!.click();
       container.querySelector<HTMLButtonElement>(".device-card-body")!.click();
-      container.querySelector<HTMLButtonElement>(".device-move-right")!.click();
+      container.querySelector<HTMLElement>("article.device-card")!.dispatchEvent(new KeyboardEvent("keydown", {
+        key: "ArrowDown", altKey: true, bubbles: true, cancelable: true,
+      }));
       container.querySelector<HTMLButtonElement>(".device-remove")!.click();
       container.querySelector<HTMLButtonElement>(".ci-add-effect")!.click();
     });

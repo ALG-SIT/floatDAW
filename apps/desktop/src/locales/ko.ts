@@ -679,6 +679,7 @@ export const ko: Record<MessageKey, string> = {
   "contextInspector.track.soloLabel": "솔로",
   "contextInspector.track.effectsCount": "{count}개 이펙트",
   "contextInspector.track.noEffects": "이펙트 없음",
+  "contextInspector.track.parameters": "매개변수",
   "contextInspector.track.showDetail": "장치 체인 보기 ›",
   "contextInspector.track.clipCount": "클립",
   "contextInspector.track.totalDuration": "전체 길이",

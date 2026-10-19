@@ -658,6 +658,7 @@ export const zhHans: Record<MessageKey, string> = {
   "contextInspector.track.soloLabel": "独奏",
   "contextInspector.track.effectsCount": "{count} 个效果",
   "contextInspector.track.noEffects": "没有效果",
+  "contextInspector.track.parameters": "参数",
   "contextInspector.track.showDetail": "显示效果链 ›",
   "contextInspector.track.clipCount": "片段",
   "contextInspector.track.totalDuration": "总时长",

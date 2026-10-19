@@ -60,6 +60,7 @@ interface TrackPanelProps {
   parameterMetadata: ParameterMetadata[];
   routingControls?: ReactNode;
   pluginBrowser?: ReactNode;
+  instrumentControls?: ReactNode;
   mixActions?: InspectorMixActions;
   onPreviewEffect?: (effect: EffectInstance, paramId: string, value: number) => Promise<unknown> | void;
 }
@@ -78,6 +79,7 @@ export interface InspectorPluginActions {
   openingEditorId: string | null;
   getDisplayName: (effect: EffectInstance) => string;
   isInstrument: (effect: EffectInstance) => boolean;
+  isRoleKnown?: (effect: EffectInstance) => boolean;
   onOpenEditor: (effect: EffectInstance) => void;
   onToggleEnabled: (effect: EffectInstance) => void;
   onRemove: (effect: EffectInstance) => void;
@@ -96,6 +98,7 @@ function TrackPanel({
   parameterMetadata,
   routingControls,
   pluginBrowser,
+  instrumentControls,
   mixActions,
   onPreviewEffect,
 }: TrackPanelProps) {
@@ -231,7 +234,99 @@ function TrackPanel({
       className="ci-panel ci-track-panel"
       data-testid="ci-track-panel"
     >
-      {/* Track identity */}
+      {/* Thin insert slots lead the single-channel controls, as in the Mixer. */}
+      <section className="ci-device-section" data-testid="ci-device-chain-section">
+        <div className="ci-section-heading">
+          <h4>{t("mixer.inserts")}</h4>
+          <span>{effectsLabel}</span>
+        </div>
+        {pluginActions ? (
+          <DeviceChain
+            key={track.track_id}
+            effects={track.effects}
+            compact
+            showInstrumentSection={track.kind === "midi"}
+            instrumentControls={instrumentControls}
+            openingEditorId={pluginActions.openingEditorId}
+            getDisplayName={pluginActions.getDisplayName}
+            isInstrument={pluginActions.isInstrument}
+            isRoleKnown={pluginActions.isRoleKnown}
+            onOpenEditor={pluginActions.onOpenEditor}
+            onToggleEnabled={pluginActions.onToggleEnabled}
+            onRemove={pluginActions.onRemove}
+            onReorder={pluginActions.onReorder}
+            addControls={
+              <button type="button" className="ci-add-effect plugin-insert-add" aria-label={t("device.addEffect")} title={t("device.addEffect")} disabled={busy} onClick={() => pluginActions.onAddEffect(track.track_id)}>
+                +
+              </button>
+            }
+            busy={busy}
+          />
+        ) : (
+          <ul className="ci-plugin-list" aria-label={t("mixer.inserts")}>
+            {track.effects.length === 0 ? <li>{t("contextInspector.track.noEffects")}</li> : track.effects.map((effect) => (
+              <li key={effect.id} className={effect.enabled ? "" : "bypassed"}>
+                <span>{effect.plugin_id.id}</span>
+                <span>{effect.enabled ? t("device.enabled") : t("device.bypassed")}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {pluginBrowser}
+      </section>
+
+      {routingControls && <details className="ci-routing-controls" data-testid="ci-track-routing">
+        <summary>{t("track.sends")}</summary>
+        {routingControls}
+      </details>}
+
+      <div className="ci-output-route" data-testid="ci-track-output">
+        <span>{t("device.output")}</span>
+        <strong>{track.kind === "master" ? t("send.stereo") : t("track.kindMaster")}</strong>
+      </div>
+
+      {/* Shared mixer controls for the selected track. */}
+      <div className="ci-channel-control-wrap" data-testid="ci-track-channel-controls">
+        <TrackChannelControls
+          key={track.track_id}
+          track={track}
+          variant="inspector"
+          gain={mixActions?.gain ?? gainDraft}
+          pan={mixActions?.pan ?? panDraft}
+          mute={track.mute}
+          solo={track.solo}
+          meter
+          busy={busy}
+          onPreviewGain={value => {
+            if (mixActions) mixActions.preview(track, "volume", value);
+            else setGainDraft(value);
+          }}
+          onCommitGain={value => {
+            if (mixActions) mixActions.commit(track, "volume", value);
+            else void commitTrackParam("volume", value);
+          }}
+          onCancelGain={() => {
+            if (mixActions) mixActions.cancel(track, "volume");
+            else setGainDraft(currentTrack.current.gain_db);
+          }}
+          onPreviewPan={value => {
+            if (mixActions) mixActions.preview(track, "pan", value);
+            else setPanDraft(value);
+          }}
+          onCommitPan={value => {
+            if (mixActions) mixActions.commit(track, "pan", value);
+            else void commitTrackParam("pan", value);
+          }}
+          onCancelPan={() => {
+            if (mixActions) mixActions.cancel(track, "pan");
+            else setPanDraft(currentTrack.current.pan);
+          }}
+          onToggleMute={handleMuteToggle}
+          onToggleSolo={handleSoloToggle}
+        />
+      </div>
+
+      {/* Keep the selected track name adjacent to its mute/solo controls. */}
       <header className="ci-track-header">
         <span className="ci-track-kind" aria-label={track.kind}>
           {track.kind.toUpperCase()}
@@ -263,86 +358,16 @@ function TrackPanel({
         />
       </header>
 
-      {/* Shared mixer controls for the selected track. */}
-      <div className="ci-channel-control-wrap" data-testid="ci-track-channel-controls">
-        <div className="ci-channel-control-labels" aria-hidden="true">
-          <span>{t("contextInspector.track.panLabel")}</span>
-          <span>{t("contextInspector.track.volumeLabel")}</span>
-        </div>
-      <TrackChannelControls
-        key={track.track_id}
-        track={track}
-        variant="inspector"
-        gain={mixActions?.gain ?? gainDraft}
-        pan={mixActions?.pan ?? panDraft}
-        mute={track.mute}
-        solo={track.solo}
-        meter
-        busy={busy}
-        onPreviewGain={value => {
-          if (mixActions) mixActions.preview(track, "volume", value);
-          else setGainDraft(value);
-        }}
-        onCommitGain={value => {
-          if (mixActions) mixActions.commit(track, "volume", value);
-          else void commitTrackParam("volume", value);
-        }}
-        onCancelGain={() => {
-          if (mixActions) mixActions.cancel(track, "volume");
-          else setGainDraft(currentTrack.current.gain_db);
-        }}
-        onPreviewPan={value => {
-          if (mixActions) mixActions.preview(track, "pan", value);
-          else setPanDraft(value);
-        }}
-        onCommitPan={value => {
-          if (mixActions) mixActions.commit(track, "pan", value);
-          else void commitTrackParam("pan", value);
-        }}
-        onCancelPan={() => {
-          if (mixActions) mixActions.cancel(track, "pan");
-          else setPanDraft(currentTrack.current.pan);
-        }}
-        onToggleMute={handleMuteToggle}
-        onToggleSolo={handleSoloToggle}
-      />
-      </div>
+      {/* Stats row */}
+      <dl className="ci-props ci-props-secondary">
+        <dt>{t("contextInspector.track.clipCount")}</dt>
+        <dd>{totalClipCount}</dd>
+        <dt>{t("contextInspector.track.totalDuration")}</dt>
+        <dd>{allClipsUseSamples ? formatSampleTime(totalDuration, sampleRate) : "—"}</dd>
+      </dl>
 
-      {routingControls && <section className="ci-routing-controls" data-testid="ci-track-routing">{routingControls}</section>}
-
-      <section className="ci-device-section" data-testid="ci-device-chain-section">
-        <div className="ci-section-heading">
-          <h4>{t("mixer.inserts")}</h4>
-          <span>{effectsLabel}</span>
-        </div>
-        {pluginActions ? (
-          <DeviceChain
-            effects={track.effects}
-            openingEditorId={pluginActions.openingEditorId}
-            getDisplayName={pluginActions.getDisplayName}
-            isInstrument={pluginActions.isInstrument}
-            onOpenEditor={pluginActions.onOpenEditor}
-            onToggleEnabled={pluginActions.onToggleEnabled}
-            onRemove={pluginActions.onRemove}
-            onReorder={pluginActions.onReorder}
-            addControls={
-              <button type="button" className="ci-add-effect" disabled={busy} onClick={() => pluginActions.onAddEffect(track.track_id)}>
-                {t("device.addEffect")}
-              </button>
-            }
-            busy={busy}
-          />
-        ) : (
-          <ul className="ci-plugin-list" aria-label={t("mixer.inserts")}>
-            {track.effects.length === 0 ? <li>{t("contextInspector.track.noEffects")}</li> : track.effects.map((effect) => (
-              <li key={effect.id} className={effect.enabled ? "" : "bypassed"}>
-                <span>{effect.plugin_id.id}</span>
-                <span>{effect.enabled ? t("device.enabled") : t("device.bypassed")}</span>
-              </li>
-            ))}
-          </ul>
-        )}
-        {pluginBrowser}
+      {track.effects.length > 0 && <details className="ci-plugin-parameters-section" data-testid="ci-plugin-parameters">
+        <summary>{t("contextInspector.track.parameters")}</summary>
         <div className="ci-plugin-parameters">
           {track.effects.map((effect) => (
             <details className="ci-plugin-parameter-details" key={effect.id}>
@@ -359,15 +384,7 @@ function TrackPanel({
             </details>
           ))}
         </div>
-      </section>
-
-      {/* Stats row */}
-      <dl className="ci-props ci-props-secondary">
-        <dt>{t("contextInspector.track.clipCount")}</dt>
-        <dd>{totalClipCount}</dd>
-        <dt>{t("contextInspector.track.totalDuration")}</dt>
-        <dd>{allClipsUseSamples ? formatSampleTime(totalDuration, sampleRate) : "—"}</dd>
-      </dl>
+      </details>}
 
       <details className="ci-abstract-details">
         <summary>{t("contextInspector.soundCharacterAriaLabel")}</summary>
@@ -395,6 +412,7 @@ function TrackPanel({
           {t("contextInspector.track.showDetail")}
         </button>
       </div>
+
     </section>
   );
 }
@@ -435,6 +453,7 @@ export interface ContextInspectorProps {
   routingControls?: ReactNode;
   /** Inline effect catalog picker targeted to the selected track. */
   pluginBrowser?: ReactNode;
+  instrumentControls?: ReactNode;
   /** Existing track mix previews/commits for consistent realtime feedback. */
   mixActions?: InspectorMixActions;
   /** Preview a plugin parameter through the existing realtime parameter path. */
@@ -462,6 +481,7 @@ export function ContextInspector({
   parameterMetadata = [],
   routingControls,
   pluginBrowser,
+  instrumentControls,
   mixActions,
   onPreviewEffect,
   terminologyMode = "friendly",
@@ -479,6 +499,7 @@ export function ContextInspector({
         parameterMetadata={parameterMetadata}
         routingControls={routingControls}
         pluginBrowser={pluginBrowser}
+        instrumentControls={instrumentControls}
         mixActions={mixActions}
         onPreviewEffect={onPreviewEffect}
       />

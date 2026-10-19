@@ -744,6 +744,10 @@ export type Command =
       payload: { track: string; plugin_ids: string[] };
     }
   | {
+      kind: "reorder_plugin_chain";
+      payload: { track: string; instances: string[] };
+    }
+  | {
       kind: "add_automation_point";
       payload: { target: string; at: ClipPlacement; value: number; curve?: AutomationCurve };
     }

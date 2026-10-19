@@ -122,12 +122,13 @@ async function selectClip(page: import("@playwright/test").Page) {
   await page.mouse.click(clip!.x + 30, clip!.y + 12);
 }
 
-test("lower editor stays compact, collapses from its own keyboard focus and restores its size", async ({ page }) => {
+test("lower editor preserves its saved height, collapses from its own keyboard focus and restores its size", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track] });
   await page.goto("/");
+  const savedDockHeight = (await page.locator(".bottom-dock").boundingBox())!.height;
   await selectClip(page);
   await page.getByRole("tab", { name: "Piano Roll", exact: true }).click();
-  await expect.poll(async () => (await page.locator(".bottom-dock").boundingBox())?.height).toBe(280);
+  await expect.poll(async () => (await page.locator(".bottom-dock").boundingBox())?.height).toBe(savedDockHeight);
   expect((await page.locator(".timeline-section").boundingBox())!.height).toBeGreaterThan(200);
   await page.locator(".piano-roll-workspace").focus();
   await page.keyboard.press("Control+j");
@@ -135,7 +136,7 @@ test("lower editor stays compact, collapses from its own keyboard focus and rest
   await expect(page.getByRole("button", { name: "Show editor", exact: true })).toBeFocused();
   await page.keyboard.press("Control+j");
   await expect(page.locator(".dock-content")).toBeVisible();
-  expect((await page.locator(".bottom-dock").boundingBox())!.height).toBe(280);
+  expect((await page.locator(".bottom-dock").boundingBox())!.height).toBe(savedDockHeight);
   await page.setViewportSize({ width: 1280, height: 720 });
   expect((await page.locator(".piano-roll-workspace").boundingBox())!.height).toBeGreaterThan(100);
   await page.screenshot({ path: "../../tmp/ux-review/after-midi.png" });
@@ -182,6 +183,7 @@ test("toolbar icons retain localized names and reflow within a compact responsiv
 test("expression lanes start collapsed, restore horizontal alignment and give space back to notes", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track] });
   await page.goto("/");
+  const savedDockHeight = (await page.locator(".bottom-dock").boundingBox())!.height;
   await selectClip(page);
   await page.getByRole("tab", { name: "Piano Roll", exact: true }).click();
   const workspace = page.locator(".piano-roll-workspace");
@@ -203,7 +205,7 @@ test("expression lanes start collapsed, restore horizontal alignment and give sp
   await velocity.click();
   await controllers.click();
   expect((await workspace.boundingBox())!.height).toBe(height);
-  expect((await page.locator(".bottom-dock").boundingBox())!.height).toBe(280);
+  expect((await page.locator(".bottom-dock").boundingBox())!.height).toBe(savedDockHeight);
   await expect(controllers).toBeFocused();
   await page.screenshot({ path: "../../tmp/ux-review/after-midi-collapsed.png" });
 });
@@ -298,18 +300,16 @@ test("timeline context menu stays inside the window at the lower right and dismi
   await expect(menu).toBeHidden();
 });
 
-test("mixer gain, pan, mute and inserts fit the compact dock and routing stays optional", async ({ page }) => {
+test("mixer controls remain reachable in the short dock and routing stays optional", async ({ page }) => {
   const effects = Array.from({ length: 6 }, (_, index) => ({ id: `mix-fx-${index}`, stable_slot_id: `mix-fx-${index}`, plugin_id: { backend: "built_in" as const, id: "float.chorus" }, enabled: true, params: {}, state_ref: null, latency_samples: 0 }));
   await installTauriFixture(page, { tracks: [{ ...track, effects }, { ...track, track_id: "master", name: "Master", kind: "master", clips: [] }] });
   await page.goto("/");
   await page.getByRole("tab", { name: "Mixer", exact: true }).click();
   const strips = page.locator(".mixer-strips");
-  expect(await strips.evaluate(node => node.scrollHeight - node.clientHeight)).toBeLessThan(2);
-  const bounds = (await strips.boundingBox())!;
-  for (const control of await strips.locator(".channel-fader, .channel-buttons").all()) {
-    const box = (await control.boundingBox())!;
-    expect(box.y + box.height).toBeLessThanOrEqual(bounds.y + bounds.height + 1);
-  }
+  await expect.poll(() => strips.evaluate(node => node.scrollHeight > node.clientHeight)).toBe(true);
+  await strips.evaluate(node => { node.scrollTop = node.scrollHeight; });
+  await expect(strips.locator(".channel-buttons").last()).toBeInViewport();
+  await expect(strips.locator(".strip-name").last()).toBeInViewport();
   await expect(page.locator(".mixer-routing")).not.toHaveAttribute("open", "");
   expect(await page.locator(".mixer-routing .mixer-sends").boundingBox()).toBeNull();
   await page.screenshot({ path: "../../tmp/ux-review/after-mixer.png" });

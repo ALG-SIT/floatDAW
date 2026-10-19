@@ -12,7 +12,6 @@ import { ProgressIndicator } from "./components/ProgressIndicator";
 import { Icon, type IconName } from "./components/Icon";
 import { AnalysisPanel } from "./components/AnalysisPanel";
 import { PartnerWorkCandidates } from "./components/PartnerWorkCandidates";
-import GainReductionMeter from "./components/GainReductionMeter";
 import EffectParamSlider from "./components/EffectParamSlider";
 import { metadataForEffect } from "./components/GenericEffectParameterGrid";
 import { startAsyncPoll } from "./asyncPoll";
@@ -839,6 +838,16 @@ export function isInstrumentEffect(
   return catalog.some((plugin) => plugin.id === `${backend}:${effect.plugin_id.id}` && plugin.role === "instrument");
 }
 
+/** Only classify plug-ins whose role is known; missing catalog entries stay separate. */
+export function isEffectRoleKnown(effect: TrackDetail["effects"][number], catalog: PluginCatalogEntry[] = []): boolean {
+  if (effect.plugin_id.backend === "built_in" && (
+    effect.plugin_id.id in BUILTIN_INSTRUMENT_TITLES || BUILTIN_EFFECT_CATALOG.some(item => item.id === effect.plugin_id.id)
+  )) return true;
+  const backend = effect.plugin_id.backend === "built_in" ? "builtin" : effect.plugin_id.backend;
+  return catalog.some(plugin => plugin.id === `${backend}:${effect.plugin_id.id}` &&
+    (plugin.role === "instrument" || plugin.role === "effect" || plugin.role === "midi_effect"));
+}
+
 /** Get localized or clean display name for any effect (built-in instrument, built-in effect, catalog plugin, or AU/VST3) */
 export function getEffectDisplayName(
   effect: TrackDetail["effects"][number],
@@ -950,6 +959,9 @@ export function makeInsertOrReplaceInstrumentCommand(
   catalog: PluginCatalogEntry[],
   t: TranslateFn = defaultT,
 ): Batch {
+  if (track.effects.some(effect => !isEffectRoleKnown(effect, catalog))) {
+    throw new Error("Cannot replace an instrument while a plug-in role is unconfirmed");
+  }
   const instrumentIndexes = track.effects.flatMap((effect, index) =>
     isInstrumentEffect(effect, catalog) ? [index] : [],
   );
@@ -990,6 +1002,18 @@ export function makeReplaceEffectChainCommand(
   return {
     label,
     commands: [{ kind: "replace_plugin_chain", payload: { track: track.track_id, plugin_ids: effects.map(commandPluginId) } }],
+  };
+}
+
+/** Reorders existing instances without replacing their state or references. */
+export function makeReorderEffectChainCommand(
+  track: TrackDetail,
+  effects: TrackDetail["effects"],
+  label: string,
+): Batch {
+  return {
+    label,
+    commands: [{ kind: "reorder_plugin_chain", payload: { track: track.track_id, instances: effects.map(effect => effect.id) } }],
   };
 }
 
@@ -1820,8 +1844,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       saved = localStorage.getItem("float-bottom-height");
     }
     const initialEditorHeight = typeof window !== "undefined" ? window.innerHeight : 800;
-    // Tall windows have room for the whole channel strip; short ones keep the compact 280px dock.
-    const defaultHeight = Math.max(PIANO_ROLL_MIN_DOCK_HEIGHT, Math.min(400, Math.round(initialEditorHeight * 0.3)));
+    // Give the vertical channel layout room while retaining a usable timeline on short windows.
+    const defaultHeight = Math.max(PIANO_ROLL_MIN_DOCK_HEIGHT, Math.min(680, Math.round(initialEditorHeight * 0.6)));
     return clampBottomHeight(saved ?? defaultHeight, initialEditorHeight);
   });
 
@@ -2697,7 +2721,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       const instanceId = crypto.randomUUID();
 
       if (plugin.role === "instrument") {
-        if (!forceNewTrack && currentSelectedTrack && currentSelectedTrack.kind === "midi") {
+        if (!forceNewTrack && currentSelectedTrack && currentSelectedTrack.kind === "midi" && currentSelectedTrack.effects.every(effect => isEffectRoleKnown(effect, pluginNames))) {
           void applyBatch(
             makeInsertOrReplaceInstrumentCommand(
               currentSelectedTrack,
@@ -4242,16 +4266,26 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               openingEditorId: openingPluginEditorId,
               getDisplayName: effect => getEffectDisplayName(effect, pluginNames, t),
               isInstrument: effect => isInstrumentEffect(effect, pluginNames),
+              isRoleKnown: effect => isEffectRoleKnown(effect, pluginNames),
               onOpenEditor: effect => void handleOpenPluginEditor(effect.id),
               onToggleEnabled: effect => toggleEffectEnabled(selectedTrack, effect),
               onRemove: effect => void applyBatch(makeReplaceEffectChainCommand(selectedTrack,
                 selectedTrack.effects.filter(item => item.id !== effect.id), t("cmd.removeEffectNamed", { effect: effect.plugin_id.id })), "ui", undefined, ui.project?.revision),
-              onReorder: (reordered, moved) => void applyBatch(makeReplaceEffectChainCommand(selectedTrack, reordered, t("cmd.moveEffectNamed", { effect: moved.plugin_id.id })), "ui", undefined, ui.project?.revision),
+              onReorder: (reordered, moved) => void applyBatch(makeReorderEffectChainCommand(selectedTrack, reordered, t("cmd.moveEffectNamed", { effect: moved.plugin_id.id })), "ui", undefined, ui.project?.revision),
               onAddEffect: () => setEffectBrowser({ surface: "inspector", trackId: selectedTrack.track_id }),
             } : undefined}
+            instrumentControls={selectedTrack?.kind === "midi" && selectedTrack.effects.every(effect => isEffectRoleKnown(effect, pluginNames)) && !selectedTrack.effects.some(effect => isInstrumentEffect(effect, pluginNames)) ? <InstrumentCatalogPicker
+              trigger={<span aria-hidden="true">+I</span>}
+              ariaLabel={t("device.instrumentBrowser")}
+              builtinEntries={builtinInstruments}
+              catalog={pluginNames}
+              disabled={ui.busy}
+              onOpen={() => setEffectBrowser(null)}
+              onInsert={plugin => { if (!ui.busy) handleInsertPluginFromCatalog(plugin, false, selectedTrack.track_id); }}
+            /> : undefined}
             pluginBrowser={selectedTrack && effectBrowser?.surface === "inspector" && effectBrowser.trackId === selectedTrack.track_id ? <PluginCatalogBrowser
-              ariaLabel={t("device.effectBrowser")} builtinEntries={selectedTrack.kind === "midi" && !selectedTrack.effects.some(effect => isInstrumentEffect(effect, pluginNames)) ? [...builtinInstruments, ...builtinEffects] : builtinEffects}
-              catalog={pluginNames} roles={selectedTrack.kind === "midi" ? selectedTrack.effects.some(effect => isInstrumentEffect(effect, pluginNames)) ? ["effect", "midi_effect"] : ["instrument", "effect", "midi_effect"] : ["effect"]}
+              ariaLabel={t("device.effectBrowser")} builtinEntries={builtinEffects}
+              catalog={pluginNames} roles={selectedTrack.kind === "midi" ? ["effect", "midi_effect"] : ["effect"]}
               onDismiss={() => setEffectBrowser(null)}
               onInsert={plugin => { handleInsertPluginFromCatalog(plugin, false, selectedTrack.track_id); setEffectBrowser(null); }}
             /> : undefined}
@@ -4705,21 +4739,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               setSelectedClipIds(new Set());
               setLastSelectedClipId(null);
             }}>
-              {renamingStripId === track.track_id
-                ? <input className="strip-rename" aria-label={t("track.promptName")} defaultValue={track.name} autoFocus
-                    onClick={event => event.stopPropagation()}
-                    onKeyDown={event => {
-                      if (event.key === "Enter") event.currentTarget.blur();
-                      if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setRenamingStripId(null); }
-                    }}
-                    onBlur={event => {
-                      const name = event.currentTarget.value.trim();
-                      setRenamingStripId(null);
-                      if (name && name !== track.name) renameTrack(track, name);
-                    }} />
-                : <button type="button" className="strip-name" title={`${track.name} (${t("mixer.renameHintKeys")})`} onDoubleClick={() => setRenamingStripId(track.track_id)} onKeyDown={event => {
-                    if (event.key === "Enter" || event.key === "F2") { event.preventDefault(); event.stopPropagation(); setRenamingStripId(track.track_id); }
-                  }}>{track.name}</button>}<small>{t(TRACK_KIND_KEYS[track.kind])}</small>
               <ChannelStripInserts
                 track={track}
                 busy={ui.busy}
@@ -4757,13 +4776,14 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 }}
                 onReorderEffects={(tTrack, effects, moved) => {
                   if (ui.busy || !ui.project) return;
-                  void applyBatch(makeReplaceEffectChainCommand(
+                  void applyBatch(makeReorderEffectChainCommand(
                     tTrack,
                     effects,
                     t("cmd.moveEffectNamed", { effect: moved.plugin_id.id }),
                   ), "ui", undefined, ui.project.revision);
                 }}
                 isInstrument={(effect) => isInstrumentEffect(effect, pluginNames)}
+                isRoleKnown={(effect) => isEffectRoleKnown(effect, pluginNames)}
                 cardRef={(id, node) => {
                   if (node) pluginHealthCardsRef.current.set(id, node);
                   else pluginHealthCardsRef.current.delete(id);
@@ -4779,11 +4799,46 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                         event.stopPropagation();
                         void run(() => invoke("reinstantiate_plugins", { instanceId: effect.id }));
                       }}>{t("device.retry")}</button>}
-                      {["float.comp", "float.limiter", "float.gate"].includes(effect.plugin_id.id) && <GainReductionMeter instanceId={effect.id} />}
                     </>
                   );
                 }}
               />
+              {track.kind === "master" ? (
+                <details className="master-detail-dock" onClick={event => event.stopPropagation()}>
+                  <summary>{t("track.kindMaster")}</summary>
+                  <div className="master-extra-meters">
+                    <MasterMeter />
+                    <SpectrumAnalyzer fluid width={140} height={80} />
+                  </div>
+                </details>
+              ) : (
+                <details className="mixer-routing" onClick={event => event.stopPropagation()}>
+                  <summary>{t("track.sends")}</summary>
+                  <TrackSends
+                    track={track}
+                    tracks={tracks}
+                    sends={ui.project?.sends || []}
+                    sendsDraft={sendsDraft}
+                    layouts={pluginBusLayouts}
+                    layoutsLoading={layoutsLoading}
+                    layoutsError={layoutsError}
+                    onRefreshLayouts={refreshPluginBusLayouts}
+                    variant="mixer"
+                    onPreviewGain={previewSendGain}
+                    onCommitGain={commitSendGain}
+                    onCancelGain={cancelSendGain}
+                    onTogglePreFader={toggleSendPreFader}
+                    onToggleEnabled={toggleSendEnabled}
+                    onRemoveSend={removeSendRoute}
+                    onAddSend={addSendRoute}
+                    onUpdateSendRoute={updateSendRoute}
+                  />
+                </details>
+              )}
+              <div className="mixer-output-row" role="group" aria-label={`${t("device.output")}: ${t(track.kind === "master" ? "send.stereo" : "track.kindMaster")}`}>
+                <span>{t("device.output")}</span>
+                <strong>{t(track.kind === "master" ? "send.stereo" : "track.kindMaster")}</strong>
+              </div>
               <TrackChannelControls
                 track={track}
                 variant="compact"
@@ -4801,37 +4856,22 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 onCancelPan={() => cancelMix(track, "pan")}
                 onToggleMute={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "mute", value: !track.mute }, track.name, t))}
                 onToggleSolo={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "solo", value: !track.solo }, track.name, t))}
-                masterExtras={track.kind === "master" ? (
-                  <div className="master-extra-meters">
-                    <MasterMeter />
-                    <SpectrumAnalyzer fluid width={140} height={80} />
-                  </div>
-                ) : undefined}
               />
-              {track.kind !== "master" && (
-                <details className="mixer-routing" onClick={event => event.stopPropagation()}>
-                <summary>{t("track.sends")}</summary>
-                <TrackSends
-                  track={track}
-                  tracks={tracks}
-                  sends={ui.project?.sends || []}
-                  sendsDraft={sendsDraft}
-                  layouts={pluginBusLayouts}
-                  layoutsLoading={layoutsLoading}
-                  layoutsError={layoutsError}
-                  onRefreshLayouts={refreshPluginBusLayouts}
-                  variant="mixer"
-                  onPreviewGain={previewSendGain}
-                  onCommitGain={commitSendGain}
-                  onCancelGain={cancelSendGain}
-                  onTogglePreFader={toggleSendPreFader}
-                  onToggleEnabled={toggleSendEnabled}
-                  onRemoveSend={removeSendRoute}
-                  onAddSend={addSendRoute}
-                  onUpdateSendRoute={updateSendRoute}
-                />
-                </details>
-              )}
+              {renamingStripId === track.track_id
+                ? <input className="strip-rename" aria-label={t("track.promptName")} defaultValue={track.name} autoFocus
+                    onClick={event => event.stopPropagation()}
+                    onKeyDown={event => {
+                      if (event.key === "Enter") event.currentTarget.blur();
+                      if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setRenamingStripId(null); }
+                    }}
+                    onBlur={event => {
+                      const name = event.currentTarget.value.trim();
+                      setRenamingStripId(null);
+                      if (name && name !== track.name) renameTrack(track, name);
+                    }} />
+                : <button type="button" className="strip-name" title={`${track.name} (${t("mixer.renameHintKeys")})`} onDoubleClick={() => setRenamingStripId(track.track_id)} onKeyDown={event => {
+                    if (event.key === "Enter" || event.key === "F2") { event.preventDefault(); event.stopPropagation(); setRenamingStripId(track.track_id); }
+                  }}>{track.name}</button>}<small>{t(TRACK_KIND_KEYS[track.kind])}</small>
             </article>)}
           </div>}
           {activeBottomTab === "clip" && selectedClip && <section className="clip-detail-dock" aria-label={t("tabs.clip")}>

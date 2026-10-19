@@ -660,6 +660,7 @@ export const nb: Record<MessageKey, string> = {
   "contextInspector.track.soloLabel": "Solo",
   "contextInspector.track.effectsCount": "{count} effekter",
   "contextInspector.track.noEffects": "Ingen effekter",
+  "contextInspector.track.parameters": "Parametere",
   "contextInspector.track.showDetail": "Vis effektkjede ›",
   "contextInspector.track.clipCount": "Klipp",
   "contextInspector.track.totalDuration": "Total varighet",

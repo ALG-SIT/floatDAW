@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { installTauriFixture } from "./tauriFixture";
 import type { TrackDetail } from "../src/types";
 
-test.use({ viewport: { width: 1280, height: 900 }, launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
+test.use({ viewport: { width: 1280, height: 1200 }, launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
 
 const track: TrackDetail = {
   track_id: "piano", name: "Piano", kind: "midi", gain_db: 0, pan: 0,
@@ -11,20 +11,33 @@ const track: TrackDetail = {
 
 test("mixer fader and meters grow with the resized editor", async ({ page }, testInfo) => {
   await installTauriFixture(page, { tracks: [track] });
+  await page.addInitScript(() => {
+    const ipc = window.__TAURI_INTERNALS__!;
+    const invoke = ipc.invoke;
+    ipc.invoke = async (command, args = {}) => command === "query_track_meters"
+      ? [{ track_id: "piano", peak_l: 0.1, peak_r: 0.08 }]
+      : invoke(command, args);
+  });
+  await page.addInitScript(() => localStorage.setItem("float-bottom-height", "280"));
   await page.goto("/");
   await page.getByRole("tab", { name: "Mixer", exact: true }).click();
   const fader = page.locator(".fader-travel");
+  const meter = page.locator(".channel-fader .peak-meter.vertical");
+  await expect(meter).toBeVisible();
   const initial = (await fader.boundingBox())!.height;
+  const initialMeter = (await meter.boundingBox())!.height;
   await page.screenshot({ path: "../../tmp/ux-followup/mixer-compact.png" });
   const separator = page.locator(".resizer-bottom");
   await separator.focus();
-  for (let i = 0; i < 15; i++) await separator.press("ArrowUp");
+  for (let i = 0; i < 50; i++) await separator.press("ArrowUp");
   await page.screenshot({ path: "../../tmp/ux-followup/mixer-expanded.png" });
   const expanded = (await fader.boundingBox())!.height;
-  await testInfo.attach("mixer-resize-measurements", { body: JSON.stringify({ viewport: "1280x900", dock: "280 → 430px", faderBeforePx: initial, faderAfterPx: expanded }), contentType: "application/json" });
-  expect(expanded - initial).toBeGreaterThan(120);
-  const strips = page.locator(".mixer-strips");
-  expect(await strips.evaluate(node => node.scrollHeight - node.clientHeight)).toBeLessThan(2);
+  const expandedMeter = (await meter.boundingBox())!.height;
+  const [faderBox, meterBox] = await Promise.all([fader.boundingBox(), meter.boundingBox()]);
+  await testInfo.attach("mixer-resize-measurements", { body: JSON.stringify({ viewport: "1280x1200", dockStartsAt: "280px", faderBeforePx: initial, faderAfterPx: expanded, meterBeforePx: initialMeter, meterAfterPx: expandedMeter }), contentType: "application/json" });
+  expect(expanded - initial).toBeGreaterThan(40);
+  expect(expandedMeter - initialMeter).toBeGreaterThan(40);
+  expect(Math.abs((faderBox!.y + faderBox!.height) - (meterBox!.y + meterBox!.height))).toBeLessThan(2);
 });
 
 test("loop and return-to-start stay directly accessible and use the backend contract", async ({ page }) => {

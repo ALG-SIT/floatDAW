@@ -17,8 +17,10 @@ import {
   makeInsertPluginCommand,
   makeInsertOrReplaceInstrumentCommand,
   makeReplaceEffectChainCommand,
+  makeReorderEffectChainCommand,
   isDestructiveBatch,
   isInstrumentEffect,
+  isEffectRoleKnown,
   DESTRUCTIVE_COMMAND_KINDS,
   makeAddMidiTrackWithSynthCommand,
   makeSynthPresetCommand,
@@ -462,10 +464,20 @@ describe("built-in effect chain helpers", () => {
       kind: "insert_effect",
       payload: { track: "track-fx", instance: "reverb-id", plugin_id: "builtin:float.reverb", at: 2 },
     });
-    expect(makeReplaceEffectChainCommand(track, [...effects].reverse(), "Move delay").commands[0]).toEqual({
-      kind: "replace_plugin_chain",
-      payload: { track: "track-fx", plugin_ids: ["builtin:float.delay", "builtin:float.eq"] },
+    expect(makeReorderEffectChainCommand(track, [...effects].reverse(), "Move delay").commands[0]).toEqual({
+      kind: "reorder_plugin_chain",
+      payload: { track: "track-fx", instances: ["delay-id", "eq-id"] },
     });
+  });
+
+  it("addresses duplicate plug-ins by instance and keeps reordering non-destructive", () => {
+    const duplicate = { ...effects[0], id: "second-eq", params: { gain: -6 } };
+    const batch = makeReorderEffectChainCommand(track, [duplicate, effects[0]], "Move EQ");
+    expect(batch.commands).toEqual([{
+      kind: "reorder_plugin_chain",
+      payload: { track: "track-fx", instances: ["second-eq", "eq-id"] },
+    }]);
+    expect(isDestructiveBatch(batch)).toBe(false);
   });
 
   it("inserts a catalog VST3 effect through insert_effect with its stable plugin id", () => {
@@ -653,13 +665,27 @@ describe("instrument and destructive batch helpers", () => {
     expect(isInstrumentEffect(eqEffect)).toBe(false);
   });
 
+  it("keeps missing catalog roles unknown until metadata identifies them", () => {
+    const effect: EffectInstance = {
+      id: "missing-synth", stable_slot_id: "missing-slot", plugin_id: { backend: "vst3", id: "synth" },
+      params: {}, enabled: true, state_ref: null, latency_samples: 0,
+    };
+    expect(isEffectRoleKnown(effect)).toBe(false);
+    expect(() => makeInsertOrReplaceInstrumentCommand({ track_id: "unknown-track", kind: "midi", name: "Unknown", effects: [effect], gain_db: 0, pan: 0, mute: false, solo: false, plugin_health: [], automation: [], clips: [] },
+      "builtin:float.synth", "new-instance", "Synth", [])).toThrow("unconfirmed");
+    expect(isEffectRoleKnown(effect, [{ id: "vst3:synth", backend: "vst3", name: "Synth", role: "instrument", available: false, enabled: true, bundle_path: null }])).toBe(true);
+    expect(isEffectRoleKnown({ ...effect, plugin_id: { backend: "built_in", id: "float.eq" } })).toBe(true);
+    expect(isEffectRoleKnown({ ...effect, plugin_id: { backend: "built_in", id: "float.synth" } })).toBe(true);
+    expect(isEffectRoleKnown({ ...effect, plugin_id: { backend: "built_in", id: "unknown" } })).toBe(false);
+  });
+
   it("identifies destructive batches including replace_plugin_chain and delete_track", () => {
     const dummyTrack = {
       track_id: "tr-1",
       effects: [],
     } as unknown as TrackDetail;
 
-    // replace_plugin_chain used for effect/instrument removal and reorder
+    // Chain replacement used for effect/instrument removal.
     const replaceBatch = makeReplaceEffectChainCommand(dummyTrack, [], "Remove device");
     expect(isDestructiveBatch(replaceBatch)).toBe(true);
 

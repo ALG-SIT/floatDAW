@@ -8,6 +8,7 @@ interface Props {
   /** Commits an explicit value, so the parent never resolves it from a stale draft. */
   onCommit: (value: number) => void;
   onCancel?: () => void;
+  readoutPosition?: "below" | "above";
 }
 
 const WHEEL_COMMIT_DELAY_MS = 120;
@@ -28,7 +29,7 @@ const WHEEL_COMMIT_DELAY_MS = 120;
  *   can never confirm an abandoned preview. Only an uninterrupted wheel
  *   gesture still pending at unmount is flushed.
  */
-export default function Fader({ value, onChange, onCommit, onCancel }: Props) {
+export default function Fader({ value, onChange, onCommit, onCancel, readoutPosition = "below" }: Props) {
   const { t } = useI18n();
   const [editing, setEditing] = useState(false);
   const travelRef = useRef<HTMLDivElement | null>(null);
@@ -182,7 +183,38 @@ export default function Fader({ value, onChange, onCommit, onCancel }: Props) {
     }
   };
 
-  return <div className="fader-control">
+  const readout = editing ? <input className="fader-value-input" type="text" inputMode="decimal" aria-label={t("track.gain")} autoFocus defaultValue={value.toFixed(1)} onFocus={event => event.currentTarget.select()}
+      onBlur={(e) => {
+        const raw = e.target.value.trim();
+        const escaped = editEscapedRef.current;
+        editEscapedRef.current = false;
+        // Escape or an empty/cleared field abandons the edit: never coerce "" to 0.
+        if (!escaped && raw !== "" && Number.isFinite(Number(raw))) {
+          const next = Math.max(FADER_MIN_DB, Math.min(FADER_MAX_DB, Number(raw)));
+          dropWheel();
+          send(next);
+          onCommit(next);
+        } else if (!escaped) {
+          onCancel?.();
+        }
+        setEditing(false);
+      }}
+      onKeyDown={e => {
+        if (e.key === "Enter") e.currentTarget.blur();
+        else if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          // Abandon the edit without committing. Closing directly (rather than
+          // via blur) keeps a single onBlur path; if unmounting the focused
+          // input fires blur, the flag still guards it.
+          editEscapedRef.current = true;
+          onCancel?.();
+          setEditing(false);
+        }
+      }} /> : <button type="button" className="fader-value" title={`${t("track.gain")}: ${formatDb(value)} dB`} onClick={() => { dropWheel(); editEscapedRef.current = false; setEditing(true); }}>{formatDb(value)} dB</button>;
+
+  return <div className={`fader-control${readoutPosition === "above" ? " fader-readout-first" : ""}`}>
+    {readoutPosition === "above" && <div className="fader-readout-above">{readout}</div>}
     <div className="fader-scale">{/* No -inf tick: it sits below the travel and collided with the dB readout. */}{[6, 0, -30].map(db => <i key={db} style={{ bottom: `${dbToUnit(db) * 100}%` }}>{db > 0 ? "+6" : db}</i>)}</div>
     <div ref={travelRef} className="fader-travel" role="slider" tabIndex={0}
       aria-label={t("track.gain")} aria-valuemin={FADER_MIN_DB} aria-valuemax={FADER_MAX_DB}
@@ -219,34 +251,6 @@ export default function Fader({ value, onChange, onCommit, onCancel }: Props) {
       }}>
       <span style={{ bottom: `calc(${dbToUnit(value) * 100}% - 7px)` }} />
     </div>
-    {editing ? <input className="fader-value-input" type="text" inputMode="decimal" aria-label={t("track.gain")} autoFocus defaultValue={value.toFixed(1)} onFocus={event => event.currentTarget.select()}
-      onBlur={(e) => {
-        const raw = e.target.value.trim();
-        const escaped = editEscapedRef.current;
-        editEscapedRef.current = false;
-        // Escape or an empty/cleared field abandons the edit: never coerce "" to 0.
-        if (!escaped && raw !== "" && Number.isFinite(Number(raw))) {
-          const next = Math.max(FADER_MIN_DB, Math.min(FADER_MAX_DB, Number(raw)));
-          dropWheel();
-          send(next);
-          onCommit(next);
-        } else if (!escaped) {
-          onCancel?.();
-        }
-        setEditing(false);
-      }}
-      onKeyDown={e => {
-        if (e.key === "Enter") e.currentTarget.blur();
-        else if (e.key === "Escape") {
-          e.preventDefault();
-          e.stopPropagation();
-          // Abandon the edit without committing. Closing directly (rather than
-          // via blur) keeps a single onBlur path; if unmounting the focused
-          // input fires blur, the flag still guards it.
-          editEscapedRef.current = true;
-          onCancel?.();
-          setEditing(false);
-        }
-      }} /> : <button type="button" className="fader-value" title={`${t("track.gain")}: ${formatDb(value)} dB`} onClick={() => { dropWheel(); editEscapedRef.current = false; setEditing(true); }}>{formatDb(value)} dB</button>}
+    {readoutPosition === "below" && readout}
   </div>;
 }

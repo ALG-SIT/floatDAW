@@ -37,6 +37,7 @@ describe("Fader", () => {
     onChange?: (v: number) => void;
     onCommit?: (v: number) => void;
     onCancel?: () => void;
+    readoutPosition?: "below" | "above";
   }) {
     const onChange = props.onChange ?? vi.fn();
     const onCommit = props.onCommit ?? vi.fn();
@@ -44,7 +45,7 @@ describe("Fader", () => {
     await act(async () => {
       root.render(
         <I18nProvider initialLanguage="en">
-          <Fader value={props.value} onChange={onChange} onCommit={onCommit} onCancel={onCancel} />
+          <Fader value={props.value} onChange={onChange} onCommit={onCommit} onCancel={onCancel} readoutPosition={props.readoutPosition} />
         </I18nProvider>,
       );
     });
@@ -60,6 +61,24 @@ describe("Fader", () => {
   function travel(): HTMLElement {
     return container.querySelector(".fader-travel") as HTMLElement;
   }
+
+  it("keeps the gain readout before the slider when positioned above", async () => {
+    await renderFader({ value: -6, readoutPosition: "above" });
+    const readout = container.querySelector(".fader-value")!;
+    expect(readout.compareDocumentPosition(travel()) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    expect(container.querySelector(".fader-readout-above")?.contains(readout)).toBe(true);
+    await act(async () => { (readout as HTMLButtonElement).click(); });
+    const input = container.querySelector(".fader-value-input")!;
+    expect(container.querySelector(".fader-readout-above")?.contains(input)).toBe(true);
+    expect(input.compareDocumentPosition(travel()) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+  });
+
+  it("keeps the default gain readout after the slider", async () => {
+    await renderFader({ value: -6 });
+    const readout = container.querySelector(".fader-value")!;
+    expect(travel().compareDocumentPosition(readout) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    expect(container.querySelector(".fader-readout-above")).toBeNull();
+  });
 
   function stubRect(el: HTMLElement, top: number, height: number) {
     el.getBoundingClientRect = () =>
