@@ -48,6 +48,15 @@ function Assert-Command {
 Assert-Command -Name 'cargo' -Hint 'Install Rust via https://rustup.rs (MSVC toolchain).'
 Assert-Command -Name 'npm' -Hint 'Install Node.js 22 or newer.'
 
+if ([string]::IsNullOrWhiteSpace($env:MSYS2_LOCATION)) {
+    throw 'MSYS2_LOCATION is required. Set it to your MSYS2 installation root (for example C:\msys64). See docs/windows_build.md.'
+}
+foreach ($tool in @('usr\bin\bash.exe', 'usr\bin\cygpath.exe', 'usr\bin\make.exe', 'usr\bin\tar.exe', 'ucrt64\bin\gcc.exe', 'ucrt64\bin\pkgconf.exe', 'ucrt64\bin\objdump.exe')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $env:MSYS2_LOCATION $tool) -PathType Leaf)) {
+        throw "MSYS2 UCRT64 tool is missing: $tool. Install the packages in docs/windows_build.md."
+    }
+}
+
 # Tauri と aws-lc-sys は MSVC のリンカとヘッダを必要とする。link.exe が無い状態で
 # 走らせると、20 分以上コンパイルしてからリンク段階で落ちる。
 if (-not (Get-Command 'link.exe' -ErrorAction SilentlyContinue)) {

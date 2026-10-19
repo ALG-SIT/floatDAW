@@ -75,7 +75,7 @@ pub enum MediaError {
     #[error("proxy WAV encode failed: {0}")]
     ProxyEncode(String),
     /// The requested export format needs an external encoder that is unavailable.
-    #[error("audio export format {format} requires ffmpeg; install ffmpeg or choose WAV")]
+    #[error("bundled FFmpeg is unavailable for {format} export; reinstall Float DAW or choose WAV")]
     ExportEncoderUnavailable {
         /// Output format name.
         format: String,
@@ -1451,17 +1451,26 @@ fn spawn_ffmpeg_exporter(
     sample_rate: u32,
     bits_per_sample: u16,
 ) -> Result<(Child, ChildStdin), MediaError> {
-    let mut candidates = Vec::new();
-    if let Some(configured) = std::env::var_os("FLOAT_FFMPEG_PATH") {
-        candidates.push(PathBuf::from(configured));
-    } else {
-        candidates.push(PathBuf::from("ffmpeg"));
-        candidates.extend([
+    let executable_path = std::env::current_exe().ok();
+    let (development_override, development_fallbacks) = if cfg!(debug_assertions) {
+        let override_path = std::env::var_os("FLOAT_FFMPEG_PATH").map(PathBuf::from);
+        let fallbacks = [
+            PathBuf::from("ffmpeg"),
             PathBuf::from("/opt/homebrew/bin/ffmpeg"),
             PathBuf::from("/usr/local/bin/ffmpeg"),
             PathBuf::from("/opt/local/bin/ffmpeg"),
-        ]);
-    }
+        ];
+        (override_path, fallbacks.to_vec())
+    } else {
+        (None, Vec::new())
+    };
+    let candidates = resolve_ffmpeg_candidates(
+        executable_path.as_deref(),
+        option_env!("FLOAT_MEDIA_TARGET_TRIPLE"),
+        cfg!(windows),
+        development_override,
+        development_fallbacks,
+    );
     spawn_ffmpeg_exporter_with_candidates(
         temp_path,
         format,
@@ -1470,6 +1479,35 @@ fn spawn_ffmpeg_exporter(
         bits_per_sample,
         candidates,
     )
+}
+
+/// Selects a bundled executable first, then optional development-only fallbacks.
+fn resolve_ffmpeg_candidates(
+    executable_path: Option<&Path>,
+    target_triple: Option<&str>,
+    windows: bool,
+    development_override: Option<PathBuf>,
+    development_fallbacks: Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    let executable_name = if windows { "ffmpeg.exe" } else { "ffmpeg" };
+    let mut bundled = Vec::new();
+    if let Some(directory) = executable_path.and_then(Path::parent) {
+        bundled.push(directory.join(executable_name));
+        if let Some(target_triple) = target_triple {
+            bundled.push(directory.join(format!(
+                "ffmpeg-{target_triple}{}",
+                if windows { ".exe" } else { "" }
+            )));
+        }
+    }
+    if let Some(existing) = bundled.into_iter().find(|path| path.is_file()) {
+        return vec![existing];
+    }
+
+    development_override
+        .into_iter()
+        .chain(development_fallbacks)
+        .collect()
 }
 
 fn spawn_ffmpeg_exporter_with_candidates(
@@ -1482,6 +1520,11 @@ fn spawn_ffmpeg_exporter_with_candidates(
 ) -> Result<(Child, ChildStdin), MediaError> {
     for binary in candidates {
         let mut command = Command::new(&binary);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
         command
             .args(["-hide_banner", "-loglevel", "error", "-f", "f32le", "-ar"])
             .arg(sample_rate.to_string())
@@ -2041,6 +2084,150 @@ mod publish_if_absent_tests {
 mod export_encoder_tests {
     use super::*;
 
+    fn installed_ffmpeg_for_test() -> Option<PathBuf> {
+        let executable_name = format!("ffmpeg{}", std::env::consts::EXE_SUFFIX);
+        let mut candidates = std::env::var_os("FLOAT_FFMPEG_PATH")
+            .map(PathBuf::from)
+            .into_iter()
+            .collect::<Vec<_>>();
+        if let Some(path) = std::env::var_os("PATH") {
+            candidates.extend(
+                std::env::split_paths(&path).map(|directory| directory.join(&executable_name)),
+            );
+        }
+        candidates.extend([
+            PathBuf::from("/opt/homebrew/bin/ffmpeg"),
+            PathBuf::from("/usr/local/bin/ffmpeg"),
+            PathBuf::from("/opt/local/bin/ffmpeg"),
+        ]);
+        candidates.into_iter().find(|candidate| {
+            candidate.is_file()
+                && Command::new(candidate)
+                    .arg("-version")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|status| status.success())
+        })
+    }
+
+    #[test]
+    fn bundled_ffmpeg_has_priority_over_development_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("float-daw");
+        let bundled = dir.path().join("ffmpeg");
+        let override_path = dir.path().join("developer-ffmpeg");
+        fs::write(&bundled, b"bundled").unwrap();
+        fs::write(&override_path, b"override").unwrap();
+
+        let candidates = resolve_ffmpeg_candidates(
+            Some(&executable),
+            Some("aarch64-apple-darwin"),
+            false,
+            Some(override_path.clone()),
+            vec![PathBuf::from("ffmpeg")],
+        );
+
+        assert_eq!(candidates, vec![bundled]);
+    }
+
+    #[test]
+    fn resolver_accepts_tauri_target_suffixed_bundle_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("float-daw");
+        let suffixed = dir.path().join("ffmpeg-aarch64-apple-darwin");
+        fs::write(&suffixed, b"bundled").unwrap();
+
+        let candidates = resolve_ffmpeg_candidates(
+            Some(&executable),
+            Some("aarch64-apple-darwin"),
+            false,
+            None,
+            vec![PathBuf::from("ffmpeg")],
+        );
+
+        assert_eq!(candidates, vec![suffixed]);
+    }
+
+    #[test]
+    fn windows_resolver_uses_exe_names_for_plain_and_suffixed_binaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("float-daw.exe");
+        let suffixed = dir.path().join("ffmpeg-x86_64-pc-windows-msvc.exe");
+        fs::write(&suffixed, b"bundled").unwrap();
+
+        let candidates = resolve_ffmpeg_candidates(
+            Some(&executable),
+            Some("x86_64-pc-windows-msvc"),
+            true,
+            None,
+            vec![PathBuf::from("ffmpeg.exe")],
+        );
+
+        assert_eq!(candidates, vec![suffixed]);
+    }
+
+    #[test]
+    fn compressed_formats_export_using_an_explicit_binary_path() {
+        let Some(ffmpeg) = installed_ffmpeg_for_test() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let formats: [(ExportFormat, &str, usize, &[u8]); 4] = [
+            (ExportFormat::Flac, "flac", 0, b"fLaC"),
+            (ExportFormat::Mp3, "mp3", 0, b"ID3"),
+            (ExportFormat::M4a, "m4a", 4, b"ftyp"),
+            (ExportFormat::Aac, "aac", 0, &[0xff, 0xf1]),
+        ];
+        let mut pcm = Vec::with_capacity(4_800 * 2 * std::mem::size_of::<f32>());
+        for frame in 0..4_800 {
+            let sample = (frame as f32 * 0.05).sin() * 0.4;
+            pcm.extend_from_slice(&sample.to_le_bytes());
+            pcm.extend_from_slice(&sample.to_le_bytes());
+        }
+
+        for (format, extension, signature_offset, signature) in formats {
+            let output = dir.path().join(format!("render.{extension}"));
+            let (mut child, mut stdin) = spawn_ffmpeg_exporter_with_candidates(
+                &output,
+                format,
+                2,
+                48_000,
+                if format == ExportFormat::Flac { 24 } else { 16 },
+                [ffmpeg.clone()],
+            )
+            .unwrap();
+            stdin.write_all(&pcm).unwrap();
+            drop(stdin);
+            let status = child.wait().unwrap();
+            assert!(status.success(), "{extension} ffmpeg export failed");
+            let bytes = fs::read(output).unwrap();
+            assert_eq!(
+                &bytes[signature_offset..signature_offset + signature.len()],
+                signature,
+                "{extension} output signature"
+            );
+        }
+    }
+
+    #[test]
+    fn development_fallbacks_are_used_only_when_no_bundled_binary_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("float-daw");
+        let override_path = dir.path().join("developer-ffmpeg");
+        let path_fallback = PathBuf::from("ffmpeg");
+
+        let candidates = resolve_ffmpeg_candidates(
+            Some(&executable),
+            Some("aarch64-apple-darwin"),
+            false,
+            Some(override_path.clone()),
+            vec![path_fallback.clone()],
+        );
+
+        assert_eq!(candidates, vec![override_path, path_fallback]);
+    }
+
     #[test]
     fn reports_the_requested_format_when_ffmpeg_is_unavailable() {
         let result = spawn_ffmpeg_exporter_with_candidates(
@@ -2055,6 +2242,11 @@ mod export_encoder_tests {
             result,
             Err(MediaError::ExportEncoderUnavailable { ref format }) if format == "FLAC"
         ));
+        let error = MediaError::ExportEncoderUnavailable {
+            format: "FLAC".to_owned(),
+        };
+        assert!(error.to_string().contains("reinstall Float DAW"));
+        assert!(!error.to_string().contains("install ffmpeg"));
     }
 
     #[test]

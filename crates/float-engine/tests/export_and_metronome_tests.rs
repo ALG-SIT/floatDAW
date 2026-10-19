@@ -263,7 +263,7 @@ fn test_audio_export_mixdown_and_stems() {
             flac_result
                 .error
                 .as_deref()
-                .is_some_and(|error| error.contains("requires ffmpeg"))
+                .is_some_and(|error| error.contains("bundled FFmpeg is unavailable"))
         );
         assert_eq!(std::fs::read(&flac_path).unwrap(), b"previous export");
     }

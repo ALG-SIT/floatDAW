@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { FFMPEG_SOURCES, prepareFfmpeg } from "./prepare-ffmpeg.mjs";
 
 export function generateMacInfoPlist({
   bundleIdentifier = "com.floatdaw.plugin-host",
@@ -77,7 +78,11 @@ export function signMacHostBundle({
 
 export function generateSidecarBundleConfig(platform = process.platform) {
   const bundle = {
-    externalBin: ["binaries/float-plugin-host", "binaries/float-vst3-scanner"],
+    externalBin: ["binaries/float-plugin-host", "binaries/float-vst3-scanner", "binaries/ffmpeg"],
+    resources: {
+      "factory/": "factory/",
+      "binaries/ffmpeg-source/": "third-party/ffmpeg/",
+    },
   };
   if (platform === "darwin") {
     // Nested code belongs in Helpers, not in the data-resource directory.
@@ -154,7 +159,7 @@ export function writeSidecarBundleConfig({
   return { configPath, config };
 }
 
-export function prepareSidecars({
+export async function prepareSidecars({
   desktopDir,
   workspaceDir,
   platform = process.platform,
@@ -167,6 +172,13 @@ export function prepareSidecars({
     encoding: "utf8",
   }).trim();
   if (!triple) throw new Error("rustc did not return a host target triple");
+
+  const ffmpeg = await prepareFfmpeg({
+    desktopDir: desktop,
+    workspaceDir: workspace,
+    platform,
+    targetTriple: triple,
+  });
 
   execFileSync("cargo", [
     "build", "--release",
@@ -192,6 +204,7 @@ export function prepareSidecars({
     copyFileSync(join(source, `${name}${extension}`), join(destination, `${name}-${triple}${extension}`));
     stagedFiles.push(`${name}-${triple}${extension}`);
   }
+  stagedFiles.push(`ffmpeg-${triple}${extension}`);
 
   // floatctl needs no sidecar or resource entry: Tauri bundles every cargo
   // bin target of the app package (observed: Contents/MacOS/floatctl in the
@@ -215,6 +228,16 @@ export function prepareSidecars({
     profile: "release",
     vst3_sdk_bridge: bridge.ok && bridge.vst3_sdk_bridge === true,
     vst3_scanner: `binaries/float-vst3-scanner-${triple}${extension}`,
+    ffmpeg: {
+      version: FFMPEG_SOURCES.ffmpeg.version,
+      lame_version: FFMPEG_SOURCES.lame.version,
+      source_sha256: {
+        ffmpeg: FFMPEG_SOURCES.ffmpeg.sha256,
+        lame: FFMPEG_SOURCES.lame.sha256,
+      },
+      pipe_smoke_exports: ffmpeg.smokeExports,
+      resources: "third-party/ffmpeg/",
+    },
     floatctl_built: true,
     files: stagedFiles,
     generated_by: "prepare-sidecars.mjs",
@@ -245,5 +268,8 @@ export function prepareSidecars({
 
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1]);
 if (isMain) {
-  prepareSidecars();
+  prepareSidecars().catch((error) => {
+    console.error(`[prepare-sidecars] ${error.message}`);
+    process.exitCode = 1;
+  });
 }

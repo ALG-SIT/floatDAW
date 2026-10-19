@@ -1655,8 +1655,18 @@ fn build_native_menu<R: tauri::Runtime>(
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 
     let japanese = native_menu_is_japanese(app);
-    #[cfg(target_os = "macos")]
-    let about = PredefinedMenuItem::about(app, None, None)?;
+    let encoder_notice = "Audio export uses FFmpeg (https://ffmpeg.org) and LAME (https://lame.sourceforge.io), licensed under LGPL 2.1 or later. License texts, corresponding source archives and build instructions are included in the app resources under third-party/ffmpeg.";
+    let about = PredefinedMenuItem::about(
+        app,
+        None,
+        Some(tauri::menu::AboutMetadata {
+            name: Some("Float DAW".into()),
+            version: Some(app.package_info().version.to_string()),
+            comments: Some(encoder_notice.into()),
+            credits: Some(encoder_notice.into()),
+            ..Default::default()
+        }),
+    )?;
     let new_project = MenuItem::with_id(
         app,
         "project.new",
@@ -1834,7 +1844,7 @@ fn build_native_menu<R: tauri::Runtime>(
         app,
         native_menu_text(japanese, "ヘルプ", "Help"),
         true,
-        &[&PredefinedMenuItem::about(app, None, None)?, &shortcuts],
+        &[&about, &shortcuts],
     )?;
 
     let window_menu = Submenu::with_items(

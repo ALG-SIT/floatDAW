@@ -60,6 +60,7 @@
     "shortDescription": "A DAW where humans and AI share one editing language.",
     "longDescription": "Float DAW is a desktop digital audio workstation whose UI and AI agents issue the same Command objects through a single validating CommandBus.",
     "macOS": {
+      "minimumSystemVersion": "11.0",
       "signingIdentity": "-",
       "entitlements": "../scripts/main-app.entitlements.plist"
     },
