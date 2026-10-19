@@ -14,18 +14,14 @@ import {
   assertVst3BridgeForDistribution,
 } from "./prepare-sidecars.mjs";
 import {
-  FFMPEG_SOURCES,
-  assertSha256,
-  downloadVerifiedArchive,
-  validateFfmpegCapabilities,
-  validateFfmpegDynamicDependencies,
-  windowsMsysContext,
-  queryAndValidateFfmpeg,
-  validateMacMinimumOs,
+  LAME_SOURCE,
   MACOS_DEPLOYMENT_TARGET,
-  sourcePackage,
-  extractVerifiedArchive,
-} from "./prepare-ffmpeg.mjs";
+  peImportedDlls,
+  smokeMp3Encoder,
+  validateDynamicDependencies,
+  validateMacMinimumOs,
+  writeLameSourcePackage,
+} from "./prepare-mp3-encoder.mjs";
 
 test("generateMacInfoPlist produces valid Info.plist with LSUIElement=true and independent bundle identifier", () => {
   const plist = generateMacInfoPlist({
@@ -104,14 +100,24 @@ test("generateSidecarBundleConfig generates sidecars and Helpers mapping for dar
   const darwinConfig = generateSidecarBundleConfig("darwin");
   assert.deepEqual(darwinConfig, {
     bundle: {
-      externalBin: ["binaries/float-plugin-host", "binaries/float-vst3-scanner", "binaries/ffmpeg"],
+      externalBin: ["binaries/float-plugin-host", "binaries/float-vst3-scanner", "binaries/float-mp3-encoder"],
       resources: {
         "factory/": "factory/",
-        "binaries/ffmpeg-source/": "third-party/ffmpeg/",
+        "binaries/lame-source/": "third-party/lame/",
+        "../../../crates/float-alac/LICENSE-MIT": "third-party/alac/LICENSE-MIT",
+        "../../../crates/float-alac/LICENSE-APACHE": "third-party/alac/LICENSE-APACHE",
       },
       macOS: { files: { "Helpers/FloatPluginHost.app": "binaries/FloatPluginHost.app" } },
     },
   });
+});
+
+test("bundled third-party license sources exist", () => {
+  const srcTauri = new URL("../src-tauri/", import.meta.url);
+  for (const source of Object.keys(generateSidecarBundleConfig("darwin").bundle.resources)) {
+    if (source.startsWith("binaries/")) continue; // generated during packaging
+    assert.ok(existsSync(new URL(source, srcTauri)), `${source} is missing`);
+  }
 });
 
 test("generateSidecarBundleConfig excludes macOS code for non-darwin platforms", () => {
@@ -119,10 +125,12 @@ test("generateSidecarBundleConfig excludes macOS code for non-darwin platforms",
     const config = generateSidecarBundleConfig(plat);
     assert.deepEqual(config, {
       bundle: {
-        externalBin: ["binaries/float-plugin-host", "binaries/float-vst3-scanner", "binaries/ffmpeg"],
+        externalBin: ["binaries/float-plugin-host", "binaries/float-vst3-scanner", "binaries/float-mp3-encoder"],
         resources: {
           "factory/": "factory/",
-          "binaries/ffmpeg-source/": "third-party/ffmpeg/",
+          "binaries/lame-source/": "third-party/lame/",
+        "../../../crates/float-alac/LICENSE-MIT": "third-party/alac/LICENSE-MIT",
+        "../../../crates/float-alac/LICENSE-APACHE": "third-party/alac/LICENSE-APACHE",
         },
       },
     }, `platform ${plat} must exclude macOS bundles`);
@@ -140,10 +148,12 @@ test("writeSidecarBundleConfig creates valid sidecars.bundle.conf.json on disk f
     const darwinParsed = JSON.parse(readFileSync(darwinResult.configPath, "utf8"));
     assert.deepEqual(darwinParsed, {
       bundle: {
-        externalBin: ["binaries/float-plugin-host", "binaries/float-vst3-scanner", "binaries/ffmpeg"],
+        externalBin: ["binaries/float-plugin-host", "binaries/float-vst3-scanner", "binaries/float-mp3-encoder"],
         resources: {
           "factory/": "factory/",
-          "binaries/ffmpeg-source/": "third-party/ffmpeg/",
+          "binaries/lame-source/": "third-party/lame/",
+        "../../../crates/float-alac/LICENSE-MIT": "third-party/alac/LICENSE-MIT",
+        "../../../crates/float-alac/LICENSE-APACHE": "third-party/alac/LICENSE-APACHE",
         },
         macOS: { files: { "Helpers/FloatPluginHost.app": "binaries/FloatPluginHost.app" } },
       },
@@ -344,184 +354,121 @@ test("queryScannerCapabilities parses the actual scanner capability report", () 
   assert.ok(failed.reason.includes("ENOENT"));
 });
 
-test("FFmpeg sources are pinned to official HTTPS releases and known SHA-256 values", () => {
-  assert.equal(FFMPEG_SOURCES.ffmpeg.url, "https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz");
-  assert.equal(FFMPEG_SOURCES.ffmpeg.sha256, "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e");
-  assert.equal(FFMPEG_SOURCES.lame.url, "https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz");
-  assert.equal(FFMPEG_SOURCES.lame.sha256, "ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e");
-  assert.throws(() => assertSha256(Buffer.from("wrong"), FFMPEG_SOURCES.ffmpeg.sha256, "fixture"), /SHA-256 mismatch/);
+test("vendored LAME records the official archive it was taken from", () => {
+  assert.equal(LAME_SOURCE.url, "https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz");
+  assert.equal(LAME_SOURCE.sha256, "ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e");
+  const vendorNote = readFileSync(new URL("../../../crates/float-mp3-encoder/vendor/README.md", import.meta.url), "utf8");
+  assert.ok(vendorNote.includes(LAME_SOURCE.sha256));
 });
 
-test("FFmpeg source download requires HTTPS and verifies bytes before writing cache", async () => {
-  const root = mkdtempSync(join(tmpdir(), "float-ffmpeg-download-"));
+test("MP3 encoder dynamic dependencies are restricted to operating system libraries", () => {
+  const mac = "binary:\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)\n\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 2420.0.0)";
+  assert.equal(validateDynamicDependencies(mac, "darwin").length, 2);
+  assert.throws(() => validateDynamicDependencies(`${mac}\n\t/opt/homebrew/lib/libmp3lame.dylib (compatibility version 1.0.0, current version 1.0.0)`, "darwin"), /non-system dynamic dependencies/);
+  const windows = "DLL Name: KERNEL32.dll\nDLL Name: VCRUNTIME140.dll\nDLL Name: api-ms-win-crt-runtime-l1-1-0.dll";
+  assert.equal(validateDynamicDependencies(windows, "win32").length, 3);
+  assert.throws(() => validateDynamicDependencies(`${windows}\nDLL Name: libmp3lame-0.dll`, "win32"), /non-system dynamic dependencies/);
+  assert.throws(() => validateDynamicDependencies("", "darwin"), /could not read/);
+});
+
+test("PE import reader lists the DLLs of a minimal PE32+ executable", () => {
+  const bytes = Buffer.alloc(0x400);
+  bytes.writeUInt16LE(0x5a4d, 0);
+  bytes.writeUInt32LE(0x80, 0x3c);
+  bytes.writeUInt32LE(0x00004550, 0x80);
+  bytes.writeUInt16LE(1, 0x86); // one section
+  bytes.writeUInt16LE(240, 0x94); // PE32+ optional header size
+  const optional = 0x98;
+  bytes.writeUInt16LE(0x20b, optional);
+  bytes.writeUInt32LE(0x1000, optional + 112 + 8); // import directory RVA
+  const section = optional + 240;
+  bytes.writeUInt32LE(0x200, section + 8); // virtual size
+  bytes.writeUInt32LE(0x1000, section + 12); // virtual address
+  bytes.writeUInt32LE(0x200, section + 16); // raw size
+  bytes.writeUInt32LE(0x200, section + 20); // raw offset
+  bytes.writeUInt32LE(0x1100, 0x200 + 12);
+  bytes.writeUInt32LE(0x1110, 0x200 + 20 + 12);
+  bytes.write("KERNEL32.dll\0", 0x300, "latin1");
+  bytes.write("VCRUNTIME140.dll\0", 0x310, "latin1");
+  assert.deepEqual(peImportedDlls(bytes), ["KERNEL32.dll", "VCRUNTIME140.dll"]);
+  assert.throws(() => peImportedDlls(Buffer.from("not a pe file at all, just text....................................")), /MZ header/);
+});
+
+test("macOS MP3 encoder minimum OS matches the app deployment target and rejects newer binaries", () => {
+  assert.deepEqual(validateMacMinimumOs("cmd LC_BUILD_VERSION\n minos 11.0\n sdk 15.0"), ["11.0"]);
+  assert.equal(MACOS_DEPLOYMENT_TARGET, "11.0");
+  assert.throws(() => validateMacMinimumOs(" minos 14.0\n"), /newer than 11.0/);
+  assert.throws(() => validateMacMinimumOs("no build version"), /could not read/);
+});
+
+test("MP3 smoke export requires a 320 kbit/s stream that starts with a LAME tag", () => {
+  const root = mkdtempSync(join(tmpdir(), "float-mp3-smoke-test-"));
+  const fakeSpawn = (bytes) => (_binary, args) => {
+    writeFileSync(args[args.indexOf("--output") + 1], bytes);
+    return { status: 0, stderr: "" };
+  };
+  const header = Buffer.from([0xff, 0xfb, 0xe4, 0x64]);
+  const tag = Buffer.concat([header, Buffer.alloc(32), Buffer.from("Info"), Buffer.alloc(100), Buffer.from("LAME3.100")]);
   try {
-    const archiveBytes = Buffer.from("verified fixture archive");
-    const source = {
-      archive: "fixture.tar.gz",
-      url: "https://example.invalid/fixture.tar.gz",
-      sha256: createHash("sha256").update(archiveBytes).digest("hex"),
-    };
-    const destination = join(root, "cache", source.archive);
-    const result = await downloadVerifiedArchive(source, destination, {
-      fetchImpl: async (url, options) => {
-        assert.equal(url, source.url);
-        assert.deepEqual(options, { redirect: "follow" });
-        return { ok: true, arrayBuffer: async () => archiveBytes };
-      },
-    });
-    assert.equal(result, destination);
-    assert.deepEqual(readFileSync(destination), archiveBytes);
-    await assert.rejects(downloadVerifiedArchive({ ...source, sha256: "0".repeat(64) }, destination), /SHA-256 mismatch/);
-    await assert.rejects(downloadVerifiedArchive({ ...source, url: "http://example.invalid/archive" }, join(root, "plain.tar.gz")), /must use HTTPS/);
+    assert.deepEqual(smokeMp3Encoder("encoder", { tempDirectory: root, spawn: fakeSpawn(tag) }), { bytes: tag.length });
+    const lowRate = Buffer.from(tag);
+    lowRate[2] = 0x94;
+    assert.throws(() => smokeMp3Encoder("encoder", { tempDirectory: root, spawn: fakeSpawn(lowRate) }), /320 kbit\/s/);
+    const untagged = Buffer.concat([header, Buffer.alloc(200)]);
+    assert.throws(() => smokeMp3Encoder("encoder", { tempDirectory: root, spawn: fakeSpawn(untagged) }), /LAME tag/);
+    assert.throws(
+      () => smokeMp3Encoder("encoder", { tempDirectory: root, spawn: () => ({ status: 1, stderr: "MP3 cannot encode" }) }),
+      /smoke export failed: MP3 cannot encode/,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("FFmpeg capability check fails closed unless required codecs, filters, muxers and LGPL flags are present", () => {
-  const reports = {
-    encoders: " A..... aac AAC (Advanced Audio Coding)\n A..... flac FLAC\n A..... libmp3lame libmp3lame MP3",
-    filters: " .. aresample A->A resample audio\n .. aformat A->A format\n .. null ..",
-    muxers: " E adts ADTS AAC\n E flac raw FLAC\n E ipod iPod H.264 MP4\n E mp3 MP3\n E mov QuickTime / MOV",
-    decoders: " A..... pcm_f32le PCM 32-bit floating-point little-endian",
-    buildconf: " --disable-gpl --disable-nonfree --disable-version3",
-    license: "ffmpeg is free software; you can redistribute it and/or\nmodify it under the terms of the GNU Lesser General Public\nLicense as published by the Free Software Foundation; either\nversion 2.1 of the License, or (at your option) any later version.",
-  };
-  assert.equal(validateFfmpegCapabilities(reports), true);
-  assert.throws(() => validateFfmpegCapabilities({ ...reports, filters: " ... anull null audio" }), /missing required filters: aresample/);
-  assert.throws(() => validateFfmpegCapabilities({ ...reports, filters: `${reports.filters}\n .. drawtext V->V` }), /unexpected enabled filters: drawtext/);
-  assert.throws(() => validateFfmpegCapabilities({ ...reports, muxers: `${reports.muxers}\n E matroska Matroska` }), /unexpected enabled muxers: matroska/);
-  assert.throws(() => validateFfmpegCapabilities({ ...reports, buildconf: " --enable-gpl --disable-nonfree --disable-version3" }), /GPL is disabled/);
-  assert.throws(() => validateFfmpegCapabilities({ ...reports, buildconf: " --disable-gpl --enable-nonfree --disable-version3" }), /nonfree components are disabled/);
-  assert.throws(() => validateFfmpegCapabilities({ ...reports, license: "GPL version 3" }), /unexpected license/);
-});
-
-test("FFmpeg command output captures large Windows PE inspection reports", () => {
-  const reports = {
-    "-encoders": " A..... aac AAC\n A..... flac FLAC\n A..... libmp3lame MP3",
-    "-filters": " .. aresample A->A",
-    "-muxers": " E adts AAC\n E flac FLAC\n E ipod iPod\n E mp3 MP3",
-    "-decoders": " A..... pcm_f32le PCM 32-bit float",
-    "-buildconf": " --disable-gpl --disable-nonfree --disable-version3",
-    "-L": "GNU Lesser General Public\nLicense; either\nversion 2.1 of the License, or any later version",
-  };
-  const calls = [];
-  queryAndValidateFfmpeg("ffmpeg.exe", {
-    execute: (_binary, args, options) => {
-      calls.push({ args, options });
-      return reports[args[1]];
-    },
-  });
-  assert.equal(calls.length, 6);
-  for (const { options } of calls) assert.equal(options.maxBuffer, 16 * 1024 * 1024);
-});
-
-test("FFmpeg dynamic dependencies are restricted to operating system libraries", () => {
-  const mac = "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 1.0.0, current version 1.0.0)";
-  assert.equal(validateFfmpegDynamicDependencies(mac, "darwin").length, 2);
-  assert.throws(() => validateFfmpegDynamicDependencies(`${mac}\n\t/opt/homebrew/lib/libmp3lame.dylib (compatibility version 1.0.0, current version 1.0.0)`, "darwin"), /non-system dynamic dependencies/);
-  const windows = "DLL Name: KERNEL32.dll\nDLL Name: bcrypt.dll\nDLL Name: api-ms-win-crt-runtime-l1-1-0.dll";
-  assert.equal(validateFfmpegDynamicDependencies(windows, "win32").length, 3);
-  assert.throws(() => validateFfmpegDynamicDependencies(`${windows}\nDLL Name: libwinpthread-1.dll`, "win32"), /non-system dynamic dependencies/);
-});
-
-test("Windows packaging selects MSYS2 UCRT64 tools and preserves the existing path", () => {
-  const original = { PATH: "C:\\Windows\\System32", MSYS2_LOCATION: "C:\\msys64", KEEP: "value" };
-  const context = windowsMsysContext({ platform: "win32", env: original, exists: () => true });
-  const normalize = (path) => path.replaceAll("\\", "/");
-  assert.equal(normalize(context.bash), "C:/msys64/usr/bin/bash.exe");
-  assert.equal(normalize(context.cygpath), "C:/msys64/usr/bin/cygpath.exe");
-  assert.ok(normalize(context.env.PATH).startsWith("C:/msys64/ucrt64/bin;C:/msys64/usr/bin;"));
-  assert.ok(context.env.PATH.endsWith(original.PATH));
-  assert.equal(context.env.MSYSTEM, "UCRT64");
-  assert.equal(context.env.MINGW_PREFIX, "/ucrt64");
-  assert.equal(original.PATH, "C:\\Windows\\System32", "the caller environment must remain unchanged");
-  assert.throws(() => windowsMsysContext({ platform: "win32", env: { PATH: original.PATH } }), /MSYS2_LOCATION is required/);
-  assert.throws(() => windowsMsysContext({ platform: "win32", env: original, exists: (path) => path.endsWith("gcc.exe") }), /MSYS2 UCRT64 is incomplete/);
-  assert.deepEqual(windowsMsysContext({ platform: "darwin", env: original }), { bash: "bash", env: original, cygpath: "cygpath" });
-});
-
-test("macOS FFmpeg minimum OS matches the app deployment target and rejects newer binaries", () => {
-  assert.equal(MACOS_DEPLOYMENT_TARGET, "11.0");
-  assert.deepEqual(validateMacMinimumOs("Load command 1\n cmd LC_BUILD_VERSION\n minos 11.0\n sdk 15.0\n"), ["11.0"]);
-  assert.deepEqual(validateMacMinimumOs("minos 10.15\nminos 11.0\n"), ["10.15", "11.0"]);
-  assert.throws(() => validateMacMinimumOs("minos 26.2\n"), /newer than 11.0/);
-  assert.throws(() => validateMacMinimumOs("no build version load command"), /could not read/);
-});
-
-test("FFmpeg source package is rebuilt cleanly with both licenses and reproducible build instructions", () => {
-  const root = mkdtempSync(join(tmpdir(), "float-ffmpeg-source-package-"));
+test("LAME source package holds a standalone encoder crate, both licenses, and build instructions", () => {
+  const root = mkdtempSync(join(tmpdir(), "float-lame-source-package-"));
   try {
+    const workspace = join(root, "workspace");
+    const crate = join(workspace, "crates", "float-mp3-encoder");
+    for (const [path, content] of [
+      [join(crate, "build.rs"), "fn main() {}"],
+      [join(crate, "csrc", "config.h"), "/* config */"],
+      [join(crate, "src", "main.rs"), "fn main() {}"],
+      [join(crate, "vendor", "lame-3.100", "COPYING"), "LAME LGPL"],
+      [join(crate, "vendor", "lame-3.100", "LICENSE"), "LAME license"],
+      [join(crate, "COPYING.LGPLv2.1"), "LGPL 2.1"],
+    ]) {
+      mkdirSync(join(path, ".."), { recursive: true });
+      writeFileSync(path, content);
+    }
     const desktop = join(root, "desktop");
-    const source = join(root, "sources");
-    const ffmpeg = join(source, "ffmpeg-9.0.2");
-    const lame = join(source, "lame-3.100");
-    mkdirSync(ffmpeg, { recursive: true });
-    mkdirSync(lame, { recursive: true });
-    for (const [path, contents] of [
-      [join(ffmpeg, "COPYING.LGPLv2.1"), "ffmpeg LGPL"],
-      [join(ffmpeg, "LICENSE.md"), "ffmpeg license"],
-      [join(lame, "COPYING"), "lame copyright"],
-      [join(lame, "LICENSE"), "lame license"],
-    ]) writeFileSync(path, contents);
-    const archives = {
-      ffmpeg: { path: join(root, "ffmpeg-9.0.2.tar.xz"), spec: FFMPEG_SOURCES.ffmpeg },
-      lame: { path: join(root, "lame-3.100.tar.gz"), spec: FFMPEG_SOURCES.lame },
-    };
-    for (const archive of Object.values(archives)) writeFileSync(archive.path, "archive");
-    const buildScript = join(root, "build-ffmpeg.sh");
-    writeFileSync(buildScript, "#!/bin/sh\n");
-    const packageDir = join(desktop, "src-tauri", "binaries", "ffmpeg-source");
-    mkdirSync(packageDir, { recursive: true });
-    writeFileSync(join(packageDir, "stale-from-older-version.txt"), "remove me");
-    sourcePackage({
-      desktop,
-      sourceArchives: archives,
-      ffmpegSource: ffmpeg,
-      lameSource: lame,
-      buildScript,
-      targetTriple: "aarch64-apple-darwin",
-      buildconf: "--disable-gpl --disable-version3 --disable-nonfree",
-      compiler: "Apple clang 17",
-      deploymentTarget: MACOS_DEPLOYMENT_TARGET,
-    });
-    assert.equal(existsSync(join(packageDir, "stale-from-older-version.txt")), false);
-    assert.equal(readFileSync(join(packageDir, "FFMPEG-LICENSE.md"), "utf8"), "ffmpeg license");
-    // NTFSにはPOSIXの実行ビットがない。MSYS2のbashへスクリプトを渡すため、Windowsでは検査しない。
-    if (process.platform !== "win32") assert.ok((statSync(join(packageDir, "build-ffmpeg.sh")).mode & 0o111) > 0);
-    const instructions = readFileSync(join(packageDir, "BUILDING.txt"), "utf8");
-    assert.match(instructions, /shasum -a 256 -c SHA256SUMS/);
-    assert.match(instructions, /sha256sum -c SHA256SUMS/);
-    assert.match(instructions, /MSYS2 UCRT64/);
-    assert.match(instructions, /MACOSX_DEPLOYMENT_TARGET=11\.0/);
-    assert.match(instructions, /x86_64-apple-darwin/);
-    assert.match(instructions, /aarch64-apple-darwin/);
-    assert.match(instructions, /--host/);
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
+    const stale = join(desktop, "src-tauri", "binaries", "lame-source", "stale.txt");
+    mkdirSync(join(stale, ".."), { recursive: true });
+    writeFileSync(stale, "stale");
 
-test("Windows archive extraction uses the configured MSYS2 tar and converted paths", () => {
-  const root = mkdtempSync(join(tmpdir(), "float-ffmpeg-extract-"));
-  try {
-    const sourceRoot = join(root, "sources");
-    const archivePath = join(root, "ffmpeg-9.0.2.tar.xz");
-    writeFileSync(archivePath, "archive fixture");
-    const calls = [];
-    const result = extractVerifiedArchive(archivePath, sourceRoot, { name: "ffmpeg", version: "9.0.2" }, {
-      tar: "C:/msys64/usr/bin/tar.exe",
-      env: { MSYSTEM: "UCRT64" },
-      pathArg: (path) => `/converted/${path.split(/[\\/]/).at(-1)}`,
-      execute: (tar, args, options) => {
-        calls.push({ tar, args, options });
-        mkdirSync(join(sourceRoot, "ffmpeg-9.0.2"), { recursive: true });
-        writeFileSync(join(sourceRoot, "ffmpeg-9.0.2", "configure"), "fixture");
-      },
+    const packageDir = writeLameSourcePackage({
+      desktop,
+      workspace,
+      version: "0.1.0",
+      ccVersion: "1.2.63",
+      targetTriple: "aarch64-apple-darwin",
     });
-    assert.equal(result, join(sourceRoot, "ffmpeg-9.0.2"));
-    assert.equal(calls[0].tar, "C:/msys64/usr/bin/tar.exe");
-    assert.deepEqual(calls[0].args, ["-xf", `/converted/${archivePath.split(/[\\/]/).at(-1)}`, "-C", "/converted/sources"]);
-    assert.equal(calls[0].options.env.MSYSTEM, "UCRT64");
-  } finally { rmSync(root, { recursive: true, force: true }); }
+
+    assert.equal(existsSync(stale), false);
+    assert.equal(readFileSync(join(packageDir, "LAME-COPYING"), "utf8"), "LAME LGPL");
+    assert.equal(readFileSync(join(packageDir, "LAME-LICENSE"), "utf8"), "LAME license");
+    assert.equal(readFileSync(join(packageDir, "COPYING.LGPLv2.1"), "utf8"), "LGPL 2.1");
+    assert.equal(readFileSync(join(packageDir, "float-mp3-encoder", "vendor", "lame-3.100", "COPYING"), "utf8"), "LAME LGPL");
+    const manifest = readFileSync(join(packageDir, "float-mp3-encoder", "Cargo.toml"), "utf8");
+    assert.match(manifest, /^\[workspace\]$/m);
+    assert.match(manifest, /cc = "=1\.2\.63"/);
+    assert.doesNotMatch(manifest, /workspace = true|float-media/);
+    const building = readFileSync(join(packageDir, "BUILDING.txt"), "utf8");
+    assert.ok(building.includes(LAME_SOURCE.sha256));
+    assert.ok(building.includes("cargo build --release"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("assertVst3BridgeForDistribution requires the bridge unless explicitly allowed", () => {

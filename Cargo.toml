@@ -8,6 +8,8 @@ members = [
     "crates/float-engine",
     "crates/float-ffi",
     "crates/float-media",
+    "crates/float-alac",
+    "crates/float-mp3-encoder",
     "crates/float-ml",
     "crates/float-sound-embedding",
     "crates/float-persist",

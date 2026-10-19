@@ -62,43 +62,6 @@ jobs:
           cache: npm
           cache-dependency-path: apps/desktop/package-lock.json
 
-      - name: Install MSYS2 UCRT64 FFmpeg build tools
-        uses: msys2/setup-msys2@v2
-        id: msys2
-        with:
-          msystem: UCRT64
-          update: true
-          install: >-
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-pkgconf
-            make
-            diffutils
-            tar
-            coreutils
-
-      - name: Identify FFmpeg build toolchain
-        id: ffmpeg-toolchain
-        shell: pwsh
-        run: |
-          $root = '${{ steps.msys2.outputs.msys2-location }}'
-          $gcc = (& "$root\ucrt64\bin\gcc.exe" -dumpfullversion).Trim()
-          $pkgconf = (& "$root\ucrt64\bin\pkgconf.exe" --version).Trim()
-          $make = (& "$root\usr\bin\make.exe" --version | Select-Object -First 1).Trim()
-          $tar = (& "$root\usr\bin\tar.exe" --version | Select-Object -First 1).Trim()
-          $diffutils = (& "$root\usr\bin\diff.exe" --version | Select-Object -First 1).Trim()
-          $coreutils = (& "$root\usr\bin\sha256sum.exe" --version | Select-Object -First 1).Trim()
-          $fingerprintText = "gcc=$gcc`npkgconf=$pkgconf`nmake=$make`ntar=$tar`ndiffutils=$diffutils`ncoreutils=$coreutils"
-          $bytes = [System.Text.Encoding]::UTF8.GetBytes($fingerprintText)
-          $sha = [System.Security.Cryptography.SHA256]::HashData($bytes)
-          $fingerprint = [Convert]::ToHexString($sha).Substring(0, 20).ToLowerInvariant()
-          "fingerprint=$fingerprint" >> $env:GITHUB_OUTPUT
-
-      - name: Cache FFmpeg source build
-        uses: actions/cache@v4
-        with:
-          path: target/ffmpeg-build-cache
-          key: ${{ runner.os }}-ffmpeg-x86_64-pc-windows-msvc-${{ steps.ffmpeg-toolchain.outputs.fingerprint }}-${{ hashFiles('apps/desktop/scripts/build-ffmpeg.sh', 'apps/desktop/scripts/prepare-ffmpeg.mjs') }}
-
       - run: npm ci
         working-directory: apps/desktop
 
@@ -107,16 +70,14 @@ jobs:
       - name: Build installers
         run: npm run bundle
         working-directory: apps/desktop
-        env:
-          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
 
-      - name: Package FFmpeg LGPL source and build instructions
+      - name: Package LAME LGPL source and build instructions
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p target/release/bundle
-          tar -czf target/release/bundle/float-daw-ffmpeg-source.tar.gz \
-            -C apps/desktop/src-tauri/binaries ffmpeg-source
+          tar -czf target/release/bundle/float-daw-lame-source.tar.gz \
+            -C apps/desktop/src-tauri/binaries lame-source
 
       - name: Verify Windows GUI and CLI subsystems
         run: ./scripts/test_windows_subsystem.ps1
@@ -162,7 +123,7 @@ jobs:
           path: |
             target/release/bundle/nsis/*.exe
             target/release/bundle/msi/*.msi
-            target/release/bundle/float-daw-ffmpeg-source.tar.gz
+            target/release/bundle/float-daw-lame-source.tar.gz
           if-no-files-found: error
           retention-days: 14
 
@@ -182,7 +143,7 @@ jobs:
           while IFS= read -r file; do
             gh release upload "$TAG" --clobber "$file"
             uploaded=$((uploaded + 1))
-          done < <(find . -type f \( -name '*.exe' -o -name '*.msi' -o -name 'float-daw-ffmpeg-source.tar.gz' \))
+          done < <(find . -type f \( -name '*.exe' -o -name '*.msi' -o -name 'float-daw-lame-source.tar.gz' \))
           if [ "$uploaded" -eq 0 ]; then
             echo "no installer produced" >&2
             exit 1

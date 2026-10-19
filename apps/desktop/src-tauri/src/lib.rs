@@ -1657,7 +1657,7 @@ fn build_native_menu<R: tauri::Runtime>(
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 
     let japanese = native_menu_is_japanese(app);
-    let encoder_notice = "Audio export uses FFmpeg (https://ffmpeg.org) and LAME (https://lame.sourceforge.io), licensed under LGPL 2.1 or later. License texts, corresponding source archives and build instructions are included in the app resources under third-party/ffmpeg.";
+    let encoder_notice = "MP3 export uses LAME (https://lame.sourceforge.io), licensed under the LGPL. Its license text, source code and build instructions are included in the app resources under third-party/lame. M4A export uses an Apple Lossless encoder adapted from alac-encoder (MIT or Apache-2.0); see third-party/alac.";
     let about = PredefinedMenuItem::about(
         app,
         None,

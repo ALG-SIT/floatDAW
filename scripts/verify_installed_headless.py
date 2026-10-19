@@ -12,7 +12,6 @@ import math
 import os
 from pathlib import Path
 import queue
-import re
 import socket
 import subprocess
 import threading
@@ -21,98 +20,43 @@ import urllib.request
 import uuid
 
 
-def verify_ffmpeg_resources(resource_dir, ffmpeg_binary, env):
+LAME_SOURCE_SHA256 = 'ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e'
+
+
+def verify_lame_resources(resource_dir):
+    """Checks the LGPL notices and corresponding source shipped for float-mp3-encoder."""
     if not resource_dir.is_dir():
-        raise RuntimeError(f'installed FFmpeg license/source resources missing: {resource_dir}')
-    entries = [path for path in resource_dir.rglob('*') if path.is_file()]
-    text_files = [path for path in entries if path.suffix.lower() in ('.txt', '.md', '.html', '.license')
-                  or any(token in path.name.lower() for token in ('license', 'copying', 'notice'))]
-    text_content = {}
-    for path in text_files:
-        try:
-            text_content[path] = path.read_text(errors='replace').lower()
-        except OSError:
-            continue
-    license_files = {path: content for path, content in text_content.items()
-                     if any(token in path.name.lower() for token in ('license', 'copying', 'notice'))}
-    license_contents = '\n'.join(license_files.values())
-    if not any('ffmpeg' in path.name.lower() or 'ffmpeg' in content
-               or path.name.lower().startswith('copying.lgpl')
-               for path, content in license_files.items()):
-        raise RuntimeError('FFmpeg license text is missing from installed resources')
-    if not any('lame' in path.name.lower() or 'lame' in content for path, content in license_files.items()):
-        raise RuntimeError('LAME license text is missing from installed resources')
-    if 'lgpl' not in license_contents and 'lesser general public license' not in license_contents:
-        raise RuntimeError('installed FFmpeg/LAME license resources do not identify LGPL terms')
-    license_md = resource_dir / 'FFMPEG-LICENSE.md'
-    if not license_md.is_file():
-        raise RuntimeError('installed FFMPEG-LICENSE.md is missing')
-    license_md_text = license_md.read_text(errors='replace').lower()
-    if 'ffmpeg' not in license_md_text or 'lgpl' not in license_md_text:
-        raise RuntimeError('installed FFMPEG-LICENSE.md does not describe FFmpeg and LGPL terms')
-
-    def is_source_archive(path, project):
-        name = path.name.lower()
-        archive = name.endswith(('.tar.xz', '.tar.gz', '.tar.bz2', '.tgz', '.zip'))
-        return archive and project in name
-
-    source_archives = {
-        project: sorted(str(path.relative_to(resource_dir)) for path in entries
-                        if is_source_archive(path, project))
-        for project in ('ffmpeg', 'lame')
-    }
-    missing_sources = [project for project, paths in source_archives.items() if not paths]
-    if missing_sources:
-        raise RuntimeError('installed FFmpeg source archives missing: ' + ', '.join(missing_sources))
-    checksum_file = resource_dir / 'SHA256SUMS'
-    if not checksum_file.is_file():
-        raise RuntimeError('installed FFmpeg SHA256SUMS is missing')
-    checksums = {}
-    for line in checksum_file.read_text(errors='replace').splitlines():
-        fields = line.split()
-        if len(fields) != 2 or len(fields[0]) != 64 or any(char not in '0123456789abcdefABCDEF' for char in fields[0]):
-            raise RuntimeError('installed FFmpeg SHA256SUMS contains an invalid entry')
-        checksums[fields[1].lstrip('*')] = fields[0].lower()
-    source_paths = [resource_dir / relative_path for paths in source_archives.values() for relative_path in paths]
-    for source_path in source_paths:
-        expected = checksums.get(source_path.name)
-        if expected is None:
-            raise RuntimeError(f'installed source archive has no SHA256SUMS entry: {source_path.name}')
-        actual = hashlib.sha256(source_path.read_bytes()).hexdigest()
-        if actual != expected:
-            raise RuntimeError(f'installed source archive SHA-256 mismatch: {source_path.name}')
-    build_instructions = [
-        str(path.relative_to(resource_dir)) for path, content in text_content.items()
-        if 'build' in path.name.lower() and 'ffmpeg' in content and 'lame' in content
-    ]
-    if not build_instructions:
-        raise RuntimeError('installed FFmpeg build instructions are missing')
-    buildconf_result = subprocess.run([str(ffmpeg_binary), '-hide_banner', '-buildconf'],
-                                      env=env, capture_output=True, text=True, timeout=20)
-    if buildconf_result.returncode:
-        raise RuntimeError('installed FFmpeg --buildconf failed')
-    buildconf = buildconf_result.stdout + buildconf_result.stderr
-    for flag in ('--disable-gpl', '--disable-nonfree', '--disable-version3'):
-        if flag not in buildconf:
-            raise RuntimeError(f'installed FFmpeg build configuration is missing {flag}')
-    for flag in ('--enable-gpl', '--enable-nonfree', '--enable-version3'):
-        if flag in buildconf:
-            raise RuntimeError(f'installed FFmpeg build configuration unexpectedly contains {flag}')
-    license_result = subprocess.run([str(ffmpeg_binary), '-hide_banner', '-L'],
-                                     env=env, capture_output=True, text=True, timeout=20)
-    if license_result.returncode:
-        raise RuntimeError('installed FFmpeg -L license query failed')
-    ffmpeg_license = license_result.stdout + license_result.stderr
-    if not re.search(r'lesser general public\s+license.*?version 2\.1.*?(?:any later version|or later)',
-                     ffmpeg_license, re.IGNORECASE | re.DOTALL):
-        raise RuntimeError('installed FFmpeg -L does not identify LGPL version 2.1 or later')
+        raise RuntimeError(f'installed LAME license/source resources missing: {resource_dir}')
+    license_files = {}
+    for name in ('COPYING.LGPLv2.1', 'LAME-COPYING', 'LAME-LICENSE'):
+        path = resource_dir / name
+        if not path.is_file():
+            raise RuntimeError(f'installed LAME resource is missing: {name}')
+        license_files[name] = path.read_text(encoding='utf-8', errors='replace').lower()
+    if 'lesser general public license' not in license_files['COPYING.LGPLv2.1']:
+        raise RuntimeError('installed COPYING.LGPLv2.1 does not contain the LGPL text')
+    if 'library general public license' not in license_files['LAME-COPYING']:
+        raise RuntimeError('installed LAME-COPYING does not contain the LAME license text')
+    source = resource_dir / 'float-mp3-encoder'
+    required_sources = ('Cargo.toml', 'build.rs', 'csrc/config.h', 'src/main.rs', 'src/lib.rs',
+                        'vendor/lame-3.100/include/lame.h', 'vendor/lame-3.100/libmp3lame/lame.c')
+    missing = [name for name in required_sources if not (source / name).is_file()]
+    if missing:
+        raise RuntimeError('installed float-mp3-encoder source is incomplete: ' + ', '.join(missing))
+    manifest = (source / 'Cargo.toml').read_text(encoding='utf-8')
+    if '[workspace]' not in manifest or 'workspace = true' in manifest:
+        raise RuntimeError('installed float-mp3-encoder source does not build on its own')
+    building = resource_dir / 'BUILDING.txt'
+    if not building.is_file():
+        raise RuntimeError('installed LAME build instructions are missing')
+    instructions = building.read_text(encoding='utf-8')
+    if LAME_SOURCE_SHA256 not in instructions or 'cargo build --release' not in instructions:
+        raise RuntimeError('installed LAME build instructions do not identify the source and build steps')
     return {
-        'license_texts': sorted(str(path.relative_to(resource_dir)) for path in license_files),
-        'source_archives': source_archives,
-        'source_archive_sha256': {path.name: checksums[path.name] for path in source_paths},
-        'build_instructions': sorted(build_instructions),
-        'build_configuration': [flag for flag in ('--disable-gpl', '--disable-nonfree', '--disable-version3')],
-        'runtime_license': 'LGPL version 2.1 or later',
+        'license_texts': sorted(license_files),
+        'encoder_source': [str(Path('float-mp3-encoder') / name) for name in required_sources],
+        'lame_source_sha256': LAME_SOURCE_SHA256,
+        'runtime_license': 'LGPL',
     }
 
 
@@ -148,31 +92,6 @@ def _mp3_frame_info(data):
     return {'frames': frames, 'samples': samples}
 
 
-def _aac_frame_info(data):
-    sample_rates = (96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
-                    16000, 12000, 11025, 8000, 7350)
-    offset = 0
-    frames = 0
-    samples = 0
-    sample_rate = None
-    while offset + 7 <= len(data):
-        first, second, third, fourth, fifth, sixth = data[offset:offset + 6]
-        if first != 0xff or second & 0xf6 != 0xf0:
-            break
-        rate_index = (third >> 2) & 0x0f
-        if rate_index >= len(sample_rates):
-            break
-        frame_length = ((fourth & 0x03) << 11) | (fifth << 3) | (sixth >> 5)
-        header_length = 7 if second & 1 else 9
-        if frame_length <= header_length or offset + frame_length > len(data):
-            break
-        frames += 1
-        samples += 1024
-        sample_rate = sample_rates[rate_index]
-        offset += frame_length
-    return {'frames': frames, 'samples': samples, 'sample_rate': sample_rate}
-
-
 def inspect_encoded_audio(path, extension):
     if not path.is_file():
         raise RuntimeError(f'{extension} export file is missing')
@@ -203,8 +122,11 @@ def inspect_encoded_audio(path, extension):
             raise RuntimeError('FLAC export does not contain a valid audio stream')
         result['samples'] = total_samples
     elif extension == 'mp3':
-        if not (data.startswith(b'ID3') or (data[0] == 0xff and data[1] & 0xe0 == 0xe0)):
-            raise RuntimeError('MP3 export has invalid frame/container magic')
+        # MPEG-1 Layer III at 320 kbit/s, starting with the LAME tag frame.
+        if not (data[0] == 0xff and data[1] & 0xfe == 0xfa and data[2] >> 4 == 14):
+            raise RuntimeError('MP3 export is not a 320 kbit/s MPEG-1 Layer III stream')
+        if b'Info' not in data[:1024] or b'LAME' not in data[:1024]:
+            raise RuntimeError('MP3 export lacks the LAME tag that records encoder delay')
         frame_info = _mp3_frame_info(data)
         if frame_info['frames'] < 2 or frame_info['samples'] <= 0:
             raise RuntimeError('MP3 export does not contain audio frames')
@@ -213,14 +135,17 @@ def inspect_encoded_audio(path, extension):
         if len(data) < 16 or data[4:8] != b'ftyp':
             raise RuntimeError('M4A export has invalid ISO-BMFF container magic')
         mdat = data.find(b'mdat')
-        if mdat < 4 or int.from_bytes(data[mdat - 4:mdat], 'big') <= 8 or b'soun' not in data:
+        if mdat < 4 or b'soun' not in data:
             raise RuntimeError('M4A export does not contain an audio track payload')
-        result['audio_payload_bytes'] = int.from_bytes(data[mdat - 4:mdat], 'big') - 8
-    elif extension == 'aac':
-        frame_info = _aac_frame_info(data)
-        if frame_info['frames'] < 2 or frame_info['samples'] <= 0:
-            raise RuntimeError('AAC export has invalid ADTS magic or no audio frames')
-        result.update(frame_info)
+        size = int.from_bytes(data[mdat - 4:mdat], 'big')
+        payload = int.from_bytes(data[mdat + 4:mdat + 12], 'big') - 16 if size == 1 else size - 8
+        if payload <= 0:
+            raise RuntimeError('M4A export does not contain an audio track payload')
+        # The stsd sample entry and its codec configuration box are both 'alac'.
+        if data.count(b'alac') < 2:
+            raise RuntimeError('M4A export is not Apple Lossless (ALAC)')
+        result['audio_payload_bytes'] = payload
+        result['codec'] = 'alac'
     else:
         raise RuntimeError(f'unsupported acceptance format: {extension}')
     return result
@@ -274,7 +199,7 @@ def main():
     env = dict(os.environ)
     for key in ('FLOAT_DESKTOP_BIN', 'FLOAT_PLUGIN_HOST', 'FLOAT_PLUGIN_HOST_PATH',
                 'FLOAT_VST3_SCANNER', 'FLOAT_DISABLED_PLUGIN_BACKENDS', 'FLOAT_VST3_SEARCH_PATHS',
-                'FLOAT_FFMPEG_PATH'):
+                'FLOAT_MP3_ENCODER_PATH'):
         env.pop(key, None)
     env.update(FLOAT_CONFIG_DIR=str(out / 'config'), FLOAT_VST3_CACHE_DIR=str(out / 'scan-cache'),
                PATH=str(isolated_path))
@@ -417,21 +342,20 @@ def main():
 
     try:
         report['installed_binary_presence'] = {name: (binaries / (name + suffix)).is_file()
-                                               for name in ('floatctl', 'float-desktop', 'float-plugin-host', 'float-vst3-scanner')}
+                                               for name in ('floatctl', 'float-desktop', 'float-plugin-host', 'float-vst3-scanner', 'float-mp3-encoder')}
         missing = [name for name, present in report['installed_binary_presence'].items() if not present]
         if missing:
             raise RuntimeError('installed binaries missing: ' + ', '.join(missing))
-        ffmpeg_name = 'ffmpeg' + suffix
-        ffmpeg = binaries / ffmpeg_name
-        if not ffmpeg.is_file() or (os.name != 'nt' and not os.access(ffmpeg, os.X_OK)):
-            raise RuntimeError(f'installed bundled FFmpeg is missing or not executable: {ffmpeg}')
-        ffmpeg_resources = resources / 'third-party' / 'ffmpeg'
-        report['bundled_ffmpeg'] = str(ffmpeg)
-        report['ffmpeg_resource_dir'] = str(ffmpeg_resources)
-        report['bundled_ffmpeg_sha256'] = hashlib.sha256(ffmpeg.read_bytes()).hexdigest()
-        report['ffmpeg_resource_validation'] = verify_ffmpeg_resources(ffmpeg_resources, ffmpeg, env)
+        lame_resources = resources / 'third-party' / 'lame'
+        report['lame_resource_dir'] = str(lame_resources)
+        report['lame_resource_validation'] = verify_lame_resources(lame_resources)
+        alac_licenses = resources / 'third-party' / 'alac'
+        for name in ('LICENSE-MIT', 'LICENSE-APACHE'):
+            if not (alac_licenses / name).is_file():
+                raise RuntimeError(f'installed ALAC encoder license is missing: {name}')
+        report['alac_license_dir'] = str(alac_licenses)
         report['binary_sha256'] = {name: hashlib.sha256((binaries / (name + suffix)).read_bytes()).hexdigest()
-                                   for name in ('floatctl', 'float-desktop', 'float-plugin-host', 'float-vst3-scanner')}
+                                   for name in ('floatctl', 'float-desktop', 'float-plugin-host', 'float-vst3-scanner', 'float-mp3-encoder')}
         guide = invoke(['guide'])
         if 'get_command_schema' not in guide:
             raise RuntimeError('installed CLI has no bundled production guide')
@@ -506,7 +430,7 @@ def main():
         if any(h['status'] != 'available' for h in report['plugin_health']):
             raise RuntimeError('installed plugin degraded after restart')
 
-        formats = ('flac', 'mp3', 'm4a', 'aac')
+        formats = ('flac', 'mp3', 'm4a')
         report['audio_exports'] = {}
         export_dir = out / 'audio-exports'
         export_dir.mkdir()

@@ -9,25 +9,14 @@ Windows 上でのネイティブビルドのみをサポートする。
 
 | 要件 | 補足 |
 | --- | --- |
-| Visual Studio Build Tools の「C++ によるデスクトップ開発」 | `link.exe` と Windows SDK ヘッダ。`aws-lc-sys`（reqwest の TLS）と `blake3` が C/アセンブラをコンパイルするため必須 |
+| Visual Studio Build Tools の「C++ によるデスクトップ開発」 | `link.exe` と Windows SDK ヘッダ。`aws-lc-sys`（reqwest の TLS）、`blake3`、MP3エンコーダーのLAMEがC/アセンブラをコンパイルするため必須 |
 | Rust stable + `x86_64-pc-windows-msvc` | `rustup target add x86_64-pc-windows-msvc` |
 | Node.js 22 以上 / npm | パッケージマネージャは npm 固定（pnpm/yarn/Bun 禁止） |
-| MSYS2 UCRT64 | 同梱FFmpeg/LAMEのソースビルド用。利用者側には不要 |
 | WebView2 ランタイム | 開発機での実行に必要。配布物側はインストーラーが面倒を見る（§4） |
 
 NSIS と WiX（MSI）は Tauri CLI が初回ビルド時に自動ダウンロードするため、事前インストールは不要。
 
-MSYS2のUCRT64シェルで次のパッケージを導入する。
-
-```bash
-pacman -S --needed make diffutils tar mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf
-```
-
-ビルドを起動するPowerShellでMSYS2のインストール先を指定する。ビルドスクリプトはFFmpegを作る子プロセスだけにUCRT64のPATHを設定するため、MSVCの環境と共存できる。FFmpeg本体を別途導入する必要はない。
-
-```powershell
-$env:MSYS2_LOCATION = 'C:\msys64'
-```
+MP3エンコーダー（`float-mp3-encoder`）は、同梱のLAMEソースをcargoがMSVCでビルドする。MSYS2やFFmpegの導入は不要である。
 
 ### クロスコンパイルはできない
 

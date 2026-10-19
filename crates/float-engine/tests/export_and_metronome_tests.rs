@@ -230,8 +230,8 @@ fn test_audio_export_mixdown_and_stems() {
         );
     }
 
-    // The file extension selects the optional compressed encoder; WAV remains
-    // available without ffmpeg.
+    // The file extension selects the encoder; FLAC encodes in process and
+    // replaces the previous file only after it completes.
     let flac_path = temp_dir.path().join("export_mixdown.flac");
     std::fs::write(&flac_path, b"previous export").unwrap();
     let (flac_tx, flac_rx) = std::sync::mpsc::channel();
@@ -256,17 +256,8 @@ fn test_audio_export_mixdown_and_stems() {
             break progress;
         }
     };
-    if flac_result.error.is_none() {
-        assert!(std::fs::read(&flac_path).unwrap().starts_with(b"fLaC"));
-    } else {
-        assert!(
-            flac_result
-                .error
-                .as_deref()
-                .is_some_and(|error| error.contains("bundled FFmpeg is unavailable"))
-        );
-        assert_eq!(std::fs::read(&flac_path).unwrap(), b"previous export");
-    }
+    assert_eq!(flac_result.error, None);
+    assert!(std::fs::read(&flac_path).unwrap().starts_with(b"fLaC"));
 
     // Stem export
     let stem_output_path = temp_dir.path().join("export_stem.wav");

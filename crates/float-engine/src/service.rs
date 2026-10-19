@@ -100,7 +100,7 @@ pub struct OfflineRender {
 /// Parameters for mixed-down or stemmed audio export.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct ExportConfig {
-    /// Output file path. Its extension selects WAV, FLAC, MP3, M4A, or AAC; stem filenames keep that extension.
+    /// Output file path. Its extension selects WAV, FLAC, MP3, or M4A (Apple Lossless); stem filenames keep that extension.
     pub output_path: PathBuf,
     /// Target sample rate (e.g. 44100 or 48000).
     pub target_hz: u32,

@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-10-03
+- Amended by: [ADR-0114](0114-native-audio-export-encoders.md)（新しいステムの形式）
 - Supersedes: `crates/float-tools/src/templates.rs`で生成していたPrism Afterglow、Paper Constellations、Tidal Circuit
 
 ## 背景
@@ -21,6 +22,8 @@ Factory demoは`factory/demos/<id>/`に置く。`demo.json` format 1は`sample_r
 ## 理由と影響
 
 Float上でdemoを制作・更新でき、Rust generatorを編集しなくてよい。削除はdemo ディレクトリとfactory entryを取り除く。stem曲あたり約45 MBのAACをrepositoryとbundleへ含める（AAC 256 kbpsをGit LFSなしで直接コミットする方針）。作成プロジェクトへproxyをdecodeする。Symphonia 0.6はMP4 edit listをparseしても適用しなかったため、encoder priming（FFmpegで1024 frame）によってAAC importが遅れる問題を修正し、containerがdelayを報告しない場合はsound トラックの`elst`からpriming/paddingをtrimする。
+
+[ADR-0114](0114-native-audio-export-encoders.md)でAACの書き出しを廃止したため、新しく作るデモと作り直すデモのステムはMP3（CBR 320 kbps）にする。MP3の先頭にはLAMEタグがあり、Symphoniaがエンコーダーの遅れと終端の詰め物を取り除く。既存のAACステムはそのまま同梱し、上記のedit list処理で読み込む。
 
 新しいappが書いたマニフェストを古いappが読めない場合がある。`format`でversion管理し、CommandBusで検証する。CIのfactory テストで互換性を検出する。
 

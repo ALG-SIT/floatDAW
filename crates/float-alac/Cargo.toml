@@ -1,0 +1,13 @@
+[package]
+name = "float-alac"
+description = "Apple Lossless encoder adapted from alac-encoder 0.3.0 for Float DAW exports"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Ported from Apple's ALAC library via alac-encoder 0.3.0 (MIT OR Apache-2.0).
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+
+[lints]
+workspace = true

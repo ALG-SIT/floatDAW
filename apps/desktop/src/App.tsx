@@ -72,7 +72,7 @@ export { SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 import { formatMessage, resolveLanguage, useI18n } from "./i18n";
 import type { MessageKey } from "./locales/en";
 import { describeExportError } from "./exportErrors";
-import { EXPORT_FORMATS, exportFormatFromPath, withExportExtension, normalizeExportOptions, type ExportFileFormat } from "./exportFormat";
+import { EXPORT_FORMATS, EXPORT_FORMAT_LABELS, exportFormatFromPath, withExportExtension, normalizeExportOptions, supportsFloatBitDepth, type ExportFileFormat } from "./exportFormat";
 
 export interface ChatMessage {
   id: string;
@@ -5398,7 +5398,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   if (!format) return;
                   setExportFileFormat(format);
                   setExportConfig(current => normalizeExportOptions({ ...current, output_path: withExportExtension(current.output_path, format) }, format));
-                }}>{EXPORT_FORMATS.map(format => <option key={format} value={format}>{format.toUpperCase()}</option>)}</select>
+                }}>{EXPORT_FORMATS.map(format => <option key={format} value={format}>{EXPORT_FORMAT_LABELS[format]}</option>)}</select>
               </div>
               <div className="export-field">
                 <label htmlFor="export-sample-rate">{t("export.sampleRate")}</label>
@@ -5421,11 +5421,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   id="export-bit-depth"
                   value={exportConfig.bits_per_sample}
                   onChange={(e) => setExportConfig({ ...exportConfig, bits_per_sample: parseInt(e.target.value) })}
-                  disabled={isExporting || ["mp3", "m4a", "aac"].includes(exportFileFormat)}
+                  disabled={isExporting || exportFileFormat === "mp3"}
                 >
                   <option value={16}>{t("export.bit16")}</option>
                   <option value={24}>{t("export.bit24")}</option>
-                  <option value={32} disabled={exportFileFormat === "flac"}>{t("export.bit32")}</option>
+                  <option value={32} disabled={!supportsFloatBitDepth(exportFileFormat)}>{t("export.bit32")}</option>
                 </select>
               </div>
 

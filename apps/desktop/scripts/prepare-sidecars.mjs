@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { FFMPEG_SOURCES, prepareFfmpeg } from "./prepare-ffmpeg.mjs";
+import { LAME_SOURCE, MP3_ENCODER_NAME, prepareMp3Encoder } from "./prepare-mp3-encoder.mjs";
 
 export function generateMacInfoPlist({
   bundleIdentifier = "com.floatdaw.plugin-host",
@@ -78,10 +78,13 @@ export function signMacHostBundle({
 
 export function generateSidecarBundleConfig(platform = process.platform) {
   const bundle = {
-    externalBin: ["binaries/float-plugin-host", "binaries/float-vst3-scanner", "binaries/ffmpeg"],
+    externalBin: ["binaries/float-plugin-host", "binaries/float-vst3-scanner", "binaries/float-mp3-encoder"],
     resources: {
       "factory/": "factory/",
-      "binaries/ffmpeg-source/": "third-party/ffmpeg/",
+      "binaries/lame-source/": "third-party/lame/",
+      // float-alac is adapted from alac-encoder (MIT OR Apache-2.0); ship both texts.
+      "../../../crates/float-alac/LICENSE-MIT": "third-party/alac/LICENSE-MIT",
+      "../../../crates/float-alac/LICENSE-APACHE": "third-party/alac/LICENSE-APACHE",
     },
   };
   if (platform === "darwin") {
@@ -173,18 +176,12 @@ export async function prepareSidecars({
   }).trim();
   if (!triple) throw new Error("rustc did not return a host target triple");
 
-  const ffmpeg = await prepareFfmpeg({
-    desktopDir: desktop,
-    workspaceDir: workspace,
-    platform,
-    targetTriple: triple,
-  });
-
   execFileSync("cargo", [
     "build", "--release",
     "-p", "float-plugin-sandbox", "--bin", "float-plugin-host",
     "-p", "float-plugin", "--bin", "float-vst3-scanner",
     "-p", "float-desktop", "--bin", "floatctl",
+    "-p", MP3_ENCODER_NAME, "--bin", MP3_ENCODER_NAME,
   ], { cwd: workspace, stdio: "inherit" });
 
   const metadata = JSON.parse(execFileSync("cargo", ["metadata", "--format-version", "1", "--no-deps"], {
@@ -204,7 +201,15 @@ export async function prepareSidecars({
     copyFileSync(join(source, `${name}${extension}`), join(destination, `${name}-${triple}${extension}`));
     stagedFiles.push(`${name}-${triple}${extension}`);
   }
-  stagedFiles.push(`ffmpeg-${triple}${extension}`);
+  const mp3Encoder = prepareMp3Encoder({
+    desktopDir: desktop,
+    workspaceDir: workspace,
+    releaseDir: source,
+    platform,
+    targetTriple: triple,
+    version,
+  });
+  stagedFiles.push(`${MP3_ENCODER_NAME}-${triple}${extension}`);
 
   // floatctl needs no sidecar or resource entry: Tauri bundles every cargo
   // bin target of the app package (observed: Contents/MacOS/floatctl in the
@@ -228,15 +233,13 @@ export async function prepareSidecars({
     profile: "release",
     vst3_sdk_bridge: bridge.ok && bridge.vst3_sdk_bridge === true,
     vst3_scanner: `binaries/float-vst3-scanner-${triple}${extension}`,
-    ffmpeg: {
-      version: FFMPEG_SOURCES.ffmpeg.version,
-      lame_version: FFMPEG_SOURCES.lame.version,
-      source_sha256: {
-        ffmpeg: FFMPEG_SOURCES.ffmpeg.sha256,
-        lame: FFMPEG_SOURCES.lame.sha256,
-      },
-      pipe_smoke_exports: ffmpeg.smokeExports,
-      resources: "third-party/ffmpeg/",
+    mp3_encoder: {
+      lame_version: LAME_SOURCE.version,
+      lame_source_sha256: LAME_SOURCE.sha256,
+      smoke_bytes: mp3Encoder.smoke.bytes,
+      dynamic_dependencies: mp3Encoder.dependencies,
+      macos_minimum_os_versions: mp3Encoder.minimumOsVersions,
+      resources: "third-party/lame/",
     },
     floatctl_built: true,
     files: stagedFiles,

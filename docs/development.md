@@ -57,9 +57,11 @@ npm run gui:launch -- --project /absolute/project.floatproj --non-interactive
 
 `floatctl`と`float-desktop`も同梱するため、インストール後はソース、Cargo、npmなしでヘッドレス操作できる。`floatctl guide`で[同梱の操作ガイド](installed_agent_guide.md)を表示し、`describe`と`get_command_schema`で利用可能なコマンドを取得する。
 
-FLAC、MP3、M4A、AACの書き出し用に、FFmpeg 9.0.2とLAME 3.100をソースからビルドして同梱する。WindowsとmacOSの利用者によるFFmpegの導入は不要である。`npm run bundle`は公式ソースのSHA-256を検証し、必要なエンコーダーと実際の書き出しを検査してから梱包する。開発機にはbash、make、Cコンパイラ、pkg-config、tarが必要である。WindowsではMSYS2 UCRT64を使う。macOSは11.0以降に対応し、同梱エンコーダーの最低対応バージョンも検査する。具体的な手順は[Windowsビルドガイド](windows_build.md)を参照する。
+書き出しは、WAVを`hound`、FLACを`flacenc`、M4A（Apple Lossless）を`float-alac`で本体の中でエンコードする。MP3だけはLAME 3.100を静的リンクした`float-mp3-encoder`を別プロセスとして起動する。AACの書き出しには対応しない。設計の理由は[ADR-0114](adr/0114-native-audio-export-encoders.md)を参照する。
 
-製品版は本体と同じディレクトリの`ffmpeg`（Windowsでは`ffmpeg.exe`）を使う。debugビルドでは、同梱ファイルがない場合に限り`FLOAT_FFMPEG_PATH`、PATH、macOSの一般的な導入先を探す。WAVは引き続きRustで書き出す。FFmpegとLAMEのライセンス、対応するソースアーカイブ、ビルドスクリプトはアプリの`third-party/ffmpeg`リソースに含める。
+`npm run bundle`は`float-mp3-encoder`をreleaseビルドし、動的依存がOSのライブラリだけであること、macOSの最低対応バージョンが11.0以下であること、実際に320 kbit/sのMP3とLAMEタグを書き出せることを検査してから梱包する。LGPLのライセンス文、エンコーダーとLAMEのソース、ビルド手順はアプリの`third-party/lame`リソースに含める。
+
+製品版は本体と同じディレクトリの`float-mp3-encoder`（Windowsでは`.exe`）だけを使う。開発中は`cargo build -p float-mp3-encoder`を実行しておくと、debugビルドの本体とテストが`target/debug`のエンコーダーを使う。別の場所のエンコーダーを使う場合は、debugビルドに限り`FLOAT_MP3_ENCODER_PATH`で指定できる。
 
 macOSのプラグインホストは、独立したアプリバンドル`FloatPluginHost.app`として`Contents/Helpers`へ同梱する。`npm run bundle`は`prepare-sidecars.mjs`が生成する`sidecars.bundle.conf.json`をTauriへ渡す。この設定は梱包時だけに適用し、通常の`cargo build`と`cargo test`はsidecar生成物なしで実行する。
 

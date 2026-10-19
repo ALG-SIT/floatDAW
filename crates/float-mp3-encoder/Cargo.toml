@@ -1,0 +1,30 @@
+[package]
+name = "float-mp3-encoder"
+description = "MP3 export encoder for Float DAW: LAME 3.100 behind a stdin/stdout command"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Links LAME (LGPL-2.0-or-later) statically, so the executable and its glue code are
+# distributed under the LGPL with their complete source.
+license = "LGPL-2.1-or-later"
+build = "build.rs"
+
+[[bin]]
+name = "float-mp3-encoder"
+path = "src/main.rs"
+
+[build-dependencies]
+cc = "1.2"
+
+[dev-dependencies]
+float-media = { path = "../float-media" }
+symphonia.workspace = true
+tempfile = "3.27"
+
+[lints.rust]
+missing_docs = "warn"
+# Calls into the LAME C library; every unsafe block states its safety conditions.
+unsafe_code = "allow"
+
+[lints.clippy]
+all = "warn"
