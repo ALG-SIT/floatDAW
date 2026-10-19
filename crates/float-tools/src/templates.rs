@@ -674,7 +674,9 @@ mod tests {
         // Exercise the production Python conversion on a clip extracted from the
         // real project persistence envelope, rather than a hand-written mock.
         let script_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/demos");
-        let mut child = ProcessCommand::new("python3")
+        // Windowsには`python3`コマンドがないため、標準の`python`を使う。
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let mut child = ProcessCommand::new(python)
             .current_dir(script_dir)
             .args([
                 "-c",

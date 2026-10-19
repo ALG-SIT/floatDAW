@@ -304,7 +304,6 @@ impl NativeEditors {
 
     /// Prevents new native editor windows and closes existing ones before a project handoff.
     /// The normal supervisor close path drains and commits completed gestures before returning.
-    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn begin_handoff(&self) -> Result<(), String> {
         self.handoff_active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -345,7 +344,6 @@ impl NativeEditors {
     }
 
     /// Restores native editor admission after a cancelled or failed handoff.
-    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn end_handoff(&self) {
         self.handoff_active.store(false, Ordering::Release);
     }

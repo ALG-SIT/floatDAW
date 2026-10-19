@@ -212,7 +212,8 @@ test("only the plugin helper receives the unsigned executable memory entitlement
 
   const helperSign = calls.find(({ args }) => args.includes("--entitlements"));
   assert.ok(helperSign, "the helper must be signed with its dedicated entitlements");
-  assert.equal(helperSign.args[helperSign.args.indexOf("--entitlements") + 1], "/workspace/apps/desktop/scripts/plugin-host.entitlements.plist");
+  // WindowsではNode.jsのjoinが区切りを`\`にするため、区切りを揃えて比較する。
+  assert.equal(helperSign.args[helperSign.args.indexOf("--entitlements") + 1].replaceAll("\\", "/"), "/workspace/apps/desktop/scripts/plugin-host.entitlements.plist");
   const mainSign = calls.find(({ args }) => args.at(-1) === "/tmp/FloatDAW.app" && args.includes("--sign"));
   assert.ok(mainSign, "the main application must be signed");
   assert.equal(mainSign.args.includes("--entitlements"), false, "the main application must not receive helper entitlements");
@@ -486,7 +487,8 @@ test("FFmpeg source package is rebuilt cleanly with both licenses and reproducib
     });
     assert.equal(existsSync(join(packageDir, "stale-from-older-version.txt")), false);
     assert.equal(readFileSync(join(packageDir, "FFMPEG-LICENSE.md"), "utf8"), "ffmpeg license");
-    assert.ok((statSync(join(packageDir, "build-ffmpeg.sh")).mode & 0o111) > 0);
+    // NTFSにはPOSIXの実行ビットがない。MSYS2のbashへスクリプトを渡すため、Windowsでは検査しない。
+    if (process.platform !== "win32") assert.ok((statSync(join(packageDir, "build-ffmpeg.sh")).mode & 0o111) > 0);
     const instructions = readFileSync(join(packageDir, "BUILDING.txt"), "utf8");
     assert.match(instructions, /shasum -a 256 -c SHA256SUMS/);
     assert.match(instructions, /sha256sum -c SHA256SUMS/);

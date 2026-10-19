@@ -500,6 +500,9 @@ impl PluginCatalogManager {
             let mut state = self.lock_state();
             state.plugins = plugins;
             state.status.phase = PluginScanPhase::Ready;
+            // A published catalog counts as scanned: boot must not start a real
+            // discovery pass that would replace the fixture with installed plug-ins.
+            state.status.scan_id = state.status.scan_id.max(1);
             state.status.discovered = state.plugins.len();
             state.status.stage = None;
             state.subscribers.clone()

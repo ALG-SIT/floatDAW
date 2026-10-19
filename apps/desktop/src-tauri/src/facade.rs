@@ -1121,12 +1121,10 @@ impl DesktopFacade {
         self.imports.shutdown();
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn pause_imports_for_handoff(&self) {
         self.imports.pause_for_handoff();
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn resume_imports_after_handoff(&self) -> bool {
         self.imports.resume()
     }
@@ -4117,6 +4115,24 @@ mod loaded_sound_capture_tests {
             },
         )
         .unwrap();
+        // The catalog watcher backfills the live project when it first sees the
+        // published catalog. Let that pass finish on the still-empty project so it
+        // cannot capture the states this test commits below.
+        let watcher_deadline = Instant::now() + Duration::from_secs(10);
+        while booted
+            .facade
+            .sound_capture
+            .as_ref()
+            .expect("sound capture worker")
+            .catalog_signals_handled()
+            == 0
+        {
+            assert!(
+                Instant::now() < watcher_deadline,
+                "catalog watcher did not handle the initial catalog signal"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
 
         let track = TrackId::from_uuid(Uuid::new_v4());
         let instance = InstanceId::from_uuid(Uuid::new_v4());
@@ -4270,6 +4286,9 @@ mod loaded_sound_capture_tests {
         let config_dir = directory.path().join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
         let catalog = crate::plugin_catalog::PluginCatalogManager::default();
+        // Start from an already scanned, empty catalog so boot does not race a real
+        // scan that publishes the built-in plug-ins before the assertion below.
+        catalog.publish_test_catalog(Vec::new());
         let booted = crate::boot::boot_runtime(
             &crate::boot::BootOptions {
                 project_dir: directory.path().join("project"),
@@ -4428,16 +4447,16 @@ fn sound_catalog_watch(
                             float_plugin::BackendKind::Vst3 | float_plugin::BackendKind::Au
                         )
                 });
-                if !has_usable_instrument {
-                    continue;
+                if has_usable_instrument {
+                    let Some(service) = service.upgrade() else {
+                        return;
+                    };
+                    if let Ok(snapshot) = service.snapshot() {
+                        worker.enqueue(project_dir.clone(), snapshot.project());
+                    }
                 }
-                let Some(service) = service.upgrade() else {
-                    return;
-                };
-                let Ok(snapshot) = service.snapshot() else {
-                    continue;
-                };
-                worker.enqueue(project_dir.clone(), snapshot.project());
+                #[cfg(test)]
+                worker.note_catalog_signal_handled();
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
@@ -4697,7 +4716,6 @@ impl ImportManager {
         self.close_admission_and_drain(true);
     }
 
-    #[cfg(any(target_os = "macos", test))]
     fn pause_for_handoff(&self) {
         self.close_admission_and_drain(false);
     }
@@ -4762,7 +4780,6 @@ impl ImportManager {
         }
     }
 
-    #[cfg(any(target_os = "macos", test))]
     fn resume(&self) -> bool {
         let _lifecycle = self
             .lifecycle

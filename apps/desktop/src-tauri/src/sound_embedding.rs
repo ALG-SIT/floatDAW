@@ -700,16 +700,15 @@ mod tests {
         .unwrap();
         let legacy = load_runtime_config(directory.path()).unwrap().unwrap();
         assert!(validate_runtime_config(&legacy).is_ok());
+        // `/opt/...` has no drive prefix and is therefore not absolute on Windows.
+        let model_dir = directory.path().join("models").join("embeddinggemma-2");
         std::fs::write(
             &path,
-            r#"{"model_dir":"/opt/models/embeddinggemma-2","device":"cpu"}"#,
+            serde_json::json!({"model_dir": model_dir, "device": "cpu"}).to_string(),
         )
         .unwrap();
         let config = load_runtime_config(directory.path()).unwrap().unwrap();
-        assert_eq!(
-            config.model_dir,
-            Some(PathBuf::from("/opt/models/embeddinggemma-2"))
-        );
+        assert_eq!(config.model_dir, Some(model_dir));
         assert!(validate_runtime_config(&config).is_ok());
         for invalid in [
             r#"{"model_dir":"relative/model"}"#,

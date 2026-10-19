@@ -1418,7 +1418,7 @@ mod tests {
         std::fs::write(
             runtime_dir.join("embedding-runtime.json"),
             json!({
-                "model_dir": "/definitely/missing/float-embedding-model",
+                "model_dir": dir.path().join("missing-float-embedding-model"),
                 "model_id": "test-model",
                 "revision": "0123456789abcdef0123456789abcdef01234567",
             })

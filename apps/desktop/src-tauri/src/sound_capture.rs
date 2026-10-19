@@ -55,6 +55,9 @@ pub(crate) struct SoundCaptureWorker {
     catalog: PluginCatalogManager,
     save_lock: Arc<Mutex<()>>,
     config_dir: PathBuf,
+    /// Counts catalog notifications the catalog watcher has fully handled.
+    #[cfg(test)]
+    catalog_signals_handled: std::sync::atomic::AtomicU64,
 }
 
 impl SoundCaptureWorker {
@@ -142,6 +145,8 @@ impl SoundCaptureWorker {
             catalog,
             save_lock,
             config_dir: worker_config_dir,
+            #[cfg(test)]
+            catalog_signals_handled: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -436,6 +441,18 @@ impl SoundCaptureWorker {
     /// Reports whether shutdown has disabled new capture jobs.
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Records that the catalog watcher finished reacting to one notification.
+    #[cfg(test)]
+    pub(crate) fn note_catalog_signal_handled(&self) {
+        self.catalog_signals_handled.fetch_add(1, Ordering::Release);
+    }
+
+    /// Number of catalog notifications the watcher has fully handled.
+    #[cfg(test)]
+    pub(crate) fn catalog_signals_handled(&self) -> u64 {
+        self.catalog_signals_handled.load(Ordering::Acquire)
     }
 }
 
@@ -1281,7 +1298,10 @@ mod tests {
         std::fs::create_dir_all(&runtime_dir).unwrap();
         std::fs::write(
             runtime_dir.join("embedding-runtime.json"),
-            r#"{"model_dir":"/definitely/missing/float-embedding-model"}"#,
+            serde_json::json!({
+                "model_dir": config_dir.path().join("missing-float-embedding-model"),
+            })
+            .to_string(),
         )
         .unwrap();
         let catalog = PluginCatalogManager::default();
@@ -1531,9 +1551,12 @@ mod tests {
         std::fs::create_dir_all(&runtime_dir).unwrap();
         std::fs::write(
             runtime_dir.join("embedding-runtime.json"),
-            format!(
-                "{{\"model_dir\":\"/definitely/missing/float-embedding-model\",\"model_id\":\"test-model\",\"revision\":\"{revision}\"}}"
-            ),
+            serde_json::json!({
+                "model_dir": config_dir.join("missing-float-embedding-model"),
+                "model_id": "test-model",
+                "revision": revision,
+            })
+            .to_string(),
         )
         .unwrap();
     }

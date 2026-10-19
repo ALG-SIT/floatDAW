@@ -3,38 +3,41 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[cfg(unix)]
-use float_core::PermissionLevel;
-use float_core::{Batch, CommandKind, IntentScope, TrackId};
+use float_core::{Batch, CommandKind, IntentScope, PermissionLevel, TrackId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use uuid::Uuid;
 
-#[cfg(unix)]
-use crate::ToolApi;
 use crate::{
     AgentCall, AgentToolDescription, AnalysisTarget, AnalyzeAudioResult, Capabilities,
     CommandSchemaResult, CommitView, ComparePreviewResult, DraftStore, ExplainResult,
     FxChainProposal, FxProposalContext, FxProposalResult, HistoryResult, IntentVectorEstimate,
     ParameterMetadata, PartnerMetrics, PreviewResult, ProjectOverview, ProjectPersistence,
     ProposalResult, RejectDraftResult, SampleRange, SemanticDiversifyResult, SemanticSearchResult,
-    ToolApiBackend, ToolError, ToolErrorCode, ToolResult, TrackDetail, TransportStateView,
+    ToolApi, ToolApiBackend, ToolError, ToolErrorCode, ToolResult, TrackDetail, TransportStateView,
 };
 use float_dsp::AnalysisKind;
 
 const BRIDGE_DIR: &str = ".floatdaw";
 const DISCOVERY_FILE: &str = "bridge.json";
-#[cfg(unix)]
 const MAX_BRIDGE_LINE_BYTES: usize = 1024 * 1024;
-#[cfg(unix)]
 const MAX_BRIDGE_CLIENTS: usize = 32;
+
+// The wire protocol (envelope, request, reply, dispatch) is shared. Each transport only moves
+// newline-delimited JSON lines: Unix domain sockets on Unix, named pipes on Windows.
+#[cfg(unix)]
+#[path = "bridge/unix_transport.rs"]
+mod transport;
+#[cfg(windows)]
+#[path = "bridge/windows_transport.rs"]
+mod transport;
 
 /// On-disk discovery data for one running desktop project.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeDiscovery {
-    /// Absolute local socket path.
+    /// Absolute Unix socket path, or the `\\.\pipe\...` named-pipe name on Windows.
     pub socket_path: PathBuf,
     /// Per-desktop-launch bearer token.
     pub token: String,
@@ -68,12 +71,8 @@ pub enum BridgeError {
     /// The bridge returned malformed data.
     #[error("invalid bridge response: {0}")]
     Protocol(String),
-    /// Windows named-pipe transport is intentionally deferred to Phase 1.
-    #[error("the Windows named-pipe bridge is not implemented in Phase 0")]
-    WindowsNamedPipePlanned,
 }
 
-#[cfg(unix)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct BridgeEnvelope {
     token: String,
@@ -166,14 +165,12 @@ enum BridgeRequest {
     GetPartnerMetrics,
 }
 
-#[cfg(unix)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct BridgeReply {
     result: Option<Value>,
     error: Option<ToolError>,
 }
 
-#[cfg(unix)]
 impl BridgeReply {
     fn from_result<T: Serialize>(result: ToolResult<T>) -> Self {
         match result {
@@ -199,9 +196,7 @@ impl BridgeReply {
 /// MCP-side client that forwards Tool API calls to a running desktop process.
 #[derive(Clone, Debug)]
 pub struct BridgeClient {
-    #[cfg(unix)]
     discovery: BridgeDiscovery,
-    #[cfg(unix)]
     session_id: String,
 }
 
@@ -225,32 +220,20 @@ impl BridgeClient {
                 path: path.clone(),
                 source,
             })?;
-        #[cfg(windows)]
-        {
-            let _ = discovery;
-            Ok(None)
+        // A discovery file outlives a crashed desktop process; only a reachable endpoint counts.
+        if !transport::endpoint_is_live(&discovery.socket_path) {
+            return Ok(None);
         }
-        #[cfg(unix)]
-        {
-            if !discovery.socket_path.exists() {
-                return Ok(None);
-            }
-            if std::os::unix::net::UnixStream::connect(&discovery.socket_path).is_err() {
-                return Ok(None);
-            }
-            Ok(Some(Self {
-                discovery,
-                session_id: Uuid::new_v4().to_string(),
-            }))
-        }
+        Ok(Some(Self {
+            discovery,
+            session_id: Uuid::new_v4().to_string(),
+        }))
     }
 
-    #[cfg(unix)]
     fn call<T: DeserializeOwned>(&self, request: BridgeRequest) -> ToolResult<T> {
         use std::io::{BufRead, BufReader, Write};
-        use std::os::unix::net::UnixStream;
 
-        let mut stream = UnixStream::connect(&self.discovery.socket_path).map_err(|error| {
+        let mut stream = transport::connect(&self.discovery.socket_path).map_err(|error| {
             protocol_tool_error(format!("failed to connect to resident bridge: {error}"))
         })?;
         let envelope = BridgeEnvelope {
@@ -279,13 +262,6 @@ impl BridgeClient {
                 .ok_or_else(|| protocol_tool_error("bridge response had no result"))?,
         )
         .map_err(|error| protocol_tool_error(error.to_string()))
-    }
-
-    #[cfg(windows)]
-    fn call<T: DeserializeOwned>(&self, _request: BridgeRequest) -> ToolResult<T> {
-        Err(protocol_tool_error(
-            BridgeError::WindowsNamedPipePlanned.to_string(),
-        ))
     }
 }
 
@@ -467,19 +443,61 @@ impl ToolApiBackend for BridgeClient {
     }
 }
 
+/// Everything a transport needs to answer bridge requests.
+#[derive(Clone)]
+struct BridgeContext {
+    token: String,
+    service: Arc<float_engine::EngineServiceThread>,
+    drafts: DraftStore,
+    persistence: Option<ProjectPersistence>,
+}
+
+impl BridgeContext {
+    /// Turns one request line read by a transport into the reply to send.
+    ///
+    /// Returns `None` when the peer closed without sending anything (a liveness probe).
+    fn reply_for_line(&self, read: std::io::Result<usize>, line: &str) -> Option<BridgeReply> {
+        Some(match read {
+            Ok(0) => return None,
+            Ok(bytes) if bytes > MAX_BRIDGE_LINE_BYTES || !line.ends_with('\n') => {
+                BridgeReply::error(protocol_tool_error(
+                    "bridge request exceeds the line limit or timed out".to_owned(),
+                ))
+            }
+            Ok(_) => match serde_json::from_str::<BridgeEnvelope>(line) {
+                Ok(envelope) if envelope.token == self.token => {
+                    let api = ToolApi::new_with_draft_store(
+                        Arc::clone(&self.service),
+                        envelope.session_id,
+                        PermissionLevel::ExecuteSafe,
+                        self.persistence.clone(),
+                        self.drafts.clone(),
+                    );
+                    dispatch(&api, envelope.request)
+                }
+                Ok(_) => BridgeReply::error(
+                    ToolError::new(
+                        ToolErrorCode::PermissionDenied,
+                        "The local bridge token was rejected.",
+                    )
+                    .with_hint("Rediscover the running Float DAW project."),
+                ),
+                Err(error) => BridgeReply::error(protocol_tool_error(error.to_string())),
+            },
+            Err(error) => BridgeReply::error(protocol_tool_error(error.to_string())),
+        })
+    }
+}
+
 /// Resident local bridge server and discovery-file lifetime guard.
 pub struct BridgeServer {
-    #[cfg(unix)]
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    #[cfg(unix)]
-    thread: Option<std::thread::JoinHandle<()>>,
     discovery_path: PathBuf,
-    socket_path: PathBuf,
+    // Dropped after `Drop::drop` has withdrawn the discovery file.
+    _transport: transport::Server,
 }
 
 impl BridgeServer {
     /// Starts a project-local discovery endpoint backed by the resident Service thread.
-    #[cfg(unix)]
     pub fn start(
         project_dir: impl AsRef<Path>,
         service: Arc<float_engine::EngineServiceThread>,
@@ -487,8 +505,6 @@ impl BridgeServer {
         persistence: Option<ProjectPersistence>,
     ) -> Result<Self, BridgeError> {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        use std::os::unix::net::UnixListener;
 
         let project_dir = project_dir.as_ref();
         let bridge_dir = project_dir.join(BRIDGE_DIR);
@@ -497,250 +513,79 @@ impl BridgeServer {
             path: bridge_dir.clone(),
             source,
         })?;
-        let socket_path = std::env::temp_dir().join(format!("float-daw-{}.sock", Uuid::new_v4()));
-        let listener = UnixListener::bind(&socket_path).map_err(|source| BridgeError::Io {
-            operation: "bind Unix bridge socket",
-            path: socket_path.clone(),
-            source,
-        })?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|source| BridgeError::Io {
-                operation: "configure Unix bridge socket",
-                path: socket_path.clone(),
-                source,
-            })?;
 
+        let token = Uuid::new_v4().to_string();
+        let (transport, endpoint) = transport::serve(BridgeContext {
+            token: token.clone(),
+            service,
+            drafts,
+            persistence,
+        })?;
         let discovery = BridgeDiscovery {
-            socket_path: socket_path.clone(),
-            token: Uuid::new_v4().to_string(),
+            socket_path: endpoint,
+            token,
             pid: std::process::id(),
         };
         let discovery_path = discovery_path(project_dir);
         let discovery_tmp = bridge_dir.join(format!("bridge-{}.tmp", Uuid::new_v4()));
-        let mut discovery_file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&discovery_tmp)
-            .map_err(|source| BridgeError::Io {
-                operation: "create bridge discovery",
-                path: discovery_tmp.clone(),
-                source,
-            })?;
-        serde_json::to_writer_pretty(&mut discovery_file, &discovery).map_err(|source| {
-            BridgeError::Discovery {
-                path: discovery_tmp.clone(),
-                source,
-            }
-        })?;
-        discovery_file
-            .write_all(b"\n")
-            .and_then(|()| discovery_file.sync_all())
-            .map_err(|source| BridgeError::Io {
-                operation: "write bridge discovery",
-                path: discovery_tmp.clone(),
-                source,
-            })?;
-        std::fs::rename(&discovery_tmp, &discovery_path).map_err(|source| BridgeError::Io {
-            operation: "publish bridge discovery",
-            path: discovery_path.clone(),
-            source,
-        })?;
-
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_thread = Arc::clone(&stop);
-        let token = discovery.token;
-        let thread = std::thread::Builder::new()
-            .name("float-mcp-bridge".to_owned())
-            .spawn(move || {
-                bridge_accept_loop(listener, stop_thread, token, service, drafts, persistence);
-            })
-            .map_err(|source| BridgeError::Io {
-                operation: "spawn bridge server",
-                path: socket_path.clone(),
-                source,
-            })?;
-
-        Ok(Self {
-            stop,
-            thread: Some(thread),
-            discovery_path,
-            socket_path,
-        })
-    }
-
-    /// Windows named-pipe transport placeholder for Phase 1.
-    #[cfg(windows)]
-    pub fn start(
-        project_dir: impl AsRef<Path>,
-        _service: Arc<float_engine::EngineServiceThread>,
-        _drafts: DraftStore,
-        _persistence: Option<ProjectPersistence>,
-    ) -> Result<Self, BridgeError> {
-        Ok(Self {
-            discovery_path: discovery_path(project_dir.as_ref()),
-            socket_path: PathBuf::new(),
-        })
-    }
-}
-
-#[cfg(unix)]
-fn bridge_accept_loop(
-    listener: std::os::unix::net::UnixListener,
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    token: String,
-    service: Arc<float_engine::EngineServiceThread>,
-    drafts: DraftStore,
-    persistence: Option<ProjectPersistence>,
-) {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
-
-    let active_clients = Arc::new(AtomicUsize::new(0));
-    while !stop.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                if stream
-                    .set_read_timeout(Some(Duration::from_secs(10)))
-                    .is_err()
-                {
-                    continue;
-                }
-                if active_clients.fetch_add(1, Ordering::AcqRel) >= MAX_BRIDGE_CLIENTS {
-                    active_clients.fetch_sub(1, Ordering::AcqRel);
-                    continue;
-                }
-                let service = Arc::clone(&service);
-                let drafts = drafts.clone();
-                let persistence = persistence.clone();
-                let token = token.clone();
-                let clients = Arc::clone(&active_clients);
-                let spawn = std::thread::Builder::new()
-                    .name("float-mcp-bridge-client".to_owned())
-                    .spawn(move || {
-                        handle_bridge_stream(stream, &token, service, drafts, persistence);
-                        clients.fetch_sub(1, Ordering::AcqRel);
-                    });
-                if spawn.is_err() {
-                    active_clients.fetch_sub(1, Ordering::AcqRel);
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::ConnectionAborted
-                        | std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::BrokenPipe
-                ) =>
+        let publish = || -> Result<(), BridgeError> {
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true).truncate(true).write(true);
+            // Only the owner may read the bearer token. Windows relies on the project
+            // directory's inherited ACL, which is the user's profile for normal projects.
+            #[cfg(unix)]
             {
-                continue;
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
             }
-            Err(_) => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            let mut discovery_file =
+                options
+                    .open(&discovery_tmp)
+                    .map_err(|source| BridgeError::Io {
+                        operation: "create bridge discovery",
+                        path: discovery_tmp.clone(),
+                        source,
+                    })?;
+            serde_json::to_writer_pretty(&mut discovery_file, &discovery).map_err(|source| {
+                BridgeError::Discovery {
+                    path: discovery_tmp.clone(),
+                    source,
+                }
+            })?;
+            discovery_file
+                .write_all(b"\n")
+                .and_then(|()| discovery_file.sync_all())
+                .map_err(|source| BridgeError::Io {
+                    operation: "write bridge discovery",
+                    path: discovery_tmp.clone(),
+                    source,
+                })?;
+            drop(discovery_file);
+            std::fs::rename(&discovery_tmp, &discovery_path).map_err(|source| BridgeError::Io {
+                operation: "publish bridge discovery",
+                path: discovery_path.clone(),
+                source,
+            })
+        };
+        if let Err(error) = publish() {
+            let _ = std::fs::remove_file(&discovery_tmp);
+            // Dropping `transport` stops the listener and removes its endpoint.
+            return Err(error);
         }
+
+        Ok(Self {
+            discovery_path,
+            _transport: transport,
+        })
     }
 }
 
-#[cfg(unix)]
-fn handle_bridge_stream(
-    mut stream: std::os::unix::net::UnixStream,
-    token: &str,
-    service: Arc<float_engine::EngineServiceThread>,
-    drafts: DraftStore,
-    persistence: Option<ProjectPersistence>,
-) {
-    use std::io::{BufRead, BufReader, Read, Write};
-
-    if !peer_is_same_user(&stream) {
-        let reply = BridgeReply::error(ToolError::new(
-            ToolErrorCode::PermissionDenied,
-            "The local bridge peer user was rejected.",
-        ));
-        if serde_json::to_writer(&mut stream, &reply).is_ok() {
-            let _ = stream.write_all(b"\n");
-        }
-        return;
-    }
-
-    let mut line = String::new();
-    let read = stream
-        .try_clone()
-        .map(BufReader::new)
-        .and_then(|mut reader| {
-            (&mut reader)
-                .take((MAX_BRIDGE_LINE_BYTES + 1) as u64)
-                .read_line(&mut line)
-        });
-    let reply = match read {
-        Ok(0) => return,
-        Ok(bytes) if bytes > MAX_BRIDGE_LINE_BYTES || !line.ends_with('\n') => BridgeReply::error(
-            protocol_tool_error("bridge request exceeds the line limit or timed out".to_owned()),
-        ),
-        Ok(_) => match serde_json::from_str::<BridgeEnvelope>(&line) {
-            Ok(envelope) if envelope.token == token => {
-                let api = ToolApi::new_with_draft_store(
-                    service,
-                    envelope.session_id,
-                    PermissionLevel::ExecuteSafe,
-                    persistence,
-                    drafts,
-                );
-                dispatch(&api, envelope.request)
-            }
-            Ok(_) => BridgeReply::error(
-                ToolError::new(
-                    ToolErrorCode::PermissionDenied,
-                    "The local bridge token was rejected.",
-                )
-                .with_hint("Rediscover the running Float DAW project."),
-            ),
-            Err(error) => BridgeReply::error(protocol_tool_error(error.to_string())),
-        },
-        Err(error) => BridgeReply::error(protocol_tool_error(error.to_string())),
-    };
-    if serde_json::to_writer(&mut stream, &reply).is_ok() {
-        let _ = stream.write_all(b"\n");
-        let _ = stream.flush();
+impl Drop for BridgeServer {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.discovery_path);
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-fn peer_is_same_user(stream: &std::os::unix::net::UnixStream) -> bool {
-    nix::unistd::getpeereid(stream)
-        .map(|(uid, _)| uid == nix::unistd::geteuid())
-        .unwrap_or(false)
-}
-
-#[cfg(target_os = "linux")]
-fn peer_is_same_user(stream: &std::os::unix::net::UnixStream) -> bool {
-    use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
-
-    getsockopt(stream, PeerCredentials)
-        .map(|credentials| credentials.uid() == nix::unistd::geteuid().as_raw())
-        .unwrap_or(false)
-}
-
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "linux"
-    ))
-))]
-fn peer_is_same_user(_stream: &std::os::unix::net::UnixStream) -> bool {
-    false
-}
-
-#[cfg(unix)]
 fn dispatch(api: &ToolApi, request: BridgeRequest) -> BridgeReply {
     match request {
         BridgeRequest::AgentCall { call } => {
@@ -828,29 +673,6 @@ fn dispatch(api: &ToolApi, request: BridgeRequest) -> BridgeReply {
     }
 }
 
-#[cfg(unix)]
-impl Drop for BridgeServer {
-    fn drop(&mut self) {
-        use std::sync::atomic::Ordering;
-
-        self.stop.store(true, Ordering::Release);
-        let _ = std::os::unix::net::UnixStream::connect(&self.socket_path);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-        let _ = std::fs::remove_file(&self.discovery_path);
-        let _ = std::fs::remove_file(&self.socket_path);
-    }
-}
-
-#[cfg(windows)]
-impl Drop for BridgeServer {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.discovery_path);
-        let _ = std::fs::remove_file(&self.socket_path);
-    }
-}
-
 fn discovery_path(project_dir: &Path) -> PathBuf {
     project_dir.join(BRIDGE_DIR).join(DISCOVERY_FILE)
 }
@@ -872,6 +694,146 @@ mod agent_call_tests {
     };
     use float_engine::EngineService;
     use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Write};
+
+    fn empty_service() -> Arc<float_engine::EngineServiceThread> {
+        let project = Project::new(
+            ProjectMeta::new(
+                1,
+                ProjectId::from_uuid(Uuid::from_u128(1)),
+                48_000,
+                TempoMap::constant(48_000, 120.0).expect("tempo map"),
+                TimeSignature::new(4, 4).expect("meter"),
+            )
+            .expect("project metadata"),
+            Vec::new(),
+            MixerState::default(),
+            Vec::new(),
+        )
+        .expect("empty project");
+        let engine = EngineService::new(CommandBus::new(project), HashMap::new(), 32)
+            .expect("engine service");
+        let (thread, runtime) =
+            float_engine::EngineServiceThread::spawn(engine).expect("service thread");
+        drop(runtime);
+        Arc::new(thread)
+    }
+
+    /// Sends raw bytes to the bridge and returns the reply line, as an untrusted peer would.
+    fn raw_exchange(endpoint: &Path, payload: &[u8]) -> BridgeReply {
+        let mut stream = transport::connect(endpoint).expect("connect to bridge");
+        stream.write_all(payload).expect("send request");
+        stream.flush().expect("flush request");
+        let mut line = String::new();
+        BufReader::new(stream)
+            .read_line(&mut line)
+            .expect("read reply");
+        serde_json::from_str(&line).expect("reply is a bridge reply")
+    }
+
+    fn running_bridge() -> (
+        tempfile::TempDir,
+        Arc<float_engine::EngineServiceThread>,
+        BridgeServer,
+        BridgeDiscovery,
+    ) {
+        let service = empty_service();
+        let temp = tempfile::tempdir().expect("temporary project directory");
+        let server = BridgeServer::start(
+            temp.path(),
+            Arc::clone(&service),
+            DraftStore::default(),
+            None,
+        )
+        .expect("resident bridge");
+        let discovery: BridgeDiscovery = serde_json::from_slice(
+            &std::fs::read(discovery_path(temp.path())).expect("discovery file"),
+        )
+        .expect("discovery json");
+        (temp, service, server, discovery)
+    }
+
+    #[test]
+    fn discovery_without_a_live_endpoint_is_ignored() {
+        let temp = tempfile::tempdir().expect("temporary project directory");
+        let missing = if cfg!(windows) {
+            PathBuf::from(format!(r"\\.\pipe\float-daw-missing-{}", Uuid::new_v4()))
+        } else {
+            temp.path().join("missing.sock")
+        };
+        std::fs::create_dir_all(temp.path().join(BRIDGE_DIR)).expect("bridge directory");
+        std::fs::write(
+            discovery_path(temp.path()),
+            serde_json::to_vec(&BridgeDiscovery {
+                socket_path: missing,
+                token: "stale".to_owned(),
+                pid: 1,
+            })
+            .expect("discovery json"),
+        )
+        .expect("write stale discovery");
+        assert!(
+            BridgeClient::discover(temp.path())
+                .expect("a stale file is not an error")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn bridge_rejects_a_wrong_token_and_oversized_requests() {
+        let (temp, service, server, discovery) = running_bridge();
+
+        let mut forged = serde_json::to_vec(&BridgeEnvelope {
+            token: "not-the-token".to_owned(),
+            session_id: "attacker".to_owned(),
+            request: BridgeRequest::GetCapabilities,
+        })
+        .expect("envelope");
+        forged.push(b'\n');
+        let reply = raw_exchange(&discovery.socket_path, &forged);
+        assert!(reply.result.is_none());
+        assert_eq!(
+            reply.error.expect("token rejection").code(),
+            ToolErrorCode::PermissionDenied
+        );
+
+        // A request that never ends its line is cut off at the limit instead of buffered forever.
+        let oversized = vec![b'x'; MAX_BRIDGE_LINE_BYTES + 1];
+        let reply = raw_exchange(&discovery.socket_path, &oversized);
+        assert!(reply.result.is_none());
+        assert!(
+            reply
+                .error
+                .expect("line limit")
+                .details()
+                .values()
+                .any(|detail| detail.to_string().contains("line limit")),
+            "oversized request must name the line limit"
+        );
+
+        // The bridge keeps serving valid clients after rejecting bad ones.
+        let bridge = BridgeClient::discover(temp.path())
+            .expect("discover bridge")
+            .expect("bridge present");
+        assert!(bridge.get_capabilities().is_ok());
+
+        drop(server);
+        service.shutdown_shared().expect("shutdown service");
+    }
+
+    #[test]
+    fn dropping_the_server_withdraws_discovery_and_stops_serving() {
+        let (temp, service, server, discovery) = running_bridge();
+        assert!(
+            BridgeClient::discover(temp.path())
+                .expect("discover bridge")
+                .is_some()
+        );
+        drop(server);
+        assert!(!discovery_path(temp.path()).exists());
+        assert!(!transport::endpoint_is_live(&discovery.socket_path));
+        service.shutdown_shared().expect("shutdown service");
+    }
 
     #[test]
     fn agent_call_bridge_request_preserves_the_shared_call_contract() {
@@ -902,29 +864,9 @@ mod agent_call_tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn bridge_agent_call_matches_shared_catalog_sessions_and_safe_execution() {
-        let project = Project::new(
-            ProjectMeta::new(
-                1,
-                ProjectId::from_uuid(Uuid::from_u128(1)),
-                48_000,
-                TempoMap::constant(48_000, 120.0).expect("tempo map"),
-                TimeSignature::new(4, 4).expect("meter"),
-            )
-            .expect("project metadata"),
-            Vec::new(),
-            MixerState::default(),
-            Vec::new(),
-        )
-        .expect("empty project");
-        let engine = EngineService::new(CommandBus::new(project), HashMap::new(), 32)
-            .expect("engine service");
-        let (thread, runtime) =
-            float_engine::EngineServiceThread::spawn(engine).expect("service thread");
-        drop(runtime);
-        let service = Arc::new(thread);
+        let service = empty_service();
         let drafts = DraftStore::default();
         let temp = tempfile::tempdir().expect("temporary project directory");
         let server = BridgeServer::start(temp.path(), Arc::clone(&service), drafts.clone(), None)

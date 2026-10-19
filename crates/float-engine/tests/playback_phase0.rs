@@ -17,6 +17,7 @@ use float_core::{
     SetTrackParam, StretchMode, TimeSignature, Timestamp, Track, TrackId, TrackKind, TrackMixState,
     TrackParam,
 };
+use float_dsp::{Compressor, StereoProcessor, ThreeBandEq};
 use float_engine::{
     AudioBackendAdapter, AutomationWrite, BlockEvent, EngineService, EngineServiceError,
     EngineServiceThread, GraphCompileError, GraphCompiler, NullBackend, PlaybackMedia, RtEvent,
@@ -2429,7 +2430,38 @@ fn host_loaded_eq_comp_chain_matches_builtin_and_offline_rt() {
     let builtin_offline = builtin.render_current(0, 512).unwrap();
     let clap_offline = clap.render_current(0, 512).unwrap();
     assert!(clap_offline.warnings.is_empty());
-    assert_tolerance(&builtin_offline.samples, &clap_offline.samples);
+    // The hosted plug-ins wrap Float's f64 `ThreeBandEq` and `Compressor`, so the
+    // chain must match that DSP exactly.
+    let mut reference = stereo(&source);
+    let mut reference_eq = ThreeBandEq::new(SAMPLE_RATE);
+    for (parameter, value) in [
+        ("low_gain_db", 4.0),
+        ("mid_gain_db", -3.5),
+        ("mid_frequency_hz", 2_200.0),
+        ("high_gain_db", 2.5),
+    ] {
+        assert!(reference_eq.set_parameter(parameter, value));
+    }
+    let mut reference_comp = Compressor::new(SAMPLE_RATE);
+    for (parameter, value) in [
+        ("threshold_db", -22.0),
+        ("ratio", 5.0),
+        ("attack_ms", 6.0),
+        ("release_ms", 160.0),
+        ("makeup_gain_db", 2.0),
+    ] {
+        assert!(reference_comp.set_parameter(parameter, value));
+    }
+    for block in reference.chunks_mut(64 * 2) {
+        reference_eq.process_stereo(block);
+        reference_comp.process_stereo(block);
+    }
+    assert_tolerance(&reference, &clap_offline.samples);
+    // The built-in graph runs the RT-safe equalizer, which keeps its biquad
+    // coefficients and state in f32 so parameters can change without locking. It
+    // therefore follows the f64 reference only to f32 filter precision: 4.7e-5 peak
+    // on this signal, independent of the platform.
+    assert_error_within(&reference, &builtin_offline.samples, 1.0e-4, 2.0e-5);
     let (clap_rt, clap) = render(clap, 0, 4, 128);
     assert_samples_bit_exact(&clap_rt, &clap_offline.samples);
     builtin.shutdown().unwrap();
@@ -2444,7 +2476,13 @@ fn block_events_reach_retained_clap_in_order_without_callback_allocations() {
         return;
     }
     let media = media_id(7_070);
-    let source = [0.4_f32; 128];
+    // A peaking filter has unity gain at DC, so a constant input could never show
+    // the mid-band change. Use a tone inside the band instead.
+    let source: Vec<f32> = (0..128)
+        .map(|frame| {
+            0.4 * (std::f32::consts::TAU * 1_000.0 * frame as f32 / SAMPLE_RATE as f32).sin()
+        })
+        .collect();
     let instance = InstanceId::from_uuid(Uuid::from_u128(7_071));
     let track = Track::from_parts(
         track_id(7_070),
@@ -2495,7 +2533,23 @@ fn block_events_reach_retained_clap_in_order_without_callback_allocations() {
     assert_no_alloc::reset_violation_count();
     assert_no_alloc::assert_no_alloc(|| stream.process_block(&mut output).unwrap());
     assert_eq!(assert_no_alloc::violation_count(), 0);
-    assert!(output[64 * 2] > output[63 * 2]);
+    // The events share one offset, so the last value (+6 dB) must be what the plug-in
+    // applies from frame 64 on; the intermediate values only define the order.
+    let mut expected = stereo(&source);
+    let mut eq = ThreeBandEq::new(SAMPLE_RATE);
+    eq.process_stereo(&mut expected[..64 * 2]);
+    assert!(eq.set_parameter("mid_gain_db", -6.0));
+    assert!(eq.set_parameter("mid_gain_db", 6.0));
+    eq.process_stereo(&mut expected[64 * 2..]);
+    assert_tolerance(&expected, &output);
+    // The change must be audible, not a vacuous match with the unchanged signal.
+    let unchanged = stereo(&source);
+    let moved = output[64 * 2..]
+        .iter()
+        .zip(&unchanged[64 * 2..])
+        .map(|(actual, original)| (actual - original).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(moved > 0.01, "mid gain event had no effect: {moved}");
     drop(stream);
     service.shutdown().unwrap();
 }
@@ -3944,6 +3998,10 @@ fn assert_samples_bit_exact(actual: &[f32], expected: &[f32]) {
 }
 
 fn assert_tolerance(expected: &[f32], actual: &[f32]) {
+    assert_error_within(expected, actual, 1.0e-6, 1.0e-7);
+}
+
+fn assert_error_within(expected: &[f32], actual: &[f32], peak_limit: f32, rms_limit: f64) {
     let peak = expected
         .iter()
         .zip(actual)
@@ -3959,8 +4017,8 @@ fn assert_tolerance(expected: &[f32], actual: &[f32]) {
         .sum::<f64>()
         / expected.len() as f64)
         .sqrt();
-    assert!(peak <= 1.0e-6, "peak error {peak}");
-    assert!(rms <= 1.0e-7, "RMS error {rms}");
+    assert!(peak <= peak_limit, "peak error {peak}");
+    assert!(rms <= rms_limit, "RMS error {rms}");
 }
 
 #[test]

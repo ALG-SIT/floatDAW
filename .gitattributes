@@ -1,0 +1,3 @@
+# 全OSで同じバイト列を保つ。include_str!で埋め込むドキュメント（スキルのfrontmatterや内容ハッシュ）、
+# MSYS2のbashで実行するシェルスクリプト、ゴールデンファイルがCRLF変換で壊れないようにする。
+* text=auto eol=lf
