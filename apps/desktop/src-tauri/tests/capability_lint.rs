@@ -110,6 +110,7 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "jev_secret_source",
     "list_ai_models",
     "chat_ai",
+    "acp_request",
     "refine_ai_draft",
     "test_ai_provider",
     "mcp_endpoint_info",

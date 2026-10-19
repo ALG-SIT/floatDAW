@@ -5,6 +5,7 @@
 
 //! Tauri single-webview shell for Float DAW Phase 0.
 
+mod acp;
 mod agent_adapter;
 mod agent_music_operations;
 mod agent_plugin_presets;
@@ -471,6 +472,7 @@ pub fn execute_handoff<E: HandoffEnv>(
 
 /// Managed lifetime state for the resident engine, audio host, and local MCP bridge.
 pub struct DesktopRuntime {
+    pub(crate) acp: acp::AcpHost,
     pub(crate) audio: Mutex<Option<AudioHost>>,
     pub(crate) bridge: Mutex<Option<BridgeServer>>,
     pub(crate) http: Mutex<Option<ResidentHttpServer>>,
@@ -582,6 +584,7 @@ impl DesktopRuntime {
             && self.session.lock().is_ok_and(|session| session.is_some());
         self.shutdown_requested
             .store(true, std::sync::atomic::Ordering::Release);
+        self.acp.close();
         let mut shutdown_error = None;
         let workers = match self.background_threads.lock() {
             Ok(mut workers) => workers.drain(..).collect::<Vec<_>>(),
@@ -1449,6 +1452,7 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::jev_secret_source,
         commands::list_ai_models,
         commands::chat_ai,
+        commands::acp_request,
         commands::agent_call,
         commands::get_agent_tools,
         commands::test_ai_provider,
@@ -1570,6 +1574,7 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::jev_secret_source,
         commands::list_ai_models,
         commands::chat_ai,
+        commands::acp_request,
         commands::agent_call,
         commands::get_agent_tools,
         commands::test_ai_provider,

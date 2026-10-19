@@ -42,6 +42,8 @@ AI Partnerは、依頼された通常の編集をプロジェクトへ反映し�
 
 内部Partner、外部MCP、ヘッドレス操作の権限は、認証された利用者やAgentに付与する。`ReadOnly`は読み取り、`ProposeOnly`は候補作成、`ExecuteSafe`は許可された編集の反映に使う。破壊的な変更には、対象revisionと変更内容に結びついた一回限りの明示承認が必要である。モデルの回答だけで権限や承認を追加しない。
 
+Partner画面では、内蔵Partnerと、自分のアカウントのCodex・Claude Agentを切り替えて使える。外部エージェントはACPで接続し、認証と課金をエージェント側で管理する。接続の手順は[ACP Partnerガイド](docs/ai/acp_partner_guide.md)を参照する。
+
 AI Providerはローカルモデルとクラウドモデルに対応し、クラウドへ情報を送る経路では利用者の同意を確認する。制作APIはMCP stdio、認証付きHTTP、`floatctl`から利用できる。操作方法は[共通制作Agentガイド](docs/ai/shared_production_guide.md)と[インストール済みアプリの操作ガイド](docs/installed_agent_guide.md)を参照する。
 
 ## 保存と再生

@@ -569,3 +569,8 @@ commands.allow = ["refresh_loop_library_index"]
 identifier = "allow-get-loop-library-index-status"
 description = "Allow reading loop-library indexing progress in the main editor."
 commands.allow = ["get_loop_library_index_status"]
+
+[[permission]]
+identifier = "allow-acp-request"
+description = "Allows the trusted Partner UI to connect, authenticate and control external ACP agents."
+commands.allow = ["acp_request"]

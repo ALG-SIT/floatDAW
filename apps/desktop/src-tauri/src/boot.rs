@@ -287,6 +287,7 @@ pub fn boot_runtime<P: StartupPrompter>(
         )?;
         Ok(BootedRuntime {
             runtime: DesktopRuntime {
+                acp: crate::acp::AcpHost::default(),
                 audio: Mutex::new(Some(audio)),
                 bridge: Mutex::new(Some(bridge)),
                 http: Mutex::new(Some(http)),

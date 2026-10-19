@@ -89,6 +89,7 @@
     "allow-jev-secret-source",
     "allow-list-ai-models",
     "allow-chat-ai",
+    "allow-acp-request",
     "allow-test-ai-provider",
     "allow-mcp-endpoint-info",
     "allow-cancel-ai-request",

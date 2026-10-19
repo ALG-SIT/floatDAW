@@ -1,3 +1,5 @@
+import ExternalPartnerPanel from "./components/ExternalPartnerPanel";
+import type { PartnerBackend } from "./acp";
 import { handleNativeTextEdit } from "./nativeTextEdit";
 import { ClipPreview } from "./components/ClipPreview";
 import { availableBottomTabsFor, resolveBottomTab, type BottomTab } from "./bottomTabs";
@@ -1577,6 +1579,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     return () => document.removeEventListener("pointerdown", onPointerDown, true);
   }, []);
   const [aiAnnouncement, setAiAnnouncement] = useState("");
+  const [partnerBackend, setPartnerBackend] = useState<PartnerBackend>("builtin");
+  const [externalBusy, setExternalBusy] = useState(false);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const chatViewportRef = useRef<HTMLDivElement | null>(null);
   const attachChatViewport = useCallback((node: HTMLDivElement | null) => {
@@ -4929,11 +4933,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           tracks={tracks}
         />}
 
-        {contextTab === "partner" && <section id="context-panel-partner" className="partner-panel" role="tabpanel">
+        <section hidden={contextTab !== "partner"} id="context-panel-partner" className={`partner-panel${partnerBackend !== "builtin" ? " partner-panel-acp" : ""}`} role="tabpanel">
           <div className="section-heading">
             <div>
               <h2>{t("partner.title")}</h2>
-              <span>{appSettings?.ai?.provider ? `${appSettings.ai.provider} (${appSettings.ai.model || t("ai.noModel")})` : t("partner.notConfigured")}</span>
+              <span>{partnerBackend !== "builtin" ? (partnerBackend === "codex" ? "Codex · ACP" : "Claude Agent · ACP") : appSettings?.ai?.provider ? `${appSettings.ai.provider} (${appSettings.ai.model || t("ai.noModel")})` : t("partner.notConfigured")}</span>
             </div>
             <button
               type="button"
@@ -4948,6 +4952,17 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             </button>
           </div>
 
+          <label className="partner-backend"><span>{t("acp.backend")}</span>
+            <select name="partner-backend" value={partnerBackend} disabled={aiGenerating || externalBusy} onChange={event => {
+              const value = event.target.value;
+              if (value === "builtin" || value === "codex" || value === "claude") setPartnerBackend(value);
+            }}>
+              <option value="builtin">{t("acp.builtin")}</option><option value="codex">Codex</option><option value="claude">Claude Agent</option>
+            </select>
+          </label>
+          <ExternalPartnerPanel agent="codex" active={partnerBackend === "codex"} onBusy={setExternalBusy} />
+          <ExternalPartnerPanel agent="claude" active={partnerBackend === "claude"} onBusy={setExternalBusy} />
+          {partnerBackend === "builtin" && <>
           <div className="partner-content-scroll">
             {!appSettings?.ai?.provider && <div className="ai-not-configured">
               <p>{t("partner.notConfigured")}</p>
@@ -5171,7 +5186,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 </div>
                 <span className="sr-only" role="status" aria-live="polite">{aiAnnouncement}</span>
               </form>
-        </section>}
+          </>}
+        </section>
 
         {contextTab === "history" && <section id="context-panel-history" role="tabpanel" aria-labelledby="context-tab-history" className="history-section">
           <div className="section-heading">

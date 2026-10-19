@@ -1,0 +1,23 @@
+.partner-backend { display: flex; align-items: center; gap: 8px; padding: 8px 12px; flex-wrap: wrap; }
+.partner-backend select { min-width: 0; flex: 1; }
+.acp-panel { display: flex; flex-direction: column; min-height: 0; flex: 1; overflow: hidden; }
+.acp-panel[hidden] { display: none; }
+.acp-connection { padding: 8px 12px; overflow-y: auto; max-height: 40%; }
+.acp-connection p { margin: 0 0 8px; }
+.acp-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+.acp-consent { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 8px; }
+.acp-consent input { flex-shrink: 0; }
+.acp-messages { min-height: 60px; flex: 1; overflow-y: auto; padding: 8px 12px; overflow-wrap: anywhere; }
+.acp-permission { padding: 12px; border-top: 1px solid var(--line); max-height: 35%; overflow-y: auto; overflow-wrap: anywhere; }
+.acp-tool { color: var(--text-secondary); font-size: 12px; }
+.acp-panel .ai-chat-composer textarea { width: 100%; resize: vertical; box-sizing: border-box; }
+.acp-panel button { white-space: normal; min-height: 32px; }
+@media (pointer: coarse) { .acp-panel button, .partner-backend select { min-height: 48px; } }
+
+.partner-panel[hidden] { display: none; }
+
+.acp-login { padding: 12px; max-height: 50%; overflow: auto; }
+.acp-login pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+.acp-login label { display: grid; gap: 4px; margin-bottom: 8px; }
+
+.acp-permission-detail { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; max-height: 180px; overflow: auto; }

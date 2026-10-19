@@ -4172,3 +4172,12 @@ mod partner_memory_ipc_tests {
         );
     }
 }
+
+/// Connects and controls an external ACP agent from the trusted Partner screen.
+#[tauri::command]
+pub async fn acp_request(
+    state: State<'_, Arc<DesktopRuntime>>,
+    request: crate::acp::Request,
+) -> Result<serde_json::Value, String> {
+    state.acp.request(request, state.facade.clone()).await
+}

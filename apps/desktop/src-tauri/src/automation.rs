@@ -349,6 +349,7 @@ pub const METHODS: &[&str] = &[
     "jev_secret_source",
     "list_ai_models",
     "chat_ai",
+    "acp_request",
     "agent_call",
     "get_agent_tools",
     "test_ai_provider",
@@ -1178,6 +1179,12 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                 other => RpcError::new(other.to_string()),
             })?;
             ok(result)
+        }
+        "acp_request" => {
+            let request: crate::acp::Request = param(params, "request")?;
+            let runtime = Arc::clone(&ctx.runtime);
+            let facade = facade.clone();
+            ok(ctx.block_on_ai(async move { runtime.acp.request(request, facade).await })??)
         }
         "chat_ai" => {
             let provider: crate::ai_provider::AiProviderKind = param(params, "provider")?;
