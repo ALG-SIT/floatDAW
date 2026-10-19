@@ -53,6 +53,8 @@ Windows x64のFFmpegもMinGW-w64 GCC 16.2.0でクロスビルドできた。PE�
 
 並行ビルド中の通常のworkspaceテストでは、`playback_phase0`の並列描画に関する2件が失敗した。ビルド後にworkspace全体を直列で再実行し、この2件も成功した。両テストの閾値や処理は変更していない。
 
+Windowsの[Release workflow](https://github.com/maluyuu/floatAIDAW/actions/runs/39184053450)は`publish=false`で実行した。GitHubは支払い失敗または利用上限を理由に、ジョブ開始前に停止した。ビルドのstepとログは生成されていない。Windowsの実インストーラー生成・実行検証はこの制限で実行できなかった。macOSの配布受け入れとWindows x64のクロスビルド・依存検査を成功結果として区別する。
+
 ## 参照
 
 - [FFmpegの公式配布と署名鍵](https://ffmpeg.org/download.html)
