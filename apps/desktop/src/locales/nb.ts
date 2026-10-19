@@ -4,6 +4,11 @@ import type { MessageKey } from "./en";
 /** Norwegian Bokmål UI dictionary. Keys must exactly match the English dictionary. */
 export const nb: Record<MessageKey, string> = {
   ...en,
+  "acp.activityMeasurement": "Lydmåling",
+  "acp.activityBars": "Takter {bars}",
+  "acp.activityProject": "Prosjekt: {tracks} spor · {notes} noter",
+  "acp.activityChanges": "{count} endringer",
+  "acp.activityCommitted": "Endringer brukt; lagring mislyktes.",
   "acp.model": "Modell",
   "acp.modelUnavailable": "Agentens standardmodell",
   "acp.stepCompleted": "Fullført",

@@ -45,3 +45,15 @@ final result: passed
 P3: 生成画像の人物アイコンは塗りつぶし、実装は既存アイコンの線画である。アカウントメニューは接続状態と同じ行に置く。どちらもDAWの既存部品と操作の一貫性を保つ。
 
 確認範囲はブラウザー表示と実バックエンドの接続である。WKWebView固有の表示、新規アカウントのログイン、Windows・Linuxの実機確認は含まない。
+
+## 楽曲操作と進捗の照合（2026-10-19）
+
+操作内容が分からない進捗と送信欄の二重枠を修正した。案1の会話と送信欄、案2の縦型進捗を維持し、対象ピッカーは置かない。
+
+- 実画面: `tmp/acp-song-verify/final-ui.png`、Partner拡大: `tmp/acp-song-verify/final-partner.png`。
+- 実際のCodexへBass −9 → −8 dBの変更、DrumsとBassの個別測定、8秒の全体レンダーを依頼した。8件の呼び出しがすべて完了した。
+- 進捗は対象名、変更前後の音量、測定時間、LUFS、true peakを表示する。バックエンドの楽曲状態と一致する。重複するMCPや審査の行は表示しない。
+- フォーカス中のtextareaはoutline `none`、border `0px`、box-shadow `none`。外側のcomposerの`1px`の枠だけがアクセント色になる。元のスクリーンショットの二重枠を解消した。
+- 1383 × 1026の画面で送信欄が下端に収まり、進捗と会話は内部でスクロールする。対象名と数値を読める。実際の画面画像を確認した。
+
+この修正範囲の表示確認はpassed。音声キャプチャ中にReactの更新回数警告を検出したため、console error 0とは判定しない。詳細は`docs/reports/2026-10-19-acp-song-operation-verification.md`に記載する。

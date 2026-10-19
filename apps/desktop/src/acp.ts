@@ -4,7 +4,8 @@ export type PartnerBackend = "builtin" | AcpAgent;
 export interface AcpSession { connection: string; initialize: { authMethods?: { id: string; name: string; type?: string }[] }; session: unknown; session_error: string | null }
 export interface AcpPermission { id: string; title: string; detail: string; options: { id: string; name: string }[] }
 export interface AcpModel { id: string; current: string; options: { value: string; name: string; group?: string }[] }
-export interface AcpEntry { id: string; kind: "user" | "text" | "tool"; text: string; title?: string; status?: string }
+export interface AcpToolFacts { method: string; input: Record<string, string | number>; outcome: Record<string, string | number | boolean> }
+export interface AcpEntry { id: string; kind: "user" | "text" | "tool"; text: string; title?: string; status?: string; facts?: AcpToolFacts }
 /** Config choices are data, never a hard-coded model catalog or permission controls. */
 export function acpModel(value: unknown): AcpModel | null {
   const config = object(value);
@@ -25,13 +26,13 @@ export function acpModel(value: unknown): AcpModel | null {
   }
   return null;
 }
-export interface AcpView { entries: AcpEntry[]; permissions: AcpPermission[]; connected: boolean; sequence: number; loginRunning: boolean; loginOutput: string; overflow: boolean; authLabel: string; authKind: string; model: AcpModel | null }
-export const emptyAcpView = (): AcpView => ({ entries: [], permissions: [], connected: true, sequence: 0, loginRunning: false, loginOutput: "", overflow: false, authLabel: "", authKind: "", model: null });
+export interface AcpView { entries: AcpEntry[]; permissions: AcpPermission[]; connected: boolean; sequence: number; loginRunning: boolean; loginOutput: string; overflow: boolean; authLabel: string; authKind: string; model: AcpModel | null; ignoredToolIds: string[] }
+export const emptyAcpView = (): AcpView => ({ entries: [], permissions: [], connected: true, sequence: 0, loginRunning: false, loginOutput: "", overflow: false, authLabel: "", authKind: "", model: null, ignoredToolIds: [] });
 function isObject(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === "object" && !Array.isArray(value); }
 function object(value: unknown): Record<string, unknown> { return isObject(value) ? value : {}; }
 function text(value: unknown): string { return typeof value === "string" ? value : ""; }
 export function applyAcpEvents(current: AcpView, events: unknown[]): AcpView {
-  const state = { ...current, entries: [...current.entries], permissions: [...current.permissions] };
+  const state = { ...current, entries: [...current.entries], permissions: [...current.permissions], ignoredToolIds: [...current.ignoredToolIds] };
   for (const raw of events) {
     const event = object(raw);
     if (event.type === "auth_status") { state.authLabel = text(event.label); state.authKind = text(event.kind); }
@@ -52,6 +53,25 @@ export function applyAcpEvents(current: AcpView, events: unknown[]): AcpView {
         state.permissions.push({ id, title: text(tool.title), detail, options });
       }
     }
+    if (event.type === "float_tool") {
+      const id = text(event.id); const method = text(event.method); if (!id || !method || id.length > 256 || method.length > 128) continue;
+      const input: AcpToolFacts["input"] = {};
+      const outcome: AcpToolFacts["outcome"] = {};
+      const fields = object(event.input);
+      for (const key of ["name", "track", "instrument", "bars", "kind", "skill_id", "method", "label", "gain_db", "pan", "command_count"]) {
+        const value = fields[key];
+        if (typeof value === "string") input[key] = value.slice(0, 160);
+        else if (typeof value === "number" && Number.isFinite(value)) input[key] = value;
+      }
+      for (const [key, value] of Object.entries(object(event.outcome))) {
+        if (!["frames", "sample_rate", "true_peak_dbtp", "integrated_lufs", "truncated", "observed_revision", "track_count", "note_count", "revision", "base_revision", "source_revision", "history_entry_id", "change_count", "summary", "outcome", "error_code", "error_message", "commit_applied", "before_revision", "after_revision"].includes(key)) continue;
+        if (typeof value === "string") outcome[key] = value.slice(0, 300);
+        else if (typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) outcome[key] = value;
+      }
+      const entry: AcpEntry = { id: `float-${id}`, kind: "tool", text: method, title: method, status: text(event.status), facts: { method, input, outcome } };
+      const index = state.entries.findIndex(e => e.id === entry.id);
+      if (index >= 0) state.entries[index] = entry; else state.entries.push(entry);
+    }
     if (event.type !== "update") continue;
     const update = object(event.update);
     if (update.sessionUpdate === "config_option_update") state.model = acpModel(update);
@@ -63,7 +83,14 @@ export function applyAcpEvents(current: AcpView, events: unknown[]): AcpView {
       else state.entries.push({ id: `acp-${state.sequence++}`, kind: "text", text: chunk });
     }
     if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
-      const id = text(update.toolCallId); if (!id) continue;
+      const id = text(update.toolCallId); if (!id || id.length > 256) continue;
+      const input = object(update.rawInput);
+      const titleText = text(update.title) || text(update.name);
+      if (state.ignoredToolIds.includes(id)) continue;
+      if (input.server === "float-daw" || /(?:mcp[._]|mcp__)float[-_]daw[._-]/.test(titleText) || titleText.startsWith("float-daw") || id.startsWith("guardian_assessment:")) {
+        state.ignoredToolIds = [...state.ignoredToolIds.slice(-4095), id];
+        continue;
+      }
       const index = state.entries.findIndex(entry => entry.id === `tool-${id}`);
       const title = text(update.title); const status = text(update.status);
       const old = state.entries[index];
@@ -71,6 +98,6 @@ export function applyAcpEvents(current: AcpView, events: unknown[]): AcpView {
       if (index >= 0) state.entries[index] = entry; else state.entries.push(entry);
     }
   }
-  if (state.entries.length > 4096 || state.entries.reduce((n, e) => n + e.text.length, 0) > 2_000_000) return { ...current, connected: false, permissions: [], overflow: true };
+  if (state.entries.length > 4096 || state.entries.reduce((n, e) => n + e.text.length + JSON.stringify(e.facts ?? {}).length, 0) > 2_000_000) return { ...current, connected: false, permissions: [], overflow: true };
   return state;
 }

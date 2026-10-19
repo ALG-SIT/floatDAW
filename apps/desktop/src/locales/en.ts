@@ -1,5 +1,10 @@
 /** English UI dictionary. The key set here is the source of truth (ja must match). */
 export const en = {
+  "acp.activityMeasurement": "Audio measurement",
+  "acp.activityBars": "Bars {bars}",
+  "acp.activityProject": "Project: {tracks} tracks · {notes} notes",
+  "acp.activityChanges": "{count} changes",
+  "acp.activityCommitted": "Changes were committed; saving failed.",
   "acp.model": "Model",
   "acp.modelUnavailable": "Agent default model",
   "acp.stepCompleted": "Completed",

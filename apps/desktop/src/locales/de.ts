@@ -4,6 +4,11 @@ import type { MessageKey } from "./en";
 /** German UI dictionary. Keys must exactly match the English dictionary. */
 export const de: Record<MessageKey, string> = {
   ...en,
+  "acp.activityMeasurement": "Audiomessung",
+  "acp.activityBars": "Takte {bars}",
+  "acp.activityProject": "Projekt: {tracks} Spuren · {notes} Noten",
+  "acp.activityChanges": "{count} Änderungen",
+  "acp.activityCommitted": "Änderungen übernommen; Speichern fehlgeschlagen.",
   "acp.model": "Modell",
   "acp.modelUnavailable": "Standardmodell des Agenten",
   "acp.stepCompleted": "Abgeschlossen",

@@ -4,6 +4,11 @@ import type { MessageKey } from "./en";
 /** Korean UI dictionary. Keys must exactly match the English dictionary. */
 export const ko: Record<MessageKey, string> = {
   ...en,
+  "acp.activityMeasurement": "오디오 측정",
+  "acp.activityBars": "{bars}마디",
+  "acp.activityProject": "전체 곡: 트랙 {tracks}개 · 음표 {notes}개",
+  "acp.activityChanges": "변경 {count}건",
+  "acp.activityCommitted": "변경은 적용되었으나 저장에 실패했습니다.",
   "acp.model": "모델",
   "acp.modelUnavailable": "에이전트 기본 모델",
   "acp.stepCompleted": "완료됨",

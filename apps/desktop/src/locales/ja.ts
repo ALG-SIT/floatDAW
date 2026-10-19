@@ -4,6 +4,11 @@ import type { MessageKey } from "./en";
 /** Japanese UI dictionary. Keys must exactly match the English dictionary. */
 export const ja: Record<MessageKey, string> = {
   ...en,
+  "acp.activityMeasurement": "音声の測定",
+  "acp.activityBars": "{bars}小節",
+  "acp.activityProject": "曲全体：{tracks}トラック · {notes}音符",
+  "acp.activityChanges": "{count}件の変更",
+  "acp.activityCommitted": "変更は反映されましたが、保存に失敗しました。",
   "acp.model": "モデル",
   "acp.modelUnavailable": "エージェントの既定モデル",
   "acp.stepCompleted": "完了しました",

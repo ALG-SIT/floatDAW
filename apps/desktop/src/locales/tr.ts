@@ -4,6 +4,11 @@ import type { MessageKey } from "./en";
 /** Turkish UI dictionary. Keys must exactly match the English dictionary. */
 export const tr: Record<MessageKey, string> = {
   ...en,
+  "acp.activityMeasurement": "Ses ölçümü",
+  "acp.activityBars": "Ölçüler {bars}",
+  "acp.activityProject": "Proje: {tracks} kanal · {notes} nota",
+  "acp.activityChanges": "{count} değişiklik",
+  "acp.activityCommitted": "Değişiklikler uygulandı; kaydetme başarısız.",
   "acp.model": "Model",
   "acp.modelUnavailable": "Aracının varsayılan modeli",
   "acp.stepCompleted": "Tamamlandı",

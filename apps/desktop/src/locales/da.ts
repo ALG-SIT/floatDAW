@@ -4,6 +4,11 @@ import type { MessageKey } from "./en";
 /** Danish UI dictionary. Keys must exactly match the English dictionary. */
 export const da: Record<MessageKey, string> = {
   ...en,
+  "acp.activityMeasurement": "Lydmåling",
+  "acp.activityBars": "Takter {bars}",
+  "acp.activityProject": "Projekt: {tracks} spor · {notes} toner",
+  "acp.activityChanges": "{count} ændringer",
+  "acp.activityCommitted": "Ændringer anvendt; lagring mislykkedes.",
   "acp.model": "Model",
   "acp.modelUnavailable": "Agentens standardmodel",
   "acp.stepCompleted": "Fuldført",

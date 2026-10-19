@@ -4,6 +4,11 @@ import type { MessageKey } from "./en";
 /** Swedish UI dictionary. Keys must exactly match the English dictionary. */
 export const sv: Record<MessageKey, string> = {
   ...en,
+  "acp.activityMeasurement": "Ljudmätning",
+  "acp.activityBars": "Takter {bars}",
+  "acp.activityProject": "Projekt: {tracks} spår · {notes} noter",
+  "acp.activityChanges": "{count} ändringar",
+  "acp.activityCommitted": "Ändringar tillämpade; kunde inte spara.",
   "acp.model": "Modell",
   "acp.modelUnavailable": "Agentens standardmodell",
   "acp.stepCompleted": "Slutfört",

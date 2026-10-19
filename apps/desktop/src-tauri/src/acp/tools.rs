@@ -8,14 +8,29 @@ use tokio_util::sync::CancellationToken;
 #[derive(Default)]
 pub(super) struct Gate {
     pub api: Option<Arc<ToolApi>>,
+    pub activity: Option<Arc<dyn Fn(Value) + Send + Sync>>,
 }
 
-// Deliberately closed catalog: confirmation receipts and application/file operations cannot
+// Deliberately closed catalog: confirmation receipts and arbitrary file operations cannot
 // be obtained by discovering an unfiltered operation catalog or guessing a tool name.
 fn allowed(name: &str) -> bool {
     matches!(
         name,
-        "list_production_skills"
+        "project_summary"
+            | "inspect_track"
+            | "read_notes"
+            | "list_sounds"
+            | "create_midi_part"
+            | "write_notes"
+            | "set_track_mix"
+            | "set_instrument"
+            | "add_effect"
+            | "set_effect_params"
+            | "get_factory_instrument_catalog"
+            | "load_factory_instrument"
+            | "load_factory_drum_kit"
+            | "get_agent_tool_schema"
+            | "list_production_skills"
             | "read_production_skill"
             | "get_capabilities"
             | "get_project_overview"
@@ -51,10 +66,36 @@ impl Gate {
                 "Operation is not available to this agent. Review changes in Float DAW.",
             )]);
         }
-        match api.agent_call(name, params) {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut input = super::activity::input(&params);
+        super::activity::resolve_target(api, &params, &mut input);
+        let emit = |status: &str, outcome: Value| {
+            if let Some(sink) = &self.activity {
+                sink(
+                    json!({"type":"float_tool","id":id,"method":name,"status":status,"input":input,"outcome":outcome}),
+                );
+            }
+        };
+        emit("in_progress", Value::Null);
+        let result =
+            if name == "get_agent_tool_schema" && !params["method"].as_str().is_some_and(allowed) {
+                Err(float_tools::ToolError::new(
+                    float_tools::ToolErrorCode::PermissionDenied,
+                    "Operation is not available to this agent.",
+                ))
+            } else {
+                api.agent_call(name, params)
+            };
+        emit(
+            if result.is_ok() {
+                "completed"
+            } else {
+                "failed"
+            },
+            super::activity::outcome(api, result.as_ref()),
+        );
+        match result {
             Ok(result) if result.is_object() => CallToolResult::structured(result),
-            // MCP structuredContent must be an object. Preserve array/scalar results as JSON
-            // text rather than emitting a result that strict agent SDKs will reject.
             Ok(result) => CallToolResult::success(vec![Content::text(result.to_string())]),
             Err(error) => CallToolResult::structured_error(public_error(&error)),
         }
@@ -221,6 +262,9 @@ mod tests {
             gate.call("execute_commands", params.clone()).is_error,
             Some(true)
         );
+        let activity = Arc::new(Mutex::new(Vec::new()));
+        let captured = activity.clone();
+        gate.activity = Some(Arc::new(move |event| captured.lock().unwrap().push(event)));
         gate.api = Some(api.clone());
         let metadata = gate.call("get_parameter_metadata", json!({}));
         assert_ne!(metadata.is_error, Some(true));
@@ -230,6 +274,35 @@ mod tests {
             Some(true)
         );
         assert_eq!(api.current_project().unwrap().1, 1);
+        let events = activity.lock().unwrap();
+        let completed = events
+            .iter()
+            .find(|e| e["method"] == "execute_commands" && e["status"] == "completed")
+            .unwrap();
+        assert_eq!(completed["input"]["command_count"], 1);
+        assert_eq!(completed["outcome"]["revision"], 1);
+        assert_eq!(completed["outcome"]["track_count"], 1);
+        let mut target = json!({});
+        super::super::activity::resolve_target(
+            &api,
+            &json!({"target":{"type":"track","track_id":track}}),
+            &mut target,
+        );
+        assert_eq!(target["track"], "ACP track");
+        drop(events);
+        assert_eq!(
+            gate.call("get_agent_tool_schema", json!({"method":"adopt_draft"}))
+                .is_error,
+            Some(true)
+        );
+        assert_ne!(
+            gate.call(
+                "get_agent_tool_schema",
+                json!({"method":"execute_commands"})
+            )
+            .is_error,
+            Some(true)
+        );
         assert_eq!(gate.call("execute_commands", params).is_error, Some(true));
         let delete = Batch::new("Delete", vec![Command::DeleteTrack(DeleteTrack { track })]);
         assert_eq!(
@@ -287,5 +360,15 @@ mod tests {
         }
         assert!(allowed("execute_commands"));
         assert!(allowed("propose_commands"));
+        for name in [
+            "create_midi_part",
+            "set_track_mix",
+            "list_sounds",
+            "get_factory_instrument_catalog",
+            "load_factory_drum_kit",
+            "get_agent_tool_schema",
+        ] {
+            assert!(allowed(name));
+        }
     }
 }

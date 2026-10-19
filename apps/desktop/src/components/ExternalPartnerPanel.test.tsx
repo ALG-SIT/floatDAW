@@ -89,3 +89,22 @@ it("renders streamed tool work as a connected timeline with expandable status", 
   expect(container.querySelector(".acp-progress")?.textContent).not.toContain("get_project_overview");
   expect(container.querySelector(".acp-progress details")?.hasAttribute("open")).toBe(false);
 });
+
+it("shows the musical target, input and observed result without opening technical details", async () => {
+  mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
+    if (request.action === "connect") return Promise.resolve({ connection: "c", initialize: {}, session: modelSession });
+    if (request.action === "poll") return Promise.resolve({ connected: true, events: [{ type: "float_tool", id: "write", method: "create_midi_part", status: "completed", input: { name: "Drums", instrument: "Float Drums", bars: "1-4" }, outcome: { track_count: 2, note_count: 48, base_revision: 1, revision: 2 } }, { type: "float_tool", id: "measure", method: "analyze_audio", status: "completed", input: { track: "Bass" }, outcome: { frames: 384000, sample_rate: 48000, true_peak_dbtp: -11.06, integrated_lufs: -23.87, truncated: true } }] });
+    return Promise.resolve({});
+  });
+  await mount();
+  await act(async () => container.querySelector("input")?.click());
+  await act(async () => button("Claude Agentに接続").click());
+  const timeline = container.querySelector(".acp-progress");
+  expect(timeline?.querySelector("summary")?.textContent).toContain("Drums");
+  expect(timeline?.querySelector(".acp-progress-description")?.textContent).toContain("Float Drums · 1-4小節");
+  expect(timeline?.textContent).toContain("2トラック · 48音符");
+  expect(timeline?.querySelector("details")?.open).toBe(false);
+  expect(timeline?.textContent).toContain("8.00 s · -11.06 dBTP · -23.87 LUFS");
+  expect(timeline?.textContent).toContain("音声の測定 · Bass");
+  expect(timeline?.textContent).toContain("範囲");
+});

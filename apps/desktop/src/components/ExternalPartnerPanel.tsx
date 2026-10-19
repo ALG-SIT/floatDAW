@@ -9,15 +9,42 @@ import { handleImeEnterKeyDown, imeCompositionEnded, imeCompositionStarted, imeC
 import "../acp.css";
 const request = <T,>(value: object): Promise<T> => invoke<T>("acp_request", { request: value });
 
+const activityMethods: Record<string, string> = {
+  get_project_overview: "project_summary", get_track_detail: "inspect_track",
+  get_command_schema: "find_tools", get_agent_tool_schema: "find_tools", get_capabilities: "find_tools", get_parameter_metadata: "find_tools",
+  get_history: "read_observation", get_factory_instrument_catalog: "list_sounds",
+  load_factory_instrument: "set_instrument", load_factory_drum_kit: "set_instrument",
+  execute_commands: "edit_commands", propose_commands: "edit_commands", render_preview: "measure_mix", compare_preview: "measure_mix", analyze_project: "measure_mix", analyze_audio: "measure_mix", read_production_skill: "read_skill",
+};
 function Progress({ entries }: { entries: AcpEntry[] }) {
   const { t } = useI18n();
   return <ol className="acp-progress">{entries.map(entry => {
     const status = entry.status === "completed" ? "ok" : entry.status === "failed" ? "failed" : "running";
-    const tool = (entry.title ?? "").split(/[./:]/).at(-1) ?? "";
-    const label = /[\u3040-\u30ff\u3400-\u9fff]/u.test(tool) ? tool : stepLabel(tool, status, t);
-    return <li key={entry.id} data-status={status}><details><summary><span>{label}</span><Icon name="chevronDown" size={14} /></summary>
-      <p>{t(status === "ok" ? "acp.stepCompleted" : status === "failed" ? "acp.stepFailed" : "acp.stepRunning")}</p>
-    </details></li>;
+    const tool = entry.facts?.method ?? (entry.title ?? "").split(/[./:]/).at(-1) ?? "";
+    const input = entry.facts?.input ?? {}; const outcome = entry.facts?.outcome ?? {};
+    const target = input.track ?? input.name;
+    const label = tool === "analyze_audio" ? t("acp.activityMeasurement") : tool === "execute_commands" && input.label ? String(input.label) : /[\u3040-\u30ff\u3400-\u9fff]/u.test(tool) ? tool : stepLabel(activityMethods[tool] ?? tool, status, t);
+    const instrument = input.instrument === "builtin:float.drums" ? t("drums.title") : input.instrument === "builtin:float.synth" ? t("synth.title") : input.instrument === "builtin:float.sampler" ? t("sampler.title") : input.instrument;
+    const description = [instrument, input.bars ? t("acp.activityBars", { bars: String(input.bars) }) : "", typeof input.gain_db === "number" ? `${input.gain_db} dB` : "", input.kind, input.skill_id, input.method].filter(Boolean).join(" · ");
+    const result = typeof outcome.track_count === "number" && typeof outcome.note_count === "number" ? t("acp.activityProject", { tracks: outcome.track_count, notes: outcome.note_count }) : "";
+    const measurement = [typeof outcome.frames === "number" && typeof outcome.sample_rate === "number" && outcome.sample_rate > 0 ? `${(outcome.frames / outcome.sample_rate).toFixed(2)} s` : "", typeof outcome.true_peak_dbtp === "number" ? `${outcome.true_peak_dbtp.toFixed(2)} dBTP` : "", typeof outcome.integrated_lufs === "number" ? `${outcome.integrated_lufs.toFixed(2)} LUFS` : ""].filter(Boolean).join(" · ");
+    const revision = typeof outcome.base_revision === "number" && typeof outcome.revision === "number" ? `${outcome.base_revision} → ${outcome.revision}` : outcome.revision ?? outcome.observed_revision;
+    return <li key={entry.id} data-status={status}>
+      <details><summary><span>{label}{target ? ` · ${target}` : ""}</span><Icon name="chevronDown" size={14} /></summary>
+        {description && <p>{description}</p>}
+
+        <p>{t(status === "ok" ? "acp.stepCompleted" : status === "failed" ? "acp.stepFailed" : "acp.stepRunning")}{typeof revision === "number" || typeof revision === "string" ? ` · revision ${revision}` : ""}</p>
+        {outcome.error_code && <p>{String(outcome.error_code)}</p>}
+        {outcome.commit_applied === true && <p>{t("acp.activityCommitted")}</p>}
+      </details>
+      {description && <p className="acp-progress-description">{description}</p>}
+      {measurement && <p className="acp-progress-result">{measurement}</p>}
+      {outcome.truncated === true && <p className="acp-progress-result">{t("analysis.truncated")}</p>}
+      {outcome.summary && <p className="acp-progress-result">{String(outcome.summary)}</p>}
+      {outcome.error_message && <p className="acp-progress-result">{String(outcome.error_message)}</p>}
+      {(outcome.commit_applied === true || outcome.outcome === "committed_save_failed") && <p className="acp-progress-result">{t("acp.activityCommitted")}</p>}
+      {status !== "running" && result && !["find_tools", "read_skill", "list_sounds"].includes(activityMethods[tool] ?? tool) && <p className="acp-progress-result">{result}{typeof outcome.change_count === "number" ? ` · ${t("acp.activityChanges", { count: outcome.change_count })}` : ""}</p>}
+    </li>;
   })}</ol>;
 }
 

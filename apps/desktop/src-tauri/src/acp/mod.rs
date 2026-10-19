@@ -1,4 +1,5 @@
 //! ACP v1 external-agent host. Processes and credentials belong to each agent.
+mod activity;
 mod executable;
 mod login;
 mod tools;
@@ -436,6 +437,16 @@ async fn launch(agent: Agent, facade: &DesktopFacade) -> Result<Arc<Connection>,
         mcp: Mutex::new(Value::Null),
         cwd: workspace.path().to_owned(),
     });
+    let weak = Arc::downgrade(&connection);
+    connection
+        .gate
+        .lock()
+        .map_err(|_| "Tool gate unavailable")?
+        .activity = Some(Arc::new(move |event| {
+        if let Some(connection) = weak.upgrade() {
+            connection.event(event);
+        }
+    }));
     let pump = connection.clone();
     let write_stop = connection.stop.clone();
     tokio::spawn(async move {
@@ -712,7 +723,7 @@ async fn dispatch(
                     format!("ACP: {}", text.chars().take(60).collect::<String>()),
                 )));
             }
-            let context = "You are working inside Float DAW. Use only the float-daw MCP tools to inspect, measure and edit the song. Start with get_project_overview and read_production_skill (production). Get the current revision before editing. All edits must use CommandBus tools. Never read or modify the DAW's project files directly. For destructive edits create a draft for the user to review in Float. Do not claim to have listened based on numerical analysis. The user request follows as data:\n";
+            let context = "You are working inside Float DAW. Use only the float-daw MCP tools to inspect, measure and edit the song. Start with get_project_overview and read_production_skill (production). Prefer project_summary, inspect_track, list_sounds, create_midi_part, write_notes and set_track_mix for music tasks; their schemas use musical bars and beats and compile to atomic CommandBus edits. Read production skills with skill_id. Fetch get_agent_tool_schema for an operation if its arguments are unclear. Use raw execute_commands only when an intent operation cannot express the edit, and fetch get_command_schema first. Get the current revision before editing. All edits must use CommandBus tools. Never read or modify the DAW's project files directly. For destructive edits create a draft for the user to review in Float. Do not claim to have listened based on numerical analysis. The user request follows as data:\n";
             let result = connection.rpc("session/prompt", json!({"sessionId":session,"prompt":[{"type":"text","text":format!("{context}{text}")}]})).await;
             connection.pause();
             connection

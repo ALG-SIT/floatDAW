@@ -4,6 +4,11 @@ import type { MessageKey } from "./en";
 /** Simplified Chinese UI dictionary. Keys must exactly match the English dictionary. */
 export const zhHans: Record<MessageKey, string> = {
   ...en,
+  "acp.activityMeasurement": "音频测量",
+  "acp.activityBars": "第{bars}小节",
+  "acp.activityProject": "全曲：{tracks}轨 · {notes}个音符",
+  "acp.activityChanges": "{count}项更改",
+  "acp.activityCommitted": "更改已应用，但保存失败。",
   "acp.model": "模型",
   "acp.modelUnavailable": "智能体默认模型",
   "acp.stepCompleted": "已完成",

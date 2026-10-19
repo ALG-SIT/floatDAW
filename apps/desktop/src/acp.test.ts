@@ -45,3 +45,21 @@ describe("ACP model configuration", () => {
     expect(state.model).toBeNull();
   });
 });
+
+describe("Float tool activity", () => {
+  it("shows bounded dispatcher facts and suppresses duplicated MCP and approval wrappers", () => {
+    const state = applyAcpEvents(emptyAcpView(), [
+      update({ sessionUpdate: "tool_call", toolCallId: "mcp", title: "mcp.float-daw.create_midi_part", rawInput: { server: "float-daw", tool: "create_midi_part" } }),
+      { type: "float_tool", id: "real", method: "create_midi_part", status: "in_progress", input: { name: "Drums", bars: "1-4", instrument: "Float Drums", notes: "SECRET" } },
+      update({ sessionUpdate: "tool_call", toolCallId: "guardian_assessment:1", title: "Guardian Review" }),
+      update({ sessionUpdate: "tool_call_update", toolCallId: "mcp", status: "completed" }),
+      { type: "float_tool", id: "real", method: "create_midi_part", status: "completed", input: { name: "Drums", bars: "1-4", instrument: "Float Drums" }, outcome: { revision: 2, base_revision: 1, track_count: 1, note_count: 32, path: "/PRIVATE" } },
+    ]);
+    expect(state.entries).toHaveLength(1);
+    expect(state.entries[0].status).toBe("completed");
+    expect(state.entries[0].facts?.input.name).toBe("Drums");
+    expect(state.entries[0].facts?.outcome.note_count).toBe(32);
+    expect(JSON.stringify(state.entries)).not.toContain("SECRET");
+    expect(JSON.stringify(state.entries)).not.toContain("PRIVATE");
+  });
+});

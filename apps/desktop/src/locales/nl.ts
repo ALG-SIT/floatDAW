@@ -4,6 +4,11 @@ import type { MessageKey } from "./en";
 /** Dutch UI dictionary. Keys must exactly match the English dictionary. */
 export const nl: Record<MessageKey, string> = {
   ...en,
+  "acp.activityMeasurement": "Audiometing",
+  "acp.activityBars": "Maten {bars}",
+  "acp.activityProject": "Project: {tracks} tracks · {notes} noten",
+  "acp.activityChanges": "{count} wijzigingen",
+  "acp.activityCommitted": "Wijzigingen toegepast; opslaan mislukt.",
   "acp.model": "Model",
   "acp.modelUnavailable": "Standaardmodel van agent",
   "acp.stepCompleted": "Voltooid",

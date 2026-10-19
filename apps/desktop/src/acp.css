@@ -87,3 +87,13 @@
 .partner-panel .acp-progress { margin-left: 48px; }
 .partner-panel .acp-progress summary { font-size: 14px; }
 .acp-message-user .acp-avatar { background: var(--draft-bg, var(--accent-soft)); border-color: transparent; }
+/* The composer owns the focus ring; textarea focus must not draw a second frame. */
+#context-panel-partner .acp-composer textarea,
+#context-panel-partner .acp-composer textarea:focus,
+#context-panel-partner .acp-composer textarea:focus-visible {
+  outline: none;
+  border: 0;
+  box-shadow: none;
+}
+#context-panel-partner .acp-composer:focus-within { border-color: var(--draft-accent); }
+.acp-progress .acp-progress-description, .acp-progress .acp-progress-result { margin: 4px 0 0; }
