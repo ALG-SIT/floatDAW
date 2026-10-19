@@ -114,7 +114,7 @@ test('export uses readable light surfaces at a narrow width', async ({ page }) =
   await open(page);
   await page.setViewportSize({ width: 760, height: 740 });
   await page.emulateMedia({ reducedMotion: 'reduce' });
-  await page.getByRole('button', { name: 'Export WAV', exact: true }).click();
+  await page.getByRole('button', { name: 'Export audio', exact: true }).click();
   await expect(page.locator('.export-dialog-content h3')).toHaveCSS('color', 'rgb(41, 44, 48)');
   await page.screenshot({ path: '../../artifacts/theme-controls/export.png' });
 });
@@ -134,9 +134,10 @@ test('menus, device controls, inspector and mixer remain themed and fit the comp
   await page.screenshot({ path: '../../artifacts/theme-controls/track-menu.png' });
   await header.getByRole('button', { name: /more actions/ }).click();
   await page.locator('.track-header-title strong').click();
-  await page.getByRole('tab', { name: 'Device Chain', exact: true }).click();
+  const deviceSection = page.locator('.ci-device-section');
+  await expect(deviceSection).toBeVisible();
   // Device cards carry no inline parameters: a power toggle, an Edit body that opens the editor, and reorder/remove actions.
-  const card = page.locator('.real-device-chain .device-card').first();
+  const card = deviceSection.locator('.device-card').first();
   await expect(page.locator('.synth-controls')).toHaveCount(0);
   await expect(card).toBeInViewport({ ratio: 1 });
   await expect(card.locator('.device-power')).toHaveAttribute('aria-pressed', 'true');
@@ -146,17 +147,17 @@ test('menus, device controls, inspector and mixer remain themed and fit the comp
   await page.screenshot({ path: '../../artifacts/theme-controls/synth.png' });
   await page.getByRole('tab', { name: 'Mixer', exact: true }).click();
   await page.screenshot({ path: '../../artifacts/theme-controls/mixer.png' });
-  await page.locator('.details-toggle').click();
+  await page.locator('.ci-abstract-details > summary').click();
   await expect(page.locator('.ci-abstract-knob .knob')).toHaveCount(4);
   await page.screenshot({ path: '../../artifacts/theme-controls/inspector.png' });
+  await page.locator('.context-toggle').click();
   for (const tab of ['History', 'Analysis', 'Partner']) {
     await page.locator('.context-tabs').getByRole('tab', { name: tab, exact: true }).click();
     await page.screenshot({ path: `../../artifacts/theme-controls/${tab.toLowerCase()}.png` });
   }
   await page.locator('.context-close').click();
-  await page.locator('.library-toggle').click();
+  await expect(page.getByRole('complementary', { name: 'Browser' })).toBeVisible();
   await page.screenshot({ path: '../../artifacts/theme-controls/library.png' });
-  await page.locator('.library-toggle').click();
   await page.locator('h1').click();
   const timelineBeforeHelp = await page.locator('.timeline-viewport').boundingBox();
   await page.keyboard.press('?');

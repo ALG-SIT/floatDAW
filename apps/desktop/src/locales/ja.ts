@@ -4,6 +4,14 @@ import type { MessageKey } from "./en";
 /** Japanese UI dictionary. Keys must exactly match the English dictionary. */
 export const ja: Record<MessageKey, string> = {
   ...en,
+  "track.addNew": "新規追加",
+  "track.audio": "オーディオ",
+  "track.midi": "MIDI",
+  "track.addAudioDescription": "録音や音声ファイルの読み込みに使います。",
+  "track.addMidiDescription": "MIDIノートで音源を演奏します。",
+  "track.addFailed": "トラックを追加できませんでした。もう一度お試しください。",
+  "browser.loopShowingCount": "全{total}件中{shown}件を表示中。スクロールして続きを読み込みます。",
+  "browser.loopAllLoaded": "{count}件すべてを読み込みました。",
   "settings.tabEditing": "編集",
   "settings.editorPreferencesDescription": "この端末で使う編集画面の設定です。",
   "settings.editorSnapModeDescription": "クリップの配置や移動に使うグリッドを選びます。",

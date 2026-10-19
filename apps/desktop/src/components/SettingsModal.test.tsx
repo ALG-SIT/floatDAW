@@ -202,6 +202,47 @@ describe("SettingsModal", () => {
     expect(html).toContain("256");
   });
 
+  it("keeps long audio device labels inside the keyboard-scrollable settings region across tabs", async () => {
+    const longDeviceName = `Interface ${"Studio Monitor ".repeat(18)}`;
+    const longDevices = [
+      { id: "long-device", name: longDeviceName, is_default_output: true },
+    ];
+
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLanguage="en">
+          <SettingsModal
+            settings={settings}
+            outputDevices={longDevices}
+            inputDevices={[{ id: "long-input", name: longDeviceName, is_default: true }]}
+            initialTab="audio"
+            onChangeLanguage={() => undefined}
+            onChangeTerminology={() => undefined}
+            onChangeTheme={() => undefined}
+            onChangeAudio={() => undefined}
+            onApplyAudio={() => undefined}
+            onChangeAi={() => undefined}
+            onClose={() => undefined}
+          />
+        </I18nProvider>,
+      );
+    });
+
+    const contentRegion = container.querySelector<HTMLElement>(".settings-content");
+    expect(contentRegion?.getAttribute("role")).toBe("region");
+    expect(contentRegion?.tabIndex).toBe(0);
+    expect(contentRegion?.querySelector("#settings-audio-panel")).not.toBeNull();
+    expect(contentRegion?.querySelector("#settings-output-device option[value='long-device']")?.textContent)
+      .toContain(longDeviceName);
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>("button[data-tab='ai']")?.click();
+    });
+    expect(container.querySelector(".settings-content")).toBe(contentRegion);
+    expect(contentRegion?.querySelector("#settings-ai-panel")).not.toBeNull();
+    expect(contentRegion?.querySelector("#settings-audio-panel")).toBeNull();
+  });
+
   it("labels empty sample rate as Project sample rate, preserves System Default on other options, and serializes unset as None", async () => {
     const onChangeAudio = vi.fn();
 

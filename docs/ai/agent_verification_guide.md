@@ -189,7 +189,8 @@ autosaveの存在は全変更の回復保証ではなく、終了時の最終aut
 ```powershell
 # apps/desktop から実行。worktree ごとに空きポートを指定
 npm run floatui -- --project ../../tmp/agent-check/project --port 1437 open
-npm run floatui -- --project ../../tmp/agent-check/project click add-audio-track
+npm run floatui -- --project ../../tmp/agent-check/project click add-track
+npm run floatui -- --project ../../tmp/agent-check/project click add-track-audio-choice
 npm run floatui -- --project ../../tmp/agent-check/project snapshot
 npm run floatui -- --project ../../tmp/agent-check/project screenshot ../../tmp/agent-check/ui.png
 npm run floatui -- --project ../../tmp/agent-check/project console

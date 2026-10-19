@@ -37,7 +37,7 @@ for (const height of [720, 640]) {
     await deferOperation(page, "export_audio");
     await page.goto("/");
     await page.getByRole("button", { name: /^Empty project/ }).click();
-    await page.getByRole("button", { name: "Export WAV", exact: true }).click();
+    await page.getByRole("button", { name: "Export audio", exact: true }).click();
     await page.getByPlaceholder("/path/to/output.wav").fill("/tmp/fixture-output.wav");
     const start = page.getByRole("button", { name: "Start Export", exact: true });
     const position = await start.boundingBox();
@@ -81,9 +81,11 @@ test("recording and global errors do not shift the timeline", async ({ page }) =
   await page.goto("/");
   await page.getByRole("button", { name: /^Empty project/ }).click();
   const bounds = await page.locator(".timeline-section").boundingBox();
-  await page.getByTestId("add-audio-track").click();
+  await page.getByTestId("add-track").click();
+  await page.getByTestId("add-track-audio-choice").click();
   await expect(page.locator(".session-notices [role=alert]")).toContainText("Test edit failed");
   expect(await page.locator(".timeline-section").boundingBox()).toEqual(bounds);
+  await page.getByRole("dialog").getByRole("button", { name: "Close", exact: true }).click();
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.locator(".status-bar .recording-preview")).toContainText("REC 00:01.0");
   expect(await page.locator(".timeline-section").boundingBox()).toEqual(bounds);
@@ -105,7 +107,7 @@ test("import stays in the footer and cancellation leaves the arrangement in plac
   await page.getByRole("button", { name: /^Empty project/ }).click();
   const timeline = page.locator(".timeline-section");
   const before = await timeline.boundingBox();
-  await page.getByRole("button", { name: "Import WAV", exact: true }).click();
+  await page.getByTestId("empty-timeline-import").click();
   await expect(page.locator(".status-bar .import-activity")).toContainText("Long recording");
   await expect(page.locator(".status-bar .progress-ring.is-indeterminate")).toBeVisible();
   await expect(page.getByRole("button", { name: "Play", exact: true })).toBeEnabled();
@@ -115,7 +117,7 @@ test("import stays in the footer and cancellation leaves the arrangement in plac
   await expect(page.locator(".import-activity")).toHaveCount(0);
   await expect(page.locator(".session-notices [role=alert]")).toContainText("Import cancelled");
   expect(await timeline.boundingBox()).toEqual(before);
-  await expect(page.getByRole("button", { name: "Import WAV", exact: true })).toBeEnabled();
+  await expect(page.getByTestId("empty-timeline-import")).toBeEnabled();
 });
 
 test("empty-project actions remain reachable above a tall mixer", async ({ page }) => {

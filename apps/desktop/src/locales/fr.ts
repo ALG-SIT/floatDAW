@@ -4,6 +4,14 @@ import type { MessageKey } from "./en";
 /** French UI dictionary. Keys must exactly match the English dictionary. */
 export const fr: Record<MessageKey, string> = {
   ...en,
+  "track.addNew": "Ajouter une piste",
+  "track.audio": "Audio",
+  "track.midi": "MIDI",
+  "track.addAudioDescription": "Pour enregistrer ou importer du son.",
+  "track.addMidiDescription": "Pour jouer un instrument avec des notes MIDI.",
+  "track.addFailed": "Impossible d’ajouter la piste. Réessayez.",
+  "browser.loopShowingCount": "{shown} boucles affichées sur {total}. Faites défiler pour en charger davantage.",
+  "browser.loopAllLoaded": "Les {count} boucles sont chargées.",
   "settings.tabEditing": "Édition",
   "settings.editorPreferencesDescription": "Ces réglages s’appliquent à l’espace de travail sur cet appareil.",
   "settings.editorSnapModeDescription": "Choisissez la grille par défaut pour déplacer et placer les clips.",

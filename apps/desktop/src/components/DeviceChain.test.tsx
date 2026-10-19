@@ -119,6 +119,20 @@ describe("DeviceChain", () => {
     expect(moved.id).toBe("a");
   });
 
+  it("disables chain mutations and editor opening while busy", () => {
+    render({ busy: true });
+    expect([...container.querySelectorAll<HTMLButtonElement>(".device-power, .device-card-actions button, .btn-open-plugin-editor")]
+      .every(button => button.disabled)).toBe(true);
+    act(() => {
+      (container.querySelector(".device-remove") as HTMLButtonElement).click();
+      (container.querySelector(".device-move-right") as HTMLButtonElement).click();
+      (container.querySelector(".device-power") as HTMLButtonElement).click();
+    });
+    expect(handlers.onRemove).not.toHaveBeenCalled();
+    expect(handlers.onReorder).not.toHaveBeenCalled();
+    expect(handlers.onToggleEnabled).not.toHaveBeenCalled();
+  });
+
   it("shows an empty hint and the add controls with no devices", () => {
     render({ effects: [] });
     expect(container.querySelector(".device-chain-empty")).toBeTruthy();

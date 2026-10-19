@@ -1,5 +1,13 @@
 /** English UI dictionary. The key set here is the source of truth (ja must match). */
 export const en = {
+  "track.addNew": "Add track",
+  "track.audio": "Audio",
+  "track.midi": "MIDI",
+  "track.addAudioDescription": "Record or import audio.",
+  "track.addMidiDescription": "Play an instrument with MIDI.",
+  "track.addFailed": "Could not add the track. Try again.",
+  "browser.loopShowingCount": "Showing {shown} of {total}. Scroll to load more.",
+  "browser.loopAllLoaded": "All {count} loops loaded.",
   "settings.tabEditing": "Editing",
   "settings.editorPreferencesDescription": "These settings apply to the editing workspace on this device.",
   "settings.editorSnapModeDescription": "Choose the default grid for moving and placing clips.",

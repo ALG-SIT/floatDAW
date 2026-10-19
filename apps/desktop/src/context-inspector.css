@@ -1,0 +1,64 @@
+.ci-track-name-input {
+  min-width: 0;
+  width: 100%;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  padding: 3px 5px;
+  color: var(--text-primary);
+  background: transparent;
+  font: inherit;
+  font-weight: 650;
+}
+.ci-track-name-input:hover:not(:disabled),
+.ci-track-name-input:focus { border-color: var(--line); background: var(--surface-2); outline: none; }
+.ci-track-name-input:focus-visible { box-shadow: 0 0 0 2px color-mix(in srgb, var(--mint) 30%, transparent); }
+.ci-channel-control-wrap { container-type: inline-size; box-sizing: border-box; width: 100%; min-width: 0; padding: 8px; border: 1px solid var(--line-soft); border-radius: 7px; background: var(--surface-1); }
+.ci-channel-control-labels { display: grid; grid-template-columns: minmax(0, .8fr) minmax(0, 1.2fr); gap: 8px; margin-bottom: 4px; color: var(--text-secondary); font-size: 10px; text-align: center; }
+.ci-channel-control-wrap .track-channel-controls-inspector { grid-template-columns: minmax(0, .8fr) minmax(0, 1.2fr); grid-template-rows: minmax(160px, auto) auto; gap: 4px 8px; }
+.ci-channel-control-wrap .track-channel-controls-inspector > .channel-fader { height: 160px; }
+.ci-channel-control-wrap .track-channel-controls-inspector > .channel-fader .fader-control { grid-template-rows: 130px 18px; }
+.ci-channel-control-wrap .track-channel-controls-inspector > .channel-fader .fader-value { font-size: 9px; }
+.ci-channel-control-wrap .track-channel-controls-inspector .peak-meter.vertical { min-height: 0; }
+.ci-channel-control-wrap .track-channel-controls-inspector > .channel-buttons > button { flex: 1 1 0; min-width: 0; }
+@container (max-width: 220px) {
+  .ci-channel-control-labels { display: none; }
+  .ci-channel-control-wrap .track-channel-controls-inspector { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 160px auto; gap: 6px; }
+  .ci-channel-control-wrap .track-channel-controls-inspector > .knob-control { grid-column: 1; grid-row: 1; justify-self: center; }
+  .ci-channel-control-wrap .track-channel-controls-inspector > .channel-fader { grid-column: 1; grid-row: 2; justify-content: center; width: 100%; height: 160px; }
+  .ci-channel-control-wrap .track-channel-controls-inspector > .channel-buttons { grid-column: 1; grid-row: 3; }
+  .ci-channel-control-wrap .track-channel-controls-inspector > .channel-buttons > button { min-width: 0; }
+}
+.ci-device-section,
+.ci-routing-controls { min-width: 0; border-top: 1px solid var(--line-soft); padding-top: 9px; }
+.ci-section-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.ci-section-heading h4 { margin: 0; color: var(--text-primary); font-size: 12px; font-weight: 650; }
+.ci-section-heading > span { color: var(--text-secondary); font-size: 10px; }
+.ci-track-panel .ci-device-section .device-chain-wrap { container-type: inline-size; display: flex; flex: 0 0 auto; height: auto; min-height: 0; min-width: 0; overflow: visible; }
+.ci-track-panel .ci-device-section .device-chain-wrap > .real-device-chain { display: flex; flex: 0 0 auto; flex-direction: column; align-items: stretch; gap: 6px; height: auto; min-height: 0; min-width: 0; overflow: visible; padding: 0; }
+.ci-track-panel .ci-device-section .device-chain-item { display: flex; flex: 0 0 auto; align-items: stretch; min-height: 0; min-width: 0; width: 100%; }
+.ci-track-panel .ci-device-section .device-chain-arrow { display: none; }
+.ci-track-panel .ci-device-section .device-chain-item > .rack-device.device-card { display: flex; flex: 0 0 auto; flex-direction: column; width: 100%; min-width: 0; max-width: 100%; max-height: none; padding: 8px; overflow: visible; }
+.ci-track-panel .ci-device-section .device-chain-item > .rack-device.device-card:has(.synth-editor) { display: flex; flex: 0 0 auto; width: 100%; min-width: 0; max-width: 100%; }
+.ci-track-panel .ci-device-section .device-chain-empty { align-self: stretch; padding: 6px 0; }
+.ci-track-panel .ci-device-section .device-card-body { min-height: 34px; }
+.ci-device-section .ci-add-effect { align-self: stretch; min-height: 32px; border: 1px dashed var(--line); border-radius: 6px; color: var(--text-primary); background: var(--surface-1); cursor: pointer; }
+.ci-device-section .ci-add-effect:hover:not(:disabled) { border-color: var(--mint); background: var(--surface-2); }
+.ci-plugin-list { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.ci-plugin-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; padding: 7px 9px; border: 1px solid var(--line-soft); border-radius: 6px; color: var(--text-primary); background: var(--surface-1); font-size: 11px; }
+.ci-plugin-list li span:first-child { overflow-wrap: anywhere; }
+.ci-plugin-list li span:last-child { flex: 0 0 auto; color: var(--text-secondary); font-size: 10px; }
+.ci-plugin-list li.bypassed { opacity: .65; }
+.ci-plugin-parameters { display: grid; gap: 5px; margin-top: 6px; }
+.ci-plugin-parameter-details { min-width: 0; border: 1px solid var(--line-soft); border-radius: 6px; background: var(--surface-1); }
+.ci-plugin-parameter-details > summary { overflow: hidden; padding: 7px 9px; color: var(--text-primary); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.ci-plugin-parameter-details[open] > summary { border-bottom: 1px solid var(--line-soft); }
+.ci-plugin-parameter-details .effect-param-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; padding: 8px; }
+.ci-plugin-parameter-details .parameter-knob { min-width: 0; gap: 3px; }
+.ci-plugin-parameter-details .parameter-knob > span { overflow: hidden; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.ci-plugin-parameter-details .knob-body { width: 32px; height: 32px; }
+.ci-plugin-parameter-details .knob-value { min-height: 17px; font-size: 10px; }
+.ci-track-panel .device-card-top { flex-wrap: wrap; }
+.ci-track-panel .device-card-badges { min-width: 0; max-width: 100%; }
+.ci-track-panel .device-card .device-badge { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; box-sizing: border-box; }
+.ci-track-panel .device-card-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.ci-track-panel .device-card-actions > button { min-width: 0; width: 100%; padding-inline: 0; }

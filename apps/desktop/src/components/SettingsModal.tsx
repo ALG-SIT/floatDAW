@@ -376,7 +376,7 @@ export default function SettingsModal({
           </button>
         </div>
 
-        <div className="settings-content">
+        <div className="settings-content" role="region" aria-label={t("settings.title")} tabIndex={0}>
         {tab === "general" && (
           <div className="settings-section" id="settings-general-panel" role="tabpanel">
             <div className="export-field">

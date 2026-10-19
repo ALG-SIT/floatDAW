@@ -16,6 +16,7 @@ interface PluginCatalogBrowserProps {
   onInsert: (plugin: PluginCatalogEntry) => void;
   onDismiss?: () => void;
   overlay?: boolean;
+  disabled?: boolean;
 }
 
 interface BrowserPluginResultsProps {
@@ -96,6 +97,7 @@ export function PluginCatalogBrowser({
   onInsert,
   onDismiss,
   overlay = false,
+  disabled = false,
 }: PluginCatalogBrowserProps) {
   const { t } = useI18n();
   const [query, setQuery] = useState("");
@@ -201,7 +203,7 @@ export function PluginCatalogBrowser({
         <section className="plugin-browser-group" aria-label={builtinLabel}>
           <h3>{builtinLabel}</h3>
           {filteredBuiltins.map(({ plugin, description }) => (
-            <button key={plugin.id} type="button" onClick={() => onInsert(plugin)}>
+            <button key={plugin.id} type="button" disabled={disabled} onClick={() => onInsert(plugin)}>
               <strong>{plugin.name}</strong>
               <small>{description}</small>
             </button>
@@ -215,7 +217,7 @@ export function PluginCatalogBrowser({
             <button
               key={plugin.id}
               type="button"
-              disabled={!plugin.available || !plugin.enabled}
+              disabled={disabled || !plugin.available || !plugin.enabled}
               onClick={() => onInsert(plugin)}
             >
               <strong>{plugin.name}</strong>

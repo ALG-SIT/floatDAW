@@ -1,8 +1,8 @@
-import { useMemo, useState } from "react";
-import { useEffect } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "./Icon";
 import { useI18n } from "../i18n";
 import type { LoopEntry } from "../types";
+import "./loop-library-ux.css";
 
 export interface LoopLibraryProps {
   entries: LoopEntry[];
@@ -67,9 +67,21 @@ export function LoopLibrary({
   onRemoveFolder,
 }: LoopLibraryProps) {
   const { t } = useI18n();
-  const [page, setPage] = useState(1);
-  const [prevQuery, setPrevQuery] = useState(query);
   const trimmedQuery = query.trim();
+  const normalizedQuery = trimmedQuery.toLowerCase();
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const [loadGenerationVersion, setLoadGenerationVersion] = useState(0);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const previousQueryRef = useRef(normalizedQuery);
+  const loadGenerationRef = useRef(0);
+  const loadQueuedRef = useRef(false);
+
+  if (previousQueryRef.current !== normalizedQuery) {
+    previousQueryRef.current = normalizedQuery;
+    loadGenerationRef.current += 1;
+    loadQueuedRef.current = false;
+    setVisibleCount(PAGE_SIZE);
+  }
 
   // Every query is searched by sound as well as by name. Name matches show
   // at once; the sound ranking replaces them when it arrives.
@@ -109,13 +121,6 @@ export function LoopLibrary({
     };
   }, [onPollIndex, indexing]);
 
-  if (query !== prevQuery) {
-    setPrevQuery(query);
-    setPage(1);
-  }
-
-  const normalizedQuery = query.trim().toLowerCase();
-
   const filteredEntries = useMemo(() => {
     if (normalizedQuery && semanticResults) return semanticResults;
     if (!normalizedQuery) return entries;
@@ -137,27 +142,76 @@ export function LoopLibrary({
   // the retry, which the search notice already explains.
   const showProgress = progress !== undefined && progress.total > 0 && indexStatus?.indexing === true;
 
-  const totalPages = Math.max(1, Math.ceil(filteredEntries.length / PAGE_SIZE));
-  const currentPage = Math.min(Math.max(1, page), totalPages);
+  const shownCount = Math.min(visibleCount, filteredEntries.length);
+  const hasMore = shownCount < filteredEntries.length;
+  const renderGeneration = loadGenerationRef.current;
+  const loadMore = useCallback(() => {
+    if (renderGeneration !== loadGenerationRef.current) return;
+    if (refreshIndexBusy || loadQueuedRef.current || visibleCount >= filteredEntries.length) return;
+    loadQueuedRef.current = true;
+    setVisibleCount((current) => {
+      if (renderGeneration !== loadGenerationRef.current) return current;
+      return Math.min(filteredEntries.length, current + PAGE_SIZE);
+    });
+  }, [filteredEntries.length, loadGenerationVersion, refreshIndexBusy, renderGeneration, visibleCount]);
 
-  if (page !== currentPage) {
-    setPage(currentPage);
-  }
+  useEffect(() => {
+    loadQueuedRef.current = false;
+  }, [visibleCount]);
 
-  const pagedEntries = useMemo(() => {
-    const start = (currentPage - 1) * PAGE_SIZE;
-    return filteredEntries.slice(start, start + PAGE_SIZE);
-  }, [filteredEntries, currentPage]);
+  useEffect(() => {
+    if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0;
+  }, [normalizedQuery]);
+
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const checkForMore = () => {
+      // Hidden tabs and collapsed panes report zero height. Wait for a resize
+      // or a later render instead of treating that as a scroll-end position.
+      if (container.clientHeight <= 0 || refreshIndexBusy) return;
+      const remaining = container.scrollHeight - container.scrollTop - container.clientHeight;
+      if (remaining <= 96) loadMore();
+    };
+    container.addEventListener("scroll", checkForMore, { passive: true });
+    window.addEventListener("resize", checkForMore);
+    const resizeObserver = typeof ResizeObserver === "undefined"
+      ? null
+      : new ResizeObserver(checkForMore);
+    resizeObserver?.observe(container);
+    checkForMore();
+    return () => {
+      container.removeEventListener("scroll", checkForMore);
+      window.removeEventListener("resize", checkForMore);
+      resizeObserver?.disconnect();
+    };
+  }, [loadMore, refreshIndexBusy]);
+
+  const handleRefreshIndex = () => {
+    loadGenerationRef.current += 1;
+    loadQueuedRef.current = false;
+    setLoadGenerationVersion((version) => version + 1);
+    setVisibleCount(PAGE_SIZE);
+    if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0;
+    onRefreshIndex?.();
+  };
 
   return (
-    <div className="loop-library">
+    <div
+      ref={scrollContainerRef}
+      className="loop-library"
+      role="region"
+      aria-label={t("browser.loopLibrary")}
+      aria-busy={semanticSearchBusy || refreshIndexBusy}
+      tabIndex={0}
+    >
       {showProgress && progress && <div className="loop-library-progress" role="status">
         <span>{t("browser.vectorizationProgress", { processed: progress.processed, total: progress.total, percent: progressPercent })}</span>
         <progress max={progress.total} value={progress.processed} aria-label={t("browser.vectorizationLabel")} />
         {progress.failed > 0 && <small>{t("browser.vectorizationFailed", { count: progress.failed })}</small>}
       </div>}
       {(onSemanticSearch || onRefreshIndex) && <div className="loop-library-search-mode">
-        {onRefreshIndex && <button type="button" disabled={refreshIndexBusy} onClick={onRefreshIndex} aria-label={t("browser.refreshLoops")} title={t("browser.refreshLoops")}><Icon name="refresh" /></button>}
+        {onRefreshIndex && <button type="button" disabled={refreshIndexBusy} onClick={handleRefreshIndex} aria-label={t("browser.refreshLoops")} title={t("browser.refreshLoops")}><Icon name="refresh" /></button>}
         {onChooseFolder && onRemoveFolder && <details className="loop-library-folders">
           <summary>{t("browser.loopFolders")}</summary>
           <div className="loop-library-folder-controls">
@@ -189,31 +243,7 @@ export function LoopLibrary({
         </p>
       ) : (
         <>
-          {totalPages > 1 && (
-            <nav
-              aria-label={t("browser.loopLibrary")}
-              className="loop-library-pages"
-            >
-              <button
-                type="button"
-                disabled={currentPage <= 1}
-                onClick={() => setPage((p) => Math.max(1, p - 1))}
-              >
-                {t("pluginEditor.previousPage")}
-              </button>
-              <span>
-                {currentPage} / {totalPages} · {filteredEntries.length}
-              </span>
-              <button
-                type="button"
-                disabled={currentPage >= totalPages}
-                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-              >
-                {t("pluginEditor.nextPage")}
-              </button>
-            </nav>
-          )}
-          {pagedEntries.map((loop) => (
+          {filteredEntries.slice(0, shownCount).map((loop) => (
             <article key={loop.id} className="loop-entry">
               <button
                 type="button"
@@ -235,6 +265,11 @@ export function LoopLibrary({
               </button>
             </article>
           ))}
+          <p className="loop-library-load-status" role="status" aria-live="polite">
+            {hasMore
+              ? t("browser.loopShowingCount", { shown: shownCount, total: filteredEntries.length })
+              : t("browser.loopAllLoaded", { count: filteredEntries.length })}
+          </p>
         </>
       )}
     </div>

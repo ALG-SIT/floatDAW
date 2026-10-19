@@ -319,9 +319,8 @@ test("a deferred vendor state capture remains visible after saving", async ({ pa
   await page.goto("/");
   await expect(page.locator(".project-state")).toHaveText("Plug-in save pending");
   await expect(page.locator(".project-state")).toHaveAttribute("title", "Stop and save to capture plug-in state");
-  const save = await page.locator(".save-project-button").boundingBox();
-  const stop = await page.getByRole("button", { name: "Stop", exact: true }).boundingBox();
-  expect(Math.abs(save!.y - stop!.y)).toBeLessThan(10);
+  await expect(page.locator(".save-project-button")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
 });
 
 test("mixer gain controls align despite different insert counts", async ({ page }) => {
@@ -433,7 +432,7 @@ test("a dial drag keeps its value when switching between coarse and fine travel"
   await page.mouse.up();
 });
 
-test("footer lists retryable enabled plug-ins and opens their Device Chain target", async ({ page }) => {
+test("footer opens retryable plug-ins at their Mixer insert slots", async ({ page }) => {
   const voice = {
     ...track("voice-track"),
     name: "Voice",
@@ -494,18 +493,21 @@ test("footer lists retryable enabled plug-ins and opens their Device Chain targe
   await expect(attention).not.toContainText("private failure detail");
 
   await attention.getByRole("button", { name: "Open Stalled, insert 1, in Device Chain to retry" }).click();
-  await expect(page.getByRole("button", { name: "Retry", exact: true })).toBeVisible();
+  const stalledStrip = page.locator(".channel-strip").filter({ has: page.getByRole("button", { name: "Stalled", exact: true }) });
+  const stalledSlot = stalledStrip.locator(".insert-slot");
+  await expect(stalledSlot).toHaveClass(/unhealthy/);
+  await expect(stalledSlot.getByRole("button", { name: "Retry", exact: true })).toBeVisible();
   await attention.locator("summary").click();
   await page.evaluate(() => window.__TAURI_INTERNALS__!.invoke("test_clear_scroll_calls"));
   await attention.getByRole("button", { name: "Open Voice, insert 8, in Device Chain to retry" }).click();
-  await expect(page.getByRole("tab", { name: "Device Chain" })).toHaveAttribute("aria-selected", "true");
-  const retry = page.getByRole("button", { name: "Retry", exact: true });
+  await expect(page.getByRole("tab", { name: "Mixer", exact: true })).toHaveAttribute("aria-selected", "true");
+  const voiceStrip = page.locator(".channel-strip").filter({ has: page.getByRole("button", { name: "Voice", exact: true }) });
+  const targetCard = voiceStrip.locator(".insert-slot").nth(7);
+  const retry = targetCard.getByRole("button", { name: "Retry", exact: true });
   await expect(retry).toBeVisible();
   await expect(retry).toBeFocused();
-  const targetCard = page.locator(".real-device-chain .rack-device").nth(7);
-  // The power button replaced the "Enabled" text button; pressed means the device is on.
-  await expect(targetCard.getByRole("button", { name: /^Toggle bypass for / })).toHaveAttribute("aria-pressed", "true");
-  await expect(targetCard.getByRole("button", { name: /^Open editor for / })).toBeVisible();
+  await expect(targetCard.locator(".insert-bypass-toggle")).toHaveAttribute("aria-pressed", "true");
+  await expect(targetCard.getByRole("button", { name: /^Open in window: / })).toBeVisible();
   await expect(targetCard).toBeInViewport();
   await expect.poll(() => page.evaluate(() => window.__TAURI_INTERNALS__!.invoke("test_scroll_calls")))
     .toContain("track-header selected");

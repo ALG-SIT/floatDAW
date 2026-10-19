@@ -17,15 +17,16 @@ test("clip selection changes the effect target and the piano roll fits a small w
   await installTauriFixture(page, { tracks: [track("Arpeggio"), track("Bass")] });
   await page.goto("/");
   await page.locator(".track-header-title").getByText("Arpeggio", { exact: true }).click();
-  await page.getByRole("tab", { name: "Device Chain" }).click();
   const clip = page.locator('[data-clip-id="clip-Bass"]').first();
   const bounds = await clip.boundingBox();
   await page.mouse.click(bounds!.x + 40, bounds!.y + 15);
-  await page.getByRole("button", { name: "+ Add Effect", exact: true }).click();
+  const inspectorChain = page.locator(".ci-device-section");
+  await expect(page.locator(".ci-track-name-input")).toHaveValue("Bass");
+  await inspectorChain.getByRole("button", { name: "+ Add Effect", exact: true }).click();
   await page.getByRole("button", { name: /^Chorus Widen/ }).click();
-  await expect(page.locator(".real-device-chain")).toContainText("Chorus");
+  await expect(inspectorChain).toContainText("Chorus");
   await page.locator(".track-header-title").getByText("Arpeggio", { exact: true }).click();
-  await expect(page.locator(".real-device-chain")).not.toContainText("Chorus");
+  await expect(page.locator(".ci-device-section")).not.toContainText("Chorus");
   const selectedBounds = await clip.boundingBox();
   await page.mouse.click(selectedBounds!.x + 40, selectedBounds!.y + 15);
   await page.getByRole("tab", { name: "Piano Roll" }).click();
@@ -64,7 +65,7 @@ test("piano toolbar Delete and Cmd+D cannot route to timeline clip commands", as
   expect(await page.evaluate(() => window.__TAURI_INTERNALS__!.invoke("test_apply_batches"))).toEqual([]);
 });
 
-test("an unset loop offers an actionable instruction and audio history is visible", async ({ page }) => {
+test("an unset loop offers an actionable instruction without showing a plug-in health alert", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track("Bass")], backend: {
     state: "running", detail: "fixture", events: ["Xrun: callback exceeded budget"],
     sr_mode: { is_resampled: false, device_sr: 48000, project_sr: 48000 },
@@ -72,10 +73,6 @@ test("an unset loop offers an actionable instruction and audio history is visibl
   await page.goto("/");
   await page.getByRole("button", { name: "Toggle Loop", exact: true }).click();
   await expect(page.getByText("Drag across the timeline ruler to set a loop range, then enable Loop.", { exact: true })).toBeVisible();
-  // The status-bar audio event item only exists once there is something to report.
-  const history = page.locator(".audio-event-history");
-  await expect(history.getByRole("button")).toContainText("1");
-  await history.getByRole("button").click();
-  await expect(history.getByRole("region")).toContainText("Xrun: callback exceeded budget");
+  await expect(page.locator(".plugin-health-attention")).toHaveCount(0);
   await expect(page.locator(".status-bar")).toContainText("No media warnings");
 });

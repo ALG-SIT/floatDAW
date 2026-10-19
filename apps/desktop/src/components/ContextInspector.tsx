@@ -1,11 +1,14 @@
-import Knob, { formatPan } from "./Knob";
+import Knob from "./Knob";
 import { Icon } from "./Icon";
 import { useEffect, useState, useRef, type ReactNode } from "react";
-import { formatTickDuration, formatTickPosition } from "../renderer";
 import { useI18n, formatMessage } from "../i18n";
 import type { MessageKey } from "../locales/en";
-import type { Batch, Command, TrackDetail, ClipDetail } from "../types";
+import type { Batch, Command, TrackDetail, ClipDetail, EffectInstance, ParameterMetadata } from "../types";
+import DeviceChain from "./DeviceChain";
+import { TrackChannelControls } from "./TrackChannelControls";
+import GenericEffectParameterGrid from "./GenericEffectParameterGrid";
 import "../browser-inspector-ux.css";
+import "../context-inspector.css";
 
 // ---- helper ----------------------------------------------------------------
 
@@ -16,12 +19,6 @@ function formatSampleTime(samples: number, sampleRate: number): string {
   const min = Math.floor(totalSec / 60);
   const sec = (totalSec % 60).toFixed(1).padStart(4, "0");
   return `${min}:${sec}`;
-}
-
-/** Clamp gain_db to a display-friendly range */
-function formatGainDb(db: number): string {
-  if (!Number.isFinite(db)) return "—";
-  return `${db >= 0 ? "+" : ""}${db.toFixed(1)} dB`;
 }
 
 // ---- sub-panels ------------------------------------------------------------
@@ -59,6 +56,33 @@ interface TrackPanelProps {
   onApplyBatch: (batch: Batch) => void | boolean | Promise<boolean>;
   onShowDeviceChain: () => void;
   terminologyMode: "friendly" | "technical";
+  pluginActions?: InspectorPluginActions;
+  parameterMetadata: ParameterMetadata[];
+  routingControls?: ReactNode;
+  pluginBrowser?: ReactNode;
+  mixActions?: InspectorMixActions;
+  onPreviewEffect?: (effect: EffectInstance, paramId: string, value: number) => Promise<unknown> | void;
+}
+
+export interface InspectorMixActions {
+  /** Current shared preview value, if the parent owns the project-wide mix preview. */
+  gain?: number;
+  /** Current shared preview value, if the parent owns the project-wide mix preview. */
+  pan?: number;
+  preview: (track: TrackDetail, type: "volume" | "pan", value: number) => void;
+  commit: (track: TrackDetail, type: "volume" | "pan", value: number) => void;
+  cancel: (track: TrackDetail, type: "volume" | "pan") => void;
+}
+
+export interface InspectorPluginActions {
+  openingEditorId: string | null;
+  getDisplayName: (effect: EffectInstance) => string;
+  isInstrument: (effect: EffectInstance) => boolean;
+  onOpenEditor: (effect: EffectInstance) => void;
+  onToggleEnabled: (effect: EffectInstance) => void;
+  onRemove: (effect: EffectInstance) => void;
+  onReorder: (reordered: EffectInstance[], moved: EffectInstance) => void;
+  onAddEffect: (trackId: string) => void;
 }
 
 function TrackPanel({
@@ -68,6 +92,12 @@ function TrackPanel({
   onApplyBatch,
   onShowDeviceChain,
   terminologyMode,
+  pluginActions,
+  parameterMetadata,
+  routingControls,
+  pluginBrowser,
+  mixActions,
+  onPreviewEffect,
 }: TrackPanelProps) {
   const { t } = useI18n();
   const effectsLabel =
@@ -78,14 +108,55 @@ function TrackPanel({
         });
   const currentTrack = useRef(track);
   currentTrack.current = track;
+  const nameDraftRef = useRef(track.name);
+  const pendingRenameTrackRef = useRef<string | null>(null);
+  const cancelRenameOnBlurRef = useRef(false);
   const [abstractValues, setAbstractValues] = useState(() => abstractValuesForTrack(track));
   const [gainDraft, setGainDraft] = useState(track.gain_db);
   const [panDraft, setPanDraft] = useState(track.pan);
+  const [nameDraft, setNameDraft] = useState(track.name);
+  nameDraftRef.current = nameDraft;
   useEffect(() => setAbstractValues(abstractValuesForTrack(track)), [track]);
   useEffect(() => {
     setGainDraft(track.gain_db);
     setPanDraft(track.pan);
   }, [track.track_id, track.gain_db, track.pan]);
+  useEffect(() => {
+    nameDraftRef.current = track.name;
+    setNameDraft(track.name);
+  }, [track.track_id, track.name]);
+
+  const commitTrackName = async () => {
+    if (cancelRenameOnBlurRef.current) {
+      cancelRenameOnBlurRef.current = false;
+      return;
+    }
+    if (pendingRenameTrackRef.current === track.track_id) return;
+    const name = nameDraftRef.current.trim();
+    if (!name || name === track.name) {
+      nameDraftRef.current = currentTrack.current.name;
+      setNameDraft(currentTrack.current.name);
+      return;
+    }
+    pendingRenameTrackRef.current = track.track_id;
+    try {
+      const applied = await onApplyBatch({
+        label: t("cmd.renameTrackNamed", { track: track.name }),
+        commands: [{ kind: "rename_track", payload: { track: track.track_id, name } }],
+      });
+      if (applied === false && currentTrack.current.track_id === track.track_id) {
+        nameDraftRef.current = currentTrack.current.name;
+        setNameDraft(currentTrack.current.name);
+      }
+    } catch {
+      if (currentTrack.current.track_id === track.track_id) {
+        nameDraftRef.current = currentTrack.current.name;
+        setNameDraft(currentTrack.current.name);
+      }
+    } finally {
+      if (pendingRenameTrackRef.current === track.track_id) pendingRenameTrackRef.current = null;
+    }
+  };
 
   const commitTrackParam = async (type: "volume" | "pan", value: number) => {
     try {
@@ -165,47 +236,130 @@ function TrackPanel({
         <span className="ci-track-kind" aria-label={track.kind}>
           {track.kind.toUpperCase()}
         </span>
-        <h3 className="ci-track-name" title={track.name}>{track.name}</h3>
+        <input
+          className="ci-track-name-input"
+          aria-label={t("cmd.renameTrackNamed", { track: track.name })}
+          value={nameDraft}
+          disabled={busy}
+          onChange={(event) => { nameDraftRef.current = event.target.value; setNameDraft(event.target.value); }}
+          onBlur={() => void commitTrackName()}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              event.stopPropagation();
+              void commitTrackName();
+            }
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              cancelRenameOnBlurRef.current = true;
+              nameDraftRef.current = currentTrack.current.name;
+              setNameDraft(currentTrack.current.name);
+              event.currentTarget.blur();
+            }
+          }}
+          title={track.name}
+          data-testid="ci-track-name"
+        />
       </header>
 
-      {/* Mixer snapshot — read-only; editable from bottom dock / mixer */}
-      <dl className="ci-props">
-        <dt>{t("contextInspector.track.volumeLabel")}</dt>
-        <dd data-testid="ci-track-volume">
-          <Knob size="small" label={`${track.name}, ${t("contextInspector.track.volumeLabel")}`} value={gainDraft} min={-60} max={6} step={0.5} defaultValue={0}
-            disabled={busy} format={formatGainDb} onChange={setGainDraft} onCommit={value => void commitTrackParam("volume", value)}
-            onCancel={() => setGainDraft(currentTrack.current.gain_db)} />
-        </dd>
-
-        <dt>{t("contextInspector.track.panLabel")}</dt>
-        <dd data-testid="ci-track-pan">
-          <Knob size="small" label={`${track.name}, ${t("contextInspector.track.panLabel")}`} value={panDraft} min={-1} max={1} step={0.01} defaultValue={0} centerSnap
-            disabled={busy} format={formatPan} onChange={setPanDraft} onCommit={value => void commitTrackParam("pan", value)}
-            onCancel={() => setPanDraft(currentTrack.current.pan)} />
-        </dd>
-      </dl>
-
-      {/* Quick action buttons */}
-      <div className="ci-actions">
-        <button
-          className={`ci-toggle-btn${track.mute ? " active" : ""}`}
-          disabled={busy}
-          onClick={handleMuteToggle}
-          aria-pressed={track.mute}
-          data-testid="ci-track-mute"
-        >
-          {t("contextInspector.track.muteLabel")}
-        </button>
-        <button
-          className={`ci-toggle-btn${track.solo ? " active" : ""}`}
-          disabled={busy}
-          onClick={handleSoloToggle}
-          aria-pressed={track.solo}
-          data-testid="ci-track-solo"
-        >
-          {t("contextInspector.track.soloLabel")}
-        </button>
+      {/* Shared mixer controls for the selected track. */}
+      <div className="ci-channel-control-wrap" data-testid="ci-track-channel-controls">
+        <div className="ci-channel-control-labels" aria-hidden="true">
+          <span>{t("contextInspector.track.panLabel")}</span>
+          <span>{t("contextInspector.track.volumeLabel")}</span>
+        </div>
+      <TrackChannelControls
+        key={track.track_id}
+        track={track}
+        variant="inspector"
+        gain={mixActions?.gain ?? gainDraft}
+        pan={mixActions?.pan ?? panDraft}
+        mute={track.mute}
+        solo={track.solo}
+        meter
+        busy={busy}
+        onPreviewGain={value => {
+          if (mixActions) mixActions.preview(track, "volume", value);
+          else setGainDraft(value);
+        }}
+        onCommitGain={value => {
+          if (mixActions) mixActions.commit(track, "volume", value);
+          else void commitTrackParam("volume", value);
+        }}
+        onCancelGain={() => {
+          if (mixActions) mixActions.cancel(track, "volume");
+          else setGainDraft(currentTrack.current.gain_db);
+        }}
+        onPreviewPan={value => {
+          if (mixActions) mixActions.preview(track, "pan", value);
+          else setPanDraft(value);
+        }}
+        onCommitPan={value => {
+          if (mixActions) mixActions.commit(track, "pan", value);
+          else void commitTrackParam("pan", value);
+        }}
+        onCancelPan={() => {
+          if (mixActions) mixActions.cancel(track, "pan");
+          else setPanDraft(currentTrack.current.pan);
+        }}
+        onToggleMute={handleMuteToggle}
+        onToggleSolo={handleSoloToggle}
+      />
       </div>
+
+      {routingControls && <section className="ci-routing-controls" data-testid="ci-track-routing">{routingControls}</section>}
+
+      <section className="ci-device-section" data-testid="ci-device-chain-section">
+        <div className="ci-section-heading">
+          <h4>{t("mixer.inserts")}</h4>
+          <span>{effectsLabel}</span>
+        </div>
+        {pluginActions ? (
+          <DeviceChain
+            effects={track.effects}
+            openingEditorId={pluginActions.openingEditorId}
+            getDisplayName={pluginActions.getDisplayName}
+            isInstrument={pluginActions.isInstrument}
+            onOpenEditor={pluginActions.onOpenEditor}
+            onToggleEnabled={pluginActions.onToggleEnabled}
+            onRemove={pluginActions.onRemove}
+            onReorder={pluginActions.onReorder}
+            addControls={
+              <button type="button" className="ci-add-effect" disabled={busy} onClick={() => pluginActions.onAddEffect(track.track_id)}>
+                {t("device.addEffect")}
+              </button>
+            }
+            busy={busy}
+          />
+        ) : (
+          <ul className="ci-plugin-list" aria-label={t("mixer.inserts")}>
+            {track.effects.length === 0 ? <li>{t("contextInspector.track.noEffects")}</li> : track.effects.map((effect) => (
+              <li key={effect.id} className={effect.enabled ? "" : "bypassed"}>
+                <span>{effect.plugin_id.id}</span>
+                <span>{effect.enabled ? t("device.enabled") : t("device.bypassed")}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {pluginBrowser}
+        <div className="ci-plugin-parameters">
+          {track.effects.map((effect) => (
+            <details className="ci-plugin-parameter-details" key={effect.id}>
+              <summary>{pluginActions?.getDisplayName(effect) ?? effect.plugin_id.id}</summary>
+              <GenericEffectParameterGrid
+                effect={effect}
+                parameterMetadata={parameterMetadata}
+                onPreview={(paramId, value) => onPreviewEffect?.(effect, paramId, value)}
+                onCommit={(paramId, value) => onApplyBatch({
+                    label: t("cmd.setEffectParam", { effect: pluginActions?.getDisplayName(effect) ?? effect.plugin_id.id, param: paramId }),
+                    commands: [{ kind: "set_effect_param", payload: { instance: effect.id, param_id: paramId, value } }],
+                  })}
+              />
+            </details>
+          ))}
+        </div>
+      </section>
 
       {/* Stats row */}
       <dl className="ci-props ci-props-secondary">
@@ -245,118 +399,6 @@ function TrackPanel({
   );
 }
 
-interface ClipPanelProps {
-  track: TrackDetail;
-  clip: ClipDetail;
-  sampleRate: number;
-  busy: boolean;
-  onApplyBatch: (batch: Batch) => void | boolean | Promise<boolean>;
-  /** Clip preview and detailed controls rendered under the summary. */
-  children?: ReactNode;
-}
-
-function ClipPanel({
-  track,
-  clip,
-  sampleRate,
-  busy,
-  onApplyBatch,
-  children,
-}: ClipPanelProps) {
-  const { t } = useI18n();
-  const [gainDraft, setGainDraft] = useState(clip.gain_db);
-  const currentClip = useRef(clip);
-  currentClip.current = clip;
-  useEffect(() => setGainDraft(clip.gain_db), [clip.clip_id, clip.gain_db]);
-
-  const commitGain = async (gain: number) => {
-    try {
-      const applied = await onApplyBatch({
-        label: t("cmd.setClipGain"),
-        commands: [{ kind: "set_clip_gain", payload: { clip: clip.clip_id, gain } }],
-      });
-      if (applied === false && currentClip.current.clip_id === clip.clip_id) setGainDraft(currentClip.current.gain_db);
-    } catch {
-      if (currentClip.current.clip_id === clip.clip_id) setGainDraft(currentClip.current.gain_db);
-    }
-  };
-
-  const startSamples =
-    clip.placement.type === "absolute"
-      ? clip.placement.start
-      : clip.placement.start; // canonical musical ticks
-
-  const durationSamples = clip.extent.len ?? 0;
-
-  const clipKind = clip.content.type === "audio" ? "Audio" : "MIDI";
-
-  const handleMuteToggle = () => {
-    onApplyBatch({
-      label: t("contextInspector.clip.toggleMuteCommand", { name: track.name }),
-      commands: [
-        {
-          kind: "set_clip_muted",
-          payload: { clip_id: clip.clip_id, muted: !clip.muted },
-        },
-      ],
-    });
-  };
-
-  return (
-    <section
-      className="ci-panel ci-clip-panel"
-      data-testid="ci-clip-panel"
-    >
-      {/* Clip identity */}
-      <header className="ci-track-header">
-        <span className="ci-track-kind" aria-label={clipKind}>
-          {clipKind}
-        </span>
-        <h3 className="ci-track-name" title={`${track.name} · ${clip.clip_id}`}>{track.name}</h3>
-      </header>
-
-      {/* Clip metrics */}
-      <dl className="ci-props">
-        {clip.content.type === "audio" && <><dt>{t("contextInspector.clip.gainLabel")}</dt>
-        <dd data-testid="ci-clip-gain">
-          <Knob size="small" label={t("contextInspector.clip.gainLabel")} value={gainDraft} min={-60} max={12} step={0.5} defaultValue={0}
-            disabled={busy} format={formatGainDb} onChange={setGainDraft} onCommit={value => void commitGain(value)}
-            onCancel={() => setGainDraft(currentClip.current.gain_db)} />
-        </dd></>}
-
-        <dt>{t("contextInspector.clip.startLabel")}</dt>
-        <dd data-testid="ci-clip-start">
-          {clip.placement.type === "absolute"
-            ? formatSampleTime(startSamples, sampleRate)
-            : formatTickPosition(startSamples)}
-        </dd>
-
-        <dt>{t("contextInspector.clip.durationLabel")}</dt>
-        <dd data-testid="ci-clip-duration">
-          {clip.extent.type === "samples"
-            ? formatSampleTime(durationSamples, sampleRate)
-            : formatTickDuration(durationSamples)}
-        </dd>
-      </dl>
-
-      {/* Mute toggle */}
-      <div className="ci-actions">
-          <button
-            className={`ci-toggle-btn${clip.muted ? " active" : ""}`}
-            disabled={busy}
-            onClick={handleMuteToggle}
-            aria-pressed={!!clip.muted}
-            data-testid="ci-clip-mute"
-          >
-            {t("contextInspector.track.muteLabel")}
-          </button>
-      </div>
-
-      {children}
-    </section>
-  );
-}
-
 // ---- public component ------------------------------------------------------
 
 export interface ContextInspectorSelection {
@@ -385,8 +427,18 @@ export interface ContextInspectorProps {
   onOpenPartner: () => void;
   /** Navigate to the device-chain bottom tab */
   onShowDeviceChain: () => void;
-  /** Clip preview and detail controls shown inside the clip panel (clip selection only). */
-  clipDetail?: ReactNode;
+  /** Existing command-backed plugin actions from the app shell. */
+  pluginActions?: InspectorPluginActions;
+  /** Metadata for inline, editable effect parameters. */
+  parameterMetadata?: ParameterMetadata[];
+  /** Existing route controls projected by the app shell. */
+  routingControls?: ReactNode;
+  /** Inline effect catalog picker targeted to the selected track. */
+  pluginBrowser?: ReactNode;
+  /** Existing track mix previews/commits for consistent realtime feedback. */
+  mixActions?: InspectorMixActions;
+  /** Preview a plugin parameter through the existing realtime parameter path. */
+  onPreviewEffect?: (effect: EffectInstance, paramId: string, value: number) => Promise<unknown> | void;
   /** Result-oriented or DAW-technical labels over the same controls. */
   terminologyMode?: "friendly" | "technical";
 }
@@ -406,24 +458,15 @@ export function ContextInspector({
   onApplyBatch,
   onOpenPartner,
   onShowDeviceChain,
-  clipDetail,
+  pluginActions,
+  parameterMetadata = [],
+  routingControls,
+  pluginBrowser,
+  mixActions,
+  onPreviewEffect,
   terminologyMode = "friendly",
 }: ContextInspectorProps) {
-  if (selection.kind === "clip") {
-    return (
-      <ClipPanel
-        track={selection.track}
-        clip={selection.clip}
-        sampleRate={sampleRate}
-        busy={busy}
-        onApplyBatch={onApplyBatch}
-      >
-        {clipDetail}
-      </ClipPanel>
-    );
-  }
-
-  if (selection.kind === "track") {
+  if (selection.kind === "track" || selection.kind === "clip") {
     return (
       <TrackPanel
         track={selection.track}
@@ -432,6 +475,12 @@ export function ContextInspector({
         onApplyBatch={onApplyBatch}
         onShowDeviceChain={onShowDeviceChain}
         terminologyMode={terminologyMode}
+        pluginActions={pluginActions}
+        parameterMetadata={parameterMetadata}
+        routingControls={routingControls}
+        pluginBrowser={pluginBrowser}
+        mixActions={mixActions}
+        onPreviewEffect={onPreviewEffect}
       />
     );
   }

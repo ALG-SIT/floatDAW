@@ -4,6 +4,14 @@ import type { MessageKey } from "./en";
 /** Vietnamese UI dictionary. Keys must exactly match the English dictionary. */
 export const vi: Record<MessageKey, string> = {
   ...en,
+  "track.addNew": "Thêm bản nhạc",
+  "track.audio": "Âm thanh",
+  "track.midi": "MIDI",
+  "track.addAudioDescription": "Ghi âm hoặc nhập tệp âm thanh.",
+  "track.addMidiDescription": "Chơi nhạc cụ bằng các nốt MIDI.",
+  "track.addFailed": "Không thể thêm bản nhạc. Vui lòng thử lại.",
+  "browser.loopShowingCount": "Đang hiển thị {shown}/{total} vòng lặp. Cuộn để tải thêm.",
+  "browser.loopAllLoaded": "Đã tải tất cả {count} vòng lặp.",
   "settings.tabEditing": "Chỉnh sửa",
   "settings.editorPreferencesDescription": "Các thiết lập này áp dụng cho vùng chỉnh sửa trên thiết bị này.",
   "settings.editorSnapModeDescription": "Chọn lưới mặc định để di chuyển và đặt đoạn âm thanh.",

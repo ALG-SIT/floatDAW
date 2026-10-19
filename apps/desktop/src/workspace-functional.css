@@ -1,0 +1,11 @@
+.add-track-backdrop { position: fixed; inset: 0; z-index: 1200; display: grid; place-items: center; background: rgb(0 0 0 / .5); padding: 20px; }
+.add-track-dialog { width: min(460px, 100%); min-width: 0; padding: 20px; box-sizing: border-box; background: var(--surface-1); color: var(--text-primary); border: 1px solid var(--line); border-radius: 12px; }
+.add-track-dialog .modal-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.add-track-dialog h2 { margin: 0; font-size: 18px; }
+.add-track-choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 20px; }
+.add-track-choices button { display: grid; justify-items: start; grid-template-rows: 24px auto 1fr; gap: 10px; padding: 16px; min-width: 0; white-space: normal; text-align: left; }
+.add-track-choices span { font-size: 12px; line-height: 1.5; color: var(--text-secondary); }
+.add-track-error { min-height: 2.8em; margin: 12px 0 0; font-size: 12px; }
+.browser-pane .inspector-search-placeholder { visibility: hidden; }
+.browser-pane #browser-panel-inspector { min-width: 0; }
+.add-track-row > button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }

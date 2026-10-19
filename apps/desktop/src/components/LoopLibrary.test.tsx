@@ -89,48 +89,36 @@ describe("LoopLibrary", () => {
     expect(container.querySelector(".loop-library-pages")).toBeNull();
   });
 
-  it("paginates 65 items into 2 pages (max 50 per DOM) and triggers onImport for 51st item on page 2", async () => {
+  it("automatically appends the next batch near the scroll end and keeps loop controls usable", async () => {
     const entries = makeEntries(65);
     const onImport = vi.fn();
     await renderLibrary({ entries, onImport });
 
-    // Page 1: exactly 50 items
-    const page1Entries = container.querySelectorAll(".loop-entry");
-    expect(page1Entries.length).toBe(50);
+    const scrollRegion = container.querySelector(".loop-library") as HTMLDivElement;
+    expect(scrollRegion.getAttribute("role")).toBe("region");
+    expect(scrollRegion.tabIndex).toBe(0);
+    expect(container.querySelectorAll(".loop-entry")).toHaveLength(50);
     expect(container.textContent).toContain("Loop 1");
     expect(container.textContent).toContain("Loop 50");
     expect(container.textContent).not.toContain("Loop 51");
-
-    // Pagination info
-    const nav = container.querySelector(".loop-library-pages") as HTMLElement;
-    expect(nav).not.toBeNull();
-    expect(nav.textContent).toContain("1 / 2 · 65");
-
-    const buttons = nav.querySelectorAll("button");
-    expect(buttons.length).toBe(2);
-    const prevBtn = buttons[0];
-    const nextBtn = buttons[1];
-    expect(prevBtn.disabled).toBe(true);
-    expect(nextBtn.disabled).toBe(false);
-
-    // Navigate to Page 2
     await act(async () => {
-      nextBtn.click();
+      Object.defineProperties(scrollRegion, {
+        scrollHeight: { configurable: true, value: 1200 },
+        clientHeight: { configurable: true, value: 220 },
+      });
+      scrollRegion.scrollTop = 1000;
+      scrollRegion.dispatchEvent(new Event("scroll"));
     });
 
-    // Page 2: remaining 15 items
-    const page2Entries = container.querySelectorAll(".loop-entry");
-    expect(page2Entries.length).toBe(15);
+    const allEntries = container.querySelectorAll(".loop-entry");
+    expect(allEntries).toHaveLength(65);
     expect(container.textContent).toContain("Loop 51");
     expect(container.textContent).toContain("Loop 65");
-    expect(container.textContent).not.toContain("Loop 1");
-    expect(nav.textContent).toContain("2 / 2 · 65");
-
-    expect(prevBtn.disabled).toBe(false);
-    expect(nextBtn.disabled).toBe(true);
+    expect(container.querySelector(".loop-library-pages")).toBeNull();
+    expect(container.textContent).toContain("All 65 loops loaded.");
 
     // Import the 51st item (Loop 51)
-    const loop51Article = page2Entries[0];
+    const loop51Article = allEntries[50];
     expect(loop51Article.textContent).toContain("Loop 51");
     const importBtn = loop51Article.querySelectorAll("button")[1]; // second button is add/import
     expect(importBtn).not.toBeNull();
@@ -152,7 +140,6 @@ describe("LoopLibrary", () => {
     const rendered = container.querySelectorAll(".loop-entry");
     expect(rendered.length).toBe(1);
     expect(rendered[0].textContent).toContain("Loop 55");
-    // totalPages is 1 for single match -> no pagination controls needed
     expect(container.querySelector(".loop-library-pages")).toBeNull();
 
     // Import the matched item
@@ -181,74 +168,124 @@ describe("LoopLibrary", () => {
     expect(caseMatch[0].textContent).toContain("Loop 60");
   });
 
-  it("resets page to 1 when query changes", async () => {
+  it("resets the visible batch when the query changes", async () => {
     const entries = makeEntries(65);
     await renderLibrary({ entries, query: "" });
-
-    // Move to page 2
-    const nextBtn = container.querySelectorAll(".loop-library-pages button")[1] as HTMLButtonElement;
     await act(async () => {
-      nextBtn.click();
+      const scrollRegion = container.querySelector(".loop-library") as HTMLDivElement;
+      Object.defineProperties(scrollRegion, {
+        scrollHeight: { configurable: true, value: 1200 },
+        clientHeight: { configurable: true, value: 220 },
+      });
+      scrollRegion.scrollTop = 1000;
+      scrollRegion.dispatchEvent(new Event("scroll"));
     });
-    expect(container.textContent).toContain("2 / 2 · 65");
-    expect(container.textContent).toContain("Loop 51");
+    expect(container.querySelectorAll(".loop-entry")).toHaveLength(65);
 
-    // Now change query to "Loop" (matches all 65)
     await renderLibrary({ entries, query: "Loop" });
-
-    // Page must reset to 1
-    expect(container.textContent).toContain("1 / 2 · 65");
+    expect(container.querySelectorAll(".loop-entry")).toHaveLength(50);
     expect(container.textContent).toContain("Loop 1");
     expect(container.textContent).not.toContain("Loop 51");
+    expect(container.textContent).toContain("Showing 50 of 65. Scroll to load more.");
+    expect((container.querySelector(".loop-library") as HTMLDivElement).scrollTop).toBe(0);
   });
 
-  it("clamps page when entries are reduced so page does not become empty", async () => {
-    const entries65 = makeEntries(65);
-    await renderLibrary({ entries: entries65, query: "" });
-
-    // Navigate to page 2 (showing loops 51-65)
-    const nextBtn = container.querySelectorAll(".loop-library-pages button")[1] as HTMLButtonElement;
-    await act(async () => {
-      nextBtn.click();
-    });
-    expect(container.textContent).toContain("2 / 2 · 65");
-    expect(container.textContent).toContain("Loop 51");
-
-    // Reduce entries to 55 (totalPages remains 2, but count reduced)
-    const entries55 = makeEntries(55);
-    await renderLibrary({ entries: entries55, query: "" });
-    expect(container.textContent).toContain("2 / 2 · 55");
-    expect(container.querySelectorAll(".loop-entry").length).toBe(5);
-    expect(container.textContent).toContain("Loop 51");
-    expect(container.textContent).toContain("Loop 55");
-
-    // Reduce entries to 30 (totalPages becomes 1)
-    const entries30 = makeEntries(30);
-    await renderLibrary({ entries: entries30, query: "" });
-
-    // Clamped to page 1, exactly 30 entries rendered (not empty!)
-    expect(container.querySelectorAll(".loop-entry").length).toBe(30);
-    expect(container.textContent).toContain("Loop 1");
-    expect(container.textContent).toContain("Loop 30");
-
-    // Also test 120 -> page 3 -> reduce to 65 -> clamped to page 2
-    const entries120 = makeEntries(120);
-    await renderLibrary({ entries: entries120, query: "" });
-    const navButtons = () => container.querySelectorAll(".loop-library-pages button");
-    // Go to page 2, then page 3
-    await act(async () => {
-      (navButtons()[1] as HTMLButtonElement).click();
+  it("loads semantic results beyond the initial batch with repeated scrolls", async () => {
+    const entries = makeEntries(65).map((entry, index) => ({
+      ...entry,
+      score: 1 - index / 100,
+      semantic: true,
+      analysis: null,
+    }));
+    await renderLibrary({ entries: makeEntries(1), query: "ambient", semanticResults: entries });
+    const scrollRegion = container.querySelector(".loop-library") as HTMLDivElement;
+    Object.defineProperties(scrollRegion, {
+      scrollHeight: { configurable: true, value: 1200 },
+      clientHeight: { configurable: true, value: 220 },
     });
     await act(async () => {
-      (navButtons()[1] as HTMLButtonElement).click();
+      scrollRegion.scrollTop = 1000;
+      scrollRegion.dispatchEvent(new Event("scroll"));
+      scrollRegion.dispatchEvent(new Event("scroll"));
     });
-    expect(container.textContent).toContain("3 / 3 · 120");
+    expect(container.querySelectorAll(".loop-entry")).toHaveLength(65);
+    expect(container.textContent).toContain("All 65 loops loaded.");
+  });
 
-    // Reduce to 65 entries: should clamp to page 2 of 2
-    await renderLibrary({ entries: entries65, query: "" });
-    expect(container.textContent).toContain("2 / 2 · 65");
-    expect(container.querySelectorAll(".loop-entry").length).toBe(15);
-    expect(container.textContent).toContain("Loop 51");
+  it("ignores queued scroll loads during refresh and resets to the first batch", async () => {
+    const entries = makeEntries(65);
+    const onRefreshIndex = vi.fn();
+    await renderLibrary({ entries, onRefreshIndex });
+    const scrollRegion = container.querySelector(".loop-library") as HTMLDivElement;
+    Object.defineProperties(scrollRegion, {
+      scrollHeight: { configurable: true, value: 1200 },
+      clientHeight: { configurable: true, value: 220 },
+    });
+    await act(async () => {
+      scrollRegion.scrollTop = 1000;
+      scrollRegion.dispatchEvent(new Event("scroll"));
+    });
+    expect(container.querySelectorAll(".loop-entry")).toHaveLength(65);
+
+    const refreshButton = container.querySelector(".loop-library-search-mode button") as HTMLButtonElement;
+    await act(async () => refreshButton.click());
+    expect(onRefreshIndex).toHaveBeenCalledTimes(1);
+    expect(container.querySelectorAll(".loop-entry")).toHaveLength(50);
+    expect(scrollRegion.scrollTop).toBe(0);
+
+    await renderLibrary({ entries, onRefreshIndex, refreshIndexBusy: true });
+    expect((container.querySelector(".loop-library-search-mode button") as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => {
+      scrollRegion.dispatchEvent(new Event("scroll"));
+    });
+    expect(container.querySelectorAll(".loop-entry")).toHaveLength(50);
+  });
+
+  it("resumes loading at the current scroll end when refresh becomes idle", async () => {
+    const entries = makeEntries(65);
+    await renderLibrary({ entries, refreshIndexBusy: true });
+    const scrollRegion = container.querySelector(".loop-library") as HTMLDivElement;
+    Object.defineProperties(scrollRegion, {
+      scrollHeight: { configurable: true, value: 1200 },
+      clientHeight: { configurable: true, value: 220 },
+    });
+    scrollRegion.scrollTop = 1000;
+    await act(async () => scrollRegion.dispatchEvent(new Event("scroll")));
+    expect(container.querySelectorAll(".loop-entry")).toHaveLength(50);
+
+    await renderLibrary({ entries, refreshIndexBusy: false });
+    expect(container.querySelectorAll(".loop-entry")).toHaveLength(65);
+  });
+
+  it("checks the scroll end again when the result set grows after a retry", async () => {
+    await renderLibrary({ entries: makeEntries(50) });
+    const scrollRegion = container.querySelector(".loop-library") as HTMLDivElement;
+    Object.defineProperties(scrollRegion, {
+      scrollHeight: { configurable: true, value: 1200 },
+      clientHeight: { configurable: true, value: 220 },
+    });
+    scrollRegion.scrollTop = 1000;
+
+    await renderLibrary({ entries: makeEntries(65) });
+    expect(container.querySelectorAll(".loop-entry")).toHaveLength(65);
+  });
+
+  it("fills a tall viewport after it becomes measurable and ignores a hidden zero-height viewport", async () => {
+    await renderLibrary({ entries: makeEntries(65) });
+    const scrollRegion = container.querySelector(".loop-library") as HTMLDivElement;
+    Object.defineProperties(scrollRegion, {
+      scrollHeight: { configurable: true, value: 0 },
+      clientHeight: { configurable: true, value: 0 },
+    });
+    await act(async () => window.dispatchEvent(new Event("resize")));
+    expect(container.querySelectorAll(".loop-entry")).toHaveLength(50);
+
+    Object.defineProperties(scrollRegion, {
+      scrollHeight: { configurable: true, value: 600 },
+      clientHeight: { configurable: true, value: 800 },
+    });
+    await act(async () => window.dispatchEvent(new Event("resize")));
+    expect(container.querySelectorAll(".loop-entry")).toHaveLength(65);
   });
 
   it("handles preview callback and shows play/stop icon correctly", async () => {

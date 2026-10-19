@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { installTauriFixture } from "./tauriFixture";
+import { openContextPanel } from "./workspaceHelpers";
 
 test.use({ launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
 
@@ -35,7 +36,7 @@ test("mix analysis is visual and survives leaving and returning to the tab", asy
   });
   await page.goto("/");
   await page.getByRole("button", { name: /^Empty project/ }).click();
-  await page.getByRole("button", { name: "AI Partner", exact: true }).click();
+  await openContextPanel(page);
   const tabs = page.locator(".context-tabs");
   await tabs.getByRole("tab", { name: "Analysis", exact: true }).click();
   const panel = page.locator("#context-panel-analysis");

@@ -22,7 +22,7 @@
   width: var(--strip-w);
   min-width: var(--strip-w);
   max-width: var(--strip-w);
-  height: max-content;
+  height: 100%;
   min-height: 100%;
   box-sizing: border-box;
   display: grid;
@@ -66,33 +66,54 @@
 .dock-content .mixer-strips .channel-strip .inserts-list { flex: 1 1 auto; min-height: 0; max-height: none; overflow-y: auto; overflow-x: hidden; }
 .dock-content .mixer-strips .inserts-header { flex: 0 0 auto; min-width: 0; }
 .dock-content .mixer-strips .inserts-title { font-size: 9px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.dock-content .mixer-strips .insert-slot { min-width: 0; font-size: 11px; line-height: 16px; }
-.dock-content .mixer-strips .insert-slot.empty { font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dock-content .mixer-strips .inserts-add-controls { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; }
+.dock-content .mixer-strips .inserts-add-controls > .instrument-add > button,
+.dock-content .mixer-strips .inserts-add-controls .inserts-add-btn { width: 18px; height: 16px; min-height: 16px; padding: 0; line-height: 14px; font-size: 10px; }
+.dock-content .mixer-strips .insert-slot { position: relative; display: grid; grid-template-columns: 12px minmax(0, 1fr) auto; grid-template-rows: 16px; gap: 1px 2px; min-width: 0; font-size: 11px; line-height: 16px; padding: 1px 2px; cursor: default; }
+.dock-content .mixer-strips .insert-slot:has(.insert-extra:not(:empty), .insert-health-badge) { grid-template-rows: 16px 12px; }
+.dock-content .mixer-strips .insert-slot-actions { display: flex; align-items: center; gap: 1px; }
+.dock-content .mixer-strips .insert-slot-actions > button { display: inline-flex; align-items: center; justify-content: center; width: 13px; height: 14px; min-width: 13px; min-height: 14px; padding: 0; border: 0; background: transparent; color: var(--text-secondary); font-size: 9px; line-height: 1; }
+.dock-content .mixer-strips .insert-slot-actions > button:disabled { opacity: .35; }
+.dock-content .mixer-strips .insert-slot-actions > .insert-move-earlier { transform: rotate(180deg); }
+.dock-content .mixer-strips .insert-slot-actions > .insert-remove:hover { color: var(--danger, #ef4444); }
+.dock-content .mixer-strips .insert-slot .insert-bypass-toggle { width: 12px; min-width: 12px; }
+.dock-content .mixer-strips .insert-health-badge { grid-column: 1; grid-row: 2; position: static; justify-self: start; align-self: center; }
+.dock-content .mixer-strips .insert-extra { grid-column: 2 / -1; grid-row: 2; justify-self: end; position: static; display: flex; gap: 2px; max-width: 100%; height: 12px; align-items: center; }
+.dock-content .mixer-strips .insert-extra > button { min-height: 12px; height: 12px; padding: 0 2px; font-size: 8px; line-height: 10px; }
+.dock-content .mixer-strips .insert-extra .dynamics-gr-meter { display: block; width: 30px; margin: 0; padding: 0; border: 0; background: transparent; }
+.dock-content .mixer-strips .insert-extra .gr-label { display: none; }
+.dock-content .mixer-strips .insert-extra .gr-bar-container { height: 4px; }
+.dock-content .mixer-strips .insert-slot.empty { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dock-content .mixer-strips .insert-slot.empty span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .dock-content .mixer-strips .insert-name {
   flex: 1 1 0; min-width: 0; font-size: 11px; line-height: 16px; color: var(--text-primary);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer;
 }
 
-/* Pan knob */
-.dock-content .mixer-strips .channel-strip > .knob-control {
-  grid-column: 1; grid-row: 3; align-self: start; justify-self: stretch;
+.dock-content .mixer-strips .track-channel-controls-compact {
+  grid-column: 1 / -1; grid-row: 3 / 5;
+  display: grid; grid-template-columns: 52px minmax(0, 1fr); grid-template-rows: minmax(84px, 1fr) 24px;
+  align-self: stretch; height: 100%;
+  column-gap: 6px; row-gap: 3px; min-width: 0; min-height: 112px;
+}
+.dock-content .mixer-strips .track-channel-controls-compact > .knob-control {
+  grid-column: 1; grid-row: 1; align-self: start; justify-self: stretch;
   min-width: 0; width: 100%; gap: 2px;
 }
-.dock-content .mixer-strips .channel-strip > .knob-control .knob-body { width: 36px; height: 36px; }
-.dock-content .mixer-strips .channel-strip > .knob-control .knob-label,
-.dock-content .mixer-strips .channel-strip > .knob-control > span {
+.dock-content .mixer-strips .track-channel-controls-compact > .knob-control .knob-body { width: 36px; height: 36px; }
+.dock-content .mixer-strips .track-channel-controls-compact > .knob-control .knob-label,
+.dock-content .mixer-strips .track-channel-controls-compact > .knob-control > span {
   max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; text-align: center; color: var(--text-secondary);
 }
-.dock-content .mixer-strips .channel-strip > .knob-control .knob-value {
+.dock-content .mixer-strips .track-channel-controls-compact > .knob-control .knob-value {
   max-width: 100%; min-width: 0; padding: 0 2px; font-size: 11px; line-height: 16px; min-height: 16px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums;
 }
-.dock-content .mixer-strips .channel-strip > .knob-control input.knob-value-input { width: 100%; box-sizing: border-box; }
+.dock-content .mixer-strips .track-channel-controls-compact > .knob-control input.knob-value-input { width: 100%; box-sizing: border-box; }
 
 /* Fader + meter */
-.dock-content .mixer-strips .channel-strip > .channel-fader {
-  grid-column: 2; grid-row: 3; align-self: stretch; justify-self: start;
+.dock-content .mixer-strips .track-channel-controls-compact > .channel-fader {
+  grid-column: 2; grid-row: 1; align-self: stretch; justify-self: start;
   display: flex; gap: 6px; height: auto; min-height: 64px; min-width: 0; width: 100%;
 }
 .dock-content .mixer-strips .fader-control {
@@ -104,8 +125,12 @@
 .dock-content .mixer-strips .fader-scale i {
   right: 3px; font-size: 9px; line-height: 1; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--text-secondary);
 }
-.dock-content .mixer-strips .fader-travel { grid-column: 2; grid-row: 1; margin: 4px 10px; }
-.dock-content .mixer-strips .fader-travel span { left: -8px; width: 22px; }
+.dock-content .mixer-strips .fader-travel {
+  grid-column: 2; grid-row: 1; min-width: 10px; margin: 4px 7px;
+  border: 1px solid var(--line); border-radius: 4px; background: var(--surface-2);
+  box-shadow: inset 0 0 0 2px var(--surface-0);
+}
+.dock-content .mixer-strips .fader-travel span { left: -8px; width: 24px; }
 .dock-content .mixer-strips .fader-value,
 .dock-content .mixer-strips .fader-value-input {
   grid-column: 1 / -1; grid-row: 2; width: 100%; min-width: 0; box-sizing: border-box;
@@ -115,11 +140,11 @@
 .dock-content .mixer-strips .peak-meter.vertical { flex: 0 0 12px; width: 12px; height: auto; align-self: stretch; margin-bottom: 24px; }
 
 /* M / S */
-.dock-content .mixer-strips .channel-strip > .channel-buttons {
-  grid-column: 1 / -1; grid-row: 4; align-self: center;
+.dock-content .mixer-strips .track-channel-controls-compact > .channel-buttons {
+  grid-column: 1 / -1; grid-row: 2; align-self: center;
   display: flex; justify-content: center; gap: 6px; min-width: 0;
 }
-.dock-content .mixer-strips .channel-buttons > button { min-width: 28px; width: 28px; height: 22px; min-height: 22px; padding: 0; font-size: 11px; }
+.dock-content .mixer-strips .track-channel-controls-compact .channel-buttons > button { min-width: 28px; width: 28px; height: 22px; min-height: 22px; padding: 0; font-size: 11px; }
 
 /* Sends */
 .dock-content .mixer-strips .mixer-routing {
@@ -139,7 +164,7 @@
 .dock-content .mixer-strips .mixer-routing input { max-width: 100%; min-width: 0; box-sizing: border-box; text-overflow: ellipsis; }
 
 /* Master strip: fader + peak + loudness/spectrum column */
-.dock-content .mixer-strips .channel-strip.master-strip > .channel-fader { gap: 8px; height: auto; min-height: 64px; }
+.dock-content .mixer-strips .channel-strip.master-strip .track-channel-controls-compact > .channel-fader { gap: 8px; height: auto; min-height: 64px; }
 .dock-content .mixer-strips .master-extra-meters {
   flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 6px; justify-content: flex-start;
   container-type: inline-size;
@@ -174,17 +199,18 @@
   .spectrum-analyzer-wrapper { display: none; }
 }
 
+.track-channel-controls-inspector {
+  display: grid; grid-template-columns: minmax(64px, .8fr) minmax(120px, 1.2fr); grid-template-rows: minmax(100px, auto) auto;
+  gap: 8px; width: 100%; min-width: 0; box-sizing: border-box; align-items: stretch;
+}
+.track-channel-controls-inspector > .knob-control { grid-column: 1; grid-row: 1; justify-self: center; align-self: center; }
+.track-channel-controls-inspector > .channel-fader { grid-column: 2; grid-row: 1; display: flex; gap: 8px; width: 100%; height: 110px; min-width: 0; }
+.track-channel-controls-inspector .peak-meter.vertical { flex: 0 0 16px; width: 16px; height: auto; }
+.track-channel-controls-inspector > .channel-buttons { grid-column: 1 / -1; grid-row: 2; display: flex; justify-content: center; gap: 8px; min-width: 0; }
+.track-channel-controls-inspector > .channel-buttons > button { min-width: 76px; min-height: 28px; }
+
 /* Context panel: tab strip and close button share one header row. */
 .ai-pane .context-header { display: flex; align-items: stretch; gap: 0; min-height: 0; padding: 0 4px 0 16px; margin: 0 -16px 12px; border-bottom: 1px solid var(--line); }
 .ai-pane .context-header .context-tabs { position: static; flex: 1 1 auto; min-width: 0; margin: 0; border-bottom: 0; background: transparent; }
 .ai-pane .context-header .context-close { flex: 0 0 auto; align-self: center; margin-left: 4px; }
-
-/* Channel strips and the selected track's devices remain visible together. */
-.dock-content.mixer-with-chain { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(280px, 1fr); overflow: hidden; }
-.dock-content.mixer-with-chain[hidden] { display: none; }
-.dock-content.mixer-with-chain > .mixer-strips { height: 100%; min-height: 0; overflow: auto; }
-.dock-content.mixer-with-chain > .device-dock-container { min-width: 0; min-height: 0; height: 100%; overflow: auto; border-top: 0; border-left: 1px solid var(--line); }
-@media (max-width: 760px) {
-  .dock-content.mixer-with-chain { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(220px, 1fr) auto; overflow: auto; }
-  .dock-content.mixer-with-chain > .device-dock-container { height: auto; min-height: 160px; border-left: 0; border-top: 1px solid var(--line); }
-}
+.dock-content .mixer-strips .insert-extra:empty { display: none; }

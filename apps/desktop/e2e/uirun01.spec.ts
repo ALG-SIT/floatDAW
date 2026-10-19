@@ -157,9 +157,12 @@ describe("UIRUN-01: backend state and rendered UI stay in sync", () => {
     expect(before.tracks.length).toBe(0);
 
     await dismissProjectStartModal();
-    const button = await browser.$("[data-testid=add-audio-track]");
+    const button = await browser.$("[data-testid=add-track]");
     await button.waitForClickable({ timeout: 15_000 });
     await button.click();
+    const choice = await browser.$("[data-testid=add-track-audio-choice]");
+    await choice.waitForClickable({ timeout: 15_000 });
+    await choice.click();
 
     // 1) Backend must commit.
     await browser.waitUntil(

@@ -3,7 +3,7 @@ import { installTauriFixture } from "./tauriFixture";
 
 test.use({ launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
 
-test("a completed startup scan refreshes the live Browser plug-in results", async ({ page }) => {
+test("a completed startup scan refreshes the live mixer plug-in catalog", async ({ page }) => {
   await installTauriFixture(page);
   await page.addInitScript(() => {
     const internals = window.__TAURI_INTERNALS__!;
@@ -55,17 +55,15 @@ test("a completed startup scan refreshes the live Browser plug-in results", asyn
   });
 
   await page.goto("/");
-  const continueButton = page.getByRole("button", { name: "Continue to DAW", exact: true });
-  await expect(continueButton).toBeVisible();
-  await continueButton.click();
 
   const startEmptyProject = page.getByRole("button", { name: /^Empty project/ });
   if (await startEmptyProject.count()) await startEmptyProject.click();
-  await page.getByRole("button", { name: "Browser", exact: true }).click();
-
-  const browserSearch = page.getByRole("searchbox", { name: "Search plugins, loops and project files" });
-  await browserSearch.fill("Scan Arrival");
-  await expect(page.getByText("No results in this category. Try another search or category.", { exact: true })).toBeVisible();
+  await page.getByTestId("add-track").click();
+  await page.getByTestId("add-track-audio-choice").click();
+  await page.locator(".channel-strip .inserts-add-btn").click();
+  const picker = page.locator(".plugin-catalog-browser");
+  await picker.getByRole("textbox").fill("Scan Arrival");
+  await expect(picker.locator(".plugin-browser-empty")).toBeVisible();
   const countsBefore = await page.evaluate(() => (window as Window & { __pluginScanCounts: () => { statusPolls: number; catalogReads: number } }).__pluginScanCounts());
   await expect.poll(async () => {
     const counts = await page.evaluate(() => (window as Window & { __pluginScanCounts: () => { statusPolls: number; catalogReads: number } }).__pluginScanCounts());
@@ -79,6 +77,6 @@ test("a completed startup scan refreshes the live Browser plug-in results", asyn
     const counts = await page.evaluate(() => (window as Window & { __pluginScanCounts: () => { statusPolls: number; catalogReads: number } }).__pluginScanCounts());
     return counts.statusPolls > countsBefore.statusPolls && counts.catalogReads > countsBefore.catalogReads;
   }).toBe(true);
-  await expect(page.getByRole("button", { name: /Scan Arrival/ })).toBeVisible();
-  expect(await page.locator(".browser-plugin-item").count()).toBe(1);
+  await expect(picker.getByRole("button", { name: /Scan Arrival/ })).toBeVisible();
+  expect(await picker.locator(".plugin-browser-group button").count()).toBe(1);
 });

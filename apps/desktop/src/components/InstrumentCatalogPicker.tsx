@@ -9,6 +9,7 @@ interface InstrumentCatalogPickerProps {
   trigger: ReactNode;
   onInsert: (plugin: PluginCatalogEntry) => void;
   onOpen?: () => void;
+  disabled?: boolean;
 }
 
 /** An instrument picker whose open state belongs to one UI surface. */
@@ -19,12 +20,13 @@ export function InstrumentCatalogPicker({
   trigger,
   onInsert,
   onOpen,
+  disabled = false,
 }: InstrumentCatalogPickerProps) {
   const [open, setOpen] = useState(false);
 
   return (
     <div className="instrument-add">
-      <button type="button" aria-haspopup="dialog" aria-expanded={open} onClick={() => {
+      <button type="button" disabled={disabled} aria-label={ariaLabel} title={ariaLabel} aria-haspopup="dialog" aria-expanded={open} onClick={() => {
         onOpen?.();
         setOpen((wasOpen) => !wasOpen);
       }}>{trigger}</button>
@@ -33,9 +35,11 @@ export function InstrumentCatalogPicker({
         builtinEntries={builtinEntries}
         catalog={catalog}
         roles={["instrument"]}
+        disabled={disabled}
         onDismiss={() => setOpen(false)}
         overlay
         onInsert={(plugin) => {
+          if (disabled) return;
           onInsert(plugin);
           setOpen(false);
         }}

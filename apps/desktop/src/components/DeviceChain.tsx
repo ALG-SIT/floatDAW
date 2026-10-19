@@ -5,6 +5,7 @@ import { Icon } from "./Icon";
 
 export interface DeviceChainProps {
   effects: EffectInstance[];
+  busy?: boolean;
   openingEditorId: string | null;
   getDisplayName: (effect: EffectInstance) => string;
   isInstrument: (effect: EffectInstance) => boolean;
@@ -26,11 +27,12 @@ const BACKEND_LABEL = { built_in: "", clap: "CLAP", vst3: "VST3", au: "AU" } as 
 export default function DeviceChain(props: DeviceChainProps) {
   const { t } = useI18n();
   const { effects } = props;
+  const busy = props.busy ?? false;
   const [dragId, setDragId] = useState<string | null>(null);
   const [overId, setOverId] = useState<string | null>(null);
 
   const reorder = (from: number, to: number) => {
-    if (from === to || from < 0 || to < 0 || to >= effects.length) return;
+    if (busy || from === to || from < 0 || to < 0 || to >= effects.length) return;
     const next = [...effects];
     const [item] = next.splice(from, 1);
     next.splice(to, 0, item);
@@ -52,15 +54,17 @@ export default function DeviceChain(props: DeviceChainProps) {
             <article
               className={`rack-device device-card${effect.enabled ? "" : " bypassed"}${instrument ? " instrument" : ""}${dragId === effect.id ? " dragging" : ""}${overId === effect.id && dragId !== effect.id ? " drop-target" : ""}`}
               ref={(node) => props.cardRef?.(effect.id, node)}
-              draggable
+              draggable={!busy}
               onDragStart={(event) => {
+                if (busy) { event.preventDefault(); return; }
                 setDragId(effect.id);
                 event.dataTransfer?.setData("text/plain", effect.id);
                 if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
               }}
               onDragOver={(event) => {
-                if (!dragId) return;
+                if (busy || !dragId) return;
                 event.preventDefault();
+                if (busy) return;
                 setOverId(effect.id);
               }}
               onDrop={(event) => {
@@ -73,12 +77,13 @@ export default function DeviceChain(props: DeviceChainProps) {
               onDragEnd={() => { setDragId(null); setOverId(null); }}
               onDoubleClick={(event) => {
                 if ((event.target as HTMLElement).closest("button")) return;
-                props.onOpenEditor(effect);
+                if (!busy) props.onOpenEditor(effect);
               }}
             >
               <div className="device-card-top">
                 <button
                   type="button"
+                  disabled={busy}
                   className={`device-power${effect.enabled ? " on" : ""}`}
                   aria-pressed={effect.enabled}
                   aria-label={t("device.toggleNamed", { name })}
@@ -100,7 +105,7 @@ export default function DeviceChain(props: DeviceChainProps) {
               <button
                 type="button"
                 className="btn-open-plugin-editor device-card-body"
-                disabled={opening}
+                disabled={busy || opening}
                 aria-label={t("device.openEditorNamed", { name })}
                 title={t("pluginEditor.openInWindow")}
                 onClick={() => props.onOpenEditor(effect)}
@@ -110,13 +115,13 @@ export default function DeviceChain(props: DeviceChainProps) {
                 <span className="device-card-hint">{t("device.reorderHint")}</span>
               </button>
               <div className="device-card-actions secondary">
-                <button type="button" className="device-move-left" disabled={index === 0} aria-label={t("device.moveLeft")} title={t("device.moveLeft")} onClick={() => reorder(index, index - 1)}>
+                <button type="button" className="device-move-left" disabled={busy || index === 0} aria-label={t("device.moveLeft")} title={t("device.moveLeft")} onClick={() => reorder(index, index - 1)}>
                   <Icon name="arrowRight" size={12} />
                 </button>
-                <button type="button" className="device-move-right" disabled={index === effects.length - 1} aria-label={t("device.moveRight")} title={t("device.moveRight")} onClick={() => reorder(index, index + 1)}>
+                <button type="button" className="device-move-right" disabled={busy || index === effects.length - 1} aria-label={t("device.moveRight")} title={t("device.moveRight")} onClick={() => reorder(index, index + 1)}>
                   <Icon name="arrowRight" size={12} />
                 </button>
-                <button type="button" className="device-remove" aria-label={t("device.removeNamed", { name })} title={t("device.remove")} onClick={() => props.onRemove(effect)}>
+                <button type="button" className="device-remove" disabled={busy} aria-label={t("device.removeNamed", { name })} title={t("device.remove")} onClick={() => props.onRemove(effect)}>
                   <Icon name="delete" size={12} />
                 </button>
               </div>

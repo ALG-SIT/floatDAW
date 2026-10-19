@@ -69,9 +69,12 @@ const health = () =>
 
 async function addTrack(): Promise<void> {
   await dismissProjectStartModal();
-  const btn = await browser.$("[data-testid=add-audio-track]");
+  const btn = await browser.$("[data-testid=add-track]");
   await btn.waitForClickable({ timeout: 15_000 });
   await btn.click();
+  const choice = await browser.$("[data-testid=add-track-audio-choice]");
+  await choice.waitForClickable({ timeout: 15_000 });
+  await choice.click();
 }
 
 async function domTracks(): Promise<string | null> {

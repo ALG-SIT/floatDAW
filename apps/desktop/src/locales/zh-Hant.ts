@@ -4,6 +4,14 @@ import type { MessageKey } from "./en";
 /** Traditional Chinese UI dictionary. Keys must exactly match the English dictionary. */
 export const zhHant: Record<MessageKey, string> = {
   ...en,
+  "track.addNew": "新增軌道",
+  "track.audio": "音訊",
+  "track.midi": "MIDI",
+  "track.addAudioDescription": "錄製或匯入音訊。",
+  "track.addMidiDescription": "使用 MIDI 音符演奏樂器。",
+  "track.addFailed": "無法新增軌道，請再試一次。",
+  "browser.loopShowingCount": "已顯示 {shown}/{total} 個循環，向下捲動以載入更多。",
+  "browser.loopAllLoaded": "已載入全部 {count} 個循環。",
   "settings.tabEditing": "編輯",
   "settings.editorPreferencesDescription": "這些設定適用於此裝置上的編輯工作區。",
   "settings.editorSnapModeDescription": "選擇移動和放置片段時使用的預設格線。",

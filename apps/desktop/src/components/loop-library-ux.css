@@ -1,0 +1,57 @@
+.loop-library {
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scroll-padding-block: 12px;
+}
+
+/* The browser pane may expand its content, but loop results remain their own scroll area. */
+.browser-pane .browser-content-loops {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+.browser-pane .browser-content-loops > :not(.loop-library) { flex: 0 0 auto; }
+.browser-pane .browser-content-loops .loop-library.loop-library {
+  flex: 1 1 0;
+  min-height: 0;
+  max-height: none;
+  overflow: auto;
+}
+
+.loop-library:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.loop-entry {
+  min-width: 0;
+}
+
+.loop-entry > button {
+  display: grid;
+  place-items: center;
+  justify-self: center;
+  align-self: center;
+  width: 25px;
+  min-width: 25px;
+  height: 25px;
+  min-height: 25px;
+  padding: 0;
+  line-height: 1;
+}
+
+.loop-entry > button > .ui-icon {
+  display: block;
+  flex: none;
+}
+
+.loop-library-load-status {
+  min-height: 18px;
+  margin: 2px 0 0;
+  padding: 4px 2px;
+  color: var(--text-secondary);
+  font-size: 10px;
+  line-height: 1.4;
+  text-align: center;
+}

@@ -31,7 +31,9 @@ async function openSong(page: import('@playwright/test').Page) {
       return original(command, args);
     };
   });
-  await page.getByRole('button', { name: 'Browser', exact: true }).click();
+  const browserPane = page.locator('.browser-pane');
+  if (!(await browserPane.isVisible())) await page.getByRole('button', { name: 'Browser', exact: true }).click();
+  await expect(browserPane).toBeVisible();
   await expect(page.locator('.song-overview')).toHaveCount(0);
   await page.getByRole('tab', { name: 'Sections', exact: true }).click();
   await expect(page.locator('.browser-pane .song-sections')).toBeVisible();
@@ -53,21 +55,20 @@ test('section navigation reveals the real range without editing, with optional c
   const region = page.locator('[data-clip-id="Keys-2"]');
   const box = await region.boundingBox();
   await page.mouse.click(box!.x + 30, box!.y + 35);
-  // Clip detail lives in the right Inspector (no separate clip tab or toolbar); it is opened on demand.
-  await expect(page.getByRole('tab', { name: 'Clip', exact: true })).toHaveCount(0);
+  // Clip properties and preview are available in the bottom detail dock.
+  const clipTab = page.getByRole('tab', { name: 'Clip', exact: true });
+  await expect(clipTab).toBeVisible();
+  await clipTab.click();
+  await expect(page.locator('.clip-detail-dock .clip-inspector')).toContainText('Keys');
+  await expect(page.locator('.clip-detail-dock .clip-preview')).toBeVisible();
   await expect(page.locator('.ai-pane')).toBeHidden();
-  await page.getByRole('button', { name: 'Details', exact: true }).click();
-  await expect(page.locator('.ai-pane .clip-inspector')).toContainText('Keys');
-  await expect(page.locator('.ai-pane .clip-preview')).toBeVisible();
   await page.screenshot({ path: '../../artifacts/song-map/desktop.png' });
-  await page.getByRole('button', { name: 'Close panel', exact: true }).click();
-  await expect(page.locator('.ai-pane')).toBeHidden();
   const before = await page.locator('.timeline-viewport').boundingBox();
-  await page.getByRole('button', { name: 'AI Partner', exact: true }).click();
+  await page.locator('.context-toggle').click();
   await expect(page.locator('.ai-pane')).toBeVisible();
   await page.getByRole('button', { name: 'Close panel', exact: true }).click();
   expect(await page.locator('.timeline-viewport').boundingBox()).toEqual(before);
-  await expect(page.getByRole('button', { name: 'AI Partner', exact: true })).toBeFocused();
+  await expect(page.locator('.context-toggle')).toBeFocused();
   await page.getByRole('navigation', { name: 'Sections', exact: true }).getByRole('button', { name: 'Whole song' }).click();
   await expect(section).not.toHaveAttribute('aria-current', 'location');
   // "Whole song" only zooms: no further command or seek is issued, and the project revision is untouched.
@@ -81,7 +82,7 @@ test('compact and reduced-motion layouts keep playback, sections and edit contro
   await openSong(page);
   await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeInViewport();
   await page.getByRole('button', { name: 'Close browser', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'AI Partner', exact: true })).toBeInViewport();
+  await expect(page.locator('.context-toggle')).toBeInViewport();
   const metrics = await page.evaluate(() => ({ width: document.documentElement.scrollWidth, viewport: innerWidth }));
   expect(metrics.width).toBeLessThanOrEqual(metrics.viewport);
   await page.screenshot({ path: '../../artifacts/song-map/compact.png' });

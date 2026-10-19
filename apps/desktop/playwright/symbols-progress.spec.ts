@@ -70,7 +70,7 @@ test("footer ring keeps its footprint as progress becomes known and respects red
   });
   await page.goto("/");
   await page.getByRole("button", { name: /^Empty project/ }).click();
-  await page.getByRole("button", { name: "Import WAV", exact: true }).click();
+  await page.getByTestId("empty-timeline-import").click();
   const progress = page.locator('.session-activity [role="progressbar"]');
   await expect(progress).toBeVisible();
   await expect(progress).not.toHaveAttribute("aria-valuenow");

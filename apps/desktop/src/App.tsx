@@ -1,6 +1,8 @@
 import { handleNativeTextEdit } from "./nativeTextEdit";
 import { ClipPreview } from "./components/ClipPreview";
 import { availableBottomTabsFor, resolveBottomTab, type BottomTab } from "./bottomTabs";
+import { AddTrackModal } from "./components/AddTrackModal";
+import "./workspace-functional.css";
 import { PanelTabs } from "./components/PanelTabs";
 import { PanelSplitter } from "./components/PanelSplitter";
 import { SectionNavigator } from "./components/SongMap";
@@ -12,7 +14,6 @@ import { AnalysisPanel } from "./components/AnalysisPanel";
 import { PartnerWorkCandidates } from "./components/PartnerWorkCandidates";
 import GainReductionMeter from "./components/GainReductionMeter";
 import EffectParamSlider from "./components/EffectParamSlider";
-import DeviceChain from "./components/DeviceChain";
 import { metadataForEffect } from "./components/GenericEffectParameterGrid";
 import { startAsyncPoll } from "./asyncPoll";
 import { revealTransientScrollbar } from "./useScrollVisibility";
@@ -31,9 +32,8 @@ import { initialUiState, reduceUiState } from "./state";
 import Timeline, { TimelineRef } from "./Timeline";
 import { PianoRoll } from "./PianoRoll";
 import { type SnapMode } from "./arrangementEditing";
-import Fader from "./components/Fader";
-import Knob, { formatPan } from "./components/Knob";
-import PeakMeter from "./components/PeakMeter";
+import Knob from "./components/Knob";
+import { TrackChannelControls } from "./components/TrackChannelControls";
 import MasterMeter from "./components/MasterMeter";
 import SpectrumAnalyzer from "./components/SpectrumAnalyzer";
 import TrackHeader from "./components/TrackHeader";
@@ -53,7 +53,6 @@ import { TrackSends, sendRouteKey } from "./components/TrackSends";
 import { ChannelStripInserts } from "./components/ChannelStripInserts";
 import { LoopLibrary, type LoopLibraryIndexStatus, type SemanticLoopResult } from "./components/LoopLibrary";
 import {
-  BrowserPluginResults,
   filterCatalogPlugins,
   PluginCatalogBrowser,
   type BuiltinPluginBrowserEntry,
@@ -1740,9 +1739,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const [expandedTrackIds, setExpandedTrackIds] = useState<Set<string>>(() => new Set());
   const [refineFeedback, setRefineFeedback] = useState<Record<string, string>>({});
   const [refineRouting, setRefineRouting] = useState<Record<string, "replace" | "extend" | "adjust">>({});
-  const [contextTab, setContextTab] = useState<"partner" | "inspector" | "history" | "analysis">("inspector");
+  const [browserTab, setBrowserTab] = useState<"inspector" | "loops" | "sections">("inspector");
+  const [showAddTrack, setShowAddTrack] = useState(false);
+  const [contextTab, setContextTab] = useState<"partner" | "history" | "analysis">("partner");
   const [layoutProfile, setLayoutProfile] = useState<"compose" | "mix" | "partner">("compose");
-  const [browserOpen, setBrowserOpen] = useState(false);
+  const [browserOpen, setBrowserOpen] = useState(true);
   const [contextOpen, setContextOpen] = useState(false);
   const [selectedSectionId, setSelectedSectionId] = useState<string | null>(null);
   const panelOpener = useRef<HTMLElement | null>(null);
@@ -1764,7 +1765,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         return Math.max(150, Math.min(400, parsed));
       }
     }
-    return 238;
+    return 300;
   });
   const [contextWidth, setContextWidth] = useState(() => {
     const saved = localStorage.getItem("float-context-width");
@@ -1785,6 +1786,12 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const revealContextPanel = useCallback(
     (tab: "partner" | "inspector" | "history" | "analysis") => {
       panelOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      if (tab === "inspector") {
+        setBrowserTab("inspector");
+        setBrowserOpen(true);
+        if (windowWidth <= 1366) setContextOpen(false);
+        return;
+      }
       setContextTab(tab);
       setContextOpen(true);
       if (windowWidth <= 1366) setBrowserOpen(false);
@@ -1886,8 +1893,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     browserQueryRef.current = query;
     setBrowserQuery(query);
   };
-  const [forceNewInstrumentTrack, setForceNewInstrumentTrack] = useState(false);
-  const [browserTab, setBrowserTab] = useState<"add" | "project" | "loops" | "sections">("add");
   const loopLibraryActiveRef = useRef(false);
   const loopLibraryLifecycleEpoch = useRef(0);
   useEffect(() => {
@@ -1921,12 +1926,13 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const pluginHealthCardsRef = useRef(new Map<string, HTMLElement>());
   const pluginHealthRetryButtonsRef = useRef(new Map<string, HTMLButtonElement>());
 
-  const [effectBrowserOpen, setEffectBrowserOpen] = useState(false);
+  const [effectBrowser, setEffectBrowser] = useState<{ surface: "mixer" | "inspector"; trackId: string } | null>(null);
   useEffect(() => {
     if (bottomOpen) return;
     if (document.activeElement?.closest(".dock-content, .plugin-ux-picker")) bottomToggleRef.current?.focus();
-    setEffectBrowserOpen(false);
+    setEffectBrowser(previous => previous?.surface === "mixer" ? null : previous);
   }, [bottomOpen]);
+  useEffect(() => { setEffectBrowser(previous => previous && previous.trackId !== selectedTrackId ? null : previous); }, [selectedTrackId]);
   const [showExportDialog, setShowExportDialog] = useState(false);
   const [exportConfig, setExportConfig] = useState<ExportConfig>({
     output_path: "",
@@ -1972,30 +1978,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     trackPreviews.current.clear();
   }, []);
   const effectCompositionRef = useRef<string | null>(null);
-
-  const [selectedPreviewFile, setSelectedPreviewFile] = useState<string | null>(null);
-  const [recentFiles, setRecentFiles] = useState<string[]>(() => {
-    try {
-      const stored = localStorage.getItem("float-daw-recent-previews");
-      return stored ? JSON.parse(stored) : [];
-    } catch {
-      return [];
-    }
-  });
-
-  const addRecentFile = useCallback((path: string) => {
-    setRecentFiles((prev) => {
-      const filtered = prev.filter((p) => p !== path);
-      const next = [path, ...filtered].slice(0, 20);
-      localStorage.setItem("float-daw-recent-previews", JSON.stringify(next));
-      return next;
-    });
-  }, []);
-
-  const clearRecentFiles = useCallback(() => {
-    setRecentFiles([]);
-    localStorage.removeItem("float-daw-recent-previews");
-  }, []);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const previewUrlRef = useRef<string | null>(null);
@@ -2285,7 +2267,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             },
             { path, trackId, startSample: sample, jobId },
           );
-          addRecentFile(path);
           // Publish each file as it lands rather than after the whole batch, so a long
           // multi-file import shows finished clips as they arrive.
           if (!frontendDeliveryFrozen()) await refresh();
@@ -2302,7 +2283,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     } finally {
       setImportActivity(null);
     }
-  }, [refresh, addRecentFile, importActivity]);
+  }, [refresh, importActivity]);
 
   const chooseAndImportAudio = useCallback(async (trackId: string | null = null) => {
     try {
@@ -2404,7 +2385,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     const name = `Audio ${tracks.length + 1}`;
     if (await applyBatch({ label: t("cmd.addAudioTrackNamed", { name }), commands: [{ kind: "add_track", payload: { id, kind: "audio", name } }] })) {
       setSelectedTrackId(id);
+      return true;
     }
+    return false;
   }, [applyBatch, tracks.length]);
 
   const startRecordingFromEmpty = useCallback(async () => {
@@ -2450,7 +2433,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     const id = crypto.randomUUID();
     if (await applyBatch(makeAddMidiTrackWithInstrumentCommand(id, `MIDI ${tracks.length + 1}`, `builtin:${instrumentPluginId}`, crypto.randomUUID(), t))) {
       setSelectedTrackId(id);
+      return true;
     }
+    return false;
   }, [applyBatch, tracks.length]);
 
   const createMidiClip = useCallback(async (trackId: string, startSample: number) => {
@@ -2705,8 +2690,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   );
 
   const handleInsertPluginFromCatalog = useCallback(
-    (plugin: PluginCatalogEntry, forceNewTrack = false) => {
-      const currentSelectedTrack = tracks.find((track) => track.track_id === selectedTrackId) ?? null;
+    (plugin: PluginCatalogEntry, forceNewTrack = false, targetTrackId?: string) => {
+      const currentSelectedTrack = tracks.find((track) => track.track_id === (targetTrackId ?? selectedTrackId)) ?? null;
+      if (targetTrackId && !currentSelectedTrack) return;
       if (!canInsertCatalogPlugin(plugin, currentSelectedTrack, tracks)) return;
       const instanceId = crypto.randomUUID();
 
@@ -2736,7 +2722,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           );
         }
       } else {
-        const targetTrack = currentSelectedTrack || tracks[0];
+        const targetTrack = targetTrackId ? currentSelectedTrack : currentSelectedTrack || tracks[0];
         if (targetTrack) {
           const at = targetTrack.effects.length;
           void applyBatch(
@@ -2971,6 +2957,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       const isCmdOrCtrl = event.metaKey || event.ctrlKey;
       if (!event.isComposing && isPrimaryShortcut(event, "f")) {
         event.preventDefault();
+        setBrowserTab("loops");
         setLibraryOpen(true);
         window.requestAnimationFrame(() => browserSearchRef.current?.focus());
         return;
@@ -4062,15 +4049,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       setLoopIndexRefreshBusy(false);
     }
   }, [invalidateLoopSearch, resumeLatestSemanticLoopSearch]);
-  const normalizedBrowserQuery = browserQuery.trim().toLocaleLowerCase();
   const loopIndexRefreshFailed = loopIndexStatus?.retry_pending === true
     && loopIndexStatus.last_error === "index_refresh_failed: loop library refresh failed";
-  const filteredTracks = normalizedBrowserQuery
-    ? tracks.filter((track) => `${track.name} ${track.kind}`.toLocaleLowerCase().includes(normalizedBrowserQuery))
-    : tracks;
-  const filteredRecentFiles = normalizedBrowserQuery
-    ? recentFiles.filter((path) => path.toLocaleLowerCase().includes(normalizedBrowserQuery))
-    : recentFiles;
   const builtinEffects = builtinEffectBrowserEntries(t);
   const builtinInstruments = builtinInstrumentBrowserEntries(t);
   type PaletteGroup = "transport" | "edit" | "view" | "app" | "partner";
@@ -4181,6 +4161,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       className={`app-shell song-map-shell detail-${bottomOpen && activeBottomTab ? activeBottomTab : "hidden"} profile-${layoutProfile}${contextDockVisible ? " context-open" : " context-closed"}${browserOpen ? " browser-open" : " browser-closed"}`}
       style={{ gridTemplateColumns: columns }}
     >
+      {showAddTrack && <AddTrackModal onClose={() => setShowAddTrack(false)} onChoose={async kind => {
+        const added = kind === "audio" ? await addAudioTrack() : await addMidiTrack();
+        if (added) { setBrowserTab("inspector"); setLibraryOpen(true); }
+        return added;
+      }} />}
       {showProjectStart && tracks.length === 0 && (
         <ProjectStart
           busy={ui.busy}
@@ -4207,11 +4192,12 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             <h2>{t("browser.title")}</h2>
           </div>
           <button type="button" className="pane-close-btn icon-button" aria-label={t("browser.close")} title={t("browser.close")} onClick={() => { setBrowserOpen(false); browserToggleRef.current?.focus(); }}><Icon name="sidebarClose" /></button>
-          <label className="search-field">
+          <label className={`search-field${browserTab === "inspector" ? " inspector-search-placeholder" : ""}`}>
             <Icon name="search" />
             <input
               ref={browserSearchRef}
               type="search"
+              disabled={browserTab === "inspector"}
               aria-label={t("browser.searchPlaceholder")}
               value={browserQuery}
               onChange={(event) => updateBrowserQuery(event.target.value)}
@@ -4221,146 +4207,66 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           </label>
         </div>
         <PanelTabs<typeof browserTab> className="browser-tabs" label={t("browser.categoriesAriaLabel")} idPrefix="browser"
-          active={browserTab} onSelect={setBrowserTab} controls="browser-results" tabs={[
-            { id: "add", label: t("browser.add") }, { id: "project", label: t("browser.tabProject") },
+          active={browserTab} onSelect={tab => { setBrowserTab(tab); setEffectBrowser(null); }} controls={tab => tab === "inspector" ? "browser-panel-inspector" : "browser-results"} tabs={[
+            { id: "inspector", label: t("context.tabInspector") },
             { id: "loops", label: t("browser.loops") }, { id: "sections", label: t("song.sections") },
           ]} />
-        <div id="browser-results" className="browser-tree" role="tabpanel" aria-labelledby={`browser-tab-${browserTab}`} aria-label={browserTab === "add" ? t("browser.add") : browserTab === "project" ? t("browser.tabProject") : browserTab === "sections" ? t("song.sections") : t("browser.loops")}>
+        <div id="browser-results" className={`browser-tree browser-content-${browserTab}`} role={browserTab === "inspector" ? undefined : "tabpanel"} aria-labelledby={`browser-tab-${browserTab}`} aria-label={browserTab === "inspector" ? t("context.tabInspector") : browserTab === "sections" ? t("song.sections") : t("browser.loops")}>
           {browserTab === "sections" && <SectionNavigator project={ui.project} selectedId={visibleSectionId} onSelect={selectSection} busy={ui.busy}
             onAdd={name => applyBatch({ label: t("cmd.addSectionNamed", { name }), commands: [{ kind: "add_marker", payload: { marker_id: crypto.randomUUID(), name, position: { type: "absolute", start: transport?.position_sample ?? 0 } } }] })} />}
-          {browserTab === "add" && <>
-          <p className="tree-label">{t("browser.addToProject")}</p>
-          <p className="browser-target-hint">{t(!forceNewInstrumentTrack && selectedTrack?.kind === "midi" ? "browser.instrumentTargetSelected" : "browser.instrumentTargetNew", { name: selectedTrack?.name ?? "" })}</p>
-          <p className="browser-target-hint">{t(selectedTrack?.kind === "audio" ? "browser.audioTargetSelected" : "browser.audioTargetNew", { name: selectedTrack?.name ?? "" })}</p>
-          <p className="browser-target-hint">{t("tabs.device")} → {selectedTrack?.name ?? tracks[0]?.name ?? t("track.selectTrackPrompt")}</p>
-          {selectedTrack?.kind === "midi" && <label className="instrument-destination">{t("browser.instrumentDestination")}
-            <select value={forceNewInstrumentTrack ? "new" : "selected"} onChange={event => setForceNewInstrumentTrack(event.target.value === "new")}>
-              <option value="selected">{t("browser.instrumentTargetSelected", { name: selectedTrack.name })}</option>
-              <option value="new">{t("browser.instrumentTargetNew")}</option>
-            </select>
-          </label>}
-          <div className="add-surface" aria-label={t("browser.addToProject")}>
-            <button onClick={() => void startRecordingFromEmpty()}><Icon name="record" /><strong>{t("browser.record")}</strong></button>
-            <button onClick={() => void chooseAndImportAudio()}><Icon name="fileAudio" /><strong>{t("browser.file")}</strong></button>
-            <InstrumentCatalogPicker
-              ariaLabel={t("device.instrumentBrowser")}
-              builtinEntries={builtinInstruments}
-              catalog={pluginNames}
-              trigger={<><Icon name="instrument" /><strong>{t("browser.instrument")}</strong></>}
-              onInsert={plugin => handleInsertPluginFromCatalog(plugin, forceNewInstrumentTrack)}
-            />
-            <button onClick={() => setBrowserTab("loops")}><Icon name="loop" /><strong>{t("browser.loops")}</strong></button>
-          </div>
-          <p className="tree-label">{t("browser.previewTitle")}</p>
-          <div className="preview-list">
-            <div className="preview-toolbar">
-              <button 
-                className="button-sm preview-add"
-                onClick={async () => {
-                  try {
-                    const selected = await invoke<string | null>("pick_audio_file");
-                    if (selected) {
-                      addRecentFile(selected);
-                      setSelectedPreviewFile(selected);
-                    }
-                  } catch (e) {
-                    console.error("Failed to pick file:", e);
-                  }
-                }}
-              >
-                <Icon name="plus" /> {t("browser.previewAdd")}
-              </button>
-              {recentFiles.length > 0 && (
-                <button 
-                  className="button-sm preview-clear"
-                  onClick={clearRecentFiles}
-                >
-                  {t("browser.previewClear")}
-                </button>
-              )}
-            </div>
-            
-            {filteredRecentFiles.length === 0 ? (
-              <p className="preview-empty">{t("browser.previewNoFiles")}</p>
-            ) : (
-              <div className="preview-files">
-                {filteredRecentFiles.map((file) => {
-                  const parts = file.split(/[/\\]/);
-                  const name = parts[parts.length - 1];
-                  const isSelected = selectedPreviewFile === file;
-                  const isPlaying = playingPreview === file;
-                  return (
-                    <div
-                      key={file}
-                      className={`preview-file${isSelected ? " selected" : ""}`}
-                      onClick={() => setSelectedPreviewFile(file)}
-                    >
-                      <span title={file} className="preview-file-name">
-                        {name}
-                      </span>
-                      <div className="preview-file-actions">
-                        {isPlaying ? (
-                          <button
-                            className="preview-stop"
-                            aria-label={t("browser.previewStop")} onClick={(e) => { e.stopPropagation(); stopPreview(); }}
-                          >
-                            <Icon name="stop" />
-                          </button>
-                        ) : (
-                          <button
-                            className="preview-play"
-                            aria-label={t("browser.previewPlay")} onClick={(e) => { e.stopPropagation(); setSelectedPreviewFile(file); void playFilePreview(file); }}
-                          >
-                            <Icon name="play" />
-                          </button>
-                        )}
-                        <button
-                          className="preview-remove"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (isSelected) setSelectedPreviewFile(null);
-                            if (isPlaying) stopPreview();
-                            setRecentFiles(prev => {
-                              const next = prev.filter(p => p !== file);
-                              localStorage.setItem("float-daw-recent-previews", JSON.stringify(next));
-                              return next;
-                            });
-                          }}
-                          aria-label={t("browser.previewRemove", { name })}
-                        >
-                          <Icon name="close" />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-            
-            {selectedPreviewFile && (
-              <div className="preview-import">
-                <button
-                  className="preview-import-button"
-                  disabled={ui.busy || !!importActivity}
-                  onClick={() => {
-                    const target = selectedTrack?.kind === "audio" ? selectedTrack.track_id : null;
-                    void importFiles([selectedPreviewFile], target, transport?.position_sample ?? 0);
-                  }}
-                >
-                  {t("app.importToTrack")}
-                </button>
-              </div>
-            )}
-          </div>
+        {browserTab === "inspector" && (
+          <div id="browser-panel-inspector" role="tabpanel" aria-labelledby="browser-tab-inspector"><ContextInspector
+            selection={(
+              selectedTrack
+                ? { kind: "track", track: selectedTrack }
+                : { kind: "none" }
+            ) satisfies InspectorSelection}
+            sampleRate={ui.project.sample_rate}
+            busy={ui.busy}
+            onApplyBatch={(batch) => {
+              // Abstract controls can insert multiple effects in one structural batch. Fence the
+              // commit to the projection that produced that batch so a second gesture cannot
+              // duplicate the chain while the first revision is still being reconciled.
+              return applyBatch(batch, "ui", undefined, batch.commands.some(command => command.kind !== "set_effect_param") ? ui.project?.revision : undefined);
+            }}
+            onOpenPartner={() => revealContextPanel("partner")}
+            onShowDeviceChain={() => openBottomTab("mixer")}
+            parameterMetadata={parameterMetadata}
+            onPreviewEffect={(effect, paramId, value) => invoke<boolean>("preview_plugin_editor_parameter", { instanceId: effect.id, paramId, value })}
+            mixActions={{
+              gain: selectedTrack ? pendingMix[selectedTrack.track_id]?.gain ?? selectedTrack.gain_db : undefined,
+              pan: selectedTrack ? pendingMix[selectedTrack.track_id]?.pan ?? selectedTrack.pan : undefined,
+              preview: previewMix, commit: commitMix, cancel: cancelMix,
+            }}
+            pluginActions={selectedTrack ? {
+              openingEditorId: openingPluginEditorId,
+              getDisplayName: effect => getEffectDisplayName(effect, pluginNames, t),
+              isInstrument: effect => isInstrumentEffect(effect, pluginNames),
+              onOpenEditor: effect => void handleOpenPluginEditor(effect.id),
+              onToggleEnabled: effect => toggleEffectEnabled(selectedTrack, effect),
+              onRemove: effect => void applyBatch(makeReplaceEffectChainCommand(selectedTrack,
+                selectedTrack.effects.filter(item => item.id !== effect.id), t("cmd.removeEffectNamed", { effect: effect.plugin_id.id })), "ui", undefined, ui.project?.revision),
+              onReorder: (reordered, moved) => void applyBatch(makeReplaceEffectChainCommand(selectedTrack, reordered, t("cmd.moveEffectNamed", { effect: moved.plugin_id.id })), "ui", undefined, ui.project?.revision),
+              onAddEffect: () => setEffectBrowser({ surface: "inspector", trackId: selectedTrack.track_id }),
+            } : undefined}
+            pluginBrowser={selectedTrack && effectBrowser?.surface === "inspector" && effectBrowser.trackId === selectedTrack.track_id ? <PluginCatalogBrowser
+              ariaLabel={t("device.effectBrowser")} builtinEntries={selectedTrack.kind === "midi" && !selectedTrack.effects.some(effect => isInstrumentEffect(effect, pluginNames)) ? [...builtinInstruments, ...builtinEffects] : builtinEffects}
+              catalog={pluginNames} roles={selectedTrack.kind === "midi" ? selectedTrack.effects.some(effect => isInstrumentEffect(effect, pluginNames)) ? ["effect", "midi_effect"] : ["instrument", "effect", "midi_effect"] : ["effect"]}
+              onDismiss={() => setEffectBrowser(null)}
+              onInsert={plugin => { handleInsertPluginFromCatalog(plugin, false, selectedTrack.track_id); setEffectBrowser(null); }}
+            /> : undefined}
+            routingControls={selectedTrack && selectedTrack.kind !== "master" ? <TrackSends
+              track={selectedTrack} tracks={tracks} sends={ui.project?.sends || []} sendsDraft={sendsDraft}
+              layouts={pluginBusLayouts} layoutsLoading={layoutsLoading} layoutsError={layoutsError}
+              onRefreshLayouts={refreshPluginBusLayouts} variant="device"
+              onPreviewGain={previewSendGain} onCommitGain={commitSendGain} onCancelGain={cancelSendGain}
+              onTogglePreFader={toggleSendPreFader} onToggleEnabled={toggleSendEnabled}
+              onRemoveSend={removeSendRoute} onAddSend={addSendRoute} onUpdateSendRoute={updateSendRoute}
+            /> : undefined}
+                        terminologyMode={appSettings?.general.terminology_mode ?? "friendly"}
+          /></div>
+        )}
 
-          <BrowserPluginResults
-            catalog={pluginNames}
-            query={browserQuery}
-            canInsert={(plugin) => canInsertCatalogPlugin(plugin, selectedTrack, tracks)}
-            onInsert={plugin => handleInsertPluginFromCatalog(plugin, forceNewInstrumentTrack)}
-          />
-          {normalizedBrowserQuery && filterCatalogPlugins(pluginNames, browserQuery).length === 0 && <p className="browser-empty-state" role="status">{t("browser.noMatches")}</p>}
-          </>}
           {browserTab === "loops" && <>
             <p className="tree-label">{t("browser.loopLibrary")}</p>
             {loopEntries.length > 0 && <button className="browser-folder-add" disabled={ui.busy} onClick={() => void addLoopFolder()}><Icon name="folderOpen" />{t("browser.chooseLoopFolder")}</button>}
@@ -4397,21 +4303,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               onPreview={togglePreview}
               onImport={(path) => void importFiles([path], selectedTrack?.kind === "audio" ? selectedTrack.track_id : null, transport?.position_sample ?? 0)}
             />
-          </>}
-          {browserTab === "project" && <>
-          <p className="tree-label">{t("browser.projectTracks")}</p>
-          {filteredTracks.length === 0 ? <p className="browser-empty-state" role="status">{t(normalizedBrowserQuery ? "browser.noMatches" : "browser.noTracks")}</p> : filteredTracks.map((track, index) => (
-            <button className="tree-item" key={track.track_id} onClick={() => {
-              setSelectedTrackId(track.track_id);
-              setSelectedClipIds(new Set());
-              setLastSelectedClipId(null);
-              revealContextPanel("inspector");
-            }}>
-              <i style={{ background: `hsl(${184 + index * 38} 54% 56%)` }} />
-              <span><strong>{track.name}</strong><small>{t(TRACK_KIND_KEYS[track.kind])} · {t("browser.clipsCount", { count: track.clips.length })}</small></span>
-              <b>{track.effects.length}</b>
-            </button>
-          ))}
           </>}
         </div>
       </aside>
@@ -4729,8 +4620,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                     });
                   }}
                 />)}
-                <div className="add-track-row"><button data-testid="add-audio-track" onClick={() => void addAudioTrack()}>{t("arrangement.addAudioTrack")}</button>
-                <button onClick={() => void addMidiTrack()}>{t("arrangement.addMidiTrack")}</button>
+                <div className="add-track-row"><button data-testid="add-track" aria-haspopup="dialog" onClick={() => setShowAddTrack(true)}><Icon name="plus" />{t("track.addNew")}</button>
                 {selectedTrack?.kind === "midi" && <button className="primary-action" onClick={() => void createMidiClip(selectedTrack.track_id, transport?.position_sample ?? 0)}>{t("arrangement.createMidiClip")}</button>}</div>
               </div>
               <Timeline
@@ -4808,7 +4698,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               tabs={availableBottomTabs.map(id => ({ id, label: { mixer: t("tabs.mixer"), device: t("tabs.device"), piano: t("tabs.piano"), clip: t("tabs.clip") }[id] }))} />
             <button ref={bottomToggleRef} className="dock-toggle" aria-controls="bottom-editor-content" aria-expanded={bottomOpen} aria-label={t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} title={`${t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} (${shortcutHint("editor") ?? "⌘J"})`} onClick={() => setBottomOpen(open => !open)}><Icon name="panelBottom" /></button>
           </div>
-          <div id="bottom-editor-content" className={`dock-content${activeBottomTab === "mixer" ? " mixer-with-chain" : ""}`} hidden={!bottomOpen}>
+          <div id="bottom-editor-content" className="dock-content" hidden={!bottomOpen}>
           {activeBottomTab === "mixer" && <div className="mixer-strips">
             {[...tracks].sort((a,b) => Number(a.kind === "master" || a.kind === "bus") - Number(b.kind === "master" || b.kind === "bus")).map((track, index) => <article key={track.track_id} className={`channel-strip${track.kind === "master" ? " master-strip" : ""}${selectedTrackId === track.track_id ? " selected" : ""}`} style={{ borderTopColor: trackColor(index) }} onClick={() => {
               setSelectedTrackId(track.track_id);
@@ -4832,31 +4722,92 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   }}>{track.name}</button>}<small>{t(TRACK_KIND_KEYS[track.kind])}</small>
               <ChannelStripInserts
                 track={track}
+                busy={ui.busy}
                 getEffectDisplayName={(effect) => getEffectDisplayName(effect, pluginNames, t)}
                 openingPluginEditorId={openingPluginEditorId}
+                catalog={pluginNames}
+                builtinEffects={builtinEffects}
+                builtinInstruments={builtinInstruments}
+                effectBrowserOpen={effectBrowser?.surface === "mixer" && effectBrowser.trackId === track.track_id}
+                onSetEffectBrowserOpen={open => setEffectBrowser(open ? { surface: "mixer", trackId: track.track_id } : null)}
+                onInsertPlugin={(trackId, plugin) => {
+                  if (ui.busy) return;
+                  setSelectedTrackId(trackId);
+                  handleInsertPluginFromCatalog(plugin, false, trackId);
+                }}
                 onOpenEditor={(trackId, effectId) => {
                   setSelectedTrackId(trackId);
                   void handleOpenPluginEditor(effectId);
                 }}
-                onToggleBypass={(tTrack, eEffect) => toggleEffectEnabled(tTrack, eEffect)}
+                onToggleBypass={(tTrack, eEffect) => {
+                  if (!ui.busy) toggleEffectEnabled(tTrack, eEffect);
+                }}
                 onAddEffect={(trackId) => {
                   setSelectedTrackId(trackId);
-                  openBottomTab("device");
-                  setEffectBrowserOpen(true);
+                  setSelectedClipIds(new Set());
+                  setLastSelectedClipId(null);
+                }}
+                onRemoveEffect={(tTrack, effect) => {
+                  if (ui.busy || !ui.project) return;
+                  void applyBatch(makeReplaceEffectChainCommand(
+                  tTrack,
+                  tTrack.effects.filter((candidate) => candidate.id !== effect.id),
+                  t("cmd.removeEffectNamed", { effect: effect.plugin_id.id }),
+                  ), "ui", undefined, ui.project.revision);
+                }}
+                onReorderEffects={(tTrack, effects, moved) => {
+                  if (ui.busy || !ui.project) return;
+                  void applyBatch(makeReplaceEffectChainCommand(
+                    tTrack,
+                    effects,
+                    t("cmd.moveEffectNamed", { effect: moved.plugin_id.id }),
+                  ), "ui", undefined, ui.project.revision);
+                }}
+                isInstrument={(effect) => isInstrumentEffect(effect, pluginNames)}
+                cardRef={(id, node) => {
+                  if (node) pluginHealthCardsRef.current.set(id, node);
+                  else pluginHealthCardsRef.current.delete(id);
+                }}
+                renderExtras={(effect) => {
+                  const health = track.plugin_health.find((item) => item.instance_id === effect.id);
+                  return (
+                    <>
+                      {canRetryPlugin(health?.status ?? "available") && <button type="button" disabled={ui.busy} ref={(node) => {
+                        if (node) pluginHealthRetryButtonsRef.current.set(effect.id, node);
+                        else pluginHealthRetryButtonsRef.current.delete(effect.id);
+                      }} onClick={(event) => {
+                        event.stopPropagation();
+                        void run(() => invoke("reinstantiate_plugins", { instanceId: effect.id }));
+                      }}>{t("device.retry")}</button>}
+                      {["float.comp", "float.limiter", "float.gate"].includes(effect.plugin_id.id) && <GainReductionMeter instanceId={effect.id} />}
+                    </>
+                  );
                 }}
               />
-              <Knob value={pendingMix[track.track_id]?.pan ?? track.pan} min={-1} max={1} defaultValue={0} centerSnap label={t("track.panLabel")} format={formatPan} onChange={pan => previewMix(track, "pan", pan)} onCommit={value => commitMix(track, "pan", value)} onCancel={() => cancelMix(track, "pan")} />
-              <div className="channel-fader">
-                <Fader value={pendingMix[track.track_id]?.gain ?? track.gain_db} onChange={gain => previewMix(track, "volume", gain)} onCommit={value => commitMix(track, "volume", value)} onCancel={() => cancelMix(track, "volume")} />
-                <PeakMeter trackId={track.track_id} />
-                {track.kind === "master" && (
+              <TrackChannelControls
+                track={track}
+                variant="compact"
+                gain={pendingMix[track.track_id]?.gain ?? track.gain_db}
+                pan={pendingMix[track.track_id]?.pan ?? track.pan}
+                mute={track.mute}
+                solo={track.solo}
+                meter
+                busy={ui.busy}
+                onPreviewGain={gain => previewMix(track, "volume", gain)}
+                onCommitGain={value => commitMix(track, "volume", value)}
+                onCancelGain={() => cancelMix(track, "volume")}
+                onPreviewPan={pan => previewMix(track, "pan", pan)}
+                onCommitPan={value => commitMix(track, "pan", value)}
+                onCancelPan={() => cancelMix(track, "pan")}
+                onToggleMute={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "mute", value: !track.mute }, track.name, t))}
+                onToggleSolo={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "solo", value: !track.solo }, track.name, t))}
+                masterExtras={track.kind === "master" ? (
                   <div className="master-extra-meters">
                     <MasterMeter />
                     <SpectrumAnalyzer fluid width={140} height={80} />
                   </div>
-                )}
-              </div>
-              <div className="channel-buttons"><button disabled={ui.busy} aria-label={`${track.name}, ${t("contextInspector.track.muteLabel")}`} aria-pressed={track.mute} className={track.mute ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "mute", value: !track.mute }, track.name, t))}>M</button><button disabled={ui.busy} aria-label={`${track.name}, ${t("contextInspector.track.soloLabel")}`} aria-pressed={track.solo} className={track.solo ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "solo", value: !track.solo }, track.name, t))}>S</button></div>
+                ) : undefined}
+              />
               {track.kind !== "master" && (
                 <details className="mixer-routing" onClick={event => event.stopPropagation()}>
                 <summary>{t("track.sends")}</summary>
@@ -4883,94 +4834,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               )}
             </article>)}
           </div>}
-          {activeBottomTab === "mixer" && (!selectedTrack ? <div className="dock-empty">{t("track.selectTrackPrompt")}</div> : (
-            <div className="device-dock-container">
-              <DeviceChain
-                effects={selectedTrack.effects}
-                openingEditorId={openingPluginEditorId}
-                getDisplayName={(effect) => getEffectDisplayName(effect, pluginNames, t)}
-                isInstrument={(effect) => isInstrumentEffect(effect, pluginNames)}
-                cardRef={(id, node) => {
-                  if (node) pluginHealthCardsRef.current.set(id, node);
-                  else pluginHealthCardsRef.current.delete(id);
-                }}
-                renderHealth={(effect) => <PluginHealthIndicator healthEntry={selectedTrack.plugin_health.find(item => item.instance_id === effect.id)} />}
-                renderExtras={(effect) => {
-                  const health = selectedTrack.plugin_health.find(item => item.instance_id === effect.id);
-                  return (
-                    <>
-                      {canRetryPlugin(health?.status ?? "available") && <button type="button" ref={(node) => {
-                        if (node) pluginHealthRetryButtonsRef.current.set(effect.id, node);
-                        else pluginHealthRetryButtonsRef.current.delete(effect.id);
-                      }} onClick={() => void run(() => invoke("reinstantiate_plugins", { instanceId: effect.id }))}>{t("device.retry")}</button>}
-                      {["float.comp", "float.limiter", "float.gate"].includes(effect.plugin_id.id) && <GainReductionMeter instanceId={effect.id} />}
-                    </>
-                  );
-                }}
-                onOpenEditor={(effect) => void handleOpenPluginEditor(effect.id)}
-                onToggleEnabled={(effect) => void applyBatch({ label: effect.enabled ? t("cmd.bypassEffectNamed", { effect: effect.plugin_id.id }) : t("cmd.enableEffectNamed", { effect: effect.plugin_id.id }), commands: [{ kind: "set_effect_enabled", payload: { instance: effect.id, enabled: !effect.enabled } }] })}
-                onRemove={(effect) => void applyBatch(makeReplaceEffectChainCommand(selectedTrack, selectedTrack.effects.filter(candidate => candidate.id !== effect.id), t("cmd.removeEffectNamed", { effect: effect.plugin_id.id })))}
-                onReorder={(reordered, moved) => void applyBatch(makeReplaceEffectChainCommand(selectedTrack, reordered, t("cmd.moveEffectNamed", { effect: moved.plugin_id.id })))}
-                addControls={(
-<div className="device-add-controls">
-                    {selectedTrack.kind === "midi" && !selectedTrack.effects.some((effect) => isInstrumentEffect(effect, pluginNames)) && (
-                      <div className="effect-add">
-                        <InstrumentCatalogPicker
-                          key={`${selectedTrack.track_id}:${bottomOpen}`}
-                          ariaLabel={t("device.instrumentBrowser")}
-                          builtinEntries={builtinInstruments}
-                          catalog={pluginNames}
-                          trigger={t("device.addInstrument")}
-                          onOpen={() => setEffectBrowserOpen(false)}
-                          onInsert={handleInsertPluginFromCatalog}
-                        />
-                      </div>
-                    )}
-                    <div className="effect-add">
-                      <button type="button" aria-haspopup="dialog" aria-expanded={effectBrowserOpen} onClick={() => {
-                        setEffectBrowserOpen(open => !open);
-                      }}>{t("device.addEffect")}</button>
-                      {effectBrowserOpen && (
-                        <PluginCatalogBrowser
-                          ariaLabel={t("device.effectBrowser")}
-                          builtinEntries={builtinEffects}
-                          catalog={pluginNames}
-                          roles={selectedTrack.kind === "midi" ? ["effect", "midi_effect"] : ["effect"]}
-                          onDismiss={() => setEffectBrowserOpen(false)}
-                          overlay
-                          onInsert={(plugin) => {
-                            handleInsertPluginFromCatalog(plugin);
-                            setEffectBrowserOpen(false);
-                          }}
-                        />
-                      )}
-                    </div>
-                    </div>
-                    )}
-              />
-              {selectedTrack.kind !== "master" && (
-                <TrackSends
-                  track={selectedTrack}
-                  tracks={tracks}
-                  sends={ui.project?.sends || []}
-                  sendsDraft={sendsDraft}
-                  layouts={pluginBusLayouts}
-                  layoutsLoading={layoutsLoading}
-                  layoutsError={layoutsError}
-                  onRefreshLayouts={refreshPluginBusLayouts}
-                  variant="device"
-                  onPreviewGain={previewSendGain}
-                  onCommitGain={commitSendGain}
-                  onCancelGain={cancelSendGain}
-                  onTogglePreFader={toggleSendPreFader}
-                  onToggleEnabled={toggleSendEnabled}
-                  onRemoveSend={removeSendRoute}
-                  onAddSend={addSendRoute}
-                  onUpdateSendRoute={updateSendRoute}
-                />
-              )}
-            </div>
-          ))}
           {activeBottomTab === "clip" && selectedClip && <section className="clip-detail-dock" aria-label={t("tabs.clip")}>
             <ClipPreview key={selectedClip.clip.clip_id} clip={selectedClip.clip} timebase={songMap(ui.project).timebase} />
             <ClipInspector key={`${selectedClip.clip.clip_id}-${ui.project.revision}`} clip={selectedClip.clip} trackName={selectedClip.track.name} clipLabel={clipBarLabel(selectedClip.clip, songMap(ui.project).timebase, t)} sampleRate={ui.project.sample_rate} busy={ui.busy} onApplyBatch={batch => applyBatch(batch)} />
@@ -5015,7 +4878,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           <h2 className="sr-only">{t(`context.tab${contextTab[0].toUpperCase()}${contextTab.slice(1)}` as "context.tabInspector" | "context.tabPartner" | "context.tabHistory" | "context.tabAnalysis")}</h2>
           <PanelTabs<typeof contextTab> className="context-tabs" label={t("layout.contextPanels")} idPrefix="context"
             active={contextTab} onSelect={setContextTab} controls={tab => `context-panel-${tab}`} tabs={[
-              { id: "inspector", label: t("context.tabInspector") }, { id: "partner", label: t("context.tabPartner") },
+              { id: "partner", label: t("context.tabPartner") },
               { id: "history", label: t("context.tabHistory") }, { id: "analysis", label: t("context.tabAnalysis") },
             ]} />
           <button type="button" className="context-close icon-button" aria-label={t("song.close")} title={t("song.close")} onClick={closeContext}><Icon name="sidebarRightClose" /></button>
@@ -5269,27 +5132,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 <span className="sr-only" role="status" aria-live="polite">{aiAnnouncement}</span>
               </form>
         </section>}
-
-        {contextTab === "inspector" && (
-          <div id="context-panel-inspector" role="tabpanel" aria-labelledby="context-tab-inspector"><ContextInspector
-            selection={(
-              selectedTrack
-                ? { kind: "track", track: selectedTrack }
-                : { kind: "none" }
-            ) satisfies InspectorSelection}
-            sampleRate={ui.project.sample_rate}
-            busy={ui.busy}
-            onApplyBatch={(batch) => {
-              // Abstract controls can insert multiple effects in one structural batch. Fence the
-              // commit to the projection that produced that batch so a second gesture cannot
-              // duplicate the chain while the first revision is still being reconciled.
-              return applyBatch(batch, "ui", undefined, ui.project?.revision);
-            }}
-            onOpenPartner={() => revealContextPanel("partner")}
-            onShowDeviceChain={() => { openBottomTab("device"); closeContext(); }}
-                        terminologyMode={appSettings?.general.terminology_mode ?? "friendly"}
-          /></div>
-        )}
 
         {contextTab === "history" && <section id="context-panel-history" role="tabpanel" aria-labelledby="context-tab-history" className="history-section">
           <div className="section-heading">

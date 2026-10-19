@@ -181,7 +181,8 @@ EXAMPLES:
   # Open in mock mode and take a snapshot
   floatui --mock open
   floatui --mock snapshot
-  floatui --mock click add-audio-track
+  floatui --mock click add-track
+  floatui --mock click add-track-audio-choice
   floatui --mock screenshot /tmp/ui.png
   floatui --mock close
 `);

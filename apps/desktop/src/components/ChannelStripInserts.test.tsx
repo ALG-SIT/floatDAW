@@ -49,6 +49,16 @@ describe("ChannelStripInserts", () => {
     params: {},
   };
 
+  const catalogEffect = {
+    id: "builtin:float.reverb",
+    backend: "builtin" as const,
+    name: "Float Reverb",
+    role: "effect" as const,
+    available: true,
+    enabled: true,
+    bundle_path: null,
+  };
+
   beforeEach(() => {
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -65,11 +75,21 @@ describe("ChannelStripInserts", () => {
   async function renderComponent(props: Partial<ChannelStripInsertsProps> = {}) {
     const defaultProps: ChannelStripInsertsProps = {
       track: mockTrack,
+      busy: false,
       getEffectDisplayName: (eff) => eff.id === "eff-1" ? "AUMatrixReverb" : "Pro-Q 3",
       openingPluginEditorId: null,
+      catalog: [],
+      builtinEffects: [],
+      builtinInstruments: [],
+      effectBrowserOpen: false,
+      onSetEffectBrowserOpen: vi.fn(),
+      onInsertPlugin: vi.fn(),
       onOpenEditor: vi.fn(),
       onToggleBypass: vi.fn(),
       onAddEffect: vi.fn(),
+      onRemoveEffect: vi.fn(),
+      onReorderEffects: vi.fn(),
+      isInstrument: () => false,
       ...props,
     };
 
@@ -109,6 +129,13 @@ describe("ChannelStripInserts", () => {
       addBtn?.click();
     });
     expect(onAddEffect).toHaveBeenCalledWith("track-1");
+  });
+
+  it("gives the instrument picker an accessible name and disables it while busy", async () => {
+    await renderComponent({ track: { ...mockTrack, kind: "midi" }, busy: true });
+    const picker = container.querySelector('button[aria-label="Instrument browser"]') as HTMLButtonElement | null;
+    expect(picker).not.toBeNull();
+    expect(picker?.disabled).toBe(true);
   });
 
   it("renders list of effects with correct active/bypassed states", async () => {
@@ -172,6 +199,81 @@ describe("ChannelStripInserts", () => {
     });
 
     expect(onOpenEditor).toHaveBeenCalledWith("track-1", "eff-1");
+  });
+
+  it("reorders and removes effects using this strip's track", async () => {
+    const trackWithEffects: TrackDetail = { ...mockTrack, effects: [effect1, effect2] };
+    const onReorderEffects = vi.fn();
+    const onRemoveEffect = vi.fn();
+    await renderComponent({ track: trackWithEffects, onReorderEffects, onRemoveEffect });
+
+    const moveLater = container.querySelector(".insert-move-later") as HTMLButtonElement;
+    const removeFirst = container.querySelector(".insert-remove") as HTMLButtonElement;
+    await act(async () => {
+      moveLater.click();
+      removeFirst.click();
+    });
+
+    expect(onReorderEffects).toHaveBeenCalledWith(trackWithEffects, [effect2, effect1], effect1);
+    expect(onRemoveEffect).toHaveBeenCalledWith(trackWithEffects, effect1);
+  });
+
+  it("disables all chain mutations while the project is busy", async () => {
+    const trackWithEffects: TrackDetail = { ...mockTrack, effects: [effect1, effect2] };
+    const onRemoveEffect = vi.fn();
+    const onReorderEffects = vi.fn();
+    await renderComponent({ track: trackWithEffects, busy: true, onRemoveEffect, onReorderEffects });
+
+    expect((container.querySelector(".inserts-add-btn") as HTMLButtonElement).disabled).toBe(true);
+    expect((container.querySelector(".insert-bypass-toggle") as HTMLButtonElement).disabled).toBe(true);
+    expect((container.querySelector(".insert-move-later") as HTMLButtonElement).disabled).toBe(true);
+    expect((container.querySelector(".insert-remove") as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => {
+      (container.querySelector(".insert-remove") as HTMLButtonElement).click();
+      (container.querySelector(".insert-move-later") as HTMLButtonElement).click();
+    });
+    expect(onRemoveEffect).not.toHaveBeenCalled();
+    expect(onReorderEffects).not.toHaveBeenCalled();
+  });
+
+  it("opens the plugin catalog from this strip", async () => {
+    const onInsertPlugin = vi.fn();
+    const onSetEffectBrowserOpen = vi.fn();
+    await renderComponent({
+      track: { ...mockTrack, effects: [effect1] },
+      effectBrowserOpen: true,
+      builtinEffects: [{ plugin: catalogEffect, description: "Built-in test effect" }],
+      onInsertPlugin,
+      onSetEffectBrowserOpen,
+    });
+
+    expect(container.querySelector(".inserts-add-btn")?.getAttribute("aria-expanded")).toBe("true");
+    const pluginButton = document.body.querySelector(".plugin-catalog-browser button") as HTMLButtonElement | null;
+    expect(pluginButton?.textContent).toContain("Float Reverb");
+    await act(async () => pluginButton?.click());
+    expect(onInsertPlugin).toHaveBeenCalledWith("track-1", catalogEffect);
+    expect(onSetEffectBrowserOpen).toHaveBeenCalledWith(false);
+  });
+
+  it("keeps an open catalog query while a command temporarily makes the project busy", async () => {
+    const props = {
+      track: { ...mockTrack, effects: [effect1] },
+      effectBrowserOpen: true,
+      builtinEffects: [{ plugin: catalogEffect, description: "Built-in test effect" }],
+    };
+    await renderComponent(props);
+    const search = document.body.querySelector<HTMLInputElement>(".plugin-browser-search")!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      setter?.call(search, "reverb");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await renderComponent({ ...props, busy: true });
+
+    const retainedSearch = document.body.querySelector<HTMLInputElement>(".plugin-browser-search");
+    expect(retainedSearch).not.toBeNull();
+    expect(retainedSearch?.value).toBe("reverb");
+    expect(document.body.querySelector<HTMLButtonElement>(".plugin-browser-group button")?.disabled).toBe(true);
   });
 
   it("retains the effect name while openingPluginEditorId matches", async () => {

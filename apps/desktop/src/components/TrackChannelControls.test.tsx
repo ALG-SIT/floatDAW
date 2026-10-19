@@ -1,0 +1,97 @@
+// @vitest-environment jsdom
+
+import React, { act } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { TrackDetail } from "../types";
+import { I18nProvider } from "../i18n";
+import { resetMeteringForTest, updateMetering } from "../meteringStore";
+import { TrackChannelControls, type TrackChannelControlsProps } from "./TrackChannelControls";
+
+// @ts-expect-error IS_REACT_ACT_ENVIRONMENT is standard for React 18/19
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+describe("TrackChannelControls", () => {
+  let container: HTMLDivElement;
+  let root: ReturnType<typeof createRoot>;
+
+  const track: TrackDetail = {
+    track_id: "track-controls",
+    name: "Audio 1",
+    kind: "audio",
+    gain_db: -3,
+    pan: 0.25,
+    mute: false,
+    solo: true,
+    effects: [],
+    plugin_health: [],
+    automation: [],
+    clips: [],
+  };
+
+  beforeEach(() => {
+    resetMeteringForTest();
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    resetMeteringForTest();
+  });
+
+  function render(overrides: Partial<TrackChannelControlsProps> = {}) {
+    const props: TrackChannelControlsProps = {
+      track,
+      variant: "compact",
+      gain: track.gain_db,
+      pan: track.pan,
+      mute: track.mute,
+      solo: track.solo,
+      meter: false,
+      busy: false,
+      onPreviewGain: vi.fn(),
+      onCommitGain: vi.fn(),
+      onCancelGain: vi.fn(),
+      onPreviewPan: vi.fn(),
+      onCommitPan: vi.fn(),
+      onCancelPan: vi.fn(),
+      onToggleMute: vi.fn(),
+      onToggleSolo: vi.fn(),
+      ...overrides,
+    };
+    act(() => root.render(<I18nProvider initialLanguage="en"><TrackChannelControls {...props} /></I18nProvider>));
+    return props;
+  }
+
+  it("renders the shared fader and pan control with variant geometry", () => {
+    render();
+    expect(container.querySelector(".track-channel-controls-compact")).not.toBeNull();
+    expect(container.querySelector('.fader-travel[role="slider"]')).not.toBeNull();
+    expect(container.querySelector('input[aria-label="Pan"]')).not.toBeNull();
+    expect(container.querySelector(".peak-meter")).toBeNull();
+  });
+
+  it("uses the real track meter and dispatches mute/solo actions", () => {
+    const onToggleMute = vi.fn();
+    const onToggleSolo = vi.fn();
+    updateMetering({ tracks: { [track.track_id]: [0.25, 0.5] } });
+    render({ meter: true, onToggleMute, onToggleSolo });
+    act(() => {
+      (container.querySelector(".channel-buttons button") as HTMLButtonElement).click();
+      (container.querySelectorAll(".channel-buttons button")[1] as HTMLButtonElement).click();
+    });
+    expect(onToggleMute).toHaveBeenCalledTimes(1);
+    expect(onToggleSolo).toHaveBeenCalledTimes(1);
+    expect(container.querySelector(".peak-meter")).not.toBeNull();
+  });
+
+  it("keeps continuous controls usable while busy and disables mute/solo", () => {
+    render({ busy: true });
+    expect((container.querySelector('input[aria-label="Pan"]') as HTMLInputElement).disabled).toBe(false);
+    expect(container.querySelector(".channel-fader")?.hasAttribute("inert")).toBe(false);
+    expect([...container.querySelectorAll<HTMLButtonElement>(".channel-buttons button")].every(button => button.disabled)).toBe(true);
+  });
+});

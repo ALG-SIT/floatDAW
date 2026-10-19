@@ -80,10 +80,16 @@ async function installDeferredFolderAddFixture(page: Page) {
   });
 }
 
+async function ensureBrowserVisible(page: Page) {
+  const browser = page.locator(".browser-pane");
+  if (!(await browser.isVisible())) await page.getByRole("button", { name: "Browser", exact: true }).click();
+  await expect(browser).toBeVisible();
+}
+
 async function openLoopBrowser(page: Page) {
   await page.goto("/");
   await page.getByRole("button", { name: /^Empty project/ }).click();
-  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  await ensureBrowserVisible(page);
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
 }
 
@@ -126,7 +132,7 @@ test("semantic search shows local loop matches and a safe retry notice when embe
 
   await page.goto("/");
   await page.getByRole("button", { name: /^Empty project/ }).click();
-  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  await ensureBrowserVisible(page);
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("rain");
 
@@ -178,7 +184,7 @@ test("semantic Browser search keeps polling an available index until new loops a
   const emptyProject = page.getByRole("button", { name: /^Empty project/ });
   await expect(emptyProject).toBeVisible();
   await emptyProject.click();
-  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  await ensureBrowserVisible(page);
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("ambient texture");
 
@@ -232,7 +238,7 @@ test("semantic search runs while the index is still building and reruns for loop
   const emptyProject = page.getByRole("button", { name: /^Empty project/ });
   await expect(emptyProject).toBeVisible();
   await emptyProject.click();
-  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  await ensureBrowserVisible(page);
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("ambient");
 
@@ -292,7 +298,7 @@ test("search response retry_pending keeps showing cached matches and reruns the 
 
   await page.goto("/");
   await page.getByRole("button", { name: /^Empty project/ }).click();
-  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  await ensureBrowserVisible(page);
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
 
@@ -372,7 +378,7 @@ test("adding a loop folder refreshes an already completed Browser query", async 
   const emptyProject = page.getByRole("button", { name: /^Empty project/ });
   await expect(emptyProject).toBeVisible();
   await emptyProject.click();
-  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  await ensureBrowserVisible(page);
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
   await expect(page.getByText("Existing loop result", { exact: true })).toBeVisible();
@@ -436,7 +442,7 @@ test("cancelled or duplicate folder add preserves the current semantic results",
 
   await page.goto("/");
   await page.getByRole("button", { name: /^Empty project/ }).click();
-  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  await ensureBrowserVisible(page);
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
   await expect(page.getByText("Preserved semantic match", { exact: true })).toBeVisible();
@@ -548,7 +554,7 @@ test("adding a folder during an in-flight semantic search queues a fresh query b
 
   await page.goto("/");
   await page.getByRole("button", { name: /^Empty project/ }).click();
-  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  await ensureBrowserVisible(page);
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
 
@@ -657,10 +663,10 @@ test("folder add does not resume semantic search after the Loops component unmou
   await page.getByText("Folders", { exact: true }).click();
   await page.getByRole("button", { name: "Add folder", exact: true }).click();
   await expect.poll(async () => (await readDeferredFolderState(page)).addCalls).toBe(1);
-  await page.getByRole("tab", { name: "Project", exact: true }).click();
+  await page.getByRole("tab", { name: "Sections", exact: true }).click();
 
   await page.evaluate(() => (window as Window & { __releaseDeferredFolderAdd: () => void }).__releaseDeferredFolderAdd());
-  await expect(page.getByRole("tabpanel", { name: "Project" })).toBeVisible();
+  await expect(page.getByRole("tabpanel", { name: "Sections" })).toBeVisible();
   await page.evaluate(() => (window as Window & { __releaseDeferredFolderSearch: () => void }).__releaseDeferredFolderSearch());
   const state = await readDeferredFolderState(page);
   expect(state.searchCalls).toBe(1);
@@ -705,7 +711,7 @@ test("semantic Browser search retries after the shared embedding worker reports 
   const emptyProject = page.getByRole("button", { name: /^Empty project/ });
   await expect(emptyProject).toBeVisible();
   await emptyProject.click();
-  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  await ensureBrowserVisible(page);
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("ambient");
 
@@ -763,7 +769,7 @@ test("a query typed during an in-flight search runs after it and supersedes its 
   const emptyProject = page.getByRole("button", { name: /^Empty project/ });
   await expect(emptyProject).toBeVisible();
   await emptyProject.click();
-  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  await ensureBrowserVisible(page);
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   const search = page.getByRole("searchbox", { name: "Search plugins, loops and project files" });
   await search.fill("older query");
@@ -805,7 +811,7 @@ test("reports a loop index capacity limit even when cached semantic search still
   const emptyProject = page.getByRole("button", { name: /^Empty project/ });
   await expect(emptyProject).toBeVisible();
   await emptyProject.click();
-  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  await ensureBrowserVisible(page);
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
 
@@ -853,7 +859,7 @@ test("keeps retrieved semantic results visible when a background index refresh f
   const emptyProject = page.getByRole("button", { name: /^Empty project/ });
   await expect(emptyProject).toBeVisible();
   await emptyProject.click();
-  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  await ensureBrowserVisible(page);
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
 
@@ -911,7 +917,7 @@ test("Refresh loops forces an index refresh and repeats the current Browser quer
   const emptyProject = page.getByRole("button", { name: /^Empty project/ });
   await expect(emptyProject).toBeVisible();
   await emptyProject.click();
-  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  await ensureBrowserVisible(page);
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   const search = page.getByRole("searchbox", { name: "Search plugins, loops and project files" });
   await search.fill("pads");
@@ -974,7 +980,7 @@ test("removing a loop folder persists through its command and refreshes the curr
   const emptyProject = page.getByRole("button", { name: /^Empty project/ });
   await expect(emptyProject).toBeVisible();
   await emptyProject.click();
-  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  await ensureBrowserVisible(page);
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   const search = page.getByRole("searchbox", { name: "Search plugins, loops and project files" });
   await search.fill("pads");

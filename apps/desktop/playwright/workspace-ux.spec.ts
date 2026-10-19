@@ -14,7 +14,7 @@ test("embedded browser reserves editor space and panel dividers preserve the poi
   const emptyProjectButton = page.getByRole("button", { name: /^Empty project/ });
   if (await emptyProjectButton.count()) await emptyProjectButton.click();
   const browserToggle = page.getByRole("button", { name: "Browser", exact: true });
-  await browserToggle.click();
+  if (!(await page.locator(".browser-pane").isVisible())) await browserToggle.click();
 
   const browser = page.locator(".browser-pane");
   const editor = page.locator(".editor-pane");
@@ -58,10 +58,10 @@ test("shared dock tabs use roving focus, Home/End navigation and matching select
   await page.goto("/");
   const emptyProjectButton = page.getByRole("button", { name: /^Empty project/ });
   if (await emptyProjectButton.count()) await emptyProjectButton.click();
-  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  if (!await page.locator(".browser-pane").isVisible()) await page.getByRole("button", { name: "Browser", exact: true }).click();
 
   const browserTabs = page.locator(".browser-tabs [role=tab]");
-  await expect(browserTabs).toHaveCount(4);
+  await expect(browserTabs).toHaveCount(3);
   const sectionsTab = page.getByRole("tab", { name: "Sections", exact: true });
   await browserTabs.nth(0).focus();
   await page.keyboard.press("End");
@@ -70,11 +70,11 @@ test("shared dock tabs use roving focus, Home/End navigation and matching select
   await page.keyboard.press("ArrowLeft");
   await expect(page.getByRole("tab", { name: "Loops", exact: true })).toBeFocused();
   await page.keyboard.press("Home");
-  await expect(page.getByRole("tab", { name: "Add", exact: true })).toBeFocused();
-  await expect(page.getByRole("tab", { name: "Add", exact: true })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("tab", { name: "Inspector", exact: true })).toBeFocused();
+  await expect(page.getByRole("tab", { name: "Inspector", exact: true })).toHaveAttribute("aria-selected", "true");
 
   await page.setViewportSize({ width: 1488, height: 1000 });
-  await page.getByRole("button", { name: "AI Partner", exact: true }).click();
+  await page.locator(".context-toggle").click();
   await expect(page.locator(".context-tabs")).toBeVisible();
   await page.locator(".bottom-dock").getByRole("tab", { name: "Mixer", exact: true }).click();
   await page.mouse.move(640, 5);
@@ -141,17 +141,42 @@ test("lower editor stays compact, collapses from its own keyboard focus and rest
   await page.screenshot({ path: "../../tmp/ux-review/after-midi.png" });
 });
 
-test("toolbar icons retain localized names without forcing a second toolbar row", async ({ page }) => {
+test("toolbar icons retain localized names and reflow within a compact responsive header", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track] });
   await page.goto("/");
-  for (const name of ["Save", "Import WAV", "Save as Template…", "Settings", "Export WAV"]) {
+  for (const name of ["Save", "Save as Template…", "Settings"]) {
     const button = page.locator(".workspace-toolbar").getByRole("button", { name, exact: true });
     await expect(button).toBeVisible();
     await expect(button.locator("svg")).toBeVisible();
   }
+  const exportButton = page.locator(".transport-actions").getByRole("button", { name: "Export audio", exact: true });
+  await expect(exportButton).toBeVisible();
+  await expect(exportButton.locator("svg")).toBeVisible();
   expect((await page.locator(".workspace-toolbar").boundingBox())!.height).toBeLessThan(65);
   await page.setViewportSize({ width: 960, height: 720 });
-  expect((await page.locator(".workspace-toolbar").boundingBox())!.height).toBeLessThan(65);
+  const toolbar = page.locator(".workspace-toolbar");
+  const viewportWidth = page.viewportSize()!.width;
+  const buttonBoxes = await toolbar.getByRole("button").evaluateAll(nodes => nodes.map(node => {
+    const { x, y, width, height } = node.getBoundingClientRect();
+    return { x, y, width, height };
+  }));
+  expect(buttonBoxes.length).toBeGreaterThan(0);
+  for (const box of buttonBoxes) {
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(viewportWidth);
+    expect(box.y).toBeGreaterThanOrEqual(0);
+    expect(box.y + box.height).toBeLessThanOrEqual(720);
+  }
+  for (let left = 0; left < buttonBoxes.length; left++) {
+    for (let right = left + 1; right < buttonBoxes.length; right++) {
+      const a = buttonBoxes[left];
+      const b = buttonBoxes[right];
+      const overlapX = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+      const overlapY = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+      expect(overlapX > 1 && overlapY > 1).toBe(false);
+    }
+  }
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0);
 });
 
 test("expression lanes start collapsed, restore horizontal alignment and give space back to notes", async ({ page }) => {
@@ -207,20 +232,15 @@ test("plugin picker preserves card positions and stays open when its catalog scr
   const effects = ["float.synth", "float.chorus"].map((id, index) => ({ id: `fx-${index}`, stable_slot_id: `fx-${index}`, plugin_id: { backend: "built_in" as const, id }, enabled: true, params: index === 1 ? { rate_hz: 1, depth_ms: 6, voices: 3, mix: 0.4, feedback: 0.1, phase: 0 } : {}, state_ref: null, latency_samples: 0 }));
   await installTauriFixture(page, { tracks: [{ ...track, effects }] });
   await page.goto("/");
-  await selectClip(page);
-  await page.getByRole("tab", { name: "Device Chain", exact: true }).click();
-  // Bring the trailing trigger into view before measuring; scrolling to reach it
-  // is distinct from layout moving when the picker opens.
-  await page.getByRole("button", { name: "+ Add Effect", exact: true }).scrollIntoViewIfNeeded();
-  const card = page.locator(".rack-device").first();
+  await page.getByRole("tab", { name: "Mixer", exact: true }).click();
+  const addEffect = page.locator(".mixer-strips").getByRole("button", { name: "+ Add Effect", exact: true });
+  await addEffect.scrollIntoViewIfNeeded();
+  const card = page.locator(".insert-slot").first();
   const before = await card.boundingBox();
+  expect(before?.height).toBeLessThanOrEqual(20);
   const content = page.locator(".dock-content");
   expect(await content.evaluate(node => node.scrollHeight - node.clientHeight)).toBeLessThan(2);
-  // All ordinary synth parameters are visible together without vertical card scrolling.
-  for (const device of await page.locator(".rack-device").all()) {
-    expect(await device.evaluate(node => node.scrollHeight - node.clientHeight)).toBeLessThan(2);
-  }
-  await page.getByRole("button", { name: "+ Add Effect", exact: true }).click();
+  await addEffect.click();
   const picker = page.locator(".plugin-ux-picker");
   await expect(picker).toBeVisible();
   expect(await card.boundingBox()).toEqual(before);
@@ -229,14 +249,14 @@ test("plugin picker preserves card positions and stays open when its catalog scr
   await expect(picker).toBeVisible();
   await picker.locator("input").press("Escape");
   await expect(picker).toBeHidden();
-  await expect(page.getByRole("button", { name: "+ Add Effect", exact: true })).toBeFocused();
-  await page.getByRole("button", { name: "+ Add Effect", exact: true }).click();
+  await expect(addEffect).toBeFocused();
+  await addEffect.click();
   await picker.locator("input").press("Control+j");
   await expect(picker).toBeHidden();
   await expect(page.getByRole("button", { name: "Show editor", exact: true })).toBeFocused();
   await page.getByRole("button", { name: "Show editor", exact: true }).click();
   await expect(picker).toBeHidden();
-  await page.getByRole("button", { name: "+ Add Effect", exact: true }).click();
+  await addEffect.click();
   await page.locator(".workspace-toolbar").getByRole("button", { name: "Save", exact: true }).focus();
   await expect(picker).toBeHidden();
   await page.screenshot({ path: "../../tmp/ux-review/after-devices.png" });
