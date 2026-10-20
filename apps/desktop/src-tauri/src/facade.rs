@@ -3812,7 +3812,8 @@ impl DesktopFacade {
             CommandPolicy::for_level(
                 PermissionLevel::ExecuteDestructiveRequiresConfirm,
                 MAX_UI_BATCH_SIZE,
-            ),
+            )
+            .with_history_budget(float_tools::DEFAULT_MAX_HISTORY_SIZE),
             confirmed,
         )?;
         Ok(HistoryMoveView {
@@ -3832,7 +3833,8 @@ impl DesktopFacade {
             CommandPolicy::for_level(
                 PermissionLevel::ExecuteDestructiveRequiresConfirm,
                 MAX_UI_BATCH_SIZE,
-            ),
+            )
+            .with_history_budget(float_tools::DEFAULT_MAX_HISTORY_SIZE),
             confirmed,
         )?;
         Ok(HistoryMoveView {
@@ -3847,7 +3849,8 @@ impl DesktopFacade {
             CommandPolicy::for_level(
                 PermissionLevel::ExecuteDestructiveRequiresConfirm,
                 MAX_UI_BATCH_SIZE,
-            ),
+            )
+            .with_history_budget(float_tools::DEFAULT_MAX_HISTORY_SIZE),
             confirmed,
         )?;
         Ok(HistoryMoveView {
@@ -3867,7 +3870,8 @@ impl DesktopFacade {
             CommandPolicy::for_level(
                 PermissionLevel::ExecuteDestructiveRequiresConfirm,
                 MAX_UI_BATCH_SIZE,
-            ),
+            )
+            .with_history_budget(float_tools::DEFAULT_MAX_HISTORY_SIZE),
             confirmed,
         )?;
         Ok(HistoryMoveView {

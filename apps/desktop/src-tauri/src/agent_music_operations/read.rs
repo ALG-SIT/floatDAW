@@ -447,7 +447,7 @@ fn list_sounds(sounds: &SoundCatalog, args: ListSoundsArgs) -> ToolResult<Value>
     });
     if role == SoundRole::Preset {
         result["usage"] = json!(
-            "Presets are samples for Float Sampler: create a part with instrument \"Float Sampler\", then call load_factory_instrument with the preset id."
+            "Presets are samples for Float Sampler: create a part with instrument \"Float Sampler\", call get_agent_tool_schema with method \"load_factory_instrument\", then call load_factory_instrument with the preset id, instance_id, and current project revision."
         );
     }
     Ok(result)

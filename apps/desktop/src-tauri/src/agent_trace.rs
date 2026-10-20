@@ -1,7 +1,7 @@
-//! Per-run JSONL traces for diagnosis and evaluation (ADR-0110 "記録と評価").
+//! Shared built-in and ACP per-run JSONL traces for diagnosis and evaluation (ADR-0110 "記録と評価").
 //!
-//! Traces stay on this machine in the app configuration directory. They never
-//! contain credentials. Path-bearing text is replaced before serialization; the
+//! Traces stay on this machine in the app configuration directory. Protocol auth,
+//! credential fields and recognized key formats are removed before serialization; the
 //! live observations and tool arguments used by the run are unchanged.
 
 use serde_json::{Value, json};
@@ -47,7 +47,14 @@ impl TraceWriter {
         }
         prune(&directory);
         let path = directory.join(format!("{run_id}.jsonl"));
-        match std::fs::File::create(&path) {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
             Ok(file) => Self {
                 file: Some(file),
                 path: Some(path),
@@ -83,12 +90,15 @@ impl TraceWriter {
         let kept = static_result
             .then(|| payload.as_object_mut().and_then(|map| map.remove("result")))
             .flatten();
+        redact_secrets_and_media(&mut payload);
         redact_paths(&mut payload);
         if let (Some(result), Some(map)) = (kept, payload.as_object_mut()) {
             map.insert("result".to_owned(), result);
         }
         bound_strings(&mut payload);
         let line = json!({
+            "schema_version": 1,
+            "app_version": env!("CARGO_PKG_VERSION"),
             "elapsed_ms": self.started.elapsed().as_millis() as u64,
             "kind": kind,
             "call_id": payload.get("call_id"),
@@ -99,7 +109,14 @@ impl TraceWriter {
         })
         .to_string();
         let bytes = line.len() as u64 + 1;
-        if self.written + bytes > MAX_TRACE_BYTES {
+        if self.written + bytes > MAX_TRACE_BYTES.saturating_sub(256) {
+            let _ = writeln!(
+                file,
+                "{}",
+                json!({"schema_version":1,
+                "kind":"trace_truncated", "data":{"reason":"size_limit"}})
+            );
+            self.file = None;
             return;
         }
         if writeln!(file, "{line}").is_ok() {
@@ -107,6 +124,89 @@ impl TraceWriter {
         } else {
             self.file = None;
         }
+    }
+}
+
+/// Protocol auth and PCM never belong in diagnostic traces. Sanitize recursively,
+/// including JSON-encoded tool observations, before applying text/size bounds.
+fn redact_secrets_and_media(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            // ACP configuration names its credential in `id`/`category`, while
+            // the credential itself may live under the neutral `currentValue` key.
+            let credential_option = ["id", "category"].iter().any(|key| {
+                map.get(*key).and_then(Value::as_str).is_some_and(|value| {
+                    let value = value.to_ascii_lowercase();
+                    [
+                        "password",
+                        "secret",
+                        "token",
+                        "api_key",
+                        "apikey",
+                        "credential",
+                        "authorization",
+                    ]
+                    .iter()
+                    .any(|part| value.contains(part))
+                })
+            });
+            let media = map
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| matches!(kind, "image" | "audio"));
+            for (key, value) in map {
+                if credential_option && matches!(key.as_str(), "currentValue" | "value" | "options")
+                {
+                    *value = Value::String("[redacted]".into());
+                    continue;
+                }
+                if media && key == "data" {
+                    *value = Value::String("[redacted media]".into());
+                    continue;
+                }
+                let key = key.to_ascii_lowercase();
+                if [
+                    "authorization",
+                    "password",
+                    "secret",
+                    "api_key",
+                    "apikey",
+                    "access_token",
+                    "refresh_token",
+                    "token",
+                    "login_code",
+                    "headers",
+                    "pcm",
+                    "samples",
+                    "state_blob",
+                    "base64",
+                    "audio_data",
+                ]
+                .contains(&key.as_str())
+                    || key.ends_with("_secret")
+                    || key.ends_with("_token")
+                {
+                    *value = Value::String("[redacted]".into());
+                } else {
+                    redact_secrets_and_media(value);
+                }
+            }
+        }
+        Value::Array(values) => values.iter_mut().for_each(redact_secrets_and_media),
+        Value::String(text) => {
+            if let Ok(mut nested) = serde_json::from_str::<Value>(text)
+                && (nested.is_object() || nested.is_array())
+            {
+                redact_secrets_and_media(&mut nested);
+                *text = nested.to_string();
+            } else if text.contains("Bearer ")
+                || text.contains("sk-ant-")
+                || text.contains("sk-proj-")
+            {
+                *text = "[redacted credential-bearing text]".into();
+            }
+        }
+        _ => {}
     }
 }
 
@@ -243,7 +343,49 @@ fn prune(directory: &Path) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plugin_snapshot_pixels_are_not_written_to_trace() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut writer = super::TraceWriter::open(directory.path(), uuid::Uuid::new_v4());
+        writer.event("tool", serde_json::json!({"name":"get_plugin_editor_snapshot", "result":{"snapshot_id":"observed","revision":7,"image":{"type":"image","mimeType":"image/png","data":"private-vendor-pixels"}}}));
+        let written = std::fs::read_to_string(writer.path().unwrap()).unwrap();
+        assert!(!written.contains("private-vendor-pixels"));
+        assert!(written.contains("observed"));
+        assert!(written.contains("redacted media"));
+    }
+    #[test]
+    fn credential_configuration_values_are_removed() {
+        let mut payload = serde_json::json!([
+            {"id":"provider_api_key","currentValue":"private-value","options":[{"value":"private-value"}]},
+            {"id":"model","currentValue":"haiku"}
+        ]);
+        super::redact_secrets_and_media(&mut payload);
+        assert_eq!(payload[0]["currentValue"], "[redacted]");
+        assert_eq!(payload[0]["options"], "[redacted]");
+        assert_eq!(payload[1]["currentValue"], "haiku");
+        assert!(!payload.to_string().contains("private-value"));
+    }
     use super::*;
+
+    #[test]
+    fn shared_trace_strips_credentials_and_media_but_keeps_replay_arguments() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut writer = TraceWriter::open(directory.path(), uuid::Uuid::new_v4());
+        writer.event(
+            "tool_result",
+            json!({"backend":"claude", "call_id":"call-2",
+            "arguments":{"notes":"C4 1/4", "expected_revision":12},
+            "result":{"revision":13, "pcm":[0.1,0.2], "api_key":"secret-value",
+                "nested":"{\"refresh_token\":\"secret-value\",\"ok\":true}"}}),
+        );
+        let text = std::fs::read_to_string(writer.path().unwrap()).unwrap();
+        assert!(!text.contains("secret-value"));
+        assert!(!text.contains("[0.1,0.2]"));
+        let line: Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(line["schema_version"], 1);
+        assert_eq!(line["data"]["arguments"]["expected_revision"], 12);
+        assert_eq!(line["data"]["result"]["revision"], 13);
+    }
 
     #[test]
     fn trace_redacts_nested_paths_and_embedded_observations_without_mutating_inputs() {

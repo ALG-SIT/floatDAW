@@ -4,6 +4,13 @@ import type { MessageKey } from "./en";
 /** Vietnamese UI dictionary. Keys must exactly match the English dictionary. */
 export const vi: Record<MessageKey, string> = {
   ...en,
+  "acp.settledOk": "Tác vụ nền đã hoàn tất",
+  "acp.settledOkDetail": "Tác vụ nhập và xuất đã hoàn tất. Chất lượng âm thanh chưa được kiểm chứng.",
+  "acp.settledIncomplete": "Tác vụ nền cần được chú ý",
+  "acp.settledFailed": "Có ít nhất một tác vụ nền thất bại.",
+  "acp.resumeHistoryUnavailable": "Đã tiếp tục phiên. Không thể hiển thị tin nhắn trước trong chế độ xem này.",
+  "acp.pendingImports": "Còn {count} tác vụ nhập đang chờ",
+  "acp.pendingExport": "Còn tác vụ xuất đang chờ",
   "acp.activityMeasurement": "Đo âm thanh",
   "acp.activityBars": "Ô nhịp {bars}",
   "acp.activityProject": "Dự án: {tracks} rãnh · {notes} nốt",

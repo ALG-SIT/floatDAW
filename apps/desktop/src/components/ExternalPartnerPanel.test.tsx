@@ -85,9 +85,9 @@ it("renders streamed tool work as a connected timeline with expandable status", 
   await mount();
   await act(async () => container.querySelector("input")?.click());
   await act(async () => button("Claude Agentに接続").click());
-  expect(container.querySelectorAll(".acp-progress > li")).toHaveLength(1);
-  expect(container.querySelector(".acp-progress")?.textContent).not.toContain("get_project_overview");
-  expect(container.querySelector(".acp-progress details")?.hasAttribute("open")).toBe(false);
+  expect(container.querySelectorAll(".partner-activity-list > li")).toHaveLength(1);
+  expect(container.querySelector(".partner-activity")?.textContent).not.toContain("get_project_overview");
+  expect(container.querySelector(".partner-activity details")?.hasAttribute("open")).toBe(false);
 });
 
 it("shows the musical target, input and observed result without opening technical details", async () => {
@@ -99,12 +99,86 @@ it("shows the musical target, input and observed result without opening technica
   await mount();
   await act(async () => container.querySelector("input")?.click());
   await act(async () => button("Claude Agentに接続").click());
-  const timeline = container.querySelector(".acp-progress");
+  const timeline = container.querySelector(".partner-activity");
   expect(timeline?.querySelector("summary")?.textContent).toContain("Drums");
-  expect(timeline?.querySelector(".acp-progress-description")?.textContent).toContain("Float Drums · 1-4小節");
+  expect(timeline?.querySelector(".partner-activity-detail")?.textContent).toContain("Float Drums · 1-4小節");
   expect(timeline?.textContent).toContain("2トラック · 48音符");
   expect(timeline?.querySelector("details")?.open).toBe(false);
   expect(timeline?.textContent).toContain("8.00 s · -11.06 dBTP · -23.87 LUFS");
   expect(timeline?.textContent).toContain("音声の測定 · Bass");
   expect(timeline?.textContent).toContain("範囲");
+});
+
+it("offers live ACP slash commands, plans and non-model settings", async () => {
+  const configOptions = [
+    ...modelSession.configOptions,
+    { id: "reasoning", name: "Reasoning", category: "reasoning", type: "select", currentValue: "medium", options: [{ value: "medium", name: "Medium" }, { value: "high", name: "High" }] },
+  ];
+  mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
+    if (request.action === "connect") return Promise.resolve({ connection: "c", initialize: {}, session: { sessionId: "s", configOptions } });
+    if (request.action === "poll") return Promise.resolve({ connected: true, events: [
+      { type: "update", update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "review", description: "Review the project", input: { hint: "Focus on arrangement" } }] } },
+      { type: "update", update: { sessionUpdate: "plan", entries: [{ content: "Inspect the mix", status: "in_progress" }] } },
+    ] });
+    if (request.action === "set_config") return Promise.resolve({ configOptions: configOptions.map(option => option.id === "reasoning" ? { ...option, currentValue: "high" } : option) });
+    return Promise.resolve({});
+  });
+  await mount();
+  await act(async () => container.querySelector("input")?.click());
+  await act(async () => button("Claude Agentに接続").click());
+  expect(container.querySelector(".acp-plan")?.textContent).toContain("Inspect the mix");
+  const prompt = container.querySelector("textarea"); if (!prompt) throw new Error("prompt composer");
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+    setter?.call(prompt, "/rev");
+    prompt.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(container.querySelector(".acp-command-menu")?.textContent).toContain("/review");
+  const composingEnter = new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, isComposing: true, bubbles: true, cancelable: true });
+  await act(async () => prompt.dispatchEvent(composingEnter));
+  expect(composingEnter.defaultPrevented).toBe(true);
+  expect(prompt.value).toBe("/rev");
+  await act(async () => prompt.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", bubbles: true })));
+  const option = container.querySelector<HTMLButtonElement>('.acp-command-menu [role="option"]');
+  if (!option) throw new Error("command option");
+  const choose = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+  await act(async () => prompt.dispatchEvent(choose));
+  expect(choose.defaultPrevented).toBe(true);
+  expect(prompt.value).toBe("/review ");
+  expect(container.querySelector(".acp-argument-hint")?.textContent).toBe("Focus on arrangement");
+  const reasoning = container.querySelector<HTMLSelectElement>('select[aria-label="Reasoning"]');
+  if (!reasoning) throw new Error("reasoning selector");
+  await act(async () => { reasoning.value = "high"; reasoning.dispatchEvent(new Event("change", { bubbles: true })); });
+  expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "set_config", connection: "c", config_id: "reasoning", value: "high" } });
+});
+
+it("resumes sessions only when advertised and explains that ACP resume does not replay history", async () => {
+  mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
+    if (request.action === "connect") return Promise.resolve({ connection: "opaque-connection", session_id: "active-session", initialize: { agentCapabilities: { sessionCapabilities: { list: {}, resume: {} } } }, session: modelSession });
+    if (request.action === "list_sessions") return Promise.resolve({ supported: true, sessions: [{ sessionId: "active-session", title: "Current" }, { sessionId: "older-session", title: "Earlier" }] });
+    if (request.action === "load_session") return Promise.resolve({ configOptions: [] });
+    if (request.action === "poll") return Promise.resolve({ events: [], connected: true });
+    return Promise.resolve({});
+  });
+  await mount();
+  await act(async () => container.querySelector("input")?.click());
+  await act(async () => button("Claude Agentに接続").click());
+  const select = container.querySelector<HTMLSelectElement>('select[aria-label="会話履歴"]');
+  if (!select) throw new Error("session picker");
+  await act(async () => { select.value = "older-session"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "load_session", connection: "opaque-connection", session_id: "older-session" } });
+  expect(container.querySelector(".acp-history-unavailable")?.textContent).toContain("以前のメッセージがありません");
+});
+
+it("opens an ACP-requested plugin editor through the existing authorized UI command", async () => {
+  mockInvoke.mockImplementation((command: string, { request }: { request?: { action?: string } }) => {
+    if (command === "open_plugin_editor") return Promise.resolve({ opened: true });
+    if (request?.action === "connect") return Promise.resolve({ connection: "c", initialize: {}, session: modelSession });
+    if (request?.action === "poll") return Promise.resolve({ connected: true, events: [{ type: "plugin_editor", instance_id: "instance-1" }] });
+    return Promise.resolve({});
+  });
+  await mount();
+  await act(async () => container.querySelector("input")?.click());
+  await act(async () => button("Claude Agentに接続").click());
+  expect(mockInvoke).toHaveBeenCalledWith("open_plugin_editor", { instanceId: "instance-1" });
 });

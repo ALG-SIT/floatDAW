@@ -6,6 +6,7 @@ import { en } from "./locales/en";
 import { ja } from "./locales/ja";
 
 const css = readFileSync(resolve(__dirname, "styles.css"), "utf8");
+const sharedComposer = readFileSync(resolve(__dirname, "components/PartnerComposer.tsx"), "utf8");
 
 const keys = [
   "partner.evidenceLabel", "partner.evidenceFact", "partner.evidenceInference", "partner.evidenceAdvice",
@@ -67,13 +68,12 @@ describe("AI partner panel layout regressions", () => {
   });
 
   it("does not submit Enter used to confirm Japanese IME composition", () => {
-    expect(appSource).toContain("? imeCompositionEnded(imeEnterStateRef.current)");
-    expect(appSource).toContain("imeConfirmationTaskEnded(imeEnterStateRef.current)");
-    expect(appSource).toContain("window.setTimeout(() => {");
-    expect(appSource).toContain("}, IME_CONFIRM_WINDOW_MS);");
-    expect(appSource).not.toContain("queueMicrotask(() => {");
-    expect(appSource).toContain("onKeyUp={(event) => { imeEnterStateRef.current = imeEnterKeyUp(imeEnterStateRef.current, event.key); }}");
-    expect(appSource).not.toContain("imeCompositionEndedAtRef");
+    expect(appSource).toContain("<PartnerComposer");
+    expect(sharedComposer).toContain("imeCompositionEnded(enterState.current)");
+    expect(sharedComposer).toContain("imeConfirmationTaskEnded(enterState.current)");
+    expect(sharedComposer).toContain("window.setTimeout(() => {");
+    expect(sharedComposer).toContain("event.preventDefault(); return;");
+    expect(sharedComposer).not.toContain("queueMicrotask(() => {");
   });
 
   it("mutes Partner chimes while an independent audio preview is playing", () => {

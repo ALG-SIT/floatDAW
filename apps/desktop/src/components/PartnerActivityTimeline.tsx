@@ -99,13 +99,20 @@ export default function PartnerActivityTimeline({ activity }: { activity: Partne
               </li>
             );
           }
+          if (entry.kind === "notice") {
+            return <li key={entry.id} className={`partner-activity-step is-${entry.status}`} data-status={entry.status}>
+              <span className="partner-activity-mark" aria-hidden="true"><Icon name={entry.status === "running" ? "loader" : "record"} size={entry.status === "running" ? 12 : 7} /></span>
+              <details className="partner-step-detail"><summary><span>{entry.title}</span><Icon name="chevronDown" size={14} /></summary><p>{entry.detail}</p></details>
+            </li>;
+          }
           const running = entry.status === "running";
           return (
             <li key={entry.id} className={`partner-activity-step is-${entry.status}`} data-status={entry.status}>
               <span className="partner-activity-mark" aria-hidden="true">
                 <Icon name={running ? "loader" : "record"} size={running ? 12 : 7} />
               </span>
-              <details className="partner-step-detail"><summary><span>{entryLabel(entry, t)}{running ? "…" : ""}</span><Icon name="chevronDown" size={14} /></summary><p>{t(running ? "acp.stepRunning" : entry.status === "ok" ? "acp.stepCompleted" : "acp.stepFailed")}</p></details>
+              <details className="partner-step-detail"><summary><span>{entry.kind === "step" && entry.label ? entry.label : entryLabel(entry, t)}{entry.kind === "step" && entry.target ? ` · ${entry.target}` : ""}{running ? "…" : ""}</span><Icon name="chevronDown" size={14} /></summary><p>{t(running ? "acp.stepRunning" : entry.status === "ok" ? "acp.stepCompleted" : "acp.stepFailed")}</p></details>
+              {entry.kind === "step" && entry.detail && <p className="partner-activity-detail">{entry.detail}</p>}
             </li>
           );
         })}

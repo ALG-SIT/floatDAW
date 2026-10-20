@@ -59,6 +59,7 @@ pub struct CommandPolicy {
     require_confirmation_for: Vec<CommandKind>,
     history_confirmation_for: Vec<CommandKind>,
     max_batch_size: usize,
+    max_history_size: usize,
 }
 
 impl CommandPolicy {
@@ -77,6 +78,7 @@ impl CommandPolicy {
             history_confirmation_for: require_confirmation_for.clone(),
             require_confirmation_for,
             max_batch_size,
+            max_history_size: max_batch_size,
         }
     }
 
@@ -133,6 +135,25 @@ impl CommandPolicy {
     /// Returns command kinds that require caller confirmation.
     pub fn require_confirmation_for(&self) -> &[CommandKind] {
         &self.require_confirmation_for
+    }
+
+    /// Sets the bounded command and impact budget for grouped commits and history moves.
+    /// It does not change the limit on an individual transaction or any permission.
+    #[must_use]
+    pub const fn with_history_budget(mut self, maximum: usize) -> Self {
+        self.max_history_size = maximum;
+        self
+    }
+
+    /// Returns the maximum aggregate command count and impact of a history group.
+    pub const fn max_history_size(&self) -> usize {
+        self.max_history_size
+    }
+
+    fn history_policy(&self) -> Self {
+        let mut policy = self.clone();
+        policy.max_batch_size = self.max_history_size;
+        policy
     }
 
     /// Returns both the command-count and result-impact safety budget.
@@ -782,6 +803,16 @@ impl CommandBus {
                 project: draft_project,
             }));
         }
+        let history_count = batch
+            .commands
+            .len()
+            .max(inverse_history_kinds(&batch.commands, &structured_diff).len());
+        if history_count > context.policy.max_history_size() {
+            return Err(CommandError::BatchTooLarge {
+                actual: history_count,
+                maximum: context.policy.max_history_size(),
+            });
+        }
         // A committed group must remain movable with the policy that accepts it.
         // Check the combined forward and inverse budgets before publishing state.
         if let Some(group) = context.undo_group.as_ref() {
@@ -806,10 +837,10 @@ impl CommandBus {
                     .sum::<usize>()
                     + inverse_history_kinds(&batch.commands, &structured_diff).len();
                 let count = forward_count.max(inverse_count);
-                if count > context.policy.max_batch_size() {
+                if count > context.policy.max_history_size() {
                     return Err(CommandError::BatchTooLarge {
                         actual: count,
-                        maximum: context.policy.max_batch_size(),
+                        maximum: context.policy.max_history_size(),
                     });
                 }
                 let combined = StructuredDiff::concat(
@@ -818,10 +849,10 @@ impl CommandBus {
                         .map(|entry| entry.structured_diff().clone())
                         .chain(std::iter::once(structured_diff.clone())),
                 );
-                if combined.impact().affected_entities() > context.policy.max_batch_size() {
+                if combined.impact().affected_entities() > context.policy.max_history_size() {
                     return Err(CommandError::DiffTooLarge {
                         actual: combined.impact().affected_entities(),
-                        maximum: context.policy.max_batch_size(),
+                        maximum: context.policy.max_history_size(),
                     });
                 }
             }
@@ -916,7 +947,7 @@ impl CommandBus {
             &history_kinds,
             &forward_kinds,
             &reverse_diff,
-            policy,
+            &policy.history_policy(),
             ApplyMode::Execute,
             confirmed,
         )?;
@@ -960,7 +991,7 @@ impl CommandBus {
             &forward_kinds,
             &[],
             &forward_diff,
-            policy,
+            &policy.history_policy(),
             ApplyMode::Execute,
             confirmed,
         )?;
@@ -2528,6 +2559,59 @@ mod plugin_capture_history_tests {
         )
         .unwrap();
         assert_eq!(bus.project().tracks()[0].volume(), Db::UNITY);
+    }
+
+    #[test]
+    fn history_budget_allows_long_runs_without_enlarging_transactions() {
+        let (project, track, _) = fixture();
+        let mut bus = CommandBus::new(project.clone());
+        let policy =
+            CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 64).with_history_budget(128);
+        let g = group(101);
+        for index in 0..65 {
+            bus.apply_batch(
+                volume_batch("Small edit", track, 1, -1.0 - index as f64 * 0.01),
+                ApplyContext::execute(Actor::User, Timestamp::new(index), policy.clone())
+                    .with_undo_group(Some(g.clone())),
+            )
+            .unwrap();
+        }
+        let after = bus.project().clone();
+        let revision = bus.revision();
+        assert_eq!(bus.undo_span(), Some(0..65));
+        assert!(matches!(
+            bus.apply_batch(
+                volume_batch("Oversized transaction", track, 65, -3.0),
+                ApplyContext::execute(Actor::User, Timestamp::new(66), policy.clone()),
+            ),
+            Err(CommandError::BatchTooLarge {
+                actual: 65,
+                maximum: 64
+            })
+        ));
+        assert_eq!(bus.project(), &after);
+        assert_eq!(bus.revision(), revision);
+        bus.undo(&policy, false).unwrap();
+        assert_eq!(bus.project(), &project);
+        bus.redo(&policy, false).unwrap();
+        assert_eq!(bus.project(), &after);
+        // A smaller aggregate budget cannot move or append to the accepted group.
+        let small = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 64);
+        let before_failed_undo = bus.revision();
+        assert!(bus.undo(&small, false).is_err());
+        assert_eq!(bus.revision(), before_failed_undo);
+        assert_eq!(bus.project(), &after);
+        let bounded = policy.with_history_budget(65);
+        assert!(
+            bus.apply_batch(
+                volume_batch("Over history budget", track, 1, -5.0),
+                ApplyContext::execute(Actor::User, Timestamp::new(67), bounded)
+                    .with_undo_group(Some(g)),
+            )
+            .is_err()
+        );
+        assert_eq!(bus.project(), &after);
+        assert_eq!(bus.history_cursor(), 65);
     }
 
     #[test]

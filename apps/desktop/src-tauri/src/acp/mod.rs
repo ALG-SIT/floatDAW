@@ -1,6 +1,7 @@
 //! ACP v1 external-agent host. Processes and credentials belong to each agent.
 mod activity;
 mod executable;
+mod jobs;
 mod login;
 mod tools;
 
@@ -57,6 +58,16 @@ pub(crate) enum Request {
     Poll {
         connection: String,
     },
+    ListSessions {
+        connection: String,
+    },
+    LoadSession {
+        connection: String,
+        session_id: String,
+    },
+    NewSession {
+        connection: String,
+    },
     LoginInput {
         connection: String,
         text: String,
@@ -66,6 +77,11 @@ pub(crate) enum Request {
         method_id: String,
     },
     SetModel {
+        connection: String,
+        config_id: String,
+        value: String,
+    },
+    SetConfig {
         connection: String,
         config_id: String,
         value: String,
@@ -161,6 +177,7 @@ impl AcpHost {
 type Reply = oneshot::Sender<Result<Value, String>>;
 struct Connection {
     agent: Agent,
+    trace: Arc<Mutex<crate::agent_trace::TraceWriter>>,
     launcher: executable::Launcher,
     login_input: Mutex<Option<Box<dyn std::io::Write + Send>>>,
     writer: mpsc::Sender<Value>,
@@ -179,6 +196,15 @@ struct Connection {
 }
 impl Connection {
     fn event(&self, value: Value) {
+        // Authentication/permission messages may contain login codes or private headers.
+        // Persist only conversation and observed operation facts, never transport frames.
+        if matches!(
+            value["type"].as_str(),
+            Some("update" | "float_tool" | "turn_end" | "disconnected")
+        ) && let Ok(mut trace) = self.trace.lock()
+        {
+            trace.event("acp_event", value.clone());
+        }
         if let Ok(mut events) = self.events.lock() {
             let bytes = serde_json::to_vec(&value).map_or(MAX_EVENT_BYTES + 1, |bytes| bytes.len());
             if events.items.len() >= MAX_EVENTS
@@ -214,7 +240,7 @@ impl Connection {
             .map_err(|_| "Agent disconnected")?;
         let result = tokio::select! {
             _ = self.stop.cancelled() => Err("Agent disconnected".to_owned()),
-            result = tokio::time::timeout(Duration::from_secs(if method == "initialize" { 90 } else { 600 }), rx) => match result {
+            result = tokio::time::timeout(Duration::from_secs(if method == "initialize" { 90 } else if method == "session/prompt" { 1800 } else { 600 }), rx) => match result {
                 Ok(Ok(value)) => value,
                 _ => Err("Agent request timed out or disconnected".to_owned()),
             }
@@ -254,10 +280,111 @@ impl Connection {
         }
         Ok(())
     }
+
+    fn supports_session_list(&self) -> bool {
+        self.initialize.lock().ok().is_some_and(|value| {
+            value["agentCapabilities"]["sessionCapabilities"]["list"].is_object()
+        })
+    }
+
+    fn supports_session_load(&self) -> bool {
+        self.initialize
+            .lock()
+            .ok()
+            .is_some_and(|value| value["agentCapabilities"]["loadSession"] == true)
+    }
+
+    fn supports_session_resume(&self) -> bool {
+        self.initialize.lock().ok().is_some_and(|value| {
+            value["agentCapabilities"]["sessionCapabilities"]["resume"].is_object()
+        })
+    }
+
+    async fn list_sessions(&self) -> Result<Value, String> {
+        if !self.supports_session_list() {
+            return Ok(json!({"supported":false,"sessions":[]}));
+        }
+        let result = self.rpc("session/list", json!({"cwd":self.cwd})).await?;
+        let cwd = self.cwd.to_string_lossy().into_owned();
+        let sessions = result["sessions"].as_array().into_iter().flatten().take(200).filter_map(|session| {
+            let id = session["sessionId"].as_str().filter(|id| !id.is_empty() && id.len() <= 512)?;
+            if session["cwd"].as_str() != Some(cwd.as_str()) { return None; }
+            Some(json!({"sessionId":id,"cwd":cwd,"title":session["title"].as_str().filter(|value| value.len() <= 240),"updatedAt":session["updatedAt"].as_str().filter(|value| value.len() <= 80)}))
+        }).collect::<Vec<_>>();
+        Ok(json!({"supported":true,"sessions":sessions}))
+    }
+
+    async fn load_session(&self, session_id: &str) -> Result<Value, String> {
+        let method = if self.supports_session_load() {
+            "session/load"
+        } else if self.supports_session_resume() {
+            "session/resume"
+        } else {
+            return Err("This agent does not support restoring previous sessions".into());
+        };
+        if session_id.is_empty() || session_id.len() > 512 {
+            return Err("Invalid agent session".into());
+        }
+        if self.supports_session_list() {
+            let sessions = self.list_sessions().await?;
+            if !sessions["sessions"].as_array().is_some_and(|items| {
+                items.iter().any(|item| {
+                    item["sessionId"] == session_id
+                        && item["cwd"].as_str() == Some(self.cwd.to_string_lossy().as_ref())
+                })
+            }) {
+                return Err("Agent session is no longer available".into());
+            }
+        }
+        let previous = self
+            .session
+            .lock()
+            .map_err(|_| "ACP session state unavailable")?
+            .clone();
+        self.pause();
+        *self.trace.lock().map_err(|_| "ACP trace unavailable")? =
+            crate::agent_trace::TraceWriter::disabled();
+        if let Ok(mut events) = self.events.lock() {
+            events.items.clear();
+            events.bytes = 0;
+        }
+        *self
+            .session
+            .lock()
+            .map_err(|_| "ACP session state unavailable")? = Some(session_id.to_owned());
+        let mcp = self
+            .mcp
+            .lock()
+            .map_err(|_| "ACP MCP state unavailable")?
+            .clone();
+        let result = self
+            .rpc(
+                method,
+                json!({"sessionId":session_id,"cwd":self.cwd,"mcpServers":[mcp]}),
+            )
+            .await;
+        match result {
+            Ok(result) => {
+                self.update_config(&result)?;
+                Ok(result)
+            }
+            Err(error) => {
+                *self
+                    .session
+                    .lock()
+                    .map_err(|_| "ACP session state unavailable")? = previous;
+                if let Ok(mut events) = self.events.lock() {
+                    events.items.clear();
+                    events.bytes = 0;
+                }
+                Err(error)
+            }
+        }
+    }
 }
 
-// Only advertised model selectors are writable; permission/mode controls stay agent-owned.
-fn model_value_allowed(options: &Value, config_id: &str, value: &str) -> bool {
+// Only advertised select choices are writable; permission controls stay agent-owned.
+fn config_value_allowed(options: &Value, config_id: &str, value: &str, model_only: bool) -> bool {
     fn contains(options: &Value, value: &str) -> bool {
         options.as_array().is_some_and(|options| {
             options.iter().any(|option| {
@@ -270,11 +397,49 @@ fn model_value_allowed(options: &Value, config_id: &str, value: &str) -> bool {
         options.iter().any(|option| {
             option["id"].as_str() == Some(config_id)
                 && option["type"] == "select"
-                && (option["category"] == "model"
+                && option["category"] != "permission"
+                && (!model_only
+                    || option["category"] == "model"
                     || (option["category"].is_null() && option["id"] == "model"))
                 && contains(&option["options"], value)
         })
     })
+}
+
+#[cfg(test)]
+fn model_value_allowed(options: &Value, config_id: &str, value: &str) -> bool {
+    config_value_allowed(options, config_id, value, true)
+}
+
+async fn set_config_value(
+    connection: &Connection,
+    session: &str,
+    config_id: &str,
+    value: &str,
+    model_only: bool,
+) -> Result<Value, String> {
+    let allowed = {
+        let options = connection
+            .config_options
+            .lock()
+            .map_err(|_| "ACP configuration unavailable")?;
+        config_value_allowed(&options, config_id, value, model_only)
+    };
+    if !allowed {
+        return Err(if model_only {
+            "Model is not available in this session".into()
+        } else {
+            "Configuration choice is not available in this session".into()
+        });
+    }
+    let result = connection
+        .rpc(
+            "session/set_config_option",
+            json!({"sessionId":session,"configId":config_id,"value":value}),
+        )
+        .await?;
+    connection.update_config(&result)?;
+    Ok(result)
 }
 
 fn rpc_error(error: &Value) -> String {
@@ -397,14 +562,35 @@ impl Drop for ProcessGroup {
 }
 
 async fn launch(agent: Agent, facade: &DesktopFacade) -> Result<Arc<Connection>, String> {
-    let workspace = tempfile::tempdir().map_err(|_| "Cannot create agent workspace")?;
+    let agent_name = match agent {
+        Agent::Codex => "codex",
+        Agent::Claude => "claude",
+    };
+    let project_key = blake3::hash(facade.project_location().to_string_lossy().as_bytes())
+        .to_hex()
+        .to_string();
+    let workspace_root = crate::headless::config_dir().join("acp-workspaces");
+    let workspace = workspace_root.join(project_key).join(agent_name);
+    std::fs::create_dir_all(&workspace).map_err(|_| "Cannot create agent workspace")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for directory in [
+            workspace_root.as_path(),
+            workspace.parent().ok_or("Invalid agent workspace")?,
+            workspace.as_path(),
+        ] {
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+                .map_err(|_| "Cannot secure agent workspace")?;
+        }
+    }
     // No shell interpolation. npx installs only these two pinned, trusted adapters.
     let launcher = executable::Launcher::resolve().await?;
     let mut command = Command::new(&launcher.executable);
     command.env("PATH", &launcher.path);
     command
         .args(["--yes", agent.package()])
-        .current_dir(workspace.path())
+        .current_dir(&workspace)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -421,6 +607,7 @@ async fn launch(agent: Agent, facade: &DesktopFacade) -> Result<Arc<Connection>,
     let (writer, mut outgoing) = mpsc::channel::<Value>(64);
     let connection = Arc::new(Connection {
         agent,
+        trace: Arc::new(Mutex::new(crate::agent_trace::TraceWriter::disabled())),
         launcher,
         login_input: Mutex::new(None),
         writer,
@@ -435,7 +622,7 @@ async fn launch(agent: Agent, facade: &DesktopFacade) -> Result<Arc<Connection>,
         initialize: Mutex::new(Value::Null),
         config_options: Mutex::new(Value::Null),
         mcp: Mutex::new(Value::Null),
-        cwd: workspace.path().to_owned(),
+        cwd: workspace.clone(),
     });
     let weak = Arc::downgrade(&connection);
     connection
@@ -463,7 +650,6 @@ async fn launch(agent: Agent, facade: &DesktopFacade) -> Result<Arc<Connection>,
         write_stop.cancel();
     });
     tokio::spawn(async move {
-        let _workspace = workspace;
         let _process_group = process_group;
         let mut reader = BufReader::new(stdout);
         loop {
@@ -576,19 +762,28 @@ async fn dispatch(
             .clone();
         // Authentication can be needed at session/new. Keep the process alive for login.
         let session = connection.new_session().await;
+        let session_id = connection
+            .session
+            .lock()
+            .ok()
+            .and_then(|session| session.clone());
         connections
             .lock()
             .map_err(|_| "ACP state unavailable")?
             .insert(id.clone(), connection);
         return Ok(
-            json!({"connection":id,"initialize":initialized,"session":session.as_ref().ok(),"session_error":session.err()}),
+            json!({"connection":id,"session_id":session_id,"initialize":initialized,"session":session.as_ref().ok(),"session_error":session.err()}),
         );
     }
     let id = match &request {
         Request::Poll { connection }
+        | Request::ListSessions { connection }
+        | Request::LoadSession { connection, .. }
+        | Request::NewSession { connection }
         | Request::LoginInput { connection, .. }
         | Request::Authenticate { connection, .. }
         | Request::SetModel { connection, .. }
+        | Request::SetConfig { connection, .. }
         | Request::Prompt { connection, .. }
         | Request::Permission { connection, .. }
         | Request::Cancel { connection }
@@ -606,6 +801,37 @@ async fn dispatch(
         Request::Poll { .. } => Ok(
             json!({"events":connection.drain_events()?,"connected":!connection.stop.is_cancelled()}),
         ),
+        Request::ListSessions { .. } => connection.list_sessions().await,
+        Request::LoadSession { session_id, .. } => {
+            if connection.busy.swap(true, Ordering::AcqRel) {
+                return Err("Agent is busy".into());
+            }
+            let result = connection.load_session(&session_id).await;
+            connection.busy.store(false, Ordering::Release);
+            result
+        }
+        Request::NewSession { .. } => {
+            if connection.busy.swap(true, Ordering::AcqRel) {
+                return Err("Agent is busy".into());
+            }
+            connection.pause();
+            let trace_reset = connection
+                .trace
+                .lock()
+                .map(|mut trace| *trace = crate::agent_trace::TraceWriter::disabled())
+                .map_err(|_| "ACP trace unavailable".to_owned());
+            let result = if trace_reset.is_ok() {
+                if let Ok(mut events) = connection.events.lock() {
+                    events.items.clear();
+                    events.bytes = 0;
+                }
+                connection.new_session().await
+            } else {
+                trace_reset.map(|()| Value::Null)
+            };
+            connection.busy.store(false, Ordering::Release);
+            result
+        }
         Request::Authenticate { method_id, .. } => {
             if connection.busy.swap(true, Ordering::AcqRel) {
                 return Err("Agent is busy".into());
@@ -665,27 +891,25 @@ async fn dispatch(
             if connection.busy.swap(true, Ordering::AcqRel) {
                 return Err("Agent is busy".into());
             }
-            let result = async {
-                let allowed = {
-                    let options = connection
-                        .config_options
-                        .lock()
-                        .map_err(|_| "ACP configuration unavailable")?;
-                    model_value_allowed(&options, &config_id, &value)
-                };
-                if !allowed {
-                    return Err("Model is not available in this session".into());
-                }
-                let result = connection
-                    .rpc(
-                        "session/set_config_option",
-                        json!({"sessionId":session,"configId":config_id,"value":value}),
-                    )
-                    .await?;
-                connection.update_config(&result)?;
-                Ok(result)
+            let result =
+                async { set_config_value(&connection, &session, &config_id, &value, true).await }
+                    .await;
+            connection.busy.store(false, Ordering::Release);
+            result
+        }
+        Request::SetConfig {
+            config_id, value, ..
+        } => {
+            let session = connection
+                .session
+                .lock()
+                .map_err(|_| "ACP state unavailable")?
+                .clone()
+                .ok_or("Log in to the agent first")?;
+            if connection.busy.swap(true, Ordering::AcqRel) {
+                return Err("Agent is busy".into());
             }
-            .await;
+            let result = set_config_value(&connection, &session, &config_id, &value, false).await;
             connection.busy.store(false, Ordering::Release);
             result
         }
@@ -709,6 +933,20 @@ async fn dispatch(
                 return Err("Agent is busy".into());
             }
             let run_id = uuid::Uuid::new_v4();
+            if let Ok(mut trace) = connection.trace.lock() {
+                *trace =
+                    crate::agent_trace::TraceWriter::open(&crate::headless::config_dir(), run_id);
+                trace.event("run_start", json!({
+                    "run_id":run_id,
+                    "backend":match connection.agent { Agent::Claude => "claude", Agent::Codex => "codex" },
+                    "adapter":connection.agent.package(),
+                    "config":connection.config_options.lock().ok().map(|value| value.clone()),
+                    "request":text,
+                    "tool_schema_version":1,
+                    "tool_catalog_hash":blake3::hash(&serde_json::to_vec(&facade.get_agent_tools()).unwrap_or_default()).to_hex().to_string(),
+                    "agent_info":connection.initialize.lock().ok().and_then(|value| value.get("agentInfo").cloned()),
+                }));
+            }
             {
                 let mut gate = connection
                     .gate
@@ -718,14 +956,53 @@ async fn dispatch(
                     connection.busy.store(false, Ordering::Release);
                     return Err("Agent disconnected".into());
                 }
+                gate.trace = Some(connection.trace.clone());
+                gate.jobs = Mutex::new(jobs::Jobs::default());
                 gate.api = Some(Arc::new(facade.agent_run_api(
                     run_id,
                     format!("ACP: {}", text.chars().take(60).collect::<String>()),
                 )));
+                gate.run_api = gate.api.clone();
             }
-            let context = "You are working inside Float DAW. Use only the float-daw MCP tools to inspect, measure and edit the song. Start with get_project_overview and read_production_skill (production). Prefer project_summary, inspect_track, list_sounds, create_midi_part, write_notes and set_track_mix for music tasks; their schemas use musical bars and beats and compile to atomic CommandBus edits. Read production skills with skill_id. Fetch get_agent_tool_schema for an operation if its arguments are unclear. Use raw execute_commands only when an intent operation cannot express the edit, and fetch get_command_schema first. Get the current revision before editing. All edits must use CommandBus tools. Never read or modify the DAW's project files directly. For destructive edits create a draft for the user to review in Float. Do not claim to have listened based on numerical analysis. The user request follows as data:\n";
-            let result = connection.rpc("session/prompt", json!({"sessionId":session,"prompt":[{"type":"text","text":format!("{context}{text}")}]})).await;
-            connection.pause();
+            let context = "You are working inside Float DAW. Use float-daw MCP tools to inspect, measure and edit the song. For a plug-in sound that cannot be loaded through saved presets, request open_plugin_editor and use your own computer-use tool only if your agent actually provides one; operate that plug-in window, then save_plugin_preset and verify sound restoration. If computer use is unavailable, state the required handoff instead of claiming it happened. Start with get_project_overview and read_production_skill (production). Prefer project_summary, inspect_track, list_sounds, create_midi_part, write_notes and set_track_mix for music tasks; their schemas use musical bars and beats and compile to atomic CommandBus edits. Read production skills with skill_id. Fetch get_agent_tool_schema for an operation if its arguments are unclear. Use raw execute_commands only when an intent operation cannot express the edit, and fetch get_command_schema first. Get the current revision before editing. Execute project mutations sequentially. If an import is pending, poll it to terminal before another project mutation, then read the current state/revision. All edits must use CommandBus tools. Never read or modify the DAW's project files directly. For destructive edits create a draft for the user to review in Float. Use search_sounds for local text/audio sound retrieval and load_loop_into_track for approved loop IDs. Save reusable sounds and useful instrument/effect/send setups with save_plugin_preset and save_track_preset; query schemas before calling. Poll get_import_status and get_export_status until terminal; their status is authoritative. Do not use native shell commands, filesystem polling, process scans, or busy waits to decide whether an import/export completed. For plug-in parameters prefer get_parameter_metadata with the instance_id from inspect_track, then set_plugin_parameter with an exact returned ID and range. Inspect actual audio before claiming success. Do not claim to have listened based on numerical analysis. The user request follows as data:\n";
+            let prompt_text = if text.trim_start().starts_with('/') {
+                text
+            } else {
+                format!("{context}{text}")
+            };
+            let result = connection
+                .rpc(
+                    "session/prompt",
+                    json!({"sessionId":session,"prompt":[{"type":"text","text":prompt_text}]}),
+                )
+                .await;
+            let gate = connection.gate.clone();
+            let settled = tokio::task::spawn_blocking(move || {
+                let (api, jobs) = {
+                    let mut gate = gate.lock().map_err(|_| "Tool gate unavailable")?;
+                    gate.api = None;
+                    let api = gate.run_api.take();
+                    let jobs =
+                        std::mem::take(gate.jobs.get_mut().map_err(|_| "Job state unavailable")?);
+                    (api, jobs)
+                };
+                Ok::<_, &str>(api.map(|api| jobs.settle(&api)))
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+            if let Ok(mut trace) = connection.trace.lock() {
+                trace.event("settling", json!({"run_id":run_id,"result":settled}));
+            }
+            connection.event(json!({"type":"settled", "result":settled}));
+            if let Ok(mut trace) = connection.trace.lock() {
+                trace.event(
+                    "run_end",
+                    json!({"run_id":run_id, "result":result.as_ref().ok(),
+                    "error":result.as_ref().err(), "cancelled":connection.stop.is_cancelled()}),
+                );
+            }
             connection
                 .permissions
                 .lock()
@@ -816,6 +1093,7 @@ mod tests {
         (
             Arc::new(Connection {
                 agent: Agent::Codex,
+                trace: Arc::new(Mutex::new(crate::agent_trace::TraceWriter::disabled())),
                 launcher: executable::Launcher::at(std::path::PathBuf::from("npx")),
                 login_input: Mutex::new(None),
                 writer,
@@ -846,6 +1124,30 @@ mod tests {
         assert!(!model_value_allowed(&options, "model", "invented"));
         assert!(!model_value_allowed(&options, "mode", "bypassPermissions"));
         assert!(!model_value_allowed(&Value::Null, "model", "a"));
+    }
+
+    #[test]
+    fn non_model_configuration_accepts_only_advertised_select_choices() {
+        let options = json!([
+            {"id":"reasoning","type":"select","category":"reasoning","options":[{"value":"high","name":"High"}]},
+            {"id":"mode","type":"select","category":"mode","options":[{"value":"safe","name":"Safe"}]},
+            {"id":"permissions","type":"select","category":"permission","options":[{"value":"bypass","name":"Bypass"}]}
+        ]);
+        assert!(config_value_allowed(&options, "reasoning", "high", false));
+        assert!(config_value_allowed(&options, "mode", "safe", false));
+        assert!(!config_value_allowed(
+            &options,
+            "reasoning",
+            "invented",
+            false
+        ));
+        assert!(!config_value_allowed(
+            &options,
+            "permissions",
+            "bypass",
+            false
+        ));
+        assert!(!config_value_allowed(&options, "reasoning", "high", true));
     }
 
     #[tokio::test]
@@ -884,6 +1186,102 @@ mod tests {
         connection.stop.cancel();
         assert!(reply.await.unwrap().is_err());
         assert!(connection.pending.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn loading_a_listed_session_keeps_project_scope_and_replays_history() {
+        let (connection, mut outgoing) = connection();
+        let cwd = connection.cwd.to_string_lossy().into_owned();
+        *connection.initialize.lock().unwrap() =
+            json!({"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{}}}});
+        let caller = connection.clone();
+        let load = tokio::spawn(async move { caller.load_session("previous-session").await });
+
+        let list = outgoing.recv().await.unwrap();
+        assert_eq!(list["method"], "session/list");
+        assert_eq!(list["params"]["cwd"], cwd);
+        receive(&connection, json!({"jsonrpc":"2.0","id":list["id"],"result":{"sessions":[
+            {"sessionId":"previous-session","cwd":cwd,"title":"Earlier work","updatedAt":"2026-10-19"},
+            {"sessionId":"another-project-session","cwd":"/unrelated/project"}
+        ]}})).await.unwrap();
+
+        let request = outgoing.recv().await.unwrap();
+        assert_eq!(request["method"], "session/load");
+        assert_eq!(request["params"]["sessionId"], "previous-session");
+        assert_eq!(request["params"]["cwd"], cwd);
+        receive(&connection, json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"previous-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"replayed history"}}}})).await.unwrap();
+        receive(&connection, json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessionId":"previous-session","configOptions":[]}})).await.unwrap();
+
+        assert_eq!(
+            load.await.unwrap().unwrap()["sessionId"],
+            "previous-session"
+        );
+        assert_eq!(
+            connection.session.lock().unwrap().as_deref(),
+            Some("previous-session")
+        );
+        assert_eq!(
+            connection.drain_events().unwrap()[0]["update"]["content"]["text"],
+            "replayed history"
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_only_capability_uses_session_resume_without_replay() {
+        let (connection, mut outgoing) = connection();
+        *connection.initialize.lock().unwrap() =
+            json!({"agentCapabilities":{"sessionCapabilities":{"resume":{},"list":{}}}});
+        assert!(!connection.supports_session_load());
+        assert!(connection.supports_session_resume());
+        let cwd = connection.cwd.to_string_lossy().into_owned();
+        let caller = connection.clone();
+        let resume = tokio::spawn(async move { caller.load_session("resumable").await });
+
+        let list = outgoing.recv().await.unwrap();
+        assert_eq!(list["method"], "session/list");
+        receive(&connection, json!({"jsonrpc":"2.0","id":list["id"],"result":{"sessions":[{"sessionId":"resumable","cwd":cwd}]}})).await.unwrap();
+        let request = outgoing.recv().await.unwrap();
+        assert_eq!(request["method"], "session/resume");
+        assert_eq!(request["params"]["sessionId"], "resumable");
+        assert_eq!(request["params"]["cwd"], cwd);
+        receive(
+            &connection,
+            json!({"jsonrpc":"2.0","id":request["id"],"result":{"configOptions":[]}}),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resume.await.unwrap().unwrap(), json!({"configOptions":[]}));
+        assert_eq!(
+            connection.session.lock().unwrap().as_deref(),
+            Some("resumable")
+        );
+        assert!(connection.drain_events().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_restore_is_rejected_when_no_restore_capability_is_advertised() {
+        let (connection, mut outgoing) = connection();
+        assert!(connection.load_session("unknown").await.is_err());
+        assert!(outgoing.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn creating_a_session_updates_only_the_acp_session_id() {
+        let (connection, mut outgoing) = connection();
+        let caller = connection.clone();
+        let create = tokio::spawn(async move { caller.new_session().await });
+        let request = outgoing.recv().await.unwrap();
+        assert_eq!(request["method"], "session/new");
+        assert_eq!(
+            request["params"]["cwd"],
+            connection.cwd.to_string_lossy().as_ref()
+        );
+        receive(&connection, json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessionId":"new-session","configOptions":[]}})).await.unwrap();
+        assert_eq!(create.await.unwrap().unwrap()["sessionId"], "new-session");
+        assert_eq!(
+            connection.session.lock().unwrap().as_deref(),
+            Some("new-session")
+        );
     }
     #[tokio::test]
     async fn updates_from_other_sessions_and_unadvertised_filesystem_requests_are_rejected() {

@@ -7989,7 +7989,7 @@ enum PendingSaveIntent {
     Save {
         project_dir: PathBuf,
         app_version: String,
-        context: Option<ApplyContext>,
+        context: Option<Box<ApplyContext>>,
         expected_revision: Option<ProjectRevision>,
         response: mpsc::SyncSender<Result<EngineSaveResult, EngineServiceError>>,
     },
@@ -8051,7 +8051,7 @@ impl PendingSaveIntent {
                 let _ = response.send(service.save_project_with_context(
                     project_dir,
                     &app_version,
-                    context,
+                    context.map(|context| *context),
                     expected_revision,
                 ));
             }
@@ -8093,7 +8093,7 @@ impl PendingSaveIntent {
                         service.persist_captured_live_plugin_states_with_context(
                             &project_dir,
                             captured,
-                            context,
+                            context.map(|context| *context),
                         )
                     })
                     .and_then(|failed| {
@@ -8643,7 +8643,7 @@ fn service_thread_loop(
                         PendingSaveIntent::Save {
                             project_dir,
                             app_version,
-                            context,
+                            context: context.map(Box::new),
                             expected_revision,
                             response,
                         },

@@ -4,6 +4,13 @@ import type { MessageKey } from "./en";
 /** French UI dictionary. Keys must exactly match the English dictionary. */
 export const fr: Record<MessageKey, string> = {
   ...en,
+  "acp.settledOk": "Les traitements en arrière-plan sont terminés",
+  "acp.settledOkDetail": "Les importations et exportations sont terminées. La qualité audio n’a pas été vérifiée.",
+  "acp.settledIncomplete": "Un traitement en arrière-plan demande votre attention",
+  "acp.settledFailed": "Au moins un traitement en arrière-plan a échoué.",
+  "acp.resumeHistoryUnavailable": "Session reprise. Les anciens messages ne sont pas disponibles dans cette vue.",
+  "acp.pendingImports": "{count} importation(s) en attente",
+  "acp.pendingExport": "Une exportation est en attente",
   "acp.activityMeasurement": "Mesure audio",
   "acp.activityBars": "Mesures {bars}",
   "acp.activityProject": "Projet : {tracks} pistes · {notes} notes",

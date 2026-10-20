@@ -1,11 +1,17 @@
 /** Only validated display fields from untrusted ACP updates reach the conversation UI. */
 export type AcpAgent = "codex" | "claude";
 export type PartnerBackend = "builtin" | AcpAgent;
-export interface AcpSession { connection: string; initialize: { authMethods?: { id: string; name: string; type?: string }[] }; session: unknown; session_error: string | null }
+export interface AcpSessionInfo { sessionId: string; title?: string; updatedAt?: string }
+export interface AcpSession { connection: string; session_id?: string; initialize: { authMethods?: { id: string; name: string; type?: string }[]; agentCapabilities?: { loadSession?: boolean; sessionCapabilities?: { list?: object | null; resume?: object | null } } }; session: unknown; session_error: string | null }
 export interface AcpPermission { id: string; title: string; detail: string; options: { id: string; name: string }[] }
 export interface AcpModel { id: string; current: string; options: { value: string; name: string; group?: string }[] }
+export interface AcpConfig { id: string; name: string; category: string; current: string; options: { value: string; name: string; group?: string }[] }
+export interface AcpCommand { name: string; description: string; hint?: string }
 export interface AcpToolFacts { method: string; input: Record<string, string | number>; outcome: Record<string, string | number | boolean> }
 export interface AcpEntry { id: string; kind: "user" | "text" | "tool"; text: string; title?: string; status?: string; facts?: AcpToolFacts }
+export interface AcpMedia { type: "image" | "audio"; mimeType: string; data: string }
+export interface AcpMessageEntry extends AcpEntry { kind: "user" | "text"; media?: AcpMedia[]; unsupported?: boolean }
+export interface AcpSettled { settled: boolean; failed: boolean; pendingImports: number; exportPending: boolean; revision?: number }
 /** Config choices are data, never a hard-coded model catalog or permission controls. */
 export function acpModel(value: unknown): AcpModel | null {
   const config = object(value);
@@ -26,11 +32,64 @@ export function acpModel(value: unknown): AcpModel | null {
   }
   return null;
 }
-export interface AcpView { entries: AcpEntry[]; permissions: AcpPermission[]; connected: boolean; sequence: number; loginRunning: boolean; loginOutput: string; overflow: boolean; authLabel: string; authKind: string; model: AcpModel | null; ignoredToolIds: string[] }
-export const emptyAcpView = (): AcpView => ({ entries: [], permissions: [], connected: true, sequence: 0, loginRunning: false, loginOutput: "", overflow: false, authLabel: "", authKind: "", model: null, ignoredToolIds: [] });
+export function acpConfigs(value: unknown): AcpConfig[] {
+  const config = object(value);
+  if (!Array.isArray(config.configOptions)) return [];
+  return config.configOptions.slice(0, 100).flatMap(raw => {
+    const option = object(raw);
+    if (option.type !== "select" || option.category === "model" || (!option.category && option.id === "model") || !Array.isArray(option.options)) return [];
+    const choices = option.options.slice(0, 200).flatMap(rawChoice => {
+      const choice = object(rawChoice);
+      const values = Array.isArray(choice.options) && typeof choice.group === "string" ? choice.options.slice(0, 200) : [choice];
+      return values.flatMap(rawValue => {
+        const value = object(rawValue); const id = text(value.value); const name = text(value.name);
+        return id && name ? [{ value: id, name, group: text(choice.group) ? text(choice.name) : undefined }] : [];
+      });
+    });
+    const id = text(option.id); const current = text(option.currentValue);
+    return id && choices.length && choices.some(choice => choice.value === current)
+      ? [{ id, name: text(option.name) || id, category: text(option.category) || "", current, options: choices }] : [];
+  });
+}
+export function acpCommands(value: unknown): AcpCommand[] {
+  const update = object(value);
+  if (!Array.isArray(update.availableCommands)) return [];
+  return update.availableCommands.slice(0, 100).flatMap(raw => {
+    const command = object(raw); const name = text(command.name);
+    const input = object(command.input);
+    const hint = text(input.hint).slice(0, 240);
+    return name && /^[\w.:-]{1,64}$/.test(name) ? [{ name, description: text(command.description).slice(0, 240), ...(hint ? { hint } : {}) }] : [];
+  });
+}
+export interface AcpView { entries: AcpEntry[]; permissions: AcpPermission[]; connected: boolean; sequence: number; loginRunning: boolean; loginOutput: string; overflow: boolean; authLabel: string; authKind: string; model: AcpModel | null; configs: AcpConfig[]; commands: AcpCommand[]; plan: string[]; ignoredToolIds: string[]; settled: AcpSettled | null }
+export const emptyAcpView = (): AcpView => ({ entries: [], permissions: [], connected: true, sequence: 0, loginRunning: false, loginOutput: "", overflow: false, authLabel: "", authKind: "", model: null, configs: [], commands: [], plan: [], ignoredToolIds: [], settled: null });
 function isObject(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === "object" && !Array.isArray(value); }
 function object(value: unknown): Record<string, unknown> { return isObject(value) ? value : {}; }
 function text(value: unknown): string { return typeof value === "string" ? value : ""; }
+function acpMedia(value: unknown): AcpMedia | null {
+  const content = object(value); const type = content.type; const mimeType = text(content.mimeType); const data = text(content.data);
+  if (!((type === "image" && ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(mimeType))
+    || (type === "audio" && ["audio/wav", "audio/x-wav", "audio/mpeg", "audio/mp4", "audio/ogg", "audio/webm", "audio/flac"].includes(mimeType)))
+    || data.length === 0 || data.length > 1_000_000 || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) return null;
+  return { type, mimeType, data };
+}
+function appendMessageChunk(state: AcpView, update: Record<string, unknown>, kind: "user" | "text"): void {
+  const content = object(update.content); const messageId = text(update.messageId).slice(0, 256);
+  const lastIndex = state.entries.length - 1;
+  const index = messageId ? state.entries.findIndex(entry => entry.id === `acp-${kind}-${messageId}` && entry.kind === kind)
+    : state.entries[lastIndex]?.kind === kind ? lastIndex : -1;
+  const id = messageId ? `acp-${kind}-${messageId}` : index >= 0 ? state.entries[index].id : `acp-${kind}-${state.sequence}`;
+  const current = index >= 0 ? state.entries[index] as AcpMessageEntry : null;
+  const message: AcpMessageEntry = current ?? { id, kind, text: "", media: [] };
+  if (content.type === "text") message.text += text(content.text).slice(0, 64_000 - message.text.length);
+  else {
+    const media = acpMedia(content);
+    if (media) message.media = [...(message.media ?? []), media].slice(0, 8);
+    else message.unsupported = true;
+  }
+  if (index >= 0) state.entries[index] = message;
+  else { state.entries.push(message); if (!messageId) state.sequence++; }
+}
 export function applyAcpEvents(current: AcpView, events: unknown[]): AcpView {
   const state = { ...current, entries: [...current.entries], permissions: [...current.permissions], ignoredToolIds: [...current.ignoredToolIds] };
   for (const raw of events) {
@@ -41,6 +100,16 @@ export function applyAcpEvents(current: AcpView, events: unknown[]): AcpView {
     if (event.type === "login_output") state.loginOutput = (state.loginOutput + text(event.text)).slice(-64000).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
     if (event.type === "disconnected") { state.connected = false; state.permissions = []; state.loginRunning = false; state.loginOutput = ""; }
     if (event.type === "turn_end") state.permissions = [];
+    if (event.type === "settled") {
+      const result = object(event.result);
+      state.settled = {
+        settled: result.settled === true,
+        failed: result.failed === true,
+        pendingImports: typeof result.pending_imports === "number" && Number.isFinite(result.pending_imports) ? Math.max(0, Math.floor(result.pending_imports)) : 0,
+        exportPending: result.export_pending === true,
+        ...(typeof result.revision === "number" && Number.isFinite(result.revision) ? { revision: result.revision } : {}),
+      };
+    }
     if (event.type === "permission") {
       const id = text(event.request_id);
       const options = Array.isArray(event.options) ? event.options.flatMap(raw => {
@@ -74,14 +143,16 @@ export function applyAcpEvents(current: AcpView, events: unknown[]): AcpView {
     }
     if (event.type !== "update") continue;
     const update = object(event.update);
-    if (update.sessionUpdate === "config_option_update") state.model = acpModel(update);
-    if (update.sessionUpdate === "agent_message_chunk") {
-      const content = object(update.content);
-      if (content.type !== "text") continue;
-      const chunk = text(content.text); const last = state.entries.at(-1);
-      if (last?.kind === "text") state.entries[state.entries.length - 1] = { ...last, text: last.text + chunk };
-      else state.entries.push({ id: `acp-${state.sequence++}`, kind: "text", text: chunk });
+    if (update.sessionUpdate === "config_option_update") { state.model = acpModel(update); state.configs = acpConfigs(update); }
+    if (update.sessionUpdate === "available_commands_update") state.commands = acpCommands(update);
+    if (update.sessionUpdate === "plan") {
+      state.plan = Array.isArray(update.entries) ? update.entries.slice(0, 64).flatMap(raw => {
+        const entry = object(raw); const content = text(entry.content);
+        return content ? [content.slice(0, 300)] : [];
+      }) : [];
     }
+    if (update.sessionUpdate === "agent_message_chunk") appendMessageChunk(state, update, "text");
+    if (update.sessionUpdate === "user_message_chunk") appendMessageChunk(state, update, "user");
     if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
       const id = text(update.toolCallId); if (!id || id.length > 256) continue;
       const input = object(update.rawInput);
@@ -98,6 +169,6 @@ export function applyAcpEvents(current: AcpView, events: unknown[]): AcpView {
       if (index >= 0) state.entries[index] = entry; else state.entries.push(entry);
     }
   }
-  if (state.entries.length > 4096 || state.entries.reduce((n, e) => n + e.text.length + JSON.stringify(e.facts ?? {}).length, 0) > 2_000_000) return { ...current, connected: false, permissions: [], overflow: true };
+  if (state.entries.length > 4096 || state.entries.reduce((n, e) => n + e.text.length + JSON.stringify(e.facts ?? {}).length + ((e as AcpMessageEntry).media?.reduce((size, media) => size + media.data.length, 0) ?? 0), 0) > 2_000_000) return { ...current, connected: false, permissions: [], overflow: true };
   return state;
 }

@@ -39,6 +39,8 @@ pub const TOOL_API_VERSION: &str = "0.1.0";
 pub const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 /// Default Core safety budget for one external batch.
 pub const DEFAULT_MAX_BATCH_SIZE: usize = 64;
+/// Bounded aggregate history budget, independent of each 64-command transaction.
+pub const DEFAULT_MAX_HISTORY_SIZE: usize = 4096;
 
 /// Machine-readable Tool API error categories.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -514,7 +516,8 @@ impl ToolApi {
         Self {
             service,
             session_id: session_id.clone(),
-            policy: CommandPolicy::for_level(permission_level, DEFAULT_MAX_BATCH_SIZE),
+            policy: CommandPolicy::for_level(permission_level, DEFAULT_MAX_BATCH_SIZE)
+                .with_history_budget(DEFAULT_MAX_HISTORY_SIZE),
             drafts,
             persistence,
             production_init_error,
@@ -626,7 +629,8 @@ impl ToolApi {
         let policy = CommandPolicy::for_level(
             PermissionLevel::ExecuteDestructiveRequiresConfirm,
             DEFAULT_MAX_BATCH_SIZE,
-        );
+        )
+        .with_history_budget(DEFAULT_MAX_HISTORY_SIZE);
         let moved = if redo {
             self.service
                 .redo_at_revision(expected_revision, policy, true)
@@ -1603,7 +1607,91 @@ impl ToolApi {
 
     /// Returns stable metadata for every currently editable parameter.
     pub fn get_parameter_metadata(&self) -> ToolResult<Vec<ParameterMetadata>> {
+        self.get_parameter_metadata_for_instance(None)
+    }
+
+    /// Returns live parameter metadata, optionally scoped to one effect instance UUID.
+    pub fn get_parameter_metadata_for_instance(
+        &self,
+        instance_id: Option<Uuid>,
+    ) -> ToolResult<Vec<ParameterMetadata>> {
         let snapshot = self.service.snapshot().map_err(map_service_thread_error)?;
+        let metadata = Self::parameter_metadata_from_snapshot(&snapshot);
+        let Some(instance_id) = instance_id else {
+            return Ok(metadata);
+        };
+        let exists = snapshot
+            .project()
+            .tracks()
+            .iter()
+            .flat_map(|track| track.chain())
+            .any(|effect| effect.id().as_uuid() == instance_id);
+        if !exists {
+            return Err(ToolError::new(
+                ToolErrorCode::NotFound,
+                "Plug-in instance was not found in the current project.",
+            ));
+        }
+        let prefix = format!("{instance_id}:");
+        Ok(metadata
+            .into_iter()
+            .filter(|parameter| parameter.id.starts_with(&prefix))
+            .collect())
+    }
+
+    /// Applies one live metadata-backed parameter edit through the revision-guarded CommandBus.
+    pub fn set_plugin_parameter(
+        &self,
+        parameter_id: &str,
+        value: f64,
+        expected_revision: u64,
+    ) -> ToolResult<CommitView> {
+        let snapshot = self.service.snapshot().map_err(map_service_thread_error)?;
+        if snapshot.revision().get() != expected_revision {
+            return Err(ToolError::new(
+                ToolErrorCode::StaleDraft,
+                "Project revision changed; refresh parameter metadata before editing.",
+            ));
+        }
+        let metadata = Self::parameter_metadata_from_snapshot(&snapshot);
+        let parameter = metadata
+            .iter()
+            .find(|parameter| parameter.id == parameter_id)
+            .ok_or_else(|| {
+                ToolError::new(
+                    ToolErrorCode::NotFound,
+                    "Parameter ID is not present in the current project metadata.",
+                )
+            })?;
+        if !value.is_finite() || value < parameter.minimum || value > parameter.maximum {
+            return Err(ToolError::new(
+                ToolErrorCode::Validation,
+                "Parameter value must be finite and within the live metadata range.",
+            ));
+        }
+        let (instance, parameter_key) = parameter_id
+            .split_once(':')
+            .ok_or_else(|| ToolError::new(ToolErrorCode::Validation, "Invalid parameter ID."))?;
+        let instance_uuid = Uuid::parse_str(instance)
+            .map_err(|_| ToolError::new(ToolErrorCode::Validation, "Invalid parameter ID."))?;
+        let param_id = parameter_key
+            .strip_prefix("vst3:")
+            .unwrap_or(parameter_key)
+            .to_owned();
+        let batch = Batch::new(
+            "Set plugin parameter",
+            vec![Command::SetEffectParam(SetEffectParam {
+                instance: float_core::InstanceId::from_uuid(instance_uuid),
+                param_id,
+                value,
+            })],
+        );
+        self.execute_commands_at_revision(batch, expected_revision)
+    }
+
+    fn parameter_metadata_from_snapshot(
+        snapshot: &float_engine::EngineSnapshot,
+    ) -> Vec<ParameterMetadata> {
         let mut list = parameter_metadata();
         for track in snapshot.project().tracks() {
             for effect in track.chain() {
@@ -1658,7 +1746,7 @@ impl ToolApi {
                 });
             }
         }
-        Ok(list)
+        list
     }
 
     /// Returns structured grounding data for zero-shot/in-context Fx proposal.
@@ -2948,7 +3036,8 @@ impl ToolApi {
             float_core::ApplyContext::execute(
                 self.actor(),
                 timestamp,
-                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, DEFAULT_MAX_BATCH_SIZE),
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, DEFAULT_MAX_BATCH_SIZE)
+                    .with_history_budget(DEFAULT_MAX_HISTORY_SIZE),
             )
             .with_source(draft.action_source)
             .with_lineage_summary(Some(lineage))
@@ -3054,7 +3143,8 @@ impl ToolApi {
                     session_id: draft.session_id,
                 },
                 timestamp,
-                CommandPolicy::for_level(policy_level, DEFAULT_MAX_BATCH_SIZE),
+                CommandPolicy::for_level(policy_level, DEFAULT_MAX_BATCH_SIZE)
+                    .with_history_budget(DEFAULT_MAX_HISTORY_SIZE),
             )
             .with_source(draft.action_source)
             .with_undo_group(self.undo_group.clone())
@@ -3467,6 +3557,8 @@ impl ToolApi {
             project_schema_version: float_persist::SCHEMA_VERSION,
             mcp_protocol_version: MCP_PROTOCOL_VERSION.to_owned(),
             permission_level: self.policy.permission_level(),
+            max_batch_size: self.policy.max_batch_size(),
+            max_history_size: self.policy.max_history_size(),
             allowed_command_kinds,
             availability,
             action_registry: float_core::action_registry(),
@@ -4024,6 +4116,12 @@ pub struct Capabilities {
     pub mcp_protocol_version: String,
     /// Connection policy enforced by Core.
     pub permission_level: PermissionLevel,
+    /// Maximum commands and affected entities in one atomic edit.
+    #[serde(default)]
+    pub max_batch_size: usize,
+    /// Maximum aggregate commands and affected entities in one Undo group.
+    #[serde(default)]
+    pub max_history_size: usize,
     /// Command kinds published to the client.
     pub allowed_command_kinds: Vec<CommandKind>,
     /// Full catalog, including Planned kinds hidden from command schemas.
@@ -5624,6 +5722,15 @@ fn map_command_error(error: CommandError) -> ToolError {
         CommandError::TrackNotFound(id) => not_found("track", json!(id)),
         CommandError::ClipNotFound(id) => not_found("clip", json!(id)),
         CommandError::MediaNotFound(id) => not_found("media", json!(id)),
+        CommandError::BatchTooLarge { actual, maximum }
+        | CommandError::DiffTooLarge { actual, maximum } => ToolError::new(
+            ToolErrorCode::Validation,
+            "The edit exceeds its command or affected-entity budget. No change was committed.",
+        )
+        .with_detail("actual", json!(actual))
+        .with_detail("maximum", json!(maximum))
+        .with_detail("commit_applied", json!(false))
+        .with_hint("Read get_capabilities. Prefer musical intent tools and grouped note commands. Submit smaller independent edits at the latest revision; never split a change that must be atomic."),
         CommandError::StaleDraft { base, current } => ToolError::new(
             ToolErrorCode::StaleDraft,
             "The draft was based on an older project revision.",

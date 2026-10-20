@@ -11,7 +11,7 @@ mod session;
 #[cfg(test)]
 mod tests;
 mod tools;
-mod trace;
+use crate::agent_trace as trace;
 mod verification_scope;
 mod verify;
 
@@ -735,6 +735,8 @@ impl Run<'_> {
             "run_start",
             json!({
                 "run_id": self.run_id,
+                "backend": "builtin",
+                "tool_schema_version": 1,
                 "mode": self.mode,
                 "provider": format!("{:?}", self.provider),
                 "model": self.model,
@@ -2325,6 +2327,9 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 | "load_plugin_sound"
                 | "load_plugin_preset"
                 | "save_plugin_preset"
+                | "save_track_preset"
+                | "load_track_preset"
+                | "load_loop_into_track"
         ) {
             args["expected_revision"] = json!(self.authorized_revision());
         }
@@ -2356,7 +2361,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     self.settle.recording_session_id = None;
                 }
             }
-            "import_media_to_track" | "import_media_new_track" => {
+            "import_media_to_track" | "import_media_new_track" | "load_loop_into_track" => {
                 if let Some(id) = result.get("job_id").and_then(Value::as_str) {
                     self.settle.pending_imports.insert(id.to_owned());
                 }

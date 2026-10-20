@@ -4,6 +4,13 @@ import type { MessageKey } from "./en";
 /** German UI dictionary. Keys must exactly match the English dictionary. */
 export const de: Record<MessageKey, string> = {
   ...en,
+  "acp.settledOk": "Hintergrundaufgaben abgeschlossen",
+  "acp.settledOkDetail": "Import und Export sind abgeschlossen. Die Audioqualität wurde nicht geprüft.",
+  "acp.settledIncomplete": "Hintergrundaufgaben erfordern Aufmerksamkeit",
+  "acp.settledFailed": "Mindestens eine Hintergrundaufgabe ist fehlgeschlagen.",
+  "acp.resumeHistoryUnavailable": "Sitzung fortgesetzt. Frühere Nachrichten sind in dieser Ansicht nicht verfügbar.",
+  "acp.pendingImports": "{count} Import(e) sind noch offen",
+  "acp.pendingExport": "Ein Export ist noch offen",
   "acp.activityMeasurement": "Audiomessung",
   "acp.activityBars": "Takte {bars}",
   "acp.activityProject": "Projekt: {tracks} Spuren · {notes} Noten",

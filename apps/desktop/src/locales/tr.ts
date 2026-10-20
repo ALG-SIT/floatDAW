@@ -4,6 +4,7 @@ import type { MessageKey } from "./en";
 /** Turkish UI dictionary. Keys must exactly match the English dictionary. */
 export const tr: Record<MessageKey, string> = {
   ...en,
+  "acp.resumeHistoryUnavailable": "Oturum sürdürüldü. Önceki mesajlar bu görünümde kullanılamıyor.",
   "acp.activityMeasurement": "Ses ölçümü",
   "acp.activityBars": "Ölçüler {bars}",
   "acp.activityProject": "Proje: {tracks} kanal · {notes} nota",

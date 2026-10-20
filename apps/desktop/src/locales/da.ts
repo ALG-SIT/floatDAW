@@ -4,6 +4,13 @@ import type { MessageKey } from "./en";
 /** Danish UI dictionary. Keys must exactly match the English dictionary. */
 export const da: Record<MessageKey, string> = {
   ...en,
+  "acp.settledOk": "Baggrundsarbejdet er afsluttet",
+  "acp.settledOkDetail": "Import og eksport er afsluttet. Lydkvaliteten er ikke blevet kontrolleret.",
+  "acp.settledIncomplete": "Baggrundsarbejdet kræver opmærksomhed",
+  "acp.settledFailed": "Mindst én baggrundsopgave mislykkedes.",
+  "acp.resumeHistoryUnavailable": "Sessionen er genoptaget. Tidligere beskeder vises ikke her.",
+  "acp.pendingImports": "{count} import(er) afventer",
+  "acp.pendingExport": "En eksport afventer",
   "acp.activityMeasurement": "Lydmåling",
   "acp.activityBars": "Takter {bars}",
   "acp.activityProject": "Projekt: {tracks} spor · {notes} toner",

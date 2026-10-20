@@ -356,6 +356,11 @@ fn create_midi_part_is_one_batch_with_track_instrument_clip_and_notes() {
         ]
     );
     assert!(!edit.destructive);
+    assert!(Uuid::parse_str(edit.created["instrument_instance_id"].as_str().unwrap()).is_ok());
+    assert_eq!(
+        edit.created["instance_id"],
+        edit.created["instrument_instance_id"]
+    );
     let track = &project.tracks()[0];
     assert_eq!(track.name(), "Bass");
     assert_eq!(track.kind(), TrackKind::Midi);
@@ -416,6 +421,7 @@ fn create_midi_part_rejects_notes_outside_bars_and_unknown_sounds() {
     );
     assert!(preset.details().get("hint").is_some() || preset.hint().is_some());
     assert!(preset.hint().unwrap().contains("load_factory_instrument"));
+    assert!(preset.hint().unwrap().contains("get_agent_tool_schema"));
 
     for bad in [
         json!({"name": "", "instrument": "Float Synth", "bars": "1", "notes": ""}),
@@ -663,6 +669,11 @@ fn add_effect_inserts_at_a_position_and_sets_parameters_by_name() {
         json!({"track": "Keys", "effect": "reverb", "params": {"Mix": 0.3}}),
     );
     assert!(edit.created["effect"].as_str().unwrap().starts_with("fx:"));
+    assert!(Uuid::parse_str(edit.created["effect_instance_id"].as_str().unwrap()).is_ok());
+    assert_eq!(
+        edit.created["instance_id"],
+        edit.created["effect_instance_id"]
+    );
     let reverb = &one.tracks()[0].chain()[1];
     assert_eq!(reverb.plugin_id().id, "float.reverb");
     assert_eq!(reverb.params().len(), 1);
@@ -781,6 +792,11 @@ fn set_instrument_inserts_or_rebuilds_the_chain_keeping_effects() {
         "float.sampler"
     );
     assert!(!edit.destructive, "adding to an empty chain is safe");
+    assert!(Uuid::parse_str(edit.created["instrument_instance_id"].as_str().unwrap()).is_ok());
+    assert_eq!(
+        edit.created["instance_id"],
+        edit.created["instrument_instance_id"]
+    );
 
     let project = part(&empty(), "Keys", "1", "1:1 C4 1\n");
     let (project, _) = apply(
@@ -809,6 +825,11 @@ fn set_instrument_inserts_or_rebuilds_the_chain_keeping_effects() {
         json!({"track": "Keys", "instrument": "Float Drums"}),
     );
     assert!(edit.destructive, "rebuilding the chain needs approval");
+    assert!(Uuid::parse_str(edit.created["instrument_instance_id"].as_str().unwrap()).is_ok());
+    assert_eq!(
+        edit.created["instance_id"],
+        edit.created["instrument_instance_id"]
+    );
     let chain = next.tracks()[0].chain();
     let ids: Vec<&str> = chain.iter().map(|e| e.plugin_id().id.as_str()).collect();
     assert_eq!(ids, vec!["float.drums", "float.eq", "float.reverb"]);

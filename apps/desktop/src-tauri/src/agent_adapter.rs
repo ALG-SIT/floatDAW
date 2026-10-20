@@ -38,6 +38,25 @@ struct LoopInspectArgs {
     id: String,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct LoadLoopArgs {
+    /// Stable `id` returned by search_loop_library or search_sounds.
+    id: String,
+    track_id: TrackId,
+    start_sample: i64,
+    job_id: String,
+    /// Project revision observed before planning this import.
+    expected_revision: u64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct OpenPluginEditorArgs {
+    /// Existing plug-in instance to open in the desktop UI.
+    instance_id: float_core::InstanceId,
+}
+
 /// Default and maximum page sizes for the agent plug-in catalog. A full
 /// catalog of several hundred plug-ins does not fit an agent's context.
 const DEFAULT_PLUGIN_CATALOG_LIMIT: usize = 50;
@@ -548,6 +567,10 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                 "Read installed plug-ins and scan status. Filter by query, role, or usable_only; results are paged (default 50, use next_offset for more).",
             ),
             description::<EmptyArgs>("get_plugin_scan_status", "Read plug-in discovery progress."),
+            description::<OpenPluginEditorArgs>(
+                "open_plugin_editor",
+                "Request the desktop UI to open the existing plug-in instance editor. Use the UI to choose a sound, then call get_plugin_editor_state or save_plugin_preset to verify the resulting state.",
+            ),
             description::<LoopSearchArgs>(
                 "search_loop_library",
                 "Search user-approved local loop folders by natural-language audio description and filename. Returns local source paths, similarity scores and measured audio metadata. Import a chosen path with import_media_new_track or import_media_to_track.",
@@ -559,6 +582,10 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
             description::<LoopInspectArgs>(
                 "inspect_loop_library_item",
                 "Read analyzed format, duration, level and source details for a loop returned by search_loop_library.",
+            ),
+            description::<LoadLoopArgs>(
+                "load_loop_into_track",
+                "Load a loop by its stable library ID into an existing audio track. The operation revalidates approved-library membership and the indexed file stamp, and commits only at expected_revision.",
             ),
             loop_index_refresh_description(),
             description::<EmptyArgs>(
@@ -608,6 +635,7 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
         descriptions.extend(crate::agent_music_operations::descriptions());
         descriptions.extend(crate::agent_sound_recording::descriptions());
         descriptions.extend(crate::agent_plugin_presets::descriptions());
+        descriptions.extend(crate::agent_track_presets::descriptions());
         descriptions
     }
 
@@ -622,6 +650,9 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
             return required;
         }
         if let Some(required) = crate::agent_plugin_presets::requires_execution(method) {
+            return required;
+        }
+        if let Some(required) = crate::agent_track_presets::requires_execution(method) {
             return required;
         }
         shared_method_requires_execution(method)
@@ -689,6 +720,17 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                 context,
             );
         }
+        if crate::agent_track_presets::requires_execution(method).is_some() {
+            let _ = self.plugin_settings();
+            return crate::agent_track_presets::call(
+                &self.facade,
+                &self.catalog.snapshot().plugins,
+                &self.config_dir,
+                method,
+                params,
+                context,
+            );
+        }
         if crate::agent_music_operations::requires_execution(method).is_some() {
             // A failed settings read only hides third-party plug-ins from the catalog.
             let _ = self.plugin_settings();
@@ -718,6 +760,22 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                 });
         }
         match method {
+            "open_plugin_editor" => {
+                let args: OpenPluginEditorArgs = decode(params)?;
+                if !self
+                    .facade
+                    .plugin_instance_exists(args.instance_id)
+                    .map_err(desktop_error)?
+                {
+                    return Err(ToolError::new(
+                        ToolErrorCode::NotFound,
+                        "Plug-in instance is no longer available in the project.",
+                    ));
+                }
+                // ACP turns this marker into a per-connection UI event after the operation
+                // succeeds. The desktop UI still applies its own editor authorization.
+                Ok(json!({"editor_open_request": args.instance_id}))
+            }
             "search_loop_library" => {
                 let args: LoopSearchArgs = decode(params)?;
                 let result = crate::loop_search::search(
@@ -737,6 +795,39 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
             "inspect_loop_library_item" => {
                 let args: LoopInspectArgs = decode(params)?;
                 crate::loop_search::inspect(&self.config_dir, &args.id).map_err(desktop_error)
+            }
+            "load_loop_into_track" => {
+                let args: LoadLoopArgs = decode(params)?;
+                let path = crate::loop_search::approved_path_for_id(&self.config_dir, &args.id)
+                    .map_err(desktop_error)?;
+                self.register_import(&args.job_id)?;
+                let sink = ImportWaitSink {
+                    forward: self.sink(),
+                    job_id: args.job_id.clone(),
+                    jobs: Arc::clone(&self.jobs),
+                };
+                let job_id = self
+                    .facade
+                    .import_media_to_track_with_context(
+                        sink,
+                        &path,
+                        args.track_id,
+                        args.start_sample,
+                        args.job_id.clone(),
+                        crate::facade::ImportCommitFence {
+                            context: context.clone(),
+                            expected_revision: Some(float_core::ProjectRevision::new(
+                                args.expected_revision,
+                            )),
+                        },
+                    )
+                    .map_err(|error| {
+                        if let Ok(mut jobs) = self.jobs.lock() {
+                            jobs.imports.insert(args.job_id.clone(), json!({"job_id": args.job_id, "status":"failed", "stage":"failed", "error":"Import could not start."}));
+                        }
+                        desktop_error(error)
+                    })?;
+                Ok(json!({"job_id": job_id, "status": "pending", "stage": "queued"}))
             }
             "refresh_loop_library_index" => {
                 let _: EmptyArgs = decode(params)?;
@@ -984,6 +1075,50 @@ mod loop_index_agent_api_tests {
         assert!(!shared_method_requires_execution(
             "get_loop_library_index_status"
         ));
+    }
+
+    #[test]
+    fn stable_loop_import_requires_id_target_job_and_observed_revision() {
+        let track_id = TrackId::from_uuid(uuid::Uuid::new_v4());
+        let valid = json!({
+            "id":"loop-stable-id",
+            "track_id":track_id,
+            "start_sample":0,
+            "job_id":"job-1",
+            "expected_revision":12
+        });
+        assert!(decode::<LoadLoopArgs>(valid).is_ok());
+        assert!(
+            decode::<LoadLoopArgs>(json!({
+                "id":"loop-stable-id",
+                "track_id":track_id,
+                "start_sample":0,
+                "job_id":"job-1"
+            }))
+            .is_err()
+        );
+        assert!(
+            decode::<LoadLoopArgs>(json!({
+                "path":"/tmp/audio.wav",
+                "track_id":track_id,
+                "start_sample":0,
+                "job_id":"job-1",
+                "expected_revision":12
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn opening_a_plugin_editor_is_an_explicit_ui_request_contract() {
+        let instance_id = float_core::InstanceId::from_uuid(uuid::Uuid::new_v4());
+        assert_eq!(
+            decode::<OpenPluginEditorArgs>(json!({"instance_id":instance_id}))
+                .unwrap()
+                .instance_id,
+            instance_id
+        );
+        assert!(shared_method_requires_execution("open_plugin_editor"));
     }
 
     #[test]

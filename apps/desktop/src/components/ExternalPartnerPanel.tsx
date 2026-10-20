@@ -1,13 +1,18 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "../i18n";
-import { acpModel, applyAcpEvents, emptyAcpView, type AcpAgent, type AcpEntry, type AcpSession } from "../acp";
+import { acpConfigs, acpModel, applyAcpEvents, emptyAcpView, type AcpAgent, type AcpConfig, type AcpEntry, type AcpMessageEntry, type AcpSession, type AcpSessionInfo } from "../acp";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { Icon } from "./Icon";
-import { stepLabel } from "./PartnerActivityTimeline";
-import { handleImeEnterKeyDown, imeCompositionEnded, imeCompositionStarted, imeConfirmationTaskEnded, imeEnterKeyUp, type ImeEnterState } from "../imeEnter";
+import PartnerActivityTimeline from "./PartnerActivityTimeline";
+import { PartnerComposer } from "./PartnerComposer";
+import { PartnerMessageFrame } from "./PartnerMessageFrame";
+import type { ActivityEntry, PartnerActivity } from "../partnerActivity";
+import type { KeyboardEvent } from "react";
+import type { MessageKey } from "../locales/en";
 import "../acp.css";
 const request = <T,>(value: object): Promise<T> => invoke<T>("acp_request", { request: value });
+const advertised = (value: unknown): boolean => value !== null && typeof value === "object" && !Array.isArray(value);
 
 const activityMethods: Record<string, string> = {
   get_project_overview: "project_summary", get_track_detail: "inspect_track",
@@ -16,77 +21,100 @@ const activityMethods: Record<string, string> = {
   load_factory_instrument: "set_instrument", load_factory_drum_kit: "set_instrument",
   execute_commands: "edit_commands", propose_commands: "edit_commands", render_preview: "measure_mix", compare_preview: "measure_mix", analyze_project: "measure_mix", analyze_audio: "measure_mix", read_production_skill: "read_skill",
 };
-function Progress({ entries }: { entries: AcpEntry[] }) {
-  const { t } = useI18n();
-  return <ol className="acp-progress">{entries.map(entry => {
-    const status = entry.status === "completed" ? "ok" : entry.status === "failed" ? "failed" : "running";
-    const tool = entry.facts?.method ?? (entry.title ?? "").split(/[./:]/).at(-1) ?? "";
+function acpTimeline(entries: AcpEntry[], settled: ReturnType<typeof emptyAcpView>["settled"], t: (key: MessageKey, params?: Record<string, string | number>) => string): PartnerActivity {
+  const timeline: ActivityEntry[] = entries.filter(entry => entry.kind === "tool").map((entry, index) => {
+    const status = entry.status === "completed" || entry.status === "succeeded" ? "ok" : entry.status === "failed" ? "failed" : "running";
+    const method = entry.facts?.method ?? (entry.title ?? "").split(/[./:]/).at(-1) ?? "";
     const input = entry.facts?.input ?? {}; const outcome = entry.facts?.outcome ?? {};
     const target = input.track ?? input.name;
-    const label = tool === "analyze_audio" ? t("acp.activityMeasurement") : tool === "execute_commands" && input.label ? String(input.label) : /[\u3040-\u30ff\u3400-\u9fff]/u.test(tool) ? tool : stepLabel(activityMethods[tool] ?? tool, status, t);
     const instrument = input.instrument === "builtin:float.drums" ? t("drums.title") : input.instrument === "builtin:float.synth" ? t("synth.title") : input.instrument === "builtin:float.sampler" ? t("sampler.title") : input.instrument;
-    const description = [instrument, input.bars ? t("acp.activityBars", { bars: String(input.bars) }) : "", typeof input.gain_db === "number" ? `${input.gain_db} dB` : "", input.kind, input.skill_id, input.method].filter(Boolean).join(" · ");
-    const result = typeof outcome.track_count === "number" && typeof outcome.note_count === "number" ? t("acp.activityProject", { tracks: outcome.track_count, notes: outcome.note_count }) : "";
-    const measurement = [typeof outcome.frames === "number" && typeof outcome.sample_rate === "number" && outcome.sample_rate > 0 ? `${(outcome.frames / outcome.sample_rate).toFixed(2)} s` : "", typeof outcome.true_peak_dbtp === "number" ? `${outcome.true_peak_dbtp.toFixed(2)} dBTP` : "", typeof outcome.integrated_lufs === "number" ? `${outcome.integrated_lufs.toFixed(2)} LUFS` : ""].filter(Boolean).join(" · ");
-    const revision = typeof outcome.base_revision === "number" && typeof outcome.revision === "number" ? `${outcome.base_revision} → ${outcome.revision}` : outcome.revision ?? outcome.observed_revision;
-    return <li key={entry.id} data-status={status}>
-      <details><summary><span>{label}{target ? ` · ${target}` : ""}</span><Icon name="chevronDown" size={14} /></summary>
-        {description && <p>{description}</p>}
-
-        <p>{t(status === "ok" ? "acp.stepCompleted" : status === "failed" ? "acp.stepFailed" : "acp.stepRunning")}{typeof revision === "number" || typeof revision === "string" ? ` · revision ${revision}` : ""}</p>
-        {outcome.error_code && <p>{String(outcome.error_code)}</p>}
-        {outcome.commit_applied === true && <p>{t("acp.activityCommitted")}</p>}
-      </details>
-      {description && <p className="acp-progress-description">{description}</p>}
-      {measurement && <p className="acp-progress-result">{measurement}</p>}
-      {outcome.truncated === true && <p className="acp-progress-result">{t("analysis.truncated")}</p>}
-      {outcome.summary && <p className="acp-progress-result">{String(outcome.summary)}</p>}
-      {outcome.error_message && <p className="acp-progress-result">{String(outcome.error_message)}</p>}
-      {(outcome.commit_applied === true || outcome.outcome === "committed_save_failed") && <p className="acp-progress-result">{t("acp.activityCommitted")}</p>}
-      {status !== "running" && result && !["find_tools", "read_skill", "list_sounds"].includes(activityMethods[tool] ?? tool) && <p className="acp-progress-result">{result}{typeof outcome.change_count === "number" ? ` · ${t("acp.activityChanges", { count: outcome.change_count })}` : ""}</p>}
-    </li>;
-  })}</ol>;
+    const detail = [instrument, input.bars ? t("acp.activityBars", { bars: String(input.bars) }) : "", typeof input.gain_db === "number" ? `${input.gain_db} dB` : "", input.kind, input.skill_id, input.method,
+      typeof outcome.frames === "number" && typeof outcome.sample_rate === "number" && outcome.sample_rate > 0 ? `${(outcome.frames / outcome.sample_rate).toFixed(2)} s` : "",
+      typeof outcome.true_peak_dbtp === "number" ? `${outcome.true_peak_dbtp.toFixed(2)} dBTP` : "", typeof outcome.integrated_lufs === "number" ? `${outcome.integrated_lufs.toFixed(2)} LUFS` : "",
+      typeof outcome.track_count === "number" && typeof outcome.note_count === "number" ? t("acp.activityProject", { tracks: outcome.track_count, notes: outcome.note_count }) : "",
+      typeof outcome.base_revision === "number" && typeof outcome.revision === "number" ? `${outcome.base_revision} → ${outcome.revision}` : typeof outcome.revision === "number" ? `revision ${outcome.revision}` : "",
+      typeof outcome.change_count === "number" ? t("acp.activityChanges", { count: outcome.change_count }) : "", outcome.error_code, outcome.error_message, outcome.summary,
+      outcome.commit_applied === true || outcome.outcome === "committed_save_failed" ? t("acp.activityCommitted") : "", outcome.truncated === true ? t("analysis.truncated") : ""].filter(Boolean).map(String).join(" · ");
+    const customLabel = method === "analyze_audio" ? t("acp.activityMeasurement") : method === "execute_commands" && typeof input.label === "string" ? input.label : /[\u3040-\u30ff\u3400-\u9fff]/u.test(method) ? method : undefined;
+    return { kind: "step", id: `acp-${entry.id}`, stepId: entry.id, tool: activityMethods[method] ?? method, status, label: customLabel, target: typeof target === "string" ? target : undefined, detail };
+  });
+  if (settled) {
+    const status = settled.failed || !settled.settled ? "failed" : "ok";
+    const detail = [settled.failed ? t("acp.settledFailed") : "", settled.pendingImports ? t("acp.pendingImports", { count: settled.pendingImports }) : "", settled.exportPending ? t("acp.pendingExport") : "", typeof settled.revision === "number" ? `revision ${settled.revision}` : ""].filter(Boolean).join(" · ");
+    timeline.push({ kind: "notice", id: "acp-settled", status, title: t(status === "ok" ? "acp.settledOk" : "acp.settledIncomplete"), detail: detail || t("acp.settledOkDetail") });
+  }
+  return { requestId: "acp", entries: timeline, stage: "finished" };
 }
 
 export default function ExternalPartnerPanel({ agent, active, onBusy }: { agent: AcpAgent; active: boolean; onBusy: (busy: boolean) => void }) {
   const { t } = useI18n();
   const [session, setSession] = useState<AcpSession | null>(null);
+  const [sessionId, setSessionId] = useState("");
+  const [sessions, setSessions] = useState<AcpSessionInfo[]>([]);
+  const [sessionListSupported, setSessionListSupported] = useState(false);
+  const [resumeHistoryUnavailable, setResumeHistoryUnavailable] = useState(false);
   const [view, setView] = useState(emptyAcpView);
   const [consent, setConsent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [prompt, setPrompt] = useState("");
   const [loginInput, setLoginInput] = useState("");
+  const [commandsDismissed, setCommandsDismissed] = useState(false);
+  const [switchingSession, setSwitchingSession] = useState(false);
   const [error, setError] = useState("");
   const live = useRef(true);
   const connection = useRef<string | null>(null);
   const operation = useRef(false);
   const stopping = useRef(false);
+  const openedPluginEditors = useRef(new Set<string>());
   const messages = useRef<HTMLDivElement | null>(null);
+  const composer = useRef<HTMLTextAreaElement | null>(null);
+  const sessionHistory = useRef(new Map<string, AcpEntry[]>());
+  const [commandIndex, setCommandIndex] = useState(0);
   const follow = useRef(true);
-  const ime = useRef<ImeEnterState>("idle");
-  const imeEpoch = useRef(0);
   const label = agent === "codex" ? "Codex" : "Claude Agent";
   const ready = Boolean(session?.session && view.connected && view.authKind !== "none");
   useEffect(() => {
     live.current = true;
-    return () => { live.current = false; imeEpoch.current++; if (connection.current) void request({ action: "disconnect", connection: connection.current }).catch(() => {}); };
+    return () => { live.current = false; if (connection.current) void request({ action: "disconnect", connection: connection.current }).catch(() => {}); };
   }, []);
   useEffect(() => { if (messages.current && follow.current) messages.current.scrollTop = messages.current.scrollHeight; }, [view.entries]);
   useEffect(() => {
-    if (!session) return;
+    if (!session || switchingSession) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       try {
         const result = await request<{ events: unknown[]; connected: boolean }>({ action: "poll", connection: session.connection });
         if (stopped) return;
-        if (result.events.length) setView(previous => applyAcpEvents(previous, result.events));
+        if (result.events.length) {
+          for (const event of result.events) {
+            if (event === null || typeof event !== "object") continue;
+            const item = event as Record<string, unknown>;
+            const instanceId = item.type === "plugin_editor" && typeof item.instance_id === "string" ? item.instance_id : "";
+            if (instanceId && instanceId.length <= 64 && !openedPluginEditors.current.has(instanceId)) {
+              openedPluginEditors.current.add(instanceId);
+              void invoke("open_plugin_editor", { instanceId }).catch(reason => { if (live.current) setError(String(reason)); });
+            }
+          }
+          setView(previous => applyAcpEvents(previous, result.events));
+        }
         if (!result.connected) { setView(previous => ({ ...previous, connected: false, permissions: [], loginRunning: false, loginOutput: "" })); return; }
       } catch (e) { if (!stopped) setError(String(e)); return; }
       if (!stopped) timer = setTimeout(() => void poll(), 250);
     };
     void poll(); return () => { stopped = true; clearTimeout(timer); };
-  }, [session]);
+  }, [session, switchingSession]);
+  useEffect(() => {
+    if (!session?.session) { setSessions([]); setSessionListSupported(false); return; }
+    const capabilities = session.initialize.agentCapabilities;
+    const canRestore = capabilities?.loadSession === true || advertised(capabilities?.sessionCapabilities?.resume);
+    if (!advertised(capabilities?.sessionCapabilities?.list) || !canRestore) { setSessions([]); setSessionListSupported(false); return; }
+    let cancelled = false;
+    void request<{ supported: boolean; sessions: AcpSessionInfo[] }>({ action: "list_sessions", connection: session.connection }).then(result => {
+      if (!cancelled) { setSessionListSupported(result.supported); setSessions(result.sessions); }
+    }).catch(reason => { if (!cancelled) setError(String(reason)); });
+    return () => { cancelled = true; };
+  }, [session, sessionId]);
   useEffect(() => {
     if (view.overflow && session) void request({ action: "disconnect", connection: session.connection }).catch(() => {});
   }, [view.overflow, session]);
@@ -97,26 +125,52 @@ export default function ExternalPartnerPanel({ agent, active, onBusy }: { agent:
     finally { operation.current = false; if (live.current) setBusy(false); onBusy(false); }
   };
   const disconnect = () => void run(async () => {
+    if (sessionId) sessionHistory.current.set(sessionId, view.entries);
     if (session) await request({ action: "disconnect", connection: session.connection });
-    connection.current = null; setSession(null);
+    connection.current = null; setSession(null); setSessionId(""); setSessions([]); setSessionListSupported(false);
     setView(previous => ({ ...previous, connected: false, permissions: [], loginRunning: false, loginOutput: "" }));
   });
   const authMethods = <div className="acp-auth-methods">{(session?.initialize.authMethods ?? []).map(method => <button type="button" key={method.id} disabled={busy || !view.connected} onClick={() => void run(async () => {
     const result = await request<unknown>({ action: "authenticate", connection: session?.connection, method_id: method.id });
     if (!live.current) return;
     setLoginInput("");
-    setView({ ...emptyAcpView(), model: acpModel(result) });
-    setSession(previous => previous ? { ...previous, session: result, session_error: null } : previous);
+    setView({ ...emptyAcpView(), model: acpModel(result), configs: acpConfigs(result) });
+    const restoredId = typeof result === "object" && result !== null && "sessionId" in result && typeof result.sessionId === "string" ? result.sessionId : "";
+    setSessionId(restoredId);
+    setSession(previous => previous ? { ...previous, session: result, session_id: restoredId, session_error: null } : previous);
   })}>{method.name}</button>)}</div>;
   const send = () => {
     if (!ready || !prompt.trim() || busy) return;
     const text = prompt;
     follow.current = true;
     void run(async () => {
-      setView(previous => ({ ...previous, entries: [...previous.entries, { id: crypto.randomUUID(), kind: "user", text }] })); setPrompt("");
+      setView(previous => ({ ...previous, settled: null, entries: [...previous.entries, { id: crypto.randomUUID(), kind: "user", text }] })); setPrompt("");
       const result = await request<{ stopReason?: string }>({ action: "prompt", connection: session?.connection, text });
       if (result.stopReason !== "end_turn") setError(t("acp.stopped", { reason: result.stopReason ?? "unknown" }));
     });
+  };
+  const slashQuery = prompt.match(/^\/([^\s]*)$/)?.[1];
+  const commandMatches = slashQuery === undefined || commandsDismissed ? [] : view.commands.filter(command => command.name.toLowerCase().startsWith(slashQuery.toLowerCase()));
+  const selectedCommandName = prompt.match(/^\/([\w.:-]+)(?:\s|$)/)?.[1];
+  const selectedCommand = selectedCommandName ? view.commands.find(command => command.name === selectedCommandName) : undefined;
+  const chooseCommand = (name: string) => {
+    setPrompt(`/${name} `);
+    setCommandsDismissed(true);
+    setCommandIndex(0);
+    requestAnimationFrame(() => composer.current?.focus());
+  };
+  const handleCommandKey = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (!commandMatches.length) return false;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      setCommandIndex(index => (index + (event.key === "ArrowDown" ? 1 : commandMatches.length - 1)) % commandMatches.length);
+      return true;
+    }
+    if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey)) {
+      chooseCommand(commandMatches[commandIndex % commandMatches.length].name);
+      return true;
+    }
+    if (event.key === "Escape") { setCommandsDismissed(true); return true; }
+    return false;
   };
   const groups: AcpEntry[][] = [];
   for (const entry of view.entries) {
@@ -127,6 +181,41 @@ export default function ExternalPartnerPanel({ agent, active, onBusy }: { agent:
   return <div className="acp-panel" hidden={!active}>
     {session && <div className="acp-session-bar">
       <span className="acp-session-status" data-connected={ready} role="status">{view.connected ? (ready ? `${t("acp.connected")}${view.authLabel ? ` · ${view.authLabel}` : ""}` : (view.authLabel || t("acp.loginRequired"))) : t("acp.disconnected")}</span>
+      <div className="acp-session-controls">
+        {sessionListSupported && <label className="acp-session-picker"><span className="sr-only">{t("acp.sessions")}</span><select aria-label={t("acp.sessions")} value={sessionId} disabled={busy || switchingSession} onChange={event => {
+          const nextSessionId = event.target.value;
+          if (!nextSessionId || nextSessionId === sessionId) return;
+          setSwitchingSession(true);
+          void run(async () => {
+            if (sessionId) sessionHistory.current.set(sessionId, view.entries);
+            const capabilities = session.initialize.agentCapabilities;
+            const resumeOnly = capabilities?.loadSession !== true && advertised(capabilities?.sessionCapabilities?.resume);
+            const cached = sessionHistory.current.get(nextSessionId);
+            const result = await request<unknown>({ action: "load_session", connection: session.connection, session_id: nextSessionId });
+            if (!live.current) return;
+            setSessionId(nextSessionId);
+            setResumeHistoryUnavailable(resumeOnly && cached === undefined);
+            setView({ ...emptyAcpView(), entries: resumeOnly ? (cached ?? []) : [], model: acpModel(result), configs: acpConfigs(result) });
+            setSession(previous => previous ? { ...previous, session: result, session_id: nextSessionId } : previous);
+          }).finally(() => setSwitchingSession(false));
+        }}>
+          {sessionId && !sessions.some(item => item.sessionId === sessionId) && <option value={sessionId}>{t("acp.currentSession")}</option>}
+          {sessions.map(item => <option key={item.sessionId} value={item.sessionId}>{item.title || item.sessionId}</option>)}
+        </select></label>}
+        <button type="button" className="acp-new-session" disabled={!ready || busy || switchingSession} onClick={() => {
+          setSwitchingSession(true);
+          void run(async () => {
+            if (sessionId) sessionHistory.current.set(sessionId, view.entries);
+            const result = await request<unknown>({ action: "new_session", connection: session.connection });
+            if (!live.current) return;
+            const id = typeof result === "object" && result !== null && "sessionId" in result && typeof result.sessionId === "string" ? result.sessionId : "";
+            setSessionId(id);
+            setView({ ...emptyAcpView(), model: acpModel(result), configs: acpConfigs(result) });
+            setResumeHistoryUnavailable(false);
+            setSession(previous => previous ? { ...previous, session: result, session_id: id } : previous);
+          }).finally(() => setSwitchingSession(false));
+        }}>{t("acp.newSession")}</button>
+      </div>
       <details className="acp-account-menu" onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); event.currentTarget.open = false; event.currentTarget.querySelector("summary")?.focus(); } }} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }}><summary aria-label={t("partner.settings")} title={t("partner.settings")}><Icon name="more" /></summary>
         <div className="acp-account-popover"><p>{view.authLabel || label}</p>{ready && authMethods}<button type="button" disabled={busy} onClick={disconnect}>{t("acp.disconnect")}</button></div>
       </details>
@@ -139,11 +228,12 @@ export default function ExternalPartnerPanel({ agent, active, onBusy }: { agent:
         <button className="btn-confirm" type="button" disabled={!consent || busy} onClick={() => void run(async () => {
           const result = await request<AcpSession>({ action: "connect", agent, cloud_consent: consent });
           if (!live.current) { void request({ action: "disconnect", connection: result.connection }); return; }
-          connection.current = result.connection; setView({ ...emptyAcpView(), model: acpModel(result.session) }); setSession(result);
+          connection.current = result.connection; setSessionId(result.session_id ?? ""); setView({ ...emptyAcpView(), model: acpModel(result.session), configs: acpConfigs(result.session) }); setResumeHistoryUnavailable(false); setSession(result);
           if (result.session_error) setError(result.session_error);
         })}>{busy ? t("acp.connecting") : t("acp.connect", { agent: label })}</button>
       </div>}
       {session && !ready && view.connected && !view.loginRunning && <div className="acp-sign-in"><p>{t("acp.loginRequired")}</p>{authMethods}</div>}
+      {resumeHistoryUnavailable && <p className="acp-history-unavailable" role="status">{t("acp.resumeHistoryUnavailable")}</p>}
       {view.loginRunning && <form className="acp-login" onSubmit={event => {
         event.preventDefault();
         void request({ action: "login_input", connection: session?.connection, text: loginInput + "\r" }).then(() => setLoginInput("")).catch(e => setError(String(e)));
@@ -153,10 +243,22 @@ export default function ExternalPartnerPanel({ agent, active, onBusy }: { agent:
         <button type="submit">{t("acp.loginSubmit")}</button>
       </form>}
       {ready && !groups.length && <p className="acp-empty">{t("partner.noHistory")}</p>}
-      {groups.map(group => group[0].kind === "tool" ? <Progress key={group[0].id} entries={group} /> : <article key={group[0].id} className={`acp-message acp-message-${group[0].kind}`}>
-        {group[0].kind === "text" && <span className="acp-avatar" aria-label={label}><Icon name="audio" size={18} /></span>}<div><MarkdownMessage>{group[0].text}</MarkdownMessage></div>{group[0].kind === "user" && <span className="acp-avatar" aria-hidden="true"><Icon name="user" size={16} /></span>}
-      </article>)}
+      {groups.map(group => group[0].kind === "tool" ? <PartnerActivityTimeline key={group[0].id} activity={acpTimeline(group, null, t)} /> : (() => {
+        const message = group[0] as AcpMessageEntry;
+        return <PartnerMessageFrame as="article" key={message.id} messageId={message.id} role={message.kind === "user" ? "user" : "model"} className={`acp-message acp-message-${message.kind}`}>
+          {message.kind === "text" && <span className="acp-avatar" aria-label={label}><Icon name="audio" size={18} /></span>}
+          <div>{message.text && <MarkdownMessage>{message.text}</MarkdownMessage>}
+            {message.media?.map((media, index) => media.type === "image"
+              ? <img key={`${message.id}-media-${index}`} className="acp-media-image" src={`data:${media.mimeType};base64,${media.data}`} alt={t("acp.imageOutput")} />
+              : <audio key={`${message.id}-media-${index}`} className="acp-media-audio" controls preload="metadata" aria-label={t("acp.audioOutput")} src={`data:${media.mimeType};base64,${media.data}`} />)}
+            {message.unsupported && <p className="acp-unsupported-content">{t("acp.unsupportedContent")}</p>}
+          </div>
+          {message.kind === "user" && <span className="acp-avatar" aria-hidden="true"><Icon name="user" size={16} /></span>}
+        </PartnerMessageFrame>;
+      })())}
+      {view.settled && <PartnerActivityTimeline activity={acpTimeline([], view.settled, t)} />}
       {busy && <p className="acp-working" role="status"><Icon name="loader" size={14} />{t("acp.working")}</p>}
+      {view.plan.length > 0 && <section className="acp-plan" aria-label={t("acp.planTitle")}><strong>{t("acp.planTitle")}</strong><ol>{view.plan.map((step, index) => <li key={`${index}-${step}`}>{step}</li>)}</ol></section>}
       {view.permissions.map(permission => <section key={permission.id} className="acp-permission" aria-label={t("acp.permission")}>
         <strong>{t("acp.permission")}</strong><p>{permission.title}</p><details><summary>{t("acp.details")}</summary><pre>{permission.detail}</pre></details>
         <div className="acp-actions">{permission.options.map(option => <button key={option.id} type="button" onClick={() => {
@@ -166,14 +268,14 @@ export default function ExternalPartnerPanel({ agent, active, onBusy }: { agent:
       {view.overflow && <p role="alert">{t("acp.disconnected")}</p>}
       {error && <p role="alert" className="ai-error-text">{error}</p>}
     </div>
-    <form className="acp-composer" onSubmit={event => { event.preventDefault(); send(); }}>
-      <label><span className="sr-only">{t("aiDock.label")}</span><textarea name={`acp-prompt-${agent}`} rows={2} value={prompt} onChange={event => setPrompt(event.target.value)} placeholder={t("aiDock.placeholder")} disabled={!ready || busy}
-        onCompositionStart={() => { imeEpoch.current++; ime.current = imeCompositionStarted(); }}
-        onCompositionEnd={() => { ime.current = imeCompositionEnded(ime.current); const epoch = ++imeEpoch.current; window.setTimeout(() => { if (imeEpoch.current === epoch) ime.current = imeConfirmationTaskEnded(ime.current); }, 100); }}
-        onBlur={() => { imeEpoch.current++; ime.current = "idle"; }}
-        onKeyDown={event => { const result = handleImeEnterKeyDown(ime.current, event.key, event.shiftKey, event.nativeEvent.isComposing, event.nativeEvent.keyCode); ime.current = result.state; if (result.suppress) { event.preventDefault(); return; } if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); send(); } }}
-        onKeyUp={event => { ime.current = imeEnterKeyUp(ime.current, event.key); }}
-      /></label>
+    <PartnerComposer className="acp-composer" fieldClassName="acp-composer-field" label={t("aiDock.label")} name={`acp-prompt-${agent}`} value={prompt} placeholder={t("aiDock.placeholder")} disabled={!ready || busy} textareaRef={element => { composer.current = element; }} onChange={value => { setPrompt(value); setCommandIndex(0); setCommandsDismissed(false); }} onSubmit={send} beforeSendKeyDown={handleCommandKey}>
+      {commandMatches.length > 0 && <div className="acp-command-menu" role="listbox" aria-label={t("acp.commands")}>
+        {commandMatches.map((command, index) => <button type="button" role="option" aria-selected={index === commandIndex} key={command.name} onMouseDown={event => event.preventDefault()} onClick={() => chooseCommand(command.name)}>
+          <span>/{command.name}</span>{command.description && <small>{command.description}</small>}
+        </button>)}
+        <small>{t("acp.commandHint")}</small>
+      </div>}
+      {selectedCommand?.hint && <small className="acp-argument-hint" role="status">{selectedCommand.hint}</small>}
       <div className="acp-composer-toolbar">
         {view.model ? <label className="acp-model"><span>{t("acp.model")}</span><select aria-label={t("acp.model")} value={view.model.current} disabled={!ready || busy} onChange={event => {
           const model = view.model; if (!model) return;
@@ -184,9 +286,21 @@ export default function ExternalPartnerPanel({ agent, active, onBusy }: { agent:
           });
         }}>{view.model.options.map(option => <option key={option.value} value={option.value}>{option.group ? `${option.group} · ` : ""}{option.name}</option>)}</select></label>
           : <span className="acp-model-unavailable">{t("acp.modelUnavailable")}</span>}
+        {view.configs.map(config => <ConfigPicker key={config.id} config={config} busy={busy || !ready} connection={session?.connection} onUpdated={result => { if (live.current) setView(previous => ({ ...previous, model: acpModel(result), configs: applyAcpEvents(previous, [{ type: "update", update: { sessionUpdate: "config_option_update", ...objectConfigResult(result) } }]).configs })); }} onError={reason => setError(String(reason))} />)}
         {busy && session ? <button className="acp-send" type="button" aria-label={t("acp.stop")} title={t("acp.stop")} onClick={() => { stopping.current = true; void request({ action: "cancel", connection: session.connection }).catch(e => { stopping.current = false; setError(String(e)); }); }}><Icon name="stop" /></button>
           : <button className="acp-send" type="submit" aria-label={t("partner.send")} title={t("partner.send")} disabled={!ready || !prompt.trim()}><Icon name="send" /></button>}
       </div>
-    </form>
+    </PartnerComposer>
   </div>;
+}
+
+function objectConfigResult(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" ? value as Record<string, unknown> : {};
+}
+
+function ConfigPicker({ config, busy, connection, onUpdated, onError }: { config: AcpConfig; busy: boolean; connection?: string; onUpdated: (value: unknown) => void; onError: (reason: unknown) => void }) {
+  const { t } = useI18n();
+  return <label className="acp-model"><span>{config.name}</span><select aria-label={config.name} value={config.current} disabled={busy} onChange={event => {
+    void request<unknown>({ action: "set_config", connection, config_id: config.id, value: event.target.value }).then(onUpdated).catch(onError);
+  }}>{config.options.map(option => <option key={option.value} value={option.value}>{option.group ? `${option.group} · ` : ""}{option.name}</option>)}</select><span className="sr-only">{t("acp.configuration")}</span></label>;
 }

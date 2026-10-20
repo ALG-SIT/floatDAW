@@ -300,7 +300,7 @@ fn track_not_found(project: &Project, spec: &str, field: &str) -> ToolError {
         .iter()
         .any(|t| t.kind() == float_core::TrackKind::Master)
     {
-        "This project has no master track yet. Create one first with edit_commands (`{\"kind\":\"add_track\",\"payload\":{\"id\":\"<new-uuid>\",\"kind\":\"master\",\"name\":\"Master\"}}`), then add effects or adjust its mix."
+        "This project has no master track yet. Create one first with execute_commands (`{\"kind\":\"add_track\",\"payload\":{\"id\":\"<new-uuid>\",\"kind\":\"master\",\"name\":\"Master\"}}`), then add effects or adjust its mix."
     } else {
         "Call project_summary for the track list, then use a name or short ID (t:xxxx)."
     };
@@ -630,7 +630,7 @@ impl SoundCatalog {
             )
             .with_detail("field", json!(field))
             .with_hint(format!(
-                "Create the part with instrument \"Float Sampler\", then use find_tools to enable load_factory_instrument and call it with instrument_id \"{}\".",
+                "Create the part with instrument \"Float Sampler\", call get_agent_tool_schema with method \"load_factory_instrument\", then load this preset with instrument_id \"{}\" and the current project revision.",
                 preset.id
             )));
         }

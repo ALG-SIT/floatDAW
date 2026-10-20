@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyAcpEvents, emptyAcpView } from "./acp";
+import { acpCommands, acpConfigs, applyAcpEvents, emptyAcpView } from "./acp";
 const update = (value: object) => ({ type: "update", update: value });
 describe("ACP conversation events", () => {
   it("keeps streamed messages and tool updates ordered without showing raw arguments", () => {
@@ -27,6 +27,26 @@ describe("ACP conversation events", () => {
     expect(cancelled.loginOutput).toBe("");
     expect(cancelled.loginRunning).toBe(false);
   });
+
+  it("renders only bounded image/audio content and marks unknown or oversized types", () => {
+    const state = applyAcpEvents(emptyAcpView(), [
+      update({ sessionUpdate: "agent_message_chunk", messageId: "m", content: { type: "image", mimeType: "image/png", data: "aGVsbG8=" } }),
+      update({ sessionUpdate: "agent_message_chunk", messageId: "m", content: { type: "audio", mimeType: "audio/wav", data: "d2F2" } }),
+      update({ sessionUpdate: "agent_message_chunk", messageId: "m", content: { type: "video", data: "secret" } }),
+      update({ sessionUpdate: "agent_message_chunk", messageId: "big", content: { type: "image", mimeType: "image/png", data: "a".repeat(1_000_001) } }),
+    ]);
+    expect(state.entries).toHaveLength(2);
+    expect((state.entries[0] as { media?: unknown[] }).media).toHaveLength(2);
+    expect((state.entries[0] as { unsupported?: boolean }).unsupported).toBe(true);
+    expect((state.entries[1] as { unsupported?: boolean }).unsupported).toBe(true);
+    expect(JSON.stringify(state)).not.toContain("secret");
+  });
+
+  it("keeps settled job status bounded and separate from quality verification", () => {
+    const state = applyAcpEvents(emptyAcpView(), [{ type: "settled", result: { settled: false, failed: true, pending_imports: 2, export_pending: true, revision: 14, jobs: [{ arbitrary: "private" }] } }]);
+    expect(state.settled).toEqual({ settled: false, failed: true, pendingImports: 2, exportPending: true, revision: 14 });
+    expect(JSON.stringify(state)).not.toContain("private");
+  });
 });
 
 describe("ACP model configuration", () => {
@@ -36,6 +56,17 @@ describe("ACP model configuration", () => {
     expect(state.model).toEqual({ id: "agent-model", current: "fast", options: [{ value: "fast", name: "Fast", group: "Recommended" }] });
     expect(applyAcpEvents(state, [update({ sessionUpdate: "config_option_update", configOptions: [] })]).model).toBeNull();
   });
+  it("exposes advertised reasoning and mode selectors and refreshes them from updates", () => {
+    const configOptions = [
+      { id: "reasoning", name: "Reasoning", category: "reasoning", type: "select", currentValue: "medium", options: [{ value: "medium", name: "Medium" }, { value: "high", name: "High" }] },
+      { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: "safe", options: [{ value: "safe", name: "Safe" }] },
+    ];
+    expect(acpConfigs({ configOptions })).toEqual([
+      { id: "reasoning", name: "Reasoning", category: "reasoning", current: "medium", options: [{ value: "medium", name: "Medium", group: undefined }, { value: "high", name: "High", group: undefined }] },
+      { id: "mode", name: "Mode", category: "mode", current: "safe", options: [{ value: "safe", name: "Safe", group: undefined }] },
+    ]);
+    expect(acpConfigs({ configOptions: [{ id: "model", type: "select", currentValue: "m", options: [{ value: "m", name: "Model" }] }] })).toEqual([]);
+  });
   it("ignores malformed model choices and preserves the reported authentication kind", () => {
     const state = applyAcpEvents(emptyAcpView(), [
       { type: "auth_status", kind: "account", label: "Subscription" },
@@ -43,6 +74,19 @@ describe("ACP model configuration", () => {
     ]);
     expect(state.authKind).toBe("account");
     expect(state.model).toBeNull();
+  });
+});
+
+describe("ACP slash commands and plans", () => {
+  it("bounds valid command hints and replaces the work plan on updates", () => {
+    expect(acpCommands({ availableCommands: [{ name: "review", description: "Review changes", input: { hint: "Add a focus area" } }, { name: "plugin:review" }, { name: "bad command" }, null] })).toEqual([{ name: "review", description: "Review changes", hint: "Add a focus area" }, { name: "plugin:review", description: "" }]);
+    const state = applyAcpEvents(emptyAcpView(), [
+      update({ sessionUpdate: "available_commands_update", availableCommands: [{ name: "review", description: "Review changes" }] }),
+      update({ sessionUpdate: "plan", entries: [{ content: "Inspect the project", status: "in_progress" }, { content: "Apply approved edits", status: "pending" }] }),
+    ]);
+    expect(state.commands).toEqual([{ name: "review", description: "Review changes" }]);
+    expect(state.plan).toEqual(["Inspect the project", "Apply approved edits"]);
+    expect(applyAcpEvents(state, [update({ sessionUpdate: "plan", entries: [] })]).plan).toEqual([]);
   });
 });
 

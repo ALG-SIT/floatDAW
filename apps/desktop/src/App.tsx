@@ -1,4 +1,6 @@
 import ExternalPartnerPanel from "./components/ExternalPartnerPanel";
+import { PartnerComposer } from "./components/PartnerComposer";
+import { PartnerMessageFrame } from "./components/PartnerMessageFrame";
 import type { PartnerBackend } from "./acp";
 import { handleNativeTextEdit } from "./nativeTextEdit";
 import { ClipPreview } from "./components/ClipPreview";
@@ -61,15 +63,6 @@ import {
 import { InstrumentCatalogPicker } from "./components/InstrumentCatalogPicker";
 import { SYNTH_PRESETS } from "./components/SynthDevice";
 import { isPartnerMagicAudioBusy, usePartnerMagic } from "./partnerMagic";
-import { handleImeEnterKeyDown, imeCompositionEnded, imeCompositionInterrupted, imeCompositionStarted, imeConfirmationTaskEnded, imeEnterKeyUp, type ImeEnterState } from "./imeEnter";
-
-/**
- * How long the Enter that confirms an IME composition stays guarded after compositionend.
- * WebKit/WKWebView can deliver compositionend and the confirming keydown in different
- * event-loop tasks, so a microtask clear would disarm the guard too early. A later Enter
- * (after this window) is an intentional send. 100 ms is an estimate; it is not measured on WebKit hardware.
- */
-const IME_CONFIRM_WINDOW_MS = 100;
 export { SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 import { formatMessage, resolveLanguage, useI18n } from "./i18n";
 import type { MessageKey } from "./locales/en";
@@ -1563,21 +1556,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
   const [aiPrompt, setAiPrompt] = useState("");
   const aiPromptRef = useRef<HTMLTextAreaElement>(null);
-  const imeComposingRef = useRef(false);
-  const imeEnterStateRef = useRef<ImeEnterState>("idle");
-  const imePromptFocusedRef = useRef(false);
-  const imeConfirmationEpochRef = useRef(0);
   const [playingPreview, setPlayingPreview] = useState<string | null>(null);
-  useEffect(() => {
-    const onPointerDown = (event: PointerEvent) => {
-      const prompt = aiPromptRef.current;
-      if (prompt && event.target instanceof Node && !prompt.contains(event.target)) {
-        imeEnterStateRef.current = imeCompositionInterrupted(imeEnterStateRef.current);
-      }
-    };
-    document.addEventListener("pointerdown", onPointerDown, true);
-    return () => document.removeEventListener("pointerdown", onPointerDown, true);
-  }, []);
   const [aiAnnouncement, setAiAnnouncement] = useState("");
   const [partnerBackend, setPartnerBackend] = useState<PartnerBackend>("builtin");
   const [externalBusy, setExternalBusy] = useState(false);
@@ -4987,7 +4966,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               ) : (
                 <>
                   {chatMessages.map((msg) => (
-                    <div key={msg.id} className={`chat-message role-${msg.role}`} data-chat-message-id={msg.id}>
+                    <PartnerMessageFrame key={msg.id} className={`chat-message role-${msg.role}`} role={msg.role} messageId={msg.id}>
                       <div className="chat-message-meta">
                         <span>{msg.role === "user" ? t("partner.roleYou") : t("partner.rolePartner")}</span>
                       </div>
@@ -5044,7 +5023,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                         const candidate = preferenceCandidate(msg.planArtifacts);
                         return candidate ? <PreferenceCandidateCard key={candidate.id} candidate={candidate} /> : null;
                       })()}
-                    </div>
+                    </PartnerMessageFrame>
                   ))}
                 </>
               )}
@@ -5095,83 +5074,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           {/* Proposals live inside the conversation that produced them; only proposals without an
               originating message (external MCP agents, previous sessions) are listed here. */}
           </div>
-              <form
-                className="ai-chat-composer"
-                aria-label={t("aiDock.label")}
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  void submitAiPrompt();
-                }}
-              >
-                <div className="ai-prompt-field">
-                  <label>
-                    <span className="sr-only">{t("aiDock.label")}</span>
-                    <textarea
-                      ref={aiPromptRef}
-                      value={aiPrompt}
-                      rows={2}
-                      onFocus={() => { imePromptFocusedRef.current = true; }}
-                      onCompositionStart={() => {
-                        imeConfirmationEpochRef.current += 1;
-                        imeComposingRef.current = true;
-                        imeEnterStateRef.current = imeCompositionStarted();
-                      }}
-                      onCompositionEnd={() => {
-                        imeComposingRef.current = false;
-                        imeEnterStateRef.current = imePromptFocusedRef.current
-                          ? imeCompositionEnded(imeEnterStateRef.current)
-                          : "idle";
-                        if (imeEnterStateRef.current === "awaiting-confirm") {
-                          const epoch = ++imeConfirmationEpochRef.current;
-                          window.setTimeout(() => {
-                            if (epoch === imeConfirmationEpochRef.current) {
-                              imeEnterStateRef.current = imeConfirmationTaskEnded(imeEnterStateRef.current);
-                            }
-                          }, IME_CONFIRM_WINDOW_MS);
-                        }
-                      }}
-                      onBlur={() => {
-                        imeConfirmationEpochRef.current += 1;
-                        imePromptFocusedRef.current = false;
-                        imeComposingRef.current = false;
-                        imeEnterStateRef.current = "idle";
-                      }}
-                      onChange={(event) => {
-                        setAiPrompt(event.target.value);
-                        event.currentTarget.style.height = "auto";
-                        event.currentTarget.style.height = `${Math.min(event.currentTarget.scrollHeight, 132)}px`;
-                      }}
-                      onKeyDown={(event) => {
-                        if (imeComposingRef.current && event.key !== "Enter"
-                          && (/^[0-9]$/.test(event.key) || event.key === " " || event.key === "ArrowDown"
-                            || event.key === "ArrowUp" || event.key === "Escape" || !event.nativeEvent.isComposing)) {
-                          imeEnterStateRef.current = imeCompositionInterrupted(imeEnterStateRef.current);
-                        }
-                        const result = handleImeEnterKeyDown(
-                          imeEnterStateRef.current,
-                          event.key,
-                          event.shiftKey,
-                          imeComposingRef.current || event.nativeEvent.isComposing,
-                          event.nativeEvent.keyCode,
-                        );
-                        imeEnterStateRef.current = result.state;
-                        if (result.suppress) {
-                          event.preventDefault();
-                          return;
-                        }
-                        if (event.key === "Enter" && !event.shiftKey && !aiGenerating) {
-                          event.preventDefault();
-                          void submitAiPrompt();
-                        }
-                      }}
-                      onKeyUp={(event) => { imeEnterStateRef.current = imeEnterKeyUp(imeEnterStateRef.current, event.key); }}
-                      placeholder={t("aiDock.placeholder")}
-                    />
-                  </label>
-                  <button className="ai-send-button" type="submit" aria-label={t("partner.send")} title={t("partner.send")} disabled={ui.busy || aiGenerating || !aiPrompt.trim() || !appSettings?.ai?.provider}><Icon name="send" /></button>
-                </div>
+              <PartnerComposer className="ai-chat-composer" fieldClassName="ai-prompt-field" label={t("aiDock.label")} value={aiPrompt} placeholder={t("aiDock.placeholder")} autoResize canEnter={!aiGenerating} textareaRef={element => { aiPromptRef.current = element; }} onChange={setAiPrompt} onSubmit={() => void submitAiPrompt()} insideField={<button className="ai-send-button" type="submit" aria-label={t("partner.send")} title={t("partner.send")} disabled={ui.busy || aiGenerating || !aiPrompt.trim() || !appSettings?.ai?.provider}><Icon name="send" /></button>}>
                 <span className="sr-only" role="status" aria-live="polite">{aiAnnouncement}</span>
-              </form>
+              </PartnerComposer>
           </>}
         </section>
 

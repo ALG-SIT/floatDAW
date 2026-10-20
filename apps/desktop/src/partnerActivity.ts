@@ -11,8 +11,9 @@ export type ActivityPhase = "verifying" | "settling";
 export type ActivityEntry =
   | { kind: "narration"; id: string; turn: number; text: string; streaming: boolean }
   | { kind: "thinking"; id: string; turn: number; text: string; streaming: boolean }
-  | { kind: "step"; id: string; stepId: string; tool: string; status: ActivityStatus }
-  | { kind: "phase"; id: string; phase: ActivityPhase; status: Exclude<ActivityStatus, "failed"> };
+  | { kind: "step"; id: string; stepId: string; tool: string; status: ActivityStatus; label?: string; target?: string; detail?: string }
+  | { kind: "phase"; id: string; phase: ActivityPhase; status: Exclude<ActivityStatus, "failed"> }
+  | { kind: "notice"; id: string; status: ActivityStatus; title: string; detail: string };
 
 export interface PartnerActivity {
   requestId: string;

@@ -301,7 +301,7 @@ pub(crate) fn request_refresh(config_dir: &Path, force: bool) -> Value {
         .is_some_and(|last| retry_cooldown_active(last, std::time::Duration::from_secs(300)));
     let refresh_failure_recently = background_refresh_failure_at(config_dir)
         .is_some_and(|last| retry_cooldown_active(last, REFRESH_FAILURE_COOLDOWN));
-    let index = read_index(&config_dir.join(INDEX_FILE));
+    let index = read_index_cached(&config_dir.join(INDEX_FILE));
     let capacity_failure = has_capacity_failure(&index);
     let needs_refresh = force || index_needs_refresh(config_dir, &index);
     let mut queued = false;
@@ -781,6 +781,7 @@ fn retry_cooldown_active(last_failure: Instant, cooldown: std::time::Duration) -
     last_failure.elapsed() < cooldown
 }
 
+#[cfg(test)]
 fn query_embedding_for_search(
     approved: &[&IndexedLoop],
     active_space: Result<
@@ -795,20 +796,42 @@ fn query_embedding_for_search(
     Option<crate::sound_embedding::SoundEmbedding>,
     crate::sound_embedding::SoundEmbeddingError,
 > {
+    let has_any_audio = approved.iter().any(|item| item.embedding.is_some());
+    let has_compatible_audio = match &active_space {
+        Ok(space) => approved.iter().any(|item| {
+            item.embedding
+                .as_ref()
+                .is_some_and(|embedding| embedding.matches_space(space))
+        }),
+        Err(_) => false,
+    };
+    query_embedding_for_search_state(
+        has_compatible_audio,
+        has_any_audio,
+        active_space,
+        embed_text,
+    )
+}
+
+fn query_embedding_for_search_state(
+    has_compatible_audio: bool,
+    has_any_audio: bool,
+    active_space: Result<
+        crate::sound_embedding::SoundEmbeddingSpace,
+        crate::sound_embedding::SoundEmbeddingError,
+    >,
+    embed_text: impl FnOnce() -> Result<
+        crate::sound_embedding::SoundEmbedding,
+        crate::sound_embedding::SoundEmbeddingError,
+    >,
+) -> Result<
+    Option<crate::sound_embedding::SoundEmbedding>,
+    crate::sound_embedding::SoundEmbeddingError,
+> {
     match active_space {
-        Ok(space) => {
-            let has_compatible_audio = approved.iter().any(|item| {
-                item.embedding
-                    .as_ref()
-                    .is_some_and(|embedding| embedding.matches_space(&space))
-            });
-            if has_compatible_audio {
-                embed_text().map(Some)
-            } else {
-                Ok(None)
-            }
-        }
-        Err(error) if approved.iter().any(|item| item.embedding.is_some()) => Err(error),
+        Ok(_) if has_compatible_audio => embed_text().map(Some),
+        Ok(_) => Ok(None),
+        Err(error) if has_any_audio => Err(error),
         Err(_) => Ok(None),
     }
 }
@@ -1396,25 +1419,53 @@ struct RankedLoop<'a> {
     ordinal: usize,
 }
 
+fn valid_ranked_top_k<'a>(
+    mut candidates: Vec<RankedLoop<'a>>,
+    limit: usize,
+    mut is_valid: impl FnMut(&IndexedLoop) -> bool,
+) -> Vec<RankedLoop<'a>> {
+    candidates.sort_by(ranked_loop_order);
+    candidates
+        .into_iter()
+        .filter(|candidate| is_valid(candidate.item))
+        .take(limit)
+        .collect()
+}
+
+struct RankedAudioLoop<'a> {
+    item: &'a IndexedLoop,
+    similarity: f32,
+}
+
+fn ranked_audio_loop_order(
+    left: &RankedAudioLoop<'_>,
+    right: &RankedAudioLoop<'_>,
+) -> std::cmp::Ordering {
+    right
+        .similarity
+        .total_cmp(&left.similarity)
+        .then_with(|| left.item.entry.id.cmp(&right.item.entry.id))
+}
+
+fn valid_ranked_audio_top_k<'a>(
+    mut candidates: Vec<RankedAudioLoop<'a>>,
+    limit: usize,
+    mut is_valid: impl FnMut(&IndexedLoop) -> bool,
+) -> Vec<RankedAudioLoop<'a>> {
+    candidates.sort_by(ranked_audio_loop_order);
+    candidates
+        .into_iter()
+        .filter(|candidate| is_valid(candidate.item))
+        .take(limit)
+        .collect()
+}
+
 fn ranked_loop_order(left: &RankedLoop<'_>, right: &RankedLoop<'_>) -> std::cmp::Ordering {
     right
         .score
         .partial_cmp(&left.score)
         .unwrap_or(std::cmp::Ordering::Equal)
         .then_with(|| left.ordinal.cmp(&right.ordinal))
-}
-
-/// Keeps the first `limit` results in the same descending, stable order as a full sort.
-fn retain_top_k<T>(
-    items: &mut Vec<T>,
-    limit: usize,
-    compare: impl Fn(&T, &T) -> std::cmp::Ordering,
-) {
-    if items.len() > limit {
-        items.select_nth_unstable_by(limit, &compare);
-        items.truncate(limit);
-    }
-    items.sort_by(compare);
 }
 
 #[cfg(test)]
@@ -1470,14 +1521,27 @@ pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Val
         .iter()
         .filter_map(|root| root.canonicalize().ok())
         .collect::<Vec<_>>();
-    let approved = index
-        .entries
-        .iter()
-        .filter(|item| is_approved_and_current(item, &approved_roots))
-        .collect::<Vec<_>>();
-    let query_embedding_result = query_embedding_for_search(
-        &approved,
-        crate::sound_embedding::active_audio_space_for(config_dir),
+    let active_space = crate::sound_embedding::active_audio_space_for(config_dir);
+    // Establish semantic availability by checking until the first current,
+    // approved compatible vector. Rank cached metadata/vectors first, then
+    // revalidate each candidate before returning it.
+    let has_compatible_audio = active_space.as_ref().is_ok_and(|space| {
+        index.entries.iter().any(|item| {
+            item.embedding
+                .as_ref()
+                .is_some_and(|embedding| embedding.matches_space(space))
+                && is_approved_and_current(item, &approved_roots)
+        })
+    });
+    let has_any_approved_audio = active_space.is_err()
+        && index
+            .entries
+            .iter()
+            .any(|item| item.embedding.is_some() && is_approved_and_current(item, &approved_roots));
+    let query_embedding_result = query_embedding_for_search_state(
+        has_compatible_audio,
+        has_any_approved_audio,
+        active_space,
         || crate::sound_embedding::embed_text_for(config_dir, query),
     );
     let (query_embedding, query_embedding_error) = match query_embedding_result {
@@ -1487,18 +1551,20 @@ pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Val
     if let Some(error) = query_embedding_error.as_ref() {
         record_terminal_worker_failure(&error.code, Instant::now());
     }
-    let embedded_count = approved
+    let embedded_count = index
+        .entries
         .iter()
         .filter(|item| item.embedding.is_some())
         .count();
-    let approved_total = approved.len();
+    let cached_total = index.entries.len();
     let terms = query
         .to_lowercase()
         .split_whitespace()
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    let mut ranked = approved
-        .into_iter()
+    let ranked = index
+        .entries
+        .iter()
         .enumerate()
         .filter_map(|(ordinal, item)| {
             let text = format!(
@@ -1543,25 +1609,26 @@ pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Val
             })
         })
         .collect::<Vec<_>>();
-    retain_top_k(&mut ranked, limit.clamp(1, 100), ranked_loop_order);
-    let ranked = ranked
-        .into_iter()
-        .map(|candidate| {
-            let item = candidate.item;
-            json!({
-                "id": item.entry.id,
-                "name": item.entry.name,
-                "path": item.entry.path,
-                "folder": item.entry.folder,
-                "tags": item.entry.tags,
-                "score": candidate.score,
-                "semantic": candidate.semantic_similarity.is_some(),
-                "similarity": candidate.semantic_similarity,
-                "lexical": candidate.lexical,
-                "analysis": item.analysis,
-            })
+    let ranked = valid_ranked_top_k(ranked, limit.clamp(1, 100), |item| {
+        is_approved_and_current(item, &approved_roots)
+    })
+    .into_iter()
+    .map(|candidate| {
+        let item = candidate.item;
+        json!({
+            "id": item.entry.id,
+            "name": item.entry.name,
+            "path": item.entry.path,
+            "folder": item.entry.folder,
+            "tags": item.entry.tags,
+            "score": candidate.score,
+            "semantic": candidate.semantic_similarity.is_some(),
+            "similarity": candidate.semantic_similarity,
+            "lexical": candidate.lexical,
+            "analysis": item.analysis,
         })
-        .collect::<Vec<_>>();
+    })
+    .collect::<Vec<_>>();
     let semantic_available = query_embedding.is_some();
     // Query embedding can take several seconds. Read the atomic state at the
     // end so callers can continue polling only while indexing is still active.
@@ -1574,8 +1641,74 @@ pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Val
         live_status["last_error"].as_str(),
     );
     Ok(
-        json!({"query": query, "semantic_available": semantic_available, "degraded": !semantic_available, "degrade_code": degrade_code, "degrade_reason": degrade_reason, "results": ranked, "index": {"total": approved_total, "embedded": embedded_count, "indexing": indexing, "last_error": live_status["last_error"], "retry_pending": live_status["retry_pending"], "retry_after_seconds": live_status["retry_after_seconds"]}}),
+        json!({"query": query, "semantic_available": semantic_available, "degraded": !semantic_available, "degrade_code": degrade_code, "degrade_reason": degrade_reason, "results": ranked, "index": {"total": cached_total, "embedded": embedded_count, "count_scope":"cached_entries", "indexing": indexing, "last_error": live_status["last_error"], "retry_pending": live_status["retry_pending"], "retry_after_seconds": live_status["retry_after_seconds"]}}),
     )
+}
+
+/// Searches approved loop items against an audio vector from the active shared
+/// EmbeddingGemma space. This supports sound-to-sound search without exposing
+/// the index or allowing callers to bypass the approved-folder fence.
+pub(crate) fn search_by_embedding(
+    config_dir: &Path,
+    query: &crate::sound_embedding::SoundEmbedding,
+    limit: usize,
+) -> Result<Value, String> {
+    let active =
+        crate::sound_embedding::active_audio_space_for(config_dir).map_err(|error| error.code)?;
+    if !query.matches_space(&active) {
+        return Err("embedding_space_mismatch".to_owned());
+    }
+    let _ = request_refresh(config_dir, false);
+    let settings = crate::settings::load_settings(&config_dir.join("settings.json"))?;
+    let index = read_index_cached(&config_dir.join(INDEX_FILE));
+    let roots = settings
+        .library
+        .loop_folders
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .collect::<Vec<_>>();
+    let candidates = index
+        .entries
+        .iter()
+        .filter_map(|item| {
+            let vector = item
+                .embedding
+                .as_ref()
+                .filter(|embedding| embedding.matches_space(&active))?;
+            let similarity = query
+                .vector
+                .iter()
+                .zip(&vector.vector)
+                .map(|(a, b)| a * b)
+                .sum::<f32>();
+            (f64::from(similarity) >= MIN_SEMANTIC_SIMILARITY)
+                .then_some(RankedAudioLoop { item, similarity })
+        })
+        .collect::<Vec<_>>();
+    let results = valid_ranked_audio_top_k(candidates, limit.clamp(1, 100), |item| {
+        is_approved_and_current(item, &roots)
+    })
+    .into_iter()
+    .map(|candidate| {
+        let item = candidate.item;
+        json!({
+            "kind":"loop",
+            "stable_id":item.entry.id,
+            "name":item.entry.name,
+            "tags":item.entry.tags,
+            "similarity":candidate.similarity,
+            "analysis":item.analysis,
+        })
+    })
+    .collect::<Vec<_>>();
+    Ok(json!({
+        "semantic_available":true,
+        "degraded":false,
+        "results":results,
+        "model_id":query.model_id,
+        "model_revision":query.revision,
+        "normalization":query.normalization,
+    }))
 }
 
 /// Returns a loop's analysis and source details without exposing its vector.
@@ -1606,6 +1739,57 @@ pub(crate) fn inspect(config_dir: &Path, id: &str) -> Result<Value, String> {
     )
 }
 
+/// Resolves a stable loop ID for import after rechecking the approved-root and
+/// file-version fences used by search and inspection.
+pub(crate) fn approved_path_for_id(config_dir: &Path, id: &str) -> Result<PathBuf, String> {
+    let index = read_index(&config_dir.join(INDEX_FILE));
+    let item = index
+        .entries
+        .into_iter()
+        .find(|item| item.entry.id == id)
+        .ok_or_else(|| "loop was not found in the approved library".to_owned())?;
+    let settings = crate::settings::load_settings(&config_dir.join("settings.json"))?;
+    let approved_roots = settings
+        .library
+        .loop_folders
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .collect::<Vec<_>>();
+    if !is_approved_and_current(&item, &approved_roots) {
+        let _ = request_refresh(config_dir, false);
+        return Err("loop metadata is stale or outside the approved library".to_owned());
+    }
+    let path = Path::new(&item.entry.path)
+        .canonicalize()
+        .map_err(|_| "loop source is unavailable".to_owned())?;
+    if !path.is_file() || !approved_roots.iter().any(|root| path.starts_with(root)) {
+        return Err("loop source is unavailable".to_owned());
+    }
+    Ok(path)
+}
+
+/// Reuses an approved loop vector when it belongs to the active shared model space.
+pub(crate) fn embedding_for_id(
+    config_dir: &Path,
+    id: &str,
+) -> Option<crate::sound_embedding::SoundEmbedding> {
+    let active = crate::sound_embedding::active_audio_space_for(config_dir).ok()?;
+    let settings = crate::settings::load_settings(&config_dir.join("settings.json")).ok()?;
+    let roots = settings
+        .library
+        .loop_folders
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .collect::<Vec<_>>();
+    read_index_cached(&config_dir.join(INDEX_FILE))
+        .entries
+        .iter()
+        .find(|item| item.entry.id == id && is_approved_and_current(item, &roots))?
+        .embedding
+        .clone()
+        .filter(|embedding| embedding.matches_space(&active))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1613,61 +1797,106 @@ mod tests {
     static SEARCH_TEST_GUARD: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn top_k_matches_full_stable_sort_with_ties() {
-        let values = (0..500)
-            .map(|ordinal| (((ordinal * 37) % 23) as f32 / 23.0, ordinal))
-            .collect::<Vec<_>>();
-        let order = |left: &(f32, usize), right: &(f32, usize)| {
-            right
-                .0
-                .partial_cmp(&left.0)
-                .unwrap()
-                .then_with(|| left.1.cmp(&right.1))
+    fn validation_after_ranking_skips_stale_candidates_and_refills_top_k() {
+        let make_item = |id: &str| IndexedLoop {
+            entry: LoopEntry {
+                id: id.to_owned(),
+                name: id.to_owned(),
+                path: format!("/{id}.wav"),
+                folder: "/".to_owned(),
+                tags: Vec::new(),
+            },
+            size: 1,
+            modified_ns: 1,
+            embedding: None,
+            analysis: Value::Null,
+            embedding_failure: None,
         };
-        let mut expected = values.clone();
-        expected.sort_by(order);
-        expected.truncate(47);
-        let mut actual = values;
-        retain_top_k(&mut actual, 47, order);
-        assert_eq!(actual, expected);
+        let stale = make_item("stale");
+        let first_valid = make_item("first-valid");
+        let second_valid = make_item("second-valid");
+        let candidates = vec![
+            RankedLoop {
+                item: &stale,
+                score: 1.0,
+                semantic_similarity: None,
+                lexical: 1.0,
+                ordinal: 0,
+            },
+            RankedLoop {
+                item: &first_valid,
+                score: 0.9,
+                semantic_similarity: None,
+                lexical: 0.9,
+                ordinal: 1,
+            },
+            RankedLoop {
+                item: &second_valid,
+                score: 0.8,
+                semantic_similarity: None,
+                lexical: 0.8,
+                ordinal: 2,
+            },
+        ];
+
+        let results = valid_ranked_top_k(candidates, 2, |item| item.entry.id != "stale");
+
+        assert_eq!(
+            results
+                .iter()
+                .map(|candidate| candidate.item.entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["first-valid", "second-valid"]
+        );
     }
 
-    /// Run with `cargo test -p float-desktop top_k_ranking_microbenchmark -- --ignored --nocapture`.
     #[test]
-    #[ignore = "repeatable ranking microbenchmark; run explicitly when changing top-k ranking"]
-    fn top_k_ranking_microbenchmark() {
-        let values = (0..40_000)
-            .map(|ordinal| (((ordinal * 7_919) % 100_003) as f32 / 100_003.0, ordinal))
-            .collect::<Vec<_>>();
-        let order = |left: &(f32, usize), right: &(f32, usize)| {
-            right
-                .0
-                .partial_cmp(&left.0)
-                .unwrap()
-                .then_with(|| left.1.cmp(&right.1))
+    fn audio_validation_after_ranking_refills_top_k_and_keeps_id_tie_order() {
+        let make_item = |id: &str| IndexedLoop {
+            entry: LoopEntry {
+                id: id.to_owned(),
+                name: id.to_owned(),
+                path: format!("/{id}.wav"),
+                folder: "/".to_owned(),
+                tags: Vec::new(),
+            },
+            size: 1,
+            modified_ns: 1,
+            embedding: None,
+            analysis: Value::Null,
+            embedding_failure: None,
         };
-        let mut full_samples = Vec::with_capacity(15);
-        let mut top_k_samples = Vec::with_capacity(15);
-        for _ in 0..15 {
-            let mut full = values.clone();
-            let started = Instant::now();
-            full.sort_by(order);
-            full.truncate(100);
-            full_samples.push(started.elapsed());
+        let stale = make_item("0-stale");
+        let tied_later_id = make_item("b-valid");
+        let tied_earlier_id = make_item("a-valid");
+        let lower = make_item("lower");
+        let candidates = vec![
+            RankedAudioLoop {
+                item: &stale,
+                similarity: 0.99,
+            },
+            RankedAudioLoop {
+                item: &tied_later_id,
+                similarity: 0.9,
+            },
+            RankedAudioLoop {
+                item: &tied_earlier_id,
+                similarity: 0.9,
+            },
+            RankedAudioLoop {
+                item: &lower,
+                similarity: 0.8,
+            },
+        ];
 
-            let mut top_k = values.clone();
-            let started = Instant::now();
-            retain_top_k(&mut top_k, 100, order);
-            top_k_samples.push(started.elapsed());
-            assert_eq!(top_k, full);
-        }
-        full_samples.sort_unstable();
-        top_k_samples.sort_unstable();
-        eprintln!(
-            "40k candidates, top 100, 15 runs: full-sort median {:?}; top-k median {:?}; speedup {:.2}x",
-            full_samples[7],
-            top_k_samples[7],
-            full_samples[7].as_secs_f64() / top_k_samples[7].as_secs_f64(),
+        let results = valid_ranked_audio_top_k(candidates, 2, |item| item.entry.id != "0-stale");
+
+        assert_eq!(
+            results
+                .iter()
+                .map(|candidate| candidate.item.entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a-valid", "b-valid"]
         );
     }
 
@@ -2119,7 +2348,9 @@ mod tests {
         REFRESH_REQUESTED.store(false, Ordering::Release);
 
         assert_eq!(response["results"].as_array().unwrap().len(), 0);
-        assert_eq!(response["index"]["total"], 0);
+        assert_eq!(response["index"]["total"], 1);
+        assert_eq!(response["index"]["embedded"], 1);
+        assert_eq!(response["index"]["count_scope"], "cached_entries");
     }
 
     #[test]
@@ -2898,6 +3129,49 @@ mod tests {
 
         assert!(inspect(config_dir, "outside-loop").is_err());
         assert!(!REFRESH_REQUESTED.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn stable_loop_id_resolution_rechecks_approval_and_file_stamp() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path();
+        let approved_root = config_dir.join("approved-loops");
+        std::fs::create_dir(&approved_root).unwrap();
+        let source = approved_root.join("loop.wav");
+        std::fs::write(&source, b"approved loop bytes").unwrap();
+        let mut settings = AppSettings::default();
+        settings.library.loop_folders.push(approved_root.clone());
+        std::fs::write(
+            config_dir.join("settings.json"),
+            serde_json::to_vec(&settings).unwrap(),
+        )
+        .unwrap();
+        let entry = list_approved_library(&settings).remove(0);
+        let (size, modified_ns) = file_stamp(&source);
+        write_index(
+            &config_dir.join(INDEX_FILE),
+            &LoopIndex {
+                version: INDEX_VERSION,
+                entries: vec![IndexedLoop {
+                    entry: entry.clone(),
+                    size,
+                    modified_ns,
+                    embedding: None,
+                    analysis: Value::Null,
+                    embedding_failure: None,
+                }],
+                last_error: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            approved_path_for_id(config_dir, &entry.id).unwrap(),
+            source.canonicalize().unwrap()
+        );
+        std::fs::write(&source, b"changed loop contents").unwrap();
+        assert!(approved_path_for_id(config_dir, &entry.id).is_err());
     }
 
     #[test]

@@ -11,6 +11,8 @@ mod agent_music_operations;
 mod agent_plugin_presets;
 mod agent_runtime_operations;
 mod agent_sound_recording;
+mod agent_trace;
+mod agent_track_presets;
 mod ai_planning;
 /// AI provider clients and types.
 pub mod ai_provider;

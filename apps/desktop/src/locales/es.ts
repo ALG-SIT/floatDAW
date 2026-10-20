@@ -4,6 +4,13 @@ import type { MessageKey } from "./en";
 /** Spanish UI dictionary. Keys must exactly match the English dictionary. */
 export const es: Record<MessageKey, string> = {
   ...en,
+  "acp.settledOk": "El trabajo en segundo plano ha terminado",
+  "acp.settledOkDetail": "Las importaciones y exportaciones han terminado. No se ha verificado la calidad del audio.",
+  "acp.settledIncomplete": "El trabajo en segundo plano requiere atención",
+  "acp.settledFailed": "Al menos un trabajo en segundo plano ha fallado.",
+  "acp.resumeHistoryUnavailable": "Sesión reanudada. Los mensajes anteriores no están disponibles en esta vista.",
+  "acp.pendingImports": "Quedan {count} importación(es) pendientes",
+  "acp.pendingExport": "Queda una exportación pendiente",
   "acp.activityMeasurement": "Medición de audio",
   "acp.activityBars": "Compases {bars}",
   "acp.activityProject": "Proyecto: {tracks} pistas · {notes} notas",

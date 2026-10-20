@@ -27,3 +27,9 @@ Partner、GUI、外部Agent、headlessとも同じ能力を使う。状態、cap
 - [評価](../evaluation/SKILL.md)
 - [ミックス](../mixing/SKILL.md)
 - [納品](../delivery/SKILL.md)
+
+## 長い編集と失敗からの復帰
+
+`get_capabilities`の`max_batch_size`は一回の編集、`max_history_size`はまとめて戻す履歴の上限である。音符列には`create_midi_part`と`write_notes`を使い、一音ずつCommandを作らない。曲を工程ごとに編集し、各結果のrevisionを次の操作へ渡す。一括で成功させる必要がある操作を、拒否回避のために分割しない。
+
+エラーの`commit_applied`がtrueなら同じ編集を再実行しない。取り込み・書き出しはjobの完了を確認し、開始しただけで成功にしない。音源の挿入、音色のロード、発音の確認を別々に行う。

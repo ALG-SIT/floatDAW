@@ -109,6 +109,206 @@ fn common_execution_is_revision_fenced_and_retains_undo() {
 }
 
 #[test]
+fn metadata_backed_plugin_parameter_edit_is_fenced_undoable_and_permission_checked() {
+    let (service, external, _) = api();
+    let track_id = TrackId::from_uuid(Uuid::new_v4());
+    let instance = float_core::InstanceId::from_uuid(Uuid::new_v4());
+    external
+        .execute_commands(Batch::new(
+            "Prepare EQ parameter contract",
+            vec![
+                Command::AddTrack(AddTrack {
+                    id: track_id,
+                    kind: TrackKind::Midi,
+                    name: "EQ contract".into(),
+                }),
+                Command::InsertEffect(float_core::InsertEffect {
+                    track: track_id,
+                    instance,
+                    plugin_id: "builtin:float.eq".into(),
+                    at: 0,
+                }),
+            ],
+        ))
+        .unwrap();
+
+    let metadata = external
+        .agent_call("get_parameter_metadata", json!({}))
+        .unwrap();
+    let instance_prefix = format!("{}:", instance.as_uuid());
+    let filtered_metadata = external
+        .agent_call(
+            "get_parameter_metadata",
+            json!({"instance_id":instance.as_uuid()}),
+        )
+        .unwrap();
+    assert!(!filtered_metadata.as_array().unwrap().is_empty());
+    assert!(
+        filtered_metadata
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|parameter| parameter["id"]
+                .as_str()
+                .unwrap()
+                .starts_with(&instance_prefix))
+    );
+    let expected_filtered: Vec<_> = metadata
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|parameter| {
+            parameter["id"]
+                .as_str()
+                .unwrap()
+                .starts_with(&instance_prefix)
+        })
+        .cloned()
+        .collect();
+    assert_eq!(filtered_metadata.as_array().unwrap(), &expected_filtered);
+    assert_eq!(
+        external
+            .agent_call(
+                "get_parameter_metadata",
+                json!({"instance_id":Uuid::new_v4()}),
+            )
+            .unwrap_err()
+            .code(),
+        ToolErrorCode::NotFound
+    );
+    let parameter = metadata
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|parameter| {
+            parameter["id"]
+                .as_str()
+                .unwrap()
+                .starts_with(&instance_prefix)
+        })
+        .unwrap();
+    let parameter_id = parameter["id"].as_str().unwrap();
+    let value =
+        (parameter["minimum"].as_f64().unwrap() + parameter["maximum"].as_f64().unwrap()) / 2.0;
+    let revision = external.get_project_overview().unwrap().revision;
+    let set = json!({
+        "parameter_id": parameter_id,
+        "value": value,
+        "expected_revision": revision,
+    });
+    external
+        .agent_call("set_plugin_parameter", set.clone())
+        .unwrap();
+    let committed_revision = external.get_project_overview().unwrap().revision;
+    let committed = service.snapshot().unwrap();
+    let effect = committed
+        .project()
+        .tracks()
+        .iter()
+        .find(|track| track.id() == track_id)
+        .unwrap()
+        .chain()
+        .iter()
+        .find(|effect| effect.id() == instance)
+        .unwrap();
+    let raw_parameter_id = parameter_id.split_once(':').unwrap().1;
+    assert_eq!(effect.params().get(raw_parameter_id), Some(&value));
+
+    let before_invalid = external.get_project_overview().unwrap().revision;
+    let mut unknown = set.clone();
+    unknown["parameter_id"] = json!(format!("{}missing", instance_prefix));
+    unknown["expected_revision"] = json!(before_invalid);
+    assert_eq!(
+        external
+            .agent_call("set_plugin_parameter", unknown)
+            .unwrap_err()
+            .code(),
+        ToolErrorCode::NotFound
+    );
+    let mut out_of_range = set.clone();
+    out_of_range["value"] = json!(parameter["maximum"].as_f64().unwrap() + 1.0);
+    out_of_range["expected_revision"] = json!(before_invalid);
+    assert_eq!(
+        external
+            .agent_call("set_plugin_parameter", out_of_range)
+            .unwrap_err()
+            .code(),
+        ToolErrorCode::Validation
+    );
+    let mut stale = set.clone();
+    stale["expected_revision"] = json!(revision);
+    assert_eq!(
+        external
+            .agent_call("set_plugin_parameter", stale)
+            .unwrap_err()
+            .code(),
+        ToolErrorCode::StaleDraft
+    );
+    assert_eq!(
+        external.get_project_overview().unwrap().revision,
+        before_invalid
+    );
+
+    external
+        .agent_call("undo", json!({"expected_revision":committed_revision}))
+        .unwrap();
+    let undone = service.snapshot().unwrap();
+    let effect = undone
+        .project()
+        .tracks()
+        .iter()
+        .find(|track| track.id() == track_id)
+        .unwrap()
+        .chain()
+        .iter()
+        .find(|effect| effect.id() == instance)
+        .unwrap();
+    assert!(!effect.params().contains_key(raw_parameter_id));
+    external
+        .agent_call("redo", json!({"expected_revision":undone.revision().get()}))
+        .unwrap();
+    let redone = service.snapshot().unwrap();
+    let effect = redone
+        .project()
+        .tracks()
+        .iter()
+        .find(|track| track.id() == track_id)
+        .unwrap()
+        .chain()
+        .iter()
+        .find(|effect| effect.id() == instance)
+        .unwrap();
+    assert_eq!(effect.params().get(raw_parameter_id), Some(&value));
+
+    let readonly = ToolApi::new_with_draft_store(
+        service,
+        "readonly-parameter-contract",
+        PermissionLevel::ReadOnly,
+        None,
+        external.draft_store(),
+    );
+    let current_revision = readonly.get_project_overview().unwrap().revision;
+    assert_eq!(
+        readonly
+            .agent_call(
+                "set_plugin_parameter",
+                json!({
+                    "parameter_id": parameter_id,
+                    "value": value,
+                    "expected_revision": current_revision,
+                }),
+            )
+            .unwrap_err()
+            .code(),
+        ToolErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        readonly.get_project_overview().unwrap().revision,
+        current_revision
+    );
+}
+
+#[test]
 fn save_project_rejects_read_only_principals_before_touching_persistence() {
     let (service, external, _) = api();
     let directory = tempfile::tempdir().unwrap();
@@ -496,4 +696,56 @@ fn proposal_and_preview_revision_fences_are_published_and_enforced() {
         )
         .unwrap_err();
     assert_eq!(invalid.code(), ToolErrorCode::Validation);
+}
+
+#[test]
+fn agent_run_crosses_64_commands_and_keeps_exact_grouped_undo() {
+    let (_, external, internal) = api();
+    let id = TrackId::from_uuid(Uuid::new_v4());
+    external.execute_commands_at_revision(track(id), 0).unwrap();
+    let run = external.for_agent_run(
+        "long-acp-run",
+        Some(float_core::UndoGroup {
+            id: Uuid::new_v4(),
+            label: "Long production".into(),
+        }),
+    );
+    let capabilities = run.get_capabilities().unwrap();
+    assert_eq!(capabilities.max_batch_size, 64);
+    assert_eq!(capabilities.max_history_size, 4096);
+    let before = run.current_project().unwrap().0;
+    for index in 0..65 {
+        let command = Command::SetTrackParam(float_core::SetTrackParam {
+            track: id,
+            value: float_core::TrackParam::Volume(
+                float_core::Db::new(-1.0 - index as f64 * 0.1).unwrap(),
+            ),
+        });
+        run.execute_commands_at_revision(Batch::new("Mix", vec![command]), index + 1)
+            .unwrap();
+    }
+    let (after, revision) = run.current_project().unwrap();
+    assert_eq!(revision, 66);
+    let oversized = Batch::new(
+        "Too many",
+        (0..65)
+            .map(|_| {
+                Command::SetTrackParam(float_core::SetTrackParam {
+                    track: id,
+                    value: float_core::TrackParam::Mute(false),
+                })
+            })
+            .collect(),
+    );
+    let error = run
+        .execute_commands_at_revision(oversized, revision)
+        .unwrap_err();
+    assert_eq!(error.details()["maximum"], 64);
+    assert_eq!(error.details()["commit_applied"], false);
+    let undo = internal.history_move_confirmed(false, revision).unwrap();
+    assert_eq!(internal.current_project().unwrap().0, before);
+    internal
+        .history_move_confirmed(true, undo["revision"].as_u64().unwrap())
+        .unwrap();
+    assert_eq!(internal.current_project().unwrap().0, after);
 }

@@ -381,6 +381,11 @@ fn create_midi_part(
         "instrument".into(),
         json!(new_effect_short_id(project, instance.as_uuid())),
     );
+    created.insert(
+        "instrument_instance_id".into(),
+        json!(instance.as_uuid().to_string()),
+    );
+    created.insert("instance_id".into(), json!(instance.as_uuid().to_string()));
     let summary = format!(
         "Created MIDI track \"{name}\" ({}) with {} note(s) in bars {}.",
         instrument.name,
@@ -664,6 +669,11 @@ fn set_instrument(
                 "instrument".into(),
                 json!(new_effect_short_id(project, instance.as_uuid())),
             );
+            created.insert(
+                "instrument_instance_id".into(),
+                json!(instance.as_uuid().to_string()),
+            );
+            created.insert("instance_id".into(), json!(instance.as_uuid().to_string()));
             Batch::new(
                 format!("Set instrument on \"{}\"", track.name()),
                 vec![Command::InsertEffect(InsertEffect {
@@ -716,6 +726,11 @@ fn set_instrument(
                         "instrument".into(),
                         json!(new_effect_short_id(project, new.id().as_uuid())),
                     );
+                    created.insert(
+                        "instrument_instance_id".into(),
+                        json!(new.id().as_uuid().to_string()),
+                    );
+                    created.insert("instance_id".into(), json!(new.id().as_uuid().to_string()));
                     continue;
                 }
                 // The saved plug-in state goes back first so parameter overrides land on top of it.
@@ -882,6 +897,11 @@ fn add_effect(
     let new_id = new_effect_short_id(project, instance.as_uuid());
     let mut created = Map::new();
     created.insert("effect".into(), json!(new_id));
+    created.insert(
+        "effect_instance_id".into(),
+        json!(instance.as_uuid().to_string()),
+    );
+    created.insert("instance_id".into(), json!(instance.as_uuid().to_string()));
     let summary = format!(
         "Added {} [{new_id}] to {}{}.",
         entry.name,

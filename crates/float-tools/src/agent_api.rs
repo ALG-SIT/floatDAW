@@ -43,6 +43,12 @@ arguments!(SkillArgs { skill_id: String });
 arguments!(ToolSchemaArgs { method: String });
 arguments!(TrackArgs { track_id: TrackId });
 arguments!(HistoryArgs { n: usize });
+arguments!(ParameterMetadataArgs { instance_id: Option<Uuid> });
+arguments!(SetPluginParameterArgs {
+    parameter_id: String,
+    value: f64,
+    expected_revision: u64
+});
 arguments!(BatchArgs { batch: Batch });
 arguments!(FxContextArgs { scope: float_core::IntentScope, parent_draft_id: Option<Uuid> });
 arguments!(SimilarityArgs {
@@ -127,7 +133,8 @@ pub fn decode_operation_arguments<T: serde::de::DeserializeOwned>(
         let path = error.path().to_string();
         let reason = redact_argument_error(&error.inner().to_string());
         let mut tool_error = ToolError::new(ToolErrorCode::Validation, message)
-            .with_detail("reason", reason)
+            .with_detail("reason", reason.clone())
+            .with_detail("argument_error", reason)
             .with_hint(
                 "Call get_agent_tool_schema (or find_tools first if it is not yet active) with this method for the exact parameter schema, fix the named field, and retry.",
             );
@@ -233,7 +240,7 @@ pub fn agent_tool_descriptions() -> Vec<AgentToolDescription> {
         ),
         entry::<ToolSchemaArgs>(
             "get_agent_tool_schema",
-            "Fetch one operation's parameter schema as needed; avoid putting the entire catalog in context.",
+            "Fetch one operation schema using the required method field, for example {\"method\":\"search_sounds\"}. Do not use operation or name as the argument key. Avoid putting the entire catalog in context.",
         ),
         entry::<Empty>(
             "list_production_skills",
@@ -263,9 +270,13 @@ pub fn agent_tool_descriptions() -> Vec<AgentToolDescription> {
             "get_command_schema",
             "Fetch one Command schema before constructing commands.",
         ),
-        entry::<Empty>(
+        entry::<ParameterMetadataArgs>(
             "get_parameter_metadata",
-            "Read valid parameter identifiers and ranges.",
+            "Optionally pass an exact plug-in instance UUID as instance_id to return only its live parameter IDs and ranges; omit instance_id to read all plug-ins. Use a returned parameter_id with set_plugin_parameter.",
+        ),
+        entry::<SetPluginParameterArgs>(
+            "set_plugin_parameter",
+            "Set one live parameter by exact parameter_id from get_parameter_metadata. Use its reported range and current expected_revision; stale revisions are rejected.",
         ),
         entry::<AnalysisArgs>(
             "analyze_audio",
@@ -289,7 +300,7 @@ pub fn agent_tool_descriptions() -> Vec<AgentToolDescription> {
         ),
         entry::<ExecuteArgs>(
             "execute_commands",
-            "Commit an atomic batch at the observed revision and retain Undo.",
+            "Commit an atomic batch at the observed revision and retain Undo. Each transaction is limited to max_batch_size from get_capabilities (normally 64 commands/affected entities); aggregate Undo uses a separate budget. Prefer create_midi_part/write_notes for note sequences instead of one Command per note.",
         ),
         entry::<Empty>(
             "list_drafts",
@@ -507,8 +518,12 @@ impl ToolApi {
                 encode(self.get_command_schema(p.kind)?)
             }
             "get_parameter_metadata" => {
-                let _: Empty = decode(params)?;
-                encode(self.get_parameter_metadata()?)
+                let p: ParameterMetadataArgs = decode(params)?;
+                encode(self.get_parameter_metadata_for_instance(p.instance_id)?)
+            }
+            "set_plugin_parameter" => {
+                let p: SetPluginParameterArgs = decode(params)?;
+                encode(self.set_plugin_parameter(&p.parameter_id, p.value, p.expected_revision)?)
             }
             "analyze_audio" => {
                 let p: AnalysisArgs = decode(params)?;

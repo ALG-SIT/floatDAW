@@ -4,6 +4,13 @@ import type { MessageKey } from "./en";
 /** Swedish UI dictionary. Keys must exactly match the English dictionary. */
 export const sv: Record<MessageKey, string> = {
   ...en,
+  "acp.settledOk": "Bakgrundsarbetet är klart",
+  "acp.settledOkDetail": "Import och export är klara. Ljudkvaliteten har inte verifierats.",
+  "acp.settledIncomplete": "Bakgrundsarbetet kräver uppmärksamhet",
+  "acp.settledFailed": "Minst ett bakgrundsjobb misslyckades.",
+  "acp.resumeHistoryUnavailable": "Sessionen har återupptagits. Tidigare meddelanden visas inte här.",
+  "acp.pendingImports": "{count} import(er) väntar",
+  "acp.pendingExport": "En export väntar",
   "acp.activityMeasurement": "Ljudmätning",
   "acp.activityBars": "Takter {bars}",
   "acp.activityProject": "Projekt: {tracks} spår · {notes} noter",

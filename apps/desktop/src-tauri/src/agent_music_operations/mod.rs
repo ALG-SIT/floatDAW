@@ -122,7 +122,9 @@ struct WriteNotesArgs {
 struct SetTrackMixArgs {
     /// Track name or short ID.
     track: String,
-    /// Absolute track gain in dB. Not with gain_change_db.
+    /// Absolute post-effect fader gain in dB. Not with gain_change_db.
+    /// On the master this also changes the level after its limiter; remeasure
+    /// the complete output instead of treating the limiter ceiling as output peak.
     #[serde(default)]
     gain_db: Option<f64>,
     /// Relative gain change in dB (e.g. -3). Not with gain_db.
@@ -207,11 +209,11 @@ pub(crate) fn descriptions() -> Vec<AgentToolDescription> {
         ),
         description::<ListSoundsArgs>(
             "list_sounds",
-            "List instruments, effects, or factory sampler presets by name, ID, role, and source.",
+            "List sounds. The required kind must be instrument, effect, or preset; optionally filter by query and limit.",
         ),
         description::<CreateMidiPartArgs>(
             "create_midi_part",
-            "Create a MIDI track with an instrument and a clip of notes in one undoable step. Targets and ticks are resolved for you.",
+            "Create a MIDI track with an instrument and a clip of notes in one undoable step. Returns short IDs for display and full instance_id/instrument_instance_id UUIDs for follow-up plug-in sound operations.",
         ),
         description::<WriteNotesArgs>(
             "write_notes",
@@ -223,15 +225,15 @@ pub(crate) fn descriptions() -> Vec<AgentToolDescription> {
         ),
         description::<SetInstrumentArgs>(
             "set_instrument",
-            "Change the instrument of a MIDI track. Replacing an existing instrument rebuilds the effect chain and needs destructive-action approval.",
+            "Change the instrument of a MIDI track. Returns full instance_id/instrument_instance_id UUIDs for follow-up plug-in sound operations. Replacing an existing instrument rebuilds the effect chain and needs destructive-action approval.",
         ),
         description::<AddEffectArgs>(
             "add_effect",
-            "Insert an effect on a track, optionally at a position and with initial parameter values.",
+            "Insert an effect on a track, optionally at a position and with initial parameter values. Returns full instance_id/effect_instance_id UUIDs for follow-up plug-in sound operations.",
         ),
         description::<SetEffectParamsArgs>(
             "set_effect_params",
-            "Set parameters of an effect (by effect ID) or bypass/enable it.",
+            "Set built-in effect parameters by name (by effect ID) or bypass/enable it. For external AU/VST3 numeric parameters, call get_parameter_metadata and set_plugin_parameter with an exact returned ID and value within its reported range.",
         ),
     ]
 }

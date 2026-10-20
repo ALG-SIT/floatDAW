@@ -8,6 +8,9 @@ use tokio_util::sync::CancellationToken;
 #[derive(Default)]
 pub(super) struct Gate {
     pub api: Option<Arc<ToolApi>>,
+    pub run_api: Option<Arc<ToolApi>>,
+    pub jobs: Mutex<super::jobs::Jobs>,
+    pub trace: Option<Arc<Mutex<crate::agent_trace::TraceWriter>>>,
     pub activity: Option<Arc<dyn Fn(Value) + Send + Sync>>,
 }
 
@@ -38,6 +41,7 @@ fn allowed(name: &str) -> bool {
             | "get_history"
             | "get_command_schema"
             | "get_parameter_metadata"
+            | "set_plugin_parameter"
             | "analyze_audio"
             | "analyze_project"
             | "render_preview"
@@ -51,6 +55,37 @@ fn allowed(name: &str) -> bool {
             | "transport_stop"
             | "transport_seek"
             | "transport_set_loop"
+            | "search_loop_library"
+            | "load_loop_into_track"
+            | "get_loop_library_index_status"
+            | "inspect_loop_library_item"
+            | "refresh_loop_library_index"
+            | "get_plugin_catalog"
+            | "get_plugin_scan_status"
+            | "open_plugin_editor"
+            | "get_plugin_editor_state"
+            | "get_plugin_editor_meters"
+            | "preview_plugin_editor_parameter"
+            | "get_plugin_bus_layouts"
+            | "query_track_meters"
+            | "query_master_meter"
+            | "query_master_spectrum"
+            | "query_gain_reduction_meters"
+            | "list_plugin_presets"
+            | "load_plugin_preset"
+            | "save_plugin_preset"
+            | "search_plugin_sounds"
+            | "get_plugin_sound"
+            | "load_plugin_sound"
+            | "get_plugin_sound_capture_status"
+            | "index_plugin_sounds"
+            | "search_sounds"
+            | "save_track_preset"
+            | "list_track_presets"
+            | "load_track_preset"
+            | "export_audio"
+            | "get_export_status"
+            | "get_import_status"
     )
 }
 
@@ -76,16 +111,64 @@ impl Gate {
                 );
             }
         };
+        let requested_job = params
+            .get("job_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let started = std::time::Instant::now();
+        let before_revision = api.current_project().ok().map(|(_, revision)| revision);
+        if let Some(trace) = &self.trace
+            && let Ok(mut trace) = trace.lock()
+        {
+            trace.event(
+                "tool_start",
+                json!({"call_id":id, "name":name,
+                "arguments":params, "revision_before":before_revision}),
+            );
+        }
         emit("in_progress", Value::Null);
-        let result =
-            if name == "get_agent_tool_schema" && !params["method"].as_str().is_some_and(allowed) {
-                Err(float_tools::ToolError::new(
-                    float_tools::ToolErrorCode::PermissionDenied,
-                    "Operation is not available to this agent.",
-                ))
-            } else {
-                api.agent_call(name, params)
-            };
+        let mut result = if name == "get_agent_tool_schema" && params["method"].as_str().is_none() {
+            Err(float_tools::ToolError::new(
+                    float_tools::ToolErrorCode::Validation,
+                    "get_agent_tool_schema requires a method field, for example {\"method\":\"search_sounds\"}.",
+                ).with_hint("Use the required field method. The field operation is not supported."))
+        } else if name == "get_agent_tool_schema" && !params["method"].as_str().is_some_and(allowed)
+        {
+            Err(float_tools::ToolError::new(
+                float_tools::ToolErrorCode::PermissionDenied,
+                "Operation is not available to this agent.",
+            ))
+        } else {
+            api.agent_call(name, params)
+        };
+        if let Ok(value) = &mut result
+            && let Ok((_, revision)) = api.current_project()
+        {
+            annotate_revision(value, revision);
+        }
+        if let Ok(value) = &result
+            && let Ok(mut jobs) = self.jobs.lock()
+        {
+            jobs.observe(name, requested_job.as_deref(), value);
+        }
+        if let Some(trace) = &self.trace
+            && let Ok(mut trace) = trace.lock()
+        {
+            trace.event(
+                "tool",
+                json!({"call_id":id, "name":name,
+                "result":result.as_ref().ok(), "error":result.as_ref().err().map(public_error),
+                "is_error":result.is_err(), "latency_ms":started.elapsed().as_millis() as u64,
+                "revision_before":before_revision,
+                "revision_after":api.current_project().ok().map(|(_, revision)| revision)}),
+            );
+        }
+        if let Ok(result) = &result
+            && let Some(instance) = result.get("editor_open_request").and_then(Value::as_str)
+            && let Some(sink) = &self.activity
+        {
+            sink(json!({"type":"plugin_editor", "instance_id":instance}));
+        }
         emit(
             if result.is_ok() {
                 "completed"
@@ -102,10 +185,26 @@ impl Gate {
     }
 }
 
+fn annotate_revision(result: &mut Value, revision: u64) {
+    if let Some(fields) = result.as_object_mut() {
+        fields.insert("observed_revision".into(), json!(revision));
+        if fields
+            .get("revision")
+            .and_then(Value::as_u64)
+            .is_some_and(|committed| committed != revision)
+        {
+            fields.insert("state_changed_since_commit".into(), json!(true));
+            fields.insert("revision_hint".into(), json!("The commit revision is retained for provenance. The current state has advanced; read get_project_overview or inspect_track before the next edit."));
+        }
+    }
+}
+
 fn public_error(error: &float_tools::ToolError) -> Value {
     // Keep commit provenance so an agent never retries an already committed edit. Storage
     // errors may contain private paths, so their free-form `reason` stays inside Float.
     let details: serde_json::Map<String, Value> = [
+        "actual",
+        "maximum",
         "commit_applied",
         "history_entry_id",
         "before_revision",
@@ -122,7 +221,18 @@ fn public_error(error: &float_tools::ToolError) -> Value {
             .map(|value| (key.to_owned(), value.clone()))
     })
     .collect();
-    json!({"code":error.code(), "message":error.message(), "details":details})
+    let mut details = details;
+    // argument_error is explicitly sanitized by the shared decoder. A free-form
+    // persistence reason is never forwarded by this path.
+    for key in ["field", "argument_error"] {
+        if let Some(text) = error.details().get(key).and_then(Value::as_str) {
+            details.insert(
+                key.into(),
+                json!(text.chars().take(300).collect::<String>()),
+            );
+        }
+    }
+    json!({"code":error.code(), "message":error.message(), "details":details, "hint":error.hint()})
 }
 
 #[derive(Clone)]
@@ -266,9 +376,45 @@ mod tests {
         let captured = activity.clone();
         gate.activity = Some(Arc::new(move |event| captured.lock().unwrap().push(event)));
         gate.api = Some(api.clone());
+        let trace = Arc::new(Mutex::new(crate::agent_trace::TraceWriter::open(
+            temp.path(),
+            uuid::Uuid::new_v4(),
+        )));
+        gate.trace = Some(trace.clone());
+        let wrong_schema_field = gate.call(
+            "get_agent_tool_schema",
+            json!({"operation":"search_sounds"}),
+        );
+        assert_eq!(
+            wrong_schema_field.structured_content.as_ref().unwrap()["code"],
+            "validation"
+        );
+        assert!(
+            wrong_schema_field.structured_content.as_ref().unwrap()["message"]
+                .as_str()
+                .unwrap()
+                .contains("method")
+        );
         let metadata = gate.call("get_parameter_metadata", json!({}));
         assert_ne!(metadata.is_error, Some(true));
         assert!(metadata.structured_content.is_none());
+        let parameter_schema = gate.call(
+            "get_agent_tool_schema",
+            json!({"method":"set_plugin_parameter"}),
+        );
+        assert_eq!(
+            parameter_schema.structured_content.as_ref().unwrap()["method"],
+            "set_plugin_parameter"
+        );
+        let schema = &parameter_schema.structured_content.as_ref().unwrap()["parameters"];
+        let mut required = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|field| field.as_str().unwrap())
+            .collect::<Vec<_>>();
+        required.sort_unstable();
+        assert_eq!(required, ["expected_revision", "parameter_id", "value"]);
         assert_ne!(
             gate.call("execute_commands", params.clone()).is_error,
             Some(true)
@@ -327,7 +473,39 @@ mod tests {
             Some(true)
         );
         assert_eq!(api.current_project().unwrap().1, 1);
+        let path = trace.lock().unwrap().path().unwrap().to_owned();
+        let records: Vec<Value> = std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(records.iter().any(|line| line["kind"] == "tool_start"
+            && line["data"]["name"] == "execute_commands"
+            && line["data"]["arguments"]["expected_revision"] == 0));
+        assert!(records.iter().any(|line| line["kind"] == "tool"
+            && line["data"]["name"] == "execute_commands"
+            && line["data"]["is_error"] == false
+            && line["revision_after"] == 1));
+        assert!(
+            records.iter().any(
+                |line| line["kind"] == "tool" && line["data"]["error"]["code"] == "stale_draft"
+            )
+        );
     }
+    #[test]
+    fn post_commit_revision_observation_preserves_commit_provenance() {
+        let mut result = json!({"revision":2,"history_entry_id":7});
+        annotate_revision(&mut result, 3);
+        assert_eq!(result["revision"], 2);
+        assert_eq!(result["history_entry_id"], 7);
+        assert_eq!(result["observed_revision"], 3);
+        assert_eq!(result["state_changed_since_commit"], true);
+        assert!(result["revision_hint"].as_str().unwrap().contains("read"));
+        let mut unchanged = json!({"revision":3});
+        annotate_revision(&mut unchanged, 3);
+        assert!(unchanged.get("state_changed_since_commit").is_none());
+    }
+
     #[test]
     fn save_failure_keeps_commit_provenance_without_storage_paths() {
         let error = float_tools::ToolError::new(
@@ -343,6 +521,30 @@ mod tests {
         assert_eq!(result["details"]["history_entry_id"], 7);
         assert!(!result.to_string().contains("/private"));
     }
+    #[test]
+    fn sanitized_argument_errors_reach_agents_without_storage_reasons() {
+        #[derive(serde::Deserialize)]
+        struct Args {
+            _role: String,
+        }
+        let error = float_tools::decode_operation_arguments::<Args>(json!({}), "Invalid arguments")
+            .err()
+            .unwrap();
+        let result = public_error(&error);
+        assert!(
+            result["details"]["argument_error"]
+                .as_str()
+                .unwrap()
+                .contains("_role")
+        );
+        let storage = float_tools::ToolError::new(
+            float_tools::ToolErrorCode::PersistenceFailed,
+            "Save failed",
+        )
+        .with_detail("reason", "/private/sensitive/file");
+        assert!(public_error(&storage)["details"].get("reason").is_none());
+    }
+
     #[test]
     fn external_agents_cannot_confirm_or_discover_privileged_operations() {
         for name in [
@@ -360,6 +562,8 @@ mod tests {
         }
         assert!(allowed("execute_commands"));
         assert!(allowed("propose_commands"));
+        assert!(allowed("get_parameter_metadata"));
+        assert!(allowed("set_plugin_parameter"));
         for name in [
             "create_midi_part",
             "set_track_mix",
@@ -369,6 +573,49 @@ mod tests {
             "get_agent_tool_schema",
         ] {
             assert!(allowed(name));
+        }
+    }
+
+    #[test]
+    fn production_tools_are_explicitly_exposed_with_schema_discovery() {
+        for method in [
+            "search_loop_library",
+            "inspect_loop_library_item",
+            "load_loop_into_track",
+            "search_sounds",
+            "save_track_preset",
+            "list_track_presets",
+            "load_track_preset",
+            "get_plugin_catalog",
+            "set_plugin_parameter",
+            "get_plugin_editor_state",
+            "preview_plugin_editor_parameter",
+            "open_plugin_editor",
+            "list_plugin_presets",
+            "load_plugin_preset",
+            "save_plugin_preset",
+            "search_plugin_sounds",
+            "get_plugin_sound",
+            "load_plugin_sound",
+            "set_track_mix",
+            "export_audio",
+        ] {
+            assert!(
+                allowed(method),
+                "{method} must be discoverable and callable"
+            );
+        }
+        for method in [
+            "import_media_new_track",
+            "import_media_to_track",
+            "capture_start",
+            "cancel_export",
+            "save_project",
+            "undo",
+            "confirm_draft",
+            "request_draft_confirmation",
+        ] {
+            assert!(!allowed(method), "{method} must remain unavailable");
         }
     }
 }

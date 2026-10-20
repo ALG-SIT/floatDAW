@@ -4,6 +4,13 @@ import type { MessageKey } from "./en";
 /** Simplified Chinese UI dictionary. Keys must exactly match the English dictionary. */
 export const zhHans: Record<MessageKey, string> = {
   ...en,
+  "acp.settledOk": "后台任务已完成",
+  "acp.settledOkDetail": "导入和导出任务已完成。音频质量尚未验证。",
+  "acp.settledIncomplete": "后台任务需要处理",
+  "acp.settledFailed": "至少有一项后台任务失败。",
+  "acp.resumeHistoryUnavailable": "会话已恢复。此视图中无法显示之前的消息。",
+  "acp.pendingImports": "还有 {count} 项导入待处理",
+  "acp.pendingExport": "还有导出任务待处理",
   "acp.activityMeasurement": "音频测量",
   "acp.activityBars": "第{bars}小节",
   "acp.activityProject": "全曲：{tracks}轨 · {notes}个音符",

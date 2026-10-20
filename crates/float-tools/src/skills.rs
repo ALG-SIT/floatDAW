@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::{ToolError, ToolErrorCode, ToolResult};
 
 /// Current version of the bundled production skill package.
-pub const PRODUCTION_SKILLS_VERSION: &str = "1.0.0";
+pub const PRODUCTION_SKILLS_VERSION: &str = "1.1.0";
 
 const PRODUCTION: &str = include_str!("../skills/production/SKILL.md");
 const COMPOSITION: &str = include_str!("../skills/composition/SKILL.md");
