@@ -131,6 +131,8 @@ Codex ACP 2.2.2はFloat MCPだけを使い、Massive Xを開き、画像を取�
 
 4秒のオフライン音声は192,000 frames、−15.983 LUFS、−2.423 dBTPだった。`plugin_load_readiness_unverified`は残る。Null backendの再生中に取得したマスター出力は144,896 frames、peak 0.68791980、RMS 0.13205385、non-finite 0、dropped samples 0、silent frames 0である。取得後に停止してプロジェクトを保存した。
 
+保存したプロジェクトを別のGUIランタイムで開き直し、revision 4、1トラック、未保存変更なしを確認した。Anxious Arpのヘッダーとマクロ名を復元し、4秒の音声は−15.251 LUFS、−3.458 dBTPだった。終了時の`unsaved_changes_discarded`はfalseである。証拠は`windows-project-reopened-acceptance.json`、`windows-project-reopened-ready.png`、`windows-shutdown.json`に残す。
+
 WindowsのClaude ACP 0.93.0は接続と画像対応の広告まで確認した。promptの実行は`Authentication required`で拒否された。このPCのClaudeアカウントへのログインが必要であり、WindowsでClaudeが画像を操作したとは扱わない。Mac上のClaude ACP実行結果は前節のとおりである。
 
 ### 品質ゲートと証拠
