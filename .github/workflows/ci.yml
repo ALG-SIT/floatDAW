@@ -62,6 +62,9 @@ jobs:
       - name: Verify Windows scoped editor input
         if: runner.os == 'Windows'
         run: cargo test -p float-plugin-sandbox --lib native_editor::windows_computer::tests::input_is_local_unicode_capable_and_rejects_foreign_focus -- --exact --test-threads=1
+      - name: Verify npm starts in the Windows login terminal
+        if: runner.os == 'Windows'
+        run: cargo test -p float-desktop --lib acp::executable::tests::windows_npm_can_start_in_a_login_terminal -- --exact --ignored --test-threads=1
       - name: Verify native callbacks without the VST3 SDK
         if: runner.os == 'Windows'
         env:

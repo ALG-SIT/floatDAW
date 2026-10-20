@@ -155,21 +155,6 @@ pub(super) async fn authenticate(connection: Arc<Connection>, method: Value) -> 
     .map_err(|_| "Login terminal stopped".to_owned())?
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cursor_queries_span_reads_and_ignore_other_terminal_sequences() {
-        let mut queries = CursorQueries::default();
-        assert_eq!(queries.feed(b"text\x1b["), 0);
-        assert_eq!(queries.feed(b"6"), 0);
-        assert_eq!(queries.feed(b"n\x1b[6n"), 2);
-        assert_eq!(queries.feed(b"\x1b[31m\x1b[5n\x1b[?6n"), 0);
-        assert_eq!(queries.feed(b"\x1b\x1b[6n"), 1);
-    }
-}
-
 pub(super) fn write(connection: &Connection, text: &str) -> Result<(), String> {
     if text.len() > 4096 {
         return Err("Login input is too long".into());
@@ -183,4 +168,19 @@ pub(super) fn write(connection: &Connection, text: &str) -> Result<(), String> {
         .write_all(text.as_bytes())
         .and_then(|()| writer.flush())
         .map_err(|_| "Cannot write login input".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_queries_span_reads_and_ignore_other_terminal_sequences() {
+        let mut queries = CursorQueries::default();
+        assert_eq!(queries.feed(b"text\x1b["), 0);
+        assert_eq!(queries.feed(b"6"), 0);
+        assert_eq!(queries.feed(b"n\x1b[6n"), 2);
+        assert_eq!(queries.feed(b"\x1b[31m\x1b[5n\x1b[?6n"), 0);
+        assert_eq!(queries.feed(b"\x1b\x1b[6n"), 1);
+    }
 }
