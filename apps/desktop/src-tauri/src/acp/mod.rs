@@ -653,26 +653,27 @@ async fn launch(agent: Agent, facade: &DesktopFacade) -> Result<Arc<Connection>,
     tokio::spawn(async move {
         let _process_group = process_group;
         let mut reader = BufReader::new(stdout);
-        loop {
+        let reason = loop {
             let mut frame = Vec::new();
             let mut bounded = (&mut reader).take((MAX_FRAME + 1) as u64);
             let result = tokio::select! {
-                _ = pump.stop.cancelled() => break,
+                _ = pump.stop.cancelled() => break "cancelled",
                 result = bounded.read_until(b'\n', &mut frame) => result,
             };
             match result {
-                Ok(0) | Err(_) => break,
-                Ok(_) if frame.len() > MAX_FRAME => break,
+                Ok(0) => break "adapter_exited",
+                Err(_) => break "read_failed",
+                Ok(_) if frame.len() > MAX_FRAME => break "frame_too_large",
                 Ok(_) => match serde_json::from_slice(&frame) {
                     Ok(message) => {
                         if receive(&pump, message).await.is_err() {
-                            break;
+                            break "invalid_message";
                         }
                     }
-                    Err(_) => break,
+                    Err(_) => break "invalid_json",
                 },
             }
-        }
+        };
         pump.pause();
         pump.stop.cancel();
         if let Ok(mut pending) = pump.pending.lock() {
@@ -681,7 +682,7 @@ async fn launch(agent: Agent, facade: &DesktopFacade) -> Result<Arc<Connection>,
         drop(_process_group);
         let _ = child.kill().await;
         let _ = child.wait().await;
-        pump.event(json!({"type":"disconnected"}));
+        pump.event(json!({"type":"disconnected", "reason":reason}));
     });
     let result = connection.rpc("initialize", json!({"protocolVersion":1,"clientInfo":{"name":"float-daw","version":env!("CARGO_PKG_VERSION")},"clientCapabilities":{"auth":{"terminal":true}}})).await;
     let initialized = match result {
