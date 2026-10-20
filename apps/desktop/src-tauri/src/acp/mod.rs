@@ -240,10 +240,18 @@ impl Connection {
             .map_err(|_| "Agent disconnected")?;
         let result = tokio::select! {
             _ = self.stop.cancelled() => Err("Agent disconnected".to_owned()),
-            result = tokio::time::timeout(Duration::from_secs(if method == "initialize" { 90 } else if method == "session/prompt" { 1800 } else { 600 }), rx) => match result {
-                Ok(Ok(value)) => value,
-                _ => Err("Agent request timed out or disconnected".to_owned()),
-            }
+            result = async {
+                // Production turns can be long; only connection setup/control RPCs expire.
+                // The outer cancellation branch still handles stop and process termination.
+                if method == "session/prompt" {
+                    rx.await.unwrap_or_else(|_| Err("Agent disconnected".to_owned()))
+                } else {
+                    match tokio::time::timeout(Duration::from_secs(if method == "initialize" { 90 } else { 600 }), rx).await {
+                        Ok(Ok(value)) => value,
+                        _ => Err("Agent request timed out or disconnected".to_owned()),
+                    }
+                }
+            } => result
         };
         if let Ok(mut pending) = self.pending.lock() {
             pending.remove(&id);
@@ -1189,6 +1197,26 @@ mod tests {
         assert!(reply.await.unwrap().is_err());
         assert!(connection.pending.lock().unwrap().is_empty());
     }
+    #[tokio::test(start_paused = true)]
+    async fn production_prompt_waits_past_thirty_minutes_for_its_actual_result() {
+        let (connection, mut outgoing) = connection();
+        let caller = connection.clone();
+        let reply = tokio::spawn(async move { caller.rpc("session/prompt", json!({})).await });
+        let request = outgoing.recv().await.unwrap();
+        tokio::time::advance(Duration::from_secs(7200)).await;
+        tokio::task::yield_now().await;
+        assert!(!reply.is_finished());
+        assert!(!connection.stop.is_cancelled());
+        receive(
+            &connection,
+            json!({"jsonrpc":"2.0","id":request["id"],"result":{"stopReason":"end_turn"}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.await.unwrap().unwrap()["stopReason"], "end_turn");
+        assert!(connection.pending.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn loading_a_listed_session_keeps_project_scope_and_replays_history() {
         let (connection, mut outgoing) = connection();

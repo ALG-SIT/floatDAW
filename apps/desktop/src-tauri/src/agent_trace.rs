@@ -13,9 +13,11 @@ pub(crate) const TRACE_DIR: &str = "partner-traces";
 /// Most recent runs kept.
 const MAX_TRACES: usize = 50;
 /// Total bytes kept across traces.
-const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
-/// Upper bound for one trace file; later events are dropped.
-const MAX_TRACE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+/// Upper bound for one trace file, including the reserved run outcome.
+const MAX_TRACE_BYTES: u64 = 32 * 1024 * 1024;
+/// Keep job settlement and the final outcome even when streamed activity fills the trace.
+const OUTCOME_RESERVE_BYTES: u64 = 32 * 1024;
 /// Upper bound for one recorded text field.
 const MAX_FIELD_CHARS: usize = 8_000;
 
@@ -25,6 +27,7 @@ pub(crate) struct TraceWriter {
     file: Option<std::fs::File>,
     path: Option<PathBuf>,
     written: u64,
+    truncated: bool,
     started: std::time::Instant,
 }
 
@@ -35,6 +38,7 @@ impl TraceWriter {
             file: None,
             path: None,
             written: 0,
+            truncated: false,
             started: std::time::Instant::now(),
         }
     }
@@ -59,6 +63,7 @@ impl TraceWriter {
                 file: Some(file),
                 path: Some(path),
                 written: 0,
+                truncated: false,
                 started: std::time::Instant::now(),
             },
             Err(_) => Self::disabled(),
@@ -84,6 +89,10 @@ impl TraceWriter {
     }
 
     fn write_event(&mut self, kind: &str, mut payload: Value, static_result: bool) {
+        let outcome = matches!(kind, "settling" | "run_end");
+        if self.truncated && !outcome {
+            return;
+        }
         let Some(file) = self.file.as_mut() else {
             return;
         };
@@ -109,14 +118,22 @@ impl TraceWriter {
         })
         .to_string();
         let bytes = line.len() as u64 + 1;
-        if self.written + bytes > MAX_TRACE_BYTES.saturating_sub(256) {
-            let _ = writeln!(
-                file,
-                "{}",
-                json!({"schema_version":1,
-                "kind":"trace_truncated", "data":{"reason":"size_limit"}})
-            );
-            self.file = None;
+        let limit = if outcome {
+            MAX_TRACE_BYTES
+        } else {
+            MAX_TRACE_BYTES.saturating_sub(OUTCOME_RESERVE_BYTES)
+        };
+        if self.written + bytes > limit {
+            if !self.truncated {
+                let marker = json!({"schema_version":1, "elapsed_ms":self.started.elapsed().as_millis() as u64,
+                    "kind":"trace_truncated", "data":{"reason":"size_limit"}}).to_string();
+                if self.written + (marker.len() as u64) < MAX_TRACE_BYTES
+                    && writeln!(file, "{marker}").is_ok()
+                {
+                    self.written += marker.len() as u64 + 1;
+                }
+                self.truncated = true;
+            }
             return;
         }
         if writeln!(file, "{line}").is_ok() {
@@ -443,6 +460,75 @@ mod tests {
         let event: Value = serde_json::from_str(written.lines().next().unwrap()).unwrap();
         assert_eq!(event["kind"], "model_request");
         assert!(event["data"]["text"].as_str().unwrap().chars().count() <= MAX_FIELD_CHARS + 1);
+    }
+
+    #[test]
+    fn production_activity_beyond_four_mib_is_kept_without_truncation() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut writer = TraceWriter::open(directory.path(), uuid::Uuid::new_v4());
+        for index in 0..600 {
+            writer.event(
+                "tool",
+                json!({"call_id":index,"result":"x".repeat(MAX_FIELD_CHARS)}),
+            );
+        }
+        writer.event("run_end", json!({"result":{"stopReason":"end_turn"}}));
+        let text = std::fs::read_to_string(writer.path().unwrap()).unwrap();
+        assert!(text.len() > 4 * 1024 * 1024);
+        assert!(text.len() as u64 <= MAX_TRACE_BYTES);
+        let events: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["kind"] == "tool")
+                .count(),
+            600
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| event["kind"] == "trace_truncated")
+        );
+        assert_eq!(
+            events.last().unwrap()["data"]["result"]["stopReason"],
+            "end_turn"
+        );
+    }
+
+    #[test]
+    fn full_trace_keeps_redacted_settlement_and_run_outcome_within_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut writer = TraceWriter::open(directory.path(), uuid::Uuid::new_v4());
+        let path = writer.path().unwrap().to_owned();
+        for _ in 0..(MAX_TRACE_BYTES as usize / MAX_FIELD_CHARS + 100) {
+            writer.event("acp_event", json!({"text":"x".repeat(MAX_FIELD_CHARS)}));
+        }
+        writer.event("settling", json!({"result":{"settled":true,"revision":96}}));
+        writer.event("run_end", json!({"error":"Agent request timed out or disconnected", "token":"private-secret", "cancelled":false}));
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.len() as u64 <= MAX_TRACE_BYTES);
+        assert!(!text.contains("private-secret"));
+        let events: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["kind"] == "trace_truncated")
+                .count(),
+            1
+        );
+        assert_eq!(events[events.len() - 2]["kind"], "settling");
+        assert_eq!(events.last().unwrap()["kind"], "run_end");
+        assert_eq!(
+            events.last().unwrap()["data"]["error"],
+            "Agent request timed out or disconnected"
+        );
+        assert_eq!(events.last().unwrap()["data"]["cancelled"], false);
     }
 
     #[test]
