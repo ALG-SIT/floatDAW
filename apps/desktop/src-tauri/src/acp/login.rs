@@ -10,16 +10,9 @@ pub(super) async fn authenticate(connection: Arc<Connection>, method: Value) -> 
         if args.len() > 32 {
             return Err("Too many login arguments".into());
         }
-        let pair = portable_pty::native_pty_system()
-            .openpty(portable_pty::PtySize {
-                rows: 30,
-                cols: 100,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|_| "Cannot open login terminal")?;
         let mut command = portable_pty::CommandBuilder::new(&connection.launcher.executable);
         command.env("PATH", &connection.launcher.path);
+        command.args(&connection.launcher.arguments);
         command.args(["--yes", connection.agent.package()]);
         for arg in args {
             let arg = arg
@@ -44,11 +37,14 @@ pub(super) async fn authenticate(connection: Arc<Connection>, method: Value) -> 
             }
         }
         command.cwd(&connection.cwd);
-        let mut child = pair
-            .slave
-            .spawn_command(command)
-            .map_err(|_| "Cannot start agent login")?;
-        drop(pair.slave);
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize {
+                rows: 30,
+                cols: 100,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|_| "Cannot open login terminal")?;
         let mut reader = pair
             .master
             .try_clone_reader()
@@ -74,6 +70,22 @@ pub(super) async fn authenticate(connection: Arc<Connection>, method: Value) -> 
                 );
             }
         });
+        // ConPTY's close can wait for its output pipe to drain, even after a
+        // failed CreateProcessW. Start the reader before spawning the child.
+        let child = pair.slave.spawn_command(command);
+        drop(pair.slave);
+        let mut child = match child {
+            Ok(child) => child,
+            Err(_) => {
+                if let Ok(mut input) = connection.login_input.lock() {
+                    *input = None;
+                }
+                drop(pair.master);
+                let _ = reading.join();
+                connection.event(json!({"type":"login_finished"}));
+                return Err("Cannot start agent login".into());
+            }
+        };
         let started = std::time::Instant::now();
         let result = loop {
             if connection.stop.is_cancelled() || started.elapsed() > Duration::from_secs(600) {

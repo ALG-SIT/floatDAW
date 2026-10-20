@@ -589,6 +589,7 @@ async fn launch(agent: Agent, facade: &DesktopFacade) -> Result<Arc<Connection>,
     let mut command = Command::new(&launcher.executable);
     command.env("PATH", &launcher.path);
     command
+        .args(&launcher.arguments)
         .args(["--yes", agent.package()])
         .current_dir(&workspace)
         .stdin(std::process::Stdio::piped())
