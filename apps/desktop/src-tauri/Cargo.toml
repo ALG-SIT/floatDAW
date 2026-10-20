@@ -59,6 +59,7 @@ hound.workspace = true
 rubato.workspace = true
 serde.workspace = true
 blake3.workspace = true
+base64 = "0.22"
 serde_json.workspace = true
 serde_path_to_error = "0.1.20"
 plist = "1.9"

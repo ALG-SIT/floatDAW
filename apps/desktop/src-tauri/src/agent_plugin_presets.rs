@@ -134,7 +134,7 @@ pub(crate) fn descriptions() -> Vec<AgentToolDescription> {
         ),
         description::<SaveArgs>(
             "save_plugin_preset",
-            "Save the current sound of a third-party VST3 plug-in instance under a name so it can be loaded later without opening the plug-in window. Use it after the user chose a sound in a sample player such as Kontakt.",
+            "Save the current sound of an AU or VST3 plug-in instance under a new name for list_plugin_presets and load_plugin_preset. Stop transport and finish native gestures first. Captures opaque backend-specific state; AU and VST3 presets are not interchangeable. Use after selecting a sound with native computer use or the user.",
         ),
         description::<SearchSoundsArgs>(
             "search_plugin_sounds",
@@ -425,7 +425,7 @@ fn list(plugins: &[PluginCatalogEntry], config_dir: &Path, args: ListArgs) -> To
         .collect();
     if !players.is_empty() {
         result["note"] = json!(format!(
-            "{} keeps its instruments in encrypted library files that only the plug-in itself can open, so its sounds come only from states it produced: saved sounds here, or VST3 presets. When none fits, the user picks an instrument once in the plug-in window and save_plugin_preset keeps it for later requests.",
+            "{} keeps its instruments in encrypted library files that only the plug-in itself can open, so its sounds come only from states it produced: saved sounds here, or VST3 presets. When none fits, call open_plugin_editor and inspect the returned kind and window_title. An agent with native computer use can select the instrument in that exact vendor window; otherwise ask the user to select it. Stop transport, save_plugin_preset, then verify restoration and audio before reuse.",
             players.join(", ")
         ));
     }
@@ -858,6 +858,8 @@ fn load_sound(
         "status": manifest.status,
         "probe_error": manifest.probe.error_class,
         "history_entry_id": serde_json::to_value(commit.history_entry_id).unwrap_or(Value::Null),
+        "editor_reopen_required": true,
+        "hint": "Call open_plugin_editor again before capturing the restored native UI; loading replaces the target processor.",
         "base_revision": args.expected_revision,
         "revision": response_revision,
     }))
@@ -903,7 +905,7 @@ fn load(
         &crate::agent_music_operations::qualified_id(effect.plugin_id()),
         plugins,
     )?;
-    if !instance_plugin.eq_ignore_ascii_case(&preset.plugin_id) {
+    if !plugin_ids_match(&instance_plugin, &preset.plugin_id) {
         return Err(invalid(
             "preset_id",
             format!(
@@ -943,6 +945,8 @@ fn load(
         "summary": format!("Loaded \"{}\" into {}.", preset.name, preset.plugin_name),
         "preset": {"preset_id": preset.preset_id, "name": preset.name, "plugin": preset.plugin_name},
         "history_entry_id": serde_json::to_value(commit.history_entry_id).unwrap_or(Value::Null),
+        "editor_reopen_required": true,
+        "hint": "Call open_plugin_editor again before capturing the restored native UI; loading replaces the target processor.",
         "base_revision": args.expected_revision,
         "revision": response_revision,
     }))
@@ -955,7 +959,7 @@ fn save(
     args: SaveArgs,
     context: ApplyContext,
 ) -> ToolResult<Value> {
-    let file_name = plugin_presets::library_file_name(&args.name)
+    let mut file_name = plugin_presets::library_file_name(&args.name)
         .ok_or_else(|| invalid("name", "Give the sound a name."))?;
     let (project, inspected_revision) = facade.project_snapshot().map_err(map_error)?;
     if inspected_revision.get() != args.expected_revision {
@@ -978,22 +982,35 @@ fn save(
         &crate::agent_music_operations::qualified_id(effect.plugin_id()),
         plugins,
     )?;
-    let Some(class) = plugin_id.strip_prefix("vst3:") else {
+    let class = plugin_id.strip_prefix("vst3:");
+    let is_au = plugin_id.starts_with("au:");
+    if class.is_none() && !is_au {
         return Err(invalid(
             "instance_id",
-            "Only VST3 plug-ins can be saved as sounds. Use the VST3 version of this plug-in.",
+            "Only AU and VST3 plug-ins can be saved as sounds.",
         ));
-    };
+    }
+    if is_au {
+        file_name = Path::new(&file_name)
+            .with_extension("floatsound")
+            .to_string_lossy()
+            .into_owned();
+    }
     let plugin_name = plugins
         .iter()
         .find(|plugin| plugin.id.eq_ignore_ascii_case(&plugin_id))
-        .map_or_else(|| class.to_owned(), |plugin| plugin.name.clone());
-    let folder = config_dir.join(plugin_presets::LIBRARY_DIR).join(
+        .map_or_else(|| plugin_id.clone(), |plugin| plugin.name.clone());
+    let folder_name = if is_au {
+        format!("au-{}", &blake3::hash(plugin_id.as_bytes()).to_hex()[..16])
+    } else {
         plugin_presets::library_file_name(&plugin_name).map_or_else(
-            || class.to_owned(),
+            || class.unwrap_or_default().to_owned(),
             |name| name.trim_end_matches(".vstpreset").to_owned(),
-        ),
-    );
+        )
+    };
+    let folder = config_dir
+        .join(plugin_presets::LIBRARY_DIR)
+        .join(folder_name);
     let path = folder.join(&file_name);
     let name_taken = || {
         invalid(
@@ -1063,15 +1080,17 @@ fn save(
     })?;
     let state =
         float_persist::load_plugin_state(facade.project_dir(), state_ref).map_err(desktop_error)?;
+    let encoded = if let Some(class) = class {
+        plugin_presets::encode_vst3_preset(class, &state)
+    } else {
+        plugin_presets::encode_au_sound(&plugin_id, &args.name, &state)
+            .map_err(|message| ToolError::new(ToolErrorCode::NotAvailable, message))?
+    };
     // Publish with a hard link so a sound saved concurrently under the same
     // name is never replaced.
     std::fs::create_dir_all(&folder).map_err(desktop_error)?;
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    std::fs::write(
-        &temporary,
-        plugin_presets::encode_vst3_preset(class, &state),
-    )
-    .map_err(desktop_error)?;
+    std::fs::write(&temporary, encoded).map_err(desktop_error)?;
     let published = std::fs::hard_link(&temporary, &path);
     let _ = std::fs::remove_file(&temporary);
     match published {
@@ -1087,8 +1106,11 @@ fn save(
     headers(config_dir, true);
     Ok(json!({
         "preset_id": plugin_presets::preset_id(&path),
-        "name": path.file_stem().map(|stem| stem.to_string_lossy().into_owned()),
+        "name": if is_au { Some(args.name.trim().to_owned()) } else { path.file_stem().map(|stem| stem.to_string_lossy().into_owned()) },
         "plugin": plugin_name,
+        "plugin_id": plugin_id,
+        "format": if is_au { "float_au_state" } else { "vst3_preset" },
+        "state_hash": state_ref.hash,
         "bytes": state.len(),
     }))
 }

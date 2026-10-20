@@ -65,7 +65,6 @@ export default function ExternalPartnerPanel({ agent, active, onBusy }: { agent:
   const connection = useRef<string | null>(null);
   const operation = useRef(false);
   const stopping = useRef(false);
-  const openedPluginEditors = useRef(new Set<string>());
   const messages = useRef<HTMLDivElement | null>(null);
   const composer = useRef<HTMLTextAreaElement | null>(null);
   const sessionHistory = useRef(new Map<string, AcpEntry[]>());
@@ -87,15 +86,6 @@ export default function ExternalPartnerPanel({ agent, active, onBusy }: { agent:
         const result = await request<{ events: unknown[]; connected: boolean }>({ action: "poll", connection: session.connection });
         if (stopped) return;
         if (result.events.length) {
-          for (const event of result.events) {
-            if (event === null || typeof event !== "object") continue;
-            const item = event as Record<string, unknown>;
-            const instanceId = item.type === "plugin_editor" && typeof item.instance_id === "string" ? item.instance_id : "";
-            if (instanceId && instanceId.length <= 64 && !openedPluginEditors.current.has(instanceId)) {
-              openedPluginEditors.current.add(instanceId);
-              void invoke("open_plugin_editor", { instanceId }).catch(reason => { if (live.current) setError(String(reason)); });
-            }
-          }
           setView(previous => applyAcpEvents(previous, result.events));
         }
         if (!result.connected) { setView(previous => ({ ...previous, connected: false, permissions: [], loginRunning: false, loginOutput: "" })); return; }

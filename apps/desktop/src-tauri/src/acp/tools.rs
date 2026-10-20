@@ -16,6 +16,32 @@ pub(super) struct Gate {
 
 // Deliberately closed catalog: confirmation receipts and arbitrary file operations cannot
 // be obtained by discovering an unfiltered operation catalog or guessing a tool name.
+fn image_result(mut result: Value) -> CallToolResult {
+    // MCP image blocks are seen as pixels by ACP agents. Never serialize pixels
+    // into a text block or retain a second base64 copy in structured content.
+    let Some(image) = result
+        .as_object_mut()
+        .and_then(|object| object.remove("image"))
+    else {
+        return CallToolResult::error(vec![Content::text("The plug-in image was unavailable.")]);
+    };
+    let Some(data) = image
+        .get("data")
+        .and_then(Value::as_str)
+        .filter(|data| data.len() <= 700_000)
+    else {
+        return CallToolResult::error(vec![Content::text(
+            "The plug-in image exceeded the transport limit.",
+        )]);
+    };
+    if image["type"] != "image" || image["mimeType"] != "image/png" {
+        return CallToolResult::error(vec![Content::text("Unsupported plug-in image format.")]);
+    }
+    let mut response = CallToolResult::structured(result);
+    response.content.push(Content::image(data, "image/png"));
+    response
+}
+
 fn allowed(name: &str) -> bool {
     matches!(
         name,
@@ -63,6 +89,8 @@ fn allowed(name: &str) -> bool {
             | "get_plugin_catalog"
             | "get_plugin_scan_status"
             | "open_plugin_editor"
+            | "get_plugin_editor_snapshot"
+            | "plugin_editor_input"
             | "get_plugin_editor_state"
             | "get_plugin_editor_meters"
             | "preview_plugin_editor_parameter"
@@ -163,12 +191,6 @@ impl Gate {
                 "revision_after":api.current_project().ok().map(|(_, revision)| revision)}),
             );
         }
-        if let Ok(result) = &result
-            && let Some(instance) = result.get("editor_open_request").and_then(Value::as_str)
-            && let Some(sink) = &self.activity
-        {
-            sink(json!({"type":"plugin_editor", "instance_id":instance}));
-        }
         emit(
             if result.is_ok() {
                 "completed"
@@ -178,6 +200,7 @@ impl Gate {
             super::activity::outcome(api, result.as_ref()),
         );
         match result {
+            Ok(result) if name == "get_plugin_editor_snapshot" => image_result(result),
             Ok(result) if result.is_object() => CallToolResult::structured(result),
             Ok(result) => CallToolResult::success(vec![Content::text(result.to_string())]),
             Err(error) => CallToolResult::structured_error(public_error(&error)),
@@ -206,6 +229,7 @@ fn public_error(error: &float_tools::ToolError) -> Value {
         "actual",
         "maximum",
         "commit_applied",
+        "input_dispatched",
         "history_entry_id",
         "before_revision",
         "after_revision",
@@ -342,6 +366,31 @@ pub(super) async fn serve(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plugin_snapshots_are_mcp_images_with_separate_metadata() {
+        let response = super::image_result(
+            serde_json::json!({"snapshot_id":"observed", "image":{"type":"image","mimeType":"image/png","data":"cGl4ZWxz"}}),
+        );
+        let value = serde_json::to_value(response).unwrap();
+        assert_eq!(value["structuredContent"]["snapshot_id"], "observed");
+        assert!(value["structuredContent"].get("image").is_none());
+        let content = value["content"].as_array().unwrap();
+        assert!(
+            content
+                .iter()
+                .any(|block| block["type"] == "image" && block["data"] == "cGl4ZWxz")
+        );
+        assert!(
+            !content
+                .iter()
+                .filter(|block| block["type"] == "text")
+                .any(|block| block.to_string().contains("cGl4ZWxz"))
+        );
+        assert_eq!(
+            serde_json::to_value(super::image_result(serde_json::json!({}))).unwrap()["isError"],
+            true
+        );
+    }
     use super::*;
     #[test]
     fn stopped_turns_cannot_edit_and_stale_or_destructive_edits_are_rejected() {

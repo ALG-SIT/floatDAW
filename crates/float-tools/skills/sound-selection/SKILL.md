@@ -25,6 +25,14 @@ description: トラックの役割と制作条件に合う音源、パッチ、�
 
 ループは`load_loop_into_track`へ検索結果の安定ID、読み込み先、位置、現在のrevisionを渡す。返されたjobを`get_import_status`で完了まで確認し、実際のクリップ位置と音声を確かめる。取り込みの完了でrevisionが進むため、別の編集を並行して送らず、完了後の状態を取得してから次の編集を行う。プラグインは挿入後に音色を読み込み、実際の発音を確認する。`list_plugin_presets`、`search_plugin_sounds`、`load_plugin_preset`、`load_plugin_sound`のschemaを必要に応じて取得する。
 
-画面でしか設定できない音源は`open_plugin_editor`で対象を示す。接続先エージェントにcomputer useがあれば、その機能でプラグイン画面を操作する。画面を開く要求の成功だけで、音色選択や発音が成功したと扱わない。選択後は状態を保存し、復元と発音を確認する。
+## プラグイン画面の確認と編集
+
+1. `inspect_track`で対象の完全なインスタンスUUIDと現在のrevisionを取得し、`open_plugin_editor`へ渡す。desktop shellがない場合や表示に失敗した場合はエラーを読み、表示できたと報告しない。
+2. 応答の`kind`と`window_title`を確認する。`native`は`float-plugin-host`プロセスのベンダー画面、`generic`はFloatのパラメーター画面である。汎用画面にはベンダーの音色ブラウザーがない。computer useのアプリ選択には返された`owner.app_path`を使い、必要に応じて`owner.executable`または`owner.process_id`で対象を絞る。`float-plugin-host`という略称をアプリ名として推測しない。同じプラグインが複数あっても、UUIDを含む完全なタイトルで対象を選ぶ。
+3. `get_plugin_editor_snapshot`へインスタンスUUIDを渡し、返された画像を実際に確認する。FloatのPartner内で画像を取得でき、接続先独自のcomputer useは不要である。macOS 14.4以降とWindows 10／11のネイティブ画面に対応する。DAW本体のWebView DOM、`get_plugin_editor_state`、パラメーター一覧からベンダー画面の内容を推測しない。
+4. `plugin_editor_input`へ画像の`snapshot_id`と`revision`を`expected_revision`として渡す。座標は画像左上を原点とする0以上1未満の比率で指定する。画像は120秒以内の1回の入力に使え、操作後は必ず取得し直す。失敗応答でも`input_dispatched: true`なら再操作の前に新しい画像を確認する。ライセンス、サンプル不足、読み込み中の表示を確認したら、その状態を区別して扱う。
+5. transportを停止し、操作が終わった状態を保存する。`save_plugin_preset`でAU／VST3の音色を保存する。チェーン全体には`save_track_preset`を使う。AUとVST3は状態形式が異なるため、保存音色は同じバックエンドと同じプラグインへ読み込む。新しいrevisionを取得し、復元後は`open_plugin_editor`で新しいプロセッサーの画面を開き直し、画像と、新しくレンダーした音声の有限値・発音を確認する。画面表示、音色選択、状態保存、復元、発音はそれぞれ結果を確認する。
+
+FloatはACPへプラグイン専用の画像取得と入力ツールを提供する。headless、汎用エディター、未対応OSで取得に失敗した場合は、その制約を伝える。保存済みpresetまたは`get_parameter_metadata`と`set_plugin_parameter`を使い、画面を操作したとは報告しない。ブラウザーだけを操作できるツールでは、別プロセスのベンダー画面を扱えない。
 
 再利用する音色は名前を付けて保存する。有用な楽器・エフェクト・SENDバスの組み合わせは`save_track_preset`で保存する。`list_track_presets`と`search_sounds`で検索し、`load_track_preset`で新しいトラックへ呼び出す。保存音の試聴を検索に使う場合は、その試聴範囲とFXの適用範囲を確認する。

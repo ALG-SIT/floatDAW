@@ -8,6 +8,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
+mod computer;
 
 #[derive(Default, Clone)]
 pub(crate) struct NativeEditors {
@@ -15,6 +16,7 @@ pub(crate) struct NativeEditors {
     instance_locks: Arc<Mutex<HashMap<InstanceId, Arc<Mutex<()>>>>>,
     shutting_down: Arc<AtomicBool>,
     handoff_active: Arc<AtomicBool>,
+    computer_frames: Arc<Mutex<HashMap<InstanceId, computer::Frame>>>,
 }
 struct Session {
     id: uuid::Uuid,
@@ -75,6 +77,15 @@ fn flush_session_requests(
 }
 
 impl NativeEditors {
+    pub(crate) fn owner_process(&self, instance: InstanceId) -> Option<(u32, std::path::PathBuf)> {
+        self.sessions
+            .lock()
+            .ok()?
+            .get(&instance)?
+            .editor
+            .owner_process()
+    }
+
     fn instance_lock(&self, instance: InstanceId) -> Result<Arc<Mutex<()>>, &'static str> {
         let mut locks = self
             .instance_locks

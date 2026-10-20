@@ -1,9 +1,11 @@
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
 #include <sys/sysctl.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -286,6 +288,125 @@ int float_native_editor_focus(void *raw) {
     [[NSRunningApplication currentApplication]
         activateWithOptions:NSApplicationActivateAllWindows];
     return 1;
+}
+
+int float_native_editor_computer_supported(void) {
+    if (@available(macOS 14.4, *)) return 1;
+    return 0;
+}
+
+// Capture the child's own content view, never the desktop or another application.
+int float_native_editor_snapshot(void *raw, const char *path, int *width, int *height) {
+    if (!raw || !path || ![NSThread isMainThread] || !float_native_editor_is_open(raw, nullptr, nullptr)) return 0;
+    @autoreleasepool {
+        @try {
+            NSWindow *window = (__bridge NSWindow *)raw;
+            NSView *view = window.contentView;
+            NSRect bounds = view.bounds;
+            double w = NSWidth(bounds), h = NSHeight(bounds), scale = window.backingScaleFactor;
+            if (w <= 0 || h <= 0 || w * h * scale * scale > 16000000) return 0;
+            // GPU/layer-backed vendor views cannot be captured with cacheDisplay.
+            // macOS 14.4 exposes only our process's windows without desktop consent.
+            if (@available(macOS 14.4, *)) {
+                // Load on demand so macOS 11 can still run the host without this
+                // optional framework; there are no statically linked SC classes.
+                NSBundle *framework = [NSBundle bundleWithPath:@"/System/Library/Frameworks/ScreenCaptureKit.framework"];
+                if (![framework load]) return 0;
+                __block SCShareableContent *content = nil;
+                __block BOOL ready = NO;
+                [NSClassFromString(@"SCShareableContent") getCurrentProcessShareableContentWithCompletionHandler:^(SCShareableContent *value, NSError *) {
+                    dispatch_async(dispatch_get_main_queue(), ^{ content = value; ready = YES; });
+                }];
+                auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                while (!ready && std::chrono::steady_clock::now() < deadline)
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.005, true);
+                if (!ready || !content) return 0;
+                SCWindow *own = nil;
+                for (SCWindow *candidate in content.windows)
+                    if (candidate.windowID == (CGWindowID)window.windowNumber && candidate.owningApplication.processID == getpid()) { own = candidate; break; }
+                if (!own) return 0;
+                SCContentFilter *filter = [[NSClassFromString(@"SCContentFilter") alloc] initWithDesktopIndependentWindow:own];
+                SCStreamConfiguration *config = [[NSClassFromString(@"SCStreamConfiguration") alloc] init];
+                NSRect frame = window.frame;
+                NSRect client = [window contentRectForFrameRect:frame];
+                config.sourceRect = CGRectMake(NSMinX(client)-NSMinX(frame), NSMaxY(frame)-NSMaxY(client), w, h);
+                double ratio = MIN(1.0, 1280.0 / MAX(w, h));
+                config.width = MAX(1, (NSInteger)std::floor(w * ratio));
+                config.height = MAX(1, (NSInteger)std::floor(h * ratio));
+                config.showsCursor = NO;
+                config.ignoreShadowsSingleWindow = YES;
+                __block NSBitmapImageRep *captured = nil;
+                __block BOOL capturedReady = NO;
+                [NSClassFromString(@"SCScreenshotManager") captureImageWithFilter:filter configuration:config completionHandler:^(CGImageRef image, NSError *) {
+                    NSBitmapImageRep *rep = image ? [[NSBitmapImageRep alloc] initWithCGImage:image] : nil;
+                    dispatch_async(dispatch_get_main_queue(), ^{ captured = rep; capturedReady = YES; });
+                }];
+                deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                while (!capturedReady && std::chrono::steady_clock::now() < deadline)
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.005, true);
+                if (!capturedReady || !captured) return 0;
+                NSData *png = [captured representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                NSString *filename = [[NSString alloc] initWithUTF8String:path];
+                if (!png || png.length > 512 * 1024 || !filename || ![png writeToFile:filename atomically:YES]) return 0;
+                if (width) *width = (int)captured.pixelsWide;
+                if (height) *height = (int)captured.pixelsHigh;
+                return 1;
+            }
+            return 0;
+        } @catch (NSException *) { return 0; }
+    }
+}
+
+// Every event is delivered directly to this NSWindow. No global event injection,
+// system shortcuts, file paths, arbitrary windows, or screen coordinates are accepted.
+int float_native_editor_input(void *raw, int action, double x, double y, double to_x, double to_y, const char *text) {
+    if (!raw || ![NSThread isMainThread] || !float_native_editor_is_open(raw, nullptr, nullptr)) return 0;
+    @try {
+        NSWindow *window = (__bridge NSWindow *)raw;
+        NSView *view = window.contentView;
+        auto point = [view](double px, double py) {
+            NSRect bounds = view.bounds;
+            NSPoint local = NSMakePoint(NSMinX(bounds) + px * NSWidth(bounds), NSMinY(bounds) + (view.isFlipped ? py : 1.0 - py) * NSHeight(bounds));
+            return [view convertPoint:local toView:nil];
+        };
+        auto valid = [](double px, double py) { return std::isfinite(px) && std::isfinite(py) && px >= 0 && px < 1 && py >= 0 && py < 1; };
+        auto mouse = [window](NSEventType type, NSPoint location) {
+            NSEvent *event = [NSEvent mouseEventWithType:type location:location modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber context:nil eventNumber:1 clickCount:1 pressure:type == NSEventTypeLeftMouseUp ? 0.0 : 1.0];
+            [window sendEvent:event];
+        };
+        if (action == 0 || action == 1) {
+            if (!valid(x, y) || (action == 1 && !valid(to_x, to_y))) return 0;
+            @try {
+            mouse(NSEventTypeLeftMouseDown, point(x, y));
+            if (action == 1) for (int step = 1; step <= 8; ++step) {
+                double fraction = step / 8.0;
+                mouse(NSEventTypeLeftMouseDragged, point(x + (to_x-x)*fraction, y + (to_y-y)*fraction));
+            }
+            } @finally {
+                mouse(NSEventTypeLeftMouseUp, point(action == 1 ? to_x : x, action == 1 ? to_y : y));
+            }
+        } else if (action == 2) {
+            if (!text || std::strlen(text) > 1024) return 0;
+            NSString *value = [[NSString alloc] initWithUTF8String:text];
+            if (!value || ![window.firstResponder tryToPerform:@selector(insertText:) with:value]) return 0;
+        } else if (action == 3) {
+            if (!text) return 0;
+            NSString *characters = nil;
+            unsigned short code = 0;
+            if (std::strcmp(text, "enter") == 0) { characters = @"\r"; code = 36; }
+            else if (std::strcmp(text, "tab") == 0) { characters = @"\t"; code = 48; }
+            else if (std::strcmp(text, "escape") == 0) { characters = @"\x1b"; code = 53; }
+            else if (std::strcmp(text, "backspace") == 0) { characters = @"\x7f"; code = 51; }
+            else if (std::strcmp(text, "left") == 0) { characters = @"\uf702"; code = 123; }
+            else if (std::strcmp(text, "right") == 0) { characters = @"\uf703"; code = 124; }
+            else if (std::strcmp(text, "up") == 0) { characters = @"\uf700"; code = 126; }
+            else if (std::strcmp(text, "down") == 0) { characters = @"\uf701"; code = 125; }
+            else return 0;
+            for (NSNumber *down in @[@YES, @NO]) [window sendEvent:[NSEvent keyEventWithType:down.boolValue ? NSEventTypeKeyDown : NSEventTypeKeyUp location:NSZeroPoint modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber context:nil characters:characters charactersIgnoringModifiers:characters isARepeat:NO keyCode:code]];
+        } else return 0;
+        [window displayIfNeeded];
+        return 1;
+    } @catch (NSException *) { return 0; }
 }
 
 int float_native_editor_resize(void *raw, int width, int height) {

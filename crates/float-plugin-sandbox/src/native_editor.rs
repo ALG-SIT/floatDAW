@@ -1,5 +1,8 @@
 //! Child-owned native editor window host.
 
+#[cfg(windows)]
+mod windows_computer;
+
 #[cfg(any(target_os = "macos", windows))]
 use std::ffi::c_void;
 
@@ -79,6 +82,22 @@ mod platform {
             height: *mut c_int,
         ) -> c_int;
         pub fn float_native_editor_focus(window: *mut c_void) -> c_int;
+        pub fn float_native_editor_computer_supported() -> c_int;
+        pub fn float_native_editor_snapshot(
+            window: *mut c_void,
+            path: *const c_char,
+            width: *mut c_int,
+            height: *mut c_int,
+        ) -> c_int;
+        pub fn float_native_editor_input(
+            window: *mut c_void,
+            action: c_int,
+            x: f64,
+            y: f64,
+            to_x: f64,
+            to_y: f64,
+            text: *const c_char,
+        ) -> c_int;
         pub fn float_native_editor_resize(
             window: *mut c_void,
             width: c_int,
@@ -855,6 +874,96 @@ pub struct NativeEditor {
 }
 
 impl NativeEditor {
+    /// Reports whether the OS has the scoped capture and input backend.
+    pub fn computer_use_supported() -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: this function only checks OS availability, owns no state,
+            // and accepts no pointers. It can be called outside the child thread.
+            unsafe { platform::float_native_editor_computer_supported() != 0 }
+        }
+        #[cfg(windows)]
+        {
+            windows_computer::supported()
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            false
+        }
+    }
+
+    /// Captures this window's content to a generated PNG path on the child main thread.
+    pub fn snapshot(&self, path: &std::path::Path) -> Result<(u32, u32), NativeEditorError> {
+        #[cfg(target_os = "macos")]
+        {
+            let path = std::ffi::CString::new(path.to_string_lossy().as_bytes())
+                .map_err(|_| NativeEditorError::OperationFailed)?;
+            let (mut width, mut height) = (0, 0);
+            // SAFETY: self.raw is this live editor's retained NSWindow; path and
+            // output pointers remain valid for this main-thread, synchronous call.
+            let captured = unsafe {
+                platform::float_native_editor_snapshot(
+                    self.raw,
+                    path.as_ptr(),
+                    &mut width,
+                    &mut height,
+                )
+            };
+            if captured != 0 && width > 0 && height > 0 {
+                return Ok((width as u32, height as u32));
+            }
+        }
+        #[cfg(windows)]
+        {
+            windows_computer::snapshot(self.raw, path)
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let _ = path;
+        #[cfg(not(windows))]
+        Err(NativeEditorError::OperationFailed)
+    }
+
+    /// Dispatches only validated content-local inputs; unsupported platforms fail closed.
+    pub fn input(&self, input: &crate::PluginEditorInput) -> Result<(), NativeEditorError> {
+        if !input.is_valid() {
+            return Err(NativeEditorError::OperationFailed);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use crate::PluginEditorInput::*;
+            let (action, x, y, to_x, to_y, text) = match input {
+                Click { x, y } => (0, *x, *y, 0.0, 0.0, ""),
+                Drag { x, y, to_x, to_y } => (1, *x, *y, *to_x, *to_y, ""),
+                TypeText { text } => (2, 0.0, 0.0, 0.0, 0.0, text.as_str()),
+                KeyPress { key } => (3, 0.0, 0.0, 0.0, 0.0, key.as_str()),
+            };
+            let text =
+                std::ffi::CString::new(text).map_err(|_| NativeEditorError::OperationFailed)?;
+            // SAFETY: raw is owned by this editor, the input has bounded finite
+            // coordinates and text, and AppKit enforces main-thread ownership.
+            if unsafe {
+                platform::float_native_editor_input(
+                    self.raw,
+                    action,
+                    x,
+                    y,
+                    to_x,
+                    to_y,
+                    text.as_ptr(),
+                )
+            } != 0
+            {
+                return Ok(());
+            }
+        }
+        #[cfg(windows)]
+        {
+            windows_computer::input(self.raw, input)
+        }
+        #[cfg(not(windows))]
+        Err(NativeEditorError::OperationFailed)
+    }
+
     /// Initializes AppKit and hides the helper process from the Dock before vendor code loads.
     #[cfg(target_os = "macos")]
     pub fn prepare_appkit() {

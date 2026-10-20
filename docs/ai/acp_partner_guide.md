@@ -64,4 +64,40 @@ floatctl --project P acp_request '{"request":{"action":"disconnect","connection"
 
 送信欄で`/`を入力すると、接続先が公開したコマンドの候補と説明を表示する。上下キーで選び、TabまたはEnterで入力する。コマンドを選ぶと、対応する引数ヒントを表示する。接続先が公開する推論設定やモードも送信欄から選べる。これらの設定はFloatの編集承認を変更しない。
 
-ループは検索結果のIDで読み込める。保存したプラグイン音色と、楽器・エフェクト・SENDバスを含むトラックプリセットも、共通APIで検索・保存・呼び出しができる。プラグイン画面での操作が必要な場合は対象インスタンスのエディターを開く要求を出す。接続先自身にcomputer useがある場合、その機能で操作する。
+ループは検索結果のIDで読み込める。保存したプラグイン音色と、楽器・エフェクト・SENDバスを含むトラックプリセットも、共通APIで検索・保存・呼び出しができる。
+
+## プラグイン画面を見ながら編集する
+
+`open_plugin_editor`はバックエンドからエディターを開き、結果をツールへ返す。Partnerパネルのイベント受信を待たず、同じインスタンスの再呼び出しではウィンドウを再表示する。headlessでは`not_available`を返す。GUIの無人操作には`--non-interactive --automation`を使い、`--headless`を付けない。
+
+応答の`kind: native`は`float-plugin-host`が表示するベンダー画面、`kind: generic`はFloatの汎用パラメーター画面を表す。`window_title`はインスタンスUUIDを含み、同名プラグインを区別できる。`track_name`と`slot`で配置も確認できる。`owner`には実際のホストの`process_id`、`executable`、macOSの`app_path`を含む。computer useのアプリ選択では`owner.app_path`を使う。実行ファイルの略称`float-plugin-host`だけではアプリとして解決できない場合がある。
+
+Floatは`get_plugin_editor_snapshot`と`plugin_editor_input`をACPのMCPツールとして提供する。Claudeを含め、Partner内でプラグイン画面を確認して操作できる。macOS 14.4以降ではScreenCaptureKitで子プロセス自身のウィンドウだけを取得し、画像をMCPのimageコンテンツとして返す。GPU描画にも対応し、別アプリの画面やデスクトップ全体は取得しない。入力は対象ウィンドウの内部に限定する。
+
+操作は次の順で進める。
+
+1. `inspect_track`から完全なインスタンスUUIDを取得し、`open_plugin_editor`へ渡す。
+2. `get_plugin_editor_snapshot`へUUIDを渡し、画像を確認する。
+3. `plugin_editor_input`へ`snapshot_id`、`expected_revision`、操作を渡す。座標は画像左上原点の0以上1未満の比率で指定する。クリック、ドラッグ、1024バイト以内の文字入力、列挙された移動キーを使える。画像は120秒以内の1回の操作に使い、操作後は画像を取得し直す。音色名、読み込み状態、エラーを確認する。
+4. transportを停止し、状態を保存する。AU／VST3の単体音色は`save_plugin_preset`、チェーン全体は`save_track_preset`で保存する。`list_plugin_presets`のIDで同じバックエンド・プラグインへ読み込む。現在のrevisionを取得してから次の編集を始める。
+5. 保存した状態を復元し、新しいレンダーで発音と有限値を確認する。数値による発音確認を、試聴したとの報告に置き換えない。
+
+Linux、headless、汎用エディターでは、保存済みpresetやライブmetadataによるパラメーター編集を使う。画面操作が必要な工程と、実行できた工程を分けて返す。具体的な判断手順は`read_production_skill`の`sound-selection`にも含む。
+
+## Claudeのcomputer useを使う環境
+
+Claude Codeには、macOSの対話セッション向けに組み込みMCPサーバー`computer-use`がある。対話セッションの`/mcp`から有効にし、macOSのAccessibilityとScreen Recording、対象アプリへのアクセスを許可して使う。Claude Desktopにもcomputer useがある。利用条件と有効化手順は[Claude Codeの公式ガイド](https://code.claude.com/docs/en/computer-use)と[Desktopの公式ガイド](https://code.claude.com/docs/en/desktop#let-claude-use-your-computer)に従う。
+
+公式ガイドでは、CLIの組み込みcomputer useは非対話の`-p`モードに対応しない。FloatのClaude ACP接続はAgent SDKから別のセッションを作るため、Desktopや別の対話CLIで使えるツールを、そのまま使えるとは扱わない。接続先の実際のツールで画面取得・入力を確認する。「Claudeにはcomputer useがない」と一般化しない。
+
+組み込みcomputer useでFloatを操作する場合は、対話Claude CodeまたはClaude Desktopで作業し、Floatの`floatctl`とGUIを併用する。`floatctl --project P agent_call '{"method":"open_plugin_editor","params":{"instance_id":"INSTANCE_UUID"}}'`の結果から`owner.app_path`と完全な`window_title`を取得し、computer useでそのホストを選ぶ。譜面、パラメーター、保存、レンダーは共通APIを使い、ベンダー画面でしかできない設定をcomputer useで行う。
+
+FloatのACPセッションには、上記のプラグイン専用ツールを渡す。低レベルのClaude APIでcomputer-use toolを宣言する場合も、スクリーンショット取得と入力を実行するdriverはアプリケーション側で用意する。[公式のtool実装ガイド](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool)に従い、組み込み機能を有効にしただけでSDKへ転送されるとは説明しない。
+
+画像と入力は`ExecuteSafe`権限を必要とし、session、revision、画面サイズが変わった画像を拒否する。画像データは制作トレースへ保存しない。入力後の確認に失敗した場合は`input_dispatched`を確認し、連続再試行を避ける。画面操作で変化したパラメーターは既存のネイティブ編集監視からCommandBusへ反映する。音色の永続化は停止後の`save_plugin_preset`で行う。
+
+## OSごとの対応
+
+共通APIの引数、画像形式、権限、revision検査はOSに依存しない。`open_plugin_editor`の`computer_use.available`と`reason`で専用画面操作の利用可否を確認する。macOS 14.4以降ではScreenCaptureKit、Windows 10 version 1903以降／11ではWindows Graphics CaptureでGPU描画を取得する。どちらもプラグインホスト自身のウィンドウを対象にする。WindowsではD3D11のフレームからクライアント領域を切り出し、DPIの異なる環境でも画像左上原点の座標を使う。入力は所有する子ウィンドウへ送り、システム全体の入力注入は使わない。
+
+AUはmacOS専用で、AUの`.floatsound`をWindowsのVST3へ読み込むことはできない。WindowsではVST3の音色保存を使う。OS固有の取得・入力は`float-plugin-sandbox`のnative adapterへ閉じ込め、PartnerとMCPは共通の操作契約を使う。Linuxとheadlessにはネイティブ画面操作を提供しない。Windowsの描画・入力の実機検証はWindows環境で行う。

@@ -18,6 +18,62 @@ pub struct EditorOpened {
     pub kind: &'static str,
     /// Application window label, absent for a native plugin child window.
     pub window_label: Option<String>,
+    /// Unique, stable title for locating this instance with native computer use.
+    pub window_title: String,
+    /// Track containing this instance.
+    pub track_name: String,
+    /// One-based chain position.
+    pub slot: usize,
+    /// Actual owning application and process for native computer-use targeting.
+    pub owner: Option<EditorOwner>,
+    /// Availability of the Float-provided capture/input backend on this platform.
+    pub computer_use: EditorComputerUse,
+}
+
+/// Platform-neutral availability of scoped editor capture and input.
+#[derive(Clone, Debug, Serialize)]
+pub struct EditorComputerUse {
+    /// Both snapshot and input are supported for this native editor and OS.
+    pub available: bool,
+    /// Explanation and fallback when the backend is unavailable.
+    pub reason: Option<&'static str>,
+}
+
+fn computer_use(native: bool) -> EditorComputerUse {
+    let available = native && float_engine::NativePluginEditor::computer_use_supported();
+    EditorComputerUse {
+        available,
+        reason: if available {
+            None
+        } else {
+            Some(
+                "Scoped vendor-screen capture/input requires a native editor and macOS 14.4+ or a Windows Graphics Capture capable Windows 10 version 1903+/11 system. Check window visibility and OS capture policy. AU is macOS-only.",
+            )
+        },
+    }
+}
+
+/// Application identity captured from the running editor's host.
+#[derive(Clone, Debug, Serialize)]
+pub struct EditorOwner {
+    /// Owning process identifier; it can change after a host restart.
+    pub process_id: u32,
+    /// Actual launched executable, including explicit helper overrides.
+    pub executable: std::path::PathBuf,
+    /// Enclosing macOS application bundle, when the executable belongs to one.
+    pub app_path: Option<std::path::PathBuf>,
+}
+
+fn editor_owner((process_id, executable): (u32, std::path::PathBuf)) -> EditorOwner {
+    let app_path = executable
+        .ancestors()
+        .find(|path| path.extension().is_some_and(|extension| extension == "app"))
+        .map(std::path::Path::to_owned);
+    EditorOwner {
+        process_id,
+        executable,
+        app_path,
+    }
 }
 
 pub(crate) fn label(instance: InstanceId) -> String {
@@ -57,7 +113,8 @@ pub(crate) fn open(
         .find(|entry| entry.id == key)
         .map(|entry| entry.name.clone())
         .unwrap_or_else(|| crate::facade::friendly_plugin_name(&state.plugin_id));
-    let title = format!("{display_name} — {track_name} ({slot}) — Float DAW");
+    // Instance identity keeps duplicate plug-ins distinct and survives track renames.
+    let title = format!("{display_name} — {} — Float DAW", instance.as_uuid());
     if app
         .state::<crate::native_plugin_editors::NativeEditors>()
         .open(facade, &state, &title)?
@@ -70,7 +127,15 @@ pub(crate) fn open(
         }
         return Ok(EditorOpened {
             kind: "native",
+            computer_use: computer_use(true),
             window_label: None,
+            window_title: title,
+            track_name,
+            slot,
+            owner: app
+                .state::<crate::native_plugin_editors::NativeEditors>()
+                .owner_process(instance)
+                .map(editor_owner),
         });
     }
     let builtin = state.plugin_id.backend == float_core::PluginBackendKind::BuiltIn;
@@ -144,7 +209,14 @@ pub(crate) fn open(
     }
     Ok(EditorOpened {
         kind: "generic",
+        computer_use: computer_use(false),
         window_label: Some(label),
+        window_title: title,
+        track_name,
+        slot,
+        owner: std::env::current_exe()
+            .ok()
+            .map(|executable| editor_owner((std::process::id(), executable))),
     })
 }
 
@@ -162,6 +234,27 @@ pub(crate) fn close(app: &tauri::AppHandle, instance: InstanceId) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn computer_use_targets_the_inner_host_bundle_and_preserves_raw_executables() {
+        let executable = std::path::PathBuf::from(
+            "/Applications/Float DAW.app/Contents/Helpers/FloatPluginHost.app/Contents/MacOS/float-plugin-host",
+        );
+        let owner = editor_owner((42, executable.clone()));
+        assert_eq!(owner.process_id, 42);
+        assert_eq!(owner.executable, executable);
+        assert_eq!(
+            owner.app_path.unwrap(),
+            std::path::PathBuf::from(
+                "/Applications/Float DAW.app/Contents/Helpers/FloatPluginHost.app"
+            )
+        );
+        assert!(
+            editor_owner((43, std::path::PathBuf::from("/opt/float-plugin-host")))
+                .app_path
+                .is_none()
+        );
+    }
+
     #[test]
     fn detached_window_scope_cannot_cross_instances_or_use_lookalike_labels() {
         let a = InstanceId::from_uuid(uuid::Uuid::new_v4());

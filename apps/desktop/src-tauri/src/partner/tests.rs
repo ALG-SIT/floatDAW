@@ -4449,7 +4449,7 @@ fn partner_sound_save_binds_the_authorized_revision() {
                 "instance_id": instance, "name": "Drums", "expected_revision": 999_999,
             }),
         ),
-        finish("The drum instrument cannot be stored as a VST3 sound."),
+        finish("The built-in drum instrument cannot be stored as an AU or VST3 sound."),
     ]);
     run_scripted_with_route(
         &booted.facade,
@@ -4467,7 +4467,7 @@ fn partner_sound_save_binds_the_authorized_revision() {
             .flat_map(|(_, messages)| messages)
             .any(|message| matches!(message,
                 HarnessMessage::ToolResult { name, content, is_error: true, .. }
-                    if name == "save_plugin_preset" && content.contains("Only VST3 plug-ins")
+                    if name == "save_plugin_preset" && content.contains("Only AU and VST3 plug-ins")
             )),
         "the run must bind its revision before validating the plug-in type"
     );

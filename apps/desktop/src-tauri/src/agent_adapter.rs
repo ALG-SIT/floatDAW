@@ -498,8 +498,12 @@ pub(crate) struct DesktopAgentAdapter {
     capture: Mutex<Option<OutputCaptureSession>>,
     handoff_active: AtomicBool,
     event_sink: Mutex<Option<Arc<dyn DynEventSink>>>,
+    editor_opener: Mutex<Option<Arc<PluginEditorOpener>>>,
+    editor_computer: Mutex<Option<Arc<crate::agent_plugin_computer::Controller>>>,
     jobs: Arc<Mutex<AgentJobState>>,
 }
+
+type PluginEditorOpener = dyn Fn(float_core::InstanceId) -> ToolResult<Value> + Send + Sync;
 
 impl DesktopAgentAdapter {
     pub(crate) fn new(
@@ -514,6 +518,8 @@ impl DesktopAgentAdapter {
             capture: Mutex::new(None),
             handoff_active: AtomicBool::new(false),
             event_sink: Mutex::new(None),
+            editor_opener: Mutex::new(None),
+            editor_computer: Mutex::new(None),
             jobs: Arc::new(Mutex::new(AgentJobState::default())),
         }
     }
@@ -521,6 +527,21 @@ impl DesktopAgentAdapter {
     pub(crate) fn set_event_sink(&self, sink: Arc<dyn DynEventSink>) {
         if let Ok(mut current) = self.event_sink.lock() {
             *current = Some(sink);
+        }
+    }
+
+    pub(crate) fn set_editor_opener(&self, opener: Arc<PluginEditorOpener>) {
+        if let Ok(mut current) = self.editor_opener.lock() {
+            *current = Some(opener);
+        }
+    }
+
+    pub(crate) fn set_editor_computer(
+        &self,
+        controller: Arc<crate::agent_plugin_computer::Controller>,
+    ) {
+        if let Ok(mut current) = self.editor_computer.lock() {
+            *current = Some(controller);
         }
     }
 
@@ -569,7 +590,7 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
             description::<EmptyArgs>("get_plugin_scan_status", "Read plug-in discovery progress."),
             description::<OpenPluginEditorArgs>(
                 "open_plugin_editor",
-                "Request the desktop UI to open the existing plug-in instance editor. Use the UI to choose a sound, then call get_plugin_editor_state or save_plugin_preset to verify the resulting state.",
+                "Open or focus an existing plug-in editor in the desktop shell. Returns the actual editor kind and unique window_title for your computer-use tool. Native editors belong to a child process, not the DAW webview. Use owner.app_path (or owner.executable/process_id) to select the real host in computer use; the bare name float-plugin-host may not resolve. Use get_plugin_editor_snapshot and plugin_editor_input to see and operate the native vendor UI within this Partner session. A generic editor cannot display the vendor preset browser. Headless mode returns not_available. Inspect a fresh screenshot before interacting, then stop transport and save state: save_plugin_preset for AU or VST3, save_track_preset for a whole chain. Verify restoration and audio.",
             ),
             description::<LoopSearchArgs>(
                 "search_loop_library",
@@ -631,6 +652,7 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                 "Measure a local WAV artifact's loudness, spectrum or diagnostics. Reads at most 60 seconds and reports the exact analyzed sample range and truncation.",
             ),
         ];
+        descriptions.extend(crate::agent_plugin_computer::descriptions());
         descriptions.extend(crate::agent_runtime_operations::descriptions());
         descriptions.extend(crate::agent_music_operations::descriptions());
         descriptions.extend(crate::agent_sound_recording::descriptions());
@@ -759,6 +781,17 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                     ))
                 });
         }
+        if matches!(method, "get_plugin_editor_snapshot" | "plugin_editor_input") {
+            if self.handoff_active.load(Ordering::Acquire) {
+                return Err(ToolError::new(
+                    ToolErrorCode::NotAvailable,
+                    "Plug-in computer use is paused during project handoff.",
+                ));
+            }
+            let controller = self.editor_computer.lock().map_err(desktop_error)?.clone()
+                .ok_or_else(|| ToolError::new(ToolErrorCode::NotAvailable, "Native plug-in computer use requires the desktop shell with a supported native capture backend."))?;
+            return controller(method, params);
+        }
         match method {
             "open_plugin_editor" => {
                 let args: OpenPluginEditorArgs = decode(params)?;
@@ -772,9 +805,18 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                         "Plug-in instance is no longer available in the project.",
                     ));
                 }
-                // ACP turns this marker into a per-connection UI event after the operation
-                // succeeds. The desktop UI still applies its own editor authorization.
-                Ok(json!({"editor_open_request": args.instance_id}))
+                if self.handoff_active.load(Ordering::Acquire) {
+                    return Err(ToolError::new(
+                        ToolErrorCode::NotAvailable,
+                        "Plug-in editors are paused during project handoff.",
+                    ));
+                }
+                let opener = self.editor_opener.lock().map_err(desktop_error)?.clone()
+                    .ok_or_else(|| ToolError::new(
+                        ToolErrorCode::NotAvailable,
+                        "Plug-in editor windows require the desktop shell.",
+                    ).with_hint("Launch Float DAW with --non-interactive --automation, without --headless. Use saved presets or exact parameter metadata when no desktop is available."))?;
+                opener(args.instance_id)
             }
             "search_loop_library" => {
                 let args: LoopSearchArgs = decode(params)?;
@@ -1119,6 +1161,127 @@ mod loop_index_agent_api_tests {
             instance_id
         );
         assert!(shared_method_requires_execution("open_plugin_editor"));
+    }
+
+    #[test]
+    fn plugin_editor_open_reports_headless_failure_and_retries_the_shell_each_time() {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = crate::boot::boot_runtime(
+            &crate::boot::BootOptions {
+                project_dir: directory.path().join("editor.floatproj"),
+                force_new: true,
+                app_version: "test".into(),
+                config_dir: directory.path().join("config"),
+                work_root: directory.path().join("work"),
+                audio: crate::AudioMode::Null,
+                plugin_catalog: None,
+            },
+            &crate::boot::NonInteractivePrompter::default(),
+        )
+        .unwrap();
+        let runtime = booted.runtime;
+        let api = float_tools::ToolApi::new(
+            Arc::clone(&runtime._service),
+            "editor-test",
+            float_core::PermissionLevel::ExecuteSafe,
+            None,
+        );
+        let adapter: Arc<dyn SharedAgentAdapter> = runtime.agent_adapter.clone();
+        api.install_agent_adapter(&adapter);
+        api.agent_call(
+            "create_midi_part",
+            json!({
+                "name":"Editor test", "instrument":"synth", "bars":"1-1",
+                "notes":"1:1 C4 1",
+            }),
+        )
+        .unwrap();
+        let (project, revision) = api.current_project().unwrap();
+        let instance = project.tracks()[0].chain()[0].id();
+        let args = json!({"instance_id":instance});
+        let error = api
+            .agent_call("open_plugin_editor", args.clone())
+            .unwrap_err();
+        assert_eq!(error.code(), ToolErrorCode::NotAvailable);
+        assert!(error.message().contains("desktop shell"));
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = calls.clone();
+        runtime
+            .agent_adapter
+            .set_editor_opener(Arc::new(move |received| {
+                assert_eq!(received, instance);
+                if observed.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(ToolError::new(ToolErrorCode::NotAvailable, "editor failed"));
+                }
+                Ok(json!({"kind":"generic", "window_title":"instance window"}))
+            }));
+        assert!(api.agent_call("open_plugin_editor", args.clone()).is_err());
+        for _ in 0..2 {
+            let opened = api.agent_call("open_plugin_editor", args.clone()).unwrap();
+            assert_eq!(opened["kind"], "generic");
+            assert_eq!(opened["window_title"], "instance window");
+            assert!(opened.get("editor_open_request").is_none());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        runtime.agent_adapter.set_handoff_active(true).unwrap();
+        assert!(api.agent_call("open_plugin_editor", args.clone()).is_err());
+        runtime.agent_adapter.set_handoff_active(false).unwrap();
+        assert!(
+            api.agent_call(
+                "open_plugin_editor",
+                json!({"instance_id":uuid::Uuid::new_v4()})
+            )
+            .is_err()
+        );
+        let read_only = float_tools::ToolApi::new(
+            Arc::clone(&runtime._service),
+            "editor-observer",
+            float_core::PermissionLevel::ReadOnly,
+            None,
+        );
+        read_only.install_agent_adapter(&adapter);
+        assert!(read_only.agent_call("open_plugin_editor", args).is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        for method in ["get_plugin_editor_snapshot", "plugin_editor_input"] {
+            assert!(shared_method_requires_execution(method));
+            assert_eq!(
+                api.agent_call(method, json!({"instance_id":instance}))
+                    .unwrap_err()
+                    .code(),
+                ToolErrorCode::NotAvailable
+            );
+        }
+        let computer_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = computer_calls.clone();
+        runtime
+            .agent_adapter
+            .set_editor_computer(Arc::new(move |_, _| {
+                observed.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({"ok":true}))
+            }));
+        for method in ["get_plugin_editor_snapshot", "plugin_editor_input"] {
+            assert_eq!(
+                read_only
+                    .agent_call(method, json!({"instance_id":instance}))
+                    .unwrap_err()
+                    .code(),
+                ToolErrorCode::PermissionDenied
+            );
+            runtime.agent_adapter.set_handoff_active(true).unwrap();
+            assert!(
+                api.agent_call(method, json!({"instance_id":instance}))
+                    .is_err()
+            );
+            runtime.agent_adapter.set_handoff_active(false).unwrap();
+            assert!(
+                api.agent_call(method, json!({"instance_id":instance}))
+                    .is_ok()
+            );
+        }
+        assert_eq!(computer_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(api.current_project().unwrap().1, revision);
+        runtime.shutdown().unwrap();
     }
 
     #[test]

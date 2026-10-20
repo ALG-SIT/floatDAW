@@ -2195,6 +2195,17 @@ impl EngineService {
                 _ => None,
             })
             .collect::<Vec<_>>();
+        // Explicit loading must restore even an identical state_ref: the vendor
+        // UI may have changed opaque live state before its capture reaches the
+        // project. Persistence maintenance uses its separate bus-only path.
+        let preset_reloads = batch
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                Command::LoadPluginPreset(edit) => Some(edit.instance),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
         let gesture_epoch_commands = batch
             .commands
             .iter()
@@ -2242,7 +2253,8 @@ impl EngineService {
                     &self
                         .runtime
                         .builtin_processor_pool(self.bus.project())
-                        .with_foreign_mutable_updates(),
+                        .with_foreign_mutable_updates()
+                        .without_foreign_instances(preset_reloads.iter().copied()),
                 )?,
             )
         } else if parameter_only {
@@ -2256,7 +2268,8 @@ impl EngineService {
                     &self
                         .runtime
                         .builtin_processor_pool(self.bus.project())
-                        .with_foreign_mutable_updates(),
+                        .with_foreign_mutable_updates()
+                        .without_foreign_instances(preset_reloads.iter().copied()),
                 )?,
             )
         };
@@ -5971,6 +5984,89 @@ mod offline_graph_cache_tests {
             Some(&0.5)
         );
         assert!(!service.project().tracks()[0].chain()[0].enabled());
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn explicit_same_preset_reload_recreates_only_its_foreign_processor() {
+        let target = InstanceId::from_uuid(uuid::Uuid::from_u128(0x92a));
+        let unaffected = InstanceId::from_uuid(uuid::Uuid::from_u128(0x92b));
+        let effects = [target, unaffected]
+            .into_iter()
+            .map(|id| {
+                float_core::EffectInstance::new(
+                    id,
+                    float_core::PluginId {
+                        backend: PluginBackendKind::Vst3,
+                        id: "dev.floatdaw.sandbox-gain-test".into(),
+                    },
+                    "Gain",
+                    0,
+                )
+            })
+            .collect();
+        let track = float_core::Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::from_u128(0x92c)),
+            float_core::TrackKind::Audio,
+            "Reload",
+            Vec::new(),
+            effects,
+            Vec::new(),
+            float_core::TrackMixState::default(),
+        );
+        let base = empty_project();
+        let project = Project::new(
+            base.meta().clone(),
+            vec![track],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = EngineService::new_with_project_dir(
+            CommandBus::new(project),
+            PlaybackMedia::new(),
+            16,
+            dir.path(),
+        )
+        .unwrap();
+        service.save_project(dir.path(), "test").unwrap();
+        let hash = service.project().tracks()[0].chain()[0]
+            .state_ref()
+            .unwrap()
+            .hash
+            .clone();
+        let before = service.runtime.native_plugin_editor(target).unwrap();
+        let other = service.runtime.native_plugin_editor(unaffected).unwrap();
+        service
+            .apply_batch(
+                Batch::new(
+                    "Explicit reload",
+                    vec![Command::LoadPluginPreset(LoadPluginPreset {
+                        instance: target,
+                        preset_ref: hash.clone(),
+                        clear_parameter_overrides: true,
+                    })],
+                ),
+                service_user_context(
+                    20,
+                    CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16),
+                ),
+            )
+            .unwrap();
+        assert!(
+            !before.same_processor(&service.runtime.native_plugin_editor(target).unwrap()),
+            "An explicit reload must restore even when the committed state reference is unchanged; vendor UI may have changed live opaque state."
+        );
+        assert!(other.same_processor(&service.runtime.native_plugin_editor(unaffected).unwrap()));
+        assert_eq!(
+            service.project().tracks()[0].chain()[0]
+                .state_ref()
+                .unwrap()
+                .hash,
+            hash
+        );
+        assert_eq!(service.bus.history().len(), 1);
         service.shutdown().unwrap();
     }
 

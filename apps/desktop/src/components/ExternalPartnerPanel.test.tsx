@@ -170,7 +170,7 @@ it("resumes sessions only when advertised and explains that ACP resume does not 
   expect(container.querySelector(".acp-history-unavailable")?.textContent).toContain("以前のメッセージがありません");
 });
 
-it("opens an ACP-requested plugin editor through the existing authorized UI command", async () => {
+it("does not reopen editors from legacy poll events after the backend owns opening", async () => {
   mockInvoke.mockImplementation((command: string, { request }: { request?: { action?: string } }) => {
     if (command === "open_plugin_editor") return Promise.resolve({ opened: true });
     if (request?.action === "connect") return Promise.resolve({ connection: "c", initialize: {}, session: modelSession });
@@ -180,5 +180,5 @@ it("opens an ACP-requested plugin editor through the existing authorized UI comm
   await mount();
   await act(async () => container.querySelector("input")?.click());
   await act(async () => button("Claude Agentに接続").click());
-  expect(mockInvoke).toHaveBeenCalledWith("open_plugin_editor", { instanceId: "instance-1" });
+  expect(mockInvoke).not.toHaveBeenCalledWith("open_plugin_editor", expect.anything());
 });

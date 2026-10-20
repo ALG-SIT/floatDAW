@@ -56,9 +56,17 @@ jobs:
       # 各プラットフォーム固有の分岐（automation の Unix socket / 名前付きパイプ、
       # 共有メモリの VirtualLock、プラグイン探索パス）はここでしか検証されない。
       # float-plugin{,-sandbox} の lib は float-desktop 経由で既にビルドされるので、
-      # 足しているのは補助バイナリ 2 本ぶんだけ。ステップは増やさない。
+      # 補助バイナリ2本も同じcheckへ含める。Windowsの入力とSDK欠如は下のテストで検査する。
       - name: Check desktop and automation transports
         run: cargo check -p float-desktop -p float-tools -p float-plugin -p float-plugin-sandbox --bins
+      - name: Verify Windows scoped editor input
+        if: runner.os == 'Windows'
+        run: cargo test -p float-plugin-sandbox --lib native_editor::windows_computer::tests::input_is_local_unicode_capable_and_rejects_foreign_focus -- --exact --test-threads=1
+      - name: Verify native callbacks without the VST3 SDK
+        if: runner.os == 'Windows'
+        env:
+          STEINBERG_VST3_SDK_DIR: missing-vst3-sdk-for-degrade-test
+        run: cargo test -p float-vst3 --lib native_callback_degrade_tests::native_callbacks_reject_without_sdk_and_preserve_dimensions -- --exact
 
   test:
     needs: changes

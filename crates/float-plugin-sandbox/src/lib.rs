@@ -18,7 +18,15 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod editor_stacking;
+/// Whether this platform provides scoped native editor capture and input.
+/// Other hosting, parameter editing and VST3 preset operations remain independent.
+pub fn editor_computer_use_supported() -> bool {
+    native_editor::NativeEditor::computer_use_supported()
+}
+
+mod native_computer;
 mod native_editor;
+pub use native_computer::PluginEditorInput;
 pub mod process_activity;
 
 #[cfg(windows)]
@@ -1196,6 +1204,7 @@ pub struct SandboxGainChain {
     block_frames: usize,
     transport: SandboxTransport,
     child: Mutex<Option<Child>>,
+    host_executable: Option<PathBuf>,
     cross_process: bool,
     reset_requires_control_thread: bool,
     monitor: Mutex<SandboxHealthMonitor>,
@@ -1580,7 +1589,8 @@ impl SandboxGainChain {
             stdin,
             Some(reader),
             false,
-        ))
+        )
+        .with_host_executable(executable.as_ref()))
     }
 
     /// Creates the deterministic multi-bus tenant by discovering the host.
@@ -1689,7 +1699,8 @@ impl SandboxGainChain {
             stdin,
             Some(_reader),
             true,
-        ))
+        )
+        .with_host_executable(executable.as_ref()))
     }
 
     /// Creates an active AU tenant using an explicit child binary and component id.
@@ -1741,7 +1752,90 @@ impl SandboxGainChain {
             stdin,
             Some(reader),
             false,
-        ))
+        )
+        .with_host_executable(executable.as_ref()))
+    }
+
+    fn with_host_executable(mut self, executable: &Path) -> Self {
+        self.host_executable =
+            Some(std::fs::canonicalize(executable).unwrap_or_else(|_| executable.to_owned()));
+        self
+    }
+
+    /// Returns the native editor's owning child and executable on the non-RT control side.
+    /// Local fallback processors have no owning child. Never call this from an audio callback.
+    pub fn editor_process(&self) -> Option<(u32, PathBuf)> {
+        let executable = self.host_executable.as_ref()?;
+        let child = self.child.lock().ok()?;
+        Some((child.as_ref()?.id(), executable.clone()))
+    }
+
+    /// Captures only this child's visible plug-in content on the non-RT control side.
+    /// Returns PNG bytes and their pixel dimensions. Unsupported platforms fail closed.
+    pub fn editor_snapshot(&self) -> Result<(Vec<u8>, u32, u32), SandboxError> {
+        let path = std::env::temp_dir().join(format!("float-editor-{}.png", uuid::Uuid::new_v4()));
+        let result = (|| {
+            let response = self.send_command_and_wait_timeout(
+                &format!("editor_snapshot {}\n", path.display()),
+                SANDBOX_EDITOR_TIMEOUT,
+            )?;
+            let mut parts = response.split_whitespace();
+            if parts.next() != Some("ok") {
+                return Err(SandboxError::Unhealthy);
+            }
+            let width = parts
+                .next()
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|n| *n > 0 && *n <= 1280)
+                .ok_or(SandboxError::Unhealthy)?;
+            let height = parts
+                .next()
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|n| *n > 0 && *n <= 1280)
+                .ok_or(SandboxError::Unhealthy)?;
+            let mut png = Vec::new();
+            File::open(&path)?
+                .take(512 * 1024 + 1)
+                .read_to_end(&mut png)?;
+            if png.len() > 512 * 1024
+                || png.len() < 33
+                || !png.starts_with(b"\x89PNG\r\n\x1a\n")
+                || &png[12..16] != b"IHDR"
+                || u32::from_be_bytes(
+                    png[16..20]
+                        .try_into()
+                        .map_err(|_| SandboxError::Unhealthy)?,
+                ) != width
+                || u32::from_be_bytes(
+                    png[20..24]
+                        .try_into()
+                        .map_err(|_| SandboxError::Unhealthy)?,
+                ) != height
+            {
+                return Err(SandboxError::Unhealthy);
+            }
+            Ok((png, width, height))
+        })();
+        let _ = std::fs::remove_file(path);
+        result
+    }
+
+    /// Sends one bounded, content-local input through the child's native event dispatch.
+    /// Existing native gesture publication remains responsible for CommandBus edits.
+    pub fn editor_input(&self, input: &PluginEditorInput) -> Result<(), SandboxError> {
+        if !input.is_valid() {
+            return Err(SandboxError::Unhealthy);
+        }
+        let args = serde_json::to_string(input).map_err(|_| SandboxError::Unhealthy)?;
+        let response = self.send_command_and_wait_timeout(
+            &format!("editor_input {args}\n"),
+            SANDBOX_EDITOR_TIMEOUT,
+        )?;
+        if response == "ok" {
+            Ok(())
+        } else {
+            Err(SandboxError::Unhealthy)
+        }
     }
 
     /// Creates the legacy deterministic fallback used only when no child binary is available.
@@ -1793,6 +1887,7 @@ impl SandboxGainChain {
             block_frames,
             transport,
             child: Mutex::new(child),
+            host_executable: None,
             cross_process,
             reset_requires_control_thread,
             monitor: Mutex::new(SandboxHealthMonitor::new()),
@@ -3958,11 +4053,6 @@ fn diagnostic_ms(duration: Duration) -> f64 {
 }
 
 #[cfg(all(feature = "vst3-child", any(target_os = "macos", windows)))]
-unsafe extern "C" {
-    fn float_vst3_view_on_size(view: *mut std::ffi::c_void, width: i32, height: i32) -> i32;
-}
-
-#[cfg(all(feature = "vst3-child", any(target_os = "macos", windows)))]
 unsafe extern "C" fn float_native_vst3_resize(
     context: *mut std::ffi::c_void,
     width: i32,
@@ -3970,17 +4060,7 @@ unsafe extern "C" fn float_native_vst3_resize(
 ) -> i32 {
     // `context` is the live IPlugView pointer. The callback runs on the child
     // native UI thread and the view remains owned by `active_view` until close.
-    unsafe { float_vst3_view_on_size(context, width, height) }
-}
-
-#[cfg(all(feature = "vst3-child", windows))]
-unsafe extern "C" {
-    fn float_vst3_view_check_size_constraint(
-        view: *mut std::ffi::c_void,
-        width: *mut i32,
-        height: *mut i32,
-    ) -> i32;
-    fn float_vst3_view_set_content_scale_factor(view: *mut std::ffi::c_void, factor: f32) -> i32;
+    unsafe { float_vst3::native_view_on_size(context, width, height) }
 }
 
 #[cfg(all(feature = "vst3-child", windows))]
@@ -3989,12 +4069,12 @@ unsafe extern "C" fn float_native_vst3_constrain(
     width: *mut i32,
     height: *mut i32,
 ) -> i32 {
-    unsafe { float_vst3_view_check_size_constraint(context, width, height) }
+    unsafe { float_vst3::native_view_constrain_size(context, width, height) }
 }
 
 #[cfg(all(feature = "vst3-child", windows))]
 unsafe extern "C" fn float_native_vst3_scale(context: *mut std::ffi::c_void, factor: f32) -> i32 {
-    unsafe { float_vst3_view_set_content_scale_factor(context, factor) }
+    unsafe { float_vst3::native_view_set_content_scale(context, factor) }
 }
 
 #[cfg(all(feature = "vst3-child", any(target_os = "macos", windows)))]
@@ -6136,6 +6216,9 @@ pub fn run_vst3_audio_child_with_options(
                         _ => "error resize_failed".to_owned(),
                     }
                 }
+                "editor_snapshot" | "editor_input" => {
+                    native_computer::command(action, arg, active_editor.as_ref())
+                }
                 "editor_status" => active_editor
                     .as_ref()
                     .filter(|_| editor_visible)
@@ -6830,6 +6913,9 @@ pub fn run_au_audio_child_with_options(
                                 )
                             },
                         )
+                }
+                "editor_snapshot" | "editor_input" => {
+                    native_computer::command(action, arg, active_editor.as_ref())
                 }
                 "editor_status" => active_editor
                     .as_ref()

@@ -15,6 +15,19 @@ fn host_binary() -> &'static Path {
 }
 
 #[test]
+fn editor_identity_uses_the_spawned_host_and_never_guesses_a_local_owner() {
+    assert!(
+        SandboxGainChain::local_fallback(0)
+            .editor_process()
+            .is_none()
+    );
+    let chain = SandboxGainChain::spawn(host_binary(), 0).unwrap();
+    let (pid, executable) = chain.editor_process().unwrap();
+    assert_ne!(pid, std::process::id());
+    assert_eq!(executable, std::fs::canonicalize(host_binary()).unwrap());
+}
+
+#[test]
 fn supervisor_spawns_and_tears_down_one_tenant() {
     let mut supervisor = SandboxSupervisor::spawn(
         host_binary(),

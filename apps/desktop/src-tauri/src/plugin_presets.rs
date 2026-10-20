@@ -9,7 +9,7 @@
 //! - **VST3 presets** (`.vstpreset`): Steinberg's preset format. The `Comp`
 //!   chunk holds the component state.
 //! - **The sound library**: states saved from this app with
-//!   `save_plugin_preset`, stored as VST3 presets. Sample players such as
+//!   `save_plugin_preset`, stored as VST3 presets or opaque AU state containers. Sample players such as
 //!   Kontakt keep their instruments in encrypted library files that only the
 //!   plug-in can read, so a Kontakt sound is reused from a state the plug-in
 //!   produced itself.
@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 pub(crate) const LIBRARY_DIR: &str = "sound-library";
 /// Cache of the scanned preset headers inside the app configuration directory.
 const INDEX_FILE: &str = "plugin-preset-index.json";
-const INDEX_VERSION: u32 = 1;
+const INDEX_VERSION: u32 = 2;
 /// Largest preset file read whole.
 const MAX_PRESET_BYTES: u64 = 64 * 1024 * 1024;
 /// Largest metadata chunk read while indexing.
@@ -53,6 +53,8 @@ pub(crate) enum PresetTarget {
     /// derive the VST3 class ID from it: `"VST"`, the four ID bytes, then
     /// the start of the lower-case name.
     Vst2Magic(u32),
+    /// Exact backend-qualified Audio Unit component identifier.
+    AudioUnit(String),
 }
 
 /// One indexed preset file.
@@ -393,6 +395,99 @@ pub(crate) fn encode_vst3_preset(class_id: &str, state: &[u8]) -> Vec<u8> {
     out
 }
 
+// AU document state is opaque and is not interchangeable with VST3 component
+// state or an AU user preset's ClassInfo semantics. Keep its bytes unchanged.
+const AU_SOUND_MAGIC: &[u8; 8] = b"FLTAUS01";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuSoundMetadata {
+    version: u32,
+    plugin_id: String,
+    name: String,
+    state_hash: String,
+}
+
+fn valid_au_id(id: &str) -> bool {
+    let Some(id) = id.strip_prefix("au:") else {
+        return false;
+    };
+    let parts: Vec<_> = id.split(':').collect();
+    parts.len() == 3 && parts.iter().all(|part| part.len() == 4 && part.is_ascii())
+}
+
+/// Encodes opaque AU document state with exact component identity and an integrity hash.
+pub(crate) fn encode_au_sound(
+    plugin_id: &str,
+    name: &str,
+    state: &[u8],
+) -> Result<Vec<u8>, String> {
+    if !valid_au_id(plugin_id) || name.trim().is_empty() || state.is_empty() {
+        return Err("The Audio Unit sound has invalid identity, name, or state.".into());
+    }
+    let metadata = serde_json::to_vec(&AuSoundMetadata {
+        version: 1,
+        plugin_id: plugin_id.into(),
+        name: name.trim().into(),
+        state_hash: blake3::hash(state).to_hex().to_string(),
+    })
+    .map_err(|_| "The Audio Unit sound metadata could not be encoded.")?;
+    if metadata.len() > MAX_META_CHUNK as usize
+        || 12 + metadata.len() + state.len() > MAX_PRESET_BYTES as usize
+    {
+        return Err("The Audio Unit sound is too large.".into());
+    }
+    let mut bytes = Vec::with_capacity(12 + metadata.len() + state.len());
+    bytes.extend_from_slice(AU_SOUND_MAGIC);
+    bytes.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&metadata);
+    bytes.extend_from_slice(state);
+    Ok(bytes)
+}
+
+fn au_sound_metadata(file: &mut std::fs::File) -> Option<AuSoundMetadata> {
+    let mut prefix = [0_u8; 12];
+    file.read_exact(&mut prefix).ok()?;
+    if &prefix[..8] != AU_SOUND_MAGIC {
+        return None;
+    }
+    let length = u32::from_le_bytes(prefix[8..12].try_into().ok()?);
+    if length == 0 || length > MAX_META_CHUNK {
+        return None;
+    }
+    let mut metadata = vec![0; length as usize];
+    file.read_exact(&mut metadata).ok()?;
+    let metadata: AuSoundMetadata = serde_json::from_slice(&metadata).ok()?;
+    (metadata.version == 1
+        && valid_au_id(&metadata.plugin_id)
+        && !metadata.name.trim().is_empty()
+        && metadata.state_hash.len() == 64
+        && metadata.state_hash.bytes().all(|b| b.is_ascii_hexdigit()))
+    .then_some(metadata)
+}
+
+fn au_sound_header(path: &Path, size: u64, modified_ms: u64) -> Option<PresetHeader> {
+    if size > MAX_PRESET_BYTES {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let metadata = au_sound_metadata(&mut file)?;
+    if file.stream_position().ok()? >= size {
+        return None;
+    }
+    Some(PresetHeader {
+        path: path.to_owned(),
+        source: PresetSource::Library,
+        name: metadata.name,
+        target: PresetTarget::AudioUnit(metadata.plugin_id),
+        vendor: None,
+        bank: Vec::new(),
+        tags: Vec::new(),
+        size,
+        modified_ms,
+    })
+}
+
 /// The plug-in state stored in a preset file.
 pub(crate) fn read_state(header: &PresetHeader) -> Result<Vec<u8>, String> {
     let size = std::fs::metadata(&header.path)
@@ -413,6 +508,24 @@ pub(crate) fn read_state(header: &PresetHeader) -> Result<Vec<u8>, String> {
                 .ok_or_else(|| "The NKS preset has no plug-in state.".to_owned())
         }
         PresetSource::Vst3Preset | PresetSource::Library => {
+            if let PresetTarget::AudioUnit(expected) = &header.target {
+                let mut file = std::fs::File::open(&header.path)
+                    .map_err(|_| "The Audio Unit sound could not be read.")?;
+                let metadata = au_sound_metadata(&mut file)
+                    .filter(|metadata| &metadata.plugin_id == expected)
+                    .ok_or("The Audio Unit sound identity is invalid; rescan saved sounds.")?;
+                let mut state = Vec::new();
+                file.take(MAX_PRESET_BYTES + 1)
+                    .read_to_end(&mut state)
+                    .map_err(|_| "The Audio Unit sound state could not be read.")?;
+                if state.is_empty()
+                    || state.len() as u64 > MAX_PRESET_BYTES
+                    || blake3::hash(&state).to_hex().as_str() != metadata.state_hash
+                {
+                    return Err("The Audio Unit sound state failed its integrity check.".into());
+                }
+                return Ok(state);
+            }
             let bytes = std::fs::read(&header.path)
                 .map_err(|_| "The preset file could not be read.".to_owned())?;
             vst3_component_state(&bytes)
@@ -515,6 +628,9 @@ fn source_of(path: &Path, config_dir: &Path) -> Option<PresetSource> {
             Some(PresetSource::Library)
         }
         "vstpreset" => Some(PresetSource::Vst3Preset),
+        "floatsound" if path.starts_with(config_dir.join(LIBRARY_DIR)) => {
+            Some(PresetSource::Library)
+        }
         _ => None,
     }
 }
@@ -576,6 +692,14 @@ fn scan_in(config_dir: &Path, roots: Vec<(PathBuf, usize)>) -> Vec<PresetHeader>
                 }
                 _ => match source {
                     PresetSource::Nks => nks_header(&path, size, modified),
+                    PresetSource::Library
+                        if path
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("floatsound")) =>
+                    {
+                        au_sound_header(&path, size, modified)
+                    }
                     other => vst3_header(&path, other, size, modified),
                 },
             };
@@ -600,7 +724,7 @@ fn scan_in(config_dir: &Path, roots: Vec<(PathBuf, usize)>) -> Vec<PresetHeader>
 // ---------------------------------------------------------------------------
 // Matching to installed plug-ins
 
-/// The catalog plug-in a preset targets. Only VST3 plug-ins take these states.
+/// The catalog plug-in with the same backend and component identity.
 pub(crate) fn match_plugin<'a>(
     target: &PresetTarget,
     plugins: &'a [PluginCatalogEntry],
@@ -623,6 +747,10 @@ pub(crate) fn match_plugin<'a>(
                     .starts_with(&prefix.to_ascii_uppercase())
             })
         }
+        PresetTarget::AudioUnit(id) => plugins
+            .iter()
+            .filter(usable)
+            .find(|plugin| plugin.id == *id),
     }
 }
 
@@ -655,7 +783,11 @@ pub(crate) fn library_file_name(name: &str) -> Option<String> {
         .trim()
         .chars()
         .map(|c| {
-            if matches!(c, '/' | '\\' | ':' | '\0') || c.is_control() {
+            if matches!(
+                c,
+                '/' | '\\' | ':' | '\0' | '<' | '>' | '"' | '|' | '?' | '*'
+            ) || c.is_control()
+            {
                 '_'
             } else {
                 c
@@ -663,12 +795,55 @@ pub(crate) fn library_file_name(name: &str) -> Option<String> {
         })
         .take(120)
         .collect();
-    let cleaned = cleaned.trim_matches(['.', ' ']).to_owned();
+    let mut cleaned = cleaned.trim_matches(['.', ' ']).to_owned();
+    let stem = cleaned
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    let device = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        stem.strip_prefix(prefix).is_some_and(|number| {
+            matches!(
+                number,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    });
+    if device {
+        cleaned.insert(0, '_');
+    }
     (!cleaned.is_empty()).then(|| format!("{cleaned}.vstpreset"))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn saved_sound_names_are_portable_to_windows() {
+        assert_eq!(
+            super::library_file_name("Warm Pad"),
+            Some("Warm Pad.vstpreset".into())
+        );
+        assert_eq!(
+            super::library_file_name("Bass<lead>\"|?*"),
+            Some("Bass_lead_____.vstpreset".into())
+        );
+        for name in ["NUL", "con", "AUX.txt", "COM1", "LPT9", "COM¹", "LPT²"] {
+            assert!(
+                super::library_file_name(name).unwrap().starts_with('_'),
+                "{name}"
+            );
+        }
+        assert!(
+            super::library_file_name("COM10")
+                .unwrap()
+                .starts_with("COM10")
+        );
+        assert_eq!(super::library_file_name(" .. "), None);
+    }
     use super::*;
 
     #[test]
@@ -843,6 +1018,70 @@ mod tests {
         // The scan is cached for the next query.
         assert!(dir.path().join(INDEX_FILE).is_file());
         assert!(library_file_name(" .. ").is_none());
+    }
+
+    #[test]
+    fn au_saved_sounds_roundtrip_and_match_only_the_exact_component() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join(LIBRARY_DIR);
+        std::fs::create_dir_all(&library).unwrap();
+        let id = "au:aumu:Ni$H:-NI-";
+        let state = b"opaque AU document state\0\xff";
+        let path = library.join("Test.floatsound");
+        std::fs::write(&path, encode_au_sound(id, "AU sound", state).unwrap()).unwrap();
+        let headers = scan_in(dir.path(), vec![(library.clone(), 3)]);
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].name, "AU sound");
+        assert_eq!(headers[0].source, PresetSource::Library);
+        assert_eq!(read_state(&headers[0]).unwrap(), state);
+        assert_eq!(scan_in(dir.path(), vec![(library, 3)]), headers);
+        let au = catalog(id, "AU synth");
+        let vst = catalog("vst3:5653544E6924486D6173736976652078", "AU synth");
+        assert_eq!(
+            resolve(&headers, &[vst.clone(), au.clone()])[0].plugin_id,
+            id
+        );
+        assert!(resolve(&headers, &[vst, catalog("au:aumu:ni$h:-NI-", "AU synth")]).is_empty());
+        let mut disabled = au;
+        disabled.enabled = false;
+        assert!(resolve(&headers, &[disabled]).is_empty());
+
+        let other = encode_au_sound("au:aumu:abcd:-NI-", "Other", state).unwrap();
+        std::fs::write(&path, other).unwrap();
+        assert!(read_state(&headers[0]).is_err());
+    }
+
+    #[test]
+    fn au_saved_sound_rejects_corruption_oversized_headers_and_unknown_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sound.floatsound");
+        let encoded = encode_au_sound("au:aumu:Ni$H:-NI-", "AU sound", b"state").unwrap();
+        std::fs::write(&path, &encoded).unwrap();
+        let header = au_sound_header(&path, encoded.len() as u64, 0).unwrap();
+        let mut corrupt = encoded.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, &corrupt).unwrap();
+        assert!(read_state(&header).is_err());
+        for length in [0, MAX_META_CHUNK + 1, u32::MAX] {
+            let mut bytes = encoded.clone();
+            bytes[8..12].copy_from_slice(&length.to_le_bytes());
+            std::fs::write(&path, bytes).unwrap();
+            assert!(au_sound_header(&path, encoded.len() as u64, 0).is_none());
+        }
+        let mut unknown = encoded.clone();
+        let version = b"\"version\":1";
+        let offset = unknown
+            .windows(version.len())
+            .position(|part| part == version)
+            .unwrap();
+        unknown[offset + version.len() - 1] = b'2';
+        std::fs::write(&path, &unknown).unwrap();
+        assert!(au_sound_header(&path, unknown.len() as u64, 0).is_none());
+        std::fs::write(&path, &encoded[..encoded.len() - 5]).unwrap();
+        assert!(read_state(&header).is_err());
+        assert!(encode_au_sound("vst3:abcd", "Sound", b"state").is_err());
+        assert!(encode_au_sound("au:aumu:Ni$H:-NI-", "Sound", b"").is_err());
+        assert!(encode_au_sound("au:aumu:Ni$H:-NI-", " ", b"state").is_err());
     }
 
     #[test]

@@ -8,6 +8,7 @@
 mod acp;
 mod agent_adapter;
 mod agent_music_operations;
+mod agent_plugin_computer;
 mod agent_plugin_presets;
 mod agent_runtime_operations;
 mod agent_sound_recording;
@@ -1977,6 +1978,37 @@ fn initialize_selected_runtime(
     } = booted;
     let runtime = Arc::new(runtime);
     runtime.agent_adapter.set_event_sink(Arc::new(app.clone()));
+    let editor_app = app.clone();
+    let editor_facade = facade.clone();
+    runtime
+        .agent_adapter
+        .set_editor_opener(Arc::new(move |instance| {
+            crate::plugin_editors::open(&editor_app, &editor_facade, instance)
+            .map_err(|_| float_tools::ToolError::new(
+                float_tools::ToolErrorCode::NotAvailable,
+                "The plug-in editor could not be opened; inspect plug-in health and try again.",
+            ))
+            .and_then(|opened| serde_json::to_value(opened).map_err(|_| float_tools::ToolError::new(
+                float_tools::ToolErrorCode::Internal,
+                "The plug-in editor result could not be encoded.",
+            )))
+        }));
+    let computer_app = app.clone();
+    let computer_facade = facade.clone();
+    runtime.agent_adapter.set_editor_computer(Arc::new(move |method, params| {
+        let editors = computer_app.state::<crate::native_plugin_editors::NativeEditors>();
+        match method {
+            "get_plugin_editor_snapshot" => {
+                let args: crate::agent_plugin_computer::SnapshotArgs = float_tools::decode_operation_arguments(params, "Expected instance_id.")?;
+                editors.computer_snapshot(&computer_facade, args.instance_id)
+            }
+            "plugin_editor_input" => {
+                let args: crate::agent_plugin_computer::InputArgs = float_tools::decode_operation_arguments(params, "Expected instance_id, snapshot_id, expected_revision and bounded input.")?;
+                editors.computer_input(&computer_facade, args.instance_id, args.snapshot_id, args.expected_revision, args.input.into())
+            }
+            _ => Err(float_tools::ToolError::new(float_tools::ToolErrorCode::NotAvailable, "Unknown plug-in computer operation.")),
+        }
+    }));
     // The runtime shares the app-level catalog the builder already manages.
     if args.automation {
         let events = crate::events::EventBroadcaster::default();

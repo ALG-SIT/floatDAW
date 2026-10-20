@@ -14,6 +14,39 @@ use thiserror::Error;
 /// Callback used by the child-owned editor to report bounded GUI events.
 pub type EditorEventCallback = extern "C" fn(*mut std::ffi::c_void, u32, u32, f64, u64);
 
+/// Forwards native GUI resize to the SDK adapter, or rejects it without the SDK.
+///
+/// # Safety
+/// `view` must be null or a retained IPlugView on its owning GUI thread.
+pub unsafe fn native_view_on_size(view: *mut std::ffi::c_void, width: i32, height: i32) -> i32 {
+    // SAFETY: caller retains the view and invokes on its GUI thread.
+    unsafe { ffi::float_vst3_view_on_size(view, width, height) }
+}
+
+/// Forwards a native GUI size constraint through the optional SDK boundary.
+///
+/// # Safety
+/// `view` must be null or a retained IPlugView on its GUI thread. Non-null
+/// dimension pointers must refer to exclusive writable i32 values for the call.
+pub unsafe fn native_view_constrain_size(
+    view: *mut std::ffi::c_void,
+    width: *mut i32,
+    height: *mut i32,
+) -> i32 {
+    // SAFETY: the caller supplies valid retained view and dimension pointers.
+    unsafe { ffi::float_vst3_view_check_size_constraint(view, width, height) }
+}
+
+/// Forwards native DPI negotiation through the optional SDK boundary.
+/// Returns 1 for acknowledgement, 2 for an absent optional interface, 0 for failure.
+///
+/// # Safety
+/// `view` must be null or a retained IPlugView on its owning GUI thread.
+pub unsafe fn native_view_set_content_scale(view: *mut std::ffi::c_void, factor: f32) -> i32 {
+    // SAFETY: the caller retains the view and invokes on its GUI thread.
+    unsafe { ffi::float_vst3_view_set_content_scale_factor(view, factor) }
+}
+
 /// Maximum number of audio buses accepted by the adapter.
 pub const MAX_AUDIO_BUSES: usize = 16;
 
@@ -2656,5 +2689,30 @@ impl Drop for Vst3EditorInputScope {
         unsafe {
             float_vst3_editor_input_end();
         }
+    }
+}
+
+#[cfg(all(test, not(float_vst3_sdk_bridge)))]
+mod native_callback_degrade_tests {
+    #[test]
+    fn native_callbacks_reject_without_sdk_and_preserve_dimensions() {
+        let (mut width, mut height) = (320, 200);
+        // SAFETY: null views are explicitly accepted for rejection; dimensions
+        // are valid local values. The SDK-free adapter never dereferences view.
+        unsafe {
+            assert_eq!(
+                super::native_view_on_size(std::ptr::null_mut(), 320, 200),
+                0
+            );
+            assert_eq!(
+                super::native_view_constrain_size(std::ptr::null_mut(), &mut width, &mut height),
+                0
+            );
+            assert_eq!(
+                super::native_view_set_content_scale(std::ptr::null_mut(), 1.5),
+                0
+            );
+        }
+        assert_eq!((width, height), (320, 200));
     }
 }

@@ -1740,6 +1740,7 @@ name = "float-desktop"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "blake3",
  "dotenvy",
  "float-core",
@@ -1910,6 +1911,7 @@ dependencies = [
  "cc",
  "float-au",
  "float-vst3",
+ "image",
  "libc",
  "memmap2",
  "serde",
@@ -1917,6 +1919,7 @@ dependencies = [
  "sha2",
  "thiserror 2.0.18",
  "uuid",
+ "windows 0.61.3",
  "windows-sys 0.61.2",
 ]
 

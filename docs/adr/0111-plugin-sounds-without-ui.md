@@ -69,3 +69,17 @@ Kontaktのライブラリの`.nki`は、本体が暗号化されている。Kont
 - Draftモードでは`load_plugin_preset`を使えない。Draftの中のインスタンスはまだプロジェクトにないためである。
 - VST3のスキャン結果とクラッシュ履歴は、アプリの設定フォルダに置く。OSの一時フォルダに置くと、Macの再起動で消え、プロジェクトのVST3プラグインが次のスキャンまで起動できなくなる。
 - 音色を読み込んだ直後の保存が、読み込んだ状態を古い状態で上書きしないようにした（[ADR-0095](0095-plugin-state-capture-and-undo.md)の追記）。
+
+## AUの音色保存
+
+`save_plugin_preset`はAUとVST3に対応する。AUの保存音色も`list_plugin_presets`で探し、`load_plugin_preset`で同じAudio Unitへ読み込む。NKSやVST3のcomponent stateをAUへ変換する処理は加えない。
+
+AUでは、プロジェクト保存と同じ制御側の処理で取得したdocument stateを、そのまま`sound-library/au-<component IDのhash>/<音色名>.floatsound`へ保存する。これはFloat用のstateコンテナーであり、Audio Unitのuser presetである`.aupreset`とは区別する。document stateをuser presetのClassInfoとして渡す方式は、復元の意味が異なるため採用しない。
+
+ファイルは8バイトの識別子`FLTAUS01`、little-endianのmetadata長（u32）、UTF-8のJSON metadata、元のstate bytesから成る。metadataのversionは1で、完全なAU ID、音色名、BLAKE3 state hashを持つ。metadataは1 MiB、ファイル全体は64 MiBを上限にする。未知のversion、空のstate、不正なID、hash不一致を拒否する。AU IDは大文字・小文字も含めて照合し、異なるAUやVST3へ読み込まない。
+
+既存のrevision検査、状態取り込みの保留・不完全時の拒否、同名ファイルを上書きしないatomic publication、CommandBusによる復元を引き継ぐ。保存時の完了応答には実際のbackend、state hash、preset IDを含む。保存しただけで音声previewや意味検索の準備が完了したとは扱わない。
+
+既存の`.vstpreset`とプロジェクトschemaは変更しない。ローカルのpreset索引だけをversion 2へ更新し、古い索引は再走査して作り直す。
+
+明示的な`LoadPluginPreset`は、保存参照が現在のprojectと同じでも対象の外部プロセッサーを作り直す。ベンダー画面で変更したopaque stateがまだprojectへ反映されていない場合でも、指定音色を確実に読み込むためである。他のインスタンスは維持する。永続化のstate captureは専用maintenance経路を使い、プロセッサーを作り直さない。復元後の画面確認では`open_plugin_editor`を再実行する。

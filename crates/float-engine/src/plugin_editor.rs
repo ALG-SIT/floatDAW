@@ -1,7 +1,7 @@
 //! Non-RT handles for a native editor belonging to an existing sandbox processor.
 
 pub use float_plugin_sandbox::{
-    SandboxEditorEvent, SandboxEditorEventBatch, SandboxEditorEventKind,
+    PluginEditorInput, SandboxEditorEvent, SandboxEditorEventBatch, SandboxEditorEventKind,
 };
 use float_plugin_sandbox::{SandboxError, SandboxGainChain};
 use std::sync::Arc;
@@ -13,6 +13,26 @@ pub struct NativePluginEditor {
 }
 
 impl NativePluginEditor {
+    /// Reports availability of the OS-specific scoped computer-use adapter.
+    pub fn computer_use_supported() -> bool {
+        float_plugin_sandbox::editor_computer_use_supported()
+    }
+
+    /// Captures only this editor's content view outside the audio callback.
+    pub fn snapshot(&self) -> Result<(Vec<u8>, u32, u32), SandboxError> {
+        self.chain.editor_snapshot()
+    }
+
+    /// Dispatches a bounded input to this editor's own native content view.
+    pub fn input(&self, input: &PluginEditorInput) -> Result<(), SandboxError> {
+        self.chain.editor_input(input)
+    }
+
+    /// Returns the actual editor owner's process and executable on the non-RT control side.
+    pub fn owner_process(&self) -> Option<(u32, std::path::PathBuf)> {
+        self.chain.editor_process()
+    }
+
     /// Reads an idle, settled instrument state for the local sound library.
     ///
     /// The caller must defer this non-RT operation during playback/recording.

@@ -84,3 +84,19 @@ FloatのMCPディスパッチャーは、各呼び出しの開始と終了を接
 スラッシュコマンドは`available_commands_update`の候補、説明、引数ヒントを表示する。接続先から更新された候補を使い、選択したコマンドは先頭に別の説明を付けず、通常のpromptとして送る。
 
 制作記録、長い依頼のUndo、音色とトラック構成の再利用は[ADR-0116](0116-agent-production-library-and-traces.md)に従う。
+
+## プラグインエディターの表示結果
+
+`open_plugin_editor`は共通Agent Adapterからdesktop shellの既存エディター処理を呼び、表示処理の結果を同期して返す。Reactのpollイベントに表示を委ねる方式では、要求の受理後に画面が開けなくてもエージェントへ失敗を返せず、同じインスタンスの再表示も抑止されるため、この方式を使わない。headlessでは表示不可を返す。
+
+結果にはnative／generic、UUIDを含む一意なタイトル、トラック名とinsert位置、実際に起動したホストのPIDとexecutable、macOSのapp bundle pathを含む。ホストの略称をアプリ名として推測せず、返されたapp bundle pathでcomputer useの対象を選ぶ。Floatの画像取得・入力ツールを使い、新しいスクリーンショットで対象を確認する。接続先独自のcomputer useを使う場合は完全なタイトルで対象を選ぶ。表示処理の成功は、音色選択、状態保存、復元、発音の成功を意味しない。ネイティブ編集のCommandBusとrevision境界は既存のエディター処理を使う。
+
+### Partner内のプラグイン画面操作
+
+`get_plugin_editor_snapshot`と`plugin_editor_input`を共通Agent APIとACPの許可リストへ追加する。GUIランタイムだけがネイティブエディターのコントローラーを登録する。macOS 14.4以降のScreenCaptureKitで子プロセス自身のウィンドウを取得し、最大1280px・512KiBのPNGをMCPのimageブロックとして渡す。画像はトレースから除外する。任意のデスクトップ座標や外部アプリを指定するAPIは追加しない。
+
+入力はExecuteSafe、インスタンス、セッション、revision、画面サイズ、120秒の有効期限と1回の使用に束縛する。既存のネイティブジェスチャー監視とCommandBusを使い、操作後は新しい画像を要求する。headless、汎用エディター、未対応OSは利用不可を返す。画像のbase64符号化には既存依存と同じMIT/Apache-2.0の`base64`をdesktopの直接依存へ追加し、非RTでのみ使用する。
+
+WindowsではWindows Graphics Captureの`CreateForWindow`で所有HWNDだけを指定し、D3D11のBGRAフレームからDPIを考慮したクライアント領域を取り出す。入力は所有GUIスレッドの子HWNDと、そのフォーカス中のコントロールへ送る。GPU描画を取得できないGDIの`PrintWindow`や、別アプリを含むデスクトップ切り取りへはフォールバックしない。Windows専用依存として既存の`windows` 0.61とPNGに限定した`image` 0.25を直接指定する。いずれもMIT/Apache-2.0で、D3D11・WinRT・PNG処理は非RTに限定する。
+
+SDKなしのWindowsビルドでも、native view callbackは`float-vst3`のRust Adapter経由で呼ぶ。sandboxからC++シンボルを直接参照せず、SDKのstubへ到達できるようにする。これをWindowsのリンクとCIのdegradeテストで検査する。
