@@ -70,6 +70,7 @@
 .acp-model select { min-width: 0; width: 100%; padding: 0 20px 0 6px; border-radius: 6px; border: 1px solid var(--line); color: var(--text-primary); background-color: var(--surface-1); font-size: 13px; }
 .acp-model-unavailable { font-size: 11px; color: var(--text-secondary); }
 .acp-send { display: grid; grid-column: 3; grid-row: 1; justify-self: end; place-items: center; flex-shrink: 0; width: 36px; height: 36px; min-height: 36px; padding: 0; border: 0; border-radius: 50%; color: var(--surface-1); background: var(--draft-accent); }
+.acp-send:hover:not(:disabled) { background: var(--draft-accent); filter: brightness(1.08); }
 .acp-send:disabled { opacity: .4; }
 .acp-send .ui-icon { width: 18px; height: 18px; }
 .acp-permission { margin: 16px 0; padding: 12px 0; border-block: 1px solid var(--line); }
