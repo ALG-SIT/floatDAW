@@ -182,3 +182,72 @@ it("does not reopen editors from legacy poll events after the backend owns openi
   await act(async () => button("Claude Agentに接続").click());
   expect(mockInvoke).not.toHaveBeenCalledWith("open_plugin_editor", expect.anything());
 });
+
+it("keeps drafts editable while working and reconnects the same conversation after a failed turn", async () => {
+  let finish: (value: { stopReason: string }) => void = () => {};
+  let reject: (reason: string) => void = () => {};
+  let connected = true;
+  let connects = 0;
+  mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
+    if (request.action === "connect") { connected = true; return Promise.resolve({ connection: `c${++connects}`, session_id: "s", initialize: { agentCapabilities: { sessionCapabilities: { resume: {} } } }, session: modelSession }); }
+    if (request.action === "poll") return Promise.resolve({ events: [], connected });
+    if (request.action === "prompt") return new Promise((resolve, fail) => { finish = resolve; reject = fail; });
+    if (request.action === "load_session") return Promise.resolve(modelSession);
+    return Promise.resolve({});
+  });
+  await mount();
+  await act(async () => container.querySelector("input")?.click());
+  await act(async () => button("Claude Agentに接続").click());
+  const input = container.querySelector("textarea")!;
+  const type = async (text: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(input, text);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await type("First request");
+  await act(async () => button("送信").click());
+  expect(input.disabled).toBe(false);
+  await type("Next request");
+  await act(async () => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+  expect(mockInvoke.mock.calls.filter(call => call[1]?.request.action === "prompt")).toHaveLength(1);
+  connected = false;
+  await act(async () => reject("Agent request timed out or disconnected"));
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 300)); });
+  expect(input.disabled).toBe(false);
+  expect(input.value).toBe("Next request");
+  expect(button("送信").disabled).toBe(true);
+  await act(async () => button("再接続").click());
+  expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "load_session", connection: "c2", session_id: "s" } });
+  expect(container.textContent).toContain("First request");
+  expect(input.value).toBe("Next request");
+  expect(button("送信").disabled).toBe(false);
+  await act(async () => button("送信").click());
+  await act(async () => finish({ stopReason: "end_turn" }));
+  expect(mockInvoke.mock.calls.filter(call => call[1]?.request.action === "prompt")).toHaveLength(2);
+  expect(input.disabled).toBe(false);
+  await type("Third request");
+  expect(button("送信").disabled).toBe(false);
+});
+
+it("exposes reconnect after polling fails and retains a draft if reconnect fails", async () => {
+  let connects = 0;
+  mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
+    if (request.action === "connect") return ++connects === 1 ? Promise.resolve({ connection: "c", session_id: "s", initialize: {}, session: modelSession }) : Promise.reject("Agent unavailable");
+    if (request.action === "poll") return Promise.reject("Polling failed");
+    if (request.action === "disconnect") return Promise.reject("ACP connection is no longer active");
+    return Promise.resolve({});
+  });
+  await mount();
+  await act(async () => container.querySelector("input")?.click());
+  await act(async () => button("Claude Agentに接続").click());
+  const input = container.querySelector("textarea")!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(input, "Keep this draft");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(button("送信").disabled).toBe(true);
+  await act(async () => button("再接続").click());
+  expect(input.value).toBe("Keep this draft");
+  expect(input.disabled).toBe(false);
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain("Agent unavailable");
+  expect(button("Claude Agentに接続").disabled).toBe(false);
+});

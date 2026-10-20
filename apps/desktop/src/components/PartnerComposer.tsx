@@ -37,6 +37,11 @@ export function PartnerComposer({ className, fieldClassName, label, name, value,
     document.addEventListener("pointerdown", onPointerDown, true);
     return () => document.removeEventListener("pointerdown", onPointerDown, true);
   }, []);
+  useEffect(() => {
+    if (!autoResize || !node.current) return;
+    node.current.style.height = "auto";
+    node.current.style.height = `${Math.min(node.current.scrollHeight, 132)}px`;
+  }, [value, autoResize]);
   const submit = (event: FormEvent<HTMLFormElement>) => { event.preventDefault(); if (!disabled) onSubmit(); };
   return <form className={className} aria-label={label} onSubmit={submit}>
     <div className={fieldClassName}>
@@ -56,7 +61,6 @@ export function PartnerComposer({ className, fieldClassName, label, name, value,
         onBlur={() => { confirmationEpoch.current++; focused.current = false; composing.current = false; enterState.current = "idle"; onBlur?.(); }}
         onChange={event => {
           onChange(event.target.value);
-          if (autoResize) { event.currentTarget.style.height = "auto"; event.currentTarget.style.height = `${Math.min(event.currentTarget.scrollHeight, 132)}px`; }
         }}
         onKeyDown={event => {
           if (composing.current && event.key !== "Enter" && (/^[0-9]$/.test(event.key) || event.key === " " || event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Escape" || !event.nativeEvent.isComposing)) {

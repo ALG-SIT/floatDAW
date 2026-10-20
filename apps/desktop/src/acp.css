@@ -63,13 +63,13 @@
 .acp-plan { margin: 10px 0; padding: 9px 11px; border: 1px solid var(--line); border-radius: 8px; color: var(--text-primary); }
 .acp-plan ol { margin: 6px 0 0; padding-left: 20px; color: var(--text-secondary); }
 .acp-composer:focus-within { border-color: var(--draft-accent); }
-.acp-composer textarea { width: 100%; min-height: 58px; max-height: 160px; resize: vertical; box-sizing: border-box; border: 0; outline: none; background: transparent; color: var(--text-primary); font: inherit; line-height: 1.5; padding: 2px; }
-.acp-composer-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) 36px; gap: 8px; align-items: center; margin-top: 8px; min-width: 0; }
-.acp-model { display: grid; grid-template-columns: 72px minmax(0, 1fr); grid-column: 1 / -1; min-width: 0; align-items: center; gap: 6px; font-size: 12px; }
+.acp-composer textarea { width: 100%; min-height: 44px; max-height: 132px; resize: none; box-sizing: border-box; border: 0; outline: none; background: transparent; color: var(--text-primary); font: inherit; line-height: 1.5; padding: 2px; }
+.acp-composer-toolbar { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto 36px; gap: 8px; align-items: center; margin-top: 8px; min-width: 0; }
+.acp-model { display: grid; grid-template-columns: 72px minmax(0, 1fr); min-width: 0; align-items: center; gap: 6px; font-size: 12px; }
 .acp-model > span { color: var(--text-secondary); flex-shrink: 0; }
 .acp-model select { min-width: 0; width: 100%; padding: 0 20px 0 6px; border-radius: 6px; border: 1px solid var(--line); color: var(--text-primary); background-color: var(--surface-1); font-size: 13px; }
 .acp-model-unavailable { font-size: 11px; color: var(--text-secondary); }
-.acp-send { display: grid; grid-column: 2; justify-self: end; place-items: center; flex-shrink: 0; width: 36px; height: 36px; min-height: 36px; padding: 0; border: 0; border-radius: 50%; color: var(--surface-1); background: var(--draft-accent); }
+.acp-send { display: grid; grid-column: 3; grid-row: 1; justify-self: end; place-items: center; flex-shrink: 0; width: 36px; height: 36px; min-height: 36px; padding: 0; border: 0; border-radius: 50%; color: var(--surface-1); background: var(--draft-accent); }
 .acp-send:disabled { opacity: .4; }
 .acp-send .ui-icon { width: 18px; height: 18px; }
 .acp-permission { margin: 16px 0; padding: 12px 0; border-block: 1px solid var(--line); }
@@ -114,3 +114,12 @@
 }
 #context-panel-partner .acp-composer:focus-within { border-color: var(--draft-accent); }
 .acp-progress .acp-progress-description, .acp-progress .acp-progress-result { margin: 4px 0 0; }
+
+.acp-composer-toolbar > .acp-model { grid-template-columns: minmax(0, 1fr); }
+.acp-composer-toolbar > .acp-model > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.acp-config-menu { position: static; grid-column: 2; grid-row: 1; }
+.acp-config-menu > summary { display: grid; place-items: center; width: 34px; height: 34px; cursor: pointer; list-style: none; border-radius: 6px; color: var(--text-secondary); }
+.acp-config-menu > summary::-webkit-details-marker { display: none; }
+.acp-config-menu > summary:hover { background: var(--surface-2); }
+.acp-config-popover { position: absolute; bottom: calc(100% + 8px); right: 0; z-index: 10; display: grid; gap: 8px; box-sizing: border-box; width: min(300px, 100%); max-height: 240px; overflow: auto; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2); box-shadow: 0 8px 24px var(--shadow-color); }
+.acp-reconnect { border: 1px solid var(--line); border-radius: 6px; padding: 0 8px; color: var(--text-primary); background: var(--surface-1); }
