@@ -4,7 +4,7 @@
 
 FloatのPartner内で、Claude ACPとCodex ACPがMassive Xの実画面を画像として取得し、プリセット行をクリックして、AU音色を保存できた。ベンダーの画面は別プロセスのネイティブエディターであり、DOMやパラメーター一覧を画像の代わりにしていない。
 
-Windows用にもWindows Graphics CaptureとHWNDへの入力を実装した。共通Agent APIとMCPの契約はMacと同じである。Windows向けのコンパイル、Clippy、SDKなしでのテスト実行ファイルのリンクを確認した。Windows実機での描画・入力と、MSVC／SDKありの配布ビルドは未確認である。
+Windows 11実機でも、Codex ACPがMassive Xの画像を確認し、プリセットを選択してVST3音色を保存できた。別の音色へ変えた後の復元、画面、発音、再生中のマスター出力も確認した。共通Agent APIとMCPの契約はMacと同じである。
 
 ## 環境と証拠
 
@@ -107,9 +107,48 @@ cargo test -p float-plugin-sandbox --lib \
   -- --exact --ignored --test-threads=1
 ```
 
-Windows実機、MSVC／SDKありのビルド、オーディオ機器、Linuxのネイティブ画面操作は、このMacでの成功に含めない。
+Windows実機の結果を次節に記す。配布インストーラー、オーディオ機器、Linuxのネイティブ画面操作は検証対象外である。
 
 実装をGitHubの`codex/partner-acp`へpushした。実装コミットは`4d17149`（共通制作操作）と`e91ef0d`（画面操作・AU保存）である。CIの自動起動は`main`へのpushとPRに限られるため、このブランチへのpushではGitHub Actionsが起動していない。
+
+## Windows実機
+
+Windows 11 Home 10.0.26300、Rust 1.97 MSVC、Node.js 24.18.0、npm 11.16.0を使った。GPUはRTX 5060 Laptop GPUとRadeon 780Mである。コードはGitHubの`codex/partner-acp`から取得し、実装コミット`68d0d1e`で検証した。既存のリポジトリに未コミット変更はなかった。
+
+SSHはsession 0、ログイン中のデスクトップはsession 1である。描画と入力のテスト、Float GUI、プラグインホストは、ユーザーの対話セッションで一時タスクから起動した。SSHのバックグラウンド環境でのGUIテストを、実画面の検証として扱わない。
+
+### WGCの終了時クラッシュ
+
+最初の画像取得テストは、`GraphicsCapture.dll_unloaded + 0x105ac`でアクセス違反`0xc0000005`を起こした。Windowsの障害ログとWinDbgのdumpから、DLLの解放後に非同期処理が同じコード領域へ戻ったことを確認した。WGCの[終了時クラッシュの報告](https://github.com/robmikh/Win32CaptureSample/issues/99)とも一致する。
+
+子プロセスでSystem32の`GraphicsCapture.dll`を一度だけ読み込み、プロセス終了までpinする。session、frame pool、texture、COM apartmentは毎回解放する。時間を決めたsleepで競合を避ける方式は採らない。修正後、単発撮影と12回連続撮影の実機テストが成功した。
+
+### Partnerと保存音色
+
+Codex ACP 2.2.2はFloat MCPだけを使い、Massive Xを開き、画像を取得し、`plugin_editor_input`でAnxious Arpを選択した。再取得した画像のヘッダーとマクロ名を確認し、transportを止め、`Windows ACP acceptance 20261020`を保存した。保存形式は`vst3_preset`、29,989 bytes、preset IDは`b36216b65894b6cd`、revisionは1から2である。OS操作の自動承認を追加していない。
+
+続けてBassy Circuitへ変更し、同じ保存音色を読み込んだ。revisionは2から3へ進み、対象の子プロセスを作り直した。再表示後のヘッダーはAnxious Arpへ戻り、Timbre／Noise1／Noise2などのマクロも復元された。ブラウザーのハイライトは初期行へ戻るため、復元の判定には使わない。
+
+4秒のオフライン音声は192,000 frames、−15.983 LUFS、−2.423 dBTPだった。`plugin_load_readiness_unverified`は残る。Null backendの再生中に取得したマスター出力は144,896 frames、peak 0.68791980、RMS 0.13205385、non-finite 0、dropped samples 0、silent frames 0である。取得後に停止してプロジェクトを保存した。
+
+WindowsのClaude ACP 0.93.0は接続と画像対応の広告まで確認した。promptの実行は`Authentication required`で拒否された。このPCのClaudeアカウントへのログインが必要であり、WindowsでClaudeが画像を操作したとは扱わない。Mac上のClaude ACP実行結果は前節のとおりである。
+
+### 品質ゲートと証拠
+
+- MSVC／SDKありの本体、CLI、plugin host、scanner、画像取得exampleのビルド: 成功。
+- Windowsの`npm ci`、`npm run build`、`npm test`: 成功。90ファイル・882テスト、sidecar 19テスト。
+- `cargo clippy -p float-plugin-sandbox -p float-vst3 --all-targets -- -D warnings`: 成功。
+- `cargo clippy -p float-desktop --all-targets -- -D warnings`: 成功。
+- sandboxのlibテスト: 対話セッションで94 passed、3 ignored。VST3 SDKのAGainを含む。
+- VST3のlibテスト: 19 passed。SDKの参照プラグインを指定して実行。
+- WGCの実機テスト: ignoredを明示実行し、単発と12回連続の2 passed。
+- 座標と入力のテスト: 2 passed。Unicode入力と別ウィンドウへの入力拒否を含む。
+- デスクトップの音色テスト: 26 passed。AUコンテナーとWindowsファイル名も含む。
+- SDKなしの`native_callbacks_reject_without_sdk_and_preserve_dimensions`: Windows実機で1 passed。専用のtargetディレクトリを使い、SDKありの実行ファイルを維持した。
+
+画像取得と入力には、SSH転送したloopback HTTPの`POST /invoke/agent_call`から、`open_plugin_editor`、`get_plugin_editor_snapshot`、`plugin_editor_input`、`load_plugin_preset`、`render_preview`を実行した。再生と取得は`transport_control`のseek／play、`capture_start`、3秒待機、`capture_stop`、stop、`save_project`の順で行った。プロジェクトの設定と編集は公開APIとCommandBusを通した。
+
+Windowsの証拠は`tmp/plugin-agent-windows-20261020/`、Macへ取得したログは`tmp/plugin-agent-20261020/windows-evidence/`にある。実行ファイルのhashは`binary-hashes.json`。ACPの実行結果はMac側の`windows-codex-acceptance.json`、復元は`windows-restored-acceptance.json`、マスター出力は`windows-master-capture.json`に保存した。画面は`windows-acp-selected.png`、`windows-different-preset.png`、`windows-restored-ready.png`で照合できる。個別の音声、画像、プロジェクト、実行記録はGitへ含めない。
 
 ## 公式資料との対応
 
