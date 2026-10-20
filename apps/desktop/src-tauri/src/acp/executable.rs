@@ -76,6 +76,42 @@ impl Launcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires Node.js/npm and Windows ConPTY"]
+    async fn windows_npm_can_start_in_a_login_terminal() {
+        use std::io::Read;
+        let launcher = Launcher::resolve().await.unwrap();
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .unwrap();
+        let mut command = portable_pty::CommandBuilder::new(&launcher.executable);
+        command.env("PATH", &launcher.path);
+        command.arg("--version");
+        let mut child = pair.slave.spawn_command(command).unwrap();
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let reading = std::thread::spawn(move || {
+            let mut output = Vec::new();
+            let _ = reader.read_to_end(&mut output);
+            output
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("npm did not exit from its login terminal");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        drop(pair.master);
+        assert!(status.success());
+        assert!(reading.join().unwrap().iter().any(u8::is_ascii_digit));
+    }
+
     #[test]
     fn the_agent_and_login_share_the_node_directory_without_changing_global_path() {
         let before = std::env::var_os("PATH");
