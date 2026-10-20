@@ -107,7 +107,9 @@ cargo test -p float-plugin-sandbox --lib \
   -- --exact --ignored --test-threads=1
 ```
 
-Windows実機、MSVC／SDKありのビルド、オーディオ機器、Linuxのネイティブ画面操作は、このMacでの成功に含めない。変更はローカルにあり、GitHub Actionsは未実行である。
+Windows実機、MSVC／SDKありのビルド、オーディオ機器、Linuxのネイティブ画面操作は、このMacでの成功に含めない。
+
+実装をGitHubの`codex/partner-acp`へpushした。実装コミットは`4d17149`（共通制作操作）と`e91ef0d`（画面操作・AU保存）である。CIの自動起動は`main`へのpushとPRに限られるため、このブランチへのpushではGitHub Actionsが起動していない。
 
 ## 公式資料との対応
 
