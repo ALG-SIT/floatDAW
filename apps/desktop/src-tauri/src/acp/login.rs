@@ -2,6 +2,29 @@
 use super::*;
 use std::io::{Read, Write};
 
+/// ConPTY inherits its initial cursor position by querying the terminal host.
+/// Float's text-only login view starts at row/column 1 and must answer that query.
+#[derive(Default)]
+pub(super) struct CursorQueries(usize);
+impl CursorQueries {
+    pub(super) fn feed(&mut self, bytes: &[u8]) -> usize {
+        const QUERY: &[u8] = b"\x1b[6n";
+        let mut count = 0;
+        for &byte in bytes {
+            if byte == QUERY[self.0] {
+                self.0 += 1;
+                if self.0 == QUERY.len() {
+                    count += 1;
+                    self.0 = 0;
+                }
+            } else {
+                self.0 = usize::from(byte == QUERY[0]);
+            }
+        }
+        count
+    }
+}
+
 pub(super) async fn authenticate(connection: Arc<Connection>, method: Value) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
         let args = method["args"]
@@ -61,9 +84,20 @@ pub(super) async fn authenticate(connection: Arc<Connection>, method: Value) -> 
         let output = connection.clone();
         let reading = std::thread::spawn(move || {
             let mut bytes = [0_u8; 4096];
+            let mut queries = CursorQueries::default();
             while let Ok(n) = reader.read(&mut bytes) {
                 if n == 0 {
                     break;
+                }
+                let count = queries.feed(&bytes[..n]);
+                if count > 0
+                    && let Ok(mut input) = output.login_input.lock()
+                    && let Some(writer) = input.as_mut()
+                {
+                    for _ in 0..count {
+                        let _ = writer.write_all(b"\x1b[1;1R");
+                    }
+                    let _ = writer.flush();
                 }
                 output.event(
                     json!({"type":"login_output", "text":String::from_utf8_lossy(&bytes[..n])}),
@@ -119,6 +153,21 @@ pub(super) async fn authenticate(connection: Arc<Connection>, method: Value) -> 
     })
     .await
     .map_err(|_| "Login terminal stopped".to_owned())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_queries_span_reads_and_ignore_other_terminal_sequences() {
+        let mut queries = CursorQueries::default();
+        assert_eq!(queries.feed(b"text\x1b["), 0);
+        assert_eq!(queries.feed(b"6"), 0);
+        assert_eq!(queries.feed(b"n\x1b[6n"), 2);
+        assert_eq!(queries.feed(b"\x1b[31m\x1b[5n\x1b[?6n"), 0);
+        assert_eq!(queries.feed(b"\x1b\x1b[6n"), 1);
+    }
 }
 
 pub(super) fn write(connection: &Connection, text: &str) -> Result<(), String> {

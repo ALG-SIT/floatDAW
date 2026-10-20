@@ -115,7 +115,8 @@ mod tests {
         std::fs::write(node.join("node.exe"), []).unwrap();
         let script = npm.join("node_modules/npm/bin/npx-cli.js");
         std::fs::write(&script, []).unwrap();
-        let launcher = Launcher::windows_npm(npm.join("npx.cmd"), &[node.clone()]).unwrap();
+        let launcher =
+            Launcher::windows_npm(npm.join("npx.cmd"), std::slice::from_ref(&node)).unwrap();
         assert_eq!(launcher.executable, node.join("node.exe"));
         assert_eq!(launcher.arguments, vec![script.into_os_string()]);
     }
@@ -135,7 +136,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires Node.js/npm and Windows ConPTY"]
     async fn windows_npm_can_start_in_a_login_terminal() {
-        use std::io::Read;
+        use std::io::{Read, Write};
         let launcher = Launcher::resolve().await.unwrap();
         eprintln!("Resolved the npm entry point");
         let pair = portable_pty::native_pty_system()
@@ -147,9 +148,21 @@ mod tests {
         command.args(&launcher.arguments);
         command.arg("--version");
         let mut reader = pair.master.try_clone_reader().unwrap();
+        let mut writer = pair.master.take_writer().unwrap();
         let reading = std::thread::spawn(move || {
             let mut output = Vec::new();
-            let _ = reader.read_to_end(&mut output);
+            let mut bytes = [0_u8; 4096];
+            let mut queries = super::super::login::CursorQueries::default();
+            while let Ok(n) = reader.read(&mut bytes) {
+                if n == 0 {
+                    break;
+                }
+                for _ in 0..queries.feed(&bytes[..n]) {
+                    writer.write_all(b"\x1b[1;1R").unwrap();
+                    writer.flush().unwrap();
+                }
+                output.extend_from_slice(&bytes[..n]);
+            }
             output
         });
         let child = pair.slave.spawn_command(command);
