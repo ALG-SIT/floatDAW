@@ -35,7 +35,13 @@ use windows::{
 use windows_sys::Win32::{
     Foundation::{HWND as RawWindow, POINT, RECT as RawRect},
     Graphics::Gdi::{ClientToScreen, MapWindowPoints},
-    System::Threading::{GetCurrentProcessId, GetCurrentThreadId},
+    System::{
+        LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+            LoadLibraryExW,
+        },
+        Threading::{GetCurrentProcessId, GetCurrentThreadId},
+    },
     UI::{
         HiDpi::LogicalToPhysicalPointForPerMonitorDPI,
         Input::KeyboardAndMouse::{GetFocus, SetFocus},
@@ -61,6 +67,7 @@ fn owned(hwnd: RawWindow) -> bool {
 struct Apartment(bool, std::marker::PhantomData<std::rc::Rc<()>>);
 impl Apartment {
     fn enter() -> windows::core::Result<Self> {
+        retain_capture_module()?;
         // SAFETY: initialize only the calling thread. An existing STA is valid
         // for this free-threaded capture pool; never uninitialize that apartment.
         match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
@@ -70,6 +77,33 @@ impl Apartment {
             }
             Err(error) => Err(error),
         }
+    }
+}
+
+fn retain_capture_module() -> windows::core::Result<()> {
+    static RETAINED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *RETAINED.get_or_init(|| {
+        let name = windows::core::w!("GraphicsCapture.dll").as_ptr();
+        // SAFETY: fixed system DLL, system32-only search, once per child process.
+        // WGC can still execute asynchronous cleanup after Close/RoUninitialize.
+        // Keep its code mapped until process exit (Win32CaptureSample issue #99),
+        // while continuing to release every session, frame, texture and apartment.
+        unsafe {
+            let loaded = LoadLibraryExW(name, std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if loaded.is_null() {
+                return false;
+            }
+            let mut pinned = std::ptr::null_mut();
+            let success = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, name, &mut pinned) != 0;
+            windows_sys::Win32::Foundation::FreeLibrary(loaded);
+            success
+        }
+    }) {
+        Ok(())
+    } else {
+        Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+            0x80004005u32 as i32,
+        )))
     }
 }
 impl Drop for Apartment {
@@ -626,5 +660,20 @@ mod tests {
                 .max(1.0) as u32
         );
         assert!(png.len() <= 512 * 1024);
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop and a D3D11 capture device"]
+    fn repeated_capture_releases_resources_without_unloading_async_code() {
+        let editor = fixture_editor();
+        let path =
+            std::env::temp_dir().join(format!("float-wgc-repeat-{}.png", uuid::Uuid::new_v4()));
+        // Each call initializes and releases its own COM scope, frame pool and
+        // D3D resources. The first teardown crashed in the real Windows fixture.
+        for _ in 0..12 {
+            assert!(supported());
+            snapshot(editor.raw, &path).unwrap();
+        }
+        std::fs::remove_file(path).unwrap();
     }
 }
