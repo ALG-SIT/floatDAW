@@ -39,7 +39,9 @@ npm run tauri dev
 
 初回のRustビルドには時間がかかる。OSからマイク、オーディオデバイス、MIDIデバイスへのアクセス許可を求められる場合がある。
 
-`npm run tauri dev`は内部で`npm run dev`（Vite、ポート1420）と`cargo run`（`default-run = "float-desktop"`）を起動する。起動しない場合は、ポート1420を使っている別の開発サーバーや、`cargo run`が`could not determine which binary to run`と出力していないか（`apps/desktop/src-tauri/Cargo.toml`の`default-run`）を確認する。GUIなしで起動・操作する手順は[Agent検証ガイド](ai/agent_verification_guide.md)（`floatctl launch`）を参照する。
+`npm run tauri dev`は最初に`float-plugin-host`と`float-vst3-scanner`をビルドし、その後`npm run dev`（Vite、ポート1420）と`cargo run`（`default-run = "float-desktop"`）を起動する。補助実行ファイルのビルド失敗時は起動を中止する。本体だけを`cargo build -p float-desktop`でビルドしてもプラグインホストは生成されない。直接起動する場合は[Agent検証ガイド](ai/agent_verification_guide.md)の準備コマンドで同じworktree・profileの補助実行ファイルも用意する。
+
+起動しない場合は、ポート1420を使っている別の開発サーバーや、`cargo run`が`could not determine which binary to run`と出力していないか（`apps/desktop/src-tauri/Cargo.toml`の`default-run`）を確認する。GUIなしで起動・操作する手順もAgent検証ガイド（`floatctl launch`）を参照する。
 
 macOSでプラグインを使う開発GUIは、`apps/desktop`から次のコマンドで起動する。Float本体とDock非表示のプラグインホストを、それぞれ独立したアプリ識別子で梱包する。
 
