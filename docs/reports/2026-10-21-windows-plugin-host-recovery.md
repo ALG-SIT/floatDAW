@@ -54,6 +54,21 @@ project保存全体のincomplete表示やrevision検査、CommandBus、Undoの�
 単体`plugin_editor_probe`でもMassive XとGroove Agent SEのopen/close/reopenを確認したが、
 終了時に500 msの期限内に終了できず強制終了された。この単体probeは全体成功とは扱わない。
 
+独立した単一音源のGUIプロジェクトでは、以前の検証用VST3 presetを設定ディレクトリへコピーしてから
+`list_plugin_presets`、`load_plugin_preset`、再表示、画像取得を実行した。
+Massive XのヘッダーはAnxious Arpへ戻り、マクロ名も復元された。
+`analyze_audio`のtrack指定で4秒・192,000 framesを解析し、−17.3318 LUFS、−5.5202 dBTP、
+clipping/silence区間なしを確認した。`plugin_load_readiness_unverified`は残る。
+証拠は`gui-audio/Massive-X-restored.png`と`gui-audio/acceptance.json`。
+同時に実行したマスターcaptureはpeak 0.490816、RMS 0.050853、non-finite 0だったが、
+dropped samples 111,104があり、リアルタイム性能は不合格である。
+
+ビルドとworkspaceテストの終了後、同じ検証用バイナリと同じpresetを使う別の新規GUIプロジェクトで再確認した。
+約3秒のマスター出力は146,944 frames、peak 0.476045、RMS 0.100344、non-finite 0、
+dropped samples 0、silent frames 0。4秒のオフライン解析は−17.1778 LUFS、−5.5860 dBTPだった。
+`gui-audio-rest/acceptance.json`と`master.wav`に保存した。
+最終healthはavailable、lifetime underrunsは5。xrun／underrunの区間差分を測った性能gateではない。
+
 ## 品質ゲート
 
 - `npm ci`、`npm run build`: 成功。
@@ -63,5 +78,13 @@ project保存全体のincomplete表示やrevision検査、CommandBus、Undoの�
 - `cargo test -p float-desktop --lib plugin_editors::tests -- --test-threads=1`: 関連29テスト成功。
 - `cargo test -p float-desktop --lib agent_track_presets::tests -- --test-threads=1`: 6テスト成功。
 - `training_venv/Scripts/python.exe -m pytest training`: 11 passed、1 skipped。
+- `cargo test --workspace -j 2`: 成功。最初の既定並列数のビルドは24本のrustc/linkにより
+  空き物理メモリが約0.8 GiBまで減ったため停止し、並列数2で再実行した。
+  `training_venv/Scripts`をPATHへ追加してONNX fixture生成環境を使用した。
+- `npm run dev:tauri`: 実際にSDKありhelper/scannerをビルドした後、Viteが1420で起動することを確認。
+
+PR #47のhead `36572a58063c24b21ec98068e753f3ac4ada2ef0`に対するActions run
+`39459859565`は、支払い失敗またはspending limitについてのannotationにより全ジョブが開始前に失敗した。
+実装やテストの失敗ログは生成されていない。CI成功として扱わず、Draftを維持する。
 
 Windowsの配布インストーラー、物理オーディオ機器、ASIO、他OS、長時間連続動作は本検証の対象外。
