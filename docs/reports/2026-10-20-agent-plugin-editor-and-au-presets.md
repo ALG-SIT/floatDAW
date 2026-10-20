@@ -4,7 +4,7 @@
 
 FloatのPartner内で、Claude ACPとCodex ACPがMassive Xの実画面を画像として取得し、プリセット行をクリックして、AU音色を保存できた。ベンダーの画面は別プロセスのネイティブエディターであり、DOMやパラメーター一覧を画像の代わりにしていない。
 
-Windows 11実機でも、Codex ACPがMassive Xの画像を確認し、プリセットを選択してVST3音色を保存できた。別の音色へ変えた後の復元、画面、発音、再生中のマスター出力も確認した。共通Agent APIとMCPの契約はMacと同じである。
+Windows 11実機でも、Codex ACPとClaude ACPがMassive Xの画像を確認し、プリセットを選択してVST3音色を保存できた。別の音色へ変えた後の復元、画面、発音、再生中のマスター出力も確認した。共通Agent APIとMCPの契約はMacと同じである。
 
 ## 環境と証拠
 
@@ -133,7 +133,7 @@ Codex ACP 2.2.2はFloat MCPだけを使い、Massive Xを開き、画像を取�
 
 保存したプロジェクトを別のGUIランタイムで開き直し、revision 4、1トラック、未保存変更なしを確認した。Anxious Arpのヘッダーとマクロ名を復元し、4秒の音声は−15.251 LUFS、−3.458 dBTPだった。終了時の`unsaved_changes_discarded`はfalseである。証拠は`windows-project-reopened-acceptance.json`、`windows-project-reopened-ready.png`、`windows-shutdown.json`に残す。
 
-WindowsのClaude ACP 0.93.0は接続と画像対応の広告まで確認した。promptの実行は`Authentication required`で拒否された。このPCのClaudeアカウントへのログインが必要であり、WindowsでClaudeが画像を操作したとは扱わない。Mac上のClaude ACP実行結果は前節のとおりである。
+WindowsのClaude ACP 0.93.0のサブスクリプションログインは、[Windowsログインの検証](2026-10-20-windows-acp-subscription-login.md)に記す。ブラウザーでの認証、再起動後のACPツール呼び出し、Massive Xの画像取得・クリック・VST3音色保存を確認した。MacでのClaude ACP実行は前節のとおりである。
 
 ### 品質ゲートと証拠
 
