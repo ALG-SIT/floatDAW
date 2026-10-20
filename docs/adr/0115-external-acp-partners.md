@@ -99,6 +99,8 @@ FloatのMCPディスパッチャーは、各呼び出しの開始と終了を接
 
 WindowsではWindows Graphics Captureの`CreateForWindow`で所有HWNDだけを指定し、D3D11のBGRAフレームからDPIを考慮したクライアント領域を取り出す。入力は所有GUIスレッドの子HWNDと、そのフォーカス中のコントロールへ送る。GPU描画を取得できないGDIの`PrintWindow`や、別アプリを含むデスクトップ切り取りへはフォールバックしない。Windows専用依存として既存の`windows` 0.61とPNGに限定した`image` 0.25を直接指定する。いずれもMIT/Apache-2.0で、D3D11・WinRT・PNG処理は非RTに限定する。
 
+ACPの受信フレームは4 MiBを上限とする。Claude Agent 0.93は画像を`rawOutput`と`content`の両方へ含めるため、512 KiBのPNGもbase64化と二重化で1 MiBを超える。画像生成側の512 KiB上限は保ち、通信側に二重化とメタデータの容量を確保する。ツール通知からpollキューへ渡す情報はID、タイトル、状態、重複表示を防ぐserver名に絞る。画像はMCP応答でエージェントへ渡し、画面表示に使わないコピーをキューやトレースへ残さない。操作の入力・結果は既存のFloatディスパッチャーが記録する。
+
 SDKなしのWindowsビルドでも、native view callbackは`float-vst3`のRust Adapter経由で呼ぶ。sandboxからC++シンボルを直接参照せず、SDKのstubへ到達できるようにする。これをWindowsのリンクとCIのdegradeテストで検査する。
 
 ## 入力欄と切断からの復帰
@@ -110,3 +112,5 @@ SDKなしのWindowsビルドでも、native view callbackは`float-vst3`のRust 
 切断状態には再接続ボタンを置く。再接続は以前の接続を閉じ、取得済みの同意を使って接続を作り直す。接続先がloadまたはresumeに対応していれば直前の会話を復元する。loadでは接続先が再送する会話を表示し、resumeではアプリ内に保持した会話を表示する。対応がなければ新しい会話になったことを知らせる。pollの失敗も切断として扱い、送信を止めて再接続を案内する。
 
 制作依頼の`session/prompt`には時間の上限を設けない。長い依頼も接続先の終了応答を待ち、利用者の停止または接続終了で中断する。初期化と設定・履歴の取得などの制御RPCには待ち時間の上限を保つ。これは[ADR-0110の期限](0110-partner-harness.md)と同じ方針である。
+
+ストリーミングの文章は、直前のメッセージを複製してから追記する。Reactが状態更新を再実行しても同じ結果を返し、過去の描画と会話復元用の履歴を書き換えない。

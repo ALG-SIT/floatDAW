@@ -80,7 +80,9 @@ function appendMessageChunk(state: AcpView, update: Record<string, unknown>, kin
     : state.entries[lastIndex]?.kind === kind ? lastIndex : -1;
   const id = messageId ? `acp-${kind}-${messageId}` : index >= 0 ? state.entries[index].id : `acp-${kind}-${state.sequence}`;
   const current = index >= 0 ? state.entries[index] as AcpMessageEntry : null;
-  const message: AcpMessageEntry = current ?? { id, kind, text: "", media: [] };
+  // React may replay state updaters. Earlier renders and saved sessions share
+  // these entries, so replace the message instead of appending into that object.
+  const message: AcpMessageEntry = current ? { ...current } : { id, kind, text: "", media: [] };
   if (content.type === "text") message.text += text(content.text).slice(0, 64_000 - message.text.length);
   else {
     const media = acpMedia(content);

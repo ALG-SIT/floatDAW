@@ -23,7 +23,9 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-const MAX_FRAME: usize = 1024 * 1024;
+// A 512 KiB PNG becomes ~700 KiB of base64. Claude 0.93 repeats it in
+// rawOutput and content; leave bounded room for both copies and metadata.
+const MAX_FRAME: usize = 4 * 1024 * 1024;
 const MAX_EVENTS: usize = 2048;
 const MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
 
@@ -31,6 +33,21 @@ const MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
 struct EventQueue {
     items: VecDeque<Value>,
     bytes: usize,
+}
+
+async fn read_frame(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+) -> Result<Option<Value>, &'static str> {
+    let mut frame = Vec::new();
+    let mut bounded = reader.take((MAX_FRAME + 1) as u64);
+    match bounded.read_until(b'\n', &mut frame).await {
+        Ok(0) => Ok(None),
+        Err(_) => Err("read_failed"),
+        Ok(_) if frame.len() > MAX_FRAME => Err("frame_too_large"),
+        Ok(_) => serde_json::from_slice(&frame)
+            .map(Some)
+            .map_err(|_| "invalid_json"),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -503,7 +520,7 @@ async fn receive(connection: &Connection, message: Value) -> Result<(), String> 
             if params["update"]["sessionUpdate"] == "config_option_update" {
                 connection.update_config(&params["update"])?;
             }
-            connection.event(json!({"type":"update","update":params["update"]}));
+            connection.event(json!({"type":"update","update":display_update(&params["update"])}));
         }
     } else if method == "session/request_permission" {
         let key = message["id"].to_string();
@@ -543,6 +560,28 @@ async fn receive(connection: &Connection, message: Value) -> Result<(), String> 
         connection.writer.send(json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":-32601,"message":"Client capability not supported"}})).await.map_err(|_| "Agent disconnected")?;
     }
     Ok(())
+}
+
+fn display_update(update: &Value) -> Value {
+    if !matches!(
+        update["sessionUpdate"].as_str(),
+        Some("tool_call" | "tool_call_update")
+    ) {
+        return update.clone();
+    }
+    // Tool facts come from Float's dispatcher. The UI only reads these status
+    // fields and the server discriminator; echoed images/raw results are unused
+    // and would exhaust the poll queue during repeated screen observations.
+    let mut display = serde_json::Map::new();
+    for key in ["sessionUpdate", "toolCallId", "title", "name", "status"] {
+        if let Some(value) = update.get(key) {
+            display.insert(key.into(), value.clone());
+        }
+    }
+    if let Some(server) = update["rawInput"]["server"].as_str() {
+        display.insert("rawInput".into(), json!({"server":server}));
+    }
+    Value::Object(display)
 }
 
 struct ProcessGroup(Option<u32>);
@@ -662,24 +701,18 @@ async fn launch(agent: Agent, facade: &DesktopFacade) -> Result<Arc<Connection>,
         let _process_group = process_group;
         let mut reader = BufReader::new(stdout);
         let reason = loop {
-            let mut frame = Vec::new();
-            let mut bounded = (&mut reader).take((MAX_FRAME + 1) as u64);
             let result = tokio::select! {
                 _ = pump.stop.cancelled() => break "cancelled",
-                result = bounded.read_until(b'\n', &mut frame) => result,
+                result = read_frame(&mut reader) => result,
             };
             match result {
-                Ok(0) => break "adapter_exited",
-                Err(_) => break "read_failed",
-                Ok(_) if frame.len() > MAX_FRAME => break "frame_too_large",
-                Ok(_) => match serde_json::from_slice(&frame) {
-                    Ok(message) => {
-                        if receive(&pump, message).await.is_err() {
-                            break "invalid_message";
-                        }
+                Ok(None) => break "adapter_exited",
+                Err(reason) => break reason,
+                Ok(Some(message)) => {
+                    if receive(&pump, message).await.is_err() {
+                        break "invalid_message";
                     }
-                    Err(_) => break "invalid_json",
-                },
+                }
             }
         };
         pump.pause();
@@ -1098,6 +1131,63 @@ async fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tool_display_preserves_identity_and_server_without_echoed_payloads() {
+        let update = json!({"sessionUpdate":"tool_call","toolCallId":"mcp-1",
+            "title":"Read", "status":"pending", "rawInput":{"server":"float-daw","arguments":{"private":"hidden"}},
+            "rawOutput":{"private":"hidden"},"content":[{"type":"text","text":"hidden"}]});
+        let display = display_update(&update);
+        assert_eq!(display["toolCallId"], "mcp-1");
+        assert_eq!(display["rawInput"], json!({"server":"float-daw"}));
+        assert!(!display.to_string().contains("hidden"));
+        let message = json!({"sessionUpdate":"agent_message_chunk","messageId":"m","content":{"type":"text","text":"続けます"}});
+        assert_eq!(display_update(&message), message);
+    }
+
+    #[tokio::test]
+    async fn plugin_image_echo_does_not_disconnect_or_fill_the_poll_queue() {
+        let (connection, _) = connection();
+        // Claude 0.93 echoes a tool image in both rawOutput and content.
+        // Use the largest image emitted by Float (512 KiB before base64).
+        let image = json!({"type":"image","mimeType":"image/png","data":"A".repeat((512 * 1024_usize).div_ceil(3) * 4)});
+        let frame = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session","update":{
+            "sessionUpdate":"tool_call_update","toolCallId":"snapshot","status":"completed",
+            "rawOutput":[image.clone()],"content":[{"type":"content","content":image}]
+        }}});
+        let mut bytes = serde_json::to_vec(&frame).unwrap();
+        assert!(bytes.len() > 1024 * 1024);
+        bytes.push(b'\n');
+        bytes.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{}}\n");
+        let mut reader = BufReader::new(bytes.as_slice());
+        let message = read_frame(&mut reader).await.unwrap().unwrap();
+        for _ in 0..4 {
+            receive(&connection, message.clone()).await.unwrap();
+        }
+        assert!(!connection.stop.is_cancelled());
+        let events = connection.drain_events().unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0]["update"]["status"], "completed");
+        assert!(serde_json::to_vec(&events).unwrap().len() < 2048);
+        assert_eq!(read_frame(&mut reader).await.unwrap().unwrap()["id"], 99);
+        assert!(read_frame(&mut reader).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn frame_limits_still_reject_oversized_and_malformed_input() {
+        let bytes = vec![b'x'; MAX_FRAME + 1];
+        assert_eq!(
+            read_frame(&mut BufReader::new(bytes.as_slice()))
+                .await
+                .unwrap_err(),
+            "frame_too_large"
+        );
+        assert_eq!(
+            read_frame(&mut BufReader::new(&b"invalid\n"[..]))
+                .await
+                .unwrap_err(),
+            "invalid_json"
+        );
+    }
     fn connection() -> (Arc<Connection>, mpsc::Receiver<Value>) {
         let (writer, receiver) = mpsc::channel(64);
         (

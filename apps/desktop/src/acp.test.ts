@@ -2,6 +2,21 @@ import { describe, expect, it } from "vitest";
 import { acpCommands, acpConfigs, applyAcpEvents, emptyAcpView } from "./acp";
 const update = (value: object) => ({ type: "update", update: value });
 describe("ACP conversation events", () => {
+  it("replays a streamed update without mutating earlier renders or session history", () => {
+    for (const messageId of [undefined, "codex-message"]) {
+      const chunk = (text: string) => update({ sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text } });
+      const previous = applyAcpEvents(emptyAcpView(), [chunk("確認")]);
+      const savedHistory = previous.entries;
+      const first = applyAcpEvents(previous, [chunk("します")]);
+      const replay = applyAcpEvents(previous, [chunk("します")]);
+      expect(savedHistory[0].text).toBe("確認");
+      expect(first.entries[0].text).toBe("確認します");
+      expect(replay).toEqual(first);
+      const next = applyAcpEvents(first, [chunk("。")]);
+      expect(next.entries[0].text).toBe("確認します。");
+      expect(first.entries[0].text).toBe("確認します");
+    }
+  });
   it("keeps streamed messages and tool updates ordered without showing raw arguments", () => {
     const value = applyAcpEvents(emptyAcpView(), [
       update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "調べ" } }),
