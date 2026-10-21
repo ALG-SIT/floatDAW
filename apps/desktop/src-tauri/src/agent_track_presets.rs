@@ -534,13 +534,6 @@ fn save_track_preset(
                 "Plug-in state could not be captured for the track preset.",
             ),
         })?;
-    if captured.plugin_state_capture_deferred || captured.plugin_state_capture_incomplete {
-        return Err(ToolError::new(
-            ToolErrorCode::NotAvailable,
-            "The current plug-in sound could not be captured, so the track preset was not saved.",
-        )
-        .with_hint("Stop playback and recording, then try again."));
-    }
     let (project, captured_revision) = facade.project_snapshot().map_err(map_error)?;
     if captured_revision != captured.manifest().project_revision() {
         return Err(ToolError::new(
@@ -608,6 +601,25 @@ fn save_track_preset(
             send_routes.push((cursor, next_index, route.clone()));
         }
         cursor += 1;
+    }
+    // Built-in chains (including every reachable send bus) are fully described
+    // by the captured project snapshot. An unrelated missing vendor plug-in
+    // must not prevent saving them. Foreign chains still require complete
+    // capture; an old state_ref is not proof of the current vendor sound.
+    let needs_vendor_state = node_tracks.iter().any(|track| {
+        track
+            .chain()
+            .iter()
+            .any(|effect| effect.plugin_id().backend != float_core::PluginBackendKind::BuiltIn)
+    });
+    if needs_vendor_state
+        && (captured.plugin_state_capture_deferred || captured.plugin_state_capture_incomplete)
+    {
+        return Err(ToolError::new(
+            ToolErrorCode::NotAvailable,
+            "The current plug-in sound could not be captured, so the track preset was not saved.",
+        )
+        .with_hint("Stop playback and recording and check plug-in health, then try again."));
     }
     let preset_id = Uuid::new_v4().to_string();
     let parent = preset_root(config_dir);
@@ -1864,6 +1876,7 @@ mod tests {
 
         let source_track = TrackId::from_uuid(Uuid::new_v4());
         let bus_track = TrackId::from_uuid(Uuid::new_v4());
+        let unavailable_track = TrackId::from_uuid(Uuid::new_v4());
         let synth = InstanceId::from_uuid(Uuid::new_v4());
         let reverb = InstanceId::from_uuid(Uuid::new_v4());
         source
@@ -1871,6 +1884,17 @@ mod tests {
             .apply_batch(Batch::new(
                 "Prepare source track preset",
                 vec![
+                    Command::AddTrack(AddTrack {
+                        id: unavailable_track,
+                        kind: TrackKind::Midi,
+                        name: "Unrelated unavailable instrument".into(),
+                    }),
+                    Command::InsertEffect(InsertEffect {
+                        track: unavailable_track,
+                        instance: InstanceId::from_uuid(Uuid::new_v4()),
+                        plugin_id: "vst3:missing-track-preset-regression-fixture".into(),
+                        at: 0,
+                    }),
                     Command::AddTrack(AddTrack {
                         id: source_track,
                         kind: TrackKind::Midi,
@@ -1928,6 +1952,8 @@ mod tests {
             float_core::Timestamp::new(1),
             float_core::CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 64),
         );
+        let incomplete = source.facade.save_project_result().unwrap();
+        assert!(incomplete.plugin_state_capture_incomplete);
         let saved = save_track_preset(
             &source.facade,
             &root.path().join("shared-config"),
@@ -1940,6 +1966,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(saved["send_bus_count"], 1);
+        let unavailable = save_track_preset(
+            &source.facade,
+            &root.path().join("shared-config"),
+            SaveArgs {
+                track_id: unavailable_track,
+                name: "Must not save missing instrument".into(),
+                expected_revision: source.facade.project_snapshot().unwrap().1.get(),
+            },
+            context.clone(),
+        )
+        .unwrap_err();
+        assert_eq!(unavailable.code(), ToolErrorCode::NotAvailable);
         let preset_id = saved["preset_id"].as_str().unwrap().to_owned();
         let target_revision = target.facade.project_snapshot().unwrap().1.get();
         let loaded = load_track_preset(

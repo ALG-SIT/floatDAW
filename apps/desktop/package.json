@@ -8,10 +8,11 @@
   },
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 1420",
+    "dev:tauri": "node scripts/prepare-dev.mjs && npm run dev",
     "build": "tsc -b && vite build",
     "build:test": "tsc -b && vite build --mode test",
     "bundle": "node scripts/prepare-sidecars.mjs && tauri build --config src-tauri/binaries/sidecars.bundle.conf.json",
-    "test": "vitest run && node --test scripts/prepare-sidecars.test.mjs",
+    "test": "vitest run && node --test scripts/prepare-sidecars.test.mjs scripts/prepare-dev.test.mjs",
     "test:sidecars": "node --test scripts/prepare-sidecars.test.mjs",
     "test:ui": "playwright test",
     "test:ui:headed": "playwright test --headed",

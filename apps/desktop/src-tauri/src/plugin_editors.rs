@@ -89,12 +89,35 @@ pub(crate) fn authorize(window_label: &str, instance: InstanceId) -> Result<(), 
     }
 }
 
+fn require_running_processor(
+    health: Option<float_tools::PluginHealthStatus>,
+) -> Result<(), String> {
+    use float_tools::PluginHealthStatus;
+    match health {
+        Some(PluginHealthStatus::Unavailable | PluginHealthStatus::Crashed | PluginHealthStatus::IntentionallyClosed) => Err(
+            "plugin processor is unavailable; check plug-in health and the matching float-plugin-host executable, then retry the plug-in before opening its editor".into(),
+        ),
+        // Built-ins and disabled inserts may have no health entry. A running
+        // processor without a vendor view can still use the generic editor.
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn open(
     app: &tauri::AppHandle,
     facade: &crate::DesktopFacade,
     instance: InstanceId,
 ) -> Result<EditorOpened, String> {
     let state = facade.plugin_editor_state(instance)?;
+    let instance_id = instance.as_uuid().to_string();
+    require_running_processor(
+        facade
+            .query_ui_plugin_health()
+            .map_err(|_| "plugin health could not be checked")?
+            .into_iter()
+            .find(|entry| entry.instance_id == instance_id)
+            .map(|entry| entry.status),
+    )?;
     let label = label(instance);
     let (track_name, slot) = facade.plugin_editor_location(instance)?;
     let backend = match state.plugin_id.backend {
@@ -234,6 +257,24 @@ pub(crate) fn close(app: &tauri::AppHandle, instance: InstanceId) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_processors_cannot_report_generic_editor_success() {
+        use float_tools::PluginHealthStatus;
+        for status in [
+            PluginHealthStatus::Unavailable,
+            PluginHealthStatus::Crashed,
+            PluginHealthStatus::IntentionallyClosed,
+        ] {
+            assert!(require_running_processor(Some(status)).is_err());
+        }
+        for status in [
+            None,
+            Some(PluginHealthStatus::Available),
+            Some(PluginHealthStatus::BypassedUnhealthy),
+        ] {
+            assert!(require_running_processor(status).is_ok());
+        }
+    }
     #[test]
     fn computer_use_targets_the_inner_host_bundle_and_preserves_raw_executables() {
         let executable = std::path::PathBuf::from(
