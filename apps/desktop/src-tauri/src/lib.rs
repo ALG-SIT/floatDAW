@@ -751,12 +751,14 @@ pub fn run() {
     }
 
     let launch_document = Arc::new(LaunchDocument::default());
+    let handoff_successor = Arc::new(HandoffSuccessor::default());
     if let Ok(mut state) = launch_document.state.lock() {
         state.non_interactive = !args.dialogs_allowed();
     }
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::clone(&launch_document))
+        .manage(Arc::clone(&handoff_successor))
         .manage(crate::native_plugin_editors::NativeEditors::default());
     let builder = manage_app_level_state(builder);
     // Embedded WebDriver server (E2E test access to the WKWebView). Compiled ONLY
@@ -773,7 +775,7 @@ pub fn run() {
     let builder = builder.invoke_handler(e2e_invoke_handler());
     let startup_document = Arc::clone(&launch_document);
     let startup_args = args.clone();
-    builder
+    let exit_code = builder
         .on_menu_event(|app, event| {
             let action = event.id().as_ref();
             if NATIVE_MENU_ACTIONS.contains(&action) {
@@ -856,7 +858,7 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("failed to build Float DAW desktop")
-        .run(move |app_handle, event| {
+        .run_return(move |app_handle, event| {
             // RunEvent::Opened is delivered on the main (event-loop) thread. Nothing in this
             // arm may block it: the whole UI, including the WebView, stops rendering while the
             // main thread is parked. Every dialog below therefore uses the plugin's callback
@@ -904,6 +906,49 @@ pub fn run() {
                 }
             }
         });
+    // Tauri CLI owns Vite for exactly as long as its original app process lives.
+    // Finish normal Tauri/runtime cleanup first, then keep that process alive until
+    // its successor closes. Waiting inside the event callback would block WebView
+    // teardown and retain the old project's native resources.
+    handoff_successor.wait();
+    std::process::exit(exit_code);
+}
+
+/// Tracks a development handoff without keeping the old Tauri event loop alive.
+#[derive(Default)]
+struct HandoffSuccessor {
+    child: Mutex<Option<std::process::Child>>,
+}
+
+impl HandoffSuccessor {
+    fn spawn(&self, command: &mut std::process::Command, development: bool) -> Result<(), String> {
+        // Acquire before spawning: any failure must leave the existing handoff
+        // rollback path in charge, without an untracked successor process.
+        let mut child = self.child.lock().map_err(|_| "handoff lock poisoned")?;
+        if child.is_some() {
+            return Err("a project handoff is already in progress".into());
+        }
+        let successor = command.spawn().map_err(|error| error.to_string())?;
+        if development {
+            *child = Some(successor);
+        }
+        Ok(())
+    }
+
+    fn wait(&self) {
+        let child = self
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(mut child) = child {
+            // A successful spawn already transferred the session. The old app
+            // must stay closed even if waiting for its successor fails.
+            if let Err(error) = child.wait() {
+                eprintln!("Could not wait for the project handoff process: {error}");
+            }
+        }
+    }
 }
 
 /// Real-process implementation of [`HandoffEnv`].
@@ -994,10 +1039,31 @@ impl<R: tauri::Runtime> HandoffEnv for TauriHandoffEnv<'_, R> {
         if let Some(project_path) = project_path {
             command.arg("--project").arg(project_path);
         }
-        command.spawn().map(|_| ()).map_err(|e| e.to_string())
+        self.app_handle
+            .state::<Arc<HandoffSuccessor>>()
+            .spawn(&mut command, tauri::is_dev())
     }
 
     fn exit(&self, code: i32) {
+        if tauri::is_dev() {
+            let app = self.app_handle.clone();
+            if self
+                .app_handle
+                .run_on_main_thread(move || {
+                    // cleanup_before_exit only hides Windows webviews. Destroy
+                    // them while the event loop still runs, before this process
+                    // becomes a launcher waiting for its successor. Queue exit
+                    // on the same thread so last-window exit cannot race it.
+                    for window in app.webview_windows().into_values() {
+                        let _ = window.destroy();
+                    }
+                    app.exit(code);
+                })
+                .is_ok()
+            {
+                return;
+            }
+        }
         self.app_handle.exit(code);
     }
 }
@@ -2333,6 +2399,76 @@ fn spawn_event_pump<S: EventSink>(
 #[cfg(test)]
 mod startup_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "subprocess fixture for development handoff supervision"]
+    fn handoff_successor_child() {
+        use std::io::Read;
+        let ready = std::env::var_os("FLOAT_HANDOFF_TEST_READY").expect("fixture path");
+        std::fs::write(ready, b"ready").unwrap();
+        let mut release = [0];
+        std::io::stdin().read_exact(&mut release).unwrap();
+    }
+
+    #[test]
+    fn development_handoff_keeps_launcher_alive_until_successor_closes() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let directory = tempfile::tempdir().unwrap();
+        let ready = directory.path().join("ready");
+        let successor = Arc::new(HandoffSuccessor::default());
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "startup_tests::handoff_successor_child",
+                "--ignored",
+            ])
+            .env("FLOAT_HANDOFF_TEST_READY", &ready)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null());
+        successor.spawn(&mut command, true).unwrap();
+        let mut release = successor
+            .child
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .stdin
+            .take()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(Instant::now() < deadline, "successor did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // A second transition cannot replace the process that owns the new hub.
+        assert!(successor.spawn(&mut command, true).is_err());
+        let (done, result) = mpsc::channel();
+        let waiter = Arc::clone(&successor);
+        let worker = std::thread::spawn(move || {
+            waiter.wait();
+            done.send(()).unwrap();
+        });
+        assert!(result.recv_timeout(Duration::from_millis(50)).is_err());
+        release.write_all(b"x").unwrap();
+        result.recv_timeout(Duration::from_secs(10)).unwrap();
+        worker.join().unwrap();
+        assert!(successor.child.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn failed_handoff_spawn_does_not_leave_a_successor_to_wait_for() {
+        let successor = HandoffSuccessor::default();
+        let directory = tempfile::tempdir().unwrap();
+        let mut command = std::process::Command::new(directory.path().join("missing-executable"));
+        assert!(successor.spawn(&mut command, true).is_err());
+        assert!(successor.child.lock().unwrap().is_none());
+        successor.wait();
+    }
 
     #[test]
     fn handoff_without_project_starts_the_startup_hub() {

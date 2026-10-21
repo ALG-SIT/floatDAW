@@ -79,6 +79,12 @@ Generic エディターはmain windowのTauri childである。ネイティブ�
 - Windows（`native_editor.rs`）ではGUI スレッドのout-of-context `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)`で`HWND_TOPMOST`/`HWND_NOTOPMOST`を切り替える。`SWP_NOACTIVATE|NOMOVE|NOSIZE`を使い、topmostを解除するときは、新しいforeground window（それ自体がtopmostの場合を除く）の直後へwindowを置く。
 - Linuxにはネイティブ エディターがないため変更しない。
 
-## 検証状態
+## 追補: 開発起動からホームへの引き継ぎ（2026-10-21）
 
-方針の単位 テストはLinux CIで実行し、Windows targetは型検査した。macOSとWindows実機での確認はこのADR追補時点では未完了である。
+ホームへの復帰では引き続き別プロセスを起動し、未保存確認、編集のfreeze、session lockの引き渡しと、起動失敗時のrollbackを維持する。`tauri dev`では、CLIが最初のアプリプロセスの終了を検知するとViteも停止するため、後継プロセスだけが残るとホームを表示できなくなる。
+
+Tauriの`run_return`で元のウィンドウとランタイムの通常終了を完了した後、開発ビルドだけは後継プロセスの終了を待つ。待機をイベントcallback内で行わず、プラグインホストと音声、バックグラウンドworkerを終了させてから、CLIが所有する開発サーバーの寿命を保つ。繰り返しホームへ戻る場合も各プロセスが直接の後継を待ち、最後のウィンドウを閉じると待機とCLIが終了する。埋め込みUIを使う`custom-protocol`ビルドは後継を待機しない。
+
+## stackingの検証状態
+
+stacking方針の単位 テストはLinux CIで実行し、Windows targetは型検査した。macOSとWindows実機での確認はstacking追補時点では未完了である。
