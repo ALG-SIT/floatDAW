@@ -4,6 +4,7 @@
 
 | 内容 | ファイル |
 | --- | --- |
+| [開発起動からホームへの復帰（2026-10-21）](2026-10-21-startup-hub-dev-handoff.md) | `2026-10-21-startup-hub-dev-handoff.md` |
 | [Float Core 時間・クリップモデル実装レポート](0001_float_core_time_clip_model.md) | `0001_float_core_time_clip_model.md` |
 | [basedrop 採用ゲート PoC レポート](0002_basedrop_adoption_gate.md) | `0002_basedrop_adoption_gate.md` |
 | [Float Core CommandBus / Project / History 実装レポート](0003_float_core_command_bus.md) | `0003_float_core_command_bus.md` |
