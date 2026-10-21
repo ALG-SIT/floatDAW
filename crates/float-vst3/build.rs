@@ -59,12 +59,24 @@ fn main() {
     }
 
     let mut build = cc::Build::new();
+    // The SDK sources are compiled separately so the warnings they raise
+    // (std::wstring_convert deprecation, redundant `virtual`) can be silenced
+    // without hiding ours.
+    let mut sdk_build = cc::Build::new();
+    for b in [&mut build, &mut sdk_build] {
+        b.cpp(true).std("c++17").include(&sdk);
+    }
+    // Headers found via -isystem do not report warnings, which keeps the SDK's
+    // header diagnostics out of bridge.cpp's output.
+    if target_env != "msvc" {
+        build.flag(format!("-isystem{}", sdk.display()));
+    }
     build
-        .cpp(true)
-        .std("c++17")
-        .include(&sdk)
         .file("src/bridge.cpp")
-        .file("src/connection_proxy_tests.cpp")
+        .file("src/connection_proxy_tests.cpp");
+    sdk_build
+        .warnings(false)
+        .flag_if_supported("-Wno-deprecated-declarations")
         .file(sdk.join("pluginterfaces/base/coreiids.cpp"))
         .file(sdk.join("pluginterfaces/base/funknown.cpp"))
         .file(sdk.join("public.sdk/source/vst/vstinitiids.cpp"))
@@ -74,24 +86,30 @@ fn main() {
         .file(sdk.join("public.sdk/source/common/commoniids.cpp"))
         .file(sdk.join("public.sdk/source/common/commonstringconvert.cpp"));
     if target_os == "macos" {
-        build.define("FLOAT_VST3_MACOS", None);
+        for b in [&mut build, &mut sdk_build] {
+            b.define("FLOAT_VST3_MACOS", None);
+        }
         println!("cargo:rustc-link-lib=framework=CoreFoundation");
     } else if target_os == "windows" {
-        build
-            .define("FLOAT_VST3_WINDOWS", None)
-            .define("UNICODE", None)
-            .define("_UNICODE", None)
-            // The SDK's stringconvert.cpp still uses <codecvt>.
-            .define("_SILENCE_CXX17_CODECVT_HEADER_DEPRECATION_WARNING", None)
-            .define("_CRT_SECURE_NO_WARNINGS", None)
-            .flag_if_supported("/utf-8");
+        for b in [&mut build, &mut sdk_build] {
+            b.define("FLOAT_VST3_WINDOWS", None)
+                .define("UNICODE", None)
+                .define("_UNICODE", None)
+                // The SDK's stringconvert.cpp still uses <codecvt>.
+                .define("_SILENCE_CXX17_CODECVT_HEADER_DEPRECATION_WARNING", None)
+                .define("_CRT_SECURE_NO_WARNINGS", None)
+                .flag_if_supported("/utf-8");
+        }
         // FUID::generate (funknown.cpp) calls CoCreateGuid.
         println!("cargo:rustc-link-lib=ole32");
         println!("cargo:rustc-link-lib=user32");
     } else {
-        build.define("FLOAT_VST3_POSIX", None);
+        for b in [&mut build, &mut sdk_build] {
+            b.define("FLOAT_VST3_POSIX", None);
+        }
         println!("cargo:rustc-link-lib=dl");
     }
     build.compile("float_vst3_bridge");
+    sdk_build.compile("float_vst3_sdk");
     println!("cargo:rustc-cfg=float_vst3_sdk_bridge");
 }
