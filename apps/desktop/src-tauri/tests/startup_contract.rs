@@ -25,12 +25,12 @@ fn read_manifest_file(relative: &str) -> String {
 /// in the same file. A lint that scanned to end-of-file would flag them.
 fn run_callback_body(lib: &str) -> &str {
     let start = lib
-        .find(".run(move |app_handle, event|")
-        .expect("the builder must have a .run() callback");
+        .find(".run_return(move |app_handle, event|")
+        .expect("the builder must have a .run_return() callback");
     let end = lib[start..]
-        .find("\n        });\n}\n")
+        .find("\n        });\n")
         .map(|offset| start + offset)
-        .expect("the .run() callback must be the last statement of pub fn run()");
+        .expect("the .run_return() callback must have a closing statement");
     &lib[start..end]
 }
 
