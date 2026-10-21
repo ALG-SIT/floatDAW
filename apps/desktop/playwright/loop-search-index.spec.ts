@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { installTauriFixture } from "./tauriFixture";
+import { runNativeMenuCommand } from "./workspaceHelpers";
 
 test.use({ launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
 
@@ -91,6 +92,17 @@ async function openLoopBrowser(page: Page) {
   await page.getByRole("button", { name: /^Empty project/ }).click();
   await ensureBrowserVisible(page);
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
+}
+
+async function openLoopFolderSettings(page: Page) {
+  await runNativeMenuCommand(page, "view.settings");
+  await expect(page.getByRole("dialog", { name: "Settings" })).toBeVisible();
+  await page.getByRole("tab", { name: "Loop library", exact: true }).click();
+}
+
+async function closeSettings(page: Page) {
+  await page.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(page.getByRole("dialog", { name: "Settings" })).toBeHidden();
 }
 
 async function readDeferredFolderState(page: Page) {
@@ -382,10 +394,11 @@ test("adding a loop folder refreshes an already completed Browser query", async 
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
   await expect(page.getByText("Existing loop result", { exact: true })).toBeVisible();
-  await page.getByText("Folders", { exact: true }).click();
+  await openLoopFolderSettings(page);
   await page.getByRole("button", { name: "Add folder", exact: true }).click();
 
   await expect(page.getByText("New loop from added folder", { exact: true })).toBeVisible();
+  await closeSettings(page);
   const state = await page.evaluate(() => (window as Window & { __addFolderSearchState: () => { queries: string[]; addCalls: number; rustRefreshRequests: number; uiRefreshCalls: number } }).__addFolderSearchState());
   expect(state.addCalls).toBe(1);
   expect(state.rustRefreshRequests).toBe(1);
@@ -449,11 +462,12 @@ test("cancelled or duplicate folder add preserves the current semantic results",
   const readState = () => page.evaluate(() => (window as Window & { __noOpFolderAddState: () => { settingsCalls: number; addCalls: number; searchCalls: number; statusCalls: number; refreshCalls: number } }).__noOpFolderAddState());
   const before = await readState();
 
-  await page.getByText("Folders", { exact: true }).click();
+  await openLoopFolderSettings(page);
   await page.getByRole("button", { name: "Add folder", exact: true }).click();
   await expect.poll(async () => (await readState()).addCalls).toBe(1);
   await expect.poll(async () => (await readState()).settingsCalls).toBeGreaterThan(before.settingsCalls);
   await expect(page.getByText("Preserved semantic match", { exact: true })).toBeVisible();
+  await closeSettings(page);
 
   const after = await readState();
   expect(after.searchCalls).toBe(before.searchCalls);
@@ -560,8 +574,9 @@ test("adding a folder during an in-flight semantic search queues a fresh query b
 
   const readState = () => page.evaluate(() => (window as Window & { __inFlightFolderAddState: () => { searchCalls: number; statusCalls: number; addCalls: number; rustRefreshRequests: number; uiRefreshCalls: number; queries: string[]; folders: string[] } }).__inFlightFolderAddState());
   await expect.poll(async () => (await readState()).searchCalls).toBe(1);
-  await page.getByText("Folders", { exact: true }).click();
+  await openLoopFolderSettings(page);
   await page.getByRole("button", { name: "Add folder", exact: true }).click();
+  await closeSettings(page);
   await expect.poll(async () => (await readState()).statusCalls).toBeGreaterThanOrEqual(2);
   expect((await readState()).searchCalls).toBe(1);
 
@@ -587,9 +602,10 @@ test("folder add resumes only the latest query when the search changes while the
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
   await expect.poll(async () => (await readDeferredFolderState(page)).searchCalls).toBe(1);
 
-  await page.getByText("Folders", { exact: true }).click();
+  await openLoopFolderSettings(page);
   await page.getByRole("button", { name: "Add folder", exact: true }).click();
   await expect.poll(async () => (await readDeferredFolderState(page)).addCalls).toBe(1);
+  await closeSettings(page);
   const search = page.getByRole("searchbox", { name: "Search plugins, loops and project files" });
   await search.fill("kick");
   // The 300 ms debounce elapses while the first search is still in flight, so "kick" is queued.
@@ -614,9 +630,10 @@ test("folder add does not revive a queued search after the query is cleared", as
   await openLoopBrowser(page);
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
   await expect.poll(async () => (await readDeferredFolderState(page)).searchCalls).toBe(1);
-  await page.getByText("Folders", { exact: true }).click();
+  await openLoopFolderSettings(page);
   await page.getByRole("button", { name: "Add folder", exact: true }).click();
   await expect.poll(async () => (await readDeferredFolderState(page)).addCalls).toBe(1);
+  await closeSettings(page);
   const settingsCallsBeforeCompletion = (await readDeferredFolderState(page)).settingsCalls;
   const search = page.getByRole("searchbox", { name: "Search plugins, loops and project files" });
   await search.fill("kick");
@@ -639,9 +656,10 @@ test("folder add with an empty query clears queued search state without starting
   const search = page.getByRole("searchbox", { name: "Search plugins, loops and project files" });
   await search.fill("pads");
   await expect.poll(async () => (await readDeferredFolderState(page)).searchCalls).toBe(1);
-  await page.getByText("Folders", { exact: true }).click();
+  await openLoopFolderSettings(page);
   await page.getByRole("button", { name: "Add folder", exact: true }).click();
   await expect.poll(async () => (await readDeferredFolderState(page)).addCalls).toBe(1);
+  await closeSettings(page);
   await search.fill("kick");
   await page.waitForTimeout(350);
   await search.fill("");
@@ -660,9 +678,10 @@ test("folder add does not resume semantic search after the Loops component unmou
   await openLoopBrowser(page);
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
   await expect.poll(async () => (await readDeferredFolderState(page)).searchCalls).toBe(1);
-  await page.getByText("Folders", { exact: true }).click();
+  await openLoopFolderSettings(page);
   await page.getByRole("button", { name: "Add folder", exact: true }).click();
   await expect.poll(async () => (await readDeferredFolderState(page)).addCalls).toBe(1);
+  await closeSettings(page);
   await page.getByRole("tab", { name: "Sections", exact: true }).click();
 
   await page.evaluate(() => (window as Window & { __releaseDeferredFolderAdd: () => void }).__releaseDeferredFolderAdd());
@@ -815,7 +834,7 @@ test("reports a loop index capacity limit even when cached semantic search still
   await page.getByRole("tab", { name: "Loops", exact: true }).click();
   await page.getByRole("searchbox", { name: "Search plugins, loops and project files" }).fill("pads");
 
-  await expect(page.getByText("Loop index capacity reached. Open Folders, remove folders from the index, then choose Refresh loops. Audio files are not deleted.", { exact: true })).toBeVisible();
+  await expect(page.getByText("Loop index capacity reached. Remove folders in Settings → Loop library, then choose Refresh loops. Audio files are not deleted.", { exact: true })).toBeVisible();
   await expect(page.getByText(/internal detail|private\/plugin-scan/)).toHaveCount(0);
 });
 
@@ -930,7 +949,7 @@ test("Refresh loops forces an index refresh and repeats the current Browser quer
   expect(state.searchQueries).toEqual(["pads", "pads"]);
 });
 
-test("removing a loop folder persists through its command and refreshes the current query", async ({ page }) => {
+test("removing a loop folder from Settings refreshes the current query", async ({ page }) => {
   await installTauriFixture(page);
   await page.addInitScript(() => {
     const internals = window.__TAURI_INTERNALS__!;
@@ -985,27 +1004,16 @@ test("removing a loop folder persists through its command and refreshes the curr
   const search = page.getByRole("searchbox", { name: "Search plugins, loops and project files" });
   await search.fill("pads");
   await expect(page.getByText("Remaining loop folder result", { exact: true })).toBeVisible();
-  await page.getByText("Folders", { exact: true }).click();
-  const assertFolderControlsFitPane = async () => {
-    const pane = await page.locator(".browser-pane").boundingBox();
-    expect(pane).not.toBeNull();
-    const buttons = page.locator(".loop-library-folder-controls button");
-    await expect(buttons).toHaveCount(3);
-    for (let index = 0; index < await buttons.count(); index += 1) {
-      const box = await buttons.nth(index).boundingBox();
-      expect(box).not.toBeNull();
-      expect(box!.x).toBeGreaterThanOrEqual(pane!.x - 1);
-      expect(box!.x + box!.width).toBeLessThanOrEqual(pane!.x + pane!.width + 1);
-    }
-  };
-  await assertFolderControlsFitPane();
-  await page.setViewportSize({ width: 1180, height: 720 });
-  await assertFolderControlsFitPane();
-  await page.setViewportSize({ width: 1280, height: 720 });
-  await page.getByRole("button", { name: "Remove folder /audio/loops/remove-me", exact: true }).click();
+  await openLoopFolderSettings(page);
+  const folderRows = page.locator(".settings-library-folders .loop-library-folder-row");
+  await expect(folderRows).toHaveCount(2);
+  await folderRows.filter({ hasText: "remove-me" }).getByRole("button").click();
+  await closeSettings(page);
   await expect(page.getByText("Remaining loop folder result", { exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Remove folder /audio/loops/remove-me", exact: true })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Remove folder /audio/loops/keep", exact: true })).toBeVisible();
+  await openLoopFolderSettings(page);
+  await expect(folderRows).toHaveCount(1);
+  await expect(folderRows).toContainText("keep");
+  await closeSettings(page);
 
   const state = await page.evaluate(() => (window as Window & { __loopFolderState: () => { removeCalls: string[]; folders: string[]; refreshCalls: number; queries: string[] } }).__loopFolderState());
   expect(state.removeCalls).toEqual(["/audio/loops/remove-me"]);
@@ -1014,7 +1022,7 @@ test("removing a loop folder persists through its command and refreshes the curr
   expect(state.queries).toEqual(["pads", "pads"]);
 });
 
-test("loop sound analysis progress shows while vectorizing and disappears once every loop is processed", async ({ page }) => {
+test("loop sound analysis progress stays reserved after vectorization finishes", async ({ page }) => {
   await installTauriFixture(page);
   await page.addInitScript(() => {
     const internals = window.__TAURI_INTERNALS__!;
@@ -1044,4 +1052,8 @@ test("loop sound analysis progress shows while vectorizing and disappears once e
   await page.evaluate(() => (window as Window & { __finishLoopAnalysis: () => void }).__finishLoopAnalysis());
   await expect(page.getByText("Analyzing loop sounds", { exact: false })).toHaveCount(0, { timeout: 5_000 });
   await expect(page.getByRole("status").filter({ hasText: "could not be analyzed" })).toHaveCount(0);
+  const reservedProgress = page.locator(".loop-library-progress");
+  await expect(reservedProgress).toHaveAttribute("aria-hidden", "true");
+  await expect(reservedProgress).toHaveCSS("visibility", "hidden");
+  await expect(reservedProgress).toHaveCount(1);
 });

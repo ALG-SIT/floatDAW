@@ -890,6 +890,7 @@ export interface ExportProgress {
   error: string | null;
   done: boolean;
   warnings: string[];
+  readiness_notes: string[];
   degraded: boolean;
 }
 

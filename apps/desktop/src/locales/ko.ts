@@ -4,6 +4,19 @@ import type { MessageKey } from "./en";
 /** Korean UI dictionary. Keys must exactly match the English dictionary. */
 export const ko: Record<MessageKey, string> = {
   ...en,
+  "piano.eventValue": "이벤트 값",
+  "piano.expression": "표현",
+  "hub.columnName": "이름",
+  "hub.columnLastOpened": "최근 열기",
+
+  "clip.mute": "클립 음소거",
+  "clip.unmute": "클립 음소거 해제",
+  "clip.noteCount": "노트 수",
+  "clip.pitchRange": "음역",
+  "clip.averageVelocity": "평균 벨로시티",
+  "export.readinessDetails": "외부 악기 로딩",
+  "export.readinessExplanation": "외부 악기에는 공통 로딩 완료 신호가 없습니다. 렌더링 전에 준비 시간을 둡니다. 큰 음색을 불러온 직후에는 내보낸 오디오를 확인하세요.",
+
   "acp.settledOk": "백그라운드 작업이 완료되었습니다",
   "acp.settledOkDetail": "가져오기와 내보내기가 완료되었습니다. 오디오 품질은 검증하지 않았습니다.",
   "acp.settledIncomplete": "백그라운드 작업을 확인해야 합니다",
@@ -761,8 +774,9 @@ export const ko: Record<MessageKey, string> = {
   "browser.removeFolder": "폴더 제거",
   "browser.removeFolderNamed": "폴더 {folder} 제거",
   "browser.noLoopFolders": "등록된 폴더가 없습니다.",
-  "browser.loopIndexCapacityExceeded": "루프 색인 용량에 도달했습니다. 폴더를 열어 색인에서 일부 폴더를 제거한 다음 루프 새로고침을 선택하세요. 오디오 파일은 삭제되지 않습니다.",
+  "browser.loopIndexCapacityExceeded": "루프 색인 용량 한도에 도달했습니다. 설정 → 루프 라이브러리에서 폴더 등록을 해제한 다음 루프를 새로 고치세요. 오디오 파일은 삭제되지 않습니다.",
   "browser.chooseLoopFolder": "WAV 루프 폴더 선택", "browser.previewLoop": "{name} 미리 듣기", "browser.addLoop": "{name} 타임라인에 추가", "browser.audioLoop": "오디오 루프",
+  "browser.manageFoldersInSettings": "루프 폴더는 설정에서 관리할 수 있습니다.",
   "aiDock.label": "Float AI에게 요청", "aiDock.placeholder": "예: 보컬을 조금 앞으로", "aiDock.target": "대상", "aiDock.noTarget": "트랙 또는 클립 선택", "aiDock.projectTarget": "프로젝트 · 새 트랙", "aiDock.newTrackName": "AI 아이디어", "aiDock.plan": "계획 만들기", "aiDock.openPlans": "AI 계획 열기",
   "aiDock.chooseTarget": "AI 계획 전에 트랙이나 클립을 선택하세요.", "aiDock.planReady": "{target}에 대한 검증된 계획을 확인할 수 있습니다.",
   "partner.planTitle": "편집 가능한 계획", "partner.strength": "강도", "partner.updatePlan": "계획 업데이트 및 재검증", "partner.retry": "현재 프로젝트에서 다시 시도", "partner.cancel": "취소", "partner.stop": "중지", "partner.discardDraft": "초안 폐기",

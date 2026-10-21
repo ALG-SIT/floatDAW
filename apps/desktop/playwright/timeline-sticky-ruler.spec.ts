@@ -112,8 +112,6 @@ test("timeline controls and ruler stay aligned and reachable while scrolling low
   await expect(toolbar.getByRole("combobox", { name: "Snap", exact: true })).toBeInViewport();
 
   await page.mouse.click(lowerClipBox!.x + 24, lowerClipBox!.y + 24);
-  // The selected clip's detail is available in the bottom Clip tab.
-  await page.getByRole("tab", { name: "Clip", exact: true }).click();
-  await expect(page.locator(".clip-detail-dock .clip-inspector")).toContainText("Track 12");
+  await expect(page.getByRole("tab", { name: "Clip", exact: true })).toHaveCount(0);
   await page.screenshot({ path: "../../tmp/gui-audit-20261002/timeline-sticky-ruler-v37.png" });
 });

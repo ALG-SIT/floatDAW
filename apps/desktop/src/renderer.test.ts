@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { barPositionToTick, beatTickToSample, clipToPixels, meterPosition, nearestBarTick, sampleToBeatTick, tickToBarPosition, type Viewport } from "./renderer";
+import { barPositionToTick, beatTickToSample, clipToPixels, meterPosition, midiNotePixelRange, midiNoteSampleRange, nearestBarTick, sampleToBeatTick, sampleToX, tickToBarPosition, type Viewport } from "./renderer";
 import type { ClipDetail } from "./types";
 import projectionContract from "./fixtures/time_projection_contract.json";
 
@@ -109,5 +109,83 @@ describe("clipToPixels", () => {
       extent: { type: "musical" as const, len: 960_000 },
     };
     expect(clipToPixels(musical, 0, mapped)?.fullW).toBe(480);
+  });
+
+  it("maps MIDI note positions through each tempo segment and subtracts local_start", () => {
+    const mapped: Viewport = {
+      ...viewport,
+      tempoChanges: [
+        { id: "origin", start_beat: 0, start_sample: 0, bpm: 120, curve: "constant" },
+        { id: "slower", start_beat: 4 * 960_000, start_sample: 96_000, bpm: 60, curve: "constant" },
+      ],
+    };
+    const musical = {
+      ...clip,
+      placement: { type: "musical" as const, start: 3 * 960_000 },
+      extent: { type: "musical" as const, len: 4 * 960_000 },
+      content: { type: "midi" as const, value: {
+        local_start: 960_000,
+        local_len: 4 * 960_000,
+        notes: [], events: [],
+      } },
+    };
+    const range = midiNoteSampleRange(musical, {
+      start: 2 * 960_000, len: 960_000, key: 60, velocity: 96,
+    }, mapped);
+    // local_start rebases the note to one beat after the clip origin (beat 4).
+    // The note begins at beat 4 and crosses the tempo boundary. Constant
+    // clip-width scaling would put its onset at 114,000 instead of 96,000.
+    expect(range).toEqual({ start: 96_000, end: 144_000 });
+    const timelineView = { ...mapped, startSample: 72_000, endSample: 240_000, widthPx: 700 };
+    const mappedTick = sampleToBeatTick(range.start, timelineView) - musical.placement.start;
+    const pianoRollX = mappedTick / 960_000 * 100;
+    const timelineX = sampleToX(range.start, timelineView);
+    const clipTimelineX = sampleToX(beatTickToSample(musical.placement.start, timelineView), timelineView);
+    expect(timelineX - clipTimelineX).toBeCloseTo(pianoRollX);
+    expect(midiNotePixelRange(musical, { start: 2 * 960_000, len: 960_000, key: 60, velocity: 96 }, timelineView))
+      .toEqual({ start: 100, end: 300 });
+  });
+
+  it("keeps a clip placed at bar 2 aligned after a 4/4 to 3/4 meter change", () => {
+    const meters = [
+      { id: "4-4", start_beat: 0, time_signature: { numerator: 4, denominator: 4 } },
+      { id: "3-4", start_beat: 4 * 960_000, time_signature: { numerator: 3, denominator: 4 } },
+    ];
+    const start = barPositionToTick(2, meters);
+    const musical = {
+      ...clip,
+      placement: { type: "musical" as const, start },
+      extent: { type: "musical" as const, len: 3 * 960_000 },
+      content: { type: "midi" as const, value: { local_start: 0, local_len: 3 * 960_000, notes: [], events: [] } },
+    };
+    const range = midiNoteSampleRange(musical, {
+      start: 960_000, len: 960_000, key: 60, velocity: 96,
+    }, viewport);
+    expect(start).toBe(4 * 960_000);
+    expect(range).toEqual({ start: beatTickToSample(5 * 960_000, viewport), end: beatTickToSample(6 * 960_000, viewport) });
+  });
+
+  it("keeps audio sample geometry aligned with musical placement across a tempo change", () => {
+    const mapped: Viewport = {
+      ...viewport,
+      startSample: 0,
+      endSample: 300_000,
+      widthPx: 300,
+      tempoChanges: [
+        { id: "origin", start_beat: 0, start_sample: 0, bpm: 120, curve: "constant" },
+        { id: "slow", start_beat: 4 * 960_000, start_sample: 96_000, bpm: 60, curve: "constant" },
+      ],
+    };
+    const musicalAudio = {
+      ...clip,
+      placement: { type: "musical" as const, start: 4 * 960_000 },
+      extent: { type: "musical" as const, len: 4 * 960_000 },
+    };
+    const absoluteAudio = {
+      ...clip,
+      placement: { type: "absolute" as const, start: 96_000 },
+      extent: { type: "samples" as const, len: 192_000 },
+    };
+    expect(clipToPixels(musicalAudio, 0, mapped)).toEqual(clipToPixels(absoluteAudio, 0, mapped));
   });
 });

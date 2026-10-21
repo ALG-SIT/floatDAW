@@ -55,18 +55,15 @@ test('section navigation reveals the real range without editing, with optional c
   const region = page.locator('[data-clip-id="Keys-2"]');
   const box = await region.boundingBox();
   await page.mouse.click(box!.x + 30, box!.y + 35);
-  // Clip properties and preview are available in the bottom detail dock.
-  const clipTab = page.getByRole('tab', { name: 'Clip', exact: true });
-  await expect(clipTab).toBeVisible();
-  await clipTab.click();
-  await expect(page.locator('.clip-detail-dock .clip-inspector')).toContainText('Keys');
-  await expect(page.locator('.clip-detail-dock .clip-preview')).toBeVisible();
+  await expect(page.getByRole('tab', { name: 'Clip', exact: true })).toHaveCount(0);
+  await expect(page.locator('.context-toggle, .library-toggle, .dock-toggle')).toBeVisible();
   await expect(page.locator('.ai-pane')).toBeHidden();
   await page.screenshot({ path: '../../artifacts/song-map/desktop.png' });
   const before = await page.locator('.timeline-viewport').boundingBox();
   await page.locator('.context-toggle').click();
   await expect(page.locator('.ai-pane')).toBeVisible();
-  await page.getByRole('button', { name: 'Close panel', exact: true }).click();
+  await page.locator('.context-toggle').click();
+  await expect(page.locator('.ai-pane')).toBeHidden();
   expect(await page.locator('.timeline-viewport').boundingBox()).toEqual(before);
   await expect(page.locator('.context-toggle')).toBeFocused();
   await page.getByRole('navigation', { name: 'Sections', exact: true }).getByRole('button', { name: 'Whole song' }).click();
@@ -81,7 +78,7 @@ test('compact and reduced-motion layouts keep playback, sections and edit contro
   await page.setViewportSize({ width: 760, height: 740 }); await page.emulateMedia({ reducedMotion: 'reduce' });
   await openSong(page);
   await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeInViewport();
-  await page.getByRole('button', { name: 'Close browser', exact: true }).click();
+  await page.locator('.library-toggle').click();
   await expect(page.locator('.context-toggle')).toBeInViewport();
   const metrics = await page.evaluate(() => ({ width: document.documentElement.scrollWidth, viewport: innerWidth }));
   expect(metrics.width).toBeLessThanOrEqual(metrics.viewport);

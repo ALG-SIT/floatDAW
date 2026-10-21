@@ -1,3 +1,4 @@
+import { AppIcon } from "./AppIcon";
 import { Icon } from "./Icon";
 import { CloseButton } from "./CloseButton";
 import { useI18n } from "../i18n";
@@ -55,7 +56,7 @@ export function ProjectStart({
         else if (!event.shiftKey && document.activeElement === buttons[buttons.length - 1]) { event.preventDefault(); buttons[0].focus(); }
       }}>
         <CloseButton className="project-start-close" label={t("common.close")} onClick={onClose} />
-        <span className="project-start-mark" aria-hidden="true">F</span>
+        <AppIcon className="project-start-mark" />
         <p className="eyebrow">FLOAT</p>
         <h2 id="project-start-title">{t("projectStart.title")}</h2>
         <p className="project-start-lead">{t("projectStart.lead")}</p>

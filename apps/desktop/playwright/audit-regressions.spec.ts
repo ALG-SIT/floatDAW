@@ -74,5 +74,6 @@ test("an unset loop offers an actionable instruction without showing a plug-in h
   await page.getByRole("button", { name: "Toggle Loop", exact: true }).click();
   await expect(page.getByText("Drag across the timeline ruler to set a loop range, then enable Loop.", { exact: true })).toBeVisible();
   await expect(page.locator(".plugin-health-attention")).toHaveCount(0);
-  await expect(page.locator(".status-bar")).toContainText("No media warnings");
+  await expect(page.locator(".status-bar")).not.toContainText("No media warnings");
+  await expect(page.locator(".audio-backend-status")).toHaveCount(0);
 });

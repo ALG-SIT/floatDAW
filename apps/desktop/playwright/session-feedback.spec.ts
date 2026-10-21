@@ -1,3 +1,4 @@
+import { runNativeMenuCommand } from "./workspaceHelpers";
 import { expect, test } from "@playwright/test";
 import { installTauriFixture } from "./tauriFixture";
 import type { Page } from "@playwright/test";
@@ -24,7 +25,7 @@ test("saving keeps the timeline in place until completion", async ({ page }) => 
   await page.getByRole("button", { name: /^Empty project/ }).click();
   const timeline = page.locator(".timeline-section");
   const before = await timeline.boundingBox();
-  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await runNativeMenuCommand(page, "project.save");
   await expect(page.locator(".project-state")).toContainText("Saving");
   expect(await timeline.boundingBox()).toEqual(before);
   await page.evaluate(() => window.dispatchEvent(new Event("finish-operation")));
@@ -37,7 +38,7 @@ for (const height of [720, 640]) {
     await deferOperation(page, "export_audio");
     await page.goto("/");
     await page.getByRole("button", { name: /^Empty project/ }).click();
-    await page.getByRole("button", { name: "Export audio", exact: true }).click();
+    await runNativeMenuCommand(page, "transport.export");
     await page.getByPlaceholder("/path/to/output.wav").fill("/tmp/fixture-output.wav");
     const start = page.getByRole("button", { name: "Start Export", exact: true });
     const position = await start.boundingBox();
@@ -86,7 +87,7 @@ test("recording and global errors do not shift the timeline", async ({ page }) =
   await expect(page.locator(".session-notices [role=alert]")).toContainText("Test edit failed");
   expect(await page.locator(".timeline-section").boundingBox()).toEqual(bounds);
   await page.getByRole("dialog").getByRole("button", { name: "Close", exact: true }).click();
-  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await runNativeMenuCommand(page, "project.save");
   await expect(page.locator(".status-bar .recording-preview")).toContainText("REC 00:01.0");
   expect(await page.locator(".timeline-section").boundingBox()).toEqual(bounds);
 });

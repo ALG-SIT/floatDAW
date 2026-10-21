@@ -6,6 +6,13 @@
 .add-track-choices button { display: grid; justify-items: start; grid-template-rows: 24px auto 1fr; gap: 10px; padding: 16px; min-width: 0; white-space: normal; text-align: left; }
 .add-track-choices span { font-size: 12px; line-height: 1.5; color: var(--text-secondary); }
 .add-track-error { min-height: 2.8em; margin: 12px 0 0; font-size: 12px; }
-.browser-pane .inspector-search-placeholder { visibility: hidden; }
 .browser-pane #browser-panel-inspector { min-width: 0; }
 .add-track-row > button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+
+/* Tabs own the top edge on every island; search lives below that shared edge. */
+.song-map-shell .browser-header { display: flex; gap: 0; min-height: 38px; margin: 0; padding: 0; position: static; }
+.song-map-shell .browser-search-row { padding: 8px; flex: 0 0 auto; }
+.song-map-shell .browser-search-row .search-field { box-sizing: border-box; }
+.song-map-shell .browser-tree { padding: 0 10px 10px; min-height: 0; overflow-y: auto; }
+.song-map-shell .context-header { gap: 0; min-height: 38px; }
+.app-icon { display: block; object-fit: contain; flex-shrink: 0; }

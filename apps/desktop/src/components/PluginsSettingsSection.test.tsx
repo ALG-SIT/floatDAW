@@ -129,6 +129,9 @@ describe("PluginsSettingsSection", () => {
     expect(container.textContent).toContain("Unconfirmed");
     expect(container.textContent).toContain("Changes apply on next project launch");
     expect(container.textContent).toContain("Catalog ready (4 plugins)");
+    const failedPluginToggle = container.ownerDocument.getElementById("plugin-toggle-au:BrokenSynth") as HTMLInputElement | null;
+    expect(failedPluginToggle?.checked).toBe(false);
+    expect(failedPluginToggle?.disabled).toBe(true);
   });
 
   it("filters plugins by search query, format, and role", async () => {

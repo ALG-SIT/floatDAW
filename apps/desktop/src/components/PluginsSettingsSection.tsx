@@ -186,7 +186,7 @@ export function PluginsSettingsSection({
             ...prev,
             plugins: prev.plugins.map((entry) => ({
               ...entry,
-              enabled: !next.disabled.includes(entry.id),
+              enabled: entry.available && !next.disabled.includes(entry.id),
             })),
           };
         });
@@ -426,7 +426,8 @@ export function PluginsSettingsSection({
                     <input
                       type="checkbox"
                       id={`plugin-toggle-${plugin.id}`}
-                      checked={plugin.enabled}
+                      checked={plugin.available && plugin.enabled}
+                      disabled={!plugin.available}
                       onChange={() => handleToggleEnable(plugin.id, plugin.enabled)}
                       aria-label={`${t("plugins.toggleEnable")}: ${plugin.name}`}
                     />

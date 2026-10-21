@@ -152,6 +152,51 @@ describe("SettingsModal", () => {
     expect(audioHtml).toContain("プロジェクトのサンプルレート");
   });
 
+  it("shows loop-folder and ACP controls in their settings sections", () => {
+    const html = renderServerString("en", {
+      settings: { ...settings, library: { loop_folders: ["/Volumes/Samples/Loops"] } },
+      initialTab: "library",
+      onAddLoopFolder: () => undefined,
+      onRemoveLoopFolder: () => undefined,
+    });
+    expect(html).toContain("/Volumes/Samples/Loops");
+    expect(html).toContain("Remove folder");
+    expect(html).not.toContain("loop-library-folders");
+
+    const acpHtml = renderServerString("en", { initialTab: "acp", partnerBackend: "claude" });
+    expect(acpHtml).toContain("settings-acp-backend");
+    expect(acpHtml).toContain('value="claude" selected');
+  });
+
+  it("stores the preferred ACP backend when the host does not provide a controller", async () => {
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLanguage="en">
+          <SettingsModal
+            settings={settings}
+            outputDevices={outputDevices}
+            inputDevices={inputDevices}
+            initialTab="acp"
+            onChangeLanguage={() => undefined}
+            onChangeTerminology={() => undefined}
+            onChangeTheme={() => undefined}
+            onChangeAudio={() => undefined}
+            onApplyAudio={() => undefined}
+            onChangeAi={() => undefined}
+            onClose={() => undefined}
+          />
+        </I18nProvider>,
+      );
+    });
+    const backend = container.querySelector<HTMLSelectElement>("#settings-acp-backend");
+    if (!backend) throw new Error("ACP backend setting was not rendered");
+    await act(async () => {
+      backend.value = "claude";
+      backend.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(localStorage.getItem("floatdaw.partnerBackend")).toBe("claude");
+  });
+
   it("exposes persistent snap and playhead-follow defaults in the editing tab", async () => {
     await act(async () => {
       root.render(
@@ -534,7 +579,7 @@ describe("SettingsModal", () => {
     const editingTab = container.querySelector("button[data-tab='editing']") as HTMLButtonElement;
     const pluginsTab = container.querySelector("button[data-tab='plugins']") as HTMLButtonElement;
     const aiTab = container.querySelector("button[data-tab='ai']") as HTMLButtonElement;
-    const integrationsTab = container.querySelector("button[data-tab='integrations']") as HTMLButtonElement;
+    const acpTab = container.querySelector("button[data-tab='acp']") as HTMLButtonElement;
 
     generalTab.focus();
     expect(document.activeElement).toBe(generalTab);
@@ -560,12 +605,12 @@ describe("SettingsModal", () => {
     expect(pluginsTab.getAttribute("aria-selected")).toBe("true");
     expect(document.activeElement).toBe(pluginsTab);
 
-    // End -> integrations (last tab)
+    // End -> ACP (last tab)
     act(() => {
       tabList.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
     });
-    expect(integrationsTab.getAttribute("aria-selected")).toBe("true");
-    expect(document.activeElement).toBe(integrationsTab);
+    expect(acpTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(acpTab);
 
     // ArrowRight -> general (wrap around)
     act(() => {
@@ -574,19 +619,20 @@ describe("SettingsModal", () => {
     expect(generalTab.getAttribute("aria-selected")).toBe("true");
     expect(document.activeElement).toBe(generalTab);
 
-    // ArrowLeft -> integrations (wrap around)
+    // ArrowLeft -> ACP (wrap around)
     act(() => {
       tabList.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
     });
-    expect(integrationsTab.getAttribute("aria-selected")).toBe("true");
-    expect(document.activeElement).toBe(integrationsTab);
+    expect(acpTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(acpTab);
 
-    // ArrowUp -> ai
+    // ArrowUp -> library
     act(() => {
       tabList.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
     });
-    expect(aiTab.getAttribute("aria-selected")).toBe("true");
-    expect(document.activeElement).toBe(aiTab);
+    const libraryTab = container.querySelector("button[data-tab='library']") as HTMLButtonElement;
+    expect(libraryTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(libraryTab);
 
     // Home -> general
     act(() => {

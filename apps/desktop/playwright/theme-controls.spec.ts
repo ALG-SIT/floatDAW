@@ -1,3 +1,4 @@
+import { runNativeMenuCommand } from "./workspaceHelpers";
 import { expect, test } from '@playwright/test';
 import { installTauriFixture } from './tauriFixture';
 import type { AppSettings, TrackDetail } from '../src/types';
@@ -28,7 +29,7 @@ test('one AI provider edit persists settings once under StrictMode', async ({ pa
     };
   });
   await page.goto('/');
-  await page.locator('.settings-button').click();
+  await runNativeMenuCommand(page, "view.settings");
   await page.getByRole('tab', { name: 'AI Partner', exact: true }).click();
   await page.locator('#settings-ai-provider').selectOption('ollama');
   await expect(page.locator('#settings-ai-endpoint')).toBeVisible();
@@ -55,7 +56,7 @@ test('model lookup completion preserves general settings edited while waiting', 
     };
   });
   await page.goto('/');
-  await page.locator('.settings-button').click();
+  await runNativeMenuCommand(page, "view.settings");
   const dialog = page.getByRole('dialog', { name: 'Settings', exact: true });
   await dialog.getByRole('tab', { name: 'AI Partner', exact: true }).click();
   await dialog.getByRole('button', { name: 'Fetch models', exact: true }).click();
@@ -73,7 +74,7 @@ test('model lookup completion preserves general settings edited while waiting', 
 for (const tab of ['General', 'Audio', 'AI Partner']) {
   test(`settings ${tab} tab and provider form use readable light surfaces`, async ({ page }) => {
     await open(page);
-    await page.locator('.settings-button').click();
+    await runNativeMenuCommand(page, "view.settings");
     const dialog = page.getByRole('dialog', { name: 'Settings', exact: true });
     await expect(dialog).toHaveCSS('color', 'rgb(41, 44, 48)');
     await expect(dialog.locator('h3')).toHaveCSS('color', 'rgb(41, 44, 48)');
@@ -94,7 +95,7 @@ for (const tab of ['General', 'Audio', 'AI Partner']) {
 
 test('settings provider form stays within a narrow viewport after resizing', async ({ page }) => {
   await open(page);
-  await page.locator('.settings-button').click();
+  await runNativeMenuCommand(page, "view.settings");
   const dialog = page.getByRole('dialog', { name: 'Settings', exact: true });
   await dialog.getByRole('tab', { name: 'AI Partner', exact: true }).click();
   await page.locator('#settings-ai-provider').selectOption('ollama');
@@ -114,7 +115,7 @@ test('export uses readable light surfaces at a narrow width', async ({ page }) =
   await open(page);
   await page.setViewportSize({ width: 760, height: 740 });
   await page.emulateMedia({ reducedMotion: 'reduce' });
-  await page.getByRole('button', { name: 'Export audio', exact: true }).click();
+  await runNativeMenuCommand(page, "transport.export");
   await expect(page.locator('.export-dialog-content h3')).toHaveCSS('color', 'rgb(41, 44, 48)');
   await page.screenshot({ path: '../../artifacts/theme-controls/export.png' });
 });
@@ -156,7 +157,8 @@ test('menus, device controls, inspector and mixer remain themed and fit the comp
     await page.locator('.context-tabs').getByRole('tab', { name: tab, exact: true }).click();
     await page.screenshot({ path: `../../artifacts/theme-controls/${tab.toLowerCase()}.png` });
   }
-  await page.locator('.context-close').click();
+  await page.locator('.context-toggle').click();
+  await expect(page.locator('.ai-pane')).toBeHidden();
   await expect(page.getByRole('complementary', { name: 'Browser' })).toBeVisible();
   await page.screenshot({ path: '../../artifacts/theme-controls/library.png' });
   await page.locator('h1').click();

@@ -1,33 +1,33 @@
 /* Preserve the native scroll interaction while keeping idle chrome quiet. */
-.app-shell *, .plugin-ux-picker, .plugin-ux-picker *, .scrollbar-transient {
-  scrollbar-width: thin;
-  scrollbar-color: transparent transparent;
-}
-.app-shell .scroll-active, .plugin-ux-picker.scroll-active, .plugin-ux-picker .scroll-active, .scrollbar-transient.scroll-active {
-  scrollbar-color: #969696 transparent;
-}
-.app-shell *::-webkit-scrollbar, .plugin-ux-picker::-webkit-scrollbar, .scrollbar-transient::-webkit-scrollbar { width: 8px; height: 8px; }
-.app-shell *::-webkit-scrollbar-track, .plugin-ux-picker::-webkit-scrollbar-track, .scrollbar-transient::-webkit-scrollbar-track { background: transparent; }
-.app-shell *::-webkit-scrollbar-thumb, .plugin-ux-picker::-webkit-scrollbar-thumb, .scrollbar-transient::-webkit-scrollbar-thumb {
-  border: 2px solid transparent;
-  border-radius: 999px;
-  background: transparent;
-  background-clip: padding-box;
-}
-.app-shell .scroll-active::-webkit-scrollbar-thumb, .plugin-ux-picker.scroll-active::-webkit-scrollbar-thumb, .scrollbar-transient.scroll-active::-webkit-scrollbar-thumb {
-  background-color: #969696;
-}
+/* Native chrome is fully removed so OS scrollbar preferences cannot reserve pixels. */
+:where(*) { scrollbar-width: none; scrollbar-gutter: auto; }
+:where(*)::-webkit-scrollbar { display: none; width: 0; height: 0; }
+.overlay-scrollbars { position: fixed; inset: 0; z-index: 2147483000; pointer-events: none; }
+.overlay-scrollbar-track { position: fixed; z-index: 1; transition: opacity 180ms ease; background: transparent; pointer-events: auto; }
+.overlay-scrollbar-track.vertical { width: 12px; }
+.overlay-scrollbar-track.horizontal { height: 12px; }
+.overlay-scrollbar-thumb { position: absolute; border-radius: 999px; background: rgb(150 150 150 / 68%); border: 2px solid transparent; background-clip: padding-box; touch-action: none; }
+.overlay-scrollbar-track.vertical .overlay-scrollbar-thumb { left: 3px; right: 3px; }
+.overlay-scrollbar-track.horizontal .overlay-scrollbar-thumb { top: 3px; bottom: 3px; }
+.overlay-scrollbar-thumb:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.timeline-container, .panel-splitter { user-select: none; -webkit-user-select: none; }
+.timeline-container input, .timeline-container textarea, .timeline-container select,
+.timeline-container [contenteditable="true"] { user-select: text; -webkit-user-select: text; }
 .timeline-scrollbar {
+  position: sticky;
+  bottom: 0;
+  z-index: 8;
   box-sizing: border-box;
   width: 100%;
-  height: 14px;
+  height: 0;
   overflow-x: auto;
   overflow-y: hidden;
   overscroll-behavior-x: contain;
   scroll-behavior: auto;
   outline-offset: -2px;
+  scrollbar-width: none;
 }
-.timeline-scrollbar-spacer { height: 1px; }
+.timeline-scrollbar-spacer { height: 0; }
 
 /* Inline editors that replace native window.prompt in the timeline */
 .timeline-edit-popover { display: grid; gap: 8px; min-width: 220px; max-width: 280px; padding: 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-1); color: var(--text-primary); box-shadow: 0 8px 25px var(--shadow-color); font-size: 12px; }

@@ -17,21 +17,21 @@ button:focus-visible, summary:focus-visible, input:focus-visible, select:focus-v
 button.active, button[aria-pressed=true], .primary-action { background: var(--accent-soft); color: var(--selected-fg); border-color: var(--selected-border); }
 input[type=range] { accent-color: var(--accent); }
 [hidden] { display: none !important; }
-.song-map-shell { grid-template-rows: minmax(0, 1fr) 30px; height: 100dvh; padding: 0; }
-.song-map-shell > .editor-pane { grid-column: 3; grid-row: 1; padding: 0 10px; gap: 6px; }
+.song-map-shell { grid-template-rows: minmax(0, 1fr) 30px; height: 100dvh; padding: 8px 8px 0; --island-radius: 12px; }
+.song-map-shell > .editor-pane { grid-column: 3; grid-row: 1; padding: 0; gap: 6px; }
 .song-map-shell > .browser-pane {
   grid-column: 1; grid-row: 1; position: static; z-index: auto; width: auto; min-width: 0;
-  box-shadow: none; background: var(--surface-1); border: 0; border-right: 1px solid var(--line);
-  border-radius: 0; padding: 10px; overflow: hidden;
+  box-shadow: none; background: var(--surface-1); border: 1px solid var(--line-soft);
+  border-radius: var(--island-radius); padding: 0; margin-bottom: 8px; overflow: hidden;
 }
 .song-map-shell > .resizer-left { grid-column: 2; grid-row: 1; }
 .song-map-shell > .resizer-right { grid-column: 4; grid-row: 1; }
 .song-map-shell > .ai-pane {
   grid-column: 5; grid-row: 1; display: flex; flex-direction: column; position: static; z-index: auto;
   min-width: 0; min-height: 0; width: auto; overflow: hidden; box-shadow: none; background: var(--surface-1);
-  border: 0; border-left: 1px solid var(--line); border-radius: 0; padding: 0 12px 12px;
+  border: 1px solid var(--line-soft); border-radius: var(--island-radius); padding: 0 12px 12px; margin-bottom: 8px;
 }
-.song-map-shell > .ai-pane .context-header { flex: 0 0 auto; margin: 0 -12px; padding: 3px 10px; }
+.song-map-shell > .ai-pane .context-header { flex: 0 0 auto; margin: 0 -12px; padding: 0; }
 .song-map-shell > .ai-pane > [role="tabpanel"]:not(.partner-panel) { flex: 1 1 auto; min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; }
 .song-map-shell.browser-closed > .browser-pane, .song-map-shell.context-closed > .ai-pane { display: none; }
 .song-map-shell.browser-open > .browser-pane { display: flex; flex-direction: column; }
@@ -103,7 +103,7 @@ input[type=range] { accent-color: var(--accent); }
 .song-section-form label { font-size: 12px; }
 .song-section-form input { width: 100%; margin-top: 5px; padding: 6px; }
 .song-section-form small { font-size: 11px; color: var(--text-secondary); }
-.timeline-viewport { border: 1px solid var(--line-soft); border-radius: 10px; background: var(--surface-1); overflow: auto; }
+.timeline-viewport { border: 1px solid var(--line-soft); border-radius: var(--island-radius); background: var(--surface-1); overflow: auto; }
 .arrangement-grid { grid-template-columns: 180px minmax(0,1fr); }
 .timeline-container { background: var(--surface-1) !important; }
 .track-header-ruler { height: 54px; padding: 31px 12px 0; color: var(--text-secondary); font-size: 10px; border-color: var(--line-soft); }
@@ -130,7 +130,7 @@ input[type=range] { accent-color: var(--accent); }
 .timeline-context-menu button { color: var(--text-primary); }
 .add-track-row { padding: 8px; gap: 5px; }
 .add-track-row button { font-size: 11px; }
-.bottom-dock { background: var(--surface-1); border: 1px solid var(--line-soft); border-radius: 12px; margin: 0 0 10px; padding: 10px 14px; min-height: 0; overflow: auto; }
+.bottom-dock { background: var(--surface-1); border: 1px solid var(--line-soft); border-radius: var(--island-radius); margin: 0 0 8px; padding: 0 10px 8px; min-height: 0; overflow: auto; }
 .bottom-dock.detail-empty { min-height: 64px; overflow: hidden; }
 .bottom-dock.detail-empty .dock-empty { display: none; }
 .selection-toolbar { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; margin-bottom: 4px; }
@@ -141,12 +141,6 @@ input[type=range] { accent-color: var(--accent); }
 .deck-tabs { border: 0; padding: 0; min-height: 30px; background: transparent; gap: 4px; flex: 0 0 auto; }
 .deck-tabs button { background: transparent; border: 0; font-size: 12px; color: var(--text-secondary); }
 .deck-tabs button.active { background: var(--surface-2); color: var(--text-primary); }
-.clip-inspector { padding: 8px 0; border: 0; background: transparent; }
-.clip-inspector .section-heading { display: none; }
-.clip-inspector .mix-grid { gap: 10px 18px; }
-.clip-inspector label, .clip-inspector span { color: var(--text-secondary); font-size: 12px; }
-.clip-inspector input[type=number], .clip-inspector select { background: var(--surface-0); color: var(--text-primary); min-height: 30px; border: 1px solid var(--line); }
-.clip-inspector button { font-size: 12px; }
 .resizer-bottom { background: transparent; height: 4px; min-height: 4px; margin: -7px 0; border-radius: 4px; }
 .resizer-bottom:hover { background: var(--line); }
 .context-header { min-height: 36px; flex: 0 0 auto; }
@@ -216,9 +210,6 @@ input[type=range] { accent-color: var(--accent); }
   .timeline-viewport > .empty-timeline-prompt { left: 150px; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation-duration: 0s !important; transition-duration: 0s !important; } }
-.clip-preview { position: relative; flex: 0 0 72px; min-height: 72px; border-radius: 7px; background: var(--clip-preview-bg); overflow: hidden; margin: 8px 0; }
-.clip-preview canvas { width: 100%; height: 72px; display: block; }
-.clip-preview > span { position: absolute; inset: 0; display: grid; place-items: center; color: var(--text-secondary); font-size: 12px; }
 body { min-width: 0; }
 .brand-row h1::after { content: none; }
 .track-header { padding: 7px 10px; }
@@ -234,11 +225,6 @@ body { min-width: 0; }
 .peak-meter.horizontal { background: var(--meter-track); height: 3px; }
 .timeline-region { height: 70px; }
 .timeline-region strong { font-weight: 550; }
-.timeline-viewport { scrollbar-color: var(--scrollbar-thumb) var(--surface-0); }
-.clip-inspector .mix-grid > label > span { color: var(--text-secondary); }
-.clip-inspector .mix-grid { margin: 0; }
-.clip-preview { flex-basis: 60px; min-height: 60px; margin: 4px 0; }
-.clip-preview canvas { height: 60px; }
 .deck-tabs button.active { border: 0; outline: none; box-shadow: inset 0 -2px var(--accent); }
 .deck-tabs button:focus-visible { outline: 2px solid var(--focus); }
 .track-header { padding: 4px 10px; gap: 2px; }
@@ -264,10 +250,6 @@ body { min-width: 0; }
 .ci-panel, .ci-section, .ci-track-header { background: transparent; color: var(--text-primary); border-color: var(--line); }
 .ci-label, .ci-value, .ci-panel h3, .ci-panel span, .ci-panel small, .ci-link-btn { color: var(--text-secondary); }
 .context-header { background: var(--surface-1); }
-.clip-advanced { margin-top: 8px; font-size: 12px; color: var(--text-secondary); }
-.clip-advanced summary { cursor: pointer; }
-.clip-advanced-fields { display: flex; align-items: end; gap: 12px; flex-wrap: wrap; padding: 12px 0; }
-.clip-advanced-fields label { display: flex; flex-direction: column; gap: 5px; }
 
 .ai-pane .btn-confirm { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
 
@@ -290,7 +272,7 @@ body { min-width: 0; }
 /* Inline tempo map editing */
 .transport-options-badge { margin-left: 3px; min-width: 14px; padding: 0 4px; border-radius: 7px; background: var(--accent); color: var(--surface-1); font-size: 10px; line-height: 14px; text-align: center; font-variant-numeric: tabular-nums; }
 .tempo-map-popover > summary { align-items: center; gap: 0; }
-.transport-options-popover.tempo-map-panel { left: 0; width: min(360px, calc(100vw - 32px)); max-height: min(60vh, 320px); overflow: auto; flex-direction: column; flex-wrap: nowrap; gap: 8px; box-sizing: border-box; font-size: 12px; color: var(--text-secondary); }
+.transport-options-popover.tempo-map-panel { position: fixed; top: 60px; left: auto; right: 16px; width: min(674px, calc(100vw - 32px)); max-height: min(60vh, 400px); overflow: auto; flex-direction: column; flex-wrap: nowrap; gap: 8px; box-sizing: border-box; font-size: 12px; color: var(--text-secondary); }
 .tempo-map-title { color: var(--text-primary); font-size: 13px; }
 .tempo-map-body { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 6px; }
 .tempo-map-list { display: contents; list-style: none; }
@@ -317,10 +299,7 @@ body { min-width: 0; }
 .timeline-peak-error { position: absolute; z-index: 7; top: 54px; right: 12px; height: 22px; padding: 0 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface-1); color: var(--text-secondary); font-size: 11px; box-shadow: 0 2px 8px var(--shadow-color); }
 
 /* The context panel is ~380px wide: five columns (gain + two fades with curves) overflowed it. */
-.ai-pane .clip-inspector .mix-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 /* Clip gain already sits in the inspector summary above; do not show a second knob. */
-.ai-pane .clip-inspector .mix-grid > .clip-gain-knob { display: none; }
-.ai-pane .clip-inspector .mix-grid input, .ai-pane .clip-inspector .mix-grid select { width: 100%; min-width: 0; box-sizing: border-box; }
 
 /* Partner chat: the message list and composer read as one framed box. The 8px gap and the
    full-width blur fade used to break/blur the side borders right above the target row. */
@@ -341,3 +320,12 @@ body { min-width: 0; }
 .song-map-shell .panel-splitter[aria-orientation=horizontal]::after { width: 40px; height: 3px; }
 .song-map-shell .panel-splitter[aria-orientation=vertical]::after { width: 3px; height: 40px; }
 .song-map-shell .panel-splitter:hover::after, .song-map-shell .panel-splitter:focus-visible::after { background: var(--text-secondary); opacity: 1; }
+
+/* A project-wide tempo lane shares the arrangement's sample viewport. */
+.arrangement-grid.has-tempo-lane { --timeline-tempo-height: 110px; }
+.timeline-viewport .has-tempo-lane .track-header-ruler { height: calc(var(--timeline-toolbar-height) + var(--timeline-tempo-height) + 48px); padding-top: calc(var(--timeline-toolbar-height) + var(--timeline-tempo-height) + 6px); }
+.track-tempo-label { position: absolute; top: calc(var(--timeline-toolbar-height) + 48px + 8px); left: 12px; font-size: 12px; font-weight: 600; letter-spacing: normal; }
+.track-tempo-label small { display: block; margin-top: 8px; color: var(--text-secondary); font-size: 10px; font-weight: 400; }
+.timeline-tempo-lane { position: sticky; top: calc(var(--timeline-toolbar-height) + 48px); z-index: 5; height: 110px; background: var(--surface-1); overflow: hidden; }
+.timeline-tempo-lane .tempo-lane { border: 0; border-bottom: 1px solid var(--line-soft); border-radius: 0; }
+.timeline-tempo-lane .tempo-lane-axis, .timeline-tempo-lane .tempo-lane-ruler-axis { visibility: hidden; }

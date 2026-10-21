@@ -4,7 +4,7 @@ import type { ProjectAnalysisResult } from "./types";
 
 /**
  * Module-level store for the Analysis tab. The panel unmounts when the user switches context tabs,
- * so the result, scope, error, in-flight request and accumulated track peaks live here instead of
+ * so the result, scope, error and in-flight request live here instead of
  * in component state. A request started before unmount still lands here when it resolves.
  */
 export type AnalysisScope = "project" | "loop";
@@ -15,11 +15,9 @@ export interface AnalysisState {
   status: AnalysisStatus;
   result: ProjectAnalysisResult | null;
   error: string | null;
-  /** Highest linear peak seen per track id since the last reset. */
-  peaks: Record<string, number>;
 }
 
-const INITIAL: AnalysisState = { scope: "project", status: "idle", result: null, error: null, peaks: {} };
+const INITIAL: AnalysisState = { scope: "project", status: "idle", result: null, error: null };
 
 let state: AnalysisState = INITIAL;
 let requestId = 0;
@@ -62,23 +60,6 @@ export async function runAnalysis(range: { start_sample: number; end_sample: num
     if (id !== requestId) return;
     set({ error: String(err), status: "error" });
   }
-}
-
-/** Folds live per-track levels into the peak-hold map. */
-export function accumulateTrackPeaks(levels: Record<string, [number, number]>) {
-  let next: Record<string, number> | null = null;
-  for (const [id, [l, r]] of Object.entries(levels)) {
-    const peak = Math.max(l, r);
-    if (peak > (next?.[id] ?? state.peaks[id] ?? 0)) {
-      next ??= { ...state.peaks };
-      next[id] = peak;
-    }
-  }
-  if (next) set({ peaks: next });
-}
-
-export function resetTrackPeaks() {
-  if (Object.keys(state.peaks).length > 0) set({ peaks: {} });
 }
 
 /** Test helper: drops all state and invalidates in-flight requests. */

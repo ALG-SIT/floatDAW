@@ -4,6 +4,19 @@ import type { MessageKey } from "./en";
 /** Traditional Chinese UI dictionary. Keys must exactly match the English dictionary. */
 export const zhHant: Record<MessageKey, string> = {
   ...en,
+  "piano.eventValue": "事件值",
+  "piano.expression": "表情",
+  "hub.columnName": "名稱",
+  "hub.columnLastOpened": "上次開啟",
+
+  "clip.mute": "靜音片段",
+  "clip.unmute": "取消片段靜音",
+  "clip.noteCount": "音符數",
+  "clip.pitchRange": "音域",
+  "clip.averageVelocity": "平均力度",
+  "export.readinessDetails": "外部樂器載入",
+  "export.readinessExplanation": "外部樂器沒有通用的載入完成訊號。算繪前會預留準備時間。載入大型音色後，請檢查匯出的音訊。",
+
   "acp.settledOk": "背景工作已完成",
   "acp.settledOkDetail": "匯入與匯出工作已完成。尚未驗證音訊品質。",
   "acp.settledIncomplete": "背景工作需要處理",
@@ -747,8 +760,9 @@ export const zhHant: Record<MessageKey, string> = {
   "browser.removeFolder": "移除資料夾",
   "browser.removeFolderNamed": "移除資料夾 {folder}",
   "browser.noLoopFolders": "尚未登錄任何資料夾。",
-  "browser.loopIndexCapacityExceeded": "循環樂段索引已達容量上限。開啟「資料夾」，從索引中移除部分資料夾，再選擇「更新循環樂段」。音訊檔案不會被刪除。",
+  "browser.loopIndexCapacityExceeded": "循環素材索引已滿。請在設定 → 循環素材庫中移除資料夾，然後重新整理循環素材。音訊檔案不會被刪除。",
   "browser.chooseLoopFolder": "選擇 WAV 循環樂段檔案夾",
+  "browser.manageFoldersInSettings": "在「設定」中管理循環資料夾。",
   "browser.previewLoop": "試聽 {name}",
   "browser.addLoop": "將 {name} 加入時間軸",
   "browser.audioLoop": "音訊循環樂段",

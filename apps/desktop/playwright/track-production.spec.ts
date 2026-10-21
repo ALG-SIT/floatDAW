@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { installTauriFixture } from "./tauriFixture";
+import { runNativeMenuCommand } from "./workspaceHelpers";
 import type { DesktopState, TrackDetail } from "../src/types";
 
 test.use({ viewport: { width: 1280, height: 800 }, launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
@@ -100,7 +101,7 @@ test("hovered Play and audio Apply retain readable contrast", async ({ page }) =
   const play = page.getByRole("button", { name: "Play", exact: true });
   await play.hover();
   expect(await play.evaluate(buttonContrast)).toBeGreaterThanOrEqual(4.5);
-  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await runNativeMenuCommand(page, "view.settings");
   await page.getByRole("tab", { name: "Audio", exact: true }).click();
   const apply = page.getByRole("button", { name: "Apply Audio Settings", exact: true });
   await apply.hover();
@@ -186,7 +187,7 @@ test("saving refreshes Saved at the same revision without refetching drafts", as
   });
   await page.goto("/");
   await expect(page.locator(".project-state")).toHaveText("Unsaved");
-  await page.locator(".save-project-button").click();
+  await runNativeMenuCommand(page, "project.save");
   await expect(page.locator(".project-state")).toHaveText("Saved");
   expect(await page.evaluate(() => window.__TAURI_INTERNALS__!.invoke("test_save_draft_queries"))).toBe(0);
 });
@@ -319,7 +320,8 @@ test("a deferred vendor state capture remains visible after saving", async ({ pa
   await page.goto("/");
   await expect(page.locator(".project-state")).toHaveText("Plug-in save pending");
   await expect(page.locator(".project-state")).toHaveAttribute("title", "Stop and save to capture plug-in state");
-  await expect(page.locator(".save-project-button")).toBeVisible();
+  await runNativeMenuCommand(page, "project.save");
+  await expect(page.locator(".project-state")).toHaveText("Plug-in save pending");
   await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
 });
 

@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { installTauriFixture } from "./tauriFixture";
+import { runNativeMenuCommand } from "./workspaceHelpers";
 import type { TrackDetail } from "../src/types";
 
 test.use({ viewport: { width: 1440, height: 900 }, launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
@@ -20,7 +21,9 @@ test("symbols retain names and toggle semantics across transport and piano tools
   const metronome = page.getByRole("button", { name: "Toggle Metronome", exact: true });
   await expect(metronome.locator('[data-icon="metronome"]')).toBeVisible();
   await expect(metronome).toHaveAttribute("aria-pressed", "false");
-  await expect(page.getByRole("button", { name: "Settings", exact: true }).locator('svg')).toBeVisible();
+  await runNativeMenuCommand(page, "view.settings");
+  await expect(page.getByRole("dialog", { name: "Settings", exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
   await page.locator(".transport-options:not(.tempo-map-popover) summary").click();
   await page.locator(".track-header-title").getByText("Piano", { exact: true }).click();
   const hitbox = (await page.locator('[data-clip-id="clip-Piano"]').first().boundingBox())!;

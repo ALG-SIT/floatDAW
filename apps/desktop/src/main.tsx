@@ -7,6 +7,7 @@ import { installRemoteBackend } from "./remoteBackend";
 import { installUiHealth } from "./uiHealth";
 import { installAutomationHooks } from "./automationHooks";
 import { installTheme } from "./theme";
+import { OverlayScrollbars } from "./OverlayScrollbars";
 import "./styles.css";
 import "./song-map.css";
 import "./theme.css";
@@ -43,6 +44,7 @@ const pluginEditorInstance = params?.get("plugin-editor") || params?.get("plugin
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <I18nProvider>
+      <OverlayScrollbars />
       {pluginEditorInstance ? (
         <PluginEditorPage instanceId={pluginEditorInstance} />
       ) : (

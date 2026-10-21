@@ -21,7 +21,7 @@
 .acp-account-popover { position: absolute; top: 100%; right: 0; z-index: 10; min-width: 190px; max-width: 270px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2); box-shadow: 0 8px 24px var(--shadow-color); }
 .acp-account-popover p { margin: 0 0 8px; font-size: 12px; color: var(--text-secondary); }
 .acp-account-popover button { width: 100%; text-align: left; margin-top: 4px; }
-.acp-conversation { flex: 1; min-height: 0; overflow: auto; padding: 20px 12px; overflow-wrap: anywhere; scrollbar-gutter: stable; }
+.acp-conversation { flex: 1; min-height: 0; overflow: auto; padding: 20px 12px; overflow-wrap: anywhere; }
 .acp-onboarding { padding: 24px 4px; }
 .acp-onboarding > .ui-icon { color: var(--draft-accent); }
 .acp-onboarding h3 { margin: 12px 0 8px; font-size: 16px; }

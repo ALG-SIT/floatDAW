@@ -44,7 +44,6 @@ describe("LoopLibrary", () => {
       playingPreview: null,
       onPreview: vi.fn(),
       onImport: vi.fn(),
-      onChooseFolder: vi.fn(),
       ...props,
     };
 
@@ -59,19 +58,13 @@ describe("LoopLibrary", () => {
     return defaultProps;
   }
 
-  it("renders empty state when entries is empty and triggers onChooseFolder", async () => {
-    const onChooseFolder = vi.fn();
-    await renderLibrary({ entries: [], onChooseFolder });
+  it("keeps folder registration out of the loop browser", async () => {
+    await renderLibrary({ entries: [] });
 
-    const emptyBtn = container.querySelector(".loop-library-empty") as HTMLButtonElement;
-    expect(emptyBtn).not.toBeNull();
-    expect(emptyBtn.tagName).toBe("BUTTON");
-    expect(emptyBtn.textContent).toContain("Choose a folder");
-
-    await act(async () => {
-      emptyBtn.click();
-    });
-    expect(onChooseFolder).toHaveBeenCalledTimes(1);
+    const emptyState = container.querySelector(".loop-library-empty");
+    expect(emptyState).not.toBeNull();
+    expect(emptyState?.tagName).toBe("P");
+    expect(container.querySelector(".loop-library-folders")).toBeNull();
 
     expect(container.querySelectorAll(".loop-entry").length).toBe(0);
     expect(container.querySelector(".loop-library-pages")).toBeNull();
@@ -210,35 +203,6 @@ describe("LoopLibrary", () => {
     });
     expect(container.querySelectorAll(".loop-entry")).toHaveLength(65);
     expect(container.textContent).toContain("All 65 loops loaded.");
-  });
-
-  it("ignores queued scroll loads during refresh and resets to the first batch", async () => {
-    const entries = makeEntries(65);
-    const onRefreshIndex = vi.fn();
-    await renderLibrary({ entries, onRefreshIndex });
-    const scrollRegion = container.querySelector(".loop-library") as HTMLDivElement;
-    Object.defineProperties(scrollRegion, {
-      scrollHeight: { configurable: true, value: 1200 },
-      clientHeight: { configurable: true, value: 220 },
-    });
-    await act(async () => {
-      scrollRegion.scrollTop = 1000;
-      scrollRegion.dispatchEvent(new Event("scroll"));
-    });
-    expect(container.querySelectorAll(".loop-entry")).toHaveLength(65);
-
-    const refreshButton = container.querySelector(".loop-library-search-mode button") as HTMLButtonElement;
-    await act(async () => refreshButton.click());
-    expect(onRefreshIndex).toHaveBeenCalledTimes(1);
-    expect(container.querySelectorAll(".loop-entry")).toHaveLength(50);
-    expect(scrollRegion.scrollTop).toBe(0);
-
-    await renderLibrary({ entries, onRefreshIndex, refreshIndexBusy: true });
-    expect((container.querySelector(".loop-library-search-mode button") as HTMLButtonElement).disabled).toBe(true);
-    await act(async () => {
-      scrollRegion.dispatchEvent(new Event("scroll"));
-    });
-    expect(container.querySelectorAll(".loop-entry")).toHaveLength(50);
   });
 
   it("resumes loading at the current scroll end when refresh becomes idle", async () => {
@@ -445,24 +409,28 @@ describe("LoopLibrary", () => {
     }
   });
 
-  it("exposes a refresh-index action and disables it while refresh is pending", async () => {
-    const onRefreshIndex = vi.fn();
-    const props = {
-      entries: [],
-      query: "",
-      onRefreshIndex,
-      refreshIndexBusy: false,
-    };
-    await renderLibrary(props);
-    const refreshButton = Array.from(container.querySelectorAll("button"))
-      .find((button) => button.getAttribute("aria-label") === "Refresh loops") as HTMLButtonElement;
-    expect(refreshButton).toBeTruthy();
-    expect(refreshButton.disabled).toBe(false);
-    await act(async () => { refreshButton.click(); });
-    expect(onRefreshIndex).toHaveBeenCalledTimes(1);
+  it("does not reserve idle space and shows a compact indeterminate progress bar while searching", async () => {
+    await renderLibrary({ entries: makeEntries(1) });
+    expect(container.querySelector(".loop-library-progress")).toBeNull();
 
-    await renderLibrary({ ...props, refreshIndexBusy: true });
-    expect(Array.from(container.querySelectorAll("button"))
-      .find((button) => button.getAttribute("aria-label") === "Refresh loops")?.disabled).toBe(true);
+    await renderLibrary({
+      entries: makeEntries(1),
+      query: "ambient",
+      semanticSearchBusy: true,
+    });
+    const progress = container.querySelector(".loop-library-progress progress");
+    expect(progress).not.toBeNull();
+    expect(progress?.hasAttribute("value")).toBe(false);
+    expect(container.textContent).toContain("Searching loops");
+    const shell = container.querySelector(".loop-library-shell");
+    expect(shell?.firstElementChild?.classList.contains("loop-library-progress")).toBe(true);
+    expect(shell?.lastElementChild?.classList.contains("loop-library")).toBe(true);
+  });
+
+  it("does not expose a reload or refresh button", async () => {
+    await renderLibrary({ entries: [] });
+    expect(Array.from(container.querySelectorAll("button")).some((button) =>
+      /refresh|reload/i.test(`${button.getAttribute("aria-label")} ${button.title}`),
+    )).toBe(false);
   });
 });

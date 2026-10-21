@@ -4,6 +4,19 @@ import type { MessageKey } from "./en";
 /** Portuguese (Brazilian) UI dictionary. Keys must exactly match the English dictionary. */
 export const pt: Record<MessageKey, string> = {
   ...en,
+  "piano.eventValue": "Valor do evento",
+  "piano.expression": "Expressão",
+  "hub.columnName": "Nome",
+  "hub.columnLastOpened": "Última abertura",
+
+  "clip.mute": "Silenciar clipe",
+  "clip.unmute": "Ativar clipe",
+  "clip.noteCount": "Notas",
+  "clip.pitchRange": "Extensão tonal",
+  "clip.averageVelocity": "Velocidade média",
+  "export.readinessDetails": "Carregamento de instrumentos externos",
+  "export.readinessExplanation": "Os instrumentos externos não partilham um sinal de fim de carregamento. Há um tempo de preparação antes da renderização. Verifique o áudio exportado depois de carregar um som grande.",
+
   "acp.settledOk": "O trabalho em segundo plano terminou",
   "acp.settledOkDetail": "As importações e exportações terminaram. A qualidade do áudio não foi verificada.",
   "acp.settledIncomplete": "O trabalho em segundo plano precisa de atenção",
@@ -748,8 +761,9 @@ export const pt: Record<MessageKey, string> = {
   "browser.removeFolder": "Remover pasta",
   "browser.removeFolderNamed": "Remover a pasta {folder}",
   "browser.noLoopFolders": "Nenhuma pasta cadastrada.",
-  "browser.loopIndexCapacityExceeded": "O limite de capacidade do índice de loops foi atingido. Abra Pastas, remova pastas do índice e selecione Atualizar loops. Os arquivos de áudio não serão excluídos.",
+  "browser.loopIndexCapacityExceeded": "O índice atingiu a capacidade máxima. Remova pastas em Definições → Biblioteca de loops e atualize os loops. Os ficheiros de áudio não são eliminados.",
   "browser.chooseLoopFolder": "Escolher uma pasta de loops WAV",
+  "browser.manageFoldersInSettings": "Gerencie as pastas de loops nas configurações.",
   "browser.previewLoop": "Ouvir {name}",
   "browser.addLoop": "Adicionar {name} à linha do tempo",
   "browser.audioLoop": "Loop de áudio",

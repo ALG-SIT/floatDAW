@@ -1,7 +1,7 @@
 /** Device requests resolve to the combined mixer and device editor. */
-export type BottomTab = "mixer" | "device" | "piano" | "clip";
+export type BottomTab = "mixer" | "device" | "piano";
 
-const BOTTOM_TAB_ORDER: readonly BottomTab[] = ["mixer", "clip", "piano"];
+const BOTTOM_TAB_ORDER: readonly BottomTab[] = ["mixer", "piano"];
 
 /**
  * Tabs that can actually work for the current selection. Unusable tabs are hidden, not shown
@@ -16,7 +16,6 @@ export function availableBottomTabsFor(context: {
 }): BottomTab[] {
   return BOTTOM_TAB_ORDER.filter(tab => (
     tab === "mixer" ? context.hasTracks
-      : tab === "clip" ? context.hasSelectedClip === true
       : context.selectedClipIsMidi
   ));
 }

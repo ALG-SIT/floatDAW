@@ -4,6 +4,19 @@ import type { MessageKey } from "./en";
 /** Swedish UI dictionary. Keys must exactly match the English dictionary. */
 export const sv: Record<MessageKey, string> = {
   ...en,
+  "piano.eventValue": "Händelsevärde",
+  "piano.expression": "Uttryck",
+  "hub.columnName": "Namn",
+  "hub.columnLastOpened": "Senast öppnad",
+
+  "clip.mute": "Tysta klipp",
+  "clip.unmute": "Aktivera klipp",
+  "clip.noteCount": "Noter",
+  "clip.pitchRange": "Tonomfång",
+  "clip.averageVelocity": "Genomsnittlig anslagsstyrka",
+  "export.readinessDetails": "Inläsning av externa instrument",
+  "export.readinessExplanation": "Externa instrument har ingen gemensam signal för slutförd inläsning. Förberedelsetid ges före rendering. Kontrollera det exporterade ljudet efter att ett stort ljud har lästs in.",
+
   "acp.settledOk": "Bakgrundsarbetet är klart",
   "acp.settledOkDetail": "Import och export är klara. Ljudkvaliteten har inte verifierats.",
   "acp.settledIncomplete": "Bakgrundsarbetet kräver uppmärksamhet",
@@ -748,8 +761,9 @@ export const sv: Record<MessageKey, string> = {
   "browser.removeFolder": "Ta bort mapp",
   "browser.removeFolderNamed": "Ta bort mappen {folder}",
   "browser.noLoopFolders": "Inga mappar har registrerats.",
-  "browser.loopIndexCapacityExceeded": "Loopindexet har nått sin kapacitet. Öppna Mappar, ta bort mappar från indexet och välj sedan Uppdatera loopar. Ljudfilerna tas inte bort.",
+  "browser.loopIndexCapacityExceeded": "Loopindexet är fullt. Ta bort mappar under Inställningar → Loopbibliotek och uppdatera sedan looparna. Ljudfiler raderas inte.",
   "browser.chooseLoopFolder": "Välj en mapp med WAV-loopar",
+  "browser.manageFoldersInSettings": "Hantera loopmappar i Inställningar.",
   "browser.previewLoop": "Lyssna på {name}",
   "browser.addLoop": "Lägg till {name} på tidslinjen",
   "browser.audioLoop": "Ljudloop",

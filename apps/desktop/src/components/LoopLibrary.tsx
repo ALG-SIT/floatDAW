@@ -10,7 +10,6 @@ export interface LoopLibraryProps {
   playingPreview: string | null;
   onPreview(path: string): void;
   onImport(path: string): void;
-  onChooseFolder(): void;
   semanticResults?: SemanticLoopResult[];
   onSemanticSearch?(query: string): void;
   semanticSearchBusy?: boolean;
@@ -18,10 +17,7 @@ export interface LoopLibraryProps {
   semanticSearchNotice?: string;
   onPollIndex?(): Promise<LoopLibraryIndexStatus>;
   indexStatus?: LoopLibraryIndexStatus | null;
-  onRefreshIndex?(): void;
   refreshIndexBusy?: boolean;
-  loopFolders?: string[];
-  onRemoveFolder?(folder: string): void;
 }
 
 export interface LoopLibraryIndexStatus {
@@ -53,7 +49,6 @@ export function LoopLibrary({
   playingPreview,
   onPreview,
   onImport,
-  onChooseFolder,
   semanticResults,
   onSemanticSearch,
   semanticSearchBusy = false,
@@ -61,10 +56,7 @@ export function LoopLibrary({
   semanticSearchNotice,
   onPollIndex,
   indexStatus,
-  onRefreshIndex,
   refreshIndexBusy = false,
-  loopFolders = [],
-  onRemoveFolder,
 }: LoopLibraryProps) {
   const { t } = useI18n();
   const trimmedQuery = query.trim();
@@ -138,9 +130,8 @@ export function LoopLibrary({
   const progressPercent = progress && progress.total > 0
     ? Math.min(100, Math.floor((progress.processed / progress.total) * 100))
     : 0;
-  // Only while a refresh runs: after a worker outage unprocessed loops wait for
-  // the retry, which the search notice already explains.
-  const showProgress = progress !== undefined && progress.total > 0 && indexStatus?.indexing === true;
+  const showIndexProgress = progress !== undefined && progress.total > 0 && indexStatus?.indexing === true;
+  const showProgress = showIndexProgress || semanticSearchBusy;
 
   const shownCount = Math.min(visibleCount, filteredEntries.length);
   const hasMore = shownCount < filteredEntries.length;
@@ -187,91 +178,66 @@ export function LoopLibrary({
     };
   }, [loadMore, refreshIndexBusy]);
 
-  const handleRefreshIndex = () => {
-    loadGenerationRef.current += 1;
-    loadQueuedRef.current = false;
-    setLoadGenerationVersion((version) => version + 1);
-    setVisibleCount(PAGE_SIZE);
-    if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0;
-    onRefreshIndex?.();
-  };
-
   return (
-    <div
-      ref={scrollContainerRef}
-      className="loop-library"
-      role="region"
-      aria-label={t("browser.loopLibrary")}
-      aria-busy={semanticSearchBusy || refreshIndexBusy}
-      tabIndex={0}
-    >
-      {showProgress && progress && <div className="loop-library-progress" role="status">
-        <span>{t("browser.vectorizationProgress", { processed: progress.processed, total: progress.total, percent: progressPercent })}</span>
-        <progress max={progress.total} value={progress.processed} aria-label={t("browser.vectorizationLabel")} />
-        {progress.failed > 0 && <small>{t("browser.vectorizationFailed", { count: progress.failed })}</small>}
+    <div className="loop-library-shell">
+      {showProgress && <div className="loop-library-progress" role="status" aria-live="polite">
+        <span>{showIndexProgress && progress
+          ? t("browser.vectorizationProgress", { processed: progress.processed, total: progress.total, percent: progressPercent })
+          : t("browser.searchingLoops")}</span>
+        {showIndexProgress && progress
+          ? <progress max={progress.total} value={progress.processed} aria-label={t("browser.vectorizationLabel")} />
+          : <progress aria-label={t("browser.searchingLoops")} />}
+        {showIndexProgress && progress && progress.failed > 0 && <small>{t("browser.vectorizationFailed", { count: progress.failed })}</small>}
       </div>}
-      {(onSemanticSearch || onRefreshIndex) && <div className="loop-library-search-mode">
-        {onRefreshIndex && <button type="button" disabled={refreshIndexBusy} onClick={handleRefreshIndex} aria-label={t("browser.refreshLoops")} title={t("browser.refreshLoops")}><Icon name="refresh" /></button>}
-        {onChooseFolder && onRemoveFolder && <details className="loop-library-folders">
-          <summary>{t("browser.loopFolders")}</summary>
-          <div className="loop-library-folder-controls">
-            <button type="button" disabled={refreshIndexBusy} onClick={onChooseFolder}>{t("browser.addFolder")}</button>
-            {loopFolders.length === 0 ? <small>{t("browser.noLoopFolders")}</small> : loopFolders.map((folder) => (
-              <div className="loop-library-folder-row" key={folder}>
-                <span title={folder}>{folder.split(/[\\/]/).filter(Boolean).at(-1) || folder}</span>
-                <button type="button" disabled={refreshIndexBusy} aria-label={t("browser.removeFolderNamed", { folder })} onClick={() => onRemoveFolder(folder)}>
-                  {t("browser.removeFolder")}
-                </button>
-              </div>
-            ))}
-          </div>
-        </details>}
-        {trimmedQuery && semanticSearchBusy && <small role="status">{t("browser.searchingLoops")}</small>}
-        {trimmedQuery && semanticSearchNotice && <small role="status">{semanticSearchNotice}</small>}
-      </div>}
-      {entries.length === 0 && !hasSelectedSemanticResults ? (
-        <button
-          type="button"
-          className="loop-library-empty"
-          onClick={onChooseFolder}
-        >
-          {t("browser.chooseLoopFolder")}
-        </button>
-      ) : filteredEntries.length === 0 ? (
-        <p className="loop-library-empty loop-library-no-match">
-          {t("browser.noMatches")}
-        </p>
-      ) : (
-        <>
-          {filteredEntries.slice(0, shownCount).map((loop) => (
-            <article key={loop.id} className="loop-entry">
-              <button
-                type="button"
-                aria-label={t("browser.previewLoop", { name: loop.name })}
-                onClick={() => onPreview(loop.path)}
-              >
-                <Icon name={playingPreview === loop.path ? "stop" : "play"} />
-              </button>
-              <span title={loop.path}>
-                <strong>{loop.name}</strong>
-                <small>{(hasSelectedSemanticResults ? semanticResults?.find((result) => result.id === loop.id)?.analysis?.description : undefined) || loop.tags.join(" · ") || t("browser.audioLoop")}</small>
-              </span>
-              <button
-                type="button"
-                aria-label={t("browser.addLoop", { name: loop.name })}
-                onClick={() => onImport(loop.path)}
-              >
-                <Icon name="plus" />
-              </button>
-            </article>
-          ))}
-          <p className="loop-library-load-status" role="status" aria-live="polite">
-            {hasMore
-              ? t("browser.loopShowingCount", { shown: shownCount, total: filteredEntries.length })
-              : t("browser.loopAllLoaded", { count: filteredEntries.length })}
+      <div
+        ref={scrollContainerRef}
+        className="loop-library"
+        role="region"
+        aria-label={t("browser.loopLibrary")}
+        aria-busy={semanticSearchBusy || refreshIndexBusy}
+        tabIndex={0}
+      >
+        {trimmedQuery && semanticSearchNotice && <small className="loop-library-search-notice" role="status">{semanticSearchNotice}</small>}
+        {entries.length === 0 && !hasSelectedSemanticResults ? (
+          <p className="loop-library-empty">
+            {t("browser.manageFoldersInSettings")}
           </p>
-        </>
-      )}
+        ) : filteredEntries.length === 0 ? (
+          <p className="loop-library-empty loop-library-no-match">
+            {t("browser.noMatches")}
+          </p>
+        ) : (
+          <>
+            {filteredEntries.slice(0, shownCount).map((loop) => (
+              <article key={loop.id} className="loop-entry">
+                <button
+                  type="button"
+                  aria-label={t("browser.previewLoop", { name: loop.name })}
+                  onClick={() => onPreview(loop.path)}
+                >
+                  <Icon name={playingPreview === loop.path ? "stop" : "play"} />
+                </button>
+                <span title={loop.path}>
+                  <strong>{loop.name}</strong>
+                  <small>{(hasSelectedSemanticResults ? semanticResults?.find((result) => result.id === loop.id)?.analysis?.description : undefined) || loop.tags.join(" · ") || t("browser.audioLoop")}</small>
+                </span>
+                <button
+                  type="button"
+                  aria-label={t("browser.addLoop", { name: loop.name })}
+                  onClick={() => onImport(loop.path)}
+                >
+                  <Icon name="plus" />
+                </button>
+              </article>
+            ))}
+            <p className="loop-library-load-status" role="status" aria-live="polite">
+              {hasMore
+                ? t("browser.loopShowingCount", { shown: shownCount, total: filteredEntries.length })
+                : t("browser.loopAllLoaded", { count: filteredEntries.length })}
+            </p>
+          </>
+        )}
+      </div>
     </div>
   );
 }

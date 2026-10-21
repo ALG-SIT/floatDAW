@@ -73,6 +73,14 @@ describe("Layout and Reliability regression tests", () => {
     expect(clampBottomHeight(500, 800)).toBe(500);
   });
 
+  it("allows the musical editor to retain note space on a short window", () => {
+    expect(clampBottomHeight(560, 680, 80)).toBe(480);
+    expect(clampBottomHeight(560, 680)).toBe(380);
+    expect(clampBottomHeight(900, 1080, 80)).toBe(880);
+    expect(clampBottomHeight(200, 960, 80, 520)).toBe(520);
+    expect(clampBottomHeight(200, 680, 80, 520)).toBe(480);
+  });
+
   it("validates localStorage persistence behavior for layout configuration", () => {
     const key = "float-bottom-height";
     

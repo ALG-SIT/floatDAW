@@ -1,10 +1,6 @@
-import { useEffect } from "react";
 import { useI18n } from "../i18n";
 import type { MessageKey } from "../locales/en";
-import { useMeteringStore } from "../meteringStore";
 import {
-  accumulateTrackPeaks,
-  resetTrackPeaks,
   runAnalysis,
   setAnalysisScope,
   useAnalysisStore,
@@ -20,7 +16,6 @@ import {
   formatClock,
   formatDb,
   hasSignal,
-  linearToDb,
   plrDb,
   stereoVerdict,
   targetVerdict,
@@ -29,18 +24,11 @@ import {
   type Severity,
 } from "../analysisModel";
 
-export interface AnalysisPanelTrack {
-  track_id: string;
-  name: string;
-  kind: string;
-}
-
 export interface AnalysisPanelProps {
   /** Current project revision; a different revision than the analysed one marks the result stale. */
   revision: number;
   /** Loop region in samples, when the transport has one. */
   loop: { enabled: boolean; start: number; end: number } | null;
-  tracks: AnalysisPanelTrack[];
 }
 
 type Scope = AnalysisScope;
@@ -77,7 +65,6 @@ const LUFS_MAX = -5;
 const TP_MIN = -12;
 const TP_MAX = 3;
 const BAND_CHART_FLOOR_DB = -60;
-const PEAK_BAR_FLOOR_DB = -60;
 
 function clamp(v: number, lo: number, hi: number) {
   return Math.max(lo, Math.min(hi, v));
@@ -92,8 +79,8 @@ function sevOfPeak(v: "danger" | "warn" | "ok"): Severity {
   return v;
 }
 
-/** Context-panel "Analysis" tab: offline mix analysis with delivery-target guidance and live track peaks. */
-export function AnalysisPanel({ revision, loop, tracks }: AnalysisPanelProps) {
+/** Context-panel "Analysis" tab: offline mix analysis with delivery-target guidance. */
+export function AnalysisPanel({ revision, loop }: AnalysisPanelProps) {
   const { t } = useI18n();
   const { scope, status, result, error } = useAnalysisStore();
   const loopUsable = Boolean(loop && loop.enabled && loop.end > loop.start);
@@ -175,7 +162,6 @@ export function AnalysisPanel({ revision, loop, tracks }: AnalysisPanelProps) {
         </div>
       )}
 
-      <TrackPeaks tracks={tracks} />
     </section>
   );
 }
@@ -602,59 +588,5 @@ function ClipTimeline({
       <text x={PAD} y={36} className="g-label">{formatClock(startSeconds)}</text>
       <text x={W - PAD} y={36} textAnchor="end" className="g-label">{formatClock(startSeconds + lengthSeconds)}</text>
     </svg>
-  );
-}
-
-/** Live per-track peak hold fed by the metering store; the accumulated peaks persist across tab switches. */
-function TrackPeaks({ tracks }: { tracks: AnalysisPanelTrack[] }) {
-  const { t } = useI18n();
-  const metering = useMeteringStore().tracks;
-  const { peaks } = useAnalysisStore();
-
-  useEffect(() => {
-    accumulateTrackPeaks(metering);
-  }, [metering]);
-
-  const rows = tracks
-    .filter((track) => track.kind !== "master")
-    .map((track) => ({ ...track, db: linearToDb(peaks[track.track_id] ?? 0) }))
-    .sort((a, b) => b.db - a.db);
-
-  return (
-    <div className="analysis-card analysis-track-peaks">
-      <div className="analysis-card-head">
-        <h3>{t("analysis.trackPeaks")}</h3>
-        <button type="button" className="secondary" onClick={resetTrackPeaks}>
-          {t("analysis.trackPeaksReset")}
-        </button>
-      </div>
-      {rows.length === 0 ? (
-        <p className="analysis-empty">{t("analysis.trackPeaksNone")}</p>
-      ) : (
-        <ul>
-          {rows.map((row) => {
-            const sev = row.db >= -1 ? "danger" : row.db >= -6 ? "warn" : "ok";
-            const pct = Number.isFinite(row.db) ? clamp(((row.db - PEAK_BAR_FLOOR_DB) / -PEAK_BAR_FLOOR_DB) * 100, 0, 100) : 0;
-            return (
-              <li key={row.track_id} className={sev === "ok" ? "" : `sev-${sev}`}>
-                <span className="analysis-peak-name">{row.name}</span>
-                <span
-                  className="analysis-peak-bar"
-                  role="meter"
-                  aria-label={row.name}
-                  aria-valuemin={PEAK_BAR_FLOOR_DB}
-                  aria-valuemax={0}
-                  aria-valuenow={Number.isFinite(row.db) ? Math.round(row.db) : PEAK_BAR_FLOOR_DB}
-                >
-                  <span className={`fill ${sev}`} style={{ width: `${pct}%` }} />
-                </span>
-                <span className="analysis-peak-value">{Number.isFinite(row.db) ? `${row.db.toFixed(1)} dBFS` : t("analysis.trackPeaksIdle")}</span>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-      <p className="analysis-meta">{t("analysis.trackPeaksHint")}</p>
-    </div>
   );
 }

@@ -1,6 +1,6 @@
 .loop-library {
+  align-content: start;
   overscroll-behavior: contain;
-  scrollbar-gutter: stable;
   scroll-padding-block: 12px;
 }
 
@@ -11,13 +11,21 @@
   min-height: 0;
   overflow: hidden;
 }
-.browser-pane .browser-content-loops > :not(.loop-library) { flex: 0 0 auto; }
+.browser-pane .browser-content-loops .loop-library-shell {
+  flex: 1 1 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+.browser-pane .browser-content-loops > .tree-label { flex: 0 0 auto; }
 .browser-pane .browser-content-loops .loop-library.loop-library {
   flex: 1 1 0;
   min-height: 0;
   max-height: none;
   overflow: auto;
 }
+.loop-library-search-notice { display: block; padding: 3px 0; color: var(--text-secondary); font-size: 10px; }
 
 .loop-library:focus-visible {
   outline: 2px solid var(--accent);
@@ -55,3 +63,8 @@
   line-height: 1.4;
   text-align: center;
 }
+
+/* Status appears only while work is active, so idle search results gain no blank rows. */
+.loop-library-shell > .loop-library-progress { display: grid; grid-template-rows: 14px 4px auto; gap: 2px; flex: 0 0 auto; min-width: 0; margin: 0 5px 4px; padding: 0; }
+.loop-library-progress > span, .loop-library-progress > small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 10px; line-height: 14px; }
+.loop-library-progress > progress { display: block; width: 100%; height: 4px; accent-color: var(--accent); }

@@ -6,7 +6,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AnalysisPanel, type AnalysisPanelProps } from "./AnalysisPanel";
 import { I18nProvider } from "../i18n";
 import { resetAnalysisForTest } from "../analysisStore";
-import { resetMeteringForTest, updateMetering } from "../meteringStore";
 import type { ProjectAnalysisResult } from "../types";
 
 // @ts-expect-error IS_REACT_ACT_ENVIRONMENT is standard for React 18/19
@@ -44,11 +43,6 @@ function makeResult(overrides: Partial<ProjectAnalysisResult> = {}): ProjectAnal
 const baseProps: AnalysisPanelProps = {
   revision: 7,
   loop: { enabled: false, start: 0, end: 0 },
-  tracks: [
-    { track_id: "t1", name: "Kick", kind: "audio" },
-    { track_id: "t2", name: "Lead", kind: "midi" },
-    { track_id: "m", name: "Master", kind: "master" },
-  ],
 };
 
 let container: HTMLDivElement;
@@ -88,7 +82,6 @@ beforeEach(() => {
   document.body.appendChild(container);
   root = createRoot(container);
   mockInvoke.mockReset();
-  resetMeteringForTest();
   resetAnalysisForTest();
 });
 
@@ -118,7 +111,7 @@ describe("AnalysisPanel", () => {
     expect(text).toContain("Streaming (Spotify, YouTube)");
     expect(container.querySelector('[data-target="streaming"]')?.textContent).toContain("4.8 dB louder");
     expect(container.querySelector('[data-target="club"]')?.textContent).toContain("On target");
-    // LUFS gauge, true-peak bar, 5 spectrum bands, correlation meter (track peaks have no tracks with signal yet but still render bars).
+    // LUFS gauge, true-peak bar, 5 spectrum bands and correlation meter.
     expect(container.querySelectorAll('.analysis-results [role="meter"]').length).toBe(8);
     expect(container.querySelector('[aria-label="Integrated loudness gauge (LUFS)"]')?.getAttribute("aria-valuenow")).toBe("-9.2");
     expect(text).toContain("0.62");
@@ -204,18 +197,6 @@ describe("AnalysisPanel", () => {
     expect(container.textContent).toContain("plug-ins were unavailable");
   });
 
-  it("lists live track peaks loudest first, skips the master and resets on demand", async () => {
-    await render();
-    expect(container.textContent).toContain("no signal yet");
-    await act(async () => {
-      updateMetering({ tracks: { t1: [0.5, 0.25], t2: [1.0, 0.1], m: [1, 1] } });
-    });
-    const rows = Array.from(container.querySelectorAll(".analysis-track-peaks li")).map((li) => li.textContent);
-    expect(rows).toEqual(["Lead0.0 dBFS", "Kick-6.0 dBFS"]);
-    await click(button("Reset"));
-    expect(container.textContent).toContain("no signal yet");
-  });
-
   it("keeps the result across unmount and remount", async () => {
     mockAnalyze(() => Promise.resolve(makeResult()));
     await render();
@@ -241,19 +222,15 @@ describe("AnalysisPanel", () => {
     expect(button("Analyze again").disabled).toBe(false);
   });
 
-  it("remembers the scope and the peak hold across remounts", async () => {
+  it("remembers the selected scope across remounts", async () => {
     const loopProps = { ...baseProps, loop: { enabled: true, start: 48_000, end: 96_000 } };
     await render(loopProps);
     await click(button("Loop region"));
-    await act(async () => {
-      updateMetering({ tracks: { t1: [0.5, 0.25] } });
-    });
     await act(async () => root.unmount());
-    resetMeteringForTest();
     root = createRoot(container);
     await render(loopProps);
     expect(button("Loop region").getAttribute("aria-pressed")).toBe("true");
-    expect(container.textContent).toContain("-6.0 dBFS");
+    expect(container.querySelector(".analysis-track-peaks")).toBeNull();
   });
 
   it("emphasises re-analysis when stale", async () => {

@@ -31,7 +31,7 @@ export function yToKey(y: number, zoomY: number): number {
 }
 
 export const PIANO_ZOOM_X_RANGE = { min: 50, max: 1000 } as const;
-export const PIANO_ZOOM_Y_RANGE = { min: 10, max: 60 } as const;
+export const PIANO_ZOOM_Y_RANGE = { min: 5, max: 60 } as const;
 
 /** Clamps a zoom value into an inclusive range. */
 export function clampZoom(value: number, range: { min: number; max: number }): number {
@@ -354,6 +354,11 @@ const PianoRollBody = memo(function PianoRollBody({
   // Extract MIDI content
   const midiContent = clip.content.type === "midi" ? clip.content.value : null;
   const notes = midiContent?.notes ?? [];
+  const localStartTick = midiContent?.local_start ?? 0;
+  const noteAtEditorPosition = useCallback((note: MidiNote): MidiNote => ({
+    ...note,
+    start: note.start - localStartTick,
+  }), [localStartTick]);
   const clipStart = clip.placement.start;
   const clipLen = clip.extent.type === "musical" ? clip.extent.len : 0;
   const clipProjectStartTick = useMemo(() => {
@@ -376,6 +381,11 @@ const PianoRollBody = memo(function PianoRollBody({
   const [hoverKey, setHoverKey] = useState<number | null>(null);
   const [hoverZone, setHoverZone] = useState<"none" | "body" | "resize">("none");
   const [zoomY, setZoomY] = useState(18); // pixels per key (short lower panel shows ~11 rows)
+  const userZoomYRef = useRef(18);
+  const setManualZoomY = useCallback((next: number) => {
+    userZoomYRef.current = next;
+    setZoomY(next);
+  }, []);
   const selectionCommitEpochRef = useRef(0);
   const [selectedNotes, setSelectedNotesState] = useState<MidiNote[]>([]);
   const setSelectedNotes = useCallback((next: SetStateAction<MidiNote[]>) => {
@@ -411,7 +421,15 @@ const PianoRollBody = memo(function PianoRollBody({
   const [midiChannel, setMidiChannel] = useState(0);
   const [ccNumber, setCcNumber] = useState<number>(1);
   const [selectedEventIndices, setSelectedEventIndices] = useState<number[]>([]);
+  const [eventValueDraft, setEventValueDraft] = useState<string | null>(null);
+  const cancelEventValueEditRef = useRef(false);
   const eventSelectionSourceRef = useRef(midiContent?.events);
+  const pendingEventSelectionCommitRef = useRef<{
+    clipId: string;
+    index: number;
+    baseline: MidiEvent[];
+    expected: MidiEvent;
+  } | null>(null);
   const [draggedEvents, setDraggedEvents] = useState<{ [index: number]: { at: number; value: number } } | null>(null);
   const [ccDragStartIndex, setCcDragStartIndex] = useState<number | null>(null);
 
@@ -441,6 +459,9 @@ const PianoRollBody = memo(function PianoRollBody({
   const velocityContainerRef = useRef<HTMLDivElement>(null);
   const ccTimelineContainerRef = useRef<HTMLDivElement>(null);
   const lastAutoScrolledClipIdRef = useRef<string | null>(null);
+  const lastAutoScrolledHeightRef = useRef(0);
+  const lastAutoScrollTopRef = useRef(0);
+  const manuallyScrolledClipIdRef = useRef<string | null>(null);
   useLayoutEffect(() => {
     const left = scrollContainerRef.current?.scrollLeft ?? 0;
     if (velocityOpen && velocityContainerRef.current) velocityContainerRef.current.scrollLeft = left;
@@ -461,6 +482,7 @@ const PianoRollBody = memo(function PianoRollBody({
   }, [refreshVisibleArea]);
 
   useEffect(() => {
+    pendingEventSelectionCommitRef.current = null;
     setSelectedNotes([]);
     setSelectedEventIndices([]);
     setDraggedNotes(null);
@@ -481,20 +503,34 @@ const PianoRollBody = memo(function PianoRollBody({
     eventSelectionSourceRef.current = midiContent?.events;
     if (previousEvents?.length === nextEvents?.length
       && previousEvents?.every((event, index) => JSON.stringify(event) === JSON.stringify(nextEvents?.[index]))) return;
+    const pending = pendingEventSelectionCommitRef.current;
+    pendingEventSelectionCommitRef.current = null;
+    if (pending && pending.clipId === clip.clip_id && nextEvents
+      && nextEvents.length === pending.baseline.length
+      && JSON.stringify(nextEvents[pending.index]) === JSON.stringify(pending.expected)
+      && pending.baseline.every((event, index) => index === pending.index
+        || JSON.stringify(event) === JSON.stringify(nextEvents[index]))) {
+      return;
+    }
     setSelectedEventIndices([]);
-  }, [midiContent?.events]);
+  }, [clip.clip_id, midiContent?.events]);
 
   // Total ticks to render (clip length or max note end, at least 4 bars)
   const totalTicks = useMemo(() => {
-    const maxNoteEnd = notes.reduce((max, n) => Math.max(max, n.start + n.len), 0);
+    const maxNoteEnd = notes.reduce((max, n) => Math.max(max, n.start - localStartTick + n.len), 0);
     return Math.max(clipLen, maxNoteEnd, TICKS_PER_QUARTER * 16);
-  }, [clipLen, notes]);
+  }, [clipLen, localStartTick, notes]);
 
   // Sync horizontal scrolling of velocity lane with the grid
   const handleScroll = useCallback(() => {
     if (scrollContainerRef.current) {
       const scrollLeft = scrollContainerRef.current.scrollLeft;
       const scroller = scrollContainerRef.current;
+      const isRecordedAutoScroll = lastAutoScrolledClipIdRef.current === clip.clip_id
+        && Math.abs(scroller.scrollTop - lastAutoScrollTopRef.current) < 1;
+      if (!isRecordedAutoScroll && (scroller.scrollTop > 0 || lastAutoScrolledClipIdRef.current === clip.clip_id)) {
+        manuallyScrolledClipIdRef.current = clip.clip_id;
+      }
       refreshVisibleArea();
       if (velocityOpen && velocityContainerRef.current) {
         velocityContainerRef.current.scrollLeft = scrollLeft;
@@ -503,7 +539,7 @@ const PianoRollBody = memo(function PianoRollBody({
         ccTimelineContainerRef.current.scrollLeft = scrollLeft;
       }
     }
-  }, [velocityOpen, controllersOpen, refreshVisibleArea]);
+  }, [clip.clip_id, velocityOpen, controllersOpen, refreshVisibleArea]);
 
   const handleCcScroll = useCallback(() => {
     if (controllersOpen && ccTimelineContainerRef.current) {
@@ -538,15 +574,79 @@ const PianoRollBody = memo(function PianoRollBody({
     return kind.kind === "program_change" ? kind.program : kind.value;
   }, []);
 
-  const ccLaneHeight = 52;
+  const [ccLaneHeight, setCcLaneHeight] = useState(52);
+  useLayoutEffect(() => {
+    if (!controllersOpen) return undefined;
+    const chart = ccTimelineContainerRef.current;
+    if (!chart) return undefined;
+    const updateHeight = () => {
+      const height = chart.clientHeight;
+      if (height > 0) setCcLaneHeight((current) => current === height ? current : height);
+    };
+    updateHeight();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(updateHeight);
+    observer?.observe(chart);
+    window.addEventListener("resize", updateHeight);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", updateHeight);
+    };
+  }, [controllersOpen]);
 
   const eventToY = useCallback((value: number): number => {
     return midiValueToY(value, laneType, ccLaneHeight);
-  }, [laneType]);
+  }, [laneType, ccLaneHeight]);
 
   const yToEventValue = useCallback((y: number): number => {
     return yToMidiValue(y, laneType, ccLaneHeight);
-  }, [laneType]);
+  }, [laneType, ccLaneHeight]);
+
+  const selectedActiveEvent = activeEvents.find(({ index }) => selectedEventIndices.includes(index));
+  const selectedEventValue = selectedActiveEvent ? getEventValue(selectedActiveEvent.ev.kind) : null;
+  const selectedEventSelectionKey = selectedActiveEvent
+    ? `${selectedActiveEvent.index}:${selectedActiveEvent.ev.at}:${JSON.stringify(selectedActiveEvent.ev.kind)}`
+    : null;
+  useEffect(() => {
+    setEventValueDraft(selectedEventValue === null ? null : String(selectedEventValue));
+  }, [selectedEventSelectionKey]);
+
+  const commitEventValueDraft = (index: number, event: MidiEvent, draft: string) => {
+    if (busy) return;
+    const value = Number(draft);
+    const max = event.kind.kind === "pitch_bend" ? 16_383 : 127;
+    const previousValue = getEventValue(event.kind);
+    if (!Number.isInteger(value) || value < 0 || value > max || value === previousValue) {
+      setEventValueDraft(String(previousValue));
+      return;
+    }
+    const kind: MidiEventKind = event.kind.kind === "program_change"
+      ? { ...event.kind, program: value }
+      : { ...event.kind, value };
+    const pending = {
+      clipId: clip.clip_id,
+      index,
+      baseline: [...(midiContent?.events ?? [])],
+      expected: { ...event, kind },
+    };
+    pendingEventSelectionCommitRef.current = pending;
+    try {
+      void Promise.resolve(onApplyBatch({
+        label: t("cmd.editMidiEvent"),
+        commands: [{ kind: "set_midi_event_value", payload: { clip: clip.clip_id, index, value } }],
+      })).then((applied) => {
+        if (applied === false && pendingEventSelectionCommitRef.current === pending) {
+          pendingEventSelectionCommitRef.current = null;
+          setEventValueDraft(String(previousValue));
+        }
+      }).catch(() => {
+        if (pendingEventSelectionCommitRef.current === pending) pendingEventSelectionCommitRef.current = null;
+        setEventValueDraft(String(previousValue));
+      });
+    } catch {
+      pendingEventSelectionCommitRef.current = null;
+      setEventValueDraft(String(previousValue));
+    }
+  };
 
   const findEventAt = useCallback((x: number, y: number): number | null => {
     const clickTick = xToTick(x, zoomX);
@@ -559,7 +659,7 @@ const PianoRollBody = memo(function PianoRollBody({
 
     activeEvents.forEach(({ ev, index }) => {
       const val = getEventValue(ev.kind);
-      const distTick = Math.abs(ev.at - clickTick);
+      const distTick = Math.abs(ev.at - localStartTick - clickTick);
       const distPx = Math.sqrt(
         Math.pow(tickToX(distTick, zoomX), 2) +
         Math.pow(eventToY(val) - y, 2)
@@ -572,17 +672,33 @@ const PianoRollBody = memo(function PianoRollBody({
     });
 
     return closestIndex;
-  }, [activeEvents, zoomX, yToEventValue, eventToY, getEventValue]);
+  }, [activeEvents, zoomX, yToEventValue, eventToY, getEventValue, localStartTick]);
 
 
   // Scroll to the opened clip's note range once, without fighting later user scrolls.
   useEffect(() => {
     if (scrollContainerRef.current) {
       const container = scrollContainerRef.current;
-      if (lastAutoScrolledClipIdRef.current === clip.clip_id) return;
+      if (lastAutoScrolledClipIdRef.current === clip.clip_id
+        && lastAutoScrolledHeightRef.current === container.clientHeight) return;
+      if (manuallyScrolledClipIdRef.current === clip.clip_id) {
+        lastAutoScrolledClipIdRef.current = clip.clip_id;
+        return;
+      }
       // Before the panel has been laid out there is nothing to centre on; retry
       // on the next render rather than marking the clip as already scrolled.
       if (container.clientHeight === 0) return;
+      const minKey = notes.length ? notes.reduce((min, note) => Math.min(min, note.key), 127) : null;
+      const maxKey = notes.length ? notes.reduce((max, note) => Math.max(max, note.key), 0) : null;
+      const noteSpan = minKey === null || maxKey === null ? 0 : maxKey - minKey + 1;
+      const fitTarget = noteSpan > 0 ? container.clientHeight / (noteSpan + 4) : userZoomYRef.current;
+      const fitZoomY = noteSpan > 0 && fitTarget >= PIANO_ZOOM_Y_RANGE.min
+        ? Math.min(userZoomYRef.current, fitTarget)
+        : userZoomYRef.current;
+      if (Math.abs(fitZoomY - zoomY) > 0.1) {
+        setZoomY(fitZoomY);
+        return;
+      }
       container.scrollTop = getPianoRollInitialScrollTop(
         notes,
         zoomY,
@@ -591,8 +707,10 @@ const PianoRollBody = memo(function PianoRollBody({
       );
       refreshVisibleArea();
       lastAutoScrolledClipIdRef.current = clip.clip_id;
+      lastAutoScrolledHeightRef.current = container.clientHeight;
+      lastAutoScrollTopRef.current = container.scrollTop;
     }
-  }, [clip.clip_id, notes, zoomY, refreshVisibleArea]);
+  }, [clip.clip_id, notes, zoomY, visibleArea.height, refreshVisibleArea]);
 
   // Wheel: Ctrl/Cmd zooms horizontally (+Alt vertically) anchored at the pointer,
   // Shift scrolls sideways. Needs a non-passive native listener to prevent page zoom.
@@ -614,7 +732,7 @@ const PianoRollBody = memo(function PianoRollBody({
           pendingScrollRef.current = {
             top: anchoredScrollOffset(container.scrollTop, event.clientY - rect.top, next / previous),
           };
-          setZoomY(next);
+          setManualZoomY(next);
         } else {
           const previous = zoomRef.current.x;
           const next = clampZoom(previous * factor, PIANO_ZOOM_X_RANGE);
@@ -644,6 +762,7 @@ const PianoRollBody = memo(function PianoRollBody({
   // Keyboard Shortcuts handler
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLDivElement>) => {
+      if (e.defaultPrevented) return;
       if (e.nativeEvent.isComposing) return;
       const target = e.target as HTMLElement | null;
       if (target?.matches("input:not([type='range']), textarea, select, [contenteditable='true']")) return;
@@ -669,10 +788,11 @@ const PianoRollBody = memo(function PianoRollBody({
         e.stopPropagation();
         const action = e.key.toLowerCase();
         if (action === "c" || action === "x") {
-          const copiedEvents = selectedEventIndices.length ? selectedEventIndices.map((index) => midiContent.events?.[index]).filter((event): event is MidiEvent => Boolean(event)).map((event) => ({ ...event, kind: { ...event.kind } })) : undefined;
-          const positions = [...selectedNotes.map((note) => note.start), ...(copiedEvents ?? []).map((event) => event.at)];
+          const copiedEvents = selectedEventIndices.length ? selectedEventIndices.map((index) => midiContent.events?.[index]).filter((event): event is MidiEvent => Boolean(event)).map((event) => ({ ...event, at: event.at - localStartTick, kind: { ...event.kind } })) : undefined;
+          const editorNotes = selectedNotes.map(noteAtEditorPosition);
+          const positions = [...editorNotes.map((note) => note.start), ...(copiedEvents ?? []).map((event) => event.at)];
           clipboardRef.current = {
-            notes: selectedNotes.length ? selectedNotes.map((note) => ({ ...note })) : undefined,
+            notes: editorNotes.length ? editorNotes : undefined,
             events: copiedEvents,
             origin: positions.length ? Math.min(...positions) : 0,
           };
@@ -708,7 +828,7 @@ const PianoRollBody = memo(function PianoRollBody({
           if (maxShift >= minShift) {
             const requestedShift = pasteTickRef.current - clipboard.origin;
             const shift = clipboard.notes?.length
-              ? findNonCollidingPasteShift(clipboard.notes, notes, requestedShift, minShift, maxShift,
+              ? findNonCollidingPasteShift(clipboard.notes, notes.map(noteAtEditorPosition), requestedShift, minShift, maxShift,
                 snapMode === "off" ? DEFAULT_NOTE_LEN : getSnapTicks(snapMode))
               : Math.max(minShift, Math.min(maxShift, requestedShift));
             if (shift === null) {
@@ -716,12 +836,12 @@ const PianoRollBody = memo(function PianoRollBody({
               return;
             }
             if (clipboard.notes?.length) {
-              const notes = clipboard.notes.map((note) => ({ ...note, start: note.start + shift }));
+              const notes = clipboard.notes.map((note) => ({ ...note, start: note.start + shift + localStartTick }));
               commands.push({ kind: "add_notes", payload: { clip: clip.clip_id, notes } });
               pastedNotes = notes;
             }
             if (clipboard.events?.length) {
-              const events = clipboard.events.map((event) => ({ ...event, at: event.at + shift, kind: { ...event.kind } }));
+              const events = clipboard.events.map((event) => ({ ...event, at: event.at + shift + localStartTick, kind: { ...event.kind } }));
               commands.push({ kind: "add_midi_events", payload: { clip: clip.clip_id, events } });
             }
           } else {
@@ -775,8 +895,8 @@ const PianoRollBody = memo(function PianoRollBody({
         e.stopPropagation();
         if (selectedNotes.length > 0) {
           // Duplicate: shift notes by their total span or snap interval
-          const starts = selectedNotes.map((n) => n.start);
-          const ends = selectedNotes.map((n) => n.start + n.len);
+          const starts = selectedNotes.map((n) => n.start - localStartTick);
+          const ends = selectedNotes.map((n) => n.start - localStartTick + n.len);
           const minStart = Math.min(...starts);
           const maxEnd = Math.max(...ends);
           const span = maxEnd - minStart;
@@ -784,7 +904,7 @@ const PianoRollBody = memo(function PianoRollBody({
 
           const duplicated: MidiNote[] = selectedNotes
             .map((n) => ({ ...n, start: n.start + shift }))
-            .filter((n) => n.start + n.len <= clipLen);
+            .filter((n) => n.start - localStartTick + n.len <= clipLen);
 
           if (duplicated.length > 0) {
             onApplyBatch({
@@ -830,7 +950,7 @@ const PianoRollBody = memo(function PianoRollBody({
           const diff = e.key === "ArrowRight" ? step : -step;
           const movedNotes = selectedNotes.map((note) => ({
             ...note,
-            start: Math.max(0, Math.min(clipLen - note.len, note.start + diff)),
+            start: Math.max(localStartTick, Math.min(localStartTick + clipLen - note.len, note.start + diff)),
           }));
           const ordered = selectedNotes
             .map((note, index) => ({ note, moved: movedNotes[index] }))
@@ -862,7 +982,7 @@ const PianoRollBody = memo(function PianoRollBody({
         setDraggedNotes(null);
       }
     },
-    [selectedNotes, selectedEventIndices, clip.clip_id, clipLen, busy, midiContent, notes, snapMode, onApplyBatch]
+    [selectedNotes, selectedEventIndices, clip.clip_id, clipLen, localStartTick, noteAtEditorPosition, busy, midiContent, notes, snapMode, onApplyBatch]
   );
 
   // Mouse handlers for Note Grid
@@ -875,7 +995,7 @@ const PianoRollBody = memo(function PianoRollBody({
 
   const findNoteAtPoint = (x: number, y: number): MidiNote | null => {
     for (const note of notes) {
-      const noteX = tickToX(note.start, zoomX);
+      const noteX = tickToX(note.start - localStartTick, zoomX);
       const noteW = Math.max(4, tickToX(note.len, zoomX));
       const noteY = keyToY(note.key, zoomY);
       if (x >= noteX && x <= noteX + noteW && y >= noteY && y <= noteY + zoomY) {
@@ -899,17 +1019,18 @@ const PianoRollBody = memo(function PianoRollBody({
     );
     if (!newNote) return;
     newNote.channel = midiChannel;
+    const sourceNote = { ...newNote, start: newNote.start + localStartTick };
 
     onApplyBatch({
       label: t("cmd.addMidiNote"),
       commands: [
         {
           kind: "add_notes",
-          payload: { clip: clip.clip_id, notes: [newNote] },
+          payload: { clip: clip.clip_id, notes: [sourceNote] },
         },
       ],
     });
-    setSelectedNotes([newNote]);
+    setSelectedNotes([sourceNote]);
     setSelectedEventIndices([]);
   };
 
@@ -929,7 +1050,7 @@ const PianoRollBody = memo(function PianoRollBody({
     let isResizeZone = false;
 
     for (const note of notes) {
-      const noteX = tickToX(note.start, zoomX);
+      const noteX = tickToX(note.start - localStartTick, zoomX);
       const noteW = tickToX(note.len, zoomX);
       const noteY = keyToY(note.key, zoomY);
       const noteH = zoomY;
@@ -989,7 +1110,7 @@ const PianoRollBody = memo(function PianoRollBody({
           setEditMode("draw");
           setDragStartTick(note.start);
           setDragStartKey(note.key);
-          setDraggedNotes([note]);
+          setDraggedNotes([{ ...note, start: note.start + localStartTick }]);
           setSelectedEventIndices([]);
         }
       } else if (e.detail === 1) {
@@ -1033,7 +1154,7 @@ const PianoRollBody = memo(function PianoRollBody({
     if (editMode === "idle") {
       let zone: "none" | "body" | "resize" = "none";
       for (const note of notes) {
-        zone = noteHitZone(note, x, y, zoomX, zoomY);
+        zone = noteHitZone(noteAtEditorPosition(note), x, y, zoomX, zoomY);
         if (zone !== "none") break;
       }
       setHoverZone((previous) => (previous === zone ? previous : zone));
@@ -1051,8 +1172,8 @@ const PianoRollBody = memo(function PianoRollBody({
       setDraggedNotes([{ ...draggedNotes[0], len: Math.max(Math.min(MIN_NOTE_LEN, clipLen - start), len) }]);
     } else if (editMode === "move" && selectedNotes.length > 0) {
       const requestedDelta = snTick - dragStartTick;
-      const earliestStart = Math.min(...selectedNotes.map((note) => note.start));
-      const latestEnd = Math.max(...selectedNotes.map((note) => note.start + note.len));
+      const earliestStart = Math.min(...selectedNotes.map((note) => note.start - localStartTick));
+      const latestEnd = Math.max(...selectedNotes.map((note) => note.start - localStartTick + note.len));
       const deltaTicks = Math.max(
         -earliestStart,
         Math.min(Math.max(0, clipLen - latestEnd), requestedDelta),
@@ -1062,7 +1183,7 @@ const PianoRollBody = memo(function PianoRollBody({
       if (deltaTicks !== 0 || deltaKey !== 0) {
         const preview = selectedNotes.map((n) => ({
           ...n,
-          start: Math.max(0, n.start + deltaTicks),
+          start: Math.max(localStartTick, n.start + deltaTicks),
           key: Math.max(0, Math.min(127, n.key + deltaKey)),
         }));
         setDraggedNotes(preview);
@@ -1073,7 +1194,7 @@ const PianoRollBody = memo(function PianoRollBody({
       // We resize the selected notes relative to the drag start
       const deltaTicks = snTick - dragStartTick;
       const preview = selectedNotes.map((n) => {
-        const maximumLength = Math.max(1, clipLen - n.start);
+        const maximumLength = Math.max(1, clipLen - (n.start - localStartTick));
         const minimumLength = Math.min(MIN_NOTE_LEN, maximumLength);
         return {
           ...n,
@@ -1098,7 +1219,9 @@ const PianoRollBody = memo(function PianoRollBody({
       const k1 = yToKey(rY2, zoomY); // bottom Y is min key
       const k2 = yToKey(rY1, zoomY); // top Y is max key
 
-      const matched = getNotesInRubberband(notes, t1, t2, k1, k2);
+      const editorNotes = notes.map(noteAtEditorPosition);
+      const matched = getNotesInRubberband(editorNotes, t1, t2, k1, k2)
+        .map((editorNote) => notes[editorNotes.indexOf(editorNote)]);
       setSelectedNotes((prev) => {
         if (e.shiftKey) {
           // Union
@@ -1216,8 +1339,8 @@ const PianoRollBody = memo(function PianoRollBody({
     if (busy || !midiContent || e.button !== 0) return;
     scrollContainerRef.current?.focus();
     const rect = e.currentTarget.getBoundingClientRect();
-    const x = e.clientX - rect.left + e.currentTarget.scrollLeft;
-    const hits = notes.filter((note) => Math.abs(tickToX(note.start, zoomX) - x) <= 7);
+    const x = e.clientX - rect.left + e.currentTarget.scrollLeft - 26;
+    const hits = notes.filter((note) => Math.abs(tickToX(note.start - localStartTick, zoomX) - x) <= 7);
     const hit = hits[0];
     if (!hit) return;
     const selectionChangesToChord = hits.some((note) => !isNoteSelected(note, selectedNotes));
@@ -1240,9 +1363,11 @@ const PianoRollBody = memo(function PianoRollBody({
     if (editMode === "velocity" && selectedNotes.length > 0 && velocityDragVal !== null) {
       const velocityAfterDrag = (note: MidiNote) => Math.max(1, Math.min(127,
         (velocityDragBaseRef.current?.values.get(JSON.stringify(note)) ?? note.velocity) + velocityDragVal - velocityDragPeak));
-      onApplyBatch({
+      const selectedAtCommit = [...selectedNotes];
+      const selectionEpoch = selectionCommitEpochRef.current;
+      const batch = {
         label: t("cmd.setMidiVelocity"),
-        commands: selectedNotes.map((note) => ({
+        commands: selectedAtCommit.map((note) => ({
             kind: "set_note_velocity",
             payload: {
               clip: clip.clip_id,
@@ -1250,8 +1375,15 @@ const PianoRollBody = memo(function PianoRollBody({
               velocity: velocityAfterDrag(note),
             },
           })),
-      });
-      setSelectedNotes(selectedNotes.map((note) => ({ ...note, velocity: velocityAfterDrag(note) })));
+      } satisfies Batch;
+      try {
+        void Promise.resolve(onApplyBatch(batch)).then((applied) => {
+          if (applied === false || selectionCommitEpochRef.current !== selectionEpoch) return;
+          setSelectedNotes(selectedAtCommit.map((note) => ({ ...note, velocity: velocityAfterDrag(note) })));
+        }).catch(() => undefined);
+      } catch {
+        // Keep the committed note values visible when the batch cannot be submitted.
+      }
     }
     velocityDragBaseRef.current = null;
     setEditMode("idle");
@@ -1327,7 +1459,7 @@ const PianoRollBody = memo(function PianoRollBody({
       const origEvent = midiContent?.events?.[ccDragStartIndex];
 
       if (origEvent) {
-        const deltaTicks = newTick - origEvent.at;
+        const deltaTicks = newTick - (origEvent.at - localStartTick);
         const valueChanged = newValue !== getEventValue(origEvent.kind);
         const tickChanged = deltaTicks !== 0;
 
@@ -1356,11 +1488,32 @@ const PianoRollBody = memo(function PianoRollBody({
         }
 
         if (commands.length > 0) {
-          onApplyBatch({
-            label: t("cmd.editMidiEvent"),
-            commands,
-          });
-          if (tickChanged) setSelectedEventIndices([]);
+          const expectedKind: MidiEventKind = valueChanged
+            ? origEvent.kind.kind === "program_change"
+              ? { ...origEvent.kind, program: newValue }
+              : { ...origEvent.kind, value: newValue }
+            : origEvent.kind;
+          const pending = {
+            clipId: clip.clip_id,
+            index: ccDragStartIndex,
+            baseline: [...(midiContent?.events ?? [])],
+            expected: { ...origEvent, at: origEvent.at + deltaTicks, kind: expectedKind },
+          };
+          pendingEventSelectionCommitRef.current = pending;
+          try {
+            void Promise.resolve(onApplyBatch({
+              label: t("cmd.editMidiEvent"),
+              commands,
+            })).then((applied) => {
+              if (applied === false && pendingEventSelectionCommitRef.current === pending) {
+                pendingEventSelectionCommitRef.current = null;
+              }
+            }).catch(() => {
+              if (pendingEventSelectionCommitRef.current === pending) pendingEventSelectionCommitRef.current = null;
+            });
+          } catch {
+            pendingEventSelectionCommitRef.current = null;
+          }
         }
       }
     }
@@ -1410,7 +1563,7 @@ const PianoRollBody = memo(function PianoRollBody({
         kind = { kind: "channel_pressure", value };
       }
 
-      const newEvent: MidiEvent = { at, kind, channel: midiChannel };
+      const newEvent: MidiEvent = { at: at + localStartTick, kind, channel: midiChannel };
 
       onApplyBatch({
         label: t("cmd.addMidiEvent"),
@@ -1549,12 +1702,32 @@ const PianoRollBody = memo(function PianoRollBody({
     });
   };
 
-  const activeNotes = draggedNotes ?? notes;
+  // A draw preview is an additional note. Move/resize previews replace only
+  // their selected originals so every unrelated note remains visible.
+  const activeNotes = editMode === "draw" && draggedNotes
+    ? [...notes, ...draggedNotes]
+    : draggedNotes
+      ? (() => {
+        const previewsByOriginal = new Map<string, MidiNote[]>();
+        selectedNotes.forEach((note, index) => {
+          const previews = previewsByOriginal.get(noteValueKey(note)) ?? [];
+          previews.push(draggedNotes[index]);
+          previewsByOriginal.set(noteValueKey(note), previews);
+        });
+        return notes.map((note) => {
+          const previews = previewsByOriginal.get(noteValueKey(note));
+          return previews?.length ? previews.shift()! : note;
+        });
+      })()
+      : notes;
   const visibleTickStart = Math.max(0, xToTick(Math.max(0, visibleArea.left - 60) - 200, zoomX));
   const visibleTickEnd = xToTick(Math.max(0, visibleArea.left - 60) + visibleArea.width + 400, zoomX);
-  const visibleNotes = activeNotes.flatMap((note, index) => visibleArea.height === 0 || (note.start + note.len >= visibleTickStart && note.start <= visibleTickEnd
-    && keyToY(note.key, zoomY) + zoomY >= visibleArea.top - 100 && keyToY(note.key, zoomY) <= visibleArea.top + visibleArea.height + 100)
-    ? [{ note, index }] : []);
+  const visibleNotes = activeNotes.flatMap((sourceNote, index) => {
+    const note = noteAtEditorPosition(sourceNote);
+    return visibleArea.height === 0 || (note.start + note.len >= visibleTickStart && note.start <= visibleTickEnd
+      && keyToY(note.key, zoomY) + zoomY >= visibleArea.top - 100 && keyToY(note.key, zoomY) <= visibleArea.top + visibleArea.height + 100)
+      ? [{ note, sourceNote, index }] : [];
+  });
   const visibleKeys = visibleArea.height === 0 ? keys : keys.filter((key) => keyToY(key, zoomY) + zoomY >= visibleArea.top - 50 && keyToY(key, zoomY) <= visibleArea.top + visibleArea.height + 50);
   const magicNoteIds = useMemo(() => magicCommit?.midiNoteIds[clip.clip_id] ?? [], [magicCommit, clip.clip_id]);
   const magicArrival = useMagicArrival(magicCommit, revision, clip.clip_id, magicNoteIds);
@@ -1649,8 +1822,8 @@ const PianoRollBody = memo(function PianoRollBody({
 
           <div className="control-group" role="group" aria-label={t("piano.zoomV")} title={t("piano.wheelHint")}>
             <span className="group-label" aria-hidden="true">{t("piano.zoomV")}</span>
-            <button aria-label={`${t("piano.zoomV")} ${t("timeline.zoomOut")}`} title={`${t("piano.zoomV")} ${t("timeline.zoomOut")}`} className="tool-btn" onClick={() => setZoomY((z) => clampZoom(z - 4, PIANO_ZOOM_Y_RANGE))}><Icon name="minus" /></button>
-            <button aria-label={`${t("piano.zoomV")} ${t("timeline.zoomIn")}`} title={`${t("piano.zoomV")} ${t("timeline.zoomIn")}`} className="tool-btn" onClick={() => setZoomY((z) => clampZoom(z + 4, PIANO_ZOOM_Y_RANGE))}><Icon name="plus" /></button>
+            <button aria-label={`${t("piano.zoomV")} ${t("timeline.zoomOut")}`} title={`${t("piano.zoomV")} ${t("timeline.zoomOut")}`} className="tool-btn" onClick={() => setManualZoomY(clampZoom(zoomY - 4, PIANO_ZOOM_Y_RANGE))}><Icon name="minus" /></button>
+            <button aria-label={`${t("piano.zoomV")} ${t("timeline.zoomIn")}`} title={`${t("piano.zoomV")} ${t("timeline.zoomIn")}`} className="tool-btn" onClick={() => setManualZoomY(clampZoom(zoomY + 4, PIANO_ZOOM_Y_RANGE))}><Icon name="plus" /></button>
           </div>
         </div>
 
@@ -1885,16 +2058,17 @@ const PianoRollBody = memo(function PianoRollBody({
             }}
           >
             {/* Render midi notes */}
-            {visibleNotes.map(({ note, index }) => {
+            {visibleNotes.map(({ note, sourceNote, index }) => {
               const noteX = tickToX(note.start, zoomX);
               const noteW = Math.max(4, tickToX(note.len, zoomX));
               const noteY = keyToY(note.key, zoomY);
-              const isSelected = isNoteSelected(note, selectedNotes);
+              const selectionNote = (editMode === "move" || editMode === "resize") ? notes[index] ?? sourceNote : sourceNote;
+              const isSelected = isNoteSelected(selectionNote, selectedNotes);
               const magicId = magicNoteIdsByIndex[index];
               const magicDelay = magicArrival.get(magicId);
               return (
                 <div
-                  key={`${note.start}-${note.key}-${index}`}
+                  key={`note-${index}`}
                   className={`grid-note ${isSelected ? "selected" : ""}${magicDelay !== undefined ? " partner-magic-note" : ""}`}
                   style={{
                     left: `${noteX}px`,
@@ -1940,9 +2114,16 @@ const PianoRollBody = memo(function PianoRollBody({
         </div>
       </div>
 
+      <div className="piano-expression-lanes">
       {/* 3. Lower Velocity Lane */}
       <div id={`${laneId}-velocity`} className="piano-velocity-lane piano-ux-velocity-lane" hidden={!velocityOpen}>
-        <div className="velocity-keyboard-spacer" style={{ width: "60px" }} />
+        <div className="velocity-keyboard-spacer" style={{ width: "0px" }} />
+        <div className="piano-expression-lane-heading">
+          <strong>{t("piano.expression")}</strong>
+          <span>{t("piano.velocity")}</span>
+          {selectedNotes.length > 0 && <output>{selectedNotes.length === 1 ? selectedNotes[0].velocity : `${selectedNotes.length} ${t("piano.selectedCount", { count: selectedNotes.length })}`}</output>}
+        </div>
+        <div className="piano-velocity-axis" aria-hidden="true"><span>127</span><span>64</span><span>0</span></div>
         <div
           className="velocity-timeline-wrapper"
           ref={velocityContainerRef}
@@ -1951,7 +2132,8 @@ const PianoRollBody = memo(function PianoRollBody({
           onMouseUp={handleVelocityMouseUp}
           onMouseLeave={handleVelocityMouseUp}
           style={{
-            overflow: "hidden",
+            overflowX: "auto",
+            overflowY: "hidden",
             flexGrow: 1,
             height: "100%",
             position: "relative",
@@ -1966,8 +2148,8 @@ const PianoRollBody = memo(function PianoRollBody({
             }}
           >
             {/* Render velocity bars */}
-            {notes.filter((note) => note.start >= visibleTickStart && note.start <= visibleTickEnd).map((note, index) => {
-              const noteX = tickToX(note.start, zoomX);
+            {notes.filter((note) => note.start - localStartTick >= visibleTickStart && note.start - localStartTick <= visibleTickEnd).map((note, index) => {
+              const noteX = tickToX(note.start - localStartTick, zoomX);
               const isSelected = isNoteSelected(note, selectedNotes);
               const originalVelocity = velocityDragBaseRef.current?.values.get(JSON.stringify(note)) ?? note.velocity;
               // Preserve each selected note's velocity offset while previewing the shared drag.
@@ -1978,7 +2160,7 @@ const PianoRollBody = memo(function PianoRollBody({
 
               return (
                 <div
-                  key={`${note.start}-${note.key}-${index}`}
+                  key={`note-${index}`}
                   className={`velocity-bar ${isSelected ? "selected" : ""}`}
                   style={{
                     left: `${noteX}px`,
@@ -1994,9 +2176,11 @@ const PianoRollBody = memo(function PianoRollBody({
       </div>
 
       {/* 4. CC/PitchBend Lane */}
-      <div id={`${laneId}-controllers`} className="piano-cc-pb-lane" hidden={!controllersOpen} style={{ display: "flex", flex: "0 0 auto", borderTop: "1px solid var(--border-color, var(--line))", height: `${ccLaneHeight + 30}px`, backgroundColor: "var(--surface-1)" }}>
+      <div id={`${laneId}-controllers`} className="piano-cc-pb-lane" hidden={!controllersOpen} style={{ display: "flex", flex: "0 0 auto", borderTop: "1px solid var(--border-color, var(--line))", backgroundColor: "var(--surface-1)" }}>
+        <div className="piano-cc-pane">
         {/* Left selector sidebar */}
-        <div className="cc-selector-sidebar" style={{ width: "60px", display: "flex", flexDirection: "column", gap: "4px", padding: "4px", boxSizing: "border-box", borderRight: "1px solid var(--line)", backgroundColor: "var(--surface-2)", zIndex: 2 }}>
+        <div className="cc-selector-sidebar" style={{ width: "100%", display: "flex", flexDirection: "row", gap: "4px", padding: "4px", boxSizing: "border-box", borderBottom: "1px solid var(--line)", backgroundColor: "var(--surface-1)", zIndex: 2 }}>
+          <strong className="piano-pitch-heading">{laneType === "pitch_bend" ? t("piano.pitchBend") : t("piano.laneType")}</strong>
           <select
             value={laneType}
             onChange={(e) => {
@@ -2035,7 +2219,44 @@ const PianoRollBody = memo(function PianoRollBody({
               />
             </div>
           )}
+          {selectedActiveEvent && <input
+            className="piano-event-value-input"
+            type="number"
+            min={0}
+            max={selectedActiveEvent.ev.kind.kind === "pitch_bend" ? 16_383 : 127}
+            step={1}
+            aria-label={t("piano.eventValue")}
+            disabled={busy}
+            onFocus={() => { cancelEventValueEditRef.current = false; }}
+            value={eventValueDraft ?? String(selectedEventValue)}
+            onChange={(event) => setEventValueDraft(event.target.value)}
+            onBlur={(event) => {
+              if (cancelEventValueEditRef.current) {
+                cancelEventValueEditRef.current = false;
+                setEventValueDraft(String(selectedEventValue));
+                return;
+              }
+              commitEventValueDraft(selectedActiveEvent.index, selectedActiveEvent.ev, event.currentTarget.value);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                event.currentTarget.blur();
+              } else if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                cancelEventValueEditRef.current = true;
+                setEventValueDraft(String(selectedEventValue));
+                event.currentTarget.blur();
+              }
+            }}
+          />}
+          {laneType === "pitch_bend" && <output className="piano-pitch-current" aria-live="polite">
+            {selectedEventValue === null ? "—" : `raw ${selectedEventValue}`}
+          </output>}
         </div>
+
+        {laneType === "pitch_bend" && <div className="piano-pitch-axis" aria-hidden="true"><span>+8191</span><span>0</span><span>−8192</span></div>}
 
         {/* Right timeline grid area */}
         <div
@@ -2056,7 +2277,7 @@ const PianoRollBody = memo(function PianoRollBody({
           }}
         >
           <div
-            className="cc-event-area"
+            className={`cc-event-area${laneType === "pitch_bend" ? " pitch-bend-area" : ""}`}
             style={{
               width: `${tickToX(totalTicks, zoomX) + 100}px`,
               height: "100%",
@@ -2088,7 +2309,7 @@ const PianoRollBody = memo(function PianoRollBody({
                   right: 0,
                   top: `${eventToY(8192)}px`,
                   height: "1px",
-                  borderTop: "1px dashed var(--line)",
+                  borderTop: "1px solid var(--piano-expression-center)",
                   pointerEvents: "none",
                 }}
               />
@@ -2110,7 +2331,7 @@ const PianoRollBody = memo(function PianoRollBody({
                 const sorted = [...activeEvents].sort((a, b) => a.ev.at - b.ev.at);
                 if (sorted.length === 0) return null;
 
-                const startX = tickToX(sorted[0].ev.at, zoomX);
+                const startX = tickToX(sorted[0].ev.at - localStartTick, zoomX);
                 const startVal = draggedEvents?.[sorted[0].index]
                   ? draggedEvents[sorted[0].index].value
                   : getEventValue(sorted[0].ev.kind);
@@ -2120,7 +2341,7 @@ const PianoRollBody = memo(function PianoRollBody({
 
                 for (let i = 0; i < sorted.length; i++) {
                   const curr = sorted[i];
-                  const currX = tickToX(curr.ev.at, zoomX);
+                  const currX = tickToX(curr.ev.at - localStartTick, zoomX);
                   const currVal = draggedEvents?.[curr.index]
                     ? draggedEvents[curr.index].value
                     : getEventValue(curr.ev.kind);
@@ -2140,8 +2361,8 @@ const PianoRollBody = memo(function PianoRollBody({
                   <path
                     d={pathData}
                     fill="none"
-                    stroke="var(--info)"
-                    strokeWidth="1.5"
+                    stroke="var(--piano-expression-stroke)"
+                    strokeWidth="2"
                   />
                 );
               })()}
@@ -2150,7 +2371,7 @@ const PianoRollBody = memo(function PianoRollBody({
             {/* Render events as draggable circles */}
             {activeEvents.map(({ ev, index }) => {
               const dragInfo = draggedEvents?.[index];
-              const at = dragInfo ? dragInfo.at : ev.at;
+              const at = dragInfo ? dragInfo.at : ev.at - localStartTick;
               const val = dragInfo ? dragInfo.value : getEventValue(ev.kind);
 
               const cx = tickToX(at, zoomX);
@@ -2168,9 +2389,9 @@ const PianoRollBody = memo(function PianoRollBody({
                     width: "10px",
                     height: "10px",
                     borderRadius: "50%",
-                    backgroundColor: isSelected ? "var(--accent)" : "var(--info)",
-                    border: "1.5px solid var(--line)",
-                    boxShadow: "0 1px 3px var(--shadow-color)",
+                    backgroundColor: isSelected ? "var(--piano-expression-selected)" : "var(--piano-expression-stroke)",
+                    border: "1.5px solid var(--surface-1)",
+                    boxShadow: "0 1px 2px var(--shadow-color)",
                     cursor: "pointer",
                     zIndex: 10,
                   }}
@@ -2180,11 +2401,13 @@ const PianoRollBody = memo(function PianoRollBody({
             })}
 
             {/* Hover values or labels */}
-            <div style={{ position: "absolute", bottom: "2px", left: "8px", fontSize: "9px", color: "var(--text-secondary)", pointerEvents: "none" }}>
-              {laneType === "pitch_bend" ? t("piano.laneLabelPitchBend") : t("piano.laneLabelCc", { n: ccNumber })}
-            </div>
+            {laneType !== "pitch_bend" && <div style={{ position: "absolute", bottom: "2px", left: "8px", fontSize: "9px", color: "var(--text-secondary)", pointerEvents: "none" }}>
+              {t("piano.laneLabelCc", { n: ccNumber })}
+            </div>}
           </div>
         </div>
+        </div>
+      </div>
       </div>
     </section>
   );

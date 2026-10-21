@@ -5,7 +5,7 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToString } from "react-dom/server";
 import { EmptyTimelinePrompt } from "./EmptyTimelinePrompt";
-import { ContextInspector, buildAbstractTrackBatch } from "./ContextInspector";
+import { ContextInspector } from "./ContextInspector";
 import type { InspectorSelection } from "./ContextInspector";
 import type { Batch, TrackDetail, ClipDetail, EffectInstance } from "../types";
 
@@ -145,50 +145,6 @@ describe("ContextInspector – no selection state", () => {
 });
 
 describe("ContextInspector – track selection state", () => {
-  it("maps friendly presence to normal EQ and compressor commands", () => {
-    const batch = buildAbstractTrackBatch(makeTrack(), "presence", 0.75);
-    expect(batch.commands.filter((command) => command.kind === "insert_effect")).toHaveLength(2);
-    expect(batch.commands.some((command) => command.kind === "set_effect_param" && command.payload.param_id === "mid_gain_db")).toBe(true);
-    expect(batch.commands.some((command) => command.kind === "set_effect_param" && command.payload.param_id === "threshold_db")).toBe(true);
-  });
-
-  it("edits the same existing EQ state without inserting a duplicate", () => {
-    const track = makeTrack({ effects: [{ id: "eq-1", plugin_id: { backend: "built_in", id: "float.eq" }, stable_slot_id: "eq", params: { high_gain_db: 0 }, state_ref: null, latency_samples: 0, enabled: true }] });
-    const batch = buildAbstractTrackBatch(track, "brightness", 1);
-    expect(batch.commands).toEqual([{ kind: "set_effect_param", payload: { instance: "eq-1", param_id: "high_gain_db", value: 6 } }]);
-  });
-
-  it("lets Space own the reverb mix instead of Width overwriting it", () => {
-    const fresh = buildAbstractTrackBatch(makeTrack(), "width", 1);
-    const widthMix = fresh.commands.find(
-      (command) => command.kind === "set_effect_param" && command.payload.param_id === "mix",
-    );
-    // A reverb created by Width seeds mix from the Space position shown for the track.
-    expect(widthMix).toEqual({
-      kind: "set_effect_param",
-      payload: { instance: expect.any(String), param_id: "mix", value: 0.35 * 0.35 },
-    });
-
-    const withReverb = makeTrack({
-      effects: [{ id: "rv-1", plugin_id: { backend: "built_in", id: "float.reverb" }, stable_slot_id: "rv", params: { room_size: 0.8, width: 0.5, mix: 0.28 }, state_ref: null, latency_samples: 0, enabled: true }],
-    });
-    const again = buildAbstractTrackBatch(withReverb, "width", 0.25);
-    expect(again.commands).toEqual([
-      { kind: "set_effect_param", payload: { instance: "rv-1", param_id: "width", value: 0.25 } },
-    ]);
-  });
-
-  it("keeps Space's room size and mix consistent with what the slider reads back", () => {
-    const batch = buildAbstractTrackBatch(makeTrack(), "space", 0.6);
-    const params = batch.commands
-      .filter((command) => command.kind === "set_effect_param")
-      .map((command) => [command.payload.param_id, command.payload.value]);
-    expect(params).toEqual([
-      ["room_size", 0.6],
-      ["mix", 0.6 * 0.35],
-    ]);
-  });
-
   it("renders track panel with name and gain", () => {
     const track = makeTrack({ name: "ドラム", gain_db: -6, pan: 0.3 });
     const sel: InspectorSelection = { kind: "track", track };
@@ -241,15 +197,14 @@ describe("ContextInspector – track selection state", () => {
       html.indexOf('data-testid="ci-track-output"'),
       html.indexOf('data-testid="ci-track-channel-controls"'),
       html.indexOf('data-testid="ci-track-name"'),
-      html.indexOf('data-testid="ci-plugin-parameters"'),
     ];
     expect(positions.every(position => position >= 0)).toBe(true);
     expect(positions).toEqual([...positions].sort((left, right) => left - right));
     expect(html).toContain("Output");
     expect(html).toContain("Master");
     expect(html).toContain("device-card-compact");
-    expect(html).toContain('data-testid="ci-plugin-parameters"');
-    expect(html).toContain("Parameters");
+    expect(html).not.toContain('data-testid="ci-plugin-parameters"');
+    expect(html).not.toContain("Parameters");
     expect(html).toContain("Sends");
   });
 
@@ -261,34 +216,15 @@ describe("ContextInspector – track selection state", () => {
     expect(html).toContain("Stereo");
   });
 
-  it("keeps optional sound-character controls collapsed by default", () => {
+  it("does not render sound-character controls", () => {
     const html = renderToString(
       <ContextInspector selection={{ kind: "track", track: makeTrack() }} sampleRate={48000} busy={false}
         onApplyBatch={() => {}} onOpenPartner={() => {}} onShowDeviceChain={() => {}}  />,
     );
-    expect(html).toContain("<details class=\"ci-abstract-details\">");
+    expect(html).not.toContain("ci-abstract-details");
+    expect(html).not.toContain("Sound character");
     expect(html).not.toContain("role=\"tablist\"");
-    expect(html.match(/Show device chain/g)).toHaveLength(1);
-  });
-
-  it("refreshes abstract control values when the same track's effect state changes", async () => {
-    const container = document.createElement("div");
-    const root = createRoot(container);
-    const eq = (midGain: number) => ({
-      id: "eq-1", plugin_id: { backend: "built_in" as const, id: "float.eq" }, stable_slot_id: "eq",
-      params: { mid_gain_db: midGain }, state_ref: null, latency_samples: 0, enabled: true,
-    });
-    const render = (track: TrackDetail) => <ContextInspector selection={{ kind: "track", track }} sampleRate={48000} busy={false}
-      onApplyBatch={() => {}} onOpenPartner={() => {}} onShowDeviceChain={() => {}}  />;
-    await act(async () => root.render(render(makeTrack({ effects: [eq(0)] }))));
-    const details = container.querySelector<HTMLDetailsElement>(".ci-abstract-details")!;
-    await act(async () => { details.open = true; details.dispatchEvent(new Event("toggle", { bubbles: false })); });
-    const presence = container.querySelector<HTMLInputElement>(".ci-abstract-controls input[type=range]")!;
-    expect(presence.value).toBe("0.5");
-    await act(async () => root.render(render(makeTrack({ effects: [eq(-4)] }))));
-    expect(container.querySelector<HTMLInputElement>(".ci-abstract-controls input[type=range]")!.value).toBe("0");
-    await act(async () => root.unmount());
-    container.remove();
+    expect(html).not.toContain("Show device chain");
   });
 
   it("restores authoritative track gain when the command is refused", async () => {
@@ -444,57 +380,16 @@ describe("ContextInspector – track selection state", () => {
     container.remove();
   });
 
-  it("commits inline plugin parameter edits through set_effect_param", async () => {
-    const container = document.createElement("div");
-    const root = createRoot(container);
-    const onApplyBatch = vi.fn(async (_batch: Batch) => true);
-    const effect = {
-      id: "eq-1", plugin_id: { backend: "built_in" as const, id: "float.eq" }, stable_slot_id: "eq",
-      params: { cutoff: 1_000 }, state_ref: null, latency_samples: 0, enabled: true,
-    };
-    const parameterMetadata = [{ id: "eq-1:cutoff", name: "Cutoff", unit: "Hz", minimum: 20, maximum: 20_000, default_value: 1_000, description: "" }];
-    await act(async () => root.render(<ContextInspector selection={{ kind: "track", track: makeTrack({ effects: [effect] }) }}
-      sampleRate={48000} busy={false} onApplyBatch={onApplyBatch} onOpenPartner={() => {}} onShowDeviceChain={() => {}}
-      parameterMetadata={parameterMetadata} />));
-    const details = container.querySelector<HTMLDetailsElement>(".ci-plugin-parameter-details")!;
-    await act(async () => { details.open = true; details.dispatchEvent(new Event("toggle", { bubbles: false })); });
-    await act(async () => container.querySelector<HTMLButtonElement>(".ci-plugin-parameter-details .knob-value")!.click());
-    await act(async () => {
-      const entry = container.querySelector<HTMLInputElement>(".ci-plugin-parameter-details .knob-value-input")!;
-      entry.value = "1500";
-      entry.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-    });
-    expect(onApplyBatch.mock.calls[0][0].commands).toEqual([
-      { kind: "set_effect_param", payload: { instance: "eq-1", param_id: "cutoff", value: 1_500 } },
-    ]);
-    await act(async () => root.unmount());
-    container.remove();
-  });
-
-  it("previews inline plugin parameter edits through the realtime callback", async () => {
-    const container = document.createElement("div");
-    const root = createRoot(container);
-    const effect = {
-      id: "eq-1", plugin_id: { backend: "built_in" as const, id: "float.eq" }, stable_slot_id: "eq",
-      params: { cutoff: 1_000 }, state_ref: null, latency_samples: 0, enabled: true,
-    };
-    const onPreviewEffect = vi.fn();
-    const parameterMetadata = [{ id: "eq-1:cutoff", name: "Cutoff", unit: "Hz", minimum: 20, maximum: 20_000, default_value: 1_000, description: "" }];
-    await act(async () => root.render(<ContextInspector selection={{ kind: "track", track: makeTrack({ effects: [effect] }) }}
-      sampleRate={48000} busy={false} onApplyBatch={() => {}} onOpenPartner={() => {}} onShowDeviceChain={() => {}}
-      parameterMetadata={parameterMetadata} onPreviewEffect={onPreviewEffect} />));
-    const parameterGroup = container.querySelector<HTMLDetailsElement>(".ci-plugin-parameters-section")!;
-    await act(async () => { parameterGroup.open = true; parameterGroup.dispatchEvent(new Event("toggle", { bubbles: false })); });
-    const details = container.querySelector<HTMLDetailsElement>(".ci-plugin-parameter-details")!;
-    await act(async () => { details.open = true; details.dispatchEvent(new Event("toggle", { bubbles: false })); });
-    const slider = container.querySelector<HTMLInputElement>(".ci-plugin-parameter-details input.knob")!;
-    await act(async () => {
-      slider.focus();
-      slider.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
-    });
-    expect(onPreviewEffect).toHaveBeenCalledWith(effect, "cutoff", expect.any(Number));
-    await act(async () => root.unmount());
-    container.remove();
+  it("keeps parameter editing and duplicate navigation out of the inspector", () => {
+    const html = renderToString(<ContextInspector selection={{ kind: "track", track: makeTrack({ effects: [{
+      id: "eq-1", plugin_id: { backend: "built_in", id: "float.eq" }, stable_slot_id: "eq",
+      params: { cutoff: 1000 }, state_ref: null, latency_samples: 0, enabled: true,
+    }] }) }} sampleRate={48000} busy={false} onApplyBatch={() => {}} onOpenPartner={() => {}} onShowDeviceChain={() => {}} />);
+    expect(html).not.toContain("ci-plugin-parameter");
+    expect(html).not.toContain("Show device chain");
+    expect(html).not.toContain("Ask Partner");
+    expect(html).not.toContain("ci-effects-count");
+    expect(html).toContain("float.eq");
   });
 
   it("connects the visible device chain to editor, bypass, reorder, remove, and insert callbacks", async () => {
@@ -560,7 +455,7 @@ describe("ContextInspector – track selection state", () => {
     container.remove();
   });
 
-  it("shows effect count", () => {
+  it("shows the inserts without a redundant effect count", () => {
     const track = makeTrack({
       effects: [
         {
@@ -595,9 +490,9 @@ describe("ContextInspector – track selection state", () => {
         
       />,
     );
-    // English locale: "2 effects"
-    expect(html).toContain("2");
-    expect(html).toContain("effects");
+    expect(html).toContain("float.eq");
+    expect(html).toContain("float.comp");
+    expect(html).not.toContain("ci-effects-count");
   });
 });
 

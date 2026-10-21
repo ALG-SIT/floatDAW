@@ -4,6 +4,13 @@ import { openContextPanel } from "./workspaceHelpers";
 
 test.use({ launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
 
+async function runPaletteAction(page: import("@playwright/test").Page, command: string) {
+  await page.getByRole("button", { name: "Commands", exact: true }).click();
+  const palette = page.locator(".command-palette");
+  await palette.getByRole("combobox").fill(command);
+  await palette.getByRole("option", { name: new RegExp(command) }).click();
+}
+
 test("keeps the one-screen conversation and composer reachable through waiting, retry, and long replies", async ({ page }, testInfo) => {
   await installTauriFixture(page);
   await page.addInitScript(() => {
@@ -243,7 +250,8 @@ test("docks the context sidebar beside the editor at compact and wide desktop si
   const editor = page.locator(".editor-pane");
   const assertNoOverlap = async (width: number, height: number, screenshot: string) => {
     await page.setViewportSize({ width, height });
-    if (!(await pane.isVisible())) await toggle.click();
+    if (!(await pane.isVisible())) await openContextPanel(page);
+    await expect(toggle).toBeVisible();
     await pane.getByRole("tab", { name: "Partner", exact: true }).click();
     const [paneBox, editorBox, timelineBox, composerBox] = await Promise.all([
       pane.boundingBox(), editor.boundingBox(), editor.locator(".timeline-section").boundingBox(), pane.locator(".ai-chat-composer").boundingBox(),
@@ -270,7 +278,10 @@ test("docks the context sidebar beside the editor at compact and wide desktop si
   await assertNoOverlap(1280, 800, "partner-sidebar-1280x800.png");
   await toggle.click();
   await expect(pane).toBeHidden();
-  await expect(editor).toHaveCSS("width", "1280px");
+  const closedEditor = await editor.boundingBox();
+  expect(closedEditor).not.toBeNull();
+  expect(closedEditor!.x).toBe(8);
+  expect(closedEditor!.x + closedEditor!.width).toBe(1272);
   await assertNoOverlap(1920, 1200, "partner-sidebar-1920x1200.png");
 });
 
@@ -279,17 +290,18 @@ test("clamps the stored context width to the viewport and restores it on a wider
   await page.setViewportSize({ width: 1920, height: 1000 });
   await page.goto("/");
   await page.getByRole("button", { name: /^Empty project/ }).click();
-  const toggle = page.locator(".context-toggle");
   const pane = page.locator(".ai-pane");
   const editor = page.locator(".editor-pane");
-  await toggle.click();
+  await openContextPanel(page);
 
   const separator = page.locator(".resizer-right");
   const separatorBox = await separator.boundingBox();
   expect(separatorBox).not.toBeNull();
   await page.mouse.move(separatorBox!.x + separatorBox!.width / 2, separatorBox!.y + 100);
   await page.mouse.down();
-  await page.mouse.move(1920 - 600 - 4, separatorBox!.y + 100);
+  // The workspace island ends 8px inside the viewport; measure the dock from
+  // that content edge rather than the browser window edge.
+  await page.mouse.move(1920 - 8 - 600 - 4, separatorBox!.y + 100);
   await page.mouse.up();
   await expect(separator).toHaveAttribute("aria-valuenow", "600");
   expect(await page.evaluate(() => localStorage.getItem("float-context-width"))).toBe("600");
@@ -298,7 +310,7 @@ test("clamps the stored context width to the viewport and restores it on a wider
   await expect(pane).toBeHidden();
   // At compact widths the Browser and Context Dock share one slot. Reveal the dock
   // explicitly so this assertion measures its compact clamp rather than a hidden splitter.
-  if (!(await pane.isVisible())) await toggle.click();
+  if (!(await pane.isVisible())) await openContextPanel(page);
   await expect(pane).toBeVisible();
   await expect(separator).toHaveAttribute("aria-valuenow", "432");
   await expect(separator).toHaveAttribute("aria-valuemax", "432");
@@ -306,7 +318,7 @@ test("clamps the stored context width to the viewport and restores it on a wider
   expect(narrowPane).not.toBeNull();
   expect(narrowEditor).not.toBeNull();
   expect(narrowPane!.width).toBeLessThanOrEqual(432);
-  expect(narrowEditor!.width).toBeGreaterThanOrEqual(520);
+  expect(narrowEditor!.width).toBeGreaterThanOrEqual(504);
   expect(narrowEditor!.x + narrowEditor!.width).toBeLessThanOrEqual(narrowPane!.x);
 
   await separator.focus();
@@ -322,10 +334,10 @@ test("clamps the stored context width to the viewport and restores it on a wider
   await expect(separator).toHaveAttribute("aria-valuenow", "432");
   expect(await page.evaluate(() => localStorage.getItem("float-context-width"))).toBe("600");
 
-  await toggle.click();
+  await close.click();
   await expect(pane).toBeHidden();
   await page.setViewportSize({ width: 1920, height: 1000 });
-  await toggle.click();
+  await openContextPanel(page);
   await expect(pane).toBeVisible();
   await expect(separator).toHaveAttribute("aria-valuenow", "600");
   await expect(separator).toHaveAttribute("aria-valuemax", "600");
@@ -353,7 +365,7 @@ test("embedded Library preserves the saved context width when the viewport is co
   await page.getByRole("button", { name: /^Empty project/ }).click();
   await openContextPanel(page);
   if (!(await page.locator(".browser-pane").isVisible())) {
-    await page.getByRole("button", { name: "Browser", exact: true }).click();
+    await runPaletteAction(page, "Show Library Browser");
   }
 
   const pane = page.locator(".ai-pane");
@@ -370,7 +382,7 @@ test("embedded Library preserves the saved context width when the viewport is co
   expect(browserBox).not.toBeNull(); expect(editorBox).not.toBeNull(); expect(paneBox).not.toBeNull();
   expect(browserBox!.x + browserBox!.width).toBeLessThanOrEqual(editorBox!.x);
   expect(editorBox!.x + editorBox!.width).toBeLessThanOrEqual(paneBox!.x);
-  expect(editorBox!.width).toBeGreaterThanOrEqual(520);
+  expect(editorBox!.width).toBeGreaterThanOrEqual(504);
 
   await separator.focus();
   await separator.press("ArrowLeft");
@@ -395,17 +407,14 @@ test("command-palette Library opens without reserving the hidden context dock at
   await expect(emptyProjectButton).toBeVisible();
   await emptyProjectButton.click();
 
-  const partnerToggle = page.locator(".context-toggle");
   const contextPane = page.locator(".ai-pane");
-  if (!(await contextPane.isVisible())) await partnerToggle.click();
+  if (!(await contextPane.isVisible())) await openContextPanel(page);
+  await expect(page.locator(".context-toggle")).toBeVisible();
   await expect(contextPane).toBeVisible();
   const editor = page.locator(".editor-pane");
   const editorBeforeLibrary = (await editor.boundingBox())!.width;
 
-  await page.getByRole("button", { name: "Commands", exact: true }).click();
-  const palette = page.locator(".command-palette");
-  await palette.getByRole("combobox").fill("Show Library Browser");
-  await palette.getByRole("option", { name: /Show Library Browser/ }).click();
+  await runPaletteAction(page, "Show Library Browser");
 
   await expect(contextPane).toBeHidden();
   await expect(page.locator(".resizer-right")).toBeHidden();
@@ -415,9 +424,9 @@ test("command-palette Library opens without reserving the hidden context dock at
   expect(editorBox).not.toBeNull();
   expect(editorBox!.width).toBeGreaterThanOrEqual(520);
 
-  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  await runPaletteAction(page, "Hide Library Browser");
   await expect(page.locator(".browser-pane")).toBeHidden();
-  await partnerToggle.click();
+  await openContextPanel(page);
   await expect(contextPane).toBeVisible();
   await expect(page.locator(".resizer-right")).toBeVisible();
 });
@@ -449,8 +458,7 @@ test("keeps History and Analysis content scrollable inside the context dock", as
   await page.goto("/");
   const emptyProjectButton = page.getByRole("button", { name: /^Empty project/ });
   if (await emptyProjectButton.count()) await emptyProjectButton.click();
-  const partnerToggle = page.locator(".context-toggle");
-  if (!(await page.locator(".ai-pane").isVisible())) await partnerToggle.click();
+  if (!(await page.locator(".ai-pane").isVisible())) await openContextPanel(page);
   const pane = page.locator(".ai-pane");
 
   await pane.getByRole("tab", { name: "History", exact: true }).click();

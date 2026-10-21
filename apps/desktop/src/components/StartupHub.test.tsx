@@ -70,6 +70,8 @@ describe("StartupHub", () => {
     expect(container.textContent).toContain("Welcome to Float");
     expect(container.textContent).toContain("New Project");
     expect(container.textContent).toContain("Open Project…");
+    expect(container.querySelectorAll(".startup-hub-brand")).toHaveLength(1);
+    expect(container.querySelector(".startup-hub-home-brand")).toBeNull();
 
     const newBtn = container.querySelector<HTMLButtonElement>(
       '[data-testid="action-new-project"]',
@@ -130,6 +132,9 @@ describe("StartupHub", () => {
     expect(container.textContent).toContain("My Song");
     expect(container.textContent).toContain("Missing Project");
     expect(container.textContent).toContain("Unavailable");
+    expect(container.querySelector(".startup-hub-home-recents-table")).not.toBeNull();
+    expect(container.querySelector(".startup-hub-home-recents-table thead")?.textContent).toContain("Name");
+    expect(container.querySelector(".startup-hub-home-recents-table thead")?.textContent).toContain("Last opened");
 
     // Click available project to open
     const openRecentBtn = container.querySelector<HTMLButtonElement>(

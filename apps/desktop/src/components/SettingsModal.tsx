@@ -11,6 +11,7 @@ import PartnerMemorySettings from "./PartnerMemorySettings";
 import { parseThemePreference } from "../theme";
 import type { ThemePreference } from "../theme";
 import { SNAP_MODES, type SnapMode } from "../arrangementEditing";
+import { readPartnerBackendPreference, subscribePartnerBackendPreference, writePartnerBackendPreference, type AcpSettingsController, type PartnerBackend } from "../acp";
 import {
   readEditorPreferences,
   subscribeEditorPreferences,
@@ -21,11 +22,11 @@ import "./settings-modal.css";
 
 const SAMPLE_RATES = [44100, 48000, 96000] as const;
 const BUFFER_SIZES = [64, 128, 256, 512, 1024, 2048] as const;
-const TABS: SettingsTab[] = ["general", "audio", "editing", "plugins", "ai", "integrations"];
+const TABS: SettingsTab[] = ["general", "audio", "editing", "plugins", "ai", "integrations", "library", "acp"];
 
 type CredentialSource = "missing" | "session" | "keychain" | "development_env";
 
-export type SettingsTab = "general" | "editing" | "audio" | "plugins" | "ai" | "integrations";
+export type SettingsTab = "general" | "editing" | "audio" | "plugins" | "ai" | "integrations" | "library" | "acp";
 
 type AiProviderId = "ollama" | "lm_studio" | "gemini";
 
@@ -49,6 +50,11 @@ export interface SettingsModalProps {
   onInsertPlugin?: (plugin: PluginCatalogEntry) => void;
   onPluginCatalogChange?: (catalog: PluginCatalogSnapshot) => void;
   onPluginScanStarted?: () => void;
+  onAddLoopFolder?: () => void;
+  onRemoveLoopFolder?: (folder: string) => void;
+  partnerBackend?: PartnerBackend;
+  onChangePartnerBackend?: (backend: PartnerBackend) => void;
+  acpSettingsController?: AcpSettingsController | null;
 }
 
 /** App-level settings dialog for general, editing, audio, plugin, integration, and AI settings. */
@@ -72,9 +78,15 @@ export default function SettingsModal({
   onInsertPlugin,
   onPluginCatalogChange,
   onPluginScanStarted,
+  onAddLoopFolder,
+  onRemoveLoopFolder,
+  partnerBackend,
+  onChangePartnerBackend,
+  acpSettingsController,
 }: SettingsModalProps) {
   const { language, t } = useI18n();
   const [tab, setTab] = useState<SettingsTab>(initialTab ?? "general");
+  const [preferredPartnerBackend, setPreferredPartnerBackend] = useState(readPartnerBackendPreference);
   const [editorPreferences, setEditorPreferences] = useState(readEditorPreferences);
   const audio = settings.audio;
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -108,6 +120,14 @@ export default function SettingsModal({
   const usesLocalEndpoint = ai.provider === "ollama" || ai.provider === "lm_studio";
 
   useEffect(() => subscribeEditorPreferences(setEditorPreferences), []);
+  useEffect(() => subscribePartnerBackendPreference(setPreferredPartnerBackend), []);
+  const selectedPartnerBackend = partnerBackend ?? preferredPartnerBackend;
+
+  const handleChangePartnerBackend = (backend: PartnerBackend) => {
+    writePartnerBackendPreference(backend);
+    setPreferredPartnerBackend(backend);
+    onChangePartnerBackend?.(backend);
+  };
 
   const checkSecret = async (provider: string | null) => {
     if (!provider) {
@@ -374,6 +394,26 @@ export default function SettingsModal({
           >
             {t("settings.tabIntegrations")}
           </button>
+          <button
+            role="tab"
+            data-tab="library"
+            aria-selected={tab === "library"}
+            aria-controls="settings-library-panel"
+            className={tab === "library" ? "active" : ""}
+            onClick={() => setTab("library")}
+          >
+            {t("browser.loopLibrary")}
+          </button>
+          <button
+            role="tab"
+            data-tab="acp"
+            aria-selected={tab === "acp"}
+            aria-controls="settings-acp-panel"
+            className={tab === "acp" ? "active" : ""}
+            onClick={() => setTab("acp")}
+          >
+            ACP
+          </button>
         </div>
 
         <div className="settings-content" role="region" aria-label={t("settings.title")} tabIndex={0}>
@@ -564,6 +604,80 @@ export default function SettingsModal({
         )}
 
         {tab === "integrations" && <McpIntegrationsSection />}
+
+        {tab === "library" && (
+          <div className="settings-section" id="settings-library-panel" role="tabpanel">
+            <div className="export-field">
+              <label>{t("browser.loopFolders")}</label>
+              {settings.library.loop_folders.length === 0 && <small>{t("browser.noLoopFolders")}</small>}
+              <div className="settings-library-folders">
+                {settings.library.loop_folders.map((folder) => (
+                  <div className="loop-library-folder-row" key={folder}>
+                    <span title={folder}>{folder.split(/[\\/]/).filter(Boolean).at(-1) || folder}</span>
+                    <button type="button" disabled={busy} onClick={() => onRemoveLoopFolder?.(folder)}>
+                      {t("browser.removeFolder")}
+                    </button>
+                  </div>
+                ))}
+              </div>
+              <button type="button" disabled={busy} onClick={onAddLoopFolder}>{t("browser.addFolder")}</button>
+            </div>
+          </div>
+        )}
+
+        {tab === "acp" && (
+          <div className="settings-section" id="settings-acp-panel" role="tabpanel">
+            <div className="export-field">
+              <label htmlFor="settings-acp-backend">{t("acp.backend")}</label>
+              <select
+                id="settings-acp-backend"
+                value={selectedPartnerBackend}
+                onChange={(event) => {
+                  const backend = event.target.value;
+                  if (backend === "builtin" || backend === "codex" || backend === "claude") {
+                    handleChangePartnerBackend(backend);
+                  }
+                }}
+                disabled={busy}
+              >
+                <option value="builtin">{t("acp.builtin")}</option>
+                <option value="codex">Codex ACP</option>
+                <option value="claude">Claude ACP</option>
+              </select>
+              {acpSettingsController?.agent === selectedPartnerBackend && acpSettingsController.model && (
+                <label htmlFor="settings-acp-model">
+                  <span>{t("acp.model")}</span>
+                  <select
+                    id="settings-acp-model"
+                    value={acpSettingsController.model.current}
+                    disabled={acpSettingsController.disabled}
+                    onChange={(event) => acpSettingsController.setModel(event.target.value)}
+                  >
+                    {acpSettingsController.model.options.map((option) => (
+                      <option key={option.value} value={option.value}>{option.group ? `${option.group} · ` : ""}{option.name}</option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              {acpSettingsController?.agent === selectedPartnerBackend && acpSettingsController.configs.map((config) => (
+                <label key={config.id} htmlFor={`settings-acp-config-${config.id}`}>
+                  <span>{config.name}</span>
+                  <select
+                    id={`settings-acp-config-${config.id}`}
+                    value={config.current}
+                    disabled={acpSettingsController.disabled}
+                    onChange={(event) => acpSettingsController.setConfig(config.id, event.target.value)}
+                  >
+                    {config.options.map((option) => (
+                      <option key={option.value} value={option.value}>{option.group ? `${option.group} · ` : ""}{option.name}</option>
+                    ))}
+                  </select>
+                </label>
+              ))}
+              {selectedPartnerBackend !== "builtin" && <small>{t("acp.description", { agent: selectedPartnerBackend === "claude" ? "Claude" : "Codex" })}</small>}
+            </div>
+          </div>
+        )}
 
         {tab === "ai" && (
           <div className="settings-section" id="settings-ai-panel" role="tabpanel">

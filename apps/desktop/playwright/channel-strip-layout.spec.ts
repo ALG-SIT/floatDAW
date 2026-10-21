@@ -224,9 +224,5 @@ test("dynamics inserts keep the same row height as other plugins", async ({ page
   const inspectorRows = page.locator(".ci-device-section .plugin-insert-row");
   await expect(inspectorRows).toHaveCount(4);
   for (const row of await inspectorRows.all()) expect((await row.boundingBox())!.height).toBe(20);
-  const parameters = page.getByTestId("ci-plugin-parameters");
-  await parameters.locator(":scope > summary").click();
-  const compressor = parameters.locator(".ci-plugin-parameter-details").nth(1);
-  await compressor.locator(":scope > summary").click();
-  await expect(page.locator(".dynamics-gr-meter")).toHaveCount(0);
+  await expect(page.locator(".ci-device-section .dynamics-gr-meter")).toHaveCount(0);
 });

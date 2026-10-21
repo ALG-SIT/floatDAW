@@ -53,7 +53,6 @@
   --region-text: #37352f;
   --region-inset: rgb(255 255 255 / 60%);
   --playhead: #525759;
-  --clip-preview-bg: #eee1db;
   --meter-track: #e0dfd9;
   --scrollbar-thumb: #bab4ac;
   --knob-highlight: #ffffff;
@@ -134,7 +133,6 @@
   --region-text: #f2eee8;
   --region-inset: rgb(255 255 255 / 22%);
   --playhead: #d2cdc5;
-  --clip-preview-bg: #3a2f2a;
   --meter-track: #3a3733;
   --scrollbar-thumb: #5c574f;
   --knob-highlight: #4c4842;
@@ -223,13 +221,12 @@
 .knob-control.small .knob-body { width: 28px; height: 28px; }
 .knob-control.small .knob-value { font-size: 9px; min-height: 16px; line-height: 14px; }
 .knob-control.small input.knob-value-input { width: 48px; height: 16px; min-height: 16px; font-size: 9px; }
-.parameter-knob, .clip-gain-knob, .ci-abstract-knob { display: grid; justify-items: center; align-content: start; gap: 6px; min-width: 0; }
-.parameter-knob > span, .clip-gain-knob > span, .ci-abstract-knob > span { color: var(--text-secondary); font-size: 12px; line-height: 1.3; text-align: center; overflow-wrap: anywhere; }
+.parameter-knob, .ci-abstract-knob { display: grid; justify-items: center; align-content: start; gap: 6px; min-width: 0; }
+.parameter-knob > span, .ci-abstract-knob > span { color: var(--text-secondary); font-size: 12px; line-height: 1.3; text-align: center; overflow-wrap: anywhere; }
 .synth-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(85px, 1fr)); gap: 14px 8px; }
 .ci-abstract-controls { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 12px 4px; }
 .ci-mode-row, .ci-technical-map { grid-column: 1 / -1; }
 .effect-params { display: grid; grid-template-columns: repeat(auto-fit, minmax(80px,1fr)); gap: 12px 8px; }
-.clip-inspector .mix-grid { grid-template-columns: 84px repeat(4, minmax(100px,1fr)); align-items: center; }
 .arrangement-grid { grid-template-columns: 180px minmax(0,1fr); }
 .track-header-title { flex-basis: 18px; min-height: 18px; }
 .track-header-controls { grid-template-columns: 80px repeat(4,18px); grid-template-rows: 26px 18px; gap: 2px; flex: 0 0 46px; min-height: 46px; }
@@ -245,7 +242,6 @@
 .effect-param-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
 .effect-param-grid .knob-control input.knob { height: 100%; }
 @media (max-width: 900px) {
-  .clip-inspector .mix-grid { grid-template-columns: 72px repeat(2,minmax(90px,1fr)); }
   .ci-abstract-controls { grid-template-columns: repeat(2,minmax(0,1fr)); }
 }
 .ci-toggle-btn.active, .project-start-mark { color: var(--on-accent); }

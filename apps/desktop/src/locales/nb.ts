@@ -4,6 +4,19 @@ import type { MessageKey } from "./en";
 /** Norwegian Bokmål UI dictionary. Keys must exactly match the English dictionary. */
 export const nb: Record<MessageKey, string> = {
   ...en,
+  "piano.eventValue": "Hendelsesverdi",
+  "piano.expression": "Uttrykk",
+  "hub.columnName": "Navn",
+  "hub.columnLastOpened": "Sist åpnet",
+
+  "clip.mute": "Demp klipp",
+  "clip.unmute": "Aktiver klipp",
+  "clip.noteCount": "Noter",
+  "clip.pitchRange": "Toneomfang",
+  "clip.averageVelocity": "Gjennomsnittlig anslagsstyrke",
+  "export.readinessDetails": "Lasting av eksterne instrumenter",
+  "export.readinessExplanation": "Eksterne instrumenter har ikke et felles signal for fullført lasting. Det gis forberedelsestid før rendering. Kontroller den eksporterte lyden etter lasting av en stor lyd.",
+
   "acp.settledOk": "Bakgrunnsarbeidet er fullført",
   "acp.settledOkDetail": "Import og eksport er fullført. Lydkvaliteten er ikke kontrollert.",
   "acp.settledIncomplete": "Bakgrunnsarbeidet krever oppmerksomhet",
@@ -759,8 +772,9 @@ export const nb: Record<MessageKey, string> = {
   "browser.removeFolder": "Fjern mappe",
   "browser.removeFolderNamed": "Fjern mappen {folder}",
   "browser.noLoopFolders": "Ingen mapper er registrert.",
-  "browser.loopIndexCapacityExceeded": "Kapasiteten for loopindeksen er nådd. Åpne Mapper, fjern mapper fra indeksen, og velg deretter Oppdater looper. Lydfilene slettes ikke.",
+  "browser.loopIndexCapacityExceeded": "Loopindeksen er full. Fjern mapper under Innstillinger → Loopbibliotek, og oppdater deretter loopene. Lydfiler slettes ikke.",
   "browser.chooseLoopFolder": "Velg en mappe med WAV-looper",
+  "browser.manageFoldersInSettings": "Administrer loopmapper i Innstillinger.",
   "browser.previewLoop": "Lytt på {name}",
   "browser.addLoop": "Legg {name} til på tidslinjen",
   "browser.audioLoop": "Lydloop",

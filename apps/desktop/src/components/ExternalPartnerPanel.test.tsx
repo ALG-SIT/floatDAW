@@ -9,7 +9,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const mockInvoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => mockInvoke(...args) }));
 let container: HTMLDivElement; let root: Root;
-async function mount() { await act(async () => { root.render(<I18nProvider initialLanguage="ja"><ExternalPartnerPanel agent="claude" active onBusy={() => {}} /></I18nProvider>); }); }
+async function mount(onSettingsControllerChange?: React.ComponentProps<typeof ExternalPartnerPanel>["onSettingsControllerChange"]) { await act(async () => { root.render(<I18nProvider initialLanguage="ja"><ExternalPartnerPanel agent="claude" active onBusy={() => {}} onSettingsControllerChange={onSettingsControllerChange} /></I18nProvider>); }); }
 function button(label: string) { const element = [...container.querySelectorAll("button")].find(b => (b.textContent === label || b.getAttribute("aria-label") === label)); if (!element) throw new Error(label); return element; }
 beforeEach(() => { mockInvoke.mockReset(); container = document.createElement("div"); document.body.appendChild(container); root = createRoot(container); });
 afterEach(() => { act(() => root.unmount()); container.remove(); });
@@ -74,6 +74,23 @@ it("hides login choices after connecting and changes only the model acknowledged
   await act(async () => { summary.dispatchEvent(escape); });
   expect(menu.open).toBe(false);
   expect(escape.defaultPrevented).toBe(true);
+});
+
+it("exposes live ACP model controls to the Settings controller", async () => {
+  mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
+    if (request.action === "connect") return Promise.resolve({ connection: "c", initialize: {}, session: modelSession, session_error: null });
+    if (request.action === "poll") return Promise.resolve({ events: [], connected: true });
+    if (request.action === "set_model") return Promise.resolve({ configOptions: modelSession.configOptions.map(option => ({ ...option, currentValue: "b" })) });
+    return Promise.resolve({});
+  });
+  const controllerRef: { current: import("../acp").AcpSettingsController | null } = { current: null };
+  await mount(value => { controllerRef.current = value; });
+  await act(async () => container.querySelector("input")?.click());
+  await act(async () => button("Claude Agentに接続").click());
+  expect(controllerRef.current?.model?.current).toBe("a");
+  await act(async () => controllerRef.current?.setModel("b"));
+  expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "set_model", connection: "c", config_id: "model", value: "b" } });
+  expect(controllerRef.current?.model?.current).toBe("b");
 });
 
 it("renders streamed tool work as a connected timeline with expandable status", async () => {

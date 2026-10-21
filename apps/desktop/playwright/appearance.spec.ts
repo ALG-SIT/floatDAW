@@ -1,3 +1,4 @@
+import { runNativeMenuCommand } from "./workspaceHelpers";
 import { expect, test } from '@playwright/test';
 import { installTauriFixture } from './tauriFixture';
 import type { TrackDetail } from '../src/types';
@@ -33,7 +34,7 @@ test('follows the OS dark appearance by default', async ({ page }) => {
 test('an explicit appearance overrides the OS and survives reload', async ({ page }) => {
   await page.emulateMedia({ colorScheme: 'light' });
   await open(page);
-  await page.locator('.settings-button').click();
+  await runNativeMenuCommand(page, "view.settings");
   const theme = page.locator('#settings-theme');
   await expect(theme).toHaveValue('system');
   await theme.selectOption('dark');

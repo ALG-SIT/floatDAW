@@ -2,7 +2,7 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   justify-items: stretch;
-  gap: 8px;
+  gap: 2px;
   padding: 10px;
   border: 1px solid var(--line-soft);
   border-radius: 8px;

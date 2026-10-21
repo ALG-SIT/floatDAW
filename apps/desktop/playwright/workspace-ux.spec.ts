@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { installTauriFixture } from "./tauriFixture";
+import { runNativeMenuCommand } from "./workspaceHelpers";
 import type { TrackDetail } from "../src/types";
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
@@ -142,17 +143,17 @@ test("lower editor preserves its saved height, collapses from its own keyboard f
   await page.screenshot({ path: "../../tmp/ux-review/after-midi.png" });
 });
 
-test("toolbar icons retain localized names and reflow within a compact responsive header", async ({ page }) => {
+test("workspace toolbar reflows within a compact responsive header and menu actions remain reachable", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track] });
   await page.goto("/");
-  for (const name of ["Save", "Save as Template…", "Settings"]) {
-    const button = page.locator(".workspace-toolbar").getByRole("button", { name, exact: true });
-    await expect(button).toBeVisible();
-    await expect(button.locator("svg")).toBeVisible();
-  }
-  const exportButton = page.locator(".transport-actions").getByRole("button", { name: "Export audio", exact: true });
-  await expect(exportButton).toBeVisible();
-  await expect(exportButton.locator("svg")).toBeVisible();
+  await runNativeMenuCommand(page, "project.save");
+  await expect(page.locator(".project-state")).toHaveText("Saved");
+  await runNativeMenuCommand(page, "view.settings");
+  await expect(page.getByRole("dialog", { name: "Settings", exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await runNativeMenuCommand(page, "transport.export");
+  await expect(page.locator(".export-audio-dialog")).toBeVisible();
+  await page.keyboard.press("Escape");
   expect((await page.locator(".workspace-toolbar").boundingBox())!.height).toBeLessThan(65);
   await page.setViewportSize({ width: 960, height: 720 });
   const toolbar = page.locator(".workspace-toolbar");
@@ -180,7 +181,7 @@ test("toolbar icons retain localized names and reflow within a compact responsiv
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0);
 });
 
-test("expression lanes start collapsed, restore horizontal alignment and give space back to notes", async ({ page }) => {
+test("expression lanes start visible, restore horizontal alignment and return space to notes when collapsed", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track] });
   await page.goto("/");
   const savedDockHeight = (await page.locator(".bottom-dock").boundingBox())!.height;
@@ -193,18 +194,34 @@ test("expression lanes start collapsed, restore horizontal alignment and give sp
   await expect(controllers).toHaveAttribute("aria-expanded", "false");
   await expect(page.locator(".piano-velocity-lane")).toBeHidden();
   await expect(page.locator(".piano-cc-pb-lane")).toBeHidden();
-  const height = (await workspace.boundingBox())!.height;
-  await workspace.evaluate(node => { node.scrollLeft = 400; });
   await velocity.click();
   await controllers.click();
+  await expect(velocity).toHaveAttribute("aria-expanded", "true");
+  await expect(controllers).toHaveAttribute("aria-expanded", "true");
   await expect(page.locator(".piano-velocity-lane")).toBeVisible();
   await expect(page.locator(".piano-cc-pb-lane")).toBeVisible();
-  expect(height - (await workspace.boundingBox())!.height).toBeGreaterThanOrEqual(90);
+  const openHeight = (await workspace.boundingBox())!.height;
+  await workspace.evaluate(node => { node.scrollLeft = 400; node.dispatchEvent(new Event("scroll", { bubbles: true })); });
   const scrolls = await page.evaluate(() => [".piano-roll-workspace", ".velocity-timeline-wrapper", ".cc-timeline-wrapper"].map(selector => document.querySelector(selector)!.scrollLeft));
   expect(scrolls).toEqual([400, 400, 400]);
   await velocity.click();
   await controllers.click();
-  expect((await workspace.boundingBox())!.height).toBe(height);
+  await expect(velocity).toHaveAttribute("aria-expanded", "false");
+  await expect(controllers).toHaveAttribute("aria-expanded", "false");
+  await expect(page.locator(".piano-velocity-lane")).toBeHidden();
+  await expect(page.locator(".piano-cc-pb-lane")).toBeHidden();
+  const collapsedHeight = (await workspace.boundingBox())!.height;
+  expect(collapsedHeight - openHeight).toBeGreaterThanOrEqual(90);
+  await velocity.click();
+  await controllers.click();
+  await expect(page.locator(".piano-velocity-lane")).toBeVisible();
+  await expect(page.locator(".piano-cc-pb-lane")).toBeVisible();
+  expect(collapsedHeight - (await workspace.boundingBox())!.height).toBeGreaterThanOrEqual(90);
+  const restoredScrolls = await page.evaluate(() => [".piano-roll-workspace", ".velocity-timeline-wrapper", ".cc-timeline-wrapper"].map(selector => document.querySelector(selector)!.scrollLeft));
+  expect(restoredScrolls).toEqual([400, 400, 400]);
+  await velocity.click();
+  await controllers.click();
+  expect((await workspace.boundingBox())!.height).toBe(collapsedHeight);
   expect((await page.locator(".bottom-dock").boundingBox())!.height).toBe(savedDockHeight);
   await expect(controllers).toBeFocused();
   await page.screenshot({ path: "../../tmp/ux-review/after-midi-collapsed.png" });
@@ -259,8 +276,10 @@ test("plugin picker preserves card positions and stays open when its catalog scr
   await page.getByRole("button", { name: "Show editor", exact: true }).click();
   await expect(picker).toBeHidden();
   await addEffect.click();
-  await page.locator(".workspace-toolbar").getByRole("button", { name: "Save", exact: true }).focus();
+  await page.keyboard.press("Escape");
   await expect(picker).toBeHidden();
+  await runNativeMenuCommand(page, "project.save");
+  await expect(page.locator(".project-state")).toHaveText("Saved");
   await page.screenshot({ path: "../../tmp/ux-review/after-devices.png" });
 });
 

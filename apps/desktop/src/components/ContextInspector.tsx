@@ -1,12 +1,9 @@
-import Knob from "./Knob";
 import { Icon } from "./Icon";
 import { useEffect, useState, useRef, type ReactNode } from "react";
-import { useI18n, formatMessage } from "../i18n";
-import type { MessageKey } from "../locales/en";
-import type { Batch, Command, TrackDetail, ClipDetail, EffectInstance, ParameterMetadata } from "../types";
+import { useI18n } from "../i18n";
+import type { Batch, TrackDetail, ClipDetail, EffectInstance } from "../types";
 import DeviceChain from "./DeviceChain";
 import { TrackChannelControls } from "./TrackChannelControls";
-import GenericEffectParameterGrid from "./GenericEffectParameterGrid";
 import "../browser-inspector-ux.css";
 import "../context-inspector.css";
 
@@ -23,11 +20,7 @@ function formatSampleTime(samples: number, sampleRate: number): string {
 
 // ---- sub-panels ------------------------------------------------------------
 
-interface NoSelectionPanelProps {
-  onClickOutline: () => void;
-}
-
-function NoSelectionPanel({ onClickOutline }: NoSelectionPanelProps) {
+function NoSelectionPanel() {
   const { t } = useI18n();
   return (
     <section
@@ -41,10 +34,6 @@ function NoSelectionPanel({ onClickOutline }: NoSelectionPanelProps) {
       <p className="ci-empty-detail">
         {t("contextInspector.noSelection.detail")}
       </p>
-      {/* Nudge toward the history tab as a useful secondary action */}
-      <button className="ci-link-btn" onClick={onClickOutline}>
-        {t("inspector.askPartner")}
-      </button>
     </section>
   );
 }
@@ -54,15 +43,11 @@ interface TrackPanelProps {
   sampleRate: number;
   busy: boolean;
   onApplyBatch: (batch: Batch) => void | boolean | Promise<boolean>;
-  onShowDeviceChain: () => void;
-  terminologyMode: "friendly" | "technical";
   pluginActions?: InspectorPluginActions;
-  parameterMetadata: ParameterMetadata[];
   routingControls?: ReactNode;
   pluginBrowser?: ReactNode;
   instrumentControls?: ReactNode;
   mixActions?: InspectorMixActions;
-  onPreviewEffect?: (effect: EffectInstance, paramId: string, value: number) => Promise<unknown> | void;
 }
 
 export interface InspectorMixActions {
@@ -92,34 +77,22 @@ function TrackPanel({
   sampleRate,
   busy,
   onApplyBatch,
-  onShowDeviceChain,
-  terminologyMode,
   pluginActions,
-  parameterMetadata,
   routingControls,
   pluginBrowser,
   instrumentControls,
   mixActions,
-  onPreviewEffect,
 }: TrackPanelProps) {
   const { t } = useI18n();
-  const effectsLabel =
-    track.effects.length === 0
-      ? t("contextInspector.track.noEffects")
-      : t("contextInspector.track.effectsCount", {
-          count: track.effects.length,
-        });
   const currentTrack = useRef(track);
   currentTrack.current = track;
   const nameDraftRef = useRef(track.name);
   const pendingRenameTrackRef = useRef<string | null>(null);
   const cancelRenameOnBlurRef = useRef(false);
-  const [abstractValues, setAbstractValues] = useState(() => abstractValuesForTrack(track));
   const [gainDraft, setGainDraft] = useState(track.gain_db);
   const [panDraft, setPanDraft] = useState(track.pan);
   const [nameDraft, setNameDraft] = useState(track.name);
   nameDraftRef.current = nameDraft;
-  useEffect(() => setAbstractValues(abstractValuesForTrack(track)), [track]);
   useEffect(() => {
     setGainDraft(track.gain_db);
     setPanDraft(track.pan);
@@ -181,15 +154,6 @@ function TrackPanel({
     }
   };
 
-  const commitAbstract = async (control: AbstractControl, value: number) => {
-    try {
-      const applied = await onApplyBatch(buildAbstractTrackBatch(track, control, value, t));
-      if (applied === false && currentTrack.current.track_id === track.track_id) setAbstractValues(abstractValuesForTrack(currentTrack.current));
-    } catch {
-      if (currentTrack.current.track_id === track.track_id) setAbstractValues(abstractValuesForTrack(currentTrack.current));
-    }
-  };
-
   const handleMuteToggle = () => {
     onApplyBatch({
       label: t("contextInspector.track.toggleMuteCommand", { name: track.name }),
@@ -238,7 +202,6 @@ function TrackPanel({
       <section className="ci-device-section" data-testid="ci-device-chain-section">
         <div className="ci-section-heading">
           <h4>{t("mixer.inserts")}</h4>
-          <span>{effectsLabel}</span>
         </div>
         {pluginActions ? (
           <DeviceChain
@@ -366,53 +329,6 @@ function TrackPanel({
         <dd>{allClipsUseSamples ? formatSampleTime(totalDuration, sampleRate) : "—"}</dd>
       </dl>
 
-      {track.effects.length > 0 && <details className="ci-plugin-parameters-section" data-testid="ci-plugin-parameters">
-        <summary>{t("contextInspector.track.parameters")}</summary>
-        <div className="ci-plugin-parameters">
-          {track.effects.map((effect) => (
-            <details className="ci-plugin-parameter-details" key={effect.id}>
-              <summary>{pluginActions?.getDisplayName(effect) ?? effect.plugin_id.id}</summary>
-              <GenericEffectParameterGrid
-                effect={effect}
-                parameterMetadata={parameterMetadata}
-                onPreview={(paramId, value) => onPreviewEffect?.(effect, paramId, value)}
-                onCommit={(paramId, value) => onApplyBatch({
-                    label: t("cmd.setEffectParam", { effect: pluginActions?.getDisplayName(effect) ?? effect.plugin_id.id, param: paramId }),
-                    commands: [{ kind: "set_effect_param", payload: { instance: effect.id, param_id: paramId, value } }],
-                  })}
-              />
-            </details>
-          ))}
-        </div>
-      </details>}
-
-      <details className="ci-abstract-details">
-        <summary>{t("contextInspector.soundCharacterAriaLabel")}</summary>
-        <div className="ci-abstract-controls">
-          {(["presence", "brightness", "width", "space"] as const).map((control) => (
-          <div className="ci-abstract-knob" key={control}>
-            <span>{abstractControlLabel(control, terminologyMode, t)}</span>
-            <Knob label={abstractControlLabel(control, terminologyMode, t)} value={abstractValues[control]} min={0} max={1} step={0.01} defaultValue={0.5}
-              disabled={busy} format={value => `${Math.round(value * 100)}%`}
-              onChange={value => setAbstractValues(current => ({ ...current, [control]: value }))}
-              onCommit={value => commitAbstract(control, value)} onCancel={() => setAbstractValues(abstractValuesForTrack(track))} />
-          </div>
-          ))}
-        </div>
-      </details>
-
-      {/* Effects summary with navigation shortcut */}
-      <div className="ci-row-link" role="group">
-        <span className="ci-effects-count">{effectsLabel}</span>
-        <button
-          className="ci-link-btn"
-          onClick={onShowDeviceChain}
-          disabled={busy}
-        >
-          {t("contextInspector.track.showDetail")}
-        </button>
-      </div>
-
     </section>
   );
 }
@@ -447,8 +363,6 @@ export interface ContextInspectorProps {
   onShowDeviceChain: () => void;
   /** Existing command-backed plugin actions from the app shell. */
   pluginActions?: InspectorPluginActions;
-  /** Metadata for inline, editable effect parameters. */
-  parameterMetadata?: ParameterMetadata[];
   /** Existing route controls projected by the app shell. */
   routingControls?: ReactNode;
   /** Inline effect catalog picker targeted to the selected track. */
@@ -456,10 +370,6 @@ export interface ContextInspectorProps {
   instrumentControls?: ReactNode;
   /** Existing track mix previews/commits for consistent realtime feedback. */
   mixActions?: InspectorMixActions;
-  /** Preview a plugin parameter through the existing realtime parameter path. */
-  onPreviewEffect?: (effect: EffectInstance, paramId: string, value: number) => Promise<unknown> | void;
-  /** Result-oriented or DAW-technical labels over the same controls. */
-  terminologyMode?: "friendly" | "technical";
 }
 
 /**
@@ -475,16 +385,11 @@ export function ContextInspector({
   sampleRate,
   busy,
   onApplyBatch,
-  onOpenPartner,
-  onShowDeviceChain,
   pluginActions,
-  parameterMetadata = [],
   routingControls,
   pluginBrowser,
   instrumentControls,
   mixActions,
-  onPreviewEffect,
-  terminologyMode = "friendly",
 }: ContextInspectorProps) {
   if (selection.kind === "track" || selection.kind === "clip") {
     return (
@@ -493,137 +398,14 @@ export function ContextInspector({
         sampleRate={sampleRate}
         busy={busy}
         onApplyBatch={onApplyBatch}
-        onShowDeviceChain={onShowDeviceChain}
-        terminologyMode={terminologyMode}
         pluginActions={pluginActions}
-        parameterMetadata={parameterMetadata}
         routingControls={routingControls}
         pluginBrowser={pluginBrowser}
         instrumentControls={instrumentControls}
         mixActions={mixActions}
-        onPreviewEffect={onPreviewEffect}
       />
     );
   }
 
-  return <NoSelectionPanel onClickOutline={onOpenPartner} />;
-}
-
-export type AbstractControl = "presence" | "brightness" | "width" | "space";
-
-type TranslateFn = (key: MessageKey, vars?: Record<string, string | number>) => string;
-const defaultT: TranslateFn = (key, vars) => formatMessage("en", key, vars);
-
-export function abstractControlLabel(
-  control: AbstractControl,
-  terminologyMode: "friendly" | "technical",
-  t: TranslateFn = defaultT,
-): string {
-  const friendly: Record<AbstractControl, MessageKey> = {
-    presence: "contextInspector.friendlyPresence",
-    brightness: "contextInspector.labelBrightness",
-    width: "contextInspector.labelWidth",
-    space: "contextInspector.labelSpace",
-  };
-  const technical: Record<AbstractControl, MessageKey> = {
-    presence: "contextInspector.technicalPresence",
-    brightness: "contextInspector.descBrightness",
-    width: "contextInspector.descWidth",
-    space: "contextInspector.technicalSpace",
-  };
-  return t((terminologyMode === "technical" ? technical : friendly)[control]);
-}
-
-/// Wet/dry balance Space applies for one normalized room size.
-///
-/// Space is the only owner of the reverb's `mix`, so this is also the seed a reverb
-/// created by another abstract control starts from.
-function reverbMixForSpace(space: number): number {
-  return space * 0.35;
-}
-
-/// Reads the Space position a track's reverb currently represents.
-function spaceValueForTrack(track: TrackDetail): number {
-  const reverb = track.effects.find((effect) => effect.plugin_id.id === "float.reverb");
-  return Math.max(0, Math.min(1, reverb?.params.room_size ?? DEFAULT_SPACE));
-}
-
-/// Space position shown for a track that has no reverb yet.
-const DEFAULT_SPACE = 0.35;
-
-function abstractValuesForTrack(track: TrackDetail): Record<AbstractControl, number> {
-  const eq = track.effects.find((effect) => effect.plugin_id.id === "float.eq");
-  const reverb = track.effects.find((effect) => effect.plugin_id.id === "float.reverb");
-  const clamp = (value: number) => Math.max(0, Math.min(1, value));
-  return {
-    presence: clamp(((eq?.params.mid_gain_db ?? 0) + 4) / 8),
-    brightness: clamp(((eq?.params.high_gain_db ?? 0) + 6) / 12),
-    width: clamp(reverb?.params.width ?? 0.5),
-    space: clamp(reverb?.params.room_size ?? DEFAULT_SPACE),
-  };
-}
-
-/** Maps beginner-facing controls to ordinary, persisted effect commands. */
-export function buildAbstractTrackBatch(
-  track: TrackDetail,
-  control: AbstractControl,
-  rawValue: number,
-  t: TranslateFn = defaultT,
-): Batch {
-  const value = Math.max(0, Math.min(1, rawValue));
-  const commands: Command[] = [];
-  const newEffects = new Map<string, string>();
-  const ensureEffect = (pluginId: "float.eq" | "float.comp" | "float.reverb") => {
-    const current = track.effects.find((effect) => effect.plugin_id.id === pluginId);
-    if (current) return current.id;
-    const pending = newEffects.get(pluginId);
-    if (pending) return pending;
-    const instance = crypto.randomUUID();
-    newEffects.set(pluginId, instance);
-    commands.push({
-      kind: "insert_effect",
-      payload: {
-        track: track.track_id,
-        instance,
-        plugin_id: `builtin:${pluginId}`,
-        at: track.effects.length + newEffects.size - 1,
-      },
-    });
-    return instance;
-  };
-  const setParam = (instance: string, param_id: string, parameterValue: number) => commands.push({
-    kind: "set_effect_param",
-    payload: { instance, param_id, value: parameterValue },
-  });
-
-  if (control === "brightness") {
-    setParam(ensureEffect("float.eq"), "high_gain_db", -6 + value * 12);
-  } else if (control === "presence") {
-    const eq = ensureEffect("float.eq");
-    const compressor = ensureEffect("float.comp");
-    setParam(eq, "mid_gain_db", -4 + value * 8);
-    setParam(eq, "mid_frequency_hz", 2800);
-    setParam(compressor, "threshold_db", -8 - value * 20);
-    setParam(compressor, "ratio", 1 + value * 3);
-  } else if (control === "width") {
-    const existing = track.effects.find((effect) => effect.plugin_id.id === "float.reverb");
-    const reverb = ensureEffect("float.reverb");
-    setParam(reverb, "width", value);
-    // Width owns width alone. It used to also write `mix` when it created the reverb,
-    // which Space then overwrote from its own room size, so the two sliders silently
-    // fought over one parameter. A reverb created here instead starts at the mix Space
-    // would give for its current position, keeping one owner per parameter.
-    if (!existing) {
-      setParam(reverb, "mix", reverbMixForSpace(spaceValueForTrack(track)));
-    }
-  } else {
-    const reverb = ensureEffect("float.reverb");
-    setParam(reverb, "room_size", value);
-    setParam(reverb, "mix", reverbMixForSpace(value));
-  }
-
-  return {
-    label: t("contextInspector.setAbstractControl", { control: abstractControlLabel(control, "friendly", t), value: Math.round(value * 100) }),
-    commands,
-  };
+  return <NoSelectionPanel />;
 }

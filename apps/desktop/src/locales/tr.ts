@@ -4,6 +4,19 @@ import type { MessageKey } from "./en";
 /** Turkish UI dictionary. Keys must exactly match the English dictionary. */
 export const tr: Record<MessageKey, string> = {
   ...en,
+  "piano.eventValue": "Olay değeri",
+  "piano.expression": "İfade",
+  "hub.columnName": "Ad",
+  "hub.columnLastOpened": "Son açılma",
+
+  "clip.mute": "Klibi sustur",
+  "clip.unmute": "Klibin sesini aç",
+  "clip.noteCount": "Notalar",
+  "clip.pitchRange": "Ses aralığı",
+  "clip.averageVelocity": "Ortalama vuruş şiddeti",
+  "export.readinessDetails": "Harici enstrümanların yüklenmesi",
+  "export.readinessExplanation": "Harici enstrümanların ortak bir yükleme tamamlandı sinyali yoktur. İşlemeden önce hazırlık süresi verilir. Büyük bir ses yüklendikten sonra dışa aktarılan sesi kontrol edin.",
+
   "acp.resumeHistoryUnavailable": "Oturum sürdürüldü. Önceki mesajlar bu görünümde kullanılamıyor.",
   "acp.activityMeasurement": "Ses ölçümü",
   "acp.activityBars": "Ölçüler {bars}",
@@ -732,8 +745,9 @@ export const tr: Record<MessageKey, string> = {
   "browser.removeFolder": "Klasörü kaldır",
   "browser.removeFolderNamed": "{folder} klasörünü kaldır",
   "browser.noLoopFolders": "Kayıtlı klasör yok.",
-  "browser.loopIndexCapacityExceeded": "Döngü dizini kapasitesine ulaşıldı. Klasörler'i açıp dizinden bazı klasörleri kaldırın, ardından Döngüleri yenile'yi seçin. Ses dosyaları silinmez.",
+  "browser.loopIndexCapacityExceeded": "Döngü dizini kapasitesi doldu. Ayarlar → Döngü kitaplığı bölümünden klasörleri kaldırın, sonra döngüleri yenileyin. Ses dosyaları silinmez.",
   "browser.chooseLoopFolder": "WAV döngüleri içeren bir klasör seçin",
+  "browser.manageFoldersInSettings": "Loop klasörlerini Ayarlar bölümünden yönetin.",
   "browser.previewLoop": "{name} ön dinle",
   "browser.addLoop": "{name} öğesini zaman çizelgesine ekle",
   "browser.audioLoop": "Ses döngüsü",

@@ -1,4 +1,4 @@
-import type { ClipDetail, ClipPlacement, DurationValue, MeterSegment, TempoChange, TrackDetail } from "./types";
+import type { ClipDetail, ClipPlacement, DurationValue, MeterSegment, MidiNote, TempoChange, TrackDetail } from "./types";
 
 export const TICKS_PER_QUARTER = 960_000;
 
@@ -302,6 +302,31 @@ export function clipStartTick(clip: ClipDetail, vp: Viewport): number {
 export function clipEndTick(clip: ClipDetail, vp: Viewport): number {
   if (clip.extent.type === "musical") return clipStartTick(clip, vp) + clip.extent.len;
   return sampleToBeatTick(clipEndSample(clip, vp), vp);
+}
+
+/** Projects a MIDI note's clip-local tick range onto the project sample timeline. */
+export function midiNoteSampleRange(
+  clip: ClipDetail,
+  note: MidiNote,
+  vp: Viewport,
+): { start: number; end: number } {
+  const clipStart = clipStartTick(clip, vp);
+  const localStart = clip.content.type === "midi" ? clip.content.value.local_start : 0;
+  const noteStart = clipStart + note.start - localStart;
+  return {
+    start: beatTickToSample(noteStart, vp),
+    end: beatTickToSample(noteStart + note.len, vp),
+  };
+}
+
+/** Projects a MIDI note's endpoints directly to timeline canvas coordinates. */
+export function midiNotePixelRange(
+  clip: ClipDetail,
+  note: MidiNote,
+  vp: Viewport,
+): { start: number; end: number } {
+  const range = midiNoteSampleRange(clip, note, vp);
+  return { start: sampleToX(range.start, vp), end: sampleToX(range.end, vp) };
 }
 
 /** Expresses a timeline sample position in `clip`'s own placement timebase. */

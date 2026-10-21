@@ -4,7 +4,7 @@
 .song-map-shell .topbar-actions > button,
 .song-map-shell .transport-actions > button { display: inline-flex; align-items: center; justify-content: center; min-width: 30px; width: 30px; height: 30px; padding: 5px; }
 .song-map-shell .project-state { min-width: 0; font-size: 10px; }
-.song-map-shell .bottom-dock { padding: 4px 10px 8px; overflow: hidden; }
+.song-map-shell .bottom-dock { padding: 0 10px 8px; overflow: hidden; }
 .song-map-shell .bottom-dock.detail-empty { min-height: 40px; }
 .dock-header { display: flex; align-items: center; gap: 8px; flex: 0 0 30px; min-height: 30px; }
 .dock-header .deck-tabs { flex: 1; min-width: 0; }
@@ -72,7 +72,6 @@
 .song-map-shell .track-headers .add-track-row { display: flex; flex-wrap: wrap; height: auto; min-height: 64px; }
 .song-map-shell .track-headers .add-track-row button { flex: 1 1 64px; min-width: 0; min-height: 30px; height: auto; padding: 5px; white-space: normal; overflow-wrap: anywhere; line-height: 1.4; }
 .transport-metronome.active { color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
-.clip-detail-dock { display: grid; grid-template-columns: minmax(160px, 1fr) minmax(240px, 2fr); gap: 16px; padding: 12px; overflow: auto; }
 .dock-content > .device-dock-container { flex: 0 0 auto; border-top: 1px solid var(--line); }
 .dock-content > .mixer-strips { flex: 1 0 240px; }
 .history-entry-details { color: var(--text-secondary); font-size: 11px; }
@@ -80,7 +79,6 @@
 .history-entry-details p { margin-block: 6px; }
 .startup-brand { font-size: 32px; font-weight: 600; letter-spacing: -.04em; margin: 4px 0 12px; }
 .startup-loading-card .progress-bar { display: block; width: 100%; margin: 16px 0; }
-@media (max-width: 800px) { .clip-detail-dock { grid-template-columns: 1fr; } }
 
 .instrument-destination { display: grid; gap: 5px; font-size: 11px; margin-block: 8px; }
 .instrument-destination select { width: 100%; min-width: 0; }

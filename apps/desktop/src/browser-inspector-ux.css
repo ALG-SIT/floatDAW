@@ -34,7 +34,7 @@
   box-shadow: inset 0 -2px var(--mint);
 }
 .browser-pane .browser-tabs [role="tab"]:focus-visible { outline: 2px solid var(--mint); outline-offset: 1px; }
-.browser-pane .browser-tree { flex: 1 1 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.browser-pane .browser-tree { flex: 1 1 0; overflow: auto; overscroll-behavior: contain; }
 .browser-empty-state { margin: 12px 6px; color: var(--text-secondary); font-size: 11px; line-height: 1.45; }
 
 /* The add menu is a portal popover, so opening it never pushes the library. */
@@ -49,7 +49,6 @@
   box-sizing: border-box;
   box-shadow: 0 16px 40px rgb(0 0 0 / 38%);
   overscroll-behavior: contain;
-  scrollbar-gutter: stable;
 }
 .plugin-ux-picker .plugin-browser-search { position: sticky; top: 0; z-index: 2; width: 100%; border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; background: var(--surface-0); }
 .plugin-ux-picker .plugin-browser-search:focus { border-color: var(--mint); box-shadow: 0 0 0 2px color-mix(in srgb, var(--mint) 22%, transparent); }

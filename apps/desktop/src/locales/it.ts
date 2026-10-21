@@ -4,6 +4,19 @@ import type { MessageKey } from "./en";
 /** Italian UI dictionary. Keys must exactly match the English dictionary. */
 export const it: Record<MessageKey, string> = {
   ...en,
+  "piano.eventValue": "Valore evento",
+  "piano.expression": "Espressione",
+  "hub.columnName": "Nome",
+  "hub.columnLastOpened": "Ultima apertura",
+
+  "clip.mute": "Silenzia clip",
+  "clip.unmute": "Riattiva clip",
+  "clip.noteCount": "Note",
+  "clip.pitchRange": "Estensione",
+  "clip.averageVelocity": "Velocity media",
+  "export.readinessDetails": "Caricamento degli strumenti esterni",
+  "export.readinessExplanation": "Gli strumenti esterni non condividono un segnale di caricamento completato. Prima del rendering è previsto un tempo di preparazione. Controlla l’audio esportato dopo aver caricato un suono di grandi dimensioni.",
+
   "acp.settledOk": "Le attività in background sono terminate",
   "acp.settledOkDetail": "Importazione ed esportazione sono terminate. La qualità audio non è stata verificata.",
   "acp.settledIncomplete": "Un'attività in background richiede attenzione",
@@ -758,8 +771,9 @@ export const it: Record<MessageKey, string> = {
   "browser.removeFolder": "Rimuovi cartella",
   "browser.removeFolderNamed": "Rimuovi la cartella {folder}",
   "browser.noLoopFolders": "Nessuna cartella registrata.",
-  "browser.loopIndexCapacityExceeded": "La capacità dell’indice dei loop è stata raggiunta. Apri Cartelle, rimuovi alcune cartelle dall’indice e scegli Aggiorna i loop. I file audio non vengono eliminati.",
+  "browser.loopIndexCapacityExceeded": "L’indice dei loop ha raggiunto la capacità massima. Rimuovi cartelle in Impostazioni → Libreria loop, poi aggiorna i loop. I file audio non vengono eliminati.",
   "browser.chooseLoopFolder": "Scegli una cartella di loop WAV",
+  "browser.manageFoldersInSettings": "Gestisci le cartelle dei loop nelle impostazioni.",
   "browser.previewLoop": "Ascolta {name}",
   "browser.addLoop": "Aggiungi {name} alla timeline",
   "browser.audioLoop": "Loop audio",

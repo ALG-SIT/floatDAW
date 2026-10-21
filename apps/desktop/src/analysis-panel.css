@@ -1,5 +1,5 @@
 /* Context-panel Analysis tab and the MCP integrations settings section. Theme tokens only. */
-.analysis-panel { display: grid; gap: 12px; }
+.analysis-panel { display: grid; align-content: start; gap: 12px; }
 .analysis-controls { display: flex; gap: 8px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
 .analysis-scope { display: inline-flex; gap: 4px; }
 .analysis-scope button.active { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
@@ -27,7 +27,7 @@
 .analysis-stats dt { font-size: 11px; color: var(--text-secondary); }
 .analysis-stats dd { margin: 0; font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .analysis-stats dd small { font-size: 10px; font-weight: 400; margin-left: 3px; color: var(--text-secondary); }
-.analysis-notes, .analysis-targets, .analysis-bands, .analysis-clips, .analysis-track-peaks ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.analysis-notes, .analysis-targets, .analysis-bands, .analysis-clips { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .analysis-notes li, .analysis-targets li { font-size: 12px; padding-left: 8px; border-left: 3px solid var(--line); }
 .analysis-target-head { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; }
 .analysis-bands li { display: grid; grid-template-columns: minmax(96px, 38%) 1fr 48px; gap: 8px; align-items: center; font-size: 11px; }
@@ -35,13 +35,10 @@
 .analysis-band-bar > div { height: 100%; background: var(--accent); }
 .analysis-band-value { text-align: right; font-variant-numeric: tabular-nums; }
 .analysis-clips { grid-template-columns: repeat(auto-fill, minmax(64px, 1fr)); font-size: 11px; font-variant-numeric: tabular-nums; }
-.analysis-track-peaks li { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; padding: 2px 6px; border-radius: 4px; font-variant-numeric: tabular-nums; }
 .sev-ok { color: var(--success); border-left-color: var(--success) !important; }
 .sev-info { color: var(--text-secondary); }
 .sev-warn { color: var(--warning); border-left-color: var(--warning) !important; }
 .sev-danger { color: var(--danger); border-left-color: var(--danger) !important; }
-.analysis-track-peaks li.sev-warn { background: var(--warning-soft); }
-.analysis-track-peaks li.sev-danger { background: var(--danger-soft); }
 
 .mcp-integrations { display: grid; gap: 10px; }
 .mcp-endpoint { font-size: 13px; padding: 8px 12px; background: var(--surface-2); border-radius: 4px; }
@@ -98,11 +95,3 @@
 .analysis-spectrum .g-value.flagged { fill: var(--danger); font-weight: 700; }
 .analysis-spectrum .g-band-label { fill: var(--text-primary); font-size: 11px; }
 .g-clip { fill: var(--danger); }
-
-.analysis-track-peaks li { display: grid; grid-template-columns: minmax(48px, 30%) 1fr 72px; gap: 8px; align-items: center; }
-.analysis-peak-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.analysis-peak-bar { display: block; height: 8px; background: var(--surface-3); border-radius: 4px; overflow: hidden; }
-.analysis-peak-bar .fill { display: block; height: 100%; background: var(--success); }
-.analysis-peak-bar .fill.warn { background: var(--warning); }
-.analysis-peak-bar .fill.danger { background: var(--danger); }
-.analysis-peak-value { text-align: right; }

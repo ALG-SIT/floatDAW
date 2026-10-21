@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { renderToString } from "react-dom/server";
-import Timeline, { timelineContentHeight } from "./Timeline";
+import Timeline, { timelineContentHeight, timelineTempoViewport, timelineLoopPixels } from "./Timeline";
 import type { ClipDetail, TrackDetail } from "./types";
 
 function clip(clipId: string, start: number, len: number): ClipDetail {
@@ -32,6 +32,27 @@ describe("Timeline split rendering", () => {
 
     expect((html.match(/class="timeline-region"/g) ?? [])).toHaveLength(2);
     expect((html.match(/role="option"/g) ?? [])).toHaveLength(2);
+  });
+});
+
+describe("Shared ruler ordering", () => {
+  it("places the shared ruler before the tempo lane and offsets tracks below both", () => {
+    const track: TrackDetail = {
+      track_id: "track", kind: "audio", name: "Audio", gain_db: 0, pan: 0,
+      mute: false, solo: false, effects: [], plugin_health: [], automation: [], clips: [clip("one", 0, 500)],
+    };
+    const html = renderToString(<Timeline
+      tracks={[track]} markers={[]} sampleRate={48_000} tempoBpm={120} revision={2}
+      playheadSample={0} playing={false} selectedClipIds={new Set()} lastSelectedClipId={null}
+      snapMode="off" onSnapModeChange={() => {}} onSelectionChange={() => {}}
+      onApplyBatch={() => {}} onApplyInternalBatch={() => {}} onConsolidate={() => {}}
+      loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={new Set()} parameterMetadata={[]}
+      renderTempoLane={() => <section>Tempo graph</section>}
+    />);
+    expect((html.match(/class="timeline-sticky-ruler"/g) ?? [])).toHaveLength(1);
+    expect(html.indexOf('class="timeline-sticky-ruler"')).toBeLessThan(html.indexOf('class="timeline-tempo-lane"'));
+    expect(html.indexOf('class="timeline-tempo-lane"')).toBeLessThan(html.indexOf('class="timeline-region-layer"'));
+    expect(html).toContain("top:163px");
   });
 });
 
@@ -96,4 +117,40 @@ it("only draws automation curves for expanded tracks and keeps native fader valu
   const cy = Number(expanded.match(/cy="([^"]+)"/)?.[1]);
   expect(cy).toBeGreaterThanOrEqual(0);
   expect(cy).toBeLessThanOrEqual(60);
+});
+
+
+describe("Tempo lane arrangement geometry", () => {
+  it("uses sample spacing across tempo changes and follows scrolling, zoom and resize", () => {
+    const timebase = {
+      startSample: 0, endSample: 240_000, widthPx: 1000, heightPx: 400,
+      trackCount: 1, laneHeightPx: 80, sampleRate: 48_000, tempoBpm: 120, dpr: 1,
+      tempoChanges: [
+        { id: "origin", start_beat: 0, start_sample: 0, bpm: 120, curve: "constant" as const },
+        { id: "slow", start_beat: 3_840_000, start_sample: 96_000, bpm: 60, curve: "constant" as const },
+      ],
+    };
+    const initial = timelineTempoViewport({ startSample: 0, samplesPerPixel: 240 }, 1000, timebase);
+    expect(initial.tickToX(3_840_000)).toBe(400);
+    expect(initial.tickToX(5_760_000)).toBe(800);
+    expect(initial.xToTick(800)).toBe(5_760_000);
+    const scrolled = timelineTempoViewport({ startSample: 48_000, samplesPerPixel: 240 }, 1000, timebase);
+    expect(scrolled.tickToX(3_840_000)).toBe(200);
+    const zoomed = timelineTempoViewport({ startSample: 48_000, samplesPerPixel: 120 }, 600, timebase);
+    expect(zoomed.tickToX(3_840_000)).toBe(400);
+    expect(zoomed.xToTick(400)).toBe(3_840_000);
+    expect(zoomed.endTick).toBe(4_320_000);
+  });
+});
+
+
+describe("Shared loop highlight", () => {
+  it("uses the shared sample viewport for zoom, scroll and clipped range boundaries", () => {
+    expect(timelineLoopPixels(24_000, 96_000, { startSample: 0, samplesPerPixel: 240 }, 800))
+      .toEqual({ left: 100, width: 300, startVisible: true, endVisible: true });
+    expect(timelineLoopPixels(24_000, 96_000, { startSample: 48_000, samplesPerPixel: 120 }, 300))
+      .toEqual({ left: 0, width: 300, startVisible: false, endVisible: false });
+    expect(timelineLoopPixels(24_000, 96_000, { startSample: 96_000, samplesPerPixel: 120 }, 300)).toBeNull();
+    expect(timelineLoopPixels(96_000, 24_000, { startSample: 0, samplesPerPixel: 240 }, 800)).toBeNull();
+  });
 });

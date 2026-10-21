@@ -4,6 +4,19 @@ import type { MessageKey } from "./en";
 /** Vietnamese UI dictionary. Keys must exactly match the English dictionary. */
 export const vi: Record<MessageKey, string> = {
   ...en,
+  "piano.eventValue": "Giá trị sự kiện",
+  "piano.expression": "Biểu cảm",
+  "hub.columnName": "Tên",
+  "hub.columnLastOpened": "Mở lần cuối",
+
+  "clip.mute": "Tắt tiếng clip",
+  "clip.unmute": "Bật tiếng clip",
+  "clip.noteCount": "Số nốt",
+  "clip.pitchRange": "Âm vực",
+  "clip.averageVelocity": "Lực nhấn trung bình",
+  "export.readinessDetails": "Tải nhạc cụ bên ngoài",
+  "export.readinessExplanation": "Các nhạc cụ bên ngoài không dùng chung tín hiệu tải xong. Có thời gian chuẩn bị trước khi kết xuất. Hãy kiểm tra âm thanh xuất ra sau khi tải âm sắc lớn.",
+
   "acp.settledOk": "Tác vụ nền đã hoàn tất",
   "acp.settledOkDetail": "Tác vụ nhập và xuất đã hoàn tất. Chất lượng âm thanh chưa được kiểm chứng.",
   "acp.settledIncomplete": "Tác vụ nền cần được chú ý",
@@ -747,8 +760,9 @@ export const vi: Record<MessageKey, string> = {
   "browser.removeFolder": "Xóa thư mục",
   "browser.removeFolderNamed": "Xóa thư mục {folder}",
   "browser.noLoopFolders": "Chưa có thư mục nào được đăng ký.",
-  "browser.loopIndexCapacityExceeded": "Đã đạt giới hạn dung lượng chỉ mục loop. Mở Thư mục, xóa bớt thư mục khỏi chỉ mục rồi chọn Làm mới loop. Các tệp âm thanh sẽ không bị xóa.",
+  "browser.loopIndexCapacityExceeded": "Chỉ mục vòng lặp đã đầy. Xóa đăng ký thư mục trong Cài đặt → Thư viện vòng lặp rồi làm mới vòng lặp. Tệp âm thanh không bị xóa.",
   "browser.chooseLoopFolder": "Chọn thư mục chứa loop WAV",
+  "browser.manageFoldersInSettings": "Quản lý thư mục vòng lặp trong Cài đặt.",
   "browser.previewLoop": "Nghe thử {name}",
   "browser.addLoop": "Thêm {name} vào dòng thời gian",
   "browser.audioLoop": "Loop âm thanh",

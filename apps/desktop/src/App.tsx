@@ -1,9 +1,11 @@
+import { TempoLane } from "./components/TempoLane";
+import { AppIcon } from "./components/AppIcon";
+import { TransportTempoInput } from "./components/TransportTempoInput";
 import ExternalPartnerPanel from "./components/ExternalPartnerPanel";
 import { PartnerComposer } from "./components/PartnerComposer";
 import { PartnerMessageFrame } from "./components/PartnerMessageFrame";
-import type { PartnerBackend } from "./acp";
+import { readPartnerBackendPreference, writePartnerBackendPreference, subscribePartnerBackendPreference, type PartnerBackend, type AcpAgent, type AcpSettingsController } from "./acp";
 import { handleNativeTextEdit } from "./nativeTextEdit";
-import { ClipPreview } from "./components/ClipPreview";
 import { availableBottomTabsFor, resolveBottomTab, type BottomTab } from "./bottomTabs";
 import { AddTrackModal } from "./components/AddTrackModal";
 import "./workspace-functional.css";
@@ -48,10 +50,8 @@ import { applyThemePreference } from "./theme";
 import { SaveTemplateModal } from "./components/SaveTemplateModal";
 import { CommandPalette } from "./components/CommandPalette";
 import { ShortcutsDialog, shortcutHint } from "./components/ShortcutsDialog";
-import { TempoMapEditor } from "./components/TempoMapEditor";
 import { useUndoNotice } from "./useUndoNotice";
 import { AuditionScheduler } from "./auditionScheduler";
-import { normalizeClipGainFromPeaks } from "./clipNormalize";
 import { TrackSends, sendRouteKey } from "./components/TrackSends";
 import { ChannelStripInserts } from "./components/ChannelStripInserts";
 import { LoopLibrary, type LoopLibraryIndexStatus, type SemanticLoopResult } from "./components/LoopLibrary";
@@ -195,8 +195,6 @@ import { useModalFocus } from "./useModalFocus";
 import { TransportOptions } from "./components/TransportOptions";
 import { ContextInspector } from "./components/ContextInspector";
 import type { InspectorSelection } from "./components/ContextInspector";
-import { buildAbstractTrackBatch } from "./components/ContextInspector";
-import type { AbstractControl } from "./components/ContextInspector";
 import { ProjectStart } from "./components/ProjectStart";
 import { CloseButton } from "./components/CloseButton";
 import { formatPluginIdName } from "./components/PluginEditorPage";
@@ -232,7 +230,6 @@ import type {
   DesktopState,
   DiffChange,
   Draft,
-  Fade,
   MediaIssue,
   MidiNote,
   ParameterMetadata,
@@ -538,15 +535,17 @@ export const PIANO_ROLL_MIN_DOCK_HEIGHT = 280;
 
 export function clampBottomHeight(
   value: unknown,
-  editorHeight: number
+  editorHeight: number,
+  minTimelineHeight = 180,
+  minDockHeight = 200,
 ): number {
   let num = Number(value);
   if (value === null || value === undefined || isNaN(num)) {
     num = 360;
   }
-  const minHeight = 200; // dock >= 200px
   const availableHeight = editorHeight - 120;
-  const maxHeight = Math.max(minHeight, availableHeight - 180); // timeline >= 180px
+  const maxHeight = Math.max(200, availableHeight - minTimelineHeight);
+  const minHeight = Math.min(maxHeight, Math.max(200, minDockHeight));
   return Math.max(minHeight, Math.min(maxHeight, num));
 }
 
@@ -1170,255 +1169,6 @@ export function makeLegatoNotesCommand(
   };
 }
 
-function fadeMs(fade: Fade | null, sampleRate: number): number {
-  if (!fade || fade.len.type !== "samples") {
-    return 0;
-  }
-  return Math.round((fade.len.value / sampleRate) * 1000);
-}
-
-function makeFade(ms: number, curve: Fade["curve"], sampleRate: number): Fade | null {
-  if (!Number.isFinite(ms) || ms <= 0) {
-    return null;
-  }
-  return {
-    len: { type: "samples", value: Math.round((ms / 1000) * sampleRate) },
-    curve,
-  };
-}
-
-interface ClipInspectorProps {
-  clip: ClipDetail;
-  trackName: string;
-  clipLabel: string;
-  sampleRate: number;
-  busy: boolean;
-  onApplyBatch: (batch: Batch) => Promise<boolean>;
-}
-
-
-
-function ClipInspector({
-  clip,
-  trackName,
-  clipLabel,
-  sampleRate,
-  busy,
-  onApplyBatch,
-}: ClipInspectorProps) {
-  const { t } = useI18n();
-  const [gain, setGain] = useState(clip.gain_db);
-  const [fadeInMs, setFadeInMs] = useState(() => fadeMs(clip.fades.fade_in, sampleRate));
-  const [fadeOutMs, setFadeOutMs] = useState(() => fadeMs(clip.fades.fade_out, sampleRate));
-  const [fadeInCurve, setFadeInCurve] = useState<Fade["curve"]>(
-    clip.fades.fade_in?.curve ?? "linear",
-  );
-  const [fadeOutCurve, setFadeOutCurve] = useState<Fade["curve"]>(
-    clip.fades.fade_out?.curve ?? "equal_power",
-  );
-  const initialStretch = clip.content.type === "audio" ? clip.content.value.stretch : { type: "none" as const };
-  const [stretchMode, setStretchMode] = useState(initialStretch.type);
-  const [stretchFactor, setStretchFactor] = useState(
-    initialStretch.type === "rate" ? initialStretch.value : 1,
-  );
-  const audioContent = clip.content.type === "audio" ? clip.content.value : null;
-  const [pitchSemitones, setPitchSemitones] = useState(audioContent?.pitch_semitones ?? 0);
-  useEffect(() => {
-    setGain(clip.gain_db);
-    setFadeInMs(fadeMs(clip.fades.fade_in, sampleRate));
-    setFadeOutMs(fadeMs(clip.fades.fade_out, sampleRate));
-    setFadeInCurve(clip.fades.fade_in?.curve ?? "linear");
-    setFadeOutCurve(clip.fades.fade_out?.curve ?? "equal_power");
-    const stretch = clip.content.type === "audio" ? clip.content.value.stretch : { type: "none" as const };
-    setStretchMode(stretch.type);
-    setStretchFactor(stretch.type === "rate" ? (stretch.value ?? 1) : 1);
-    setPitchSemitones(clip.content.type === "audio" ? (clip.content.value.pitch_semitones ?? 0) : 0);
-  }, [clip.clip_id, clip.gain_db, clip.fades, clip.content, sampleRate]);
-
-  const commitGain = async (next = gain) => {
-    if (next !== clip.gain_db) {
-      const applied = await onApplyBatch({
-        label: t("cmd.setClipGain"),
-        commands: [
-          { kind: "set_clip_gain", payload: { clip: clip.clip_id, gain: next } },
-        ],
-      });
-      if (!applied) setGain(clip.gain_db);
-    }
-  };
-  const commitFade = (edge: "start" | "end") => {
-    const ms = edge === "start" ? fadeInMs : fadeOutMs;
-    const curve = edge === "start" ? fadeInCurve : fadeOutCurve;
-    onApplyBatch({
-      label: edge === "start" ? t("cmd.setFadeIn") : t("cmd.setFadeOut"),
-      commands: [
-        {
-          kind: "set_fade",
-          payload: {
-            clip: clip.clip_id,
-            edge,
-            fade: makeFade(ms, curve, sampleRate),
-          },
-        },
-      ],
-    });
-  };
-
-  return (
-    <section className="clip-inspector">
-      <div className="section-heading">
-        <div>
-          <h2>{t("clip.title")}</h2>
-          <span>
-            {trackName} · {clipLabel}
-          </span>
-        </div>
-      </div>
-      {clip.content.type === "audio" && <div className="mix-grid">
-        <div className="clip-gain-knob"><span>{t("track.gain")}</span>
-          <Knob label={t("clip.gainLabel", { gain: gain.toFixed(1) })} value={gain} min={-60} max={12} step={0.5} defaultValue={0}
-            disabled={busy} format={value => `${value.toFixed(1)} dB`} onChange={setGain} onCommit={commitGain} onCancel={() => setGain(clip.gain_db)} />
-        </div>
-        <label>
-          <span>{t("clip.fadeIn")}</span>
-          <input
-            type="number"
-            min="0"
-            step="10"
-            value={fadeInMs}
-            disabled={busy}
-            onChange={(event) => setFadeInMs(Number(event.target.value))}
-            onBlur={() => commitFade("start")}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                commitFade("start");
-              }
-            }}
-          />
-        </label>
-        <label>
-          <span>{t("clip.fadeInCurve")}</span>
-          <select
-            value={fadeInCurve}
-            disabled={busy}
-            onChange={(event) => {
-              setFadeInCurve(event.target.value as Fade["curve"]);
-            }}
-            onBlur={() => commitFade("start")}
-          >
-            <option value="linear">{t("clip.curveLinear")}</option>
-            <option value="equal_power">{t("clip.curveEqualPower")}</option>
-          </select>
-        </label>
-        <label>
-          <span>{t("clip.fadeOut")}</span>
-          <input
-            type="number"
-            min="0"
-            step="10"
-            value={fadeOutMs}
-            disabled={busy}
-            onChange={(event) => setFadeOutMs(Number(event.target.value))}
-            onBlur={() => commitFade("end")}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                commitFade("end");
-              }
-            }}
-          />
-        </label>
-        <label>
-          <span>{t("clip.fadeOutCurve")}</span>
-          <select
-            value={fadeOutCurve}
-            disabled={busy}
-            onChange={(event) => {
-              setFadeOutCurve(event.target.value as Fade["curve"]);
-            }}
-            onBlur={() => commitFade("end")}
-          >
-            <option value="linear">{t("clip.curveLinear")}</option>
-            <option value="equal_power">{t("clip.curveEqualPower")}</option>
-          </select>
-        </label>
-      </div>}
-      {clip.content.type === "audio" && (
-        <details className="clip-advanced"><summary>{t("song.details")}</summary><div className="clip-advanced-fields">
-          <label>
-            <span>{t("clip.timeStretch")}</span>
-            <select value={stretchMode} disabled={busy} onChange={(event) => setStretchMode(event.target.value as typeof stretchMode)}>
-              <option value="none">{t("clip.stretchNone")}</option>
-              <option value="rate">{t("clip.stretchFactor")}</option>
-              <option value="fit_musical_length">{t("clip.stretchWarp")}</option>
-            </select>
-          </label>
-          <label>
-            <span>{t("clip.durationFactor")}</span>
-            <input type="number" min="0.25" max="4" step="0.05" value={stretchFactor}
-              disabled={busy || stretchMode !== "rate"}
-              onChange={(event) => setStretchFactor(Number(event.target.value))} />
-          </label>
-          <button disabled={busy || !Number.isFinite(stretchFactor) || stretchFactor <= 0} onClick={() => onApplyBatch({
-            label: t("cmd.setClipStretch"),
-            commands: [{ kind: "set_clip_stretch", payload: {
-              clip_id: clip.clip_id,
-              mode: stretchMode === "rate"
-                ? { type: "rate", value: stretchFactor }
-                : { type: stretchMode },
-              factor: stretchFactor,
-            } }],
-          })}>{t("clip.applyStretch")}</button>
-          <label>
-            <span>{t("clip.pitchSemitones")}</span>
-            <input type="number" min="-24" max="24" step="0.01" value={pitchSemitones}
-              disabled={busy} onChange={(event) => setPitchSemitones(Number(event.target.value))} />
-          </label>
-          <button disabled={busy || !Number.isFinite(pitchSemitones) || pitchSemitones < -24 || pitchSemitones > 24}
-            onClick={() => onApplyBatch({ label: t("cmd.setClipPitch"), commands: [{ kind: "set_clip_pitch",
-              payload: { clip: clip.clip_id, semitones: pitchSemitones } }] })}>
-            {t("clip.applyPitch")}
-          </button>
-          <label>
-            <input type="checkbox" checked={audioContent?.looped ?? false} disabled={busy}
-              onChange={(event) => onApplyBatch({ label: t("cmd.setClipLoop"), commands: [{ kind: "set_clip_loop",
-                payload: { clip: clip.clip_id, looped: event.target.checked } }] })} />
-            <span>{t("clip.loopSource")}</span>
-          </label>
-          <button
-            className="normalize-button"
-            disabled={busy}
-            onClick={async () => {
-              const audioVal = clip.content.type === "audio" ? clip.content.value : null;
-              if (!audioVal) return;
-              try {
-                const query = (channel: number) => invoke<{ data: number[]; channels: number }>("query_peaks_with_coverage", {
-                  mediaId: audioVal.media_id, channel, startFrame: audioVal.source_start,
-                  endFrame: audioVal.source_start + audioVal.source_len, bins: 1,
-                });
-                await normalizeClipGainFromPeaks(query, gain => {
-                  onApplyBatch({
-                    label: t("cmd.normalizeClip"),
-                    commands: [
-                      {
-                        kind: "set_clip_gain",
-                        payload: { clip: clip.clip_id, gain },
-                      },
-                    ],
-                  });
-                });
-              } catch (err) {
-                console.error("failed to query peaks for normalization:", err);
-              }
-            }}
-          >
-            {t("clip.normalize")}
-          </button>
-        </div></details>
-      )}
-    </section>
-  );
-}
-
 interface MediaIssuesProps {
   issues: MediaIssue[];
   busy: boolean;
@@ -1558,7 +1308,19 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const aiPromptRef = useRef<HTMLTextAreaElement>(null);
   const [playingPreview, setPlayingPreview] = useState<string | null>(null);
   const [aiAnnouncement, setAiAnnouncement] = useState("");
-  const [partnerBackend, setPartnerBackend] = useState<PartnerBackend>("builtin");
+  const [partnerBackend, setPartnerBackendState] = useState<PartnerBackend>(readPartnerBackendPreference);
+  const setPartnerBackend = useCallback((backend: PartnerBackend) => {
+    setPartnerBackendState(backend);
+    writePartnerBackendPreference(backend);
+  }, []);
+  useEffect(() => subscribePartnerBackendPreference(setPartnerBackendState), []);
+  const [acpControllers, setAcpControllers] = useState<Record<AcpAgent, AcpSettingsController | null>>({ codex: null, claude: null });
+  const updateCodexSettings = useCallback((controller: AcpSettingsController | null) => {
+    setAcpControllers(previous => previous.codex === controller ? previous : { ...previous, codex: controller });
+  }, []);
+  const updateClaudeSettings = useCallback((controller: AcpSettingsController | null) => {
+    setAcpControllers(previous => previous.claude === controller ? previous : { ...previous, claude: controller });
+  }, []);
   const [externalBusy, setExternalBusy] = useState(false);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const chatViewportRef = useRef<HTMLDivElement | null>(null);
@@ -1749,14 +1511,22 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const [showAddTrack, setShowAddTrack] = useState(false);
   const [contextTab, setContextTab] = useState<"partner" | "history" | "analysis">("partner");
   const [layoutProfile, setLayoutProfile] = useState<"compose" | "mix" | "partner">("compose");
+  const [tempoMapOpen, setTempoMapOpen] = useState(false);
   const [browserOpen, setBrowserOpen] = useState(true);
   const [contextOpen, setContextOpen] = useState(false);
   const [selectedSectionId, setSelectedSectionId] = useState<string | null>(null);
   const panelOpener = useRef<HTMLElement | null>(null);
-  const closeContext = useCallback(() => { setContextOpen(false); panelOpener.current?.focus(); }, []);
+  const closeContext = useCallback(() => {
+    setContextOpen(false);
+    requestAnimationFrame(() => {
+      const opener = panelOpener.current;
+      if (opener?.isConnected && opener !== document.body && opener.getClientRects().length > 0) opener.focus();
+      else document.querySelector<HTMLButtonElement>(".context-toggle")?.focus();
+    });
+  }, []);
   useEffect(() => {
     if (!contextOpen) return;
-    document.querySelector<HTMLButtonElement>(".context-header .close-button")?.focus();
+    document.querySelector<HTMLButtonElement>('.ai-pane [role="tab"][aria-selected="true"]')?.focus();
     const close = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !event.defaultPrevented) { event.preventDefault(); closeContext(); }
     };
@@ -1790,8 +1560,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   // the side-panel slot. Contextual actions must therefore reveal the dock;
   // otherwise a successful action changes an invisible panel.
   const revealContextPanel = useCallback(
-    (tab: "partner" | "inspector" | "history" | "analysis") => {
-      panelOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    (tab: "partner" | "inspector" | "history" | "analysis", opener?: HTMLElement) => {
+      panelOpener.current = opener ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
       if (tab === "inspector") {
         setBrowserTab("inspector");
         setBrowserOpen(true);
@@ -1820,6 +1590,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     };
   }, []);
 
+  const [bottomTab, setBottomTab] = useState<BottomTab>("mixer");
   const [bottomHeight, setBottomHeight] = useState(() => {
     let saved: string | null = null;
     if (typeof window !== "undefined") {
@@ -1834,12 +1605,12 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   useEffect(() => {
     const editorPane = document.querySelector(".editor-pane");
     const editorHeight = editorPane ? editorPane.getBoundingClientRect().height : windowHeight;
-    const clamped = clampBottomHeight(bottomHeight, editorHeight);
+    const clamped = clampBottomHeight(bottomHeight, editorHeight, bottomTab === "piano" ? 80 : 180, bottomTab === "piano" ? 520 : 200);
     if (clamped !== bottomHeight) {
       setBottomHeight(clamped);
       localStorage.setItem("float-bottom-height", String(clamped));
     }
-  }, [windowHeight, bottomHeight]);
+  }, [windowHeight, bottomHeight, bottomTab]);
 
   const isNarrow = windowWidth <= 1366;
 
@@ -1880,16 +1651,16 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
     let nextHeight = bottomHeight;
     if (e.key === "ArrowUp") {
-      nextHeight = clampBottomHeight(bottomHeight + 10, editorHeight);
+      nextHeight = clampBottomHeight(bottomHeight + 10, editorHeight, bottomTab === "piano" ? 80 : 180, bottomTab === "piano" ? 520 : 200);
     } else if (e.key === "ArrowDown") {
-      nextHeight = clampBottomHeight(bottomHeight - 10, editorHeight);
+      nextHeight = clampBottomHeight(bottomHeight - 10, editorHeight, bottomTab === "piano" ? 80 : 180, bottomTab === "piano" ? 520 : 200);
     } else {
       return;
     }
     e.preventDefault();
     setBottomHeight(nextHeight);
     localStorage.setItem("float-bottom-height", String(nextHeight));
-  }, [bottomHeight]);
+  }, [bottomHeight, bottomTab]);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [browserQuery, setBrowserQuery] = useState("");
@@ -1919,13 +1690,16 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     stage?: string;
   }>(null);
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
-  const [bottomTab, setBottomTab] = useState<BottomTab>("mixer");
   const [bottomOpen, setBottomOpen] = useState(true);
   const bottomToggleRef = useRef<HTMLButtonElement>(null);
   const openBottomTab = useCallback((tab: BottomTab) => {
     setBottomTab(tab === "device" ? "mixer" : tab);
     setBottomOpen(true);
-  }, []);
+    if (tab === "piano") {
+      const height = document.querySelector(".editor-pane")?.getBoundingClientRect().height ?? windowHeight;
+      setBottomHeight(previous => clampBottomHeight(Math.max(previous, 640), height, 80, 520));
+    }
+  }, [windowHeight]);
 
   const pluginHealthAttentionRef = useRef<HTMLDetailsElement | null>(null);
   const pendingPluginHealthTargetRef = useRef<{ trackId: string; effectId: string } | null>(null);
@@ -2540,6 +2314,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         error: null,
         done: false,
         warnings: [],
+        readiness_notes: [],
         degraded: false,
       });
 
@@ -2564,6 +2339,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         error: errorMessage(error),
         done: true,
         warnings: [],
+        readiness_notes: [],
         degraded: false,
       });
     }
@@ -3098,7 +2874,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         // focus stayed on its toggle, matching the Assist/Details panel.
         if (browserOpen && !event.defaultPrevented) {
           setBrowserOpen(false);
-          browserToggleRef.current?.focus();
+          requestAnimationFrame(() => browserToggleRef.current?.focus());
         }
       }
     };
@@ -4018,22 +3794,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       dispatch({ type: "error", error: errorMessage(error) });
     }
   };
-  const refreshLoopIndex = useCallback(async () => {
-    if (loopIndexRefreshActiveRef.current) return;
-    loopIndexRefreshActiveRef.current = true;
-    setLoopIndexRefreshBusy(true);
-    try {
-      await invoke("refresh_loop_library_index");
-      setLoopEntries(await invoke<LoopEntry[]>("list_loop_library"));
-      invalidateLoopSearch();
-      await resumeLatestSemanticLoopSearch();
-    } catch (error) {
-      dispatch({ type: "error", error: errorMessage(error) });
-    } finally {
-      loopIndexRefreshActiveRef.current = false;
-      setLoopIndexRefreshBusy(false);
-    }
-  }, [invalidateLoopSearch, resumeLatestSemanticLoopSearch]);
   const removeLoopFolder = useCallback(async (folder: string) => {
     if (loopIndexRefreshActiveRef.current) return;
     loopIndexRefreshActiveRef.current = true;
@@ -4100,6 +3860,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     "project.new": () => { if (!cannotSwitchProject) void run(() => invoke("return_to_startup_hub")); },
     "project.open": () => { if (!cannotSwitchProject) void run(() => invoke("return_to_startup_hub")); },
     "project.save": () => { if (!ui.busy) void saveProject(); },
+    "project.save_template": () => { if (!ui.busy && !isSaving) setShowSaveTemplate(true); },
+    "transport.export": () => { if (!ui.busy) setShowExportDialog(true); },
     "edit.undo": () => { if (!ui.busy && ui.project?.can_undo) void run(() => invoke("undo")); },
     "edit.redo": () => { if (!ui.busy && ui.project?.can_redo) void run(() => invoke("redo")); },
     "transport.play": () => { if (!ui.busy) void controlTransport(transport?.playing ? "stop" : "play"); },
@@ -4186,33 +3948,26 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         event.preventDefault();
         event.stopPropagation();
         setBrowserOpen(false);
-        browserToggleRef.current?.focus();
+        requestAnimationFrame(() => browserToggleRef.current?.focus());
       }}>
-        <div className="pane-header">
-          <div className="pane-title">
-            <span className="eyebrow">{t("browser.library")}</span>
-            <h2>{t("browser.title")}</h2>
-          </div>
-          <button type="button" className="pane-close-btn icon-button" aria-label={t("browser.close")} title={t("browser.close")} onClick={() => { setBrowserOpen(false); browserToggleRef.current?.focus(); }}><Icon name="sidebarClose" /></button>
-          <label className={`search-field${browserTab === "inspector" ? " inspector-search-placeholder" : ""}`}>
+        <div className="context-header browser-header">
+          <PanelTabs<typeof browserTab> className="browser-tabs" label={t("browser.categoriesAriaLabel")} idPrefix="browser"
+            active={browserTab} onSelect={tab => { setBrowserTab(tab); setEffectBrowser(null); }} controls={tab => tab === "inspector" ? "browser-panel-inspector" : "browser-results"} tabs={[
+              { id: "inspector", label: t("context.tabInspector") },
+              { id: "loops", label: t("browser.loops") }, { id: "sections", label: t("song.sections") },
+            ]} />
+        </div>
+        <div className="browser-search-row">
+          <label className="search-field">
             <Icon name="search" />
-            <input
-              ref={browserSearchRef}
-              type="search"
-              disabled={browserTab === "inspector"}
-              aria-label={t("browser.searchPlaceholder")}
-              value={browserQuery}
-              onChange={(event) => updateBrowserQuery(event.target.value)}
-              placeholder={t("browser.searchPlaceholder")}
-            />
+            <input ref={browserSearchRef} type="search" aria-label={t("browser.searchPlaceholder")}
+              value={browserQuery} onChange={event => {
+                updateBrowserQuery(event.target.value);
+                if (browserTab !== "loops" && event.target.value) setBrowserTab("loops");
+              }} placeholder={t("browser.searchPlaceholder")} />
             {browserQuery ? <button type="button" className="browser-search-clear" aria-label={t("plugins.clearSearch")} onClick={() => { updateBrowserQuery(""); browserSearchRef.current?.focus(); }}><Icon name="close" size={14} /></button> : <kbd>{primaryShortcutLabel("F")}</kbd>}
           </label>
         </div>
-        <PanelTabs<typeof browserTab> className="browser-tabs" label={t("browser.categoriesAriaLabel")} idPrefix="browser"
-          active={browserTab} onSelect={tab => { setBrowserTab(tab); setEffectBrowser(null); }} controls={tab => tab === "inspector" ? "browser-panel-inspector" : "browser-results"} tabs={[
-            { id: "inspector", label: t("context.tabInspector") },
-            { id: "loops", label: t("browser.loops") }, { id: "sections", label: t("song.sections") },
-          ]} />
         <div id="browser-results" className={`browser-tree browser-content-${browserTab}`} role={browserTab === "inspector" ? undefined : "tabpanel"} aria-labelledby={`browser-tab-${browserTab}`} aria-label={browserTab === "inspector" ? t("context.tabInspector") : browserTab === "sections" ? t("song.sections") : t("browser.loops")}>
           {browserTab === "sections" && <SectionNavigator project={ui.project} selectedId={visibleSectionId} onSelect={selectSection} busy={ui.busy}
             onAdd={name => applyBatch({ label: t("cmd.addSectionNamed", { name }), commands: [{ kind: "add_marker", payload: { marker_id: crypto.randomUUID(), name, position: { type: "absolute", start: transport?.position_sample ?? 0 } } }] })} />}
@@ -4226,15 +3981,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             sampleRate={ui.project.sample_rate}
             busy={ui.busy}
             onApplyBatch={(batch) => {
-              // Abstract controls can insert multiple effects in one structural batch. Fence the
-              // commit to the projection that produced that batch so a second gesture cannot
-              // duplicate the chain while the first revision is still being reconciled.
               return applyBatch(batch, "ui", undefined, batch.commands.some(command => command.kind !== "set_effect_param") ? ui.project?.revision : undefined);
             }}
             onOpenPartner={() => revealContextPanel("partner")}
             onShowDeviceChain={() => openBottomTab("mixer")}
-            parameterMetadata={parameterMetadata}
-            onPreviewEffect={(effect, paramId, value) => invoke<boolean>("preview_plugin_editor_parameter", { instanceId: effect.id, paramId, value })}
             mixActions={{
               gain: selectedTrack ? pendingMix[selectedTrack.track_id]?.gain ?? selectedTrack.gain_db : undefined,
               pan: selectedTrack ? pendingMix[selectedTrack.track_id]?.pan ?? selectedTrack.pan : undefined,
@@ -4275,13 +4025,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               onTogglePreFader={toggleSendPreFader} onToggleEnabled={toggleSendEnabled}
               onRemoveSend={removeSendRoute} onAddSend={addSendRoute} onUpdateSendRoute={updateSendRoute}
             /> : undefined}
-                        terminologyMode={appSettings?.general.terminology_mode ?? "friendly"}
           /></div>
         )}
 
           {browserTab === "loops" && <>
             <p className="tree-label">{t("browser.loopLibrary")}</p>
-            {loopEntries.length > 0 && <button className="browser-folder-add" disabled={ui.busy} onClick={() => void addLoopFolder()}><Icon name="folderOpen" />{t("browser.chooseLoopFolder")}</button>}
             <LoopLibrary
               entries={loopEntries}
               semanticResults={loopSearch?.query === browserQuery.trim() ? loopSearch.results : undefined}
@@ -4305,13 +4053,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               semanticSearchPending={(loopSearch?.query === browserQuery.trim() && (loopSearch.index?.indexing === true || loopSearch.index?.retry_pending === true || loopSearch.degrade_code === "busy")) || loopIndexStatus?.indexing === true || loopIndexStatus?.retry_pending === true}
               onPollIndex={pollLoopIndexStatus}
               indexStatus={loopIndexStatus}
-              onRefreshIndex={() => void refreshLoopIndex()}
               refreshIndexBusy={loopIndexRefreshBusy}
-              loopFolders={appSettings?.library.loop_folders ?? []}
-              onRemoveFolder={(folder) => void removeLoopFolder(folder)}
               query={browserQuery}
               playingPreview={playingPreview}
-              onChooseFolder={() => void addLoopFolder()}
               onPreview={togglePreview}
               onImport={(path) => void importFiles([path], selectedTrack?.kind === "audio" ? selectedTrack.track_id : null, transport?.position_sample ?? 0)}
             />
@@ -4327,37 +4071,12 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         <div className="workspace-toolbar">
         <header className="topbar">
           <div>
-            <button ref={browserToggleRef} className="library-toggle" title={t("browser.title")} aria-label={t("browser.title")} aria-expanded={browserOpen} onClick={() => setLibraryOpen(!browserOpen)}><Icon name="sidebar" /><span className="sr-only">{t("browser.title")}</span></button>
-            <button className="project-hub-button" title={t("hub.backToHub")} aria-label={t("hub.backToHub")} disabled={cannotSwitchProject} onClick={() => void run(() => invoke("return_to_startup_hub"))}><Icon name="home" /></button>
-            <div className="brand-row"><h1>Float</h1><span role="status" title={isCaptureActive ? t("topbar.pluginStateCapturingHelp") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncompleteHelp") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePendingHelp") : undefined} className={`project-state${ui.project.has_unsaved_changes || ui.project.plugin_state_capture_incomplete || ui.project.plugin_state_capture_deferred ? " project-state-unsaved" : ""}`}>{isSaving || isCaptureActive ? t("app.saving") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncomplete") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePending") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
+            <div className="brand-row"><AppIcon /><h1>Float</h1><span role="status" title={isCaptureActive ? t("topbar.pluginStateCapturingHelp") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncompleteHelp") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePendingHelp") : undefined} className={`project-state${ui.project.has_unsaved_changes || ui.project.plugin_state_capture_incomplete || ui.project.plugin_state_capture_deferred ? " project-state-unsaved" : ""}`}>{isSaving || isCaptureActive ? t("app.saving") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncomplete") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePending") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
           </div>
           <div className="topbar-actions">
-            <button className="context-toggle" title={t("layout.contextPanels")} aria-label={t("layout.contextPanels")} aria-expanded={contextDockVisible} onClick={() => contextDockVisible ? closeContext() : revealContextPanel(contextTab)}><Icon name="sidebarRight" /></button>
-            <button
-              disabled={ui.busy}
-              onClick={() => void saveProject()}
-              className="save-project-button" aria-busy={isSaving} title={`${t("app.save")} (${shortcutHint("save")})`} aria-label={t("app.save")}
-            >
-              <Icon name="save" /><span className="sr-only">{t("app.save")}</span>
-            </button>
-            <button
-              disabled={ui.busy || isSaving}
-              onClick={() => setShowSaveTemplate(true)}
-              className="save-template-button"
-              title={t("app.saveAsTemplate")}
-              aria-label={t("app.saveAsTemplate")}
-            >
-              <Icon name="template" /><span className="sr-only">{t("app.saveAsTemplate")}</span>
-            </button>
-            <button
-              className="settings-button"
-              disabled={ui.busy}
-              onClick={() => void openSettings()}
-              title={t("app.settings")}
-              aria-label={t("app.settings")}
-            >
-              <Icon name="settings" />
-            </button>
+            <button ref={browserToggleRef} className="library-toggle" title={t("browser.title")} aria-label={t("browser.title")} aria-expanded={browserOpen} aria-pressed={browserOpen} onClick={() => setLibraryOpen(!browserOpen)}><Icon name="sidebar" /></button>
+            <button ref={bottomToggleRef} className="dock-toggle" aria-controls="bottom-editor-content" aria-expanded={bottomOpen} aria-pressed={bottomOpen} aria-label={t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} title={`${t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} (${shortcutHint("editor") ?? "⌘J"})`} onClick={() => setBottomOpen(open => !open)}><Icon name="panelBottom" /></button>
+            <button className="context-toggle" title={t("layout.contextPanels")} aria-label={t("layout.contextPanels")} aria-expanded={contextDockVisible} aria-pressed={contextDockVisible} onClick={event => contextDockVisible ? closeContext() : revealContextPanel(contextTab, event.currentTarget)}><Icon name="sidebarRight" /></button>
           </div>
         </header>
 
@@ -4448,80 +4167,14 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
           </div></TransportOptions>
           <label className="tempo-control">
-            <input
-              key={`tempo-${ui.project.tempo_bpm}`}
-              type="number"
-              min="20"
-              max="400"
-              step="0.1"
-              aria-label={t("transport.tempo")}
-              defaultValue={ui.project.tempo_bpm}
-              disabled={ui.busy}
-              onKeyDown={(event) => {
-                if (event.key !== "Enter") {
-                  return;
-                }
-                event.currentTarget.blur();
-              }}
-              onBlur={(event) => {
-                const bpm = Number(event.currentTarget.value);
-                if (!Number.isFinite(bpm) || bpm < 20 || bpm > 400) {
-                  event.currentTarget.value = String(ui.project?.tempo_bpm ?? 120);
-                  dispatch({ type: "error", error: t("transport.invalidTempo") });
-                } else if (bpm !== ui.project?.tempo_bpm) {
-                  const input = event.currentTarget;
-                  void applyBatch({
-                    label: t("cmd.setTempoBpm", { bpm }),
-                    commands: [{ kind: "set_tempo", payload: { bpm, at: null } }],
-                  }).then(applied => { if (!applied) input.value = String(ui.project?.tempo_bpm ?? 120); });
-                }
-              }}
-            />
+            <TransportTempoInput label={t("transport.tempo")} tempoBpm={ui.project.tempo_bpm}
+              tempoChanges={ui.project.tempo_changes} playheadSample={transport?.position_sample ?? 0} busy={ui.busy}
+              onInvalid={() => dispatch({ type: "error", error: t("transport.invalidTempo") })}
+              onCommit={command => applyBatch({ label: t("cmd.setTempoBpm", { bpm: command.payload.bpm }), commands: [command] })} />
             {t("transport.tempo")}
           </label>
-          <TransportOptions
-            className="tempo-map-popover"
-            icon="tempo"
-            label={ui.project.tempo_changes.length === 0 ? t("tempomap.openHint") : ui.project.tempo_changes.length === 1
-              ? t("tempomap.summary", { count: ui.project.tempo_changes.length })
-              : t("tempomap.summaryPlural", { count: ui.project.tempo_changes.length })}
-            badge={ui.project.tempo_changes.length}
-          >
-            <div className="transport-options-popover tempo-map-panel">
-              <strong className="tempo-map-title">{t("tempomap.title")}</strong>
-            <TempoMapEditor
-              meterSegments={ui.project.meter_segments}
-              changes={ui.project.tempo_changes}
-              busy={ui.busy}
-              currentBpm={ui.project.tempo_bpm}
-              t={t}
-              onAdd={(beat, bpm) => void applyBatch({
-                label: t("cmd.addTempoBpm", { bpm }),
-                commands: [{ kind: "add_tempo_change", payload: { id: crypto.randomUUID(), position: Math.round(beat * 960_000), bpm } }],
-              })}
-              onSetBpm={(id, bpm) => void applyBatch({
-                label: t("cmd.setTempoBpm", { bpm }),
-                commands: [{ kind: "set_tempo_change_bpm", payload: { id, bpm } }],
-              })}
-              onMove={(id, beat) => void applyBatch({
-                label: t("cmd.moveTempoChange"),
-                commands: [{ kind: "move_tempo_change", payload: { id, position: Math.round(beat * 960_000) } }],
-              })}
-              onDelete={id => void applyBatch({
-                label: t("cmd.deleteTempoChange"),
-                commands: [{ kind: "delete_tempo_change", payload: { id } }],
-              })}
-            />
-            </div>
-          </TransportOptions>
           <span className="spacer" />
           <div className="transport-group transport-actions">
-            <button
-              onClick={() => setShowExportDialog(true)}
-              title={t("transport.exportWav")}
-            >
-              <Icon name="exportFile" /><span className="sr-only">{t("transport.exportWav")}</span>
-            </button>
             <button
               className="transport-icon-button"
               disabled={!ui.project.can_undo || ui.busy}
@@ -4560,9 +4213,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   onAskAI={() => revealContextPanel("partner")}
                 />
               )}
-            <div className="arrangement-grid" style={{ position: "relative" }}>
+            <div className={`arrangement-grid${tempoMapOpen ? " has-tempo-lane" : ""}`} style={{ position: "relative" }}>
               <div className="track-headers">
-                <div className="track-header-ruler">{t("arrangement.tracksHeader")}</div>
+                <div className="track-header-ruler">{tempoMapOpen && <span className="track-tempo-label">{t("tempomap.title")}<small>BPM</small></span>}{t("arrangement.tracksHeader")}</div>
                 {tracks.map((track, index) => <TrackHeader key={track.track_id} track={track} index={index} selected={selectedTrackId === track.track_id} gain={pendingMix[track.track_id]?.gain ?? track.gain_db} pan={pendingMix[track.track_id]?.pan ?? track.pan}
                   isLast={index === tracks.length - 1}
                   armed={ui.project?.recording.armed_track === track.track_id}
@@ -4633,9 +4286,26 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   }}
                 />)}
                 <div className="add-track-row"><button data-testid="add-track" aria-haspopup="dialog" onClick={() => setShowAddTrack(true)}><Icon name="plus" />{t("track.addNew")}</button>
-                {selectedTrack?.kind === "midi" && <button className="primary-action" onClick={() => void createMidiClip(selectedTrack.track_id, transport?.position_sample ?? 0)}>{t("arrangement.createMidiClip")}</button>}</div>
+                </div>
               </div>
               <Timeline
+              onToggleTempoLane={() => setTempoMapOpen(open => !open)}
+              renderTempoLane={tempoMapOpen ? viewport => <TempoLane {...viewport} height={110} axisWidth={0} showHeader={false}
+                changes={ui.project?.tempo_changes ?? []}
+                meterSegments={ui.project?.meter_segments ?? []} t={t} busy={ui.busy}
+                onAdd={(beat, bpm) => applyBatch({ label: t("cmd.addTempoBpm", { bpm }),
+                  commands: [{ kind: "add_tempo_change", payload: { id: crypto.randomUUID(), position: Math.round(beat * 960_000), bpm } }] })}
+                onUpdate={(id, beat, bpm) => applyBatch({ label: t("cmd.setTempoBpm", { bpm }),
+                  commands: [
+                    { kind: "set_tempo_change_bpm", payload: { id, bpm } },
+                    { kind: "move_tempo_change", payload: { id, position: Math.round(beat * 960_000) } },
+                  ] })}
+                onSetBpm={(id, bpm) => applyBatch({ label: t("cmd.setTempoBpm", { bpm }),
+                  commands: [{ kind: "set_tempo_change_bpm", payload: { id, bpm } }] })}
+                onMove={(id, beat) => applyBatch({ label: t("cmd.moveTempoChange"),
+                  commands: [{ kind: "move_tempo_change", payload: { id, position: Math.round(beat * 960_000) } }] })}
+                onDelete={id => applyBatch({ label: t("cmd.deleteTempoChange"),
+                  commands: [{ kind: "delete_tempo_change", payload: { id } }] })} /> : undefined}
               ref={timelineRef}
               tracks={tracks}
               markers={ui.project.markers || []}
@@ -4690,14 +4360,14 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           </div>
 
         <PanelSplitter orientation="horizontal" label={t("layout.resizerMixerEditor")} value={bottomHeight}
-          min={200} max={Math.max(200, windowHeight - 300)} className="resizer-bottom" hidden={!detailVisible}
+          min={bottomTab === "piano" ? clampBottomHeight(520, windowHeight - 38, 80, 520) : 200} max={Math.max(200, windowHeight - (bottomTab === "piano" ? 200 : 300))} className="resizer-bottom" hidden={!detailVisible}
           onKeyDown={handleBottomKeyDown}
-          onResize={value => { const height = clampBottomHeight(value, document.querySelector(".editor-pane")?.getBoundingClientRect().height ?? windowHeight); setBottomHeight(height); localStorage.setItem("float-bottom-height", String(height)); }}
+          onResize={value => { const height = clampBottomHeight(value, document.querySelector(".editor-pane")?.getBoundingClientRect().height ?? windowHeight, bottomTab === "piano" ? 80 : 180, bottomTab === "piano" ? 520 : 200); setBottomHeight(height); localStorage.setItem("float-bottom-height", String(height)); }}
           onDoubleClick={() => {
             // Toggle between a compact dock and a tall editing dock.
             const editorHeight = document.querySelector(".editor-pane")?.getBoundingClientRect().height ?? windowHeight;
-            const tall = clampBottomHeight(Math.round(editorHeight * 0.6), editorHeight);
-            const next = bottomHeight >= tall - 8 ? clampBottomHeight(PIANO_ROLL_MIN_DOCK_HEIGHT, editorHeight) : tall;
+            const tall = clampBottomHeight(Math.round(editorHeight * (bottomTab === "piano" ? 0.82 : 0.6)), editorHeight, bottomTab === "piano" ? 80 : 180, bottomTab === "piano" ? 520 : 200);
+            const next = bottomHeight >= tall - 8 ? clampBottomHeight(PIANO_ROLL_MIN_DOCK_HEIGHT, editorHeight, bottomTab === "piano" ? 80 : 180, bottomTab === "piano" ? 520 : 200) : tall;
             setBottomHeight(next);
             localStorage.setItem("float-bottom-height", String(next));
           }}
@@ -4707,8 +4377,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           <div className="dock-header">
             <PanelTabs<BottomTab> className="deck-tabs" label={t("layout.editorDetailPanels")} idPrefix="bottom"
               active={bottomOpen ? activeBottomTab : null} onSelect={openBottomTab} controls="bottom-editor-content"
-              tabs={availableBottomTabs.map(id => ({ id, label: { mixer: t("tabs.mixer"), device: t("tabs.device"), piano: t("tabs.piano"), clip: t("tabs.clip") }[id] }))} />
-            <button ref={bottomToggleRef} className="dock-toggle" aria-controls="bottom-editor-content" aria-expanded={bottomOpen} aria-label={t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} title={`${t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} (${shortcutHint("editor") ?? "⌘J"})`} onClick={() => setBottomOpen(open => !open)}><Icon name="panelBottom" /></button>
+              tabs={availableBottomTabs.map(id => ({ id, label: { mixer: t("tabs.mixer"), device: t("tabs.device"), piano: t("tabs.piano") }[id] }))} />
           </div>
           <div id="bottom-editor-content" className="dock-content" hidden={!bottomOpen}>
           {activeBottomTab === "mixer" && <div className="mixer-strips">
@@ -4852,10 +4521,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   }}>{track.name}</button>}<small>{t(TRACK_KIND_KEYS[track.kind])}</small>
             </article>)}
           </div>}
-          {activeBottomTab === "clip" && selectedClip && <section className="clip-detail-dock" aria-label={t("tabs.clip")}>
-            <ClipPreview key={selectedClip.clip.clip_id} clip={selectedClip.clip} timebase={songMap(ui.project).timebase} />
-            <ClipInspector key={`${selectedClip.clip.clip_id}-${ui.project.revision}`} clip={selectedClip.clip} trackName={selectedClip.track.name} clipLabel={clipBarLabel(selectedClip.clip, songMap(ui.project).timebase, t)} sampleRate={ui.project.sample_rate} busy={ui.busy} onApplyBatch={batch => applyBatch(batch)} />
-          </section>}
           {activeBottomTab === "piano" && (selectedClip?.clip.content.type === "midi" ? (
             <PianoRoll
               clip={selectedClip.clip}
@@ -4899,12 +4564,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               { id: "partner", label: t("context.tabPartner") },
               { id: "history", label: t("context.tabHistory") }, { id: "analysis", label: t("context.tabAnalysis") },
             ]} />
-          <button type="button" className="context-close icon-button" aria-label={t("song.close")} title={t("song.close")} onClick={closeContext}><Icon name="sidebarRightClose" /></button>
         </div>
 {contextTab === "analysis" && <AnalysisPanel
           revision={ui.project?.revision ?? 0}
           loop={transport ? { enabled: transport.loop_enabled, start: transport.loop_start, end: transport.loop_end } : null}
-          tracks={tracks}
         />}
 
         <section hidden={contextTab !== "partner"} id="context-panel-partner" className={`partner-panel${partnerBackend !== "builtin" ? " partner-panel-acp" : ""}`} role="tabpanel">
@@ -4930,19 +4593,15 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               title={t("partner.magicSound")}
               onClick={() => setPartnerMagicSoundEnabled(!partnerMagicSoundEnabled)}
             ><Icon name="audio" /></button>
-            <button className="secondary icon-button partner-settings-button" aria-label={t("partner.settings")} title={t("partner.settings")} onClick={() => setShowSettings(true)}>
-              <Icon name="settings" />
-            </button>
             </>}
           </div>
 
-          <ExternalPartnerPanel agent="codex" active={partnerBackend === "codex"} onBusy={setExternalBusy} />
-          <ExternalPartnerPanel agent="claude" active={partnerBackend === "claude"} onBusy={setExternalBusy} />
+          <ExternalPartnerPanel agent="codex" active={partnerBackend === "codex"} onBusy={setExternalBusy} onSettingsControllerChange={updateCodexSettings} />
+          <ExternalPartnerPanel agent="claude" active={partnerBackend === "claude"} onBusy={setExternalBusy} onSettingsControllerChange={updateClaudeSettings} />
           {partnerBackend === "builtin" && <>
           <div className="partner-content-scroll">
             {!appSettings?.ai?.provider && <div className="ai-not-configured">
               <p>{t("partner.notConfigured")}</p>
-              <button className="btn-confirm" onClick={() => setShowSettings(true)}>{t("partner.btnConfigure")}</button>
             </div>}
             <>
               <div className="chat-messages-list" hidden={!appSettings?.ai?.provider && chatMessages.length === 0 && !aiGenerating && !aiError && orphanPendingDrafts.length === 0 && inactiveDrafts.length === 0} ref={attachChatViewport} tabIndex={0} onScroll={(event) => {
@@ -5164,9 +4823,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           </div>
         )}
         </div>
-        <button type="button" className="audio-backend-status" title={backend?.detail || t("settings.tabAudio")} onClick={() => void openSettings()}>
-          {t(backend?.state === "running" ? "statusbar.audioActive" : backend?.state === "transport_only" ? "statusbar.audioUnavailable" : "statusbar.audioStarting")}
-        </button><span title={t("statusbar.sampleRate")}>{ui.project.sample_rate / 1000} kHz</span>
+        {backend?.state !== "running" && <button type="button" className="audio-backend-status" title={backend?.detail || t("settings.tabAudio")} onClick={() => void openSettings()}>
+          {t(backend?.state === "transport_only" ? "statusbar.audioUnavailable" : "statusbar.audioStarting")}
+        </button>}<span title={t("statusbar.sampleRate")}>{ui.project.sample_rate / 1000} kHz</span>
         <div className="session-activity">
           {ui.busy && !isSaving && <span role="status" className="command-activity"><ProgressIndicator label={t("app.applying")} />{t("app.applying")}</span>}
         {importActivity && <div className="import-activity" role="status" aria-live="polite">
@@ -5204,7 +4863,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         </div>}
           {ui.project.recording.recording && <span className="recording-preview" title={`${ui.project.recording.preview_frames} smp`}>{t("statusbar.recElapsed", { time: formatRecordingElapsed(ui.project.recording.preview_frames, ui.project.sample_rate) })} · {t("statusbar.recInput", { percent: Math.round(ui.project.recording.input_level * 100) })}{ui.project.recording.received_note !== null ? ` · ${t("statusbar.recMidi", { note: noteName(ui.project.recording.received_note) })}` : ""}</span>}
           {ui.project.recording.dropped_samples > 0 && <span role="alert" className="recording-drop">{t("recording.overflow", { count: ui.project.recording.dropped_samples })}</span>}
-        </div><span data-testid="statusbar-tracks" data-track-count={tracks.length} data-revision={ui.project.revision}>{t("statusbar.tracksCount", { count: tracks.length })}</span><span>{ui.project.media_issues?.length ? t("statusbar.warningsCount", { count: ui.project.media_issues.length }) : t("statusbar.noWarnings")}</span>
+        </div><span data-testid="statusbar-tracks" data-track-count={tracks.length} data-revision={ui.project.revision}>{t("statusbar.tracksCount", { count: tracks.length })}</span>{Boolean(ui.project.media_issues?.length) && <span>{t("statusbar.warningsCount", { count: ui.project.media_issues.length })}</span>}
         {pluginHealthAttentionTargets.length > 0 && (
           <details className="audio-event-history plugin-health-attention" ref={pluginHealthAttentionRef}>
             <summary>{t("statusbar.pluginHealthAttention", { count: pluginHealthAttentionTargets.length })}</summary>
@@ -5401,6 +5060,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               </div>
             )}
 
+            {exportProgress?.done && !exportProgress.error && (exportProgress.readiness_notes?.length ?? 0) > 0 && <details className="export-readiness-notes">
+              <summary>{t("export.readinessDetails")}</summary>
+              <p>{t("export.readinessExplanation")}</p>
+            </details>}
             </div>
             <div className="export-actions">
               {isExporting && (
@@ -5422,6 +5085,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       {showSettings && appSettings && (
         <SettingsModal
           settings={appSettings}
+          partnerBackend={partnerBackend}
+          acpSettingsController={partnerBackend === "builtin" ? null : acpControllers[partnerBackend]}
+          onChangePartnerBackend={setPartnerBackend}
+          onAddLoopFolder={() => void addLoopFolder()}
+          onRemoveLoopFolder={folder => void removeLoopFolder(folder)}
           outputDevices={outputDevices}
           inputDevices={inputDevices}
           actualSampleRate={backend?.actual_sample_rate ?? null}

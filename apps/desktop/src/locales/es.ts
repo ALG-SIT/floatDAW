@@ -4,6 +4,19 @@ import type { MessageKey } from "./en";
 /** Spanish UI dictionary. Keys must exactly match the English dictionary. */
 export const es: Record<MessageKey, string> = {
   ...en,
+  "piano.eventValue": "Valor del evento",
+  "piano.expression": "Expresión",
+  "hub.columnName": "Nombre",
+  "hub.columnLastOpened": "Última apertura",
+
+  "clip.mute": "Silenciar clip",
+  "clip.unmute": "Activar clip",
+  "clip.noteCount": "Notas",
+  "clip.pitchRange": "Rango tonal",
+  "clip.averageVelocity": "Velocidad media",
+  "export.readinessDetails": "Carga de instrumentos externos",
+  "export.readinessExplanation": "Los instrumentos externos no comparten una señal de carga completada. Se permite un tiempo de preparación antes de renderizar. Comprueba el audio exportado después de cargar un sonido grande.",
+
   "acp.settledOk": "El trabajo en segundo plano ha terminado",
   "acp.settledOkDetail": "Las importaciones y exportaciones han terminado. No se ha verificado la calidad del audio.",
   "acp.settledIncomplete": "El trabajo en segundo plano requiere atención",
@@ -738,8 +751,9 @@ export const es: Record<MessageKey, string> = {
   "browser.removeFolder": "Quitar carpeta",
   "browser.removeFolderNamed": "Quitar la carpeta {folder}",
   "browser.noLoopFolders": "No hay carpetas registradas.",
-  "browser.loopIndexCapacityExceeded": "Se alcanzó el límite del índice de loops. Abre Carpetas, quita carpetas del índice y selecciona Actualizar loops. Los archivos de audio no se eliminan.",
+  "browser.loopIndexCapacityExceeded": "Se alcanzó la capacidad del índice. Quita carpetas en Ajustes → Biblioteca de bucles y actualiza los bucles. Los archivos de audio no se eliminan.",
   "browser.chooseLoopFolder": "Elegir una carpeta de bucles WAV",
+  "browser.manageFoldersInSettings": "Gestiona las carpetas de loops en la configuración.",
   "browser.previewLoop": "Escuchar {name}",
   "browser.addLoop": "Añadir {name} a la línea de tiempo",
   "browser.audioLoop": "Bucle de audio",

@@ -12,10 +12,10 @@ describe("bottom dock tab availability", () => {
     expect(availableBottomTabsFor({ hasTracks: true, hasSelectedTrack: false, selectedClipIsMidi: false })).toEqual(["mixer"]);
   });
 
-  it("combines the device chain with the mixer and offers clip details for a selection", () => {
+  it("keeps clip editing in the piano roll and combines device controls with the mixer", () => {
     expect(availableBottomTabsFor({ hasTracks: true, hasSelectedTrack: true, selectedClipIsMidi: false })).toEqual(["mixer"]);
-    expect(availableBottomTabsFor({ hasTracks: true, hasSelectedTrack: true, hasSelectedClip: true, selectedClipIsMidi: false })).toEqual(["mixer", "clip"]);
-    expect(availableBottomTabsFor({ hasTracks: true, hasSelectedTrack: true, hasSelectedClip: true, selectedClipIsMidi: true })).toEqual(["mixer", "clip", "piano"]);
+    expect(availableBottomTabsFor({ hasTracks: true, hasSelectedTrack: true, hasSelectedClip: true, selectedClipIsMidi: false })).toEqual(["mixer"]);
+    expect(availableBottomTabsFor({ hasTracks: true, hasSelectedTrack: true, hasSelectedClip: true, selectedClipIsMidi: true })).toEqual(["mixer", "piano"]);
   });
 
   it("falls back to the first available tab, or null when none", () => {

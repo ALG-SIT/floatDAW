@@ -55,6 +55,7 @@ export async function installTauriFixture(page: Page, initial: Partial<DesktopSt
     let redoTrack: Track | null = null;
     const clone = () => structuredClone(project);
     const callbacks = new Map<number, (message: unknown) => void>();
+    const eventHandlers = new Map<string, Set<number>>();
     let callbackId = 0;
 
     const settings = {
@@ -100,8 +101,26 @@ export async function installTauriFixture(page: Page, initial: Partial<DesktopSt
           return null;
         }
         if (command === "mcp_endpoint_info") return { url: null, executable_path: null, project_path: project.project_path };
-        if (command === "plugin:event|listen") return 1;
-        if (command === "plugin:event|unlisten") return null;
+        if (command === "plugin:event|listen") {
+          const event = String(args.event ?? "");
+          const handler = Number(args.handler);
+          const handlers = eventHandlers.get(event) ?? new Set<number>();
+          handlers.add(handler);
+          eventHandlers.set(event, handlers);
+          return handler;
+        }
+        if (command === "plugin:event|unlisten") {
+          const event = String(args.event ?? "");
+          eventHandlers.get(event)?.delete(Number(args.eventId));
+          return null;
+        }
+        if (command === "test_emit_native_menu") {
+          const event = "float://native-menu-action";
+          for (const handler of eventHandlers.get(event) ?? []) {
+            callbacks.get(handler)?.({ event, id: handler, payload: args.action });
+          }
+          return null;
+        }
         if (command === "apply_batch") {
           const batch = args.batch as { commands?: Array<{ kind: string; payload: Record<string, unknown> }> };
           const add = batch.commands?.find((entry) => entry.kind === "add_track");

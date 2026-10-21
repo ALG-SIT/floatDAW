@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { installTauriFixture } from "./tauriFixture";
+import { runNativeMenuCommand } from "./workspaceHelpers";
 import type { TrackDetail } from "../src/types";
 
 test.use({ viewport: { width: 1280, height: 1200 }, launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
@@ -93,7 +94,8 @@ test("browser categories work, search has one frame and instrument menu never mo
   await page.locator(".mixer-strips .strip-name").click();
   await browser.getByRole("tab", { name: "Inspector", exact: true }).click();
   const search = browser.getByRole("searchbox");
-  await expect(search).toHaveCount(0);
+  await expect(search).toBeVisible();
+  await expect(search).toBeEnabled();
   await browser.getByRole("tab", { name: "Loops", exact: true }).click();
   await expect(search).toBeEnabled();
   await search.focus();
@@ -132,11 +134,10 @@ test("browser categories work, search has one frame and instrument menu never mo
   await expect(page.getByRole("button", { name: "Browser", exact: true })).toBeFocused();
 });
 
-test("template and export dialogs contain focus, dismiss from fields and restore the opener", async ({ page }) => {
+test("template and export dialogs contain focus and dismiss from fields", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track] });
   await page.goto("/");
-  const template = page.getByRole("button", { name: "Save as Template…", exact: true });
-  await template.click();
+  await runNativeMenuCommand(page, "project.save_template");
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByRole("textbox", { name: "Template name" })).toBeFocused();
   await page.setViewportSize({ width: 620, height: 440 });
@@ -147,9 +148,7 @@ test("template and export dialogs contain focus, dismiss from fields and restore
   await page.screenshot({ path: "../../tmp/ux-followup/template-short.png" });
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
-  await expect(template).toBeFocused();
-  const exportButton = page.getByRole("button", { name: "Export audio", exact: true });
-  await exportButton.click();
+  await runNativeMenuCommand(page, "transport.export");
   const output = page.locator(".export-audio-dialog input").first();
   await output.focus();
   await page.keyboard.press("Shift+Tab");
@@ -157,7 +156,6 @@ test("template and export dialogs contain focus, dismiss from fields and restore
   await output.focus();
   await output.press("Escape");
   await expect(page.locator(".export-audio-dialog")).toBeHidden();
-  await expect(exportButton).toBeFocused();
 });
 
 test("recording options dismiss and tempo commits on blur without duplicate Enter commits", async ({ page }) => {

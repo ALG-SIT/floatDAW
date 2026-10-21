@@ -5,7 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { RealtimeParamPreview } from "./realtimeParamPreview";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, forwardRef, useImperativeHandle } from "react";
-import type { CSSProperties } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import {
   compatibleTrack,
   locateClips,
@@ -41,7 +41,6 @@ import { useI18n } from "./i18n";
 import { scheduleRaf } from "./rafLoop";
 import { THEME_CHANGE_EVENT } from "./theme";
 import { automationTargetDetails } from "./automationTarget";
-import { useScrollVisibility } from "./useScrollVisibility";
 import { useMagicArrival, type MagicCommitSignal } from "./partnerMagic";
 
 // Must match TrackHeader's non-automation height so the header and canvas
@@ -100,10 +99,38 @@ interface Props {
   expandedTrackIds: Set<string>;
   parameterMetadata: ParameterMetadata[];
   onDroppedFiles?: (paths: string[], trackId: string | null, sample: number) => void;
+  onToggleTempoLane?: () => void;
+  renderTempoLane?: (viewport: { currentBpm: number; width: number; startTick: number; endTick: number; tickToX: (tick: number) => number; xToTick: (x: number) => number }) => ReactNode;
   onCreateMidiClip?: (trackId: string, sample: number) => void;
 }
 
 interface ViewState { startSample: number; samplesPerPixel: number }
+/** Geometry shared by the tempo lane and arrangement clips, in CSS pixels. */
+export function timelineTempoViewport(view: ViewState, width: number, timebase: Viewport) {
+  return {
+    currentBpm: timebase.tempoBpm,
+    width,
+    startTick: sampleToBeatTick(view.startSample, timebase),
+    endTick: sampleToBeatTick(view.startSample + width * view.samplesPerPixel, timebase),
+    tickToX: (tick: number) => (beatTickToSample(tick, timebase) - view.startSample) / view.samplesPerPixel,
+    xToTick: (x: number) => sampleToBeatTick(view.startSample + x * view.samplesPerPixel, timebase),
+  };
+}
+
+/** Visible loop span shared by ruler, tempo and tracks, without false viewport-edge borders. */
+export function timelineLoopPixels(start: number, end: number, view: ViewState, width: number) {
+  if (end <= start || width <= 0 || view.samplesPerPixel <= 0) return null;
+  const left = (start - view.startSample) / view.samplesPerPixel;
+  const right = (end - view.startSample) / view.samplesPerPixel;
+  if (right <= 0 || left >= width) return null;
+  return {
+    left: Math.max(0, left),
+    width: Math.min(width, right) - Math.max(0, left),
+    startVisible: left >= 0,
+    endVisible: right <= width,
+  };
+}
+
 interface PeakQueryResponse { data: number[]; start_frame: number; end_frame: number; clamped: boolean }
 type DragKind = "move" | "trim-start" | "trim-end";
 interface DragState {
@@ -162,8 +189,9 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     parameterMetadata,
   } = props;
 
+  const tempoLaneOpen = Boolean(props.renderTempoLane);
   const trackLayouts = useMemo(() => {
-    let currentTop = RULER_HEIGHT_PX;
+    let currentTop = RULER_HEIGHT_PX + (tempoLaneOpen ? 110 : 0);
     return tracks.map((track) => {
       const isExpanded = expandedTrackIds.has(track.track_id);
       const top = currentTop;
@@ -189,7 +217,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         lanes,
       };
     });
-  }, [tracks, expandedTrackIds]);
+  }, [tracks, expandedTrackIds, tempoLaneOpen]);
 
   const loopDragStartRef = useRef<number | null>(null);
   const [loopDragStart, setLoopDragStart] = useState<number | null>(null);
@@ -258,7 +286,6 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     window.addEventListener(THEME_CHANGE_EVENT, onThemeChange);
     return () => window.removeEventListener(THEME_CHANGE_EVENT, onThemeChange);
   }, []);
-  useScrollVisibility(horizontalScrollRef);
   const located = useMemo(() => locateClips(tracks), [tracks]);
   tracksRef.current = tracks;
 
@@ -309,8 +336,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     return {
       startSample: view.startSample,
       endSample: view.startSample + view.samplesPerPixel * canvas.clientWidth,
-      widthPx: canvas.clientWidth * dpr,
-      heightPx: canvas.clientHeight * dpr,
+      widthPx: Math.round(canvas.clientWidth * dpr),
+      heightPx: Math.round(canvas.clientHeight * dpr),
       trackCount: tracks.length,
       laneHeightPx: LANE_HEIGHT_PX * dpr,
       sampleRate,
@@ -382,6 +409,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   useEffect(() => {
     const canvas = glRef.current;
     if (!canvas || typeof ResizeObserver === "undefined") return;
+    // Let the frame renderer resize and draw together. Resizing a canvas here
+    // clears its bitmap before the scheduled draw effect can run.
     const observer = new ResizeObserver(() => setSurfaceVersion((version) => version + 1));
     observer.observe(canvas);
     return () => observer.disconnect();
@@ -394,8 +423,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
 
     const measure = () => {
       const nextHeight = Math.max(0, viewport.clientHeight
-        - (toolbarRef.current?.offsetHeight ?? 0)
-        - (horizontalScrollRef.current?.offsetHeight ?? 0));
+        - (toolbarRef.current?.offsetHeight ?? 0));
       setViewportContentHeight((current) => Math.abs(current - nextHeight) > 1 ? nextHeight : current);
     };
     measure();
@@ -409,7 +437,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     const observer = new ResizeObserver(measure);
     observer.observe(viewport);
     return () => observer.disconnect();
-  }, []);
+  }, [tempoLaneOpen]);
 
   useEffect(() => {
     const liveClipIds = new Set(tracks.flatMap((track) => track.clips.map((clip) => clip.clip_id)));
@@ -594,11 +622,6 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const magicTrackArrival = useMagicArrival(magicCommit, revision, null, magicTrackIds, "track");
 
   useEffect(() => {
-    const isDraggingLoop = loopDragStart !== null && draggedLoopEnd !== null && Math.abs(loopDragStart - draggedLoopEnd) > 0;
-    const currentLoopEnabled = isDraggingLoop ? true : loopEnabled;
-    const currentLoopStart = isDraggingLoop ? Math.min(loopDragStart, draggedLoopEnd) : loopStart;
-    const currentLoopEnd = isDraggingLoop ? Math.max(loopDragStart, draggedLoopEnd) : loopEnd;
-
     return scheduleRaf(() => {
       const vp = buildViewport();
       if (!vp) return;
@@ -607,7 +630,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         rendererRef.current?.resize(vp.widthPx, vp.heightPx);
       }
       const stickyRuler = stickyRulerRef.current;
-      const stickyRulerHeight = RULER_HEIGHT_PX * vp.dpr;
+      const stickyRulerHeight = Math.round(RULER_HEIGHT_PX * vp.dpr);
       if (stickyRuler && (stickyRuler.width !== vp.widthPx || stickyRuler.height !== stickyRulerHeight)) {
         stickyRuler.width = vp.widthPx;
         stickyRuler.height = stickyRulerHeight;
@@ -618,14 +641,14 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         previewTracks,
         selectedClipIds,
         peaksRef.current,
-        currentLoopEnabled,
-        currentLoopStart,
-        currentLoopEnd,
+        false, // The shared DOM overlay paints the loop above all three lanes.
+        0,
+        0,
         trackLayouts,
       );
       loadVisiblePeaks(vp);
     });
-  }, [buildViewport, loadVisiblePeaks, previewTracks, selectedClipIds, loopEnabled, loopStart, loopEnd, trackLayouts, loopDragStart, draggedLoopEnd, peakVersion, surfaceVersion, themeVersion]);
+  }, [buildViewport, loadVisiblePeaks, previewTracks, selectedClipIds, trackLayouts, peakVersion, surfaceVersion, themeVersion]);
 
   useEffect(() => {
     if (!playing || !followPlayhead) return;
@@ -1105,6 +1128,12 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     const nextOffset = scrollOffsetFromSamples(view.startSample);
     if (Math.abs(scrollbar.scrollLeft - nextOffset) > 1) scrollbar.scrollLeft = nextOffset;
   }, [maxScroll, scrollTrackWidth, view.startSample]);
+  const draggingLoop = loopDragStart !== null && draggedLoopEnd !== null && loopDragStart !== draggedLoopEnd;
+  const loopPixels = (draggingLoop || loopEnabled) ? timelineLoopPixels(
+    draggingLoop ? Math.min(loopDragStart, draggedLoopEnd) : loopStart,
+    draggingLoop ? Math.max(loopDragStart, draggedLoopEnd) : loopEnd,
+    view, visibleWidth,
+  ) : null;
   const playheadLeft = (playheadSample - view.startSample) / view.samplesPerPixel;
   const playheadVisible = playheadLeft >= 0 && playheadLeft <= (glRef.current?.clientWidth ?? 0);
 
@@ -1114,6 +1143,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       <button onClick={() => zoom(1 / 1.2)} aria-label={t("timeline.zoomIn")}><Icon name="plus" /></button>
       <button onClick={fit}>{t("timeline.fit")}</button>
       <button className={followPlayhead ? "active" : ""} onClick={() => { const value = !followPlayhead; setFollowPlayhead(value); writeFollowPlayhead(value); }}>{t("timeline.follow")}</button>
+      {props.onToggleTempoLane && <button type="button" aria-expanded={tempoLaneOpen} onClick={props.onToggleTempoLane} className={tempoLaneOpen ? "active" : ""}>{t("tempomap.title")}</button>}
       <label className="timeline-snap">{t("timeline.snap")}<select aria-label={t("timeline.snap")} value={snapMode} onChange={event => onSnapModeChange(event.target.value as SnapMode)}>
         <option value="off">{t("timeline.snapOff")}</option><option value="bar">{t("timeline.snapBar")}</option>
         {(["1/2", "1/4", "1/8", "1/16", "1/32", "1/2t", "1/4t", "1/8t", "1/16t"] as const).map(mode => <option key={mode} value={mode}>{mode}</option>)}
@@ -1174,6 +1204,9 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
 
       {/* Marker Lane */}
       <div className="timeline-marker-lane"
+        onPointerDown={event => { event.stopPropagation(); onPointerDown(event); }}
+        onPointerMove={event => { event.stopPropagation(); onPointerMove(event); }}
+        onPointerUp={event => { event.stopPropagation(); onPointerUp(event); }}
         style={{ position: "sticky", left: 0, top: "var(--timeline-toolbar-height)", width: "100%", height: RULER_HEIGHT_PX, zIndex: 4, cursor: "pointer" }}
         onDoubleClick={(event) => {
           event.stopPropagation();
@@ -1237,6 +1270,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
               onPointerDown={(e) => {
                 e.stopPropagation();
                 if (e.button === 0) { // Left click to drag
+                  e.currentTarget.setPointerCapture(e.pointerId);
                   setMarkerDrag({ id: marker.id, startX: e.clientX, originalSample: sample });
                 } else if (e.button === 2) { // Right click for context menu
                   e.preventDefault();
@@ -1249,6 +1283,14 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
           );
         })}
       </div>
+
+      {props.renderTempoLane && <div className="timeline-tempo-lane"
+        onPointerDown={event => event.stopPropagation()} onPointerMove={event => event.stopPropagation()} onPointerUp={event => event.stopPropagation()}
+        onContextMenu={event => event.stopPropagation()}
+        onDragOver={event => { event.preventDefault(); event.stopPropagation(); }}
+        onDrop={event => { event.preventDefault(); event.stopPropagation(); }}>
+        {props.renderTempoLane(timelineTempoViewport(view, visibleWidth, timebase))}
+      </div>}
 
       <div className="timeline-region-layer" aria-hidden="true">
         {trackLayouts.map((layout) => {
@@ -1295,6 +1337,9 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       </div>
 
       <canvas ref={overlayRef} className="timeline-overlay" style={{ position: "absolute", zIndex: 2, inset: 0, width: "100%", height: "100%", pointerEvents: "none" }} />
+      {loopPixels && <div className="timeline-loop-highlight" aria-hidden="true"
+        style={{ left: loopPixels.left, width: loopPixels.width,
+          borderLeftWidth: loopPixels.startVisible ? 1 : 0, borderRightWidth: loopPixels.endVisible ? 1 : 0 }} />}
       {playheadVisible && <div
         className="timeline-playhead"
         aria-hidden="true"

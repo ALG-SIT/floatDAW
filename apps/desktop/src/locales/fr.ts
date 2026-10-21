@@ -4,6 +4,19 @@ import type { MessageKey } from "./en";
 /** French UI dictionary. Keys must exactly match the English dictionary. */
 export const fr: Record<MessageKey, string> = {
   ...en,
+  "piano.eventValue": "Valeur de l’événement",
+  "piano.expression": "Expression",
+  "hub.columnName": "Nom",
+  "hub.columnLastOpened": "Dernière ouverture",
+
+  "clip.mute": "Couper le clip",
+  "clip.unmute": "Réactiver le clip",
+  "clip.noteCount": "Notes",
+  "clip.pitchRange": "Tessiture",
+  "clip.averageVelocity": "Vélocité moyenne",
+  "export.readinessDetails": "Chargement des instruments externes",
+  "export.readinessExplanation": "Les instruments externes ne signalent pas tous la fin du chargement. Un délai de préparation précède le rendu. Vérifiez le fichier exporté après le chargement d’un son volumineux.",
+
   "acp.settledOk": "Les traitements en arrière-plan sont terminés",
   "acp.settledOkDetail": "Les importations et exportations sont terminées. La qualité audio n’a pas été vérifiée.",
   "acp.settledIncomplete": "Un traitement en arrière-plan demande votre attention",
@@ -747,8 +760,9 @@ export const fr: Record<MessageKey, string> = {
   "browser.removeFolder": "Supprimer le dossier",
   "browser.removeFolderNamed": "Supprimer le dossier {folder}",
   "browser.noLoopFolders": "Aucun dossier enregistré.",
-  "browser.loopIndexCapacityExceeded": "La capacité de l’index des boucles est atteinte. Ouvrez Dossiers, supprimez des dossiers de l’index, puis choisissez Actualiser les boucles. Les fichiers audio ne sont pas supprimés.",
+  "browser.loopIndexCapacityExceeded": "La capacité de l’index des boucles est atteinte. Retirez des dossiers dans Réglages → Bibliothèque de boucles, puis actualisez les boucles. Les fichiers audio ne sont pas supprimés.",
   "browser.chooseLoopFolder": "Choisir un dossier de boucles WAV",
+  "browser.manageFoldersInSettings": "Gérez les dossiers de boucles dans les réglages.",
   "browser.previewLoop": "Pré-écouter {name}",
   "browser.addLoop": "Ajouter {name} à la timeline",
   "browser.audioLoop": "Boucle audio",

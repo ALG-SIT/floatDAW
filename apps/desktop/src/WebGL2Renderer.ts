@@ -5,10 +5,13 @@ import {
   type TimelineRenderer,
   type Viewport,
   clipEndTick,
+  clipEndSample,
   clipLengthSamples,
+  clipStartSample,
   clipStartTick,
   clipToPixels,
   beatTickToSample,
+  midiNotePixelRange,
   meterPosition,
   sampleToBeatTick,
   TICKS_PER_QUARTER,
@@ -352,16 +355,17 @@ export class WebGL2Renderer implements TimelineRenderer {
             const innerTop = cy + 24 * vp.dpr;
             const innerH = Math.max(4 * vp.dpr, px.h - 30 * vp.dpr);
             const rowH = innerH / span;
-            const clipLen = midiClipTicks;
-            const localStart = clip.content.value.local_start;
+            const clipStartX = sampleToX(clipStartSample(clip, vp), vp);
+            const clipEndX = sampleToX(clipEndSample(clip, vp), vp);
             const budget = Math.max(0, MAX_QUADS - this.quadCount - 8);
             const step = Math.max(1, Math.ceil(notes.length / Math.max(1, budget)));
             for (let i = 0; i < notes.length; i += step) {
               const note = notes[i];
-              const nx = px.fullX + ((note.start - localStart) / clipLen) * px.fullW;
-              const nw = Math.max(2 * vp.dpr, (note.len / clipLen) * px.fullW);
-              const x0 = Math.max(px.x, nx);
-              const x1 = Math.min(px.x + px.w, nx + nw);
+              const noteRange = midiNotePixelRange(clip, note, vp);
+              const nx = noteRange.start;
+              const nxEnd = noteRange.end;
+              const x0 = Math.max(px.x, clipStartX, nx);
+              const x1 = Math.min(px.x + px.w, clipEndX, nxEnd);
               if (x1 <= x0) continue;
               const ny = innerTop + (lowKey + span - 1 - note.key) * rowH;
               this.pushQuad(x0, ny, x1 - x0, Math.max(vp.dpr, rowH - vp.dpr), palette.midiNote, vp);

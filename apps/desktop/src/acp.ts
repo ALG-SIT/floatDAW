@@ -1,11 +1,55 @@
 /** Only validated display fields from untrusted ACP updates reach the conversation UI. */
 export type AcpAgent = "codex" | "claude";
 export type PartnerBackend = "builtin" | AcpAgent;
+const PARTNER_BACKEND_PREFERENCE_KEY = "floatdaw.partnerBackend";
+const partnerBackendListeners = new Set<(backend: PartnerBackend) => void>();
+
+/** Reads the preferred Partner backend, falling back to the built-in assistant. */
+export function readPartnerBackendPreference(): PartnerBackend {
+  try {
+    const value = window.localStorage.getItem(PARTNER_BACKEND_PREFERENCE_KEY);
+    return value === "builtin" || value === "codex" || value === "claude" ? value : "builtin";
+  } catch {
+    return "builtin";
+  }
+}
+
+/** Saves the preferred backend and notifies settings surfaces in this window. */
+export function writePartnerBackendPreference(backend: PartnerBackend): void {
+  try {
+    window.localStorage.setItem(PARTNER_BACKEND_PREFERENCE_KEY, backend);
+  } catch {
+    // The active surface still receives the choice if storage is unavailable.
+  }
+  for (const listener of partnerBackendListeners) listener(backend);
+}
+
+/** Subscribes to backend preference changes from another settings surface or tab. */
+export function subscribePartnerBackendPreference(listener: (backend: PartnerBackend) => void): () => void {
+  partnerBackendListeners.add(listener);
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === PARTNER_BACKEND_PREFERENCE_KEY) listener(readPartnerBackendPreference());
+  };
+  window.addEventListener("storage", onStorage);
+  return () => {
+    partnerBackendListeners.delete(listener);
+    window.removeEventListener("storage", onStorage);
+  };
+}
 export interface AcpSessionInfo { sessionId: string; title?: string; updatedAt?: string }
 export interface AcpSession { connection: string; session_id?: string; initialize: { authMethods?: { id: string; name: string; type?: string }[]; agentCapabilities?: { loadSession?: boolean; sessionCapabilities?: { list?: object | null; resume?: object | null } } }; session: unknown; session_error: string | null }
 export interface AcpPermission { id: string; title: string; detail: string; options: { id: string; name: string }[] }
 export interface AcpModel { id: string; current: string; options: { value: string; name: string; group?: string }[] }
 export interface AcpConfig { id: string; name: string; category: string; current: string; options: { value: string; name: string; group?: string }[] }
+/** Live model and option controls exposed by the connected ACP panel to Settings. */
+export interface AcpSettingsController {
+  agent: AcpAgent;
+  model: AcpModel | null;
+  configs: AcpConfig[];
+  disabled: boolean;
+  setModel(value: string): void;
+  setConfig(id: string, value: string): void;
+}
 export interface AcpCommand { name: string; description: string; hint?: string }
 export interface AcpToolFacts { method: string; input: Record<string, string | number>; outcome: Record<string, string | number | boolean> }
 export interface AcpEntry { id: string; kind: "user" | "text" | "tool"; text: string; title?: string; status?: string; facts?: AcpToolFacts }

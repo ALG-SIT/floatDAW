@@ -82,17 +82,12 @@ describe("StartupShell", () => {
     expect(container.querySelector('[data-testid="daw-app-editor"]')).toBeNull();
   });
 
-  it("explains drive permissions and sample loading after a slow startup", async () => {
-    vi.useFakeTimers();
-    try {
-      await renderShell({ initialState: { phase: "loading", error: null }, disablePolling: true });
-      expect(container.textContent).not.toContain("drive access permission");
-      await act(async () => { vi.advanceTimersByTime(15_000); });
-      expect(container.querySelector('[role="status"]')?.textContent).toContain("drive access permission");
-      await act(async () => { root.unmount(); });
-    } finally {
-      vi.useRealTimers();
-    }
+  it("keeps project loading indeterminate when the backend has no progress details", async () => {
+    await renderShell({ initialState: { phase: "loading", error: null }, disablePolling: true });
+    const progress = container.querySelector('[role="progressbar"]');
+    expect(progress?.getAttribute("aria-valuenow")).toBeNull();
+    expect(container.textContent).not.toContain("Preparing audio engine");
+    expect(container.textContent).not.toContain("drive access permission");
   });
 
   it("renders Loading view without fake cancel button when startup state is loading", async () => {
@@ -111,6 +106,47 @@ describe("StartupShell", () => {
     expect(container.textContent).toContain("Opening project…");
     // Verifies Point 1: No fake cancel button once loading is in progress
     expect(container.querySelector(".startup-loading-cancel")).toBeNull();
+  });
+
+  it("uses a recent project's real name as the loading heading with indeterminate progress", async () => {
+    await renderShell({
+      initialState: { phase: "loading", error: null },
+      initialProjectChoice: { kind: "open", path: "/preview/projects/Morning Sketch.floatproj" },
+      initialRecentProjects: [{
+        name: "Morning Sketch",
+        path: "/preview/projects/Morning Sketch.floatproj",
+        last_opened_unix: 0,
+        available: true,
+      }],
+      disablePolling: true,
+    });
+    const card = container.querySelector('[data-testid="startup-loading"]');
+    expect(card?.querySelector("h2")?.textContent).toBe("Morning Sketch");
+    expect(card?.querySelector('[role="status"]')?.textContent).toBe("Opening project…");
+    expect(card?.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBeNull();
+  });
+
+  it("shows the selected recent project name while opening it", async () => {
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "choose_startup_project") return null;
+      if (cmd === "get_startup_state") return { phase: "loading", error: null } as StartupState;
+      return null;
+    });
+    await renderShell({
+      initialState: { phase: "hub", error: null },
+      initialRecentProjects: [{
+        name: "Morning Sketch",
+        path: "/music/morning.floatproj",
+        last_opened_unix: 0,
+        available: true,
+      }],
+      disablePolling: true,
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>(".startup-hub-recent-open-btn")?.click();
+    });
+    expect(container.querySelector('[data-testid="startup-loading"]')?.textContent).toContain("Morning Sketch");
+    expect(container.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBeNull();
   });
 
   it("mounts DAW App when startup state is ready", async () => {

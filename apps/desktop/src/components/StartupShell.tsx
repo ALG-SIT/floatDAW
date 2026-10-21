@@ -1,3 +1,4 @@
+import { AppIcon } from "./AppIcon";
 import { handleNativeTextEdit } from "../nativeTextEdit";
 import { useCallback, useEffect, useRef, useState } from "react";
 import App from "../App";
@@ -20,6 +21,8 @@ export interface StartupShellProps {
   initialState?: StartupState;
   /** Optional recent projects for testing */
   initialRecentProjects?: RecentProject[];
+  /** Project selection already in progress when the shell first mounts. */
+  initialProjectChoice?: StartupProjectChoice;
   /** Optional initial templates for testing */
   initialTemplates?: ProjectTemplateEntry[];
   /** Optional bypass for headless/test environments */
@@ -41,6 +44,7 @@ export function isCommandNotFoundError(err: unknown): boolean {
 export function StartupShell({
   initialState,
   initialRecentProjects,
+  initialProjectChoice,
   initialTemplates,
   disablePolling = false,
 }: StartupShellProps) {
@@ -60,19 +64,15 @@ export function StartupShell({
   );
   const [busy, setBusy] = useState(false);
   const [pendingChoice, setPendingChoice] = useState<StartupProjectChoice | null>(
-    null,
+    initialProjectChoice ?? null,
   );
   const [skipProjectStartOnReady, setSkipProjectStartOnReady] = useState(false);
   const [pluginScanStatus, setPluginScanStatus] = useState<PluginScanStatus | null>(null);
   const [pluginScanChecked, setPluginScanChecked] = useState(false);
 
-  const [loadingSlow, setLoadingSlow] = useState(false);
-  useEffect(() => {
-    setLoadingSlow(false);
-    if (startupState.phase !== "loading") return;
-    const slowTimer = setTimeout(() => setLoadingSlow(true), 15_000);
-    return () => clearTimeout(slowTimer);
-  }, [startupState.phase]);
+  const [pendingProjectName, setPendingProjectName] = useState<string | null>(() =>
+    resolveProjectName(initialProjectChoice, initialRecentProjects ?? []),
+  );
 
   const activeRef = useRef(true);
   const inFlightRef = useRef(false);
@@ -233,6 +233,7 @@ export function StartupShell({
   const handleChooseProject = useCallback(
     async (choice: StartupProjectChoice) => {
       if (choice.kind === "new") setSkipProjectStartOnReady(true);
+      setPendingProjectName(resolveProjectName(choice, recentProjects));
       setBusy(true);
       setPendingChoice(choice);
       clearTimer();
@@ -251,6 +252,7 @@ export function StartupShell({
           } else if (immediate?.phase === "hub") {
             // User cancelled native picker; returned to hub cleanly
             setPendingChoice(null);
+            setPendingProjectName(null);
             setSkipProjectStartOnReady(false);
             scheduleNext(1000);
           }
@@ -266,13 +268,16 @@ export function StartupShell({
         }
       }
     },
-    [clearTimer, pollOnce, scheduleNext],
+    [clearTimer, pollOnce, recentProjects, scheduleNext],
   );
 
   // Action: Create startup project from template or playable sample
   const handleCreateFromTemplate = useCallback(
     async (templateId: string, path?: string) => {
       setSkipProjectStartOnReady(true);
+      const template = templates.find((item) => item.id === templateId);
+      setPendingProjectName(template?.name ?? (path ? projectNameFromPath(path) : null));
+      setPendingChoice({ kind: "new", path });
       setBusy(true);
       clearTimer();
 
@@ -289,6 +294,9 @@ export function StartupShell({
             scheduleNext(200);
           } else if (immediate?.phase === "hub") {
             // Native picker cancelled
+            setPendingChoice(null);
+            setPendingProjectName(null);
+            setSkipProjectStartOnReady(false);
             scheduleNext(1000);
           }
         }
@@ -303,7 +311,7 @@ export function StartupShell({
         }
       }
     },
-    [clearTimer, pollOnce, scheduleNext],
+    [clearTimer, pollOnce, scheduleNext, templates],
   );
 
   // Action: Remove recent project
@@ -388,19 +396,18 @@ export function StartupShell({
 
     return (
       <div className="startup-hub-layout startup-loading-view" data-testid="startup-loading">
-        <div className="startup-loading-card">
-          <div className="startup-hub-logo-mark" aria-hidden="true">
-            F
+        <div className="startup-loading-card startup-project-loading-card">
+          <div className="startup-loading-brand">
+            <AppIcon className="startup-hub-logo-mark" />
+            <span>Float</span>
           </div>
-          <div className="startup-loading-spinner" aria-hidden="true">
-            <Icon name="loader" size={28} />
-          </div>
-          <h1 className="startup-brand">Float</h1>
-          <h2>{loadingMessage}</h2>
+          <h2 className={pendingProjectName ? "startup-loading-project-name" : undefined}>
+            {pendingProjectName ?? loadingMessage}
+          </h2>
+          {pendingProjectName && (
+            <p className="startup-loading-hint" role="status">{loadingMessage}</p>
+          )}
           <ProgressIndicator variant="bar" label={loadingMessage} />
-          <p className="startup-loading-hint" role="status">
-            {t(loadingSlow ? "hub.loadingSlow" : "hub.loadingEngine")}
-          </p>
         </div>
       </div>
     );
@@ -459,6 +466,21 @@ export function StartupShell({
   );
 }
 
+function projectNameFromPath(path: string): string {
+  const normalized = path.replace(/\\/g, "/").replace(/\/+$/, "");
+  const name = normalized.slice(normalized.lastIndexOf("/") + 1);
+  return name.replace(/\.floatproj$/i, "") || path;
+}
+
+function resolveProjectName(
+  choice: StartupProjectChoice | null | undefined,
+  recentProjects: RecentProject[],
+): string | null {
+  if (!choice?.path) return null;
+  return recentProjects.find((project) => project.path === choice.path)?.name
+    ?? projectNameFromPath(choice.path);
+}
+
 function PluginScanStartupView({
   status,
   onContinue,
@@ -472,7 +494,7 @@ function PluginScanStartupView({
   return (
     <div className="startup-hub-layout startup-loading-view" data-testid="plugin-scan-startup">
       <div className="startup-loading-card">
-        <div className="startup-hub-logo-mark" aria-hidden="true">F</div>
+        <AppIcon className="startup-hub-logo-mark" />
         {!finishedWithIssue && (
           <div className="startup-loading-spinner" aria-hidden="true">
             <Icon name="loader" size={28} />

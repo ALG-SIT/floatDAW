@@ -4,6 +4,19 @@ import type { MessageKey } from "./en";
 /** Simplified Chinese UI dictionary. Keys must exactly match the English dictionary. */
 export const zhHans: Record<MessageKey, string> = {
   ...en,
+  "piano.eventValue": "事件值",
+  "piano.expression": "表情",
+  "hub.columnName": "名称",
+  "hub.columnLastOpened": "上次打开",
+
+  "clip.mute": "静音片段",
+  "clip.unmute": "取消片段静音",
+  "clip.noteCount": "音符数",
+  "clip.pitchRange": "音域",
+  "clip.averageVelocity": "平均力度",
+  "export.readinessDetails": "外部乐器加载",
+  "export.readinessExplanation": "外部乐器没有通用的加载完成信号。渲染前会预留准备时间。加载大型音色后，请检查导出的音频。",
+
   "acp.settledOk": "后台任务已完成",
   "acp.settledOkDetail": "导入和导出任务已完成。音频质量尚未验证。",
   "acp.settledIncomplete": "后台任务需要处理",
@@ -747,8 +760,9 @@ export const zhHans: Record<MessageKey, string> = {
   "browser.removeFolder": "移除文件夹",
   "browser.removeFolderNamed": "移除文件夹 {folder}",
   "browser.noLoopFolders": "尚未注册文件夹。",
-  "browser.loopIndexCapacityExceeded": "循环索引已达到容量上限。打开“文件夹”，从索引中移除部分文件夹，然后选择“刷新循环”。音频文件不会被删除。",
+  "browser.loopIndexCapacityExceeded": "循环素材索引已满。请在设置 → 循环素材库中移除文件夹，然后刷新循环素材。音频文件不会被删除。",
   "browser.chooseLoopFolder": "选择 WAV 循环乐段文件夹",
+  "browser.manageFoldersInSettings": "在“设置”中管理循环文件夹。",
   "browser.previewLoop": "试听 {name}",
   "browser.addLoop": "将 {name} 添加到时间线",
   "browser.audioLoop": "音频循环乐段",

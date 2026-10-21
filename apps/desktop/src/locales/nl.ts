@@ -4,6 +4,19 @@ import type { MessageKey } from "./en";
 /** Dutch UI dictionary. Keys must exactly match the English dictionary. */
 export const nl: Record<MessageKey, string> = {
   ...en,
+  "piano.eventValue": "Gebeurteniswaarde",
+  "piano.expression": "Expressie",
+  "hub.columnName": "Naam",
+  "hub.columnLastOpened": "Laatst geopend",
+
+  "clip.mute": "Clip dempen",
+  "clip.unmute": "Clip activeren",
+  "clip.noteCount": "Noten",
+  "clip.pitchRange": "Toonbereik",
+  "clip.averageVelocity": "Gemiddelde aanslagsterkte",
+  "export.readinessDetails": "Externe instrumenten laden",
+  "export.readinessExplanation": "Externe instrumenten melden niet op dezelfde manier dat het laden klaar is. Voor het renderen is voorbereidingstijd voorzien. Controleer de export na het laden van een groot geluid.",
+
   "acp.settledOk": "Achtergrondtaken zijn afgerond",
   "acp.settledOkDetail": "Import en export zijn afgerond. De audiokwaliteit is niet gecontroleerd.",
   "acp.settledIncomplete": "Achtergrondtaken vereisen aandacht",
@@ -758,8 +771,9 @@ export const nl: Record<MessageKey, string> = {
   "browser.removeFolder": "Map verwijderen",
   "browser.removeFolderNamed": "Map {folder} verwijderen",
   "browser.noLoopFolders": "Er zijn geen mappen geregistreerd.",
-  "browser.loopIndexCapacityExceeded": "De capaciteit van de loopindex is bereikt. Open Mappen, verwijder mappen uit de index en kies daarna Loops vernieuwen. Audiobestanden worden niet verwijderd.",
+  "browser.loopIndexCapacityExceeded": "De loopindex is vol. Verwijder mappen via Instellingen → Loopbibliotheek en vernieuw de loops. Audiobestanden worden niet verwijderd.",
   "browser.chooseLoopFolder": "Kies een map met WAV-loops",
+  "browser.manageFoldersInSettings": "Beheer loopmappen in Instellingen.",
   "browser.previewLoop": "{name} beluisteren",
   "browser.addLoop": "{name} aan de tijdlijn toevoegen",
   "browser.audioLoop": "Audioloop",
