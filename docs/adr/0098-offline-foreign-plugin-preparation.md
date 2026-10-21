@@ -16,7 +16,7 @@ offline poolはsandboxのhealthを確認すると、wall timeより速く描画�
 
 VST3通常resetはcomponent activation/stateを維持して`setProcessing(false/true)`を呼ぶ。activationを要する実際の`restartComponent`要求は従来のfull restart パスを使う。All-notes-offはsandbox resetに残す。内蔵プロセッサー reset、グラフ processing、golden audioは変更しない。
 
-共通のvendor load-complete信号はない。無音出力、animated restart flag、状態 size安定だけで準備完了と判定しない。予算後も有効な外部プロセッサー（保持済みを含む）ごとに、プレビュー 警告とExportProgressへ`plugin_load_readiness_unverified:<instance UUID>`を含める。既存のdegraded flagは警告を伴う出力を示し、UIも読み込み不確実性を表示する。responsiveでも5秒を超えるloaderは無音を出し得るため、この警告を準備検出や回避成功として扱わない。応答しないhostは明示的に失敗させ、vendor固有のheuristicは導入しない。
+共通のvendor load-complete信号はない。無音出力、animated restart flag、状態 size安定だけで準備完了と判定しない。予算後も有効な外部プロセッサー（保持済みを含む）ごとに、プレビューのfidelity警告へ`plugin_load_readiness_unverified:<instance UUID>`を含める。書き出しでは同じ情報を`ExportProgress.readiness_notes`へ含め、出力の劣化警告と分けて表示する。読み込み状態を確認できないという情報は維持するが、それだけで成功した書き出しを毎回劣化扱いにしない。実際のバイパスなど音声の劣化を示す警告は`ExportProgress.warnings`と`degraded`に残し、プラグインが利用不可、起動失敗、状態読み込み失敗、または描画中に失敗した場合は従来どおり書き出しを止める。responsiveでも5秒を超えるloaderは無音を出し得るため、readiness noteを準備検出や回避成功として扱わない。応答しないhostは明示的に失敗させ、vendor固有のheuristicは導入しない。
 
 ### 読み込み中の子プロセスを待つ（2026-10-12）
 
@@ -27,7 +27,7 @@ VST3通常resetはcomponent activation/stateを維持して`setProcessing(false/
 - **上限**: 読み込みが止まらない場合に備えて、待機全体を120秒で打ち切る。取り消しは従来どおり10ms刻みで確かめる。
 - **値が取れない場合**: 子プロセスのない試験用チェーンや他のOSでは、従来どおり5秒だけ待つ。
 
-この判定は読み込みの完了を証明しないので、`plugin_load_readiness_unverified`の警告は残す。Massive Xのように、読み込みスレッドが待機状態になった後もオフライン描画が無音のままの音源には効かない。
+この判定は読み込みの完了を証明しないので、`plugin_load_readiness_unverified`のfidelity情報は残す。書き出しではreadiness noteとして確認できる。Massive Xのように、読み込みスレッドが待機状態になった後もオフライン描画が無音のままの音源には効かない。
 
 ### 起動できないプラグインがある書き出しを止める（2026-10-12）
 

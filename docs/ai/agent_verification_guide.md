@@ -136,9 +136,12 @@ vendor-only 通知は blob capture を妨げない（[ADR-0095 追補](../adr/00
 初回・状態変更後の外部個体は非RT workerで5秒間の無音処理を実時間で行う
 （[ADR-0098](../adr/0098-offline-foreign-plugin-preparation.md)）。同じオフライン個体の
 再レンダーはこの待機を繰り返さない。共通のロード完了APIがないため、previewの
-`fidelity.warnings` と書き出しの `ExportProgress.warnings` に
-`plugin_load_readiness_unverified` が残る。5秒を超える音色・サンプルロードの
-完了保証ではなく、警告は実際のバイパスや無音を検出した意味でもない。
+`fidelity.warnings` と書き出しの `ExportProgress.readiness_notes` に
+`plugin_load_readiness_unverified` が残る。この情報は5秒を超える音色・サンプルロードの
+完了を保証せず、実際のバイパスや無音を検出した意味でもない。書き出しの
+`ExportProgress.warnings` と `degraded` は、バイパスなど出力の劣化を示す警告に使う。
+利用不可のプラグイン、起動・状態読み込み失敗、描画中の処理失敗は、引き続き書き出しを
+失敗として扱う。
 実測では別ランタイムへ開き直し、最初のpreviewと最初のexportをそれぞれ測る。
 Windows で `floatctl launch` の出力をパイプしても、ランタイムは呼び出し元の stdout/stderr を
 保持しない（stderr は `%TEMP%\floatctl-runtime-*.log`）。Git Bash から RPC へパスを渡す場合は
