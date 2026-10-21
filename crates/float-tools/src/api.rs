@@ -1167,7 +1167,7 @@ impl ToolApi {
     /// Renders and analyzes the whole mix (or an explicit range) without mutating the
     /// project. Unlike `analyze_audio`, the default range spans every track and the
     /// result carries stereo-image metrics plus the project revision it was measured at.
-    /// Ranges longer than the bounded render limit are clamped and flagged `truncated`.
+    /// Ranges longer than the analysis budget are clamped and flagged `truncated`.
     pub fn analyze_project(&self, range: Option<SampleRange>) -> ToolResult<ProjectAnalysisResult> {
         let snapshot = self.snapshot()?;
         let project = snapshot.project();
@@ -1185,15 +1185,7 @@ impl ToolApi {
                 "There is no audio to analyze in the requested range.",
             ));
         }
-        let max_end = requested
-            .start_sample
-            .saturating_add(MAX_TOOL_RENDER_FRAMES);
-        let truncated = requested.end_sample > max_end;
-        let range = SampleRange {
-            start_sample: requested.start_sample,
-            end_sample: requested.end_sample.min(max_end),
-        };
-        validate_range(range)?;
+        let (range, truncated) = bounded_project_analysis_range(requested)?;
         let render = self
             .service
             .render_project(
@@ -4700,6 +4692,29 @@ fn plugin_health_for_effects(
 /// At 48 kHz this is 250 seconds and bounds the PCM allocation to 96 MB.
 pub const MAX_TOOL_RENDER_FRAMES: u64 = 12_000_000;
 
+/// Hard cap for a full-mix project analysis, independent of preview rendering.
+/// At 48 kHz this is 15 minutes; stereo PCM requires at most 345.6 MB.
+pub const MAX_PROJECT_ANALYSIS_FRAMES: u64 = 43_200_000;
+
+fn bounded_project_analysis_range(requested: SampleRange) -> ToolResult<(SampleRange, bool)> {
+    if requested.start_sample >= requested.end_sample {
+        return Err(ToolError::new(
+            ToolErrorCode::Validation,
+            "There is no audio to analyze in the requested range.",
+        ));
+    }
+    let max_end = requested
+        .start_sample
+        .saturating_add(MAX_PROJECT_ANALYSIS_FRAMES);
+    Ok((
+        SampleRange {
+            start_sample: requested.start_sample,
+            end_sample: requested.end_sample.min(max_end),
+        },
+        requested.end_sample > max_end,
+    ))
+}
+
 fn range_error(message: impl Into<String>) -> ToolError {
     ToolError::new(ToolErrorCode::Validation, message).with_detail("field", json!("range"))
 }
@@ -5861,6 +5876,20 @@ fn extract_model_features(analysis: &float_dsp::AnalysisSummary) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_analysis_budget_is_independent_and_bounded() {
+        assert_eq!(MAX_PROJECT_ANALYSIS_FRAMES, 43_200_000);
+        assert_eq!(MAX_TOOL_RENDER_FRAMES, 12_000_000);
+        let (range, truncated) = bounded_project_analysis_range(SampleRange {
+            start_sample: 100,
+            end_sample: 100 + MAX_PROJECT_ANALYSIS_FRAMES + 1,
+        })
+        .unwrap();
+        assert!(truncated);
+        assert_eq!(range.start_sample, 100);
+        assert_eq!(range.end_sample, 100 + MAX_PROJECT_ANALYSIS_FRAMES);
+    }
 
     #[test]
     fn stereo_summary_reports_mono_and_out_of_phase_material() {

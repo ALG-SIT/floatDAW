@@ -1700,7 +1700,9 @@ const NATIVE_MENU_ACTIONS: &[&str] = &[
     "project.new",
     "project.open",
     "project.save",
+    "project.save_template",
     "project.return_to_hub",
+    "transport.export",
     "edit.undo",
     "edit.redo",
     "transport.play",
@@ -1764,6 +1766,13 @@ fn build_native_menu<R: tauri::Runtime>(
         true,
         Some("CmdOrCtrl+S"),
     )?;
+    let save_template = MenuItem::with_id(
+        app,
+        "project.save_template",
+        native_menu_text(japanese, "テンプレートとして保存…", "Save as Template…"),
+        true,
+        None::<&str>,
+    )?;
     let return_to_hub = MenuItem::with_id(
         app,
         "project.return_to_hub",
@@ -1803,6 +1812,13 @@ fn build_native_menu<R: tauri::Runtime>(
         app,
         "transport.record",
         native_menu_text(japanese, "録音", "Record"),
+        true,
+        None::<&str>,
+    )?;
+    let export = MenuItem::with_id(
+        app,
+        "transport.export",
+        native_menu_text(japanese, "オーディオを書き出し…", "Export Audio…"),
         true,
         None::<&str>,
     )?;
@@ -1872,6 +1888,9 @@ fn build_native_menu<R: tauri::Runtime>(
             &open_project,
             &PredefinedMenuItem::separator(app)?,
             &save_project,
+            &save_template,
+            &export,
+            &PredefinedMenuItem::separator(app)?,
             &return_to_hub,
         ],
     )?;

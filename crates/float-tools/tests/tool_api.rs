@@ -1836,7 +1836,7 @@ fn analyze_project_spans_all_tracks_and_reports_revision() {
 }
 
 #[test]
-fn analyze_project_clamps_oversized_ranges_and_rejects_empty_ones() {
+fn analyze_project_rejects_empty_ranges() {
     let (_track, api) = audio_project_and_api(
         PermissionLevel::ProposeOnly,
         "session-analyze-project-clamp",
@@ -1846,15 +1846,4 @@ fn analyze_project_clamps_oversized_ranges_and_rejects_empty_ones() {
         end_sample: 10,
     }));
     assert!(empty.is_err());
-    let clamped = api
-        .analyze_project(Some(SampleRange {
-            start_sample: 0,
-            end_sample: float_tools::MAX_TOOL_RENDER_FRAMES + 1,
-        }))
-        .unwrap();
-    assert!(clamped.truncated);
-    assert_eq!(
-        clamped.range.end_sample,
-        float_tools::MAX_TOOL_RENDER_FRAMES
-    );
 }

@@ -3363,79 +3363,23 @@ pub fn analyze_interleaved(
     let wants_loudness = matches!(kind, AnalysisKind::Full | AnalysisKind::Loudness);
     let wants_spectrum = matches!(kind, AnalysisKind::Full | AnalysisKind::Spectrum);
     let wants_diagnostics = matches!(kind, AnalysisKind::Full | AnalysisKind::Diagnostics);
-    let channel_samples = (wants_loudness || wants_diagnostics).then(|| {
-        (0..channel_count)
-            .map(|channel| {
-                samples
-                    .chunks_exact(channel_count)
-                    .map(|frame| f64::from(frame[channel]))
-                    .collect()
-            })
-            .collect::<Vec<Vec<f64>>>()
-    });
     AnalysisSummary {
         kind,
         sample_rate,
         channels,
         frames: frames as u64,
-        loudness: wants_loudness
-            .then(|| loudness(channel_samples.as_deref().unwrap(), sample_rate)),
+        loudness: wants_loudness.then(|| loudness_interleaved(samples, channel_count, sample_rate)),
         spectrum: wants_spectrum.then(|| spectrum(samples, channel_count, sample_rate)),
         diagnostics: wants_diagnostics
-            .then(|| diagnostics(channel_samples.as_deref().unwrap(), sample_rate)),
+            .then(|| diagnostics_interleaved(samples, channel_count, sample_rate)),
         embedding: None,
     }
 }
 
-fn loudness(channels: &[Vec<f64>], sample_rate: u32) -> LoudnessSummary {
-    let weighted: Vec<Vec<f64>> = channels
-        .iter()
-        .map(|channel| k_weight(channel, sample_rate))
-        .collect();
-    let frame_energy: Vec<f64> = (0..channels.first().map_or(0, Vec::len))
-        .map(|frame| {
-            weighted
-                .iter()
-                .map(|channel| channel[frame].powi(2))
-                .sum::<f64>()
-                .sqrt()
-        })
-        .collect();
+fn loudness_interleaved(samples: &[f32], channels: usize, sample_rate: u32) -> LoudnessSummary {
     let block = ((sample_rate as f64 * 0.4).round() as usize).max(1);
     let step = ((sample_rate as f64 * 0.1).round() as usize).max(1);
-    let energies = full_window_energies(&frame_energy, block, step);
-    let absolute: Vec<f64> = energies
-        .iter()
-        .copied()
-        .filter(|energy| energy_to_lufs(*energy) >= -70.0)
-        .collect();
-    let preliminary = mean(&absolute);
-    let relative_gate = energy_to_lufs(preliminary) - 10.0;
-    let gated: Vec<f64> = absolute
-        .into_iter()
-        .filter(|energy| energy_to_lufs(*energy) >= relative_gate)
-        .collect();
-    let integrated = mean(&gated);
     let short = ((sample_rate as f64 * 3.0).round() as usize).max(1);
-    let max_short = full_window_energies(&frame_energy, short, step)
-        .into_iter()
-        .map(energy_to_lufs)
-        .filter(|value| value.is_finite())
-        .reduce(f64::max);
-    let true_peak = channels
-        .iter()
-        .map(|channel| true_peak_oversampled(channel))
-        .fold(0.0, f64::max);
-    LoudnessSummary {
-        integrated_lufs: (integrated > 0.0).then(|| energy_to_lufs(integrated)),
-        max_short_term_lufs: max_short,
-        true_peak_dbtp: linear_to_db(true_peak),
-    }
-}
-
-// Coefficients follow the BS.1770 K-weighting transfer functions and are
-// recalculated for the project rate using the bilinear-transform formulas.
-fn k_weight(input: &[f64], sample_rate: u32) -> Vec<f64> {
     let shelf = high_shelf_coefficients(
         sample_rate as f64,
         1_681.974_450_955_533,
@@ -3447,14 +3391,107 @@ fn k_weight(input: &[f64], sample_rate: u32) -> Vec<f64> {
         38.135_470_876_024_44,
         0.500_327_037_323_877_3,
     );
-    let mut first = Biquad::new(shelf);
-    let mut second = Biquad::new(high_pass);
-    input
-        .iter()
-        .map(|sample| second.process(first.process(*sample)))
-        .collect()
+    let mut filters = (0..channels)
+        .map(|_| (Biquad::new(shelf), Biquad::new(high_pass)))
+        .collect::<Vec<_>>();
+    let mut block_ring = std::collections::VecDeque::with_capacity(block);
+    let mut short_ring = std::collections::VecDeque::with_capacity(short);
+    let (mut block_sum, mut short_sum) = (0.0, 0.0);
+    let mut energies = Vec::with_capacity(samples.len() / channels / step);
+    let mut max_short = None;
+    for (frame_index, frame) in samples.chunks_exact(channels).enumerate() {
+        let energy = frame
+            .iter()
+            .zip(&mut filters)
+            .map(|(sample, (first, second))| {
+                let weighted = second.process(first.process(f64::from(*sample)));
+                weighted * weighted
+            })
+            .sum::<f64>()
+            .sqrt();
+        block_ring.push_back(energy * energy);
+        block_sum += energy * energy;
+        if block_ring.len() > block {
+            block_sum -= block_ring.pop_front().unwrap_or_default();
+        }
+        short_ring.push_back(energy * energy);
+        short_sum += energy * energy;
+        if short_ring.len() > short {
+            short_sum -= short_ring.pop_front().unwrap_or_default();
+        }
+        let frames = frame_index + 1;
+        if block_ring.len() == block && (frames - block).is_multiple_of(step) {
+            energies.push(block_sum / block as f64);
+        }
+        if short_ring.len() == short && (frames - short).is_multiple_of(step) {
+            let value = energy_to_lufs(short_sum / short as f64);
+            if value.is_finite() {
+                max_short = Some(max_short.map_or(value, |current: f64| current.max(value)));
+            }
+        }
+    }
+    let absolute: Vec<f64> = energies
+        .into_iter()
+        .filter(|energy| energy_to_lufs(*energy) >= -70.0)
+        .collect();
+    let preliminary = mean(&absolute);
+    let relative_gate = energy_to_lufs(preliminary) - 10.0;
+    let gated: Vec<f64> = absolute
+        .into_iter()
+        .filter(|energy| energy_to_lufs(*energy) >= relative_gate)
+        .collect();
+    let integrated = mean(&gated);
+    let true_peak = (0..channels)
+        .map(|channel| true_peak_interleaved(samples, channels, channel))
+        .fold(0.0, f64::max);
+    LoudnessSummary {
+        integrated_lufs: (integrated > 0.0).then(|| energy_to_lufs(integrated)),
+        max_short_term_lufs: max_short,
+        true_peak_dbtp: linear_to_db(true_peak),
+    }
 }
 
+fn true_peak_interleaved(samples: &[f32], channels: usize, channel: usize) -> f64 {
+    const TAPS: usize = 49;
+    const FACTOR: usize = 4;
+    let frames = samples.len() / channels;
+    let mut phase_weights = [[0.0; 13]; FACTOR];
+    let mut phase_lengths = [0; FACTOR];
+    for tap in 0..TAPS {
+        let distance = tap as f64 - (TAPS as f64 - 1.0) / 2.0;
+        let argument = distance * std::f64::consts::PI / FACTOR as f64;
+        let sinc = if argument.abs() < f64::EPSILON {
+            1.0
+        } else {
+            argument.sin() / argument
+        };
+        let window =
+            0.5 * (1.0 - (2.0 * std::f64::consts::PI * tap as f64 / (TAPS - 1) as f64).cos());
+        let phase = tap % FACTOR;
+        let index = phase_lengths[phase];
+        phase_weights[phase][index] = sinc * window;
+        phase_lengths[phase] += 1;
+    }
+    let mut peak = (0..frames)
+        .map(|frame| f64::from(samples[frame * channels + channel]).abs())
+        .fold(0.0, f64::max);
+    for frame in 0..frames.saturating_add(12) {
+        for (weights, &length) in phase_weights.iter().zip(&phase_lengths) {
+            let mut value = 0.0;
+            for (tap, &weight) in weights.iter().take(length).enumerate() {
+                let source = frame as isize - tap as isize;
+                if source >= 0 && (source as usize) < frames {
+                    value += f64::from(samples[source as usize * channels + channel]) * weight;
+                }
+            }
+            peak = peak.max(value.abs());
+        }
+    }
+    peak
+}
+
+// Coefficients follow the BS.1770 K-weighting transfer functions and are
+// recalculated for the project rate using the bilinear-transform formulas.
 #[derive(Clone, Copy)]
 struct Coefficients {
     b0: f64,
@@ -3536,22 +3573,6 @@ fn window_energies(samples: &[f64], window: usize, step: usize) -> Vec<f64> {
     result
 }
 
-fn full_window_energies(samples: &[f64], window: usize, step: usize) -> Vec<f64> {
-    if window == 0 || step == 0 || samples.len() < window {
-        return Vec::new();
-    }
-    (0..=samples.len() - window)
-        .step_by(step)
-        .map(|start| {
-            samples[start..start + window]
-                .iter()
-                .map(|sample| sample * sample)
-                .sum::<f64>()
-                / window as f64
-        })
-        .collect()
-}
-
 fn energy_to_lufs(energy: f64) -> f64 {
     if energy <= 0.0 {
         f64::NEG_INFINITY
@@ -3568,6 +3589,7 @@ fn mean(values: &[f64]) -> f64 {
     }
 }
 
+#[cfg(test)]
 fn true_peak_oversampled(samples: &[f64]) -> f64 {
     const TAPS: usize = 49;
     const FACTOR: usize = 4;
@@ -3622,15 +3644,16 @@ fn spectrum(samples: &[f32], channels: usize, sample_rate: u32) -> SpectrumSumma
     let mut total_square = 0.0;
 
     for channel in 0..channels {
-        let mut channel_samples = Vec::with_capacity(frames);
-        for frame in samples.chunks_exact(channels) {
-            let sample = f64::from(frame[channel]);
-            channel_samples.push(sample);
-            channel_peak = channel_peak.max(sample.abs());
-            total_square += sample * sample;
-        }
-
-        for segment in channel_samples.chunks(MAX_WINDOW) {
+        for segment_start in (0..frames).step_by(MAX_WINDOW) {
+            let segment_end = (segment_start + MAX_WINDOW).min(frames);
+            let segment = (segment_start..segment_end)
+                .map(|frame_index| {
+                    let sample = f64::from(samples[frame_index * channels + channel]);
+                    channel_peak = channel_peak.max(sample.abs());
+                    total_square += sample * sample;
+                    sample
+                })
+                .collect::<Vec<_>>();
             let fft_size = segment.len().next_power_of_two().max(2);
             let mut fft = vec![(0.0, 0.0); fft_size];
             let use_hann = segment.len() >= 4;
@@ -3761,49 +3784,63 @@ fn fft_radix2(values: &mut [(f64, f64)]) {
     }
 }
 
-fn diagnostics(channels: &[Vec<f64>], sample_rate: u32) -> DiagnosticSummary {
+fn diagnostics_interleaved(
+    samples: &[f32],
+    channels: usize,
+    sample_rate: u32,
+) -> DiagnosticSummary {
     let silence_threshold = 10.0_f64.powf(-60.0 / 20.0);
     let minimum_silence = (sample_rate / 10) as usize;
-    let frames = channels.first().map_or(0, Vec::len);
-    let frame_values: Vec<f64> = (0..frames)
-        .map(|frame| {
-            channels
-                .iter()
-                .map(|channel| channel[frame].abs())
-                .fold(0.0, f64::max)
-        })
-        .collect();
-    DiagnosticSummary {
-        silence: runs(
-            &frame_values,
-            |sample| sample.abs() <= silence_threshold,
+    let mut silence = Vec::new();
+    let mut clipping = Vec::new();
+    let (mut silence_start, mut clipping_start) = (None, None);
+    for (index, frame) in samples.chunks_exact(channels).enumerate() {
+        let peak = frame
+            .iter()
+            .map(|sample| f64::from(*sample).abs())
+            .fold(0.0, f64::max);
+        update_run(
+            &mut silence,
+            &mut silence_start,
+            index,
+            peak <= silence_threshold,
             minimum_silence,
-        ),
-        clipping: runs(&frame_values, |sample| sample >= 0.999_969, 3),
+        );
+        update_run(
+            &mut clipping,
+            &mut clipping_start,
+            index,
+            peak >= 0.999_969,
+            3,
+        );
+    }
+    let end = samples.len() / channels;
+    finish_run(&mut silence, silence_start, end, minimum_silence);
+    finish_run(&mut clipping, clipping_start, end, 3);
+    DiagnosticSummary { silence, clipping }
+}
+
+fn update_run(
+    result: &mut Vec<FrameRange>,
+    start: &mut Option<usize>,
+    index: usize,
+    matches: bool,
+    minimum: usize,
+) {
+    if matches {
+        start.get_or_insert(index);
+    } else if let Some(begin) = start.take() {
+        finish_run(result, Some(begin), index, minimum);
     }
 }
 
-fn runs(samples: &[f64], predicate: impl Fn(f64) -> bool, minimum: usize) -> Vec<FrameRange> {
-    let mut result = Vec::new();
-    let mut start = None;
-    for (index, sample) in samples
-        .iter()
-        .copied()
-        .chain(std::iter::once(f64::NAN))
-        .enumerate()
-    {
-        if predicate(sample) {
-            start.get_or_insert(index);
-        } else if let Some(run_start) = start.take()
-            && index.saturating_sub(run_start) >= minimum
-        {
-            result.push(FrameRange {
-                start_frame: run_start as u64,
-                end_frame: index as u64,
-            });
-        }
+fn finish_run(result: &mut Vec<FrameRange>, start: Option<usize>, end: usize, minimum: usize) {
+    if let Some(begin) = start.filter(|begin| end.saturating_sub(*begin) >= minimum) {
+        result.push(FrameRange {
+            start_frame: begin as u64,
+            end_frame: end as u64,
+        });
     }
-    result
 }
 
 fn power_to_db(power: f64) -> f64 {
@@ -4872,6 +4909,122 @@ mod tests {
     }
 
     #[test]
+    fn full_analysis_matches_pre_streaming_memory_reference_fixtures() {
+        let rate = 48_000_u32;
+        let silence = vec![0.0_f32; rate as usize * 2 * 4];
+        let sine = (0..rate as usize * 4)
+            .flat_map(|frame| {
+                let phase = std::f64::consts::TAU * 440.0 * frame as f64 / f64::from(rate);
+                [(0.35 * phase.sin()) as f32, (0.21 * phase.sin()) as f32]
+            })
+            .collect::<Vec<_>>();
+        let short = sine[..rate as usize / 4 * 2].to_vec();
+        let burst = (0..rate as usize * 5)
+            .flat_map(|frame| {
+                let phase = std::f64::consts::TAU * 997.0 * frame as f64 / f64::from(rate);
+                let active = (rate as usize..rate as usize * 2).contains(&frame)
+                    || (rate as usize * 3..rate as usize * 4).contains(&frame);
+                let left = if active {
+                    (0.6 * phase.sin()) as f32
+                } else {
+                    0.0
+                };
+                let right = if active {
+                    (0.4 * phase.sin()) as f32
+                } else {
+                    0.0
+                };
+                [left, right]
+            })
+            .collect::<Vec<_>>();
+
+        let silent = analyze_interleaved(&silence, 2, rate, AnalysisKind::Full);
+        assert_eq!(silent.loudness.as_ref().unwrap().integrated_lufs, None);
+        assert_eq!(silent.loudness.as_ref().unwrap().max_short_term_lufs, None);
+        assert_eq!(
+            silent.diagnostics.as_ref().unwrap().silence[0],
+            FrameRange {
+                start_frame: 0,
+                end_frame: 192_000
+            }
+        );
+        let sine = analyze_interleaved(&sine, 2, rate, AnalysisKind::Full);
+        assert_close(
+            sine.loudness.as_ref().unwrap().integrated_lufs.unwrap(),
+            -11.476_424_687_307_02,
+            1.0e-9,
+        );
+        assert_close(
+            sine.loudness.as_ref().unwrap().max_short_term_lufs.unwrap(),
+            -11.476_378_764_095_625,
+            1.0e-9,
+        );
+        assert_close(
+            sine.loudness.as_ref().unwrap().true_peak_dbtp,
+            -9.111_296_711_558_34,
+            1.0e-9,
+        );
+        assert_close(
+            sine.spectrum.as_ref().unwrap().centroid_hz,
+            440.115_225_840_070_37,
+            1.0e-9,
+        );
+        let short = analyze_interleaved(&short, 2, rate, AnalysisKind::Full);
+        assert_eq!(short.loudness.as_ref().unwrap().integrated_lufs, None);
+        assert_eq!(short.loudness.as_ref().unwrap().max_short_term_lufs, None);
+        assert_close(
+            short.spectrum.as_ref().unwrap().bands.low_mid_db,
+            -13.803_863_819_267_256,
+            1.0e-9,
+        );
+        let burst = analyze_interleaved(&burst, 2, rate, AnalysisKind::Full);
+        assert_close(
+            burst.loudness.as_ref().unwrap().integrated_lufs.unwrap(),
+            -6.989_735_222_965_454,
+            1.0e-9,
+        );
+        assert_close(
+            burst
+                .loudness
+                .as_ref()
+                .unwrap()
+                .max_short_term_lufs
+                .unwrap(),
+            -7.611_237_692_410_488,
+            1.0e-9,
+        );
+        assert_close(
+            burst.spectrum.as_ref().unwrap().centroid_hz,
+            1_050.372_008_010_079,
+            1.0e-9,
+        );
+        assert_eq!(
+            burst.diagnostics.as_ref().unwrap().silence,
+            vec![
+                FrameRange {
+                    start_frame: 0,
+                    end_frame: 48_001
+                },
+                FrameRange {
+                    start_frame: 96_000,
+                    end_frame: 144_001
+                },
+                FrameRange {
+                    start_frame: 192_000,
+                    end_frame: 240_000
+                },
+            ]
+        );
+    }
+
+    fn assert_close(actual: f64, expected: f64, tolerance: f64) {
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "actual={actual}, expected={expected}"
+        );
+    }
+
+    #[test]
     fn true_peak_oversampling_detects_quarter_rate_intersample_peak() {
         let samples: Vec<f64> = (0..48_000)
             .map(|index| {
@@ -4883,6 +5036,12 @@ mod tests {
             .map(|sample| sample.abs())
             .fold(0.0, f64::max);
         let true_peak = true_peak_oversampled(&samples);
+        let interleaved = samples
+            .iter()
+            .map(|sample| *sample as f32)
+            .collect::<Vec<_>>();
+        let streamed_peak = true_peak_interleaved(&interleaved, 1, 0);
+        assert!((streamed_peak - true_peak).abs() < 1.0e-6);
         let true_peak_db = linear_to_db(true_peak);
         assert!(
             (sample_peak - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-9,

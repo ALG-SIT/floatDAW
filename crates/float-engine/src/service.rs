@@ -231,10 +231,31 @@ pub struct ExportProgress {
     pub error: Option<String>,
     /// Whether the export job is finished (success or failure).
     pub done: bool,
-    /// Machine-readable bypass and unverified foreign loading warnings.
+    /// Machine-readable warnings for bypassed or otherwise degraded rendering.
     pub warnings: Vec<String>,
-    /// True when the file has bypass or unverified foreign loading warnings.
+    /// External processors whose post-reset sample readiness could not be verified.
+    pub readiness_notes: Vec<String>,
+    /// True when the file has bypassed or otherwise degraded rendering.
     pub degraded: bool,
+}
+
+#[derive(Default)]
+struct ExportRenderWarnings {
+    warnings: Vec<String>,
+    readiness_notes: Vec<String>,
+}
+
+fn classify_export_warnings(warnings: &[crate::GraphCompileWarning]) -> ExportRenderWarnings {
+    let mut classified = ExportRenderWarnings::default();
+    for warning in warnings {
+        let formatted = format!("{}:{}", warning.code, warning.instance_id.as_uuid());
+        if warning.code == "plugin_load_readiness_unverified" {
+            classified.readiness_notes.push(formatted);
+        } else {
+            classified.warnings.push(formatted);
+        }
+    }
+    classified
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -254,13 +275,14 @@ fn render_export_graph(
     master_sum_target: Option<TrackId>,
     progress_callback: &dyn Fn(ExportProgress),
     cancelled: &AtomicBool,
-) -> Result<Vec<String>, EngineServiceError> {
+) -> Result<ExportRenderWarnings, EngineServiceError> {
     progress_callback(ExportProgress {
         progress: progress_base,
         current_track: current_track.map(str::to_owned),
         error: None,
         done: false,
         warnings: Vec::new(),
+        readiness_notes: Vec::new(),
         degraded: false,
     });
     with_offline_graph_cancellable(
@@ -285,11 +307,7 @@ fn render_export_graph(
             if !blocked.is_empty() {
                 return Err(EngineServiceError::ExportPluginsUnavailable(blocked));
             }
-            let warnings = graph
-                .warnings()
-                .iter()
-                .map(|warning| format!("{}:{}", warning.code, warning.instance_id.as_uuid()))
-                .collect::<Vec<_>>();
+            let render_warnings = classify_export_warnings(graph.warnings());
             let total_frames = end_sample.saturating_sub(start_sample);
             let total_blocks = total_frames
                 .div_ceil(OFFLINE_RENDER_BLOCK_FRAMES as u64)
@@ -333,8 +351,9 @@ fn render_export_graph(
                             current_track: current_track.map(str::to_owned),
                             error: None,
                             done: false,
-                            warnings: warnings.clone(),
-                            degraded: !warnings.is_empty(),
+                            warnings: render_warnings.warnings.clone(),
+                            readiness_notes: render_warnings.readiness_notes.clone(),
+                            degraded: !render_warnings.warnings.is_empty(),
                         });
                     }
                 }
@@ -343,7 +362,7 @@ fn render_export_graph(
             })();
             graph.stop_processing();
             render_result?;
-            Ok(warnings)
+            Ok(render_warnings)
         },
     )
 }
@@ -2676,6 +2695,7 @@ impl EngineService {
         thread::spawn(move || {
             let result = (|| -> Result<(), EngineServiceError> {
                 let mut export_warnings = Vec::new();
+                let mut export_readiness_notes = Vec::new();
                 if config.is_stem {
                     let tracks_to_export = project
                         .tracks()
@@ -2745,7 +2765,7 @@ impl EngineService {
                         let track_output_path =
                             publication.stage(config.output_path.with_file_name(filename));
 
-                        export_warnings.extend(render_export_graph(
+                        let render_result = render_export_graph(
                             &offline_graph,
                             &compiler,
                             &solo_project,
@@ -2761,14 +2781,16 @@ impl EngineService {
                             master_sum_target,
                             &*progress_callback,
                             &export_cancel,
-                        )?);
+                        )?;
+                        export_warnings.extend(render_result.warnings);
+                        export_readiness_notes.extend(render_result.readiness_notes);
                     }
                     if export_cancel.load(Ordering::Acquire) {
                         return Err(EngineServiceError::ExportCancelled);
                     }
                     publication.publish(&export_cancel)?;
                 } else {
-                    export_warnings.extend(render_export_graph(
+                    let render_result = render_export_graph(
                         &offline_graph,
                         &compiler,
                         &project,
@@ -2784,7 +2806,9 @@ impl EngineService {
                         None,
                         &*progress_callback,
                         &export_cancel,
-                    )?);
+                    )?;
+                    export_warnings.extend(render_result.warnings);
+                    export_readiness_notes.extend(render_result.readiness_notes);
                 }
 
                 if let Some(project_dir) = &history_log_dir {
@@ -2816,6 +2840,8 @@ impl EngineService {
 
                 export_warnings.sort();
                 export_warnings.dedup();
+                export_readiness_notes.sort();
+                export_readiness_notes.dedup();
                 progress_callback(ExportProgress {
                     progress: 1.0,
                     current_track: None,
@@ -2823,6 +2849,7 @@ impl EngineService {
                     done: true,
                     degraded: !export_warnings.is_empty(),
                     warnings: export_warnings,
+                    readiness_notes: export_readiness_notes,
                 });
                 Ok(())
             })();
@@ -2836,6 +2863,7 @@ impl EngineService {
                         error: Some(error.to_string()),
                         done: true,
                         warnings: Vec::new(),
+                        readiness_notes: Vec::new(),
                         degraded: false,
                     });
                 }
@@ -3871,6 +3899,35 @@ pub fn service_user_context(timestamp: i64, policy: CommandPolicy) -> ApplyConte
 }
 
 #[cfg(test)]
+mod export_warning_classification_tests {
+    use super::*;
+
+    #[test]
+    fn readiness_uncertainty_is_a_note_while_real_fidelity_warnings_remain_degraded() {
+        let instance_id = float_core::InstanceId::from_uuid(uuid::Uuid::from_u128(0x1234));
+        let classified = classify_export_warnings(&[
+            crate::GraphCompileWarning {
+                code: "plugin_load_readiness_unverified",
+                instance_id,
+            },
+            crate::GraphCompileWarning {
+                code: "plugin_bypassed",
+                instance_id,
+            },
+        ]);
+
+        assert_eq!(classified.readiness_notes.len(), 1);
+        assert!(classified.readiness_notes[0].starts_with("plugin_load_readiness_unverified:"));
+        assert_eq!(classified.warnings.len(), 1);
+        assert!(classified.warnings[0].starts_with("plugin_bypassed:"));
+        assert!(
+            !classified.warnings.is_empty(),
+            "actual fidelity warnings stay degraded"
+        );
+    }
+}
+
+#[cfg(test)]
 mod peak_query_channel_count_tests {
     use super::*;
 
@@ -4104,6 +4161,7 @@ mod offline_graph_cache_tests {
             &|_| {},
             &AtomicBool::new(false),
         )
+        .map(|warnings| warnings.warnings)
     }
 
     #[test]

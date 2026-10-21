@@ -1481,6 +1481,8 @@ fn is_relevant_result(item: &Value) -> bool {
 type IndexStamp = Option<(u64, Option<u128>)>;
 type ParsedIndexCache = Option<(PathBuf, (IndexStamp, IndexStamp), std::sync::Arc<LoopIndex>)>;
 static PARSED_INDEX_CACHE: Mutex<ParsedIndexCache> = Mutex::new(None);
+type SearchTextCache = Option<(std::sync::Arc<LoopIndex>, std::sync::Arc<Vec<String>>)>;
+static SEARCH_TEXT_CACHE: Mutex<SearchTextCache> = Mutex::new(None);
 
 /// Parses the index only when its file or status sidecar changed; a large
 /// library index takes far longer to parse than to rank.
@@ -1504,6 +1506,37 @@ fn read_index_cached(path: &Path) -> std::sync::Arc<LoopIndex> {
     index
 }
 
+/// Caches normalized lexical text for the exact immutable index snapshot.
+/// Keying by the snapshot prevents concurrent refreshes from pairing old entries
+/// with a newly observed filesystem stamp.
+fn search_texts_cached(index: &std::sync::Arc<LoopIndex>) -> std::sync::Arc<Vec<String>> {
+    let mut cache = SEARCH_TEXT_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((cached_index, texts)) = cache.as_ref()
+        && std::sync::Arc::ptr_eq(cached_index, index)
+    {
+        return texts.clone();
+    }
+    let texts = std::sync::Arc::new(
+        index
+            .entries
+            .iter()
+            .map(|item| {
+                format!(
+                    "{} {} {}",
+                    item.entry.name,
+                    item.entry.path,
+                    item.entry.tags.join(" ")
+                )
+                .to_lowercase()
+            })
+            .collect::<Vec<_>>(),
+    );
+    *cache = Some((index.clone(), texts.clone()));
+    texts
+}
+
 /// Searches indexed loops by semantic similarity and filename metadata.
 pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Value, String> {
     if query.trim().is_empty() || query.chars().count() > 4096 {
@@ -1514,7 +1547,9 @@ pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Val
     // between audio batches, so search uses every vector embedded so far.
     let _refresh = request_refresh(config_dir, false);
     let settings = crate::settings::load_settings(&config_dir.join("settings.json"))?;
-    let index = read_index_cached(&config_dir.join(INDEX_FILE));
+    let index_path = config_dir.join(INDEX_FILE);
+    let index = read_index_cached(&index_path);
+    let search_texts = search_texts_cached(&index);
     let approved_roots = settings
         .library
         .loop_folders
@@ -1522,9 +1557,8 @@ pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Val
         .filter_map(|root| root.canonicalize().ok())
         .collect::<Vec<_>>();
     let active_space = crate::sound_embedding::active_audio_space_for(config_dir);
-    // Establish semantic availability by checking until the first current,
-    // approved compatible vector. Rank cached metadata/vectors first, then
-    // revalidate each candidate before returning it.
+    // Keep availability checks short-circuiting. Full file validation happens
+    // only for ranked candidates, after text normalization has been cached.
     let has_compatible_audio = active_space.as_ref().is_ok_and(|space| {
         index.entries.iter().any(|item| {
             item.embedding
@@ -1548,6 +1582,9 @@ pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Val
         Ok(embedding) => (embedding, None),
         Err(error) => (None, Some(error)),
     };
+    let query_space = query_embedding
+        .as_ref()
+        .map(crate::sound_embedding::SoundEmbeddingSpace::from);
     if let Some(error) = query_embedding_error.as_ref() {
         record_terminal_worker_failure(&error.code, Instant::now());
     }
@@ -1567,13 +1604,7 @@ pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Val
         .iter()
         .enumerate()
         .filter_map(|(ordinal, item)| {
-            let text = format!(
-                "{} {} {}",
-                item.entry.name,
-                item.entry.path,
-                item.entry.tags.join(" ")
-            )
-            .to_lowercase();
+            let text = &search_texts[ordinal];
             let lexical = terms
                 .iter()
                 .filter(|term| text.contains(term.as_str()))
@@ -1583,9 +1614,9 @@ pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Val
                 item.embedding
                     .as_ref()
                     .filter(|candidate| {
-                        candidate.matches_space(&crate::sound_embedding::SoundEmbeddingSpace::from(
-                            query,
-                        ))
+                        query_space
+                            .as_ref()
+                            .is_some_and(|space| candidate.matches_space(space))
                     })
                     .map(|candidate| {
                         query
@@ -1795,6 +1826,86 @@ mod tests {
     use super::*;
 
     static SEARCH_TEST_GUARD: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn lexical_search_text_cache_tracks_index_snapshot_and_reports_build_cost() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        let make_index = |count: usize| LoopIndex {
+            entries: (0..count)
+                .map(|item| IndexedLoop {
+                    entry: LoopEntry {
+                        id: format!("loop:{item}"),
+                        name: format!("Warm Pad {item}"),
+                        path: format!("/loops/Warm Pad {item}.wav"),
+                        folder: "/loops".to_owned(),
+                        tags: vec!["Ambient".to_owned(), "Synth".to_owned()],
+                    },
+                    size: 1,
+                    modified_ns: 1,
+                    embedding: None,
+                    analysis: Value::Null,
+                    embedding_failure: None,
+                })
+                .collect(),
+            ..LoopIndex::default()
+        };
+        let small = std::sync::Arc::new(make_index(1));
+        let first = search_texts_cached(&small);
+        let repeated = search_texts_cached(&small);
+        assert!(std::sync::Arc::ptr_eq(&first, &repeated));
+        assert_eq!(first[0], "warm pad 0 /loops/warm pad 0.wav ambient synth");
+
+        let replacement = std::sync::Arc::new(LoopIndex {
+            entries: vec![IndexedLoop {
+                entry: LoopEntry {
+                    id: "loop:replacement".to_owned(),
+                    name: "Cool Bass".to_owned(),
+                    path: "/loops/Cool Bass.wav".to_owned(),
+                    folder: "/loops".to_owned(),
+                    tags: vec!["Bass".to_owned()],
+                },
+                size: 1,
+                modified_ns: 1,
+                embedding: None,
+                analysis: Value::Null,
+                embedding_failure: None,
+            }],
+            ..LoopIndex::default()
+        });
+        let refreshed = search_texts_cached(&replacement);
+        assert!(!std::sync::Arc::ptr_eq(&first, &refreshed));
+        assert_eq!(refreshed[0], "cool bass /loops/cool bass.wav bass");
+
+        for count in [1_000, 10_000] {
+            let index = std::sync::Arc::new(make_index(count));
+            let start = std::time::Instant::now();
+            let uncached = index
+                .entries
+                .iter()
+                .map(|item| {
+                    format!(
+                        "{} {} {}",
+                        item.entry.name,
+                        item.entry.path,
+                        item.entry.tags.join(" ")
+                    )
+                    .to_lowercase()
+                })
+                .collect::<Vec<_>>();
+            let uncached_elapsed = start.elapsed();
+            let start = std::time::Instant::now();
+            let cold = search_texts_cached(&index);
+            let cold_elapsed = start.elapsed();
+            let start = std::time::Instant::now();
+            let warm = search_texts_cached(&index);
+            let warm_elapsed = start.elapsed();
+            assert_eq!(cold.as_slice(), uncached.as_slice());
+            assert!(std::sync::Arc::ptr_eq(&cold, &warm));
+            println!(
+                "lexical text cache {count}: uncached_build={uncached_elapsed:?}, cold_cache={cold_elapsed:?}, warm_cache={warm_elapsed:?}"
+            );
+        }
+    }
 
     #[test]
     fn validation_after_ranking_skips_stale_candidates_and_refills_top_k() {
