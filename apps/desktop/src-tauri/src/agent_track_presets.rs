@@ -603,18 +603,23 @@ fn save_track_preset(
         cursor += 1;
     }
     // Built-in chains (including every reachable send bus) are fully described
-    // by the captured project snapshot. An unrelated missing vendor plug-in
-    // must not prevent saving them. Foreign chains still require complete
-    // capture; an old state_ref is not proof of the current vendor sound.
-    let needs_vendor_state = node_tracks.iter().any(|track| {
-        track
-            .chain()
-            .iter()
-            .any(|effect| effect.plugin_id().backend != float_core::PluginBackendKind::BuiltIn)
+    // by the captured project snapshot. An unrelated vendor plug-in whose
+    // capture failed must not prevent saving them. The preset's own vendor
+    // instances still require a fresh capture; an old state_ref is not proof
+    // of the current vendor sound.
+    let mut vendor_instances = node_tracks
+        .iter()
+        .flat_map(|track| track.chain())
+        .filter(|effect| effect.plugin_id().backend != float_core::PluginBackendKind::BuiltIn)
+        .map(|effect| effect.id())
+        .peekable();
+    let needs_vendor_state = vendor_instances.peek().is_some();
+    let vendor_capture_failed = vendor_instances.any(|instance| {
+        captured
+            .plugin_state_capture_failed_instances
+            .contains(&instance)
     });
-    if needs_vendor_state
-        && (captured.plugin_state_capture_deferred || captured.plugin_state_capture_incomplete)
-    {
+    if needs_vendor_state && (captured.plugin_state_capture_deferred || vendor_capture_failed) {
         return Err(ToolError::new(
             ToolErrorCode::NotAvailable,
             "The current plug-in sound could not be captured, so the track preset was not saved.",
@@ -1879,6 +1884,7 @@ mod tests {
         let unavailable_track = TrackId::from_uuid(Uuid::new_v4());
         let synth = InstanceId::from_uuid(Uuid::new_v4());
         let reverb = InstanceId::from_uuid(Uuid::new_v4());
+        let missing = InstanceId::from_uuid(Uuid::new_v4());
         source
             .facade
             .apply_batch(Batch::new(
@@ -1891,7 +1897,7 @@ mod tests {
                     }),
                     Command::InsertEffect(InsertEffect {
                         track: unavailable_track,
-                        instance: InstanceId::from_uuid(Uuid::new_v4()),
+                        instance: missing,
                         plugin_id: "vst3:missing-track-preset-regression-fixture".into(),
                         at: 0,
                     }),
@@ -1954,6 +1960,11 @@ mod tests {
         );
         let incomplete = source.facade.save_project_result().unwrap();
         assert!(incomplete.plugin_state_capture_incomplete);
+        assert_eq!(
+            incomplete.plugin_state_capture_failed_instances,
+            vec![missing],
+            "the result names the instance that kept its old state"
+        );
         let saved = save_track_preset(
             &source.facade,
             &root.path().join("shared-config"),

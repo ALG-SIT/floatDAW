@@ -1041,7 +1041,12 @@ fn save(
                 "The plug-in state could not be captured because the project could not be saved.",
             ),
         })?;
-    if saved.plugin_state_capture_deferred || saved.plugin_state_capture_incomplete {
+    // Another instance's failed capture keeps only that instance's old state.
+    if saved.plugin_state_capture_deferred
+        || saved
+            .plugin_state_capture_failed_instances
+            .contains(&args.instance_id)
+    {
         return Err(ToolError::new(
             ToolErrorCode::NotAvailable,
             "The plug-in's current sound could not be captured, so nothing was saved.",

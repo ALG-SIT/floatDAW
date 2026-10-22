@@ -11,6 +11,8 @@ pub struct EngineSaveResult {
     pub plugin_state_capture_deferred: bool,
     /// At least one external plug-in's newest state could not be captured.
     pub plugin_state_capture_incomplete: bool,
+    /// Instances whose previous state reference was kept because capture failed.
+    pub plugin_state_capture_failed_instances: Vec<float_core::InstanceId>,
 }
 
 impl EngineSaveResult {
@@ -3364,18 +3366,16 @@ impl EngineService {
                     .iter()
                     .any(|effect| effect.plugin_id().backend != PluginBackendKind::BuiltIn)
             });
-        let plugin_state_capture_incomplete = if !active {
-            !self
-                .persist_live_plugin_states_with_context(project_dir.as_ref(), context)?
-                .is_empty()
+        let failed_instances = if !active {
+            self.persist_live_plugin_states_with_context(project_dir.as_ref(), context)?
         } else {
-            false
+            Vec::new()
         };
         self.persist_project_snapshot(
             project_dir.as_ref(),
             app_version,
             plugin_state_capture_deferred,
-            plugin_state_capture_incomplete,
+            failed_instances,
         )
     }
 
@@ -3400,7 +3400,7 @@ impl EngineService {
         project_dir: &Path,
         app_version: &str,
         plugin_state_capture_deferred: bool,
-        plugin_state_capture_incomplete: bool,
+        failed_instances: Vec<InstanceId>,
     ) -> Result<EngineSaveResult, EngineServiceError> {
         // An explicit save is the point where the caller already expects durability,
         // so settle the background history log against the same project state.
@@ -3418,7 +3418,8 @@ impl EngineService {
             saved_plugin_states,
             capture_outcome_sequence: self.capture_outcome_sequence,
             plugin_state_capture_deferred,
-            plugin_state_capture_incomplete,
+            plugin_state_capture_incomplete: !failed_instances.is_empty(),
+            plugin_state_capture_failed_instances: failed_instances,
         })
     }
 
@@ -8251,12 +8252,7 @@ impl PendingSaveIntent {
                         )
                     })
                     .and_then(|failed| {
-                        service.persist_project_snapshot(
-                            &project_dir,
-                            &app_version,
-                            false,
-                            !failed.is_empty(),
-                        )
+                        service.persist_project_snapshot(&project_dir, &app_version, false, failed)
                     });
                 PreparedSaveReply::Save(response, result)
             }

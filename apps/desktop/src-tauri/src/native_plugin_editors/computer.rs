@@ -15,7 +15,7 @@ pub(super) struct Frame {
 fn unavailable(_: impl std::fmt::Display) -> ToolError {
     ToolError::new(
         ToolErrorCode::NotAvailable,
-        "The native plug-in computer-use operation is unavailable. Open its native editor on macOS 14.4+ or Windows 10 version 1903+/11 with Windows Graphics Capture enabled. Generic editors and Linux do not have a vendor capture backend.",
+        "The native plug-in computer-use operation is unavailable. Open its native editor on macOS 14.4 or later, or on Windows 10 version 1903 or later with Windows Graphics Capture enabled. Generic editors and Linux do not have a vendor capture backend.",
     )
 }
 
@@ -110,7 +110,7 @@ impl NativeEditors {
             json!({"instance_id":instance, "snapshot_id":snapshot_id, "revision":revision,
             "width":width, "height":height, "coordinate_space":"normalized_content_top_left",
             "image":{"type":"image","mimeType":"image/png", "data":base64::engine::general_purpose::STANDARD.encode(png)},
-            "input_hint":"Inspect this image. x/y and to_x/to_y are normalized fractions in [0,1) of this content image. One snapshot is valid for one input; capture again after each input."}),
+            "input_hint":"Inspect this image. x, y, to_x and to_y are normalized fractions in [0,1) of this content image. One snapshot is valid for one input; capture again after each input."}),
         )
     }
 

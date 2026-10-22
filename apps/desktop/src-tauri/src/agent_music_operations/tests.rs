@@ -1229,6 +1229,29 @@ fn harness_helpers_resolve_tracks_and_bar_samples() {
     assert!(!SoundCatalog::builtin().entries().is_empty());
 }
 
+#[test]
+fn overlapping_catalog_pages_do_not_make_a_full_id_ambiguous() {
+    let entry = crate::plugin_catalog::PluginCatalogEntry {
+        id: "au:aufx:ZNDZ:iZtp".into(),
+        backend: float_plugin::BackendKind::Au,
+        name: "Neutron 4 Compressor".into(),
+        role: float_plugin::PluginCapability::Effect,
+        available: true,
+        availability_reason: None,
+        enabled: true,
+        bundle_path: None,
+    };
+    let catalog = SoundCatalog::new(&[entry.clone(), entry]);
+    let found = catalog
+        .find(
+            "au:aufx:ZNDZ:iZtp",
+            super::resolve::SoundRole::Effect,
+            "effect",
+        )
+        .unwrap();
+    assert_eq!(found.id, "au:aufx:ZNDZ:iZtp");
+}
+
 // --- read/write round trips and instrument replacement --------------------------
 
 fn note(start: i64, len: i64, key: u8, velocity: u8, channel: u8) -> Note {

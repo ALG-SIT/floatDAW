@@ -288,6 +288,11 @@ fn is_slash_notation(token: &str) -> bool {
     if matches!(
         token.to_ascii_lowercase().as_str(),
         "audio/midi"
+            | "image/png"
+            | "image/jpeg"
+            | "audio/wav"
+            | "application/json"
+            | "text/plain"
             | "and/or"
             | "i/o"
             | "input/output"
@@ -369,6 +374,10 @@ mod tests {
         assert!(!written.contains("private-vendor-pixels"));
         assert!(written.contains("observed"));
         assert!(written.contains("redacted media"));
+        assert!(
+            written.contains("image/png"),
+            "MIME types are not local paths"
+        );
     }
     #[test]
     fn credential_configuration_values_are_removed() {

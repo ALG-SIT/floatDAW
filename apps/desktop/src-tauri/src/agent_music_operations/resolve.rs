@@ -9,6 +9,7 @@ use float_core::{EffectInstance, PluginBackendKind, PluginId, Project, Track};
 use float_plugin::{BackendKind, BuiltInBackend, PluginBackend, PluginCapability};
 use float_tools::{ToolError, ToolErrorCode, ToolResult};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use uuid::Uuid;
 
 const MIN_SHORT_ID_DIGITS: usize = 4;
@@ -515,8 +516,11 @@ impl SoundCatalog {
                 usable: true,
             })
             .collect();
+        // Paged catalog reads can overlap when a scan updates the catalog
+        // between pages. One ID is one plug-in, never an ambiguous match.
+        let mut seen = HashSet::new();
         for (backend, entry) in plugins {
-            if backend != BackendKind::BuiltIn {
+            if backend != BackendKind::BuiltIn && seen.insert(entry.id.to_lowercase()) {
                 entries.push(entry);
             }
         }
