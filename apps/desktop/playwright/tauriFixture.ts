@@ -158,6 +158,16 @@ export async function installTauriFixture(page: Page, initial: Partial<DesktopSt
           return null;
         }
         if (command === "save_project") { project.has_unsaved_changes = false; return null; }
+        if (command === "pick_import_files") return [];
+        if (command === "inspect_import_files") {
+          // Classifies by extension only; no fixture file declares a tempo.
+          return ((args.paths as string[] | undefined) ?? []).map((path) => {
+            const extension = path.split(".").pop()?.toLowerCase() ?? "";
+            const kind = ["mid", "midi"].includes(extension) ? "midi" : ["wav", "aif", "aiff", "flac", "mp3", "m4a"].includes(extension) ? "audio" : "unsupported";
+            return { path, file_name: path.split("/").pop() ?? path, kind, tempo: null,
+              midi_parts: kind === "midi" ? [{ name: "MIDI", note_count: 1, percussion: false }] : [], error: null };
+          });
+        }
         return null;
       },
     };

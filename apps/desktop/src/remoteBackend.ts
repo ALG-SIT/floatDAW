@@ -230,13 +230,15 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
         return null;
       }
 
-      if (cmd === "pick_audio_file") {
+      if (cmd === "pick_audio_file" || cmd === "pick_import_files") {
         const automation = window.__FLOAT_AUTOMATION__;
         if (automation?.nextFilePath) {
           const next = automation.nextFilePath;
           automation.nextFilePath = undefined;
-          return next;
+          return cmd === "pick_import_files" ? [next] : next;
         }
+        // The HTTP backend has no native dialog; behave like a dismissed picker.
+        if (cmd === "pick_import_files") return [];
       }
 
       // Standard command dispatch over HTTP

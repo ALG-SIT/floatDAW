@@ -84,6 +84,10 @@ fn midi_channel_event(
     })
 }
 
+mod file_import;
+
+pub use file_import::{ImportFileInfo, ImportFileKind, ImportTempoApplied, ImportTempoSource};
+
 #[cfg(test)]
 mod midi_channel_event_tests {
     use super::*;
@@ -841,6 +845,18 @@ pub enum DesktopError {
     /// Empty MIDI clip length is deliberately bounded at the IPC boundary.
     #[error("MIDI clip bars must be between 1 and 64")]
     InvalidMidiClipBars,
+    /// A Standard MIDI File could not be read.
+    #[error(transparent)]
+    MidiFile(#[from] float_media::MidiFileError),
+    /// A MIDI file has no notes to place.
+    #[error("the MIDI file contains no notes")]
+    EmptyMidiFile,
+    /// A MIDI file has more parts than one import may create tracks for.
+    #[error("the MIDI file has more than 64 parts")]
+    TooManyMidiParts,
+    /// The file declares no tempo that could be adopted.
+    #[error("the file declares no usable tempo")]
+    NoImportTempo,
 }
 
 enum ActiveRecording {

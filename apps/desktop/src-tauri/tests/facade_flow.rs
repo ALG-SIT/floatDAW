@@ -844,3 +844,258 @@ fn incomplete_vendor_capture_saves_arrangement_and_keeps_the_session_dirty() {
         Err(float_desktop::DesktopError::PluginStateIncomplete)
     ));
 }
+
+/// Minimal Standard MIDI File writer for import tests.
+mod smf_fixture {
+    pub fn vlq(mut value: u32) -> Vec<u8> {
+        let mut bytes = vec![(value & 0x7f) as u8];
+        value >>= 7;
+        while value > 0 {
+            bytes.insert(0, ((value & 0x7f) as u8) | 0x80);
+            value >>= 7;
+        }
+        bytes
+    }
+
+    pub fn event(delta: u32, data: &[u8]) -> Vec<u8> {
+        let mut bytes = vlq(delta);
+        bytes.extend_from_slice(data);
+        bytes
+    }
+
+    pub fn named(name: &str) -> Vec<u8> {
+        let mut bytes = event(0, &[0xff, 0x03, name.len() as u8]);
+        bytes.extend_from_slice(name.as_bytes());
+        bytes
+    }
+
+    pub fn file(format: u16, ppq: u16, tracks: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = b"MThd".to_vec();
+        bytes.extend_from_slice(&6u32.to_be_bytes());
+        bytes.extend_from_slice(&format.to_be_bytes());
+        bytes.extend_from_slice(&(tracks.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(&ppq.to_be_bytes());
+        for track in tracks {
+            let mut body = track.clone();
+            body.extend(event(0, &[0xff, 0x2f, 0x00]));
+            bytes.extend_from_slice(b"MTrk");
+            bytes.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            bytes.extend(body);
+        }
+        bytes
+    }
+
+    /// Format 1: conductor at 90 BPM in 3/4 with a change to 60 BPM after two quarters,
+    /// a named piano part, and a channel-10 drum part.
+    pub fn arrangement() -> Vec<u8> {
+        let mut conductor = event(0, &[0xff, 0x51, 0x03, 0x0a, 0x2c, 0x2b]); // 666_667 µs ≈ 90
+        conductor.extend(event(0, &[0xff, 0x58, 0x04, 0x03, 0x02, 0x18, 0x08]));
+        conductor.extend(event(960, &[0xff, 0x51, 0x03, 0x0f, 0x42, 0x40])); // 60 BPM
+        let mut piano = named("Piano");
+        piano.extend(event(0, &[0x90, 60, 100]));
+        piano.extend(event(480, &[0x80, 60, 0]));
+        piano.extend(event(0, &[0xb0, 64, 127]));
+        let mut drums = event(0, &[0x99, 36, 110]);
+        drums.extend(event(240, &[0x89, 36, 0]));
+        file(1, 480, &[conductor, piano, drums])
+    }
+}
+
+#[test]
+fn midi_file_import_creates_one_track_per_part_in_one_undo_step() {
+    let (_fixture, temp, service, facade, _drafts) = setup();
+    let path = temp.path().join("song.mid");
+    std::fs::write(&path, smf_fixture::arrangement()).unwrap();
+
+    let info = facade
+        .inspect_import_files(std::slice::from_ref(&path), 0)
+        .unwrap();
+    assert_eq!(info[0].kind, float_desktop::ImportFileKind::Midi);
+    let parts: Vec<_> = info[0]
+        .midi_parts
+        .iter()
+        .map(|part| (part.name.as_str(), part.note_count, part.percussion))
+        .collect();
+    assert_eq!(parts, vec![("Piano", 1, false), ("song", 1, true)]);
+    let tempo = info[0].tempo.as_ref().expect("the file declares a tempo");
+    assert_eq!(tempo.source, float_desktop::ImportTempoSource::MidiFile);
+    assert!((tempo.bpm - 90.0).abs() < 0.01);
+    assert_eq!((tempo.numerator, tempo.denominator), (Some(3), Some(4)));
+    assert_eq!(tempo.later_tempo_changes, 1);
+    assert!(!tempo.matches_project);
+    // Inspection never edits.
+    assert!(facade.query_state().unwrap().tracks.is_empty());
+
+    // Two quarters at the default 120 BPM / 48 kHz.
+    facade.import_midi_file(&path, None, 48_000).unwrap();
+    let state = facade.query_state().unwrap();
+    assert_eq!(state.tracks.len(), 2);
+    assert_eq!(state.tracks[0].name, "Piano");
+    assert_eq!(state.tracks[0].kind, TrackKind::Midi);
+    let instruments: Vec<_> = state
+        .tracks
+        .iter()
+        .map(|track| track.effects[0].plugin_id().id.clone())
+        .collect();
+    assert_eq!(instruments, vec!["float.synth", "float.drums"]);
+    let float_core::ClipContent::Midi(piano) = &state.tracks[0].clips[0].content else {
+        panic!("expected a MIDI clip");
+    };
+    assert_eq!(piano.notes.len(), 1);
+    assert_eq!(piano.notes[0].key, 60);
+    assert_eq!(piano.notes[0].len.get(), float_core::TICKS_PER_QUARTER);
+    assert_eq!(piano.events.len(), 1);
+    // Clip length rounds the end-of-track up to whole quarters.
+    assert_eq!(piano.local_len.get(), 2 * float_core::TICKS_PER_QUARTER);
+    assert!(matches!(
+        state.tracks[0].clips[0].placement,
+        float_core::ClipPlacement::Musical { start } if start.get() == 2 * float_core::TICKS_PER_QUARTER
+    ));
+    // Importing notes does not touch the project tempo.
+    let snapshot = service.snapshot().unwrap();
+    assert_eq!(snapshot.project().meta().tempo_map().segments().len(), 1);
+
+    // Undoing track creation deletes tracks, which the UI confirms first.
+    facade.undo(true).unwrap();
+    assert!(facade.query_state().unwrap().tracks.is_empty());
+}
+
+#[test]
+fn single_part_midi_lands_on_the_target_midi_track() {
+    let (_fixture, temp, _service, facade, _drafts) = setup();
+    let path = temp.path().join("lead.mid");
+    let mut lead = smf_fixture::event(0, &[0x90, 72, 90]);
+    lead.extend(smf_fixture::event(96, &[0x80, 72, 0]));
+    std::fs::write(&path, smf_fixture::file(0, 96, &[lead])).unwrap();
+
+    let track = TrackId::from_uuid(Uuid::new_v4());
+    facade
+        .apply_batch(Batch::new(
+            "Add MIDI track",
+            vec![Command::AddTrack(AddTrack {
+                id: track,
+                kind: TrackKind::Midi,
+                name: "Lead".to_owned(),
+            })],
+        ))
+        .unwrap();
+    facade.import_midi_file(&path, Some(track), 0).unwrap();
+    let state = facade.query_state().unwrap();
+    assert_eq!(state.tracks.len(), 1);
+    assert_eq!(state.tracks[0].clips.len(), 1);
+    assert!(
+        state.tracks[0].effects.is_empty(),
+        "the existing track keeps its chain"
+    );
+}
+
+#[test]
+fn adopting_a_midi_tempo_map_anchors_it_at_the_drop_position() {
+    let (_fixture, temp, service, facade, _drafts) = setup();
+    let path = temp.path().join("song.mid");
+    std::fs::write(&path, smf_fixture::arrangement()).unwrap();
+
+    // Dropped at the project start: the file's map becomes the project's map.
+    let applied = facade.apply_import_tempo(&path, 0).unwrap();
+    assert_eq!(applied.anchor_sample, 0);
+    assert!(applied.commit.is_some());
+    let snapshot = service.snapshot().unwrap();
+    let meta = snapshot.project().meta();
+    let segments: Vec<_> = meta
+        .tempo_map()
+        .segments()
+        .iter()
+        .map(|segment| (segment.start_beat().get(), segment.bpm()))
+        .collect();
+    assert_eq!(segments.len(), 2);
+    assert_eq!(segments[0].0, 0);
+    assert!((segments[0].1 - 90.0).abs() < 0.01);
+    assert_eq!(segments[1], (2 * float_core::TICKS_PER_QUARTER, 60.0));
+    let signature = meta
+        .meter_map()
+        .time_signature_at(float_core::BeatTick::ZERO);
+    assert_eq!((signature.numerator(), signature.denominator()), (3, 4));
+
+    // The same tempo again is a no-op rather than an empty undo step.
+    let again = facade.apply_import_tempo(&path, 0).unwrap();
+    assert!(again.commit.is_none());
+
+    // One undo step restores the default tempo and meter.
+    facade.undo(false).unwrap();
+    let snapshot = service.snapshot().unwrap();
+    assert_eq!(snapshot.project().meta().tempo_map().segments().len(), 1);
+    assert_eq!(
+        snapshot.project().meta().tempo_map().segments()[0].bpm(),
+        120.0
+    );
+}
+
+#[test]
+fn adopting_an_audio_tempo_later_in_the_project_keeps_the_drop_bar() {
+    let (_fixture, temp, service, facade, _drafts) = setup();
+    let path = temp.path().join("Drums 100 BPM.wav");
+    let mut writer = hound::WavWriter::create(
+        &path,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .unwrap();
+    for _ in 0..480 {
+        writer.write_sample(0i16).unwrap();
+    }
+    writer.finalize().unwrap();
+
+    let info = facade
+        .inspect_import_files(std::slice::from_ref(&path), 0)
+        .unwrap();
+    let tempo = info[0].tempo.as_ref().unwrap();
+    assert_eq!(tempo.source, float_desktop::ImportTempoSource::FileName);
+    assert_eq!(tempo.bpm, 100.0);
+
+    // Bar 3 at 120 BPM in 4/4: eight quarters = 4 s = 192 000 samples.
+    let applied = facade.apply_import_tempo(&path, 192_000).unwrap();
+    // The project start keeps 120 BPM; the change starts on the drop bar, which therefore
+    // stays at the same sample.
+    assert_eq!(applied.anchor_sample, 192_000);
+    let snapshot = service.snapshot().unwrap();
+    let segments: Vec<_> = snapshot
+        .project()
+        .meta()
+        .tempo_map()
+        .segments()
+        .iter()
+        .map(|segment| (segment.start_beat().get(), segment.bpm()))
+        .collect();
+    assert_eq!(
+        segments,
+        vec![(0, 120.0), (8 * float_core::TICKS_PER_QUARTER, 100.0)]
+    );
+}
+
+#[test]
+fn inspection_reports_unsupported_and_broken_files_without_failing_the_batch() {
+    let (_fixture, temp, _service, facade, _drafts) = setup();
+    let text = temp.path().join("readme.txt");
+    std::fs::write(&text, b"hello").unwrap();
+    let broken = temp.path().join("broken.mid");
+    std::fs::write(&broken, b"MThd\0\0").unwrap();
+    // A pattern without tempo events falls back to the tempo in its name.
+    let pattern = temp.path().join("Groove 63bpm_4bar.mid");
+    let mut notes = smf_fixture::event(0, &[0x90, 36, 100]);
+    notes.extend(smf_fixture::event(96, &[0x80, 36, 0]));
+    std::fs::write(&pattern, smf_fixture::file(0, 96, &[notes])).unwrap();
+    let info = facade
+        .inspect_import_files(&[text, broken, pattern], 0)
+        .unwrap();
+    assert_eq!(info[0].kind, float_desktop::ImportFileKind::Unsupported);
+    assert_eq!(info[1].kind, float_desktop::ImportFileKind::Midi);
+    assert!(info[1].error.is_some());
+    assert!(info[1].tempo.is_none());
+    let named = info[2].tempo.as_ref().unwrap();
+    assert_eq!(named.source, float_desktop::ImportTempoSource::FileName);
+    assert_eq!(named.bpm, 63.0);
+}

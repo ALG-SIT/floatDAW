@@ -75,3 +75,4 @@
 | [ADR-0113: ループのローカル検索とパネルの共通操作](0113-loop-library-search-and-docked-workspace.md) | `0113-loop-library-search-and-docked-workspace.md` |
 | [ADR-0114: 音声書き出しをFFmpegなしで行う](0114-native-audio-export-encoders.md) | `0114-native-audio-export-encoders.md` |
 | [ADR-0115: 外部ACPエージェントをPartner画面から使う](0115-external-acp-partners.md) | `0115-external-acp-partners.md` |
+| [ADR-0117: 複数ファイルの読み込み、MIDIファイル、ファイルが持つテンポ](0117-multi-file-import-midi-and-declared-tempo.md) | `0117-multi-file-import-midi-and-declared-tempo.md` |

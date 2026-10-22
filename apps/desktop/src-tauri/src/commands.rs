@@ -599,6 +599,78 @@ pub async fn pick_audio_file(app: tauri::AppHandle) -> Result<Option<String>, St
 }
 
 #[tauri::command]
+pub async fn pick_import_files(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    let selected = app
+        .dialog()
+        .file()
+        .add_filter(
+            "Audio and MIDI",
+            &[
+                "wav", "wave", "aif", "aiff", "aifc", "flac", "mp3", "m4a", "mp4", "aac", "alac",
+                "mid", "midi", "smf", "kar", "rmi",
+            ],
+        )
+        .blocking_pick_files();
+    let Some(selected) = selected else {
+        return Ok(Vec::new());
+    };
+    Ok(selected
+        .into_iter()
+        .filter_map(|file| file.into_path().ok())
+        .filter_map(|path| path.to_str().map(str::to_owned))
+        .collect())
+}
+
+#[tauri::command]
+pub async fn inspect_import_files(
+    state: State<'_, Arc<DesktopRuntime>>,
+    paths: Vec<String>,
+    anchor_sample: i64,
+) -> Result<Vec<crate::facade::ImportFileInfo>, String> {
+    let paths: Vec<_> = paths.into_iter().map(std::path::PathBuf::from).collect();
+    let facade = state.facade.clone();
+    run_service_call("inspect_import_files", move || {
+        facade
+            .inspect_import_files(&paths, anchor_sample)
+            .map_err(error_string)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn apply_import_tempo(
+    state: State<'_, Arc<DesktopRuntime>>,
+    path: String,
+    anchor_sample: i64,
+) -> Result<crate::facade::ImportTempoApplied, String> {
+    let path = std::path::PathBuf::from(path);
+    let facade = state.facade.clone();
+    run_service_call("apply_import_tempo", move || {
+        facade
+            .apply_import_tempo(&path, anchor_sample)
+            .map_err(error_string)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn import_midi_file(
+    state: State<'_, Arc<DesktopRuntime>>,
+    path: String,
+    track_id: Option<TrackId>,
+    start_sample: i64,
+) -> Result<CommitView, String> {
+    let path = std::path::PathBuf::from(path);
+    let facade = state.facade.clone();
+    run_service_call("import_midi_file", move || {
+        facade
+            .import_midi_file(&path, track_id, start_sample)
+            .map_err(error_string)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn import_media_to_track(
     app: tauri::AppHandle,
     state: State<'_, Arc<DesktopRuntime>>,

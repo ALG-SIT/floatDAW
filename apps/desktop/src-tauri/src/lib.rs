@@ -76,8 +76,8 @@ use tauri_plugin_dialog::{
 
 pub use facade::{
     BackendStatusView, DesktopError, DesktopFacade, DesktopStateView, HistoryMoveView,
-    MusicalPositionView, PluginBusEndpointView, PluginBusLayoutView, TransportAction,
-    TransportView,
+    ImportFileInfo, ImportFileKind, ImportTempoApplied, ImportTempoSource, MusicalPositionView,
+    PluginBusEndpointView, PluginBusLayoutView, TransportAction, TransportView,
 };
 
 use runtime::AudioHost;
@@ -1458,6 +1458,10 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::subscribe_events,
         commands::import_media,
         commands::pick_audio_file,
+        commands::pick_import_files,
+        commands::inspect_import_files,
+        commands::apply_import_tempo,
+        commands::import_midi_file,
         commands::import_media_to_track,
         commands::import_media_new_track,
         commands::cancel_import,
@@ -1577,6 +1581,10 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::subscribe_events,
         commands::import_media,
         commands::pick_audio_file,
+        commands::pick_import_files,
+        commands::inspect_import_files,
+        commands::apply_import_tempo,
+        commands::import_midi_file,
         commands::import_media_to_track,
         commands::import_media_new_track,
         commands::cancel_import,

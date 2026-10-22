@@ -306,6 +306,26 @@ description = "Allows importing media onto a new track at a specified position."
 commands.allow = ["import_media_new_track"]
 
 [[permission]]
+identifier = "allow-pick-import-files"
+description = "Allows choosing several audio or MIDI files to import."
+commands.allow = ["pick_import_files"]
+
+[[permission]]
+identifier = "allow-inspect-import-files"
+description = "Allows classifying import candidates and reading the tempo they declare."
+commands.allow = ["inspect_import_files"]
+
+[[permission]]
+identifier = "allow-apply-import-tempo"
+description = "Allows adopting the tempo an imported file declares."
+commands.allow = ["apply_import_tempo"]
+
+[[permission]]
+identifier = "allow-import-midi-file"
+description = "Allows importing a Standard MIDI File as MIDI tracks."
+commands.allow = ["import_midi_file"]
+
+[[permission]]
 identifier = "allow-cancel-import"
 description = "Allows cancelling an active audio import job."
 commands.allow = ["cancel_import"]

@@ -111,6 +111,16 @@ describe("remoteBackend", () => {
     expect(automation.nextFilePath).toBeUndefined();
   });
 
+  it("returns the automation path as a one-file list for pick_import_files", async () => {
+    installRemoteBackend("http://127.0.0.1:43123", "secret-token");
+    const automation: FloatAutomationApi = { snapshot: vi.fn(), actions: vi.fn(), nextFilePath: "/path/to/song.mid" };
+    window.__FLOAT_AUTOMATION__ = automation;
+
+    expect(await window.__TAURI_INTERNALS__!.invoke("pick_import_files")).toEqual(["/path/to/song.mid"]);
+    // With no path queued the picker behaves as dismissed instead of calling the HTTP backend.
+    expect(await window.__TAURI_INTERNALS__!.invoke("pick_import_files")).toEqual([]);
+  });
+
   it("handles event listen, sse delivery, and unlisten", async () => {
     installRemoteBackend("http://127.0.0.1:43123", "secret-token");
 

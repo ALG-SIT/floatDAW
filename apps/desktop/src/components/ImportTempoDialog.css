@@ -1,0 +1,63 @@
+.import-tempo-dialog {
+  width: min(460px, calc(100vw - 32px));
+}
+
+.import-tempo-body,
+.import-tempo-note {
+  margin: 0 0 12px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.import-tempo-note {
+  margin-top: 12px;
+  font-size: 12px;
+}
+
+.import-tempo-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.import-tempo-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-0);
+  cursor: pointer;
+}
+
+.import-tempo-option:has(input:checked) {
+  border-color: var(--accent);
+}
+
+.import-tempo-option input {
+  margin-top: 3px;
+}
+
+.import-tempo-option-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.import-tempo-meter {
+  font-weight: normal;
+  color: var(--text-secondary);
+}
+
+.import-tempo-option-detail {
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

@@ -214,6 +214,8 @@ import { installTestHooks, shouldDeliverRevision, frontendDeliveryFrozen } from 
 import { registerAutomationSource } from "./automationHooks";
 import { automationTargetDetails } from "./automationTarget";
 import ImportStageList from "./components/ImportStageList";
+import { ImportTempoDialog, type ImportTempoDecision } from "./components/ImportTempoDialog";
+import { planImport, type ImportFileInfo, type ImportTempoApplied, type TempoChoice } from "./fileImport";
 import RefineProgress from "./components/RefineProgress";
 import { applyRefineStage, isCancelledError, startRefineProgress, type RefineProgress as RefineProgressState } from "./refineProgress";
 import { completedFileCount } from "./importProgress";
@@ -1703,6 +1705,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     progress?: number;
     stage?: string;
   }>(null);
+  const [tempoPrompt, setTempoPrompt] = useState<null | {
+    choices: TempoChoice[];
+    resolve: (decision: ImportTempoDecision) => void;
+  }>(null);
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
   const [bottomOpen, setBottomOpen] = useState(true);
   const bottomToggleRef = useRef<HTMLButtonElement>(null);
@@ -2029,69 +2035,109 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     [refresh],
   );
 
-  const importFiles = useCallback(async (paths: string[], trackId: string | null, sample: number) => {
+  const askImportTempo = useCallback((choices: TempoChoice[]) =>
+    new Promise<ImportTempoDecision>((resolve) => setTempoPrompt({ choices, resolve })), []);
+
+  /**
+   * Imports dropped or picked files: audio through the background import worker, MIDI as
+   * one batch per file. When a file declares a tempo the project does not have, the user
+   * decides first whether the project adopts it.
+   */
+  const importFiles = useCallback(async (paths: string[], dropTrackId: string | null, sample: number) => {
     if (paths.length === 0 || importActivity) return;
     // Import deliberately does NOT go through `run()`: that sets the global busy flag, which
     // disables the whole UI. An import can take tens of seconds, and the task requires the app
     // to stay operable while it runs. Errors and refreshes are handled per file instead.
     dispatch({ type: "error", error: null });
+    const failures: string[] = [];
     try {
-      for (const [index, path] of paths.entries()) {
-        const fileName = path.split(/[/\\]/).pop() ?? path;
-        // The client owns the job id so the listener can be installed before the backend has
-        // any chance to emit. Minting it backend-side and returning it from `invoke` lost the
-        // terminal event for fast (cache-hit) imports, hanging this promise forever.
-        const jobId = newJobId();
-        setImportActivity({ fileName, current: index + 1, total: paths.length, jobId, stage: "validate" });
+      const files = await invoke<ImportFileInfo[]>("inspect_import_files", { paths, anchorSample: sample });
+      const dropTrack = dropTrackId ? tracks.find((track) => track.track_id === dropTrackId) : undefined;
+      const plan = planImport(files, dropTrack ? { trackId: dropTrack.track_id, kind: dropTrack.kind } : null);
+      for (const skipped of plan.skipped) {
+        failures.push(`${skipped.fileName}: ${skipped.reason ?? t("import.unsupportedFile")}`);
+      }
 
+      let startSample = sample;
+      if (plan.steps.length > 0 && plan.tempoChoices.length > 0) {
+        const decision = await askImportTempo(plan.tempoChoices);
+        if (decision.kind === "cancel") return;
+        if (decision.kind === "adopt") {
+          const applied = await invoke<ImportTempoApplied>("apply_import_tempo", {
+            path: decision.choice.path,
+            anchorSample: sample,
+          });
+          // The tempo change moves bar lines; keep the files on the bar they were dropped on.
+          startSample = applied.anchor_sample;
+          if (!frontendDeliveryFrozen()) await refresh();
+        }
+      }
+
+      for (const [index, step] of plan.steps.entries()) {
+        const { fileName } = step;
         try {
-          await runImportJob(
-            {
-              invoke: (command, args) => invoke(command, args),
-              listen: (event, handler) => listen<ImportProgressPayload>(event, handler),
-              onProgress: (payload) =>
-                setImportActivity({
-                  fileName,
-                  current: index + 1,
-                  total: paths.length,
-                  jobId,
-                  progress: payload.progress,
-                  stage: payload.stage,
-                }),
-            },
-            { path, trackId, startSample: sample, jobId },
-          );
+          if (step.kind === "midi") {
+            setImportActivity({ fileName, current: index + 1, total: plan.steps.length });
+            await invoke("import_midi_file", { path: step.path, trackId: step.trackId, startSample });
+          } else {
+            // The client owns the job id so the listener can be installed before the backend has
+            // any chance to emit. Minting it backend-side and returning it from `invoke` lost the
+            // terminal event for fast (cache-hit) imports, hanging this promise forever.
+            const jobId = newJobId();
+            setImportActivity({ fileName, current: index + 1, total: plan.steps.length, jobId, stage: "validate" });
+            await runImportJob(
+              {
+                invoke: (command, args) => invoke(command, args),
+                listen: (event, handler) => listen<ImportProgressPayload>(event, handler),
+                onProgress: (payload) =>
+                  setImportActivity({
+                    fileName,
+                    current: index + 1,
+                    total: plan.steps.length,
+                    jobId,
+                    progress: payload.progress,
+                    stage: payload.stage,
+                  }),
+              },
+              { path: step.path, trackId: step.trackId, startSample, jobId },
+            );
+          }
           // Publish each file as it lands rather than after the whole batch, so a long
           // multi-file import shows finished clips as they arrive.
           if (!frontendDeliveryFrozen()) await refresh();
         } catch (error) {
+          if (error instanceof Error && error.message === IMPORT_CANCELLED_MARKER) {
+            // Cancelling one file cancels the rest of the batch too.
+            failures.push(`${fileName}: ${t("importJob.cancelled")}`);
+            break;
+          }
           const message =
-            error instanceof Error && error.message === IMPORT_FAILED_MARKER ? t("importJob.failed")
-            : error instanceof Error && error.message === IMPORT_CANCELLED_MARKER ? t("importJob.cancelled")
-            : errorMessage(error);
-          throw new Error(`${fileName}: ${message}`);
+            error instanceof Error && error.message === IMPORT_FAILED_MARKER ? t("importJob.failed") : errorMessage(error);
+          // One broken file must not stop the others.
+          failures.push(`${fileName}: ${message}`);
         }
       }
     } catch (error) {
-      dispatch({ type: "error", error: errorMessage(error) });
+      failures.push(errorMessage(error));
     } finally {
       setImportActivity(null);
+      setTempoPrompt(null);
+      if (failures.length > 0) dispatch({ type: "error", error: failures.join("\n") });
     }
-  }, [refresh, importActivity]);
+  }, [refresh, importActivity, tracks, t, askImportTempo]);
 
-  const chooseAndImportAudio = useCallback(async (trackId: string | null = null) => {
+  const chooseAndImportFiles = useCallback(async (trackId: string | null = null) => {
     try {
-      const path = await invoke<string | null>("pick_audio_file");
-      if (path) await importFiles([path], trackId, transport?.position_sample ?? 0);
+      const paths = await invoke<string[]>("pick_import_files");
+      if (paths.length > 0) await importFiles(paths, trackId, transport?.position_sample ?? 0);
     } catch (error) {
       dispatch({ type: "error", error: errorMessage(error) });
     }
   }, [importFiles, transport?.position_sample]);
 
   const handleDroppedFiles = useCallback(async (paths: string[], trackId: string | null, sample: number) => {
-    const target = trackId && tracks.find((track) => track.track_id === trackId)?.kind === "audio" ? trackId : null;
-    await importFiles(paths, target, sample);
-  }, [importFiles, tracks]);
+    await importFiles(paths, trackId, sample);
+  }, [importFiles]);
 
   const applyBatch = useCallback(
     (batch: Batch, source: "ui" | "keyboard" | "midi" | "ai" | "mcp" | "macro" = "ui", actionId?: string, baseRevision?: number) => {
@@ -3846,7 +3892,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     paletteItem("edit", "shortcuts.split", "cut", () => timelineRef.current?.split(), { shortcut: shortcutHint("split"), disabled: selectedClipIds.size === 0 }),
     paletteItem("edit", "shortcuts.duplicate", "copy", () => timelineRef.current?.duplicate(), { shortcut: shortcutHint("duplicate"), disabled: selectedClipIds.size === 0 }),
     paletteItem("edit", "shortcuts.delete", "delete", () => timelineRef.current?.remove(), { shortcut: shortcutHint("delete"), disabled: selectedClipIds.size === 0 }),
-    paletteItem("edit", "cmd.importAudio", "importFile", () => void chooseAndImportAudio()),
+    paletteItem("edit", "cmd.importAudio", "importFile", () => void chooseAndImportFiles()),
     paletteItem("edit", "cmd.addAudioTrack", "audio", () => void addAudioTrack()),
     paletteItem("edit", "cmd.addMidiTrackAction", "instrument", () => void addMidiTrack()),
     ...(selectedTrack?.kind === "midi" ? [paletteItem("edit", "cmd.createMidiClip", "instrument", () => void createMidiClip(selectedTrack.track_id, transport?.position_sample ?? 0))] : []),
@@ -3949,8 +3995,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           busy={ui.busy}
           onRecord={() => { setShowProjectStart(false); void startRecordingFromEmpty(); }}
           onBeat={() => void startBeatProject()}
-          onImport={() => { setShowProjectStart(false); void chooseAndImportAudio(); }}
-          onMix={() => { setShowProjectStart(false); void chooseAndImportAudio(); }}
+          onImport={() => { setShowProjectStart(false); void chooseAndImportFiles(); }}
+          onMix={() => { setShowProjectStart(false); void chooseAndImportFiles(); }}
           onAskAI={() => { setShowProjectStart(false); revealContextPanel("partner"); }}
           onBlank={() => setShowProjectStart(false)}
           onClose={() => setShowProjectStart(false)}
@@ -4222,7 +4268,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               {tracks.length === 0 && (
                 <EmptyTimelinePrompt
                   busy={ui.busy}
-                  onImportFile={() => void chooseAndImportAudio()}
+                  onImportFile={() => void chooseAndImportFiles()}
                   onRecord={() => void startRecordingFromEmpty()}
                   onAskAI={() => revealContextPanel("partner")}
                 />
@@ -5258,6 +5304,16 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         />
       )}
       {showShortcutsHelp && <ShortcutsDialog t={t} onClose={() => setShowShortcutsHelp(false)} />}
+      {tempoPrompt && (
+        <ImportTempoDialog
+          choices={tempoPrompt.choices}
+          projectBpm={ui.project && ui.project.tempo_changes.length <= 1 ? ui.project.tempo_bpm : null}
+          onDecide={(decision) => {
+            setTempoPrompt(null);
+            tempoPrompt.resolve(decision);
+          }}
+        />
+      )}
       {showCloudConsentWarning && (
         <div className="export-dialog-backdrop cloud-consent-backdrop" onClick={() => { setShowCloudConsentWarning(false); setPendingPromptForConsent(null); }}>
           <div className="export-dialog-content cloud-consent-dialog" role="dialog" aria-modal="true" aria-labelledby="cloud-consent-title" onClick={(e) => e.stopPropagation()}>

@@ -287,6 +287,10 @@ pub const METHODS: &[&str] = &[
     "subscribe_events",
     "import_media",
     "pick_audio_file",
+    "pick_import_files",
+    "inspect_import_files",
+    "apply_import_tempo",
+    "import_midi_file",
     "import_media_to_track",
     "import_media_new_track",
     "cancel_import",
@@ -430,6 +434,18 @@ fn method_params() -> Value {
         json!(["id", "approve", "text?"]),
     );
     object.insert("get_project_storage".to_owned(), json!([]));
+    object.insert(
+        "inspect_import_files".to_owned(),
+        json!(["paths", "anchor_sample"]),
+    );
+    object.insert(
+        "apply_import_tempo".to_owned(),
+        json!(["path", "anchor_sample"]),
+    );
+    object.insert(
+        "import_midi_file".to_owned(),
+        json!(["path", "track_id?", "start_sample"]),
+    );
     object.insert("return_to_startup_hub".to_owned(), json!([]));
     object.insert("convert_project_to_single_file".to_owned(), json!(["path"]));
     object.insert("list_loop_library".to_owned(), json!([]));
@@ -828,7 +844,25 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                 .map_err(|_| RpcError::new("unavailable in automation; pass path"))?;
             ok(facade.import_media_path(Path::new(&path))?)
         }
-        "pick_audio_file" => Err(RpcError::new("unavailable in automation; pass path")),
+        "pick_audio_file" | "pick_import_files" => {
+            Err(RpcError::new("unavailable in automation; pass path"))
+        }
+        "inspect_import_files" => ok(facade.inspect_import_files(
+            &param::<Vec<String>>(params, "paths")?
+                .into_iter()
+                .map(std::path::PathBuf::from)
+                .collect::<Vec<_>>(),
+            param(params, "anchor_sample")?,
+        )?),
+        "apply_import_tempo" => ok(facade.apply_import_tempo(
+            Path::new(&param::<String>(params, "path")?),
+            param(params, "anchor_sample")?,
+        )?),
+        "import_midi_file" => ok(facade.import_midi_file(
+            Path::new(&param::<String>(params, "path")?),
+            param_opt::<TrackId>(params, "track_id")?,
+            param(params, "start_sample")?,
+        )?),
         "import_media_to_track" => ok(facade.import_media_to_track(
             ctx.progress_sink(),
             Path::new(&param::<String>(params, "path")?),

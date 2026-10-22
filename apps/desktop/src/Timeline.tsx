@@ -3,7 +3,7 @@ import { Icon } from "./components/Icon";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { RealtimeParamPreview } from "./realtimeParamPreview";
-import { listen } from "@tauri-apps/api/event";
+import { draggedKinds, subscribeFileDrag } from "./fileDrop";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, forwardRef, useImperativeHandle } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import {
@@ -270,7 +270,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       window.removeEventListener("resize", dismissOnScroll);
     };
   }, [menuOpen]);
-  const [dropTarget, setDropTarget] = useState<{ top: number; height: number; trackId: string | null } | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ top: number; height: number; trackId: string | null; count: number } | null>(null);
   const [followPlayhead, setFollowPlayhead] = useState(() => readEditorPreferences().followPlayhead);
   useEffect(() => subscribeEditorPreferences(preferences => setFollowPlayhead(preferences.followPlayhead)), []);
   const [markerDrag, setMarkerDrag] = useState<{ id: string; startX: number; originalSample: number; altPressed?: boolean } | null>(null);
@@ -307,27 +307,42 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
 
   const projectEnd = Math.max(sampleRate, projectEndSample(tracks, timebase));
 
-  const pendingDropLocation = useRef<{ trackId: string | null; sample: number } | null>(null);
+  // Read by the long-lived drag subscription below, which must not resubscribe on every
+  // playhead tick.
+  const fileDragRef = useRef<{ kinds: { audio: boolean; midi: boolean }; count: number } | null>(null);
+  const resolveDropRef = useRef<(x: number, y: number) => { inside: boolean; trackId: string | null; sample: number; layout: { top: number; height: number } | null }>(() => ({ inside: false, trackId: null, sample: 0, layout: null }));
+  const onDroppedFilesRef = useRef(props.onDroppedFiles);
+  onDroppedFilesRef.current = props.onDroppedFiles;
 
   useEffect(() => {
-    let unlisten: (() => void) | null = null;
-    listen<{ paths: string[] }>("tauri://drag-drop", (event) => {
-      const dropLoc = pendingDropLocation.current;
-      if (!dropLoc) return;
-      pendingDropLocation.current = null;
-      setDropTarget(null);
-      const { trackId, sample } = dropLoc;
-      const paths = event.payload.paths;
-      if (paths && paths.length > 0 && props.onDroppedFiles) {
-        props.onDroppedFiles(paths, trackId, sample);
+    let disposed = false;
+    let unsubscribe: (() => void) | null = null;
+    void subscribeFileDrag((event) => {
+      if (event.type === "leave") {
+        fileDragRef.current = null;
+        setDropTarget(null);
+        return;
       }
+      if (event.type === "enter") fileDragRef.current = { kinds: draggedKinds(event.paths), count: event.paths.length };
+      const drop = resolveDropRef.current(event.x, event.y);
+      if (event.type === "drop") {
+        fileDragRef.current = null;
+        setDropTarget(null);
+        if (event.paths.length > 0) onDroppedFilesRef.current?.(event.paths, drop.trackId, drop.sample);
+        return;
+      }
+      setDropTarget(drop.inside
+        ? { top: drop.layout?.top ?? RULER_HEIGHT_PX, height: drop.layout?.height ?? Math.max(0, (containerRef.current?.clientHeight ?? 0) - RULER_HEIGHT_PX), trackId: drop.trackId, count: fileDragRef.current?.count ?? 1 }
+        : null);
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) fn();
+      else unsubscribe = fn;
     });
     return () => {
-      if (unlisten) unlisten();
+      disposed = true;
+      unsubscribe?.();
     };
-  }, [props.onDroppedFiles]);
+  }, []);
 
   const buildViewport = useCallback((): Viewport | null => {
     const canvas = glRef.current;
@@ -1137,6 +1152,21 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const playheadLeft = (playheadSample - view.startSample) / view.samplesPerPixel;
   const playheadVisible = playheadLeft >= 0 && playheadLeft <= (glRef.current?.clientWidth ?? 0);
 
+  resolveDropRef.current = (clientX, clientY) => {
+    const rect = containerRef.current?.getBoundingClientRect();
+    const inside = !!rect && clientX >= rect.left && clientX < rect.right && clientY >= rect.top && clientY < rect.bottom;
+    if (!rect || !inside) return { inside: false, trackId: null, sample: quantize(playheadSample), layout: null };
+    const y = clientY - rect.top;
+    const layout = trackLayouts.find((item) => y >= item.top && y < item.top + item.height) ?? null;
+    const track = layout ? tracks.find((item) => item.track_id === layout.trackId) : null;
+    // Only highlight a track the dragged files can actually land on.
+    const kinds = fileDragRef.current?.kinds ?? { audio: true, midi: false };
+    const accepts = (track?.kind === "audio" && kinds.audio) || (track?.kind === "midi" && kinds.midi);
+    const vp = buildViewport();
+    const sample = vp ? quantize(Math.max(0, Math.round(xToSample((clientX - rect.left) * vp.dpr, vp)))) : 0;
+    return { inside: true, trackId: accepts && track ? track.track_id : null, sample, layout: accepts && layout ? layout : null };
+  };
+
   return <div className="timeline-editor">
     <div ref={toolbarRef} className="timeline-toolbar">
       <button onClick={() => zoom(1.2)} aria-label={t("timeline.zoomOut")}><Icon name="minus" /></button>
@@ -1152,32 +1182,6 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     </div>
     <div ref={containerRef} className="timeline-container" tabIndex={-1} style={{ position: "relative", height: totalHeight, overflow: "clip" }}
       onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
-      onDragOver={(e) => {
-        e.preventDefault();
-        e.dataTransfer.dropEffect = "copy";
-        const rect = containerRef.current!.getBoundingClientRect();
-        const y = e.clientY - rect.top;
-        const layout = trackLayouts.find((item) => y >= item.top && y < item.top + item.height);
-        const track = layout ? tracks.find((item) => item.track_id === layout.trackId) : null;
-        setDropTarget(layout && track?.kind === "audio" ? { top: layout.top, height: layout.height, trackId: layout.trackId } : { top: RULER_HEIGHT_PX, height: totalHeight - RULER_HEIGHT_PX, trackId: null });
-      }}
-      onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropTarget(null); }}
-      onDrop={(e) => {
-        e.preventDefault();
-        const rect = containerRef.current!.getBoundingClientRect();
-        const x = e.clientX - rect.left;
-        const y = e.clientY - rect.top;
-        const targetLayout = trackLayouts.find((l) => y >= l.top && y < l.top + l.height);
-        const targetTrack = targetLayout ? tracks.find((track) => track.track_id === targetLayout.trackId) : null;
-        const trackId = targetTrack?.kind === "audio" ? targetTrack.track_id : null;
-        const vp = buildViewport();
-        let sample = 0;
-        if (vp) {
-          const calculated = Math.max(0, Math.round(xToSample(x * vp.dpr, vp)));
-          sample = quantize(calculated);
-        }
-        pendingDropLocation.current = { trackId, sample };
-      }}
       onContextMenu={(event) => {
         event.preventDefault();
         const p = pointerPosition(event as unknown as React.PointerEvent);
@@ -1193,7 +1197,11 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       {peakError && <button className="timeline-peak-error" type="button" onClick={() => { setPeakError(null); setPeakVersion((version) => version + 1); }}>
         {t("timeline.waveformUnavailableRetry")}
       </button>}
-      {dropTarget && <div className="timeline-drop-target" style={{ top: dropTarget.top, height: dropTarget.height }}><strong>{dropTarget.trackId ? t("timeline.dropOnTrack") : t("timeline.dropNewTrack")}</strong></div>}
+      {dropTarget && <div className="timeline-drop-target" style={{ top: dropTarget.top, height: dropTarget.height }}><strong>{
+        dropTarget.trackId
+          ? (dropTarget.count > 1 ? t("timeline.dropOnTrackAndNew", { count: dropTarget.count }) : t("timeline.dropOnTrack"))
+          : (dropTarget.count > 1 ? t("timeline.dropNewTracks", { count: dropTarget.count }) : t("timeline.dropNewTrack"))
+      }</strong></div>}
 
       <canvas
         ref={stickyRulerRef}

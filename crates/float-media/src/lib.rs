@@ -8,13 +8,20 @@ mod encoders;
 mod m4a;
 mod mp4_edit;
 mod peaks;
+mod smf;
 mod streaming;
+mod tempo_hint;
 mod verify;
 
 pub use peaks::{
     PEAK_BASE_BIN, PEAKS_CACHE_DIR, PeakPyramid, load_or_rebuild_peak_pyramid, peaks_cache_path,
 };
+pub use smf::{
+    MidiFile, MidiFileError, MidiFileEvent, MidiFileMeter, MidiFileNote, MidiFilePart,
+    MidiFileTempo, MidiFileTrack,
+};
 pub use streaming::{StreamingCursor, StreamingProxy};
+pub use tempo_hint::{AudioTempoHint, TempoHintSource, bpm_from_file_name, read_audio_tempo_hint};
 pub use verify::{
     MediaIssue, MissingFileResolution, load_playback_buffer, resolve_media_ref,
     resolve_missing_original, silent_buffer, verify_media_asset, verify_pool,
