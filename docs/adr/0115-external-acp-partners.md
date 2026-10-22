@@ -5,16 +5,18 @@
 
 ## 目的
 
-利用者が契約しているCodexやClaude Agentを、Float DAWのPartner画面から使えるようにする。認証と課金は各エージェントが管理し、Floatは会話と制作操作の接続を担当する。
+利用者が契約しているCodex、Claude Agent、Antigravity、OpenCodeを、Float DAWのPartner画面から使えるようにする。認証と課金は各エージェントが管理し、Floatは会話と制作操作の接続を担当する。
 
 ## 実行方式
 
-Partner画面で内蔵Partner、Codex、Claude Agentを選ぶ。会話と接続は方式ごとに分け、実行中の切り替えを禁止する。内蔵Partnerのモデル呼び出しループに外部エージェントを入れず、外部側の実行ループとACP v1で通信する。
+Partner画面で内蔵Partner、Codex、Claude Agent、Antigravity、OpenCodeを選ぶ。会話と接続は方式ごとに分け、実行中の切り替えを禁止する。内蔵Partnerのモデル呼び出しループに外部エージェントを入れず、外部側の実行ループとACP v1で通信する。
 
-Rust側が、固定したnpmパッケージを`npx --yes`で起動する。初回取得にはNode.jsとnpm、ネットワークが必要である。FloatにはClaude CodeやCodex本体の改変物を同梱しない。
+Rust側が、ローカルバイナリまたは固定したnpmパッケージを起動する。npx利用時の初回取得にはNode.jsとnpm、ネットワークが必要である。FloatにはClaude Code、Codex、Antigravity、OpenCode本体の改変物を同梱しない。
 
 - Codex: `@agentclientprotocol/codex-acp@2.2.2`
 - Claude Agent: `@agentclientprotocol/claude-agent-acp@0.93.0`
+- Antigravity: `@bamoo456/antigravity-acp@0.1.1`（Google公式のACPサーバーバイナリ `agy_acp_server.par` / `agy_acp_server.exe` または `antigravity-acp` を設定フォルダー・ユーザー設定・Zedレジストリキャッシュ・PATH等から優先探索。Linux実行時は `--uid=` を付与）
+- OpenCode: `opencode-ai@1.19.3`（ローカルの `opencode` / `opencode.exe` バイナリがあれば優先して `acp` 引数で起動、なければ npx フォールバック）
 
 ACPの改行区切りJSON-RPCを扱い、フレーム、イベント数、入力サイズに上限を設ける。通信とプロセスは専用の非RTランタイムで管理する。自動操作用の一時ランタイムが終了しても接続を維持する。
 

@@ -98,7 +98,7 @@ test("import stays in the footer and cancellation leaves the arrangement in plac
     const original = window.__TAURI_INTERNALS__!.invoke;
     let rejectImport: ((reason: Error) => void) | undefined;
     window.__TAURI_INTERNALS__!.invoke = async (command, args) => {
-      if (command === "pick_audio_file") return "/tmp/Long recording for the import status.wav";
+      if (command === "pick_import_files") return ["/tmp/Long recording for the import status.wav"];
       if (command === "import_media_new_track") return new Promise((_resolve, reject) => { rejectImport = reject; });
       if (command === "cancel_import") { rejectImport?.(new Error("Import cancelled")); return null; }
       return original(command, args);

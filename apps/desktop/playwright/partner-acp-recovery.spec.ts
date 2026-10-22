@@ -105,3 +105,101 @@ test("keeps the ACP composer compact and resumes a conversation after a disconne
   await panel.screenshot({ path: testInfo.outputPath("acp-composer-recovered.png") });
   await composer.screenshot({ path: testInfo.outputPath("acp-composer-compact.png") });
 });
+
+test("keeps the ACP composer compact when the slash command menu is open and supports Antigravity and OpenCode backends", async ({ page }, testInfo) => {
+  await installTauriFixture(page, {
+    appSettings: {
+      ai: { provider: "ollama", endpoint: "http://127.0.0.1:11434", model: "qwen2.5-coder:14b", timeout_seconds: 120, cloud_consent: false },
+    },
+  });
+  await page.addInitScript(() => {
+    const internals = window.__TAURI_INTERNALS__!;
+    const original = internals.invoke.bind(internals);
+    let sentEvents = false;
+    const configOptions = [
+      { id: "model", category: "model", name: "Model", type: "select", currentValue: "gemini-3.8-flash", options: [{ value: "gemini-3.8-flash", name: "Gemini 3.8 Flash" }, { value: "gemini-4-argon", name: "Gemini 4 Argon" }] },
+      { id: "thinking_level", category: "thought_level", name: "Thinking Level", type: "select", currentValue: "high", options: [{ value: "low", name: "Low" }, { value: "medium", name: "Medium" }, { value: "high", name: "High" }] },
+    ];
+    const availableCommands = [
+      { name: "plan", description: "Plan carefully before executing a task (generates an implementation plan artifact and awaits user approval).", input: { hint: "<goal>" } },
+      { name: "compact", description: "Compact and summarize conversation history to free context window space while preserving musical decisions." },
+      { name: "usage", description: "Show model token usage and quota limits for the current session." },
+      { name: "review-mix", description: "Analyze LUFS, true peak, stereo width, and frequency balance across all buses and stems in the current arrangement." },
+      { name: "sound-selection", description: "Choose instruments, synth presets, drum kits, and audio loops that fit the genre, tempo, and arrangement role." },
+      { name: "humanize", description: "Apply subtle timing and velocity variations to MIDI notes so phrases breathe naturally without losing groove." },
+      { name: "logout", description: "Log out and clear stored credentials." },
+    ];
+    internals.invoke = async (command, args = {}) => {
+      if (command === "get_app_settings") {
+        const base = await original(command, args) as { ai: object };
+        return { ...base, ai: { ...base.ai, provider: "ollama", endpoint: "http://127.0.0.1:11434", model: "qwen2.5-coder:14b" } };
+      }
+      if (command === "list_ai_models") return [{ id: "qwen2.5-coder:14b" }, { id: "llama3.3:70b" }];
+      if (command === "chat_ai") {
+        return {
+          response: { text: "ドラムとベースの4小節パターンを作成しました。続けて調整したい箇所はありますか？", proposed_batch: null },
+          route: { mode: "answer_only", project_summary: false, selection_detail: false, timeline_structure: false, plugin_catalog: false, action_catalog: false, command_schema: false, source: "llm", reason: "Fixture", confidence: null },
+          proposal_status: "not_requested",
+          validation_errors: [],
+          plan_artifacts: [],
+        };
+      }
+      if (command !== "acp_request") return original(command, args);
+      const request = args.request as { action: string };
+      if (request.action === "connect") {
+        sentEvents = false;
+        return { connection: "c-slash", session_id: "s-slash", initialize: { agentCapabilities: { loadSession: true, sessionCapabilities: { list: {}, resume: {} } } }, session: { configOptions } };
+      }
+      if (request.action === "poll") {
+        if (!sentEvents) {
+          sentEvents = true;
+          return {
+            connected: true,
+            events: [
+              { type: "update", update: { sessionUpdate: "user_message_chunk", messageId: "u1", content: { type: "text", text: "ドラムとベースを4小節作って" } } },
+              { type: "update", update: { sessionUpdate: "agent_message_chunk", messageId: "a1", content: { type: "text", text: "ドラムとベースの4小節パターンを作成しました。続けて調整したい箇所はありますか？" } } },
+              { type: "update", update: { sessionUpdate: "available_commands_update", availableCommands } },
+            ],
+          };
+        }
+        return { connected: true, events: [] };
+      }
+      return {};
+    };
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: /^Empty project/ }).click();
+  await openContextPanel(page);
+  const partnerSection = page.locator("#context-panel-partner");
+  const builtinComposer = partnerSection.locator(".ai-chat-composer");
+  const builtinInput = builtinComposer.locator("textarea");
+  await builtinInput.fill("ドラムとベースを4小節作って");
+  await builtinInput.press("Enter");
+  await expect(partnerSection.locator(".role-model")).toContainText("ドラムとベースの4小節パターンを作成しました。");
+  await partnerSection.screenshot({ path: testInfo.outputPath("builtin-partner-after.png") });
+
+  await page.locator('[name="partner-backend"]').selectOption("antigravity");
+  const panel = page.locator(".acp-panel:visible");
+  await expect(panel.getByRole("heading", { name: "Connect Antigravity" })).toBeVisible();
+  await page.locator('[name="partner-backend"]').selectOption("opencode");
+  await expect(page.locator(".acp-panel:visible").getByRole("heading", { name: "Connect OpenCode" })).toBeVisible();
+  await page.locator('[name="partner-backend"]').selectOption("antigravity");
+  await panel.getByRole("checkbox").check();
+  await panel.getByRole("button", { name: "Connect Antigravity" }).click();
+  const composer = panel.locator(".acp-composer");
+  const input = composer.locator("textarea");
+  await expect(panel.getByText("ドラムとベースの4小節パターンを作成しました。続けて調整したい箇所はありますか？")).toBeVisible();
+  const beforeSlashBox = await composer.boundingBox();
+  expect(beforeSlashBox!.height).toBeLessThan(150);
+  await input.fill("/");
+  const menu = panel.locator(".acp-command-menu");
+  await expect(menu).toBeVisible();
+  const afterSlashBox = await composer.boundingBox();
+  const menuBox = await menu.boundingBox();
+  const paneBox = await panel.boundingBox();
+  expect(afterSlashBox!.height).toBeLessThan(150);
+  expect(Math.abs(afterSlashBox!.height - beforeSlashBox!.height)).toBeLessThanOrEqual(4);
+  expect(menuBox!.y).toBeGreaterThanOrEqual(paneBox!.y);
+  expect(menuBox!.y + menuBox!.height).toBeLessThanOrEqual(afterSlashBox!.y);
+  await partnerSection.screenshot({ path: testInfo.outputPath("acp-slash-after.png") });
+});

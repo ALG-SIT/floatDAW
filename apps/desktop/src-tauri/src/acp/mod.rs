@@ -50,17 +50,36 @@ async fn read_frame(
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Agent {
     Codex,
     Claude,
+    Antigravity,
+    #[serde(rename = "opencode", alias = "open_code")]
+    OpenCode,
 }
 impl Agent {
-    fn package(self) -> &'static str {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Antigravity => "antigravity",
+            Self::OpenCode => "opencode",
+        }
+    }
+    pub fn package(self) -> &'static str {
         match self {
             Self::Codex => "@agentclientprotocol/codex-acp@2.2.2",
             Self::Claude => "@agentclientprotocol/claude-agent-acp@0.93.0",
+            Self::Antigravity => "@bamoo456/antigravity-acp@0.1.1",
+            Self::OpenCode => "opencode-ai@1.19.3",
+        }
+    }
+    pub fn package_args(self) -> &'static [&'static str] {
+        match self {
+            Self::OpenCode => &["acp"],
+            _ => &[],
         }
     }
 }
@@ -609,10 +628,7 @@ impl Drop for ProcessGroup {
 }
 
 async fn launch(agent: Agent, facade: &DesktopFacade) -> Result<Arc<Connection>, String> {
-    let agent_name = match agent {
-        Agent::Codex => "codex",
-        Agent::Claude => "claude",
-    };
+    let agent_name = agent.name();
     let project_key = blake3::hash(facade.project_location().to_string_lossy().as_bytes())
         .to_hex()
         .to_string();
@@ -631,13 +647,11 @@ async fn launch(agent: Agent, facade: &DesktopFacade) -> Result<Arc<Connection>,
                 .map_err(|_| "Cannot secure agent workspace")?;
         }
     }
-    // No shell interpolation. npx installs only these two pinned, trusted adapters.
-    let launcher = executable::Launcher::resolve().await?;
+    let launcher = executable::Launcher::resolve_for(agent).await?;
     let mut command = Command::new(&launcher.executable);
     command.env("PATH", &launcher.path);
     command
         .args(&launcher.arguments)
-        .args(["--yes", agent.package()])
         .current_dir(&workspace)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -792,7 +806,7 @@ async fn dispatch(
             .lock()
             .map_err(|_| "ACP state unavailable")?
             .len()
-            >= 2
+            >= 4
         {
             return Err("Disconnect an existing agent first".into());
         }
@@ -981,7 +995,7 @@ async fn dispatch(
                     crate::agent_trace::TraceWriter::open(&crate::headless::config_dir(), run_id);
                 trace.event("run_start", json!({
                     "run_id":run_id,
-                    "backend":match connection.agent { Agent::Claude => "claude", Agent::Codex => "codex" },
+                    "backend":connection.agent.name(),
                     "adapter":connection.agent.package(),
                     "config":connection.config_options.lock().ok().map(|value| value.clone()),
                     "request":text,
@@ -1437,6 +1451,23 @@ mod tests {
     #[test]
     fn launch_packages_are_pinned_and_requests_are_closed() {
         assert!(Agent::Codex.package().ends_with("@2.2.2"));
+        assert!(Agent::Claude.package().ends_with("@0.93.0"));
+        assert!(Agent::Antigravity.package().ends_with("@0.1.1"));
+        assert!(Agent::OpenCode.package().ends_with("@1.19.3"));
+        assert_eq!(Agent::OpenCode.package_args(), &["acp"]);
+        assert!(Agent::Codex.package_args().is_empty());
+        assert!(
+            serde_json::from_value::<Request>(
+                json!({"action":"connect","agent":"antigravity","cloud_consent":true})
+            )
+            .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<Request>(
+                json!({"action":"connect","agent":"opencode","cloud_consent":true})
+            )
+            .is_ok()
+        );
         assert!(
             serde_json::from_value::<Request>(
                 json!({"action":"connect","agent":"arbitrary","cloud_consent":true})

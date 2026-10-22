@@ -2518,6 +2518,7 @@ p {
   overflow: hidden;
 }
 .partner-panel.partner-panel-acp { grid-template-rows: auto minmax(0, 1fr); }
+.partner-panel.partner-panel-acp:has(> .partner-content-scroll) { grid-template-rows: auto auto minmax(0, 1fr) auto; }
 .ai-pane:has(> .partner-panel) { overflow: hidden; }
 .partner-content-scroll { display: flex; flex-direction: column; min-height: 0; gap: 8px; overflow-y: auto; padding: 4px 2px 8px; }
 .chat-message .proposal-card, .chat-message .partner-work { margin-top: 8px; }
@@ -2603,10 +2604,15 @@ details.inactive-drafts:not([open]) > :not(summary) { display: none; }
 .ai-send-button:hover:not(:disabled) { filter: brightness(1.08); }
 .ai-send-button:focus-visible { outline: 2px solid var(--draft-accent); outline-offset: 2px; }
 .ai-send-button:disabled { color: var(--text-secondary); background: var(--surface-3); box-shadow: none; opacity: .62; }
-.partner-panel .ai-chat-composer,
-.partner-panel .chat-messages-list { background: var(--surface-1); }
-.partner-panel .chat-messages-list { flex: 0 0 auto; min-height: 0; overflow: visible; border-bottom: 0; border-radius: 10px; margin: 0; }
+.partner-panel .chat-messages-list { border: 0; border-radius: 0; background: transparent; padding: 20px 12px; margin: 0; }
+.partner-panel .chat-message.acp-message { padding: 0; border: 0; border-radius: 0; background: transparent; align-self: stretch; }
+.partner-panel .chat-message.acp-message.role-user,
+.partner-panel .chat-message.acp-message.role-model { background: transparent; }
+.partner-panel .ai-not-configured.acp-onboarding { border: 0; border-radius: 0; margin: 0; padding: 24px 4px; }
 .partner-panel .ai-chat-composer { flex: 0 0 auto; z-index: 4; border-top: 1px solid var(--line); border-radius: 10px; margin: 0 0 4px; box-shadow: none; }
+.partner-panel .ai-chat-composer.acp-composer { margin: 0 10px 10px; padding: 10px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-1); box-shadow: none; }
+.partner-panel .ai-chat-composer.acp-composer textarea { border: 0; border-radius: 0; padding: 2px; background: transparent; outline: none; box-shadow: none; }
+.partner-panel .ai-chat-composer.acp-composer .ai-send-button { position: static; width: 36px; height: 36px; min-height: 36px; border-radius: 50%; box-shadow: none; }
 /* The Partner composer sits in its own grid row outside the scroll area, so the floating fade/blur
    band used by overlay composers would only smear the newest message and its action buttons. */
 .partner-panel .ai-chat-composer::before { content: none; }

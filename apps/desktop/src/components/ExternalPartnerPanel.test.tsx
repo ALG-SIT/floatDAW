@@ -9,7 +9,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const mockInvoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => mockInvoke(...args) }));
 let container: HTMLDivElement; let root: Root;
-async function mount(onSettingsControllerChange?: React.ComponentProps<typeof ExternalPartnerPanel>["onSettingsControllerChange"]) { await act(async () => { root.render(<I18nProvider initialLanguage="ja"><ExternalPartnerPanel agent="claude" active onBusy={() => {}} onSettingsControllerChange={onSettingsControllerChange} /></I18nProvider>); }); }
+async function mount(onSettingsControllerChange?: React.ComponentProps<typeof ExternalPartnerPanel>["onSettingsControllerChange"], agent: import("../acp").AcpAgent = "claude") { await act(async () => { root.render(<I18nProvider initialLanguage="ja"><ExternalPartnerPanel agent={agent} active onBusy={() => {}} onSettingsControllerChange={onSettingsControllerChange} /></I18nProvider>); }); }
 function button(label: string) { const element = [...container.querySelectorAll("button")].find(b => (b.textContent === label || b.getAttribute("aria-label") === label)); if (!element) throw new Error(label); return element; }
 beforeEach(() => { mockInvoke.mockReset(); container = document.createElement("div"); document.body.appendChild(container); root = createRoot(container); });
 afterEach(() => { act(() => root.unmount()); container.remove(); });
@@ -268,3 +268,31 @@ it("exposes reconnect after polling fails and retains a draft if reconnect fails
   expect(container.querySelector('[role="alert"]')?.textContent).toContain("Agent unavailable");
   expect(button("Claude Agentに接続").disabled).toBe(false);
 });
+
+it("renders correct onboarding and connects with antigravity and opencode agents", async () => {
+  mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string; agent?: string } }) => {
+    if (request.action === "connect") return Promise.resolve({ connection: "c", initialize: {}, session: modelSession, session_error: null });
+    if (request.action === "poll") return Promise.resolve({ events: [], connected: true });
+    return Promise.resolve({});
+  });
+
+  await mount(undefined, "antigravity");
+  expect(button("Antigravityに接続").disabled).toBe(true);
+  const checkboxAntigravity = container.querySelector("input");
+  if (!checkboxAntigravity) throw new Error("checkbox");
+  await act(async () => checkboxAntigravity.click());
+  await act(async () => button("Antigravityに接続").click());
+  expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "connect", agent: "antigravity", cloud_consent: true } });
+
+  act(() => root.unmount());
+  root = createRoot(container);
+
+  await mount(undefined, "opencode");
+  expect(button("OpenCodeに接続").disabled).toBe(true);
+  const checkboxOpencode = container.querySelector("input");
+  if (!checkboxOpencode) throw new Error("checkbox");
+  await act(async () => checkboxOpencode.click());
+  await act(async () => button("OpenCodeに接続").click());
+  expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "connect", agent: "opencode", cloud_consent: true } });
+});
+

@@ -1,12 +1,12 @@
-# Codex・Claude AgentをPartnerで使う
+# Codex・Claude Agent・Antigravity・OpenCodeをPartnerで使う
 
-Partner画面の「エージェント」で、内蔵Partner、Codex、Claude Agentを切り替えられる。CodexとClaude Agentは自分のアカウントで認証する。課金と利用枠は各エージェントの契約・設定に従う。
+Partner画面の「エージェント」で、内蔵Partner、Codex、Claude Agent、Antigravity、OpenCodeを切り替えられる。外部エージェントは自分のアカウントで認証する。課金と利用枠は各エージェントの契約・設定に従う。
 
 ## 接続
 
-1. Node.jsとnpmをインストールする。FloatはPATHから`npx`を探す。macOSではHomebrewの標準配置とログインシェルの設定も使う。
-2. Partner画面でCodexまたはClaude Agentを選ぶ。
-3. 外部送信への同意を選び、「接続」を押す。初回は固定バージョンのACPアダプターをnpmから取得する。
+1. Node.jsとnpmをインストールする（またはOpenCode / Antigravityのローカルバイナリを配置する）。FloatはPATHから`npx`を探す。macOSではHomebrewの標準配置とログインシェルの設定も使う。OpenCodeやAntigravityでは、ローカルの実行可能バイナリ（`opencode`、`agy_acp_server.par` / `agy_acp_server.exe`）が見つかった場合は優先して直接起動し、見つからない場合は固定バージョンのnpmパッケージ（`opencode-ai@1.19.3`、`@bamoo456/antigravity-acp@0.1.1`）をフォールバックとして使用する。
+2. Partner画面でCodex、Claude Agent、Antigravity、またはOpenCodeを選ぶ。
+3. 外部送信への同意を選び、「接続」を押す。初回またはバイナリ未検出時は固定バージョンのACPアダプターをnpmから取得する。
 4. ログインが必要な場合は、画面の認証方法を選ぶ。サブスクを使う場合、Codexは「ChatGPT」、Claudeは「Claude Subscription」を選ぶ。
 5. ブラウザーの案内に従って認証する。端末へコードを入力する場合は、Partnerのログイン入力欄から送る。
 6. 接続後は、同じ画面から曲について相談し、編集を依頼する。ログイン方法のボタンは閉じ、アカウントの状態を表示する。認証方法の変更と切断は右上のメニューから行う。
@@ -40,6 +40,8 @@ Partnerの対象ピッカーは表示しない。内蔵Partnerと外部エージ
 `floatctl`からも同じ`acp_request`を呼べる。接続IDは応答の`connection`を使う。イベントの取得は`poll`、認証方法は初期化応答の`authMethods`に従う。モデル変更は`set_model`に`config_id`と`value`を渡す。いずれもセッションの`configOptions`にあるモデルの値を使う。権限モードの変更には使えない。
 
 ```bash
+floatctl --project P acp_request '{"request":{"action":"connect","agent":"antigravity","cloud_consent":true}}'
+floatctl --project P acp_request '{"request":{"action":"connect","agent":"opencode","cloud_consent":true}}'
 floatctl --project P acp_request '{"request":{"action":"connect","agent":"codex","cloud_consent":true}}'
 floatctl --project P acp_request '{"request":{"action":"poll","connection":"CONNECTION_ID"}}'
 floatctl --project P acp_request '{"request":{"action":"prompt","connection":"CONNECTION_ID","text":"曲の状態を調べて"}}'

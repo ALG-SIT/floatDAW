@@ -8,6 +8,122 @@ pub(super) struct Launcher {
     pub path: OsString,
 }
 
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+fn opencode_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "opencode.exe"
+    } else {
+        "opencode"
+    }
+}
+
+fn find_first_existing(dir: &std::path::Path, names: &[&str]) -> Option<PathBuf> {
+    for name in names {
+        let path = dir.join(name);
+        if path.is_file() {
+            return Some(if path.is_absolute() {
+                path
+            } else {
+                std::env::current_dir().unwrap_or_default().join(path)
+            });
+        }
+    }
+    None
+}
+
+pub(super) fn find_in_zed_registry(registry_dir: &std::path::Path) -> Option<PathBuf> {
+    if !registry_dir.is_dir() {
+        return None;
+    }
+    let target = if cfg!(windows) {
+        "agy_acp_server.exe"
+    } else {
+        "agy_acp_server.par"
+    };
+    let mut entries = std::fs::read_dir(registry_dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries.into_iter().rev() {
+        let binary = entry.path().join(target);
+        if binary.is_file() {
+            return Some(if binary.is_absolute() {
+                binary
+            } else {
+                std::env::current_dir().unwrap_or_default().join(binary)
+            });
+        }
+    }
+    None
+}
+
+fn zed_registry_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|p| {
+                p.join("Zed")
+                    .join("external_agents")
+                    .join("registry")
+                    .join("antigravity-acp")
+            })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        home_dir().map(|h| {
+            h.join("Library")
+                .join("Application Support")
+                .join("Zed")
+                .join("external_agents")
+                .join("registry")
+                .join("antigravity-acp")
+        })
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
+            Some(
+                xdg.join("zed")
+                    .join("external_agents")
+                    .join("registry")
+                    .join("antigravity-acp"),
+            )
+        } else {
+            home_dir().map(|h| {
+                h.join(".local")
+                    .join("share")
+                    .join("zed")
+                    .join("external_agents")
+                    .join("registry")
+                    .join("antigravity-acp")
+            })
+        }
+    }
+}
+
+pub(super) fn find_opencode_in_paths(paths: &[PathBuf]) -> Option<PathBuf> {
+    let name = opencode_binary_name();
+    paths
+        .iter()
+        .map(|p| p.join(name))
+        .find(|p| p.is_file())
+        .map(|p| {
+            if p.is_absolute() {
+                p
+            } else {
+                std::env::current_dir().unwrap_or_default().join(p)
+            }
+        })
+}
+
 impl Launcher {
     pub fn at(executable: PathBuf) -> Self {
         let mut paths = Vec::new();
@@ -23,6 +139,156 @@ impl Launcher {
             path: std::env::join_paths(paths).unwrap_or_default(),
         }
     }
+
+    pub(super) async fn find_opencode() -> Option<PathBuf> {
+        let mut search_dirs = Vec::new();
+        if let Some(home) = home_dir() {
+            search_dirs.push(home.join(".opencode").join("bin"));
+            search_dirs.push(home.join(".local").join("bin"));
+        }
+        if let Some(path) = std::env::var_os("PATH") {
+            search_dirs.extend(std::env::split_paths(&path));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            search_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+            search_dirs.push(PathBuf::from("/usr/local/bin"));
+        }
+
+        if let Some(binary) = find_opencode_in_paths(&search_dirs) {
+            return Some(binary);
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let output = tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                tokio::process::Command::new("/bin/zsh")
+                    .args(["-ilc", "command -v opencode"])
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await;
+            if let Ok(Ok(output)) = output
+                && output.status.success()
+            {
+                for line in String::from_utf8_lossy(&output.stdout).lines().rev() {
+                    let path = PathBuf::from(line.trim());
+                    if path.is_absolute()
+                        && path.file_name().is_some_and(|n| n == "opencode")
+                        && path.is_file()
+                    {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn find_antigravity() -> Option<PathBuf> {
+        let adapter_names: &[&str] = if cfg!(windows) {
+            &[
+                "agy_acp_server.exe",
+                "antigravity-acp.exe",
+                "antigravity-acp.cmd",
+                "antigravity-acp",
+            ]
+        } else {
+            &["agy_acp_server.par", "antigravity-acp", "agy_acp_server"]
+        };
+
+        // 1. crate::headless::config_dir().join("acp-adapters/antigravity") 内
+        let config_adapter_dir = crate::headless::config_dir()
+            .join("acp-adapters")
+            .join("antigravity");
+        if let Some(binary) = find_first_existing(&config_adapter_dir, adapter_names) {
+            return Some(binary);
+        }
+
+        // 2. HOME / USERPROFILE 配下の .gemini/antigravity-acp 内
+        if let Some(home) = home_dir() {
+            let gemini_dir = home.join(".gemini").join("antigravity-acp");
+            if let Some(binary) = find_first_existing(&gemini_dir, adapter_names) {
+                return Some(binary);
+            }
+        }
+
+        // 3. Zed の ACP レジストリキャッシュディレクトリ
+        if let Some(zed_dir) = zed_registry_dir()
+            && let Some(binary) = find_in_zed_registry(&zed_dir)
+        {
+            return Some(binary);
+        }
+
+        // 4. PATH / ~/.local/bin 上の agy_acp_server.par / agy_acp_server
+        let path_names: &[&str] = if cfg!(windows) {
+            &[
+                "agy_acp_server.exe",
+                "agy_acp_server",
+                "antigravity-acp.exe",
+                "antigravity-acp",
+            ]
+        } else {
+            &["agy_acp_server.par", "agy_acp_server", "antigravity-acp"]
+        };
+        let mut search_dirs = std::env::var_os("PATH")
+            .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+            .unwrap_or_default();
+        if let Some(home) = home_dir() {
+            search_dirs.push(home.join(".local").join("bin"));
+        }
+        for dir in search_dirs {
+            if let Some(binary) = find_first_existing(&dir, path_names) {
+                return Some(binary);
+            }
+        }
+
+        None
+    }
+
+    async fn resolve_npx_for(agent: super::Agent) -> Result<Self, String> {
+        let mut launcher = Self::resolve().await?;
+        launcher.arguments.push("--yes".into());
+        launcher.arguments.push(agent.package().into());
+        launcher
+            .arguments
+            .extend(agent.package_args().iter().map(OsString::from));
+        Ok(launcher)
+    }
+
+    pub async fn resolve_for(agent: super::Agent) -> Result<Self, String> {
+        match agent {
+            super::Agent::Codex | super::Agent::Claude => Self::resolve_npx_for(agent).await,
+            super::Agent::OpenCode => {
+                if let Some(binary) = Self::find_opencode().await {
+                    let mut launcher = Self::at(binary);
+                    launcher.arguments.push("acp".into());
+                    Ok(launcher)
+                } else {
+                    Self::resolve_npx_for(agent).await
+                }
+            }
+            super::Agent::Antigravity => {
+                if let Some(binary) = Self::find_antigravity() {
+                    let mut launcher = Self::at(binary.clone());
+                    if cfg!(target_os = "linux")
+                        && binary
+                            .file_name()
+                            .is_some_and(|name| name == "agy_acp_server.par")
+                    {
+                        launcher.arguments.push("--uid=".into());
+                    }
+                    Ok(launcher)
+                } else {
+                    Self::resolve_npx_for(agent).await
+                }
+            }
+        }
+    }
+
     pub async fn resolve() -> Result<Self, String> {
         let name = if cfg!(windows) { "npx.cmd" } else { "npx" };
         let paths = std::env::var_os("PATH")
@@ -202,5 +468,63 @@ mod tests {
             Some(PathBuf::from("/test/node/bin"))
         );
         assert_eq!(std::env::var_os("PATH"), before);
+    }
+
+    #[test]
+    fn local_opencode_is_found_and_adds_acp_argument() {
+        let root = tempfile::tempdir().unwrap();
+        let bin_dir = root.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let binary_name = opencode_binary_name();
+        let binary_path = bin_dir.join(binary_name);
+        std::fs::write(&binary_path, []).unwrap();
+
+        let found = find_opencode_in_paths(&[bin_dir]);
+        assert_eq!(found, Some(binary_path.clone()));
+
+        let mut launcher = Launcher::at(binary_path);
+        launcher.arguments.push("acp".into());
+        assert_eq!(launcher.arguments, vec![OsString::from("acp")]);
+    }
+
+    #[test]
+    fn zed_registry_selects_latest_directory_with_binary() {
+        let root = tempfile::tempdir().unwrap();
+        let v1 = root.path().join("0.1.0");
+        let v2 = root.path().join("0.2.0");
+        let v3 = root.path().join("0.3.0");
+        std::fs::create_dir_all(&v1).unwrap();
+        std::fs::create_dir_all(&v2).unwrap();
+        std::fs::create_dir_all(&v3).unwrap();
+
+        let target_name = if cfg!(windows) {
+            "agy_acp_server.exe"
+        } else {
+            "agy_acp_server.par"
+        };
+        std::fs::write(v1.join(target_name), []).unwrap();
+        let expected = v2.join(target_name);
+        std::fs::write(&expected, []).unwrap();
+
+        let found = find_in_zed_registry(root.path());
+        assert_eq!(found, Some(expected));
+    }
+
+    #[test]
+    fn local_antigravity_linux_uid_flag() {
+        let binary = PathBuf::from("/test/bin/agy_acp_server.par");
+        let mut launcher = Launcher::at(binary.clone());
+        if cfg!(target_os = "linux")
+            && binary
+                .file_name()
+                .is_some_and(|name| name == "agy_acp_server.par")
+        {
+            launcher.arguments.push("--uid=".into());
+        }
+        if cfg!(target_os = "linux") {
+            assert_eq!(launcher.arguments, vec![OsString::from("--uid=")]);
+        } else {
+            assert!(launcher.arguments.is_empty());
+        }
     }
 }

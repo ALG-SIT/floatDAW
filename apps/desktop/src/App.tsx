@@ -45,7 +45,7 @@ import TrackHeader from "./components/TrackHeader";
 import { trackColor } from "./components/trackColors";
 import { RealtimeParamPreview } from "./realtimeParamPreview";
 import { readEditorPreferences, writeSnapMode, subscribeEditorPreferences } from "./editorPreferences";
-import SettingsModal from "./components/SettingsModal";
+import SettingsModal, { type SettingsTab } from "./components/SettingsModal";
 import { applyThemePreference } from "./theme";
 import { SaveTemplateModal } from "./components/SaveTemplateModal";
 import { CommandPalette } from "./components/CommandPalette";
@@ -1308,18 +1308,30 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const aiPromptRef = useRef<HTMLTextAreaElement>(null);
   const [playingPreview, setPlayingPreview] = useState<string | null>(null);
   const [aiAnnouncement, setAiAnnouncement] = useState("");
-  const [partnerBackend, setPartnerBackendState] = useState<PartnerBackend>(readPartnerBackendPreference);
-  const setPartnerBackend = useCallback((backend: PartnerBackend) => {
+  type PartnerBackendChoice = "builtin" | "codex" | "claude" | "antigravity" | "opencode";
+  const [partnerBackend, setPartnerBackendState] = useState<PartnerBackendChoice>(() => readPartnerBackendPreference() as PartnerBackendChoice);
+  const setPartnerBackend = useCallback((backend: PartnerBackendChoice) => {
     setPartnerBackendState(backend);
-    writePartnerBackendPreference(backend);
+    writePartnerBackendPreference(backend as PartnerBackend);
   }, []);
-  useEffect(() => subscribePartnerBackendPreference(setPartnerBackendState), []);
-  const [acpControllers, setAcpControllers] = useState<Record<AcpAgent, AcpSettingsController | null>>({ codex: null, claude: null });
+  useEffect(() => subscribePartnerBackendPreference((backend) => setPartnerBackendState(backend as PartnerBackendChoice)), []);
+  const [acpControllers, setAcpControllers] = useState<{
+    codex: AcpSettingsController | null;
+    claude: AcpSettingsController | null;
+    antigravity: AcpSettingsController | null;
+    opencode: AcpSettingsController | null;
+  }>({ codex: null, claude: null, antigravity: null, opencode: null });
   const updateCodexSettings = useCallback((controller: AcpSettingsController | null) => {
     setAcpControllers(previous => previous.codex === controller ? previous : { ...previous, codex: controller });
   }, []);
   const updateClaudeSettings = useCallback((controller: AcpSettingsController | null) => {
     setAcpControllers(previous => previous.claude === controller ? previous : { ...previous, claude: controller });
+  }, []);
+  const updateAntigravitySettings = useCallback((controller: AcpSettingsController | null) => {
+    setAcpControllers(previous => previous.antigravity === controller ? previous : { ...previous, antigravity: controller });
+  }, []);
+  const updateOpenCodeSettings = useCallback((controller: AcpSettingsController | null) => {
+    setAcpControllers(previous => previous.opencode === controller ? previous : { ...previous, opencode: controller });
   }, []);
   const [externalBusy, setExternalBusy] = useState(false);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
@@ -1424,6 +1436,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const [planSelections, setPlanSelections] = useState<Record<string, number[]>>({});
   const [planStrength, setPlanStrength] = useState<Record<string, number>>({});
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("general");
+  const setSettingsOpen = setShowSettings;
   const [showShortcutsHelp, setShowShortcutsHelp] = useState(false);
   useEffect(() => {
     if (!showShortcutsHelp) return;
@@ -4570,37 +4584,59 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           loop={transport ? { enabled: transport.loop_enabled, start: transport.loop_start, end: transport.loop_end } : null}
         />}
 
-        <section hidden={contextTab !== "partner"} id="context-panel-partner" className={`partner-panel${partnerBackend !== "builtin" ? " partner-panel-acp" : ""}`} role="tabpanel">
+        <section hidden={contextTab !== "partner"} id="context-panel-partner" className="partner-panel partner-panel-acp" role="tabpanel">
           <div className="section-heading partner-heading">
             <div>
               <h2>{t("partner.title")}</h2>
-              {partnerBackend === "builtin" && <span>{appSettings?.ai?.provider ? `${appSettings.ai.provider} (${appSettings.ai.model || t("ai.noModel")})` : t("partner.notConfigured")}</span>}
             </div>
           <label className="partner-backend"><span className="sr-only">{t("acp.backend")}</span>
             <select name="partner-backend" value={partnerBackend} disabled={aiGenerating || externalBusy} onChange={event => {
               const value = event.target.value;
-              if (value === "builtin" || value === "codex" || value === "claude") setPartnerBackend(value);
+              if (value === "builtin" || value === "codex" || value === "claude" || value === "antigravity" || value === "opencode") setPartnerBackend(value);
             }}>
-              <option value="builtin">{t("acp.builtin")}</option><option value="codex">Codex</option><option value="claude">Claude Agent</option>
+              <option value="builtin">{t("acp.builtin")}</option>
+              <option value="codex">Codex</option>
+              <option value="claude">Claude Agent</option>
+              <option value="antigravity">Antigravity</option>
+              <option value="opencode">OpenCode</option>
             </select>
           </label>
-            {partnerBackend === "builtin" && <>
-            <button
-              type="button"
-              className={`secondary icon-button partner-magic-sound${partnerMagicSoundEnabled ? " active" : ""}`}
-              aria-label={t("partner.magicSound")}
-              aria-pressed={partnerMagicSoundEnabled}
-              title={t("partner.magicSound")}
-              onClick={() => setPartnerMagicSoundEnabled(!partnerMagicSoundEnabled)}
-            ><Icon name="audio" /></button>
-            </>}
           </div>
+          {partnerBackend === "builtin" && (
+            <div className="acp-session-bar">
+              <span className="acp-session-status" data-connected={Boolean(appSettings?.ai?.provider)} role="status">
+                {appSettings?.ai?.provider ? `${appSettings.ai.provider} (${appSettings.ai.model || t("ai.noModel")})` : t("partner.notConfigured")}
+              </span>
+              <div className="acp-session-controls">
+                <button
+                  type="button"
+                  className={`secondary icon-button partner-magic-sound${partnerMagicSoundEnabled ? " active" : ""}`}
+                  aria-label={t("partner.magicSound")}
+                  aria-pressed={partnerMagicSoundEnabled}
+                  title={t("partner.magicSound")}
+                  onClick={() => setPartnerMagicSoundEnabled(!partnerMagicSoundEnabled)}
+                ><Icon name="audio" /></button>
+                <button
+                  type="button"
+                  className="acp-new-session"
+                  disabled={aiGenerating || chatMessages.length === 0}
+                  onClick={() => {
+                    setChatMessages([]);
+                    setAiError(null);
+                  }}
+                >{t("acp.newSession")}</button>
+              </div>
+            </div>
+          )}
 
           <ExternalPartnerPanel agent="codex" active={partnerBackend === "codex"} onBusy={setExternalBusy} onSettingsControllerChange={updateCodexSettings} />
           <ExternalPartnerPanel agent="claude" active={partnerBackend === "claude"} onBusy={setExternalBusy} onSettingsControllerChange={updateClaudeSettings} />
+          <ExternalPartnerPanel agent={"antigravity" as AcpAgent} active={partnerBackend === "antigravity"} onBusy={setExternalBusy} onSettingsControllerChange={updateAntigravitySettings} />
+          <ExternalPartnerPanel agent={"opencode" as AcpAgent} active={partnerBackend === "opencode"} onBusy={setExternalBusy} onSettingsControllerChange={updateOpenCodeSettings} />
           {partnerBackend === "builtin" && <>
           <div className="partner-content-scroll">
-            {!appSettings?.ai?.provider && <div className="ai-not-configured">
+            {!appSettings?.ai?.provider && <div className="acp-onboarding ai-not-configured">
+              <Icon name="audio" size={28} />
               <p>{t("partner.notConfigured")}</p>
             </div>}
             <>
@@ -4625,63 +4661,80 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               ) : (
                 <>
                   {chatMessages.map((msg) => (
-                    <PartnerMessageFrame key={msg.id} className={`chat-message role-${msg.role}`} role={msg.role} messageId={msg.id}>
-                      <div className="chat-message-meta">
-                        <span>{msg.role === "user" ? t("partner.roleYou") : t("partner.rolePartner")}</span>
-                      </div>
-                      {msg.streaming && !msg.content && !msg.activity?.entries.length ? (
-                        <div className="ai-magic-wait">
-                          <div className="ai-magic-wave" aria-hidden="true">
-                            <span /><span /><span /><span /><span /><span /><span />
+                    <PartnerMessageFrame
+                      as="article"
+                      key={msg.id}
+                      className={`acp-message acp-message-${msg.role === "user" ? "user" : "text"} chat-message role-${msg.role}`}
+                      role={msg.role}
+                      messageId={msg.id}
+                    >
+                      {msg.role === "user" ? (
+                        <>
+                          <div>
+                            {msg.content && <div className="chat-message-text"><MarkdownMessage>{msg.content}</MarkdownMessage></div>}
                           </div>
-                          <div className="ai-magic-copy">
-                            <strong role="status" aria-live="polite" aria-atomic="true">{t("partner.activityIdle")}</strong>
-                            <small aria-hidden="true">{t("partner.elapsed", { seconds: aiElapsedSeconds })}</small>
-                          </div>
-                          {aiProgressPlan.length > 0 && <LivePartnerPlan plan={aiProgressPlan} t={t} />}
-                          {aiProgressSummary && <PartnerDecisionSummary summary={aiProgressSummary} t={t} />}
-                          <button className="secondary icon-button ai-wait-cancel" aria-label={t("partner.stop")} title={t("partner.stop")} onClick={cancelActiveAiRequest}><Icon name="stop" /></button>
-                        </div>
+                          <span className="acp-avatar" aria-hidden="true"><Icon name="user" size={16} /></span>
+                        </>
                       ) : (
                         <>
-                          {msg.streaming && <div className="partner-progress">
-                            <span className="partner-progress-dot" aria-hidden="true" />
-                            <span>{t("partner.activityHeader")}</span>
-                            <small aria-hidden="true">{t("partner.elapsed", { seconds: aiElapsedSeconds })}</small>
-                            <button className="secondary icon-button ai-wait-cancel" aria-label={t("partner.stop")} title={t("partner.stop")} onClick={cancelActiveAiRequest}><Icon name="stop" /></button>
-                          </div>}
-                          {msg.streaming && aiProgressPlan.length > 0 && <LivePartnerPlan plan={aiProgressPlan} t={t} />}
-                          {msg.streaming && aiProgressSummary && <PartnerDecisionSummary summary={aiProgressSummary} t={t} />}
-                          {msg.activity && <PartnerActivityTimeline activity={msg.activity} />}
-                          {msg.content && <div className={`chat-message-text${msg.streaming ? " is-streaming" : ""}`}><MarkdownMessage>{msg.content}</MarkdownMessage></div>}
+                          <span className="acp-avatar" aria-label={t("partner.rolePartner")}><Icon name="audio" size={18} /></span>
+                          <div>
+                            {msg.streaming && !msg.content && !msg.activity?.entries.length ? (
+                              <div className="ai-magic-wait">
+                                <div className="ai-magic-wave" aria-hidden="true">
+                                  <span /><span /><span /><span /><span /><span /><span />
+                                </div>
+                                <div className="ai-magic-copy">
+                                  <strong role="status" aria-live="polite" aria-atomic="true">{t("partner.activityIdle")}</strong>
+                                  <small aria-hidden="true">{t("partner.elapsed", { seconds: aiElapsedSeconds })}</small>
+                                </div>
+                                {aiProgressPlan.length > 0 && <LivePartnerPlan plan={aiProgressPlan} t={t} />}
+                                {aiProgressSummary && <PartnerDecisionSummary summary={aiProgressSummary} t={t} />}
+                                <button className="secondary icon-button ai-wait-cancel" aria-label={t("partner.stop")} title={t("partner.stop")} onClick={cancelActiveAiRequest}><Icon name="stop" /></button>
+                              </div>
+                            ) : (
+                              <>
+                                {msg.streaming && <div className="partner-progress">
+                                  <span className="partner-progress-dot" aria-hidden="true" />
+                                  <span>{t("partner.activityHeader")}</span>
+                                  <small aria-hidden="true">{t("partner.elapsed", { seconds: aiElapsedSeconds })}</small>
+                                  <button className="secondary icon-button ai-wait-cancel" aria-label={t("partner.stop")} title={t("partner.stop")} onClick={cancelActiveAiRequest}><Icon name="stop" /></button>
+                                </div>}
+                                {msg.streaming && aiProgressPlan.length > 0 && <LivePartnerPlan plan={aiProgressPlan} t={t} />}
+                                {msg.streaming && aiProgressSummary && <PartnerDecisionSummary summary={aiProgressSummary} t={t} />}
+                                {msg.activity && <PartnerActivityTimeline activity={msg.activity} />}
+                                {msg.content && <div className={`chat-message-text${msg.streaming ? " is-streaming" : ""}`}><MarkdownMessage>{msg.content}</MarkdownMessage></div>}
+                              </>
+                            )}
+                            {msg.draftId && (() => {
+                              const draft = ui.drafts.find((item) => item.draft_id === msg.draftId);
+                              if (!draft) return null;
+                              if (draft.status === "pending") return renderProposalCard(draft);
+                              return <p className={`chat-draft-status status-${draft.status}`}><strong>{draft.label}</strong> · {t(draftStatusKey(draft.status))}</p>;
+                            })()}
+                            {msg.role === "model" && msg.productionSessionId && !msg.streaming && (
+                              <PartnerWorkCandidates sessionId={msg.productionSessionId} revision={ui.project?.revision ?? 0} disabled={aiGenerating} refreshToken={productionRefreshToken} onStateChanged={refreshProductionSnapshot} />
+                            )}
+                            {msg.proposalStatus === "needs_repair" && (
+                              <div className="ai-repair-card" role="status">
+                                <strong>{t("partner.repairTitle")}</strong>
+                                <ul>{msg.validationErrors?.map((issue) => <li key={`${issue.code}:${issue.message}`}>{issue.message}</li>)}</ul>
+                                <button className="secondary" type="button" onClick={() => void submitAiPrompt(msg.sourcePrompt ?? lastPrompt, true)}>
+                                  {t("partner.repairRetry")}
+                                </button>
+                              </div>
+                            )}
+                            {(() => {
+                              const run = partnerRun(msg.planArtifacts);
+                              return run ? <PartnerRunSummary run={run} /> : null;
+                            })()}
+                            {(() => {
+                              const candidate = preferenceCandidate(msg.planArtifacts);
+                              return candidate ? <PreferenceCandidateCard key={candidate.id} candidate={candidate} /> : null;
+                            })()}
+                          </div>
                         </>
                       )}
-                      {msg.draftId && (() => {
-                        const draft = ui.drafts.find((item) => item.draft_id === msg.draftId);
-                        if (!draft) return null;
-                        if (draft.status === "pending") return renderProposalCard(draft);
-                        return <p className={`chat-draft-status status-${draft.status}`}><strong>{draft.label}</strong> · {t(draftStatusKey(draft.status))}</p>;
-                      })()}
-                      {msg.role === "model" && msg.productionSessionId && !msg.streaming && (
-                        <PartnerWorkCandidates sessionId={msg.productionSessionId} revision={ui.project?.revision ?? 0} disabled={aiGenerating} refreshToken={productionRefreshToken} onStateChanged={refreshProductionSnapshot} />
-                      )}
-                      {msg.proposalStatus === "needs_repair" && (
-                        <div className="ai-repair-card" role="status">
-                          <strong>{t("partner.repairTitle")}</strong>
-                          <ul>{msg.validationErrors?.map((issue) => <li key={`${issue.code}:${issue.message}`}>{issue.message}</li>)}</ul>
-                          <button className="secondary" type="button" onClick={() => void submitAiPrompt(msg.sourcePrompt ?? lastPrompt, true)}>
-                            {t("partner.repairRetry")}
-                          </button>
-                        </div>
-                      )}
-                      {(() => {
-                        const run = partnerRun(msg.planArtifacts);
-                        return run ? <PartnerRunSummary run={run} /> : null;
-                      })()}
-                      {(() => {
-                        const candidate = preferenceCandidate(msg.planArtifacts);
-                        return candidate ? <PreferenceCandidateCard key={candidate.id} candidate={candidate} /> : null;
-                      })()}
                     </PartnerMessageFrame>
                   ))}
                 </>
@@ -4733,7 +4786,59 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           {/* Proposals live inside the conversation that produced them; only proposals without an
               originating message (external MCP agents, previous sessions) are listed here. */}
           </div>
-              <PartnerComposer className="ai-chat-composer" fieldClassName="ai-prompt-field" label={t("aiDock.label")} value={aiPrompt} placeholder={t("aiDock.placeholder")} autoResize canEnter={!aiGenerating} textareaRef={element => { aiPromptRef.current = element; }} onChange={setAiPrompt} onSubmit={() => void submitAiPrompt()} insideField={<button className="ai-send-button" type="submit" aria-label={t("partner.send")} title={t("partner.send")} disabled={ui.busy || aiGenerating || !aiPrompt.trim() || !appSettings?.ai?.provider}><Icon name="send" /></button>}>
+              <PartnerComposer
+                className="acp-composer ai-chat-composer"
+                fieldClassName="acp-composer-field ai-prompt-field"
+                label={t("aiDock.label")}
+                value={aiPrompt}
+                placeholder={t("aiDock.placeholder")}
+                autoResize
+                canEnter={!aiGenerating}
+                textareaRef={element => { aiPromptRef.current = element; }}
+                onChange={setAiPrompt}
+                onSubmit={() => void submitAiPrompt()}
+              >
+                <div className="acp-composer-toolbar">
+                  {appSettings?.ai?.provider ? (
+                    <span className="acp-model-unavailable">{`${appSettings.ai.provider} · ${appSettings.ai.model || t("ai.noModel")}`}</span>
+                  ) : (
+                    <span className="acp-model-unavailable">{t("acp.modelUnavailable")}</span>
+                  )}
+                  <button
+                    type="button"
+                    className="acp-config-trigger"
+                    aria-label={t("partner.settings")}
+                    title={t("partner.settings")}
+                    disabled={aiGenerating}
+                    onClick={() => {
+                      setSettingsInitialTab("ai");
+                      setSettingsOpen(true);
+                    }}
+                  >
+                    <Icon name="settings" size={16} />
+                  </button>
+                  {aiGenerating ? (
+                    <button
+                      className="acp-send ai-send-button"
+                      type="button"
+                      aria-label={t("partner.stop")}
+                      title={t("partner.stop")}
+                      onClick={cancelActiveAiRequest}
+                    >
+                      <Icon name="stop" />
+                    </button>
+                  ) : (
+                    <button
+                      className="acp-send ai-send-button"
+                      type="submit"
+                      aria-label={t("partner.send")}
+                      title={t("partner.send")}
+                      disabled={ui.busy || aiGenerating || !aiPrompt.trim() || !appSettings?.ai?.provider}
+                    >
+                      <Icon name="send" />
+                    </button>
+                  )}
+                </div>
                 <span className="sr-only" role="status" aria-live="polite">{aiAnnouncement}</span>
               </PartnerComposer>
           </>}
@@ -5084,10 +5189,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       )}
       {showSettings && appSettings && (
         <SettingsModal
+          initialTab={settingsInitialTab}
           settings={appSettings}
-          partnerBackend={partnerBackend}
-          acpSettingsController={partnerBackend === "builtin" ? null : acpControllers[partnerBackend]}
-          onChangePartnerBackend={setPartnerBackend}
+          partnerBackend={partnerBackend as PartnerBackend}
+          acpSettingsController={partnerBackend === "builtin" ? null : acpControllers[partnerBackend as keyof typeof acpControllers] ?? null}
+          onChangePartnerBackend={setPartnerBackend as (backend: PartnerBackend) => void}
           onAddLoopFolder={() => void addLoopFolder()}
           onRemoveLoopFolder={folder => void removeLoopFolder(folder)}
           outputDevices={outputDevices}

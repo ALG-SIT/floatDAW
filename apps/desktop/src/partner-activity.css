@@ -62,92 +62,55 @@
 .chat-messages-list .chat-message.role-model .partner-live-plan + .partner-activity,
 .chat-messages-list .chat-message.role-model .partner-decision-summary + .partner-activity { margin-top: 4px; }
 
-/* Unified Partner chat surface: messages and composer live in one seamless sheet instead of
-   two separate bordered boxes. */
+/* Unified Partner chat surface: Built-in Partner matches the ACP Partner layout and composer. */
 .song-map-shell .partner-panel {
   gap: 0;
-}
-.song-map-shell .partner-panel > .section-heading {
-  padding: 4px 2px 6px;
-  border-bottom: 1px solid var(--line-soft);
-  margin-bottom: 4px;
-}
-.song-map-shell .partner-panel > .section-heading h2 {
-  font-size: 13px;
-  font-weight: 600;
-}
-.song-map-shell .partner-panel > .section-heading span {
-  font-size: 11px;
-  color: var(--text-secondary);
 }
 .song-map-shell .partner-panel .partner-content-scroll {
   padding: 0;
   gap: 0;
-  background: var(--surface-1);
-  border-left: 1px solid var(--line-soft);
-  border-right: 1px solid var(--line-soft);
-  border-top: 1px solid var(--line-soft);
-  border-radius: 12px 12px 0 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
 }
 .song-map-shell .partner-panel .chat-messages-list {
   border: 0;
-  border-radius: 12px 12px 0 0;
+  border-radius: 0;
   background: transparent;
-  padding: 12px 10px 8px;
-  gap: 14px;
+  padding: 20px 12px;
+  gap: 0;
   margin: 0;
 }
-.song-map-shell .partner-panel .ai-chat-composer {
-  border: 1px solid var(--line-soft);
-  border-top: 1px solid var(--line-soft);
-  border-radius: 0 0 12px 12px;
-  background: var(--surface-1);
-  padding: 8px 10px 10px;
-  margin: 0 0 2px;
-  gap: 6px;
-}
-.song-map-shell .partner-panel .ai-chat-target {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 4px;
-  border-radius: 6px;
-  background: var(--surface-2);
-  font-size: 10.5px;
-}
-.song-map-shell .partner-panel .ai-chat-target b {
-  font-size: 9.5px;
-  color: var(--text-secondary);
-}
-.song-map-shell .partner-panel .ai-scope-select select {
-  border-color: var(--line-soft);
-  background: var(--surface-1);
-  border-radius: 5px;
-  padding: 2px 18px 2px 6px;
-  font-size: 10.5px;
-}
-.song-map-shell .partner-panel .ai-chat-composer textarea {
+.song-map-shell .partner-panel .ai-chat-composer.acp-composer {
   border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--surface-0);
-  padding: 9px 42px 9px 11px;
-  font-size: 13px;
-  line-height: 1.45;
-  transition: border-color 120ms ease, box-shadow 120ms ease, background-color 120ms ease;
-}
-.song-map-shell .partner-panel .ai-chat-composer textarea:focus,
-.song-map-shell .partner-panel .ai-chat-composer textarea:focus-visible {
-  outline: none;
+  border-radius: 12px;
   background: var(--surface-1);
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
+  padding: 10px;
+  margin: 0 10px 10px;
+  gap: 0;
 }
-.song-map-shell .partner-panel .ai-not-configured {
-  border: 1px solid var(--line-soft);
-  border-radius: 10px;
-  background: var(--surface-2);
-  padding: 16px 14px;
-  margin: 10px;
+.song-map-shell .partner-panel .ai-chat-composer.acp-composer textarea {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 2px;
+  font: inherit;
+  line-height: 1.5;
+  box-shadow: none;
+}
+.song-map-shell .partner-panel .ai-chat-composer.acp-composer textarea:focus,
+.song-map-shell .partner-panel .ai-chat-composer.acp-composer textarea:focus-visible {
+  outline: none;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+.song-map-shell .partner-panel .ai-not-configured.acp-onboarding {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 24px 4px;
+  margin: 0;
 }
 .song-map-shell .partner-panel .partner-work-candidate {
   border: 1px solid var(--line);
@@ -167,33 +130,22 @@
   white-space: nowrap;
 }
 
-/* Message hierarchy & response typography */
-.chat-messages-list .chat-message.role-user {
-  align-self: flex-end;
-  max-width: 88%;
-  padding: 8px 12px;
-  border-radius: 12px 12px 3px 12px;
-  background: color-mix(in srgb, var(--accent-soft) 65%, var(--surface-2));
-  border: 1px solid color-mix(in srgb, var(--selected-border) 45%, var(--line-soft));
-  color: var(--text-primary);
+/* Message hierarchy & response typography (aligned with ACP Partner) */
+.chat-messages-list .chat-message.acp-message {
+  max-width: none;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
 }
-.chat-messages-list .chat-message.role-user .chat-message-meta {
-  display: none;
+.chat-messages-list .chat-message.acp-message.role-user {
+  align-self: stretch;
+  justify-content: flex-end;
+  padding-left: 28px;
 }
-.chat-messages-list .chat-message.role-model {
-  padding: 4px 2px 8px;
-  border-bottom: 1px solid color-mix(in srgb, var(--line-soft) 70%, transparent);
-}
-.chat-messages-list .chat-message.role-model:last-of-type {
+.chat-messages-list .chat-message.acp-message.role-model {
   border-bottom: 0;
-}
-.chat-messages-list .chat-message.role-model > .chat-message-meta {
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.03em;
-  color: var(--text-secondary);
-  opacity: 0.85;
-  margin-bottom: 6px;
 }
 
 /* Activity steps and live plan inside a model response */

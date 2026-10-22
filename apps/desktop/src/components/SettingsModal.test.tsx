@@ -166,9 +166,20 @@ describe("SettingsModal", () => {
     const acpHtml = renderServerString("en", { initialTab: "acp", partnerBackend: "claude" });
     expect(acpHtml).toContain("settings-acp-backend");
     expect(acpHtml).toContain('value="claude" selected');
+    expect(acpHtml).toContain('<option value="antigravity">Antigravity ACP</option>');
+    expect(acpHtml).toContain('<option value="opencode">OpenCode ACP</option>');
+
+    const antigravityHtml = renderServerString("en", { initialTab: "acp", partnerBackend: "antigravity" });
+    expect(antigravityHtml).toContain('value="antigravity" selected');
+    expect(antigravityHtml).toContain("Antigravity");
+
+    const opencodeHtml = renderServerString("en", { initialTab: "acp", partnerBackend: "opencode" });
+    expect(opencodeHtml).toContain('value="opencode" selected');
+    expect(opencodeHtml).toContain("OpenCode");
   });
 
   it("stores the preferred ACP backend when the host does not provide a controller", async () => {
+    let changedBackend: import("../acp").PartnerBackend | undefined;
     await act(async () => {
       root.render(
         <I18nProvider initialLanguage="en">
@@ -184,6 +195,7 @@ describe("SettingsModal", () => {
             onApplyAudio={() => undefined}
             onChangeAi={() => undefined}
             onClose={() => undefined}
+            onChangePartnerBackend={(b) => { changedBackend = b; }}
           />
         </I18nProvider>,
       );
@@ -195,6 +207,21 @@ describe("SettingsModal", () => {
       backend.dispatchEvent(new Event("change", { bubbles: true }));
     });
     expect(localStorage.getItem("floatdaw.partnerBackend")).toBe("claude");
+    expect(changedBackend).toBe("claude");
+
+    await act(async () => {
+      backend.value = "antigravity";
+      backend.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(localStorage.getItem("floatdaw.partnerBackend")).toBe("antigravity");
+    expect(changedBackend).toBe("antigravity");
+
+    await act(async () => {
+      backend.value = "opencode";
+      backend.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(localStorage.getItem("floatdaw.partnerBackend")).toBe("opencode");
+    expect(changedBackend).toBe("opencode");
   });
 
   it("exposes persistent snap and playhead-follow defaults in the editing tab", async () => {

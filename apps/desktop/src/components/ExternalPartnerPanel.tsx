@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "../i18n";
-import { acpConfigs, acpModel, applyAcpEvents, emptyAcpView, type AcpAgent, type AcpEntry, type AcpMessageEntry, type AcpSession, type AcpSessionInfo, type AcpSettingsController } from "../acp";
+import { acpAgentLabel, acpConfigs, acpModel, applyAcpEvents, emptyAcpView, type AcpAgent, type AcpEntry, type AcpMessageEntry, type AcpSession, type AcpSessionInfo, type AcpSettingsController } from "../acp";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { Icon } from "./Icon";
 import PartnerActivityTimeline from "./PartnerActivityTimeline";
@@ -70,7 +70,7 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
   const sessionHistory = useRef(new Map<string, AcpEntry[]>());
   const [commandIndex, setCommandIndex] = useState(0);
   const follow = useRef(true);
-  const label = agent === "codex" ? "Codex" : "Claude Agent";
+  const label = acpAgentLabel(agent);
   const ready = Boolean(session?.session && view.connected && view.authKind !== "none");
   useEffect(() => {
     live.current = true;

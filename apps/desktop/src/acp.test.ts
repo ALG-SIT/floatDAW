@@ -1,5 +1,17 @@
+// @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import { acpCommands, acpConfigs, applyAcpEvents, emptyAcpView } from "./acp";
+import {
+  ACP_AGENTS,
+  acpAgentLabel,
+  acpCommands,
+  acpConfigs,
+  applyAcpEvents,
+  emptyAcpView,
+  isAcpAgent,
+  isPartnerBackend,
+  readPartnerBackendPreference,
+  writePartnerBackendPreference,
+} from "./acp";
 const update = (value: object) => ({ type: "update", update: value });
 describe("ACP conversation events", () => {
   it("replays a streamed update without mutating earlier renders or session history", () => {
@@ -122,3 +134,34 @@ describe("Float tool activity", () => {
     expect(JSON.stringify(state.entries)).not.toContain("PRIVATE");
   });
 });
+
+describe("ACP agent metadata and preferences", () => {
+  it("recognizes codex, claude, antigravity, and opencode as valid ACP agents", () => {
+    expect(ACP_AGENTS).toEqual(["codex", "claude", "antigravity", "opencode"]);
+    for (const agent of ACP_AGENTS) {
+      expect(isAcpAgent(agent)).toBe(true);
+      expect(isPartnerBackend(agent)).toBe(true);
+    }
+    expect(isPartnerBackend("builtin")).toBe(true);
+    expect(isAcpAgent("builtin")).toBe(false);
+    expect(isAcpAgent("unknown")).toBe(false);
+    expect(isPartnerBackend("unknown")).toBe(false);
+  });
+
+  it("provides correct human-readable display labels for all agents", () => {
+    expect(acpAgentLabel("codex")).toBe("Codex");
+    expect(acpAgentLabel("claude")).toBe("Claude Agent");
+    expect(acpAgentLabel("antigravity")).toBe("Antigravity");
+    expect(acpAgentLabel("opencode")).toBe("OpenCode");
+  });
+
+  it("reads and writes partner backend preferences including antigravity and opencode", () => {
+    for (const backend of ["builtin", "codex", "claude", "antigravity", "opencode"] as const) {
+      writePartnerBackendPreference(backend);
+      expect(readPartnerBackendPreference()).toBe(backend);
+    }
+    window.localStorage.setItem("floatdaw.partnerBackend", "invalid-backend");
+    expect(readPartnerBackendPreference()).toBe("builtin");
+  });
+});
+

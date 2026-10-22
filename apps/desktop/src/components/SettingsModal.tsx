@@ -11,7 +11,7 @@ import PartnerMemorySettings from "./PartnerMemorySettings";
 import { parseThemePreference } from "../theme";
 import type { ThemePreference } from "../theme";
 import { SNAP_MODES, type SnapMode } from "../arrangementEditing";
-import { readPartnerBackendPreference, subscribePartnerBackendPreference, writePartnerBackendPreference, type AcpSettingsController, type PartnerBackend } from "../acp";
+import { isPartnerBackend, readPartnerBackendPreference, subscribePartnerBackendPreference, writePartnerBackendPreference, type AcpSettingsController, type PartnerBackend } from "../acp";
 import {
   readEditorPreferences,
   subscribeEditorPreferences,
@@ -634,7 +634,7 @@ export default function SettingsModal({
                 value={selectedPartnerBackend}
                 onChange={(event) => {
                   const backend = event.target.value;
-                  if (backend === "builtin" || backend === "codex" || backend === "claude") {
+                  if (isPartnerBackend(backend)) {
                     handleChangePartnerBackend(backend);
                   }
                 }}
@@ -643,6 +643,8 @@ export default function SettingsModal({
                 <option value="builtin">{t("acp.builtin")}</option>
                 <option value="codex">Codex ACP</option>
                 <option value="claude">Claude ACP</option>
+                <option value="antigravity">Antigravity ACP</option>
+                <option value="opencode">OpenCode ACP</option>
               </select>
               {acpSettingsController?.agent === selectedPartnerBackend && acpSettingsController.model && (
                 <label htmlFor="settings-acp-model">
@@ -674,7 +676,20 @@ export default function SettingsModal({
                   </select>
                 </label>
               ))}
-              {selectedPartnerBackend !== "builtin" && <small>{t("acp.description", { agent: selectedPartnerBackend === "claude" ? "Claude" : "Codex" })}</small>}
+              {selectedPartnerBackend !== "builtin" && (
+                <small>
+                  {t("acp.description", {
+                    agent:
+                      selectedPartnerBackend === "claude"
+                        ? "Claude"
+                        : selectedPartnerBackend === "antigravity"
+                          ? "Antigravity"
+                          : selectedPartnerBackend === "opencode"
+                            ? "OpenCode"
+                            : "Codex",
+                  })}
+                </small>
+              )}
             </div>
           </div>
         )}

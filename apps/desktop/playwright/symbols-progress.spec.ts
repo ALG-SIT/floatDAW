@@ -61,7 +61,7 @@ test("footer ring keeps its footprint as progress becomes known and respects red
     let jobId: unknown;
     internals.transformCallback = (callback, once) => { const id = transform(callback, once); callbacks.set(id, callback); return id; };
     internals.invoke = async (command, args) => {
-      if (command === "pick_audio_file") return "/tmp/Session recording.wav";
+      if (command === "pick_import_files") return ["/tmp/Session recording.wav"];
       if (command === "plugin:event|listen" && args?.event === "float://import-progress") listener = Number(args.handler);
       if (command === "import_media_new_track") { jobId = args?.jobId; return null; }
       return invoke(command, args);

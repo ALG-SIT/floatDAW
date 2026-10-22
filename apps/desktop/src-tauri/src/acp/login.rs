@@ -36,7 +36,6 @@ pub(super) async fn authenticate(connection: Arc<Connection>, method: Value) -> 
         let mut command = portable_pty::CommandBuilder::new(&connection.launcher.executable);
         command.env("PATH", &connection.launcher.path);
         command.args(&connection.launcher.arguments);
-        command.args(["--yes", connection.agent.package()]);
         for arg in args {
             let arg = arg
                 .as_str()

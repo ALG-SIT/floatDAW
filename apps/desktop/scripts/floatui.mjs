@@ -171,7 +171,7 @@ COMMANDS:
   press <KEY>          Send keyboard press (e.g. "Escape", "Enter", "Space")
   eval <JS>            Evaluate JavaScript expression in the browser context
   console              Print captured console logs and errors
-  set-file <PATH>      Set next file path for pick_audio_file replacement
+  set-file <PATH>      Set next file path returned by the file pickers (pick_audio_file / pick_import_files)
   close                Terminate browser and Vite dev server sessions for this project
 
 EXAMPLES:

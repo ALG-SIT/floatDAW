@@ -1,6 +1,25 @@
 /** Only validated display fields from untrusted ACP updates reach the conversation UI. */
-export type AcpAgent = "codex" | "claude";
+export type AcpAgent = "codex" | "claude" | "antigravity" | "opencode";
 export type PartnerBackend = "builtin" | AcpAgent;
+export const ACP_AGENTS: readonly AcpAgent[] = ["codex", "claude", "antigravity", "opencode"];
+
+export function acpAgentLabel(agent: AcpAgent): string {
+  switch (agent) {
+    case "codex": return "Codex";
+    case "claude": return "Claude Agent";
+    case "antigravity": return "Antigravity";
+    case "opencode": return "OpenCode";
+  }
+}
+
+export function isAcpAgent(value: unknown): value is AcpAgent {
+  return typeof value === "string" && (ACP_AGENTS as readonly string[]).includes(value);
+}
+
+export function isPartnerBackend(value: unknown): value is PartnerBackend {
+  return value === "builtin" || isAcpAgent(value);
+}
+
 const PARTNER_BACKEND_PREFERENCE_KEY = "floatdaw.partnerBackend";
 const partnerBackendListeners = new Set<(backend: PartnerBackend) => void>();
 
@@ -8,7 +27,7 @@ const partnerBackendListeners = new Set<(backend: PartnerBackend) => void>();
 export function readPartnerBackendPreference(): PartnerBackend {
   try {
     const value = window.localStorage.getItem(PARTNER_BACKEND_PREFERENCE_KEY);
-    return value === "builtin" || value === "codex" || value === "claude" ? value : "builtin";
+    return isPartnerBackend(value) ? value : "builtin";
   } catch {
     return "builtin";
   }
