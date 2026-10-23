@@ -296,3 +296,75 @@ it("renders correct onboarding and connects with antigravity and opencode agents
   expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "connect", agent: "opencode", cloud_consent: true } });
 });
 
+it("displays safe rate limit error with reset time and does not suggest re-login", async () => {
+  mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
+    if (request.action === "connect") {
+      return Promise.resolve({
+        connection: "c",
+        initialize: {},
+        session: null,
+        session_error: "Agent usage limit reached (resets at 1729684800). Please try again later.",
+      });
+    }
+    if (request.action === "poll") return Promise.resolve({ events: [], connected: true });
+    return Promise.resolve({});
+  });
+
+  await mount();
+  const checkbox = container.querySelector("input");
+  if (!checkbox) throw new Error("checkbox");
+  await act(async () => checkbox.click());
+  await act(async () => button("Claude Agentに接続").click());
+
+  const alert = container.querySelector('[role="alert"]');
+  expect(alert?.textContent).toContain("Agent usage limit reached");
+  expect(alert?.textContent).toContain("1729684800");
+  expect(alert?.textContent?.toLowerCase()).not.toContain("login");
+  expect(container.textContent).not.toContain("ログインが必要です");
+});
+
+it("displays safe generic error for unknown failures without asserting login problem", async () => {
+  mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
+    if (request.action === "connect") {
+      return Promise.resolve({
+        connection: "c",
+        initialize: {},
+        session: null,
+        session_error: "Agent request failed. An unexpected error occurred.",
+      });
+    }
+    if (request.action === "poll") return Promise.resolve({ events: [], connected: true });
+    return Promise.resolve({});
+  });
+
+  await mount();
+  const checkbox = container.querySelector("input");
+  if (!checkbox) throw new Error("checkbox");
+  await act(async () => checkbox.click());
+  await act(async () => button("Claude Agentに接続").click());
+
+  const alert = container.querySelector('[role="alert"]');
+  expect(alert?.textContent).toBe("Agent request failed. An unexpected error occurred.");
+  expect(alert?.textContent?.toLowerCase()).not.toContain("login");
+  expect(container.textContent).not.toContain("ログインが必要です");
+});
+
+it("renders measurement revision scope fidelity and clipping instead of unlabeled peak alone", async () => {
+  mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
+    if (request.action === "connect") return Promise.resolve({ connection: "c", initialize: {}, session: modelSession });
+    if (request.action === "poll") return Promise.resolve({ connected: true, events: [{ type: "float_tool", id: "scope", method: "analyze_audio", status: "completed", input: {}, outcome: {
+      render_scope: "isolated_clip", measurement_revision: 17, observed_revision: 19, range: { start_sample: 48000, end_sample: 144000 }, project_end_sample: 240000,
+      fidelity: { status: "degraded" }, clipping_interval_count: 2, full_project_analysis: false, true_peak_dbtp: 6.3
+    } }] });
+    return Promise.resolve({});
+  });
+  await mount();
+  await act(async () => container.querySelector("input")?.click());
+  await act(async () => button("Claude Agent\u306b\u63a5\u7d9a").click());
+  expect(container.textContent).toContain("scope isolated clip");
+  expect(container.textContent).toContain("measurement r17");
+  expect(container.textContent).toContain("range 48000\u2013144000 samples");
+  expect(container.textContent).toContain("fidelity degraded");
+  expect(container.textContent).toContain("clipping 2");
+  expect(container.textContent).toContain("partial project");
+});

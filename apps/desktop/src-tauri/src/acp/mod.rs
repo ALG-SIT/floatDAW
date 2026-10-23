@@ -1,5 +1,6 @@
 //! ACP v1 external-agent host. Processes and credentials belong to each agent.
 mod activity;
+pub(crate) mod errors;
 mod executable;
 mod jobs;
 mod login;
@@ -225,6 +226,7 @@ struct Connection {
     stop: CancellationToken,
     gate: Arc<Mutex<tools::Gate>>,
     session: Mutex<Option<String>>,
+    rate_limit: Mutex<Option<errors::RateLimitState>>,
     initialize: Mutex<Value>,
     config_options: Mutex<Value>,
     mcp: Mutex<Value>,
@@ -264,6 +266,13 @@ impl Connection {
         }
     }
     async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+        // Usage evidence belongs to the current attempt, not every future turn.
+        if method == "session/prompt" {
+            *self
+                .rate_limit
+                .lock()
+                .map_err(|_| "ACP usage state unavailable")? = None;
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending
@@ -311,6 +320,9 @@ impl Connection {
             .session
             .lock()
             .map_err(|_| "ACP session state unavailable")? = Some(id);
+        if let Ok(mut rl) = self.rate_limit.lock() {
+            *rl = None;
+        }
         self.update_config(&result)?;
         Ok(result)
     }
@@ -396,6 +408,9 @@ impl Connection {
             .session
             .lock()
             .map_err(|_| "ACP session state unavailable")? = Some(session_id.to_owned());
+        if let Ok(mut rl) = self.rate_limit.lock() {
+            *rl = None;
+        }
         let mcp = self
             .mcp
             .lock()
@@ -486,13 +501,10 @@ async fn set_config_value(
     Ok(result)
 }
 
+#[cfg(test)]
 fn rpc_error(error: &Value) -> String {
     // Do not forward agent/provider error bodies, paths or auth tokens to the UI.
-    if error["code"] == -32000 {
-        "Authentication required. Choose an agent login method.".into()
-    } else {
-        "Agent rejected the request. Check login and agent configuration.".into()
-    }
+    errors::format_rpc_error(error, None)
 }
 
 async fn receive(connection: &Connection, message: Value) -> Result<(), String> {
@@ -508,7 +520,13 @@ async fn receive(connection: &Connection, message: Value) -> Result<(), String> 
                 .remove(&id);
             if let Some(reply) = reply {
                 let _ = reply.send(if message.get("error").is_some() {
-                    Err(rpc_error(&message["error"]))
+                    let current_session = connection.session.lock().ok().and_then(|s| s.clone());
+                    let rl_guard = connection.rate_limit.lock().ok();
+                    let active_rl = rl_guard
+                        .as_ref()
+                        .and_then(|opt| opt.as_ref())
+                        .filter(|rl| current_session.as_deref() == Some(rl.session_id.as_str()));
+                    Err(errors::format_rpc_error(&message["error"], active_rl))
                 } else {
                     Ok(message["result"].clone())
                 });
@@ -536,6 +554,13 @@ async fn receive(connection: &Connection, message: Value) -> Result<(), String> 
             .map_err(|_| "ACP session state unavailable")?
             .clone();
         if expected.as_deref() == params["sessionId"].as_str() {
+            if let Some(session_id) = params["sessionId"].as_str()
+                && let Some(state) =
+                    errors::extract_rate_limit_from_update(session_id, &params["update"])
+                && let Ok(mut rl) = connection.rate_limit.lock()
+            {
+                *rl = Some(state);
+            }
             if params["update"]["sessionUpdate"] == "config_option_update" {
                 connection.update_config(&params["update"])?;
             }
@@ -681,6 +706,7 @@ async fn launch(agent: Agent, facade: &DesktopFacade) -> Result<Arc<Connection>,
         stop: CancellationToken::new(),
         gate: Arc::new(Mutex::new(tools::Gate::default())),
         session: Mutex::new(None),
+        rate_limit: Mutex::new(None),
         initialize: Mutex::new(Value::Null),
         config_options: Mutex::new(Value::Null),
         mcp: Mutex::new(Value::Null),
@@ -1219,6 +1245,7 @@ mod tests {
                 stop: CancellationToken::new(),
                 gate: Arc::new(Mutex::new(tools::Gate::default())),
                 session: Mutex::new(Some("session".into())),
+                rate_limit: Mutex::new(None),
                 initialize: Mutex::new(Value::Null),
                 config_options: Mutex::new(Value::Null),
                 mcp: Mutex::new(Value::Null),
@@ -1486,5 +1513,185 @@ mod tests {
         assert!(
             !rpc_error(&json!({"code":123,"message":"secret /private/token"})).contains("secret")
         );
+    }
+
+    #[tokio::test]
+    async fn retrying_a_prompt_does_not_reuse_an_old_unbounded_usage_limit() {
+        let (connection, mut outgoing) = connection();
+        *connection.rate_limit.lock().unwrap() = Some(errors::RateLimitState {
+            session_id: "session".into(),
+            reached: true,
+            resets_at: None,
+        });
+        let caller = connection.clone();
+        let pending = tokio::spawn(async move {
+            caller
+                .rpc("session/prompt", json!({"sessionId":"session","prompt":[]}))
+                .await
+        });
+        let request = outgoing.recv().await.unwrap();
+        receive(
+            &connection,
+            json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32603}}),
+        )
+        .await
+        .unwrap();
+        assert!(!pending.await.unwrap().unwrap_err().contains("usage limit"));
+    }
+
+    #[tokio::test]
+    async fn receive_replies_classify_rate_limit_and_protect_credentials() {
+        let (connection, _outgoing) = connection();
+        let (tx, rx) = oneshot::channel();
+        connection.pending.lock().unwrap().insert(42, tx);
+
+        let err_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "error": {
+                "code": -32603,
+                "message": "secret token /Users/maluyuu/.secret",
+                "data": {
+                    "status": 429,
+                    "error": {
+                        "type": "usage_limit_reached",
+                        "resets_at": 1729684800
+                    }
+                }
+            }
+        });
+        receive(&connection, err_frame).await.unwrap();
+
+        let err_msg = rx.await.unwrap().unwrap_err();
+        assert!(err_msg.contains("Agent usage limit reached"));
+        assert!(err_msg.contains("1729684800"));
+        assert!(!err_msg.contains("secret"));
+        assert!(!err_msg.contains("/Users/maluyuu"));
+        assert!(!err_msg.to_lowercase().contains("login"));
+    }
+
+    #[tokio::test]
+    async fn session_usage_update_records_rate_limit_and_new_session_clears_stale_state() {
+        let (connection, mut outgoing) = connection();
+        *connection.session.lock().unwrap() = Some("session-1".into());
+
+        // 1. Receive usage_update for session-1
+        let update_frame = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "session-1",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "rateLimits": [
+                        {
+                            "type": "five_hour",
+                            "status": "usage_limit_reached",
+                            "resetsAt": 4000000000_u64
+                        }
+                    ]
+                }
+            }
+        });
+        receive(&connection, update_frame).await.unwrap();
+
+        // 2. An error in session-1 now inherits the active rate limit state
+        let (tx1, rx1) = oneshot::channel();
+        connection.pending.lock().unwrap().insert(100, tx1);
+        receive(
+            &connection,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 100,
+                "error": {
+                    "code": -32603,
+                    "message": "generic failure"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        let err_session1 = rx1.await.unwrap().unwrap_err();
+        assert!(err_session1.contains("Agent usage limit reached"));
+        assert!(!err_session1.to_lowercase().contains("login"));
+
+        // 3. Start a new session. It should clear the rate limit state so stale info is not applied.
+        let caller = connection.clone();
+        let create = tokio::spawn(async move { caller.new_session().await });
+        let new_sess_req = outgoing.recv().await.unwrap();
+        assert_eq!(new_sess_req["method"], "session/new");
+        receive(
+            &connection,
+            json!({
+                "jsonrpc": "2.0",
+                "id": new_sess_req["id"],
+                "result": {
+                    "sessionId": "session-2",
+                    "configOptions": []
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        create.await.unwrap().unwrap();
+        assert_eq!(
+            connection.session.lock().unwrap().as_deref(),
+            Some("session-2")
+        );
+        assert!(connection.rate_limit.lock().unwrap().is_none());
+
+        // 4. An error in session-2 should NOT be classified as rate limit (no stale inheritance)
+        let (tx2, rx2) = oneshot::channel();
+        connection.pending.lock().unwrap().insert(101, tx2);
+        receive(
+            &connection,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "error": {
+                    "code": -32603,
+                    "message": "generic error"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        let err_session2 = rx2.await.unwrap().unwrap_err();
+        assert!(!err_session2.contains("limit"));
+        assert_eq!(
+            err_session2,
+            "Agent request failed. An unexpected error occurred."
+        );
+    }
+
+    #[tokio::test]
+    async fn same_error_code_prioritizes_429_classification_in_receive() {
+        let (connection, _outgoing) = connection();
+        let (tx, rx) = oneshot::channel();
+        connection.pending.lock().unwrap().insert(200, tx);
+
+        // Code is -32000 (which normally maps to auth), but data contains 429
+        receive(
+            &connection,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 200,
+                "error": {
+                    "code": -32000,
+                    "data": {
+                        "status": 429,
+                        "type": "usage_limit_reached"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        let err_msg = rx.await.unwrap().unwrap_err();
+        assert!(err_msg.contains("Agent usage limit reached"));
+        assert!(!err_msg.to_lowercase().contains("login"));
     }
 }

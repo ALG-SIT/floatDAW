@@ -33,6 +33,14 @@ function acpTimeline(entries: AcpEntry[], settled: ReturnType<typeof emptyAcpVie
       typeof outcome.true_peak_dbtp === "number" ? `${outcome.true_peak_dbtp.toFixed(2)} dBTP` : "", typeof outcome.integrated_lufs === "number" ? `${outcome.integrated_lufs.toFixed(2)} LUFS` : "",
       typeof outcome.track_count === "number" && typeof outcome.note_count === "number" ? t("acp.activityProject", { tracks: outcome.track_count, notes: outcome.note_count }) : "",
       typeof outcome.base_revision === "number" && typeof outcome.revision === "number" ? `${outcome.base_revision} → ${outcome.revision}` : typeof outcome.revision === "number" ? `revision ${outcome.revision}` : "",
+      typeof outcome.render_scope === "string" ? `scope ${outcome.render_scope.replace(/_/g, " ")}` : "",
+      typeof outcome.measurement_revision === "number" ? `measurement r${outcome.measurement_revision}` : "",
+      typeof outcome.observed_revision === "number" && typeof outcome.measurement_revision === "number" && outcome.observed_revision !== outcome.measurement_revision ? `observed r${outcome.observed_revision}` : "",
+      typeof outcome.range_start_sample === "number" && typeof outcome.range_end_sample === "number" ? `range ${outcome.range_start_sample}\u2013${outcome.range_end_sample} samples` : "",
+      typeof outcome.project_end_sample === "number" ? `project end ${outcome.project_end_sample} samples` : "",
+      outcome.fidelity_status ? `fidelity ${outcome.fidelity_status}` : "",
+      typeof outcome.clipping_interval_count === "number" ? `clipping ${outcome.clipping_interval_count}` : "",
+      outcome.full_project_analysis === false ? "partial project" : outcome.full_project_analysis === true ? "full project" : "",
       typeof outcome.change_count === "number" ? t("acp.activityChanges", { count: outcome.change_count }) : "", outcome.error_code, outcome.error_message, outcome.summary,
       outcome.commit_applied === true || outcome.outcome === "committed_save_failed" ? t("acp.activityCommitted") : "", outcome.truncated === true ? t("analysis.truncated") : ""].filter(Boolean).map(String).join(" · ");
     const customLabel = method === "analyze_audio" ? t("acp.activityMeasurement") : method === "execute_commands" && typeof input.label === "string" ? input.label : /[\u3040-\u30ff\u3400-\u9fff]/u.test(method) ? method : undefined;
@@ -227,7 +235,7 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
   }
   return <div className="acp-panel" hidden={!active}>
     {session && <div className="acp-session-bar">
-      <span className="acp-session-status" data-connected={ready} role="status">{view.connected ? (ready ? `${t("acp.connected")}${view.authLabel ? ` · ${view.authLabel}` : ""}` : (view.authLabel || t("acp.loginRequired"))) : t("acp.disconnected")}</span>
+      <span className="acp-session-status" data-connected={ready} role="status">{view.connected ? (ready ? `${t("acp.connected")}${view.authLabel ? ` · ${view.authLabel}` : ""}` : (view.authLabel || (error && !/auth|login/i.test(error) ? t("acp.stepFailed") : t("acp.loginRequired")))) : t("acp.disconnected")}</span>
       {!view.connected && <button type="button" className="acp-reconnect" disabled={busy} onClick={reconnect}>{t("acp.reconnect")}</button>}
       <div className="acp-session-controls">
         {sessionListSupported && <label className="acp-session-picker"><span className="sr-only">{t("acp.sessions")}</span><select aria-label={t("acp.sessions")} value={sessionId} disabled={!ready || busy || switchingSession} onChange={event => {
@@ -280,7 +288,7 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
           if (result.session_error) setError(result.session_error);
         })}>{busy ? t("acp.connecting") : t("acp.connect", { agent: label })}</button>
       </div>}
-      {session && !ready && view.connected && !view.loginRunning && <div className="acp-sign-in"><p>{t("acp.loginRequired")}</p>{authMethods}</div>}
+      {session && !ready && view.connected && !view.loginRunning && Boolean(session.initialize.authMethods?.length) && (!error || /auth|login/i.test(error)) && <div className="acp-sign-in"><p>{t("acp.loginRequired")}</p>{authMethods}</div>}
       {resumeHistoryUnavailable && <p className="acp-history-unavailable" role="status">{t("acp.resumeHistoryUnavailable")}</p>}
       {view.loginRunning && <form className="acp-login" onSubmit={event => {
         event.preventDefault();

@@ -165,3 +165,22 @@ describe("ACP agent metadata and preferences", () => {
   });
 });
 
+
+it("preserves bounded measurement provenance without private nested payloads", () => {
+  const state = applyAcpEvents(emptyAcpView(), [{ type: "float_tool", id: "scope", method: "analyze_audio", status: "completed", input: {}, outcome: {
+    observed_revision: 19, measurement_revision: 17, range: { start_sample: 48000, end_sample: 144000, path: "SECRET" },
+    project_end_sample: 240000, full_project_analysis: false, fidelity: { status: "degraded", warnings: ["SECRET"] },
+    clipping_interval_count: 2, truncated: true, path: "SECRET", audio: [1,2]
+  } }]);
+  expect(state.entries[0].facts?.outcome).toMatchObject({ measurement_revision: 17, observed_revision: 19,
+    range_start_sample: 48000, range_end_sample: 144000, project_end_sample: 240000,
+    full_project_analysis: false, fidelity_status: "degraded", clipping_interval_count: 2 });
+  expect(JSON.stringify(state)).not.toContain("SECRET");
+});
+
+it.each(["project_mix", "isolated_track", "isolated_clip"])("preserves measurement signal scope %s", scope => {
+ const state = applyAcpEvents(emptyAcpView(), [{type:"float_tool",id:"scope",method:"analyze_audio",status:"completed",outcome:{render_scope:scope}}]);
+ expect(state.entries[0].facts?.outcome.render_scope).toBe(scope);
+ const unsafe = applyAcpEvents(emptyAcpView(), [{type:"float_tool",id:"unsafe",method:"analyze_audio",status:"completed",outcome:{render_scope:"/private/SECRET"}}]);
+ expect(JSON.stringify(unsafe)).not.toContain("SECRET");
+});

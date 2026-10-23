@@ -15,9 +15,7 @@ description: 制作全体を計画し、作曲、編曲、音色選び、評価�
 6. 測定した事実と原因の仮説を分ける。原因に応じて作曲、編曲、音色、ミックスを直し、再レンダーで副作用を確認する。
 7. 行った変更、根拠、残る問題、仮定を報告する。聴取していない印象を聴取結果として述べない。
 
-制作は各段階を往復する。主旋律と伴奏の競合は、ミックスから編曲へ戻して解決することもある。数値は判断の資料であり、美的評価そのものではない。スペクトルの重なりは測定事実、マスキングは文脈内で確かめる原因の仮説として扱う。soloと全体の両方を評価し、対象、revision、範囲、サンプルレート、fidelity、truncation、欠落した機器を記録する。
-
-Partner、GUI、外部Agent、headlessとも同じ能力を使う。状態、capability、schemaを取得し、render、capture、analyze、compareを行い、CommandBusで編集する。履歴、revision、Undoも確認する。文章から利用できない操作を推測せず、取得できない根拠は報告する。
+数値は美的評価そのものではない。測定事実と原因の仮説を分け、soloと全体で確かめる。全操作面で共通APIとCommandBus、取得したschema・権限・revision・Undoを守る。
 
 ## 個別の手順
 
@@ -33,3 +31,11 @@ Partner、GUI、外部Agent、headlessとも同じ能力を使う。状態、cap
 `get_capabilities`の`max_batch_size`は一回の編集、`max_history_size`はまとめて戻す履歴の上限である。音符列には`create_midi_part`と`write_notes`を使い、一音ずつCommandを作らない。曲を工程ごとに編集し、各結果のrevisionを次の操作へ渡す。一括で成功させる必要がある操作を、拒否回避のために分割しない。
 
 エラーの`commit_applied`がtrueなら同じ編集を再実行しない。取り込み・書き出しはjobの完了を確認し、開始しただけで成功にしない。音源の挿入、音色のロード、発音の確認を別々に行う。
+
+## 制作記録・証拠・再開
+
+- 長い依頼は`create_production_session`で記録し、返却IDを保管する。再開は`get_production_session`から依頼・plan・recordsと現project revisionを読む。
+- 工程の開始・終了ごとに`update_production_session`する。`expected_session_revision`は直前の読取・更新応答の値。planとrecord/evidenceに完了・未完了、根拠、次の操作、project revision、返却された正確なIDを残す。架空のIDは使わない。
+- 計画件数でなく実際に返されたツール結果を集計する。`end_turn`や`settled`を制作完了の証拠にしない。許可済みの残工程は再確認せず進め、停止・変更指示は優先する。
+- 測定は同じ応答の`revision`／`source_revision`、対象（全体／track／clip）、`range`、`fidelity`、`truncated`を一組で保存する。活動表示の`measurement_revision`と現在の`observed_revision`は別。存在しないfieldを作らない。
+- 部分解析から全曲や最終WAVの品質を断定しない。全曲判定と納品の詳細は評価・納品Skillへ。根拠が欠ける場合は未検証と報告する。

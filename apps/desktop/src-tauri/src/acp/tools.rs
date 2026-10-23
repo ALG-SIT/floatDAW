@@ -3,6 +3,7 @@ use float_tools::ToolApi;
 use rmcp::{ErrorData, RoleServer, ServerHandler, model::*, service::RequestContext};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
+use std::{future::Future, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
@@ -208,6 +209,51 @@ impl Gate {
     }
 }
 
+async fn wait_for_tool_worker<F, Fut>(
+    mut worker: tokio::task::JoinHandle<Result<CallToolResult, ErrorData>>,
+    mut progress_token: Option<ProgressToken>,
+    progress_interval: Duration,
+    mut notify: F,
+) -> Result<CallToolResult, ErrorData>
+where
+    F: FnMut(ProgressNotificationParam) -> Fut,
+    Fut: Future<Output = Result<(), rmcp::ServiceError>>,
+{
+    let Some(token) = progress_token.as_ref() else {
+        return worker
+            .await
+            .map_err(|_| ErrorData::internal_error("Tool worker failed", None))?;
+    };
+    let token = token.clone();
+    let mut interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + progress_interval,
+        progress_interval,
+    );
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut progress = 1.0;
+    loop {
+        tokio::select! {
+            result = &mut worker => {
+                return result.map_err(|_| ErrorData::internal_error("Tool worker failed", None))?;
+            }
+            _ = interval.tick(), if progress_token.is_some() => {
+                let notification = ProgressNotificationParam::new(token.clone(), progress)
+                    .with_message("Float tool is still running");
+                progress += 1.0;
+                // Backpressure on notifications must not hide a completed result.
+                tokio::select! {
+                    result = &mut worker => {
+                        return result.map_err(|_| ErrorData::internal_error("Tool worker failed", None))?;
+                    }
+                    sent = notify(notification) => {
+                        if sent.is_err() { progress_token = None; }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn annotate_revision(result: &mut Value, revision: u64) {
     if let Some(fields) = result.as_object_mut() {
         fields.insert("observed_revision".into(), json!(revision));
@@ -283,10 +329,10 @@ impl ServerHandler for Tools {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let gate = self.gate.clone();
-        tokio::task::spawn_blocking(move || {
+        let worker = tokio::task::spawn_blocking(move || {
             let guard = gate
                 .lock()
                 .map_err(|_| ErrorData::internal_error("Tool gate unavailable", None))?;
@@ -294,9 +340,18 @@ impl ServerHandler for Tools {
                 &request.name,
                 Value::Object(request.arguments.unwrap_or_default()),
             ))
-        })
+        });
+        let peer = context.peer;
+        wait_for_tool_worker(
+            worker,
+            context.meta.get_progress_token(),
+            Duration::from_secs(10),
+            move |notification| {
+                let peer = peer.clone();
+                async move { peer.notify_progress(notification).await }
+            },
+        )
         .await
-        .map_err(|_| ErrorData::internal_error("Tool worker failed", None))?
     }
 }
 
@@ -366,6 +421,259 @@ pub(super) async fn serve(
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn actual_http_mcp_stream_keeps_progress_and_final_result() {
+        use float_core::PermissionLevel;
+        use float_tools::{DraftStore, open_project_service};
+        let dir = tempfile::tempdir().unwrap();
+        let (service, runtime, _) =
+            open_project_service(dir.path().join("wire.floatproj"), "wire-test").unwrap();
+        drop(runtime);
+        let api = Arc::new(ToolApi::new_with_draft_store(
+            service,
+            "wire-test",
+            PermissionLevel::ReadOnly,
+            None,
+            DraftStore::default(),
+        ));
+        let gate = Arc::new(Mutex::new(Gate {
+            api: Some(api.clone()),
+            run_api: Some(api.clone()),
+            ..Gate::default()
+        }));
+        let stop = CancellationToken::new();
+        let config = serve(&api, gate.clone(), stop.clone()).await.unwrap();
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(40))
+            .build()
+            .unwrap();
+        let url = config["url"].as_str().unwrap();
+        let auth = config["headers"][0]["value"].as_str().unwrap();
+        let request = |body: Value| {
+            client
+                .post(url)
+                .header("Authorization", auth)
+                .header("Accept", "application/json, text/event-stream")
+                .json(&body)
+        };
+        let init = request(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"wire-regression","version":"1"}}})).send().await.unwrap();
+        assert!(init.status().is_success());
+        let session = init
+            .headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let _ = init.text().await.unwrap();
+        let initialized = request(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .header("mcp-session-id", &session)
+            .send()
+            .await
+            .unwrap();
+        assert!(initialized.status().is_success());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        // Lock only the dispatcher to simulate a long non-RT operation. The real
+        // HTTP server, rmcp context/meta extraction and SSE transport remain live.
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _guard = gate.lock().unwrap();
+            let _ = started_tx.send(());
+            std::thread::sleep(std::time::Duration::from_secs(22));
+        });
+        started_rx.await.unwrap();
+        let response = request(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_capabilities","arguments":{},"_meta":{"progressToken":"wire-118"}}}))
+            .header("mcp-session-id", &session).send().await.unwrap();
+        assert!(response.status().is_success());
+        let body = response.text().await.unwrap();
+        blocker.await.unwrap();
+        stop.cancel();
+        let messages: Vec<Value> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .filter_map(|data| serde_json::from_str(data.trim()).ok())
+            .collect();
+        let progress: Vec<_> = messages
+            .iter()
+            .filter(|v| v["method"] == "notifications/progress")
+            .collect();
+        assert!(
+            progress.len() >= 2,
+            "MCP stream lacked keep-alive progress: {body}"
+        );
+        assert!(
+            progress
+                .iter()
+                .all(|p| p["params"]["progressToken"] == "wire-118")
+        );
+        assert!(
+            progress[1]["params"]["progress"].as_f64().unwrap()
+                > progress[0]["params"]["progress"].as_f64().unwrap()
+        );
+        let finals: Vec<_> = messages.iter().filter(|v| v["id"] == 2).collect();
+        assert_eq!(finals.len(), 1, "one final response per actual call");
+        assert!(
+            finals[0].get("result").is_some(),
+            "final tool result must remain available"
+        );
+    }
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_progress_transport_cannot_hide_a_finished_tool_result() {
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            release_rx.await.unwrap();
+            Ok(CallToolResult::structured(json!({"finished":true})))
+        });
+        let caller = tokio::spawn(wait_for_tool_worker(
+            worker,
+            Some(ProgressToken(NumberOrString::Number(17))),
+            Duration::from_secs(10),
+            |_| std::future::pending::<Result<(), rmcp::ServiceError>>(),
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        release_tx.send(()).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(1), caller)
+            .await
+            .expect("finished worker must not wait for stalled progress transport")
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.structured_content.unwrap()["finished"], true);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn long_worker_emits_increasing_progress_and_returns_its_result() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Ok(CallToolResult::structured(json!({"finished":true})))
+        });
+        tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        let token = ProgressToken(NumberOrString::String("request-17".into()));
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
+        let caller = tokio::spawn(async move {
+            wait_for_tool_worker(
+                worker,
+                Some(token),
+                Duration::from_secs(10),
+                move |progress| {
+                    let progress_tx = progress_tx.clone();
+                    async move {
+                        let _ = progress_tx.send(progress);
+                        Ok(())
+                    }
+                },
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        let first = progress_rx.try_recv().expect("first progress notification");
+        let second = progress_rx
+            .try_recv()
+            .expect("second progress notification");
+        assert_eq!(
+            first.progress_token,
+            ProgressToken(NumberOrString::String("request-17".into()))
+        );
+        assert!(second.progress > first.progress);
+        release_tx.send(()).unwrap();
+
+        let result = caller.await.unwrap().unwrap();
+        assert_eq!(result.structured_content.unwrap()["finished"], true);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tokenless_calls_return_tool_errors_without_progress() {
+        let worker = tokio::task::spawn_blocking(|| {
+            Ok(CallToolResult::error(vec![Content::text(
+                "tool rejected input",
+            )]))
+        });
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = sent.clone();
+        let result = wait_for_tool_worker(worker, None, Duration::from_millis(5), move |_| {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            async { Ok(()) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(
+            result.content[0].as_text().unwrap().text,
+            "tool rejected input"
+        );
+        assert_eq!(sent.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn worker_panic_becomes_a_single_internal_error() {
+        let worker = tokio::task::spawn_blocking(|| -> Result<CallToolResult, ErrorData> {
+            panic!("worker failed")
+        });
+        let error =
+            wait_for_tool_worker(worker, None, Duration::from_secs(1), |_| async { Ok(()) })
+                .await
+                .unwrap_err();
+        assert_eq!(error.message, "Tool worker failed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_progress_send_does_not_restart_or_cancel_the_worker() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_calls = calls.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            worker_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Ok(CallToolResult::structured(json!({"finished":true})))
+        });
+        tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        let notifications = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let notify_calls = notifications.clone();
+        let caller = tokio::spawn(async move {
+            wait_for_tool_worker(
+                worker,
+                Some(ProgressToken(NumberOrString::Number(7))),
+                Duration::from_secs(2),
+                move |_| {
+                    notify_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    async { Err(rmcp::ServiceError::TransportClosed) }
+                },
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(20)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(notifications.load(std::sync::atomic::Ordering::Relaxed), 1);
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            caller.await.unwrap().unwrap().structured_content.unwrap()["finished"],
+            true
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
     #[test]
     fn plugin_snapshots_are_mcp_images_with_separate_metadata() {
         let response = super::image_result(
@@ -391,7 +699,6 @@ mod tests {
             true
         );
     }
-    use super::*;
     #[test]
     fn stopped_turns_cannot_edit_and_stale_or_destructive_edits_are_rejected() {
         use float_core::{

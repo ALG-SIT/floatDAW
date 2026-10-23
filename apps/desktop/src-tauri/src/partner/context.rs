@@ -230,9 +230,28 @@ impl ObservationStore {
     ) -> usize {
         let mut total = fixed_tokens + conversation_tokens(messages);
         let mut elided = 0;
-        for message in messages.iter_mut() {
+        let latest_tool_call = messages.iter().rposition(|message| {
+            matches!(
+                message,
+                HarnessMessage::Assistant { tool_calls, .. } if !tool_calls.is_empty()
+            )
+        });
+        let newest_result = latest_tool_call
+            .is_none()
+            .then(|| {
+                messages
+                    .iter()
+                    .rposition(|message| matches!(message, HarnessMessage::ToolResult { .. }))
+            })
+            .flatten();
+        for (index, message) in messages.iter_mut().enumerate() {
             if total <= target {
                 break;
+            }
+            if latest_tool_call.is_some_and(|tool_call| index > tool_call)
+                || newest_result == Some(index)
+            {
+                continue;
             }
             let HarnessMessage::ToolResult { content, .. } = message else {
                 continue;
@@ -411,6 +430,150 @@ mod tests {
         };
         assert_eq!(content, &error);
         assert_eq!(store.get(1).unwrap().text.len(), 6_000);
+    }
+
+    #[test]
+    fn eliding_keeps_results_after_the_latest_assistant_tool_call() {
+        let mut store = ObservationStore::default();
+        let (_, old) = store.record("old_tool", "o ".repeat(1_000), false);
+        let (_, latest) = store.record("latest_tool", "measurement_completed".into(), false);
+        let mut messages = vec![
+            HarnessMessage::Assistant {
+                text: String::new(),
+                tool_calls: vec![super::super::ToolCall {
+                    id: "old-call".into(),
+                    name: "old_tool".into(),
+                    arguments: serde_json::json!({}),
+                    provider_echo: None,
+                }],
+                provider_echo: None,
+            },
+            HarnessMessage::ToolResult {
+                call_id: "old-call".into(),
+                name: "old_tool".into(),
+                content: old,
+                is_error: false,
+            },
+            HarnessMessage::Assistant {
+                text: String::new(),
+                tool_calls: vec![super::super::ToolCall {
+                    id: "latest-call".into(),
+                    name: "latest_tool".into(),
+                    arguments: serde_json::json!({}),
+                    provider_echo: None,
+                }],
+                provider_echo: None,
+            },
+            HarnessMessage::ToolResult {
+                call_id: "latest-call".into(),
+                name: "latest_tool".into(),
+                content: latest,
+                is_error: false,
+            },
+        ];
+
+        let before = conversation_tokens(&messages);
+        let elided = store.elide_until(&mut messages, before, before);
+
+        assert_eq!(elided, 1);
+        let HarnessMessage::ToolResult { content: old, .. } = &messages[1] else {
+            unreachable!()
+        };
+        assert!(old.contains("elided to save context"));
+        let HarnessMessage::ToolResult {
+            content: latest, ..
+        } = &messages[3]
+        else {
+            unreachable!()
+        };
+        assert!(latest.contains("measurement_completed"));
+    }
+
+    #[test]
+    fn eliding_keeps_parallel_results_after_the_latest_tool_call() {
+        let mut store = ObservationStore::default();
+        let (_, old) = store.record("old_tool", "o ".repeat(1_000), false);
+        let (_, first) = store.record("parallel_a", "completion_a".into(), false);
+        let (_, second) = store.record("parallel_b", "completion_b".into(), false);
+        let mut messages = vec![
+            HarnessMessage::ToolResult {
+                call_id: "old-call".into(),
+                name: "old_tool".into(),
+                content: old,
+                is_error: false,
+            },
+            HarnessMessage::Assistant {
+                text: String::new(),
+                tool_calls: vec![
+                    super::super::ToolCall {
+                        id: "parallel-a".into(),
+                        name: "parallel_a".into(),
+                        arguments: serde_json::json!({}),
+                        provider_echo: None,
+                    },
+                    super::super::ToolCall {
+                        id: "parallel-b".into(),
+                        name: "parallel_b".into(),
+                        arguments: serde_json::json!({}),
+                        provider_echo: None,
+                    },
+                ],
+                provider_echo: None,
+            },
+            HarnessMessage::ToolResult {
+                call_id: "parallel-a".into(),
+                name: "parallel_a".into(),
+                content: first,
+                is_error: false,
+            },
+            HarnessMessage::ToolResult {
+                call_id: "parallel-b".into(),
+                name: "parallel_b".into(),
+                content: second,
+                is_error: false,
+            },
+        ];
+
+        let before = conversation_tokens(&messages);
+        let elided = store.elide_until(&mut messages, before, before);
+
+        assert_eq!(elided, 1);
+        for (index, expected) in [(2, "completion_a"), (3, "completion_b")] {
+            let HarnessMessage::ToolResult { content, .. } = &messages[index] else {
+                unreachable!()
+            };
+            assert!(content.contains(expected));
+        }
+    }
+
+    #[test]
+    fn eliding_keeps_the_newest_result_without_an_assistant_message() {
+        let mut store = ObservationStore::default();
+        let (_, old) = store.record("old_tool", "o ".repeat(1_000), false);
+        let (_, latest) = store.record("latest_tool", "latest completion".into(), false);
+        let mut messages = vec![
+            HarnessMessage::ToolResult {
+                call_id: "old-call".into(),
+                name: "old_tool".into(),
+                content: old,
+                is_error: false,
+            },
+            HarnessMessage::ToolResult {
+                call_id: "latest-call".into(),
+                name: "latest_tool".into(),
+                content: latest,
+                is_error: false,
+            },
+        ];
+
+        let before = conversation_tokens(&messages);
+        let elided = store.elide_until(&mut messages, before, before);
+
+        assert_eq!(elided, 1);
+        let HarnessMessage::ToolResult { content, .. } = &messages[1] else {
+            unreachable!()
+        };
+        assert!(content.contains("latest completion"));
     }
 
     #[test]
