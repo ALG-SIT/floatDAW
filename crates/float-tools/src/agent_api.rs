@@ -67,6 +67,18 @@ arguments!(AnalysisArgs {
     range: Option<SampleRange>
 });
 arguments!(ProjectAnalysisArgs { range: Option<SampleRange> });
+arguments!(AnalysisJobIdArgs { job_id: String });
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ClosedAnalysisJobArgs {
+    range: Option<ClosedSampleRange>,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ClosedSampleRange {
+    start_sample: u64,
+    end_sample: u64,
+}
 /// Render the current mix with `range` alone, or a revision-fenced draft.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -285,6 +297,14 @@ pub fn agent_tool_descriptions() -> Vec<AgentToolDescription> {
         entry::<ProjectAnalysisArgs>(
             "analyze_project",
             "Measure the project mix; inspect truncated and fidelity fields.",
+        ),
+        entry::<ClosedAnalysisJobArgs>(
+            "start_analysis_job",
+            "Start a bounded asynchronous project-mix analysis and return its project-scoped job ID.",
+        ),
+        entry::<AnalysisJobIdArgs>(
+            "get_analysis_job_status",
+            "Read a project-scoped analysis job and recover its terminal result without rerunning it.",
         ),
         entry::<PreviewArgs>(
             "render_preview",
@@ -532,6 +552,18 @@ impl ToolApi {
             "analyze_project" => {
                 let p: ProjectAnalysisArgs = decode(params)?;
                 encode(self.analyze_project(p.range)?)
+            }
+            "start_analysis_job" => {
+                let p: ClosedAnalysisJobArgs = decode(params)?;
+                let range = p.range.map(|range| SampleRange {
+                    start_sample: range.start_sample,
+                    end_sample: range.end_sample,
+                });
+                encode(self.start_analysis_job(range)?)
+            }
+            "get_analysis_job_status" => {
+                let p: AnalysisJobIdArgs = decode(params)?;
+                encode(self.get_analysis_job_status(&p.job_id)?)
             }
             "render_preview" => {
                 let p: PreviewArgs = decode(params)?;

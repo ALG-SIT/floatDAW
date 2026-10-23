@@ -24,3 +24,7 @@ revision、branch、対象track/group/マスター、処理前後のtap、サン
 ## 測定応答と活動表示のフィールド
 
 共通APIの測定応答では、同じ応答の`revision`（または実際に返った`source_revision`）を測定元のrevisionとして使う。`measurement_revision`は活動表示用の名前であり、すべてのAPI応答に存在するとは限らない。`full_project_analysis`も返った場合だけ使い、存在しないfieldを作らない。判定する場合は同一revisionの`range.start_sample == 0`、`range.end_sample >= project_end_sample`、`truncated == false`をすべて確認する。必要な情報が欠ける場合は全曲検証済みと断定しない。範囲の完全性と`fidelity`による音の再現度は別であり、全曲を覆ってもdegradedなら完全な納品検証ではない。
+
+## 長時間解析と再接続
+
+長い解析には`start_analysis_job`を使い、返った`job_id`を保持して`get_analysis_job_status`で終端まで確認する。受理や`durable=true`は完了・品質合格ではない。切断後は同じjobを照会し、無条件に再解析しない。`process_only`はプロセス再起動を越えない。完了時は`result`自身の`revision`・範囲・truncation・fidelityを使う。`persisted_record`／`not_reverified`は保存された結果の回収であり、新しい測定や現在revisionの確認とは区別する。

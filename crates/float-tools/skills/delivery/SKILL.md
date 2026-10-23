@@ -24,3 +24,7 @@ description: 保存したプロジェクトと全曲のレンダーを確認し�
 ## 測定応答と活動表示のフィールド
 
 共通APIの測定応答では、同じ応答の`revision`（または実際に返った`source_revision`）を測定元のrevisionとして使う。`measurement_revision`は活動表示用の名前であり、すべてのAPI応答に存在するとは限らない。`full_project_analysis`も返った場合だけ使い、存在しないfieldを作らない。判定する場合は同一revisionの`range.start_sample == 0`、`range.end_sample >= project_end_sample`、`truncated == false`をすべて確認する。必要な情報が欠ける場合は全曲検証済みと断定しない。範囲の完全性と`fidelity`による音の再現度は別であり、全曲を覆ってもdegradedなら完全な納品検証ではない。
+
+## 書き出しartifactの照合
+
+`export_audio`が返した`request_id`を`get_export_status`へ渡して完了を確認する。完了した`artifact`のengine `job_id`、ProjectId、`render_revision`、範囲とsample rate、`durable`、`manifest_path`を記録する。request IDとengine job IDを混同しない。再起動後は記録したmanifestを`get_export_artifact`へ渡し、保存されたfile length／hashとの一致を確認する。同じpathへの再exportや移動・改変で一致しなくなった場合は、古いmanifestを現在のWAVの根拠にしない。復旧・hash一致は音質や現在revisionの検証ではなく、最終WAVの測定を省略しない。指定がなければrevision等で区別できる出力名を使い、過去の成果物を不用意に上書きしない。
