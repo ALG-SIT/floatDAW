@@ -4,6 +4,15 @@ import type { MessageKey } from "./en";
 /** Dutch UI dictionary. Keys must exactly match the English dictionary. */
 export const nl: Record<MessageKey, string> = {
   ...en,
+  "send.expand": "Send-bediening vergroten",
+  "send.createBus": "Bus en send maken",
+  "send.operationFailed": "Send wijzigen mislukt. Probeer opnieuw.",
+  "send.selfRoute": "Een spoor kan niet naar zichzelf sturen.",
+  "send.duplicateRoute": "Er bestaat al een send naar dit spoor. Bewerk die send.",
+  "send.cycleRoute": "Deze send zou een routeringslus maken.",
+  "send.invalidRoute": "Deze bestemming of plug-inpoort is niet beschikbaar.",
+  "send.pluginOutputPreFader": "Plug-inuitgangen worden altijd vóór de spoorfader afgetakt.",
+
   "piano.eventValue": "Gebeurteniswaarde",
   "piano.expression": "Expressie",
   "hub.columnName": "Naam",
@@ -167,6 +176,10 @@ export const nl: Record<MessageKey, string> = {
   "export.completedDegraded": "Export voltooid met waarschuwingen: {warnings}",
   "export.error": "Fout: {message}",
   "export.pluginsUnavailable": "Export gestopt: {count} plug-in(s) konden niet starten, dus het bestand zou anders klinken dan het afspelen. {plugins}. Scan de plug-ins opnieuw in Instellingen, of vervang of schakel deze plug-ins uit, en exporteer opnieuw.",
+  "trackBulk.duplicate": "Geselecteerde sporen dupliceren",
+  "trackBulk.reorder": "Sleep om {name} te verplaatsen",
+  "trackBulk.instrumentFocus": "Instrumenten gelden alleen voor het spoor met focus. Andere geselecteerde instrumenten blijven behouden.",
+  "trackBulk.effectsSelection": "Effecten worden toegevoegd aan geselecteerde compatibele sporen. Een niet-geselecteerd doel wijzigt alleen dat spoor.",
   "track.delete": "Spoor verwijderen",
   "track.rename": "Wijzig naam",
   "track.changeColor": "Kleur wijzigen",

@@ -4,6 +4,15 @@ import type { MessageKey } from "./en";
 /** Korean UI dictionary. Keys must exactly match the English dictionary. */
 export const ko: Record<MessageKey, string> = {
   ...en,
+  "send.expand": "센드 컨트롤 펼치기",
+  "send.createBus": "버스와 센드 만들기",
+  "send.operationFailed": "센드 변경에 실패했습니다. 다시 시도하세요.",
+  "send.selfRoute": "트랙은 자기 자신에게 보낼 수 없습니다.",
+  "send.duplicateRoute": "이 트랙으로의 센드가 이미 있습니다. 기존 센드를 편집하세요.",
+  "send.cycleRoute": "이 센드는 라우팅 순환을 만듭니다.",
+  "send.invalidRoute": "이 센드 대상 또는 플러그인 포트를 사용할 수 없습니다.",
+  "send.pluginOutputPreFader": "플러그인 출력은 항상 트랙 페이더 전에 가져옵니다.",
+
   "piano.eventValue": "이벤트 값",
   "piano.expression": "표현",
   "hub.columnName": "이름",
@@ -167,6 +176,10 @@ export const ko: Record<MessageKey, string> = {
   "export.completedDegraded": "경고와 함께 내보내기가 완료되었습니다: {warnings}",
   "export.error": "오류: {message}",
   "export.pluginsUnavailable": "시작할 수 없는 플러그인이 {count}개 있어 내보내기를 중단했습니다(재생과 다른 소리가 되기 때문). {plugins}. 설정에서 플러그인을 다시 스캔하거나 해당 플러그인을 교체하거나 끈 뒤 다시 내보내세요.",
+  "trackBulk.duplicate": "선택한 트랙 복제",
+  "trackBulk.reorder": "드래그하여 {name} 순서 변경",
+  "trackBulk.instrumentFocus": "악기는 포커스된 트랙 하나에만 적용합니다. 선택한 다른 트랙의 악기는 유지합니다.",
+  "trackBulk.effectsSelection": "이펙트는 선택한 호환 트랙에 일괄 추가합니다. 선택하지 않은 트랙을 지정하면 해당 트랙에만 추가합니다.",
   "track.delete": "트랙 삭제",
   "track.rename": "이름 바꾸기",
   "track.changeColor": "색상 변경",

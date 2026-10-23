@@ -4,6 +4,15 @@ import type { MessageKey } from "./en";
 /** Traditional Chinese UI dictionary. Keys must exactly match the English dictionary. */
 export const zhHant: Record<MessageKey, string> = {
   ...en,
+  "send.expand": "展開傳送控制",
+  "send.createBus": "建立匯流排並傳送",
+  "send.operationFailed": "傳送變更失敗。請重試。",
+  "send.selfRoute": "軌道不能傳送至自身。",
+  "send.duplicateRoute": "已存在至此軌道的傳送。請編輯現有傳送。",
+  "send.cycleRoute": "此傳送會造成路由循環。",
+  "send.invalidRoute": "此傳送目標或外掛程式連接埠無法使用。",
+  "send.pluginOutputPreFader": "外掛程式輸出一律從軌道推桿之前取出。",
+
   "piano.eventValue": "事件值",
   "piano.expression": "表情",
   "hub.columnName": "名稱",
@@ -155,6 +164,10 @@ export const zhHant: Record<MessageKey, string> = {
   "export.completedDegraded": "輸出完成，有警告：{warnings}",
   "export.error": "錯誤：{message}",
   "export.pluginsUnavailable": "已停止匯出：有 {count} 個外掛無法啟動，匯出的檔案會與播放的聲音不同。{plugins}。請在設定中重新掃描外掛，或替換、關閉這些外掛後再匯出。",
+  "trackBulk.duplicate": "複製所選軌道",
+  "trackBulk.reorder": "拖曳以調整{name}的順序",
+  "trackBulk.instrumentFocus": "樂器僅新增或替換到目前焦點軌道。其他所選軌道的樂器保持不變。",
+  "trackBulk.effectsSelection": "效果器會批次新增到所選的相容軌道。指定未選取的軌道時，僅新增到該軌道。",
   "track.delete": "刪除音軌",
   "track.rename": "重新命名",
   "track.changeColor": "更改顏色",

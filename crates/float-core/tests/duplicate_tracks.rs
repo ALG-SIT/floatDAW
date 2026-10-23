@@ -1,0 +1,334 @@
+//! Atomic selection duplication, identity remapping, routing, and history contracts.
+
+use float_core::*;
+use uuid::Uuid;
+
+fn id(n: u128) -> TrackId {
+    TrackId::from_uuid(Uuid::from_u128(n))
+}
+fn fixture() -> Project {
+    let meta = ProjectMeta::new(
+        1,
+        ProjectId::from_uuid(Uuid::from_u128(100)),
+        48000,
+        TempoMap::constant(48000, 120.0).unwrap(),
+        TimeSignature::new(4, 4).unwrap(),
+    )
+    .unwrap();
+    Project::new(
+        meta,
+        vec![
+            Track::new(id(1), TrackKind::Audio, "A"),
+            Track::new(id(2), TrackKind::Bus, "B"),
+            Track::new(id(3), TrackKind::Master, "Master"),
+        ],
+        MixerState::new(Some(id(3))),
+        vec![],
+    )
+    .unwrap()
+}
+fn command(tracks: &[TrackId]) -> Command {
+    serde_json::from_value(serde_json::json!({"kind":"duplicate_tracks","payload":{"tracks":tracks,"seed":Uuid::from_u128(123456)}})).expect("duplicate_tracks must be executable")
+}
+fn context(level: PermissionLevel) -> ApplyContext {
+    ApplyContext::execute(
+        Actor::User,
+        Timestamp::new(1),
+        CommandPolicy::for_level(level, 64),
+    )
+}
+#[test]
+fn duplicate_tracks_atomic_history_and_serialization() {
+    let before = fixture();
+    let mut bus = CommandBus::new(before.clone());
+    let cmd = command(&[id(1), id(2)]);
+    let roundtrip: Command = serde_json::from_str(&serde_json::to_string(&cmd).unwrap()).unwrap();
+    assert_eq!(cmd, roundtrip);
+    bus.apply_batch(
+        Batch::new("Duplicate selection", vec![cmd]),
+        context(PermissionLevel::ExecuteSafe),
+    )
+    .unwrap();
+    assert_eq!(bus.project().tracks().len(), 5);
+    assert_eq!(bus.history().len(), 1);
+    let after = bus.project().clone();
+    assert_ne!(after.tracks()[0].id(), after.tracks()[1].id());
+    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 64);
+    bus.undo(&policy, true).unwrap();
+    assert_eq!(bus.project(), &before);
+    bus.redo(&policy, true).unwrap();
+    assert_eq!(bus.project(), &after);
+    bus.project().validate().unwrap();
+}
+#[test]
+fn duplicate_tracks_rejects_invalid_duplicate_master_empty_and_permission_atomically() {
+    for tracks in [vec![id(1), id(99)], vec![id(1), id(1)], vec![id(3)], vec![]] {
+        let before = fixture();
+        let mut bus = CommandBus::new(before.clone());
+        assert!(
+            bus.apply_batch(
+                Batch::new(
+                    "Invalid",
+                    vec![
+                        Command::RenameTrack(RenameTrack {
+                            track: id(1),
+                            name: "No".into()
+                        }),
+                        command(&tracks)
+                    ]
+                ),
+                context(PermissionLevel::ExecuteSafe)
+            )
+            .is_err()
+        );
+        assert_eq!(bus.project(), &before);
+        assert!(bus.history().is_empty());
+    }
+    let before = fixture();
+    let mut bus = CommandBus::new(before.clone());
+    assert!(
+        bus.apply_batch(
+            Batch::new("Denied", vec![command(&[id(1)])]),
+            context(PermissionLevel::ReadOnly)
+        )
+        .is_err()
+    );
+    assert_eq!(bus.project(), &before);
+}
+
+#[test]
+fn duplicate_tracks_remaps_editable_ids_automation_and_internal_bus_ports() {
+    let base = fixture();
+    let instance = InstanceId::from_uuid(Uuid::from_u128(10));
+    let bus_instance = InstanceId::from_uuid(Uuid::from_u128(20));
+    let plugin = PluginId {
+        backend: PluginBackendKind::Vst3,
+        id: "fixture".into(),
+    };
+    let effect: EffectInstance = serde_json::from_value(serde_json::json!({
+        "id":instance,"plugin_id":plugin,"stable_slot_id":"original-slot","params":{"vst3:0":0.4},
+        "enabled":false,"latency_samples":64,"state_ref":{"hash":"immutable-vendor-state"}
+    }))
+    .unwrap();
+    let target = AutomationTarget::Plugin {
+        instance_id: instance,
+        stable_slot_id: "original-slot".into(),
+        plugin_id: plugin.clone(),
+        param_id: "vst3:0".into(),
+    };
+    let lanes = vec![
+        AutomationLane::new(
+            AutomationLaneId::from_uuid(Uuid::from_u128(30)),
+            target,
+            AutomationTimebase::Musical,
+        ),
+        AutomationLane::new(
+            AutomationLaneId::from_uuid(Uuid::from_u128(31)),
+            AutomationTarget::TrackPan { track: id(1) },
+            AutomationTimebase::Musical,
+        ),
+    ];
+    let len = BeatTick::new(960).unwrap();
+    let clip = Clip::new(
+        ClipId::from_uuid(Uuid::from_u128(40)),
+        ClipPlacement::Musical {
+            start: BeatTick::ZERO,
+        },
+        ClipExtent::Musical { len },
+        ClipContent::Midi(MidiClipContent {
+            notes: vec![Note::new(BeatTick::ZERO, len, 60, 90)],
+            events: vec![],
+            local_start: BeatTick::ZERO,
+            local_len: len,
+        }),
+        ClipFades::default(),
+        Db::UNITY,
+    )
+    .unwrap();
+    let source = Track::from_parts(
+        id(1),
+        TrackKind::Midi,
+        "A",
+        vec![clip],
+        vec![effect],
+        lanes,
+        TrackMixState::default(),
+    );
+    let bus_track = Track::from_parts(
+        id(2),
+        TrackKind::Bus,
+        "B",
+        vec![],
+        vec![EffectInstance::new(bus_instance, plugin, "bus-slot", 0)],
+        vec![],
+        TrackMixState::default(),
+    );
+    let routes = vec![
+        SendRoute {
+            source: id(1),
+            destination: id(2),
+            gain: Db::new(-6.0).unwrap(),
+            enabled: false,
+            pre_fader: true,
+            source_output: Some(PluginBusPort { instance, bus: 1 }),
+            destination_input: Some(PluginBusPort {
+                instance: bus_instance,
+                bus: 1,
+            }),
+        },
+        SendRoute {
+            source: id(2),
+            destination: id(3),
+            gain: Db::UNITY,
+            enabled: true,
+            pre_fader: false,
+            source_output: None,
+            destination_input: None,
+        },
+    ];
+    let project = Project::new(
+        base.meta().clone(),
+        vec![source, bus_track, base.tracks()[2].clone()],
+        MixerState::with_sends(Some(id(3)), routes.clone()),
+        vec![],
+    )
+    .unwrap();
+    let mut bus = CommandBus::new(project.clone());
+    bus.apply_batch(
+        Batch::new("Copy both", vec![command(&[id(1), id(2)])]),
+        context(PermissionLevel::ExecuteSafe),
+    )
+    .unwrap();
+    let copy = &bus.project().tracks()[1];
+    let copy_bus = &bus.project().tracks()[3];
+    assert_ne!(copy.id(), id(1));
+    assert_ne!(copy.clips()[0].id, project.tracks()[0].clips()[0].id);
+    assert_ne!(copy.chain()[0].id(), instance);
+    assert_ne!(copy.chain()[0].stable_slot_id(), "original-slot");
+    assert_eq!(
+        copy.chain()[0].params(),
+        project.tracks()[0].chain()[0].params()
+    );
+    assert_eq!(
+        copy.chain()[0].enabled(),
+        project.tracks()[0].chain()[0].enabled()
+    );
+    assert_eq!(
+        copy.chain()[0].state_ref(),
+        project.tracks()[0].chain()[0].state_ref()
+    );
+    assert_eq!(copy.chain()[0].latency_samples(), 64);
+    assert_ne!(
+        copy.automation()[0].id(),
+        project.tracks()[0].automation()[0].id()
+    );
+    assert!(
+        matches!(copy.automation()[0].target(),AutomationTarget::Plugin{instance_id,stable_slot_id,..} if *instance_id==copy.chain()[0].id() && stable_slot_id==copy.chain()[0].stable_slot_id())
+    );
+    assert_eq!(
+        copy.automation()[1].target(),
+        &AutomationTarget::TrackPan { track: copy.id() }
+    );
+    let sends = bus.project().mixer().sends();
+    assert_eq!(&sends[..2], routes);
+    assert_eq!(sends[2].source, copy.id());
+    assert_eq!(sends[2].destination, copy_bus.id());
+    assert_eq!(
+        sends[2].source_output.as_ref().unwrap().instance,
+        copy.chain()[0].id()
+    );
+    assert_eq!(
+        sends[2].destination_input.as_ref().unwrap().instance,
+        copy_bus.chain()[0].id()
+    );
+    assert!(sends[2].pre_fader);
+    assert!(!sends[2].enabled);
+    assert_eq!(sends[2].gain, routes[0].gain);
+    assert_eq!(sends[3].source, copy_bus.id());
+    assert_eq!(sends[3].destination, id(3));
+    let copied_instance = copy.chain()[0].id();
+    let copied_track = copy.id();
+    bus.apply_batch(
+        Batch::new(
+            "Independent",
+            vec![
+                Command::SetEffectParam(SetEffectParam {
+                    instance: copied_instance,
+                    param_id: "vst3:0".into(),
+                    value: 0.9,
+                }),
+                Command::RenameTrack(RenameTrack {
+                    track: copied_track,
+                    name: "Edited copy".into(),
+                }),
+            ],
+        ),
+        context(PermissionLevel::ExecuteSafe),
+    )
+    .unwrap();
+    assert_eq!(
+        bus.project().track(id(1)).unwrap(),
+        project.track(id(1)).unwrap()
+    );
+    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 64);
+    bus.undo(&policy, true).unwrap();
+    let after = bus.project().clone();
+    bus.undo(&policy, true).unwrap();
+    assert_eq!(bus.project(), &project);
+    bus.redo(&policy, true).unwrap();
+    assert_eq!(bus.project(), &after);
+}
+
+#[test]
+fn duplication_is_safe_discoverable_and_rejects_seed_collisions_and_impact_overflow() {
+    let project = fixture();
+    let mut bus = CommandBus::new(project);
+    let cmd = command(&[id(1), id(2)]);
+    assert_eq!(cmd.kind(), CommandKind::DuplicateTracks);
+    assert!(COMMAND_KINDS.contains(&CommandKind::DuplicateTracks));
+    assert_eq!(
+        command_capability(cmd.kind()).permission_class(),
+        PermissionClass::Safe
+    );
+    assert!(
+        serde_json::to_string(&schemars::schema_for!(Command))
+            .unwrap()
+            .contains("duplicate_tracks")
+    );
+    let limited = ApplyContext::execute(
+        Actor::User,
+        Timestamp::new(1),
+        CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 1),
+    );
+    let before = bus.project().clone();
+    assert!(
+        bus.apply_batch(Batch::new("Too much", vec![cmd.clone()]), limited)
+            .is_err()
+    );
+    assert_eq!(bus.project(), &before);
+    bus.apply_batch(
+        Batch::new("Copy", vec![cmd.clone()]),
+        context(PermissionLevel::ExecuteSafe),
+    )
+    .unwrap();
+    let after = bus.project().clone();
+    let revision = bus.revision();
+    assert!(
+        bus.apply_batch(
+            Batch::new(
+                "Collision",
+                vec![
+                    Command::RenameTrack(RenameTrack {
+                        track: id(1),
+                        name: "No".into()
+                    }),
+                    cmd
+                ]
+            ),
+            context(PermissionLevel::ExecuteSafe)
+        )
+        .is_err()
+    );
+    assert_eq!(bus.project(), &after);
+    assert_eq!(bus.revision(), revision);
+}

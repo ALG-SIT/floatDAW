@@ -4,6 +4,15 @@ import type { MessageKey } from "./en";
 /** Turkish UI dictionary. Keys must exactly match the English dictionary. */
 export const tr: Record<MessageKey, string> = {
   ...en,
+  "send.expand": "Send kontrollerini genişlet",
+  "send.createBus": "Bus ve send oluştur",
+  "send.operationFailed": "Send değişikliği başarısız. Yeniden deneyin.",
+  "send.selfRoute": "Bir kanal kendisine gönderemez.",
+  "send.duplicateRoute": "Bu kanala zaten bir send var. Mevcut send’i düzenleyin.",
+  "send.cycleRoute": "Bu send bir yönlendirme döngüsü oluşturur.",
+  "send.invalidRoute": "Bu hedef veya eklenti bağlantı noktası kullanılamıyor.",
+  "send.pluginOutputPreFader": "Eklenti çıkışları her zaman kanal fader’ından önce alınır.",
+
   "piano.eventValue": "Olay değeri",
   "piano.expression": "İfade",
   "hub.columnName": "Ad",
@@ -141,6 +150,10 @@ export const tr: Record<MessageKey, string> = {
   "export.completedDegraded": "Dışa aktarma uyarılarla tamamlandı: {warnings}",
   "export.error": "Hata: {message}",
   "export.pluginsUnavailable": "Dışa aktarma durduruldu: {count} eklenti başlatılamadı, bu yüzden dosya çalma ile aynı duyulmazdı. {plugins}. Ayarlar'dan eklentileri yeniden tarayın veya bu eklentileri değiştirin ya da kapatın, sonra yeniden dışa aktarın.",
+  "trackBulk.duplicate": "Seçili kanalları çoğalt",
+  "trackBulk.reorder": "{name} sırasını değiştirmek için sürükleyin",
+  "trackBulk.instrumentFocus": "Enstrümanlar yalnızca odaktaki kanala uygulanır. Diğer seçili enstrümanlar korunur.",
+  "trackBulk.effectsSelection": "Efektler seçili uyumlu kanallara eklenir. Seçili olmayan bir hedef yalnızca o kanalı etkiler.",
   "track.delete": "Kanalı sil",
   "track.rename": "Yeniden adlandır",
   "track.changeColor": "Rengi değiştir",

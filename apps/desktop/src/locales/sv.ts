@@ -4,6 +4,15 @@ import type { MessageKey } from "./en";
 /** Swedish UI dictionary. Keys must exactly match the English dictionary. */
 export const sv: Record<MessageKey, string> = {
   ...en,
+  "send.expand": "Utöka send-kontroller",
+  "send.createBus": "Skapa buss och send",
+  "send.operationFailed": "Det gick inte att ändra send. Försök igen.",
+  "send.selfRoute": "Ett spår kan inte skicka till sig självt.",
+  "send.duplicateRoute": "Det finns redan en send till detta spår. Redigera den.",
+  "send.cycleRoute": "Denna send skulle skapa en routingcykel.",
+  "send.invalidRoute": "Destinationen eller plugin-porten är inte tillgänglig.",
+  "send.pluginOutputPreFader": "Plugin-utgångar tappas alltid före spårets fader.",
+
   "piano.eventValue": "Händelsevärde",
   "piano.expression": "Uttryck",
   "hub.columnName": "Namn",
@@ -157,6 +166,10 @@ export const sv: Record<MessageKey, string> = {
   "export.completedDegraded": "Exporten är klar med varningar: {warnings}",
   "export.error": "Fel: {message}",
   "export.pluginsUnavailable": "Exporten stoppades: {count} plugin(s) kunde inte starta, så filen skulle inte låta som uppspelningen. {plugins}. Skanna om plugins i Inställningar, eller byt ut eller stäng av dem, och exportera igen.",
+  "trackBulk.duplicate": "Duplicera valda spår",
+  "trackBulk.reorder": "Dra för att ändra ordning på {name}",
+  "trackBulk.instrumentFocus": "Instrument används bara på det fokuserade spåret. Andra valda instrument behålls.",
+  "trackBulk.effectsSelection": "Effekter läggs till på valda kompatibla spår. Ett ej valt mål påverkar endast det spåret.",
   "track.delete": "Radera spår",
   "track.rename": "Byt namn",
   "track.changeColor": "Ändra färg",

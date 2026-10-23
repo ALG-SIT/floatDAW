@@ -16,7 +16,7 @@ import {
   makeInsertBuiltinEffectCommand,
   makeInsertPluginCommand,
   makeInsertOrReplaceInstrumentCommand,
-  makeReplaceEffectChainCommand,
+  makeRemoveEffectsCommand,
   makeReorderEffectChainCommand,
   isDestructiveBatch,
   isInstrumentEffect,
@@ -679,15 +679,15 @@ describe("instrument and destructive batch helpers", () => {
     expect(isEffectRoleKnown({ ...effect, plugin_id: { backend: "built_in", id: "unknown" } })).toBe(false);
   });
 
-  it("identifies destructive batches including replace_plugin_chain and delete_track", () => {
+  it("identifies destructive batches including remove_effect and delete_track", () => {
     const dummyTrack = {
       track_id: "tr-1",
       effects: [],
     } as unknown as TrackDetail;
 
-    // Chain replacement used for effect/instrument removal.
-    const replaceBatch = makeReplaceEffectChainCommand(dummyTrack, [], "Remove device");
-    expect(isDestructiveBatch(replaceBatch)).toBe(true);
+    // Removal targets one explicit instance.
+    const removeBatch = makeRemoveEffectsCommand(dummyTrack.track_id, ["device-id"], "Remove device");
+    expect(isDestructiveBatch(removeBatch)).toBe(true);
 
     const deleteTrackBatch: Batch = {
       label: "Delete Track",
@@ -753,19 +753,11 @@ describe("instrument and destructive batch helpers", () => {
       bundle_path: "C:\\Program Files\\Common Files\\VST3\\Kontakt 8.vst3",
     }];
 
-    expect(makeInsertOrReplaceInstrumentCommand(
-      track,
-      catalog[0].id,
-      "new-instance",
-      catalog[0].name,
-      catalog,
-    ).commands[0]).toEqual({
-      kind: "replace_plugin_chain",
-      payload: {
-        track: "midi-track",
-        plugin_ids: ["vst3:KONTAKT8CLASSID", "builtin:float.eq"],
-      },
-    });
+    const replacement = makeInsertOrReplaceInstrumentCommand(track, catalog[0].id, "new-instance", catalog[0].name, catalog);
+    expect(replacement.commands).toEqual([
+      { kind: "remove_effect", payload: { track: "midi-track", instance: "synth-id" } },
+      { kind: "insert_effect", payload: { track: "midi-track", instance: "new-instance", plugin_id: "vst3:KONTAKT8CLASSID", at: 0 } },
+    ]);
   });
 });
 

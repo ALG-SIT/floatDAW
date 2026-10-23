@@ -4,6 +4,15 @@ import type { MessageKey } from "./en";
 /** Norwegian Bokmål UI dictionary. Keys must exactly match the English dictionary. */
 export const nb: Record<MessageKey, string> = {
   ...en,
+  "send.expand": "Utvid send-kontroller",
+  "send.createBus": "Opprett buss og send",
+  "send.operationFailed": "Endring av send mislyktes. Prøv igjen.",
+  "send.selfRoute": "Et spor kan ikke sende til seg selv.",
+  "send.duplicateRoute": "Det finnes allerede en send til dette sporet. Rediger den.",
+  "send.cycleRoute": "Denne senden ville opprette en rutingsløyfe.",
+  "send.invalidRoute": "Dette målet eller denne plugin-porten er ikke tilgjengelig.",
+  "send.pluginOutputPreFader": "Plugin-utganger tappes alltid før sporets fader.",
+
   "piano.eventValue": "Hendelsesverdi",
   "piano.expression": "Uttrykk",
   "hub.columnName": "Navn",
@@ -167,6 +176,10 @@ export const nb: Record<MessageKey, string> = {
   "export.completedDegraded": "Eksporten er fullført med advarsler: {warnings}",
   "export.error": "Feil: {message}",
   "export.pluginsUnavailable": "Eksporten ble stoppet: {count} plugin(er) kunne ikke starte, så filen ville ikke låte som avspillingen. {plugins}. Skann plugins på nytt i Innstillinger, eller bytt ut eller slå dem av, og eksporter igjen.",
+  "trackBulk.duplicate": "Dupliser valgte spor",
+  "trackBulk.reorder": "Dra for å endre rekkefølgen på {name}",
+  "trackBulk.instrumentFocus": "Instrumenter brukes bare på sporet med fokus. Andre valgte instrumenter beholdes.",
+  "trackBulk.effectsSelection": "Effekter legges til på valgte kompatible spor. Et ikke-valgt mål påvirker bare det sporet.",
   "track.delete": "Slett spor",
   "track.rename": "Gi nytt navn",
   "track.changeColor": "Endre farge",

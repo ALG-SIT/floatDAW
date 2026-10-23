@@ -1155,6 +1155,10 @@ impl GraphCompiler {
         }
     }
 
+    pub(crate) fn project_dir(&self) -> Option<&std::path::Path> {
+        self.project_dir.as_deref()
+    }
+
     /// Overrides the environment-derived backend bypass set (tests, degrade matrix).
     pub fn with_disabled_backends(mut self, disabled: DisabledPluginBackends) -> Self {
         self.disabled_backends = disabled;
@@ -2420,6 +2424,58 @@ impl CompiledGraph {
         true
     }
 
+    /// Resolves an edit to a live RT target without writing processors or queues.
+    pub(crate) fn queued_parameter_target(
+        &self,
+        instance: InstanceId,
+        parameter: &str,
+    ) -> Option<crate::event::RtPluginParameter> {
+        use crate::event::RtPluginParameter;
+        let processor = self
+            .tracks
+            .iter()
+            .flat_map(|track| &track.processors)
+            .find(|processor| processor.instance_id == instance)?;
+        match &processor.processor {
+            CompiledProcessorKind::BuiltIn(plugin) => {
+                plugin
+                    .parameters()
+                    .iter()
+                    .find(|metadata| metadata.id == parameter)?;
+                RtPluginParameter::from_builtin_id(parameter)
+            }
+            CompiledProcessorKind::Hosted { kind, .. } => kind
+                .parameter_id(parameter)
+                .map(RtPluginParameter::ClapParamId),
+            CompiledProcessorKind::SandboxGain(_) => {
+                let id = if parameter == "gain" {
+                    0
+                } else {
+                    parameter
+                        .strip_prefix("vst3:")
+                        .or_else(|| parameter.strip_prefix("au:"))
+                        .unwrap_or(parameter)
+                        .parse()
+                        .ok()?
+                };
+                // Both sandbox backends consume the same numeric event address.
+                Some(RtPluginParameter::Vst3ParamId(id))
+            }
+        }
+    }
+
+    pub(crate) fn can_set_effect_enabled(&self, updates: &[(InstanceId, bool)]) -> bool {
+        updates.iter().all(|(instance, _)| {
+            self.tracks.iter().any(|track| {
+                track.hosted_chain.is_none()
+                    && track
+                        .processors
+                        .iter()
+                        .any(|processor| processor.instance_id == *instance)
+            })
+        })
+    }
+
     /// Toggles effect bypass in place, without rebuilding or republishing the graph.
     ///
     /// Returns false when any target has no bypassable processor in this graph — a
@@ -3081,13 +3137,32 @@ impl CompiledGraph {
             })
     }
 
+    pub(crate) fn live_external_instances(&self) -> Vec<InstanceId> {
+        self.tracks
+            .iter()
+            .flat_map(|track| &track.processors)
+            .filter(|processor| !matches!(processor.processor, CompiledProcessorKind::BuiltIn(_)))
+            .map(|processor| processor.instance_id)
+            .collect()
+    }
+
     /// Captures every live external processor's opaque state outside the RT path.
     pub(crate) fn capture_external_plugin_states(&self) -> ExternalPluginStateCapture {
+        self.capture_external_plugin_states_matching(None)
+    }
+
+    pub(crate) fn capture_external_plugin_states_matching(
+        &self,
+        instances: Option<&[InstanceId]>,
+    ) -> ExternalPluginStateCapture {
         let mut states = Vec::new();
         let mut failed_instances = Vec::new();
         let mut sandbox_boundaries = Vec::new();
         for track in &self.tracks {
             for processor in &track.processors {
+                if instances.is_some_and(|instances| !instances.contains(&processor.instance_id)) {
+                    continue;
+                }
                 let state = match &processor.processor {
                     CompiledProcessorKind::BuiltIn(_) => continue,
                     CompiledProcessorKind::SandboxGain(chain) => {

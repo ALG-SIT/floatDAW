@@ -1,0 +1,29 @@
+/* Native text selection competes with DAW gestures on these surfaces only. */
+.track-header, .channel-strip, .arrangement-grid, .device-chain-wrap,
+.plugin-catalog-browser, .browser-plugin-item {
+  -webkit-user-select: none;
+  user-select: none;
+}
+:is(.track-header, .channel-strip, .arrangement-grid, .device-chain-wrap, .plugin-catalog-browser, .browser-plugin-item)
+:is(input, textarea, [contenteditable]:not([contenteditable="false"])) {
+  -webkit-user-select: text;
+  user-select: text;
+}
+:is(.track-header, .channel-strip, .device-chain-wrap) :is(button, img, svg) {
+  -webkit-user-drag: none;
+}
+.track-reorder-handle {
+  flex: 0 0 auto;
+  padding: 0 2px;
+  min-width: 14px;
+  cursor: grab;
+  opacity: 0.65;
+}
+.track-reorder-handle:active { cursor: grabbing; }
+.track-header[aria-current="true"], .channel-strip[aria-current="true"] { outline: 1px solid var(--accent); outline-offset: -1px; }
+.track-header:focus-visible, .channel-strip:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.track-bulk-hint { margin: 6px 0; font-size: 11px; color: var(--text-secondary); }
+.strip-duplicate { font-size: 10px; }
+.track-header .track-header-title { grid-template-columns: auto auto minmax(0, 1fr) auto auto; }
+
+.track-header .track-reorder-handle { -webkit-user-drag: element; }

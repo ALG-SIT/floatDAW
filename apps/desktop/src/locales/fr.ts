@@ -4,6 +4,15 @@ import type { MessageKey } from "./en";
 /** French UI dictionary. Keys must exactly match the English dictionary. */
 export const fr: Record<MessageKey, string> = {
   ...en,
+  "send.expand": "Agrandir les contrôles d’envoi",
+  "send.createBus": "Créer un bus et un envoi",
+  "send.operationFailed": "Échec de la modification de l’envoi. Réessayez.",
+  "send.selfRoute": "Une piste ne peut pas s’envoyer à elle-même.",
+  "send.duplicateRoute": "Un envoi vers cette piste existe déjà. Modifiez-le.",
+  "send.cycleRoute": "Cet envoi créerait un cycle de routage.",
+  "send.invalidRoute": "Cette destination ou ce port de plug-in est indisponible.",
+  "send.pluginOutputPreFader": "Les sorties du plug-in sont toujours prélevées avant le fader de piste.",
+
   "piano.eventValue": "Valeur de l’événement",
   "piano.expression": "Expression",
   "hub.columnName": "Nom",
@@ -155,6 +164,10 @@ export const fr: Record<MessageKey, string> = {
   "export.completedDegraded": "Export terminé avec des avertissements : {warnings}",
   "export.error": "Erreur : {message}",
   "export.pluginsUnavailable": "Export interrompu : {count} plug-in(s) n’ont pas pu démarrer, le fichier ne sonnerait donc pas comme la lecture. {plugins}. Relancez l’analyse des plug-ins dans les Réglages, ou remplacez ou désactivez ces plug-ins, puis exportez à nouveau.",
+  "trackBulk.duplicate": "Dupliquer les pistes sélectionnées",
+  "trackBulk.reorder": "Faire glisser pour réordonner {name}",
+  "trackBulk.instrumentFocus": "Les instruments sont appliqués uniquement à la piste active. Les autres instruments sélectionnés sont conservés.",
+  "trackBulk.effectsSelection": "Les effets sont ajoutés aux pistes sélectionnées compatibles. Une cible non sélectionnée ne modifie que cette piste.",
   "track.delete": "Supprimer la piste",
   "track.rename": "Renommer",
   "track.changeColor": "Changer la couleur",

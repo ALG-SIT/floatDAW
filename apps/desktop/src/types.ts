@@ -591,7 +591,7 @@ export interface Batch {
 export type Command =
   | {
       kind: "add_track";
-      payload: { id: string; kind: "audio" | "midi"; name: string };
+      payload: { id: string; kind: "audio" | "midi" | "bus"; name: string };
     }
   | {
       kind: "add_clip";
@@ -726,6 +726,10 @@ export type Command =
         plugin_id: string;
         at: number;
       };
+    }
+  | {
+      kind: "remove_effect";
+      payload: { track: string; instance: string };
     }
   | {
       kind: "set_effect_param";

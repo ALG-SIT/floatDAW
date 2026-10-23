@@ -1100,3 +1100,73 @@ fn shared_save_packs_single_file_and_updates_saved_state() {
         );
     });
 }
+
+#[test]
+fn duplicate_tracks_rpc_is_revision_fenced_atomic_and_returns_commit_view() {
+    use float_desktop::automation::dispatch;
+    use serde_json::json;
+    headless_rpc(|facade, ctx| {
+        let a = uuid::Uuid::new_v4();
+        let b = uuid::Uuid::new_v4();
+        let master = uuid::Uuid::new_v4();
+        dispatch(
+            ctx,
+            "apply_batch",
+            &json!({"batch":{"label":"Duplicate fixture","commands":[
+                {"kind":"add_track","payload":{"id":a,"kind":"audio","name":"A"}},
+                {"kind":"add_track","payload":{"id":b,"kind":"bus","name":"B"}},
+                {"kind":"add_track","payload":{"id":master,"kind":"master","name":"Master"}}
+            ]}}),
+        )
+        .unwrap();
+        let before = facade.query_state().unwrap();
+        let revision = before.revision;
+        let count = before.tracks.len();
+        for params in [
+            json!({"trackIds":[a,b],"baseRevision":revision-1}),
+            json!({"trackIds":[a,uuid::Uuid::new_v4()],"baseRevision":revision}),
+            json!({"trackIds":[a,a],"baseRevision":revision}),
+            json!({"trackIds":[master],"baseRevision":revision}),
+            json!({"trackIds":[],"baseRevision":revision}),
+            json!({"trackIds":[a]}),
+        ] {
+            assert!(dispatch(ctx, "duplicate_tracks", &params).is_err());
+            let state = facade.query_state().unwrap();
+            assert_eq!(state.revision, revision);
+            assert_eq!(state.tracks.len(), count);
+        }
+        let result = dispatch(
+            ctx,
+            "duplicate_tracks",
+            &json!({"trackIds":[a,b],"baseRevision":revision}),
+        )
+        .unwrap();
+        let commit: float_tools::CommitView = serde_json::from_value(result).unwrap();
+        assert_eq!(commit.revision, revision + 1);
+        assert_eq!(commit.action.action_id.as_str(), "command.duplicate_tracks");
+        assert_eq!(facade.query_state().unwrap().tracks.len(), count + 2);
+        dispatch(ctx, "undo", &json!({"approve":true})).unwrap();
+        assert_eq!(facade.query_state().unwrap().tracks.len(), count);
+        dispatch(ctx, "redo", &json!({"approve":true})).unwrap();
+        assert_eq!(facade.query_state().unwrap().tracks.len(), count + 2);
+        let description = dispatch(ctx, "describe", &json!({})).unwrap();
+        assert_eq!(
+            description["params"]["duplicate_tracks"],
+            json!(["track_ids", "base_revision"])
+        );
+    });
+}
+
+#[test]
+fn duplicate_tracks_permission_and_invocation_are_registered() {
+    let permissions = include_str!("../permissions/desktop-commands.toml");
+    assert!(permissions.contains("identifier = \"allow-duplicate-tracks\""));
+    assert!(permissions.contains("commands.allow = [\"duplicate_tracks\"]"));
+    let capability = include_str!("../capabilities/main.json");
+    assert!(capability.contains("\"allow-duplicate-tracks\""));
+    let registration = include_str!("../src/lib.rs");
+    assert_eq!(
+        registration.matches("commands::duplicate_tracks,").count(),
+        2
+    );
+}

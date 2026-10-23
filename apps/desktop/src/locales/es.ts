@@ -4,6 +4,15 @@ import type { MessageKey } from "./en";
 /** Spanish UI dictionary. Keys must exactly match the English dictionary. */
 export const es: Record<MessageKey, string> = {
   ...en,
+  "send.expand": "Ampliar controles de envío",
+  "send.createBus": "Crear bus y envío",
+  "send.operationFailed": "No se pudo cambiar el envío. Inténtalo de nuevo.",
+  "send.selfRoute": "Una pista no puede enviarse a sí misma.",
+  "send.duplicateRoute": "Ya existe un envío a esta pista. Edítalo.",
+  "send.cycleRoute": "Este envío crearía un ciclo de enrutamiento.",
+  "send.invalidRoute": "El destino o puerto del plugin no está disponible.",
+  "send.pluginOutputPreFader": "Las salidas del plugin se toman siempre antes del fader de pista.",
+
   "piano.eventValue": "Valor del evento",
   "piano.expression": "Expresión",
   "hub.columnName": "Nombre",
@@ -147,6 +156,10 @@ export const es: Record<MessageKey, string> = {
   "export.completedDegraded": "Exportación completada con advertencias: {warnings}",
   "export.error": "Error: {message}",
   "export.pluginsUnavailable": "Exportación detenida: {count} plug-in(s) no pudieron iniciarse, por lo que el archivo no sonaría como la reproducción. {plugins}. Vuelve a escanear los plug-ins en Ajustes, o sustitúyelos o desactívalos, y exporta de nuevo.",
+  "trackBulk.duplicate": "Duplicar pistas seleccionadas",
+  "trackBulk.reorder": "Arrastrar para reordenar {name}",
+  "trackBulk.instrumentFocus": "Los instrumentos solo se aplican a la pista activa. Los demás instrumentos seleccionados se conservan.",
+  "trackBulk.effectsSelection": "Los efectos se añaden a las pistas seleccionadas compatibles. Un destino no seleccionado solo modifica esa pista.",
   "track.delete": "Eliminar pista",
   "track.rename": "Renombrar",
   "track.changeColor": "Cambiar color",

@@ -27,6 +27,17 @@ impl EngineSaveResult {
     }
 }
 
+struct QueuedParameterEdit {
+    events: Vec<BlockEvent>,
+    enabled: Vec<(InstanceId, bool)>,
+}
+
+struct StagedEditCapture {
+    _guard: crate::transport::PluginStateCaptureGuard,
+    captured: crate::graph::ExternalPluginStateCapture,
+    commit: Option<MaintenanceCommitResult>,
+}
+
 fn plugin_state_refs(
     project: &float_core::Project,
 ) -> Vec<(float_core::PluginId, float_core::StateBlobRef)> {
@@ -931,6 +942,11 @@ pub enum EngineServiceError {
     /// Undo and redo cannot move past a native edit that has not reached history yet.
     #[error("finish the active native plug-in edit before undo or redo")]
     PluginEditorGesturePending,
+    /// A rebuilding edit cannot discard live state when capture is busy or incomplete.
+    #[error(
+        "stop transport and finish native plug-in edits before retrying; live plug-in state could not be captured"
+    )]
+    PluginStateCaptureRequired,
     /// Event validation or queueing failed.
     #[error(transparent)]
     Event(#[from] EventQueueError),
@@ -2561,13 +2577,14 @@ impl EngineService {
         if context.mode() != ApplyMode::Execute {
             return Err(EngineServiceError::ExecuteContextRequired);
         }
+        let mut staged_bus = self.bus.clone();
         if batch.commands.iter().any(|command| {
             matches!(
                 command,
                 Command::InsertEffect(_) | Command::ReplacePluginChain(_)
             )
         }) {
-            Self::register_catalog_instruments(&mut self.bus, Some(&batch));
+            Self::register_catalog_instruments(&mut staged_bus, Some(&batch));
         }
         let proposal_context = ApplyContext::propose(
             context.actor().clone(),
@@ -2640,14 +2657,70 @@ impl EngineService {
                 _ => None,
             })
             .collect::<Option<Vec<_>>>();
-        let ApplyBatchResult::Proposed(draft) = self.bus.apply_batch(batch, proposal_context)?
+        let ApplyBatchResult::Proposed(mut draft) =
+            staged_bus.apply_batch(batch.clone(), proposal_context.clone())?
         else {
             unreachable!("propose context must return a draft");
         };
+        // CLAP chains own their processors and are reconstructed as a unit. Capture
+        // their fresh state before any possible rebuild. Copied sandbox instances
+        // also need fresh blobs: a clone cannot adopt its source's live processor.
+        // Validate the original request before contacting vendors or writing blobs.
+        let copy_sources = batch
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                Command::DuplicateTracks(copy) => Some(copy.tracks.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        // A CLAP edit belongs in the Service-to-RT queue, after begin_block has
+        // cleared the hosted block buffers. Plan the entire batch before touching
+        // any queue/atomics; failed admission must not leave a partial live edit.
+        let queued_path = parameter_only && !self.live_clap_instances().is_empty();
+        let queued_edit = queued_path
+            .then(|| self.plan_queued_parameter_edit(&batch, draft.project()))
+            .flatten();
+        let may_rebuild = !parameter_only
+            || (mix_only && !self.runtime.can_update_mix_parameters(draft.project()))
+            || (queued_path && queued_edit.is_none());
+        let live = self.runtime.live_external_instances();
+        let required = staged_bus
+            .project()
+            .tracks()
+            .iter()
+            .flat_map(|track| {
+                track.chain().iter().filter_map(|effect| {
+                    (live.contains(&effect.id())
+                        && (copy_sources.contains(&track.id())
+                            || (may_rebuild
+                                && effect.plugin_id().backend == PluginBackendKind::Clap)))
+                        .then_some(effect.id())
+                })
+            })
+            .collect::<Vec<_>>();
+        if !required.is_empty() {
+            // Proposal permissions intentionally allow suggesting edits which a
+            // principal cannot execute. Run the existing execute pipeline on a
+            // detached clone before capture invokes any vendor or writes a blob.
+            let mut permission_probe = staged_bus.clone();
+            permission_probe.commit_draft(draft.clone(), context.clone())?;
+        }
+        let capture = self.stage_live_states_for_edit(&mut staged_bus, &required)?;
+        if capture.is_some() {
+            let ApplyBatchResult::Proposed(updated) =
+                staged_bus.apply_batch(batch, proposal_context)?
+            else {
+                unreachable!("propose context must return a draft");
+            };
+            draft = updated;
+        }
         let foreign_parameter_updates = if mix_only {
             Vec::new()
         } else {
-            committed_foreign_parameter_updates(self.bus.project(), draft.project())
+            committed_foreign_parameter_updates(staged_bus.project(), draft.project())
         };
         let graph = if mix_only && !self.runtime.can_update_mix_parameters(draft.project()) {
             Some(
@@ -2657,12 +2730,12 @@ impl EngineService {
                     self.next_generation,
                     &self
                         .runtime
-                        .builtin_processor_pool(self.bus.project())
+                        .builtin_processor_pool(staged_bus.project())
                         .with_foreign_mutable_updates()
                         .without_foreign_instances(preset_reloads.iter().copied()),
                 )?,
             )
-        } else if parameter_only {
+        } else if parameter_only && !may_rebuild {
             None
         } else {
             Some(
@@ -2672,17 +2745,19 @@ impl EngineService {
                     self.next_generation,
                     &self
                         .runtime
-                        .builtin_processor_pool(self.bus.project())
+                        .builtin_processor_pool(staged_bus.project())
                         .with_foreign_mutable_updates()
                         .without_foreign_instances(preset_reloads.iter().copied()),
                 )?,
             )
         };
         if let Some(graph) = &graph {
-            Self::register_graph_instruments(&mut self.bus, draft.project(), graph);
-            self.bus.validate_draft_instruments(&draft)?;
+            Self::register_graph_instruments(&mut staged_bus, draft.project(), graph);
+            staged_bus.validate_draft_instruments(&draft)?;
         }
-        let result = self.bus.commit_draft(draft, context)?;
+        let result = staged_bus.commit_draft(draft, context)?;
+        self.bus = staged_bus;
+        self.commit_edit_capture(capture.as_ref());
         self.plugin_editor_epochs
             .advance_commands(&gesture_epoch_commands);
         if let Some(touched) = &mut self.capture_touched_instances {
@@ -2692,6 +2767,18 @@ impl EngineService {
             self.runtime.publish(graph);
             self.next_generation = self.next_generation.saturating_add(1);
             self.apply_committed_foreign_parameter_updates(&foreign_parameter_updates)?;
+        } else if let Some(edit) = queued_edit {
+            // The serialized Service is the only producer. The consumer can only
+            // free FIFO slots after preflight, so these sends cannot overflow.
+            for event in edit.events {
+                self.runtime
+                    .event_sender()
+                    .send(1, event)
+                    .expect("preflighted parameter FIFO slots and finite values");
+            }
+            let updated = self.runtime.set_effect_enabled(&edit.enabled)
+                && self.runtime.update_mix_parameters(self.bus.project());
+            debug_assert!(updated);
         } else if mix_only {
             // Shape was preflighted before CommandBus commit. This path only writes
             // track/clip mix atomics and never replays plug-in parameter queues.
@@ -2730,6 +2817,138 @@ impl EngineService {
         self.log_committed_entry(result.revision());
         self.notify_revision();
         Ok(result)
+    }
+
+    fn plan_queued_parameter_edit(
+        &mut self,
+        batch: &Batch,
+        project: &Project,
+    ) -> Option<QueuedParameterEdit> {
+        if !self.runtime.can_update_mix_parameters(project) {
+            return None;
+        }
+        let mut events = Vec::new();
+        let mut enabled = Vec::new();
+        for command in &batch.commands {
+            match command {
+                Command::SetEffectParam(edit) => {
+                    // Disabled CLAP processors are absent from the graph. Their
+                    // new override is restored when a later enable rebuilds them.
+                    if project
+                        .tracks()
+                        .iter()
+                        .flat_map(|track| track.chain())
+                        .any(|effect| {
+                            effect.id() == edit.instance
+                                && effect.plugin_id().backend == PluginBackendKind::Clap
+                                && !effect.enabled()
+                        })
+                    {
+                        continue;
+                    }
+                    let parameter = self
+                        .runtime
+                        .queued_parameter_target(edit.instance, &edit.param_id)?;
+                    events.push(BlockEvent {
+                        sample_offset: 0,
+                        event: RtEvent::SetPluginParam {
+                            instance: edit.instance,
+                            parameter,
+                            value: edit.value,
+                            write: AutomationWrite::Commit,
+                        },
+                    });
+                }
+                Command::SetEffectEnabled(edit) => enabled.push((edit.instance, edit.enabled)),
+                _ => {}
+            }
+        }
+        (self.runtime.can_set_effect_enabled(&enabled)
+            && self
+                .runtime
+                .event_sender()
+                .can_send_committed_batch(events.len()))
+        .then_some(QueuedParameterEdit { events, enabled })
+    }
+
+    fn stage_live_states_for_edit(
+        &self,
+        bus: &mut CommandBus,
+        instances: &[InstanceId],
+    ) -> Result<Option<StagedEditCapture>, EngineServiceError> {
+        if instances.is_empty() {
+            return Ok(None);
+        }
+        let project_dir = self
+            .compiler
+            .project_dir()
+            .ok_or(EngineServiceError::PluginStateCaptureRequired)?;
+        let (guard, captured) = self
+            .runtime
+            .capture_plugin_states_for_edit(instances)
+            .ok_or(EngineServiceError::PluginStateCaptureRequired)?;
+        let (failed, commit, _) =
+            Self::stage_captured_plugin_states(project_dir, &captured, bus, false, None, false)?;
+        if instances.iter().any(|id| failed.contains(id)) {
+            return Err(EngineServiceError::PluginStateCaptureRequired);
+        }
+        Ok(Some(StagedEditCapture {
+            _guard: guard,
+            captured,
+            commit,
+        }))
+    }
+
+    fn live_clap_instances(&self) -> Vec<InstanceId> {
+        let live = self.runtime.live_external_instances();
+        self.bus
+            .project()
+            .tracks()
+            .iter()
+            .flat_map(|track| track.chain())
+            .filter(|effect| {
+                effect.plugin_id().backend == PluginBackendKind::Clap && live.contains(&effect.id())
+            })
+            .map(|effect| effect.id())
+            .collect()
+    }
+
+    fn commit_edit_capture(&mut self, capture: Option<&StagedEditCapture>) {
+        if let Some(capture) = capture {
+            self.finish_edit_capture(&capture.captured);
+            if let Some(commit) = &capture.commit {
+                self.log_history_entry(commit.audit_entry(), commit.revision());
+            }
+        }
+    }
+
+    fn finish_edit_capture(&self, captured: &crate::graph::ExternalPluginStateCapture) {
+        for boundary in &captured.sandbox_boundaries {
+            let hash = captured
+                .states
+                .iter()
+                .find(|(id, _)| *id == boundary.instance)
+                .map(|(_, bytes)| blake3::hash(bytes).to_hex().to_string());
+            if let Some(hash) = hash
+                && self
+                    .bus
+                    .project()
+                    .tracks()
+                    .iter()
+                    .flat_map(|track| track.chain())
+                    .any(|effect| {
+                        effect.id() == boundary.instance
+                            && effect.state_ref().is_some_and(|state| state.hash == hash)
+                    })
+            {
+                boundary.chain.set_reflected_state(Some(hash));
+                if boundary.token.requires_authoritative_commit() {
+                    let _ = boundary
+                        .chain
+                        .acknowledge_authoritative_editor_state(boundary.token);
+                }
+            }
+        }
     }
 
     fn apply_effect_updates(&mut self, updates: &[(InstanceId, String, f64)]) -> bool {
@@ -2811,20 +3030,31 @@ impl EngineService {
         &mut self,
         instances: &[InstanceId],
     ) -> Result<(), EngineServiceError> {
+        let mut candidate = self.bus.clone();
+        let capture =
+            self.stage_live_states_for_edit(&mut candidate, &self.live_clap_instances())?;
         let pool = self
             .runtime
-            .builtin_processor_pool(self.bus.project())
+            .builtin_processor_pool(candidate.project())
             .without_foreign_instances(instances.iter().copied());
         let graph = self.compiler.compile_reusing(
-            self.bus.project(),
+            candidate.project(),
             &self.media,
             self.next_generation,
             &pool,
         )?;
-        let project = self.bus.project().clone();
-        Self::register_graph_instruments(&mut self.bus, &project, &graph);
+        let project = candidate.project().clone();
+        Self::register_graph_instruments(&mut candidate, &project, &graph);
+        self.bus = candidate;
+        self.commit_edit_capture(capture.as_ref());
         self.runtime.publish(graph);
         self.next_generation = self.next_generation.saturating_add(1);
+        if capture
+            .as_ref()
+            .is_some_and(|capture| capture.commit.is_some())
+        {
+            self.notify_revision();
+        }
         Ok(())
     }
 
@@ -2861,7 +3091,7 @@ impl EngineService {
         Ok(draft)
     }
 
-    /// Recompiles and republishes the current project without changing committed state.
+    /// Recompiles the graph, capturing hosted live state without adding user Undo entries.
     ///
     /// With no instance selected, retries only unavailable or unhealthy processors.
     /// Healthy sandbox processors are adopted into the replacement graph.
@@ -2893,21 +3123,33 @@ impl EngineService {
                 .map(|health| health.instance_id)
                 .collect()
         };
+        let mut candidate = self.bus.clone();
+        let capture =
+            self.stage_live_states_for_edit(&mut candidate, &self.live_clap_instances())?;
         let pool = self
             .runtime
-            .builtin_processor_pool(self.bus.project())
+            .builtin_processor_pool(candidate.project())
             .without_foreign_instances(retry_instances);
         let graph = self.compiler.compile_reusing(
-            self.bus.project(),
+            candidate.project(),
             &self.media,
             self.next_generation,
             &pool,
         )?;
-        let project = self.bus.project().clone();
-        Self::register_graph_instruments(&mut self.bus, &project, &graph);
+        let project = candidate.project().clone();
+        Self::register_graph_instruments(&mut candidate, &project, &graph);
+        *offline_cache = None;
+        drop(offline_cache);
+        self.bus = candidate;
+        self.commit_edit_capture(capture.as_ref());
         self.runtime.publish(graph);
         self.next_generation = self.next_generation.saturating_add(1);
-        *offline_cache = None;
+        if capture
+            .as_ref()
+            .is_some_and(|capture| capture.commit.is_some())
+        {
+            self.notify_revision();
+        }
         Ok(self.bus.revision())
     }
 
@@ -2916,7 +3158,12 @@ impl EngineService {
         &mut self,
         sample_rate: u32,
     ) -> Result<ProjectRevision, EngineServiceError> {
-        let draft_project = self.bus.project().resample(sample_rate)?;
+        // Validate conversion before vendor capture or persistent side effects.
+        self.bus.project().resample(sample_rate)?;
+        let mut candidate = self.bus.clone();
+        let capture = self
+            .stage_live_states_for_edit(&mut candidate, &self.runtime.live_external_instances())?;
+        let draft_project = candidate.project().resample(sample_rate)?;
         let mut draft_media = PlaybackMedia::with_capacity(self.media.len());
         for (media_id, buffer) in &self.media {
             let samples = if buffer.sample_rate() == sample_rate {
@@ -2954,7 +3201,9 @@ impl EngineService {
                 }
             }
         }
-        self.bus.resample(sample_rate)?;
+        candidate.resample(sample_rate)?;
+        self.bus = candidate;
+        self.commit_edit_capture(capture.as_ref());
         self.media = draft_media;
         self.peaks = self
             .media
@@ -3586,15 +3835,26 @@ impl EngineService {
         if compiler.max_block_frames() == self.compiler.max_block_frames() {
             return Ok(false);
         }
+        let mut candidate = self.bus.clone();
+        let capture =
+            self.stage_live_states_for_edit(&mut candidate, &self.live_clap_instances())?;
         let graph = compiler.compile_reusing(
-            self.bus.project(),
+            candidate.project(),
             &self.media,
             self.next_generation,
-            &self.runtime.builtin_processor_pool(self.bus.project()),
+            &self.runtime.builtin_processor_pool(candidate.project()),
         )?;
+        self.bus = candidate;
+        self.commit_edit_capture(capture.as_ref());
         self.compiler = compiler;
         self.runtime.publish(graph);
         self.next_generation = self.next_generation.saturating_add(1);
+        if capture
+            .as_ref()
+            .is_some_and(|capture| capture.commit.is_some())
+        {
+            self.notify_revision();
+        }
         Ok(true)
     }
 
@@ -3607,14 +3867,26 @@ impl EngineService {
         self.ensure_no_unsettled_native_editor_gestures()?;
         let epoch_commands = history_move_commands(&self.bus, true);
         let mix_only = history_move_is_mix_only(&self.bus, true);
-        let mut candidate = self.bus.clone();
-        let result = candidate.undo(policy, confirmed)?;
+        let mut base = self.bus.clone();
+        let mut candidate = base.clone();
+        let mut result = candidate.undo(policy, confirmed)?;
         let mix_only =
             mix_only && projects_differ_only_in_mix(self.bus.project(), candidate.project());
+        // Permission/history validation above must succeed before capture has any
+        // vendor or storage side effects. Rebase only on a detached CommandBus.
+        let capture = if !mix_only || !self.runtime.can_update_mix_parameters(candidate.project()) {
+            self.stage_live_states_for_edit(&mut base, &self.live_clap_instances())?
+        } else {
+            None
+        };
+        if capture.is_some() {
+            candidate = base.clone();
+            result = candidate.undo(policy, confirmed)?;
+        }
         let foreign_parameter_updates = if mix_only {
             Vec::new()
         } else {
-            committed_foreign_parameter_updates(self.bus.project(), candidate.project())
+            committed_foreign_parameter_updates(base.project(), candidate.project())
         };
         let graph = if mix_only && self.runtime.can_update_mix_parameters(candidate.project()) {
             None
@@ -3626,12 +3898,13 @@ impl EngineService {
                     self.next_generation,
                     &self
                         .runtime
-                        .builtin_processor_pool(self.bus.project())
+                        .builtin_processor_pool(base.project())
                         .with_foreign_mutable_updates(),
                 )?,
             )
         };
         self.bus = candidate;
+        self.commit_edit_capture(capture.as_ref());
         self.plugin_editor_epochs.advance_commands(&epoch_commands);
         self.mark_capture_parameter_updates(&foreign_parameter_updates);
         if let Some(graph) = graph {
@@ -3673,14 +3946,26 @@ impl EngineService {
         self.ensure_no_unsettled_native_editor_gestures()?;
         let epoch_commands = history_move_commands(&self.bus, false);
         let mix_only = history_move_is_mix_only(&self.bus, false);
-        let mut candidate = self.bus.clone();
-        let result = candidate.redo(policy, confirmed)?;
+        let mut base = self.bus.clone();
+        let mut candidate = base.clone();
+        let mut result = candidate.redo(policy, confirmed)?;
         let mix_only =
             mix_only && projects_differ_only_in_mix(self.bus.project(), candidate.project());
+        // Permission/history validation above must succeed before capture has any
+        // vendor or storage side effects. Rebase only on a detached CommandBus.
+        let capture = if !mix_only || !self.runtime.can_update_mix_parameters(candidate.project()) {
+            self.stage_live_states_for_edit(&mut base, &self.live_clap_instances())?
+        } else {
+            None
+        };
+        if capture.is_some() {
+            candidate = base.clone();
+            result = candidate.redo(policy, confirmed)?;
+        }
         let foreign_parameter_updates = if mix_only {
             Vec::new()
         } else {
-            committed_foreign_parameter_updates(self.bus.project(), candidate.project())
+            committed_foreign_parameter_updates(base.project(), candidate.project())
         };
         let graph = if mix_only && self.runtime.can_update_mix_parameters(candidate.project()) {
             None
@@ -3692,12 +3977,13 @@ impl EngineService {
                     self.next_generation,
                     &self
                         .runtime
-                        .builtin_processor_pool(self.bus.project())
+                        .builtin_processor_pool(base.project())
                         .with_foreign_mutable_updates(),
                 )?,
             )
         };
         self.bus = candidate;
+        self.commit_edit_capture(capture.as_ref());
         self.plugin_editor_epochs.advance_commands(&epoch_commands);
         self.mark_capture_parameter_updates(&foreign_parameter_updates);
         if let Some(graph) = graph {
@@ -4061,6 +4347,24 @@ impl EngineService {
         recovery_projection: bool,
         context: Option<ApplyContext>,
     ) -> Result<(Vec<InstanceId>, Option<MaintenanceCommitResult>, bool), EngineServiceError> {
+        Self::stage_captured_plugin_states(
+            project_dir,
+            captured,
+            bus,
+            recovery_projection,
+            context,
+            true,
+        )
+    }
+
+    fn stage_captured_plugin_states(
+        project_dir: &Path,
+        captured: &crate::graph::ExternalPluginStateCapture,
+        bus: &mut CommandBus,
+        recovery_projection: bool,
+        context: Option<ApplyContext>,
+        update_runtime: bool,
+    ) -> Result<(Vec<InstanceId>, Option<MaintenanceCommitResult>, bool), EngineServiceError> {
         let mut failed_instances = captured.failed_instances.clone();
         let successful_instances = captured
             .states
@@ -4131,16 +4435,24 @@ impl EngineService {
                 failed_instances.push(instance);
                 continue;
             }
-            let authoritative =
-                boundary.is_some_and(|boundary| boundary.token.requires_authoritative_commit());
-            let committed_hash = bus
+            // A hosted CLAP state is a complete, stopped snapshot, including its
+            // live parameter values. Replaying older model overrides after loading
+            // that blob would undo vendor/automation changes during a mere reorder.
+            let committed_effect = bus
                 .project()
                 .tracks()
                 .iter()
                 .flat_map(|track| track.chain())
-                .find(|effect| effect.id() == instance)
+                .find(|effect| effect.id() == instance);
+            let hosted_snapshot = committed_effect
+                .is_some_and(|effect| effect.plugin_id().backend == PluginBackendKind::Clap);
+            let has_overrides = committed_effect.is_some_and(|effect| !effect.params().is_empty());
+            let editor_authoritative =
+                boundary.is_some_and(|boundary| boundary.token.requires_authoritative_commit());
+            let authoritative = editor_authoritative || hosted_snapshot;
+            let committed_hash = committed_effect
                 .and_then(|effect| effect.state_ref())
-                .map(|state_ref| state_ref.hash.clone());
+                .map(|state| state.hash.clone());
             // A preset load or Undo changes the committed state before the live
             // graph rebuilds this child. Until then the child still holds the
             // previous state, and capturing it would silently revert the load.
@@ -4171,11 +4483,17 @@ impl EngineService {
                     continue;
                 }
             };
-            if committed_hash.as_deref() == Some(state_ref.hash.as_str()) && !authoritative {
+            if committed_hash.as_deref() == Some(state_ref.hash.as_str())
+                && !editor_authoritative
+                && !(hosted_snapshot && has_overrides)
+            {
                 continue;
             }
             recovery_ahead_of_manifest |= recovery_projection;
-            if !recovery_projection && let Some(boundary) = boundary {
+            if update_runtime
+                && !recovery_projection
+                && let Some(boundary) = boundary
+            {
                 reflected_updates.push((Arc::clone(&boundary.chain), state_ref.hash.clone()));
             }
             commands.push(Command::LoadPluginPreset(LoadPluginPreset {
@@ -4183,7 +4501,7 @@ impl EngineService {
                 preset_ref: state_ref.hash,
                 clear_parameter_overrides: authoritative,
             }));
-            if let Some(boundary) = boundary.filter(|_| authoritative) {
+            if let Some(boundary) = boundary.filter(|_| authoritative && update_runtime) {
                 authoritative_commits.push((instance, boundary));
             }
         }
@@ -5216,6 +5534,15 @@ mod live_midi_reset_service_tests {
 #[cfg(test)]
 mod offline_graph_cache_tests {
     use super::*;
+
+    #[test]
+    fn review_native_gain_keeps_its_realtime_parameter_address() {
+        let (_project, graph, instance) = delayed_foreign_graph();
+        assert_eq!(
+            graph.queued_parameter_target(instance, "gain"),
+            Some(RtPluginParameter::Vst3ParamId(0))
+        );
+    }
 
     fn delayed_foreign_graph() -> (Project, CompiledGraph, InstanceId) {
         delayed_foreign_graph_with_compiler(&GraphCompiler::new())
@@ -9705,7 +10032,9 @@ fn finish_plugin_capture(
     });
     // CLAP affinity stays on the Service thread and uses the current graph,
     // after all sandbox waits have finished. It never crosses to the worker.
-    let hosted = service.runtime.capture_hosted_plugin_states();
+    let hosted = service
+        .runtime
+        .capture_hosted_plugin_states(service.bus.project());
     captured.states.extend(hosted.states);
     captured.failed_instances.extend(hosted.failed_instances);
     captured.failed_instances.retain(|instance| {
@@ -11953,5 +12282,996 @@ mod imported_media_revision_tests {
         );
         assert_eq!(service.peaks[&media_id], existing_peaks);
         assert_eq!(service.render_project(&project, 0, 128).unwrap(), before);
+    }
+}
+
+#[cfg(test)]
+mod plugin_state_transaction_tests {
+    use super::*;
+    use float_core::{
+        EffectInstance, MixerState, PluginId, ProjectId, ProjectMeta, TimeSignature, Track,
+        TrackKind, TrackMixState,
+    };
+
+    fn tid(n: u128) -> TrackId {
+        TrackId::from_uuid(uuid::Uuid::from_u128(n))
+    }
+    fn iid(n: u128) -> InstanceId {
+        InstanceId::from_uuid(uuid::Uuid::from_u128(n))
+    }
+    include!("service/clap_parameter_undo_tests.rs");
+    include!("service/clap_save_pending_tests.rs");
+
+    fn fixture() -> (EngineService, tempfile::TempDir, RtProcessor) {
+        fixture_with_vendor_value(9.0)
+    }
+    fn fixture_with_vendor_value(value: f64) -> (EngineService, tempfile::TempDir, RtProcessor) {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = ProjectMeta::new(
+            float_persist::SCHEMA_VERSION,
+            ProjectId::from_uuid(uuid::Uuid::new_v4()),
+            48000,
+            float_core::TempoMap::constant(48000, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let effects = [(10, "dev.floatdaw.self-eq"), (11, "dev.floatdaw.self-comp")]
+            .into_iter()
+            .map(|(n, id)| {
+                let mut effect = EffectInstance::new(
+                    iid(n),
+                    PluginId {
+                        backend: PluginBackendKind::Clap,
+                        id: id.into(),
+                    },
+                    format!("slot-{n}"),
+                    0,
+                );
+                if n == 10 {
+                    effect.set_param("low_gain_db".into(), -3.0);
+                    effect.set_param("mid_gain_db".into(), -2.0);
+                }
+                effect
+            })
+            .collect();
+        let track = Track::from_parts(
+            tid(1),
+            TrackKind::Audio,
+            "CLAP",
+            vec![],
+            effects,
+            vec![],
+            TrackMixState::default(),
+        );
+        let project = Project::new(
+            meta,
+            vec![track, Track::new(tid(2), TrackKind::Audio, "Other")],
+            MixerState::default(),
+            vec![],
+        )
+        .unwrap();
+        let mut service = EngineService::new_with_project_dir(
+            CommandBus::new(project),
+            PlaybackMedia::new(),
+            64,
+            dir.path(),
+        )
+        .unwrap();
+        assert!(
+            service
+                .runtime
+                .capture_external_plugin_states(service.project())
+                .states
+                .iter()
+                .any(|(id, _)| *id == iid(10)),
+            "build float-self-clap before this regression; no degraded false pass"
+        );
+        let mut rt = service.take_rt_processor().unwrap();
+        service
+            .runtime
+            .event_sender()
+            .send(
+                1,
+                BlockEvent {
+                    sample_offset: 0,
+                    event: RtEvent::SetPluginParam {
+                        instance: iid(10),
+                        parameter: crate::event::RtPluginParameter::ClapParamId(0),
+                        value,
+                        write: AutomationWrite::Commit,
+                    },
+                },
+            )
+            .unwrap();
+        service.transport().play();
+        rt.process(&mut [0.0; 128]);
+        service.transport().stop();
+        rt.process(&mut [0.0; 128]);
+        (service, dir, rt)
+    }
+    fn states(service: &EngineService) -> HashMap<InstanceId, Vec<u8>> {
+        service
+            .runtime
+            .capture_external_plugin_states(service.project())
+            .states
+            .into_iter()
+            .collect()
+    }
+    fn context() -> ApplyContext {
+        service_user_context(
+            1,
+            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 64),
+        )
+        .with_confirmation(true)
+    }
+    fn check_rebuild(command: Command) {
+        let (mut service, dir, rt) = fixture();
+        let live = states(&service);
+        assert!(!live[&iid(10)].is_empty());
+        service
+            .apply_batch(Batch::new("Rebuild", vec![command]), context())
+            .unwrap();
+        assert_eq!(
+            states(&service)[&iid(10)],
+            live[&iid(10)],
+            "graph rebuild must retain uncaptured live vendor state"
+        );
+        let policy =
+            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 64);
+        service.undo(&policy, true).unwrap();
+        assert_eq!(states(&service)[&iid(10)], live[&iid(10)]);
+        service.redo(&policy, true).unwrap();
+        assert_eq!(states(&service)[&iid(10)], live[&iid(10)]);
+        service.save_project(dir.path(), "regression").unwrap();
+        let loaded = float_persist::load_project(dir.path())
+            .into_loaded()
+            .unwrap();
+        drop(rt);
+        service.shutdown().unwrap();
+        let graph = GraphCompiler::with_project_dir(dir.path())
+            .compile(loaded.project(), &PlaybackMedia::new(), 100)
+            .unwrap();
+        let restored: HashMap<_, _> = graph
+            .capture_external_plugin_states()
+            .states
+            .into_iter()
+            .collect();
+        assert_eq!(restored[&iid(10)], live[&iid(10)]);
+    }
+    fn param(instance: InstanceId, name: &str, value: f64) -> Command {
+        Command::SetEffectParam(float_core::SetEffectParam {
+            instance,
+            param_id: name.into(),
+            value,
+        })
+    }
+
+    #[test]
+    #[ignore = "requires cargo build -p float-self-clap; run plugin_state_transaction_tests with --ignored"]
+    fn review_disabled_clap_parameter_remains_editable_while_playing() {
+        let (mut service, _dir, mut rt) = fixture();
+        service
+            .apply_batch(
+                Batch::new(
+                    "Disable",
+                    vec![Command::SetEffectEnabled(float_core::SetEffectEnabled {
+                        instance: iid(11),
+                        enabled: false,
+                    })],
+                ),
+                context(),
+            )
+            .unwrap();
+        let live = states(&service);
+        let generation = service.snapshot().graph_generation();
+        service.transport().play();
+        service
+            .apply_batch(
+                Batch::new("Parked knob", vec![param(iid(11), "threshold_db", -18.0)]),
+                context(),
+            )
+            .unwrap();
+        assert_eq!(service.snapshot().graph_generation(), generation);
+        assert_eq!(
+            service.project().tracks()[0].chain()[1].params()["threshold_db"],
+            -18.0
+        );
+        rt.process(&mut [0.0; 128]);
+        service.transport().stop();
+        rt.process(&mut [0.0; 128]);
+        assert_eq!(states(&service)[&iid(10)], live[&iid(10)]);
+        drop(rt);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires cargo build -p float-self-clap; run plugin_state_transaction_tests with --ignored"]
+    fn review_builtin_bypass_stays_realtime_with_live_clap_and_mixed_knob() {
+        let (mut service, _dir, mut rt) = fixture();
+        service
+            .apply_batch(
+                Batch::new(
+                    "Builtin",
+                    vec![Command::InsertEffect(float_core::InsertEffect {
+                        track: tid(2),
+                        instance: iid(20),
+                        plugin_id: "builtin:float.eq".into(),
+                        at: 0,
+                    })],
+                ),
+                context(),
+            )
+            .unwrap();
+        let before = states(&service);
+        let generation = service.snapshot().graph_generation();
+        service.transport().play();
+        service
+            .apply_batch(
+                Batch::new(
+                    "Realtime bypass and knob",
+                    vec![
+                        Command::SetEffectEnabled(float_core::SetEffectEnabled {
+                            instance: iid(20),
+                            enabled: false,
+                        }),
+                        param(iid(11), "threshold_db", -18.0),
+                        Command::SetTrackParam(float_core::SetTrackParam {
+                            track: tid(2),
+                            value: float_core::TrackParam::Volume(
+                                float_core::Db::new(-6.0).unwrap(),
+                            ),
+                        }),
+                    ],
+                ),
+                context(),
+            )
+            .unwrap();
+        assert_eq!(service.snapshot().graph_generation(), generation);
+        assert!(!service.project().tracks()[1].chain()[0].enabled());
+        rt.process(&mut [0.0; 128]);
+        service.transport().stop();
+        rt.process(&mut [0.0; 128]);
+        assert_eq!(states(&service)[&iid(10)], before[&iid(10)]);
+        drop(rt);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires cargo build -p float-self-clap; run plugin_state_transaction_tests with --ignored"]
+    fn review_oversized_parameter_batch_actually_rebuilds_and_keeps_other_state() {
+        let (mut service, _dir, rt) = fixture();
+        let live = states(&service);
+        let generation = service.snapshot().graph_generation();
+        let commands = (0..65)
+            .map(|_| param(iid(11), "threshold_db", -18.0))
+            .collect();
+        let ctx = service_user_context(
+            1,
+            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 512),
+        )
+        .with_confirmation(true);
+        service
+            .apply_batch(Batch::new("FIFO fallback", commands), ctx)
+            .unwrap();
+        assert!(service.snapshot().graph_generation() > generation);
+        let after = states(&service);
+        assert_eq!(after[&iid(10)], live[&iid(10)]);
+        let comp: serde_json::Value = serde_json::from_slice(&after[&iid(11)]).unwrap();
+        assert_eq!(comp["threshold_db"], -18.0);
+        drop(rt);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires cargo build -p float-self-clap; run plugin_state_transaction_tests with --ignored"]
+    fn review_playing_bypass_and_denied_knob_have_no_partial_effects() {
+        let (mut service, _dir, mut rt) = fixture();
+        let live = states(&service);
+        let before = service.project().clone();
+        let revision = service.revision();
+        assert!(service.transport().play());
+        let denied = service_user_context(
+            1,
+            CommandPolicy::for_level(PermissionLevel::ProposeOnly, 64),
+        );
+        assert!(matches!(
+            service.apply_batch(
+                Batch::new("Denied", vec![param(iid(11), "threshold_db", -24.0)]),
+                denied
+            ),
+            Err(EngineServiceError::Command(CommandError::ExecuteNotAllowed))
+        ));
+        assert!(matches!(
+            service.apply_batch(
+                Batch::new(
+                    "Mixed bypass",
+                    vec![
+                        param(iid(11), "threshold_db", -24.0),
+                        Command::SetEffectEnabled(float_core::SetEffectEnabled {
+                            instance: iid(11),
+                            enabled: false
+                        }),
+                    ]
+                ),
+                context()
+            ),
+            Err(EngineServiceError::PluginStateCaptureRequired)
+        ));
+        assert_eq!(service.project(), &before);
+        assert_eq!(service.revision(), revision);
+        assert!(service.bus.history().is_empty());
+        rt.process(&mut [0.0; 128]);
+        service.transport().stop();
+        rt.process(&mut [0.0; 128]);
+        assert_eq!(states(&service), live);
+        drop(rt);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires cargo build -p float-self-clap; run plugin_state_transaction_tests with --ignored"]
+    fn review_full_queue_rejects_whole_knob_batch_then_accepts_after_drain() {
+        let (mut service, _dir, mut rt) = fixture();
+        let live = states(&service);
+        let before = service.project().clone();
+        let revision = service.revision();
+        while service.runtime.event_sender().available_slots() > 0 {
+            service
+                .runtime
+                .event_sender()
+                .send(
+                    1,
+                    BlockEvent {
+                        sample_offset: 0,
+                        event: RtEvent::SetPluginParam {
+                            instance: iid(10),
+                            parameter: RtPluginParameter::ClapParamId(0),
+                            value: 9.0,
+                            write: AutomationWrite::Commit,
+                        },
+                    },
+                )
+                .unwrap();
+        }
+        let batch = || {
+            Batch::new(
+                "Two knobs",
+                vec![
+                    param(iid(11), "threshold_db", -24.0),
+                    param(iid(11), "ratio", 4.0),
+                ],
+            )
+        };
+        assert!(matches!(
+            service.apply_batch(batch(), context()),
+            Err(EngineServiceError::PluginStateCaptureRequired)
+        ));
+        assert_eq!(service.project(), &before);
+        assert_eq!(service.revision(), revision);
+        rt.process(&mut [0.0; 128]);
+        assert_eq!(states(&service), live);
+        service.apply_batch(batch(), context()).unwrap();
+        rt.process(&mut [0.0; 128]);
+        let after = states(&service);
+        assert_eq!(after[&iid(10)], live[&iid(10)]);
+        let comp: serde_json::Value = serde_json::from_slice(&after[&iid(11)]).unwrap();
+        assert_eq!(comp["threshold_db"], -24.0);
+        assert_eq!(comp["ratio"], 4.0);
+        drop(rt);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires cargo build -p float-self-clap; run plugin_state_transaction_tests with --ignored"]
+    fn review_playing_clap_parameter_reaches_processor_without_rebuild() {
+        let (mut service, _dir, mut rt) = fixture();
+        let before = states(&service);
+        let generation = service.snapshot().graph_generation();
+        let revision = service.revision();
+        assert!(service.transport().play());
+        service
+            .apply_batch(
+                Batch::new("Live knob", vec![param(iid(11), "threshold_db", -18.0)]),
+                context(),
+            )
+            .unwrap();
+        assert_eq!(service.revision().get(), revision.get() + 1);
+        assert_eq!(service.snapshot().graph_generation(), generation);
+        rt.process(&mut [0.0; 128]);
+        service.transport().stop();
+        rt.process(&mut [0.0; 128]);
+        let after = states(&service);
+        assert_eq!(after[&iid(10)], before[&iid(10)]);
+        let comp: serde_json::Value = serde_json::from_slice(&after[&iid(11)]).unwrap();
+        assert_eq!(comp["threshold_db"], -18.0);
+        drop(rt);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires cargo build -p float-self-clap; run plugin_state_transaction_tests with --ignored"]
+    fn review_mixed_playing_and_stopped_clap_parameters_keep_live_state() {
+        let (mut service, _dir, mut rt) = fixture();
+        let before = states(&service);
+        let generation = service.snapshot().graph_generation();
+        for playing in [true, false] {
+            if playing {
+                assert!(service.transport().play());
+            }
+            service
+                .apply_batch(
+                    Batch::new(
+                        "Mixed knobs",
+                        vec![
+                            param(iid(11), "threshold_db", if playing { -18.0 } else { -24.0 }),
+                            Command::RenameTrack(float_core::RenameTrack {
+                                track: tid(2),
+                                name: "Renamed".into(),
+                            }),
+                        ],
+                    ),
+                    context(),
+                )
+                .unwrap();
+            assert_eq!(service.snapshot().graph_generation(), generation);
+            rt.process(&mut [0.0; 128]);
+            service.transport().stop();
+            rt.process(&mut [0.0; 128]);
+            assert_eq!(states(&service)[&iid(10)], before[&iid(10)]);
+            let after: serde_json::Value =
+                serde_json::from_slice(&states(&service)[&iid(11)]).unwrap();
+            assert_eq!(after["threshold_db"], if playing { -18.0 } else { -24.0 });
+        }
+        drop(rt);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires cargo build -p float-self-clap; run plugin_state_transaction_tests with --ignored"]
+    fn review_pending_queue_blocks_capture_without_partial_commit() {
+        let (mut service, _dir, mut rt) = fixture();
+        service
+            .apply_batch(
+                Batch::new("Pending knob", vec![param(iid(11), "threshold_db", -18.0)]),
+                context(),
+            )
+            .unwrap();
+        let before = service.project().clone();
+        let revision = service.revision();
+        let generation = service.snapshot().graph_generation();
+        let bypass = || {
+            Batch::new(
+                "Bypass",
+                vec![Command::SetEffectEnabled(float_core::SetEffectEnabled {
+                    instance: iid(11),
+                    enabled: false,
+                })],
+            )
+        };
+        assert!(matches!(
+            service.apply_batch(bypass(), context()),
+            Err(EngineServiceError::PluginStateCaptureRequired)
+        ));
+        assert_eq!(service.project(), &before);
+        assert_eq!(service.revision(), revision);
+        assert_eq!(service.snapshot().graph_generation(), generation);
+        rt.process(&mut [0.0; 128]);
+        let fresh = states(&service);
+        service.apply_batch(bypass(), context()).unwrap();
+        assert_eq!(states(&service)[&iid(10)], fresh[&iid(10)]);
+        service
+            .apply_batch(
+                Batch::new(
+                    "Enable and knob",
+                    vec![
+                        Command::SetEffectEnabled(float_core::SetEffectEnabled {
+                            instance: iid(11),
+                            enabled: true,
+                        }),
+                        param(iid(11), "threshold_db", -24.0),
+                    ],
+                ),
+                context(),
+            )
+            .unwrap();
+        assert_eq!(states(&service)[&iid(10)], fresh[&iid(10)]);
+        let after: serde_json::Value = serde_json::from_slice(&states(&service)[&iid(11)]).unwrap();
+        assert_eq!(after["threshold_db"], -24.0);
+        drop(rt);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires cargo build -p float-self-clap; run plugin_state_transaction_tests with --ignored"]
+    fn mere_reorder_preserves_fresh_live_clap_state_undo_redo_save_load() {
+        check_rebuild(Command::ReorderPluginChain(
+            float_core::ReorderPluginChain {
+                track: tid(1),
+                instances: vec![iid(11), iid(10)],
+            },
+        ));
+    }
+    #[test]
+    #[ignore = "requires cargo build -p float-self-clap; run plugin_state_transaction_tests with --ignored"]
+    fn unrelated_plugin_insert_preserves_fresh_live_clap_state_undo_redo_save_load() {
+        check_rebuild(Command::InsertEffect(float_core::InsertEffect {
+            track: tid(2),
+            instance: iid(20),
+            plugin_id: "builtin:float.eq".into(),
+            at: 0,
+        }));
+    }
+    #[test]
+    #[ignore = "requires cargo build -p float-self-clap; run plugin_state_transaction_tests with --ignored"]
+    fn duplicate_selection_preserves_live_state_history_and_save_load() {
+        let (mut service, dir, mut rt) = fixture();
+        let before = states(&service);
+        let revision = service.revision();
+        let command = Command::DuplicateTracks(float_core::DuplicateTracks {
+            tracks: vec![tid(1), tid(2)],
+            seed: uuid::Uuid::new_v4(),
+        });
+        service
+            .apply_batch_at_revision(
+                Batch::new("Duplicate selection", vec![command]),
+                revision,
+                context(),
+            )
+            .unwrap();
+        assert_eq!(service.bus.history().len(), 1);
+        assert_eq!(service.project().tracks().len(), 4);
+        let copy = service.project().tracks()[1].clone();
+        let copy_id = copy.chain()[0].id();
+        assert_ne!(copy_id, iid(10));
+        assert_eq!(states(&service)[&copy_id], before[&iid(10)]);
+        assert_eq!(states(&service)[&iid(10)], before[&iid(10)]);
+        assert_eq!(
+            copy.chain()[0].params(),
+            service.project().tracks()[0].chain()[0].params()
+        );
+        // Mutating the original runtime after duplication must not touch its copy.
+        service
+            .runtime
+            .event_sender()
+            .send(
+                1,
+                BlockEvent {
+                    sample_offset: 0,
+                    event: RtEvent::SetPluginParam {
+                        instance: iid(10),
+                        parameter: crate::event::RtPluginParameter::ClapParamId(0),
+                        value: 12.0,
+                        write: AutomationWrite::Commit,
+                    },
+                },
+            )
+            .unwrap();
+        service.transport().play();
+        rt.process(&mut [0.0; 128]);
+        service.transport().stop();
+        rt.process(&mut [0.0; 128]);
+        let edited_original = states(&service)[&iid(10)].clone();
+        assert_ne!(edited_original, before[&iid(10)]);
+        assert_eq!(states(&service)[&copy_id], before[&iid(10)]);
+        let policy =
+            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 64);
+        service.undo(&policy, true).unwrap();
+        assert_eq!(service.project().tracks().len(), 2);
+        assert_eq!(states(&service)[&iid(10)], edited_original);
+        service.redo(&policy, true).unwrap();
+        assert_eq!(service.project().tracks()[1].id(), copy.id());
+        assert_eq!(states(&service)[&copy_id], before[&iid(10)]);
+        service.save_project(dir.path(), "duplicate-test").unwrap();
+        let loaded = float_persist::load_project(dir.path())
+            .into_loaded()
+            .unwrap();
+        assert_eq!(loaded.project(), service.project());
+        drop(rt);
+        service.shutdown().unwrap();
+        let graph = GraphCompiler::with_project_dir(dir.path())
+            .compile(loaded.project(), &PlaybackMedia::new(), 100)
+            .unwrap();
+        let restored: HashMap<_, _> = graph
+            .capture_external_plugin_states()
+            .states
+            .into_iter()
+            .collect();
+        assert_eq!(restored[&copy_id], before[&iid(10)]);
+    }
+
+    #[test]
+    #[ignore = "requires cargo build -p float-self-clap; run plugin_state_transaction_tests with --ignored"]
+    fn stale_invalid_denied_and_busy_duplication_leave_live_project_history_unchanged() {
+        let (mut service, _dir, rt) = fixture();
+        let before = service.project().clone();
+        let revision = service.revision();
+        let batch = |tracks| {
+            Batch::new(
+                "Duplicate",
+                vec![Command::DuplicateTracks(float_core::DuplicateTracks {
+                    tracks,
+                    seed: uuid::Uuid::new_v4(),
+                })],
+            )
+        };
+        assert!(
+            service
+                .apply_batch_at_revision(
+                    batch(vec![tid(1)]),
+                    ProjectRevision::new(revision.get() + 1),
+                    context()
+                )
+                .is_err()
+        );
+        for tracks in [vec![tid(1), tid(999)], vec![tid(1), tid(1)], vec![]] {
+            assert!(service.apply_batch(batch(tracks), context()).is_err());
+            assert_eq!(service.project(), &before);
+            assert_eq!(service.revision(), revision);
+            assert!(service.bus.history().is_empty());
+        }
+        let denied =
+            service_user_context(1, CommandPolicy::for_level(PermissionLevel::ReadOnly, 64));
+        assert!(service.apply_batch(batch(vec![tid(1)]), denied).is_err());
+        service.transport().play();
+        let propose_only = service_user_context(
+            1,
+            CommandPolicy::for_level(PermissionLevel::ProposeOnly, 64),
+        );
+        assert!(
+            matches!(
+                service.apply_batch(batch(vec![tid(1)]), propose_only),
+                Err(EngineServiceError::Command(CommandError::ExecuteNotAllowed))
+            ),
+            "execute permission must be checked before capture admission"
+        );
+        assert!(matches!(
+            service.apply_batch(batch(vec![tid(1)]), context()),
+            Err(EngineServiceError::PluginStateCaptureRequired)
+        ));
+        service.transport().stop();
+        assert_eq!(service.project(), &before);
+        assert_eq!(service.revision(), revision);
+        assert!(service.bus.history().is_empty());
+        drop(rt);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires cargo build -p float-self-clap; run plugin_state_transaction_tests with --ignored"]
+    fn undo_unrelated_edit_preserves_later_uncaptured_live_state() {
+        let (mut service, _dir, mut rt) = fixture();
+        service
+            .apply_batch(
+                Batch::new(
+                    "Add unrelated track",
+                    vec![Command::AddTrack(float_core::AddTrack {
+                        id: tid(3),
+                        kind: TrackKind::Audio,
+                        name: "New".into(),
+                    })],
+                ),
+                context(),
+            )
+            .unwrap();
+        service
+            .runtime
+            .event_sender()
+            .send(
+                1,
+                BlockEvent {
+                    sample_offset: 0,
+                    event: RtEvent::SetPluginParam {
+                        instance: iid(10),
+                        parameter: crate::event::RtPluginParameter::ClapParamId(0),
+                        value: 12.0,
+                        write: AutomationWrite::Commit,
+                    },
+                },
+            )
+            .unwrap();
+        service.transport().play();
+        rt.process(&mut [0.0; 128]);
+        service.transport().stop();
+        rt.process(&mut [0.0; 128]);
+        let live = states(&service);
+        let policy =
+            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 64);
+        service.undo(&policy, true).unwrap();
+        assert_eq!(
+            states(&service)[&iid(10)],
+            live[&iid(10)],
+            "Undo must capture state edited after the original command"
+        );
+        service.redo(&policy, true).unwrap();
+        assert_eq!(states(&service)[&iid(10)], live[&iid(10)]);
+        drop(rt);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires cargo build -p float-self-clap; run plugin_state_transaction_tests with --ignored"]
+    fn replacing_plugin_type_never_loads_old_vendor_blob_even_with_same_instance_uuid() {
+        let (mut service, dir, rt) = fixture();
+        service.save_project(dir.path(), "old-type").unwrap();
+        let original = service.project().tracks()[0].clone();
+        let same_instance =
+            InstanceId::from_uuid(uuid::Uuid::from_u128(tid(1).as_uuid().as_u128() ^ 1));
+        let mut json = serde_json::to_value(&original.chain()[0]).unwrap();
+        json["id"] = serde_json::to_value(same_instance).unwrap();
+        let effect: EffectInstance = serde_json::from_value(json).unwrap();
+        let track = Track::from_parts(
+            tid(1),
+            TrackKind::Audio,
+            "Old type",
+            vec![],
+            vec![effect],
+            vec![],
+            TrackMixState::default(),
+        );
+        let project = Project::new(
+            service.project().meta().clone(),
+            vec![track],
+            MixerState::default(),
+            vec![],
+        )
+        .unwrap();
+        drop(rt);
+        service.shutdown().unwrap();
+        let mut service = EngineService::new_with_project_dir(
+            CommandBus::new(project),
+            PlaybackMedia::new(),
+            64,
+            dir.path(),
+        )
+        .unwrap();
+        service
+            .apply_batch(
+                Batch::new(
+                    "Replace with compressor",
+                    vec![Command::ReplacePluginChain(
+                        float_core::ReplacePluginChain {
+                            track: tid(1),
+                            plugin_ids: vec!["clap:dev.floatdaw.self-comp".into()],
+                        },
+                    )],
+                ),
+                context(),
+            )
+            .unwrap();
+        let new = &service.project().tracks()[0].chain()[0];
+        assert_eq!(new.id(), same_instance);
+        assert!(new.state_ref().is_none());
+        assert!(new.params().is_empty());
+        assert!(new.enabled());
+        let live = states(&service);
+        let json: serde_json::Value = serde_json::from_slice(&live[&same_instance]).unwrap();
+        assert!(json.get("threshold_db").is_some());
+        assert!(json.get("low_gain_db").is_none());
+        let policy =
+            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 64);
+        service.undo(&policy, true).unwrap();
+        let restored: serde_json::Value =
+            serde_json::from_slice(&states(&service)[&same_instance]).unwrap();
+        assert_eq!(restored["low_gain_db"], 9.0);
+        service.redo(&policy, true).unwrap();
+        let redone: serde_json::Value =
+            serde_json::from_slice(&states(&service)[&same_instance]).unwrap();
+        assert!(redone.get("threshold_db").is_some());
+        assert!(redone.get("low_gain_db").is_none());
+        service.save_project(dir.path(), "new-type").unwrap();
+        let loaded = float_persist::load_project(dir.path())
+            .into_loaded()
+            .unwrap();
+        assert_eq!(loaded.project(), service.project());
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires cargo build -p float-self-clap; run plugin_state_transaction_tests with --ignored"]
+    fn unrelated_plugin_retry_preserves_fresh_live_clap_state() {
+        let (mut service, _dir, rt) = fixture();
+        let before = states(&service);
+        service.reinstantiate_plugin(Some(iid(999))).unwrap();
+        assert_eq!(states(&service)[&iid(10)], before[&iid(10)]);
+        let revision = service.revision();
+        service.reinstantiate_plugins().unwrap();
+        assert_eq!(
+            service.revision(),
+            revision,
+            "unchanged capture must not advance project revision"
+        );
+        drop(rt);
+        service.shutdown().unwrap();
+    }
+    #[test]
+    #[ignore = "requires cargo build -p float-self-clap; run plugin_state_transaction_tests with --ignored"]
+    fn graph_compile_failure_rolls_back_capture_and_entire_edit() {
+        let (mut service, _dir, rt) = fixture();
+        let before = service.project().clone();
+        let revision = service.revision();
+        let live = states(&service);
+        let media = MediaId::from_uuid(uuid::Uuid::new_v4());
+        let batch = Batch::new(
+            "Missing playback media",
+            vec![
+                Command::DuplicateTracks(float_core::DuplicateTracks {
+                    tracks: vec![tid(1), tid(2)],
+                    seed: uuid::Uuid::new_v4(),
+                }),
+                Command::AddMediaAsset(float_core::AddMediaAsset {
+                    asset: float_core::MediaAsset::new(
+                        media,
+                        None,
+                        "media/proxy/missing.wav",
+                        "fixture-media",
+                        float_core::MediaStorageMode::ProxyOnlyRecovered,
+                    ),
+                }),
+                Command::AddClip(float_core::AddClip {
+                    track: tid(2),
+                    clip: float_core::ClipId::from_uuid(uuid::Uuid::new_v4()),
+                    placement: float_core::ClipPlacement::Absolute {
+                        start: float_core::SampleTime::ZERO,
+                    },
+                    extent: float_core::ClipExtent::Samples { len: 128 },
+                    content: float_core::ClipContent::Audio(
+                        float_core::AudioClipContent::new(
+                            media,
+                            float_core::SampleTime::ZERO,
+                            128,
+                            float_core::StretchMode::None,
+                        )
+                        .unwrap(),
+                    ),
+                }),
+            ],
+        );
+        assert!(service.apply_batch(batch, context()).is_err());
+        assert_eq!(service.project(), &before);
+        assert_eq!(service.revision(), revision);
+        assert!(service.bus.history().is_empty());
+        assert_eq!(states(&service)[&iid(10)], live[&iid(10)]);
+        assert!(service.transport().play());
+        service.transport().stop();
+        drop(rt);
+        service.shutdown().unwrap();
+    }
+    #[test]
+    #[ignore = "requires cargo build -p float-self-clap; run plugin_state_transaction_tests with --ignored"]
+    fn buffer_configuration_graph_rebuild_preserves_uncaptured_live_state() {
+        let (mut service, _dir, rt) = fixture();
+        let before = states(&service);
+        let frames = if service.compiler.max_block_frames() == 128 {
+            256
+        } else {
+            128
+        };
+        service.set_plugin_block_frames(frames).unwrap();
+        assert_eq!(
+            states(&service)[&iid(10)],
+            before[&iid(10)],
+            "buffer configuration must retain live state"
+        );
+        drop(rt);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires cargo build -p float-self-clap; run plugin_state_transaction_tests with --ignored"]
+    fn sample_rate_graph_rebuild_preserves_uncaptured_vendor_state() {
+        let (mut service, _dir, rt) = fixture();
+        let before = states(&service);
+        service.update_sample_rate(44100).unwrap();
+        assert_eq!(
+            states(&service)[&iid(10)],
+            before[&iid(10)],
+            "sample rate conversion must retain vendor state"
+        );
+        drop(rt);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires cargo build -p float-self-clap; run plugin_state_transaction_tests with --ignored"]
+    fn targeted_parameter_rebuild_keeps_other_live_clap_state() {
+        let (mut service, _dir, rt) = fixture();
+        let before = states(&service);
+        service
+            .rebuild_foreign_parameter_targets(&[iid(999)])
+            .unwrap();
+        assert_eq!(states(&service)[&iid(10)], before[&iid(10)]);
+        drop(rt);
+        service.shutdown().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod track_duplication_degrade_tests {
+    use super::*;
+    use float_core::{
+        EffectInstance, MixerState, PluginId, ProjectId, ProjectMeta, TimeSignature, Track,
+        TrackKind, TrackMixState,
+    };
+
+    #[test]
+    fn unavailable_plugin_duplication_keeps_last_blob_params_and_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let state =
+            float_persist::store_plugin_state(dir.path(), b"last-known-vendor-state").unwrap();
+        let instance = InstanceId::from_uuid(uuid::Uuid::new_v4());
+        let track = TrackId::from_uuid(uuid::Uuid::new_v4());
+        let plugin = PluginId {
+            backend: PluginBackendKind::Vst3,
+            id: "not-installed-duplicate-degrade-fixture".into(),
+        };
+        let effect:EffectInstance=serde_json::from_value(serde_json::json!({"id":instance,"plugin_id":plugin,"stable_slot_id":"last-known-slot","state_ref":state,"params":{"vst3:0":0.75},"enabled":false})).unwrap();
+        let project = Project::new(
+            ProjectMeta::new(
+                float_persist::SCHEMA_VERSION,
+                ProjectId::from_uuid(uuid::Uuid::new_v4()),
+                48000,
+                float_core::TempoMap::constant(48000, 120.0).unwrap(),
+                TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+            vec![Track::from_parts(
+                track,
+                TrackKind::Audio,
+                "Unavailable",
+                vec![],
+                vec![effect],
+                vec![],
+                TrackMixState::default(),
+            )],
+            MixerState::default(),
+            vec![],
+        )
+        .unwrap();
+        let mut service = EngineService::new_with_project_dir(
+            CommandBus::new(project),
+            PlaybackMedia::new(),
+            64,
+            dir.path(),
+        )
+        .unwrap();
+        service
+            .apply_batch(
+                Batch::new(
+                    "Copy unavailable",
+                    vec![Command::DuplicateTracks(float_core::DuplicateTracks {
+                        tracks: vec![track],
+                        seed: uuid::Uuid::new_v4(),
+                    })],
+                ),
+                service_user_context(
+                    1,
+                    CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 64),
+                ),
+            )
+            .unwrap();
+        let tracks = service.project().tracks();
+        let original = &tracks[0].chain()[0];
+        let copied = &tracks[1].chain()[0];
+        assert_ne!(original.id(), copied.id());
+        assert_eq!(copied.state_ref(), Some(&state));
+        assert_eq!(copied.params(), original.params());
+        assert!(!copied.enabled());
+        assert!(
+            service
+                .snapshot()
+                .plugin_health()
+                .iter()
+                .any(
+                    |entry| entry.reason.as_deref() == Some("plugin_unavailable")
+                        || entry.reason.as_deref() == Some("plugin_instantiate_failed")
+                )
+        );
+        let saved = service.save_project(dir.path(), "degrade").unwrap();
+        assert!(saved.plugin_state_capture_incomplete);
+        assert_eq!(
+            float_persist::load_plugin_state(dir.path(), &state).unwrap(),
+            b"last-known-vendor-state"
+        );
+        service.shutdown().unwrap();
     }
 }

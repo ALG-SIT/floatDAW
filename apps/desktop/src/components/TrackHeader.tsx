@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { isTrackControl, type TrackSelectionModifiers } from "../trackSelection";
 import { createPortal } from "react-dom";
 import type { AutomationTarget, TrackDetail, ParameterMetadata } from "../types";
 import { Icon } from "./Icon";
@@ -22,7 +23,10 @@ interface Props {
   inputDevices?: { id: string; name: string }[];
   onArm?: () => void;
   onInputSource?: (id: string | null) => void;
-  onSelect: () => void;
+  onSelect: (modifiers: TrackSelectionModifiers) => void;
+  active?: boolean;
+  onDuplicate?: () => void;
+  busy?: boolean;
   onMixChange: (type: "volume" | "pan", value: number) => void;
   onCommit: (type: "volume" | "pan", value?: number) => void;
   onCancel: (type: "volume" | "pan") => void;
@@ -62,6 +66,9 @@ export default function TrackHeader({
   track,
   index,
   selected,
+  active = selected,
+  onDuplicate,
+  busy = false,
   gain,
   pan,
   isLast,
@@ -298,13 +305,14 @@ export default function TrackHeader({
     <article
       className={`track-header${selected ? " selected" : ""}`}
       aria-label={t("track.headerAriaLabel", { name: track.name, kind: track.kind })}
-      aria-current={selected ? "true" : undefined}
-      onClick={onSelect}
+      aria-current={active ? "true" : undefined}
+      tabIndex={0}
+      onClick={event => { if (!isTrackControl(event.target)) onSelect(event); }}
+      onKeyDown={event => { if (event.key === "Enter" && event.target === event.currentTarget) { event.preventDefault(); onSelect(event); } }}
       style={{ borderLeftColor: activeColor, height: `${headerHeight}px` }}
-      draggable
-      onDragStart={(e) => {
-        e.dataTransfer.setData("application/x-float-track-id", track.track_id);
-        e.dataTransfer.effectAllowed = "move";
+      draggable={false}
+      onDragStart={event => {
+        if (!(event.target instanceof Element) || !event.target.closest(".track-reorder-handle")) event.preventDefault();
       }}
       onDragOver={(e) => {
         e.preventDefault();
@@ -317,6 +325,14 @@ export default function TrackHeader({
       }}
     >
       <div className="track-header-title">
+        <button type="button" className="track-reorder-handle" draggable={!busy}
+          aria-label={t("trackBulk.reorder", { name: track.name })} title={t("trackBulk.reorder", { name: track.name })}
+          disabled={busy}
+          onClick={event => event.stopPropagation()}
+          onDragStart={event => {
+            event.dataTransfer.setData("application/x-float-track-id", track.track_id);
+            event.dataTransfer.effectAllowed = "move";
+          }}>⋮⋮</button>
         <div className="track-color-picker-container" style={{ position: "relative", display: "inline-block", marginRight: "6px" }}>
           <button
             ref={colorTriggerRef}
@@ -498,6 +514,8 @@ export default function TrackHeader({
             >
               {t("track.changeColor")}
             </button>
+            {onDuplicate && track.kind !== "master" && <button type="button" role="menuitem" disabled={busy}
+              onClick={() => { setMenu(false); onDuplicate(); }}>{t("trackBulk.duplicate")}</button>}
             <hr role="separator" className="track-menu-divider" />
             <button
               type="button"
@@ -522,6 +540,7 @@ export default function TrackHeader({
             format={formatPan} onChange={value => onMixChange("pan", value)} onCommit={value => onCommit("pan", value)} onCancel={() => onCancel("pan")} />
         </div>
         <button
+          disabled={busy}
           className={track.mute ? "active" : ""}
           title={t("contextInspector.track.muteLabel")}
           aria-label={`${track.name}, ${t("contextInspector.track.muteLabel")}`}
@@ -534,6 +553,7 @@ export default function TrackHeader({
           M
         </button>
         <button
+          disabled={busy}
           className={track.solo ? "active" : ""}
           title={t("contextInspector.track.soloLabel")}
           aria-label={`${track.name}, ${t("contextInspector.track.soloLabel")}`}

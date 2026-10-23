@@ -438,6 +438,21 @@ impl PlaybackRuntime {
         self.graph.current.get().track_mix_gain_for_test(track_id)
     }
 
+    pub(crate) fn queued_parameter_target(
+        &self,
+        instance: InstanceId,
+        parameter: &str,
+    ) -> Option<crate::event::RtPluginParameter> {
+        self.graph
+            .current
+            .get()
+            .queued_parameter_target(instance, parameter)
+    }
+
+    pub(crate) fn can_set_effect_enabled(&self, updates: &[(InstanceId, bool)]) -> bool {
+        self.graph.current.get().can_set_effect_enabled(updates)
+    }
+
     /// Updates only parameters explicitly named by one committed effect edit batch.
     pub fn update_effect_parameters(&self, updates: &[(InstanceId, String, f64)]) -> bool {
         self.graph.update_effect_parameters(updates)
@@ -557,7 +572,45 @@ impl PlaybackRuntime {
         while self.rt_metrics.callback_active.load(Ordering::Acquire) {
             std::thread::yield_now();
         }
+        // A committed parameter may still exist only in the FIFO or overflow
+        // mailbox. Keep its durable override until the real callback applies it;
+        // an older vendor snapshot must not clear that override during Save.
+        if !self.event_sender.is_empty() {
+            return crate::graph::ExternalPluginStateCapture {
+                states: Vec::new(),
+                failed_instances: self.live_external_instances(),
+                sandbox_boundaries: Vec::new(),
+            };
+        }
         self.graph.current.get().capture_external_plugin_states()
+    }
+
+    pub(crate) fn live_external_instances(&self) -> Vec<InstanceId> {
+        self.graph.current.get().live_external_instances()
+    }
+
+    pub(crate) fn capture_plugin_states_for_edit(
+        &self,
+        instances: &[InstanceId],
+    ) -> Option<(
+        crate::transport::PluginStateCaptureGuard,
+        crate::graph::ExternalPluginStateCapture,
+    )> {
+        let guard = self.transport.begin_plugin_state_capture()?;
+        while self.rt_metrics.callback_active.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // Snapshotting before committed control events reach the processor would
+        // clear their overrides with an older blob. Retry after the callback drains.
+        if !self.event_sender.is_empty() {
+            return None;
+        }
+        let captured = self
+            .graph
+            .current
+            .get()
+            .capture_external_plugin_states_matching(Some(instances));
+        Some((guard, captured))
     }
 
     pub(crate) fn sandbox_capture_targets(
@@ -577,9 +630,27 @@ impl PlaybackRuntime {
             .matches_sandbox_capture_target(target)
     }
 
-    pub(crate) fn capture_hosted_plugin_states(&self) -> crate::graph::ExternalPluginStateCapture {
+    pub(crate) fn capture_hosted_plugin_states(
+        &self,
+        project: &Project,
+    ) -> crate::graph::ExternalPluginStateCapture {
         while self.rt_metrics.callback_active.load(Ordering::Acquire) {
             std::thread::yield_now();
+        }
+        // Recheck at async sandbox completion: edits may have queued CLAP
+        // writes while the worker was acquiring the other processors' state.
+        if !self.event_sender.is_empty() {
+            return crate::graph::ExternalPluginStateCapture {
+                states: Vec::new(),
+                failed_instances: project
+                    .tracks()
+                    .iter()
+                    .flat_map(|track| track.chain())
+                    .filter(|effect| effect.plugin_id().backend == PluginBackendKind::Clap)
+                    .map(|effect| effect.id())
+                    .collect(),
+                sandbox_boundaries: Vec::new(),
+            };
         }
         self.graph.current.get().capture_hosted_plugin_states()
     }
