@@ -409,7 +409,7 @@ fn persist_export_manifest(
         let parent = sidecar.parent().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "manifest has no parent")
         })?;
-        std::fs::File::open(parent)?.sync_all()
+        sync_export_directory(parent)
     })();
     if let Err(error) = parent_sync {
         if same_file::is_same_file(&temp, sidecar).unwrap_or(false) {
@@ -420,6 +420,14 @@ fn persist_export_manifest(
     }
     let _ = std::fs::remove_file(&temp);
     Ok(sidecar.to_path_buf())
+}
+
+fn sync_export_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 fn serialize_bounded_export_manifest(
@@ -436,6 +444,9 @@ fn serialize_bounded_export_manifest(
 }
 
 fn validate_export_file_count(count: usize) -> Result<(), EngineServiceError> {
+    if count == 0 {
+        return Err(EngineServiceError::NoEligibleStemTracks);
+    }
     if count > MAX_EXPORT_ARTIFACT_FILES {
         return Err(EngineServiceError::TooManyExportFiles);
     }
@@ -472,7 +483,9 @@ pub fn recover_export_artifact(
         || !artifact.durable
         || artifact.project_id != expected_project_id
         || expected_job_id.is_some_and(|expected| expected != artifact.job_id)
+        || artifact.files.is_empty()
         || artifact.files.len() > MAX_EXPORT_ARTIFACT_FILES
+        || (artifact.scope == ExportSignalScope::ProjectMix && artifact.files.len() != 1)
         || artifact.project_sample_rate_hz == 0
         || artifact.output_sample_rate_hz == 0
         || artifact.bits_per_sample == 0
@@ -490,14 +503,20 @@ pub fn recover_export_artifact(
         return Err(ExportArtifactRecoveryError::InvalidManifest);
     }
     let mut seen_paths = HashSet::new();
+    let mut seen_tracks = HashSet::new();
     for output in &artifact.files {
         if !output.path.is_absolute()
             || output.path.as_os_str().len() > 4096
             || output.path.parent() != artifact.output_path.parent()
             || output.blake3.len() != 64
             || !output.blake3.bytes().all(|byte| byte.is_ascii_hexdigit())
-            || (artifact.scope == ExportSignalScope::ProjectMix && output.track_id.is_some())
-            || (artifact.scope == ExportSignalScope::TrackStems && output.track_id.is_none())
+            || output.byte_length == 0
+            || (artifact.scope == ExportSignalScope::ProjectMix
+                && (output.track_id.is_some() || output.path != artifact.output_path))
+            || (artifact.scope == ExportSignalScope::TrackStems
+                && !output
+                    .track_id
+                    .is_some_and(|track| seen_tracks.insert(track)))
             || !seen_paths.insert(output.path.clone())
         {
             return Err(ExportArtifactRecoveryError::InvalidManifest);
@@ -918,6 +937,9 @@ pub enum EngineServiceError {
     /// Another export already owns the bounded streaming encoder.
     #[error("an audio export is already active")]
     ExportAlreadyActive,
+    /// A stem export requires at least one eligible source or bus track.
+    #[error("stem export requires at least one Audio, Midi, or Bus track")]
+    NoEligibleStemTracks,
     /// A stem export would exceed the recovery format's supported file count.
     #[error("stem export exceeds the 256-file limit")]
     TooManyExportFiles,
@@ -4401,6 +4423,32 @@ mod export_artifact_provenance_tests {
     }
 
     #[test]
+    fn export_manifest_directory_sync_respects_the_platform_boundary() {
+        // Keep ordinary directory opens out of the cross-platform publisher.
+        // Non-Unix platforms cannot open and flush directories as normal files.
+        let source = include_str!("service.rs");
+        let publisher = source
+            .split("fn persist_export_manifest(")
+            .nth(1)
+            .unwrap()
+            .split("fn serialize_bounded_export_manifest(")
+            .next()
+            .unwrap();
+        assert!(
+            !publisher.contains("std::fs::File::open(parent)"),
+            "manifest publisher must delegate directory durability to the platform-gated helper"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn export_manifest_windows_publication_and_recovery() {
+        // Both operations use real files and exercise the Windows publication path.
+        completed_file_provenance_hashes_closed_bytes_and_roundtrips_manifest();
+        recovered_manifest_is_project_bound_and_rejects_changed_output_bytes();
+    }
+
+    #[test]
     fn completed_file_provenance_hashes_closed_bytes_and_roundtrips_manifest() {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("mix.wav");
@@ -4546,6 +4594,60 @@ mod export_artifact_provenance_tests {
     }
 
     #[test]
+    fn empty_project_stem_export_rejects_before_acceptance_or_publication() {
+        let meta = float_core::ProjectMeta::new(
+            1,
+            float_core::ProjectId::from_uuid(uuid::Uuid::from_u128(0x8118)),
+            48_000,
+            float_core::TempoMap::constant(48_000, 120.0).unwrap(),
+            float_core::TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let project = Project::new(
+            meta,
+            Vec::new(),
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let mut service =
+            EngineService::new(CommandBus::new(project), PlaybackMedia::new(), 16).unwrap();
+        assert!(service.runtime.transport().set_loop(true, 0, 128));
+        let dir = tempfile::tempdir().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let result = service.export_audio(
+            ExportConfig {
+                output_path: dir.path().join("stems.wav"),
+                target_hz: 48_000,
+                bits_per_sample: 16,
+                range_kind: "loop".into(),
+                is_stem: true,
+                tail_seconds: 0.0,
+            },
+            Box::new(move |progress| {
+                sender.send(progress).unwrap();
+            }),
+        );
+        let error = result.expect_err("empty stems must be rejected synchronously");
+        assert_eq!(
+            error.to_string(),
+            "stem export requires at least one Audio, Midi, or Bus track"
+        );
+        assert!(!service.export_active.load(Ordering::Acquire));
+        service.shutdown().unwrap();
+        assert_eq!(
+            receiver.try_iter().count(),
+            0,
+            "rejected export must not emit progress or success"
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "rejected export must leave no output, manifest, or staging directory"
+        );
+    }
+
+    #[test]
     fn stem_export_rejects_257_files_before_rendering() {
         let meta = float_core::ProjectMeta::new(
             1,
@@ -4683,6 +4785,124 @@ mod export_artifact_provenance_tests {
                 .unwrap()
                 .is_absolute()
         );
+    }
+
+    fn recovery_contract_fixture() -> (tempfile::TempDir, ExportArtifactProvenance) {
+        let dir = tempfile::tempdir().unwrap();
+        let output = normalized_absolute_output(&dir.path().join("mix.wav")).unwrap();
+        std::fs::write(&output, b"render bytes").unwrap();
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let artifact = ExportArtifactProvenance {
+            schema_version: 1,
+            job_id: job_id.clone(),
+            project_id: float_core::ProjectId::from_uuid(uuid::Uuid::new_v4()),
+            project_sample_rate_hz: 48_000,
+            output_sample_rate_hz: 48_000,
+            bits_per_sample: 24,
+            output_path: output.clone(),
+            render_revision: 12,
+            selected_start_sample: 0,
+            selected_end_sample: 64,
+            rendered_end_sample: 96,
+            tail_samples: 32,
+            degraded: false,
+            warnings: Vec::new(),
+            readiness_notes: Vec::new(),
+            scope: ExportSignalScope::ProjectMix,
+            files: vec![ExportArtifactFile::from_staged_file(&output, &output, None).unwrap()],
+            manifest_path: Some(export_manifest_path(&output, &job_id)),
+            durable: true,
+        };
+        (dir, artifact)
+    }
+
+    fn check_recovery_contract(artifact: &ExportArtifactProvenance, valid: bool) {
+        let manifest = artifact.manifest_path.as_ref().unwrap();
+        std::fs::write(manifest, serde_json::to_vec(artifact).unwrap()).unwrap();
+        let result = recover_export_artifact(manifest, artifact.project_id, Some(&artifact.job_id));
+        if valid {
+            assert_eq!(result.unwrap(), *artifact);
+        } else {
+            assert!(
+                matches!(result, Err(ExportArtifactRecoveryError::InvalidManifest)),
+                "invalid scope/file contract must be rejected: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_contract_rejects_empty_mix_file_list() {
+        let (_dir, mut artifact) = recovery_contract_fixture();
+        artifact.files.clear();
+        check_recovery_contract(&artifact, false);
+    }
+
+    #[test]
+    fn recovery_contract_rejects_empty_stem_file_list() {
+        let (_dir, mut artifact) = recovery_contract_fixture();
+        artifact.scope = ExportSignalScope::TrackStems;
+        artifact.files.clear();
+        check_recovery_contract(&artifact, false);
+    }
+
+    #[test]
+    fn recovery_contract_rejects_mix_path_mismatch() {
+        let (_dir, mut artifact) = recovery_contract_fixture();
+        let other = artifact.output_path.with_file_name("other.wav");
+        std::fs::copy(&artifact.output_path, &other).unwrap();
+        artifact.files[0] = ExportArtifactFile::from_staged_file(&other, &other, None).unwrap();
+        check_recovery_contract(&artifact, false);
+    }
+
+    #[test]
+    fn recovery_contract_rejects_multiple_mix_files() {
+        let (_dir, mut artifact) = recovery_contract_fixture();
+        let other = artifact.output_path.with_file_name("other.wav");
+        std::fs::copy(&artifact.output_path, &other).unwrap();
+        artifact
+            .files
+            .push(ExportArtifactFile::from_staged_file(&other, &other, None).unwrap());
+        check_recovery_contract(&artifact, false);
+    }
+
+    #[test]
+    fn recovery_contract_rejects_empty_output_bytes() {
+        let (_dir, mut artifact) = recovery_contract_fixture();
+        std::fs::write(&artifact.output_path, b"").unwrap();
+        artifact.files[0] = ExportArtifactFile::from_staged_file(
+            &artifact.output_path,
+            &artifact.output_path,
+            None,
+        )
+        .unwrap();
+        check_recovery_contract(&artifact, false);
+    }
+
+    #[test]
+    fn recovery_contract_requires_unique_stem_tracks_and_paths() {
+        let (_dir, mut artifact) = recovery_contract_fixture();
+        artifact.scope = ExportSignalScope::TrackStems;
+        artifact.files[0].track_id = Some(TrackId::from_uuid(uuid::Uuid::new_v4()));
+        let other = artifact.output_path.with_file_name("other.wav");
+        std::fs::copy(&artifact.output_path, &other).unwrap();
+        artifact.files.push(
+            ExportArtifactFile::from_staged_file(
+                &other,
+                &other,
+                Some(TrackId::from_uuid(uuid::Uuid::new_v4())),
+            )
+            .unwrap(),
+        );
+        check_recovery_contract(&artifact, true);
+        let valid = artifact.clone();
+        artifact.files[1].track_id = artifact.files[0].track_id;
+        check_recovery_contract(&artifact, false);
+        artifact = valid.clone();
+        artifact.files[1].path = artifact.files[0].path.clone();
+        check_recovery_contract(&artifact, false);
+        artifact = valid;
+        artifact.files[1].track_id = None;
+        check_recovery_contract(&artifact, false);
     }
 
     #[test]

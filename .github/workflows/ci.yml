@@ -31,6 +31,7 @@ jobs:
         run: |
           python3 -m unittest discover -s scripts -p test_ci_changes.py
           python3 -m unittest discover -s scripts -p test_ci_toolchain.py
+          python3 -m unittest discover -s scripts -p test_ci_export_manifest.py
       - name: Select CI gates
         id: diff
         run: python3 scripts/ci_changes.py
@@ -67,6 +68,9 @@ jobs:
       - name: Verify npm starts in the Windows login terminal
         if: runner.os == 'Windows'
         run: cargo test -p float-desktop --lib acp::executable::tests::windows_npm_can_start_in_a_login_terminal -- --exact --ignored --test-threads=1
+      - name: Verify Windows export manifest publication and recovery
+        if: runner.os == 'Windows'
+        run: cargo test -p float-engine --lib service::export_artifact_provenance_tests -- --test-threads=1
       - name: Verify native callbacks without the VST3 SDK
         if: runner.os == 'Windows'
         env:

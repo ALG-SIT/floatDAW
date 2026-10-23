@@ -157,7 +157,7 @@ fn job_status(value: &Value, facts: &mut serde_json::Map<String, Value>) {
     if let Some(status) = value["status"].as_str()
         && matches!(
             status,
-            "pending" | "running" | "completed" | "failed" | "cancelled"
+            "pending" | "running" | "completed" | "failed" | "cancelled" | "interrupted"
         )
     {
         facts.insert("status".into(), json!(status));
@@ -223,7 +223,25 @@ pub(super) fn outcome(api: &ToolApi, result: Result<&Value, &ToolError>) -> Valu
     }
     match result {
         Ok(value) => {
-            measurement(value, &mut facts);
+            if value["scope"] == "project_mix" && value["job_id"].is_string() {
+                if value["status"] == "completed" && value["result"].is_object() {
+                    measurement(&value["result"], &mut facts);
+                    facts.insert("render_scope".into(), json!("project_mix"));
+                    if let Some(recovered) = value["recovered"].as_bool() {
+                        facts.insert("recovered".into(), json!(recovered));
+                    }
+                    if let Some(source) = value["result_source"].as_str()
+                        && matches!(source, "persisted_record" | "worker_output")
+                    {
+                        facts.insert("result_source".into(), json!(source));
+                    }
+                    if value["result_verification"] == "not_reverified" {
+                        facts.insert("result_verification".into(), json!("not_reverified"));
+                    }
+                }
+            } else {
+                measurement(value, &mut facts);
+            }
             revisions(value, &mut facts);
             if let Some(value) = display(&value["summary"]) {
                 facts.insert("summary".into(), json!(value));
@@ -247,6 +265,106 @@ pub(super) fn outcome(api: &ToolApi, result: Result<&Value, &ToolError>) -> Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn analysis_job_public_outcome_preserves_completed_measurements_only() {
+        use float_tools::{
+            AnalysisJobDurability, AnalysisJobScope, AnalysisJobState, AnalysisJobStatus,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (service, runtime, _) =
+            float_tools::open_project_service(dir.path(), "activity").unwrap();
+        drop(runtime);
+        let api = ToolApi::new(
+            service,
+            "activity",
+            float_core::PermissionLevel::ReadOnly,
+            None,
+        );
+        let result = float_tools::ProjectAnalysisResult {
+            revision: 17,
+            range: float_tools::SampleRange {
+                start_sample: 128,
+                end_sample: 256,
+            },
+            project_end_sample: 1024,
+            truncated: true,
+            fidelity: float_tools::PreviewFidelity::Full,
+            analysis: float_dsp::analyze_interleaved(
+                &[1.2; 256],
+                2,
+                48_000,
+                float_dsp::AnalysisKind::Full,
+            ),
+            stereo: None,
+        };
+        for recovered in [false, true] {
+            let mut status = AnalysisJobStatus {
+                job_id: uuid::Uuid::new_v4().to_string(),
+                status: AnalysisJobState::Completed,
+                scope: AnalysisJobScope::ProjectMix,
+                durability: AnalysisJobDurability::Project,
+                durable: true,
+                result: Some(result.clone()),
+                error: None,
+                recovered,
+                result_source: Some(
+                    if recovered {
+                        "persisted_record"
+                    } else {
+                        "worker_output"
+                    }
+                    .into(),
+                ),
+                result_verification: recovered.then(|| "not_reverified".into()),
+            };
+            let value = serde_json::to_value(&status).unwrap();
+            let facts = outcome(&api, Ok(&value));
+            assert_eq!(
+                facts["measurement_revision"], 17,
+                "completed nested result must be projected"
+            );
+            assert_eq!(facts["observed_revision"], 0);
+            assert!(facts.get("revision").is_none());
+            assert_eq!(facts["range"], value["result"]["range"]);
+            assert_eq!(facts["render_scope"], "project_mix");
+            assert_eq!(facts["fidelity"]["status"], "full");
+            assert_eq!(facts["truncated"], true);
+            assert_eq!(facts["full_project_analysis"], false);
+            assert_eq!(
+                facts["clipping_interval_count"],
+                value["result"]["analysis"]["diagnostics"]["clipping"]
+                    .as_array()
+                    .unwrap()
+                    .len()
+            );
+            assert_eq!(facts["recovered"], recovered);
+            assert_eq!(facts["result_source"], value["result_source"]);
+            assert_eq!(facts["result_verification"], value["result_verification"]);
+            for state in [
+                AnalysisJobState::Pending,
+                AnalysisJobState::Running,
+                AnalysisJobState::Failed,
+                AnalysisJobState::Interrupted,
+            ] {
+                status.status = state;
+                // Even a malformed wrapper must not promote an incomplete result.
+                let value = serde_json::to_value(&status).unwrap();
+                let facts = outcome(&api, Ok(&value));
+                for key in [
+                    "measurement_revision",
+                    "range",
+                    "render_scope",
+                    "fidelity",
+                    "truncated",
+                    "clipping_interval_count",
+                    "frames",
+                ] {
+                    assert!(facts.get(key).is_none(), "incomplete jobs must omit {key}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn measurement_render_scope_is_closed_and_preserves_signal_identity() {
         for scope in ["project_mix", "isolated_track", "isolated_clip"] {

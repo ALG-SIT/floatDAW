@@ -20,12 +20,32 @@ const activityMethods: Record<string, string> = {
   get_history: "read_observation", get_factory_instrument_catalog: "list_sounds",
   load_factory_instrument: "set_instrument", load_factory_drum_kit: "set_instrument",
   execute_commands: "edit_commands", propose_commands: "edit_commands", render_preview: "measure_mix", compare_preview: "measure_mix", analyze_project: "measure_mix", analyze_audio: "measure_mix", read_production_skill: "read_skill",
+  start_analysis_job: "measure_mix", get_analysis_job_status: "measure_mix",
 };
 function acpTimeline(entries: AcpEntry[], settled: ReturnType<typeof emptyAcpView>["settled"], t: (key: MessageKey, params?: Record<string, string | number>) => string): PartnerActivity {
   const timeline: ActivityEntry[] = entries.filter(entry => entry.kind === "tool").map((entry, index) => {
-    const status = entry.status === "completed" || entry.status === "succeeded" ? "ok" : entry.status === "failed" ? "failed" : "running";
+    let status: "ok" | "failed" | "running" = entry.status === "completed" || entry.status === "succeeded" ? "ok" : entry.status === "failed" ? "failed" : "running";
     const method = entry.facts?.method ?? (entry.title ?? "").split(/[./:]/).at(-1) ?? "";
     const input = entry.facts?.input ?? {}; const outcome = entry.facts?.outcome ?? {};
+    const analysisJob = method === "start_analysis_job" || method === "get_analysis_job_status";
+    let jobLabel: string | undefined;
+    if (analysisJob) {
+      // Tool-call completion only acknowledges the request. The job has its own lifecycle.
+      const lifecycle = outcome.status;
+      if (status === "failed" || lifecycle === "failed" || lifecycle === "interrupted") {
+        status = "failed";
+        jobLabel = t(lifecycle === "interrupted" ? "acp.analysisInterrupted" : "partner.activityFailedMeasureMix");
+      } else if (status === "ok" && lifecycle === "completed" && method === "start_analysis_job") {
+        // AnalysisJobStarted has no result, even if completion races with this response.
+        jobLabel = t("acp.analysisAccepted");
+      } else if (status === "ok" && lifecycle === "completed" && typeof outcome.measurement_revision === "number") {
+        // The dispatcher emits measurement_revision only from a returned result.
+        jobLabel = undefined;
+      } else {
+        status = "running";
+        jobLabel = t(lifecycle === "running" ? "partner.activityMeasureMix" : "acp.analysisChecking");
+      }
+    }
     const target = input.track ?? input.name;
     const instrument = input.instrument === "builtin:float.drums" ? t("drums.title") : input.instrument === "builtin:float.synth" ? t("synth.title") : input.instrument === "builtin:float.sampler" ? t("sampler.title") : input.instrument;
     const detail = [instrument, input.bars ? t("acp.activityBars", { bars: String(input.bars) }) : "", typeof input.gain_db === "number" ? `${input.gain_db} dB` : "", input.kind, input.skill_id, input.method,
@@ -36,6 +56,8 @@ function acpTimeline(entries: AcpEntry[], settled: ReturnType<typeof emptyAcpVie
       typeof outcome.render_scope === "string" ? `scope ${outcome.render_scope.replace(/_/g, " ")}` : "",
       typeof outcome.measurement_revision === "number" ? `measurement r${outcome.measurement_revision}` : "",
       typeof outcome.observed_revision === "number" && typeof outcome.measurement_revision === "number" && outcome.observed_revision !== outcome.measurement_revision ? `observed r${outcome.observed_revision}` : "",
+      outcome.recovered === true && outcome.result_source === "persisted_record" ? "persisted record" : "",
+      outcome.recovered === true && outcome.result_verification === "not_reverified" ? "not reverified" : "",
       typeof outcome.range_start_sample === "number" && typeof outcome.range_end_sample === "number" ? `range ${outcome.range_start_sample}\u2013${outcome.range_end_sample} samples` : "",
       typeof outcome.project_end_sample === "number" ? `project end ${outcome.project_end_sample} samples` : "",
       outcome.fidelity_status ? `fidelity ${outcome.fidelity_status}` : "",
@@ -43,7 +65,7 @@ function acpTimeline(entries: AcpEntry[], settled: ReturnType<typeof emptyAcpVie
       outcome.full_project_analysis === false ? "partial project" : outcome.full_project_analysis === true ? "full project" : "",
       typeof outcome.change_count === "number" ? t("acp.activityChanges", { count: outcome.change_count }) : "", outcome.error_code, outcome.error_message, outcome.summary,
       outcome.commit_applied === true || outcome.outcome === "committed_save_failed" ? t("acp.activityCommitted") : "", outcome.truncated === true ? t("analysis.truncated") : ""].filter(Boolean).map(String).join(" · ");
-    const customLabel = method === "analyze_audio" ? t("acp.activityMeasurement") : method === "execute_commands" && typeof input.label === "string" ? input.label : /[\u3040-\u30ff\u3400-\u9fff]/u.test(method) ? method : undefined;
+    const customLabel = jobLabel ?? (method === "analyze_audio" ? t("acp.activityMeasurement") : method === "execute_commands" && typeof input.label === "string" ? input.label : /[\u3040-\u30ff\u3400-\u9fff]/u.test(method) ? method : undefined);
     return { kind: "step", id: `acp-${entry.id}`, stepId: entry.id, tool: activityMethods[method] ?? method, status, label: customLabel, target: typeof target === "string" ? target : undefined, detail };
   });
   if (settled) {

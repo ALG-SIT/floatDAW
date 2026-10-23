@@ -203,6 +203,12 @@ export function applyAcpEvents(current: AcpView, events: unknown[]): AcpView {
         else if (typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) outcome[key] = value;
       }
       const observed = object(event.outcome);
+      if ((method === "start_analysis_job" || method === "get_analysis_job_status")
+        && (observed.status === "pending" || observed.status === "running" || observed.status === "completed"
+          || observed.status === "failed" || observed.status === "interrupted")) outcome.status = observed.status;
+      if (typeof observed.recovered === "boolean") outcome.recovered = observed.recovered;
+      if (observed.result_source === "persisted_record" || observed.result_source === "worker_output") outcome.result_source = observed.result_source;
+      if (observed.result_verification === "not_reverified") outcome.result_verification = observed.result_verification;
       const scope = observed.render_scope;
       if (scope === "project_mix" || scope === "isolated_track" || scope === "isolated_clip") outcome.render_scope = scope;
       const range = object(observed.range);

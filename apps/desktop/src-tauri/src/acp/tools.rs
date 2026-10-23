@@ -71,6 +71,8 @@ fn allowed(name: &str) -> bool {
             | "set_plugin_parameter"
             | "analyze_audio"
             | "analyze_project"
+            | "start_analysis_job"
+            | "get_analysis_job_status"
             | "render_preview"
             | "compare_preview"
             | "propose_commands"
@@ -421,6 +423,106 @@ pub(super) async fn serve(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn analysis_jobs_are_visible_and_dispatch_with_read_only_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, runtime, _) =
+            float_tools::open_project_service(dir.path(), "read-only-jobs").unwrap();
+        drop(runtime);
+        let api = Arc::new(ToolApi::new(
+            service,
+            "read-only-jobs",
+            float_core::PermissionLevel::ReadOnly,
+            None,
+        ));
+        let catalog: Vec<_> = api
+            .shared_agent_tool_descriptions()
+            .into_iter()
+            .filter(|tool| allowed(&tool.method))
+            .map(|tool| tool.method)
+            .collect();
+        for name in ["start_analysis_job", "get_analysis_job_status"] {
+            assert!(
+                catalog.iter().any(|method| method == name),
+                "catalog must expose {name}"
+            );
+        }
+        let mut gate = Gate {
+            api: Some(api.clone()),
+            ..Gate::default()
+        };
+        for name in ["start_analysis_job", "get_analysis_job_status"] {
+            let schema = gate.call("get_agent_tool_schema", json!({"method":name}));
+            assert_ne!(schema.is_error, Some(true));
+            assert_eq!(schema.structured_content.unwrap()["method"], name);
+        }
+        let started = gate.call(
+            "start_analysis_job",
+            json!({"range":{"start_sample":0,"end_sample":128}}),
+        );
+        assert_ne!(
+            started.is_error,
+            Some(true),
+            "ReadOnly must allow analysis start: {started:?}"
+        );
+        let id = started.structured_content.unwrap()["job_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let polled = gate.call("get_analysis_job_status", json!({"job_id":id}));
+            assert_ne!(polled.is_error, Some(true), "ReadOnly must allow polling");
+            let status = polled.structured_content.unwrap();
+            if status["status"] == "completed" {
+                assert_eq!(status["result"]["revision"], 0);
+                break;
+            }
+            assert!(
+                matches!(status["status"].as_str(), Some("pending" | "running")),
+                "analysis failed: {status}"
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "analysis job did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for name in [
+            "get_agent_tools",
+            "adopt_draft",
+            "request_draft_confirmation",
+            "get_export_artifact",
+        ] {
+            assert!(!catalog.iter().any(|method| method == name));
+            assert_eq!(gate.call(name, json!({})).is_error, Some(true));
+        }
+        use float_core::{AddTrack, Batch, Command, TrackId, TrackKind};
+        let batch = Batch::new(
+            "denied",
+            vec![Command::AddTrack(AddTrack {
+                id: TrackId::from_uuid(uuid::Uuid::new_v4()),
+                kind: TrackKind::Audio,
+                name: "denied".into(),
+            })],
+        );
+        let denied = gate.call(
+            "execute_commands",
+            json!({"batch":batch,"expected_revision":0}),
+        );
+        assert_eq!(denied.is_error, Some(true));
+        assert_eq!(
+            denied.structured_content.unwrap()["code"],
+            "permission_denied"
+        );
+        assert_eq!(api.current_project().unwrap().1, 0);
+        gate.api = None;
+        assert_eq!(
+            gate.call("start_analysis_job", json!({})).is_error,
+            Some(true)
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn actual_http_mcp_stream_keeps_progress_and_final_result() {

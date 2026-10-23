@@ -98,6 +98,10 @@ pub struct AnalysisJobStatus {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct JobRecord {
     version: u32,
+    // Insertion order survives recovery. Legacy records precede sequenced records;
+    // their UUID provides a stable tie-breaker when historical order is unavailable.
+    #[serde(default)]
+    insertion_sequence: u64,
     job_id: Uuid,
     project_id: ProjectId,
     status: AnalysisJobState,
@@ -362,8 +366,9 @@ impl AnalysisJobStore {
         } else {
             AnalysisJobDurability::ProcessOnly
         };
-        let record = JobRecord {
+        let mut record = JobRecord {
             version: 1,
+            insertion_sequence: 0,
             job_id,
             project_id: self.project_id,
             status: AnalysisJobState::Pending,
@@ -396,11 +401,19 @@ impl AnalysisJobStore {
                 "The project already has the maximum number of active analysis jobs.",
             ));
         }
+        record.insertion_sequence = state
+            .records
+            .values()
+            .map(|record| record.insertion_sequence)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(persistence_unavailable)?;
         while state.records.len() >= MAX_JOBS {
             let oldest = state
                 .records
                 .values()
-                .find(|record| {
+                .filter(|record| {
                     matches!(
                         record.status,
                         AnalysisJobState::Completed
@@ -408,6 +421,7 @@ impl AnalysisJobStore {
                             | AnalysisJobState::Interrupted
                     )
                 })
+                .min_by_key(|record| (record.insertion_sequence, record.job_id))
                 .map(|record| record.job_id)
                 .ok_or_else(|| {
                     ToolError::new(
@@ -638,6 +652,106 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_records_load_and_prune_by_uuid_before_sequenced_records() {
+        let project = tempfile::tempdir().unwrap();
+        let project_id = ProjectId::from_uuid(Uuid::new_v4());
+        let directory = project.path().join(STORAGE_DIR);
+        fs::create_dir(&directory).unwrap();
+        for index in 1..=MAX_JOBS {
+            let id = Uuid::from_u128(index as u128);
+            let legacy = serde_json::json!({
+                "version":1, "job_id":id, "project_id":project_id,
+                "status":"failed", "durability":"project", "durable":true,
+                "range":null, "result":null, "error":"failed"
+            });
+            fs::write(
+                directory.join(format!("{id}.json")),
+                serde_json::to_vec(&legacy).unwrap(),
+            )
+            .unwrap();
+        }
+        let store = AnalysisJobStore::attach(Some(project.path().to_owned()), project_id, 1);
+        assert!(store.status(Uuid::from_u128(1)).unwrap().recovered);
+        let new = store.reserve(None).unwrap();
+        assert_eq!(new.insertion_sequence, 1);
+        assert!(store.status(Uuid::from_u128(1)).is_err());
+        assert!(store.status(Uuid::from_u128(2)).is_ok());
+        assert_eq!(
+            store.status(new.job_id).unwrap().status,
+            AnalysisJobState::Pending
+        );
+    }
+
+    #[test]
+    fn pruning_retains_newest_terminal_jobs_in_memory() {
+        check_pruning(false);
+    }
+
+    #[test]
+    fn pruning_retains_newest_terminal_jobs_after_reload() {
+        check_pruning(true);
+    }
+
+    fn check_pruning(reload: bool) {
+        let project = tempfile::tempdir().unwrap();
+        let project_id = ProjectId::from_uuid(Uuid::new_v4());
+        let mut store = AnalysisJobStore::attach(Some(project.path().to_owned()), project_id, 1);
+        let active = store.reserve(None).unwrap().job_id;
+        let mut terminal = std::collections::VecDeque::new();
+        for _ in 0..(MAX_JOBS - 1) {
+            let job = store.reserve(None).unwrap();
+            store
+                .transition(
+                    job.job_id,
+                    AnalysisJobState::Failed,
+                    None,
+                    Some("failed".into()),
+                )
+                .unwrap();
+            terminal.push_back(job.job_id);
+        }
+        if reload {
+            drop(store);
+            store = AnalysisJobStore::attach(Some(project.path().to_owned()), project_id, 1);
+            assert_eq!(
+                store.status(active).unwrap().status,
+                AnalysisJobState::Interrupted
+            );
+            // Recovery makes the oldest active job terminal, so it is evicted first.
+            terminal.push_front(active);
+        }
+        for _ in 0..MAX_JOBS {
+            let oldest = terminal.pop_front().unwrap();
+            let job = store.reserve(None).unwrap();
+            assert!(
+                store.status(oldest).is_err(),
+                "oldest terminal record must be pruned (reload={reload})"
+            );
+            for retained in &terminal {
+                assert!(
+                    store.status(*retained).is_ok(),
+                    "newer terminal record must survive"
+                );
+            }
+            if !reload {
+                assert_eq!(
+                    store.status(active).unwrap().status,
+                    AnalysisJobState::Pending
+                );
+            }
+            store
+                .transition(
+                    job.job_id,
+                    AnalysisJobState::Failed,
+                    None,
+                    Some("failed".into()),
+                )
+                .unwrap();
+            terminal.push_back(job.job_id);
+        }
+    }
+
+    #[test]
     fn a_reloaded_pending_job_becomes_interrupted() {
         let project = tempfile::tempdir().unwrap();
         let project_id = ProjectId::from_uuid(Uuid::new_v4());
@@ -645,6 +759,7 @@ mod tests {
         let id = Uuid::new_v4();
         let record = JobRecord {
             version: 1,
+            insertion_sequence: 0,
             job_id: id,
             project_id,
             status: AnalysisJobState::Running,
@@ -688,6 +803,7 @@ mod tests {
         store
             .write_record(&JobRecord {
                 version: 1,
+                insertion_sequence: 0,
                 job_id: id,
                 project_id,
                 status: AnalysisJobState::Completed,
@@ -717,6 +833,7 @@ mod tests {
         let capped_end = start_sample + crate::api::MAX_PROJECT_ANALYSIS_FRAMES;
         let record = JobRecord {
             version: 1,
+            insertion_sequence: 0,
             job_id: Uuid::new_v4(),
             project_id,
             status: AnalysisJobState::Completed,
@@ -785,6 +902,7 @@ mod tests {
         let id = Uuid::new_v4();
         let malformed = JobRecord {
             version: 1,
+            insertion_sequence: 0,
             job_id: id,
             project_id,
             status: AnalysisJobState::Completed,
@@ -842,6 +960,7 @@ mod tests {
             let id = Uuid::new_v4();
             let record = JobRecord {
                 version: 1,
+                insertion_sequence: 0,
                 job_id: id,
                 project_id,
                 status: AnalysisJobState::Failed,
