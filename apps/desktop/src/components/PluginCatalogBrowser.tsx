@@ -189,6 +189,7 @@ export function PluginCatalogBrowser({
 
   const browser = (
     <div ref={browserRef} className={`effect-browser plugin-catalog-browser${overlay ? " plugin-ux-picker" : ""}`} role="dialog" aria-label={ariaLabel} aria-modal="false" style={overlay ? { top: position.top, left: position.left } : undefined}>
+      <p className="track-bulk-hint">{t(roles.includes("instrument") ? "trackBulk.instrumentFocus" : "trackBulk.effectsSelection")}</p>
       <input
         ref={searchRef}
         className="plugin-browser-search"
@@ -249,6 +250,8 @@ export function BrowserPluginResults({
   return (
     <>
       <p className="tree-label">{t("browser.tabPlugins")}</p>
+      <p className="track-bulk-hint">{t("trackBulk.instrumentFocus")}</p>
+      <p className="track-bulk-hint">{t("trackBulk.effectsSelection")}</p>
       {matches.map((plugin) => {
         const insertable = plugin.available && plugin.enabled && canInsert(plugin);
         return (

@@ -91,6 +91,34 @@ PowerShell のネイティブ引数 quoting を避ける場合、JSON-lines の
 Windows では Git Bash から実行する（PowerShell からは Git の bash.exe を指定できる）。
 ゴールデン回帰は `cargo test -p float-engine --test golden_render_0082`。
 
+### リモートUIの引数と破壊的操作の承認
+
+Automation RPCの`duplicate_tracks`は`track_ids`と`base_revision`を必須とする。
+従来の`trackIds`と`baseRevision`も受け付ける。両表記を渡す場合は、JSON値が同一のときだけ
+受け付け、異なる値は拒否する。revisionは`u64`の整数として検査し、文字列、浮動小数点数、
+負数、範囲外の値を変換しない。ネイティブTauriの呼び出しは従来どおりcamelCaseを使う。
+
+```sh
+floatctl --project P duplicate_tracks '{"track_ids":["<track UUID>"],"base_revision":1}'
+```
+
+ブラウザーのリモートアダプターは、`confirm_destructive`のバッチとrevisionを確認前に保存する。
+確認ダイアログにはバッチ名、全コマンドのJSON、対象revisionを表示する。取消、確認APIの欠如、
+確認APIの例外では`null`を返し、ネットワークへ送信しない。承認した場合だけ、保存した元の内容へ
+`approve:true`を付けて送信する。呼び出し側が`approve:true`を渡しても、このブラウザー確認を省略しない。
+ブラウザー側のrevisionはJavaScriptで正確に表せる非負の整数に限る。
+`duplicate_tracks`と`confirm_destructive`では呼び出し元のrevisionを必須とし、欠落時に現在値を補わない。
+
+リモートのUndo／Redoは、まず状態からrevisionを取得し、`base_revision`と`approve:false`で実行する。
+承認要求エラーのときだけ、操作名と対象revisionを表示して確認する。承認後も同じrevisionで一度だけ再送し、
+古いrevisionのエラーを再取得や再試行で回避しない。呼び出し側が`base_revision`を渡した場合はその値を使う。
+RPCのUndo／Redoは`base_revision`を省略した既存クライアントも受け付ける。
+
+ヘッドレスRPCはダイアログを出さない。`confirm_destructive`には真偽値の`approve`を必須とし、
+`false`なら適用せず`null`を返す。Undo／Redoの`approve`省略は未承認として扱い、破壊的な履歴移動を拒否する。
+真偽値以外の`approve`は拒否する。実ブラウザーの受け入れでは、Playwrightの`page`に明示的な
+`dialog`ハンドラーを登録し、表示したバッチとrevision、取消時の送信ゼロ、承認時の送信内容を検査する。
+
 ## ローカルループの検索と利用
 
 設定したLoopフォルダのWAVをローカルで解析し、`sound-library/loop-index.json`へ増分保存する。サイズと更新時刻が変わらず、現在のモデル空間に合うベクトルがある音源は再処理しない。新規音源や変更音源は4件ずつ読み込み、Gemmaへの推論は2件ずつ行う。GemmaモデルのID・revision・前処理が変わるとベクトルを作り直す。音声解析は最大60秒または16 Miサンプルを対象にし、結果に`truncated`と`analyzed_seconds`を含める。Gemmaが使えない場合はファイル名とタグで検索し、音声の意味による一致として報告しない。

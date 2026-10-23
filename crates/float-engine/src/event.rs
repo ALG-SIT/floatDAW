@@ -324,6 +324,26 @@ impl RtEventSender {
         }
     }
 
+    /// Preflights an ordered commit without using overflow mailboxes. Older
+    /// coalesced writes must drain first, or they could override this commit.
+    pub(crate) fn can_send_committed_batch(&self, count: usize) -> bool {
+        self.available_slots() >= count
+            && (count == 0
+                || self.overflow.iter().all(|slot| {
+                    slot.sequence.load(Ordering::Acquire)
+                        == slot.acknowledged.load(Ordering::Acquire)
+                }))
+    }
+
+    /// Whether the FIFO and all coalesced parameter mailboxes have been consumed.
+    /// Callers capturing vendor state must also exclude an active callback.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.producer.slots() == self.producer.buffer().capacity()
+            && self.overflow.iter().all(|slot| {
+                slot.sequence.load(Ordering::Acquire) == slot.acknowledged.load(Ordering::Acquire)
+            })
+    }
+
     /// Returns currently available queue slots.
     pub fn available_slots(&self) -> usize {
         self.producer.slots()
@@ -367,6 +387,9 @@ impl RtEventReceiver {
                 .take()
                 .expect("overflow cache must exist");
             self.consumed_overflow_sequences[slot] = sequence;
+            self.overflow[slot]
+                .acknowledged
+                .store(sequence, Ordering::Release);
             self.overflow_scan_needed = true;
             Some(event)
         } else {
@@ -427,6 +450,7 @@ pub(crate) fn event_queue(capacity: usize) -> (RtEventSender, RtEventReceiver) {
 }
 
 struct LatestSetParamSlot {
+    acknowledged: AtomicU64,
     state: AtomicU8,
     sequence: AtomicU64,
     sample_offset: AtomicU32,
@@ -441,6 +465,7 @@ struct LatestSetParamSlot {
 impl LatestSetParamSlot {
     const fn new() -> Self {
         Self {
+            acknowledged: AtomicU64::new(0),
             state: AtomicU8::new(0),
             sequence: AtomicU64::new(0),
             sample_offset: AtomicU32::new(0),
@@ -1009,5 +1034,43 @@ mod builtin_parameter_tests {
                 Some(parameter)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod capture_queue_tests {
+    use super::*;
+
+    #[test]
+    fn capture_waits_for_fifo_and_latest_coalesced_value() {
+        let (mut sender, mut receiver) = event_queue(1);
+        let event = |value| BlockEvent {
+            sample_offset: 0,
+            event: RtEvent::SetPluginParam {
+                instance: InstanceId::from_uuid(Uuid::from_u128(1)),
+                parameter: RtPluginParameter::ClapParamId(0),
+                value,
+                write: AutomationWrite::Commit,
+            },
+        };
+        assert!(sender.is_empty());
+        sender.send(1, event(1.0)).unwrap();
+        sender.send(1, event(2.0)).unwrap();
+        assert!(!sender.is_empty());
+        assert_eq!(receiver.pop(), Some(event(1.0)));
+        assert!(!sender.is_empty());
+        assert!(
+            !sender.can_send_committed_batch(1),
+            "older overflow must not override a later FIFO commit"
+        );
+        // Replace an overflow value after the FIFO drains. The older value's
+        // acknowledgement must not hide the new pending write.
+        sender.send(1, event(3.0)).unwrap();
+        sender.send(1, event(4.0)).unwrap();
+        assert_eq!(receiver.pop(), Some(event(3.0)));
+        assert!(!sender.is_empty());
+        assert_eq!(receiver.pop(), Some(event(4.0)));
+        assert!(sender.is_empty());
+        assert!(sender.can_send_committed_batch(1));
     }
 }

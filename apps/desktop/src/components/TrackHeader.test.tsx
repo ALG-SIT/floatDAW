@@ -55,7 +55,7 @@ it("reorders tracks through the existing track drag payload", async () => {
     setData: (type: string, value: string) => values.set(type, value),
     getData: (type: string) => values.get(type) ?? "",
   };
-  await act(async () => header.dispatchEvent(Object.assign(new Event("dragstart", { bubbles: true, cancelable: true }), { dataTransfer })));
+  await act(async () => host.querySelector<HTMLElement>(".track-reorder-handle")!.dispatchEvent(Object.assign(new Event("dragstart", { bubbles: true, cancelable: true }), { dataTransfer })));
   expect(values.get("application/x-float-track-id")).toBe(track.track_id);
   values.set("application/x-float-track-id", "source-track");
   await act(async () => header.dispatchEvent(Object.assign(new Event("drop", { bubbles: true, cancelable: true }), { dataTransfer })));
@@ -727,4 +727,22 @@ describe("inline automation clear confirm and menu divider", () => {
     await act(async () => root.unmount());
     host.remove();
   });
+});
+
+it("forwards selection modifiers but keeps controls from selecting or starting a track drag", async () => {
+  const onSelect = vi.fn();
+  const host = document.createElement("div"); document.body.append(host);
+  const root = createRoot(host);
+  await act(async () => root.render(<I18nProvider initialLanguage="en"><TrackHeader {...defaultProps} onSelect={onSelect} /></I18nProvider>));
+  const header = host.querySelector<HTMLElement>(".track-header")!;
+  expect(header.draggable).toBe(false);
+  await act(async () => header.dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: true, metaKey: true })));
+  expect(onSelect.mock.calls[0][0]).toMatchObject({ shiftKey: true, metaKey: true });
+  onSelect.mockClear();
+  await act(async () => host.querySelector<HTMLSelectElement>("select")!.click());
+  expect(onSelect).not.toHaveBeenCalled();
+  const drag = new Event("dragstart", { bubbles: true, cancelable: true });
+  header.querySelector(".track-color-chip")!.dispatchEvent(drag);
+  expect(drag.defaultPrevented).toBe(true);
+  await act(async () => root.unmount()); host.remove();
 });

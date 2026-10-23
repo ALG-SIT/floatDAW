@@ -103,6 +103,7 @@ impl CommandPolicy {
                         CommandKind::DeleteTrack,
                         CommandKind::DeleteClip,
                         CommandKind::ReplacePluginChain,
+                        CommandKind::RemoveEffect,
                         CommandKind::ClearAutomation,
                         CommandKind::DeleteAutomationPoint,
                     ],
@@ -519,23 +520,30 @@ impl CommandBus {
         project: &Project,
     ) -> Result<(), CommandError> {
         for command in &batch.commands {
-            let track = match command {
-                Command::InsertEffect(insert) => insert.track,
-                Command::ReplacePluginChain(replace) => replace.track,
+            let tracks = match command {
+                Command::InsertEffect(insert) => vec![insert.track],
+                Command::ReplacePluginChain(replace) => vec![replace.track],
+                Command::DuplicateTracks(copy) => copy
+                    .tracks
+                    .iter()
+                    .map(|id| copy.copied_track_id(*id))
+                    .collect(),
                 _ => continue,
             };
-            let Some(track_state) = project.track(track) else {
-                continue;
-            };
-            if track_state.chain().iter().any(|effect| {
-                effect.plugin_id().is_instrument()
-                    || self.resolved_instruments.contains(effect.plugin_id())
-            }) && track_state.chain().iter().any(|effect| {
-                effect.plugin_id().backend != crate::PluginBackendKind::BuiltIn
-                    && !self.resolved_instruments.contains(effect.plugin_id())
-                    && !self.resolved_effects.contains(effect.plugin_id())
-            }) {
-                return Err(CommandError::PluginRoleUnresolved(track));
+            for track in tracks {
+                let Some(track_state) = project.track(track) else {
+                    continue;
+                };
+                if track_state.chain().iter().any(|effect| {
+                    effect.plugin_id().is_instrument()
+                        || self.resolved_instruments.contains(effect.plugin_id())
+                }) && track_state.chain().iter().any(|effect| {
+                    effect.plugin_id().backend != crate::PluginBackendKind::BuiltIn
+                        && !self.resolved_instruments.contains(effect.plugin_id())
+                        && !self.resolved_effects.contains(effect.plugin_id())
+                }) {
+                    return Err(CommandError::PluginRoleUnresolved(track));
+                }
             }
         }
         Ok(())
@@ -734,7 +742,16 @@ impl CommandBus {
         for (instance, identity, old_hash, new_hash, clear_parameter_overrides) in changes {
             let is_explicit_boundary = |entry: &HistoryEntry| {
                 entry.forward_commands().iter().any(|command| {
-                    matches!(command, Command::LoadPluginPreset(preset) if preset.instance == instance)
+                    // Each command-authored plug-in edit owns exact before/after
+                    // states, even in a mixed batch or the redo tail. Rebasing
+                    // either side would replace its values with the newest blob.
+                    match command {
+                        Command::LoadPluginPreset(command) => command.instance == instance,
+                        Command::SetEffectParam(command) => command.instance == instance,
+                        Command::SetPluginMedia(command) => command.instance == instance,
+                        Command::SetEffectEnabled(command) => command.instance == instance,
+                        _ => false,
+                    }
                 })
             };
             let start = self.history[..self.history_cursor]
@@ -1213,6 +1230,7 @@ fn inverse_history_kind(kind: CommandKind) -> CommandKind {
         // UpsertSend is handled with its before/after route presence above.
         CommandKind::UpsertSend => CommandKind::UpsertSend,
         CommandKind::RemoveSend => CommandKind::UpsertSend,
+        CommandKind::RemoveEffect => CommandKind::InsertEffect,
         CommandKind::AddMarker => CommandKind::DeleteMarker,
         CommandKind::DeleteMarker => CommandKind::AddMarker,
         other => other,
@@ -1235,6 +1253,24 @@ fn dry_run_apply(
     let mut draft = project.clone();
     for command in &batch.commands {
         apply_command(command, &mut draft)?;
+        if let Command::DuplicateTracks(copy) = command {
+            for id in &copy.tracks {
+                let track = copy.copied_track_id(*id);
+                if draft.track(track).is_some_and(|track| {
+                    track
+                        .chain()
+                        .iter()
+                        .filter(|effect| {
+                            effect.plugin_id().is_instrument()
+                                || instruments.contains(effect.plugin_id())
+                        })
+                        .count()
+                        > 1
+                }) {
+                    return Err(CommandError::MultipleInstruments(track));
+                }
+            }
+        }
         let track = match command {
             Command::InsertEffect(insert) => {
                 let effect = draft
@@ -1289,6 +1325,8 @@ fn build_structured_diff(
 
 #[cfg(test)]
 mod plugin_capture_history_tests {
+    include!("command_bus/plugin_state_boundary_tests.rs");
+
     use super::*;
     use crate::{
         Db, InstanceId, PluginBackendKind, PluginId, TrackId, TrackKind, TrackMixState, TrackParam,

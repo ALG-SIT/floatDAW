@@ -4,6 +4,15 @@ import type { MessageKey } from "./en";
 /** Portuguese (Brazilian) UI dictionary. Keys must exactly match the English dictionary. */
 export const pt: Record<MessageKey, string> = {
   ...en,
+  "send.expand": "Expandir controles de envio",
+  "send.createBus": "Criar bus e envio",
+  "send.operationFailed": "Falha ao alterar o envio. Tente novamente.",
+  "send.selfRoute": "Uma faixa não pode enviar para si mesma.",
+  "send.duplicateRoute": "Já existe um envio para esta faixa. Edite o envio existente.",
+  "send.cycleRoute": "Este envio criaria um ciclo de roteamento.",
+  "send.invalidRoute": "Este destino ou porta de plugin está indisponível.",
+  "send.pluginOutputPreFader": "As saídas do plugin são sempre captadas antes do fader da faixa.",
+
   "piano.eventValue": "Valor do evento",
   "piano.expression": "Expressão",
   "hub.columnName": "Nome",
@@ -157,6 +166,10 @@ export const pt: Record<MessageKey, string> = {
   "export.completedDegraded": "Exportação concluída com avisos: {warnings}",
   "export.error": "Erro: {message}",
   "export.pluginsUnavailable": "Exportação interrompida: {count} plug-in(s) não puderam iniciar, então o arquivo não soaria como a reprodução. {plugins}. Verifique novamente os plug-ins em Ajustes, ou substitua ou desative esses plug-ins, e exporte de novo.",
+  "trackBulk.duplicate": "Duplicar faixas selecionadas",
+  "trackBulk.reorder": "Arraste para reordenar {name}",
+  "trackBulk.instrumentFocus": "Os instrumentos aplicam-se apenas à faixa em foco. Os outros instrumentos selecionados são mantidos.",
+  "trackBulk.effectsSelection": "Os efeitos são adicionados às faixas selecionadas compatíveis. Um destino não selecionado afeta apenas essa faixa.",
   "track.delete": "Excluir faixa",
   "track.rename": "Renomear",
   "track.changeColor": "Alterar cor",

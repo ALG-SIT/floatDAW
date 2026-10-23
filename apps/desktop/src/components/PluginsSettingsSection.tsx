@@ -330,6 +330,7 @@ export function PluginsSettingsSection({
         </button>
       </div>
 
+      {onInsertPlugin && <p className="track-bulk-hint">{t("trackBulk.instrumentFocus")} {t("trackBulk.effectsSelection")}</p>}
       {/* Search and Filters */}
       <div className="plugins-filters-row">
         <div className="plugins-search-input-wrapper">

@@ -2329,6 +2329,176 @@ impl Project {
         Ok(())
     }
 
+    pub(crate) fn duplicate_tracks(
+        &mut self,
+        command: &crate::DuplicateTracks,
+    ) -> Result<(), crate::CommandError> {
+        use crate::CommandError;
+        if command.tracks.is_empty() || command.seed.is_nil() {
+            return Err(CommandError::InvalidTrackDuplication);
+        }
+        for (index, id) in command.tracks.iter().enumerate() {
+            let track = self.track(*id).ok_or(CommandError::TrackNotFound(*id))?;
+            if track.kind() == TrackKind::Master || command.tracks[..index].contains(id) {
+                return Err(CommandError::InvalidTrackDuplication);
+            }
+        }
+        // Bijective within each entity domain, deterministic across dry-run/replay.
+        let remap = |id: Uuid, domain: u128| {
+            Uuid::from_u128(id.as_u128().rotate_left(17) ^ command.seed.as_u128() ^ domain)
+        };
+        let track_ids = command
+            .tracks
+            .iter()
+            .map(|id| (*id, command.copied_track_id(*id)))
+            .collect::<std::collections::HashMap<_, _>>();
+        let instance_ids = command
+            .tracks
+            .iter()
+            .filter_map(|id| self.track(*id))
+            .flat_map(|track| track.chain())
+            .map(|effect| {
+                (
+                    effect.id(),
+                    InstanceId::from_uuid(remap(effect.id().as_uuid(), 0x706c7567696e)),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        let slot = |id: InstanceId| format!("slot-{}", id.as_uuid());
+        let mut copies = Vec::with_capacity(command.tracks.len());
+        for id in &command.tracks {
+            let mut copy = self.track(*id).expect("validated source").clone();
+            copy.id = track_ids[id];
+            copy.name = format!("{} (copy)", copy.name);
+            for clip in copy.clips_mut() {
+                clip.id = crate::ClipId::from_uuid(remap(clip.id.as_uuid(), 0x636c6970));
+            }
+            for effect in copy.chain_mut() {
+                effect.id = instance_ids[&effect.id];
+                effect.stable_slot_id = slot(effect.id);
+            }
+            for lane in copy.automation_mut() {
+                lane.id = AutomationLaneId::from_uuid(remap(lane.id.as_uuid(), 0x6c616e65));
+                match &mut lane.target {
+                    AutomationTarget::Plugin {
+                        instance_id,
+                        stable_slot_id,
+                        ..
+                    } => {
+                        // Even an orphan must not reconnect to an original instance/slot.
+                        *instance_id =
+                            instance_ids.get(instance_id).copied().unwrap_or_else(|| {
+                                InstanceId::from_uuid(remap(instance_id.as_uuid(), 0x706c7567696e))
+                            });
+                        *stable_slot_id = slot(*instance_id);
+                    }
+                    AutomationTarget::TrackFader { track }
+                    | AutomationTarget::TrackPan { track } => {
+                        if let Some(id) = track_ids.get(track) {
+                            *track = *id;
+                        }
+                    }
+                }
+            }
+            copies.push(copy);
+        }
+        let existing_effects = self
+            .tracks()
+            .iter()
+            .flat_map(|track| track.chain())
+            .collect::<Vec<_>>();
+        let existing_lanes = self
+            .tracks()
+            .iter()
+            .flat_map(|track| track.automation())
+            .collect::<Vec<_>>();
+        let mut copied_instances = std::collections::HashSet::new();
+        let mut copied_lanes = std::collections::HashSet::new();
+        for copy in &copies {
+            for effect in copy.chain() {
+                if !copied_instances.insert(effect.id())
+                    || existing_effects.iter().any(|old| {
+                        old.id() == effect.id() || old.stable_slot_id() == effect.stable_slot_id()
+                    })
+                {
+                    return Err(CommandError::DuplicateEffect(effect.id()));
+                }
+            }
+            for lane in copy.automation() {
+                if !copied_lanes.insert(lane.id())
+                    || existing_lanes.iter().any(|old| old.id() == lane.id())
+                {
+                    return Err(CommandError::InvalidTrackDuplication);
+                }
+            }
+        }
+        let sends = self
+            .mixer()
+            .sends()
+            .iter()
+            .filter(|send| track_ids.contains_key(&send.source))
+            .map(|send| -> Result<_, CommandError> {
+                // Preserve existing routing semantics, including a main route to
+                // Master. UpsertSend currently has a narrower destination policy;
+                // copying an existing route must not reinterpret it as a new send.
+                let source = self
+                    .track(send.source)
+                    .ok_or(CommandError::TrackNotFound(send.source))?;
+                let destination = self
+                    .track(send.destination)
+                    .ok_or(CommandError::TrackNotFound(send.destination))?;
+                for (port, owner) in [
+                    (send.source_output.as_ref(), source),
+                    (send.destination_input.as_ref(), destination),
+                ] {
+                    if let Some(port) = port
+                        && !owner
+                            .chain()
+                            .iter()
+                            .any(|effect| effect.id() == port.instance)
+                    {
+                        return Err(CommandError::EffectNotFound(port.instance));
+                    }
+                }
+                let mut copy = send.clone();
+                copy.source = track_ids[&send.source];
+                if let Some(port) = &mut copy.source_output {
+                    port.instance = *instance_ids
+                        .get(&port.instance)
+                        .ok_or(CommandError::EffectNotFound(port.instance))?;
+                }
+                if let Some(destination) = track_ids.get(&send.destination) {
+                    copy.destination = *destination;
+                    if let Some(port) = &mut copy.destination_input {
+                        port.instance = *instance_ids
+                            .get(&port.instance)
+                            .ok_or(CommandError::EffectNotFound(port.instance))?;
+                    }
+                }
+                Ok(copy)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // Insert each copy next to its source, preserving the source ordering.
+        for copy in copies {
+            if self.track(copy.id()).is_some() {
+                return Err(CommandError::DuplicateTrack(copy.id()));
+            }
+            let source = command
+                .tracks
+                .iter()
+                .find(|id| track_ids[id] == copy.id())
+                .expect("mapped source");
+            let index = self
+                .tracks()
+                .iter()
+                .position(|track| track.id() == *source)
+                .expect("source exists");
+            self.tracks_mut().insert(index + 1, copy);
+        }
+        self.mixer_mut().sends_mut().extend(sends);
+        Ok(())
+    }
+
     /// Returns a mutable reference to the tracks list.
     pub fn tracks_mut(&mut self) -> &mut Vec<Track> {
         Arc::make_mut(&mut self.tracks)

@@ -1,4 +1,6 @@
-import React, { useCallback, useMemo } from "react";
+import React, { useCallback, useMemo, useRef, useState, useId } from "react";
+import { createPortal } from "react-dom";
+import { useModalFocus } from "../useModalFocus";
 import { Icon } from "./Icon";
 import Knob from "./Knob";
 import { useI18n } from "../i18n";
@@ -11,6 +13,9 @@ import type {
   TrackDetail,
 } from "../types";
 import "./track-sends-ux.css";
+
+export type SendActionResult = void | boolean | { error: string };
+type SendAction = SendActionResult | Promise<SendActionResult>;
 
 export interface TrackSendsProps {
   track: TrackDetail;
@@ -31,22 +36,24 @@ export interface TrackSendsProps {
     pre_fader: boolean,
     source_output?: PluginBusPort | null,
     destination_input?: PluginBusPort | null,
-  ) => void;
+  ) => SendAction;
   onCancelGain: (source: string, destination: string, source_output?: PluginBusPort | null, destination_input?: PluginBusPort | null) => void;
-  onTogglePreFader: (send: SendRoute) => void;
-  onToggleEnabled: (send: SendRoute) => void;
-  onRemoveSend: (send: SendRoute) => void;
+  onTogglePreFader: (send: SendRoute) => SendAction;
+  onToggleEnabled: (send: SendRoute) => SendAction;
+  onRemoveSend: (send: SendRoute) => SendAction;
   onAddSend: (
     source: string,
     destination: string,
     destination_input?: PluginBusPort | null,
     source_output?: PluginBusPort | null,
-  ) => void;
+  ) => SendAction;
+  onCreateBusSend?: (source: string) => SendAction;
+  disabled?: boolean;
   onUpdateSendRoute?: (
     send: SendRoute,
     newSourceOutput?: PluginBusPort | null,
     newDestinationInput?: PluginBusPort | null,
-  ) => void;
+  ) => SendAction;
 }
 
 export function sendRouteKey(source: string, destination: string, sourceOutput?: PluginBusPort | null, destinationInput?: PluginBusPort | null): string {
@@ -76,26 +83,87 @@ export function isPortAvailable(
   return Boolean(bus && bus.active && (bus.channels === 1 || bus.channels === 2));
 }
 
-export function TrackSends({
-  track,
-  tracks,
-  sends,
-  sendsDraft,
-  layouts,
-  layoutsLoading = false,
-  layoutsError = null,
-  onRefreshLayouts,
-  variant = "mixer",
-  onPreviewGain,
-  onCommitGain,
-  onCancelGain,
-  onTogglePreFader,
-  onToggleEnabled,
-  onRemoveSend,
-  onAddSend,
-  onUpdateSendRoute,
-}: TrackSendsProps) {
+/** Mirrors the track-pair identity and DAG checks; CommandBus remains authoritative. */
+export function sendCreationError(
+  source: string, destination: string, tracks: TrackDetail[], sends: SendRoute[],
+  destinationInput?: PluginBusPort | null, sourceOutput?: PluginBusPort | null,
+  layouts: PluginBusLayout[] = [], allowExisting = false,
+): MessageKey | null {
+  if (source === destination) return "send.selfRoute";
+  const src = tracks.find(track => track.track_id === source);
+  const dst = tracks.find(track => track.track_id === destination);
+  if (!src || src.kind === "master" || !dst || dst.kind === "master"
+    || (!destinationInput && dst.kind !== "bus")) return "send.invalidRoute";
+  const ownsPort = (trackId: string, port: PluginBusPort, direction: "input" | "output") =>
+    layouts.some(layout => layout.track_id === trackId && layout.instance_id === port.instance)
+    && isPortAvailable(port, direction, layouts);
+  if ((sourceOutput && !ownsPort(source, sourceOutput, "output"))
+    || (destinationInput && !ownsPort(destination, destinationInput, "input"))) return "send.invalidRoute";
+  if (!allowExisting && sends.some(send => send.source === source && send.destination === destination)) {
+    return "send.duplicateRoute";
+  }
+  const visited = new Set<string>();
+  const pending = [destination];
+  while (pending.length) {
+    const current = pending.pop()!;
+    if (current === source) return "send.cycleRoute";
+    if (visited.has(current)) continue;
+    visited.add(current);
+    for (const send of sends) {
+      if (send.source === current && !(send.source === source && send.destination === destination)) {
+        pending.push(send.destination);
+      }
+    }
+  }
+  return null;
+}
+
+export function TrackSends(props: TrackSendsProps) {
+  const {
+    track,
+    tracks,
+    sends,
+    sendsDraft,
+    layouts,
+    layoutsLoading = false,
+    layoutsError = null,
+    onRefreshLayouts,
+    variant = "mixer",
+    onPreviewGain,
+    onCommitGain,
+    onCancelGain,
+    onTogglePreFader,
+    onToggleEnabled,
+    onRemoveSend,
+    onAddSend,
+    onCreateBusSend,
+    disabled = false,
+    onUpdateSendRoute,
+  } = props;
   const { t } = useI18n();
+  const [error, setError] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
+  const pendingRef = useRef(false);
+  const [expanded, setExpanded] = useState(false);
+  const dialogTitleId = useId();
+  const { dialogRef, onKeyDown } = useModalFocus({ open: expanded, onEscape: () => setExpanded(false) });
+  const perform = async (action: () => SendAction) => {
+    if (disabled || pendingRef.current) return;
+    pendingRef.current = true;
+    setPending(true);
+    setError(null);
+    try {
+      const result = await action();
+      if (result === false) setError(t("send.operationFailed"));
+      else if (result && typeof result === "object") setError(result.error);
+    } catch {
+      setError(t("send.operationFailed"));
+    } finally {
+      pendingRef.current = false;
+      setPending(false);
+    }
+  };
+  const busy = disabled || pending;
 
   // Filter sends belonging to this source track
   const trackSends = useMemo(
@@ -125,7 +193,7 @@ export function TrackSends({
   // Available plugin inputs on other tracks (including sidechains on Audio/MIDI/Bus tracks)
   const availablePluginInputs = useMemo(() => {
     return layouts
-      .filter((l) => l.track_id !== track.track_id)
+      .filter((l) => l.track_id !== track.track_id && tracks.some(tr => tr.track_id === l.track_id && tr.kind !== "master"))
       .flatMap((l) => {
         const destTrack = tracks.find((tr) => tr.track_id === l.track_id);
         const trackName = destTrack?.name ?? l.track_id;
@@ -144,27 +212,19 @@ export function TrackSends({
     (e: React.ChangeEvent<HTMLSelectElement>) => {
       e.stopPropagation();
       const val = e.target.value;
-      if (!val) return;
+      if (!val || busy) return;
 
-      if (val.startsWith("plugin:")) {
-        // Encoded as plugin:destTrackId:instanceId:busIndex
-        const [, destTrackId, instanceId, busIndexStr] = val.split(":");
-        const busIndex = Number.parseInt(busIndexStr, 10);
-        if (destTrackId && instanceId && Number.isFinite(busIndex)) {
-          onAddSend(
-            track.track_id,
-            destTrackId,
-            { instance: instanceId, bus: busIndex },
-            null,
-          );
-        }
-      } else {
-        // Plain bus track
-        onAddSend(track.track_id, val, null, null);
-      }
+      // Resolve the selected option: track and instance IDs themselves contain colons.
+      const input = availablePluginInputs.find(item =>
+        `plugin:${item.track_id}:${item.instance}:${item.bus.index}` === val);
+      const destination = input?.track_id ?? val;
+      const port = input ? { instance: input.instance, bus: input.bus.index } : null;
+      const reason = sendCreationError(track.track_id, destination, tracks, sends, port, null, layouts);
+      if (reason) setError(t(reason));
+      else void perform(() => onAddSend(track.track_id, destination, port, null));
       e.target.value = "";
     },
-    [track.track_id, onAddSend],
+    [track.track_id, tracks, sends, layouts, availablePluginInputs, onAddSend, busy, t],
   );
 
   const isMixer = variant === "mixer";
@@ -173,13 +233,32 @@ export function TrackSends({
   const itemClass = isMixer ? "mixer-send-item" : "device-send-item";
 
   return (
-    <div className={containerClass}>
+    <div className={containerClass} onClick={event => event.stopPropagation()}
+      onKeyDown={event => { if (!event.currentTarget.closest(".send-dialog")) event.stopPropagation(); }} aria-busy={pending}>
+      {expanded && createPortal(
+        <div className="send-dialog-backdrop" onClick={event => {
+          event.stopPropagation();
+          if (event.target === event.currentTarget) setExpanded(false);
+        }}>
+          <div className="send-dialog" role="dialog" aria-modal="true" aria-labelledby={dialogTitleId}
+            ref={dialogRef} tabIndex={-1} onKeyDown={onKeyDown}>
+            <header className="send-dialog-header">
+              <h2 id={dialogTitleId}>{track.name} · {t("track.sends")}</h2>
+              <button type="button" onClick={() => setExpanded(false)} aria-label={t("common.close")}><Icon name="close" /></button>
+            </header>
+            <TrackSends {...props} variant="device" />
+          </div>
+        </div>, document.body,
+      )}
       <div className="sends-header">
         {isMixer ? (
-          <span className="sends-title">{t("track.sends")}</span>
+          <span className="sends-title">{t("track.sends")} ({trackSends.length})</span>
         ) : (
           <h3>{t("track.sends")}</h3>
         )}
+        {isMixer && <button type="button" className="send-expand" aria-label={t("send.expand")}
+          title={t("send.expand")} aria-haspopup="dialog" aria-expanded={expanded}
+          onClick={() => setExpanded(true)}><Icon name="expand" /></button>}
         {layoutsLoading && (
           <span className="sends-status-pill" title={t("send.layoutsLoading")}>
             …
@@ -206,10 +285,10 @@ export function TrackSends({
           const gainValue = sendsDraft[key] ?? send.gain;
 
           // Check source availability
-          const isSourceValid = isPortAvailable(send.source_output, "output", layouts);
+          const isSourceValid = !send.source_output || (layouts.some(l => l.track_id === track.track_id && l.instance_id === send.source_output?.instance) && isPortAvailable(send.source_output, "output", layouts));
           // Check destination availability
           const isDestValid = send.destination_input
-            ? isPortAvailable(send.destination_input, "input", layouts)
+            ? layouts.some(l => l.track_id === send.destination && l.instance_id === send.destination_input?.instance) && isPortAvailable(send.destination_input, "input", layouts)
             : destTrack?.kind === "bus";
           const isRouteUnavailable = !isSourceValid || !isDestValid;
 
@@ -297,6 +376,7 @@ export function TrackSends({
                     <div className="send-port-field">
                       <label className="send-port-label">{t("send.sourceOutput")}:</label>
                       <select
+                        disabled={busy}
                         className="send-port-select"
                         aria-label={t("send.sourceOutput")}
                         value={
@@ -312,14 +392,12 @@ export function TrackSends({
                           const val = e.target.value;
                           if (val === "unavailable_source") return;
                           if (!val) {
-                            onUpdateSendRoute(send, null, undefined);
+                            void perform(() => onUpdateSendRoute(send, null, undefined));
                           } else {
-                            const [inst, bIdx] = val.split(":");
-                            onUpdateSendRoute(
-                              send,
-                              { instance: inst, bus: Number.parseInt(bIdx, 10) },
-                              undefined,
-                            );
+                            const out = sourceOutputs.find(out => `${out.instance}:${out.bus.index}` === val);
+                            if (out && out.bus.active && [1, 2].includes(out.bus.channels)) {
+                              void perform(() => onUpdateSendRoute(send, { instance: out.instance, bus: out.bus.index }, undefined));
+                            }
                           }
                         }}
                       >
@@ -348,6 +426,7 @@ export function TrackSends({
                     <div className="send-port-field">
                       <label className="send-port-label">{t("send.destinationInput")}:</label>
                       <select
+                        disabled={busy}
                         className="send-port-select"
                         aria-label={t("send.destinationInput")}
                         value={
@@ -363,14 +442,12 @@ export function TrackSends({
                           const val = e.target.value;
                           if (val === "unavailable_dest") return;
                           if (!val) {
-                            onUpdateSendRoute(send, undefined, null);
+                            void perform(() => onUpdateSendRoute(send, undefined, null));
                           } else {
-                            const [inst, bIdx] = val.split(":");
-                            onUpdateSendRoute(
-                              send,
-                              undefined,
-                              { instance: inst, bus: Number.parseInt(bIdx, 10) },
-                            );
+                            const inp = destTrackInputs.find(inp => `${inp.instance}:${inp.bus.index}` === val);
+                            if (inp && inp.bus.active && [1, 2].includes(inp.bus.channels)) {
+                              void perform(() => onUpdateSendRoute(send, undefined, { instance: inp.instance, bus: inp.bus.index }));
+                            }
                           }
                         }}
                       >
@@ -401,14 +478,16 @@ export function TrackSends({
 
               <div className="send-controls">
                 <Knob
+                  disabled={busy}
                   value={gainValue}
                   min={-60}
                   max={6}
                   defaultValue={0}
+                  step={0.5}
                   label={t("track.gain")}
                   onChange={(gain: number) => onPreviewGain(track.track_id, send.destination, gain, send.source_output, send.destination_input)}
                   onCommit={(value: number) =>
-                    onCommitGain(
+                    void perform(() => onCommitGain(
                       track.track_id,
                       send.destination,
                       value,
@@ -416,40 +495,45 @@ export function TrackSends({
                       send.pre_fader,
                       send.source_output,
                       send.destination_input,
-                    )
+                    ))
                   }
                   onCancel={() => onCancelGain(track.track_id, send.destination, send.source_output, send.destination_input)}
                 />
                 <button
                   type="button"
+                  disabled={busy}
+                  aria-label={t("track.prePost")}
+                  aria-pressed={send.pre_fader}
                   className={`send-pre-toggle ${send.pre_fader ? "active" : ""}`}
                   onClick={(e) => {
                     e.stopPropagation();
-                    onTogglePreFader(send);
+                    void perform(() => onTogglePreFader(send));
                   }}
-                  title={t("track.prePost")}
+                  title={t(send.source_output ? "send.pluginOutputPreFader" : "track.prePost")}
                 >
                   {send.pre_fader ? t("send.preShort") : t("send.postShort")}
                 </button>
                 <button
                   type="button"
+                  disabled={busy}
                   className={`send-enable-toggle ${send.enabled ? "active" : ""}`}
                   aria-label={t("send.enableToggle")}
                   aria-pressed={send.enabled}
                   onClick={(e) => {
                     e.stopPropagation();
-                    onToggleEnabled(send);
+                    void perform(() => onToggleEnabled(send));
                   }}
                 >
                   {send.enabled ? t("send.stateOn") : t("send.stateOff")}
                 </button>
                 <button
                   type="button"
+                  disabled={busy}
                   className="send-remove-btn"
                   aria-label={t("track.removeSend")}
                   onClick={(e) => {
                     e.stopPropagation();
-                    onRemoveSend(send);
+                    void perform(() => onRemoveSend(send));
                   }}
                   title={t("track.removeSend")}
                 >
@@ -462,7 +546,10 @@ export function TrackSends({
       </div>
 
       <div className="add-send-wrapper">
+        {onCreateBusSend && <button type="button" className="send-create-bus" disabled={busy}
+          onClick={() => void perform(() => onCreateBusSend(track.track_id))}>{t("send.createBus")}</button>}
         <select
+          disabled={busy}
           className="add-send-select"
           onClick={(e) => e.stopPropagation()}
           onChange={handleAddSendChange}
@@ -496,6 +583,7 @@ export function TrackSends({
           )}
         </select>
       </div>
+      {error && <p className="send-action-error" role="alert">{error}</p>}
     </div>
   );
 }

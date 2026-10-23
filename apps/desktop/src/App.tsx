@@ -1,3 +1,5 @@
+import { useTrackSelection, bulkTrackTargets, makeBulkTrackToggle, makeBulkPluginInsert, isTrackControl, type TrackSelectionModifiers } from "./trackSelection";
+import "./track-selection.css";
 import { TempoLane } from "./components/TempoLane";
 import { AppIcon } from "./components/AppIcon";
 import { TransportTempoInput } from "./components/TransportTempoInput";
@@ -52,7 +54,7 @@ import { CommandPalette } from "./components/CommandPalette";
 import { ShortcutsDialog, shortcutHint } from "./components/ShortcutsDialog";
 import { useUndoNotice } from "./useUndoNotice";
 import { AuditionScheduler } from "./auditionScheduler";
-import { TrackSends, sendRouteKey } from "./components/TrackSends";
+import { TrackSends, sendRouteKey, sendCreationError } from "./components/TrackSends";
 import { ChannelStripInserts } from "./components/ChannelStripInserts";
 import { LoopLibrary, type LoopLibraryIndexStatus, type SemanticLoopResult } from "./components/LoopLibrary";
 import {
@@ -871,10 +873,20 @@ export const DESTRUCTIVE_COMMAND_KINDS = new Set<string>([
   "delete_tempo_change",
   "delete_meter_change",
   "replace_plugin_chain",
+  "remove_effect",
   "clear_automation",
   "delete_automation_point",
   "remove_send",
 ]);
+
+/** Bind approval to an explicit target, or the project revision currently displayed. */
+export function destructiveBatchRevision(baseRevision: number | undefined, displayedRevision: number | undefined): number {
+  const revision = baseRevision ?? displayedRevision;
+  if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) {
+    throw new Error("Destructive approval requires a valid target revision");
+  }
+  return revision;
+}
 
 export function isDestructiveBatch(batch: Batch): boolean {
   return batch.commands.some((c) => DESTRUCTIVE_COMMAND_KINDS.has(c.kind));
@@ -941,11 +953,6 @@ export function makeAddMidiTrackWithInstrumentCommand(
   };
 }
 
-function commandPluginId(effect: TrackDetail["effects"][number]): string {
-  const prefix = effect.plugin_id.backend === "built_in" ? "builtin" : effect.plugin_id.backend;
-  return `${prefix}:${effect.plugin_id.id}`;
-}
-
 /** Inserts the first instrument at slot 0, or replaces the existing instrument slot. */
 export function makeInsertOrReplaceInstrumentCommand(
   track: TrackDetail,
@@ -965,16 +972,14 @@ export function makeInsertOrReplaceInstrumentCommand(
     return makeInsertPluginCommand(track.track_id, pluginId, instanceId, 0, pluginName, t);
   }
 
-  let replacementInserted = false;
-  const pluginIds = track.effects.flatMap((effect) => {
-    if (!isInstrumentEffect(effect, catalog)) return [commandPluginId(effect)];
-    if (replacementInserted) return [];
-    replacementInserted = true;
-    return [pluginId];
-  });
+  // Remove the old instrument before inserting a fresh UUID. A slot replacement
+  // must never re-use another instrument's parameters or captured state.
   return {
     label: t("cmd.addPlugin", { name: pluginName || pluginId }),
-    commands: [{ kind: "replace_plugin_chain", payload: { track: track.track_id, plugin_ids: pluginIds } }],
+    commands: [
+      ...makeRemoveEffectsCommand(track.track_id, instrumentIndexes.map(index => track.effects[index].id), "").commands,
+      ...makeInsertPluginCommand(track.track_id, pluginId, instanceId, instrumentIndexes[0], pluginName, t).commands,
+    ],
   };
 }
 
@@ -990,14 +995,15 @@ export function canInsertCatalogPlugin(
   return plugin.role !== "midi_effect" || target.kind === "midi";
 }
 
-export function makeReplaceEffectChainCommand(
-  track: TrackDetail,
-  effects: TrackDetail["effects"],
+/** Removes only the explicitly selected instances; surviving state stays in core. */
+export function makeRemoveEffectsCommand(
+  trackId: string,
+  instances: string[],
   label: string,
 ): Batch {
   return {
     label,
-    commands: [{ kind: "replace_plugin_chain", payload: { track: track.track_id, plugin_ids: effects.map(commandPluginId) } }],
+    commands: instances.map(instance => ({ kind: "remove_effect", payload: { track: trackId, instance } })),
   };
 }
 
@@ -1709,7 +1715,16 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     choices: TempoChoice[];
     resolve: (decision: ImportTempoDecision) => void;
   }>(null);
-  const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
+  const trackSelection = useTrackSelection(tracks, ui.project?.project_path);
+  const selectedTrackId = trackSelection.active;
+  const selectedTrackIds = trackSelection.ids;
+  const setSelectedTrackId = trackSelection.focus;
+  const mixerTracks = [...tracks].sort((a, b) => Number(a.kind === "master" || a.kind === "bus") - Number(b.kind === "master" || b.kind === "bus"));
+  const selectTrackOnSurface = (id: string, event: TrackSelectionModifiers, order: TrackDetail[]) => {
+    trackSelection.select(id, event, order.map(track => track.track_id));
+    setSelectedClipIds(new Set());
+    setLastSelectedClipId(null);
+  };
   const [bottomOpen, setBottomOpen] = useState(true);
   const bottomToggleRef = useRef<HTMLButtonElement>(null);
   const openBottomTab = useCallback((tab: BottomTab) => {
@@ -2011,12 +2026,13 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   }, [pluginCatalogScanActive, refreshExpensiveMetadata]);
 
   const run = useCallback(
-    async (operation: () => Promise<unknown>, shouldRefresh = true): Promise<boolean> => {
+    async (operation: () => Promise<unknown>, shouldRefresh = true, isCancelled?: (result: unknown) => boolean): Promise<boolean> => {
       dispatch({ type: "busy", busy: true });
       dispatch({ type: "error", error: null });
       markCommandIssued();
       try {
-        await operation();
+        const result = await operation();
+        if (isCancelled?.(result)) return false;
         // In production, always refresh after a command. In test mode with the
         // delivery gate closed, skip it so the frontend genuinely stays behind
         // while the backend advances (Codex F5); resume then reconciles.
@@ -2141,10 +2157,16 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
   const applyBatch = useCallback(
     (batch: Batch, source: "ui" | "keyboard" | "midi" | "ai" | "mcp" | "macro" = "ui", actionId?: string, baseRevision?: number) => {
-      const command = isDestructiveBatch(batch) ? "confirm_destructive" : "apply_batch";
-      return run(() => invoke(command, { batch, source, actionId, baseRevision }));
+      const destructive = isDestructiveBatch(batch);
+      const command = destructive ? "confirm_destructive" : "apply_batch";
+      // Only destructive confirmation uses null to signal cancellation. Ordinary
+      // void IPC may return null or undefined and must still refresh and succeed.
+      return run(() => {
+        const revision = destructive ? destructiveBatchRevision(baseRevision, ui.project?.revision) : baseRevision;
+        return invoke(command, { batch, source, actionId, baseRevision: revision });
+      }, true, destructive ? result => result === null : undefined);
     },
-    [run],
+    [run, ui.project?.revision],
   );
 
   const [isSaving, setIsSaving] = useState(false);
@@ -2152,8 +2174,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const [templateNotice, setTemplateNotice] = useState<string | null>(null);
   /** The project load notice the user dismissed; a different notice text shows again. */
   const [dismissedLoadNotice, setDismissedLoadNotice] = useState<string | null>(null);
-  // Destructive edits are undoable, so they run immediately and offer Undo
-  // instead of interrupting with a blocking confirmation dialog.
+  // Offer Undo only after the confirmed deletion has committed.
   const [renamingStripId, setRenamingStripId] = useState<string | null>(null);
   const { notice: undoNotice, show: showUndoNotice, dismiss: dismissUndoNotice, canUndo: undoNoticeCanUndo } = useUndoNotice(ui.project?.revision);
   const saveGateRef = useRef(false);
@@ -2531,14 +2552,33 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     [dispatch, openingPluginEditorId, t],
   );
 
+  const toggleTracks = useCallback((track: TrackDetail, type: "mute" | "solo", source: "ui" | "keyboard" = "ui") => {
+    if (ui.busy || !ui.project) return;
+    const batch = makeBulkTrackToggle(tracks, selectedTrackIds, track, type, makeSetTrackCommand(track.track_id, { type, value: !track[type] }, track.name, t).label);
+    if (batch.commands.length) void applyBatch(batch, source, "command.set_track_param", ui.project.revision);
+  }, [ui.busy, ui.project, tracks, selectedTrackIds, applyBatch, t]);
+  const duplicatePending = useRef(false);
+  const duplicateTracks = useCallback(async (clickedId?: string) => {
+    if (!ui.project || ui.busy || duplicatePending.current) return;
+    const targets = clickedId ? bulkTrackTargets(tracks, selectedTrackIds, clickedId) : tracks.filter(track => selectedTrackIds.has(track.track_id));
+    const trackIds = targets.filter(track => track.kind !== "master").map(track => track.track_id);
+    if (!trackIds.length) return;
+    const baseRevision = ui.project.revision;
+    duplicatePending.current = true;
+    try {
+      // Like other edit IPCs, run() accepts an opaque response and refreshes the
+      // authoritative snapshot. Keep source selection/focus; do not infer new IDs.
+      await run(() => invoke("duplicate_tracks", { trackIds, baseRevision }));
+    } finally { duplicatePending.current = false; }
+  }, [ui.project, ui.busy, tracks, selectedTrackIds, run]);
+
   const handleInsertPluginFromCatalog = useCallback(
     (plugin: PluginCatalogEntry, forceNewTrack = false, targetTrackId?: string) => {
       const currentSelectedTrack = tracks.find((track) => track.track_id === (targetTrackId ?? selectedTrackId)) ?? null;
-      if (targetTrackId && !currentSelectedTrack) return;
-      if (!canInsertCatalogPlugin(plugin, currentSelectedTrack, tracks)) return;
-      const instanceId = crypto.randomUUID();
-
+      if (ui.busy || !ui.project || (targetTrackId && !currentSelectedTrack)) return;
+      if (!plugin.available || !plugin.enabled) return;
       if (plugin.role === "instrument") {
+        const instanceId = crypto.randomUUID();
         if (!forceNewTrack && currentSelectedTrack && currentSelectedTrack.kind === "midi" && currentSelectedTrack.effects.every(effect => isEffectRoleKnown(effect, pluginNames))) {
           void applyBatch(
             makeInsertOrReplaceInstrumentCommand(
@@ -2548,7 +2588,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               plugin.name,
               pluginNames,
               t,
-            ),
+            ), "ui", undefined, ui.project.revision,
           );
         } else {
           // If no track or selected track is audio/bus, add a new MIDI track with this exact instrument
@@ -2560,27 +2600,18 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               plugin.id,
               instanceId,
               t,
-            ),
+            ), "ui", undefined, ui.project.revision,
           );
         }
       } else {
-        const targetTrack = targetTrackId ? currentSelectedTrack : currentSelectedTrack || tracks[0];
+        const targetTrack = currentSelectedTrack ?? tracks[0];
         if (targetTrack) {
-          const at = targetTrack.effects.length;
-          void applyBatch(
-            makeInsertPluginCommand(
-              targetTrack.track_id,
-              plugin.id,
-              instanceId,
-              at,
-              plugin.name,
-              t,
-            ),
-          );
+          const batch = makeBulkPluginInsert(tracks, selectedTrackIds, targetTrack.track_id, plugin, t("cmd.addPlugin", { name: plugin.name }));
+          if (batch.commands.length) void applyBatch(batch, "ui", undefined, ui.project.revision);
         }
       }
     },
-    [selectedTrackId, tracks, applyBatch, pluginNames, t],
+    [selectedTrackId, selectedTrackIds, tracks, applyBatch, pluginNames, t, ui.busy, ui.project],
   );
 
   useEffect(() => {
@@ -2795,7 +2826,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       if (target?.closest('[role="dialog"][aria-modal="true"]')) return;
-      const editing = target?.matches("input:not([type='range']), textarea, select, [contenteditable='true']") ?? false;
+      const editing = Boolean(target?.closest("input:not([type='range']), textarea, select, [contenteditable]:not([contenteditable='false'])"));
       const isCmdOrCtrl = event.metaKey || event.ctrlKey;
       if (!event.isComposing && isPrimaryShortcut(event, "f")) {
         event.preventDefault();
@@ -2861,10 +2892,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         return;
       }
 
-      if (isCmdOrCtrl && event.key.toLowerCase() === "d") {
+      if (isCmdOrCtrl && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "d") {
         event.preventDefault();
         pendingTimelineSource.current = "keyboard";
-        timelineRef.current?.duplicate();
+        if (selectedClipIds.size > 0) timelineRef.current?.duplicate();
+        else void duplicateTracks();
         return;
       }
 
@@ -2879,7 +2911,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         event.preventDefault();
         const selectedTrack = tracks.find(track => track.track_id === selectedTrackId) ?? null;
         if (selectedTrack) {
-          void applyBatch(makeSetTrackCommand(selectedTrack.track_id, { type: "mute", value: !selectedTrack.mute }, selectedTrack.name, t), "keyboard", "command.set_track_param", ui.project?.revision);
+          toggleTracks(selectedTrack, "mute", "keyboard");
         }
         return;
       }
@@ -2940,7 +2972,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [controlTransport, run, saveProject, ui.transport, ui.project?.transport, toggleRecording, selectedTrackId, tracks, applyBatch, toggleLoop, refresh, isExporting, isCaptureActive, openSettings, browserOpen, setLibraryOpen]);
+  }, [controlTransport, run, saveProject, ui.transport, ui.project?.transport, toggleRecording, selectedTrackId, selectedClipIds, duplicateTracks, toggleTracks, tracks, applyBatch, toggleLoop, refresh, isExporting, isCaptureActive, openSettings, browserOpen, setLibraryOpen]);
 
   const pendingDrafts = ui.drafts.filter((draft) => draft.status === "pending");
   const visiblePendingDrafts = useMemo(
@@ -3372,7 +3404,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       delete next[sendRouteKey(source, destination, source_output, destination_input)];
       return next;
     });
-    void applyBatch({
+    return applyBatch({
       label: t("cmd.setSendGain"),
       commands: [{
         kind: "upsert_send",
@@ -3386,7 +3418,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           destination_input: destination_input ?? null,
         },
       }],
-    });
+    }, "ui", undefined, ui.project?.revision);
   };
 
   const cancelSendGain = (source: string, destination: string, sourceOutput?: PluginBusPort | null, destinationInput?: PluginBusPort | null) => {
@@ -3398,7 +3430,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   };
 
   const toggleSendPreFader = (send: SendRoute) => {
-    void applyBatch({
+    return applyBatch({
       label: t("cmd.toggleSendPreFader"),
       commands: [{
         kind: "upsert_send",
@@ -3412,11 +3444,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           destination_input: send.destination_input ?? null,
         },
       }],
-    });
+    }, "ui", undefined, ui.project?.revision);
   };
 
   const toggleSendEnabled = (send: SendRoute) => {
-    void applyBatch({
+    return applyBatch({
       label: t("cmd.toggleSendEnable"),
       commands: [{
         kind: "upsert_send",
@@ -3430,11 +3462,13 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           destination_input: send.destination_input ?? null,
         },
       }],
-    });
+    }, "ui", undefined, ui.project?.revision);
   };
 
   const removeSendRoute = (send: SendRoute) => {
-    void applyBatch({
+    // App owns mutation errors. TrackSends must not turn a quiet cancellation
+    // (false) into its local operation-failed message.
+    return applyBatch({
       label: t("cmd.removeSend"),
       commands: [{
         kind: "remove_send",
@@ -3443,7 +3477,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           destination: send.destination,
         },
       }],
-    });
+    }, "ui", undefined, ui.project?.revision).then(() => {});
   };
 
   const addSendRoute = (
@@ -3452,7 +3486,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     destination_input?: PluginBusPort | null,
     source_output?: PluginBusPort | null,
   ) => {
-    void applyBatch({
+    const reason = sendCreationError(source, destination, tracks, ui.project?.sends ?? [],
+      destination_input, source_output, pluginBusLayouts);
+    if (reason) return { error: t(reason) };
+    return applyBatch({
       label: t("cmd.addSend"),
       commands: [{
         kind: "upsert_send",
@@ -3466,7 +3503,26 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           destination_input: destination_input ?? null,
         },
       }],
-    });
+    }, "ui", undefined, ui.project?.revision);
+  };
+
+  // Both commands belong to one transaction and one Undo entry (ADR-0003).
+  const createBusSend = (source: string) => {
+    if (!tracks.some(track => track.track_id === source && track.kind !== "master")) {
+      return { error: t("send.invalidRoute") };
+    }
+    const destination = crypto.randomUUID();
+    let number = 1;
+    const busName = () => `${t("track.kindBus")} ${number}`;
+    while (tracks.some(track => track.name === busName())) number += 1;
+    return applyBatch({
+      label: t("send.createBus"),
+      commands: [
+        { kind: "add_track", payload: { id: destination, kind: "bus", name: busName() } },
+        { kind: "upsert_send", payload: { source, destination, gain: 0, enabled: true,
+          pre_fader: false, source_output: null, destination_input: null } },
+      ],
+    }, "ui", undefined, ui.project?.revision);
   };
 
   const updateSendRoute = (
@@ -3474,7 +3530,12 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     newSourceOutput?: PluginBusPort | null,
     newDestinationInput?: PluginBusPort | null,
   ) => {
-    void applyBatch({
+    const sourceOutput = newSourceOutput !== undefined ? newSourceOutput : send.source_output;
+    const destinationInput = newDestinationInput !== undefined ? newDestinationInput : send.destination_input;
+    const reason = sendCreationError(send.source, send.destination, tracks, ui.project?.sends ?? [],
+      destinationInput, sourceOutput, pluginBusLayouts, true);
+    if (reason) return { error: t(reason) };
+    return applyBatch({
       label: t("cmd.updateSendRoute"),
       commands: [{
         kind: "upsert_send",
@@ -3488,7 +3549,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           destination_input: newDestinationInput !== undefined ? newDestinationInput : (send.destination_input ?? null),
         },
       }],
-    });
+    }, "ui", undefined, ui.project?.revision);
   };
 
 
@@ -3890,6 +3951,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     paletteItem("edit", "transport.undo", "undo", () => void run(() => invoke("undo")), { shortcut: shortcutHint("undo"), disabled: !ui.project?.can_undo }),
     paletteItem("edit", "transport.redo", "redo", () => void run(() => invoke("redo")), { shortcut: shortcutHint("redo"), disabled: !ui.project?.can_redo }),
     paletteItem("edit", "shortcuts.split", "cut", () => timelineRef.current?.split(), { shortcut: shortcutHint("split"), disabled: selectedClipIds.size === 0 }),
+    paletteItem("edit", "trackBulk.duplicate", "copy", () => void duplicateTracks(), { shortcut: shortcutHint("duplicate"), disabled: ui.busy || !tracks.some(track => selectedTrackIds.has(track.track_id) && track.kind !== "master") }),
     paletteItem("edit", "shortcuts.duplicate", "copy", () => timelineRef.current?.duplicate(), { shortcut: shortcutHint("duplicate"), disabled: selectedClipIds.size === 0 }),
     paletteItem("edit", "shortcuts.delete", "delete", () => timelineRef.current?.remove(), { shortcut: shortcutHint("delete"), disabled: selectedClipIds.size === 0 }),
     paletteItem("edit", "cmd.importAudio", "importFile", () => void chooseAndImportFiles()),
@@ -4041,6 +4103,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             sampleRate={ui.project.sample_rate}
             busy={ui.busy}
             onApplyBatch={(batch) => {
+              const command = batch.commands.length === 1 ? batch.commands[0] : undefined;
+              if (command?.kind === "set_track_param" && (command.payload.value.type === "mute" || command.payload.value.type === "solo")) {
+                const track = tracks.find(track => track.track_id === command.payload.track);
+                if (track) return applyBatch(makeBulkTrackToggle(tracks, selectedTrackIds, track, command.payload.value.type, batch.label), "ui", "command.set_track_param", ui.project?.revision);
+              }
               return applyBatch(batch, "ui", undefined, batch.commands.some(command => command.kind !== "set_effect_param") ? ui.project?.revision : undefined);
             }}
             onOpenPartner={() => revealContextPanel("partner")}
@@ -4057,8 +4124,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               isRoleKnown: effect => isEffectRoleKnown(effect, pluginNames),
               onOpenEditor: effect => void handleOpenPluginEditor(effect.id),
               onToggleEnabled: effect => toggleEffectEnabled(selectedTrack, effect),
-              onRemove: effect => void applyBatch(makeReplaceEffectChainCommand(selectedTrack,
-                selectedTrack.effects.filter(item => item.id !== effect.id), t("cmd.removeEffectNamed", { effect: effect.plugin_id.id })), "ui", undefined, ui.project?.revision),
+              onRemove: effect => void applyBatch(makeRemoveEffectsCommand(selectedTrack.track_id,
+                [effect.id], t("cmd.removeEffectNamed", { effect: effect.plugin_id.id })), "ui", undefined, ui.project?.revision),
               onReorder: (reordered, moved) => void applyBatch(makeReorderEffectChainCommand(selectedTrack, reordered, t("cmd.moveEffectNamed", { effect: moved.plugin_id.id })), "ui", undefined, ui.project?.revision),
               onAddEffect: () => setEffectBrowser({ surface: "inspector", trackId: selectedTrack.track_id }),
             } : undefined}
@@ -4084,6 +4151,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               onPreviewGain={previewSendGain} onCommitGain={commitSendGain} onCancelGain={cancelSendGain}
               onTogglePreFader={toggleSendPreFader} onToggleEnabled={toggleSendEnabled}
               onRemoveSend={removeSendRoute} onAddSend={addSendRoute} onUpdateSendRoute={updateSendRoute}
+              onCreateBusSend={createBusSend} disabled={ui.busy}
             /> : undefined}
           /></div>
         )}
@@ -4276,25 +4344,21 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             <div className={`arrangement-grid${tempoMapOpen ? " has-tempo-lane" : ""}`} style={{ position: "relative" }}>
               <div className="track-headers">
                 <div className="track-header-ruler">{tempoMapOpen && <span className="track-tempo-label">{t("tempomap.title")}<small>BPM</small></span>}{t("arrangement.tracksHeader")}</div>
-                {tracks.map((track, index) => <TrackHeader key={track.track_id} track={track} index={index} selected={selectedTrackId === track.track_id} gain={pendingMix[track.track_id]?.gain ?? track.gain_db} pan={pendingMix[track.track_id]?.pan ?? track.pan}
+                {tracks.map((track, index) => <TrackHeader key={track.track_id} track={track} index={index} selected={selectedTrackIds.has(track.track_id)} active={selectedTrackId === track.track_id} busy={ui.busy} onDuplicate={() => void duplicateTracks(track.track_id)} gain={pendingMix[track.track_id]?.gain ?? track.gain_db} pan={pendingMix[track.track_id]?.pan ?? track.pan}
                   isLast={index === tracks.length - 1}
                   armed={ui.project?.recording.armed_track === track.track_id}
                   inputSource={ui.project?.recording.armed_track === track.track_id ? ui.project.recording.input_source : null}
                   inputDevices={inputDevices}
                   onArm={() => void armTrack(track)}
                   onInputSource={source => void armTrack(track, source)}
-                  onSelect={() => {
-                    setSelectedTrackId(track.track_id);
-                    setSelectedClipIds(new Set());
-                    setLastSelectedClipId(null);
-                  }}
+                  onSelect={event => selectTrackOnSurface(track.track_id, event, tracks)}
                   onMixChange={(type, value) => previewMix(track, type, value)}
                   onCommit={(type, value) => commitMix(track, type, value)}
                   onCancel={type => cancelMix(track, type)}
-                  onToggle={type => void applyBatch(makeSetTrackCommand(track.track_id, { type, value: !track[type] } as TrackParamValue, track.name, t))}
+                  onToggle={type => toggleTracks(track, type)}
                   onRename={name => renameTrack(track, name)}
                   onDelete={() => {
-                    void run(() => invoke("confirm_destructive", { batch: { label: t("cmd.deleteTrackNamed", { track: track.name }), commands: [{ kind: "delete_track", payload: { track: track.track_id } }] }, source: "ui", actionId: "command.delete_track", baseRevision: ui.project?.revision }))
+                    void applyBatch({ label: t("cmd.deleteTrackNamed", { track: track.name }), commands: [{ kind: "delete_track", payload: { track: track.track_id } }] }, "ui", "command.delete_track", ui.project?.revision)
                       .then(applied => { if (applied) showUndoNotice(t("notice.trackDeleted", { name: track.name })); });
                   }}
                   onReorder={(sourceTrackId, toIndex) => {
@@ -4365,7 +4429,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 onMove={(id, beat) => applyBatch({ label: t("cmd.moveTempoChange"),
                   commands: [{ kind: "move_tempo_change", payload: { id, position: Math.round(beat * 960_000) } }] })}
                 onDelete={id => applyBatch({ label: t("cmd.deleteTempoChange"),
-                  commands: [{ kind: "delete_tempo_change", payload: { id } }] })} /> : undefined}
+                  commands: [{ kind: "delete_tempo_change", payload: { id } }] }).then(() => {})} /> : undefined}
               ref={timelineRef}
               tracks={tracks}
               markers={ui.project.markers || []}
@@ -4398,7 +4462,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   const source = pendingTimelineSource.current;
                   pendingTimelineSource.current = "ui";
                   const count = batch.commands.filter((c) => c.kind === "delete_clip").length;
-                  void run(() => invoke("confirm_destructive", { batch, source, actionId: "command.delete_clip", baseRevision: ui.project?.revision }))
+                  void applyBatch(batch, source, "command.delete_clip", ui.project?.revision)
                     .then(applied => { if (applied) showUndoNotice(t("notice.clipsDeleted", { count })); });
                 } else {
                   const source = pendingTimelineSource.current;
@@ -4441,11 +4505,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           </div>
           <div id="bottom-editor-content" className="dock-content" hidden={!bottomOpen}>
           {activeBottomTab === "mixer" && <div className="mixer-strips">
-            {[...tracks].sort((a,b) => Number(a.kind === "master" || a.kind === "bus") - Number(b.kind === "master" || b.kind === "bus")).map((track, index) => <article key={track.track_id} className={`channel-strip${track.kind === "master" ? " master-strip" : ""}${selectedTrackId === track.track_id ? " selected" : ""}`} style={{ borderTopColor: trackColor(index) }} onClick={() => {
-              setSelectedTrackId(track.track_id);
-              setSelectedClipIds(new Set());
-              setLastSelectedClipId(null);
-            }}>
+            {mixerTracks.map((track, index) => <article key={track.track_id} className={`channel-strip${track.kind === "master" ? " master-strip" : ""}${selectedTrackIds.has(track.track_id) ? " selected" : ""}`} style={{ borderTopColor: trackColor(index) }}
+              tabIndex={0} aria-current={selectedTrackId === track.track_id ? "true" : undefined}
+              onClick={event => { if (!isTrackControl(event.target)) selectTrackOnSurface(track.track_id, event, mixerTracks); }}
+              onKeyDown={event => { if (event.key === "Enter" && event.target === event.currentTarget) { event.preventDefault(); selectTrackOnSurface(track.track_id, event, mixerTracks); } }}>
               <ChannelStripInserts
                 track={track}
                 busy={ui.busy}
@@ -4475,10 +4538,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 }}
                 onRemoveEffect={(tTrack, effect) => {
                   if (ui.busy || !ui.project) return;
-                  void applyBatch(makeReplaceEffectChainCommand(
-                  tTrack,
-                  tTrack.effects.filter((candidate) => candidate.id !== effect.id),
-                  t("cmd.removeEffectNamed", { effect: effect.plugin_id.id }),
+                  void applyBatch(makeRemoveEffectsCommand(
+                    tTrack.track_id,
+                    [effect.id],
+                    t("cmd.removeEffectNamed", { effect: effect.plugin_id.id }),
                   ), "ui", undefined, ui.project.revision);
                 }}
                 onReorderEffects={(tTrack, effects, moved) => {
@@ -4538,6 +4601,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                     onToggleEnabled={toggleSendEnabled}
                     onRemoveSend={removeSendRoute}
                     onAddSend={addSendRoute}
+                    onCreateBusSend={createBusSend}
+                    disabled={ui.busy}
                     onUpdateSendRoute={updateSendRoute}
                   />
                 </details>
@@ -4561,9 +4626,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 onPreviewPan={pan => previewMix(track, "pan", pan)}
                 onCommitPan={value => commitMix(track, "pan", value)}
                 onCancelPan={() => cancelMix(track, "pan")}
-                onToggleMute={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "mute", value: !track.mute }, track.name, t))}
-                onToggleSolo={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "solo", value: !track.solo }, track.name, t))}
+                onToggleMute={() => toggleTracks(track, "mute")}
+                onToggleSolo={() => toggleTracks(track, "solo")}
               />
+              {track.kind !== "master" && <button type="button" className="strip-duplicate" disabled={ui.busy} onClick={event => { event.stopPropagation(); void duplicateTracks(track.track_id); }}>{t("trackBulk.duplicate")}</button>}
               {renamingStripId === track.track_id
                 ? <input className="strip-rename" aria-label={t("track.promptName")} defaultValue={track.name} autoFocus
                     onClick={event => event.stopPropagation()}

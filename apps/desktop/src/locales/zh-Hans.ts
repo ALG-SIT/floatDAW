@@ -4,6 +4,15 @@ import type { MessageKey } from "./en";
 /** Simplified Chinese UI dictionary. Keys must exactly match the English dictionary. */
 export const zhHans: Record<MessageKey, string> = {
   ...en,
+  "send.expand": "展开发送控制",
+  "send.createBus": "创建总线并发送",
+  "send.operationFailed": "发送更改失败。请重试。",
+  "send.selfRoute": "轨道不能发送到自身。",
+  "send.duplicateRoute": "已存在到此轨道的发送。请编辑现有发送。",
+  "send.cycleRoute": "此发送会造成路由循环。",
+  "send.invalidRoute": "此发送目标或插件端口不可用。",
+  "send.pluginOutputPreFader": "插件输出始终从轨道推子之前取出。",
+
   "piano.eventValue": "事件值",
   "piano.expression": "表情",
   "hub.columnName": "名称",
@@ -155,6 +164,10 @@ export const zhHans: Record<MessageKey, string> = {
   "export.completedDegraded": "导出完成，有警告：{warnings}",
   "export.error": "错误：{message}",
   "export.pluginsUnavailable": "已停止导出：有 {count} 个插件无法启动，导出的文件会与播放的声音不同。{plugins}。请在设置中重新扫描插件，或替换、关闭这些插件后再导出。",
+  "trackBulk.duplicate": "复制所选轨道",
+  "trackBulk.reorder": "拖动以调整{name}的顺序",
+  "trackBulk.instrumentFocus": "乐器仅添加或替换到当前焦点轨道。其他所选轨道的乐器保持不变。",
+  "trackBulk.effectsSelection": "效果器将批量添加到所选的兼容轨道。指定未选中的轨道时，仅添加到该轨道。",
   "track.delete": "删除轨道",
   "track.rename": "重新命名",
   "track.changeColor": "更改颜色",

@@ -67,12 +67,14 @@ pub enum Actor {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SnapshotRef(Project);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PluginStateIdentity {
     plugin_id: crate::PluginId,
     stable_slot_id: String,
     latency_samples: u32,
     media_slots: Vec<Option<crate::MediaId>>,
+    params: std::collections::BTreeMap<String, f64>,
+    enabled: bool,
 }
 
 impl PluginStateIdentity {
@@ -82,6 +84,8 @@ impl PluginStateIdentity {
             stable_slot_id: effect.stable_slot_id().to_owned(),
             latency_samples: effect.latency_samples(),
             media_slots: effect.media_slots().to_vec(),
+            params: effect.params().clone(),
+            enabled: effect.enabled(),
         }
     }
 
@@ -90,6 +94,8 @@ impl PluginStateIdentity {
             && effect.stable_slot_id() == self.stable_slot_id
             && effect.latency_samples() == self.latency_samples
             && effect.media_slots() == self.media_slots
+            && effect.params() == &self.params
+            && effect.enabled() == self.enabled
     }
 }
 

@@ -452,6 +452,22 @@ pub async fn apply_batch(
     .await
 }
 
+/// Duplicates the selected tracks atomically and returns the normal batch commit view.
+#[tauri::command]
+pub async fn duplicate_tracks(
+    state: State<'_, Arc<DesktopRuntime>>,
+    track_ids: Vec<TrackId>,
+    base_revision: u64,
+) -> Result<CommitView, String> {
+    let facade = state.facade.clone();
+    run_service_call("duplicate_tracks", move || {
+        facade
+            .duplicate_tracks(track_ids, base_revision)
+            .map_err(error_string)
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn apply_internal_arrangement_batch(
     state: State<'_, Arc<DesktopRuntime>>,

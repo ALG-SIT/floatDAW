@@ -12,6 +12,7 @@
     "core:window:allow-theme",
     "core:window:allow-set-theme",
     "allow-apply-batch",
+    "allow-duplicate-tracks",
     "allow-consolidate-clips",
     "allow-apply-internal-arrangement-batch",
     "allow-preview-track-param",

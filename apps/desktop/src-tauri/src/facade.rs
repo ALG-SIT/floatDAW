@@ -2451,6 +2451,26 @@ impl DesktopFacade {
         Ok(CommitView::from(result))
     }
 
+    /// Copies a non-master selection in one revision-fenced CommandBus action.
+    pub fn duplicate_tracks(
+        &self,
+        track_ids: Vec<TrackId>,
+        base_revision: u64,
+    ) -> Result<CommitView, DesktopError> {
+        self.apply_batch_with_metadata(
+            Batch::new(
+                "Duplicate tracks",
+                vec![Command::DuplicateTracks(float_core::DuplicateTracks {
+                    tracks: track_ids,
+                    seed: uuid::Uuid::new_v4(),
+                })],
+            ),
+            ActionSource::Ui,
+            Some(ActionId::new("command.duplicate_tracks")),
+            Some(base_revision),
+        )
+    }
+
     /// Creates one empty, meter-aware MIDI clip through the normal command pipeline.
     pub fn create_midi_clip(
         &self,

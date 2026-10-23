@@ -58,6 +58,9 @@ pub enum CommandError {
     /// A track identifier was already present.
     #[error("track {0:?} already exists")]
     DuplicateTrack(TrackId),
+    /// A duplication selection must contain distinct, existing, non-master tracks.
+    #[error("duplicate tracks requires a nonempty selection of distinct non-master tracks")]
+    InvalidTrackDuplication,
     /// A clip identifier was already present.
     #[error("clip {0:?} already exists")]
     DuplicateClip(ClipId),
@@ -428,6 +431,8 @@ pub enum CommandKind {
     SetMediaStorage,
     /// Add an empty track.
     AddTrack,
+    /// Duplicate a selection with independent editable identifiers.
+    DuplicateTracks,
     /// Reorder a track to a new index.
     ReorderTrack,
     /// Delete a track and all of its clips.
@@ -502,6 +507,8 @@ pub enum CommandKind {
     SetMidiEventValue,
     /// Insert an effect.
     InsertEffect,
+    /// Remove one instance while preserving all other effects.
+    RemoveEffect,
     /// Change an effect parameter.
     SetEffectParam,
     /// Enable or disable an effect.
@@ -563,6 +570,7 @@ pub const COMMAND_KINDS: &[CommandKind] = &[
     CommandKind::AddMediaAsset,
     CommandKind::SetMediaStorage,
     CommandKind::AddTrack,
+    CommandKind::DuplicateTracks,
     CommandKind::ReorderTrack,
     CommandKind::DeleteTrack,
     CommandKind::RenameTrack,
@@ -600,6 +608,7 @@ pub const COMMAND_KINDS: &[CommandKind] = &[
     CommandKind::MoveMidiEvents,
     CommandKind::SetMidiEventValue,
     CommandKind::InsertEffect,
+    CommandKind::RemoveEffect,
     CommandKind::SetEffectParam,
     CommandKind::SetEffectEnabled,
     CommandKind::SetPluginMedia,
@@ -694,6 +703,7 @@ pub fn command_capability(kind: CommandKind) -> CommandCapability {
         | CommandKind::DeleteTempoChange
         | CommandKind::DeleteMeterChange
         | CommandKind::ReplacePluginChain
+        | CommandKind::RemoveEffect
         | CommandKind::ClearAutomation
         | CommandKind::DeleteAutomationPoint
         | CommandKind::RemoveSend => PermissionClass::Destructive,
@@ -718,6 +728,27 @@ pub enum TrackParam {
     Mute(bool),
     /// Solo state.
     Solo(bool),
+}
+
+/// Duplicates a track selection in one reversible transaction.
+///
+/// The server allocates `seed` once; dry-run, commit, and history replay derive
+/// the same new IDs from it. Outgoing sends follow copied destinations when
+/// both endpoints are selected; immutable media and state blobs stay shared.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DuplicateTracks {
+    /// Distinct non-master sources. Each copy is inserted after its source.
+    pub tracks: Vec<TrackId>,
+    /// Fresh transaction identity used to derive every copied entity ID.
+    pub seed: Uuid,
+}
+
+impl DuplicateTracks {
+    pub(crate) fn copied_track_id(&self, source: TrackId) -> TrackId {
+        TrackId::from_uuid(Uuid::from_u128(
+            source.as_uuid().as_u128().rotate_left(17) ^ self.seed.as_u128() ^ 0x747261636b,
+        ))
+    }
 }
 
 /// v2 §3.2: clip or fade edge.
@@ -1140,6 +1171,16 @@ pub struct InsertEffect {
     pub at: usize,
 }
 
+/// Removes one instance owned by a track without replacing the surviving chain.
+/// Sends referring to this instance must be removed explicitly first.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RemoveEffect {
+    /// Track that owns the instance.
+    pub track: TrackId,
+    /// Exact instance to remove.
+    pub instance: InstanceId,
+}
+
 /// v2 §3.2: planned effect parameter edit.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SetEffectParam {
@@ -1466,6 +1507,8 @@ pub enum Command {
     SetMediaStorage(SetMediaStorage),
     /// Add an empty track.
     AddTrack(AddTrack),
+    /// Duplicate a selection atomically.
+    DuplicateTracks(DuplicateTracks),
     /// Reorder a track.
     ReorderTrack(ReorderTrack),
     /// Delete a track.
@@ -1540,6 +1583,8 @@ pub enum Command {
     SetMidiEventValue(SetMidiEventValue),
     /// Planned effect insertion.
     InsertEffect(InsertEffect),
+    /// Remove one instance and orphan only its automation.
+    RemoveEffect(RemoveEffect),
     /// Planned effect parameter edit.
     SetEffectParam(SetEffectParam),
     /// Planned effect enable edit.
@@ -1603,6 +1648,8 @@ enum PublishedCommandSchema {
     AddMediaAsset(AddMediaAsset),
     SetMediaStorage(SetMediaStorage),
     AddTrack(AddTrack),
+    /// Duplicate a selection atomically.
+    DuplicateTracks(DuplicateTracks),
     ReorderTrack(ReorderTrack),
     DeleteTrack(DeleteTrack),
     RenameTrack(RenameTrack),
@@ -1640,6 +1687,8 @@ enum PublishedCommandSchema {
     MoveMidiEvents(MoveMidiEvents),
     SetMidiEventValue(SetMidiEventValue),
     InsertEffect(InsertEffect),
+    /// Remove one instance and orphan only its automation.
+    RemoveEffect(RemoveEffect),
     SetEffectParam(SetEffectParam),
     SetEffectEnabled(SetEffectEnabled),
     SetPluginMedia(SetPluginMedia),
@@ -1986,6 +2035,7 @@ macro_rules! impl_command {
 }
 
 impl_command!(AddTrack, AddTrack, AddTrack);
+impl_command!(DuplicateTracks, DuplicateTracks, DuplicateTracks);
 impl_command!(AddMediaAsset, AddMediaAsset, AddMediaAsset);
 impl_command!(SetMediaStorage, SetMediaStorage, SetMediaStorage);
 impl_command!(DeleteTrack, DeleteTrack, DeleteTrack);
@@ -2028,6 +2078,7 @@ impl_command!(DeleteMidiEvents, DeleteMidiEvents, DeleteMidiEvents);
 impl_command!(MoveMidiEvents, MoveMidiEvents, MoveMidiEvents);
 impl_command!(SetMidiEventValue, SetMidiEventValue, SetMidiEventValue);
 impl_command!(InsertEffect, InsertEffect, InsertEffect);
+impl_command!(RemoveEffect, RemoveEffect, RemoveEffect);
 impl_command!(SetEffectParam, SetEffectParam, SetEffectParam);
 impl_command!(SetEffectEnabled, SetEffectEnabled, SetEffectEnabled);
 impl_command!(SetPluginMedia, SetPluginMedia, SetPluginMedia);
@@ -2203,6 +2254,7 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
             let meter_map = project.meta().meter_map().delete_change(command.id)?;
             project.meta_mut().set_meter_map(meter_map)?;
         }
+        Command::DuplicateTracks(command) => project.duplicate_tracks(command)?,
         Command::AddTrack(command) => {
             project
                 .tracks_mut()
@@ -2449,6 +2501,23 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
                 command.at,
                 EffectInstance::new(command.instance, plugin_id, slot, 0),
             );
+        }
+        Command::RemoveEffect(command) => {
+            let track = project
+                .track_mut(command.track)
+                .ok_or(CommandError::TrackNotFound(command.track))?;
+            track
+                .chain_mut()
+                .retain(|effect| effect.id() != command.instance);
+            for track in project.tracks_mut() {
+                for lane in track.automation_mut() {
+                    if matches!(lane.target(), AutomationTarget::Plugin { instance_id, .. }
+                        if *instance_id == command.instance)
+                    {
+                        lane.set_state(AutomationLaneState::OrphanedMissingTarget);
+                    }
+                }
+            }
         }
         Command::SetEffectParam(command) => {
             find_effect_mut(project, command.instance)?
@@ -2812,6 +2881,7 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
         Command::SetMediaStorage(command) => {
             validate_media_storage(command)?;
         }
+        Command::DuplicateTracks(_) => {}
         Command::AddTrack(command) => {
             require_non_empty("track name", &command.name)?;
         }
@@ -2926,6 +2996,7 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
             require_non_empty("plugin id", &command.plugin_id)?;
             parse_plugin_id(&command.plugin_id)?;
         }
+        Command::RemoveEffect(_) => {}
         Command::SetEffectParam(command) => {
             require_non_empty("parameter id", &command.param_id)?;
             if !command.value.is_finite() {
@@ -3154,6 +3225,11 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
         Command::DeleteMeterChange(command) => {
             project.meta().meter_map().delete_change(command.id)?;
         }
+        Command::DuplicateTracks(command) => {
+            let mut copy = project.clone();
+            copy.duplicate_tracks(command)?;
+            copy.validate()?;
+        }
         Command::AddTrack(command) => {
             if project.track(command.id).is_some() {
                 return Err(CommandError::DuplicateTrack(command.id));
@@ -3346,6 +3422,32 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
             }
             if find_effect(project, command.instance).is_ok() {
                 return Err(CommandError::DuplicateEffect(command.instance));
+            }
+        }
+        Command::RemoveEffect(command) => {
+            let track = require_track(project, command.track)?;
+            if !track
+                .chain()
+                .iter()
+                .any(|effect| effect.id() == command.instance)
+            {
+                return Err(CommandError::EffectNotFound(command.instance));
+            }
+            for route in project.mixer().sends() {
+                if route
+                    .source_output
+                    .as_ref()
+                    .is_some_and(|port| port.instance == command.instance)
+                    || route
+                        .destination_input
+                        .as_ref()
+                        .is_some_and(|port| port.instance == command.instance)
+                {
+                    return Err(CommandError::RoutingViolation(
+                        "plugin bus send references an instance removed by effect removal"
+                            .to_owned(),
+                    ));
+                }
             }
         }
         Command::SetEffectParam(command) => {
@@ -3675,6 +3777,7 @@ fn command_kind(command: &Command) -> CommandKind {
         Command::AddMediaAsset(_) => CommandKind::AddMediaAsset,
         Command::SetMediaStorage(_) => CommandKind::SetMediaStorage,
         Command::AddTrack(_) => CommandKind::AddTrack,
+        Command::DuplicateTracks(_) => CommandKind::DuplicateTracks,
         Command::ReorderTrack(_) => CommandKind::ReorderTrack,
         Command::DeleteTrack(_) => CommandKind::DeleteTrack,
         Command::RenameTrack(_) => CommandKind::RenameTrack,
@@ -3712,6 +3815,7 @@ fn command_kind(command: &Command) -> CommandKind {
         Command::MoveMidiEvents(_) => CommandKind::MoveMidiEvents,
         Command::SetMidiEventValue(_) => CommandKind::SetMidiEventValue,
         Command::InsertEffect(_) => CommandKind::InsertEffect,
+        Command::RemoveEffect(_) => CommandKind::RemoveEffect,
         Command::SetEffectParam(_) => CommandKind::SetEffectParam,
         Command::SetEffectEnabled(_) => CommandKind::SetEffectEnabled,
         Command::SetPluginMedia(_) => CommandKind::SetPluginMedia,
@@ -3746,6 +3850,53 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
     let mut after = project.clone();
     if apply_command(command, &mut after).is_err() {
         return StructuredDiff::empty();
+    }
+
+    if let Command::DuplicateTracks(_) = command {
+        let mut changes = after
+            .tracks()
+            .iter()
+            .filter(|track| project.track(track.id()).is_none())
+            .map(|track| DiffChange {
+                target: DiffTarget::Track(track.id()),
+                operation: DiffOperation::Add,
+                before: None,
+                after: Some(DiffValue::Track(track.clone())),
+                quantize_error_samples: None,
+            })
+            .collect::<Vec<_>>();
+        changes.extend(
+            after
+                .mixer()
+                .sends()
+                .iter()
+                .filter(|send| !project.mixer().sends().contains(send))
+                .map(|send| DiffChange {
+                    target: DiffTarget::Project,
+                    operation: DiffOperation::Add,
+                    before: None,
+                    after: Some(DiffValue::SendRoute(send.clone())),
+                    quantize_error_samples: None,
+                }),
+        );
+        let affected_entities = after
+            .tracks()
+            .iter()
+            .filter(|track| project.track(track.id()).is_none())
+            .map(|track| 1 + track.clips().len() + track.chain().len() + track.automation().len())
+            .sum::<usize>()
+            + after
+                .mixer()
+                .sends()
+                .len()
+                .saturating_sub(project.mixer().sends().len());
+        return StructuredDiff {
+            changes,
+            impact: DiffImpact {
+                affected_entities,
+                destructive_effects: 0,
+            },
+        };
     }
 
     if let Command::SetCrossfade(command) = command {
@@ -4071,6 +4222,16 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
                 quantize_error_samples: None,
             }
         }
+        Command::RemoveEffect(command) => DiffChange {
+            target: DiffTarget::Effect(command.instance),
+            operation: DiffOperation::Delete,
+            before: find_effect(project, command.instance)
+                .ok()
+                .cloned()
+                .map(DiffValue::Effect),
+            after: None,
+            quantize_error_samples: None,
+        },
         Command::InsertEffect(command) => DiffChange {
             target: DiffTarget::Effect(command.instance),
             operation: DiffOperation::Add,
@@ -4367,6 +4528,7 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
     };
     let destructive_effects = match command {
         Command::DeleteTrack(_)
+        | Command::RemoveEffect(_)
         | Command::DeleteClip(_)
         | Command::DeleteAutomationPoint(_)
         | Command::DeleteMarker(_) => 1,

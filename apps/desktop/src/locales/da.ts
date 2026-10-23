@@ -4,6 +4,15 @@ import type { MessageKey } from "./en";
 /** Danish UI dictionary. Keys must exactly match the English dictionary. */
 export const da: Record<MessageKey, string> = {
   ...en,
+  "send.expand": "Udvid send-kontroller",
+  "send.createBus": "Opret bus og send",
+  "send.operationFailed": "Ændringen af send mislykkedes. Prøv igen.",
+  "send.selfRoute": "Et spor kan ikke sende til sig selv.",
+  "send.duplicateRoute": "Der findes allerede et send til dette spor. Rediger det.",
+  "send.cycleRoute": "Dette send ville skabe en routing-cyklus.",
+  "send.invalidRoute": "Denne destination eller plugin-port er ikke tilgængelig.",
+  "send.pluginOutputPreFader": "Plugin-udgange tappes altid før sporets fader.",
+
   "piano.eventValue": "Hændelsesværdi",
   "piano.expression": "Udtryk",
   "hub.columnName": "Navn",
@@ -147,6 +156,10 @@ export const da: Record<MessageKey, string> = {
   "export.completedDegraded": "Eksport fuldført med advarsler: {warnings}",
   "export.error": "Fejl: {message}",
   "export.pluginsUnavailable": "Eksporten blev stoppet: {count} plug-in(s) kunne ikke starte, så filen ville ikke lyde som afspilningen. {plugins}. Scan plug-ins igen i Indstillinger, eller udskift eller slå dem fra, og eksportér igen.",
+  "trackBulk.duplicate": "Dupliker valgte spor",
+  "trackBulk.reorder": "Træk for at omarrangere {name}",
+  "trackBulk.instrumentFocus": "Instrumenter anvendes kun på sporet med fokus. Andre valgte instrumenter bevares.",
+  "trackBulk.effectsSelection": "Effekter tilføjes til valgte kompatible spor. Et ikke-valgt mål påvirker kun dette spor.",
   "track.delete": "Slet spor",
   "track.rename": "Omdøb",
   "track.changeColor": "Skift farve",

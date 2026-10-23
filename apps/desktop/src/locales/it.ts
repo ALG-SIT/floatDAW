@@ -4,6 +4,15 @@ import type { MessageKey } from "./en";
 /** Italian UI dictionary. Keys must exactly match the English dictionary. */
 export const it: Record<MessageKey, string> = {
   ...en,
+  "send.expand": "Espandi controlli di mandata",
+  "send.createBus": "Crea bus e mandata",
+  "send.operationFailed": "Modifica della mandata non riuscita. Riprova.",
+  "send.selfRoute": "Una traccia non può inviare a sé stessa.",
+  "send.duplicateRoute": "Esiste già una mandata a questa traccia. Modificala.",
+  "send.cycleRoute": "Questa mandata creerebbe un ciclo di routing.",
+  "send.invalidRoute": "Questa destinazione o porta del plugin non è disponibile.",
+  "send.pluginOutputPreFader": "Le uscite del plugin sono sempre prelevate prima del fader della traccia.",
+
   "piano.eventValue": "Valore evento",
   "piano.expression": "Espressione",
   "hub.columnName": "Nome",
@@ -167,6 +176,10 @@ export const it: Record<MessageKey, string> = {
   "export.completedDegraded": "Esportazione completata con avvisi: {warnings}",
   "export.error": "Errore: {message}",
   "export.pluginsUnavailable": "Esportazione interrotta: {count} plug-in non sono riusciti ad avviarsi, quindi il file non suonerebbe come la riproduzione. {plugins}. Ripeti la scansione dei plug-in nelle Impostazioni oppure sostituisci o disattiva questi plug-in, poi esporta di nuovo.",
+  "trackBulk.duplicate": "Duplica le tracce selezionate",
+  "trackBulk.reorder": "Trascina per riordinare {name}",
+  "trackBulk.instrumentFocus": "Gli strumenti si applicano solo alla traccia attiva. Gli altri strumenti selezionati restano invariati.",
+  "trackBulk.effectsSelection": "Gli effetti si aggiungono alle tracce selezionate compatibili. Una destinazione non selezionata modifica solo quella traccia.",
   "track.delete": "Elimina traccia",
   "track.rename": "Rinomina",
   "track.changeColor": "Cambia colore",

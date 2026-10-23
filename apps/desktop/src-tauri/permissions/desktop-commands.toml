@@ -594,3 +594,8 @@ commands.allow = ["get_loop_library_index_status"]
 identifier = "allow-acp-request"
 description = "Allows the trusted Partner UI to connect, authenticate and control external ACP agents."
 commands.allow = ["acp_request"]
+
+[[permission]]
+identifier = "allow-duplicate-tracks"
+description = "Allow revision-fenced atomic track duplication through CommandBus"
+commands.allow = ["duplicate_tracks"]

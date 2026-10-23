@@ -3,7 +3,7 @@
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { TrackSends, formatBusChannels, isPortAvailable, sendRouteKey } from "./TrackSends";
+import { TrackSends, sendCreationError, formatBusChannels, isPortAvailable, sendRouteKey } from "./TrackSends";
 import { I18nProvider } from "../i18n";
 import type {
   PluginBusLayout,
@@ -108,7 +108,7 @@ describe("TrackSends", () => {
     container.remove();
   });
 
-  async function renderTrackSends(props: Partial<React.ComponentProps<typeof TrackSends>> = {}) {
+  async function renderTrackSends(props: Partial<React.ComponentProps<typeof TrackSends>> = {}, language: "en" | "ja" = "en") {
     const defaultProps: React.ComponentProps<typeof TrackSends> = {
       track: audioTrack1,
       tracks: [audioTrack1, audioTrack2, busTrack1],
@@ -130,7 +130,7 @@ describe("TrackSends", () => {
 
     await act(async () => {
       root.render(
-        <I18nProvider>
+        <I18nProvider initialLanguage={language}>
           <TrackSends {...defaultProps} />
         </I18nProvider>,
       );
@@ -480,6 +480,184 @@ describe("TrackSends", () => {
         { instance: "deleted-plugin", bus: 0 },
         { instance: "deleted-comp", bus: 9 },
       );
+    });
+  });
+
+  describe("SEND creation regressions", () => {
+    const route: SendRoute = {
+      source: audioTrack1.track_id, destination: busTrack1.track_id,
+      gain: -9, enabled: false, pre_fader: true,
+    };
+
+    async function choose(value: string) {
+      const select = container.querySelector<HTMLSelectElement>(".add-send-select")!;
+      await act(async () => {
+        select.value = value;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    }
+
+    it("preserves prefixed track and instance IDs when adding a plugin sidechain", async () => {
+      const onAddSend = vi.fn();
+      const destination = { ...audioTrack2, track_id: "t:destination" };
+      const layouts = [{ ...mockLayouts[1], track_id: destination.track_id, instance_id: "instance:compressor" }];
+      await renderTrackSends({ tracks: [audioTrack1, destination], layouts, onAddSend });
+      await choose("plugin:t:destination:instance:compressor:1");
+      expect(onAddSend).toHaveBeenCalledWith(audioTrack1.track_id, "t:destination",
+        { instance: "instance:compressor", bus: 1 }, null);
+    });
+
+    it("offers bus creation with no existing buses or plugin inputs", async () => {
+      const onCreateBusSend = vi.fn().mockResolvedValue(true);
+      await renderTrackSends({ tracks: [audioTrack1], layouts: [], onCreateBusSend });
+      const button = container.querySelector<HTMLButtonElement>(".send-create-bus");
+      expect(button).not.toBeNull();
+      await act(async () => button!.click());
+      expect(onCreateBusSend).toHaveBeenCalledWith(audioTrack1.track_id);
+    });
+
+    it("rejects duplicate track pairs without resetting their gain, ports, or enabled state", async () => {
+      const onAddSend = vi.fn();
+      await renderTrackSends({ sends: [route], onAddSend });
+      await choose(busTrack1.track_id);
+      expect(onAddSend).not.toHaveBeenCalled();
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("already");
+    });
+
+    it("rejects cycles including disabled routes and surfaces the reason", async () => {
+      const onAddSend = vi.fn();
+      const source = { ...audioTrack1, kind: "bus" as const };
+      await renderTrackSends({ track: source, tracks: [source, busTrack1],
+        sends: [{ ...route, source: busTrack1.track_id, destination: source.track_id }], onAddSend });
+      await choose(busTrack1.track_id);
+      expect(onAddSend).not.toHaveBeenCalled();
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("cycle");
+    });
+
+    it("surfaces a rejected commit and allows retry", async () => {
+      const onAddSend = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+      await renderTrackSends({ onAddSend });
+      await choose(busTrack1.track_id);
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("failed");
+      await choose(busTrack1.track_id);
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(onAddSend).toHaveBeenCalledTimes(2);
+    });
+
+    it("opens mixer routing outside clipping ancestors and restores keyboard focus on Escape", async () => {
+      await renderTrackSends({ sends: [route] });
+      const trigger = container.querySelector<HTMLButtonElement>('.send-expand');
+      expect(trigger).not.toBeNull();
+      trigger!.focus();
+      await act(async () => trigger!.click());
+      const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]');
+      expect(dialog).not.toBeNull();
+      expect(container.contains(dialog)).toBe(false);
+      expect(dialog!.contains(document.activeElement)).toBe(true);
+      await act(async () => dialog!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+      expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+    });
+  });
+
+  describe("Route validation and interaction boundaries", () => {
+    it("rejects self, stale destinations, wrong track kinds and plugin ownership", () => {
+      const tracks = [audioTrack1, audioTrack2, busTrack1];
+      expect(sendCreationError(audioTrack1.track_id, audioTrack1.track_id, tracks, []))
+        .toBe("send.selfRoute");
+      expect(sendCreationError(audioTrack1.track_id, "missing", tracks, []))
+        .toBe("send.invalidRoute");
+      expect(sendCreationError(audioTrack1.track_id, audioTrack2.track_id, tracks, []))
+        .toBe("send.invalidRoute");
+      expect(sendCreationError(audioTrack1.track_id, busTrack1.track_id, tracks, [],
+        { instance: "inst-comp-2", bus: 1 }, null, mockLayouts)).toBe("send.invalidRoute");
+      expect(sendCreationError(audioTrack1.track_id, audioTrack2.track_id, tracks, [],
+        { instance: "inst-comp-2", bus: 1 }, { instance: "inst-synth-1", bus: 1 }, mockLayouts)).toBeNull();
+    });
+
+    it("keeps port identity during keyboard gain commit, cancel and delete", async () => {
+      const send: SendRoute = { source: audioTrack1.track_id, destination: audioTrack2.track_id,
+        gain: -6, enabled: false, pre_fader: true,
+        source_output: { instance: "inst-synth-1", bus: 1 }, destination_input: { instance: "inst-comp-2", bus: 1 } };
+      const onCommitGain = vi.fn();
+      const onCancelGain = vi.fn();
+      const onRemoveSend = vi.fn();
+      await renderTrackSends({ sends: [send], onCommitGain, onCancelGain, onRemoveSend });
+      const gain = container.querySelector<HTMLInputElement>("input.knob")!;
+      await act(async () => {
+        gain.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+        gain.dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowUp", bubbles: true }));
+      });
+      expect(onCommitGain).toHaveBeenCalledWith(send.source, send.destination, -5.5, false, true,
+        send.source_output, send.destination_input);
+      await act(async () => {
+        gain.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+        gain.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      expect(onCancelGain).toHaveBeenCalledWith(send.source, send.destination, send.source_output, send.destination_input);
+      await act(async () => container.querySelector<HTMLButtonElement>(".send-remove-btn")!.click());
+      expect(onRemoveSend).toHaveBeenCalledWith(send);
+    });
+
+    it("keeps prefixed instance IDs when changing plugin ports", async () => {
+      const layouts = mockLayouts.map(layout => ({ ...layout, instance_id: `instance:${layout.instance_id}` }));
+      const onUpdateSendRoute = vi.fn();
+      const send: SendRoute = { source: audioTrack1.track_id, destination: audioTrack2.track_id,
+        gain: 0, enabled: true, pre_fader: false, destination_input: { instance: layouts[1].instance_id, bus: 1 } };
+      await renderTrackSends({ sends: [send], layouts, onUpdateSendRoute });
+      const selects = container.querySelectorAll<HTMLSelectElement>(".send-port-select");
+      await act(async () => {
+        selects[0].value = "instance:inst-synth-1:1";
+        selects[0].dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      expect(onUpdateSendRoute).toHaveBeenCalledWith(send, { instance: "instance:inst-synth-1", bus: 1 }, undefined);
+      await act(async () => {
+        selects[1].value = "instance:inst-comp-2:0";
+        selects[1].dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      expect(onUpdateSendRoute).toHaveBeenCalledWith(send, undefined, { instance: "instance:inst-comp-2", bus: 0 });
+    });
+
+    it("blocks repeated creates while a request is pending and contains callback errors", async () => {
+      let reject!: (reason: Error) => void;
+      const onCreateBusSend = vi.fn(() => new Promise<boolean>((_, fail) => { reject = fail; }));
+      await renderTrackSends({ onCreateBusSend });
+      const button = container.querySelector<HTMLButtonElement>(".send-create-bus")!;
+      await act(async () => { button.click(); button.click(); });
+      expect(onCreateBusSend).toHaveBeenCalledTimes(1);
+      expect(button.disabled).toBe(true);
+      await act(async () => reject(new Error("private backend details")));
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("failed");
+      expect(container.textContent).not.toContain("private backend details");
+      expect(button.disabled).toBe(false);
+    });
+
+    it("traps Tab and closes Escape from the editor controls, then restores the opener", async () => {
+      await renderTrackSends({ onCreateBusSend: vi.fn() });
+      const trigger = container.querySelector<HTMLButtonElement>(".send-expand")!;
+      trigger.focus();
+      await act(async () => trigger.click());
+      const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
+      const last = dialog.querySelector<HTMLSelectElement>(".add-send-select")!;
+      last.focus();
+      await act(async () => last.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true })));
+      expect(document.activeElement).toBe(dialog.querySelector("button"));
+      const select = dialog.querySelector<HTMLSelectElement>(".add-send-select")!;
+      select.focus();
+      await act(async () => select.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+      expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+    });
+
+    it("uses Japanese labels and localized rejection messages", async () => {
+      const send: SendRoute = { source: audioTrack1.track_id, destination: busTrack1.track_id,
+        gain: 0, enabled: true, pre_fader: false };
+      await renderTrackSends({ sends: [send], onCreateBusSend: vi.fn() }, "ja");
+      expect(container.querySelector(".send-create-bus")?.textContent).toBe("バスを作って送信");
+      expect(container.querySelector(".send-pre-toggle")?.textContent).toBe("ポスト");
+      const select = container.querySelector<HTMLSelectElement>(".add-send-select")!;
+      await act(async () => { select.value = busTrack1.track_id; select.dispatchEvent(new Event("change", { bubbles: true })); });
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("既にあります");
     });
   });
 

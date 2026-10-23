@@ -197,6 +197,7 @@ fn command_label(kind: CommandKind) -> &'static str {
     match kind {
         AddMediaAsset => "Add media",
         SetMediaStorage => "Change media storage",
+        DuplicateTracks => "Duplicate tracks",
         AddTrack => "Add track",
         ReorderTrack => "Reorder track",
         DeleteTrack => "Delete track",
@@ -235,6 +236,7 @@ fn command_label(kind: CommandKind) -> &'static str {
         MoveMidiEvents => "Move MIDI events",
         SetMidiEventValue => "Adjust MIDI event",
         InsertEffect => "Add effect",
+        RemoveEffect => "Remove effect",
         SetEffectParam => "Adjust effect",
         SetEffectEnabled => "Enable effect",
         SetPluginMedia => "Assign instrument sample",
@@ -288,6 +290,7 @@ fn command_scope(kind: CommandKind) -> ActionScope {
         | MoveMarker
         | RenameMarker
         | DeleteMarker => ActionScope::Project,
+        DuplicateTracks => ActionScope::Selection,
         ReorderTrack | DeleteTrack | RenameTrack | SetTrackParam | UpsertSend | RemoveSend => {
             ActionScope::Track
         }
@@ -298,6 +301,7 @@ fn command_scope(kind: CommandKind) -> ActionScope {
         | SetClipColor | QuantizeNotes | TransposeNotes | HumanizeNotes | LegatoNotes
         | SetClipReversed => ActionScope::Clip,
         InsertEffect
+        | RemoveEffect
         | SetEffectParam
         | SetEffectEnabled
         | SetPluginMedia

@@ -41,6 +41,14 @@ interface SseEventPayload {
   payload: unknown;
 }
 
+function browserApproval(message: string): boolean {
+  try {
+    return typeof window.confirm === "function" && window.confirm(message) === true;
+  } catch {
+    return false;
+  }
+}
+
 export function installRemoteBackend(customUrl?: string, customToken?: string): boolean {
   if (typeof window === "undefined") return false;
 
@@ -184,6 +192,49 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
     void connect();
   }
 
+  async function invokeRpc(cmd: string, body: string): Promise<unknown> {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+    };
+    if (authToken) {
+      headers.Authorization = `Bearer ${authToken}`;
+    }
+
+    const response = await fetch(`${baseUrl}/invoke/${cmd}`, {
+      method: "POST",
+      headers,
+      body,
+    });
+
+    let json: unknown;
+    try {
+      json = await response.json();
+    } catch {
+      if (!response.ok) {
+        throw new Error(`Command '${cmd}' failed with HTTP ${response.status}: ${response.statusText}`);
+      }
+      return null;
+    }
+
+    if (json && typeof json === "object") {
+      const obj = json as Record<string, unknown>;
+      if ("error" in obj && obj.error) {
+        const errObj = obj.error as { message?: string } | string;
+        const msg = typeof errObj === "object" && errObj.message ? errObj.message : String(errObj);
+        throw new Error(msg);
+      }
+      if ("result" in obj) {
+        return obj.result;
+      }
+    }
+
+    if (!response.ok) {
+      throw new Error(`Command '${cmd}' failed with HTTP ${response.status}`);
+    }
+
+    return json;
+  }
+
   const internals = {
     transformCallback(callback: (message: unknown) => void, once = false): number {
       const id = ++callbackIdCounter;
@@ -242,47 +293,59 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
       }
 
       // Standard command dispatch over HTTP
+      if (cmd === "duplicate_tracks") {
+        for (const [canonical, legacy] of [["track_ids", "trackIds"], ["base_revision", "baseRevision"]]) {
+          if (Object.hasOwn(args, canonical) && Object.hasOwn(args, legacy)
+            && JSON.stringify(args[canonical]) !== JSON.stringify(args[legacy])) {
+            throw new Error(`conflicting params ${canonical} and ${legacy}`);
+          }
+        }
+      }
       const converted = convertTopLevelArgs(args);
-      const headers: Record<string, string> = {
-        "Content-Type": "application/json",
-      };
-      if (authToken) {
-        headers.Authorization = `Bearer ${authToken}`;
-      }
-
-      const response = await fetch(`${baseUrl}/invoke/${cmd}`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(converted),
-      });
-
-      let json: unknown;
-      try {
-        json = await response.json();
-      } catch {
-        if (!response.ok) {
-          throw new Error(`Command '${cmd}' failed with HTTP ${response.status}: ${response.statusText}`);
-        }
-        return null;
-      }
-
-      if (json && typeof json === "object") {
-        const obj = json as Record<string, unknown>;
-        if ("error" in obj && obj.error) {
-          const errObj = obj.error as { message?: string } | string;
-          const msg = typeof errObj === "object" && errObj.message ? errObj.message : String(errObj);
-          throw new Error(msg);
-        }
-        if ("result" in obj) {
-          return obj.result;
+      if (cmd === "duplicate_tracks") {
+        const revision = converted.base_revision;
+        if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) {
+          throw new Error("Duplicate tracks requires a valid target revision");
         }
       }
-
-      if (!response.ok) {
-        throw new Error(`Command '${cmd}' failed with HTTP ${response.status}`);
+      let body = JSON.stringify(converted);
+      if (cmd === "undo" || cmd === "redo") {
+        // Snapshot caller data before the read, and never refresh the target after a decision.
+        const original: unknown = JSON.parse(body);
+        if (!original || typeof original !== "object" || Array.isArray(original)) {
+          throw new Error("History approval requires an object payload");
+        }
+        const state = await invokeRpc("query_state", "{}");
+        const revision = "base_revision" in original ? original.base_revision
+          : state && typeof state === "object" && "revision" in state ? state.revision : undefined;
+        if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) {
+          throw new Error("History approval requires a valid target revision");
+        }
+        const unapproved = JSON.stringify({ ...original, base_revision: revision, approve: false });
+        const approved = JSON.stringify({ ...original, base_revision: revision, approve: true });
+        try {
+          return await invokeRpc(cmd, unapproved);
+        } catch (error) {
+          if (!(error instanceof Error) || !error.message.startsWith("confirmation is required for ")) throw error;
+          if (!browserApproval(`Apply destructive ${cmd}?\nTarget revision: ${revision}\nAction: ${cmd} the history entry at this revision`)) return null;
+          return invokeRpc(cmd, approved);
+        }
       }
-
-      return json;
+      if (cmd === "confirm_destructive") {
+        const revision = converted.base_revision;
+        if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) {
+          throw new Error("Destructive approval requires a valid target revision");
+        }
+        const batch = converted.batch;
+        if (!batch || typeof batch !== "object" || !("label" in batch) || !("commands" in batch)) {
+          throw new Error("Destructive approval requires an exact batch");
+        }
+        // Serialize before asking: caller mutations during the decision cannot replace its scope.
+        body = JSON.stringify({ ...converted, approve: true });
+        const message = `Apply destructive edit?\nTarget revision: ${revision}\nBatch label: ${JSON.stringify(batch.label)}\nActions:\n${JSON.stringify(batch.commands, null, 2)}`;
+        if (!browserApproval(message)) return null;
+      }
+      return invokeRpc(cmd, body);
     },
   };
 

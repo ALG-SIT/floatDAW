@@ -1,0 +1,97 @@
+{
+  "track": {
+    "track_id": "00000000-0000-0000-0000-000000000001",
+    "kind": "midi",
+    "name": "Retained FX",
+    "gain_db": 0,
+    "pan": 0,
+    "mute": false,
+    "solo": false,
+    "effects": [
+      {
+        "id": "00000000-0000-0000-0000-00000000000a",
+        "plugin_id": {
+          "backend": "built_in",
+          "id": "float.synth"
+        },
+        "stable_slot_id": "original-0",
+        "params": {
+          "cutoff_hz": 800
+        },
+        "state_ref": {
+          "hash": "opaque-state-0"
+        },
+        "enabled": true,
+        "latency_samples": 17
+      },
+      {
+        "id": "00000000-0000-0000-0000-00000000000b",
+        "plugin_id": {
+          "backend": "built_in",
+          "id": "float.eq"
+        },
+        "stable_slot_id": "original-1",
+        "params": {
+          "mid_gain_db": -3
+        },
+        "state_ref": {
+          "hash": "opaque-state-1"
+        },
+        "enabled": false,
+        "latency_samples": 18
+      },
+      {
+        "id": "00000000-0000-0000-0000-00000000000c",
+        "plugin_id": {
+          "backend": "built_in",
+          "id": "float.eq"
+        },
+        "stable_slot_id": "original-2",
+        "params": {
+          "mid_gain_db": 5
+        },
+        "state_ref": {
+          "hash": "opaque-state-2"
+        },
+        "enabled": true,
+        "latency_samples": 19
+      }
+    ],
+    "clips": [],
+    "automation": [],
+    "plugin_health": []
+  },
+  "deletion": {
+    "label": "Remove one EQ",
+    "commands": [
+      {
+        "kind": "remove_effect",
+        "payload": {
+          "track": "00000000-0000-0000-0000-000000000001",
+          "instance": "00000000-0000-0000-0000-00000000000b"
+        }
+      }
+    ]
+  },
+  "replacement": {
+    "label": "Add plugin \"Fresh synth\"",
+    "commands": [
+      {
+        "kind": "remove_effect",
+        "payload": {
+          "track": "00000000-0000-0000-0000-000000000001",
+          "instance": "00000000-0000-0000-0000-00000000000a"
+        }
+      },
+      {
+        "kind": "insert_effect",
+        "payload": {
+          "track": "00000000-0000-0000-0000-000000000001",
+          "instance": "00000000-0000-0000-0000-000000000014",
+          "plugin_id": "builtin:float.synth",
+          "at": 0
+        }
+      }
+    ]
+  }
+}

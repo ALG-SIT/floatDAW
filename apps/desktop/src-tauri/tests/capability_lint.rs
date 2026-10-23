@@ -6,6 +6,7 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "agent_call",
     "get_agent_tools",
     "apply_batch",
+    "duplicate_tracks",
     "preview_track_param",
     "preview_automation_value",
     "query_state",

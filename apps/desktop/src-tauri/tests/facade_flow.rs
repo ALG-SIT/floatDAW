@@ -1099,3 +1099,58 @@ fn inspection_reports_unsupported_and_broken_files_without_failing_the_batch() {
     assert_eq!(named.source, float_desktop::ImportTempoSource::FileName);
     assert_eq!(named.bpm, 63.0);
 }
+
+#[test]
+fn duplicate_tracks_facade_copies_one_selection_with_revision_fence_and_one_undo() {
+    let (_fixture, temp, service, facade, _drafts) = setup();
+    let a = TrackId::from_uuid(Uuid::new_v4());
+    let b = TrackId::from_uuid(Uuid::new_v4());
+    facade
+        .apply_batch(Batch::new(
+            "Copy sources",
+            vec![
+                Command::AddTrack(AddTrack {
+                    id: a,
+                    kind: TrackKind::Audio,
+                    name: "A".into(),
+                }),
+                Command::AddTrack(AddTrack {
+                    id: b,
+                    kind: TrackKind::Bus,
+                    name: "B".into(),
+                }),
+            ],
+        ))
+        .unwrap();
+    let before = service.snapshot().unwrap();
+    let revision = before.revision().get();
+    for (ids, base) in [
+        (vec![a, b], revision - 1),
+        (vec![a, a], revision),
+        (vec![a, TrackId::from_uuid(Uuid::new_v4())], revision),
+        (vec![], revision),
+    ] {
+        assert!(facade.duplicate_tracks(ids, base).is_err());
+        let after = service.snapshot().unwrap();
+        assert_eq!(after.project(), before.project());
+        assert_eq!(after.revision().get(), revision);
+    }
+    let commit = facade.duplicate_tracks(vec![a, b], revision).unwrap();
+    assert_eq!(commit.revision, revision + 1);
+    assert_eq!(commit.action.action_id.as_str(), "command.duplicate_tracks");
+    let after = service.snapshot().unwrap();
+    assert_eq!(
+        after.project().tracks().len(),
+        before.project().tracks().len() + 2
+    );
+    assert_eq!(after.history().len(), before.history().len() + 1);
+    facade.undo(true).unwrap();
+    assert_eq!(service.snapshot().unwrap().project(), before.project());
+    facade.redo(true).unwrap();
+    assert_eq!(service.snapshot().unwrap().project(), after.project());
+    facade.save_project().unwrap();
+    let loaded = float_persist::load_project(temp.path().join("facade.floatproj"))
+        .into_loaded()
+        .unwrap();
+    assert_eq!(loaded.project(), after.project());
+}

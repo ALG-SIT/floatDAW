@@ -4,6 +4,15 @@ import type { MessageKey } from "./en";
 /** German UI dictionary. Keys must exactly match the English dictionary. */
 export const de: Record<MessageKey, string> = {
   ...en,
+  "send.expand": "Send-Regler vergrößern",
+  "send.createBus": "Bus und Send erstellen",
+  "send.operationFailed": "Send-Änderung fehlgeschlagen. Erneut versuchen.",
+  "send.selfRoute": "Eine Spur kann nicht an sich selbst senden.",
+  "send.duplicateRoute": "Ein Send zu dieser Spur existiert bereits. Bearbeite ihn.",
+  "send.cycleRoute": "Dieser Send würde einen Routing-Zyklus erzeugen.",
+  "send.invalidRoute": "Dieses Ziel oder dieser Plug-in-Port ist nicht verfügbar.",
+  "send.pluginOutputPreFader": "Plug-in-Ausgänge werden immer vor dem Spur-Fader abgegriffen.",
+
   "piano.eventValue": "Ereigniswert",
   "piano.expression": "Ausdruck",
   "hub.columnName": "Name",
@@ -157,6 +166,10 @@ export const de: Record<MessageKey, string> = {
   "export.completedDegraded": "Export mit Warnungen abgeschlossen: {warnings}",
   "export.error": "Fehler: {message}",
   "export.pluginsUnavailable": "Export abgebrochen: {count} Plug-in(s) konnten nicht starten, daher würde die Datei anders klingen als die Wiedergabe. {plugins}. Plug-ins in den Einstellungen neu scannen oder diese Plug-ins ersetzen bzw. ausschalten und erneut exportieren.",
+  "trackBulk.duplicate": "Ausgewählte Spuren duplizieren",
+  "trackBulk.reorder": "{name} zum Umsortieren ziehen",
+  "trackBulk.instrumentFocus": "Instrumente gelten nur für die fokussierte Spur. Andere ausgewählte Instrumente bleiben erhalten.",
+  "trackBulk.effectsSelection": "Effekte gelten für ausgewählte kompatible Spuren. Ein nicht ausgewähltes Ziel ändert nur diese Spur.",
   "track.delete": "Spur löschen",
   "track.rename": "Umbenennen",
   "track.changeColor": "Farbe ändern",

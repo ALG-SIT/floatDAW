@@ -274,6 +274,7 @@ pub const METHODS: &[&str] = &[
     "get_recent_projects",
     "remove_recent_project",
     "apply_batch",
+    "duplicate_tracks",
     "query_state",
     "get_plugin_bus_layouts",
     "transport_control",
@@ -387,6 +388,41 @@ fn param_opt<T: serde::de::DeserializeOwned>(
     }
 }
 
+fn param_with_legacy_alias<T: serde::de::DeserializeOwned>(
+    params: &Value,
+    canonical: &str,
+    legacy: &str,
+) -> Result<T, RpcError> {
+    match (params.get(canonical), params.get(legacy)) {
+        (Some(value), Some(alias)) if value != alias => Err(RpcError::new(format!(
+            "conflicting params {canonical:?} and {legacy:?}"
+        ))),
+        (None, Some(_)) => param(params, legacy),
+        _ => param(params, canonical),
+    }
+}
+
+fn duplicate_tracks_params(params: &Value) -> Result<(Vec<TrackId>, u64), RpcError> {
+    Ok((
+        param_with_legacy_alias(params, "track_ids", "trackIds")?,
+        param_with_legacy_alias(params, "base_revision", "baseRevision")?,
+    ))
+}
+
+fn history_move_params(params: &Value) -> Result<(bool, Option<u64>), RpcError> {
+    // Missing optional fields preserve the legacy API; explicitly malformed values fail closed.
+    let approve = params
+        .get("approve")
+        .map(|_| param(params, "approve"))
+        .transpose()?
+        .unwrap_or(false);
+    let base_revision = params
+        .get("base_revision")
+        .map(|_| param(params, "base_revision"))
+        .transpose()?;
+    Ok((approve, base_revision))
+}
+
 fn ok<T: Serialize>(value: T) -> RpcResult {
     serde_json::to_value(value).map_err(RpcError::from)
 }
@@ -425,6 +461,16 @@ fn method_params() -> Value {
         "get_plugin_catalog":[], "start_plugin_scan":[],
         "get_plugin_scan_status":[], "set_plugin_preferences":["preferences"]
     });
+    params["duplicate_tracks"] = json!(["track_ids", "base_revision"]);
+    params["confirm_destructive"] = json!([
+        "batch",
+        "approve",
+        "source?",
+        "action_id?",
+        "base_revision?"
+    ]);
+    params["undo"] = json!(["approve?", "base_revision?"]);
+    params["redo"] = json!(["approve?", "base_revision?"]);
     let object = params
         .as_object_mut()
         .expect("method params must be an object");
@@ -769,6 +815,10 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                 },
             }))
         }
+        "duplicate_tracks" => {
+            let (track_ids, base_revision) = duplicate_tracks_params(params)?;
+            ok(facade.duplicate_tracks(track_ids, base_revision)?)
+        }
         "apply_batch" => {
             let batch: Batch = param(params, "batch")?;
             let source: Option<ActionSource> = param_opt(params, "source")?;
@@ -810,12 +860,18 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         // `approve` defaults to false: a destructive history move returns the facade's
         // "requires explicit confirmation" error until the caller passes `approve: true`.
         "undo" => {
-            let approve: bool = param_opt(params, "approve")?.unwrap_or(false);
-            ok(facade.undo(approve)?)
+            let (approve, base_revision) = history_move_params(params)?;
+            ok(match base_revision {
+                Some(revision) => facade.undo_at_revision(revision, approve)?,
+                None => facade.undo(approve)?,
+            })
         }
         "redo" => {
-            let approve: bool = param_opt(params, "approve")?.unwrap_or(false);
-            ok(facade.redo(approve)?)
+            let (approve, base_revision) = history_move_params(params)?;
+            ok(match base_revision {
+                Some(revision) => facade.redo_at_revision(revision, approve)?,
+                None => facade.redo(approve)?,
+            })
         }
         "apply_internal_arrangement_batch" => {
             ok(facade.apply_internal_arrangement_batch(param(params, "batch")?)?)
@@ -2173,6 +2229,15 @@ mod method_params_tests {
     use super::*;
 
     #[test]
+    fn describe_duplicate_tracks_requires_snake_case_revision_and_selection() {
+        assert!(METHODS.contains(&"duplicate_tracks"));
+        assert_eq!(
+            method_params()["duplicate_tracks"],
+            json!(["track_ids", "base_revision"])
+        );
+    }
+
+    #[test]
     fn describe_publishes_loop_library_parameter_contracts() {
         let params = method_params();
         let expected = [
@@ -2191,3 +2256,7 @@ mod method_params_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/automation_remote/params.rs"]
+mod remote_param_contract_tests;

@@ -4,6 +4,15 @@ import type { MessageKey } from "./en";
 /** Vietnamese UI dictionary. Keys must exactly match the English dictionary. */
 export const vi: Record<MessageKey, string> = {
   ...en,
+  "send.expand": "Mở rộng điều khiển send",
+  "send.createBus": "Tạo bus và send",
+  "send.operationFailed": "Không thể thay đổi send. Hãy thử lại.",
+  "send.selfRoute": "Một track không thể gửi đến chính nó.",
+  "send.duplicateRoute": "Đã có send đến track này. Hãy chỉnh sửa send đó.",
+  "send.cycleRoute": "Send này sẽ tạo vòng lặp định tuyến.",
+  "send.invalidRoute": "Đích hoặc cổng plugin này không khả dụng.",
+  "send.pluginOutputPreFader": "Đầu ra plugin luôn được lấy trước fader của track.",
+
   "piano.eventValue": "Giá trị sự kiện",
   "piano.expression": "Biểu cảm",
   "hub.columnName": "Tên",
@@ -155,6 +164,10 @@ export const vi: Record<MessageKey, string> = {
   "export.completedDegraded": "Đã xuất xong với cảnh báo: {warnings}",
   "export.error": "Lỗi: {message}",
   "export.pluginsUnavailable": "Đã dừng xuất: {count} plug-in không khởi động được nên tệp sẽ không giống khi phát. {plugins}. Hãy quét lại plug-in trong Cài đặt, hoặc thay thế hay tắt các plug-in này, rồi xuất lại.",
+  "trackBulk.duplicate": "Nhân đôi các rãnh đã chọn",
+  "trackBulk.reorder": "Kéo để sắp xếp lại {name}",
+  "trackBulk.instrumentFocus": "Nhạc cụ chỉ áp dụng cho rãnh đang có tiêu điểm. Nhạc cụ trên các rãnh đã chọn khác được giữ nguyên.",
+  "trackBulk.effectsSelection": "Hiệu ứng được thêm vào các rãnh tương thích đã chọn. Khi chỉ định rãnh chưa chọn, chỉ rãnh đó được thay đổi.",
   "track.delete": "Xóa track",
   "track.rename": "Đổi tên",
   "track.changeColor": "Đổi màu",
