@@ -334,7 +334,7 @@ test("clamps the stored context width to the viewport and restores it on a wider
   await expect(separator).toHaveAttribute("aria-valuenow", "432");
   expect(await page.evaluate(() => localStorage.getItem("float-context-width"))).toBe("600");
 
-  await close.click();
+  await page.locator(".context-toggle").click();
   await expect(pane).toBeHidden();
   await page.setViewportSize({ width: 1920, height: 1000 });
   await openContextPanel(page);
@@ -432,19 +432,6 @@ test("command-palette Library opens without reserving the hidden context dock at
 });
 
 test("keeps History and Analysis content scrollable inside the context dock", async ({ page }) => {
-  const tracks = Array.from({ length: 36 }, (_, index) => ({
-    track_id: `track-${index}`,
-    kind: "audio" as const,
-    name: `Long track ${index}`,
-    gain_db: 0,
-    pan: 0,
-    mute: false,
-    solo: false,
-    effects: [],
-    plugin_health: [],
-    automation: [],
-    clips: [],
-  }));
   const prior_history = Array.from({ length: 32 }, (_, index) => ({
     history_entry_id: index + 1,
     revision: index + 1,
@@ -453,7 +440,32 @@ test("keeps History and Analysis content scrollable inside the context dock", as
     command_kinds: ["set_track_param"],
     timestamp: index + 1,
   }));
-  await installTauriFixture(page, { tracks, prior_history });
+  await installTauriFixture(page, { prior_history });
+  await page.addInitScript(() => {
+    const original = window.__TAURI_INTERNALS__!.invoke;
+    window.__TAURI_INTERNALS__!.invoke = async (command, args = {}) => {
+      if (command === "analyze_project") {
+        const state = (await original("query_state", {})) as { revision: number };
+        return {
+          revision: state.revision,
+          range: { start_sample: 0, end_sample: 480_000 },
+          project_end_sample: 480_000,
+          truncated: false,
+          fidelity: { status: "full" },
+          analysis: {
+            sample_rate: 48_000,
+            channels: 2,
+            frames: 480_000,
+            loudness: { integrated_lufs: -9.2, max_short_term_lufs: -7.5, true_peak_dbtp: 0.4 },
+            spectrum: { bands: { low_db: -12, low_mid_db: -18, mid_db: -22, high_mid_db: -28, high_db: -36 }, centroid_hz: 1800, crest_factor_db: 9.5 },
+            diagnostics: { silence: [], clipping: [{ start_frame: 96_000, end_frame: 96_010 }] },
+          },
+          stereo: { correlation: 0.62, width_db: -8.1 },
+        };
+      }
+      return original(command, args);
+    };
+  });
   await page.setViewportSize({ width: 960, height: 800 });
   await page.goto("/");
   const emptyProjectButton = page.getByRole("button", { name: /^Empty project/ });
@@ -471,9 +483,11 @@ test("keeps History and Analysis content scrollable inside the context dock", as
   await pane.getByRole("tab", { name: "Analysis", exact: true }).click();
   const analysisPanel = page.locator("#context-panel-analysis");
   await expect(analysisPanel).toBeVisible();
+  await analysisPanel.locator(".analysis-run").click();
+  await expect(analysisPanel.locator(".analysis-card").first()).toBeVisible();
   await expect(analysisPanel).toHaveCSS("overflow-y", "auto");
   await analysisPanel.evaluate(node => { node.scrollTop = node.scrollHeight; });
-  await expect(analysisPanel.getByText("Long track 35")).toBeInViewport();
+  await expect(analysisPanel.locator(".analysis-card").last()).toBeInViewport();
 });
 
 test("lists external proposals compactly with no production forms and keeps the composer reachable without an AI provider", async ({ page }, testInfo) => {

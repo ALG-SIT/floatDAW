@@ -15,6 +15,7 @@ float-engine = { path = "../float-engine" }
 float-media = { path = "../float-media" }
 float-ml = { path = "../float-ml" }
 float-persist = { path = "../float-persist" }
+fs4 = "0.13.1"
 hound.workspace = true
 tempfile = "3.27"
 axum = "0.8"

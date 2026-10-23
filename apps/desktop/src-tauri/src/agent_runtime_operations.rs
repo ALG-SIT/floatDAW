@@ -27,6 +27,9 @@ struct PluginStateArgs {
     instance_id: InstanceId,
     known_revision: Option<u64>,
     known_generation: Option<u64>,
+    /// Read bounded, non-RT AU parameter observations instead of metadata defaults.
+    #[serde(default)]
+    read_live_values: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -83,6 +86,107 @@ fn runtime_error(_error: impl std::fmt::Display) -> ToolError {
     )
 }
 
+// Keep GUI projections numeric, but never tell an AI that a foreign metadata
+// default is the current value of an opaque restored preset.
+fn annotate_plugin_parameters(
+    state: &mut Value,
+    backend: float_core::PluginBackendKind,
+    overrides: &std::collections::BTreeMap<String, f64>,
+    mut read: impl FnMut(&str) -> Option<f64>,
+) {
+    let Some(parameters) = state["parameters"].as_array_mut() else {
+        return;
+    };
+    for parameter in parameters {
+        let id = parameter["id"].as_str().unwrap_or("").to_owned();
+        let (value, source) = if backend == float_core::PluginBackendKind::BuiltIn {
+            (parameter["value"].clone(), "project")
+        } else if let Some(value) = read(&id).filter(|value| value.is_finite()) {
+            (json!(value), "live")
+        } else if let Some(value) = overrides.get(&id) {
+            (json!(value), "project_override")
+        } else {
+            (Value::Null, "unobserved")
+        };
+        parameter["value"] = value;
+        parameter["value_source"] = json!(source);
+    }
+}
+
+/// Observe foreign state without representing metadata defaults as restored values.
+fn plugin_state_observation(facade: &DesktopFacade, args: PluginStateArgs) -> ToolResult<Value> {
+    let state = if args.read_live_values {
+        Some(
+            facade
+                .plugin_editor_state(args.instance_id)
+                .map_err(runtime_error)?,
+        )
+    } else {
+        facade
+            .plugin_editor_state_if_changed(
+                args.instance_id,
+                args.known_revision,
+                args.known_generation,
+            )
+            .map_err(runtime_error)?
+    };
+    let Some(state) = state else {
+        return Ok(Value::Null);
+    };
+    let (backend, revision, overrides) = facade
+        .committed_plugin_parameter_overrides(args.instance_id)
+        .map_err(runtime_error)?;
+    if revision != state.revision {
+        return Err(ToolError::new(
+            ToolErrorCode::StaleDraft,
+            "Plug-in state changed during observation; read it again.",
+        ));
+    }
+    // AU uses plain display values. Other backends keep committed overrides until
+    // their native domain/readback contract is supported here. Never touch RT.
+    let editor = if args.read_live_values && backend == float_core::PluginBackendKind::Au {
+        facade
+            .native_plugin_editor(args.instance_id)
+            .map_err(runtime_error)?
+    } else {
+        None
+    };
+    let mut value = encode(&state)?;
+    let mut reads = 0;
+    let mut failed = false;
+    annotate_plugin_parameters(&mut value, backend, &overrides, |id| {
+        if failed || reads >= 128 {
+            return None;
+        }
+        let editor = editor.as_ref()?;
+        let id = id.parse::<u32>().ok()?;
+        reads += 1;
+        match editor.read_parameter(id) {
+            Ok(value) if value.is_finite() => Some(value),
+            _ => {
+                failed = true;
+                None
+            }
+        }
+    });
+    let current = facade
+        .plugin_instance_revision(args.instance_id)
+        .map_err(runtime_error)?;
+    if !current.exists
+        || current.revision.get() != state.revision
+        || current.graph_generation != state.graph_generation
+    {
+        return Err(ToolError::new(
+            ToolErrorCode::StaleDraft,
+            "Plug-in state changed during observation; read it again.",
+        ));
+    }
+    if args.read_live_values {
+        value["live_values_atomic"] = json!(false);
+    }
+    Ok(value)
+}
+
 /// Describes live measurements and temporary controls unavailable as project Commands.
 pub(crate) fn descriptions() -> Vec<AgentToolDescription> {
     vec![
@@ -121,7 +225,7 @@ pub(crate) fn descriptions() -> Vec<AgentToolDescription> {
         ),
         description::<PluginStateArgs>(
             "get_plugin_editor_state",
-            "Read one plug-in instance's parameters and media slots, optionally only when changed.",
+            "Read one plug-in instance's parameters and media slots. Foreign metadata defaults are not observed values (value=null, value_source=unobserved). Set read_live_values=true for bounded non-RT AU readback; live observations are sequential, not atomic.",
         ),
         description::<PluginParameterPreviewArgs>(
             "preview_plugin_editor_parameter",
@@ -240,16 +344,7 @@ pub(crate) fn call(
             })
             .and_then(encode),
         "get_plugin_editor_state" => decode::<PluginStateArgs>(params)
-            .and_then(|args| {
-                facade
-                    .plugin_editor_state_if_changed(
-                        args.instance_id,
-                        args.known_revision,
-                        args.known_generation,
-                    )
-                    .map_err(runtime_error)
-            })
-            .and_then(encode),
+            .and_then(|args| plugin_state_observation(facade, args)),
         "preview_plugin_editor_parameter" => {
             decode::<PluginParameterPreviewArgs>(params).and_then(|args| {
                 if !args.value.is_finite() {
@@ -321,6 +416,51 @@ mod tests {
     use float_tools::{DraftStore, ToolApi, open_project_service};
     use std::sync::{Arc, Mutex};
     use tempfile::tempdir;
+
+    #[test]
+    fn unobserved_au_parameter_does_not_report_a_metadata_default_as_restored_state() {
+        let mut state = json!({"parameters":[{"id":"42","value":-2.0,"default_value":-2.0}]});
+        annotate_plugin_parameters(
+            &mut state,
+            float_core::PluginBackendKind::Au,
+            &Default::default(),
+            |_| None,
+        );
+        assert!(state["parameters"][0]["value"].is_null());
+        assert_eq!(state["parameters"][0]["value_source"], "unobserved");
+        assert_eq!(state["parameters"][0]["default_value"], -2.0);
+    }
+
+    #[test]
+    fn live_au_readback_wins_over_default_and_committed_override() {
+        let mut state = json!({"parameters":[{"id":"42","value":-2.0,"default_value":-2.0}]});
+        let overrides = [("42".to_owned(), -5.0)].into_iter().collect();
+        annotate_plugin_parameters(
+            &mut state,
+            float_core::PluginBackendKind::Au,
+            &overrides,
+            |id| {
+                assert_eq!(id, "42");
+                Some(-10.0)
+            },
+        );
+        assert_eq!(state["parameters"][0]["value"], -10.0);
+        assert_eq!(state["parameters"][0]["value_source"], "live");
+    }
+
+    #[test]
+    fn unreadable_foreign_parameters_keep_explicit_override_not_guessed_default() {
+        let mut state = json!({"parameters":[{"id":"vst3:42","value":0.5,"default_value":0.5}]});
+        let overrides = [("vst3:42".to_owned(), 0.7)].into_iter().collect();
+        annotate_plugin_parameters(
+            &mut state,
+            float_core::PluginBackendKind::Vst3,
+            &overrides,
+            |_| None,
+        );
+        assert_eq!(state["parameters"][0]["value"], 0.7);
+        assert_eq!(state["parameters"][0]["value_source"], "project_override");
+    }
 
     #[test]
     fn registry_exposes_runtime_metrics_and_audition_controls() {

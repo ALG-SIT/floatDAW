@@ -66,6 +66,7 @@ const READ_ONLY_AGENT_METHODS: &[&str] = &[
     "get_plugin_scan_status",
     "get_import_status",
     "get_export_status",
+    "get_export_artifact",
     "search_loop_library",
     "get_loop_library_index_status",
     "inspect_loop_library_item",
@@ -241,15 +242,32 @@ impl EventSink for ImportWaitSink {
 struct ExportWaitSink {
     forward: AdapterEventSink,
     jobs: Arc<Mutex<AgentJobState>>,
+    request_id: String,
 }
 
 impl EventSink for ExportWaitSink {
     fn emit_json(&self, name: &str, payload: Value) {
-        self.forward.emit_json(name, payload.clone());
         if name != "float://export-progress" {
+            self.forward.emit_json(name, payload);
             return;
         }
+        // Artifact paths belong to the explicit get_export_status response, not
+        // broadcast/event logs that may be retained outside the local session.
+        let mut forwarded = payload.clone();
+        if let Some(object) = forwarded.as_object_mut() {
+            object.remove("artifact");
+        }
+        self.forward.emit_json(name, forwarded);
         if let Ok(mut jobs) = self.jobs.lock() {
+            if jobs
+                .export
+                .as_ref()
+                .and_then(|status| status.get("request_id"))
+                .and_then(Value::as_str)
+                != Some(self.request_id.as_str())
+            {
+                return;
+            }
             let done = payload
                 .get("done")
                 .and_then(Value::as_bool)
@@ -266,10 +284,12 @@ impl EventSink for ExportWaitSink {
                 None => String::new(),
             };
             jobs.export = Some(json!({
+                "request_id": self.request_id,
                 "status": if !done {"running"} else if failed {"failed"} else {"completed"},
                 "progress": payload.get("progress"),
                 "degraded": payload.get("degraded"),
                 "warnings": payload.get("warnings"),
+                "artifact": if done && !failed { payload.get("artifact") } else { None },
                 "error": failed.then_some(message),
             }));
         }
@@ -281,6 +301,21 @@ struct AgentJobState {
     imports: HashMap<String, Value>,
     import_order: VecDeque<String>,
     export: Option<Value>,
+}
+
+fn mark_export_start_failed(jobs: &Arc<Mutex<AgentJobState>>, request_id: &str) {
+    if let Ok(mut jobs) = jobs.lock()
+        && jobs.export.as_ref().is_some_and(|status| {
+            status.get("request_id").and_then(Value::as_str) == Some(request_id)
+                && status.get("status").and_then(Value::as_str) == Some("pending")
+        })
+    {
+        jobs.export = Some(json!({
+            "request_id": request_id,
+            "status": "failed",
+            "error": "Export could not start."
+        }));
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -308,6 +343,21 @@ struct ImportNewTrackArgs {
 #[serde(deny_unknown_fields)]
 struct ExportArgs {
     config: ExportConfigArgs,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ExportStatusArgs {
+    /// Optional request identifier returned by export_audio; rejects stale status reads.
+    request_id: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ExportArtifactArgs {
+    manifest_path: PathBuf,
+    /// Optional render job UUID from the durable manifest.
+    job_id: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -631,9 +681,13 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                 "Render the project or stems to the requested output path.",
             ),
             description::<EmptyArgs>("cancel_export", "Cancel the active audio export."),
-            description::<EmptyArgs>(
+            description::<ExportStatusArgs>(
                 "get_export_status",
-                "Read pending, running or terminal state for the latest audio export.",
+                "Read pending, running or terminal state for the latest audio export; optionally fence by request_id.",
+            ),
+            description::<ExportArtifactArgs>(
+                "get_export_artifact",
+                "Recover one explicitly named durable export manifest and verify its files. This does not assess audio quality or current project revision.",
             ),
             description::<CaptureStartArgs>(
                 "capture_start",
@@ -985,6 +1039,7 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
             }
             "export_audio" => {
                 let args: ExportArgs = decode(params)?;
+                let request_id = uuid::Uuid::new_v4().to_string();
                 if let Ok(mut jobs) = self.jobs.lock() {
                     if jobs.export.as_ref().is_some_and(|status| {
                         matches!(
@@ -997,11 +1052,13 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                             "An audio export is already pending or running; poll get_export_status first.",
                         ));
                     }
-                    jobs.export = Some(json!({"status":"pending","progress":0.0}));
+                    jobs.export =
+                        Some(json!({"request_id":request_id,"status":"pending","progress":0.0}));
                 }
                 let sink = ExportWaitSink {
                     forward: self.sink(),
                     jobs: Arc::clone(&self.jobs),
+                    request_id: request_id.clone(),
                 };
                 let config = float_engine::ExportConfig {
                     output_path: args.config.output_path,
@@ -1012,21 +1069,15 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                     tail_seconds: args.config.tail_seconds.unwrap_or(2.0),
                 };
                 if let Err(error) = self.facade.export_audio(sink, config) {
-                    if let Ok(mut jobs) = self.jobs.lock()
-                        && jobs.export.as_ref().is_some_and(|status| {
-                            status.get("status").and_then(Value::as_str) == Some("pending")
-                        })
-                    {
-                        jobs.export =
-                            Some(json!({"status":"failed","error":"Export could not start."}));
-                    }
+                    mark_export_start_failed(&self.jobs, &request_id);
                     return Err(desktop_error(error));
                 }
-                Ok(json!({"status":"pending","progress":0.0}))
+                Ok(json!({"request_id":request_id,"status":"pending","progress":0.0}))
             }
             "get_export_status" => {
-                let _: EmptyArgs = decode(params)?;
-                self.jobs
+                let args: ExportStatusArgs = decode(params)?;
+                let status = self
+                    .jobs
                     .lock()
                     .map_err(desktop_error)?
                     .export
@@ -1036,7 +1087,40 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                             ToolErrorCode::NotFound,
                             "No export has been started in this runtime.",
                         )
-                    })
+                    })?;
+                if args
+                    .request_id
+                    .as_ref()
+                    .is_some_and(|id| status.get("request_id").and_then(Value::as_str) != Some(id))
+                {
+                    return Err(ToolError::new(
+                        ToolErrorCode::NotFound,
+                        "Export request not found or superseded.",
+                    ));
+                }
+                Ok(status)
+            }
+            "get_export_artifact" => {
+                let args: ExportArtifactArgs = decode(params)?;
+                let (project, _) = self.facade.project_snapshot().map_err(desktop_error)?;
+                let artifact = float_engine::recover_export_artifact(
+                    &args.manifest_path,
+                    project.meta().project_id(),
+                    args.job_id.as_deref(),
+                )
+                .map_err(|_| {
+                    ToolError::new(
+                        ToolErrorCode::Validation,
+                        "Export manifest or its output files failed validation.",
+                    )
+                })?;
+                Ok(json!({
+                    "status":"recovered",
+                    "persisted":true,
+                    "audio_quality_verified":false,
+                    "current_project_revision_verified":false,
+                    "artifact":artifact,
+                }))
             }
             "cancel_export" => {
                 let _: EmptyArgs = decode(params)?;
@@ -1567,5 +1651,69 @@ mod import_completion_tests {
             jobs.imports["import-1"]["completion"]["after_revision"],
             json!(9)
         );
+    }
+}
+
+#[cfg(test)]
+mod export_completion_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct CapturedEvents(Mutex<Vec<Value>>);
+
+    impl DynEventSink for CapturedEvents {
+        fn emit_json_dyn(&self, _name: &str, payload: Value) {
+            self.0.lock().unwrap().push(payload);
+        }
+    }
+
+    #[test]
+    fn stale_export_callbacks_cannot_replace_new_request_and_completion_keeps_artifact() {
+        let jobs = Arc::new(Mutex::new(AgentJobState {
+            export: Some(json!({"request_id":"new","status":"pending"})),
+            ..AgentJobState::default()
+        }));
+        let stale = ExportWaitSink {
+            forward: AdapterEventSink::default(),
+            jobs: jobs.clone(),
+            request_id: "old".into(),
+        };
+        stale.emit_json(
+            "float://export-progress",
+            json!({"done":true,"progress":1.0}),
+        );
+        assert_eq!(
+            jobs.lock().unwrap().export.as_ref().unwrap()["status"],
+            json!("pending")
+        );
+
+        let captured = Arc::new(CapturedEvents::default());
+        let current = ExportWaitSink {
+            forward: AdapterEventSink(Some(captured.clone())),
+            jobs: jobs.clone(),
+            request_id: "new".into(),
+        };
+        current.emit_json("float://export-progress", json!({
+            "done":true,"progress":1.0,"artifact":{"job_id":"render-7","render_revision":3,"files":[{"path":"/tmp/final.wav"}]}
+        }));
+        let jobs = jobs.lock().unwrap();
+        assert_eq!(jobs.export.as_ref().unwrap()["status"], json!("completed"));
+        assert_eq!(
+            jobs.export.as_ref().unwrap()["artifact"]["render_revision"],
+            json!(3)
+        );
+        assert!(captured.0.lock().unwrap()[0].get("artifact").is_none());
+    }
+
+    #[test]
+    fn synchronous_start_failure_keeps_request_id_for_status_polling() {
+        let jobs = Arc::new(Mutex::new(AgentJobState {
+            export: Some(json!({"request_id":"request-b","status":"pending"})),
+            ..AgentJobState::default()
+        }));
+        mark_export_start_failed(&jobs, "request-b");
+        let status = jobs.lock().unwrap().export.clone().unwrap();
+        assert_eq!(status["request_id"], json!("request-b"));
+        assert_eq!(status["status"], json!("failed"));
     }
 }

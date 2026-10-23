@@ -120,6 +120,12 @@ impl NativePluginEditor {
     pub fn restore_parameter(&self, id: u32, value: f64) -> Result<(), SandboxError> {
         self.chain.restore_editor_parameter(id, value)
     }
+    /// Reads a display-domain parameter from the existing child on the non-RT side.
+    /// This does not construct a processor, modify state, or audition sound.
+    pub fn read_parameter(&self, id: u32) -> Result<f64, SandboxError> {
+        self.chain.read_parameter(id)
+    }
+
     /// Whether both handles refer to the same live processor.
     pub fn same_processor(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.chain, &other.chain)

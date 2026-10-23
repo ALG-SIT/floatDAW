@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::{ToolError, ToolErrorCode, ToolResult};
 
 /// Current version of the bundled production skill package.
-pub const PRODUCTION_SKILLS_VERSION: &str = "1.1.0";
+pub const PRODUCTION_SKILLS_VERSION: &str = "1.2.0";
 
 const PRODUCTION: &str = include_str!("../skills/production/SKILL.md");
 const COMPOSITION: &str = include_str!("../skills/composition/SKILL.md");
@@ -191,5 +191,52 @@ mod tests {
             assert!(root.summary.child_skill_ids.iter().any(|id| id == stage));
             assert!(root.content.contains(stage));
         }
+    }
+
+    #[test]
+    fn production_guidance_persists_progress_and_binds_measurements_to_evidence() {
+        let production = read_production_skill("production").expect("root").content;
+        for required in [
+            "create_production_session",
+            "get_production_session",
+            "update_production_session",
+            "expected_session_revision",
+            "未完了",
+            "次の操作",
+            "end_turn",
+            "settled",
+            "実際に返されたツール結果",
+        ] {
+            assert!(
+                production.contains(required),
+                "production skill missing {required}"
+            );
+        }
+
+        for id in [
+            "composition",
+            "arrangement",
+            "sound-selection",
+            "evaluation",
+            "mixing",
+            "delivery",
+        ] {
+            let content = read_production_skill(id).expect("stage skill").content;
+            for required in ["measurement_revision", "range", "fidelity"] {
+                assert!(content.contains(required), "{id} skill missing {required}");
+            }
+        }
+
+        let sound_selection = read_production_skill("sound-selection")
+            .expect("sound")
+            .content;
+        assert!(sound_selection.contains("返却された正確な`preset_id`"));
+        assert!(sound_selection.contains("復元"));
+        assert!(sound_selection.contains("発音"));
+        let delivery = read_production_skill("delivery").expect("delivery").content;
+        assert!(delivery.contains("job IDや出力revisionを返した場合"));
+        assert!(delivery.contains("full_project_analysis"));
+        assert!(delivery.contains("全曲"));
+        assert!(delivery.contains("最終WAV"));
     }
 }

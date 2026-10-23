@@ -149,8 +149,17 @@ test('menus, device controls, inspector and mixer remain themed and fit the comp
   await page.screenshot({ path: '../../artifacts/theme-controls/synth.png' });
   await page.getByRole('tab', { name: 'Mixer', exact: true }).click();
   await page.screenshot({ path: '../../artifacts/theme-controls/mixer.png' });
-  await page.locator('.ci-abstract-details > summary').click();
-  await expect(page.locator('.ci-abstract-knob .knob')).toHaveCount(4);
+  const inspectorPanel = page.locator('.ci-track-panel');
+  await expect(inspectorPanel).toBeVisible();
+  const panelBox = (await inspectorPanel.boundingBox())!;
+  const inspectorControls = inspectorPanel.locator('.track-channel-controls');
+  await expect(inspectorControls).toBeVisible();
+  const controlsBox = (await inspectorControls.boundingBox())!;
+  expect(controlsBox.x).toBeGreaterThanOrEqual(panelBox.x);
+  expect(controlsBox.x + controlsBox.width).toBeLessThanOrEqual(panelBox.x + panelBox.width + 1);
+  await expect(inspectorControls.locator('.knob')).toBeVisible();
+  await expect(inspectorControls.locator('.channel-fader')).toBeVisible();
+  await expect(inspectorControls.locator('.channel-buttons button')).toHaveCount(2);
   await page.screenshot({ path: '../../artifacts/theme-controls/inspector.png' });
   await page.locator('.context-toggle').click();
   for (const tab of ['History', 'Analysis', 'Partner']) {

@@ -27,8 +27,11 @@ jobs:
         with:
           # PR merge bases and multi-commit pushes must be available locally.
           fetch-depth: 0
-      - name: Test conservative change selection
-        run: python3 -m unittest discover -s scripts -p test_ci_changes.py
+      - name: Test conservative change selection and Miri toolchain pin
+        run: |
+          python3 -m unittest discover -s scripts -p test_ci_changes.py
+          python3 -m unittest discover -s scripts -p test_ci_toolchain.py
+          python3 -m unittest discover -s scripts -p test_ci_export_manifest.py
       - name: Select CI gates
         id: diff
         run: python3 scripts/ci_changes.py
@@ -37,7 +40,7 @@ jobs:
     needs: changes
     # A failed selector must never turn required gates into successful skips.
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run_full != 'false') }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -65,6 +68,9 @@ jobs:
       - name: Verify npm starts in the Windows login terminal
         if: runner.os == 'Windows'
         run: cargo test -p float-desktop --lib acp::executable::tests::windows_npm_can_start_in_a_login_terminal -- --exact --ignored --test-threads=1
+      - name: Verify Windows export manifest publication and recovery
+        if: runner.os == 'Windows'
+        run: cargo test -p float-engine --lib service::export_artifact_provenance_tests -- --test-threads=1
       - name: Verify native callbacks without the VST3 SDK
         if: runner.os == 'Windows'
         env:
@@ -150,7 +156,7 @@ jobs:
         with:
           prefix-key: v1-miri
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo miri test -p float-engine --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact
+      - run: cargo +nightly-2026-06-11 miri test -p float-engine --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact
 
   agent-acceptance:
     needs: changes

@@ -5,6 +5,7 @@
 
 mod agent_api;
 mod agent_confirmation;
+mod analysis_jobs;
 mod api;
 mod bridge;
 mod demos;
@@ -20,6 +21,7 @@ mod skills;
 mod templates;
 
 pub use agent_api::*;
+pub use analysis_jobs::*;
 pub use api::*;
 pub use bridge::*;
 pub use http::*;

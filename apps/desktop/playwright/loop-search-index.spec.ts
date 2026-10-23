@@ -886,12 +886,12 @@ test("keeps retrieved semantic results visible when a background index refresh f
   await expect(page.getByText("Loop index refresh failed. Retrying in the background; showing results already retrieved.", { exact: true })).toBeVisible();
 });
 
-test("Refresh loops forces an index refresh and repeats the current Browser query", async ({ page }) => {
+test("automatic loop index updates repeat the current Browser query as vectorization progresses", async ({ page }) => {
   await installTauriFixture(page);
   await page.addInitScript(() => {
     const internals = window.__TAURI_INTERNALS__!;
     const invoke = internals.invoke;
-    let refreshCalls = 0;
+    let searchCount = 0;
     const searchQueries: string[] = [];
     const initialResult = {
       id: "loop-before-refresh",
@@ -913,19 +913,25 @@ test("Refresh loops forces an index refresh and repeats the current Browser quer
       semantic: true,
       analysis: { description: "Newly indexed sound" },
     };
-    Object.assign(window, { __loopRefreshState: () => ({ refreshCalls, searchQueries: [...searchQueries] }) });
+    Object.assign(window, { __loopRefreshState: () => ({ searchQueries: [...searchQueries] }) });
     internals.invoke = async (command, args) => {
-      if (command === "refresh_loop_library_index") {
-        refreshCalls += 1;
-        return { queued: true, indexing: true };
-      }
       if (command === "list_loop_library") return [];
+      if (command === "get_loop_library_index_status") {
+        return {
+          indexing: searchCount === 0,
+          total: 10,
+          embedded: searchCount === 0 ? 5 : 10,
+          last_error: null,
+          retry_pending: false,
+        };
+      }
       if (command === "search_loop_library") {
         searchQueries.push(String(args?.query ?? ""));
+        searchCount += 1;
         return {
-          results: [searchQueries.length === 1 ? initialResult : refreshedResult],
+          results: [searchCount === 1 ? initialResult : refreshedResult],
           semantic_available: true,
-          index: { indexing: false },
+          index: { indexing: searchCount === 1 },
         };
       }
       return invoke(command, args);
@@ -942,10 +948,8 @@ test("Refresh loops forces an index refresh and repeats the current Browser quer
   await search.fill("pads");
   await expect(page.getByText("Before refresh", { exact: true })).toBeVisible();
 
-  await page.getByRole("button", { name: "Refresh loops", exact: true }).click();
-  await expect(page.getByText("After refresh", { exact: true })).toBeVisible();
-  const state = await page.evaluate(() => (window as Window & { __loopRefreshState: () => { refreshCalls: number; searchQueries: string[] } }).__loopRefreshState());
-  expect(state.refreshCalls).toBe(1);
+  await expect(page.getByText("After refresh", { exact: true })).toBeVisible({ timeout: 15_000 });
+  const state = await page.evaluate(() => (window as Window & { __loopRefreshState: () => { searchQueries: string[] } }).__loopRefreshState());
   expect(state.searchQueries).toEqual(["pads", "pads"]);
 });
 
@@ -1022,7 +1026,7 @@ test("removing a loop folder from Settings refreshes the current query", async (
   expect(state.queries).toEqual(["pads", "pads"]);
 });
 
-test("loop sound analysis progress stays reserved after vectorization finishes", async ({ page }) => {
+test("loop sound analysis progress unmounts and reclaims layout after vectorization finishes", async ({ page }) => {
   await installTauriFixture(page);
   await page.addInitScript(() => {
     const internals = window.__TAURI_INTERNALS__!;
@@ -1048,12 +1052,12 @@ test("loop sound analysis progress stays reserved after vectorization finishes",
   await expect(bar).toHaveAttribute("value", "4");
   await expect(bar).toHaveAttribute("max", "10");
   await expect(progress.getByText("1 files could not be analyzed and are found by name only.", { exact: true })).toBeVisible();
+  const listBefore = (await page.locator(".loop-library").boundingBox())!;
 
   await page.evaluate(() => (window as Window & { __finishLoopAnalysis: () => void }).__finishLoopAnalysis());
   await expect(page.getByText("Analyzing loop sounds", { exact: false })).toHaveCount(0, { timeout: 5_000 });
   await expect(page.getByRole("status").filter({ hasText: "could not be analyzed" })).toHaveCount(0);
-  const reservedProgress = page.locator(".loop-library-progress");
-  await expect(reservedProgress).toHaveAttribute("aria-hidden", "true");
-  await expect(reservedProgress).toHaveCSS("visibility", "hidden");
-  await expect(reservedProgress).toHaveCount(1);
+  await expect(page.locator(".loop-library-progress")).toHaveCount(0);
+  const listAfter = (await page.locator(".loop-library").boundingBox())!;
+  expect(listAfter.y).toBeLessThan(listBefore.y);
 });

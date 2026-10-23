@@ -76,3 +76,5 @@
 | [ADR-0114: 音声書き出しをFFmpegなしで行う](0114-native-audio-export-encoders.md) | `0114-native-audio-export-encoders.md` |
 | [ADR-0115: 外部ACPエージェントをPartner画面から使う](0115-external-acp-partners.md) | `0115-external-acp-partners.md` |
 | [ADR-0117: 複数ファイルの読み込み、MIDIファイル、ファイルが持つテンポ](0117-multi-file-import-midi-and-declared-tempo.md) | `0117-multi-file-import-midi-and-declared-tempo.md` |
+| [ADR-0118: Partnerの長時間処理と観測根拠を分離する](0118-partner-observation-provenance-and-long-running-tools.md) | `0118-partner-observation-provenance-and-long-running-tools.md` |
+| [ADR-0119: 切断後の解析結果と書き出しartifactの由来を回収する](0119-durable-analysis-jobs-and-export-artifacts.md) | `0119-durable-analysis-jobs-and-export-artifacts.md` |

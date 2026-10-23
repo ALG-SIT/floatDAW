@@ -390,6 +390,7 @@ pub struct ToolApi {
     policy: CommandPolicy,
     drafts: DraftStore,
     persistence: Option<ProjectPersistence>,
+    pub(crate) analysis_jobs: Option<crate::analysis_jobs::AnalysisJobStore>,
     production_init_error: Option<ToolError>,
     semantic: Option<Arc<SemanticRuntime>>,
     param_model: Option<float_ml::ParamModelSpec>,
@@ -444,6 +445,7 @@ impl ToolApi {
             policy: self.policy.clone(),
             drafts: self.drafts.clone(),
             persistence: self.persistence.clone(),
+            analysis_jobs: self.analysis_jobs.clone(),
             production_init_error: self.production_init_error.clone(),
             semantic: self.semantic.clone(),
             param_model: self.param_model.clone(),
@@ -512,6 +514,15 @@ impl ToolApi {
                 .configure_persistence(target.project_dir.clone())
                 .err()
         });
+        let analysis_jobs = service.snapshot().ok().map(|snapshot| {
+            crate::analysis_jobs::AnalysisJobStore::attach(
+                persistence
+                    .as_ref()
+                    .map(|target| target.project_dir.clone()),
+                snapshot.project().meta().project_id(),
+                Arc::as_ptr(&service) as usize,
+            )
+        });
         let session_id = session_id.into();
         Self {
             service,
@@ -520,6 +531,7 @@ impl ToolApi {
                 .with_history_budget(DEFAULT_MAX_HISTORY_SIZE),
             drafts,
             persistence,
+            analysis_jobs,
             production_init_error,
             semantic: None,
             param_model: None,
@@ -3589,7 +3601,7 @@ impl ToolApi {
         }
     }
 
-    fn snapshot(&self) -> ToolResult<float_engine::EngineSnapshot> {
+    pub(crate) fn snapshot(&self) -> ToolResult<float_engine::EngineSnapshot> {
         self.service.snapshot().map_err(map_service_thread_error)
     }
 

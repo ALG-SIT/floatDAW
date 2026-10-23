@@ -1,5 +1,8 @@
 /** English UI dictionary. The key set here is the source of truth (ja must match). */
 export const en = {
+  "acp.analysisAccepted": "Mix analysis job accepted",
+  "acp.analysisInterrupted": "Mix analysis interrupted",
+  "acp.analysisChecking": "Checking mix analysis status",
   "acp.activityMeasurement": "Audio measurement",
   "acp.activityBars": "Bars {bars}",
   "acp.activityProject": "Project: {tracks} tracks · {notes} notes",

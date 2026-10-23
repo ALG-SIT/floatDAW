@@ -62,6 +62,7 @@ pub struct EngineAutosaveResult {
 }
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -85,6 +86,9 @@ use crate::{
     RtPluginParameter, RtProcessor, RuntimeMetrics, RuntimeShutdownError, TransportControl,
     WorkerPoolConfig,
 };
+
+const MAX_EXPORT_MANIFEST_BYTES: usize = 1024 * 1024;
+const MAX_EXPORT_ARTIFACT_FILES: usize = 256;
 
 /// One stereo offline render produced by the normal graph compiler and processor.
 #[derive(Clone, Debug, PartialEq)]
@@ -239,6 +243,312 @@ pub struct ExportProgress {
     pub readiness_notes: Vec<String>,
     /// True when the file has bypassed or otherwise degraded rendering.
     pub degraded: bool,
+    /// Immutable identity and render snapshot for an accepted export. Present on all progress events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<ExportArtifactProvenance>,
+}
+
+/// Signal selected for an exported artifact.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportSignalScope {
+    /// Full project mix through the master output.
+    ProjectMix,
+    /// Separate source or bus track stems.
+    TrackStems,
+}
+
+/// Identity of one closed file produced by an export.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportArtifactFile {
+    /// Actual output path, retained in local provenance and explicit export status.
+    pub path: PathBuf,
+    /// Source track for a stem, absent for the project mix.
+    pub track_id: Option<TrackId>,
+    /// BLAKE3 of the final closed file bytes.
+    pub blake3: String,
+    /// Length of the final closed file in bytes.
+    pub byte_length: u64,
+}
+
+impl ExportArtifactFile {
+    fn from_staged_file(
+        staged_path: &Path,
+        final_path: &Path,
+        track_id: Option<TrackId>,
+    ) -> std::io::Result<Self> {
+        let mut file = std::fs::File::open(staged_path)?;
+        let byte_length = file.metadata()?.len();
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        Ok(Self {
+            path: final_path.to_owned(),
+            track_id,
+            blake3: hasher.finalize().to_hex().to_string(),
+            byte_length,
+        })
+    }
+}
+
+/// Durable provenance for a successfully completed export.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportArtifactProvenance {
+    /// Manifest schema version.
+    pub schema_version: u16,
+    /// Unique identifier assigned before the render starts.
+    pub job_id: String,
+    /// Exact project identity captured with the rendered snapshot.
+    pub project_id: float_core::ProjectId,
+    /// Project timeline sample rate in Hz.
+    pub project_sample_rate_hz: u32,
+    /// Requested output sample rate in Hz.
+    pub output_sample_rate_hz: u32,
+    /// Requested PCM bit depth; lossy codecs use their encoder defaults.
+    pub bits_per_sample: u16,
+    /// Absolute normalized configured output path.
+    pub output_path: PathBuf,
+    /// Project revision captured on the Service thread before rendering.
+    pub render_revision: u64,
+    /// Selected source range start, in project samples.
+    pub selected_start_sample: u64,
+    /// Selected source range end before the effect tail, in project samples.
+    pub selected_end_sample: u64,
+    /// Rendered range end including the configured effect tail.
+    pub rendered_end_sample: u64,
+    /// Tail length in project samples.
+    pub tail_samples: u64,
+    /// True when rendering completed with degraded processing.
+    pub degraded: bool,
+    /// Machine-readable render warnings.
+    pub warnings: Vec<String>,
+    /// External processors whose readiness could not be verified.
+    pub readiness_notes: Vec<String>,
+    /// Render signal scope.
+    pub scope: ExportSignalScope,
+    /// Actual files produced by this job.
+    pub files: Vec<ExportArtifactFile>,
+    /// Local sidecar path when durable persistence succeeded.
+    pub manifest_path: Option<PathBuf>,
+    /// Whether the manifest was atomically persisted.
+    pub durable: bool,
+}
+
+fn export_manifest_path(output: &Path, job_id: &str) -> PathBuf {
+    let mut name = output.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{job_id}.float-export.json"));
+    output.with_file_name(name)
+}
+
+fn ensure_manifest_destination_available(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "export manifest destination already exists",
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn normalized_absolute_output(path: &Path) -> std::io::Result<PathBuf> {
+    let file_name = path
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "output path has no file name",
+            )
+        })?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok(std::fs::canonicalize(parent)?.join(file_name))
+}
+
+fn persist_export_manifest(
+    sidecar: &Path,
+    provenance: &ExportArtifactProvenance,
+) -> std::io::Result<PathBuf> {
+    let mut temp_name = sidecar.file_name().unwrap_or_default().to_os_string();
+    temp_name.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    let temp = sidecar.with_file_name(temp_name);
+    let mut durable = provenance.clone();
+    durable.manifest_path = Some(sidecar.to_path_buf());
+    durable.durable = true;
+    let bytes = serialize_bounded_export_manifest(&durable)?;
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        use std::io::Write;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::hard_link(&temp, sidecar) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    let parent_sync = (|| -> std::io::Result<()> {
+        let parent = sidecar.parent().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "manifest has no parent")
+        })?;
+        sync_export_directory(parent)
+    })();
+    if let Err(error) = parent_sync {
+        if same_file::is_same_file(&temp, sidecar).unwrap_or(false) {
+            let _ = std::fs::remove_file(sidecar);
+        }
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    let _ = std::fs::remove_file(&temp);
+    Ok(sidecar.to_path_buf())
+}
+
+fn sync_export_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn serialize_bounded_export_manifest(
+    provenance: &ExportArtifactProvenance,
+) -> std::io::Result<Vec<u8>> {
+    let bytes = serde_json::to_vec_pretty(provenance).map_err(std::io::Error::other)?;
+    if bytes.len() > MAX_EXPORT_MANIFEST_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "export manifest exceeds the supported size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn validate_export_file_count(count: usize) -> Result<(), EngineServiceError> {
+    if count == 0 {
+        return Err(EngineServiceError::NoEligibleStemTracks);
+    }
+    if count > MAX_EXPORT_ARTIFACT_FILES {
+        return Err(EngineServiceError::TooManyExportFiles);
+    }
+    Ok(())
+}
+
+fn map_export_manifest_error(error: std::io::Error) -> EngineServiceError {
+    if error.kind() == std::io::ErrorKind::InvalidData {
+        EngineServiceError::ExportManifestTooLarge
+    } else {
+        EngineServiceError::ExportPublication(error)
+    }
+}
+
+/// Loads one explicitly named durable export manifest and verifies its output files.
+///
+/// This operation reads a single bounded manifest and never searches the filesystem.
+pub fn recover_export_artifact(
+    manifest_path: &Path,
+    expected_project_id: float_core::ProjectId,
+    expected_job_id: Option<&str>,
+) -> Result<ExportArtifactProvenance, ExportArtifactRecoveryError> {
+    let manifest_path = std::fs::canonicalize(manifest_path)?;
+    let metadata = std::fs::metadata(&manifest_path)?;
+    if !metadata.is_file() || metadata.len() > MAX_EXPORT_MANIFEST_BYTES as u64 {
+        return Err(ExportArtifactRecoveryError::InvalidManifest);
+    }
+    let bytes = std::fs::read(&manifest_path)?;
+    let artifact: ExportArtifactProvenance =
+        serde_json::from_slice(&bytes).map_err(|_| ExportArtifactRecoveryError::InvalidManifest)?;
+    let job_uuid = uuid::Uuid::parse_str(&artifact.job_id)
+        .map_err(|_| ExportArtifactRecoveryError::InvalidManifest)?;
+    if artifact.schema_version != 1
+        || !artifact.durable
+        || artifact.project_id != expected_project_id
+        || expected_job_id.is_some_and(|expected| expected != artifact.job_id)
+        || artifact.files.is_empty()
+        || artifact.files.len() > MAX_EXPORT_ARTIFACT_FILES
+        || (artifact.scope == ExportSignalScope::ProjectMix && artifact.files.len() != 1)
+        || artifact.project_sample_rate_hz == 0
+        || artifact.output_sample_rate_hz == 0
+        || artifact.bits_per_sample == 0
+        || !artifact.output_path.is_absolute()
+        || artifact.output_path.as_os_str().len() > 4096
+        || artifact.selected_start_sample > artifact.selected_end_sample
+        || artifact.selected_end_sample > artifact.rendered_end_sample
+        || artifact.tail_samples
+            != artifact
+                .rendered_end_sample
+                .saturating_sub(artifact.selected_end_sample)
+        || artifact.manifest_path.as_deref() != Some(manifest_path.as_path())
+        || export_manifest_path(&artifact.output_path, &job_uuid.to_string()) != manifest_path
+    {
+        return Err(ExportArtifactRecoveryError::InvalidManifest);
+    }
+    let mut seen_paths = HashSet::new();
+    let mut seen_tracks = HashSet::new();
+    for output in &artifact.files {
+        if !output.path.is_absolute()
+            || output.path.as_os_str().len() > 4096
+            || output.path.parent() != artifact.output_path.parent()
+            || output.blake3.len() != 64
+            || !output.blake3.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || output.byte_length == 0
+            || (artifact.scope == ExportSignalScope::ProjectMix
+                && (output.track_id.is_some() || output.path != artifact.output_path))
+            || (artifact.scope == ExportSignalScope::TrackStems
+                && !output
+                    .track_id
+                    .is_some_and(|track| seen_tracks.insert(track)))
+            || !seen_paths.insert(output.path.clone())
+        {
+            return Err(ExportArtifactRecoveryError::InvalidManifest);
+        }
+        let metadata = std::fs::symlink_metadata(&output.path)?;
+        if !metadata.file_type().is_file() || metadata.len() != output.byte_length {
+            return Err(ExportArtifactRecoveryError::FileMismatch);
+        }
+        if std::fs::canonicalize(&output.path)? != output.path {
+            return Err(ExportArtifactRecoveryError::InvalidManifest);
+        }
+        let verified =
+            ExportArtifactFile::from_staged_file(&output.path, &output.path, output.track_id)?;
+        if verified.blake3 != output.blake3 {
+            return Err(ExportArtifactRecoveryError::FileMismatch);
+        }
+    }
+    Ok(artifact)
+}
+
+/// Failure while validating one explicitly requested export manifest.
+#[derive(Debug, Error)]
+pub enum ExportArtifactRecoveryError {
+    /// Manifest or file could not be read.
+    #[error("export artifact could not be read")]
+    Io(#[from] std::io::Error),
+    /// Manifest schema, identity, bounds, or path did not pass validation.
+    #[error("export manifest is invalid or belongs to another project")]
+    InvalidManifest,
+    /// One output file no longer matches the persisted length or BLAKE3 digest.
+    #[error("export output no longer matches its manifest")]
+    FileMismatch,
 }
 
 #[derive(Default)]
@@ -286,6 +596,7 @@ fn render_export_graph(
         warnings: Vec::new(),
         readiness_notes: Vec::new(),
         degraded: false,
+        artifact: None,
     });
     with_offline_graph_cancellable(
         offline_graph,
@@ -356,6 +667,7 @@ fn render_export_graph(
                             warnings: render_warnings.warnings.clone(),
                             readiness_notes: render_warnings.readiness_notes.clone(),
                             degraded: !render_warnings.warnings.is_empty(),
+                            artifact: None,
                         });
                     }
                 }
@@ -373,8 +685,10 @@ fn render_export_graph(
 // filesystem. Rendering never opens a destination; publication is reversible.
 struct StemExportPublication {
     directory: PathBuf,
+    recovery_id: String,
     files: Vec<StemExportFile>,
     committed: bool,
+    retain_for_recovery: bool,
 }
 
 struct StemExportFile {
@@ -385,17 +699,24 @@ struct StemExportFile {
 }
 
 impl StemExportPublication {
+    #[cfg(test)]
     fn new(output_path: &Path) -> std::io::Result<Self> {
+        Self::new_for_recovery_id(output_path, &uuid::Uuid::new_v4().to_string())
+    }
+
+    fn new_for_recovery_id(output_path: &Path, recovery_id: &str) -> std::io::Result<Self> {
         let parent = output_path
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let directory = parent.join(format!(".float-stem-export-{}", uuid::Uuid::new_v4()));
+        let directory = parent.join(format!(".float-stem-export-{recovery_id}"));
         std::fs::create_dir(&directory)?;
         Ok(Self {
             directory,
+            recovery_id: recovery_id.to_owned(),
             files: Vec::new(),
             committed: false,
+            retain_for_recovery: false,
         })
     }
 
@@ -416,10 +737,29 @@ impl StemExportPublication {
         staged
     }
 
+    #[cfg(test)]
     fn publish(&mut self, cancelled: &AtomicBool) -> Result<(), EngineServiceError> {
-        self.publish_with(cancelled, |_| {})
+        self.publish_for_manifest(cancelled)?;
+        self.commit();
+        Ok(())
     }
 
+    fn publish_for_manifest(&mut self, cancelled: &AtomicBool) -> Result<(), EngineServiceError> {
+        self.publish_uncommitted_with(
+            cancelled,
+            |_| {},
+            |staged, probe| {
+                std::fs::hard_link(staged, probe)?;
+                std::fs::remove_file(probe)
+            },
+        )
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+
+    #[cfg(test)]
     fn publish_with(
         &mut self,
         cancelled: &AtomicBool,
@@ -431,7 +771,19 @@ impl StemExportPublication {
         })
     }
 
+    #[cfg(test)]
     fn publish_with_support_check(
+        &mut self,
+        cancelled: &AtomicBool,
+        after_file: impl FnMut(usize),
+        support_check: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<(), EngineServiceError> {
+        self.publish_uncommitted_with(cancelled, after_file, support_check)?;
+        self.commit();
+        Ok(())
+    }
+
+    fn publish_uncommitted_with(
         &mut self,
         cancelled: &AtomicBool,
         mut after_file: impl FnMut(usize),
@@ -475,7 +827,6 @@ impl StemExportPublication {
         if cancelled.load(Ordering::Acquire) {
             return Err(EngineServiceError::ExportCancelled);
         }
-        self.committed = true;
         Ok(())
     }
 
@@ -511,11 +862,25 @@ impl StemExportPublication {
         }
         first_error.map_or(Ok(()), Err)
     }
+
+    fn rollback_after_failure(&mut self, export_error: EngineServiceError) -> EngineServiceError {
+        match self.rollback() {
+            Ok(()) => export_error,
+            Err(rollback_error) => {
+                self.retain_for_recovery = true;
+                EngineServiceError::ExportRollbackIncomplete {
+                    export_error: Box::new(export_error),
+                    rollback_error,
+                    recovery_id: self.recovery_id.clone(),
+                }
+            }
+        }
+    }
 }
 
 impl Drop for StemExportPublication {
     fn drop(&mut self) {
-        if self.committed || self.rollback().is_ok() {
+        if self.committed || (!self.retain_for_recovery && self.rollback().is_ok()) {
             let _ = std::fs::remove_dir_all(&self.directory);
         }
     }
@@ -572,9 +937,28 @@ pub enum EngineServiceError {
     /// Another export already owns the bounded streaming encoder.
     #[error("an audio export is already active")]
     ExportAlreadyActive,
+    /// A stem export requires at least one eligible source or bus track.
+    #[error("stem export requires at least one Audio, Midi, or Bus track")]
+    NoEligibleStemTracks,
+    /// A stem export would exceed the recovery format's supported file count.
+    #[error("stem export exceeds the 256-file limit")]
+    TooManyExportFiles,
+    /// Export provenance would exceed the recovery format's supported size.
+    #[error("export metadata exceeds the 1 MiB limit")]
+    ExportManifestTooLarge,
     /// Stem staging or publication failed before all outputs were published.
     #[error("stem export files could not be published")]
     ExportPublication(#[source] std::io::Error),
+    /// An export failed and rollback could not restore every prior output.
+    #[error("{export_error}; rollback incomplete ({rollback_error}); recovery id {recovery_id}")]
+    ExportRollbackIncomplete {
+        /// Original error that triggered rollback.
+        export_error: Box<EngineServiceError>,
+        /// First error encountered while restoring previous outputs.
+        rollback_error: std::io::Error,
+        /// Export job identifier used by the retained output-near recovery directory.
+        recovery_id: String,
+    },
     /// The caller cancelled the active export between render blocks.
     #[error("audio export cancelled")]
     ExportCancelled,
@@ -2627,12 +3011,31 @@ impl EngineService {
     /// Runs mixed-down or stemmed audio export as an asynchronous background thread job.
     pub fn export_audio(
         &mut self,
-        config: ExportConfig,
+        mut config: ExportConfig,
         progress_callback: Box<dyn Fn(ExportProgress) + Send + 'static>,
     ) -> Result<(), EngineServiceError> {
         self.runtime.transport().stop();
 
+        config.output_path = normalized_absolute_output(&config.output_path)
+            .map_err(EngineServiceError::ExportPublication)?;
+
         let project = self.bus.project().clone();
+        if config.is_stem {
+            validate_export_file_count(
+                project
+                    .tracks()
+                    .iter()
+                    .filter(|track| {
+                        matches!(
+                            track.kind(),
+                            float_core::TrackKind::Audio
+                                | float_core::TrackKind::Midi
+                                | float_core::TrackKind::Bus
+                        )
+                    })
+                    .count(),
+            )?;
+        }
         let media = self.media.clone();
         let compiler = self.compiler.clone();
         let next_generation = self.next_generation;
@@ -2675,6 +3078,7 @@ impl EngineService {
                 480_000
             };
         }
+        let selected_end_sample = end_sample;
         let tail_frames = (f64::from(config.tail_seconds.clamp(0.0, 120.0))
             * f64::from(project.meta().sample_rate()))
         .round() as u64;
@@ -2682,6 +3086,35 @@ impl EngineService {
 
         let history_log_dir = self.history_log_dir.clone();
         let revision = self.bus.revision();
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let manifest_path = export_manifest_path(&config.output_path, &job_id);
+        ensure_manifest_destination_available(&manifest_path)
+            .map_err(EngineServiceError::ExportPublication)?;
+        let initial_artifact = ExportArtifactProvenance {
+            schema_version: 1,
+            job_id: job_id.clone(),
+            project_id: project.meta().project_id(),
+            project_sample_rate_hz: project.meta().sample_rate(),
+            output_sample_rate_hz: config.target_hz,
+            bits_per_sample: config.bits_per_sample,
+            output_path: config.output_path.clone(),
+            render_revision: revision.get(),
+            selected_start_sample: start_sample,
+            selected_end_sample,
+            rendered_end_sample: end_sample,
+            tail_samples: end_sample.saturating_sub(selected_end_sample),
+            degraded: false,
+            warnings: Vec::new(),
+            readiness_notes: Vec::new(),
+            scope: if config.is_stem {
+                ExportSignalScope::TrackStems
+            } else {
+                ExportSignalScope::ProjectMix
+            },
+            files: Vec::new(),
+            manifest_path: None,
+            durable: false,
+        };
         let entry_id = self
             .bus
             .history()
@@ -2695,9 +3128,32 @@ impl EngineService {
         self.export_cancel.store(false, Ordering::Release);
 
         thread::spawn(move || {
-            let result = (|| -> Result<(), EngineServiceError> {
+            let mut publication =
+                match StemExportPublication::new_for_recovery_id(&config.output_path, &job_id) {
+                    Ok(publication) => publication,
+                    Err(error) => {
+                        export_active.store(false, Ordering::Release);
+                        progress_callback(ExportProgress {
+                            progress: 1.0,
+                            current_track: None,
+                            error: Some(EngineServiceError::ExportPublication(error).to_string()),
+                            done: true,
+                            warnings: Vec::new(),
+                            readiness_notes: Vec::new(),
+                            degraded: false,
+                            artifact: Some(initial_artifact),
+                        });
+                        return;
+                    }
+                };
+            let result = (|| -> Result<ExportProgress, EngineServiceError> {
                 let mut export_warnings = Vec::new();
                 let mut export_readiness_notes = Vec::new();
+                let mut output_files: Vec<(PathBuf, PathBuf, Option<TrackId>)> = Vec::new();
+                let progress_with_job = |mut progress: ExportProgress| {
+                    progress.artifact = Some(initial_artifact.clone());
+                    progress_callback(progress);
+                };
                 if config.is_stem {
                     let tracks_to_export = project
                         .tracks()
@@ -2712,8 +3168,6 @@ impl EngineService {
                         })
                         .collect::<Vec<_>>();
 
-                    let mut publication = StemExportPublication::new(&config.output_path)
-                        .map_err(EngineServiceError::ExportPublication)?;
                     let total_tracks = tracks_to_export.len();
                     for (track_idx, track) in tracks_to_export.iter().enumerate() {
                         let track_name = track.name();
@@ -2764,8 +3218,10 @@ impl EngineService {
                             "{}_{}_{}.{}",
                             project_name, sanitized_track, track_idx, extension
                         );
-                        let track_output_path =
-                            publication.stage(config.output_path.with_file_name(filename));
+                        let final_track_path = config.output_path.with_file_name(filename);
+                        let track_output_path = publication.stage(final_track_path);
+                        let destination = publication.files.last().unwrap().destination.clone();
+                        output_files.push((track_output_path.clone(), destination, Some(track_id)));
 
                         let render_result = render_export_graph(
                             &offline_graph,
@@ -2781,7 +3237,7 @@ impl EngineService {
                             1.0 / total_tracks as f32,
                             Some(track_name),
                             master_sum_target,
-                            &*progress_callback,
+                            &progress_with_job,
                             &export_cancel,
                         )?;
                         export_warnings.extend(render_result.warnings);
@@ -2790,8 +3246,9 @@ impl EngineService {
                     if export_cancel.load(Ordering::Acquire) {
                         return Err(EngineServiceError::ExportCancelled);
                     }
-                    publication.publish(&export_cancel)?;
                 } else {
+                    let staged_output = publication.stage(config.output_path.clone());
+                    output_files.push((staged_output.clone(), config.output_path.clone(), None));
                     let render_result = render_export_graph(
                         &offline_graph,
                         &compiler,
@@ -2801,17 +3258,45 @@ impl EngineService {
                         start_sample,
                         end_sample,
                         &config,
-                        &config.output_path,
+                        &staged_output,
                         0.0,
                         1.0,
                         None,
                         None,
-                        &*progress_callback,
+                        &progress_with_job,
                         &export_cancel,
                     )?;
                     export_warnings.extend(render_result.warnings);
                     export_readiness_notes.extend(render_result.readiness_notes);
                 }
+
+                let mut completed_artifact = initial_artifact.clone();
+                export_warnings.sort();
+                export_warnings.dedup();
+                export_readiness_notes.sort();
+                export_readiness_notes.dedup();
+                completed_artifact.degraded = !export_warnings.is_empty();
+                completed_artifact.warnings = export_warnings.clone();
+                completed_artifact.readiness_notes = export_readiness_notes.clone();
+                completed_artifact.files = output_files
+                    .iter()
+                    .map(|(staged, destination, track_id)| {
+                        ExportArtifactFile::from_staged_file(staged, destination, *track_id)
+                            .map_err(EngineServiceError::ExportPublication)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut bounded_manifest = completed_artifact.clone();
+                bounded_manifest.manifest_path = Some(manifest_path.clone());
+                bounded_manifest.durable = true;
+                serialize_bounded_export_manifest(&bounded_manifest)
+                    .map_err(map_export_manifest_error)?;
+                publication.publish_for_manifest(&export_cancel)?;
+                completed_artifact.manifest_path = Some(
+                    persist_export_manifest(&manifest_path, &completed_artifact)
+                        .map_err(map_export_manifest_error)?,
+                );
+                completed_artifact.durable = true;
+                publication.commit();
 
                 if let Some(project_dir) = &history_log_dir {
                     let record = float_persist::HistoryLogRecord {
@@ -2840,11 +3325,7 @@ impl EngineService {
                     }
                 }
 
-                export_warnings.sort();
-                export_warnings.dedup();
-                export_readiness_notes.sort();
-                export_readiness_notes.dedup();
-                progress_callback(ExportProgress {
+                Ok(ExportProgress {
                     progress: 1.0,
                     current_track: None,
                     error: None,
@@ -2852,12 +3333,17 @@ impl EngineService {
                     degraded: !export_warnings.is_empty(),
                     warnings: export_warnings,
                     readiness_notes: export_readiness_notes,
-                });
-                Ok(())
+                    artifact: Some(completed_artifact),
+                })
             })();
+            let result = result.map_err(|error| publication.rollback_after_failure(error));
+            // Normal cleanup, or deliberate recovery retention, must settle
+            // before a terminal callback lets callers inspect outputs or restart.
+            drop(publication);
+            export_active.store(false, Ordering::Release);
 
             match result {
-                Ok(_) => {}
+                Ok(progress) => progress_callback(progress),
                 Err(error) => {
                     progress_callback(ExportProgress {
                         progress: 1.0,
@@ -2867,10 +3353,10 @@ impl EngineService {
                         warnings: Vec::new(),
                         readiness_notes: Vec::new(),
                         degraded: false,
+                        artifact: Some(initial_artifact),
                     });
                 }
             }
-            export_active.store(false, Ordering::Release);
         });
 
         Ok(())
@@ -3900,6 +4386,711 @@ pub fn service_user_context(timestamp: i64, policy: CommandPolicy) -> ApplyConte
 }
 
 #[cfg(test)]
+mod export_artifact_provenance_tests {
+    use super::*;
+
+    fn run_export(
+        service: &mut EngineService,
+        output_path: PathBuf,
+        is_stem: bool,
+    ) -> ExportProgress {
+        let active = Arc::clone(&service.export_active);
+        let (sender, receiver) = mpsc::channel();
+        service
+            .export_audio(
+                ExportConfig {
+                    output_path,
+                    target_hz: 44_100,
+                    bits_per_sample: 16,
+                    range_kind: "loop".into(),
+                    is_stem,
+                    tail_seconds: 0.0,
+                },
+                Box::new(move |progress| {
+                    if progress.done {
+                        let _ = sender.send((progress, active.load(Ordering::Acquire)));
+                    }
+                }),
+            )
+            .unwrap();
+        let (progress, active_at_terminal) =
+            receiver.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(
+            !active_at_terminal,
+            "terminal callback observed active export flag"
+        );
+        progress
+    }
+
+    #[test]
+    fn export_manifest_directory_sync_respects_the_platform_boundary() {
+        // Keep ordinary directory opens out of the cross-platform publisher.
+        // Non-Unix platforms cannot open and flush directories as normal files.
+        let source = include_str!("service.rs");
+        let publisher = source
+            .split("fn persist_export_manifest(")
+            .nth(1)
+            .unwrap()
+            .split("fn serialize_bounded_export_manifest(")
+            .next()
+            .unwrap();
+        assert!(
+            !publisher.contains("std::fs::File::open(parent)"),
+            "manifest publisher must delegate directory durability to the platform-gated helper"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn export_manifest_windows_publication_and_recovery() {
+        // Both operations use real files and exercise the Windows publication path.
+        completed_file_provenance_hashes_closed_bytes_and_roundtrips_manifest();
+        recovered_manifest_is_project_bound_and_rejects_changed_output_bytes();
+    }
+
+    #[test]
+    fn completed_file_provenance_hashes_closed_bytes_and_roundtrips_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("mix.wav");
+        std::fs::write(&output, b"closed render bytes").unwrap();
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let artifact = ExportArtifactFile::from_staged_file(&output, &output, None).unwrap();
+        assert_eq!(artifact.byte_length, 19);
+        assert_eq!(
+            artifact.blake3,
+            blake3::hash(b"closed render bytes").to_hex().to_string()
+        );
+        let provenance = ExportArtifactProvenance {
+            schema_version: 1,
+            job_id,
+            project_id: float_core::ProjectId::from_uuid(uuid::Uuid::nil()),
+            project_sample_rate_hz: 48_000,
+            output_sample_rate_hz: 48_000,
+            bits_per_sample: 16,
+            output_path: output.clone(),
+            render_revision: 42,
+            selected_start_sample: 120,
+            selected_end_sample: 240,
+            rendered_end_sample: 240,
+            tail_samples: 0,
+            degraded: false,
+            warnings: Vec::new(),
+            readiness_notes: Vec::new(),
+            scope: ExportSignalScope::ProjectMix,
+            files: vec![artifact],
+            manifest_path: None,
+            durable: false,
+        };
+        let manifest = persist_export_manifest(
+            &export_manifest_path(&output, &provenance.job_id),
+            &provenance,
+        )
+        .unwrap();
+        let loaded: ExportArtifactProvenance =
+            serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        assert_eq!(loaded.render_revision, 42);
+        assert_eq!(loaded.files[0].byte_length, 19);
+        assert_eq!(loaded.files[0].blake3, provenance.files[0].blake3);
+        assert!(loaded.durable);
+        assert_eq!(loaded.manifest_path.as_deref(), Some(manifest.as_path()));
+    }
+
+    #[test]
+    fn staged_render_hash_does_not_read_replacement_at_final_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged.wav");
+        let destination = dir.path().join("final.wav");
+        std::fs::write(&staged, b"this render").unwrap();
+        std::fs::write(&destination, b"foreign replacement").unwrap();
+        let provenance = ExportArtifactFile::from_staged_file(&staged, &destination, None).unwrap();
+        assert_eq!(provenance.path, destination);
+        assert_eq!(provenance.byte_length, 11);
+        assert_eq!(
+            provenance.blake3,
+            blake3::hash(b"this render").to_hex().to_string()
+        );
+        assert_ne!(
+            provenance.blake3,
+            blake3::hash(b"foreign replacement").to_hex().to_string()
+        );
+    }
+
+    #[test]
+    fn manifest_collision_fails_without_replacing_user_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("mix.wav");
+        std::fs::write(&output, b"audio").unwrap();
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let sidecar = export_manifest_path(&output, &job_id);
+        std::fs::write(&sidecar, b"user-owned").unwrap();
+        assert!(ensure_manifest_destination_available(&sidecar).is_err());
+        let provenance = ExportArtifactProvenance {
+            schema_version: 1,
+            job_id,
+            project_id: float_core::ProjectId::from_uuid(uuid::Uuid::nil()),
+            project_sample_rate_hz: 48_000,
+            output_sample_rate_hz: 48_000,
+            bits_per_sample: 16,
+            output_path: output.clone(),
+            render_revision: 1,
+            selected_start_sample: 0,
+            selected_end_sample: 1,
+            rendered_end_sample: 1,
+            tail_samples: 0,
+            degraded: false,
+            warnings: Vec::new(),
+            readiness_notes: Vec::new(),
+            scope: ExportSignalScope::ProjectMix,
+            files: vec![],
+            manifest_path: None,
+            durable: false,
+        };
+        assert!(persist_export_manifest(&sidecar, &provenance).is_err());
+        assert_eq!(std::fs::read(sidecar).unwrap(), b"user-owned");
+        assert_eq!(std::fs::read(output).unwrap(), b"audio");
+    }
+
+    #[test]
+    fn oversized_serialized_manifest_is_rejected_before_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = normalized_absolute_output(&dir.path().join("mix.wav")).unwrap();
+        std::fs::write(&output, b"previous user audio").unwrap();
+        let mut publication = StemExportPublication::new(&output).unwrap();
+        let staged = publication.stage(output.clone());
+        std::fs::write(&staged, b"new audio").unwrap();
+        let output_file = ExportArtifactFile::from_staged_file(&staged, &output, None).unwrap();
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let provenance = ExportArtifactProvenance {
+            schema_version: 1,
+            job_id: job_id.clone(),
+            project_id: float_core::ProjectId::from_uuid(uuid::Uuid::nil()),
+            project_sample_rate_hz: 48_000,
+            output_sample_rate_hz: 48_000,
+            bits_per_sample: 16,
+            output_path: output.clone(),
+            render_revision: 1,
+            selected_start_sample: 0,
+            selected_end_sample: 1,
+            rendered_end_sample: 1,
+            tail_samples: 0,
+            degraded: false,
+            warnings: vec!["x".repeat(1024 * 1024)],
+            readiness_notes: Vec::new(),
+            scope: ExportSignalScope::ProjectMix,
+            files: vec![output_file],
+            manifest_path: None,
+            durable: false,
+        };
+
+        let mut durable = provenance.clone();
+        durable.manifest_path = Some(export_manifest_path(&output, &job_id));
+        durable.durable = true;
+        assert!(serialize_bounded_export_manifest(&durable).is_err());
+        drop(publication);
+        assert!(
+            persist_export_manifest(&export_manifest_path(&output, &job_id), &provenance).is_err()
+        );
+        assert_eq!(std::fs::read(output).unwrap(), b"previous user audio");
+    }
+
+    #[test]
+    fn empty_project_stem_export_rejects_before_acceptance_or_publication() {
+        let meta = float_core::ProjectMeta::new(
+            1,
+            float_core::ProjectId::from_uuid(uuid::Uuid::from_u128(0x8118)),
+            48_000,
+            float_core::TempoMap::constant(48_000, 120.0).unwrap(),
+            float_core::TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let project = Project::new(
+            meta,
+            Vec::new(),
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let mut service =
+            EngineService::new(CommandBus::new(project), PlaybackMedia::new(), 16).unwrap();
+        assert!(service.runtime.transport().set_loop(true, 0, 128));
+        let dir = tempfile::tempdir().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let result = service.export_audio(
+            ExportConfig {
+                output_path: dir.path().join("stems.wav"),
+                target_hz: 48_000,
+                bits_per_sample: 16,
+                range_kind: "loop".into(),
+                is_stem: true,
+                tail_seconds: 0.0,
+            },
+            Box::new(move |progress| {
+                sender.send(progress).unwrap();
+            }),
+        );
+        let error = result.expect_err("empty stems must be rejected synchronously");
+        assert_eq!(
+            error.to_string(),
+            "stem export requires at least one Audio, Midi, or Bus track"
+        );
+        assert!(!service.export_active.load(Ordering::Acquire));
+        service.shutdown().unwrap();
+        assert_eq!(
+            receiver.try_iter().count(),
+            0,
+            "rejected export must not emit progress or success"
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "rejected export must leave no output, manifest, or staging directory"
+        );
+    }
+
+    #[test]
+    fn stem_export_rejects_257_files_before_rendering() {
+        let meta = float_core::ProjectMeta::new(
+            1,
+            float_core::ProjectId::from_uuid(uuid::Uuid::from_u128(0x8119)),
+            48_000,
+            float_core::TempoMap::constant(48_000, 120.0).unwrap(),
+            float_core::TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let tracks = (0..257)
+            .map(|index| {
+                float_core::Track::new(
+                    TrackId::from_uuid(uuid::Uuid::from_u128(0x8200 + index)),
+                    float_core::TrackKind::Midi,
+                    format!("Track {index}"),
+                )
+            })
+            .collect();
+        let project =
+            Project::new(meta, tracks, float_core::MixerState::default(), Vec::new()).unwrap();
+        let mut service =
+            EngineService::new(CommandBus::new(project), PlaybackMedia::new(), 16).unwrap();
+        assert!(service.runtime.transport().set_loop(true, 0, 1));
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("stems.wav");
+        std::fs::write(&output, b"previous user audio").unwrap();
+        let error = service
+            .export_audio(
+                ExportConfig {
+                    output_path: output.clone(),
+                    target_hz: 48_000,
+                    bits_per_sample: 16,
+                    range_kind: "loop".into(),
+                    is_stem: true,
+                    tail_seconds: 0.0,
+                },
+                Box::new(|_| {}),
+            )
+            .unwrap_err();
+        assert!(matches!(error, EngineServiceError::TooManyExportFiles));
+        assert_eq!(std::fs::read(output).unwrap(), b"previous user audio");
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn export_file_count_accepts_the_recovery_limit() {
+        assert!(validate_export_file_count(MAX_EXPORT_ARTIFACT_FILES).is_ok());
+        assert!(matches!(
+            validate_export_file_count(MAX_EXPORT_ARTIFACT_FILES + 1),
+            Err(EngineServiceError::TooManyExportFiles)
+        ));
+    }
+
+    #[test]
+    fn publication_rolls_back_prior_audio_when_unique_manifest_is_claimed_after_preflight() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("mix.wav");
+        std::fs::write(&output, b"previous user audio").unwrap();
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let sidecar = export_manifest_path(&output, &job_id);
+        ensure_manifest_destination_available(&sidecar).unwrap();
+        let mut publication = StemExportPublication::new(&output).unwrap();
+        let staged = publication.stage(output.clone());
+        std::fs::write(&staged, b"new render").unwrap();
+        let file = ExportArtifactFile::from_staged_file(&staged, &output, None).unwrap();
+        publication
+            .publish_for_manifest(&AtomicBool::new(false))
+            .unwrap();
+        std::fs::write(&sidecar, b"foreign manifest").unwrap();
+        let provenance = ExportArtifactProvenance {
+            schema_version: 1,
+            job_id,
+            project_id: float_core::ProjectId::from_uuid(uuid::Uuid::nil()),
+            project_sample_rate_hz: 48_000,
+            output_sample_rate_hz: 48_000,
+            bits_per_sample: 16,
+            output_path: output.clone(),
+            render_revision: 1,
+            selected_start_sample: 0,
+            selected_end_sample: 1,
+            rendered_end_sample: 1,
+            tail_samples: 0,
+            degraded: false,
+            warnings: Vec::new(),
+            readiness_notes: Vec::new(),
+            scope: ExportSignalScope::ProjectMix,
+            files: vec![file],
+            manifest_path: None,
+            durable: false,
+        };
+        assert!(persist_export_manifest(&sidecar, &provenance).is_err());
+        drop(publication);
+        assert_eq!(std::fs::read(output).unwrap(), b"previous user audio");
+        assert_eq!(std::fs::read(sidecar).unwrap(), b"foreign manifest");
+    }
+
+    #[test]
+    fn export_manifests_are_unique_per_job_and_record_format_rates() {
+        let output = Path::new("mix.wav");
+        let first = uuid::Uuid::new_v4().to_string();
+        let second = uuid::Uuid::new_v4().to_string();
+        let first_manifest = export_manifest_path(output, &first);
+        let second_manifest = export_manifest_path(output, &second);
+        assert_ne!(first_manifest, second_manifest);
+        assert!(first_manifest.to_string_lossy().contains(&first));
+
+        let project_id = float_core::ProjectId::from_uuid(uuid::Uuid::nil());
+        let artifact = ExportArtifactProvenance {
+            schema_version: 1,
+            job_id: first,
+            project_id,
+            project_sample_rate_hz: 48_000,
+            output_sample_rate_hz: 96_000,
+            bits_per_sample: 24,
+            output_path: PathBuf::from("/tmp/mix.wav"),
+            render_revision: 7,
+            selected_start_sample: 0,
+            selected_end_sample: 120,
+            rendered_end_sample: 240,
+            tail_samples: 120,
+            degraded: false,
+            warnings: Vec::new(),
+            readiness_notes: Vec::new(),
+            scope: ExportSignalScope::ProjectMix,
+            files: Vec::new(),
+            manifest_path: None,
+            durable: false,
+        };
+        let serialized = serde_json::to_value(artifact).unwrap();
+        assert_eq!(serialized["project_sample_rate_hz"], 48_000);
+        assert_eq!(serialized["output_sample_rate_hz"], 96_000);
+        assert_eq!(serialized["bits_per_sample"], 24);
+        assert!(
+            normalized_absolute_output(Path::new("relative.wav"))
+                .unwrap()
+                .is_absolute()
+        );
+    }
+
+    fn recovery_contract_fixture() -> (tempfile::TempDir, ExportArtifactProvenance) {
+        let dir = tempfile::tempdir().unwrap();
+        let output = normalized_absolute_output(&dir.path().join("mix.wav")).unwrap();
+        std::fs::write(&output, b"render bytes").unwrap();
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let artifact = ExportArtifactProvenance {
+            schema_version: 1,
+            job_id: job_id.clone(),
+            project_id: float_core::ProjectId::from_uuid(uuid::Uuid::new_v4()),
+            project_sample_rate_hz: 48_000,
+            output_sample_rate_hz: 48_000,
+            bits_per_sample: 24,
+            output_path: output.clone(),
+            render_revision: 12,
+            selected_start_sample: 0,
+            selected_end_sample: 64,
+            rendered_end_sample: 96,
+            tail_samples: 32,
+            degraded: false,
+            warnings: Vec::new(),
+            readiness_notes: Vec::new(),
+            scope: ExportSignalScope::ProjectMix,
+            files: vec![ExportArtifactFile::from_staged_file(&output, &output, None).unwrap()],
+            manifest_path: Some(export_manifest_path(&output, &job_id)),
+            durable: true,
+        };
+        (dir, artifact)
+    }
+
+    fn check_recovery_contract(artifact: &ExportArtifactProvenance, valid: bool) {
+        let manifest = artifact.manifest_path.as_ref().unwrap();
+        std::fs::write(manifest, serde_json::to_vec(artifact).unwrap()).unwrap();
+        let result = recover_export_artifact(manifest, artifact.project_id, Some(&artifact.job_id));
+        if valid {
+            assert_eq!(result.unwrap(), *artifact);
+        } else {
+            assert!(
+                matches!(result, Err(ExportArtifactRecoveryError::InvalidManifest)),
+                "invalid scope/file contract must be rejected: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_contract_rejects_empty_mix_file_list() {
+        let (_dir, mut artifact) = recovery_contract_fixture();
+        artifact.files.clear();
+        check_recovery_contract(&artifact, false);
+    }
+
+    #[test]
+    fn recovery_contract_rejects_empty_stem_file_list() {
+        let (_dir, mut artifact) = recovery_contract_fixture();
+        artifact.scope = ExportSignalScope::TrackStems;
+        artifact.files.clear();
+        check_recovery_contract(&artifact, false);
+    }
+
+    #[test]
+    fn recovery_contract_rejects_mix_path_mismatch() {
+        let (_dir, mut artifact) = recovery_contract_fixture();
+        let other = artifact.output_path.with_file_name("other.wav");
+        std::fs::copy(&artifact.output_path, &other).unwrap();
+        artifact.files[0] = ExportArtifactFile::from_staged_file(&other, &other, None).unwrap();
+        check_recovery_contract(&artifact, false);
+    }
+
+    #[test]
+    fn recovery_contract_rejects_multiple_mix_files() {
+        let (_dir, mut artifact) = recovery_contract_fixture();
+        let other = artifact.output_path.with_file_name("other.wav");
+        std::fs::copy(&artifact.output_path, &other).unwrap();
+        artifact
+            .files
+            .push(ExportArtifactFile::from_staged_file(&other, &other, None).unwrap());
+        check_recovery_contract(&artifact, false);
+    }
+
+    #[test]
+    fn recovery_contract_rejects_empty_output_bytes() {
+        let (_dir, mut artifact) = recovery_contract_fixture();
+        std::fs::write(&artifact.output_path, b"").unwrap();
+        artifact.files[0] = ExportArtifactFile::from_staged_file(
+            &artifact.output_path,
+            &artifact.output_path,
+            None,
+        )
+        .unwrap();
+        check_recovery_contract(&artifact, false);
+    }
+
+    #[test]
+    fn recovery_contract_requires_unique_stem_tracks_and_paths() {
+        let (_dir, mut artifact) = recovery_contract_fixture();
+        artifact.scope = ExportSignalScope::TrackStems;
+        artifact.files[0].track_id = Some(TrackId::from_uuid(uuid::Uuid::new_v4()));
+        let other = artifact.output_path.with_file_name("other.wav");
+        std::fs::copy(&artifact.output_path, &other).unwrap();
+        artifact.files.push(
+            ExportArtifactFile::from_staged_file(
+                &other,
+                &other,
+                Some(TrackId::from_uuid(uuid::Uuid::new_v4())),
+            )
+            .unwrap(),
+        );
+        check_recovery_contract(&artifact, true);
+        let valid = artifact.clone();
+        artifact.files[1].track_id = artifact.files[0].track_id;
+        check_recovery_contract(&artifact, false);
+        artifact = valid.clone();
+        artifact.files[1].path = artifact.files[0].path.clone();
+        check_recovery_contract(&artifact, false);
+        artifact = valid;
+        artifact.files[1].track_id = None;
+        check_recovery_contract(&artifact, false);
+    }
+
+    #[test]
+    fn recovered_manifest_is_project_bound_and_rejects_changed_output_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = normalized_absolute_output(&dir.path().join("mix.wav")).unwrap();
+        std::fs::write(&output, b"render bytes").unwrap();
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let project_id = float_core::ProjectId::from_uuid(uuid::Uuid::from_u128(0x8118));
+        let mut artifact = ExportArtifactProvenance {
+            schema_version: 1,
+            job_id: job_id.clone(),
+            project_id,
+            project_sample_rate_hz: 48_000,
+            output_sample_rate_hz: 96_000,
+            bits_per_sample: 24,
+            output_path: output.clone(),
+            render_revision: 12,
+            selected_start_sample: 0,
+            selected_end_sample: 64,
+            rendered_end_sample: 96,
+            tail_samples: 32,
+            degraded: false,
+            warnings: Vec::new(),
+            readiness_notes: Vec::new(),
+            scope: ExportSignalScope::ProjectMix,
+            files: vec![ExportArtifactFile::from_staged_file(&output, &output, None).unwrap()],
+            manifest_path: None,
+            durable: false,
+        };
+        let manifest =
+            persist_export_manifest(&export_manifest_path(&output, &job_id), &artifact).unwrap();
+        artifact.durable = true;
+        let recovered = recover_export_artifact(&manifest, project_id, Some(&job_id)).unwrap();
+        assert_eq!(recovered.project_id, project_id);
+        assert_eq!(recovered.output_sample_rate_hz, 96_000);
+        assert!(matches!(
+            recover_export_artifact(
+                &manifest,
+                float_core::ProjectId::from_uuid(uuid::Uuid::from_u128(0x8119)),
+                None
+            ),
+            Err(ExportArtifactRecoveryError::InvalidManifest)
+        ));
+        std::fs::write(&output, b"replacement!").unwrap();
+        assert!(matches!(
+            recover_export_artifact(&manifest, project_id, None),
+            Err(ExportArtifactRecoveryError::FileMismatch)
+        ));
+    }
+
+    #[test]
+    fn sequential_mix_and_stem_exports_to_same_paths_get_distinct_manifests() {
+        let meta = float_core::ProjectMeta::new(
+            1,
+            float_core::ProjectId::from_uuid(uuid::Uuid::from_u128(0x8120)),
+            48_000,
+            float_core::TempoMap::constant(48_000, 120.0).unwrap(),
+            float_core::TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let track = float_core::Track::new(
+            TrackId::from_uuid(uuid::Uuid::from_u128(0x8121)),
+            float_core::TrackKind::Audio,
+            "Source",
+        );
+        let project = Project::new(
+            meta,
+            vec![track],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let mut service =
+            EngineService::new(CommandBus::new(project), PlaybackMedia::new(), 16).unwrap();
+        assert!(service.runtime.transport().set_loop(true, 0, 128));
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("mix.wav");
+        let mix_a = run_export(&mut service, output.clone(), false);
+        let mix_b = run_export(&mut service, output.clone(), false);
+        let stem_a = run_export(&mut service, output.clone(), true);
+        let stem_b = run_export(&mut service, output, true);
+        for result in [&mix_a, &mix_b, &stem_a, &stem_b] {
+            assert!(result.error.is_none(), "{:?}", result.error);
+            assert!(result.artifact.as_ref().unwrap().durable);
+        }
+        let manifests = [mix_a, mix_b, stem_a, stem_b]
+            .map(|result| result.artifact.unwrap().manifest_path.unwrap());
+        assert_eq!(manifests.iter().collect::<HashSet<_>>().len(), 4);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn render_revision_stays_fenced_while_project_advances_during_export() {
+        let meta = float_core::ProjectMeta::new(
+            1,
+            float_core::ProjectId::from_uuid(uuid::Uuid::from_u128(0x7701)),
+            48_000,
+            float_core::TempoMap::constant(48_000, 120.0).unwrap(),
+            float_core::TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let project = Project::new(
+            meta,
+            Vec::new(),
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let mut service =
+            EngineService::new(CommandBus::new(project), PlaybackMedia::new(), 16).unwrap();
+        let captured_revision = service.revision().get();
+        let dir = tempfile::tempdir().unwrap();
+        let output = normalized_absolute_output(&dir.path().join("snapshot.wav")).unwrap();
+        let (started_tx, started_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let (progress_tx, progress_rx) = mpsc::channel();
+        let first = Arc::new(AtomicBool::new(true));
+        service
+            .export_audio(
+                ExportConfig {
+                    output_path: output.clone(),
+                    target_hz: 48_000,
+                    bits_per_sample: 16,
+                    range_kind: "all".into(),
+                    is_stem: false,
+                    tail_seconds: 0.0,
+                },
+                Box::new(move |progress| {
+                    if !progress.done && first.swap(false, Ordering::AcqRel) {
+                        started_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                    }
+                    progress_tx.send(progress).unwrap();
+                }),
+            )
+            .unwrap();
+        started_rx.recv().unwrap();
+        let track = TrackId::from_uuid(uuid::Uuid::from_u128(0x7702));
+        service
+            .apply_batch(
+                Batch::new(
+                    "Advance project during export",
+                    vec![Command::AddTrack(float_core::AddTrack {
+                        id: track,
+                        kind: float_core::TrackKind::Audio,
+                        name: "Later".into(),
+                    })],
+                ),
+                ApplyContext::execute(
+                    Actor::User,
+                    Timestamp::new(1),
+                    CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+                ),
+            )
+            .unwrap();
+        let current_revision = service.revision().get();
+        assert!(current_revision > captured_revision);
+        release_tx.send(()).unwrap();
+        let completed = loop {
+            let progress = progress_rx.recv().unwrap();
+            if progress.done {
+                break progress;
+            }
+        };
+        let artifact = completed.artifact.unwrap();
+        assert_eq!(artifact.render_revision, captured_revision);
+        assert_ne!(artifact.render_revision, current_revision);
+        assert_eq!(artifact.scope, ExportSignalScope::ProjectMix);
+        assert_eq!(artifact.files.len(), 1);
+        let file = &artifact.files[0];
+        assert_eq!(file.path, output);
+        assert_eq!(
+            file.byte_length,
+            std::fs::metadata(&file.path).unwrap().len()
+        );
+        assert_eq!(
+            file.blake3,
+            ExportArtifactFile::from_staged_file(&file.path, &file.path, None)
+                .unwrap()
+                .blake3
+        );
+        assert!(artifact.durable);
+        service.shutdown().unwrap();
+    }
+}
+
+#[cfg(test)]
 mod export_warning_classification_tests {
     use super::*;
 
@@ -4668,6 +5859,8 @@ mod offline_graph_cache_tests {
         let destination = dir.path().join("first.wav");
         std::fs::write(&destination, b"original").unwrap();
         let owned_directory;
+        let failure_text;
+        let recovery_id;
         {
             let mut publication =
                 StemExportPublication::new(&dir.path().join("export.wav")).unwrap();
@@ -4686,13 +5879,33 @@ mod offline_graph_cache_tests {
                     })
                     .is_err()
             );
-            assert!(publication.rollback().is_err());
+            let error = publication.rollback_after_failure(EngineServiceError::ExportPublication(
+                std::io::Error::other("manifest persistence failed"),
+            ));
+            failure_text = error.to_string();
+            let EngineServiceError::ExportRollbackIncomplete {
+                recovery_id: id, ..
+            } = error
+            else {
+                panic!("rollback failure must be attached to the export error");
+            };
+            recovery_id = id;
         }
         assert_eq!(std::fs::read(&destination).unwrap(), b"another writer");
         assert_eq!(
             std::fs::read(owned_directory.join("backup-0")).unwrap(),
             b"original"
         );
+        assert!(failure_text.contains("rollback incomplete"));
+        assert!(failure_text.contains("recovery id"));
+        assert!(
+            owned_directory
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(&recovery_id)
+        );
+        assert!(!failure_text.contains(dir.path().to_str().unwrap()));
         assert!(!dir.path().join("later.wav").exists());
     }
 
@@ -4772,12 +5985,82 @@ mod offline_graph_cache_tests {
             }
             if progress.done {
                 assert_eq!(progress.error.as_deref(), Some("audio export cancelled"));
+                assert!(progress.artifact.unwrap().files.is_empty());
                 break;
             }
         }
         assert!(first_completed);
         assert_eq!(std::fs::read(first_output).unwrap(), b"existing first stem");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn completed_stem_provenance_maps_each_track_to_its_closed_file() {
+        let first = empty_export_track("First", float_core::TrackKind::Midi);
+        let second = empty_export_track("Second", float_core::TrackKind::Audio);
+        let expected_ids = [first.id(), second.id()];
+        let project = Project::new(
+            empty_project().meta().clone(),
+            vec![first, second],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut service =
+            EngineService::new(CommandBus::new(project), PlaybackMedia::new(), 16).unwrap();
+        assert!(service.runtime.transport().set_loop(true, 0, 512));
+        let (sender, receiver) = mpsc::channel();
+        service
+            .export_audio(
+                ExportConfig {
+                    output_path: dir.path().join("stems.wav"),
+                    target_hz: 48_000,
+                    bits_per_sample: 16,
+                    range_kind: "loop".into(),
+                    is_stem: true,
+                    tail_seconds: 0.0,
+                },
+                Box::new(move |progress| {
+                    let _ = sender.send(progress);
+                }),
+            )
+            .unwrap();
+        let completed = loop {
+            let progress = receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+            if progress.done {
+                break progress;
+            }
+        };
+        assert!(completed.error.is_none());
+        let artifact = completed.artifact.unwrap();
+        assert_eq!(artifact.scope, ExportSignalScope::TrackStems);
+        assert_eq!(artifact.files.len(), 2);
+        assert_eq!(
+            artifact
+                .files
+                .iter()
+                .map(|file| file.track_id.unwrap())
+                .collect::<Vec<_>>(),
+            expected_ids
+        );
+        for file in &artifact.files {
+            assert_eq!(
+                file.byte_length,
+                std::fs::metadata(&file.path).unwrap().len()
+            );
+            assert_eq!(
+                file.blake3,
+                ExportArtifactFile::from_staged_file(&file.path, &file.path, file.track_id)
+                    .unwrap()
+                    .blake3
+            );
+        }
+        let manifest: ExportArtifactProvenance =
+            serde_json::from_slice(&std::fs::read(artifact.manifest_path.unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(manifest.files.len(), 2);
         service.shutdown().unwrap();
     }
 
@@ -4828,6 +6111,7 @@ mod offline_graph_cache_tests {
                     first_completed = true;
                 }
                 if progress.done {
+                    assert!(progress.artifact.as_ref().unwrap().files.is_empty());
                     assert!(
                         progress
                             .error

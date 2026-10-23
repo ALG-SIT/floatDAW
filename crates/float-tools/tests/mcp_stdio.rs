@@ -147,6 +147,8 @@ fn stdio_initialize_list_capabilities_and_authorized_adoption() {
         "export_audio",
         "capture_start",
         "merge_work_branch",
+        "start_analysis_job",
+        "get_analysis_job_status",
     ] {
         assert!(
             operations
@@ -155,6 +157,49 @@ fn stdio_initialize_list_capabilities_and_authorized_adoption() {
             "standalone MCP must use the full production runtime: {required}"
         );
     }
+
+    let mut call_id = 31;
+    let start = call_tool(
+        &mut stdin,
+        &mut stdout,
+        call_id,
+        "agent_call",
+        json!({
+            "method":"start_analysis_job",
+            "params":{"range":{"start_sample":0,"end_sample":512}}
+        }),
+    );
+    call_id += 1;
+    let job_id = start["result"]["structuredContent"]["result"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        let status = call_tool(
+            &mut stdin,
+            &mut stdout,
+            call_id,
+            "agent_call",
+            json!({"method":"get_analysis_job_status","params":{"job_id":job_id}}),
+        );
+        call_id += 1;
+        let value = &status["result"]["structuredContent"]["result"];
+        if matches!(
+            value["status"].as_str(),
+            Some("completed" | "failed" | "interrupted")
+        ) {
+            break value.clone();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "MCP analysis job did not settle: {status}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert_eq!(status["status"], "completed");
+    assert_eq!(status["scope"], "project_mix");
+    assert_eq!(status["result"]["range"]["end_sample"], 512);
 
     let capabilities = call_tool(&mut stdin, &mut stdout, 3, "get_capabilities", json!({}));
     assert_eq!(

@@ -198,10 +198,26 @@ export function applyAcpEvents(current: AcpView, events: unknown[]): AcpView {
         else if (typeof value === "number" && Number.isFinite(value)) input[key] = value;
       }
       for (const [key, value] of Object.entries(object(event.outcome))) {
-        if (!["frames", "sample_rate", "true_peak_dbtp", "integrated_lufs", "truncated", "observed_revision", "track_count", "note_count", "revision", "base_revision", "source_revision", "history_entry_id", "change_count", "summary", "outcome", "error_code", "error_message", "commit_applied", "before_revision", "after_revision"].includes(key)) continue;
+        if (!["frames", "sample_rate", "true_peak_dbtp", "integrated_lufs", "truncated", "measurement_revision", "project_end_sample", "full_project_analysis", "clipping_interval_count", "output_revision", "observed_revision", "track_count", "note_count", "revision", "base_revision", "source_revision", "history_entry_id", "change_count", "summary", "outcome", "error_code", "error_message", "commit_applied", "before_revision", "after_revision"].includes(key)) continue;
         if (typeof value === "string") outcome[key] = value.slice(0, 300);
         else if (typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) outcome[key] = value;
       }
+      const observed = object(event.outcome);
+      if ((method === "start_analysis_job" || method === "get_analysis_job_status")
+        && (observed.status === "pending" || observed.status === "running" || observed.status === "completed"
+          || observed.status === "failed" || observed.status === "interrupted")) outcome.status = observed.status;
+      if (typeof observed.recovered === "boolean") outcome.recovered = observed.recovered;
+      if (observed.result_source === "persisted_record" || observed.result_source === "worker_output") outcome.result_source = observed.result_source;
+      if (observed.result_verification === "not_reverified") outcome.result_verification = observed.result_verification;
+      const scope = observed.render_scope;
+      if (scope === "project_mix" || scope === "isolated_track" || scope === "isolated_clip") outcome.render_scope = scope;
+      const range = object(observed.range);
+      for (const key of ["start_sample", "end_sample"]) {
+        const value = range[key];
+        if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) outcome[`range_${key}`] = value;
+      }
+      const fidelity = object(observed.fidelity).status;
+      if (fidelity === "full" || fidelity === "degraded" || fidelity === "failed") outcome.fidelity_status = fidelity;
       const entry: AcpEntry = { id: `float-${id}`, kind: "tool", text: method, title: method, status: text(event.status), facts: { method, input, outcome } };
       const index = state.entries.findIndex(e => e.id === entry.id);
       if (index >= 0) state.entries[index] = entry; else state.entries.push(entry);
