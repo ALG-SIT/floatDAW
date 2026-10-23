@@ -27,8 +27,10 @@ jobs:
         with:
           # PR merge bases and multi-commit pushes must be available locally.
           fetch-depth: 0
-      - name: Test conservative change selection
-        run: python3 -m unittest discover -s scripts -p test_ci_changes.py
+      - name: Test conservative change selection and Miri toolchain pin
+        run: |
+          python3 -m unittest discover -s scripts -p test_ci_changes.py
+          python3 -m unittest discover -s scripts -p test_ci_toolchain.py
       - name: Select CI gates
         id: diff
         run: python3 scripts/ci_changes.py
@@ -150,7 +152,7 @@ jobs:
         with:
           prefix-key: v1-miri
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo miri test -p float-engine --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact
+      - run: cargo +nightly-2026-06-11 miri test -p float-engine --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact
 
   agent-acceptance:
     needs: changes
