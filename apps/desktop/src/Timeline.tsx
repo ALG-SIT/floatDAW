@@ -1444,7 +1444,15 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
           : event.key === "PageDown" ? page : event.key === "PageUp" ? -page : null;
         if (delta !== null || event.key === "Home" || event.key === "End") {
           event.preventDefault();
-          element.scrollLeft = event.key === "Home" ? 0 : event.key === "End" ? element.scrollWidth : element.scrollLeft + (delta ?? 0);
+          // The native scroll track has zero height when the overlay owns its
+          // chrome. Drive the sample-domain view, not its zero scrollable width.
+          const key = event.key;
+          const sampleDelta = samplesFromScrollOffset(delta ?? 0);
+          setView(current => ({
+            ...current,
+            startSample: key === "Home" ? 0 : key === "End" ? maxScroll
+              : Math.max(0, Math.min(maxScroll, current.startSample + sampleDelta)),
+          }));
         }
       }}
       onScroll={(event) => {

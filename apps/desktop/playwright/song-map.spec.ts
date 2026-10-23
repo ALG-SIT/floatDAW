@@ -56,7 +56,11 @@ test('section navigation reveals the real range without editing, with optional c
   const box = await region.boundingBox();
   await page.mouse.click(box!.x + 30, box!.y + 35);
   await expect(page.getByRole('tab', { name: 'Clip', exact: true })).toHaveCount(0);
-  await expect(page.locator('.context-toggle, .library-toggle, .dock-toggle')).toBeVisible();
+  const toggles = page.locator('.context-toggle, .library-toggle, .dock-toggle');
+  await expect(toggles).toHaveCount(3);
+  await expect(page.locator('.context-toggle')).toBeVisible();
+  await expect(page.locator('.library-toggle')).toBeVisible();
+  await expect(page.locator('.dock-toggle')).toBeVisible();
   await expect(page.locator('.ai-pane')).toBeHidden();
   await page.screenshot({ path: '../../artifacts/song-map/desktop.png' });
   const before = await page.locator('.timeline-viewport').boundingBox();

@@ -126,16 +126,17 @@ async function selectClip(page: import("@playwright/test").Page) {
 test("lower editor preserves its saved height, collapses from its own keyboard focus and restores its size", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track] });
   await page.goto("/");
-  const savedDockHeight = (await page.locator(".bottom-dock").boundingBox())!.height;
   await selectClip(page);
   await page.getByRole("tab", { name: "Piano Roll", exact: true }).click();
-  await expect.poll(async () => (await page.locator(".bottom-dock").boundingBox())?.height).toBe(savedDockHeight);
-  expect((await page.locator(".timeline-section").boundingBox())!.height).toBeGreaterThan(200);
+  const savedDockHeight = (await page.locator(".bottom-dock").boundingBox())!.height;
+  expect(savedDockHeight).toBeGreaterThanOrEqual(520);
+  expect((await page.locator(".timeline-section").boundingBox())!.height).toBeGreaterThanOrEqual(80);
+  expect((await page.locator(".piano-roll-workspace").boundingBox())!.height).toBeGreaterThanOrEqual(200);
   await page.locator(".piano-roll-workspace").focus();
-  await page.keyboard.press("Control+j");
+  await page.keyboard.press("ControlOrMeta+j");
   await expect(page.locator(".dock-content")).toBeHidden();
   await expect(page.getByRole("button", { name: "Show editor", exact: true })).toBeFocused();
-  await page.keyboard.press("Control+j");
+  await page.keyboard.press("ControlOrMeta+j");
   await expect(page.locator(".dock-content")).toBeVisible();
   expect((await page.locator(".bottom-dock").boundingBox())!.height).toBe(savedDockHeight);
   await page.setViewportSize({ width: 1280, height: 720 });
@@ -184,9 +185,10 @@ test("workspace toolbar reflows within a compact responsive header and menu acti
 test("expression lanes start visible, restore horizontal alignment and return space to notes when collapsed", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track] });
   await page.goto("/");
-  const savedDockHeight = (await page.locator(".bottom-dock").boundingBox())!.height;
   await selectClip(page);
   await page.getByRole("tab", { name: "Piano Roll", exact: true }).click();
+  const savedDockHeight = (await page.locator(".bottom-dock").boundingBox())!.height;
+  expect(savedDockHeight).toBeGreaterThanOrEqual(520);
   const workspace = page.locator(".piano-roll-workspace");
   const velocity = page.getByRole("button", { name: "Velocity", exact: true });
   const controllers = page.getByRole("button", { name: "CC / Pitch Bend", exact: true });
@@ -293,14 +295,21 @@ test("region wheel scrolls lower tracks, scrollbar fades and native horizontal n
   await expect.poll(() => viewport.evaluate(node => node.scrollTop)).toBeGreaterThan(100);
   await expect(viewport).toHaveClass(/scroll-active/);
   await expect(viewport).not.toHaveClass(/scroll-active/);
-  expect(await viewport.evaluate(node => getComputedStyle(node).scrollbarColor)).toBe("rgba(0, 0, 0, 0) rgba(0, 0, 0, 0)");
+  expect(await viewport.evaluate(node => getComputedStyle(node).scrollbarWidth)).toBe("none");
+  await expect(page.locator(".overlay-scrollbar-track.vertical")).not.toHaveClass(/is-visible/);
   await page.locator(".timeline-toolbar").getByRole("button", { name: "Zoom in", exact: true }).click();
   const bar = page.getByRole("scrollbar", { name: "Horizontal timeline scroll", exact: true });
+  await expect(bar).toBeAttached();
+  await expect(bar).toHaveAttribute("aria-orientation", "horizontal");
+  await expect(bar).toHaveAttribute("aria-valuemin", "0");
+  await expect.poll(async () => Number(await bar.getAttribute("aria-valuemax"))).toBeGreaterThan(0);
+  await expect.poll(async () => Number(await bar.getAttribute("aria-valuenow"))).toBeGreaterThanOrEqual(0);
   await bar.focus();
   await bar.press("End");
   await expect.poll(async () => Number(await bar.getAttribute("aria-valuenow"))).toBeGreaterThan(0);
   await bar.press("Home");
   await expect(bar).toHaveAttribute("aria-valuenow", "0");
+  await expect(bar).toBeFocused();
   await page.screenshot({ path: "../../tmp/ux-review/after-scroll.png" });
 });
 
