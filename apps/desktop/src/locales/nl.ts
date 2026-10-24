@@ -4,6 +4,9 @@ import type { MessageKey } from "./en";
 /** Dutch UI dictionary. Keys must exactly match the English dictionary. */
 export const nl: Record<MessageKey, string> = {
   ...en,
+  "track.addMasterDescription": "Laatste uitgangstrap. Een project heeft één master.",
+  "track.addMasterExistingDescription": "Dit project heeft al een master. Die wordt geselecteerd.",
+  "cmd.addMasterTrack": "Master-spoor toevoegen",
   "send.expand": "Send-bediening vergroten",
   "send.createBus": "Bus en send maken",
   "send.operationFailed": "Send wijzigen mislukt. Probeer opnieuw.",
@@ -385,6 +388,10 @@ export const nl: Record<MessageKey, string> = {
   "effect.chorus.description": "Verbreed het geluid met twee of drie gemoduleerde delaystemmen.",
   "effect.gate.name": "Noise gate",
   "effect.gate.description": "Verminder zachte ruis met hysterese en hold.",
+  "effect.preamp.name": "Voorversterker",
+  "effect.preamp.description": "Schone of analoge ingangstrap met in-/uitgangsgain en drive.",
+  "effect.preamp.mode.clean": "Schoon",
+  "effect.preamp.mode.analog": "Analoog",
   "synth.title": "Float Synth",
   "synth.waveform": "Golfvorm",
   "synth.waveform.sine": "Sinus",

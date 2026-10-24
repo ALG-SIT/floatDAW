@@ -4,6 +4,9 @@ import type { MessageKey } from "./en";
 /** German UI dictionary. Keys must exactly match the English dictionary. */
 export const de: Record<MessageKey, string> = {
   ...en,
+  "track.addMasterDescription": "Endstufe des Ausgangs. Ein Projekt hat einen Master.",
+  "track.addMasterExistingDescription": "Dieses Projekt hat bereits einen Master. Er wird ausgewählt.",
+  "cmd.addMasterTrack": "Master-Spur hinzufügen",
   "send.expand": "Send-Regler vergrößern",
   "send.createBus": "Bus und Send erstellen",
   "send.operationFailed": "Send-Änderung fehlgeschlagen. Erneut versuchen.",
@@ -382,6 +385,10 @@ export const de: Record<MessageKey, string> = {
   "effect.chorus.description": "Verbreitert den Klang mit zwei oder drei modulierten Stimmen.",
   "effect.gate.name": "Noise Gate",
   "effect.gate.description": "Reduziert leise Störgeräusche mit Hysterese und Hold.",
+  "effect.preamp.name": "Preamp",
+  "effect.preamp.description": "Sauberer oder analog gefärbter Eingangsverstärker mit Ein-/Ausgangspegel und Drive.",
+  "effect.preamp.mode.clean": "Clean",
+  "effect.preamp.mode.analog": "Analog",
   "synth.title": "Float Synth",
   "synth.waveform": "Wellenform",
   "synth.waveform.sine": "Sinus",

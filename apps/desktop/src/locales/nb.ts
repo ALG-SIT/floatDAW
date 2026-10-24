@@ -4,6 +4,9 @@ import type { MessageKey } from "./en";
 /** Norwegian Bokmål UI dictionary. Keys must exactly match the English dictionary. */
 export const nb: Record<MessageKey, string> = {
   ...en,
+  "track.addMasterDescription": "Siste utgangstrinn. Et prosjekt har én master.",
+  "track.addMasterExistingDescription": "Prosjektet har allerede en master. Den velges.",
+  "cmd.addMasterTrack": "Legg til masterspor",
   "send.expand": "Utvid send-kontroller",
   "send.createBus": "Opprett buss og send",
   "send.operationFailed": "Endring av send mislyktes. Prøv igjen.",
@@ -385,6 +388,10 @@ export const nb: Record<MessageKey, string> = {
   "effect.chorus.description": "Gjør lyden bredere med to eller tre modulerte delaystemmer.",
   "effect.gate.name": "Noise gate",
   "effect.gate.description": "Reduser svak støy med hysterese og hold.",
+  "effect.preamp.name": "Forforsterker",
+  "effect.preamp.description": "Ren eller analog inngangstrinn med inn-/utgangsgain og drive.",
+  "effect.preamp.mode.clean": "Ren",
+  "effect.preamp.mode.analog": "Analog",
   "synth.title": "Float Synth",
   "synth.waveform": "Bølgeform",
   "synth.waveform.sine": "Sinus",

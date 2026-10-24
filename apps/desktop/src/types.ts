@@ -591,7 +591,7 @@ export interface Batch {
 export type Command =
   | {
       kind: "add_track";
-      payload: { id: string; kind: "audio" | "midi" | "bus"; name: string };
+      payload: { id: string; kind: "audio" | "midi" | "bus" | "master"; name: string };
     }
   | {
       kind: "add_clip";

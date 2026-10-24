@@ -282,3 +282,182 @@ fn remote_history_approval_is_boolean_and_revision_bound() {
         });
     }
 }
+
+/// `t<epoch>x<generation>`: the generation counter shows whether a registration was issued at all.
+fn ticket_generation(ticket: &str) -> u64 {
+    let (_, generation) = ticket.rsplit_once('x').expect("ticket shape");
+    u64::from_str_radix(generation, 16).expect("hex generation")
+}
+
+fn rpc_register(
+    ctx: &float_desktop::automation::AutomationContext,
+    source: &str,
+) -> Result<String, float_desktop::automation::RpcError> {
+    float_desktop::automation::dispatch(
+        ctx,
+        "transport_register",
+        &serde_json::json!({"source": source}),
+    )
+    .map(|ticket| ticket.as_str().expect("ticket string").to_owned())
+}
+
+fn rpc_toggle(
+    ctx: &float_desktop::automation::AutomationContext,
+    source: &str,
+    request_id: &str,
+) -> Result<serde_json::Value, float_desktop::automation::RpcError> {
+    float_desktop::automation::dispatch(
+        ctx,
+        "transport_toggle",
+        &serde_json::json!({"source": source, "request_id": request_id}),
+    )
+}
+
+fn rpc_release(
+    ctx: &float_desktop::automation::AutomationContext,
+    source: &str,
+    ticket: &str,
+) -> Result<serde_json::Value, float_desktop::automation::RpcError> {
+    float_desktop::automation::dispatch(
+        ctx,
+        "transport_release",
+        &serde_json::json!({"source": source, "ticket": ticket}),
+    )
+}
+
+fn playing(facade: &float_desktop::DesktopFacade) -> bool {
+    serde_json::to_value(facade.query_state().unwrap()).unwrap()["transport"]["playing"]
+        .as_bool()
+        .expect("transport.playing")
+}
+
+#[test]
+fn automation_main_registration_does_not_retire_the_main_window_ticket() {
+    headless_rpc(|facade, ctx| {
+        let ticket = facade.transport_register("main").unwrap();
+        let id = format!("{ticket}:1");
+        let committed = facade.transport_toggle("main", &id).unwrap();
+        let playing_after_commit = playing(facade);
+        assert!(committed.playing && playing_after_commit);
+
+        // The UI never saw the ACK. An automation client now names itself `main`.
+        rpc_register(ctx, "main").unwrap();
+
+        let replayed = facade
+            .transport_toggle("main", &id)
+            .expect("the committed press must stay replayable for the UI retry");
+        assert_eq!(replayed.playing, committed.playing);
+        assert_eq!(playing(facade), playing_after_commit, "extra toggle: 0");
+    });
+}
+
+#[test]
+fn automation_sources_never_interfere_with_window_and_native_owners() {
+    headless_rpc(|facade, ctx| {
+        let reserved = [
+            "main".to_owned(),
+            "native:0123456789abcdef".to_owned(),
+            format!("plugin-editor-{}", uuid::Uuid::new_v4()),
+        ];
+        for raw in &reserved {
+            let owner = facade.transport_register(raw).unwrap();
+            let guest = rpc_register(ctx, raw).unwrap();
+            assert_ne!(owner, guest);
+
+            // The automation ticket works through the dispatcher and not under the owner's name.
+            assert!(rpc_toggle(ctx, raw, &format!("{guest}:1")).is_ok());
+            assert!(facade.transport_toggle(raw, &format!("{guest}:2")).is_err());
+            // The owner's ticket is untouched and unusable through the automation namespace.
+            assert!(rpc_toggle(ctx, raw, &format!("{owner}:1")).is_err());
+            assert!(rpc_release(ctx, raw, &owner).is_err());
+            assert!(facade.transport_toggle(raw, &format!("{owner}:1")).is_ok());
+
+            rpc_release(ctx, raw, &guest).unwrap();
+            assert!(rpc_toggle(ctx, raw, &format!("{guest}:3")).is_err());
+            assert!(facade.transport_toggle(raw, &format!("{owner}:2")).is_ok());
+            facade.transport_release(raw, &owner).unwrap();
+        }
+    });
+}
+
+#[test]
+fn automation_transport_register_toggle_retry_release() {
+    headless_rpc(|facade, ctx| {
+        let ticket = rpc_register(ctx, "agent-a").unwrap();
+        let id = format!("{ticket}:1");
+        let first = rpc_toggle(ctx, "agent-a", &id).unwrap();
+        assert_eq!(first["playing"], true);
+        let retry = rpc_toggle(ctx, "agent-a", &id).unwrap();
+        assert_eq!(retry, first);
+        assert!(playing(facade));
+        let next = rpc_toggle(ctx, "agent-a", &format!("{ticket}:2")).unwrap();
+        assert_eq!(next["playing"], false);
+
+        // Another automation source cannot use, release, or retire the ticket.
+        let other = rpc_register(ctx, "agent-b").unwrap();
+        assert!(rpc_toggle(ctx, "agent-b", &format!("{ticket}:3")).is_err());
+        assert!(rpc_release(ctx, "agent-b", &ticket).is_err());
+        assert!(rpc_toggle(ctx, "agent-a", &format!("{other}:1")).is_err());
+        assert_eq!(
+            rpc_toggle(ctx, "agent-a", &format!("{ticket}:2")).unwrap(),
+            next
+        );
+        assert!(!playing(facade));
+
+        rpc_release(ctx, "agent-a", &ticket).unwrap();
+        assert!(rpc_toggle(ctx, "agent-a", &format!("{ticket}:3")).is_err());
+        assert!(rpc_release(ctx, "agent-a", &ticket).is_err());
+        assert!(!playing(facade));
+    });
+}
+
+#[test]
+fn automation_source_bounds_leave_the_ledger_unchanged() {
+    headless_rpc(|facade, ctx| {
+        // 128 bytes total minus the `automation:` prefix.
+        let longest = "s".repeat(117);
+        let baseline = rpc_register(ctx, "probe").unwrap();
+        let before = ticket_generation(&baseline);
+
+        for bad in [String::new(), "s".repeat(118), "s".repeat(200_000)] {
+            assert!(
+                rpc_register(ctx, &bad).is_err(),
+                "register len {}",
+                bad.len()
+            );
+            assert!(rpc_toggle(ctx, &bad, &format!("{baseline}:1")).is_err());
+            assert!(rpc_release(ctx, &bad, &baseline).is_err());
+        }
+        assert!(
+            !playing(facade),
+            "a rejected toggle must not move the transport"
+        );
+        for params in [
+            serde_json::json!({}),
+            serde_json::json!({"source": 7}),
+            serde_json::json!({"source": null}),
+        ] {
+            assert!(
+                float_desktop::automation::dispatch(ctx, "transport_register", &params).is_err()
+            );
+        }
+
+        let max = rpc_register(ctx, &longest).unwrap();
+        assert_eq!(
+            ticket_generation(&max),
+            before + 1,
+            "rejections issue nothing"
+        );
+        assert_eq!(
+            rpc_toggle(ctx, &longest, &format!("{max}:1")).unwrap()["playing"],
+            true
+        );
+        rpc_release(ctx, &longest, &max).unwrap();
+        // The probe ticket survived every rejected request.
+        assert!(rpc_toggle(ctx, "probe", &format!("{baseline}:1")).is_ok());
+        // An already prefixed name is prefixed again and keeps its own namespace.
+        let twice = rpc_register(ctx, "automation:probe").unwrap();
+        assert!(rpc_toggle(ctx, "probe", &format!("{twice}:1")).is_err());
+        assert!(rpc_toggle(ctx, "automation:probe", &format!("{twice}:1")).is_ok());
+    });
+}

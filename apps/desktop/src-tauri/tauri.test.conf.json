@@ -18,6 +18,7 @@
     "security": {
       "capabilities": [
         "main-editor",
+        "plugin-editor",
         {
           "identifier": "e2e-webdriver",
           "description": "TEST ONLY: grants the embedded WebDriver plugin. Merged via `-c tauri.test.conf.json` together with `--features e2e`; never present in production builds.",

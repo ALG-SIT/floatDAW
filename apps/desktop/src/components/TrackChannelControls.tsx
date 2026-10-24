@@ -1,7 +1,8 @@
 import { useI18n } from "../i18n";
 import type { TrackDetail } from "../types";
 import Fader from "./Fader";
-import Knob, { formatPan } from "./Knob";
+import Knob from "./Knob";
+import { PAN_ENTRY, formatPan } from "../panUnits";
 import PeakMeter from "./PeakMeter";
 
 export interface TrackChannelControlsProps {
@@ -55,6 +56,8 @@ export function TrackChannelControls({
         centerSnap
         label={t("track.panLabel")}
         format={formatPan}
+        entry={PAN_ENTRY}
+        step={0.01}
         onChange={onPreviewPan}
         onCommit={onCommitPan}
         onCancel={onCancelPan}

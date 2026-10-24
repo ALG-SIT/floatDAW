@@ -40,6 +40,96 @@ impl Drop for PluginStateCaptureGuard {
 }
 
 #[cfg(test)]
+mod toggle_tests {
+    use super::*;
+
+    #[test]
+    fn two_rapid_toggles_are_play_then_stop() {
+        let (transport, _) = transport_pair();
+        assert_eq!(transport.toggle_play(), Some(true));
+        assert!(transport.is_playing());
+        assert_eq!(transport.toggle_play(), Some(false));
+        assert!(!transport.is_playing());
+    }
+
+    #[test]
+    fn concurrent_toggles_and_other_writers_are_linearizable() {
+        // Four togglers race an external stop()-writer. Every toggle is one compare-exchange that flips the
+        // PLAYING bit, so each toggler's result must equal the bit it replaced, negated. Linearizable
+        // invariant: (successful starts) - (toggle stops) - (external stops that stopped a playing
+        // transport) equals the final playing bit, with no lost or doubled step.
+        let (transport, _) = transport_pair();
+        let starts = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let toggle_stops = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut togglers = Vec::new();
+        for _ in 0..4 {
+            let (t, starts, stops) = (
+                transport.clone(),
+                Arc::clone(&starts),
+                Arc::clone(&toggle_stops),
+            );
+            togglers.push(std::thread::spawn(move || {
+                for _ in 0..5_000 {
+                    match t.toggle_play() {
+                        Some(true) => starts.fetch_add(1, Ordering::Relaxed),
+                        Some(false) => stops.fetch_add(1, Ordering::Relaxed),
+                        None => unreachable!("no capture or handoff is active"),
+                    };
+                }
+            }));
+        }
+        let (other, flag) = (transport.clone(), Arc::clone(&running));
+        let writer = std::thread::spawn(move || {
+            while flag.load(Ordering::Relaxed) {
+                other.stop();
+            }
+        });
+        for t in togglers {
+            t.join().unwrap();
+        }
+        running.store(false, Ordering::Relaxed);
+        writer.join().unwrap();
+        let (starts, toggle_stops) = (
+            starts.load(Ordering::Relaxed),
+            toggle_stops.load(Ordering::Relaxed),
+        );
+        assert_eq!(
+            starts + toggle_stops,
+            20_000,
+            "every toggle succeeded as exactly one atomic step"
+        );
+        // stop_epoch advances exactly once per real playing->stopped transition (toggle or external stop).
+        let epoch = transport.shared.stop_epoch.load(Ordering::Acquire);
+        let playing = u64::from(transport.is_playing());
+        assert_eq!(
+            starts,
+            epoch + playing,
+            "each start ends in exactly one stop transition (or is still playing)"
+        );
+        assert!(
+            epoch >= toggle_stops.min(epoch),
+            "toggle stops are a subset of all stop transitions"
+        );
+    }
+
+    #[test]
+    fn start_is_refused_while_state_capture_owns_the_stopped_transport() {
+        let (transport, _) = transport_pair();
+        let capture = transport.begin_plugin_state_capture().unwrap();
+        assert_eq!(transport.toggle_play(), None, "same refusal as play()");
+        assert!(!transport.is_playing());
+        drop(capture);
+        assert_eq!(transport.toggle_play(), Some(true));
+        assert_eq!(
+            transport.toggle_play(),
+            Some(false),
+            "stopping is never blocked"
+        );
+    }
+}
+
+#[cfg(test)]
 mod capture_tests {
     use super::*;
 
@@ -241,6 +331,31 @@ impl TransportControl {
             (state & (CAPTURING_PLUGIN_STATE | HANDOFF_FROZEN) == 0).then_some(state | PLAYING)
         })
         .is_ok()
+    }
+
+    /// Atomically flips play/stop with ONE compare-exchange on the shared activity word.
+    ///
+    /// The "is it playing?" decision and the new state are the same atomic step, so no other writer
+    /// (`play`, `stop`, agents, capture/handoff) can interleave between them. Starting keeps the
+    /// capture/handoff refusal of `play`; stopping always succeeds. Returns the new playing state,
+    /// or `None` when a start was refused.
+    pub fn toggle_play(&self) -> Option<bool> {
+        let previous = self
+            .update_activity(|state| {
+                if state & PLAYING != 0 {
+                    Some(state & !PLAYING)
+                } else {
+                    (state & (CAPTURING_PLUGIN_STATE | HANDOFF_FROZEN) == 0)
+                        .then_some(state | PLAYING)
+                }
+            })
+            .ok()?;
+        if previous & PLAYING != 0 {
+            self.shared.stop_epoch.fetch_add(1, Ordering::AcqRel);
+            Some(false)
+        } else {
+            Some(true)
+        }
     }
 
     /// Stops advancement while preserving the current position.

@@ -1,9 +1,11 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useTrackReorderDrag } from "../useTrackReorderDrag";
 import { isTrackControl, type TrackSelectionModifiers } from "../trackSelection";
 import { createPortal } from "react-dom";
 import type { AutomationTarget, TrackDetail, ParameterMetadata } from "../types";
 import { Icon } from "./Icon";
-import Knob, { formatPan } from "./Knob";
+import Knob from "./Knob";
+import { PAN_ENTRY, formatPan, panToPercent } from "../panUnits";
 import { dbToUnit, FADER_MIN_DB, formatDb, unitToDb } from "./dbMapping";
 import PeakMeter from "./PeakMeter";
 import { TRACK_COLORS, trackColor } from "./trackColors";
@@ -95,6 +97,7 @@ export default function TrackHeader({
 }: Props) {
   const { t } = useI18n();
   const [editing, setEditing] = useState(false);
+  const reorderDrag = useTrackReorderDrag({ trackId: track.track_id, busy, onReorder });
   const [menu, setMenu] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [automationPickerOpen, setAutomationPickerOpen] = useState(false);
@@ -349,29 +352,16 @@ export default function TrackHeader({
       onClick={event => { if (!isTrackControl(event.target)) onSelect(event); }}
       onKeyDown={event => { if (event.key === "Enter" && event.target === event.currentTarget) { event.preventDefault(); onSelect(event); } }}
       style={{ borderLeftColor: activeColor, height: `${headerHeight}px` }}
+      data-track-index={index}
+      data-track-id={track.track_id}
       draggable={false}
-      onDragStart={event => {
-        if (!(event.target instanceof Element) || !event.target.closest(".track-reorder-handle")) event.preventDefault();
-      }}
-      onDragOver={(e) => {
-        e.preventDefault();
-        e.dataTransfer.dropEffect = "move";
-      }}
-      onDrop={(e) => {
-        e.preventDefault();
-        const sourceTrackId = e.dataTransfer.getData("application/x-float-track-id");
-        if (sourceTrackId && sourceTrackId !== track.track_id) onReorder(sourceTrackId, index);
-      }}
+      onDragStart={event => event.preventDefault()}
     >
       <div className="track-header-title">
-        <button type="button" className="track-reorder-handle" draggable={!busy}
+        <button type="button" className="track-reorder-handle" {...reorderDrag}
           aria-label={t("trackBulk.reorder", { name: track.name })} title={t("trackBulk.reorder", { name: track.name })}
           disabled={busy}
-          onClick={event => event.stopPropagation()}
-          onDragStart={event => {
-            event.dataTransfer.setData("application/x-float-track-id", track.track_id);
-            event.dataTransfer.effectAllowed = "move";
-          }}>⋮⋮</button>
+          onClick={event => event.stopPropagation()}>⋮⋮</button>
         <div className="track-color-picker-container" style={{ position: "relative", display: "inline-block", marginRight: "6px" }}>
           <button
             ref={colorTriggerRef}
@@ -623,7 +613,7 @@ export default function TrackHeader({
             taper={{ toUnit: dbToUnit, fromUnit: unitToDb }} tickValue={0}
             format={value => `${formatDb(value)} dB`} onChange={value => onMixChange("volume", value)} onCommit={value => onCommit("volume", value)} onCancel={() => onCancel("volume")} />
           <Knob size="small" label={`${track.name}, ${t("track.panLabel")}`} value={pan} min={-1} max={1} step={0.01} defaultValue={0} centerSnap
-            format={formatPan} onChange={value => onMixChange("pan", value)} onCommit={value => onCommit("pan", value)} onCancel={() => onCancel("pan")} />
+            format={formatPan} entry={PAN_ENTRY} onChange={value => onMixChange("pan", value)} onCommit={value => onCommit("pan", value)} onCancel={() => onCancel("pan")} />
         </div>
         <button
           disabled={busy}
@@ -737,7 +727,8 @@ export default function TrackHeader({
               "external", "", paramId, meta?.name ?? paramId, t,
               metadataIndex >= 0 ? metadataIndex + 1 : index + 1,
             );
-            const rangeStr = `[${minimum}..${maximum}]`;
+            // Pan lanes use the same integer -100..100 domain as every pan control; the command stays -1..1.
+            const rangeStr = lane.target.kind === "track_pan" ? `[${panToPercent(minimum)}..${panToPercent(maximum)}]` : `[${minimum}..${maximum}]`;
             
             return (
               <div key={lane.id} className="automation-lane-header" style={{ height: "60px", display: "flex", flexDirection: "column", justifyContent: "center", borderBottom: "1px solid var(--line)" }}>

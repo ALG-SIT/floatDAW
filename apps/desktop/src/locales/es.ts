@@ -4,6 +4,9 @@ import type { MessageKey } from "./en";
 /** Spanish UI dictionary. Keys must exactly match the English dictionary. */
 export const es: Record<MessageKey, string> = {
   ...en,
+  "track.addMasterDescription": "Etapa de salida final. Un proyecto tiene un solo master.",
+  "track.addMasterExistingDescription": "Este proyecto ya tiene un master. Se seleccionará.",
+  "cmd.addMasterTrack": "Añadir pista master",
   "send.expand": "Ampliar controles de envío",
   "send.createBus": "Crear bus y envío",
   "send.operationFailed": "No se pudo cambiar el envío. Inténtalo de nuevo.",
@@ -365,6 +368,10 @@ export const es: Record<MessageKey, string> = {
   "effect.chorus.description": "Ensancha el sonido con dos o tres voces de retardo moduladas.",
   "effect.gate.name": "Puerta de ruido",
   "effect.gate.description": "Reduce el ruido de bajo nivel con histéresis y retención.",
+  "effect.preamp.name": "Preamplificador",
+  "effect.preamp.description": "Etapa de entrada limpia o analógica con ganancia de entrada/salida y drive.",
+  "effect.preamp.mode.clean": "Limpio",
+  "effect.preamp.mode.analog": "Analógico",
   "synth.title": "Float Synth",
   "synth.waveform": "Forma de onda",
   "synth.waveform.sine": "Senoidal",

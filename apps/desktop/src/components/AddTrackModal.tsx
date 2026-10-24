@@ -5,18 +5,20 @@ import { CloseButton } from "./CloseButton";
 import { Icon } from "./Icon";
 
 export interface AddTrackModalProps {
-  onChoose(kind: "audio" | "midi"): Promise<boolean>;
+  /** A master already exists: choosing Master selects it instead of creating a second one. */
+  masterExists?: boolean;
+  onChoose(kind: "audio" | "midi" | "master"): Promise<boolean>;
   onClose(): void;
 }
 
 /** Choose the track kind before issuing the existing creation command. */
-export function AddTrackModal({ onChoose, onClose }: AddTrackModalProps) {
+export function AddTrackModal({ masterExists = false, onChoose, onClose }: AddTrackModalProps) {
   const { t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
   const pending = useRef(false);
   const { dialogRef, onKeyDown } = useModalFocus({ onEscape: busy ? undefined : onClose });
-  const choose = async (kind: "audio" | "midi") => {
+  const choose = async (kind: "audio" | "midi" | "master") => {
     if (pending.current) return;
     pending.current = true;
     setBusy(true);
@@ -45,6 +47,10 @@ export function AddTrackModal({ onChoose, onClose }: AddTrackModalProps) {
         </button>
         <button type="button" data-testid="add-track-midi-choice" disabled={busy} onClick={() => void choose("midi")}>
           <Icon name="instrument" /><strong>{t("track.midi")}</strong><span>{t("track.addMidiDescription")}</span>
+        </button>
+        <button type="button" data-testid="add-track-master-choice" disabled={busy} onClick={() => void choose("master")}>
+          <Icon name="mix" /><strong>{t("track.kindMaster")}</strong>
+          <span>{masterExists ? t("track.addMasterExistingDescription") : t("track.addMasterDescription")}</span>
         </button>
       </div>
       <p className="add-track-error" role="status">{error ? t("track.addFailed") : ""}</p>

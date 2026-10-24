@@ -186,7 +186,11 @@ const EDITOR_PROTECTED_SEQUENCE: usize =
     INPUT_EVENT_STATS_BASE + INPUT_EVENT_STAT_COUNT * std::mem::size_of::<AtomicU64>();
 const EDITOR_VENDOR_SEQUENCE: usize = EDITOR_PROTECTED_SEQUENCE + 8;
 const EDITOR_ACTIVE_GESTURES: usize = EDITOR_VENDOR_SEQUENCE + 8;
-const MAP_LEN: usize = EDITOR_ACTIVE_GESTURES + 8;
+/// Space presses captured by the native editor window (child adds, host takes a bounded amount).
+/// Deliberately outside the gesture ring: it carries no parameter state and must never make a
+/// capture uncertain or look like an unrecognized event.
+const EDITOR_TRANSPORT_TOGGLES: usize = EDITOR_ACTIVE_GESTURES + 8;
+const MAP_LEN: usize = EDITOR_TRANSPORT_TOGGLES + 8;
 const _: () = assert!(INPUT_GENERATION_BASE.is_multiple_of(std::mem::align_of::<AtomicU64>()));
 /// Oldest skipped input generation a child can still recover, relative to the
 /// latest one. Publishing sequence `s` invalidates the slot of `s - 7` (the
@@ -2420,6 +2424,14 @@ impl SandboxGainChain {
         }
     }
 
+    /// Takes at most `max` captured Space presses; the remainder stays queued for the next call.
+    ///
+    /// Each physical press is counted once in the child; the swap makes the host read it exactly
+    /// once, so the caller forwards one transport toggle per returned unit.
+    pub fn take_transport_toggles(&self, max: u32) -> u32 {
+        self.transport.take_editor_transport_toggles(max)
+    }
+
     /// Drains up to `max_events` native parameter callbacks on the non-RT side.
     ///
     /// The fixed-capacity ring is shared with the child. Events are copied into
@@ -4126,6 +4138,22 @@ extern "C" fn native_editor_event_callback(
         value,
         gesture_id,
     });
+}
+
+/// Bounded work per child tick; the native counter keeps the remainder.
+#[cfg(any(feature = "vst3-child", feature = "au-child"))]
+const MAX_NATIVE_TOGGLES_PER_PUBLISH: u32 = 64;
+
+/// Moves Space presses counted by the native editor window into the shared counter (child side).
+#[cfg(any(feature = "vst3-child", feature = "au-child"))]
+fn publish_native_transport_toggles(transport: &SandboxTransport) {
+    let pressed =
+        native_editor::NativeEditor::take_transport_toggles(MAX_NATIVE_TOGGLES_PER_PUBLISH);
+    if pressed > 0 {
+        transport
+            .atomic_u64(EDITOR_TRANSPORT_TOGGLES)
+            .fetch_add(u64::from(pressed), Ordering::AcqRel);
+    }
 }
 
 impl ParentWatch {
@@ -5943,6 +5971,7 @@ pub fn run_vst3_audio_child_with_options(
         if active_editor.is_some() && editor_visible {
             let editor_events_started = Instant::now();
             native_editor::NativeEditor::pump_events();
+            publish_native_transport_toggles(&observer);
             if active_editor
                 .as_ref()
                 .is_some_and(|editor| editor.status().is_none())
@@ -6777,6 +6806,7 @@ pub fn run_au_audio_child_with_options(
         #[cfg(target_os = "macos")]
         if active_editor.is_some() {
             native_editor::NativeEditor::pump_events();
+            publish_native_transport_toggles(&observer);
             if active_editor
                 .as_ref()
                 .is_some_and(|editor| editor.status().is_none())
@@ -7105,6 +7135,7 @@ impl SandboxTransport {
             EDITOR_PROTECTED_SEQUENCE,
             EDITOR_VENDOR_SEQUENCE,
             EDITOR_ACTIVE_GESTURES,
+            EDITOR_TRANSPORT_TOGGLES,
         ] {
             self.atomic_u64(offset).store(0, Ordering::Release);
         }
@@ -7639,6 +7670,19 @@ impl SandboxTransport {
 
     fn editor_event_gesture_id(&self, sequence: u64) -> &AtomicU64 {
         self.atomic_u64(self.editor_event_field(sequence, 24))
+    }
+
+    /// Takes at most `max` pending presses; the remainder stays in the shared counter.
+    fn take_editor_transport_toggles(&self, max: u32) -> u32 {
+        let counter = self.atomic_u64(EDITOR_TRANSPORT_TOGGLES);
+        let limit = u64::from(max);
+        let previous = counter
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
+                Some(pending - pending.min(limit))
+            })
+            .unwrap_or(0);
+        // `previous.min(limit)` never exceeds `max`, so it always fits in u32.
+        u32::try_from(previous.min(limit)).unwrap_or(max)
     }
 
     fn push_editor_event(&self, event: SandboxEditorEvent) {
@@ -10399,5 +10443,136 @@ mod input_event_recovery_tests {
             }
             assert!(validated > 0);
         });
+    }
+}
+
+#[cfg(test)]
+mod transport_toggle_tests {
+    use super::*;
+
+    #[test]
+    fn native_space_presses_cross_the_shared_mapping_exactly_once() {
+        let host = SandboxTransport::create(0).unwrap();
+        let child = SandboxTransport::open_observer(host.path()).unwrap();
+        assert_eq!(host.take_editor_transport_toggles(8), 0);
+        child
+            .atomic_u64(EDITOR_TRANSPORT_TOGGLES)
+            .fetch_add(2, Ordering::AcqRel);
+        child
+            .atomic_u64(EDITOR_TRANSPORT_TOGGLES)
+            .fetch_add(1, Ordering::AcqRel);
+        assert_eq!(host.take_editor_transport_toggles(8), 3);
+        assert_eq!(
+            host.take_editor_transport_toggles(8),
+            0,
+            "a read press is never delivered twice"
+        );
+        // The counter is outside the gesture ring: it must not look like a capture event.
+        assert_eq!(host.editor_event_sequence().load(Ordering::Acquire), 0);
+    }
+
+    /// Host policy: at most 8 toggles per tick, the remainder stays in the authoritative counter.
+    #[test]
+    fn backlog_beyond_the_tick_bound_is_retained_not_dropped() {
+        let host = SandboxTransport::create(0).unwrap();
+        let child = SandboxTransport::open_observer(host.path()).unwrap();
+        let produce = |n: u64| {
+            child
+                .atomic_u64(EDITOR_TRANSPORT_TOGGLES)
+                .fetch_add(n, Ordering::AcqRel);
+        };
+        produce(17);
+        assert_eq!(host.take_editor_transport_toggles(8), 8);
+        assert_eq!(host.take_editor_transport_toggles(8), 8);
+        assert_eq!(host.take_editor_transport_toggles(8), 1);
+        assert_eq!(host.take_editor_transport_toggles(8), 0);
+        produce(17);
+        assert_eq!(host.take_editor_transport_toggles(8), 8);
+        produce(3); // interleaved producer while 9 are pending: 12 remain
+        assert_eq!(host.take_editor_transport_toggles(8), 8);
+        assert_eq!(host.take_editor_transport_toggles(8), 4);
+        assert_eq!(host.take_editor_transport_toggles(8), 0);
+        assert_eq!(
+            host.take_editor_transport_toggles(8),
+            0,
+            "idempotent when empty"
+        );
+        // u32 boundary with a large (but bounded) max: nothing is truncated, 5 stay queued.
+        produce(u64::from(u32::MAX) + 5);
+        assert_eq!(host.take_editor_transport_toggles(u32::MAX), u32::MAX);
+        assert_eq!(host.take_editor_transport_toggles(u32::MAX), 5);
+        assert_eq!(host.take_editor_transport_toggles(u32::MAX), 0);
+    }
+}
+
+/// Test-support child entry (feature `native-test-support`, used by the `assembled_space_child`
+/// example on its main thread): opens the shared mapping, captures injected Space events in a real
+/// native editor window and publishes them with the production publisher.
+#[cfg(all(
+    feature = "native-test-support",
+    target_os = "macos",
+    any(feature = "vst3-child", feature = "au-child")
+))]
+#[doc(hidden)]
+pub fn native_space_child_main(path: &str) {
+    let observer = SandboxTransport::open_observer(path).expect("child opens shared mapping");
+    let content = native_editor::NativeEditor::create_content(200, 120).unwrap();
+    let editor = native_editor::NativeEditor::open_hidden_with_resize_callback(
+        content,
+        200,
+        120,
+        "assembled-space",
+        std::ptr::null_mut(),
+        None,
+    )
+    .unwrap();
+    editor.show().unwrap();
+    native_editor::NativeEditor::pump_events();
+    let command = 1u64 << 20;
+    for _ in 0..17 {
+        assert!(editor.inject_space_for_test(false, false, 0));
+        assert!(editor.inject_space_for_test(true, false, 0));
+    }
+    // Ignored: modifier Space, and an auto-repeat that does not belong to a captured press.
+    assert!(editor.inject_space_for_test(false, false, command));
+    assert!(editor.inject_space_for_test(false, true, 0));
+    for _ in 0..4 {
+        publish_native_transport_toggles(&observer);
+    }
+}
+
+/// Minimal assembled path: a REAL child process (the example, main thread) opens the shared mapping
+/// and a real native editor window; the host drains with the bounded production call.
+/// Injected NSEvents through -sendEvent:, not hardware keys; no plug-in or Tauri involved.
+#[cfg(all(
+    test,
+    feature = "native-test-support",
+    target_os = "macos",
+    any(feature = "vst3-child", feature = "au-child")
+))]
+mod assembled_native_space_tests {
+    use super::*;
+
+    #[test]
+    fn child_to_shared_map_to_host_bounded_drain_is_exact() {
+        let host = SandboxTransport::create(0).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let child = exe
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("examples/assembled_space_child");
+        let status = std::process::Command::new(&child)
+            .arg(host.path())
+            .status()
+            .unwrap_or_else(|e| panic!("spawn {child:?}: {e}"));
+        assert!(status.success(), "child process failed: {status:?}");
+        let drained: Vec<u32> = (0..5)
+            .map(|_| host.take_editor_transport_toggles(8))
+            .collect();
+        assert_eq!(drained, vec![8, 8, 1, 0, 0]);
+        // No gesture-ring event was produced by the captured Space presses.
+        assert_eq!(host.editor_event_sequence().load(Ordering::Acquire), 0);
     }
 }

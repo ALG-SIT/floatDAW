@@ -6,6 +6,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <vector>
+#include <atomic>
+#import <CoreGraphics/CoreGraphics.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -71,6 +74,136 @@ static pid_t float_native_parent_pid(pid_t pid) {
 
 static bool float_native_is_editor_window(NSWindow *window);
 
+// ---- Initial placement ------------------------------------------------------
+// AppKit's NSWindow origin is the bottom-left of the *global* screen space, so a window created with
+// NSMakeRect(0, 0, ...) lands in the bottom-left corner of the primary screen every time. Placement
+// is therefore decided explicitly: a remembered user position (clamped to the screens that exist now)
+// wins, otherwise the editor is centered over the DAW window's own screen, otherwise over the main
+// screen. All rectangles are AppKit coordinates (x, y, w, h); screens are their *visible* frames.
+static double float_native_clamp(double value, double low, double high) {
+    return high < low ? low : (value < low ? low : (value > high ? high : value));
+}
+
+static double float_native_overlap(double ax, double ay, double aw, double ah,
+                                   double bx, double by, double bw, double bh) {
+    const double w = std::fmin(ax + aw, bx + bw) - std::fmax(ax, bx);
+    const double h = std::fmin(ay + ah, by + bh) - std::fmax(ay, by);
+    return (w > 0 && h > 0) ? w * h : 0.0;
+}
+
+static int float_native_pick_screen(const double *screens, int count, double x, double y, double w, double h) {
+    int best = 0;
+    double best_overlap = -1.0, best_distance = 1e300;
+    for (int i = 0; i < count; ++i) {
+        const double *sc = screens + i * 4;
+        const double overlap = float_native_overlap(x, y, w, h, sc[0], sc[1], sc[2], sc[3]);
+        const double dx = (x + w / 2) - (sc[0] + sc[2] / 2), dy = (y + h / 2) - (sc[1] + sc[3] / 2);
+        const double distance = dx * dx + dy * dy;
+        if (overlap > best_overlap || (overlap == best_overlap && overlap == 0.0 && distance < best_distance)) {
+            best = i; best_overlap = overlap; best_distance = distance;
+        }
+    }
+    return best;
+}
+
+// Pure geometry (no AppKit): returns 1 and the window origin, or 0 when there is no screen.
+// `saved` / `host` are optional (NULL). The result always keeps the window inside one visible frame
+// (a window larger than the screen is top-left aligned so its title bar stays reachable).
+extern "C" int float_native_place_frame(double width, double height, const double *screens, int screen_count,
+                             const double *host, const double *saved, double *out_x, double *out_y) {
+    if (!screens || screen_count <= 0 || !out_x || !out_y) return 0;
+    double x, y;
+    int index;
+    if (saved) {
+        index = float_native_pick_screen(screens, screen_count, saved[0], saved[1], width, height);
+        x = saved[0]; y = saved[1];
+    } else if (host) {
+        index = float_native_pick_screen(screens, screen_count, host[0], host[1], host[2], host[3]);
+        x = host[0] + (host[2] - width) / 2; y = host[1] + (host[3] - height) / 2;
+    } else {
+        index = 0;
+        x = screens[0] + (screens[2] - width) / 2; y = screens[1] + (screens[3] - height) / 2;
+    }
+    const double *sc = screens + index * 4;
+    *out_x = float_native_clamp(x, sc[0], sc[0] + sc[2] - width);
+    *out_y = float_native_clamp(y, sc[1], sc[1] + sc[3] - height);
+    if (height > sc[3]) *out_y = sc[1] + sc[3] - height;
+    return 1;
+}
+
+static NSMutableDictionary<NSString *, NSValue *> *float_native_saved_frames() {
+    static NSMutableDictionary<NSString *, NSValue *> *frames = nil;
+    if (!frames) frames = [NSMutableDictionary dictionary];
+    return frames;
+}
+
+// The DAW (host) main window rectangle in AppKit coordinates, via the window server's public,
+// permission-free metadata (owner pid + bounds only). NO when the host has no suitable window.
+static bool float_native_host_window_frame(double out[4]);
+static int g_placement_host_pid = 0;
+static char g_placement_key_tag;
+static std::atomic<int> g_live_move_observers{0};
+
+// Smallest ordinal not used by a live editor window with the same title, so two plug-in instances
+// with one title keep separate remembered positions (within this process only).
+static NSString *float_native_placement_key(NSString *title) {
+    for (int ordinal = 0;; ++ordinal) {
+        NSString *candidate = [NSString stringWithFormat:@"%@#%d", title, ordinal];
+        bool used = false;
+        for (NSWindow *other in [[NSApplication sharedApplication] windows]) {
+            if (!float_native_is_editor_window(other)) continue;
+            if ([objc_getAssociatedObject(other, &g_placement_key_tag) isEqualToString:candidate]) { used = true; break; }
+        }
+        if (!used) return candidate;
+    }
+}
+
+static void float_native_place_window(NSWindow *window, NSString *key) {
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    if (screens.count == 0) return;
+    std::vector<double> rects;
+    for (NSScreen *screen in screens) {
+        const NSRect v = [screen visibleFrame];
+        rects.insert(rects.end(), {v.origin.x, v.origin.y, v.size.width, v.size.height});
+    }
+    const NSRect frame = [window frame];
+    NSValue *remembered = key ? float_native_saved_frames()[key] : nil;
+    double saved[4], host[4];
+    const bool has_saved = remembered != nil;
+    if (has_saved) { const NSRect r = [remembered rectValue]; saved[0] = r.origin.x; saved[1] = r.origin.y; saved[2] = r.size.width; saved[3] = r.size.height; }
+    const bool has_host = !has_saved && float_native_host_window_frame(host);
+    double x = 0, y = 0;
+    if (!float_native_place_frame(frame.size.width, frame.size.height, rects.data(), (int)screens.count,
+                                  has_host ? host : nullptr, has_saved ? saved : nullptr, &x, &y)) return;
+    [window setFrameOrigin:NSMakePoint(x, y)];
+}
+
+static bool float_native_host_window_frame(double out[4]) {
+    if (g_placement_host_pid <= 0) return false;
+    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    if (!list) return false;
+    bool found = false;
+    const double primary_height = [[NSScreen screens] firstObject].frame.size.height;
+    for (NSDictionary *info in (__bridge NSArray *)list) {
+        if ([info[(id)kCGWindowOwnerPID] intValue] != g_placement_host_pid) continue;
+        if ([info[(id)kCGWindowLayer] intValue] != 0) continue;
+        CGRect bounds;
+        if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(id)kCGWindowBounds], &bounds)) continue;
+        if (bounds.size.width < 200 || bounds.size.height < 150) continue;
+        out[0] = bounds.origin.x; out[1] = primary_height - (bounds.origin.y + bounds.size.height);
+        out[2] = bounds.size.width; out[3] = bounds.size.height;
+        found = true;
+        break;
+    }
+    CFRelease(list);
+    return found;
+}
+
+static void float_native_remember_window(NSWindow *window) {
+    NSString *key = objc_getAssociatedObject(window, &g_placement_key_tag);
+    if (key) float_native_saved_frames()[key] = [NSValue valueWithRect:[window frame]];
+}
+
 // Sets the level of every editor window of this process. Main thread only. Never
 // activates anything: re-leveling must not steal focus.
 static void float_native_apply_stacking(pid_t frontmost) {
@@ -107,6 +240,8 @@ static void float_native_configure_window_stacking(NSWindow *window) {
 
 @interface FloatNativeEditorWindow : NSWindow
 @property(nonatomic, assign) BOOL closeRequested;
+@property(nonatomic, assign) BOOL ownedSpaceDown;
+@property(nonatomic, strong) id moveObserver;
 @end
 
 static bool float_native_is_editor_window(NSWindow *window) {
@@ -130,7 +265,51 @@ static bool float_native_is_editor_window(NSWindow *window) {
 }
 @end
 
+// Space presses CAPTURED by the editor window before any view could consume them (never a text
+// editor, modifier press or repeat). Counted once per physical press and then drained by the child.
+static std::atomic<unsigned long long> g_captured_space_presses{0};
+
+// True when the first responder is a text editor, where Space must stay a character: a field
+// editor (NSText) or ANY native text-input client. Vendor text editors implement the
+// NSTextInputClient protocol (not NSTextView's optional isEditable) and may not be composing yet,
+// so conformance alone marks a text editor. Plain views that merely consume keys are not clients.
+static bool float_native_responder_is_text_input(id responder) {
+    return [responder isKindOfClass:[NSText class]] ||
+           [responder conformsToProtocol:@protocol(NSTextInputClient)];
+}
 @implementation FloatNativeEditorWindow
+// Only this window class sees the hook, so other windows and other applications are untouched.
+// A Space press that is not text input is taken here, before any plug-in view can consume it as
+// its own shortcut, and counted once; the matching repeats and key-up are swallowed too.
+// Ownership of a captured press ends at its key-up, and is dropped on every boundary where that
+// key-up could be lost (focus leaving the window, hiding, becoming key again) or a fresh,
+// non-repeat key-down starts a new sequence. A lost key-up can therefore never swallow later events.
+- (void)resignKeyWindow { self.ownedSpaceDown = NO; [super resignKeyWindow]; }
+- (void)becomeKeyWindow { self.ownedSpaceDown = NO; [super becomeKeyWindow]; }
+- (void)orderOut:(id)sender { self.ownedSpaceDown = NO; [super orderOut:sender]; }
+- (void)close { self.ownedSpaceDown = NO; [super close]; }
+
+- (void)sendEvent:(NSEvent *)event {
+    const NSEventType type = event.type;
+    if (type == NSEventTypeKeyDown && !event.isARepeat) self.ownedSpaceDown = NO;  // fresh sequence
+    if ((type == NSEventTypeKeyDown || type == NSEventTypeKeyUp) && event.keyCode == 49 /* kVK_Space */) {
+        const NSEventModifierFlags blocked = NSEventModifierFlagCommand | NSEventModifierFlagControl |
+                                             NSEventModifierFlagOption | NSEventModifierFlagShift;
+        if (type == NSEventTypeKeyUp) {
+            if (self.ownedSpaceDown) { self.ownedSpaceDown = NO; return; }
+        } else if (event.isARepeat) {
+            // Repeats and key-up of a captured press stay ours even if modifiers changed meanwhile;
+            // the modifier test below only decides whether a NEW press may be captured.
+            if (self.ownedSpaceDown) return;
+        } else if ((event.modifierFlags & blocked) == 0 &&
+                   !float_native_responder_is_text_input(self.firstResponder)) {
+            self.ownedSpaceDown = YES;
+            g_captured_space_presses.fetch_add(1);
+            return;
+        }
+    }
+    [super sendEvent:event];
+}
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
     if ((event.modifierFlags & NSEventModifierFlagCommand) != 0 &&
         [[event.charactersIgnoringModifiers lowercaseString] isEqualToString:@"w"]) {
@@ -143,6 +322,30 @@ static bool float_native_is_editor_window(NSWindow *window) {
 
 extern "C" {
 
+// Test support only (no production caller): injects one Space key event through -sendEvent:, the
+// same entry point real key events use. `repeat` marks auto-repeat; `flags` are NSEventModifierFlags.
+int float_native_test_inject_space(void *raw, int key_up, int repeat, unsigned long flags) {
+    if (!raw || ![NSThread isMainThread]) return 0;
+    NSWindow *w = (__bridge NSWindow *)raw;
+    [w sendEvent:[NSEvent keyEventWithType:key_up ? NSEventTypeKeyUp : NSEventTypeKeyDown location:NSZeroPoint modifierFlags:(NSEventModifierFlags)flags
+                  timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:w.windowNumber context:nil characters:@" "
+                  charactersIgnoringModifiers:@" " isARepeat:repeat != 0 keyCode:49]];
+    return 1;
+}
+
+// Diagnostics for the placement probe: move observers currently registered by editor windows.
+int float_native_debug_move_observer_count(void) { return g_live_move_observers.load(); }
+
+// Takes at most `max` captured presses; the remainder stays for the next call (no loss).
+unsigned long long float_native_take_transport_toggles(unsigned long long max) {
+    unsigned long long pending = g_captured_space_presses.load();
+    while (pending != 0) {
+        const unsigned long long take = pending < max ? pending : max;
+        if (g_captured_space_presses.compare_exchange_weak(pending, pending - take)) return take;
+    }
+    return 0;
+}
+
 void *float_native_editor_create_content(int width, int height) {
     NSRect frame = NSMakeRect(0, 0, MAX(width, 1), MAX(height, 1));
     return (__bridge_retained void *)[[NSView alloc] initWithFrame:frame];
@@ -153,6 +356,7 @@ void float_native_editor_configure_stacking(int host_pid, FloatNativeStackingPol
     // host pid leaves the default stacking in place.
     if (![NSThread isMainThread] || g_stacking_observer || !policy || host_pid <= 0) return;
     g_stacking_host_pid = host_pid;
+    g_placement_host_pid = host_pid;
     g_stacking_policy = policy;
     g_stacking_observer = [[[NSWorkspace sharedWorkspace] notificationCenter]
         addObserverForName:NSWorkspaceDidActivateApplicationNotification
@@ -197,12 +401,23 @@ void *float_native_editor_open(void *content, int width, int height, const char 
     // front/out calls, so keep these child-owned windows immediate.
     [window setAnimationBehavior:NSWindowAnimationBehaviorNone];
     [window setReleasedWhenClosed:NO];
+    // Same-title editor windows (two instances of one plug-in) must never merge into tabs: AppKit
+    // would also move the later window onto the earlier one's position.
+    [window setTabbingMode:NSWindowTabbingModeDisallowed];
     float_native_configure_window_stacking(window);
     [window setTitle:windowTitle ?: @"Float Plug-in"];
     NSView *contentView = (__bridge NSView *)content;
     [contentView setAutoresizingMask:(NSViewWidthSizable | NSViewHeightSizable)];
     [window setContentView:contentView];
     CFBridgingRelease(content);
+    // Place before anything is shown: a remembered position, else centered on the DAW's screen.
+    NSString *placementKey = float_native_placement_key(windowTitle);
+    float_native_place_window(window, placementKey);
+    objc_setAssociatedObject(window, &g_placement_key_tag, placementKey, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    ((FloatNativeEditorWindow *)window).moveObserver =
+        [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidMoveNotification object:window queue:nil
+            usingBlock:^(NSNotification *note) { float_native_remember_window((NSWindow *)note.object); }];
+    g_live_move_observers.fetch_add(1);
     if (resize_callback) {
         FloatNativeEditorWindowDelegate *delegate =
             [[FloatNativeEditorWindowDelegate alloc] init];
@@ -276,6 +491,14 @@ int float_native_editor_is_open(void *raw, int *width, int *height) {
         ((FloatNativeEditorWindow *)window).closeRequested) {
         return 0;
     }
+    return 1;
+}
+
+// Window frame in AppKit coordinates, for diagnostics and the placement probe.
+int float_native_editor_frame(void *raw, double *out) {
+    if (!raw || !out) return 0;
+    const NSRect f = [(__bridge NSWindow *)raw frame];
+    out[0] = f.origin.x; out[1] = f.origin.y; out[2] = f.size.width; out[3] = f.size.height;
     return 1;
 }
 
@@ -468,6 +691,16 @@ void float_native_main_run_loop_pump(void) {
 void float_native_editor_close(void *raw) {
     if (!raw) return;
     NSWindow *window = (__bridge_transfer NSWindow *)raw;
+    float_native_remember_window(window);
+    if ([window isKindOfClass:[FloatNativeEditorWindow class]]) {
+        FloatNativeEditorWindow *editor = (FloatNativeEditorWindow *)window;
+        if (editor.moveObserver) {
+            [[NSNotificationCenter defaultCenter] removeObserver:editor.moveObserver];
+            editor.moveObserver = nil;
+            g_live_move_observers.fetch_sub(1);
+        }
+        objc_setAssociatedObject(window, &g_placement_key_tag, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     [window setDelegate:nil];
     [window close];
 }

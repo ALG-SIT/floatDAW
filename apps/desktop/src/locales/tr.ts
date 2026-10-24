@@ -4,6 +4,9 @@ import type { MessageKey } from "./en";
 /** Turkish UI dictionary. Keys must exactly match the English dictionary. */
 export const tr: Record<MessageKey, string> = {
   ...en,
+  "track.addMasterDescription": "Son çıkış aşaması. Bir projede tek master bulunur.",
+  "track.addMasterExistingDescription": "Bu projede zaten bir master var. Seçilecek.",
+  "cmd.addMasterTrack": "Master kanalı ekle",
   "send.expand": "Send kontrollerini genişlet",
   "send.createBus": "Bus ve send oluştur",
   "send.operationFailed": "Send değişikliği başarısız. Yeniden deneyin.",
@@ -359,6 +362,10 @@ export const tr: Record<MessageKey, string> = {
   "effect.chorus.description": "İki veya üç modüle edilmiş gecikme sesiyle sesi genişletin.",
   "effect.gate.name": "Gürültü kapısı",
   "effect.gate.description": "Histerezis ve tutma ile düşük seviyeli gürültüyü azaltın.",
+  "effect.preamp.name": "Ön Yükseltici",
+  "effect.preamp.description": "Giriş/çıkış kazancı ve drive ile temiz veya analog tarzı giriş katı.",
+  "effect.preamp.mode.clean": "Temiz",
+  "effect.preamp.mode.analog": "Analog",
   "synth.title": "Float Synth",
   "synth.waveform": "Dalga formu",
   "synth.waveform.sine": "Sinüs",

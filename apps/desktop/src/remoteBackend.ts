@@ -49,6 +49,23 @@ function browserApproval(message: string): boolean {
   }
 }
 
+const TRANSPORT_SOURCE_COMMANDS = new Set(["transport_register", "transport_release", "transport_toggle"]);
+
+/** `browser:<uuid>`: 44 bytes, within the backend's raw source bound once it adds its own prefix. */
+function newBrowserTransportSource(): string {
+  const cryptoApi = globalThis.crypto;
+  if (typeof cryptoApi?.randomUUID === "function") return `browser:${cryptoApi.randomUUID()}`;
+  if (typeof cryptoApi?.getRandomValues !== "function") {
+    throw new Error("Browser transport source requires Web Crypto");
+  }
+  // randomUUID is limited to secure contexts; build an RFC 4122 v4 id from random bytes instead.
+  const bytes = cryptoApi.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  return `browser:${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 export function installRemoteBackend(customUrl?: string, customToken?: string): boolean {
   if (typeof window === "undefined") return false;
 
@@ -79,6 +96,9 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
   let listenerIdCounter = 0;
   // Map from event name -> Map of listenerId -> callbackId
   const eventListeners = new Map<string, Map<number, number>>();
+
+  // One identity per install: the browser Space owner. The backend namespaces it; native windows need none.
+  let transportSource: string | null = null;
 
   let sseAbortController: AbortController | null = null;
   let sseConnected = false;
@@ -192,7 +212,7 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
     void connect();
   }
 
-  async function invokeRpc(cmd: string, body: string): Promise<unknown> {
+  async function invokeRpc(cmd: string, body: string, keepalive = false): Promise<unknown> {
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
     };
@@ -204,6 +224,7 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
       method: "POST",
       headers,
       body,
+      ...(keepalive ? { keepalive: true } : {}),
     });
 
     let json: unknown;
@@ -302,6 +323,10 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
         }
       }
       const converted = convertTopLevelArgs(args);
+      if (TRANSPORT_SOURCE_COMMANDS.has(cmd)) {
+        transportSource ??= newBrowserTransportSource();
+        converted.source = transportSource; // never the caller's own value
+      }
       if (cmd === "duplicate_tracks") {
         const revision = converted.base_revision;
         if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) {
@@ -345,7 +370,8 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
         const message = `Apply destructive edit?\nTarget revision: ${revision}\nBatch label: ${JSON.stringify(batch.label)}\nActions:\n${JSON.stringify(batch.commands, null, 2)}`;
         if (!browserApproval(message)) return null;
       }
-      return invokeRpc(cmd, body);
+      // A release may be sent while the page closes, so it must outlive it.
+      return invokeRpc(cmd, body, cmd === "transport_release");
     },
   };
 

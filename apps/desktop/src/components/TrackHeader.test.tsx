@@ -5,7 +5,8 @@ import React from "react";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToString } from "react-dom/server";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
+import type { TrackSelectionModifiers } from "../trackSelection";
 import TrackHeader from "./TrackHeader";
 import type { TrackDetail } from "../types";
 import { updateMetering } from "../meteringStore";
@@ -40,28 +41,75 @@ it("renders transient arm state and filters the audio input selector", () => {
   expect(html).toContain('max="6"');
 });
 
-it("reorders tracks through the existing track drag payload", async () => {
-  const onReorder = vi.fn();
-  const host = document.createElement("div");
-  document.body.append(host);
-  const root = createRoot(host);
-  await act(async () => root.render(<I18nProvider initialLanguage="en"><TrackHeader
-    {...defaultProps} index={2} onReorder={onReorder}
-  /></I18nProvider>));
-  const header = host.querySelector<HTMLElement>(".track-header")!;
-  const values = new Map<string, string>();
-  const dataTransfer = {
-    effectAllowed: "", dropEffect: "",
-    setData: (type: string, value: string) => values.set(type, value),
-    getData: (type: string) => values.get(type) ?? "",
+describe("pointer reorder on the dedicated handle", () => {
+  const ptr = (type: string, y: number, init: Record<string, unknown> = {}) =>
+    Object.assign(new Event(type, { bubbles: true, cancelable: true }), { pointerId: 1, clientY: y, clientX: 5, button: 0, ...init });
+  let host: HTMLDivElement; let root: ReturnType<typeof createRoot>; let onReorder: Mock<(trackId: string, toIndex: number) => void>; let onSelect: Mock<(modifiers: TrackSelectionModifiers) => void>;
+  const mountThree = async (busy = false) => {
+    onReorder = vi.fn<(trackId: string, toIndex: number) => void>(); onSelect = vi.fn<(modifiers: TrackSelectionModifiers) => void>();
+    host = document.createElement("div"); document.body.append(host); root = createRoot(host);
+    await act(async () => root.render(<I18nProvider initialLanguage="en"><div>
+      {[0, 1, 2].map(i => <TrackHeader key={i} {...defaultProps} track={{ ...track, track_id: `t${i}`, name: `T${i}` }} index={i} busy={busy} onReorder={onReorder} onSelect={onSelect} />)}
+    </div></I18nProvider>));
+    const list = host.querySelector<HTMLElement>(".track-header")!.parentElement!;
+    list.getBoundingClientRect = () => ({ top: 0, bottom: 300, left: 0, right: 300, width: 300, height: 300, x: 0, y: 0, toJSON() {} });
+    host.querySelectorAll<HTMLElement>(".track-header").forEach((h, i) => {
+      h.getBoundingClientRect = () => ({ top: i * 100, bottom: i * 100 + 100, left: 0, right: 300, width: 300, height: 100, x: 0, y: i * 100, toJSON() {} });
+    });
   };
-  await act(async () => host.querySelector<HTMLElement>(".track-reorder-handle")!.dispatchEvent(Object.assign(new Event("dragstart", { bubbles: true, cancelable: true }), { dataTransfer })));
-  expect(values.get("application/x-float-track-id")).toBe(track.track_id);
-  values.set("application/x-float-track-id", "source-track");
-  await act(async () => header.dispatchEvent(Object.assign(new Event("drop", { bubbles: true, cancelable: true }), { dataTransfer })));
-  expect(onReorder).toHaveBeenCalledExactlyOnceWith("source-track", 2);
-  await act(async () => root.unmount());
-  host.remove();
+  afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+  const handle = (i: number) => host.querySelectorAll<HTMLElement>(".track-reorder-handle")[i];
+
+  it("release over another header sends exactly one reorder and leaves selection alone", async () => {
+    await mountThree();
+    await act(async () => { handle(0).dispatchEvent(ptr("pointerdown", 50)); });
+    await act(async () => { window.dispatchEvent(ptr("pointermove", 120)); window.dispatchEvent(ptr("pointermove", 260)); });
+    expect(host.querySelectorAll(".reorder-target")).toHaveLength(1);
+    await act(async () => { window.dispatchEvent(ptr("pointerup", 260)); handle(0).dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    expect(onReorder).toHaveBeenCalledExactlyOnceWith("t0", 2);
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(host.querySelector(".reorder-target")).toBeNull();
+  });
+  it("a release outside the source header list sends nothing: beside it (timeline/canvas) or below it", async () => {
+    await mountThree();
+    // horizontally outside the list at another header's Y (the timeline), then below the list, then diagonally outside
+    for (const [x, y] of [[596, 266], [400, 150], [150, 350], [596, 400]]) {
+      await act(async () => { handle(0).dispatchEvent(ptr("pointerdown", 50)); window.dispatchEvent(ptr("pointermove", 120, { clientX: x })); window.dispatchEvent(ptr("pointermove", y, { clientX: x })); });
+      expect(host.querySelector(".reorder-target")).toBeNull();
+      await act(async () => { window.dispatchEvent(ptr("pointerup", y, { clientX: x })); });
+    }
+    expect(onReorder).not.toHaveBeenCalled();
+    // and a valid release inside the list still reorders exactly once
+    await act(async () => { handle(0).dispatchEvent(ptr("pointerdown", 50)); window.dispatchEvent(ptr("pointermove", 260)); window.dispatchEvent(ptr("pointerup", 260)); });
+    expect(onReorder).toHaveBeenCalledExactlyOnceWith("t0", 2);
+  });
+  it("a header scrolled out of its clipping scroller is not a drop target (30-track case)", async () => {
+    await mountThree();
+    const list = host.querySelector<HTMLElement>(".track-header")!.parentElement!;
+    const scroller = list.parentElement!; scroller.style.overflowX = "auto"; scroller.style.overflowY = "auto";
+    scroller.getBoundingClientRect = () => ({ top: 0, bottom: 150, left: 0, right: 300, width: 300, height: 150, x: 0, y: 0, toJSON() {} });
+    // header 2 (y 200..300) exists in the list but lies below the scroller's 150px viewport
+    await act(async () => { handle(0).dispatchEvent(ptr("pointerdown", 50)); window.dispatchEvent(ptr("pointermove", 120)); window.dispatchEvent(ptr("pointermove", 260)); });
+    expect(host.querySelector(".reorder-target")).toBeNull();
+    await act(async () => { window.dispatchEvent(ptr("pointerup", 260)); });
+    expect(onReorder).not.toHaveBeenCalled();
+  });
+  it("a press without movement, Escape, pointercancel and busy send nothing", async () => {
+    await mountThree();
+    await act(async () => { handle(0).dispatchEvent(ptr("pointerdown", 50)); window.dispatchEvent(ptr("pointermove", 52)); window.dispatchEvent(ptr("pointerup", 52)); });
+    await act(async () => { handle(0).dispatchEvent(ptr("pointerdown", 50)); window.dispatchEvent(ptr("pointermove", 250)); window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); window.dispatchEvent(ptr("pointerup", 250)); });
+    await act(async () => { handle(1).dispatchEvent(ptr("pointerdown", 150)); window.dispatchEvent(ptr("pointermove", 250)); window.dispatchEvent(ptr("pointercancel", 250)); window.dispatchEvent(ptr("pointerup", 250)); });
+    await act(async () => { handle(0).dispatchEvent(ptr("pointerdown", 50)); window.dispatchEvent(ptr("pointermove", 10)); window.dispatchEvent(ptr("pointerup", 10)); });
+    expect(onReorder).not.toHaveBeenCalled();
+    await act(async () => root.unmount()); host.remove();
+    await mountThree(true);
+    await act(async () => { handle(0).dispatchEvent(ptr("pointerdown", 50)); window.dispatchEvent(ptr("pointermove", 250)); window.dispatchEvent(ptr("pointerup", 250)); });
+    expect(onReorder).not.toHaveBeenCalled();
+  });
+  it("is not HTML5-draggable (Tauri owns native drag sessions)", async () => {
+    await mountThree();
+    expect(handle(0).getAttribute("draggable")).toBeNull();
+  });
 });
 
 it("normalizes Default Input to null when changing the track input", async () => {
@@ -264,7 +312,8 @@ it("names native fader and pan automation instead of showing undefined plug-in p
   expect(html).toContain("Gain");
   expect(html).toContain("Pan");
   expect(html).toContain("[-60..6]");
-  expect(html).toContain("[-1..1]");
+  expect(html).toContain("[-100..100]");
+  expect(html).not.toContain("[-1..1]");
   expect(html).not.toContain("Parameter 1");
 });
 

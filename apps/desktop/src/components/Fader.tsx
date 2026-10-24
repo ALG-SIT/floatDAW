@@ -12,6 +12,8 @@ interface Props {
 }
 
 const WHEEL_COMMIT_DELAY_MS = 120;
+/** Labelled scale stops, top to bottom. Spacing follows dbToUnit so no two labels collide at the compact height. */
+const FADER_TICKS = [FADER_MAX_DB, 0, -30, -60, FADER_MIN_DB] as const;
 
 /**
  * Mixer channel fader.
@@ -215,7 +217,9 @@ export default function Fader({ value, onChange, onCommit, onCancel, readoutPosi
 
   return <div className={`fader-control${readoutPosition === "above" ? " fader-readout-first" : ""}`}>
     {readoutPosition === "above" && <div className="fader-readout-above">{readout}</div>}
-    <div className="fader-scale">{/* No -inf tick: it sits below the travel and collided with the dB readout. */}{[6, 0, -30].map(db => <i key={db} style={{ bottom: `${dbToUnit(db) * 100}%` }}>{db > 0 ? "+6" : db}</i>)}</div>
+    <div className="fader-scale" aria-hidden="true">{/* Max (+6), unity (0), two reference depths and the bottom stop (-inf) so the whole travel is readable. */}
+      {FADER_TICKS.map(db => <i key={db} className={db === 0 ? "fader-tick-unity" : db === FADER_MAX_DB || db === FADER_MIN_DB ? "fader-tick-end" : undefined} style={{ bottom: `${dbToUnit(db) * 100}%` }}>{db <= FADER_MIN_DB ? NEG_INFINITY : db > 0 ? `+${db}` : db}</i>)}
+    </div>
     <div ref={travelRef} className="fader-travel" role="slider" tabIndex={0}
       aria-label={t("track.gain")} aria-valuemin={FADER_MIN_DB} aria-valuemax={FADER_MAX_DB}
       aria-valuenow={value} aria-valuetext={`${formatDb(value)} dB`}

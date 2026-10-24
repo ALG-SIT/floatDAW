@@ -43,6 +43,8 @@ windows-sys = { version = "0.61", features = [
 [features]
 default = ["vst3-child", "au-child"]
 au-child = ["dep:float-au"]
+# Test support only: exposes a child entry point for the assembled native Space test.
+native-test-support = []
 vst3-child = ["dep:float-vst3"]
 
 [dev-dependencies]
@@ -57,3 +59,7 @@ missing_docs = "warn"
 
 [lints.clippy]
 all = "warn"
+
+[[example]]
+name = "assembled_space_child"
+required-features = ["native-test-support"]

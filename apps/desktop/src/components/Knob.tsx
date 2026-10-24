@@ -8,7 +8,10 @@ interface Props {
   taper?: { toUnit: (value: number) => number; fromUnit: (unit: number) => number };
   /** Value to mark with a fixed tick on the dial (e.g. unity gain). */
   tickValue?: number;
-  format?: (value: number) => string; onChange: (value: number) => void;
+  format?: (value: number) => string;
+  /** Typed-entry unit boundary (e.g. pan shown/typed as integer -100..100 while the value stays -1..1). Returns null to ignore the entry. */
+  entry?: { toEntry: (value: number) => string; fromEntry: (raw: string) => number | null };
+  onChange: (value: number) => void;
   onCommit: (value: number) => void; onCancel?: () => void;
 }
 
@@ -17,7 +20,7 @@ interface Props {
  * One release is one commit. Scrolling over a dial never changes the sound.
  */
 export default function Knob({ value, min, max, defaultValue, label, size = "normal", centerSnap,
-  step = (max - min) / 100, disabled = false, logarithmic = false, taper, tickValue, format = String, onChange, onCommit, onCancel }: Props) {
+  step = (max - min) / 100, disabled = false, logarithmic = false, taper, tickValue, format = String, entry, onChange, onCommit, onCancel }: Props) {
   const { t } = useI18n();
   const drag = useRef<{ y: number; value: number; fine: boolean } | null>(null);
   const latest = useRef(value);
@@ -54,7 +57,8 @@ export default function Knob({ value, min, max, defaultValue, label, size = "nor
   const commitEdit = (raw: string) => {
     if (editDone.current) return;
     editDone.current = true;
-    if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(raw.trim()) && Number.isFinite(Number(raw))) { update(Number(raw)); commit(); }
+    const typed = entry ? entry.fromEntry(raw) : /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(raw.trim()) && Number.isFinite(Number(raw)) ? Number(raw) : null;
+    if (typed !== null) { update(typed); commit(); }
     setEditing(false); input.current?.focus();
   };
   const angle = -135 + Math.max(0, Math.min(1, normalized(value))) * 270;
@@ -108,7 +112,7 @@ export default function Knob({ value, min, max, defaultValue, label, size = "nor
         }} />
     </div>
     {editing ? <input className="knob-value-input" type="text" inputMode="decimal" aria-label={label}
-      defaultValue={value} autoFocus onFocus={event => event.currentTarget.select()} onBlur={event => commitEdit(event.currentTarget.value)}
+      defaultValue={entry ? entry.toEntry(value) : value} autoFocus onFocus={event => event.currentTarget.select()} onBlur={event => commitEdit(event.currentTarget.value)}
       onKeyDown={event => {
         event.stopPropagation();
         if (event.key === "Enter") { event.preventDefault(); commitEdit(event.currentTarget.value); }
@@ -118,7 +122,4 @@ export default function Knob({ value, min, max, defaultValue, label, size = "nor
   </div>;
 }
 
-export function formatPan(value: number): string {
-  if (Math.abs(value) < .005) return "C";
-  return `${value < 0 ? "L" : "R"}${Math.round(Math.abs(value) * 100)}`;
-}
+export { formatPan } from "../panUnits";

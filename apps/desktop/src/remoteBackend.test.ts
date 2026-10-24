@@ -174,4 +174,115 @@ describe("remoteBackend", () => {
       eventId: listenerId,
     });
   });
+
+  describe("browser transport source identity", () => {
+    const URL_BASE = "http://127.0.0.1:43123";
+    const SOURCE_PATTERN = /^browser:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+    function stubFetch(result: unknown = "ok") {
+      const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ result }) });
+      vi.stubGlobal("fetch", fetchMock);
+      return fetchMock;
+    }
+
+    function bodyAt(fetchMock: ReturnType<typeof vi.fn>, index: number): Record<string, unknown> {
+      return JSON.parse(fetchMock.mock.calls[index][1].body as string) as Record<string, unknown>;
+    }
+
+    it("adds a short stable browser source to the caller's real no-source transport_register", async () => {
+      installRemoteBackend(URL_BASE, "secret-token");
+      const fetchMock = stubFetch("ticket-1");
+
+      // The same call App.tsx / PluginEditorPage.tsx make: no arguments at all.
+      const ticket = await window.__TAURI_INTERNALS__!.invoke("transport_register");
+
+      expect(ticket).toBe("ticket-1");
+      expect(fetchMock.mock.calls[0][0]).toBe(`${URL_BASE}/invoke/transport_register`);
+      const body = bodyAt(fetchMock, 0);
+      expect(Object.keys(body)).toEqual(["source"]);
+      expect(body.source).toMatch(SOURCE_PATTERN);
+      expect((body.source as string).length).toBe(44);
+      expect(fetchMock.mock.calls[0][1].headers).toEqual({
+        "Content-Type": "application/json",
+        Authorization: "Bearer secret-token",
+      });
+    });
+
+    it("uses one source for register, toggle, same-id retry and release, and keeps snake_case request_id", async () => {
+      installRemoteBackend(URL_BASE, "secret-token");
+      const fetchMock = stubFetch();
+      const invoke = window.__TAURI_INTERNALS__!.invoke;
+
+      await invoke("transport_register");
+      await invoke("transport_toggle", { requestId: "ticket-1:1" });
+      await invoke("transport_toggle", { requestId: "ticket-1:1" });
+      await invoke("transport_release", { ticket: "ticket-1" });
+
+      const bodies = [0, 1, 2, 3].map(i => bodyAt(fetchMock, i));
+      const source = bodies[0].source;
+      expect(source).toMatch(SOURCE_PATTERN);
+      expect(bodies.map(b => b.source)).toEqual([source, source, source, source]);
+      expect(bodies[1]).toEqual({ request_id: "ticket-1:1", source });
+      expect(bodies[2]).toEqual({ request_id: "ticket-1:1", source });
+      expect(bodies[3]).toEqual({ ticket: "ticket-1", source });
+    });
+
+    it("gives each install its own source", async () => {
+      const fetchMock = stubFetch();
+      installRemoteBackend(URL_BASE, "secret-token");
+      await window.__TAURI_INTERNALS__!.invoke("transport_register");
+      installRemoteBackend(URL_BASE, "secret-token");
+      await window.__TAURI_INTERNALS__!.invoke("transport_register");
+
+      expect(bodyAt(fetchMock, 0).source).toMatch(SOURCE_PATTERN);
+      expect(bodyAt(fetchMock, 1).source).toMatch(SOURCE_PATTERN);
+      expect(bodyAt(fetchMock, 0).source).not.toBe(bodyAt(fetchMock, 1).source);
+    });
+
+    it("never lets caller arguments override the adapter source", async () => {
+      installRemoteBackend(URL_BASE, "secret-token");
+      const fetchMock = stubFetch();
+      const invoke = window.__TAURI_INTERNALS__!.invoke;
+
+      await invoke("transport_register", { source: "main" });
+      await invoke("transport_toggle", { requestId: "t:1", source: "native:0123456789abcdef" });
+      await invoke("transport_release", { ticket: "t", source: "plugin-editor-x" });
+
+      for (const i of [0, 1, 2]) {
+        expect(bodyAt(fetchMock, i).source).toMatch(SOURCE_PATTERN);
+      }
+      expect(bodyAt(fetchMock, 0).source).toBe(bodyAt(fetchMock, 2).source);
+    });
+
+    it("does not touch other command bodies", async () => {
+      installRemoteBackend(URL_BASE, "secret-token");
+      const fetchMock = stubFetch();
+      const invoke = window.__TAURI_INTERNALS__!.invoke;
+
+      await invoke("apply_batch", { trackId: "t-1" });
+      await invoke("transport_play", { source: "caller" });
+      await invoke("query_state");
+
+      expect(bodyAt(fetchMock, 0)).toEqual({ track_id: "t-1" });
+      expect(bodyAt(fetchMock, 1)).toEqual({ source: "caller" });
+      expect(bodyAt(fetchMock, 2)).toEqual({});
+    });
+
+    it("sends only transport_release with keepalive, with the same auth", async () => {
+      installRemoteBackend(URL_BASE, "secret-token");
+      const fetchMock = stubFetch();
+      const invoke = window.__TAURI_INTERNALS__!.invoke;
+
+      await invoke("transport_register");
+      await invoke("transport_toggle", { requestId: "t:1" });
+      await invoke("transport_release", { ticket: "t" });
+      await invoke("query_state");
+
+      expect(fetchMock.mock.calls.map(call => call[1].keepalive)).toEqual([undefined, undefined, true, undefined]);
+      expect(fetchMock.mock.calls[2][1].headers).toEqual({
+        "Content-Type": "application/json",
+        Authorization: "Bearer secret-token",
+      });
+    });
+  });
 });

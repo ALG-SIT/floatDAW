@@ -41,6 +41,7 @@ import { useI18n } from "./i18n";
 import { scheduleRaf } from "./rafLoop";
 import { THEME_CHANGE_EVENT } from "./theme";
 import { automationTargetDetails } from "./automationTarget";
+import { panToPercent } from "./panUnits";
 import { useMagicArrival, type MagicCommitSignal } from "./partnerMagic";
 
 // Must match TrackHeader's non-automation height so the header and canvas
@@ -1896,7 +1897,7 @@ const AutomationLaneView = ({
             }}
             onContextMenu={(e) => handlePointContextMenu(e, pt.idx)}
           >
-            <title>{`Value: ${pt.val.toFixed(3)}`}</title>
+            <title>{`Value: ${lane.target.kind === "track_pan" ? panToPercent(pt.val) : pt.val.toFixed(3)}`}</title>
           </circle>
         ))}
       </svg>

@@ -82,6 +82,17 @@ mod platform {
             height: *mut c_int,
         ) -> c_int;
         pub fn float_native_editor_focus(window: *mut c_void) -> c_int;
+        #[cfg(test)]
+        pub fn float_native_place_frame(
+            width: f64,
+            height: f64,
+            screens: *const f64,
+            screen_count: c_int,
+            host: *const f64,
+            saved: *const f64,
+            out_x: *mut f64,
+            out_y: *mut f64,
+        ) -> c_int;
         pub fn float_native_editor_computer_supported() -> c_int;
         pub fn float_native_editor_snapshot(
             window: *mut c_void,
@@ -104,6 +115,14 @@ mod platform {
             height: c_int,
         ) -> c_int;
         pub fn float_native_editor_pump();
+        pub fn float_native_take_transport_toggles(max: u64) -> u64;
+        #[cfg(feature = "native-test-support")]
+        pub fn float_native_test_inject_space(
+            window: *mut c_void,
+            key_up: c_int,
+            repeat: c_int,
+            flags: u64,
+        ) -> c_int;
         pub fn float_native_main_run_loop_pump();
         pub fn float_native_fast_exit(code: c_int) -> !;
         pub fn float_native_editor_close(window: *mut c_void);
@@ -1259,6 +1278,31 @@ impl NativeEditor {
             .ok_or(NativeEditorError::OperationFailed)
     }
 
+    /// Space presses captured by the native editor windows (macOS), at most `max`; the rest stay queued.
+    #[cfg(any(feature = "vst3-child", feature = "au-child"))]
+    pub fn take_transport_toggles(max: u32) -> u32 {
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: the counter is a process-local atomic exchange with no pointer arguments.
+            u32::try_from(unsafe { platform::float_native_take_transport_toggles(u64::from(max)) })
+                .unwrap_or(max)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            0
+        }
+    }
+
+    /// Test support: injects a Space key event into this editor window (see the `.mm` note).
+    #[cfg(all(feature = "native-test-support", target_os = "macos"))]
+    pub fn inject_space_for_test(&self, key_up: bool, repeat: bool, flags: u64) -> bool {
+        // SAFETY: `self.raw` is a live editor window owned by this thread.
+        unsafe {
+            platform::float_native_test_inject_space(self.raw, key_up.into(), repeat.into(), flags)
+                != 0
+        }
+    }
+
     /// Services AppKit events for one bounded iteration.
     #[cfg(any(target_os = "macos", windows))]
     pub fn pump_events() {
@@ -1694,6 +1738,64 @@ mod windows_tests {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn placement_uses_screen_geometry_not_the_bottom_left_origin() {
+        // Primary 1440x900 (visible y 0..875) and a second display to its right and above, in AppKit
+        // global coordinates. Rects are (x, y, w, h).
+        let screens = [0.0, 0.0, 1440.0, 875.0, 1440.0, 200.0, 1920.0, 1055.0];
+        let place = |w: f64, h: f64, host: Option<[f64; 4]>, saved: Option<[f64; 4]>| {
+            let (mut x, mut y) = (0.0, 0.0);
+            let ok = unsafe {
+                super::platform::float_native_place_frame(
+                    w,
+                    h,
+                    screens.as_ptr(),
+                    2,
+                    host.as_ref().map_or(std::ptr::null(), |r| r.as_ptr()),
+                    saved.as_ref().map_or(std::ptr::null(), |r| r.as_ptr()),
+                    &mut x,
+                    &mut y,
+                )
+            };
+            assert_eq!(ok, 1);
+            (x, y)
+        };
+        // No host, no memory: centered on the main screen (not 0,0).
+        assert_eq!(place(800.0, 600.0, None, None), (320.0, 137.5));
+        // Host on the second display: centered over the host window on that display.
+        assert_eq!(
+            place(800.0, 600.0, Some([1800.0, 400.0, 1000.0, 700.0]), None),
+            (1900.0, 450.0)
+        );
+        // A host window hanging off the right edge keeps the editor on that display.
+        assert_eq!(
+            place(800.0, 600.0, Some([2600.0, 300.0, 760.0, 700.0]), None),
+            (2560.0, 350.0)
+        );
+        // Reopening keeps the user's position exactly while it is still on screen.
+        assert_eq!(
+            place(
+                800.0,
+                600.0,
+                Some([0.0, 0.0, 1000.0, 700.0]),
+                Some([2000.0, 500.0, 800.0, 600.0])
+            ),
+            (2000.0, 500.0)
+        );
+        // A remembered position on a display that was unplugged is pulled into the nearest screen.
+        assert_eq!(
+            place(800.0, 600.0, None, Some([5000.0, 400.0, 800.0, 600.0])),
+            (2560.0, 400.0)
+        );
+        // A window taller than the visible frame keeps its title bar reachable (top aligned).
+        assert_eq!(place(800.0, 1000.0, None, None), (320.0, -125.0));
+        assert_eq!(
+            place(500.0, 400.0, Some([-300.0, 100.0, 600.0, 500.0]), None).0,
+            0.0
+        );
+    }
+
     use super::NativeEditor;
 
     #[test]

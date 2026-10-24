@@ -82,6 +82,10 @@ impl NativePluginEditor {
     pub fn status(&self) -> Result<Option<(i32, i32)>, SandboxError> {
         self.chain.editor_status()
     }
+    /// Takes at most `max` Space presses the native editor window captured; the rest stay queued.
+    pub fn take_transport_toggles(&self, max: u32) -> u32 {
+        self.chain.take_transport_toggles(max)
+    }
     /// Drains bounded gesture events outside the audio callback.
     pub fn drain_events(&self, maximum: usize) -> SandboxEditorEventBatch {
         self.chain.drain_editor_events(maximum)

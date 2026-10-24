@@ -3501,6 +3501,18 @@ impl ToolApi {
         Ok(TransportStateView::from_transport(&transport))
     }
 
+    /// Atomically toggles play/stop (one compare-exchange in the engine transport).
+    pub fn transport_toggle(&self) -> ToolResult<TransportStateView> {
+        let transport = self.service.transport();
+        if transport.toggle_play().is_none() {
+            return Err(ToolError::new(
+                ToolErrorCode::NotAvailable,
+                "Playback is temporarily unavailable while a project handoff or plug-in state save is in progress",
+            ));
+        }
+        Ok(TransportStateView::from_transport(&transport))
+    }
+
     /// Stops the runtime transport without creating a project Command.
     pub fn transport_stop(&self) -> ToolResult<TransportStateView> {
         let transport = self.service.transport();

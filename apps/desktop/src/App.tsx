@@ -200,6 +200,10 @@ import type { InspectorSelection } from "./components/ContextInspector";
 import { ProjectStart } from "./components/ProjectStart";
 import { CloseButton } from "./components/CloseButton";
 import { formatPluginIdName } from "./components/PluginEditorPage";
+import { installTransportSpaceOwner } from "./transportShortcut";
+import { TransportToggleCancelled, TransportToggleClient } from "./transportToggleClient";
+
+interface TransportAck { playing: boolean; position_sample: number; loop_enabled: boolean; loop_start: number; loop_end: number; plugin_state_capture_active?: boolean }
 export { metadataForEffect } from "./components/GenericEffectParameterGrid";
 import {
   markCommandIssued,
@@ -782,6 +786,7 @@ export const BUILTIN_EFFECT_CATALOG = [
   { id: "float.saturator", key: "saturator" },
   { id: "float.chorus", key: "chorus" },
   { id: "float.gate", key: "gate" },
+  { id: "float.preamp", key: "preamp" },
 ] as const;
 
 export const BUILTIN_INSTRUMENT_CATALOG = [
@@ -2251,6 +2256,22 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     return false;
   }, [applyBatch, tracks.length]);
 
+  // The project keeps exactly one master. Choosing Master selects the existing one; only a project
+  // without a master gets the ordinary add_track command (the backend enforces the invariant).
+  const existingMasterId = useMemo(() => tracks.find(track => track.kind === "master")?.track_id ?? null, [tracks]);
+  const addOrSelectMasterTrack = useCallback(async () => {
+    if (existingMasterId) {
+      setSelectedTrackId(existingMasterId);
+      return true;
+    }
+    const id = crypto.randomUUID();
+    if (await applyBatch({ label: t("cmd.addMasterTrack"), commands: [{ kind: "add_track", payload: { id, kind: "master", name: "Master" } }] })) {
+      setSelectedTrackId(id);
+      return true;
+    }
+    return false;
+  }, [applyBatch, existingMasterId, t]);
+
   const startRecordingFromEmpty = useCallback(async () => {
     if (isCaptureActive) return;
     const id = crypto.randomUUID();
@@ -2822,6 +2843,53 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     return () => handle.stop();
   }, [meteringVisible]);
 
+  // Single owned play/stop toggle: the BACKEND decides play vs stop atomically and de-duplicates by request id,
+  // so overlapping presses alternate regardless of when any acknowledgement arrives, and a retry after a lost
+  // acknowledgement cannot toggle twice. The window capture owner and the detached editor/native paths share it.
+  // One client per project session: a project switch or unmount cancels unsent presses (they never reach the
+  // new project and never touch state) and retires the ticket; the next project registers its own.
+  const projectSessionKey = ui.project?.project_path ?? "";
+  const transportClient = useRef<TransportToggleClient<TransportAck> | null>(null);
+  useEffect(() => {
+    const client = new TransportToggleClient<TransportAck>({
+      register: () => invoke<string>("transport_register"),
+      release: ticket => invoke("transport_release", { ticket }),
+      toggle: requestId => invoke("transport_toggle", { requestId }),
+    });
+    transportClient.current = client;
+    return () => {
+      if (transportClient.current === client) transportClient.current = null;
+      void client.close();
+    };
+  }, [projectSessionKey]);
+  // Read through a ref so the callback (and the keydown/keyup owner built on it) stays stable across renders.
+  const toggleBlockedRef = useRef(false);
+  toggleBlockedRef.current = isCaptureActive && !(ui.transport ?? ui.project?.transport)?.playing;
+  const toggleTransportOnce = useCallback(() => {
+    if (toggleBlockedRef.current) return;
+    const client = transportClient.current;
+    if (!client) return;
+    client.toggle().then(result => {
+      if (transportClient.current !== client || !result) return; // cancelled or superseded: never apply
+      dispatch({
+        type: "transport_ack",
+        playing: result.playing,
+        positionSample: result.position_sample,
+        loopEnabled: result.loop_enabled,
+        loopStart: result.loop_start,
+        loopEnd: result.loop_end,
+        pluginStateCaptureActive: result.plugin_state_capture_active,
+      });
+    }, error => {
+      if (error instanceof TransportToggleCancelled || transportClient.current !== client) return;
+      dispatch({ type: "error", error: errorMessage(error) });
+    });
+  }, []);
+  useEffect(
+    () => installTransportSpaceOwner(window, toggleTransportOnce, event => Boolean((event.target as HTMLElement | null)?.closest?.('[role="dialog"][aria-modal="true"]'))),
+    [toggleTransportOnce],
+  );
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
@@ -2849,11 +2917,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         return;
       }
 
-      if (event.code === "Space") {
-        event.preventDefault();
-        void controlTransport((ui.transport ?? ui.project?.transport)?.playing ? "stop" : "play");
-        return;
-      }
+      // Space is handled by installTransportSpaceOwner (capture phase), not here.
+      if (event.code === "Space" || event.key === " ") return;
 
       if (event.key.toLowerCase() === "r" && !isCmdOrCtrl && !event.shiftKey) {
         event.preventDefault();
@@ -4047,8 +4112,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       className={`app-shell song-map-shell detail-${bottomOpen && activeBottomTab ? activeBottomTab : "hidden"} profile-${layoutProfile}${contextDockVisible ? " context-open" : " context-closed"}${browserOpen ? " browser-open" : " browser-closed"}`}
       style={{ gridTemplateColumns: columns }}
     >
-      {showAddTrack && <AddTrackModal onClose={() => setShowAddTrack(false)} onChoose={async kind => {
-        const added = kind === "audio" ? await addAudioTrack() : await addMidiTrack();
+      {showAddTrack && <AddTrackModal masterExists={existingMasterId !== null} onClose={() => setShowAddTrack(false)} onChoose={async kind => {
+        const added = kind === "audio" ? await addAudioTrack() : kind === "master" ? await addOrSelectMasterTrack() : await addMidiTrack();
         if (added) { setBrowserTab("inspector"); setLibraryOpen(true); }
         return added;
       }} />}
@@ -4629,7 +4694,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 onToggleMute={() => toggleTracks(track, "mute")}
                 onToggleSolo={() => toggleTracks(track, "solo")}
               />
-              {track.kind !== "master" && <button type="button" className="strip-duplicate" disabled={ui.busy} onClick={event => { event.stopPropagation(); void duplicateTracks(track.track_id); }}>{t("trackBulk.duplicate")}</button>}
               {renamingStripId === track.track_id
                 ? <input className="strip-rename" aria-label={t("track.promptName")} defaultValue={track.name} autoFocus
                     onClick={event => event.stopPropagation()}

@@ -12,5 +12,6 @@ fn main() {
             .compile("float_native_editor");
         println!("cargo:rustc-link-lib=framework=AppKit");
         println!("cargo:rustc-link-lib=framework=Foundation");
+        println!("cargo:rustc-link-lib=framework=CoreGraphics");
     }
 }

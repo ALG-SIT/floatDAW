@@ -151,7 +151,7 @@ impl Encoder {
         if self.channels == 1 {
             self.left.extend_from_slice(interleaved);
         } else {
-            for frame in interleaved.chunks_exact(2) {
+            for frame in interleaved.as_chunks::<2>().0 {
                 self.left.push(frame[0]);
                 self.right.push(frame[1]);
             }

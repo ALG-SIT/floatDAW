@@ -1,11 +1,14 @@
 import { handleNativeTextEdit } from "../nativeTextEdit";
 import { listen } from "@tauri-apps/api/event";
+import { installTransportSpaceOwner } from "../transportShortcut";
+import { TransportToggleCancelled, TransportToggleClient } from "../transportToggleClient";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "../i18n";
 import type { MessageKey } from "../locales/en";
 import type { PluginEditorParameter, PluginEditorState } from "../types";
 import EffectParamSlider from "./EffectParamSlider";
+import { KNOWN_CHOICES, quantizeChoice } from "./GenericEffectParameterGrid";
 import { Icon } from "./Icon";
 import { CloseButton } from "./CloseButton";
 import { SYNTH_WAVEFORMS } from "./SynthDevice";
@@ -57,6 +60,7 @@ const BUILTIN_EFFECT_I18N_KEYS: Record<string, MessageKey> = {
   "float.saturator": "effect.saturator.name",
   "float.chorus": "effect.chorus.name",
   "float.gate": "effect.gate.name",
+  "float.preamp": "effect.preamp.name",
 };
 
 const BUILTIN_PARAM_I18N_KEYS: Record<string, MessageKey> = {
@@ -276,9 +280,34 @@ export function PluginEditorPage({
     return () => { cancelled = true; unlisten?.(); };
   }, []);
 
+  // Detached editor webview: Space is forwarded to the main window, the single owner of transport
+  // state, instead of toggling here (this webview has no transport projection).
+  // Registered when this editor opens, released when it closes: closed editors never hold a transport slot.
+  const transportClient = useRef<TransportToggleClient | null>(null);
+  useEffect(() => {
+    const client = new TransportToggleClient({
+      register: () => invoke<string>("transport_register"),
+      release: ticket => invoke("transport_release", { ticket }),
+      toggle: requestId => invoke("transport_toggle", { requestId }),
+    });
+    transportClient.current = client;
+    const stopOwner = installTransportSpaceOwner(window, () => {
+      client.toggle().catch(error => {
+        if (error instanceof TransportToggleCancelled || transportClient.current !== client) return;
+        setTransportError(error instanceof Error ? error.message : String(error));
+      });
+    });
+    return () => {
+      stopOwner();
+      if (transportClient.current === client) transportClient.current = null;
+      void client.close();
+    };
+  }, []);
+
   const { t } = useI18n();
 
   const [state, setState] = useState<PluginEditorState | null>(null);
+  const [transportError, setTransportError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [isClosed, setIsClosed] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -639,6 +668,7 @@ export function PluginEditorPage({
 
   return (
     <main className="plugin-editor-container">
+      {transportError && <div role="alert" className="plugin-editor-transport-error" onClick={() => setTransportError(null)}>{transportError}</div>}
       <header className="plugin-editor-header">
         <div className="plugin-editor-identity">
           <span className="plugin-editor-backend-badge">
@@ -744,6 +774,33 @@ export function PluginEditorPage({
                   );
                   const cleanUnit = sanitizeUnit(param.unit);
                   const { step, format } = computeParamStepAndFormat(param);
+
+                  // Known 0/1 choice parameters (preamp Mode) render as labelled choices; the backend value stays numeric.
+                  const knownChoices = isExactBuiltin(state.plugin_id.backend)
+                    ? KNOWN_CHOICES[`${state.plugin_id.id.replace(/^builtin:/, "")}:${param.id}`]
+                    : undefined;
+                  if (knownChoices) {
+                    const selected = quantizeChoice(knownChoices, param.value);
+                    return (
+                      <div key={param.id} className="plugin-editor-param-item plugin-editor-choice-item">
+                        <span className="plugin-editor-param-label">{label}</span>
+                        <div className="synth-waveforms" role="radiogroup" aria-label={label}>
+                          {knownChoices.map(choice => (
+                            <button
+                              key={choice.value}
+                              type="button"
+                              role="radio"
+                              aria-checked={selected === choice.value}
+                              className={selected === choice.value ? "active" : ""}
+                              onClick={() => { if (selected !== choice.value) void handleParamCommit(param.id, choice.value); }}
+                            >
+                              {t(choice.labelKey)}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  }
 
                   // Only exact built-in waveform parameters render as radio buttons
                   if (isExactBuiltin(state.plugin_id.backend) && param.id === "waveform") {

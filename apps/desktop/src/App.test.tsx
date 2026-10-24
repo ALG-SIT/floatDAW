@@ -453,9 +453,9 @@ describe("built-in effect chain helpers", () => {
   ];
   const track = { track_id: "track-fx", effects } as TrackDetail;
 
-  it("lists EQ, compressor, and all six new effects", () => {
+  it("lists EQ, compressor, the six new effects and the preamp", () => {
     expect(BUILTIN_EFFECT_CATALOG.map(effect => effect.id)).toEqual([
-      "float.eq", "float.comp", "float.delay", "float.reverb", "float.limiter", "float.saturator", "float.chorus", "float.gate",
+      "float.eq", "float.comp", "float.delay", "float.reverb", "float.limiter", "float.saturator", "float.chorus", "float.gate", "float.preamp",
     ]);
   });
 

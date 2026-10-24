@@ -89,6 +89,114 @@ pub(crate) fn authorize(window_label: &str, instance: InstanceId) -> Result<(), 
     }
 }
 
+/// Only the main window and detached plug-in editor windows may request a transport toggle.
+pub(crate) fn authorize_transport_toggle(window_label: &str) -> Result<(), String> {
+    if window_label == "main" || window_label.starts_with("plugin-editor-") {
+        Ok(())
+    } else {
+        Err("this window cannot request a transport toggle".to_owned())
+    }
+}
+
+/// Which concrete detached editor window currently owns each label.
+///
+/// A label is reused when an editor is closed and opened again, but every concrete window gets a new,
+/// never-repeated generation. Transport tickets are bound to that generation, and a window's destruction
+/// retires only its own generation, so a late `Destroyed` of an old window cannot touch a newer one.
+#[derive(Debug, Default)]
+pub(crate) struct EditorWindows {
+    next: u64,
+    live: std::collections::HashMap<String, u64>,
+}
+
+impl EditorWindows {
+    /// A new concrete window takes `label`; the previous generation (if any) is no longer current.
+    pub(crate) fn begin(&mut self, label: &str) -> u64 {
+        self.next += 1;
+        self.live.insert(label.to_owned(), self.next);
+        self.next
+    }
+
+    /// The window of `generation` is gone. Only clears the label if that generation still owns it.
+    pub(crate) fn end(&mut self, label: &str, generation: u64) -> bool {
+        if self.live.get(label) == Some(&generation) {
+            self.live.remove(label);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The generation owning `label` for IPC admission: the main window is always 0, a detached editor
+    /// must be a live registered window, anything else is refused.
+    pub(crate) fn admission(&self, label: &str) -> Result<u64, String> {
+        if label == "main" {
+            return Ok(0);
+        }
+        self.live
+            .get(label)
+            .copied()
+            .ok_or_else(|| "this editor window is not live".to_owned())
+    }
+}
+
+fn editor_windows() -> &'static std::sync::Mutex<EditorWindows> {
+    static WINDOWS: std::sync::OnceLock<std::sync::Mutex<EditorWindows>> =
+        std::sync::OnceLock::new();
+    WINDOWS.get_or_init(Default::default)
+}
+
+/// Window generation of the calling window for transport IPC (see [`EditorWindows::admission`]).
+pub(crate) fn transport_window_generation(window_label: &str) -> Result<u64, String> {
+    authorize_transport_toggle(window_label)?;
+    editor_windows()
+        .lock()
+        .map_err(|_| "editor window registry is unavailable".to_owned())?
+        .admission(window_label)
+}
+
+/// A new concrete window takes `label`; its generation exists before the page can register a ticket.
+pub(crate) fn window_opened(label: &str) -> Result<u64, String> {
+    Ok(editor_windows()
+        .lock()
+        .map_err(|_| "editor window registry is unavailable".to_owned())?
+        .begin(label))
+}
+
+/// Runs `operation` only while the concrete window `generation` of `label` is still live.
+///
+/// The registry guard is held across `operation`, so admission and the ledger work it performs cannot
+/// interleave with [`window_destroyed`]: a command that captured `generation` before its window was
+/// destroyed is refused afterwards, even when a newer window now owns the same label. Lock order is always
+/// registry, then facade ledger.
+pub(crate) fn with_live_window<R>(
+    label: &str,
+    generation: u64,
+    operation: impl FnOnce() -> R,
+) -> Result<R, String> {
+    let windows = editor_windows()
+        .lock()
+        .map_err(|_| "editor window registry is unavailable".to_owned())?;
+    if windows.admission(label) != Ok(generation) {
+        return Err("this editor window is not live".to_owned());
+    }
+    let result = operation();
+    drop(windows);
+    Ok(result)
+}
+
+/// Destruction of the concrete window `generation` of `label`: forgets it and retires only its tickets.
+///
+/// Both steps happen under the registry guard (see [`with_live_window`]), so no registration of this
+/// generation can land after the retirement.
+pub(crate) fn window_destroyed(facade: &crate::DesktopFacade, label: &str, generation: u64) {
+    let mut windows = editor_windows()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    windows.end(label, generation);
+    facade.transport_retire_window(label, generation);
+}
+
 fn require_running_processor(
     health: Option<float_tools::PluginHealthStatus>,
 ) -> Result<(), String> {
@@ -198,15 +306,24 @@ pub(crate) fn open(
         let owned = app
             .get_webview_window("main")
             .and_then(|main| make_builder().parent(&main).ok());
-        let window = owned
-            .unwrap_or_else(make_builder)
-            .build()
-            .map_err(|_| "plugin editor could not be opened")?;
+        // The generation exists before the page can register a ticket.
+        let generation = window_opened(&label)?;
+        let window = match owned.unwrap_or_else(make_builder).build() {
+            Ok(window) => window,
+            Err(_) => {
+                window_destroyed(facade, &label, generation);
+                return Err("plugin editor could not be opened".into());
+            }
+        };
         let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let destroyed = closed.clone();
+        let destroyed_facade = facade.clone();
+        let destroyed_label = label.clone();
         window.on_window_event(move |event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 destroyed.store(true, std::sync::atomic::Ordering::Release);
+                // The webview's own cleanup is not guaranteed to run: retire this window's tickets here.
+                window_destroyed(&destroyed_facade, &destroyed_label, generation);
             }
         });
         let facade = facade.clone();
@@ -294,6 +411,28 @@ mod tests {
                 .app_path
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_late_destroyed_of_an_old_window_does_not_clear_a_newer_window_with_the_same_label() {
+        let mut windows = EditorWindows::default();
+        let old = windows.begin("plugin-editor-a");
+        let other = windows.begin("plugin-editor-b");
+        let newer = windows.begin("plugin-editor-a");
+        assert_ne!(old, newer);
+        assert!(
+            !windows.end("plugin-editor-a", old),
+            "stale Destroyed is ignored"
+        );
+        assert_eq!(windows.admission("plugin-editor-a"), Ok(newer));
+        assert_eq!(windows.admission("plugin-editor-b"), Ok(other));
+        assert!(windows.end("plugin-editor-a", newer));
+        assert!(
+            windows.admission("plugin-editor-a").is_err(),
+            "a destroyed window is not admitted"
+        );
+        assert_eq!(windows.admission("main"), Ok(0));
+        assert!(windows.admission("plugin-editor-unregistered").is_err());
     }
 
     #[test]

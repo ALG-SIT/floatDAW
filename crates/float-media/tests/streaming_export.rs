@@ -95,7 +95,9 @@ fn lossless_exports_decode_to_the_quantized_input() {
         for channels in [1_u16, 2] {
             let output = temp.path().join(format!("lossless-{channels}.{extension}"));
             let source = input
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .flat_map(|frame| frame[..usize::from(channels)].to_vec())
                 .collect::<Vec<_>>();
             let mut exporter =

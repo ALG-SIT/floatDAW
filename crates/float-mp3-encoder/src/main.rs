@@ -82,7 +82,9 @@ fn run() -> Result<(), String> {
         samples.clear();
         samples.extend(
             bytes[..complete]
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|sample| f32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]])),
         );
         encoded.clear();

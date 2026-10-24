@@ -1,0 +1,218 @@
+// @vitest-environment jsdom
+import React, { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import App from "./App";
+import { I18nProvider } from "./i18n";
+import type { DesktopState, TrackDetail } from "./types";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
+vi.mock("./Timeline", () => ({ default: () => null }));
+vi.mock("./components/SpectrumAnalyzer", () => ({ default: () => null }));
+vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+
+let root: Root;
+let host: HTMLDivElement;
+let project: DesktopState;
+let playing = false;
+const calls: Array<{ command: string; args: unknown }> = [];
+const listeners = new Map<string, Array<(event: { payload: unknown }) => void>>();
+const track = (name: string, kind: TrackDetail["kind"] = "midi"): TrackDetail => ({ track_id: name, name, kind, mute: false, solo: false, gain_db: 0, pan: 0, effects: [], plugin_health: [], automation: [], clips: [] });
+const transportCalls = () => calls.filter(c => c.command === "transport_toggle");
+const togglesSeen = new Map<string, boolean>();
+let ackGate: Promise<void> | null = null;
+let failNext = 0;
+const liveTickets = new Set<string>();
+let ticketCount = 0;
+
+beforeEach(async () => {
+  calls.length = 0; listeners.clear(); playing = false; togglesSeen.clear(); ackGate = null; failNext = 0; liveTickets.clear(); ticketCount = 0;
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  localStorage.clear();
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} unobserve() {} });
+  vi.stubGlobal("IntersectionObserver", class { observe() {} disconnect() {} unobserve() {} });
+  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+  HTMLElement.prototype.scrollIntoView = vi.fn();
+  project = {
+    project_path: "/test/usability.floatproj", revision: 0, load_notice: null, has_unsaved_changes: false,
+    sample_rate: 48000, tempo_bpm: 120, tempo_changes: [], meter_segments: [], tracks: [track("A"), track("B")],
+    sends: [], markers: [], history: [], prior_history: [], prior_history_truncated: false, can_undo: false, can_redo: false,
+    transport: { playing: false, position_sample: 0, musical: { bar: 1, beat: 1, tick: 0 }, loop_enabled: false, loop_start: 0, loop_end: 0, metronome_enabled: false, metronome_volume: 0.7 },
+    backend: { state: "ready", detail: "DOM fixture", events: [], sr_mode: { is_resampled: false, device_sr: 48000, project_sr: 48000 } }, media_issues: [],
+    recording: { recording: false, armed_track: null, input_source: null, input_level: 0, received_note: null, preview_frames: 0, monitor_dropped_events: 0, monitor_forward_failures: 0, dropped_samples: 0, count_in_bars: 0 },
+  };
+  vi.mocked(listen).mockImplementation((async (name: string, handler: (event: { payload: unknown }) => void) => {
+    listeners.set(name, [...(listeners.get(name) ?? []), handler]);
+    return () => listeners.set(name, (listeners.get(name) ?? []).filter(h => h !== handler));
+  }) as never);
+  vi.mocked(invoke).mockReset();
+  vi.mocked(invoke).mockImplementation(async (command, args = {}) => {
+    calls.push({ command, args });
+    if (command === "query_state") return structuredClone(project);
+    if (command === "get_plugin_catalog") return { plugins: [] };
+    if (command === "get_app_settings") return { general: { language: "en", terminology_mode: "friendly" }, audio: { output_device: null, sample_rate: null, buffer_size: null, default_input_device: null, metronome_volume: 0.7 }, library: { loop_folders: [] } };
+    if (command === "get_loop_library_index_status") return { indexing: false, total: 0, embedded: 0, last_error: null, retry_pending: false };
+    if (command === "list_drafts" || command === "get_parameter_metadata" || command === "recording_inputs" || command === "get_plugin_bus_layouts" || command === "list_loop_library" || command === "output_devices") return [];
+    if (command === "apply_batch") {
+      const batch = (args as { batch: { commands: Array<{ kind: string; payload: { id: string; kind: TrackDetail["kind"]; name: string } }> } }).batch;
+      const next = structuredClone(project);
+      for (const entry of batch.commands) if (entry.kind === "add_track") next.tracks.push({ ...track(entry.payload.name, entry.payload.kind), track_id: entry.payload.id });
+      project = { ...next, revision: next.revision + 1 };
+      return { opaque: true };
+    }
+    if (command === "transport_register") { const t = `t${++ticketCount}`; liveTickets.add(t); return t; }
+    if (command === "transport_release") { liveTickets.delete((args as { ticket: string }).ticket); return null; }
+    if (command === "transport_toggle") {
+      // Backend model: registered ticket required, decide + flip atomically, idempotent by request id.
+      const id = (args as { requestId: string }).requestId;
+      if (!liveTickets.has(id.split(":")[0])) throw new Error("unknown ticket");
+      if (failNext > 0) { failNext -= 1; throw new Error("engine busy"); }
+      if (!togglesSeen.has(id)) { playing = !playing; togglesSeen.set(id, playing); }
+      const result = { playing: togglesSeen.get(id)!, position_sample: 0, loop_enabled: false, loop_start: 0, loop_end: 0 };
+      if (ackGate) await ackGate;
+      return result;
+    }
+    if (command === "transport_control") {
+      const action = (args as { action: { action: string } }).action.action;
+      if (action === "play") playing = true; if (action === "stop") playing = false;
+      return { playing, position_sample: 0, loop_enabled: false, loop_start: 0, loop_end: 0 };
+    }
+    return null;
+  });
+  host = document.createElement("div"); document.body.append(host); root = createRoot(host);
+  await act(async () => root.render(<I18nProvider initialLanguage="en"><App skipProjectStart /></I18nProvider>));
+});
+afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+const press = async (target: EventTarget, init: KeyboardEventInit = {}) => {
+  const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, code: "Space", key: " ", ...init });
+  await act(async () => { target.dispatchEvent(event); await new Promise(resolve => setTimeout(resolve, 5)); });
+  return event;
+};
+
+it("Space toggles play then stop exactly once each", async () => {
+  await press(document.body);
+  expect(transportCalls()).toHaveLength(1);
+  expect(playing).toBe(true);
+  await press(document.body);
+  expect(transportCalls()).toHaveLength(2);
+  expect(playing).toBe(false);
+});
+
+it("Space never toggles from text input, textarea, select or IME composition", async () => {
+  for (const tag of ["input", "textarea", "select"]) {
+    const el = document.createElement(tag); host.append(el);
+    const event = await press(el);
+    expect(event.defaultPrevented).toBe(false);
+  }
+  const input = document.createElement("input"); host.append(input);
+  await press(input, { isComposing: true });
+  await press(document.body, { isComposing: true });
+  await press(document.body, { keyCode: 229 });
+  expect(transportCalls()).toHaveLength(0);
+});
+
+it("held Space (repeat) toggles once, not per repeat", async () => {
+  await press(document.body);
+  await press(document.body, { repeat: true });
+  await press(document.body, { repeat: true });
+  expect(transportCalls()).toHaveLength(1);
+});
+
+it("a Space already consumed by a focused control does not toggle transport", async () => {
+  const button = document.createElement("button"); host.append(button);
+  button.setAttribute("data-space-owner", "");
+  await press(button);
+  expect(transportCalls()).toHaveLength(0);
+});
+
+it("two presses before the first acknowledgement: sent in press order, one at a time; both ids reach the backend as play then stop", async () => {
+  let release!: () => void;
+  ackGate = new Promise<void>(resolve => { release = resolve; });
+  await press(document.body); await press(document.body);
+  // First ACK is held: the second physical press is queued (numbered) but NOT yet sent.
+  expect(transportCalls()).toHaveLength(1);
+  await act(async () => { ackGate = null; release(); await new Promise(r => setTimeout(r, 20)); });
+  const ids = transportCalls().map(c => (c.args as { requestId: string }).requestId);
+  expect(ids).toHaveLength(2);
+  expect(Number(ids[0].split(":").pop())).toBeLessThan(Number(ids[1].split(":").pop()));
+  expect(playing).toBe(false); // backend flipped twice: play, stop
+});
+
+it("unmount with a press still queued cancels it: never sent, no state update, ticket retired", async () => {
+  let release!: () => void;
+  ackGate = new Promise<void>(resolve => { release = resolve; });
+  await press(document.body); await press(document.body); // first in flight, second queued
+  expect(transportCalls()).toHaveLength(1);
+  await act(async () => root.render(<div />)); // App unmounts
+  await act(async () => { ackGate = null; release(); await new Promise(r => setTimeout(r, 20)); });
+  expect(transportCalls()).toHaveLength(1); // the queued press never reached the backend
+  expect(liveTickets.size).toBe(0);         // ticket released
+});
+
+it("a failed request is retried with the same id and toggles exactly once; the final failure is shown", async () => {
+  failNext = 1;
+  await press(document.body);
+  const ids = transportCalls().map(c => (c.args as { requestId: string }).requestId);
+  expect(ids).toHaveLength(2);
+  expect(ids[0]).toBe(ids[1]);
+  expect(playing).toBe(true);
+  failNext = 99;
+  await press(document.body);
+  expect(transportCalls()).toHaveLength(5); // 3 bounded attempts for the second press
+  expect(playing).toBe(true); // nothing committed, no blind inverse
+  expect(host.textContent).toContain("engine busy");
+});
+
+it("Space still toggles when a focused child stops propagation", async () => {
+  const child = document.createElement("div"); child.tabIndex = 0; host.append(child);
+  child.addEventListener("keydown", e => e.stopPropagation());
+  await press(child);
+  expect(transportCalls()).toHaveLength(1);
+});
+
+const click = async (element: Element) => { expect(element).toBeTruthy(); await act(async () => element.dispatchEvent(new MouseEvent("click", { bubbles: true }))); };
+const openMixer = async () => click(Array.from(host.querySelectorAll<HTMLElement>('.bottom-dock [role="tab"]')).find(el => el.textContent === "Mixer")!);
+
+it("mixer strips have no duplicate button while the track header menu keeps duplication", async () => {
+  await openMixer();
+  expect(host.querySelectorAll(".channel-strip").length).toBeGreaterThan(0);
+  expect(host.querySelector(".channel-strip .strip-duplicate")).toBeNull();
+  const header = host.querySelector<HTMLElement>(".track-header")!;
+  const more = Array.from(header.querySelectorAll<HTMLButtonElement>("button")).find(b => b.getAttribute("aria-label")?.endsWith("more actions"))!;
+  await click(more);
+  const menu = document.body.querySelector('[role="menu"]')!;
+  expect(Array.from(menu.querySelectorAll("button")).some(b => /Duplicate/.test(b.textContent ?? ""))).toBe(true);
+});
+
+const batches = () => calls.filter(c => c.command === "apply_batch").map(c => (c.args as { batch: { commands: Array<{ kind: string; payload: Record<string, unknown> }> } }).batch.commands);
+const chooseMaster = async () => {
+  await click(host.querySelector('[data-testid="add-track"]')!);
+  await click(document.body.querySelector('[data-testid="add-track-master-choice"]')!);
+};
+
+it("add-track offers Master and creates it with exactly one add_track when none exists", async () => {
+  await chooseMaster();
+  const sent = batches();
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toHaveLength(1);
+  expect(sent[0][0].kind).toBe("add_track");
+  expect(sent[0][0].payload).toMatchObject({ kind: "master", name: "Master" });
+  expect(project.tracks.filter(t => t.kind === "master")).toHaveLength(1);
+});
+
+it("add-track Master with an existing master issues no command and selects the existing master", async () => {
+  project.tracks.push({ ...track("Master", "master"), track_id: "existing-master" });
+  await act(async () => { root.unmount(); });
+  root = createRoot(host);
+  await act(async () => root.render(<I18nProvider initialLanguage="en"><App skipProjectStart /></I18nProvider>));
+  await chooseMaster();
+  expect(batches()).toHaveLength(0);
+  expect(document.body.querySelector('[role="dialog"][aria-labelledby="add-track-title"]')).toBeNull();
+  expect(project.tracks.filter(t => t.kind === "master")).toHaveLength(1);
+  const masterHeader = Array.from(host.querySelectorAll<HTMLElement>(".track-header")).find(el => el.getAttribute("aria-label")?.startsWith("Master, "))!;
+  expect(masterHeader.classList.contains("selected") || masterHeader.getAttribute("aria-current") === "true").toBe(true);
+});

@@ -46,6 +46,9 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "convert_project_to_single_file",
     "open_plugin_editor",
     "close_plugin_editor",
+    "transport_register",
+    "transport_release",
+    "transport_toggle",
     "get_plugin_editor_state",
     "get_plugin_editor_meters",
     "preview_plugin_editor_parameter",
@@ -239,6 +242,10 @@ fn detached_editor_has_no_project_mutation_or_filesystem_capability() {
         "allow-clear-instrument-sample",
         "allow-close-plugin-editor",
         "allow-get-app-settings",
+        // Fixed-purpose: emits one event to `main`; no generic event-emit permission.
+        "allow-transport-register",
+        "allow-transport-release",
+        "allow-transport-toggle",
     ]
     .into_iter()
     .collect();

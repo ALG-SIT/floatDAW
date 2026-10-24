@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { PAN_ENTRY, formatPan } from "../../panUnits";
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "../../i18n";
 import type { MessageKey } from "../../locales/en";
@@ -246,7 +247,7 @@ export function DrumDevice({ ctl, meters, instanceId, mediaSlots, canLoadFiles }
       <div className="device-controls-row">
         <div className="device-knob-group">
           <DeviceKnob ctl={ctl} id={`${pad.id}_gain_db`} label={t("device.gain")} format={(v) => formatDb(v)} size="large" fallback={DEFAULTS[`${pad.id}_gain_db`] ?? 0} step={0.1} />
-          <DeviceKnob ctl={ctl} id={`${pad.id}_pan`} label={t("device.pan")} format={formatPan} centerSnap step={0.01} fallback={DEFAULTS[`${pad.id}_pan`] ?? 0} />
+          <DeviceKnob ctl={ctl} id={`${pad.id}_pan`} label={t("device.pan")} format={formatPan} entry={PAN_ENTRY} centerSnap step={0.01} fallback={DEFAULTS[`${pad.id}_pan`] ?? 0} />
         </div>
         <div className="device-knob-group">
           <DeviceKnob ctl={ctl} id={`${pad.id}_tune`} label={t("device.tune")} format={formatSemitones} centerSnap step={0.1} />
@@ -266,10 +267,6 @@ function formatSemitones(value: number): string {
   return `${rounded > 0 ? "+" : ""}${rounded.toFixed(1)} st`;
 }
 
-function formatPan(value: number): string {
-  if (Math.abs(value) < 0.005) return "C";
-  return `${value < 0 ? "L" : "R"}${Math.round(Math.abs(value) * 100)}`;
-}
 
 const formatUnit = (value: number) => value.toFixed(2);
 

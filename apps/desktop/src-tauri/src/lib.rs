@@ -51,6 +51,7 @@ pub mod secrets;
 pub mod settings;
 mod sound_capture;
 mod sound_embedding;
+mod transport_toggle;
 mod webview_tuning;
 /// Debounced single-worker persistence for the main-window geometry.
 mod window_geometry;
@@ -1019,11 +1020,16 @@ impl<R: tauri::Runtime> HandoffEnv for TauriHandoffEnv<'_, R> {
         // Stop and join every import worker before releasing the lock, so no background thread
         // is still writing into a project the successor process is about to take over.
         self.runtime.facade.pause_imports_for_handoff();
+        // Retire every transport ticket and queued press of this project before the successor can open it.
+        self.runtime.facade.transport_seal_for_handoff();
         self.runtime.close_session()
     }
 
     fn reacquire_session(&self) -> Result<(), Self::Error> {
-        self.runtime.reacquire_session()
+        // Admission reopens only once the session guard is back; a failed reacquire stays sealed.
+        self.runtime.reacquire_session()?;
+        self.runtime.facade.transport_reopen_after_handoff();
+        Ok(())
     }
 
     fn current_exe(&self) -> Result<std::path::PathBuf, Self::Error> {
@@ -1431,6 +1437,9 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::convert_project_to_single_file,
         commands::open_plugin_editor,
         commands::close_plugin_editor,
+        commands::transport_register,
+        commands::transport_release,
+        commands::transport_toggle,
         commands::get_plugin_editor_state,
         commands::get_plugin_editor_meters,
         commands::preview_plugin_editor_parameter,
@@ -1555,6 +1564,9 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::convert_project_to_single_file,
         commands::open_plugin_editor,
         commands::close_plugin_editor,
+        commands::transport_register,
+        commands::transport_release,
+        commands::transport_toggle,
         commands::get_plugin_editor_state,
         commands::get_plugin_editor_meters,
         commands::preview_plugin_editor_parameter,

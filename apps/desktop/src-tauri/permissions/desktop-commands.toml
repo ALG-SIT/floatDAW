@@ -471,6 +471,21 @@ description = "Allow open_plugin_editor within its validated instance scope."
 commands.allow = ["open_plugin_editor"]
 
 [[permission]]
+identifier = "allow-transport-register"
+description = "Allow the main window or a detached editor to obtain its own transport registration ticket."
+commands.allow = ["transport_register"]
+
+[[permission]]
+identifier = "allow-transport-release"
+description = "Allow the main window or a detached editor to retire its own transport registration ticket."
+commands.allow = ["transport_release"]
+
+[[permission]]
+identifier = "allow-transport-toggle"
+description = "Allow a detached editor or the main window to ask the main window to toggle transport."
+commands.allow = ["transport_toggle"]
+
+[[permission]]
 identifier = "allow-close-plugin-editor"
 description = "Allow close_plugin_editor within its validated instance scope."
 commands.allow = ["close_plugin_editor"]

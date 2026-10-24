@@ -255,6 +255,9 @@ pub const METHODS: &[&str] = &[
     "convert_project_to_single_file",
     "open_plugin_editor",
     "close_plugin_editor",
+    "transport_register",
+    "transport_release",
+    "transport_toggle",
     "get_plugin_editor_state",
     "get_plugin_editor_meters",
     "preview_plugin_editor_parameter",
@@ -367,6 +370,44 @@ pub const METHODS: &[&str] = &[
     #[cfg(feature = "e2e")]
     "report_ui_health",
 ];
+
+/// Namespace of every transport ledger source that comes from the Automation RPC.
+const AUTOMATION_SOURCE_PREFIX: &str = "automation:";
+
+/// Internal boundary between Automation RPC and the transport toggle ledger: the only way an Automation
+/// `source` param reaches `transport_register` / `transport_release` / `transport_toggle`.
+///
+/// The ledger identifies owners by string and gives `main` special reload semantics, while `native:*` and
+/// `plugin-editor-<UUID>` are owned by the app's own windows and plugin editors. A caller-chosen name must
+/// therefore never be passed through unchanged: it is always placed under [`AUTOMATION_SOURCE_PREFIX`]
+/// (a name that already starts with it is prefixed again, so no input is an exception). The raw length is
+/// checked on the borrowed param before anything is built, so the allocation is bounded by the ledger's
+/// `MAX_SOURCE_LEN`. Empty or too long names are rejected here and leave the ledger untouched.
+fn automation_transport_source(params: &Value) -> Result<String, RpcError> {
+    let raw = match params.get("source") {
+        None => return Err(RpcError::new("missing param \"source\"")),
+        Some(Value::String(raw)) => raw,
+        Some(other) => {
+            return Err(RpcError::new(format!(
+                "invalid param \"source\": expected a string, got {}",
+                match other {
+                    Value::Null => "null",
+                    Value::Bool(_) => "a boolean",
+                    Value::Number(_) => "a number",
+                    Value::Array(_) => "an array",
+                    _ => "an object",
+                }
+            )));
+        }
+    };
+    let longest = crate::transport_toggle::MAX_SOURCE_LEN - AUTOMATION_SOURCE_PREFIX.len();
+    if raw.is_empty() || raw.len() > longest {
+        return Err(RpcError::new(format!(
+            "invalid param \"source\": must be 1..={longest} bytes"
+        )));
+    }
+    Ok(format!("{AUTOMATION_SOURCE_PREFIX}{raw}"))
+}
 
 fn param<T: serde::de::DeserializeOwned>(params: &Value, name: &str) -> Result<T, RpcError> {
     let value = params
@@ -493,6 +534,12 @@ fn method_params() -> Value {
         json!(["path", "track_id?", "start_sample"]),
     );
     object.insert("return_to_startup_hub".to_owned(), json!([]));
+    object.insert("transport_register".to_owned(), json!(["source"]));
+    object.insert("transport_release".to_owned(), json!(["source", "ticket"]));
+    object.insert(
+        "transport_toggle".to_owned(),
+        json!(["source", "request_id"]),
+    );
     object.insert("convert_project_to_single_file".to_owned(), json!(["path"]));
     object.insert("list_loop_library".to_owned(), json!([]));
     object.insert("read_audio_preview".to_owned(), json!(["path"]));
@@ -855,6 +902,22 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         "transport_control" => {
             let action: TransportAction = param(params, "action")?;
             ok(facade.transport_control(action)?)
+        }
+        // Automation clients name their own source, but the ledger only ever sees it inside the
+        // `automation:` namespace, so it can never equal a window label or a native instance source.
+        "transport_register" => {
+            let source = automation_transport_source(params)?;
+            ok(facade.transport_register(&source)?)
+        }
+        "transport_release" => {
+            let source = automation_transport_source(params)?;
+            let ticket: String = param(params, "ticket")?;
+            ok(facade.transport_release(&source, &ticket)?)
+        }
+        "transport_toggle" => {
+            let source = automation_transport_source(params)?;
+            let request_id: String = param(params, "request_id")?;
+            ok(facade.transport_toggle(&source, &request_id)?)
         }
         "save_project" => ok(facade.save_project()?),
         // `approve` defaults to false: a destructive history move returns the facade's

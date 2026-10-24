@@ -4005,6 +4005,99 @@ pub async fn close_plugin_editor(
         .map_err(|_| "plugin editor task failed".to_owned())?
 }
 
+// The three bodies below run on the blocking pool, possibly after the window was destroyed. Each
+// re-validates the generation captured at command time under the window registry guard.
+pub(crate) fn transport_register_blocking(
+    facade: &crate::DesktopFacade,
+    source: &str,
+    generation: u64,
+) -> Result<String, String> {
+    crate::plugin_editors::with_live_window(source, generation, || {
+        facade
+            .transport_register_in_window(source, generation)
+            .map_err(error_string)
+    })?
+}
+
+pub(crate) fn transport_release_blocking(
+    facade: &crate::DesktopFacade,
+    source: &str,
+    generation: u64,
+    ticket: &str,
+) -> Result<(), String> {
+    crate::plugin_editors::with_live_window(source, generation, || {
+        facade
+            .transport_release_in_window(source, generation, ticket)
+            .map_err(error_string)
+    })?
+}
+
+pub(crate) fn transport_toggle_blocking(
+    facade: &crate::DesktopFacade,
+    source: &str,
+    generation: u64,
+    request_id: &str,
+) -> Result<TransportStateView, String> {
+    crate::plugin_editors::with_live_window(source, generation, || {
+        facade
+            .transport_toggle_in_window(source, generation, request_id)
+            .map_err(error_string)
+    })?
+}
+
+/// Issues a transport registration ticket bound to the calling window. A detached editor registers when it
+/// opens and releases when it closes, so closed editors never consume a slot.
+#[tauri::command]
+pub async fn transport_register(
+    state: State<'_, Arc<DesktopRuntime>>,
+    window: tauri::WebviewWindow,
+) -> Result<String, String> {
+    let generation = crate::plugin_editors::transport_window_generation(window.label())?;
+    let facade = state.facade.clone();
+    let source = window.label().to_owned();
+    run_service_call("transport_register", move || {
+        transport_register_blocking(&facade, &source, generation)
+    })
+    .await
+}
+
+/// Retires a ticket of the calling window.
+#[tauri::command]
+pub async fn transport_release(
+    state: State<'_, Arc<DesktopRuntime>>,
+    window: tauri::WebviewWindow,
+    ticket: String,
+) -> Result<(), String> {
+    let generation = crate::plugin_editors::transport_window_generation(window.label())?;
+    let facade = state.facade.clone();
+    let source = window.label().to_owned();
+    run_service_call("transport_release", move || {
+        transport_release_blocking(&facade, &source, generation, &ticket)
+    })
+    .await
+}
+
+/// Toggles play/stop for one physical key press.
+///
+/// The backend owns the decision (one compare-exchange in the engine transport). `request_id` is
+/// `<ticket>:<sequence>`; the ticket must have been issued to THIS window by `transport_register`, so a
+/// request id alone never admits a client, and a retry after a lost acknowledgement replays the first
+/// result. Only the main window and detached plug-in editor windows may call it.
+#[tauri::command]
+pub async fn transport_toggle(
+    state: State<'_, Arc<DesktopRuntime>>,
+    window: tauri::WebviewWindow,
+    request_id: String,
+) -> Result<TransportStateView, String> {
+    let generation = crate::plugin_editors::transport_window_generation(window.label())?;
+    let facade = state.facade.clone();
+    let source = window.label().to_owned();
+    run_service_call("transport_toggle", move || {
+        transport_toggle_blocking(&facade, &source, generation, &request_id)
+    })
+    .await
+}
+
 /// Reads one coherent instance-scoped editor snapshot.
 #[tauri::command]
 pub async fn get_plugin_editor_state(

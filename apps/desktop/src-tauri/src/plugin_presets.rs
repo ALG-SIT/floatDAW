@@ -357,7 +357,9 @@ fn vst3_component_state(bytes: &[u8]) -> Result<Vec<u8>, String> {
         .and_then(|size| entries_start.checked_add(size))
         .ok_or_else(invalid)?;
     let entries = bytes.get(entries_start..entries_end).ok_or_else(invalid)?;
-    for entry in entries.chunks_exact(20) {
+    // `entries` is exactly `count * 20` bytes, so every 20-byte slice below is in range.
+    for index in 0..count {
+        let entry = &entries[index * 20..index * 20 + 20];
         if &entry[0..4] != b"Comp" {
             continue;
         }

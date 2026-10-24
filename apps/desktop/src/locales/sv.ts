@@ -4,6 +4,9 @@ import type { MessageKey } from "./en";
 /** Swedish UI dictionary. Keys must exactly match the English dictionary. */
 export const sv: Record<MessageKey, string> = {
   ...en,
+  "track.addMasterDescription": "Sista utgångssteget. Ett projekt har en master.",
+  "track.addMasterExistingDescription": "Projektet har redan en master. Den markeras.",
+  "cmd.addMasterTrack": "Lägg till masterspår",
   "send.expand": "Utöka send-kontroller",
   "send.createBus": "Skapa buss och send",
   "send.operationFailed": "Det gick inte att ändra send. Försök igen.",
@@ -375,6 +378,10 @@ export const sv: Record<MessageKey, string> = {
   "effect.chorus.description": "Gör ljudet bredare med två eller tre modulerade delayröster.",
   "effect.gate.name": "Brusgrind",
   "effect.gate.description": "Minska svagt brus med hysteres och hold.",
+  "effect.preamp.name": "Förförstärkare",
+  "effect.preamp.description": "Rent eller analogt ingångssteg med in-/utgångsgain och drive.",
+  "effect.preamp.mode.clean": "Ren",
+  "effect.preamp.mode.analog": "Analog",
   "synth.title": "Float Synth",
   "synth.waveform": "Vågform",
   "synth.waveform.sine": "Sinus",

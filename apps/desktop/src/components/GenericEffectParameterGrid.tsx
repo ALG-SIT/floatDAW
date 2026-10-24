@@ -3,6 +3,7 @@ import EffectParamSlider from "./EffectParamSlider";
 import { Icon } from "./Icon";
 import { useI18n } from "../i18n";
 import type { EffectInstance, ParameterMetadata } from "../types";
+import type { MessageKey } from "../locales/en";
 import { cleanParamName, computeParamStepAndFormat } from "./PluginEditorPage";
 
 export interface EffectParameterView {
@@ -52,6 +53,27 @@ export function metadataForEffect(
     metadata: item,
     value: effect.params[paramId] ?? item.default_value,
   }));
+}
+
+/**
+ * Parameters whose backend values are a small known set of choices. The grid shows them as labelled
+ * choices instead of an unlabeled 0..1 slider. The backend contract stays numeric (0/1); a stored or
+ * fractional value maps to the choice whose half-way threshold it crosses (>= 0.5 selects the upper one).
+ */
+export const KNOWN_CHOICES: Record<string, ReadonlyArray<{ value: number; labelKey: MessageKey }>> = {
+  "float.preamp:mode": [
+    { value: 0, labelKey: "effect.preamp.mode.clean" },
+    { value: 1, labelKey: "effect.preamp.mode.analog" },
+  ],
+};
+
+/** The choice a raw value belongs to: the nearest choice value (ties go up, matching the DSP's `>= 0.5`). */
+export function quantizeChoice(choices: ReadonlyArray<{ value: number }>, raw: number): number {
+  let best = choices[0].value;
+  for (const choice of choices) {
+    if (raw >= (best + choice.value) / 2 && choice.value > best) best = choice.value;
+  }
+  return best;
 }
 
 export interface GenericEffectParameterGridProps {
@@ -159,6 +181,25 @@ export default function GenericEffectParameterGrid({
               default_value: metadata.default_value,
               value,
             });
+            const choices = KNOWN_CHOICES[`${effect.plugin_id.id}:${paramId}`];
+            if (choices) {
+              const selected = quantizeChoice(choices, value);
+              return (
+                <div key={paramId} className="effect-param-choice" role="radiogroup" aria-label={metadata.name}>
+                  <span className="effect-param-choice-name">{metadata.name}</span>
+                  {choices.map(choice => (
+                    <button
+                      key={choice.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected === choice.value}
+                      className={selected === choice.value ? "active" : undefined}
+                      onClick={() => { if (selected !== choice.value) void onCommit(paramId, choice.value); }}
+                    >{t(choice.labelKey)}</button>
+                  ))}
+                </div>
+              );
+            }
             return (
               <EffectParamSlider
                 key={paramId}

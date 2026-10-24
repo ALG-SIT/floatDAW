@@ -4,6 +4,9 @@ import type { MessageKey } from "./en";
 /** Danish UI dictionary. Keys must exactly match the English dictionary. */
 export const da: Record<MessageKey, string> = {
   ...en,
+  "track.addMasterDescription": "Sidste udgangstrin. Et projekt har én master.",
+  "track.addMasterExistingDescription": "Projektet har allerede en master. Den vælges.",
+  "cmd.addMasterTrack": "Tilføj masterspor",
   "send.expand": "Udvid send-kontroller",
   "send.createBus": "Opret bus og send",
   "send.operationFailed": "Ændringen af send mislykkedes. Prøv igen.",
@@ -365,6 +368,10 @@ export const da: Record<MessageKey, string> = {
   "effect.chorus.description": "Gør lyden bredere med to eller tre modulerede delaystemmer.",
   "effect.gate.name": "Noise gate",
   "effect.gate.description": "Reducer svag støj med hysterese og hold.",
+  "effect.preamp.name": "Forforstærker",
+  "effect.preamp.description": "Ren eller analog indgangstrin med ind-/udgangsgain og drive.",
+  "effect.preamp.mode.clean": "Ren",
+  "effect.preamp.mode.analog": "Analog",
   "synth.title": "Float Synth",
   "synth.waveform": "Bølgeform",
   "synth.waveform.sine": "Sinus",

@@ -20,12 +20,14 @@ export interface DeviceKnobProps {
   fallback?: number;
   step?: number;
   centerSnap?: boolean;
+  /** Typed-entry unit boundary forwarded to Knob. */
+  entry?: { toEntry: (value: number) => string; fromEntry: (raw: string) => number | null };
   /** Accent colour token for the knob indicator, e.g. a band colour. */
   tone?: string;
 }
 
 /** Rotary control bound to one parameter: drag previews, release commits once. */
-export function DeviceKnob({ ctl, id, label, format, size = "normal", logarithmic, fallback = 0, step, centerSnap, tone }: DeviceKnobProps) {
+export function DeviceKnob({ ctl, id, label, format, size = "normal", logarithmic, fallback = 0, step, centerSnap, entry, tone }: DeviceKnobProps) {
   const spec = ctl.spec(id);
   const min = spec?.minimum ?? 0;
   const max = spec?.maximum ?? 1;
@@ -44,6 +46,7 @@ export function DeviceKnob({ ctl, id, label, format, size = "normal", logarithmi
         centerSnap={centerSnap}
         disabled={!spec}
         format={format}
+        entry={entry}
         onChange={(next) => ctl.preview({ [id]: next })}
         onCommit={(next) => void ctl.commit({ [id]: next })}
         onCancel={() => ctl.cancel([id])}

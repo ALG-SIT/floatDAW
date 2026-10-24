@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { PAN_ENTRY, formatPan } from "../../panUnits";
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "../../i18n";
 import type { MessageKey } from "../../locales/en";
@@ -483,7 +484,7 @@ export function SamplerDevice({ ctl, meters, instanceId, mediaSlots, canLoadFile
           <DeviceKnob ctl={ctl} id={`${prefix}_root_note`} label={t("sampler.root")} format={noteName} step={1} fallback={ZONE_DEFAULTS.root_note} />
           <DeviceKnob ctl={ctl} id={`${prefix}_tune`} label={t("device.tune")} format={formatSemitones} centerSnap step={0.1} />
           <DeviceKnob ctl={ctl} id={`${prefix}_gain_db`} label={t("device.gain")} format={(v) => formatDb(v)} step={0.1} />
-          <DeviceKnob ctl={ctl} id={`${prefix}_pan`} label={t("device.pan")} format={formatPan} centerSnap step={0.01} />
+          <DeviceKnob ctl={ctl} id={`${prefix}_pan`} label={t("device.pan")} format={formatPan} entry={PAN_ENTRY} centerSnap step={0.01} />
           <DeviceSwitch ctl={ctl} id={`${prefix}_loop`} label={t("sampler.loop")} />
         </div>
         <div className="device-knob-group">
@@ -506,9 +507,4 @@ export function SamplerDevice({ ctl, meters, instanceId, mediaSlots, canLoadFile
 function formatSemitones(value: number): string {
   const rounded = Math.abs(value) < 0.05 ? 0 : value;
   return `${rounded > 0 ? "+" : ""}${rounded.toFixed(1)} st`;
-}
-
-function formatPan(value: number): string {
-  if (Math.abs(value) < 0.005) return "C";
-  return `${value < 0 ? "L" : "R"}${Math.round(Math.abs(value) * 100)}`;
 }

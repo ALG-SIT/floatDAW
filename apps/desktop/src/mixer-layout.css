@@ -22,13 +22,13 @@
   width: var(--strip-w);
   min-width: var(--strip-w);
   max-width: var(--strip-w);
-  /* Rows 580px + gaps 18px + padding 12px + top border 3px. */
-  height: max(100%, 613px);
-  min-height: 613px;
+  /* Rows (inserts shrink first) + gaps 18px + padding 12px + top border 3px: a dock of 440px+ fits the whole strip. */
+  height: max(100%, 420px);
+  min-height: 420px;
   box-sizing: border-box;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: 168px 54px 18px 56px minmax(240px, 1fr) 24px 20px;
+  grid-template-rows: minmax(64px, 168px) 54px 18px 56px minmax(150px, 1fr) 24px 20px;
   column-gap: 0;
   row-gap: 3px;
   align-items: stretch;
@@ -59,7 +59,7 @@
 /* Inserts */
 .dock-content .mixer-strips .channel-strip .channel-strip-inserts {
   grid-column: 1; grid-row: 1;
-  width: 100%; min-width: 0; height: 168px; min-height: 0; margin: 0;
+  width: 100%; min-width: 0; height: 100%; max-height: 168px; min-height: 0; margin: 0;
   display: flex; flex-direction: column; overflow: hidden; font-size: 11px;
 }
 .dock-content .mixer-strips .channel-strip .inserts-list { flex: 1 1 auto; min-height: 0; max-height: none; overflow-y: auto; overflow-x: hidden; }
@@ -93,7 +93,7 @@
 
 .dock-content .mixer-strips .track-channel-controls-compact {
   grid-column: 1; grid-row: 4 / 7;
-  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: 56px minmax(240px, 1fr) 24px;
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: 56px minmax(150px, 1fr) 24px;
   align-self: stretch; height: 100%; min-height: 0;
   column-gap: 0; row-gap: 3px; min-width: 0;
 }
@@ -124,6 +124,11 @@
 }
 .dock-content .mixer-strips .fader-readout-above { grid-column: 1 / -1; grid-row: 1; min-width: 0; }
 .dock-content .mixer-strips .fader-scale { grid-column: 1; grid-row: 2; margin: 4px 0; }
+.dock-content .mixer-strips .fader-scale i.fader-tick-unity { font-weight: 700; color: var(--text-primary); }
+.dock-content .mixer-strips .fader-scale i.fader-tick-end { font-weight: 600; }
+.dock-content .mixer-strips .fader-scale i::after {
+  content: ""; position: absolute; left: 100%; top: 50%; width: 3px; height: 1px; margin-left: 1px; background: currentColor; opacity: .6;
+}
 .dock-content .mixer-strips .fader-scale i {
   right: 3px; font-size: 9px; line-height: 1; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--text-secondary);
 }

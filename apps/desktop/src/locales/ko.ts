@@ -4,6 +4,9 @@ import type { MessageKey } from "./en";
 /** Korean UI dictionary. Keys must exactly match the English dictionary. */
 export const ko: Record<MessageKey, string> = {
   ...en,
+  "track.addMasterDescription": "최종 출력 단계입니다. 프로젝트에는 마스터가 하나만 있습니다.",
+  "track.addMasterExistingDescription": "이 프로젝트에는 이미 마스터가 있습니다. 해당 마스터를 선택합니다.",
+  "cmd.addMasterTrack": "마스터 트랙 추가",
   "send.expand": "센드 컨트롤 펼치기",
   "send.createBus": "버스와 센드 만들기",
   "send.operationFailed": "센드 변경에 실패했습니다. 다시 시도하세요.",
@@ -392,6 +395,10 @@ export const ko: Record<MessageKey, string> = {
   "effect.chorus.description": "2~3개의 변조 딜레이 보이스로 소리를 넓힙니다.",
   "effect.gate.name": "노이즈 게이트",
   "effect.gate.description": "히스테리시스와 홀드로 작은 노이즈를 줄입니다.",
+  "effect.preamp.name": "프리앰프",
+  "effect.preamp.description": "클린 또는 아날로그 방식의 입력 단으로 입력/출력 게인과 드라이브를 조절합니다.",
+  "effect.preamp.mode.clean": "클린",
+  "effect.preamp.mode.analog": "아날로그",
   "synth.title": "Float 신스",
   "synth.waveform": "파형",
   "synth.waveform.sine": "사인",

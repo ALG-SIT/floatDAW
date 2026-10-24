@@ -767,6 +767,28 @@ pub struct HistoryMoveView {
     pub diff_summary: DiffSummary,
 }
 
+fn ledger_error<E: Into<DesktopError>>(
+    error: crate::transport_toggle::LedgerError<E>,
+) -> DesktopError {
+    use crate::transport_toggle::LedgerError;
+    match error {
+        LedgerError::Toggle(error) => error.into(),
+        LedgerError::InvalidId => DesktopError::InvalidTransportRequest,
+        LedgerError::UnknownClient => DesktopError::UnknownTransportClient,
+        LedgerError::WrongSource => DesktopError::WrongTransportSource,
+        LedgerError::Stale => DesktopError::StaleTransportRequest,
+        LedgerError::Full => DesktopError::TransportClientsFull,
+        LedgerError::Closed => DesktopError::TransportSealed,
+    }
+}
+
+/// `register`/`release` cannot fail inside the toggle closure; this only satisfies the shared mapping.
+impl From<()> for DesktopError {
+    fn from((): ()) -> Self {
+        DesktopError::StateLock
+    }
+}
+
 /// Desktop façade failures converted to controlled IPC strings.
 #[derive(Debug, Error)]
 pub enum DesktopError {
@@ -796,6 +818,24 @@ pub enum DesktopError {
     /// Shared desktop status lock was poisoned.
     #[error("desktop state lock failed")]
     StateLock,
+    /// A transport toggle request carried an unusable request id.
+    #[error("The transport toggle request id is invalid.")]
+    InvalidTransportRequest,
+    /// A transport toggle retry was older than the client's newest committed request.
+    #[error("The transport toggle request is older than a newer one and was not applied.")]
+    StaleTransportRequest,
+    /// Too many distinct transport clients are registered for this project session.
+    #[error("Too many live transport toggle clients; close one and register again.")]
+    TransportClientsFull,
+    /// The transport registration ticket is unknown (never issued here, retired, or from another project).
+    #[error("The transport toggle ticket is unknown or was retired; register again.")]
+    UnknownTransportClient,
+    /// The project session is being handed off or shut down; nothing may register or toggle any more.
+    #[error("The project is being handed off; the transport toggle was not applied.")]
+    TransportSealed,
+    /// The transport ticket belongs to a different window or editor.
+    #[error("The transport toggle ticket belongs to another source.")]
+    WrongTransportSource,
     /// The engine refused an automation preview for the requested target/value.
     #[error("the automation preview was refused")]
     AutomationPreviewRefused,
@@ -1050,6 +1090,11 @@ pub struct DesktopFacade {
     prior_history_truncated: bool,
     preview_audio_cache: Arc<Mutex<PreviewAudioCache>>,
     sound_capture: Option<Arc<crate::sound_capture::SoundCaptureWorker>>,
+    /// Remembers committed request ids per client (idempotent retries; old retries are rejected).
+    transport_toggles: Arc<Mutex<crate::transport_toggle::ToggleLedger<TransportStateView>>>,
+    /// Unacknowledged native Space presses per editor instance; dies with this project session.
+    native_toggle_queues:
+        Arc<Mutex<HashMap<InstanceId, crate::native_plugin_editors::NativeToggleQueue>>>,
 }
 
 /// One instrument's atomic zone replacement, fenced to the revision it was planned against.
@@ -1229,6 +1274,8 @@ impl DesktopFacade {
             prior_history_truncated: audit.truncated,
             preview_audio_cache: Arc::new(Mutex::new(HashMap::new())),
             sound_capture: None,
+            transport_toggles: Arc::new(Mutex::new(Default::default())),
+            native_toggle_queues: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -3584,6 +3631,144 @@ impl DesktopFacade {
             }
         }?;
         Ok(result)
+    }
+
+    /// One supervision tick of a native editor's Space queue. The queue is bound to a registration ticket
+    /// issued to `source`; when no ticket can be issued (all live slots taken) nothing is taken from the
+    /// shared counter, so the presses stay queued at the source and the refusal is observable by retry.
+    pub(crate) fn native_toggle_tick(
+        &self,
+        instance: InstanceId,
+        source: &str,
+        take: impl FnOnce(u32) -> u32,
+    ) {
+        let Ok(mut queues) = self.native_toggle_queues.lock() else {
+            return;
+        };
+        use std::collections::hash_map::Entry;
+        let queue = match queues.entry(instance) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let Ok(ticket) = self.transport_register(source) else {
+                    return;
+                };
+                entry.insert(crate::native_plugin_editors::NativeToggleQueue::new(ticket))
+            }
+        };
+        queue.tick(take, &|id| self.transport_toggle(source, id).is_ok());
+    }
+
+    /// Editor closed: deliver what is already queued (bounded attempts), then retire the ticket. Anything
+    /// still undeliverable is cancelled with the ticket and can never execute later.
+    pub(crate) fn native_toggle_close(&self, instance: InstanceId, source: &str) {
+        let queue = self
+            .native_toggle_queues
+            .lock()
+            .ok()
+            .and_then(|mut queues| queues.remove(&instance));
+        if let Some(mut queue) = queue {
+            queue.finish(&|id| self.transport_toggle(source, id).is_ok());
+            let _ = self.transport_release(source, queue.client());
+        }
+    }
+
+    /// Issues a transport registration ticket bound to `source` (a window label or native instance).
+    pub fn transport_register(&self, source: &str) -> Result<String, DesktopError> {
+        self.transport_register_in_window(source, 0)
+    }
+
+    /// Issues a ticket bound to `source` and the concrete window generation that owns it.
+    pub(crate) fn transport_register_in_window(
+        &self,
+        source: &str,
+        window: u64,
+    ) -> Result<String, DesktopError> {
+        self.transport_toggles
+            .lock()
+            .map_err(|_| DesktopError::StateLock)?
+            .register_in_window(source, window)
+            .map_err(ledger_error::<()>)
+    }
+
+    /// Retires a ticket of `source` and frees its slot.
+    pub fn transport_release(&self, source: &str, ticket: &str) -> Result<(), DesktopError> {
+        self.transport_release_in_window(source, 0, ticket)
+    }
+
+    pub(crate) fn transport_release_in_window(
+        &self,
+        source: &str,
+        window: u64,
+        ticket: &str,
+    ) -> Result<(), DesktopError> {
+        self.transport_toggles
+            .lock()
+            .map_err(|_| DesktopError::StateLock)?
+            .release_in_window(source, window, ticket)
+            .map_err(ledger_error::<()>)
+    }
+
+    /// Toggles play/stop for one physical request id of a registered ticket, acknowledged and idempotent.
+    ///
+    /// The decision and the flip are one compare-exchange in the engine transport, so overlapping requests
+    /// alternate; a retried id replays its recorded result instead of toggling again.
+    pub fn transport_toggle(
+        &self,
+        source: &str,
+        request_id: &str,
+    ) -> Result<TransportStateView, DesktopError> {
+        self.transport_toggle_in_window(source, 0, request_id)
+    }
+
+    pub(crate) fn transport_toggle_in_window(
+        &self,
+        source: &str,
+        window: u64,
+        request_id: &str,
+    ) -> Result<TransportStateView, DesktopError> {
+        let mut ledger = self
+            .transport_toggles
+            .lock()
+            .map_err(|_| DesktopError::StateLock)?;
+        ledger
+            .apply_in_window(source, window, request_id, || {
+                self.tool_api.transport_toggle().map_err(DesktopError::from)
+            })
+            .map_err(ledger_error)
+    }
+
+    /// A concrete window was destroyed: retires exactly the tickets that window generation owns.
+    ///
+    /// Ordered with every in-flight or queued toggle by the ledger mutex, so a request either committed
+    /// before the retirement or is refused after it. Other windows, and a newer window with the same
+    /// label, keep their tickets. Returns the number of retired tickets.
+    pub(crate) fn transport_retire_window(&self, source: &str, window: u64) -> usize {
+        self.transport_toggles
+            .lock()
+            .map(|mut ledger| ledger.retire_window(source, window))
+            .unwrap_or(0)
+    }
+
+    /// Project handoff / shutdown: retires every ticket, cancels native queues, refuses new requests.
+    ///
+    /// Queued presses of the outgoing project can therefore never change playback of the successor, and a
+    /// stale client's next attempt is refused before it can touch the transport. The queue lock is taken
+    /// first and held across the ledger seal, so a native tick sees either the old session or the sealed one.
+    pub(crate) fn transport_seal_for_handoff(&self) {
+        let mut queues = self.native_toggle_queues.lock();
+        if let Ok(queues) = queues.as_mut() {
+            queues.clear();
+        }
+        if let Ok(mut ledger) = self.transport_toggles.lock() {
+            ledger.seal();
+        }
+    }
+
+    /// An aborted handoff keeps this project: admits registrations again (retired tickets stay retired).
+    pub(crate) fn transport_reopen_after_handoff(&self) {
+        if let Ok(mut ledger) = self.transport_toggles.lock() {
+            ledger.reopen();
+        }
     }
 
     /// Lists process-wide MCP proposals.
@@ -6013,5 +6198,244 @@ mod async_agent_import_revision_tests {
         assert_eq!(snapshot.revision().get(), expected_revision.get() + 1);
         assert_eq!(snapshot.project().pool().len(), 1);
         assert_eq!(snapshot.project().track(track).unwrap().clips().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod transport_lifecycle_tests {
+    use super::*;
+
+    fn boot(directory: &tempfile::TempDir) -> crate::boot::BootedRuntime {
+        let config_dir = directory.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        crate::boot::boot_runtime(
+            &crate::boot::BootOptions {
+                project_dir: directory.path().join("project"),
+                force_new: true,
+                app_version: "transport-lifecycle-test".into(),
+                config_dir,
+                work_root: directory.path().join("work"),
+                audio: crate::runtime::AudioMode::Null,
+                plugin_catalog: None,
+            },
+            &crate::boot::NonInteractivePrompter {
+                on_unclean: crate::boot::UncleanShutdownPolicy::Discard,
+                on_backup: crate::boot::BackupPolicy::Abort,
+            },
+        )
+        .unwrap()
+    }
+
+    fn live(facade: &DesktopFacade) -> usize {
+        facade.transport_toggles.lock().unwrap().live()
+    }
+
+    #[test]
+    fn a_hundred_native_window_lifecycles_retire_every_ticket_without_a_webview_release() {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot(&directory);
+        let facade = &booted.facade;
+        for generation in 1..=100_u64 {
+            let ticket = facade
+                .transport_register_in_window("plugin-editor-a", generation)
+                .unwrap();
+            facade
+                .transport_toggle_in_window("plugin-editor-a", generation, &format!("{ticket}:1"))
+                .unwrap();
+            // React cleanup never ran: only the native Destroyed callback retires the ticket.
+            assert_eq!(
+                facade.transport_retire_window("plugin-editor-a", generation),
+                1
+            );
+            assert_eq!(live(facade), 0, "cycle {generation}");
+            assert!(matches!(
+                facade.transport_toggle_in_window(
+                    "plugin-editor-a",
+                    generation,
+                    &format!("{ticket}:2")
+                ),
+                Err(DesktopError::UnknownTransportClient)
+            ));
+        }
+        booted.runtime.close_session().unwrap();
+    }
+
+    #[test]
+    fn a_command_that_captured_a_window_generation_cannot_register_after_destroyed() {
+        use crate::commands::{
+            transport_register_blocking, transport_release_blocking, transport_toggle_blocking,
+        };
+        use crate::plugin_editors::{transport_window_generation, window_destroyed, window_opened};
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot(&directory);
+        let facade = &booted.facade;
+        let label = format!("plugin-editor-{}", uuid::Uuid::new_v4());
+        assert_eq!(label.len(), 50, "the real InstanceId label");
+        let other_label = format!("plugin-editor-{}", uuid::Uuid::new_v4());
+        let other_generation = window_opened(&other_label).unwrap();
+        let other = transport_register_blocking(facade, &other_label, other_generation).unwrap();
+        for cycle in 0..100 {
+            let generation = window_opened(&label).unwrap();
+            // The async command read the generation, then its blocking closure was delayed.
+            let captured = transport_window_generation(&label).unwrap();
+            assert_eq!(captured, generation);
+            let ticket = transport_register_blocking(facade, &label, captured).unwrap();
+            window_destroyed(facade, &label, generation);
+            assert_eq!(live(facade), 1, "cycle {cycle}: only the other window");
+            // Late closures of the dead generation: register, release and toggle are all refused.
+            assert!(transport_register_blocking(facade, &label, captured).is_err());
+            assert!(transport_release_blocking(facade, &label, captured, &ticket).is_err());
+            assert!(
+                transport_toggle_blocking(facade, &label, captured, &format!("{ticket}:1"))
+                    .is_err()
+            );
+            assert_eq!(live(facade), 1, "cycle {cycle}: no leaked ticket");
+            // A newer window with the same label is not admitted for the old generation either.
+            let newer = window_opened(&label).unwrap();
+            assert!(transport_register_blocking(facade, &label, captured).is_err());
+            assert_eq!(live(facade), 1);
+            let fresh = transport_register_blocking(facade, &label, newer).unwrap();
+            assert_eq!(live(facade), 2);
+            window_destroyed(facade, &label, newer);
+            assert!(
+                transport_toggle_blocking(facade, &label, newer, &format!("{fresh}:1")).is_err()
+            );
+        }
+        assert_eq!(live(facade), 1);
+        assert!(
+            transport_toggle_blocking(
+                facade,
+                &other_label,
+                other_generation,
+                &format!("{other}:1")
+            )
+            .is_ok(),
+            "another window keeps its ticket"
+        );
+        window_destroyed(facade, &other_label, other_generation);
+        // The main window is generation 0 and needs no registry entry.
+        let main = transport_register_blocking(facade, "main", 0).unwrap();
+        assert!(transport_toggle_blocking(facade, "main", 0, &format!("{main}:1")).is_ok());
+        assert!(transport_register_blocking(facade, "plugin-editor-unknown", 1).is_err());
+        booted.runtime.close_session().unwrap();
+    }
+
+    #[test]
+    fn destroyed_racing_late_registrations_leaves_no_live_ticket() {
+        use crate::commands::transport_register_blocking;
+        use crate::plugin_editors::{window_destroyed, window_opened};
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot(&directory);
+        let facade = &booted.facade;
+        let label = format!("plugin-editor-{}", uuid::Uuid::new_v4());
+        for cycle in 0..100 {
+            let generation = window_opened(&label).unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    // May win or lose; either way Destroyed must leave nothing behind.
+                    let _ = transport_register_blocking(facade, &label, generation);
+                });
+                barrier.wait();
+                window_destroyed(facade, &label, generation);
+            });
+            assert!(transport_register_blocking(facade, &label, generation).is_err());
+            assert_eq!(live(facade), 0, "cycle {cycle}");
+        }
+        booted.runtime.close_session().unwrap();
+    }
+
+    #[test]
+    fn a_late_destroyed_of_an_old_window_keeps_the_newer_same_label_window_and_other_windows() {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot(&directory);
+        let facade = &booted.facade;
+        let label = "plugin-editor-same";
+        let old = facade.transport_register_in_window(label, 1).unwrap();
+        let other = facade
+            .transport_register_in_window("plugin-editor-other", 7)
+            .unwrap();
+        let main = facade.transport_register("main").unwrap();
+        // The label is reused by a newer concrete window before the old Destroyed callback runs.
+        let newer = facade.transport_register_in_window(label, 2).unwrap();
+        assert_eq!(
+            facade.transport_retire_window(label, 1),
+            1,
+            "only the old generation"
+        );
+        assert_eq!(live(facade), 3);
+        // The stale generation cannot drive the newer window's ticket, nor the retired ticket anything.
+        let before = facade
+            .transport_toggle("main", &format!("{main}:1"))
+            .unwrap()
+            .playing;
+        assert!(matches!(
+            facade.transport_toggle_in_window(label, 1, &format!("{newer}:1")),
+            Err(DesktopError::WrongTransportSource)
+        ));
+        assert!(matches!(
+            facade.transport_toggle_in_window(label, 1, &format!("{old}:1")),
+            Err(DesktopError::UnknownTransportClient)
+        ));
+        let after = facade
+            .transport_toggle_in_window(label, 2, &format!("{newer}:1"))
+            .unwrap()
+            .playing;
+        assert_ne!(
+            before, after,
+            "the newer window's ticket still works and toggled once"
+        );
+        assert!(
+            facade
+                .transport_toggle_in_window("plugin-editor-other", 7, &format!("{other}:1"))
+                .is_ok()
+        );
+        // Retiring the old generation a second time is a no-op for everyone else.
+        assert_eq!(facade.transport_retire_window(label, 1), 0);
+        assert_eq!(live(facade), 3);
+        booted.runtime.close_session().unwrap();
+    }
+
+    #[test]
+    fn handoff_seal_retires_tickets_and_queued_presses_so_the_old_project_cannot_play_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot(&directory);
+        let facade = &booted.facade;
+        let ticket = facade.transport_register("main").unwrap();
+        let first = facade
+            .transport_toggle("main", &format!("{ticket}:1"))
+            .unwrap()
+            .playing;
+        assert!(first);
+        // Queued presses (2 and 3) were held back while the ACK of press 1 was pending.
+        facade.transport_seal_for_handoff();
+        assert_eq!(live(facade), 0);
+        for sequence in 2..=3 {
+            assert!(matches!(
+                facade.transport_toggle("main", &format!("{ticket}:{sequence}")),
+                Err(DesktopError::TransportSealed)
+            ));
+        }
+        assert!(matches!(
+            facade.transport_register("main"),
+            Err(DesktopError::TransportSealed)
+        ));
+        // An aborted handoff admits a NEW registration, but the retired ticket stays retired.
+        facade.transport_reopen_after_handoff();
+        assert!(matches!(
+            facade.transport_toggle("main", &format!("{ticket}:2")),
+            Err(DesktopError::UnknownTransportClient)
+        ));
+        let fresh = facade.transport_register("main").unwrap();
+        assert_ne!(fresh, ticket);
+        let stopped = facade
+            .transport_toggle("main", &format!("{fresh}:1"))
+            .unwrap();
+        assert!(
+            !stopped.playing,
+            "exactly one toggle (play->stop) reached the engine"
+        );
+        booted.runtime.close_session().unwrap();
     }
 }
