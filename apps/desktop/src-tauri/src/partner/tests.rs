@@ -1088,7 +1088,7 @@ fn verification_after_a_finish_repair_measures_the_changed_project_again() {
     let provider = ScriptedProvider::new(vec![
         call(
             "create_midi_part",
-            json!({"name":"Lead","instrument":"Float Synth","bars":"1-1","notes":MELODY,"gain_db":-120.0}),
+            json!({"name":"Lead","instrument":"Float Synth","bars":"1-1","notes":MELODY,"gain_db":-90.0}),
         ),
         finish("Created the part."),
         call("set_track_mix", json!({"track":"Lead","gain_db":0.0})),
@@ -2473,7 +2473,7 @@ fn a_silent_draft_part_fails_even_when_another_track_is_soloed() {
     let provider = ScriptedProvider::new(vec![
         call(
             "create_midi_part",
-            json!({"name": "Lead", "instrument": "Float Synth", "bars": "1-1", "notes": MELODY, "gain_db": -120.0}),
+            json!({"name": "Lead", "instrument": "Float Synth", "bars": "1-1", "notes": MELODY, "gain_db": -90.0}),
         ),
         finish("Proposed a lead."),
     ]);

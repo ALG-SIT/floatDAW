@@ -25,14 +25,34 @@ fn duplicated_tracks_roundtrip_media_state_routing_and_automation() {
         },
         AutomationTimebase::Musical,
     );
+    let clip_len = BeatTick::new(960).unwrap();
+    let source_clip = Clip::new(
+        ClipId::from_uuid(Uuid::new_v4()),
+        ClipPlacement::Musical {
+            start: BeatTick::ZERO,
+        },
+        ClipExtent::Musical { len: clip_len },
+        ClipContent::Midi(MidiClipContent {
+            notes: vec![Note::new(BeatTick::ZERO, clip_len, 60, 90)],
+            events: vec![],
+            local_start: BeatTick::ZERO,
+            local_len: clip_len,
+        }),
+        ClipFades::default(),
+        Db::UNITY,
+    )
+    .unwrap();
     let source = Track::from_parts(
         track_id,
-        TrackKind::Audio,
+        TrackKind::Midi,
         "Source",
-        vec![],
+        vec![source_clip],
         vec![effect],
         vec![lane],
-        TrackMixState::default(),
+        TrackMixState {
+            volume: Db::new(12.0).unwrap(),
+            ..TrackMixState::default()
+        },
     );
     let project = Project::new(
         ProjectMeta::new(
@@ -86,6 +106,10 @@ fn duplicated_tracks_roundtrip_media_state_routing_and_automation() {
     assert_eq!(loaded.project(), &after);
     let original = &loaded.project().tracks()[0];
     let copied = &loaded.project().tracks()[1];
+    assert!(copied.clips().is_empty());
+    assert_eq!(original.clips().len(), 1);
+    assert_eq!(original.volume().get(), 12.0);
+    assert_eq!(copied.volume().get(), 12.0);
     assert_ne!(original.chain()[0].id(), copied.chain()[0].id());
     assert_eq!(
         original.chain()[0].media_slots(),

@@ -13,7 +13,7 @@ use float_core::{
     SetCreativeIntent, SetCreativeIntentVector, SetFade, SetLoopRegion, SetMidiEventValue,
     SetNoteVelocity, SetTempo, SetTrackParam, SplitClip, StateBlobRef, StretchMode, TimeBase,
     TimeSignature, Timestamp, Track, TrackId, TrackKind, TrackMixState, TrackParam, TrimClip,
-    UpsertSend,
+    UpdateAutomationPoint, UpsertSend,
 };
 use proptest::prelude::*;
 use uuid::Uuid;
@@ -1194,6 +1194,143 @@ fn invalid_builtin_effect_parameter_keeps_batch_atomic() {
     assert_eq!(bus.revision(), revision);
     assert_eq!(bus.history().len(), history_len);
     assert_eq!(bus.history_cursor(), history_cursor);
+}
+
+#[test]
+fn track_fader_automation_uses_the_track_gain_range_atomically() {
+    let track = audio_track(2, vec![]);
+    let mut bus = CommandBus::new(project(vec![track]));
+    let target = format!("track:{}:fader", track_id(2).as_uuid());
+    let legacy_lane_id = float_core::AutomationLaneId::from_uuid(Uuid::from_u128(905));
+    let legacy_lane_target = float_core::AutomationTarget::TrackFader { track: track_id(2) };
+    let mut legacy_lane_value = serde_json::to_value(float_core::AutomationLane::new(
+        legacy_lane_id,
+        legacy_lane_target,
+        float_core::AutomationTimebase::Musical,
+    ))
+    .unwrap();
+    legacy_lane_value["points"] =
+        serde_json::json!([serde_json::to_value(float_core::AutomationPoint {
+            at: ClipPlacement::Musical {
+                start: BeatTick::ZERO,
+            },
+            value: -120.0,
+            curve: CurveShape::Linear,
+        })
+        .unwrap()]);
+    let legacy_lane: float_core::AutomationLane =
+        serde_json::from_value(legacy_lane_value).unwrap();
+    let legacy_track = Track::from_parts(
+        track_id(2),
+        TrackKind::Audio,
+        "Legacy automation",
+        Vec::new(),
+        Vec::new(),
+        vec![legacy_lane],
+        TrackMixState::default(),
+    );
+    let legacy_project = project(vec![legacy_track]);
+
+    for value in [-90.0, 6.0] {
+        let command = Command::AddAutomationPoint(AddAutomationPoint {
+            target: target.clone(),
+            at: ClipPlacement::Musical {
+                start: BeatTick::ZERO,
+            },
+            value,
+            curve: None,
+        });
+        assert!(command.validate(bus.project()).is_ok(), "{value} dB");
+    }
+
+    let instance = float_core::InstanceId::from_uuid(Uuid::from_u128(904));
+    bus.apply_batch(
+        Batch::new(
+            "Insert third-party effect",
+            vec![Command::InsertEffect(InsertEffect {
+                track: track_id(2),
+                instance,
+                plugin_id: "vst3:com.example.gain".into(),
+                at: 0,
+            })],
+        ),
+        user_context(64, permissive_policy(8)),
+    )
+    .unwrap();
+    let plugin_automation = Command::AddAutomationPoint(AddAutomationPoint {
+        target: format!("{}:gain", instance.as_uuid()),
+        at: ClipPlacement::Musical {
+            start: BeatTick::ZERO,
+        },
+        value: 9.0,
+        curve: None,
+    });
+    bus.apply_batch(
+        Batch::new("Add plug-in gain automation", vec![plugin_automation]),
+        user_context(65, permissive_policy(8)),
+    )
+    .unwrap();
+
+    for value in [9.0, -90.001, 6.001, f64::NAN, f64::INFINITY] {
+        let update = Command::UpdateAutomationPoint(UpdateAutomationPoint {
+            target: target.clone(),
+            point_index: 0,
+            expected: float_core::AutomationPoint {
+                at: ClipPlacement::Musical {
+                    start: BeatTick::ZERO,
+                },
+                value: -120.0,
+                curve: CurveShape::Linear,
+            },
+            at: ClipPlacement::Musical {
+                start: BeatTick::ZERO,
+            },
+            value,
+        });
+        let mut legacy_bus = CommandBus::new(legacy_project.clone());
+        let update_result = legacy_bus.apply_batch(
+            Batch::new("Reject invalid legacy fader edit", vec![update]),
+            user_context(64, permissive_policy(8)),
+        );
+        if value.is_finite() {
+            assert!(
+                matches!(update_result, Err(CommandError::TrackGainOutOfRange { .. })),
+                "update {value} dB should fail the fader range check: {update_result:?}"
+            );
+        } else {
+            assert!(update_result.is_err(), "update {value} dB must be rejected");
+        }
+
+        let before = bus.project().clone();
+        let revision = bus.revision();
+        let history_len = bus.history().len();
+        let history_cursor = bus.history_cursor();
+        let result = bus.apply_batch(
+            Batch::new(
+                "Reject invalid fader automation atomically",
+                vec![
+                    Command::RenameTrack(RenameTrack {
+                        track: track_id(2),
+                        name: "Must not commit".into(),
+                    }),
+                    Command::AddAutomationPoint(AddAutomationPoint {
+                        target: target.clone(),
+                        at: ClipPlacement::Musical {
+                            start: BeatTick::ZERO,
+                        },
+                        value,
+                        curve: None,
+                    }),
+                ],
+            ),
+            user_context(64, permissive_policy(8)),
+        );
+        assert!(result.is_err(), "{value} dB should be rejected");
+        assert_eq!(bus.project(), &before);
+        assert_eq!(bus.revision(), revision);
+        assert_eq!(bus.history().len(), history_len);
+        assert_eq!(bus.history_cursor(), history_cursor);
+    }
 }
 
 /// `stable_slot_id` is the second key `reconnect_automation_lane` falls back to, so two

@@ -5283,6 +5283,11 @@ fn builtin_fx_parameter_metadata() -> Vec<FxPluginMetadata> {
             name: "Float Noise Gate".to_owned(),
             parameters: fx_parameters(float_dsp::GATE_PARAMETERS),
         },
+        FxPluginMetadata {
+            plugin_id: "builtin:float.preamp".to_owned(),
+            name: "Float Preamp".to_owned(),
+            parameters: fx_parameters(float_dsp::PREAMP_PARAMETERS),
+        },
     ]
 }
 
@@ -5365,8 +5370,8 @@ fn parameter_metadata() -> Vec<ParameterMetadata> {
             id: "track.gain_db".to_owned(),
             name: "Track gain".to_owned(),
             unit: "dB".to_owned(),
-            minimum: -60.0,
-            maximum: 12.0,
+            minimum: float_core::TRACK_GAIN_MIN_DB,
+            maximum: float_core::TRACK_GAIN_MAX_DB,
             default_value: 0.0,
             description: "Adjusts the track level before the master sum.".to_owned(),
         },
@@ -5987,6 +5992,67 @@ mod tests {
             drafts,
         );
         (service, api)
+    }
+
+    #[test]
+    fn out_of_range_track_gain_rejects_preview_and_production_batches_atomically() {
+        let (service, api) = test_api_with_drafts(DraftStore::default());
+        let gain_metadata = api
+            .get_parameter_metadata()
+            .unwrap()
+            .into_iter()
+            .find(|parameter| parameter.id == "track.gain_db")
+            .unwrap();
+        assert_eq!(gain_metadata.minimum, float_core::TRACK_GAIN_MIN_DB);
+        assert_eq!(gain_metadata.maximum, float_core::TRACK_GAIN_MAX_DB);
+        let track = TrackId::from_uuid(test_uuid(490));
+        api.execute_commands_at_revision(
+            Batch::new(
+                "Create gain validation track",
+                vec![Command::AddTrack(AddTrack {
+                    id: track,
+                    kind: TrackKind::Audio,
+                    name: "Before".into(),
+                })],
+            ),
+            0,
+        )
+        .unwrap();
+        let baseline = service.snapshot().unwrap();
+        let baseline_project = baseline.project().clone();
+        let baseline_revision = baseline.revision().get();
+        let baseline_history_len = baseline.history().len();
+        let rejected_batch = || {
+            Batch::new(
+                "Reject invalid gain atomically",
+                vec![
+                    Command::RenameTrack(float_core::RenameTrack {
+                        track,
+                        name: "Must not commit".into(),
+                    }),
+                    Command::SetTrackParam(SetTrackParam {
+                        track,
+                        value: TrackParam::Volume(Db::new(6.001).unwrap()),
+                    }),
+                ],
+            )
+        };
+        let assert_unchanged = || {
+            let current = service.snapshot().unwrap();
+            assert_eq!(current.project(), &baseline_project);
+            assert_eq!(current.revision().get(), baseline_revision);
+            assert_eq!(current.history().len(), baseline_history_len);
+        };
+
+        assert!(api.preview_project(rejected_batch()).is_err());
+        assert_unchanged();
+        assert!(api.execute_commands(rejected_batch()).is_err());
+        assert_unchanged();
+        assert!(
+            api.execute_commands_at_revision(rejected_batch(), baseline_revision)
+                .is_err()
+        );
+        assert_unchanged();
     }
 
     #[test]

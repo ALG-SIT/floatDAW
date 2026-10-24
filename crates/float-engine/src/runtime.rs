@@ -485,6 +485,24 @@ impl PlaybackRuntime {
         track: float_core::TrackId,
         value: &float_core::TrackParam,
     ) -> bool {
+        if let float_core::TrackParam::Volume(volume) = value
+            && !float_core::is_track_gain_db_valid(volume.get())
+        {
+            return false;
+        }
+        self.graph.current.get().preview_track_param(track, value)
+    }
+
+    pub(crate) fn restore_track_param(
+        &self,
+        track: float_core::TrackId,
+        value: &float_core::TrackParam,
+    ) -> bool {
+        if let float_core::TrackParam::Volume(volume) = value
+            && !volume.get().is_finite()
+        {
+            return false;
+        }
         self.graph.current.get().preview_track_param(track, value)
     }
 

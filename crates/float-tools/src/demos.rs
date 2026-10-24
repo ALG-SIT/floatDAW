@@ -3,8 +3,8 @@
 //! Each demo is a directory under `factory/demos/<id>/` holding `demo.json` (an
 //! ordered list of CommandBus batches) and the stems it imports. Building a demo
 //! imports the media into the new project and applies every batch through the
-//! CommandBus, so a demo is validated like any other edit and never needs a
-//! third-party plug-in: songs made with external instruments ship as stems.
+//! CommandBus. Legacy factory fader values are restored only in the resulting
+//! stored starting state. Songs made with external instruments ship as stems.
 //! See `docs/adr/0099-factory-demo-manifests.md`.
 
 use std::collections::HashMap;
@@ -12,9 +12,10 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use float_core::{
-    Actor, AddMediaAsset, ApplyContext, Batch, Command, CommandBus, CommandPolicy, MediaId,
-    MixerState, PermissionLevel, Project, ProjectId, ProjectMeta, TempoMap, TimeSignature,
-    Timestamp,
+    Actor, AddMediaAsset, ApplyContext, Batch, Command, CommandBus, CommandPolicy, Db, MediaId,
+    MixerState, PermissionLevel, Project, ProjectId, ProjectMeta, TRACK_GAIN_MAX_DB,
+    TRACK_GAIN_MIN_DB, TempoMap, TimeSignature, Timestamp, Track, TrackId, TrackMixState,
+    TrackParam,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -170,6 +171,25 @@ fn remap_ids(value: &mut Value, map: &mut HashMap<Uuid, Uuid>) {
     }
 }
 
+fn prepare_factory_track_gain(
+    command: &mut Command,
+    legacy_track_gains: &mut HashMap<TrackId, Db>,
+) {
+    if let Command::SetTrackParam(set) = command
+        && let TrackParam::Volume(gain) = set.value
+    {
+        if (TRACK_GAIN_MIN_DB..=TRACK_GAIN_MAX_DB).contains(&gain.get()) {
+            legacy_track_gains.remove(&set.track);
+        } else {
+            legacy_track_gains.insert(set.track, gain);
+            set.value = TrackParam::Volume(
+                Db::new(gain.get().clamp(TRACK_GAIN_MIN_DB, TRACK_GAIN_MAX_DB))
+                    .expect("finite Db clamps to the finite track gain range"),
+            );
+        }
+    }
+}
+
 /// Builds a demo project in `project_dir` by importing its media and replaying its batches.
 pub(crate) fn build_demo(id: &str, project_dir: &Path) -> Result<Project, DemoError> {
     let factory = factory_dir().ok_or(DemoError::ResourcesMissing)?;
@@ -211,14 +231,15 @@ pub(crate) fn build_demo(id: &str, project_dir: &Path) -> Result<Project, DemoEr
     if !media_commands.is_empty() {
         batches.push(("Import demo media".to_owned(), media_commands));
     }
+    let mut legacy_track_gains = HashMap::new();
     for batch in manifest.batches {
         let mut commands = Vec::with_capacity(batch.commands.len());
         for mut value in batch.commands {
             remap_ids(&mut value, &mut ids);
-            commands.push(
-                serde_json::from_value::<Command>(value)
-                    .map_err(|error| DemoError::Manifest(error.to_string()))?,
-            );
+            let mut command = serde_json::from_value::<Command>(value)
+                .map_err(|error| DemoError::Manifest(error.to_string()))?;
+            prepare_factory_track_gain(&mut command, &mut legacy_track_gains);
+            commands.push(command);
         }
         batches.push((batch.label, commands));
     }
@@ -239,12 +260,84 @@ pub(crate) fn build_demo(id: &str, project_dir: &Path) -> Result<Project, DemoEr
         )
         .map_err(|error| DemoError::Apply(format!("{label}: {error}")))?;
     }
-    Ok(bus.project().clone())
+    let mut project = bus.project().clone();
+    for (track_id, gain) in legacy_track_gains {
+        let track = project
+            .track(track_id)
+            .cloned()
+            .ok_or_else(|| DemoError::Manifest("legacy gain targets a missing track".into()))?;
+        let restored = Track::from_parts(
+            track.id(),
+            track.kind(),
+            track.name().to_owned(),
+            track.clips().to_vec(),
+            track.chain().to_vec(),
+            track.automation().to_vec(),
+            TrackMixState {
+                volume: gain,
+                pan: track.pan(),
+                mute: track.mute(),
+                solo: track.solo(),
+            },
+        );
+        *project
+            .tracks_mut()
+            .iter_mut()
+            .find(|candidate| candidate.id() == track_id)
+            .expect("track was resolved above") = restored;
+    }
+    project
+        .validate()
+        .map_err(|error| DemoError::Manifest(error.to_string()))?;
+    Ok(project)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn track_gain_command(track: TrackId, gain: f64) -> Command {
+        Command::SetTrackParam(float_core::SetTrackParam {
+            track,
+            value: TrackParam::Volume(Db::new(gain).unwrap()),
+        })
+    }
+
+    #[test]
+    fn factory_track_gain_replay_uses_the_last_manifest_value() {
+        let track = TrackId::from_uuid(Uuid::from_u128(1));
+        let mut legacy = HashMap::new();
+
+        let mut old_gain = track_gain_command(track, 9.0);
+        prepare_factory_track_gain(&mut old_gain, &mut legacy);
+        assert_eq!(legacy.get(&track).map(|gain| gain.get()), Some(9.0));
+
+        let mut final_legal_gain = track_gain_command(track, 0.0);
+        prepare_factory_track_gain(&mut final_legal_gain, &mut legacy);
+        assert_eq!(legacy.get(&track), None);
+        assert!(
+            matches!(final_legal_gain, Command::SetTrackParam(set) if set.value == TrackParam::Volume(Db::new(0.0).unwrap()))
+        );
+    }
+
+    #[test]
+    fn factory_track_gain_replay_keeps_latest_out_of_range_and_boundary_values() {
+        let track = TrackId::from_uuid(Uuid::from_u128(2));
+        let mut legacy = HashMap::new();
+
+        let mut high = track_gain_command(track, 9.0);
+        prepare_factory_track_gain(&mut high, &mut legacy);
+        let mut lower_out_of_range = track_gain_command(track, 8.0);
+        prepare_factory_track_gain(&mut lower_out_of_range, &mut legacy);
+        assert_eq!(legacy.get(&track).map(|gain| gain.get()), Some(8.0));
+
+        let mut max_boundary = track_gain_command(track, TRACK_GAIN_MAX_DB);
+        prepare_factory_track_gain(&mut max_boundary, &mut legacy);
+        assert_eq!(legacy.get(&track), None);
+        let mut min_boundary = track_gain_command(track, TRACK_GAIN_MIN_DB);
+        prepare_factory_track_gain(&mut min_boundary, &mut legacy);
+        assert_eq!(legacy.get(&track), None);
+    }
 
     #[test]
     fn manifest_paths_cannot_escape_their_directory() {

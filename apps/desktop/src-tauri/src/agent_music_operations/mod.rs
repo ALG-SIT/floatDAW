@@ -88,7 +88,7 @@ struct CreateMidiPartArgs {
     /// `ch=N` (1-16) sets the MIDI channel and is printed only when it is not channel 1 (drums use ch=10).
     /// A note belongs to the bars where it starts; it may sustain past the last bar and the clip is extended to hold it.
     notes: String,
-    /// Track gain in dB (-120 to 24). Omit for 0 dB.
+    /// Track fader gain in dB (-90 to +6). Omit for 0 dB.
     #[serde(default)]
     gain_db: Option<f64>,
 }
@@ -122,7 +122,7 @@ struct WriteNotesArgs {
 struct SetTrackMixArgs {
     /// Track name or short ID.
     track: String,
-    /// Absolute post-effect fader gain in dB. Not with gain_change_db.
+    /// Absolute post-effect fader gain in dB (-90 to +6). Not with gain_change_db.
     /// On the master this also changes the level after its limiter; remeasure
     /// the complete output instead of treating the limiter ceiling as output peak.
     #[serde(default)]

@@ -97,6 +97,179 @@ fn duplicate_tracks_rejects_invalid_duplicate_master_empty_and_permission_atomic
 }
 
 #[test]
+fn track_volume_command_uses_the_mixer_fader_range_atomically() {
+    assert!(Db::new(f64::NAN).is_err());
+    assert!(Db::new(f64::INFINITY).is_err());
+    let before = fixture();
+    let mut bus = CommandBus::new(before.clone());
+    for value in [-90.0, 6.0] {
+        bus.apply_batch(
+            Batch::new(
+                "Boundary gain",
+                vec![Command::SetTrackParam(SetTrackParam {
+                    track: id(1),
+                    value: TrackParam::Volume(Db::new(value).unwrap()),
+                })],
+            ),
+            context(PermissionLevel::ExecuteSafe),
+        )
+        .unwrap();
+    }
+    let before_rejected = bus.project().clone();
+    for value in [-90.001, 6.001, f64::NAN, f64::INFINITY] {
+        if !value.is_finite() {
+            continue;
+        }
+        let command = Db::new(value).unwrap();
+        assert!(
+            bus.apply_batch(
+                Batch::new(
+                    "Out of range gain",
+                    vec![
+                        Command::RenameTrack(RenameTrack {
+                            track: id(1),
+                            name: "must roll back".into(),
+                        }),
+                        Command::SetTrackParam(SetTrackParam {
+                            track: id(1),
+                            value: TrackParam::Volume(command),
+                        }),
+                    ],
+                ),
+                context(PermissionLevel::ExecuteSafe),
+            )
+            .is_err()
+        );
+        assert_eq!(bus.project(), &before_rejected);
+    }
+}
+
+#[test]
+fn project_without_master_can_add_one_but_rejects_a_second() {
+    let initial = fixture();
+    let project = Project::new(
+        initial.meta().clone(),
+        initial.tracks()[..2].to_vec(),
+        MixerState::new(None),
+        vec![],
+    )
+    .unwrap();
+    let mut bus = CommandBus::new(project);
+    bus.apply_batch(
+        Batch::new(
+            "Create master",
+            vec![Command::AddTrack(AddTrack {
+                id: id(3),
+                kind: TrackKind::Master,
+                name: "Master".into(),
+            })],
+        ),
+        context(PermissionLevel::ExecuteSafe),
+    )
+    .unwrap();
+    assert!(
+        bus.project()
+            .tracks()
+            .iter()
+            .any(|track| track.kind() == TrackKind::Master)
+    );
+    assert!(
+        bus.apply_batch(
+            Batch::new(
+                "Second master",
+                vec![Command::AddTrack(AddTrack {
+                    id: id(4),
+                    kind: TrackKind::Master,
+                    name: "Another Master".into(),
+                })],
+            ),
+            context(PermissionLevel::ExecuteSafe),
+        )
+        .is_err()
+    );
+    assert_eq!(
+        bus.project()
+            .tracks()
+            .iter()
+            .filter(|track| track.kind() == TrackKind::Master)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn fader_gain_limit_does_not_apply_to_plugin_or_send_gain() {
+    let plugin = PluginId {
+        backend: PluginBackendKind::Vst3,
+        id: "gain-range-fixture".into(),
+    };
+    let effect_id = InstanceId::from_uuid(Uuid::from_u128(0x1234));
+    let source = Track::from_parts(
+        id(1),
+        TrackKind::Audio,
+        "Source",
+        vec![],
+        vec![EffectInstance::new(effect_id, plugin, "gain-slot", 0)],
+        vec![],
+        TrackMixState::default(),
+    );
+    let project = Project::new(
+        fixture().meta().clone(),
+        vec![
+            source,
+            Track::new(id(2), TrackKind::Bus, "Bus"),
+            Track::new(id(3), TrackKind::Master, "Master"),
+        ],
+        MixerState::new(Some(id(3))),
+        vec![],
+    )
+    .unwrap();
+    let mut bus = CommandBus::new(project);
+    bus.apply_batch(
+        Batch::new(
+            "Independent gain domains",
+            vec![
+                Command::SetEffectParam(SetEffectParam {
+                    instance: effect_id,
+                    param_id: "gain_db".into(),
+                    value: 9.0,
+                }),
+                Command::UpsertSend(UpsertSend {
+                    source: id(1),
+                    destination: id(2),
+                    gain: Db::new(9.0).unwrap(),
+                    enabled: true,
+                    pre_fader: false,
+                    source_output: None,
+                    destination_input: None,
+                }),
+            ],
+        ),
+        context(PermissionLevel::ExecuteSafe),
+    )
+    .unwrap();
+    assert_eq!(bus.project().track(id(1)).unwrap().volume().get(), 0.0);
+    assert_eq!(
+        bus.project().track(id(1)).unwrap().chain()[0].params()["gain_db"],
+        9.0
+    );
+    assert_eq!(bus.project().mixer().sends()[0].gain.get(), 9.0);
+    assert!(
+        bus.apply_batch(
+            Batch::new(
+                "Out of range track fader",
+                vec![Command::SetTrackParam(SetTrackParam {
+                    track: id(1),
+                    value: TrackParam::Volume(Db::new(9.0).unwrap()),
+                })],
+            ),
+            context(PermissionLevel::ExecuteSafe),
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn duplicate_tracks_remaps_editable_ids_automation_and_internal_bus_ports() {
     let base = fixture();
     let instance = InstanceId::from_uuid(Uuid::from_u128(10));
@@ -202,7 +375,14 @@ fn duplicate_tracks_remaps_editable_ids_automation_and_internal_bus_ports() {
     let copy = &bus.project().tracks()[1];
     let copy_bus = &bus.project().tracks()[3];
     assert_ne!(copy.id(), id(1));
-    assert_ne!(copy.clips()[0].id, project.tracks()[0].clips()[0].id);
+    assert!(
+        copy.clips().is_empty(),
+        "duplicated tracks must not copy regions"
+    );
+    assert_eq!(
+        bus.project().track(id(1)).unwrap().clips(),
+        project.tracks()[0].clips()
+    );
     assert_ne!(copy.chain()[0].id(), instance);
     assert_ne!(copy.chain()[0].stable_slot_id(), "original-slot");
     assert_eq!(

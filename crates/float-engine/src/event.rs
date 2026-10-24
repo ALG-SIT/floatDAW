@@ -283,8 +283,21 @@ impl RtEventSender {
         }
         match event.event {
             RtEvent::SetParam {
-                parameter, value, ..
+                parameter,
+                value,
+                write,
+                ..
             } if !value.is_finite()
+                || (parameter == RtTrackParameter::GainDb
+                    && !matches!(
+                        write,
+                        Some(
+                            AutomationWrite::TouchEnd
+                                | AutomationWrite::Resume
+                                | AutomationWrite::LatchEnd
+                        )
+                    )
+                    && !float_core::is_track_gain_db_valid(value))
                 || (parameter == RtTrackParameter::Pan && !(-1.0..=1.0).contains(&value)) =>
             {
                 return Err(EventQueueError::InvalidValue { parameter, value });
@@ -983,6 +996,68 @@ const fn builtin_parameter_name(id: u8) -> Option<&'static str> {
 #[cfg(test)]
 mod builtin_parameter_tests {
     use super::*;
+
+    #[test]
+    fn track_gain_events_validate_new_values_but_allow_release_values() {
+        let (mut sender, _receiver) = event_queue(16);
+        let track = TrackId::from_uuid(Uuid::from_u128(19));
+        for write in [
+            None,
+            Some(AutomationWrite::Touch),
+            Some(AutomationWrite::Latch),
+            Some(AutomationWrite::Suspend),
+            Some(AutomationWrite::Commit),
+        ] {
+            let event = BlockEvent {
+                sample_offset: 0,
+                event: RtEvent::SetParam {
+                    track,
+                    parameter: RtTrackParameter::GainDb,
+                    value: 9.0,
+                    write,
+                },
+            };
+            assert!(matches!(
+                sender.send(1, event),
+                Err(EventQueueError::InvalidValue { .. })
+            ));
+        }
+        for write in [
+            AutomationWrite::TouchEnd,
+            AutomationWrite::Resume,
+            AutomationWrite::LatchEnd,
+        ] {
+            sender
+                .send(
+                    1,
+                    BlockEvent {
+                        sample_offset: 0,
+                        event: RtEvent::SetParam {
+                            track,
+                            parameter: RtTrackParameter::GainDb,
+                            value: 12.0,
+                            write: Some(write),
+                        },
+                    },
+                )
+                .unwrap();
+        }
+        let plugin_gain = RtPluginParameter::from_builtin_id("gain_db").unwrap();
+        sender
+            .send(
+                1,
+                BlockEvent {
+                    sample_offset: 0,
+                    event: RtEvent::SetPluginParam {
+                        instance: InstanceId::from_uuid(Uuid::from_u128(20)),
+                        parameter: plugin_gain,
+                        value: 9.0,
+                        write: AutomationWrite::Commit,
+                    },
+                },
+            )
+            .unwrap();
+    }
 
     #[test]
     fn live_channel_messages_validate_and_fail_explicitly_on_queue_overflow() {

@@ -19,7 +19,8 @@ use float_core::{
     CommandPolicy, Db, DeleteNotes, InsertEffect, InstanceId, LoadPluginPreset, MidiClipContent,
     Note, Pan, PermissionClass, PermissionLevel, PluginBackendKind, PluginId, Project,
     ProjectRevision, ReplacePluginChain, SetEffectEnabled, SetEffectParam, SetPluginMedia,
-    SetTrackParam, Timestamp, TrackId, TrackKind, TrackParam, command_capability,
+    SetTrackParam, TRACK_GAIN_MAX_DB, TRACK_GAIN_MIN_DB, Timestamp, TrackId, TrackKind, TrackParam,
+    command_capability,
 };
 use float_tools::{ToolError, ToolErrorCode, ToolResult};
 use serde_json::{Map, Value, json};
@@ -28,8 +29,6 @@ use uuid::Uuid;
 
 const MAX_NAME_CHARS: usize = 80;
 const MAX_PARAMS: usize = 32;
-const GAIN_MIN_DB: f64 = -120.0;
-const GAIN_MAX_DB: f64 = 24.0;
 const HOT_GAIN_DB: f64 = 6.0;
 const QUIET_GAIN_DB: f64 = -40.0;
 const DENSE_POLYPHONY: usize = 8;
@@ -107,10 +106,12 @@ fn gain_warning(db: f64, warnings: &mut Vec<String>) {
 }
 
 fn check_gain(db: f64, field: &str) -> ToolResult<()> {
-    if !db.is_finite() || !(GAIN_MIN_DB..=GAIN_MAX_DB).contains(&db) {
+    if !db.is_finite() || !(TRACK_GAIN_MIN_DB..=TRACK_GAIN_MAX_DB).contains(&db) {
         return Err(invalid(
             field,
-            format!("{field} must be a number between {GAIN_MIN_DB} and {GAIN_MAX_DB} dB."),
+            format!(
+                "{field} must be a number between {TRACK_GAIN_MIN_DB} and {TRACK_GAIN_MAX_DB} dB."
+            ),
         ));
     }
     Ok(())
@@ -995,5 +996,19 @@ pub(super) fn compile(
             ToolErrorCode::NotFound,
             "Unknown music edit operation.",
         )),
+    }
+}
+
+#[cfg(test)]
+mod gain_validation_tests {
+    use super::check_gain;
+
+    #[test]
+    fn track_gain_validation_rejects_non_finite_and_out_of_range_values() {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -90.001, 6.001] {
+            assert!(check_gain(value, "gain_db").is_err(), "{value}");
+        }
+        assert!(check_gain(-90.0, "gain_db").is_ok());
+        assert!(check_gain(6.0, "gain_db").is_ok());
     }
 }

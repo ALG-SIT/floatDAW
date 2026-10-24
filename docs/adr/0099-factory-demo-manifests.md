@@ -15,6 +15,8 @@ Factory demoは`factory/demos/<id>/`に置く。`demo.json` format 1は`sample_r
 
 `float_tools::demos::build_demo`は新規プロジェクトへ全mediaをimportし、各Batchを`ExecuteSafe`で`CommandBus::apply_batch`する。demoも通常編集と同じ検証、diff、記録を通り、別プロジェクト formatを増やさない。マニフェスト内のUUIDはすべて新規値へ置換する。`<instance>:<param>`や`track:<id>:fader`など複合automation targetも含む。同じdemoから作ったプロジェクト間で識別情報を共有しない。media パスは相対パスで`..`を含まず、demo ディレクトリまたはfactory ディレクトリ内に解決する。
 
+Factory manifestは保存済みのProject初期状態を組み立てる入力である。編集可能なtrack fader範囲より高い既存値は、通常CommandBusでは上限値で構築し、返却するProjectの保存状態に元の有限値を復元する。この互換処理は同梱factory manifestの読み込みだけに置き、一般のCommandBus、Production API、ユーザー編集には例外を設けない。
+
 `factory/`はTauriのバンドルリソースとする。`float_tools::factory_dir`は`FLOAT_FACTORY_DIR`、実行ファイルに付属するリソース（macOSバンドル、Windows/Linuxのパッケージ配置）、開発・テスト用のソースツリーの順に探索し、ヘッドレスとデスクトップで同じファイルを使う。
 
 マニフェストは完成したFloat プロジェクトからdemo export toolで生成する（`project.json`からCommand群へ変換）。factory テストは全demoを構築し、内蔵プラグインのみの利用と、指定sectionがfinite・unclipped・無音でないことを確認する。

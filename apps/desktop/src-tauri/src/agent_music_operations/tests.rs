@@ -443,7 +443,7 @@ fn create_midi_part_warns_without_blocking() {
     let (_, edit) = apply(
         &empty(),
         "create_midi_part",
-        json!({"name": "Pad", "instrument": "Float Synth", "bars": "1", "gain_db": 9.0,
+        json!({"name": "Pad", "instrument": "Float Synth", "bars": "1", "gain_db": 6.0,
                "notes": "1:1 C4 2\n1:2 C4 1\n1:1 E4 1\n1:1 G4 1\n"}),
     );
     assert!(
@@ -451,11 +451,7 @@ fn create_midi_part_warns_without_blocking() {
         "{:?}",
         edit.warnings
     );
-    assert!(
-        edit.warnings.iter().any(|w| w.contains("above +6 dB")),
-        "{:?}",
-        edit.warnings
-    );
+    assert!(edit.warnings.iter().any(|w| w.contains("overlap")));
 }
 
 #[test]
@@ -626,12 +622,12 @@ fn set_track_mix_sets_absolute_and_relative_gain() {
         json!({"track": "Bass", "gain_change_db": 3.0}),
     );
     assert_eq!(louder.tracks()[0].volume().get(), -1.5);
-    let (_, hot) = apply(
+    let (at_top, _) = apply(
         &next,
         "set_track_mix",
-        json!({"track": "Bass", "gain_change_db": 20.0}),
+        json!({"track": "Bass", "gain_change_db": 10.5}),
     );
-    assert!(hot.warnings.iter().any(|w| w.contains("above +6 dB")));
+    assert_eq!(at_top.tracks()[0].volume().get(), 6.0);
     let (_, quiet) = apply(
         &next,
         "set_track_mix",
@@ -644,6 +640,9 @@ fn set_track_mix_sets_absolute_and_relative_gain() {
         json!({"track": "Bass", "gain_db": 1.0, "gain_change_db": 1.0}),
         json!({"track": "Bass", "pan": 1.5}),
         json!({"track": "Bass", "gain_db": 500.0}),
+        json!({"track": "Bass", "gain_change_db": 10.6}),
+        json!({"track": "Bass", "gain_db": -90.1}),
+        json!({"track": "Bass", "gain_db": 6.1}),
         json!({"track": "Nope", "gain_db": 1.0}),
     ] {
         assert!(

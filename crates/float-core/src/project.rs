@@ -872,6 +872,7 @@ pub fn builtin_effect_parameters(
         "float.saturator" => Some(float_dsp::SATURATOR_PARAMETERS),
         "float.chorus" => Some(float_dsp::CHORUS_PARAMETERS),
         "float.gate" => Some(float_dsp::GATE_PARAMETERS),
+        "float.preamp" => Some(float_dsp::PREAMP_PARAMETERS),
         _ => None,
     }
 }
@@ -2370,9 +2371,7 @@ impl Project {
             let mut copy = self.track(*id).expect("validated source").clone();
             copy.id = track_ids[id];
             copy.name = format!("{} (copy)", copy.name);
-            for clip in copy.clips_mut() {
-                clip.id = crate::ClipId::from_uuid(remap(clip.id.as_uuid(), 0x636c6970));
-            }
+            copy.clips_mut().clear();
             for effect in copy.chain_mut() {
                 effect.id = instance_ids[&effect.id];
                 effect.stable_slot_id = slot(effect.id);

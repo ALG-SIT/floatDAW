@@ -103,7 +103,7 @@ Agentの音色保存から状態を取り込む場合も、呼び出し元の権
 
 captureと編集は分離したCommandBus上で検証する。capture、権限検査、graph構築、commitが成功した時点でlive busを差し替える。失敗時はlive project、revision、Undo/Redoを保持する。captureの参照は既存のblob保存とGC候補登録を使い、ユーザーのUndo entryを追加しない。停止、capture予約、native gestureの条件を満たせない編集は拒否する。
 
-`DuplicateTracks` は選択全体を1つのCommandとして複製する。コピー元に実行中の外部processorがあれば、複製前に最新stateを同じcapture処理で保存する。トラック、clip、plugin instance、stable slot、automation laneのIDはtransaction seedから決定的に作る。メディアとstate blobは不変の参照を共有する。選択内の宛先へ送るSENDはコピー先へ付け替え、選択外へのSENDは同じ宛先を使う。選択外からの入力SENDは複製しない。master、空選択、重複入力、不正ID、ID衝突は拒否する。
+`DuplicateTracks` は選択全体を1つのCommandとして複製する。コピー元に実行中の外部processorがあれば、複製前に最新stateを同じcapture処理で保存する。トラック、plugin instance、stable slot、automation laneのIDはtransaction seedから決定的に作る。コピー先のリージョンは空にし、コピー元のclipとmedia参照は変えない。メディアとstate blobは不変の参照を共有する。選択内の宛先へ送るSENDはコピー先へ付け替え、選択外へのSENDは同じ宛先を使う。選択外からの入力SENDは複製しない。master、空選択、重複入力、不正ID、ID衝突は拒否する。
 
 異なるplugin typeへの`ReplacePluginChain`は新しいinstance状態を作る。同じUUIDを再利用する場合も、旧typeのvendor blobを新typeへ適用しない。保存schemaの変更はない。
 

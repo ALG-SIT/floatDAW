@@ -7,12 +7,32 @@ use serde_json::Value;
 use crate::{ToolError, ToolErrorCode};
 
 /// v3 §6 command envelope schema version.
-pub const COMMAND_SCHEMA_VERSION: u32 = 13;
+pub const COMMAND_SCHEMA_VERSION: u32 = 14;
 
 /// Returns the Batch-visible command schema containing no Planned commands.
 pub fn published_command_schema() -> Value {
-    serde_json::to_value(schema_for!(Command))
-        .expect("schemars Command schema must serialize to JSON")
+    let mut schema = serde_json::to_value(schema_for!(Command))
+        .expect("schemars Command schema must serialize to JSON");
+    constrain_track_volume_schema(&mut schema);
+    schema
+}
+
+fn constrain_track_volume_schema(schema: &mut Value) {
+    let Some(volume) = schema["$defs"]["TrackParam"]["oneOf"]
+        .as_array_mut()
+        .and_then(|variants| {
+            variants
+                .iter_mut()
+                .find(|variant| variant["properties"]["type"]["const"] == "volume")
+        })
+    else {
+        return;
+    };
+    volume["properties"]["value"] = serde_json::json!({
+        "type": "number",
+        "minimum": float_core::TRACK_GAIN_MIN_DB,
+        "maximum": float_core::TRACK_GAIN_MAX_DB
+    });
 }
 
 /// Returns one full tagged Command envelope schema for a published kind.
@@ -141,5 +161,15 @@ mod tests {
         assert!(serde_json::to_vec(&schema).unwrap().len() < 4000);
         assert!(schema["$defs"].get("MidiClipContent").is_none());
         assert!(schema["$defs"].get("SetTrackParam").is_some());
+        assert_eq!(COMMAND_SCHEMA_VERSION, 14);
+        let volume = &schema["$defs"]["TrackParam"]["oneOf"];
+        let volume = volume
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|variant| variant["properties"]["type"]["const"] == "volume")
+            .unwrap();
+        assert_eq!(volume["properties"]["value"]["minimum"], -90.0);
+        assert_eq!(volume["properties"]["value"]["maximum"], 6.0);
     }
 }

@@ -823,6 +823,240 @@ fn repeated_track_previews_then_commit_do_not_mutate_state_or_click() {
 }
 
 #[test]
+fn track_gain_preview_rejects_invalid_values_before_live_write() {
+    let media = media_id(47_002);
+    let source = vec![0.25_f32; 64 * 80];
+    let track = audio_track(
+        47_002,
+        vec![audio_clip(47_002, media, 0, 0, source.len() as i64)],
+        TrackMixState::default(),
+    );
+    let mut service = build_service(
+        build_project(vec![track], &[media]),
+        media_map(&[(media, 1, &source)]),
+    );
+    let before = service.snapshot();
+    let mut rt = service.take_rt_processor().unwrap();
+    let mut output = [0.0_f32; 128];
+
+    assert!(
+        service.preview_track_param(track_id(47_002), &TrackParam::Volume(Db::new(6.0).unwrap()),)
+    );
+    for _ in 0..8 {
+        output.fill(0.0);
+        rt.process(&mut output);
+    }
+    let legal_output = output;
+    for value in [9.0, -90.001, 6.001] {
+        assert!(
+            !service.preview_track_param(
+                track_id(47_002),
+                &TrackParam::Volume(Db::new(value).unwrap()),
+            ),
+            "{value} dB must be rejected",
+        );
+    }
+    output.fill(0.0);
+    rt.process(&mut output);
+    assert_eq!(
+        output, legal_output,
+        "rejected writes leave the live gain intact"
+    );
+    assert_eq!(
+        service.snapshot(),
+        before,
+        "preview never changes project state"
+    );
+}
+
+#[test]
+fn legacy_gain_preview_cancel_restores_authoritative_live_audio() {
+    let media = media_id(47_003);
+    let source = vec![0.25_f32; 64 * 128];
+    let mix = TrackMixState {
+        volume: Db::new(12.0).unwrap(),
+        ..TrackMixState::default()
+    };
+    let track = audio_track(
+        47_003,
+        vec![audio_clip(47_003, media, 0, 0, source.len() as i64)],
+        mix,
+    );
+    let original = build_project(vec![track], &[media]);
+    let dir = tempfile::tempdir().unwrap();
+    let mut save_service = build_service(original, media_map(&[(media, 1, &source)]));
+    save_service
+        .save_project(dir.path(), "legacy-gain-fixture")
+        .unwrap();
+    save_service.shutdown().unwrap();
+    let loaded = float_persist::load_project(dir.path())
+        .into_loaded()
+        .unwrap();
+    let mut service = build_service(loaded.project().clone(), media_map(&[(media, 1, &source)]));
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    let mut output = [0.0_f32; 128];
+    for _ in 0..32 {
+        rt.process(&mut output);
+    }
+    let expected_12_db = 0.25_f32 * 10.0_f32.powf(12.0 / 20.0);
+    assert!(
+        (output[0] - expected_12_db).abs() < 0.001,
+        "legacy 12 dB project gain did not play: {}",
+        output[0]
+    );
+    assert!(
+        service.preview_track_param(track_id(47_003), &TrackParam::Volume(Db::new(6.0).unwrap()))
+    );
+    for _ in 0..32 {
+        rt.process(&mut output);
+    }
+    let preview_sample = output[0];
+    let before_reject = service.snapshot();
+    assert!(
+        !service.preview_track_param(track_id(47_003), &TrackParam::Volume(Db::new(9.0).unwrap()))
+    );
+    assert_eq!(before_reject.project().tracks()[0].volume().get(), 12.0);
+    let after_reject = service.snapshot();
+    assert_eq!(after_reject.revision(), before_reject.revision());
+    assert_eq!(after_reject.project(), before_reject.project());
+    assert_eq!(after_reject.history(), before_reject.history());
+    for _ in 0..32 {
+        rt.process(&mut output);
+    }
+    assert!(
+        (output[0] - preview_sample).abs() < 0.001,
+        "rejected gain edit changed live output"
+    );
+    assert!(service.preview_track_param(
+        track_id(47_003),
+        &TrackParam::Volume(Db::new(12.0).unwrap())
+    ));
+    for _ in 0..32 {
+        rt.process(&mut output);
+    }
+    assert!(
+        (output[0] - expected_12_db).abs() < 0.001,
+        "restored live output {} did not match 12 dB gain {expected_12_db}",
+        output[0]
+    );
+    assert_eq!(
+        service.snapshot().project().tracks()[0].volume().get(),
+        12.0
+    );
+    drop(rt);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn gain_automation_release_without_lane_does_not_write_release_value() {
+    let media = media_id(47_004);
+    let source = vec![0.25_f32; 64 * 4];
+    let track = audio_track(
+        47_004,
+        vec![audio_clip(47_004, media, 0, 0, source.len() as i64)],
+        TrackMixState::default(),
+    );
+    let mut service = build_service(
+        build_project(vec![track], &[media]),
+        media_map(&[(media, 1, &source)]),
+    );
+    service
+        .event_sender()
+        .send(
+            64,
+            BlockEvent {
+                sample_offset: 0,
+                event: RtEvent::SetParam {
+                    track: track_id(47_004),
+                    parameter: RtTrackParameter::GainDb,
+                    value: 12.0,
+                    write: Some(AutomationWrite::TouchEnd),
+                },
+            },
+        )
+        .unwrap();
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    let mut output = [0.0_f32; 128];
+    rt.process(&mut output);
+    assert!(
+        (output[0] - 0.25).abs() < 0.001,
+        "release value was written without an active lane: {}",
+        output[0]
+    );
+    drop(rt);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn fader_release_end_restores_automation_audio_value() {
+    let media = media_id(47_005);
+    let source = vec![0.25_f32; 64 * 128];
+    let track = audio_track(
+        47_005,
+        vec![audio_clip(47_005, media, 0, 0, source.len() as i64)],
+        TrackMixState::default(),
+    );
+    let target = format!("track:{}:fader", track_id(47_005).as_uuid());
+    let mut bus = CommandBus::new(build_project(vec![track], &[media]));
+    bus.apply_batch(
+        Batch::new(
+            "Create zero dB fader lane",
+            vec![Command::AddAutomationPoint(AddAutomationPoint {
+                target,
+                at: ClipPlacement::Absolute {
+                    start: SampleTime::new(0).unwrap(),
+                },
+                value: 0.0,
+                curve: None,
+            })],
+        ),
+        ApplyContext::execute(
+            Actor::User,
+            Timestamp::new(1),
+            CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 4),
+        ),
+    )
+    .unwrap();
+    let mut service = EngineService::new(bus, media_map(&[(media, 1, &source)]), 8).unwrap();
+    let target = service.snapshot().project().tracks()[0].automation()[0]
+        .target()
+        .clone();
+    assert!(
+        service
+            .preview_automation_value(target.clone(), 6.0, false)
+            .unwrap()
+    );
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    let mut output = [0.0_f32; 128];
+    for _ in 0..32 {
+        rt.process(&mut output);
+    }
+    let touched = output[0];
+    assert!(
+        touched > 0.49 && touched < 0.51,
+        "touch did not produce 6 dB audio: {touched}"
+    );
+    assert!(
+        service
+            .preview_automation_value(target, 12.0, true)
+            .unwrap()
+    );
+    for _ in 0..32 {
+        rt.process(&mut output);
+    }
+    assert!(
+        (output[0] - 0.25).abs() < 0.001,
+        "end=true did not restore the zero dB automation value: {}",
+        output[0]
+    );
+    drop(rt);
+    service.shutdown().unwrap();
+}
+
+#[test]
 fn legacy_five_millisecond_large_delta_exceeds_click_threshold() {
     let start = 0.25_f32 * 10.0_f32.powf(-40.0 / 20.0);
     let end = 0.25_f32;

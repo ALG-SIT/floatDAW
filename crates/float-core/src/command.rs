@@ -24,6 +24,16 @@ use crate::{
 /// command cannot make the project allocate an unbounded slot list.
 pub const MAX_PLUGIN_MEDIA_SLOTS: usize = 128;
 
+/// Lowest track fader gain accepted by editable commands, in dB.
+pub const TRACK_GAIN_MIN_DB: f64 = -90.0;
+/// Highest track fader gain accepted by editable commands, in dB.
+pub const TRACK_GAIN_MAX_DB: f64 = 6.0;
+
+/// Returns whether a new track-fader gain value is inside the editable range.
+pub fn is_track_gain_db_valid(value: f64) -> bool {
+    value.is_finite() && (TRACK_GAIN_MIN_DB..=TRACK_GAIN_MAX_DB).contains(&value)
+}
+
 /// v3 §3.2: command validation, dry-run, and availability failures.
 #[derive(Clone, Debug, Error, PartialEq)]
 pub enum CommandError {
@@ -106,6 +116,16 @@ pub enum CommandError {
         /// Inclusive minimum accepted value.
         min: f64,
         /// Inclusive maximum accepted value.
+        max: f64,
+    },
+    /// A track fader gain exceeded the visible mixer fader range.
+    #[error("track gain must be in [{min}, {max}] dB, got {value}")]
+    TrackGainOutOfRange {
+        /// Rejected track gain in dB.
+        value: f64,
+        /// Inclusive minimum accepted gain.
+        min: f64,
+        /// Inclusive maximum accepted gain.
         max: f64,
     },
     /// An effect chain index was past the end of the chain.
@@ -733,8 +753,9 @@ pub enum TrackParam {
 /// Duplicates a track selection in one reversible transaction.
 ///
 /// The server allocates `seed` once; dry-run, commit, and history replay derive
-/// the same new IDs from it. Outgoing sends follow copied destinations when
-/// both endpoints are selected; immutable media and state blobs stay shared.
+/// the same new IDs from it. Copies contain no clips. Outgoing sends follow
+/// copied destinations when both endpoints are selected; immutable media and
+/// plug-in state blobs stay shared.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DuplicateTracks {
     /// Distinct non-master sources. Each copy is inserted after its source.
@@ -3036,7 +3057,7 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
             require_non_empty("automation target", &command.target)?;
             let target = parse_automation_target(&command.target)?;
             validate_automation_value(&target, command.value)?;
-            validate_automation_value(&target, command.expected.value)?;
+            validate_automation_finite(command.expected.value)?;
             validate_curve_shape(command.expected.curve)?;
             if command.at.timebase() != command.expected.at.timebase() {
                 return Err(CommandError::DurationDomainMismatch);
@@ -3044,8 +3065,8 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
         }
         Command::DeleteAutomationPoint(command) => {
             require_non_empty("automation target", &command.target)?;
-            let target = parse_automation_target(&command.target)?;
-            validate_automation_value(&target, command.expected.value)?;
+            parse_automation_target(&command.target)?;
+            validate_automation_finite(command.expected.value)?;
             validate_curve_shape(command.expected.curve)?;
         }
         Command::SetAutomationCurve(command) => {
@@ -5100,21 +5121,24 @@ fn validate_automation_value(
     target: &ParsedAutomationTarget,
     value: f64,
 ) -> Result<(), CommandError> {
+    validate_automation_finite(value)?;
+    match target {
+        ParsedAutomationTarget::TrackFader(_) => validate_track_gain_db(value)?,
+        ParsedAutomationTarget::TrackPan(_) => {
+            Pan::new(value)?;
+        }
+        ParsedAutomationTarget::Plugin { .. } => {}
+    }
+    Ok(())
+}
+
+fn validate_automation_finite(value: f64) -> Result<(), CommandError> {
     if !value.is_finite() {
         return Err(ClipModelError::NonFiniteValue {
             field: "automation value",
             value,
         }
         .into());
-    }
-    match target {
-        ParsedAutomationTarget::TrackFader(_) => {
-            Db::new(value)?;
-        }
-        ParsedAutomationTarget::TrackPan(_) => {
-            Pan::new(value)?;
-        }
-        ParsedAutomationTarget::Plugin { .. } => {}
     }
     Ok(())
 }
@@ -5130,12 +5154,24 @@ fn require_non_empty(field: &'static str, value: &str) -> Result<(), CommandErro
 fn validate_track_param(value: TrackParam) -> Result<(), CommandError> {
     match value {
         TrackParam::Volume(value) => {
-            Db::new(value.get())?;
+            validate_track_gain_db(value.get())?;
         }
         TrackParam::Pan(value) => {
             Pan::new(value.get())?;
         }
         TrackParam::Mute(_) | TrackParam::Solo(_) => {}
+    }
+    Ok(())
+}
+
+fn validate_track_gain_db(value: f64) -> Result<(), CommandError> {
+    Db::new(value)?;
+    if !is_track_gain_db_valid(value) {
+        return Err(CommandError::TrackGainOutOfRange {
+            value,
+            min: TRACK_GAIN_MIN_DB,
+            max: TRACK_GAIN_MAX_DB,
+        });
     }
     Ok(())
 }

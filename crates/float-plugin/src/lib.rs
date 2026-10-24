@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use float_dsp::{
     BiquadCoefficients, CHORUS_PARAMETERS, COMPRESSOR_PARAMETERS, Chorus, Compressor,
     DELAY_PARAMETERS, DRUM_PARAMETERS, DrumSynth, EQ_PARAMETERS, GATE_PARAMETERS,
-    LIMITER_PARAMETERS, Limiter, NoiseGate, PadSample, ParameterMetadata, PolySynth,
-    REVERB_PARAMETERS, Reverb, SAMPLER_PARAMETERS, SATURATOR_PARAMETERS, SYNTH_PARAMETERS, Sampler,
-    Saturator, StereoDelay, StereoProcessor, ThreeBandEq,
+    LIMITER_PARAMETERS, Limiter, NoiseGate, PREAMP_PARAMETERS, PadSample, ParameterMetadata,
+    PolySynth, Preamp, REVERB_PARAMETERS, Reverb, SAMPLER_PARAMETERS, SATURATOR_PARAMETERS,
+    SYNTH_PARAMETERS, Sampler, Saturator, StereoDelay, StereoProcessor, ThreeBandEq,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -491,6 +491,8 @@ pub enum RtPluginProcessor {
     Chorus(Box<Chorus>),
     /// Float hysteretic noise gate.
     NoiseGate(Box<NoiseGate>),
+    /// Float transparent gain and soft-saturating preamp.
+    Preamp(Box<Preamp>),
     /// Fixed sample delay used by latency-reporting processors and PDC tests.
     Delay(RtDelay),
 }
@@ -536,6 +538,7 @@ impl RtPluginProcessor {
             "float.saturator" => Self::Saturator(Box::new(Saturator::new(sample_rate))),
             "float.chorus" => Self::Chorus(Box::new(Chorus::new(sample_rate))),
             "float.gate" => Self::NoiseGate(Box::new(NoiseGate::new(sample_rate))),
+            "float.preamp" => Self::Preamp(Box::new(Preamp::new(sample_rate))),
             "test.latency" => Self::Delay(RtDelay::new(latency_samples)),
             _ => return Err(PluginError::NotFound(id.to_owned())),
         };
@@ -639,6 +642,7 @@ impl RtPluginProcessor {
             Self::Saturator(processor) => processor.set_parameter(id, value),
             Self::Chorus(processor) => processor.set_parameter(id, value),
             Self::NoiseGate(processor) => processor.set_parameter(id, value),
+            Self::Preamp(processor) => processor.set_parameter(id, value),
             Self::Delay(_) => false,
         }
     }
@@ -659,6 +663,7 @@ impl RtPluginProcessor {
             Self::Saturator(_) => SATURATOR_PARAMETERS,
             Self::Chorus(_) => CHORUS_PARAMETERS,
             Self::NoiseGate(_) => GATE_PARAMETERS,
+            Self::Preamp(_) => PREAMP_PARAMETERS,
             Self::Delay(_) => &[],
         }
     }
@@ -670,6 +675,9 @@ impl RtPluginProcessor {
             (
                 Self::Reverb(_),
                 "predelay_ms" | "room_size" | "damping" | "width" | "mix"
+            ) | (
+                Self::Preamp(_),
+                "mode" | "input_gain_db" | "drive_db" | "output_gain_db"
             )
         )
     }
@@ -693,6 +701,7 @@ impl RtPluginProcessor {
             Self::Saturator(processor) => processor.process_frame(left, right),
             Self::Chorus(processor) => processor.process_frame(left, right),
             Self::NoiseGate(processor) => processor.process_frame(left, right),
+            Self::Preamp(processor) => processor.process_frame(left, right),
             Self::Delay(processor) => processor.process_frame(left, right),
         }
     }
@@ -823,6 +832,7 @@ impl RtPluginProcessor {
             Self::Saturator(processor) => processor.reset(),
             Self::Chorus(processor) => processor.reset(),
             Self::NoiseGate(processor) => processor.reset(),
+            Self::Preamp(processor) => processor.reset(),
             Self::Delay(processor) => processor.reset(),
         }
     }
@@ -1302,6 +1312,7 @@ impl PluginBackend for BuiltInBackend {
             "float.saturator",
             "float.chorus",
             "float.gate",
+            "float.preamp",
         ]
         .into_iter()
         .map(|id| PluginDescriptor {
@@ -1320,6 +1331,7 @@ impl PluginBackend for BuiltInBackend {
                 "float.limiter" => "Float Limiter",
                 "float.saturator" => "Float Saturator",
                 "float.chorus" => "Float Chorus",
+                "float.preamp" => "Float Preamp",
                 _ => "Float Noise Gate",
             }
             .to_owned(),
@@ -1354,6 +1366,7 @@ impl PluginBackend for BuiltInBackend {
             "float.saturator" => Ok(Box::new(DspInstance::saturator(sample_rate))),
             "float.chorus" => Ok(Box::new(DspInstance::chorus(sample_rate))),
             "float.gate" => Ok(Box::new(DspInstance::gate(sample_rate))),
+            "float.preamp" => Ok(Box::new(DspInstance::preamp(sample_rate))),
             _ => Err(PluginError::NotFound(id.id.clone())),
         }
     }
@@ -1371,6 +1384,7 @@ enum DspCore {
     Saturator(Box<Saturator>),
     Chorus(Box<Chorus>),
     Gate(Box<NoiseGate>),
+    Preamp(Box<Preamp>),
 }
 
 struct DspInstance {
@@ -1451,6 +1465,13 @@ impl DspInstance {
         }
     }
 
+    fn preamp(sample_rate: u32) -> Self {
+        Self {
+            kind: "float.preamp",
+            core: DspCore::Preamp(Box::new(Preamp::new(sample_rate))),
+        }
+    }
+
     fn core(&self) -> &dyn StereoProcessor {
         match &self.core {
             DspCore::Eq(value) => value.as_ref(),
@@ -1464,6 +1485,7 @@ impl DspInstance {
             DspCore::Saturator(value) => value.as_ref(),
             DspCore::Chorus(value) => value.as_ref(),
             DspCore::Gate(value) => value.as_ref(),
+            DspCore::Preamp(value) => value.as_ref(),
         }
     }
 
@@ -1480,6 +1502,7 @@ impl DspInstance {
             DspCore::Saturator(value) => value.as_mut(),
             DspCore::Chorus(value) => value.as_mut(),
             DspCore::Gate(value) => value.as_mut(),
+            DspCore::Preamp(value) => value.as_mut(),
         }
     }
 }
@@ -1504,6 +1527,7 @@ impl PluginInstance for DspInstance {
             DspCore::Saturator(_) => SATURATOR_PARAMETERS,
             DspCore::Chorus(_) => CHORUS_PARAMETERS,
             DspCore::Gate(_) => GATE_PARAMETERS,
+            DspCore::Preamp(_) => PREAMP_PARAMETERS,
         }
     }
 
@@ -2900,6 +2924,7 @@ mod tests {
             ("float.saturator", SATURATOR_PARAMETERS),
             ("float.chorus", CHORUS_PARAMETERS),
             ("float.gate", GATE_PARAMETERS),
+            ("float.preamp", float_dsp::PREAMP_PARAMETERS),
         ] {
             assert!(descriptors.iter().any(|item| item.plugin_id.id == id));
             let plugin_id = PluginId {

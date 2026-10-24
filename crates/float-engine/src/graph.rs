@@ -4449,6 +4449,16 @@ impl CompiledGraph {
                         lane.values.apply_write(write, value);
                         return;
                     }
+                    if matches!(
+                        write,
+                        Some(
+                            AutomationWrite::TouchEnd
+                                | AutomationWrite::Resume
+                                | AutomationWrite::LatchEnd
+                        )
+                    ) {
+                        return;
+                    }
                     match parameter {
                         RtTrackParameter::GainDb => {
                             track.gain_db_bits.store(value.to_bits(), Ordering::Release);

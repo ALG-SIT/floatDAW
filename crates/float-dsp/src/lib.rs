@@ -9,12 +9,14 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 
 mod drum_synth;
 pub mod mix_features;
+pub mod preamp;
 mod sampler;
 
 pub use drum_synth::{
     DRUM_DECAY_FULL_MS, DRUM_PAD_COUNT, DRUM_PARAMETERS, DrumSynth, PadSample, drum_pad_note,
     drum_pad_parameter_prefix, drum_parameter_default,
 };
+pub use preamp::{PREAMP_PARAMETERS, Preamp, PreampMode};
 pub use sampler::{
     SAMPLER_DEFAULT_ROOT_NOTE, SAMPLER_PARAMETERS, SAMPLER_VOICE_COUNT, SAMPLER_ZONE_COUNT,
     SAMPLER_ZONE_IDS, Sampler, sampler_parameter_default, sampler_zone_parameter_prefix,
@@ -4294,7 +4296,8 @@ mod tests {
         let saturator = Saturator::new(48_000);
         let chorus = Chorus::new(48_000);
         let gate = NoiseGate::new(48_000);
-        let mut outputs = [[0.25_f32, -0.25_f32]; 6];
+        let preamp = Preamp::new(48_000);
+        let mut outputs = [[0.25_f32, -0.25_f32]; 7];
         assert_no_alloc::reset_violation_count();
         assert_no_alloc::assert_no_alloc(|| {
             for _ in 0..4_096 {
@@ -4310,6 +4313,8 @@ mod tests {
                 chorus.process_frame(left, right);
                 let [left, right] = &mut outputs[5];
                 gate.process_frame(left, right);
+                let [left, right] = &mut outputs[6];
+                preamp.process_frame(left, right);
             }
         });
         assert_eq!(assert_no_alloc::violation_count(), 0);

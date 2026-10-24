@@ -396,6 +396,14 @@ mod tests {
                 "test",
             )
             .unwrap_or_else(|error| panic!("{id}: {error}"));
+            if *id == "kaleido" {
+                let trumpet = project
+                    .tracks()
+                    .iter()
+                    .find(|track| track.name() == "Trumpet")
+                    .expect("kaleido includes its Trumpet track");
+                assert_eq!(trumpet.volume().get(), 9.0);
+            }
             for effect in project.tracks().iter().flat_map(|t| t.chain()) {
                 assert_eq!(
                     effect.plugin_id().backend,

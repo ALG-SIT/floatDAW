@@ -2399,7 +2399,10 @@ impl EngineService {
         };
         let event = match &target {
             AutomationTarget::TrackFader { track } => {
-                if !(-120.0..=24.0).contains(&value) {
+                if !end && !float_core::is_track_gain_db_valid(value) {
+                    return Ok(false);
+                }
+                if end && float_core::Db::new(value).is_err() {
                     return Ok(false);
                 }
                 RtEvent::SetParam {
@@ -3060,6 +3063,20 @@ impl EngineService {
 
     /// Writes a live compiled-graph target without CommandBus or project-state mutation.
     pub fn preview_track_param(&self, track: TrackId, value: &TrackParam) -> bool {
+        if let TrackParam::Volume(volume) = value
+            && !float_core::is_track_gain_db_valid(volume.get())
+        {
+            let authoritative = self
+                .bus
+                .project()
+                .tracks()
+                .iter()
+                .find(|candidate| candidate.id() == track)
+                .map(|candidate| candidate.volume().get());
+            return authoritative == Some(volume.get())
+                && volume.get().is_finite()
+                && self.runtime.restore_track_param(track, value);
+        }
         self.runtime.preview_track_param(track, value)
     }
 
@@ -11829,6 +11846,27 @@ mod async_plugin_capture_tests {
             )
             .unwrap();
 
+        let before_rejections = service.snapshot().unwrap();
+        for value in [9.0, -90.001, 6.001, f64::NAN, f64::INFINITY] {
+            assert!(
+                !service
+                    .preview_automation_value(target.clone(), value, false)
+                    .unwrap(),
+                "invalid fader preview {value} must be rejected",
+            );
+        }
+        let after_rejections = service.snapshot().unwrap();
+        assert_eq!(after_rejections.revision(), before_rejections.revision());
+        assert_eq!(after_rejections.project(), before_rejections.project());
+
+        for value in [-90.0, 6.0] {
+            assert!(
+                service
+                    .preview_automation_value(target.clone(), value, false)
+                    .unwrap()
+            );
+        }
+
         assert!(
             service
                 .preview_automation_value(target.clone(), -3.0, false)
@@ -11842,7 +11880,7 @@ mod async_plugin_capture_tests {
         );
         assert!(
             service
-                .preview_automation_value(target.clone(), -3.0, true)
+                .preview_automation_value(target.clone(), -120.0, true)
                 .unwrap()
         );
 
