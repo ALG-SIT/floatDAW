@@ -297,14 +297,14 @@ describe("track color picker & context menu popovers", () => {
     const colorChip = host.querySelector<HTMLButtonElement>(".track-color-chip")!;
     expect(colorChip.getAttribute("aria-expanded")).toBe("false");
     expect(colorChip.getAttribute("aria-haspopup")).toBe("dialog");
-    expect(host.querySelector(".track-color-palette")).toBeNull();
+    expect(document.body.querySelector(".track-color-palette")).toBeNull();
 
     // Open color picker
     await act(async () => {
       colorChip.click();
     });
     expect(colorChip.getAttribute("aria-expanded")).toBe("true");
-    const palette = host.querySelector<HTMLDivElement>(".track-color-palette")!;
+    const palette = document.body.querySelector<HTMLDivElement>(".track-color-palette")!;
     expect(palette).not.toBeNull();
     expect(palette.getAttribute("role")).toBe("dialog");
 
@@ -313,7 +313,7 @@ describe("track color picker & context menu popovers", () => {
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     });
 
-    expect(host.querySelector(".track-color-palette")).toBeNull();
+    expect(document.body.querySelector(".track-color-palette")).toBeNull();
     expect(colorChip.getAttribute("aria-expanded")).toBe("false");
     expect(document.activeElement).toBe(colorChip);
   });
@@ -333,23 +333,23 @@ describe("track color picker & context menu popovers", () => {
     await act(async () => {
       colorChip.click();
     });
-    expect(host.querySelector(".track-color-palette")).not.toBeNull();
+    expect(document.body.querySelector(".track-color-palette")).not.toBeNull();
 
     await act(async () => {
       document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
     });
-    expect(host.querySelector(".track-color-palette")).toBeNull();
+    expect(document.body.querySelector(".track-color-palette")).toBeNull();
 
     // 2. Outside focus dismiss
     await act(async () => {
       colorChip.click();
     });
-    expect(host.querySelector(".track-color-palette")).not.toBeNull();
+    expect(document.body.querySelector(".track-color-palette")).not.toBeNull();
 
     await act(async () => {
       document.body.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
     });
-    expect(host.querySelector(".track-color-palette")).toBeNull();
+    expect(document.body.querySelector(".track-color-palette")).toBeNull();
   });
 
   it("context menu dismisses on Escape and restores trigger focus", async () => {
@@ -364,14 +364,14 @@ describe("track color picker & context menu popovers", () => {
     const menuButton = host.querySelector<HTMLButtonElement>(".track-menu")!;
     expect(menuButton.getAttribute("aria-expanded")).toBe("false");
     expect(menuButton.getAttribute("aria-haspopup")).toBe("menu");
-    expect(host.querySelector(".track-context-menu")).toBeNull();
+    expect(document.body.querySelector(".track-context-menu")).toBeNull();
 
     // Open menu
     await act(async () => {
       menuButton.click();
     });
     expect(menuButton.getAttribute("aria-expanded")).toBe("true");
-    const menu = host.querySelector<HTMLDivElement>(".track-context-menu")!;
+    const menu = document.body.querySelector<HTMLDivElement>(".track-context-menu")!;
     expect(menu).not.toBeNull();
     expect(menu.getAttribute("role")).toBe("menu");
     const menuItems = menu.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]');
@@ -382,7 +382,7 @@ describe("track color picker & context menu popovers", () => {
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     });
 
-    expect(host.querySelector(".track-context-menu")).toBeNull();
+    expect(document.body.querySelector(".track-context-menu")).toBeNull();
     expect(menuButton.getAttribute("aria-expanded")).toBe("false");
     expect(document.activeElement).toBe(menuButton);
   });
@@ -402,23 +402,23 @@ describe("track color picker & context menu popovers", () => {
     await act(async () => {
       menuButton.click();
     });
-    expect(host.querySelector(".track-context-menu")).not.toBeNull();
+    expect(document.body.querySelector(".track-context-menu")).not.toBeNull();
 
     await act(async () => {
       document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
     });
-    expect(host.querySelector(".track-context-menu")).toBeNull();
+    expect(document.body.querySelector(".track-context-menu")).toBeNull();
 
     // 2. Outside focus dismiss
     await act(async () => {
       menuButton.click();
     });
-    expect(host.querySelector(".track-context-menu")).not.toBeNull();
+    expect(document.body.querySelector(".track-context-menu")).not.toBeNull();
 
     await act(async () => {
       document.body.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
     });
-    expect(host.querySelector(".track-context-menu")).toBeNull();
+    expect(document.body.querySelector(".track-context-menu")).toBeNull();
   });
 
   it("closes other picker on opening one", async () => {
@@ -437,35 +437,35 @@ describe("track color picker & context menu popovers", () => {
     await act(async () => {
       colorChip.click();
     });
-    expect(host.querySelector(".track-color-palette")).not.toBeNull();
-    expect(host.querySelector(".track-context-menu")).toBeNull();
+    expect(document.body.querySelector(".track-color-palette")).not.toBeNull();
+    expect(document.body.querySelector(".track-context-menu")).toBeNull();
 
     // Opening context menu closes color picker
     await act(async () => {
       menuButton.click();
     });
-    expect(host.querySelector(".track-color-palette")).toBeNull();
-    expect(host.querySelector(".track-context-menu")).not.toBeNull();
+    expect(document.body.querySelector(".track-color-palette")).toBeNull();
+    expect(document.body.querySelector(".track-context-menu")).not.toBeNull();
 
     // Opening color picker closes context menu
     await act(async () => {
       colorChip.click();
     });
-    expect(host.querySelector(".track-color-palette")).not.toBeNull();
-    expect(host.querySelector(".track-context-menu")).toBeNull();
+    expect(document.body.querySelector(".track-color-palette")).not.toBeNull();
+    expect(document.body.querySelector(".track-context-menu")).toBeNull();
 
     // Clicking "Change color" from context menu opens color picker and closes menu
     await act(async () => {
       menuButton.click();
     });
-    expect(host.querySelector(".track-context-menu")).not.toBeNull();
-    const changeColorBtn = [...host.querySelectorAll<HTMLButtonElement>(".track-context-menu button")]
+    expect(document.body.querySelector(".track-context-menu")).not.toBeNull();
+    const changeColorBtn = [...document.body.querySelectorAll<HTMLButtonElement>(".track-context-menu button")]
       .find((btn) => btn.textContent?.includes("Change color"))!;
     await act(async () => {
       changeColorBtn.click();
     });
-    expect(host.querySelector(".track-color-palette")).not.toBeNull();
-    expect(host.querySelector(".track-context-menu")).toBeNull();
+    expect(document.body.querySelector(".track-color-palette")).not.toBeNull();
+    expect(document.body.querySelector(".track-context-menu")).toBeNull();
   });
 });
 
@@ -679,13 +679,13 @@ describe("inline track rename", () => {
       menuButton.click();
     });
 
-    const renameBtn = [...host.querySelectorAll<HTMLButtonElement>(".track-context-menu button")]
+    const renameBtn = [...document.body.querySelectorAll<HTMLButtonElement>(".track-context-menu button")]
       .find((btn) => btn.textContent?.includes("Rename"))!;
     await act(async () => {
       renameBtn.click();
     });
 
-    expect(host.querySelector(".track-context-menu")).toBeNull();
+    expect(document.body.querySelector(".track-context-menu")).toBeNull();
     expect(host.querySelector(".track-header-title input")).not.toBeNull();
   });
 });
@@ -722,7 +722,7 @@ describe("inline automation clear confirm and menu divider", () => {
     const root = createRoot(host);
     await act(async () => root.render(<I18nProvider initialLanguage="en"><TrackHeader {...defaultProps} /></I18nProvider>));
     await act(async () => host.querySelector<HTMLButtonElement>(".track-menu")!.click());
-    const divider = host.querySelector(".track-context-menu hr[role=separator]")!;
+    const divider = document.body.querySelector(".track-context-menu hr[role=separator]")!;
     expect(divider.nextElementSibling?.classList.contains("track-delete-item")).toBe(true);
     await act(async () => root.unmount());
     host.remove();

@@ -154,7 +154,7 @@ it("TrackHeader automation clear sends the displayed revision through the actual
 
 const deleteTrack = async () => {
   await click(button(header("A"), "A, more actions"));
-  await click(header("A").querySelector(".track-delete-item")!);
+  await click(document.body.querySelector('[role="menu"][aria-label="A, more actions"] .track-delete-item')!);
 };
 const editGain = async () => {
   const gain = header("A").querySelector('[aria-label="A, Gain"]')!;

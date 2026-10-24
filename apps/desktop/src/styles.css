@@ -211,7 +211,7 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 4px; color
 .track-header-title { position:relative; display:grid; grid-template-columns:auto minmax(0,1fr) auto auto; gap:4px; align-items:center; min-height:22px; max-height:22px; }
 .track-header-title strong,.track-header-title input { min-width:0; overflow:hidden; border:0; color:var(--text-primary); background:transparent; font-size:10px; text-overflow:ellipsis; white-space:nowrap; }
 .track-header-title small { color:var(--text-secondary); font-size:7px; }.track-menu { border:0; padding:0 3px; background:transparent; }
-.track-context-menu { position:absolute; z-index:8; top:22px; right:0; display:grid; min-width:130px; border:1px solid var(--line); border-radius:4px; padding:4px; background:var(--surface-1); box-shadow:0 6px 18px var(--shadow-color); }
+.track-context-menu { position:fixed; z-index:1000; top:0; left:0; display:grid; box-sizing:border-box; min-width:130px; overflow-y:auto; border:1px solid var(--line); border-radius:4px; padding:4px; background:var(--surface-1); box-shadow:0 6px 18px var(--shadow-color); }
 .track-context-menu button { border:0; border-radius:2px; padding:4px 8px; text-align:left; background:transparent; font-size:9px; white-space:nowrap; }
 .track-context-menu button:hover:not(:disabled) { background:var(--surface-2); }
 .track-context-menu .track-delete-item { color:var(--danger); }
@@ -221,8 +221,7 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 4px; color
    tracks never shrink, and .track-header is overflow:visible, so the arm button and the
    full-width input select painted over the region layer next to the lane. */
 .track-header-controls { display:grid; grid-template-columns:auto auto repeat(4, minmax(0, 1fr)); grid-template-rows:28px 18px; column-gap:4px; row-gap:2px; align-items:center; }
-/* Row 1 must be able to shrink to the lane; clipping here is a backstop that cannot
-   affect .track-context-menu, which escapes from .track-header-title instead. */
+/* Row 1 must be able to shrink to the lane; the track menu is portaled to body. */
 .track-header-controls { overflow:hidden; }
 .track-header-controls > button { min-width:0; min-height:20px; padding:2px 4px; font-size:8px; }
 /* .peak-meter.horizontal layout is defined below alongside other peak-meter rules */

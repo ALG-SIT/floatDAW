@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isTrackControl, type TrackSelectionModifiers } from "../trackSelection";
 import { createPortal } from "react-dom";
 import type { AutomationTarget, TrackDetail, ParameterMetadata } from "../types";
@@ -111,6 +111,45 @@ export default function TrackHeader({
   const automationPickerTriggerRef = useRef<HTMLButtonElement>(null);
   const automationPickerRef = useRef<HTMLDivElement>(null);
   const automationPickerSearchRef = useRef<HTMLInputElement>(null);
+
+  useLayoutEffect(() => {
+    if (!menu && !pickerOpen) return;
+    const popupRef = menu ? menuRef : colorPaletteRef;
+    const triggerRef = menu ? menuTriggerRef : colorTriggerRef;
+    const positionPopover = () => {
+      const popup = popupRef.current;
+      const trigger = triggerRef.current;
+      if (!popup || !trigger) return;
+      // DOMRects use client pixels; fixed offsets under html/body CSS zoom use CSS
+      // pixels. Measure/clamp in client space, then convert the final offsets.
+      const zoom = (Number.parseFloat(getComputedStyle(document.documentElement).zoom) || 1)
+        * (Number.parseFloat(getComputedStyle(document.body).zoom) || 1);
+      const width = Math.max(0, window.innerWidth - 16);
+      const height = Math.max(0, window.innerHeight - 16);
+      popup.style.minWidth = `${Math.min(menu ? 130 : 0, width / zoom)}px`;
+      popup.style.maxWidth = `${width / zoom}px`;
+      popup.style.maxHeight = `${height / zoom}px`;
+      const anchor = trigger.getBoundingClientRect();
+      const rect = popup.getBoundingClientRect();
+      const below = anchor.bottom + 4;
+      const top = below + rect.height <= window.innerHeight - 8
+        ? below : anchor.top - rect.height - 4;
+      const left = menu ? anchor.right - rect.width : anchor.left;
+      popup.style.left = `${Math.max(8, Math.min(left, window.innerWidth - rect.width - 8)) / zoom}px`;
+      popup.style.top = `${Math.max(8, Math.min(top, window.innerHeight - rect.height - 8)) / zoom}px`;
+    };
+    const onScroll = (event: Event) => {
+      if (event.target instanceof Node && popupRef.current?.contains(event.target)) return;
+      positionPopover();
+    };
+    positionPopover();
+    window.addEventListener("resize", positionPopover);
+    document.addEventListener("scroll", onScroll, true);
+    return () => {
+      window.removeEventListener("resize", positionPopover);
+      document.removeEventListener("scroll", onScroll, true);
+    };
+  }, [menu, pickerOpen]);
 
   useEffect(() => {
     if (!pickerOpen) return;
@@ -357,8 +396,14 @@ export default function TrackHeader({
             aria-label={t("track.chooseColor")}
             aria-expanded={pickerOpen}
             aria-haspopup="dialog"
+            onKeyDown={(event) => {
+              if (pickerOpen && event.key === "Tab" && !event.shiftKey) {
+                event.preventDefault();
+                colorPaletteRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+              }
+            }}
           />
-          {pickerOpen && (
+          {pickerOpen && createPortal(
             <div
               ref={colorPaletteRef}
               className="track-color-palette"
@@ -366,10 +411,12 @@ export default function TrackHeader({
               aria-label={t("track.chooseColor")}
               aria-modal="false"
               style={{
-                position: "absolute",
-                top: "16px",
+                position: "fixed",
+                top: 0,
                 left: 0,
-                zIndex: 10,
+                zIndex: 1000,
+                boxSizing: "border-box",
+                overflowY: "auto",
                 backgroundColor: "var(--surface-2)",
                 border: "1px solid var(--line)",
                 borderRadius: "4px",
@@ -378,12 +425,29 @@ export default function TrackHeader({
                 gridTemplateColumns: "repeat(4, 1fr)",
                 gap: "4px"
               }}
+              onMouseDown={(event) => {
+                // Keep press-time focus stable until the swatch click;
+                // genuine outside focus still dismisses the palette.
+                if (event.button === 0) event.preventDefault();
+              }}
+              onKeyDown={(event) => {
+                if (event.key !== "Tab") return;
+                const swatches = event.currentTarget.querySelectorAll("button");
+                if (event.shiftKey && event.target === swatches[0]) {
+                  event.preventDefault();
+                  colorTriggerRef.current?.focus();
+                } else if (!event.shiftKey && event.target === swatches[swatches.length - 1]) {
+                  setPickerOpen(false);
+                  colorTriggerRef.current?.focus();
+                }
+              }}
               onClick={(e) => e.stopPropagation()}
             >
               {TRACK_COLORS.map((c) => (
                 <button
                   key={c}
                   type="button"
+                  tabIndex={0}
                   style={{
                     width: "16px",
                     height: "16px",
@@ -400,7 +464,8 @@ export default function TrackHeader({
                   aria-label={t("track.colorSwatch", { color: c })}
                 />
               ))}
-            </div>
+            </div>,
+            document.body,
           )}
         </div>
         {editing ? (
@@ -474,13 +539,33 @@ export default function TrackHeader({
         >
           <Icon name="more" />
         </button>
-        {menu && (
+        {menu && createPortal(
           <div
             ref={menuRef}
             className="track-context-menu"
+            style={{ position: "fixed", overflowY: "auto" }}
             role="menu"
             aria-label={t("track.moreActionsAriaLabel", { name: track.name })}
+            onPointerDownCapture={(event) => {
+              // WebKit omits mousedown on disabled buttons but still blurs the
+              // focused item. Cancel only that primary press's focus default.
+              if (event.button === 0 && event.target instanceof Element && event.target.closest("button:disabled")) {
+                event.preventDefault();
+              }
+            }}
+            onMouseDown={(event) => {
+              // Keep focus inside the menu until click. Actions remain onClick;
+              // secondary presses and outside pointer/focus dismissal are intact.
+              if (event.button === 0) event.preventDefault();
+            }}
             onKeyDown={(event) => {
+              if (event.key === "Tab") {
+                // Resume native traversal from the trigger, rather than the
+                // portal at the end of body (which can Tab out of the window).
+                setMenu(false);
+                menuTriggerRef.current?.focus();
+                return;
+              }
               if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
               event.preventDefault();
               event.stopPropagation();
@@ -528,7 +613,8 @@ export default function TrackHeader({
             >
               {t("track.delete")}
             </button>
-          </div>
+          </div>,
+          document.body,
         )}
       </div>
       <div className="track-header-controls">
