@@ -4141,11 +4141,17 @@ extern "C" fn native_editor_event_callback(
 }
 
 /// Bounded work per child tick; the native counter keeps the remainder.
-#[cfg(any(feature = "vst3-child", feature = "au-child"))]
+#[cfg(any(
+    all(target_os = "macos", any(feature = "vst3-child", feature = "au-child")),
+    all(windows, feature = "vst3-child")
+))]
 const MAX_NATIVE_TOGGLES_PER_PUBLISH: u32 = 64;
 
 /// Moves Space presses counted by the native editor window into the shared counter (child side).
-#[cfg(any(feature = "vst3-child", feature = "au-child"))]
+#[cfg(any(
+    all(target_os = "macos", any(feature = "vst3-child", feature = "au-child")),
+    all(windows, feature = "vst3-child")
+))]
 fn publish_native_transport_toggles(transport: &SandboxTransport) {
     let pressed =
         native_editor::NativeEditor::take_transport_toggles(MAX_NATIVE_TOGGLES_PER_PUBLISH);

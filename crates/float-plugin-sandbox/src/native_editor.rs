@@ -1279,7 +1279,10 @@ impl NativeEditor {
     }
 
     /// Space presses captured by the native editor windows (macOS), at most `max`; the rest stay queued.
-    #[cfg(any(feature = "vst3-child", feature = "au-child"))]
+    #[cfg(any(
+        all(target_os = "macos", any(feature = "vst3-child", feature = "au-child")),
+        all(windows, feature = "vst3-child")
+    ))]
     pub fn take_transport_toggles(max: u32) -> u32 {
         #[cfg(target_os = "macos")]
         {
@@ -1289,6 +1292,7 @@ impl NativeEditor {
         }
         #[cfg(not(target_os = "macos"))]
         {
+            let _ = max;
             0
         }
     }
