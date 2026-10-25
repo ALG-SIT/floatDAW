@@ -7,7 +7,7 @@ import unittest
 class WindowsExportManifestGateTests(unittest.TestCase):
     def test_windows_executes_export_manifest_regressions(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
-        platform_job = workflow.split("  platform-build:\n", 1)[1].split("\n  test:\n", 1)[0]
+        platform_job = workflow.split("  platform-build:\n", 1)[1].split("\n  miri:\n", 1)[0]
         self.assertIn("    timeout-minutes: 45\n", platform_job)
         step = "      - name: Verify Windows export manifest publication and recovery\n"
         self.assertIn(step, platform_job)
