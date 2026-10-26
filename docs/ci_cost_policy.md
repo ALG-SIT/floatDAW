@@ -1,45 +1,52 @@
-# GitHub Actionsの実行費用とキャッシュ
+# GitHub Actionsの実行費用と検証範囲
 
-CIはmainへのpushとPull Requestで起動する。通常の作業ブランチへのpushでは起動しない。Releaseは`v*`タグと手動実行だけで起動する。
+CIはmainへのpush、Pull Request、手動dispatch、毎週月曜のscheduleで起動する。Release workflowは`v*`タグと手動実行だけで起動する。
 
-## 文書変更の扱い
+## Pull Requestの段階
 
-`changes`ジョブで差分判定の回帰テストを実行し、Gitの差分を確認する。変更が`docs/`配下の`.md`またはルート直下の`.md`だけなら、既存のplatform-build、test、miri、agent-acceptanceを省略する。ワークフロー自体にはpath filterを付けず、既存のチェック名を維持する。
+Draft PRの作成、更新、再openでは、差分に応じた安価なpreflightだけを実行する。Frontend変更では`npm run build`と`npm test`を実行し、Rust変更では`cargo fmt --all -- --check`を実行する。Draftのまま修正を続けても、Clippy、workspace tests、browser UI、backend acceptance、platform build、Miri、Python trainingは開始しない。
 
-PRではmerge baseからhead、pushではbeforeからafterを比較する。renameは旧・新パスの両方を判定する。空差分、未対応イベント、コミット不足、差分取得失敗、判定ジョブ失敗は全検証を実行する。コード、lockfile、設定、スクリプト、docs内のMarkdown以外は全検証の対象になる。履歴取得はchangesジョブだけで行う。
+`ready_for_review`ではpayloadの`pull_request.draft`がfalseであることを確認して、選択した全レーンを実行する。ready状態のPR更新も同じ範囲を実行する。Draft PRはReadyにする前に全CIを通す必要はない。マージ前にはReady後の`CI gate`成功と、最新headに対するGitHub Copilotレビューで新しい指摘がないことを確認する。
 
-差分判定を変更した場合は次を実行する。
+## レーン選択
+
+CIはPRのbase/headまたはmain pushのbefore/afterから、rename情報を含むGit差分を取得する。差分に応じて独立したレーンを選ぶ。
+
+| 差分 | 選択レーン |
+| --- | --- |
+| `apps/desktop/src/`、Playwright UI | Frontend build/unit、mocked browser UI |
+| Rust crate | Rust fmt/Clippy/workspace tests、backend acceptance、platform build、Miri |
+| `training/`、`apps/ml-worker/` | Python training、Rust fmt/Clippy/workspace tests |
+| 安全なMarkdownだけ | selectorとaggregate gate |
+| CI、build、依存設定、未知のパス | 全レーン |
+
+Frontend Playwrightは`apps/desktop/playwright/`のfixtureでIPCを模擬する。したがってFrontendだけの変更ではRustを再コンパイルしない。実バックエンドを使うlayout確認とheadless acceptanceはbackendレーンに置く。Rust fmtを先に通し、Clippyが成功した後でRust tests、backend、platform、Miriを開始する。Frontend build/unitが成功した後にbrowser UIを開始する。Trainingレーンは先行するworkspace Rust testsの成功を要求し、Rust ONNX契約を維持する。
+
+空差分、無効なcommit ID、差分取得エラー、rename、削除、未知パスは全レーンを選ぶ。安全なMarkdownは他の変更と混在しても除外し、残りの差分でレーンを選ぶ。Markdownだけの差分に限り検証レーンを省略する。Rust crateはcore、DSP、media、persist、pluginなどの依存関係を含めてMiriも実行する。workflowに`paths` filterは付けない。GitHubはfilterでworkflow全体をskipするとrequired checkをpendingのままにする。CI workflowは常にselectorとaggregate gateを作る。
+
+## mainのPR検証再利用
+
+main pushのselectorは選択レーンを算出し、PR成功run由来の検証証拠を最大20件調べる。証拠は成功したaggregate gateからだけversion付きJSON artifactとして保存し、tested checkoutのGit tree ID、policy fingerprint、laneと成功jobのmanifest、PR head SHA、repository、run ID、attempt、Draftでないことを記録する。mainは同一treeで、現在のpolicy fingerprintが一致し、mainで必要な全レーンを含む証拠だけを再利用する。
+
+ArtifactはJSONとして読み、実行しない。再利用前にGitHub APIから完了済み成功のpull_request run、workflow path、同一repository、head SHA、run attempt、job conclusions、artifact所有runを確認する。head SHAのcommit treeがmain checkout treeと一致しない証拠は拒否する。API応答、候補数、job数、artifactサイズに上限を設ける。欠落、期限切れ、形式不正、古いCI、証拠不一致、API障害では選択レーンをmain上で実行する。手動dispatchとscheduleは再利用せず、全レーンを実行する。手動実行は入力なしの全レーンescape hatchとする。
+
+policy fingerprintはCI workflow、selector/gate/evidence script、CI契約テスト、`AGENTS.md`、本書を含む。これらを変更すると過去の証拠は一致しなくなる。週次のscheduleはmain全レーンを再検証し、main pushの再利用に依存しない逃げ道を保つ。
+
+GitHub Actionsでは、依存先jobが失敗またはskipすると後続jobもskipする。`CI gate`は`always()`で起動し、選択manifestに基づいて各required jobの実結果を照合する。必須jobのfailure、cancelled、skip、selector失敗はgateを失敗させる。未選択jobのskipだけを許容する。詳細は[ジョブの依存関係](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-jobs)と[required status checksのskip動作](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)を参照する。
+
+## テストとキャッシュ
+
+CI selector、evidence、gate、workflow配線を変更した場合は次を実行する。
 
 ```sh
-python3 -m unittest discover -s scripts -p test_ci_changes.py
+python3 -m unittest discover -s scripts -p 'test_ci*.py'
 actionlint .github/workflows/ci.yml .github/workflows/release.yml
 ```
 
-## キャッシュ
+Rust cacheはmainだけが保存し、PRはmainのcacheを読む。rust-testは独立runner上でTauri/ALSAのsystem package、Python 3.12とtraining requirements、desktopのnpm依存とfrontend buildを自ら用意してからworkspace testsを実行する。npmとpipはlockfile/requirementsのdownload cacheを使う。Playwright Chromiumはdesktop lockfileごとに再利用し、PRでは保存しない。backendは実際のfloatctl/floatuiを使うlayout sweepのためにPlaywright Chromiumを用意し、mocked browser UIは別jobで継続する。Miriは`nightly-2026-06-11`に固定する。
 
-- CIのRustキャッシュはmainだけで保存し、PRでは復元する。OSとジョブ別の既存キーを維持する。
-- npm/pipはlockfile/requirementsに基づくダウンロードキャッシュを維持する。Playwrightはdesktopのlockfileが変わるまでChromiumを再利用する。OSの依存パッケージは毎回確認する。
-- Playwrightは`actions/cache/restore`で復元し、保存はmainでcache missのときだけ行う。
-  PRではmainのキャッシュを読み、lockfileが変わった場合はブラウザをインストールして
-  テストするがPR専用アーカイブは保存しない。既存キーを維持する。
-- Miriはローカルでゲートが通った`nightly-2026-06-11`に固定する。更新時はMiriゲートを検証してから日付を変更する。
-- ReleaseのRustキャッシュは`v2-release`を使う。mainの手動実行でだけ保存し、タグでは復元のみ行う。異なるタグのキャッシュは共有できる前提にしない。
+main pushは古い実行をキャンセルする。最新treeの検証だけを残すためである。Backend acceptance artifactは7日、PR検証証拠は30日保持する。APIで候補20件以内に証拠がない場合もmain検証を実行するため、候補数や保持期限による取りこぼしは追加実行になる。
 
-リリース準備でmainのReleaseを手動実行し、`publish=false`で正常にビルドした場合、そのキャッシュを後続タグで復元できる。キャッシュを作るためだけの定期ビルドは追加しない。初回、toolchain更新、依存変更、キャッシュの失効時にはcold buildが必要になる。
+## Release cache
 
-## 実行上限と確認
-
-整形チェックはRust toolchain準備の直後、ClippyはRustキャッシュ復元の直後に実行する。
-失敗した変更ではPython/npm導入やテスト実行へ進まない。成功時の検証範囲・ジョブは
-省略しない。mainの再検証も維持する。
-engineのlibテストもClippy直後に実行する。sandboxのロックメモリー解放などの
-回帰をworkspace全テストのビルド前に検出する。ランナーのmemlock上限は変更せず表示し、
-後続のworkspace全体テストも維持する。
-同じ段階でVST3 scannerのIPCテストも先に実行する。fixtureの早期終了などを
-全workspaceのビルド前に検出し、タイムアウト・不完全応答・crashの判定は維持する。
-
-ジョブの上限はchanges 5分、platform-build 30分、test 60分、Miri 30分、agent-acceptance 45分、Release 60分。これらは無制限な継続を防ぐ上限であり、測定済みの最適値ではない。正常なcold buildが上限に達する場合はログと所要時間を確認して調整する。PRの古い実行をキャンセルする既存設定、artifactの保持期間7日/14日は維持する。
-
-## 測定資料
-
-当時のキャッシュ量と検証結果は[2026年10月のCI測定](archive/ci-measurements-2026-10.md)を参照する。
+ReleaseのRust cacheは`v2-release`を使う。mainの手動実行でだけ保存し、タグでは復元だけを行う。初回、toolchain更新、依存変更、cache失効時にはcold buildが必要になる。cache作成だけを目的とする定期Release buildは行わない。

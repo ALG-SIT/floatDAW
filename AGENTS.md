@@ -67,6 +67,25 @@ Float DAWは「AIが操作できるDAW」ではなく、「人間とAIが同じ�
 
 ## テスト手順
 
+### GitHub Actionsのレーン選択
+
+CIはDraft PRの作成・更新では、差分に対応するfrontend build/unitとRust fmtだけを実行する。`ready_for_review`でDraft状態が解除されると、選択された検証をすべて実行する。PRの更新時もイベントpayloadの`draft`を見て実行範囲を決める。
+
+CIはfrontend、mocked browser UI、Rust fmt/Clippy/tests、headless backend acceptance、platform build、Miri、Python trainingを独立したレーンとして選ぶ。trainingの変更ではPythonテストに加えてworkspace Rust testsを実行し、Rust ONNX契約も検証する。未知のパス、CI・build・依存設定、差分取得失敗、空差分、rename、削除は全レーンを選ぶ。安全なMarkdownだけの差分はselector以外を省略する。workflow自体にはpath filterを付けない。
+
+安全なMarkdownは混在差分からも除外する。Rust crateの変更では、core、DSP、media、persist、pluginなど依存関係の見落としを避けるためMiriも実行する。Rust fmtはOS依存パッケージ導入より前に実行し、Clippy成功後にRust tests、backend、platform、Miriを開始する。rust-testは独立runnerで動くため、Tauri/ALSA system package、Python 3.12とtraining requirements、desktop npm依存とfrontend buildをjob内で用意する。backendの実UI layout sweepもChromiumを必要とし、Playwright cacheをjob内でrestore/installする。Frontend build/unit成功後にmocked browser UIテストを開始する。`CI gate`はselectorを含む必須ジョブの実結果を照合し、失敗・cancelled・予期しないskipを成功として扱わない。
+
+Draft PRはReady for Reviewへ変更する前に全CIを通す必要はない。Ready後は選択されたCI gateを通し、最新headに対するGitHub Copilotレビューで新しい指摘がないことを確認してからマージする。main pushは通常、差分に対応するレーンを実行する。成功したReady PR runのCI gateが作るversion付き証拠artifactが、mainのcheckout tree、policy fingerprint、必要laneと一致し、GitHub API上のworkflow path、同一repository、source commit tree、run attempt、必要job conclusions、artifact所有runも一致する場合だけ、そのレーンを再利用する。API障害、証拠欠落、期限切れ、tree/policy/lane不一致ではmain検証を実行する。手動dispatchは全レーンを選び、毎週月曜の定期実行もmain全レーンを検証する。
+
+選択、gate、証拠の回帰テストとevent matrixを次で実行する。
+
+```sh
+python3 -m unittest discover -s scripts -p 'test_ci*.py'
+actionlint .github/workflows/ci.yml .github/workflows/release.yml
+```
+
+GitHub Actionsは依存ジョブが失敗またはskipすると後続jobもskipする。aggregate gateは`always()`と明示的な結果照合でこの挙動を補い、必須チェックを安定して報告する。GitHubはworkflow全体をpath filterでskipした場合、required checkをpendingのままにするため、CI workflowにpath filterを付けない。公式仕様は[ジョブの依存関係](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-jobs)と[required status checksのskip動作](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)を参照する。
+
 ### CI相当の必須チェック
 
 ```bash
@@ -187,12 +206,12 @@ docs: 開発者向けのテスト手順を追加する
 
 リポジトリは`maluyuu/floatAIDAW`（旧`ALG-SIT/floatAIDAW`）。PRは次の順で進める。
 
-1. Draft PRを作り、GitHub Actionsをすべて通す。
-2. Actionsが通ったらReady for Reviewにする。
-3. Ready for ReviewにしたらGitHub Copilotにレビューを依頼する（自動レビューが設定されていればそれを待つ。修正をpushしたら再依頼する）。指摘は検証して修正をpushし、スレッドに返信して解決する。push後は再びActionsが通ることを確認する。
-4. Actionsが通っていて、Copilotから新しい指摘が出なくなったら（最新コミットのレビューが指摘なしで完了したら）`main`へマージする。
+1. Draft PRを作り、selectorとDraft用preflightを通す。Readyにする前に全検証を通す必要はない。
+2. `ready_for_review`でReadyにし、選択された全レーンと`CI gate`を通す。
+3. ReadyにしたらGitHub Copilotにレビューを依頼する（自動レビューが設定されていればそれを待つ。修正をpushしたら再依頼する）。指摘は検証して修正をpushし、スレッドに返信して解決する。push後は選択CIが通ることを確認する。
+4. `CI gate`が成功し、最新headのCopilotレビューで新しい指摘が出なくなったら`main`へマージする。
 
-レビューしやすいよう、大きなPRは責務単位で分割します。PR本文にはファイル一覧ではなく、利用者とシステムに起きる振る舞いの変化を書いてください。Draft PRは未確定事項を早期共有するときに使い、レビュー依頼前にCI、説明、スクリーンショット、migration情報を揃えます。
+レビューしやすいよう、大きなPRは責務単位で分割します。PR本文にはファイル一覧ではなく、利用者とシステムに起きる振る舞いの変化を書いてください。Draft PRは未確定事項を早期共有するときに使い、Readyにする前に説明、スクリーンショット、migration情報を揃えます。Ready後に選択CIと最新headのレビューを完了します。
 
 ## 完了条件
 

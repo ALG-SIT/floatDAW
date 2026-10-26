@@ -1,0 +1,54 @@
+"""Deterministic wiring contracts for the CI workflow."""
+from pathlib import Path
+import re
+import unittest
+
+
+WORKFLOW = (Path(__file__).resolve().parents[1] / '.github/workflows/ci.yml').read_text()
+
+
+class WorkflowWiringTests(unittest.TestCase):
+    def test_required_event_surface_and_stable_gate(self):
+        for text in ('ready_for_review', 'converted_to_draft', 'workflow_dispatch:', 'schedule:', 'name: CI gate', 'always()', 'cancel-in-progress: true'):
+            self.assertIn(text, WORKFLOW)
+        self.assertNotIn('paths:', WORKFLOW)
+
+    def test_preflight_dependencies_and_ui_isolation(self):
+        self.assertIn('needs: [selector, evidence-lookup, frontend]', WORKFLOW)
+        self.assertIn("needs.rust-fmt.result == 'success'", WORKFLOW)
+        self.assertIn("needs.rust-clippy.result == 'success'", WORKFLOW)
+        self.assertIn("needs.evidence-lookup.result != 'success'", WORKFLOW)
+        self.assertIn('needs: [selector, evidence-lookup, rust-clippy]', WORKFLOW)
+        ui = re.search(r'(?ms)^  browser-ui:\n(.*?)(?=^  [a-z][a-z-]*:\n|\Z)', WORKFLOW).group(1)
+        self.assertIn('npm run test:ui', ui)
+        self.assertNotIn('cargo', ui)
+
+    def test_split_jobs_provision_their_own_runtime_prerequisites(self):
+        rust_test = re.search(r'(?ms)^  rust-test:\n(.*?)(?=^  [a-z][a-z-]*:\n|\Z)', WORKFLOW).group(1)
+        self.assertIn('libasound2-dev', rust_test)
+        self.assertIn('libwebkit2gtk-4.1-dev', rust_test)
+        self.assertIn('actions/setup-python@v6', rust_test)
+        self.assertIn('python -m pip install -r training/requirements.txt', rust_test)
+        backend = re.search(r'(?ms)^  backend:\n(.*?)(?=^  [a-z][a-z-]*:\n|\Z)', WORKFLOW).group(1)
+        self.assertIn('actions/cache/restore@v4', backend)
+        self.assertIn('npx playwright install --with-deps chromium', backend)
+        self.assertIn('npx playwright install-deps chromium', backend)
+        self.assertIn('scripts/ui_layout_check.sh', backend)
+        self.assertIn('actions/cache/save@v4', backend)
+        self.assertIn("github.ref == 'refs/heads/main'", backend)
+
+    def test_dispatch_is_an_unconditional_full_escape_hatch(self):
+        self.assertNotIn('force_full:', WORKFLOW)
+        self.assertNotIn('CI_FORCE_FULL', WORKFLOW)
+
+    def test_evidence_upload_after_gate_only(self):
+        gate = WORKFLOW.split('  gate:\n', 1)[1]
+        self.assertIn("name: CI gate", gate)
+        self.assertIn("needs: [selector, evidence-lookup", gate)
+        self.assertIn('if: ${{ success() && github.event_name == \'pull_request\'', gate)
+        self.assertIn('actions/upload-artifact@v4', WORKFLOW)
+        self.assertIn('retention-days: 7', WORKFLOW)
+
+
+if __name__ == '__main__':
+    unittest.main()

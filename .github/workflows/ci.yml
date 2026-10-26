@@ -4,11 +4,18 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+  workflow_dispatch:
+  schedule:
+    - cron: '23 6 * * 1'
 
-# 同一ブランチ/PRで新しいpushがあれば古い実行を打ち切る（main は履歴を残すため打ち切らない）。
+permissions:
+  contents: read
+  actions: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: true
 
 env:
   CARGO_INCREMENTAL: "0"
@@ -17,29 +24,284 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  changes:
+  selector:
+    name: Select required CI lanes
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      run_full: ${{ steps.diff.outputs.run_full }}
+      mode: ${{ steps.select.outputs.mode }}
+      frontend: ${{ steps.select.outputs.lane_frontend }}
+      browser: ${{ steps.select.outputs.lane_browser }}
+      rust: ${{ steps.select.outputs.lane_rust }}
+      backend: ${{ steps.select.outputs.lane_backend }}
+      platform: ${{ steps.select.outputs.lane_platform }}
+      miri: ${{ steps.select.outputs.lane_miri }}
+      training: ${{ steps.select.outputs.lane_training }}
+      lanes: ${{ steps.manifest.outputs.lanes }}
+      tree: ${{ steps.manifest.outputs.tree }}
+      policy: ${{ steps.manifest.outputs.policy }}
     steps:
       - uses: actions/checkout@v7
         with:
-          # PR merge bases and multi-commit pushes must be available locally.
           fetch-depth: 0
-      - name: Test conservative change selection and Miri toolchain pin
-        run: |
-          python3 -m unittest discover -s scripts -p test_ci_changes.py
-          python3 -m unittest discover -s scripts -p test_ci_toolchain.py
-          python3 -m unittest discover -s scripts -p test_ci_export_manifest.py
-      - name: Select CI gates
-        id: diff
+      - name: Test CI selection, evidence, workflow, and existing contracts
+        run: python3 -m unittest discover -s scripts -p 'test_ci*.py'
+      - name: Select lanes from the event diff
+        id: select
         run: python3 scripts/ci_changes.py
+      - name: Create checkout manifest
+        id: manifest
+        run: |
+          echo "lanes=${{ steps.select.outputs.lanes }}" >> "$GITHUB_OUTPUT"
+          echo "tree=$(git rev-parse HEAD^{tree})" >> "$GITHUB_OUTPUT"
+          echo "policy=$(python3 scripts/ci_evidence.py --fingerprint)" >> "$GITHUB_OUTPUT"
+
+  evidence-lookup:
+    name: Check exact-tree PR evidence
+    needs: selector
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      reuse: ${{ steps.lookup.outputs.reuse }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Find successful evidence for this exact tree and policy
+        id: lookup
+        env:
+          CI_TREE: ${{ needs.selector.outputs.tree }}
+          CI_LANES: ${{ needs.selector.outputs.lanes }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/ci_evidence.py
+
+  frontend:
+    name: Frontend build and unit tests
+    needs: [selector, evidence-lookup]
+    if: ${{ !cancelled() && needs.selector.result == 'success' && needs.selector.outputs.frontend == 'true' && (needs.selector.outputs.mode == 'draft' || github.event_name != 'push' || needs.evidence-lookup.result != 'success' || needs.evidence-lookup.outputs.reuse != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - run: npm ci
+        working-directory: apps/desktop
+      - run: npm run build
+        working-directory: apps/desktop
+      - run: npm test
+        working-directory: apps/desktop
+
+  browser-ui:
+    name: Mocked browser UI tests
+    needs: [selector, evidence-lookup, frontend]
+    if: ${{ !cancelled() && needs.selector.result == 'success' && needs.frontend.result == 'success' && needs.selector.outputs.mode == 'full' && needs.selector.outputs.browser == 'true' && (github.event_name != 'push' || needs.evidence-lookup.result != 'success' || needs.evidence-lookup.outputs.reuse != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - run: npm ci
+        working-directory: apps/desktop
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('apps/desktop/package-lock.json') }}
+      - name: Install Playwright Chromium
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npx playwright install --with-deps chromium
+        working-directory: apps/desktop
+      - name: Install Playwright system dependencies
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: npx playwright install-deps chromium
+        working-directory: apps/desktop
+      - name: Save Playwright browsers on main
+        if: github.ref == 'refs/heads/main' && steps.playwright-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.playwright-cache.outputs.cache-primary-key }}
+      - run: npm run test:ui
+        working-directory: apps/desktop
+      - name: Upload browser UI failure artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-ui
+          path: |
+            apps/desktop/test-results/
+            apps/desktop/playwright-report/
+            artifacts/theme-controls/*.png
+            artifacts/ux-session/*.png
+          retention-days: 7
+
+  rust-fmt:
+    name: Rust formatting preflight
+    needs: [selector, evidence-lookup]
+    if: ${{ !cancelled() && needs.selector.result == 'success' && needs.selector.outputs.rust == 'true' && (needs.selector.outputs.mode == 'draft' || github.event_name != 'push' || needs.evidence-lookup.result != 'success' || needs.evidence-lookup.outputs.reuse != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  rust-clippy:
+    name: Rust Clippy prerequisite
+    needs: [selector, evidence-lookup, rust-fmt]
+    if: ${{ !cancelled() && needs.selector.result == 'success' && needs.rust-fmt.result == 'success' && needs.selector.outputs.mode == 'full' && needs.selector.outputs.rust == 'true' && (github.event_name != 'push' || needs.evidence-lookup.result != 'success' || needs.evidence-lookup.outputs.reuse != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Tauri system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libasound2-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  rust-test:
+    name: Rust workspace tests
+    needs: [selector, evidence-lookup, rust-clippy]
+    if: ${{ !cancelled() && needs.selector.result == 'success' && needs.rust-clippy.result == 'success' && needs.selector.outputs.mode == 'full' && needs.selector.outputs.rust == 'true' && (github.event_name != 'push' || needs.evidence-lookup.result != 'success' || needs.evidence-lookup.outputs.reuse != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust test system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libasound2-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: training/requirements.txt
+      - run: python -m pip install -r training/requirements.txt
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - run: npm ci
+        working-directory: apps/desktop
+      - run: npm run build
+        working-directory: apps/desktop
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Test engine unit regressions before full workspace build
+        run: |
+          ulimit -l
+          cargo test -p float-engine --lib -- --test-threads=1
+      - name: Test scanner IPC regressions before full workspace build
+        run: cargo test -p float-plugin --test vst3_scanner -- --test-threads=1
+      - name: Test Rust workspace serially
+        run: cargo test --workspace -- --test-threads=1
+
+  training:
+    name: Python training and Rust ONNX contracts
+    needs: [selector, evidence-lookup, rust-test]
+    if: ${{ !cancelled() && needs.selector.result == 'success' && needs.rust-test.result == 'success' && needs.selector.outputs.mode == 'full' && needs.selector.outputs.training == 'true' && (github.event_name != 'push' || needs.evidence-lookup.result != 'success' || needs.evidence-lookup.outputs.reuse != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: training/requirements.txt
+      - run: python -m pip install -r training/requirements.txt
+      - run: python -m pytest training
+
+  backend:
+    name: Headless backend acceptance
+    needs: [selector, evidence-lookup, rust-clippy]
+    if: ${{ !cancelled() && needs.selector.result == 'success' && needs.rust-clippy.result == 'success' && needs.selector.outputs.mode == 'full' && needs.selector.outputs.backend == 'true' && (github.event_name != 'push' || needs.evidence-lookup.result != 'success' || needs.evidence-lookup.outputs.reuse != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Tauri system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libasound2-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-agent-acceptance
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - run: npm ci
+        working-directory: apps/desktop
+      - run: cargo build -p float-desktop -p float-tools --bins
+      - run: scripts/agent_accept.sh --work "$RUNNER_TEMP/float-agent-accept" --keep
+      - run: python3 scripts/shared_production_accept.py --work "$RUNNER_TEMP/float-shared-production" --keep
+      - run: scripts/plugin_degrade_matrix.sh --work "$RUNNER_TEMP/float-degrade" --keep
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('apps/desktop/package-lock.json') }}
+      - name: Install Playwright Chromium
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npx playwright install --with-deps chromium
+        working-directory: apps/desktop
+      - name: Install Playwright system dependencies
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: npx playwright install-deps chromium
+        working-directory: apps/desktop
+      - name: Save Playwright browsers on main
+        if: github.ref == 'refs/heads/main' && steps.playwright-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.playwright-cache.outputs.cache-primary-key }}
+      - run: scripts/ui_layout_check.sh --work "$RUNNER_TEMP/float-ui-layout" --keep
+      - name: Upload backend acceptance artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-acceptance
+          path: |
+            ${{ runner.temp }}/float-agent-accept/capture.wav
+            ${{ runner.temp }}/float-agent-accept/analyze.json
+            ${{ runner.temp }}/float-shared-production/shared-production-report.json
+            ${{ runner.temp }}/float-ui-layout/*.png
+          retention-days: 7
 
   platform-build:
-    needs: changes
-    # A failed selector must never turn required gates into successful skips.
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run_full != 'false') }}
+    name: Platform build and native contracts (${{ matrix.os }})
+    needs: [selector, evidence-lookup, rust-clippy]
+    if: ${{ !cancelled() && needs.selector.result == 'success' && needs.rust-clippy.result == 'success' && needs.selector.outputs.mode == 'full' && needs.selector.outputs.platform == 'true' && (github.event_name != 'push' || needs.evidence-lookup.result != 'success' || needs.evidence-lookup.outputs.reuse != 'true') }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -53,13 +315,7 @@ jobs:
         with:
           prefix-key: v1-platform-build
           key: ${{ matrix.os }}
-          # キャッシュ書き込みは main のみ。PR は main のキャッシュを読むだけにして、
-          # リポジトリ 10GB 上限の食い合い（= 追い出しでキャッシュが無効化される）を防ぐ。
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # 各プラットフォーム固有の分岐（automation の Unix socket / 名前付きパイプ、
-      # 共有メモリの VirtualLock、プラグイン探索パス）はここでしか検証されない。
-      # float-plugin{,-sandbox} の lib は float-desktop 経由で既にビルドされるので、
-      # 補助バイナリ2本も同じcheckへ含める。Windowsの入力とSDK欠如は下のテストで検査する。
       - name: Check desktop and automation transports
         run: cargo check -p float-desktop -p float-tools -p float-plugin -p float-plugin-sandbox --bins
       - name: Verify Windows scoped editor input
@@ -77,69 +333,10 @@ jobs:
           STEINBERG_VST3_SDK_DIR: missing-vst3-sdk-for-degrade-test
         run: cargo test -p float-vst3 --lib native_callback_degrade_tests::native_callbacks_reject_without_sdk_and_preserve_dimensions -- --exact
 
-  test:
-    needs: changes
-    # A failed selector must never turn required gates into successful skips.
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run_full != 'false') }}
-    timeout-minutes: 60
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Tauri system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libasound2-dev \
-            libxdo-dev \
-            libssl-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-      # Fail before dependency installs and test builds when cheap checks reject a change.
-      - run: cargo fmt --all -- --check
-      - uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: v1-test
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      # Catch lifecycle/locked-memory regressions before compiling every workspace test.
-      # Keep the runner's memory-lock limit; the full workspace gate still runs below.
-      - name: Test engine unit regressions before full workspace build
-        run: |
-          ulimit -l
-          cargo test -p float-engine --lib -- --test-threads=1
-      - name: Test scanner IPC regressions before full workspace build
-        run: cargo test -p float-plugin --test vst3_scanner -- --test-threads=1
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: training/requirements.txt
-      - run: python -m pip install -r training/requirements.txt
-      - name: Test Python training and Rust JSON contracts
-        run: python -m pytest training
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: apps/desktop/package-lock.json
-      - run: npm ci
-        working-directory: apps/desktop
-      - run: npm run build
-        working-directory: apps/desktop
-      - run: npm test
-        working-directory: apps/desktop
-      # Timing assertions share a runner with heavy 64-track playback tests.
-      # Run tests serially to avoid test-generated CPU contention; keep every assertion.
-      - run: cargo test --workspace -- --test-threads=1
-
   miri:
-    needs: changes
-    # A failed selector must never turn required gates into successful skips.
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run_full != 'false') }}
+    name: Miri shared-cell gate
+    needs: [selector, evidence-lookup, rust-clippy]
+    if: ${{ !cancelled() && needs.selector.result == 'success' && needs.rust-clippy.result == 'success' && needs.selector.outputs.mode == 'full' && needs.selector.outputs.miri == 'true' && (github.event_name != 'push' || needs.evidence-lookup.result != 'success' || needs.evidence-lookup.outputs.reuse != 'true') }}
     timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
@@ -158,81 +355,36 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo +nightly-2026-06-11 miri test -p float-engine --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact
 
-  agent-acceptance:
-    needs: changes
-    # A failed selector must never turn required gates into successful skips.
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run_full != 'false') }}
-    timeout-minutes: 45
+  gate:
+    name: CI gate
+    if: ${{ always() }}
+    needs: [selector, evidence-lookup, frontend, browser-ui, rust-fmt, rust-clippy, rust-test, training, backend, platform-build, miri]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-      - name: Install Tauri system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libasound2-dev \
-            libxdo-dev \
-            libssl-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: v1-agent-acceptance
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: apps/desktop/package-lock.json
-      - run: cargo build -p float-desktop -p float-tools --bins
-      - run: scripts/agent_accept.sh --work "$RUNNER_TEMP/float-agent-accept" --keep
-      - run: python3 scripts/shared_production_accept.py --work "$RUNNER_TEMP/float-shared-production" --keep
-      - run: scripts/plugin_degrade_matrix.sh --work "$RUNNER_TEMP/float-degrade" --keep
-      # jsdom has no layout engine, so `npm test` cannot catch a CSS overflow. This
-      # measures the real thing in Chromium; see scripts/ui_layout_check.sh.
-      - name: Install desktop dependencies for the UI layout gate
-        run: npm ci
-        working-directory: apps/desktop
-      # Playwright のブラウザバイナリ（約 150MB）は package-lock.json が変わるまで再利用する。
-      - name: Cache Playwright browsers
-        id: playwright-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('apps/desktop/package-lock.json') }}
-      - name: Install Playwright Chromium
-        if: steps.playwright-cache.outputs.cache-hit != 'true'
-        run: npx playwright install --with-deps chromium
-        working-directory: apps/desktop
-      - name: Install Playwright system dependencies
-        if: steps.playwright-cache.outputs.cache-hit == 'true'
-        run: npx playwright install-deps chromium
-        working-directory: apps/desktop
-      # PRs restore main's cache but never create branch-scoped duplicate browser archives.
-      - name: Save Playwright browsers on main
-        if: github.ref == 'refs/heads/main' && steps.playwright-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ steps.playwright-cache.outputs.cache-primary-key }}
-      - name: Test browser interaction regressions
-        run: npm run test:ui
-        working-directory: apps/desktop
-      - run: scripts/ui_layout_check.sh --work "$RUNNER_TEMP/float-ui-layout" --keep
-      - name: Upload agent acceptance artifacts
-        if: always()
+      - name: Evaluate expected jobs and report selected mode
+        env:
+          CI_JOB_RESULTS: ${{ toJSON(needs) }}
+          CI_LANES: ${{ needs.selector.outputs.lanes }}
+          CI_MODE: ${{ needs.selector.outputs.mode }}
+          CI_REUSE: ${{ needs.evidence-lookup.outputs.reuse }}
+          CI_TREE: ${{ needs.selector.outputs.tree }}
+          CI_POLICY: ${{ needs.selector.outputs.policy }}
+          CI_DRAFT: ${{ github.event.pull_request.draft }}
+          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_EVENT_ACTION: ${{ github.event.action }}
+          CI_EVIDENCE_FILE: ci-evidence.json
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+        run: python3 scripts/ci_gate.py
+      - name: Upload successful PR validation evidence
+        if: ${{ success() && github.event_name == 'pull_request' && needs.selector.outputs.mode == 'full' && github.event.pull_request.draft == false }}
         uses: actions/upload-artifact@v4
         with:
-          name: agent-acceptance
-          path: |
-            ${{ runner.temp }}/float-agent-accept/capture.wav
-            ${{ runner.temp }}/float-agent-accept/analyze.json
-            ${{ runner.temp }}/float-shared-production/shared-production-report.json
-            ${{ runner.temp }}/float-ui-layout/*.png
-            apps/desktop/test-results/
-            apps/desktop/playwright-report/
-            artifacts/theme-controls/*.png
-            artifacts/ux-session/*.png
-          retention-days: 7
+          name: ci-validation-evidence
+          path: ci-evidence.json
+          retention-days: 30
