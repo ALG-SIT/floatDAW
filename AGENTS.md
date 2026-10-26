@@ -61,8 +61,8 @@ Float DAWは「AIが操作できるDAW」ではなく、「人間とAIが同じ�
 ## worktreeと依存関係
 
 - Git worktreeは隔離された作業ディレクトリとして扱う。`node_modules/`、Rustの`target/`、Python venv、生成物はworktree間で共有・流用した前提にしない。
-- 新しいworktreeでは、ロックファイルに従い`apps/desktop`で`npm ci`を実行する。フロントエンドのパッケージマネージャはnpmに固定し、pnpm、yarn、Bunなどによるlockfileや依存状態の混在を持ち込まない。
-- 並行するworktreeで開発サーバーを起動する場合、Viteの標準ポート`1420`を共有しない。`npm run dev -- --port <未使用ポート>`のようにworktreeごとに明示的なポートを割り当て、起動済みサーバーを確認してから使う。
+- 新しいworktreeでは、ロックファイルに従い`apps/desktop`で`bun install --frozen-lockfile`を実行する。フロントエンドのパッケージマネージャはBun 1.4.4に固定し、他のlockfileや依存状態を混在させない。
+- 並行するworktreeで開発サーバーを起動する場合、Viteの標準ポート`1420`を共有しない。`bun run dev --port <未使用ポート>`のようにworktreeごとに明示的なポートを割り当て、起動済みサーバーを確認してから使う。
 - Tauri E2Eの実行前後には、対象worktreeの残留プロセスと`dist/`、`target/`などの生成物を確認する。別worktreeのプロセスや成果物をテスト成功の根拠にしない。
 
 ## テスト手順
@@ -90,9 +90,9 @@ GitHub Actionsは依存ジョブが失敗またはskipすると後続jobもskip�
 
 ```bash
 cd apps/desktop
-npm ci
-npm run build
-npm test
+bun install --frozen-lockfile
+bun run build
+bun run test
 cd ../..
 
 python3 -m venv training_venv  # 初回のみ
@@ -107,7 +107,7 @@ GitHub ActionsはLinuxの最新stable RustとPython 3.12で実行されます。
 ### 変更範囲別の追加チェック
 
 - Rustのみ: まず`cargo test -p <package>`と`cargo clippy -p <package> --all-targets -- -D warnings`、完了前にworkspace全体。
-- フロントエンド: `apps/desktop`で`npm test`と`npm run build`。IPC型やコマンドを変えた場合は対応するRustテストも実行。
+- フロントエンド: `apps/desktop`で`bun run test`と`bun run build`。IPC型やコマンドを変えた場合は対応するRustテストも実行。
 - RT／共有メモリ: allocation-gatedテストに加え、次のMiri gateを実行。
 
   ```bash
@@ -115,12 +115,12 @@ GitHub ActionsはLinuxの最新stable RustとPython 3.12で実行されます。
     --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact
   ```
 
-- Tauri E2E: macOSで`npm run e2e:build && npm run e2e`。`e2e` featureを製品ビルドに混ぜない。実行前後に残留プロセスと生成artifactを確認する。
+- Tauri E2E: macOSで`bun run e2e:build && bun run e2e`。`e2e` featureを製品ビルドに混ぜない。実行前後に残留プロセスと生成artifactを確認する。
 - Python／ONNX: 専用venvへ`training/requirements.txt`を導入し、`python -m pytest training`を実行。I/O名、shape、dtype、特徴量順を変更する場合はRust側workerとの契約テストも更新。
 - plugin／実機依存: SDK、プラグイン、オーディオ／MIDI機器がない場合のdegradeテストを必須とし、実機未確認はPRに明記する。実機結果を自動テスト成功と混同しない。
 - 性能変更: debug/release、サンプルレート、buffer size、track数など測定条件とbefore/afterを記録する。偶発的な単発値だけで結論を出さない。
 
-各機能、修正、リファクタリングの完了時に、変更範囲に対応する上記の品質ゲートを実行する。複数タスクを進める場合も、最後にまとめて実行するのではなく、タスクごとに結果を記録して回帰箇所を特定できるようにする。`apps/desktop/src-tauri`またはRust crateを変更した場合は、少なくとも対象crateの`cargo fmt -- --check`、`cargo clippy --all-targets -- -D warnings`、対象テストを実行する。`apps/desktop/src`のみの変更では、少なくとも`npm run build`と`npm test`を実行する。完了前には、変更内容に応じてCI相当の必須チェックも実行する。
+各機能、修正、リファクタリングの完了時に、変更範囲に対応する上記の品質ゲートを実行する。複数タスクを進める場合も、最後にまとめて実行するのではなく、タスクごとに結果を記録して回帰箇所を特定できるようにする。`apps/desktop/src-tauri`またはRust crateを変更した場合は、少なくとも対象crateの`cargo fmt -- --check`、`cargo clippy --all-targets -- -D warnings`、対象テストを実行する。`apps/desktop/src`のみの変更では、少なくとも`bun run build`と`bun run test`を実行する。完了前には、変更内容に応じてCI相当の必須チェックも実行する。
 
 テストを実行できない場合は、未実行のコマンドと理由をPRへ明記します。「通るはず」を成功扱いにしません。ignoredテストは、その前提（実機、live service、release計測など）を満たしたときだけ明示的に実行します。
 
@@ -136,7 +136,7 @@ GitHub ActionsはLinuxの最新stable RustとPython 3.12で実行されます。
   `boot.rs` / `headless.rs` に `dialog()` や `tauri::` を持ち込まない（`tests/boot_non_interactive.rs` が検査する）。
 - 実際に出ている音は `floatctl … capture out.wav --seconds N`（RT コールバック末尾のマスター出力タップ、bit-exact）で保存し、
   `float-audio-lab analyze` / `compare` で数値化する。決定的な比較はオフラインレンダ（`render_preview` / `compare_preview`）。
-- UI の描画・操作は `apps/desktop` の `npm run floatui -- --project P open|snapshot|screenshot|click|dom|console` で、
+- UI の描画・操作は `apps/desktop` の `bun run floatui --project P open|snapshot|screenshot|click|dom|console` で、
   本物の React UI を Chromium から実バックエンドに接続して確認する。`snapshot` と `floatctl state` の突き合わせで
   バックエンドと表示の一致を判定する。ネイティブ WKWebView 固有の確認だけ wdio E2E を使う。
 - 標準ゲート: `scripts/agent_accept.sh`（headless 一括受け入れ、CI の `agent-acceptance` job と同一）、

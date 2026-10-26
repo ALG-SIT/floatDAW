@@ -31,6 +31,6 @@ macOS、1024 × 1024のキャンバスを使い、各レイヤーはx/y 0、scal
 ## アプリへの反映
 
 1. Default表示を1024 pt、1×で`icon-source.png`へ出力する。
-2. `apps/desktop`で`npm run tauri -- icon src-tauri/icons/icon-composer/floating-tracks/icon-source.png --output <temporary-directory>`を実行する。
+2. `apps/desktop`で`bun run tauri icon src-tauri/icons/icon-composer/floating-tracks/icon-source.png --output <temporary-directory>`を実行する。
 3. `32x32.png`、`64x64.png`、`128x128.png`、`128x128@2x.png`、`icon.png`、`icon.icns`、`icon.ico`を`src-tauri/icons/`へコピーする。
 4. macOSのアプリをビルドし、`Contents/Resources/icon.icns`と`src-tauri/icons/icon.icns`の一致を確認する。

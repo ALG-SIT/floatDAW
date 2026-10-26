@@ -4,7 +4,7 @@ name: Release
 # PR やブランチ push では回さず、タグ push か手動実行のときだけ起動する。
 #
 # macOS の .app / .dmg はこの workflow では作らない。macOS runner は
-# 課金レートが 10 倍で、同じものを手元の Mac の `npm run bundle` で
+# 課金レートが 10 倍で、同じものを手元の Mac の `bun run bundle` で
 # 生成できるため（docs/windows_build.md）。
 on:
   push:
@@ -59,16 +59,21 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: apps/desktop/package-lock.json
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-1.4.4-${{ hashFiles('apps/desktop/bun.lock') }}
 
-      - run: npm ci
+      - run: bun install --frozen-lockfile
         working-directory: apps/desktop
 
       # bundle.targets = "all" がホストに対応する形式（NSIS の .exe と MSI）
       # だけを選ぶ。`e2e` feature はテスト専用なので既定 feature のまま。
       - name: Build installers
-        run: npm run bundle
+        run: bun run bundle
         working-directory: apps/desktop
 
       - name: Package LAME LGPL source and build instructions

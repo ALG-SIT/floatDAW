@@ -6,8 +6,8 @@ import { prepareDev } from "./prepare-dev.mjs";
 test("Tauri development prepares both helpers before starting Vite", () => {
   const config = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url)));
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url)));
-  assert.equal(config.build.beforeDevCommand, "npm run dev:tauri");
-  assert.equal(pkg.scripts["dev:tauri"], "node scripts/prepare-dev.mjs && npm run dev");
+  assert.equal(config.build.beforeDevCommand, "bun run dev:tauri");
+  assert.equal(pkg.scripts["dev:tauri"], "node scripts/prepare-dev.mjs && bun run dev");
   const calls = [];
   prepareDev({ workspace: "/workspace", env: {}, platform: "linux", execute: (...args) => calls.push(args) });
   assert.deepEqual(calls[0], ["cargo", ["build", "-p", "float-plugin-sandbox", "--bin",

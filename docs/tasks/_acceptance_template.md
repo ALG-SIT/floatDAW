@@ -9,7 +9,7 @@
 - `cargo fmt --all -- --check` → 終了コード0
 - `cargo clippy -p <crate> --all-targets -- -D warnings` → 終了コード0（完了時はworkspace全体）
 - `cargo test -p <crate>` → 失敗0件（新規テスト名を記載）
-- フロントエンド変更時: `cd apps/desktop && npm run build && npm test` → 終了コード0
+- フロントエンド変更時: `cd apps/desktop && bun run build && bun run test` → 終了コード0
 
 ### B. 画面を使わない機能検証
 - `floatctl launch --project "$P" --new-project --no-audio --http-port 0` → discovery JSONと`.floatdaw/automation.json`を生成

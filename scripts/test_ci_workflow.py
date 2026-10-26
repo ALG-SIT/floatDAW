@@ -20,7 +20,7 @@ class WorkflowWiringTests(unittest.TestCase):
         self.assertIn("needs.evidence-lookup.result != 'success'", WORKFLOW)
         self.assertIn('needs: [selector, evidence-lookup, rust-clippy]', WORKFLOW)
         ui = re.search(r'(?ms)^  browser-ui:\n(.*?)(?=^  [a-z][a-z-]*:\n|\Z)', WORKFLOW).group(1)
-        self.assertIn('npm run test:ui', ui)
+        self.assertIn('bun run test:ui', ui)
         self.assertNotIn('cargo', ui)
 
     def test_split_jobs_provision_their_own_runtime_prerequisites(self):
@@ -31,8 +31,8 @@ class WorkflowWiringTests(unittest.TestCase):
         self.assertIn('python -m pip install -r training/requirements.txt', rust_test)
         backend = re.search(r'(?ms)^  backend:\n(.*?)(?=^  [a-z][a-z-]*:\n|\Z)', WORKFLOW).group(1)
         self.assertIn('actions/cache/restore@v4', backend)
-        self.assertIn('npx playwright install --with-deps chromium', backend)
-        self.assertIn('npx playwright install-deps chromium', backend)
+        self.assertIn('bun run playwright install --with-deps chromium', backend)
+        self.assertIn('bun run playwright install-deps chromium', backend)
         self.assertIn('scripts/ui_layout_check.sh', backend)
         self.assertIn('actions/cache/save@v4', backend)
         self.assertIn("github.ref == 'refs/heads/main'", backend)

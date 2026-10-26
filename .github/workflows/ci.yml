@@ -88,13 +88,18 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: apps/desktop/package-lock.json
-      - run: npm ci
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-1.4.4-${{ hashFiles('apps/desktop/bun.lock') }}
+      - run: bun install --frozen-lockfile
         working-directory: apps/desktop
-      - run: npm run build
+      - run: bun run build
         working-directory: apps/desktop
-      - run: npm test
+      - run: bun run test
         working-directory: apps/desktop
 
   browser-ui:
@@ -108,23 +113,28 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: apps/desktop/package-lock.json
-      - run: npm ci
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-1.4.4-${{ hashFiles('apps/desktop/bun.lock') }}
+      - run: bun install --frozen-lockfile
         working-directory: apps/desktop
       - name: Cache Playwright browsers
         id: playwright-cache
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('apps/desktop/package-lock.json') }}
+          key: playwright-${{ runner.os }}-${{ hashFiles('apps/desktop/bun.lock') }}
       - name: Install Playwright Chromium
         if: steps.playwright-cache.outputs.cache-hit != 'true'
-        run: npx playwright install --with-deps chromium
+        run: bun run playwright install --with-deps chromium
         working-directory: apps/desktop
       - name: Install Playwright system dependencies
         if: steps.playwright-cache.outputs.cache-hit == 'true'
-        run: npx playwright install-deps chromium
+        run: bun run playwright install-deps chromium
         working-directory: apps/desktop
       - name: Save Playwright browsers on main
         if: github.ref == 'refs/heads/main' && steps.playwright-cache.outputs.cache-hit != 'true'
@@ -132,7 +142,7 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.playwright-cache.outputs.cache-primary-key }}
-      - run: npm run test:ui
+      - run: bun run test:ui
         working-directory: apps/desktop
       - name: Upload browser UI failure artifacts
         if: always()
@@ -201,11 +211,16 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: apps/desktop/package-lock.json
-      - run: npm ci
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-1.4.4-${{ hashFiles('apps/desktop/bun.lock') }}
+      - run: bun install --frozen-lockfile
         working-directory: apps/desktop
-      - run: npm run build
+      - run: bun run build
         working-directory: apps/desktop
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -257,9 +272,14 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: apps/desktop/package-lock.json
-      - run: npm ci
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-1.4.4-${{ hashFiles('apps/desktop/bun.lock') }}
+      - run: bun install --frozen-lockfile
         working-directory: apps/desktop
       - run: cargo build -p float-desktop -p float-tools --bins
       - run: scripts/agent_accept.sh --work "$RUNNER_TEMP/float-agent-accept" --keep
@@ -270,14 +290,14 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('apps/desktop/package-lock.json') }}
+          key: playwright-${{ runner.os }}-${{ hashFiles('apps/desktop/bun.lock') }}
       - name: Install Playwright Chromium
         if: steps.playwright-cache.outputs.cache-hit != 'true'
-        run: npx playwright install --with-deps chromium
+        run: bun run playwright install --with-deps chromium
         working-directory: apps/desktop
       - name: Install Playwright system dependencies
         if: steps.playwright-cache.outputs.cache-hit == 'true'
-        run: npx playwright install-deps chromium
+        run: bun run playwright install-deps chromium
         working-directory: apps/desktop
       - name: Save Playwright browsers on main
         if: github.ref == 'refs/heads/main' && steps.playwright-cache.outputs.cache-hit != 'true'

@@ -14,8 +14,8 @@
 # リポジトリルート
 cargo build -p float-desktop -p float-tools -p float-plugin-sandbox -p float-plugin --bins
 cd apps/desktop
-npm ci
-npm run build
+bun install --frozen-lockfile
+bun run build
 cd ../..
 ```
 
@@ -30,7 +30,7 @@ Windowsでは起動中のexeを再ビルドできないため、Rustのビルド
 ソースcheckoutを必要としない操作手順で、`describe`／`get_command_schema`による
 実際のCommandスキーマ取得とプラグインを使うMIDI制作を含む。
 
-`npm run bundle`で作ったインストーラーを導入したマシンでは、ソースcheckout・cargo・npmなしで
+`bun run bundle`で作ったインストーラーを導入したマシンでは、ソースcheckout・cargo・npmなしで
 CodexやClaude Codeからheadless操作できる。同梱の`floatctl`を使う。以降の`state`／`capture`／
 `record-*`／`shutdown`などの使い方はソースcheckout時と同じ。
 
@@ -219,13 +219,13 @@ autosaveの存在は全変更の回復保証ではなく、終了時の最終aut
 
 ```powershell
 # apps/desktop から実行。worktree ごとに空きポートを指定
-npm run floatui -- --project ../../tmp/agent-check/project --port 1437 open
-npm run floatui -- --project ../../tmp/agent-check/project click add-track
-npm run floatui -- --project ../../tmp/agent-check/project click add-track-audio-choice
-npm run floatui -- --project ../../tmp/agent-check/project snapshot
-npm run floatui -- --project ../../tmp/agent-check/project screenshot ../../tmp/agent-check/ui.png
-npm run floatui -- --project ../../tmp/agent-check/project console
-npm run floatui -- --project ../../tmp/agent-check/project close
+bun run floatui --project ../../tmp/agent-check/project --port 1437 open
+bun run floatui --project ../../tmp/agent-check/project click add-track
+bun run floatui --project ../../tmp/agent-check/project click add-track-audio-choice
+bun run floatui --project ../../tmp/agent-check/project snapshot
+bun run floatui --project ../../tmp/agent-check/project screenshot ../../tmp/agent-check/ui.png
+bun run floatui --project ../../tmp/agent-check/project console
+bun run floatui --project ../../tmp/agent-check/project close
 ```
 
 snapshot の revision、track/clip ID、transport と `floatctl state` を突き合わせる。

@@ -26,7 +26,7 @@ export function guiSourceFingerprint(workspace) {
       }
     }
   }
-  for (const file of ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "apps/desktop/package.json", "apps/desktop/package-lock.json", "apps/desktop/vite.config.ts", "apps/desktop/index.html", "apps/desktop/tsconfig.json", "apps/desktop/tsconfig.app.json", "apps/desktop/tsconfig.node.json"]) {
+  for (const file of ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "apps/desktop/package.json", "apps/desktop/bun.lock", "apps/desktop/vite.config.ts", "apps/desktop/index.html", "apps/desktop/tsconfig.json", "apps/desktop/tsconfig.app.json", "apps/desktop/tsconfig.node.json"]) {
     if (existsSync(join(workspace, file))) hash.update(file).update("\0").update(readFileSync(join(workspace, file)));
   }
   for (const dir of [".cargo", "crates", "apps/desktop/src", "apps/desktop/src-tauri", "apps/desktop/scripts", "apps/desktop/public"]) add(dir);
@@ -52,7 +52,7 @@ export function assertFreshGuiBuild(options) {
     const current = guiBuildFingerprint(options);
     if (JSON.stringify(recorded) === JSON.stringify(current)) return;
   } catch { /* Missing/invalid stamp or executable requires a complete build. */ }
-  throw new Error("GUI build is missing or stale (desktop/helper/scanner may differ). Run npm run gui:launch without --no-build to rebuild all binaries.");
+  throw new Error("GUI build is missing or stale (desktop/helper/scanner may differ). Run bun run gui:launch without --no-build to rebuild all binaries.");
 }
 
 export function createGuiBundle({ profileDir, desktopDir }) {
@@ -98,7 +98,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
   args = args.filter(arg => arg !== "--no-build");
   const sourceBeforeBuild = guiSourceFingerprint(workspace);
   if (!noBuild) {
-    execFileSync("npm", ["run", "build"], { cwd: desktopDir, stdio: "inherit" });
+    execFileSync(process.platform === "win32" ? "bun.exe" : "bun", ["run", "build"], { cwd: desktopDir, stdio: "inherit" });
     execFileSync("cargo", ["build", "--release", "-p", "float-desktop", "--bins", "--features", "custom-protocol"], { cwd: workspace, stdio: "inherit" });
     execFileSync("cargo", ["build", "--release", "-p", "float-plugin-sandbox", "--bin", "float-plugin-host", "-p", "float-plugin", "--bin", "float-vst3-scanner"], { cwd: workspace, stdio: "inherit" });
   }

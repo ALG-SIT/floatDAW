@@ -74,7 +74,7 @@ const initScript = ({ project, editorState }) => {
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
 };
 
-const vite = spawn("npx", ["vite", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], { stdio: "ignore" });
+const vite = spawn(process.platform === "win32" ? "bun.exe" : "bun", ["run", "vite", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], { stdio: "ignore" });
 const base = `http://127.0.0.1:${port}`;
 for (let i = 0; i < 60; i++) { try { if ((await fetch(base)).ok) break; } catch { /* not up yet */ } await new Promise(r => setTimeout(r, 500)); }
 

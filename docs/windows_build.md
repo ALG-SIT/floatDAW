@@ -1,7 +1,7 @@
 # Windows ビルドとインストーラー
 
 Float DAW を Windows 向けにビルドし、配布用インストーラー（NSIS 形式の `.exe` と MSI）を
-生成する手順である。macOSの`.app`と`.dmg`は、Macで`npm run bundle`を実行して作る。
+生成する手順である。macOSの`.app`と`.dmg`は、Macで`bun run bundle`を実行して作る。
 
 ## 1. 前提条件
 
@@ -11,7 +11,7 @@ Windows 上でのネイティブビルドのみをサポートする。
 | --- | --- |
 | Visual Studio Build Tools の「C++ によるデスクトップ開発」 | `link.exe` と Windows SDK ヘッダ。`aws-lc-sys`（reqwest の TLS）、`blake3`、MP3エンコーダーのLAMEがC/アセンブラをコンパイルするため必須 |
 | Rust stable + `x86_64-pc-windows-msvc` | `rustup target add x86_64-pc-windows-msvc` |
-| Node.js 22 以上 / npm | パッケージマネージャは npm 固定（pnpm/yarn/Bun 禁止） |
+| Bun 1.4.4 / Node.js 22 以上 | Bunは依存管理用、Node.js/npmはNodeスクリプトとACP用 |
 | WebView2 ランタイム | 開発機での実行に必要。配布物側はインストーラーが面倒を見る（§4） |
 
 NSIS と WiX（MSI）は Tauri CLI が初回ビルド時に自動ダウンロードするため、事前インストールは不要。
@@ -35,16 +35,16 @@ macOS / Linux から `--target x86_64-pc-windows-msvc` を指定しても成立�
 pwsh -File scripts/build_windows_installer.ps1
 ```
 
-このスクリプトは前提条件を確認してから `npm ci` → `npm run bundle` を実行し、
-生成されたインストーラーのパスを表示する。VST3 SDKブリッジは `npm run bundle`
+このスクリプトは前提条件を確認してから `bun install --frozen-lockfile` → `bun run bundle` を実行し、
+生成されたインストーラーのパスを表示する。VST3 SDKブリッジは `bun run bundle`
 （`prepare-sidecars.mjs` がstageしたスキャナ実物の `--capabilities` を実行して検証）が
 既定で必須であり、bridge不在・検証不可の梱包は失敗する。SDK無しの開発用ビルドに限り
 `FLOAT_ALLOW_STUB_VST3=1` を指定して警告付きで通す。手で叩く場合は同等の手順:
 
 ```powershell
 cd apps/desktop
-npm ci
-npm run bundle     # sidecarをreleaseビルドしてからtauri build
+bun install --frozen-lockfile
+bun run bundle     # sidecarをreleaseビルドしてからtauri build
 ```
 
 生成物:
@@ -59,7 +59,7 @@ cargo workspace なので、出力先は `apps/desktop/src-tauri/target/` では
 git checkout では symlink が通常ファイルとして展開されるため当てにしない）。
 
 `e2e` feature はテスト専用なので、リリースビルドでは決して有効化しない
-（`npm run bundle` は既定 feature のままビルドする）。
+（`bun run bundle` は既定 feature のままビルドする）。
 
 Windowsのrelease本体はGUI subsystemでビルドし、起動時にコンソールウィンドウを
 表示しない。プラグインホスト・スキャナー・ML workerも`CREATE_NO_WINDOW`で起動する。
@@ -81,7 +81,7 @@ Actions の実行枠を節約するため、意図的に絞ってある。
 - PR やブランチ push では回さない。通常の CI（`.github/workflows/ci.yml`）の
   `platform-build (windows-latest)` ジョブが Windows 固有コードのコンパイルを
   既に見ているため、フルビルドを毎回走らせる必要がない。
-- macOS の `.app` / `.dmg` はこの workflow では作らない。macOSの配布物は手元のMacで`npm run bundle`を実行して作る。
+- macOS の `.app` / `.dmg` はこの workflow では作らない。macOSの配布物は手元のMacで`bun run bundle`を実行して作る。
   macOS 版を CI で配布したくなったら `runs-on: macos-latest` のジョブを足す。
 
 macOSのローカル梱包は、証明書なしでもアプリ全体のresource sealを作るため、
@@ -144,7 +144,7 @@ Windowsのプラグイン、梱包、音声backend、自動化を次の条件で
   子プロセスの既定は unaware、GUI スレッドは PMv2 とする
   （[ADR-0097](adr/0097-windows-vst3-editor-dpi.md)）。Bitmap 拡大は多少ぼやける。
   複数モニター間の移動・実行中の DPI 設定変更は未検証。
-- **プラグイン補助バイナリは同梱される**。`npm run bundle` は
+- **プラグイン補助バイナリは同梱される**。`bun run bundle` は
   `float-plugin-host` / `float-vst3-scanner` を対象OS向けにビルドし、Tauriの
   `externalBin` に渡す。`floatctl` と `float-desktop` は app package の全binターゲットとして
   同梱される（macOS 実 `.app` の `Contents/MacOS/` に4バイナリ同居、Windows MSI の File tableに
@@ -173,7 +173,7 @@ Windowsのプラグイン、梱包、音声backend、自動化を次の条件で
 - **Windows のエージェント検証は認証付き loopback HTTP**。Unix ソケットは使用しない。
   `floatctl launch --project P --new-project --no-audio --http-port 0` で起動できる。
   `scripts/agent_accept.sh` は Windows の Git Bash でも実行できる。
-  UI は `npm run floatui -- --project P open` で実バックエンドへ接続する。
+  UI は `bun run floatui --project P open` で実バックエンドへ接続する。
   詳細は [エージェント検証手順](ai/agent_verification_guide.md) を参照。
 
 ## 6. 実機検証の資料

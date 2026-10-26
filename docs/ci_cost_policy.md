@@ -4,7 +4,7 @@ CIはmainへのpush、Pull Request、手動dispatch、毎週月曜のscheduleで
 
 ## Pull Requestの段階
 
-Draft PRの作成、更新、再openでは、差分に応じた安価なpreflightだけを実行する。Frontend変更では`npm run build`と`npm test`を実行し、Rust変更では`cargo fmt --all -- --check`を実行する。Draftのまま修正を続けても、Clippy、workspace tests、browser UI、backend acceptance、platform build、Miri、Python trainingは開始しない。
+Draft PRの作成、更新、再openでは、差分に応じた安価なpreflightだけを実行する。Frontend変更では`bun run build`と`bun run test`を実行し、Rust変更では`cargo fmt --all -- --check`を実行する。Draftのまま修正を続けても、Clippy、workspace tests、browser UI、backend acceptance、platform build、Miri、Python trainingは開始しない。
 
 `ready_for_review`ではpayloadの`pull_request.draft`がfalseであることを確認して、選択した全レーンを実行する。ready状態のPR更新も同じ範囲を実行する。Draft PRはReadyにする前に全CIを通す必要はない。マージ前にはReady後の`CI gate`成功と、最新headに対するGitHub Copilotレビューで新しい指摘がないことを確認する。
 
@@ -43,7 +43,7 @@ python3 -m unittest discover -s scripts -p 'test_ci*.py'
 actionlint .github/workflows/ci.yml .github/workflows/release.yml
 ```
 
-Rust cacheはmainだけが保存し、PRはmainのcacheを読む。rust-testは独立runner上でTauri/ALSAのsystem package、Python 3.12とtraining requirements、desktopのnpm依存とfrontend buildを自ら用意してからworkspace testsを実行する。npmとpipはlockfile/requirementsのdownload cacheを使う。Playwright Chromiumはdesktop lockfileごとに再利用し、PRでは保存しない。backendは実際のfloatctl/floatuiを使うlayout sweepのためにPlaywright Chromiumを用意し、mocked browser UIは別jobで継続する。Miriは`nightly-2026-06-11`に固定する。
+Rust cacheはmainだけが保存し、PRはmainのcacheを読む。rust-testは独立runner上でTauri/ALSAのsystem package、Python 3.12とtraining requirements、desktopのBun依存とfrontend buildを自ら用意してからworkspace testsを実行する。Bunとpipはlockfile/requirementsのdownload cacheを使う。Playwright Chromiumはdesktop lockfileごとに再利用し、PRでは保存しない。backendは実際のfloatctl/floatuiを使うlayout sweepのためにPlaywright Chromiumを用意し、mocked browser UIは別jobで継続する。Miriは`nightly-2026-06-11`に固定する。
 
 main pushは古い実行をキャンセルする。最新treeの検証だけを残すためである。Backend acceptance artifactは7日、PR検証証拠は30日保持する。APIで候補20件以内に証拠がない場合もmain検証を実行するため、候補数や保持期限による取りこぼしは追加実行になる。
 

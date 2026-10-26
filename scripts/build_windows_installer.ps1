@@ -9,12 +9,12 @@
   （docs/windows_build.md 参照）。
 
 .PARAMETER SkipInstall
-  npm ci を省略する。node_modules が最新であることが分かっている場合のみ。
+  bun install --frozen-lockfile を省略する。node_modules が最新であることが分かっている場合のみ。
 
 .PARAMETER DebugBundle
   デバッグプロファイルでバンドルする。ビルドは速いが配布してはならない。
 
-  なお VST3 SDKブリッジは `npm run bundle`（prepare-sidecars）が既定で必須化し、
+  なお VST3 SDKブリッジは `bun run bundle`（prepare-sidecars）が既定で必須化し、
   stageしたスキャナ実物の `--capabilities` で検証する。SDK無しの開発用ビルドに限り
   `FLOAT_ALLOW_STUB_VST3=1` を指定する（docs/windows_build.md 参照）。
 
@@ -46,7 +46,8 @@ function Assert-Command {
 }
 
 Assert-Command -Name 'cargo' -Hint 'Install Rust via https://rustup.rs (MSVC toolchain).'
-Assert-Command -Name 'npm' -Hint 'Install Node.js 22 or newer.'
+Assert-Command -Name 'bun' -Hint 'Install Bun 1.4.4.'
+Assert-Command -Name 'node' -Hint 'Install Node.js 22 or newer.'
 
 if ([string]::IsNullOrWhiteSpace($env:MSYS2_LOCATION)) {
     throw 'MSYS2_LOCATION is required. Set it to your MSYS2 installation root (for example C:\msys64). See docs/windows_build.md.'
@@ -72,13 +73,13 @@ Push-Location $desktop
 try {
     if (-not $SkipInstall) {
         # worktree 間で node_modules を共有しない規約に従い、必ず lockfile から入れ直す。
-        & npm ci
-        if ($LASTEXITCODE -ne 0) { throw 'npm ci failed.' }
+        & bun install --frozen-lockfile
+        if ($LASTEXITCODE -ne 0) { throw 'bun install --frozen-lockfile failed.' }
     }
 
-    $bundleArgs = @('run', 'bundle', '--')
+    $bundleArgs = @('run', 'bundle')
     if ($DebugBundle) { $bundleArgs += '--debug' }
-    & npm @bundleArgs
+    & bun @bundleArgs
     if ($LASTEXITCODE -ne 0) { throw 'tauri build failed.' }
 }
 finally {

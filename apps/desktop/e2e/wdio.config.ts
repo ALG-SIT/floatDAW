@@ -7,10 +7,10 @@
  * macOS/WKWebView is fully supported.
  *
  * Prerequisites (test build ONLY — never a production build):
- *   npm run e2e:build   # tsc + `vite build --mode test` + `cargo build --features e2e -c tauri.test.conf.json`
+ *   bun run e2e:build   # tsc + `vite build --mode test` + `cargo build --features e2e -c tauri.test.conf.json`
  *
  * Run:
- *   npm run e2e
+ *   bun run e2e
  *
  * The app must be foregrounded for macOS to keep WebContent awake; the harness
  * sets FLOAT_TEST_ACTIVATE so the (test-gated) app-activation path runs. This is

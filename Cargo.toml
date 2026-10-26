@@ -81,7 +81,7 @@ opt-level = 3
 
 # The real-time render path is optimized even in `dev`.
 #
-# `npm run tauri dev` runs the dev profile against a real device. At opt-level 0 the RT graph
+# `bun run tauri dev` runs the dev profile against a real device. At opt-level 0 the RT graph
 # could not keep up with a plug-in production project (15 sandboxed instruments plus built-in
 # EQ/compressor, 96 kHz / 512 frames): callbacks arrived every ~33 ms instead of 5.3 ms, with
 # thousands of xruns, so playback sounded broken while release builds were clean. These are

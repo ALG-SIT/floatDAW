@@ -5,7 +5,7 @@ Float DAWの開発者向けに、起動、配布ビルド、品質ゲートを�
 ## 必要な環境
 
 - rustupとRust 1.97.0（edition 2024）、`rustfmt` / `clippy`。`rust-toolchain.toml`で自動選択する
-- Node.js 22とnpm
+- Bun 1.4.4とNode.js 22（Node実行のスクリプトとACP用npmを含む）
 - Tauri 2が要求するOS別のビルド環境
   - macOS: Xcode Command Line Tools
   - Linux: WebKitGTK 4.1、ALSA、OpenSSL、AppIndicator、librsvg、xdotool開発パッケージ
@@ -31,41 +31,41 @@ python3 -m venv training_venv
 training_venv/bin/pip install -r training/requirements.txt
 
 cd apps/desktop
-npm ci
-npm run tauri dev
+bun install --frozen-lockfile
+bun run tauri dev
 ```
 
 音声検索用の`float-sound-embedding`とCandleにはRust 1.97以上が必要である。rustupはリポジトリ内のサブディレクトリでも指定したツールチェーンを選択し、未導入なら初回にダウンロードする。OS全体のデフォルトツールチェーンを変更する必要はない。
 
 初回のRustビルドには時間がかかる。OSからマイク、オーディオデバイス、MIDIデバイスへのアクセス許可を求められる場合がある。
 
-`npm run tauri dev`は最初に`float-plugin-host`と`float-vst3-scanner`をビルドし、その後`npm run dev`（Vite、ポート1420）と`cargo run`（`default-run = "float-desktop"`）を起動する。補助実行ファイルのビルド失敗時は起動を中止する。本体だけを`cargo build -p float-desktop`でビルドしてもプラグインホストは生成されない。直接起動する場合は[Agent検証ガイド](ai/agent_verification_guide.md)の準備コマンドで同じworktree・profileの補助実行ファイルも用意する。
+`bun run tauri dev`は最初に`float-plugin-host`と`float-vst3-scanner`をビルドし、その後`bun run dev`（Vite、ポート1420）と`cargo run`（`default-run = "float-desktop"`）を起動する。補助実行ファイルのビルド失敗時は起動を中止する。本体だけを`cargo build -p float-desktop`でビルドしてもプラグインホストは生成されない。直接起動する場合は[Agent検証ガイド](ai/agent_verification_guide.md)の準備コマンドで同じworktree・profileの補助実行ファイルも用意する。
 
 起動しない場合は、ポート1420を使っている別の開発サーバーや、`cargo run`が`could not determine which binary to run`と出力していないか（`apps/desktop/src-tauri/Cargo.toml`の`default-run`）を確認する。GUIなしで起動・操作する手順もAgent検証ガイド（`floatctl launch`）を参照する。
 
 macOSでプラグインを使う開発GUIは、`apps/desktop`から次のコマンドで起動する。Float本体とDock非表示のプラグインホストを、それぞれ独立したアプリ識別子で梱包する。
 
 ```bash
-npm run gui:launch -- --project /absolute/project.floatproj --non-interactive
+bun run gui:launch --project /absolute/project.floatproj --non-interactive
 ```
 
 `float-desktop`を直接GUI起動すると、親アプリの識別子を引き継いでDockに同じアイコンが増える場合がある。起動条件は[GUIプラグイン監査](reports/2026-10-01-gui-plugin-performance-ux.md)を参照する。
 
-フロントエンドをブラウザで起動する場合は、`apps/desktop`で`npm run dev`を実行する。Tauri IPCを使う機能の検証にはデスクトップまたは実バックエンドに接続した`floatui`を使う。
+フロントエンドをブラウザで起動する場合は、`apps/desktop`で`bun run dev`を実行する。Tauri IPCを使う機能の検証にはデスクトップまたは実バックエンドに接続した`floatui`を使う。
 
 ## 配布用ビルド
 
-`apps/desktop`で`npm run bundle`を実行する。プラグインホストとVST3スキャナをreleaseビルドし、Tauriのsidecarとして同梱する。WindowsではNSIS形式の`.exe`とMSI、macOSでは`.app`と`.dmg`を生成する。成果物はリポジトリルートの`target/release/bundle/`に出力する。
+`apps/desktop`で`bun run bundle`を実行する。プラグインホストとVST3スキャナをreleaseビルドし、Tauriのsidecarとして同梱する。WindowsではNSIS形式の`.exe`とMSI、macOSでは`.app`と`.dmg`を生成する。成果物はリポジトリルートの`target/release/bundle/`に出力する。
 
 `floatctl`と`float-desktop`も同梱するため、インストール後はソース、Cargo、npmなしでヘッドレス操作できる。`floatctl guide`で[同梱の操作ガイド](installed_agent_guide.md)を表示し、`describe`と`get_command_schema`で利用可能なコマンドを取得する。
 
 書き出しは、WAVを`hound`、FLACを`flacenc`、M4A（Apple Lossless）を`float-alac`で本体の中でエンコードする。MP3だけはLAME 3.100を静的リンクした`float-mp3-encoder`を別プロセスとして起動する。AACの書き出しには対応しない。設計の理由は[ADR-0114](adr/0114-native-audio-export-encoders.md)を参照する。
 
-`npm run bundle`は`float-mp3-encoder`をreleaseビルドし、動的依存がOSのライブラリだけであること、macOSの最低対応バージョンが11.0以下であること、実際に320 kbit/sのMP3とLAMEタグを書き出せることを検査してから梱包する。LGPLのライセンス文、エンコーダーとLAMEのソース、ビルド手順はアプリの`third-party/lame`リソースに含める。
+`bun run bundle`は`float-mp3-encoder`をreleaseビルドし、動的依存がOSのライブラリだけであること、macOSの最低対応バージョンが11.0以下であること、実際に320 kbit/sのMP3とLAMEタグを書き出せることを検査してから梱包する。LGPLのライセンス文、エンコーダーとLAMEのソース、ビルド手順はアプリの`third-party/lame`リソースに含める。
 
 製品版は本体と同じディレクトリの`float-mp3-encoder`（Windowsでは`.exe`）だけを使う。開発中は`cargo build -p float-mp3-encoder`を実行しておくと、debugビルドの本体とテストが`target/debug`のエンコーダーを使う。別の場所のエンコーダーを使う場合は、debugビルドに限り`FLOAT_MP3_ENCODER_PATH`で指定できる。
 
-macOSのプラグインホストは、独立したアプリバンドル`FloatPluginHost.app`として`Contents/Helpers`へ同梱する。`npm run bundle`は`prepare-sidecars.mjs`が生成する`sidecars.bundle.conf.json`をTauriへ渡す。この設定は梱包時だけに適用し、通常の`cargo build`と`cargo test`はsidecar生成物なしで実行する。
+macOSのプラグインホストは、独立したアプリバンドル`FloatPluginHost.app`として`Contents/Helpers`へ同梱する。`bun run bundle`は`prepare-sidecars.mjs`が生成する`sidecars.bundle.conf.json`をTauriへ渡す。この設定は梱包時だけに適用し、通常の`cargo build`と`cargo test`はsidecar生成物なしで実行する。
 
 ### VST3の配布条件
 
@@ -83,9 +83,9 @@ CI相当の基本チェックはリポジトリルートから次の順で実行
 
 ```bash
 cd apps/desktop
-npm ci
-npm run build
-npm test
+bun install --frozen-lockfile
+bun run build
+bun run test
 cd ../..
 
 training_venv/bin/pip install -r training/requirements.txt
@@ -103,8 +103,8 @@ cargo +nightly miri test -p float-engine \
 
 # macOSのTauri E2E
 cd apps/desktop
-npm run e2e:build
-npm run e2e
+bun run e2e:build
+bun run e2e
 
 # Python訓練パイプライン
 python3 -m venv /tmp/float-training-venv
@@ -113,3 +113,7 @@ python3 -m venv /tmp/float-training-venv
 ```
 
 変更範囲ごとの必須チェックとE2Eの注意点は[AGENTS.md](../AGENTS.md)を参照する。
+
+### BunとNodeの実行境界
+
+依存はBun 1.4.4の`bun.lock`から`bun install --frozen-lockfile`で導入する。Node.js 22とnpmはNodeスクリプトと外部ACPアダプターの実行に引き続き必要。`bun run test`はVitestとNodeの`node --test`を実行し、Bunのテストランナーには置き換えない。Bunは未信頼依存のlifecycle scriptを停止する。`edgedriver`のinstallは自動実行しない（Edgeドライバを必要とする環境では別途準備・検証する）。`bun pm untrusted`で確認し、無条件に信頼しない。

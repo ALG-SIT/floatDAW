@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Browser layout gate: asserts that no UI panel paints outside its own box.
 #
-# jsdom (npm test) has no layout engine, so a CSS overflow cannot be caught there.
+# jsdom (bun run test) has no layout engine, so a CSS overflow cannot be caught there.
 # Phase 0084 fixed the track header's vertical overflow and phase 0085 still shipped a
 # horizontal one: `repeat(6, max-content)` sized the control row's tracks to 196.3px
 # inside a 183px box, so the record-arm button and the input select painted over the
@@ -46,7 +46,7 @@ LAUNCHED=0
 OPENED=0
 
 fail() { echo "ui_layout_check.sh: $*" >&2; exit 1; }
-floatui() { (cd "$DESKTOP_DIR" && npm run -s floatui -- --project "$PROJECT" "$@"); }
+floatui() { (cd "$DESKTOP_DIR" && bun run floatui --project "$PROJECT" "$@"); }
 cleanup() {
   ((OPENED)) && floatui close >/dev/null 2>&1 || true
   if ((LAUNCHED)); then
