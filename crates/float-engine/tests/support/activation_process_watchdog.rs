@@ -134,6 +134,7 @@ pub fn snapshot() -> Result<Vec<Row>, String> {
         .env("LC_ALL", "C");
     parse(&run(command)?, std::process::id())
 }
+#[cfg(not(target_os = "macos"))]
 pub fn helper_exited(rows: &[Row], identity: &Row) -> Result<bool, String> {
     match rows.iter().find(|r| r.pid == identity.pid) {
         None => Ok(true),
@@ -142,7 +143,12 @@ pub fn helper_exited(rows: &[Row], identity: &Row) -> Result<bool, String> {
                 || row.start != identity.start
                 || row.comm != identity.comm =>
         {
-            Err(format!("helper identity changed or escaped: {row:?}"))
+            Err(format!(
+                "helper identity changed or escaped: {row:?}; [DEBUG-g7] expected={identity:?}; observed={row:?}; pgid_changed={}; start_changed={}; comm_changed={}",
+                row.pgid != identity.pgid,
+                row.start != identity.start,
+                row.comm != identity.comm
+            ))
         }
         Some(row) => Ok(!row.live()),
     }
@@ -245,3 +251,284 @@ impl Drop for Guard {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+mod darwin_watch {
+    use super::Row;
+    use libproc::libproc::{
+        bsd_info::BSDInfo,
+        proc_pid::{pidinfo, pidpath},
+    };
+    use nix::libc;
+    use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Identity {
+        sec: u64,
+        usec: u64,
+        path: Vec<u8>,
+    }
+
+    // A metadata error is never itself proof of exit.
+    fn metadata(pid: u32) -> Result<Identity, String> {
+        let pid = i32::try_from(pid).map_err(|_| "invalid pid")?;
+        let info = pidinfo::<BSDInfo>(pid, 0).map_err(|e| format!("pidinfo: {e}"))?;
+        if info.pbi_pid != pid as u32
+            || info.pbi_start_tvsec == 0
+            || info.pbi_start_tvusec >= 1_000_000
+        {
+            return Err("malformed process identity".into());
+        }
+        let path = pidpath(pid).map_err(|e| format!("pidpath: {e}"))?;
+        if !path.starts_with('/') || path.as_bytes().contains(&0) {
+            return Err("malformed process path".into());
+        }
+        Ok(Identity {
+            sec: info.pbi_start_tvsec,
+            usec: info.pbi_start_tvusec,
+            path: path.into_bytes(),
+        })
+    }
+    fn membership(row: &Row, original: &Row) -> Result<(), String> {
+        if row.pgid != original.pgid
+            || row.start != original.start
+            || (row.ppid != original.ppid && row.ppid != 1)
+        {
+            return Err(format!("helper membership changed: {row:?}"));
+        }
+        Ok(())
+    }
+    fn identity_matches(current: &Identity, original: &Identity) -> Result<(), String> {
+        if current != original {
+            Err(format!(
+                "helper kernel identity changed: {current:?} != {original:?}"
+            ))
+        } else {
+            Ok(())
+        }
+    }
+    fn event_flags(flags: u32) -> Result<bool, String> {
+        if flags & libc::NOTE_EXEC != 0 {
+            return Err("helper executed another image".into());
+        }
+        if flags & !(libc::NOTE_EXEC | libc::NOTE_EXIT) != 0 || flags == 0 {
+            return Err(format!("unexpected process event: {flags:#x}"));
+        }
+        Ok(flags & libc::NOTE_EXIT != 0)
+    }
+    pub struct HelperWatch {
+        fd: Kqueue,
+        row: Row,
+        identity: Identity,
+        exited: bool,
+    }
+    impl HelperWatch {
+        pub fn new(row: &Row) -> Result<Self, String> {
+            let before = metadata(row.pid)?;
+            let fd = Kqueue::new().map_err(|e| format!("kqueue: {e}"))?;
+            let change = KEvent::new(
+                row.pid as usize,
+                EventFilter::EVFILT_PROC,
+                EvFlags::EV_ADD | EvFlags::EV_CLEAR,
+                FilterFlag::NOTE_EXEC | FilterFlag::NOTE_EXIT,
+                0,
+                0,
+            );
+            fd.kevent(&[change], &mut [], None)
+                .map_err(|e| format!("kevent registration: {e}"))?;
+            let after = metadata(row.pid)?;
+            identity_matches(&after, &before)?;
+            Ok(Self {
+                fd,
+                row: row.clone(),
+                identity: before,
+                exited: false,
+            })
+        }
+        pub fn poll(&mut self, rows: &[Row]) -> Result<bool, String> {
+            if let Some(row) = rows.iter().find(|row| row.pid == self.row.pid) {
+                membership(row, &self.row)?;
+            }
+            let metadata_result = metadata(self.row.pid);
+            if let Ok(current) = &metadata_result {
+                identity_matches(current, &self.identity)?;
+            }
+            loop {
+                let mut events = [KEvent::new(
+                    0,
+                    EventFilter::EVFILT_PROC,
+                    EvFlags::empty(),
+                    FilterFlag::empty(),
+                    0,
+                    0,
+                )];
+                let n = self
+                    .fd
+                    .kevent(
+                        &[],
+                        &mut events,
+                        Some(libc::timespec {
+                            tv_sec: 0,
+                            tv_nsec: 0,
+                        }),
+                    )
+                    .map_err(|e| format!("kevent poll: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                let event = &events[0];
+                let allowed =
+                    EvFlags::EV_ADD | EvFlags::EV_CLEAR | EvFlags::EV_EOF | EvFlags::EV_ONESHOT;
+                if n != 1
+                    || event.ident() != self.row.pid as usize
+                    || event.filter() != Ok(EventFilter::EVFILT_PROC)
+                    || event.flags().bits() & !allowed.bits() != 0
+                {
+                    return Err(format!(
+                        "invalid kevent flags={:?} data={}",
+                        event.flags(),
+                        event.data()
+                    ));
+                }
+                self.exited |= event_flags(event.fflags().bits())?;
+            }
+            if let Err(e) = metadata_result
+                && !self.exited
+            {
+                return Err(format!("metadata unavailable without bound exit: {e}"));
+            }
+            Ok(self.exited)
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        fn row() -> Row {
+            Row {
+                pid: 10,
+                ppid: 5,
+                pgid: 5,
+                stat: "R".into(),
+                start: "same second".into(),
+                comm: "fallback".into(),
+            }
+        }
+        #[test]
+        fn fallback_running_is_not_exit() {
+            let r = row();
+            assert!(r.live());
+            assert!(membership(&r, &r).is_ok());
+            assert!(!event_flags(0).is_ok());
+        }
+        #[test]
+        fn running_comm_fallback_remains_pending_with_kernel_witness() {
+            let rows = super::super::snapshot().unwrap();
+            let original = rows.iter().find(|r| r.pid == std::process::id()).unwrap();
+            let mut watch = HelperWatch::new(original).unwrap();
+            let mut changed = rows.clone();
+            let observed = changed.iter_mut().find(|r| r.pid == original.pid).unwrap();
+            observed.stat = "R".into();
+            observed.comm = "captured-fallback".into();
+            assert!(!watch.poll(&changed).unwrap());
+        }
+        #[test]
+        fn e_stat_parenthesized_comm_is_not_exit_with_live_witness() {
+            let rows = super::super::snapshot().unwrap();
+            let original = rows.iter().find(|r| r.pid == std::process::id()).unwrap();
+            let mut watch = HelperWatch::new(original).unwrap();
+            let mut changed = rows.clone();
+            let observed = changed.iter_mut().find(|r| r.pid == original.pid).unwrap();
+            observed.stat = "E".into();
+            observed.comm = "(captured-fallback)".into();
+            assert!(!watch.poll(&changed).unwrap());
+        }
+        #[test]
+        fn parent_changes_only_allow_reparenting_to_init() {
+            let original = row();
+            let mut observed = original.clone();
+            observed.ppid = 7;
+            observed.comm = "(fallback)".into();
+            assert!(membership(&observed, &original).is_err());
+            observed.ppid = 1;
+            assert!(membership(&observed, &original).is_ok());
+            observed.ppid = original.ppid;
+            assert!(membership(&observed, &original).is_ok());
+        }
+        #[test]
+        fn same_birth_different_path_rejected() {
+            let a = Identity {
+                sec: 1,
+                usec: 1,
+                path: b"/x".to_vec(),
+            };
+            let b = Identity {
+                sec: 1,
+                usec: 1,
+                path: b"/y".to_vec(),
+            };
+            assert!(identity_matches(&b, &a).is_err());
+        }
+        #[test]
+        fn event_policy_rejects_unknown_and_empty_but_accepts_exit_flag() {
+            assert!(event_flags(0).is_err());
+            assert!(event_flags(1).is_err());
+            assert!(event_flags(libc::NOTE_EXIT | 1).is_err());
+            assert_eq!(event_flags(libc::NOTE_EXIT), Ok(true));
+        }
+        #[test]
+        fn unavailable_metadata_without_bound_exit_is_error() {
+            let rows = super::super::snapshot().unwrap();
+            let original = rows.iter().find(|r| r.pid == std::process::id()).unwrap();
+            let mut watch = HelperWatch::new(original).unwrap();
+            // Private fault injection: an invalid PID forces metadata failure;
+            // the queue still watches our living process and has no exit receipt.
+            watch.row.pid = u32::MAX;
+            let err = watch.poll(&rows).unwrap_err();
+            assert!(
+                err.contains("metadata unavailable without bound exit"),
+                "{err}"
+            );
+        }
+        #[test]
+        fn living_witness_stays_pending_over_bounded_interval() {
+            let rows = super::super::snapshot().unwrap();
+            let original = rows.iter().find(|r| r.pid == std::process::id()).unwrap();
+            let mut watch = HelperWatch::new(original).unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(100);
+            loop {
+                assert!(!watch.poll(&rows).unwrap());
+                if std::time::Instant::now() >= until {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        #[test]
+        fn combined_exec_exit_rejected() {
+            assert!(event_flags(libc::NOTE_EXEC | libc::NOTE_EXIT).is_err());
+        }
+        #[test]
+        fn precise_birth_reuse_rejected() {
+            let a = Identity {
+                sec: 1,
+                usec: 1,
+                path: b"/x".to_vec(),
+            };
+            let b = Identity {
+                sec: 1,
+                usec: 2,
+                path: b"/x".to_vec(),
+            };
+            assert!(identity_matches(&b, &a).is_err());
+        }
+        #[test]
+        fn wrong_group_rejected() {
+            let a = row();
+            let mut b = a.clone();
+            b.pgid += 1;
+            assert!(membership(&b, &a).is_err());
+        }
+    }
+}
+#[cfg(target_os = "macos")]
+pub use darwin_watch::HelperWatch;

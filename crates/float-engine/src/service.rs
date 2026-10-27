@@ -2630,6 +2630,21 @@ impl EngineService {
         Self::new_with_plugin_exclusions(bus, media, event_capacity, project_dir, Vec::new())
     }
 
+    /// Constructs the multi-track semantic fader profile.
+    pub fn new_with_semantic_multi_track_fader_profile(
+        bus: CommandBus,
+        media: PlaybackMedia,
+        event_capacity: usize,
+    ) -> Result<Self, EngineServiceError> {
+        Self::new_with_compiler(
+            bus,
+            media,
+            event_capacity,
+            GraphCompiler::new().with_semantic_multi_track_fader_profile(),
+            true,
+        )
+    }
+
     /// Constructs a project runtime without loading app-disabled plugin identifiers.
     pub fn new_with_plugin_exclusions(
         mut bus: CommandBus,
@@ -16038,3 +16053,6 @@ mod f2_selected_output_tests;
 
 #[cfg(test)]
 mod m1_semantic_service_tests;
+
+#[cfg(test)]
+mod m1_multi_profile_guard_tests;

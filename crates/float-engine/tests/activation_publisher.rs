@@ -305,7 +305,11 @@ mod activation_process_watchdog;
 
 #[cfg(unix)]
 fn watchdog_fixture(suppress: bool, inject: bool) {
-    use activation_process_watchdog::{Guard, helper_exited, snapshot};
+    #[cfg(target_os = "macos")]
+    use activation_process_watchdog::HelperWatch;
+    #[cfg(not(target_os = "macos"))]
+    use activation_process_watchdog::helper_exited;
+    use activation_process_watchdog::{Guard, snapshot};
     use std::io::{BufRead, BufReader, Write};
     use std::process::Command;
     use std::sync::mpsc;
@@ -446,6 +450,8 @@ fn watchdog_fixture(suppress: bool, inject: bool) {
         if inject {
             return Ok(());
         }
+        #[cfg(target_os = "macos")]
+        let mut watch = HelperWatch::new(&identity)?;
         guard.kill_leader().map_err(|e| e.to_string())?;
         let deadline = Instant::now() + Duration::from_secs(4);
         let mut parent_zombie = false;
@@ -453,7 +459,14 @@ fn watchdog_fixture(suppress: bool, inject: bool) {
         while Instant::now() < deadline {
             let rows = snapshot()?;
             parent_zombie |= rows.iter().any(|r| r.pid == guard.pgid() && !r.live());
-            exited |= helper_exited(&rows, &identity)?;
+            #[cfg(target_os = "macos")]
+            {
+                exited |= watch.poll(&rows)?;
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                exited |= helper_exited(&rows, &identity)?;
+            }
             if parent_zombie && exited {
                 break;
             }

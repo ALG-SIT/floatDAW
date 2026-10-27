@@ -1162,6 +1162,7 @@ enum CompileProfile {
     LegacyCompatible,
     StrictSupported,
     SemanticTrackFader,
+    SemanticMultiTrackFader,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -1422,6 +1423,15 @@ impl GraphCompiler {
         self
     }
 
+    /// Selects at most one active own-fader lane per Audio track, including empty lanes.
+    /// Existing graph and BufferPlan capacities apply; automation point vectors are not
+    /// covered by the graph audio-payload budget. MIDI, foreign or bypassed processors,
+    /// plugin-port routes, looping, and other active automation targets remain unsupported.
+    pub fn with_semantic_multi_track_fader_profile(mut self) -> Self {
+        self.profile = CompileProfile::SemanticMultiTrackFader;
+        self
+    }
+
     /// Sets the largest block a sandboxed plug-in processes in one call.
     ///
     /// A sandbox returns each call's audio on the following call, so this is also
@@ -1490,8 +1500,11 @@ impl GraphCompiler {
         pool: &BuiltinProcessorPool,
     ) -> Result<CompiledGraph, GraphCompileError> {
         if self.profile != CompileProfile::LegacyCompatible {
-            let mut active_lanes = 0usize;
-            if self.profile == CompileProfile::SemanticTrackFader && project.loop_region().enabled()
+            let mut active_lane_seen = false;
+            if matches!(
+                self.profile,
+                CompileProfile::SemanticTrackFader | CompileProfile::SemanticMultiTrackFader
+            ) && project.loop_region().enabled()
             {
                 return Err(GraphCompileError::UnsupportedProfile {
                     feature: "loop",
@@ -1499,6 +1512,7 @@ impl GraphCompiler {
                 });
             }
             for track in project.tracks() {
+                let mut track_active_lane_seen = false;
                 if track.kind() == TrackKind::Midi {
                     return Err(GraphCompileError::UnsupportedProfile {
                         feature: "MIDI track",
@@ -1524,14 +1538,21 @@ impl GraphCompiler {
                     .iter()
                     .filter(|lane| lane.state() == &AutomationLaneState::Active)
                 {
-                    active_lanes += 1;
                     if self.profile == CompileProfile::StrictSupported {
                         return Err(GraphCompileError::UnsupportedProfile {
                             feature: "active automation",
                             reason: "the static profile requires automation changes to rebuild",
                         });
                     }
-                    if active_lanes > 1
+                    if self.profile == CompileProfile::SemanticMultiTrackFader
+                        && track_active_lane_seen
+                    {
+                        return Err(GraphCompileError::UnsupportedProfile {
+                            feature: "active automation",
+                            reason: "at most one active own-fader lane per Audio track is supported",
+                        });
+                    }
+                    if (self.profile == CompileProfile::SemanticTrackFader && active_lane_seen)
                         || track.kind() != TrackKind::Audio
                         || !matches!(lane.target(), AutomationTarget::TrackFader { track: target } if *target == track.id())
                     {
@@ -1540,6 +1561,8 @@ impl GraphCompiler {
                             reason: "only one Audio track's own fader lane is supported",
                         });
                     }
+                    active_lane_seen = true;
+                    track_active_lane_seen = true;
                 }
             }
             if project
@@ -2558,7 +2581,7 @@ impl GraphCompiler {
             }
         }
         let semantic_bundle = if self.profile != CompileProfile::LegacyCompatible {
-            Some(compile_semantic_bundle(project, &tracks)?)
+            Some(compile_semantic_bundle(project, &tracks, self.profile)?)
         } else {
             None
         };
@@ -2675,6 +2698,7 @@ impl GraphCompiler {
 
 #[derive(Clone, Debug, PartialEq)]
 struct SemanticProductionBundle {
+    profile: CompileProfile,
     graph: crate::semantic_graph_ir::GraphIr,
     caps: HashMap<InstanceId, crate::semantic_graph_ir::InstanceCaps>,
     latency: crate::semantic_graph_ir::LatencyPlan,
@@ -2689,6 +2713,7 @@ struct SemanticProductionBundle {
 fn compile_semantic_bundle(
     project: &Project,
     tracks: &[CompiledTrack],
+    profile: CompileProfile,
 ) -> Result<SemanticProductionBundle, GraphCompileError> {
     use crate::semantic_graph_ir::{
         Capacity, InstanceCaps, NodeId, SampleFormat, evaluate_latency, lower_project,
@@ -2850,6 +2875,7 @@ fn compile_semantic_bundle(
     let kinds = tracks.iter().map(|track| track.kind).collect::<Vec<_>>();
     let serial_order = crate::bus_stage::plan_track_order(&kinds, &dependencies)?;
     Ok(SemanticProductionBundle {
+        profile,
         graph,
         caps,
         latency,
@@ -3255,6 +3281,15 @@ impl CompiledGraph {
         self.semantic_bundle.is_some()
             && self.semantic_bundle == self.graph_ir.prepared.semantic_production
             && self.validate_publication_contract().is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn multi_track_fader_contract_for_test(&self) -> bool {
+        self.semantic_contract_for_test()
+            && self
+                .semantic_bundle
+                .as_ref()
+                .is_some_and(|bundle| bundle.profile == CompileProfile::SemanticMultiTrackFader)
     }
 
     #[cfg(test)]
@@ -14805,4 +14840,13 @@ impl CompiledGraph {
         }
         false
     }
+}
+
+/// Exact minimum preflight payload and production budget for capacity fixtures.
+#[cfg(test)]
+pub(crate) fn buffer_plan_minimum_for_test(track_count: usize, frames: usize) -> (usize, usize) {
+    (
+        BufferPlan::minimum_payload_bytes(track_count, frames),
+        MAX_GRAPH_TRACK_SCRATCH_BYTES,
+    )
 }

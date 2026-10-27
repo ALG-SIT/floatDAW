@@ -54,3 +54,7 @@ required-features = ["test-vst3-latency-fixture"]
 [[test]]
 name = "activation_publisher"
 required-features = ["test-activation-publisher"]
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+libproc = "=0.14.11"
+nix = { version = "=0.31.3", features = ["event"] }

@@ -1175,3 +1175,1157 @@ fn m1_semantic_track_fader_preview_and_direct_events_are_fenced() {
     assert_eq!(actual.len(), 2048);
     assert_eq!(actual, before);
 }
+
+#[test]
+fn m1_semantic_multi_track_fader_public_waveform() {
+    let (project, mut media, _, mut source) = track_fader_fixture();
+    source.extend_from_within(..);
+    let a_media = project.pool()[0].id();
+    media.insert(
+        a_media,
+        MediaBuffer::new(Arc::<[f32]>::from(source.clone()), 2, 48_000).unwrap(),
+    );
+    let dry = project.tracks()[1].id();
+    let lane = test_lane(0xb0ff, AutomationTarget::TrackFader { track: dry });
+    let mut json = serde_json::to_value(lane).unwrap();
+    json["timebase"] =
+        serde_json::to_value(float_core::AutomationTimebase::AbsoluteSample).unwrap();
+    json["points"] =
+        serde_json::to_value([(0, -3.0), (73, -1.0), (211, 0.25)].map(|(frame, value)| {
+            float_core::AutomationPoint {
+                at: ClipPlacement::Absolute {
+                    start: SampleTime::new(frame).unwrap(),
+                },
+                value,
+                curve: float_core::CurveShape::Hold,
+            }
+        }))
+        .unwrap();
+    let project =
+        project_with_lanes(&project, 1, vec![serde_json::from_value(json).unwrap()]).unwrap();
+    let dry_media = MediaId::from_uuid(uuid::Uuid::from_u128(0xb100));
+    let dry_source: Vec<f32> = (0..2048)
+        .flat_map(|i| {
+            [
+                0.006 + (i % 31) as f32 * 0.00007,
+                0.009 - (i % 19) as f32 * 0.00009,
+            ]
+        })
+        .collect();
+    media.insert(
+        dry_media,
+        MediaBuffer::new(Arc::<[f32]>::from(dry_source.clone()), 2, 48_000).unwrap(),
+    );
+    let clip = Clip::new(
+        ClipId::from_uuid(dry.as_uuid()),
+        ClipPlacement::Absolute {
+            start: SampleTime::ZERO,
+        },
+        ClipExtent::samples(2048).unwrap(),
+        ClipContent::Audio(
+            AudioClipContent::new(dry_media, SampleTime::ZERO, 2048, StretchMode::None).unwrap(),
+        ),
+        ClipFades::default(),
+        Db::UNITY,
+    )
+    .unwrap();
+    let mut tracks = project.tracks().to_vec();
+    let t = &tracks[0];
+    let a_clip = Clip::new(
+        ClipId::from_uuid(t.id().as_uuid()),
+        ClipPlacement::Absolute {
+            start: SampleTime::ZERO,
+        },
+        ClipExtent::samples(2048).unwrap(),
+        ClipContent::Audio(
+            AudioClipContent::new(a_media, SampleTime::ZERO, 2048, StretchMode::None).unwrap(),
+        ),
+        ClipFades::default(),
+        Db::UNITY,
+    )
+    .unwrap();
+    tracks[0] = Track::from_parts(
+        t.id(),
+        t.kind(),
+        t.name(),
+        vec![a_clip],
+        t.chain().to_vec(),
+        t.automation().to_vec(),
+        TrackMixState::default(),
+    );
+    let t = &tracks[1];
+    tracks[1] = Track::from_parts(
+        t.id(),
+        t.kind(),
+        t.name(),
+        vec![clip],
+        t.chain().to_vec(),
+        t.automation().to_vec(),
+        TrackMixState::default(),
+    );
+    let mut pool = project.pool().to_vec();
+    pool.push(MediaAsset::new(
+        dry_media,
+        None,
+        "media/proxy/dry.wav",
+        "dry",
+        MediaStorageMode::ProxyOnlyRecovered,
+    ));
+    let project = Project::new(
+        project.meta().clone(),
+        tracks,
+        project.mixer().clone(),
+        pool,
+    )
+    .unwrap();
+    assert!(
+        EngineService::new_with_semantic_track_fader_profile(
+            CommandBus::new(project.clone()),
+            media.clone(),
+            16
+        )
+        .is_err()
+    );
+    let mut service = EngineService::new_with_semantic_multi_track_fader_profile(
+        CommandBus::new(project),
+        media,
+        16,
+    )
+    .expect("independent fader lanes on distinct Audio tracks are admitted");
+    let mut expected = vec![0.0; 2048];
+    let mut wrong_shared = expected.clone();
+    let mut wrong_swapped = expected.clone();
+    let mut wrong_render_time = expected.clone();
+    let a_gain = |n: usize| {
+        10.0_f64.powf(
+            (if n < 37 {
+                0.0
+            } else if n < 149 {
+                0.5
+            } else {
+                1.0
+            }) / 20.0,
+        ) as f32
+    };
+    let b_gain = |n: usize| {
+        10.0_f64.powf(
+            (if n < 73 {
+                -3.0
+            } else if n < 211 {
+                -1.0
+            } else {
+                0.25
+            }) / 20.0,
+        ) as f32
+    };
+    for frame in 448..1024 {
+        let content = frame - 448;
+        for channel in 0..2 {
+            let i = frame * 2 + channel;
+            let a = source[content * 2 + channel];
+            let b = dry_source[content * 2 + channel];
+            expected[i] = 2.0 * a * a_gain(content) + b * b_gain(content);
+            wrong_shared[i] = 2.0 * a * a_gain(content) + b * a_gain(content);
+            wrong_swapped[i] = 2.0 * a * b_gain(content) + b * a_gain(content);
+            wrong_render_time[i] = 2.0 * a * a_gain(frame) + b * b_gain(frame);
+        }
+    }
+    for wrong in [&wrong_shared, &wrong_swapped, &wrong_render_time] {
+        assert_eq!(wrong.len(), expected.len());
+        assert!(
+            expected
+                .iter()
+                .zip(wrong)
+                .any(|(a, b)| (a - b).abs() > 1.0e-6)
+        );
+    }
+    assert!(
+        service
+            .runtime
+            .published_graph_for_test()
+            .multi_track_fader_contract_for_test()
+    );
+    let offline = service.render_current(0, 1024).unwrap().samples;
+    {
+        let cache = service.offline_graph.lock().unwrap();
+        let graph = &cache.as_ref().unwrap().graph;
+        assert!(graph.multi_track_fader_contract_for_test());
+        assert_eq!(graph.render_audit().endpoint_lag_frames, Some(448));
+    }
+    assert!(service.set_plugin_block_frames(512).unwrap());
+    let rebuilt = service.render_current(0, 1024).unwrap().samples;
+    let cache = service.offline_graph.lock().unwrap();
+    let graph = &cache.as_ref().unwrap().graph;
+    assert!(graph.multi_track_fader_contract_for_test());
+    assert_eq!(graph.render_audit().endpoint_lag_frames, Some(448));
+    drop(cache);
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    let mut actual = vec![0.0; 2048];
+    for block in actual.chunks_mut(128) {
+        rt.process(block);
+    }
+    for (label, samples) in [("offline", offline), ("rebuilt", rebuilt), ("rt", actual)] {
+        assert_eq!(samples.len(), expected.len(), "{label} sample count");
+        for (i, (actual, expected)) in samples.iter().zip(&expected).enumerate() {
+            assert!(
+                (actual - expected).abs() <= 1.0e-6,
+                "{label} sample {i}: expected {expected}, got {actual}"
+            );
+        }
+    }
+    let active = rt.active_graph_for_test().unwrap();
+    assert!(active.multi_track_fader_contract_for_test());
+    let published = service.runtime.published_graph_for_test();
+    assert!(std::ptr::eq(active, &*published));
+    let prior_generation = active.generation();
+    assert!(service.set_plugin_block_frames(256).unwrap());
+    let newer = service.runtime.published_graph_for_test();
+    assert!(newer.generation() > prior_generation);
+    assert!(newer.multi_track_fader_contract_for_test());
+    assert!(!std::ptr::eq(rt.active_graph_for_test().unwrap(), &*newer));
+    // Allow the fresh route delay rings to fill while retained processors continue.
+    // The 15 ms graph-swap declick also finishes after 720 frames at 48 kHz.
+    let mut warmup = vec![0.0; 720 * 2];
+    for block in warmup.chunks_mut(128) {
+        rt.process(block);
+    }
+    let mut continued = vec![0.0; 304 * 2];
+    for frame in 0..304 {
+        let content = 1296 + frame;
+        for channel in 0..2 {
+            let i = frame * 2 + channel;
+            continued[i] = 2.0 * source[content * 2 + channel] * a_gain(content)
+                + dry_source[content * 2 + channel] * b_gain(content);
+        }
+    }
+    assert_eq!(continued.len(), 304 * 2);
+    let mut adopted_output = vec![0.0; 304 * 2];
+    for block in adopted_output.chunks_mut(128) {
+        rt.process(block);
+    }
+    let adopted = rt.active_graph_for_test().unwrap();
+    assert!(std::ptr::eq(adopted, &*newer));
+    assert_eq!(adopted.generation(), newer.generation());
+    assert!(adopted.multi_track_fader_contract_for_test());
+    assert_eq!(adopted_output.len(), continued.len());
+    for (i, (actual, expected)) in adopted_output.iter().zip(&continued).enumerate() {
+        assert!(
+            (actual - expected).abs() <= 1.0e-6,
+            "adopted sample {i}: {actual} != {expected}"
+        );
+    }
+}
+
+#[test]
+fn m1_semantic_multi_track_admission_three_and_duplicate_empty_lanes() {
+    let (base, media, a, dry, _) = production_fixture(false);
+    let third = TrackId::from_uuid(uuid::Uuid::from_u128(0xb110));
+    let mut tracks = base.tracks().to_vec();
+    tracks.push(Track::from_parts(
+        third,
+        TrackKind::Audio,
+        "third",
+        Vec::new(),
+        Vec::new(),
+        vec![test_lane(
+            0xb111,
+            AutomationTarget::TrackFader { track: third },
+        )],
+        TrackMixState::default(),
+    ));
+    let project = Project::new(
+        base.meta().clone(),
+        tracks,
+        base.mixer().clone(),
+        base.pool().to_vec(),
+    )
+    .unwrap();
+    let project = project_with_lanes(
+        &project,
+        0,
+        vec![test_lane(0xb112, AutomationTarget::TrackFader { track: a })],
+    )
+    .unwrap();
+    let project = project_with_lanes(
+        &project,
+        1,
+        vec![test_lane(
+            0xb113,
+            AutomationTarget::TrackFader { track: dry },
+        )],
+    )
+    .unwrap();
+    assert!(
+        EngineService::new_with_semantic_multi_track_fader_profile(
+            CommandBus::new(project.clone()),
+            media.clone(),
+            16
+        )
+        .is_ok()
+    );
+    assert!(
+        EngineService::new_with_semantic_track_fader_profile(
+            CommandBus::new(project.clone()),
+            media.clone(),
+            16
+        )
+        .is_err()
+    );
+    let duplicate = project_with_lanes(
+        &project,
+        0,
+        vec![
+            test_lane(0xb114, AutomationTarget::TrackFader { track: a }),
+            test_lane(0xb115, AutomationTarget::TrackFader { track: a }),
+        ],
+    )
+    .unwrap();
+    assert!(matches!(
+        EngineService::new_with_semantic_multi_track_fader_profile(
+            CommandBus::new(duplicate),
+            media.clone(),
+            16
+        ),
+        Err(EngineServiceError::Graph(
+            GraphCompileError::UnsupportedProfile {
+                feature: "active automation",
+                ..
+            }
+        ))
+    ));
+    let nonempty = |id, track, value| {
+        let mut lane =
+            serde_json::to_value(test_lane(id, AutomationTarget::TrackFader { track })).unwrap();
+        lane["timebase"] =
+            serde_json::to_value(float_core::AutomationTimebase::AbsoluteSample).unwrap();
+        lane["points"] = serde_json::to_value([float_core::AutomationPoint {
+            at: ClipPlacement::Absolute {
+                start: SampleTime::ZERO,
+            },
+            value,
+            curve: float_core::CurveShape::Hold,
+        }])
+        .unwrap();
+        serde_json::from_value(lane).unwrap()
+    };
+    let mut populated = project.clone();
+    for (index, track, id, value) in [
+        (0, a, 0xb120, 0.0),
+        (1, dry, 0xb121, -3.0),
+        (4, third, 0xb122, -6.0),
+    ] {
+        populated =
+            project_with_lanes(&populated, index, vec![nonempty(id, track, value)]).unwrap();
+    }
+    let service = EngineService::new_with_semantic_multi_track_fader_profile(
+        CommandBus::new(populated.clone()),
+        media.clone(),
+        16,
+    )
+    .unwrap();
+    assert!(
+        service
+            .runtime
+            .published_graph_for_test()
+            .multi_track_fader_contract_for_test()
+    );
+    let rendered = service.render_current(0, 1024).unwrap().samples;
+    assert!(rendered.iter().any(|sample| sample.abs() > 1.0e-6));
+    let duplicate_nonempty = project_with_lanes(
+        &populated,
+        0,
+        vec![nonempty(0xb123, a, 0.0), nonempty(0xb124, a, -3.0)],
+    )
+    .unwrap();
+    assert!(matches!(
+        EngineService::new_with_semantic_multi_track_fader_profile(
+            CommandBus::new(duplicate_nonempty),
+            media.clone(),
+            16,
+        ),
+        Err(EngineServiceError::Graph(
+            GraphCompileError::UnsupportedProfile {
+                feature: "active automation",
+                ..
+            }
+        ))
+    ));
+    let unsupported = project_with_lanes(
+        &project,
+        0,
+        vec![test_lane(0xb116, AutomationTarget::TrackPan { track: a })],
+    )
+    .unwrap();
+    assert!(matches!(
+        EngineService::new_with_semantic_multi_track_fader_profile(
+            CommandBus::new(unsupported),
+            media,
+            16
+        ),
+        Err(EngineServiceError::Graph(
+            GraphCompileError::UnsupportedProfile {
+                feature: "active automation",
+                ..
+            }
+        ))
+    ));
+}
+
+#[test]
+fn m1_semantic_multi_track_rejected_edit_preserves_published_state() {
+    let (project, media, track, source) = track_fader_fixture();
+    let mut service = EngineService::new_with_semantic_multi_track_fader_profile(
+        CommandBus::new(project),
+        media,
+        16,
+    )
+    .unwrap();
+    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 64);
+    service
+        .apply_batch(
+            Batch::new(
+                "rename",
+                vec![Command::RenameTrack(float_core::RenameTrack {
+                    track,
+                    name: "renamed".into(),
+                })],
+            ),
+            service_user_context(1, policy.clone()).with_confirmation(true),
+        )
+        .unwrap();
+    service.undo(&policy, true).unwrap();
+    let revision = service.bus.revision();
+    let serialized =
+        float_persist::serialize_project_json(service.project(), revision, "test").unwrap();
+    let history = service.bus.history().to_vec();
+    let cursor = service.bus.history_cursor();
+    assert!(cursor < history.len());
+    let before = service.render_current(0, 1024).unwrap().samples;
+    let mut expected = vec![0.0; 2048];
+    for frame in 448..1024 {
+        let content = frame - 448;
+        let db = if content >= 149 {
+            1.0
+        } else if content >= 37 {
+            0.5
+        } else {
+            0.0
+        };
+        let gain = 10.0_f64.powf(db / 20.0) as f32;
+        for channel in 0..2 {
+            expected[frame * 2 + channel] = source[content * 2 + channel] * (1.0 + 2.0 * gain);
+        }
+    }
+    assert!(expected.iter().any(|sample| *sample != 0.0));
+    assert_eq!(expected.len(), 2048);
+    assert_eq!(before.len(), expected.len());
+    for (actual, expected) in before.iter().zip(&expected) {
+        assert!((actual - expected).abs() <= 1.0e-6);
+    }
+    let offline_plan = service
+        .offline_graph
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .graph
+        .render_audit()
+        .latency_plan_bytes;
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    let mut playback_before = vec![0.0; 2048];
+    rt.process(&mut playback_before);
+    assert_eq!(playback_before, before);
+    let published = service.runtime.published_graph_for_test();
+    assert!(std::ptr::eq(
+        rt.active_graph_for_test().unwrap(),
+        &*published
+    ));
+    assert!(published.semantic_contract_for_test());
+    let semantic = published.semantic_bytes_for_test();
+    let plan = published.latency_plan_bytes_for_test();
+    let result = service.apply_batch(
+        Batch::new(
+            "pan automation",
+            vec![Command::AddAutomationPoint(
+                float_core::AddAutomationPoint {
+                    target: format!("track:{}:pan", track.as_uuid()),
+                    at: ClipPlacement::Absolute {
+                        start: SampleTime::ZERO,
+                    },
+                    value: 0.5,
+                    curve: None,
+                },
+            )],
+        ),
+        service_user_context(1, policy.clone()).with_confirmation(true),
+    );
+    assert!(
+        matches!(
+            result,
+            Err(EngineServiceError::Graph(
+                GraphCompileError::UnsupportedProfile {
+                    feature: "active automation",
+                    ..
+                }
+            ))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        float_persist::serialize_project_json(service.project(), service.bus.revision(), "test")
+            .unwrap(),
+        serialized
+    );
+    assert_eq!(service.bus.revision(), revision);
+    assert_eq!(service.bus.history(), history);
+    assert_eq!(service.bus.history_cursor(), cursor);
+    let after = service.runtime.published_graph_for_test();
+    assert!(std::ptr::eq(&*published, &*after));
+    assert!(std::ptr::eq(rt.active_graph_for_test().unwrap(), &*after));
+    assert!(after.semantic_contract_for_test());
+    assert_eq!(after.semantic_bytes_for_test(), semantic);
+    assert_eq!(after.latency_plan_bytes_for_test(), plan);
+    let rerender = service.render_current(0, 1024).unwrap().samples;
+    assert_eq!(rerender.len(), 2048);
+    assert_eq!(rerender, before);
+    assert_eq!(
+        service
+            .offline_graph
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .graph
+            .render_audit()
+            .latency_plan_bytes,
+        offline_plan
+    );
+    // The next callback continues at render frame 1024; presentation lags by 448.
+    let mut continuation = vec![0.0; 2048];
+    for local_frame in 0..1024 {
+        let content = 1024 + local_frame - 448;
+        if content < 1024 {
+            let db = if content >= 149 {
+                1.0
+            } else if content >= 37 {
+                0.5
+            } else {
+                0.0
+            };
+            let gain = 10.0_f64.powf(db / 20.0) as f32;
+            for channel in 0..2 {
+                continuation[local_frame * 2 + channel] =
+                    source[content * 2 + channel] * (1.0 + 2.0 * gain);
+            }
+        }
+    }
+    assert!(continuation[..448 * 2].iter().all(|sample| *sample != 0.0));
+    assert!(continuation[448 * 2..].iter().all(|sample| *sample == 0.0));
+    assert_eq!(continuation.len(), 2048);
+    assert_eq!(playback_before.len(), continuation.len());
+    assert!(
+        playback_before
+            .iter()
+            .zip(&continuation)
+            .any(|(old, expected)| (old - expected).abs() > 1.0e-6)
+    );
+    let mut playback_after = vec![0.0; 2048];
+    rt.process(&mut playback_after);
+    assert_eq!(playback_after.len(), continuation.len());
+    for (i, (actual, expected)) in playback_after.iter().zip(&continuation).enumerate() {
+        assert!(
+            (actual - expected).abs() <= 1.0e-6,
+            "continuation sample {i}: expected {expected}, got {actual}"
+        );
+    }
+    service.redo(&policy, true).unwrap();
+    assert_eq!(service.project().tracks()[0].name(), "renamed");
+}
+
+#[test]
+fn m1_semantic_multi_track_preview_and_direct_events_are_fenced() {
+    let (project, media, track, _) = track_fader_fixture();
+    let mut service = EngineService::new_with_semantic_multi_track_fader_profile(
+        CommandBus::new(project),
+        media,
+        16,
+    )
+    .unwrap();
+    let before = service.render_current(0, 1024).unwrap().samples;
+    assert_eq!(before.len(), 2048);
+    service.capture_touched_instances = Some(std::collections::HashSet::new());
+    let slots = service.event_sender().available_slots();
+    assert!(!service.preview_track_param(track, &TrackParam::Volume(Db::new(-6.0).unwrap())));
+    assert!(!service.preview_effect_parameter(
+        InstanceId::from_uuid(uuid::Uuid::from_u128(0xb006)),
+        "ceiling_db",
+        -6.0
+    ));
+    for end in [false, true] {
+        assert!(
+            !service
+                .preview_automation_value(AutomationTarget::TrackFader { track }, -6.0, end)
+                .unwrap()
+        );
+    }
+    for event in m1_parameter_events(track) {
+        assert_eq!(
+            service.event_sender().send(0, event),
+            Err(crate::EventQueueError::UnsupportedProfile)
+        );
+        assert_eq!(service.event_sender().available_slots(), slots);
+    }
+    assert!(
+        service
+            .capture_touched_instances
+            .as_ref()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(service.event_sender().available_slots(), slots);
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    let mut actual = vec![0.0; 2048];
+    rt.process(&mut actual);
+    assert_eq!(actual.len(), 2048);
+    assert_eq!(actual, before);
+}
+
+#[test]
+fn m1_semantic_multi_track_rejects_unsupported_lanes_and_loop() {
+    let (base, media, a, dry, bus) = production_fixture(false);
+    let master = base.mixer().master_track().unwrap();
+    let processor = &base.tracks()[0].chain()[0];
+    let cases = [
+        (0, AutomationTarget::TrackPan { track: a }),
+        (
+            0,
+            AutomationTarget::Plugin {
+                instance_id: processor.id(),
+                stable_slot_id: String::new(),
+                plugin_id: processor.plugin_id().clone(),
+                param_id: "ceiling_db".into(),
+            },
+        ),
+        (2, AutomationTarget::TrackFader { track: bus }),
+        (3, AutomationTarget::TrackFader { track: master }),
+        (0, AutomationTarget::TrackFader { track: dry }),
+    ];
+    for (index, target) in cases {
+        // Core validation and the profile guard are separate boundaries.
+        let project = project_with_lanes(&base, index, vec![test_lane(0xc001, target)])
+            .expect("fixture must pass Core validation");
+        assert!(matches!(
+            EngineService::new_with_semantic_multi_track_fader_profile(
+                CommandBus::new(project),
+                media.clone(),
+                16
+            ),
+            Err(EngineServiceError::Graph(
+                GraphCompileError::UnsupportedProfile {
+                    feature: "active automation",
+                    ..
+                }
+            ))
+        ));
+    }
+    let project = project_with_lanes(
+        &base,
+        0,
+        vec![
+            test_lane(0xc002, AutomationTarget::TrackFader { track: a }),
+            test_lane(0xc003, AutomationTarget::TrackPan { track: a }),
+        ],
+    )
+    .expect("two lanes pass Core validation");
+    assert!(matches!(
+        EngineService::new_with_semantic_multi_track_fader_profile(
+            CommandBus::new(project),
+            media.clone(),
+            16
+        ),
+        Err(EngineServiceError::Graph(
+            GraphCompileError::UnsupportedProfile {
+                feature: "active automation",
+                ..
+            }
+        ))
+    ));
+    let (project, _, _, _) = track_fader_fixture();
+    let looped = Project::with_project_state(
+        project.meta().clone(),
+        project.tracks().to_vec(),
+        project.mixer().clone(),
+        project.pool().to_vec(),
+        project.markers().to_vec(),
+        project.creative_intents().to_vec(),
+        float_core::LoopRegion::new(true, 0, 1024).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        EngineService::new_with_semantic_multi_track_fader_profile(
+            CommandBus::new(looped),
+            media.clone(),
+            16
+        ),
+        Err(EngineServiceError::Graph(
+            GraphCompileError::UnsupportedProfile {
+                feature: "loop",
+                ..
+            }
+        ))
+    ));
+    let mut lanes = project.tracks()[0].automation().to_vec();
+    lanes.push(float_core::AutomationLane::placeholder(
+        float_core::AutomationLaneId::from_uuid(uuid::Uuid::from_u128(0xc004)),
+    ));
+    let inactive = project_with_lanes(&project, 0, lanes).unwrap();
+    assert!(
+        EngineService::new_with_semantic_multi_track_fader_profile(
+            CommandBus::new(inactive),
+            media,
+            16
+        )
+        .is_ok()
+    );
+}
+
+fn m1_two_audible_lane_fixture() -> (Project, PlaybackMedia, TrackId, Vec<f32>, Vec<f32>) {
+    let (project, mut media, _, source) = track_fader_fixture();
+    let dry = project.tracks()[1].id();
+    let lane = test_lane(0xb0ff, AutomationTarget::TrackFader { track: dry });
+    let mut json = serde_json::to_value(lane).unwrap();
+    json["timebase"] =
+        serde_json::to_value(float_core::AutomationTimebase::AbsoluteSample).unwrap();
+    json["points"] =
+        serde_json::to_value([(0, -3.0), (73, -1.0), (211, 0.25)].map(|(frame, value)| {
+            float_core::AutomationPoint {
+                at: ClipPlacement::Absolute {
+                    start: SampleTime::new(frame).unwrap(),
+                },
+                value,
+                curve: float_core::CurveShape::Hold,
+            }
+        }))
+        .unwrap();
+    let project =
+        project_with_lanes(&project, 1, vec![serde_json::from_value(json).unwrap()]).unwrap();
+    let dry_media = MediaId::from_uuid(uuid::Uuid::from_u128(0xb100));
+    let dry_source: Vec<f32> = (0..1024)
+        .flat_map(|i| {
+            [
+                0.006 + (i % 31) as f32 * 0.00007,
+                0.009 - (i % 19) as f32 * 0.00009,
+            ]
+        })
+        .collect();
+    media.insert(
+        dry_media,
+        MediaBuffer::new(Arc::<[f32]>::from(dry_source.clone()), 2, 48_000).unwrap(),
+    );
+    let clip = Clip::new(
+        ClipId::from_uuid(dry.as_uuid()),
+        ClipPlacement::Absolute {
+            start: SampleTime::ZERO,
+        },
+        ClipExtent::samples(1024).unwrap(),
+        ClipContent::Audio(
+            AudioClipContent::new(dry_media, SampleTime::ZERO, 1024, StretchMode::None).unwrap(),
+        ),
+        ClipFades::default(),
+        Db::UNITY,
+    )
+    .unwrap();
+    let mut tracks = project.tracks().to_vec();
+    let t = &tracks[1];
+    tracks[1] = Track::from_parts(
+        t.id(),
+        t.kind(),
+        t.name(),
+        vec![clip],
+        t.chain().to_vec(),
+        t.automation().to_vec(),
+        TrackMixState::default(),
+    );
+    let mut pool = project.pool().to_vec();
+    pool.push(MediaAsset::new(
+        dry_media,
+        None,
+        "media/proxy/dry.wav",
+        "dry",
+        MediaStorageMode::ProxyOnlyRecovered,
+    ));
+    let project = Project::new(
+        project.meta().clone(),
+        tracks,
+        project.mixer().clone(),
+        pool,
+    )
+    .unwrap();
+    (project, media, dry, source, dry_source)
+}
+
+#[test]
+fn m1_semantic_multi_track_public_budget_refusal_continues_callback() {
+    let (base, media, track, source, dry_source) = m1_two_audible_lane_fixture();
+    let default_frames = GraphCompiler::new().max_block_frames();
+    let max_frames = float_plugin_sandbox::MAX_SANDBOX_BLOCK_FRAMES;
+    assert!(max_frames > default_frames);
+    let mut count = base.tracks().len();
+    while crate::graph::buffer_plan_minimum_for_test(count, max_frames).0
+        <= crate::graph::buffer_plan_minimum_for_test(count, max_frames).1
+    {
+        count += 1;
+    }
+    let (required, budget) = crate::graph::buffer_plan_minimum_for_test(count, max_frames);
+    let (default_required, _) = crate::graph::buffer_plan_minimum_for_test(count, default_frames);
+    assert!(required > budget && default_required < budget);
+    let mut tracks = base.tracks().to_vec();
+    for index in tracks.len()..count {
+        tracks.push(Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::from_u128(0xc000_0000 + index as u128)),
+            TrackKind::Audio,
+            "silent filler",
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            TrackMixState::default(),
+        ));
+    }
+    let project = Project::new(
+        base.meta().clone(),
+        tracks,
+        base.mixer().clone(),
+        base.pool().to_vec(),
+    )
+    .unwrap();
+    let mut service = EngineService::new_with_semantic_multi_track_fader_profile(
+        CommandBus::new(project),
+        media,
+        16,
+    )
+    .expect("default-frame graph must fit the real buffer budget");
+    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 64);
+    service
+        .apply_batch(
+            Batch::new(
+                "rename",
+                vec![Command::RenameTrack(float_core::RenameTrack {
+                    track,
+                    name: "renamed".into(),
+                })],
+            ),
+            service_user_context(1, policy.clone()).with_confirmation(true),
+        )
+        .unwrap();
+    service.undo(&policy, true).unwrap();
+    let revision = service.bus.revision();
+    let serialized =
+        float_persist::serialize_project_json(service.project(), revision, "test").unwrap();
+    let history = service.bus.history().to_vec();
+    let cursor = service.bus.history_cursor();
+    assert!(cursor < history.len());
+    let generation = service.runtime.graph_generation();
+    let next_generation = service.next_generation;
+    let compiler_frames = service.compiler.max_block_frames();
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    let mut first = vec![0.0; 2048];
+    rt.process(&mut first);
+    for frame in 0..1024 {
+        for channel in 0..2 {
+            let expected = if frame < 448 {
+                0.0
+            } else {
+                let content = frame - 448;
+                let a_db = if content < 37 {
+                    0.0
+                } else if content < 149 {
+                    0.5
+                } else {
+                    1.0
+                };
+                let b_db = if content < 73 {
+                    -3.0
+                } else if content < 211 {
+                    -1.0
+                } else {
+                    0.25
+                };
+                2.0 * source[content * 2 + channel] * 10.0_f64.powf(a_db / 20.0) as f32
+                    + dry_source[content * 2 + channel] * 10.0_f64.powf(b_db / 20.0) as f32
+            };
+            assert!((first[frame * 2 + channel] - expected).abs() <= 1.0e-6);
+        }
+    }
+    let published = service.runtime.published_graph_for_test();
+    assert!(std::ptr::eq(
+        rt.active_graph_for_test().unwrap(),
+        &*published
+    ));
+    assert!(published.multi_track_fader_contract_for_test());
+    let graph_generation = published.generation();
+    let semantic = published.semantic_bytes_for_test();
+    let plan = published.latency_plan_bytes_for_test();
+    service.capture_touched_instances =
+        Some(std::collections::HashSet::from([InstanceId::from_uuid(
+            uuid::Uuid::from_u128(0xb006),
+        )]));
+    let capture = service.capture_touched_instances.clone();
+    let slots = service.event_sender().available_slots();
+    let result = service.set_plugin_block_frames(max_frames);
+    assert!(
+        matches!(result, Err(EngineServiceError::Graph(GraphCompileError::BufferBudgetExceeded {
+        required_bytes, budget_bytes
+    })) if required_bytes == required && budget_bytes == budget),
+        "{result:?}"
+    );
+    assert_eq!(service.compiler.max_block_frames(), compiler_frames);
+    assert_eq!(service.next_generation, next_generation);
+    assert_eq!(service.event_sender().available_slots(), slots);
+    assert_eq!(service.capture_touched_instances, capture);
+    assert_eq!(service.runtime.graph_generation(), generation);
+    assert_eq!(service.bus.revision(), revision);
+    assert_eq!(service.bus.history(), history);
+    assert_eq!(service.bus.history_cursor(), cursor);
+    assert_eq!(
+        float_persist::serialize_project_json(service.project(), service.bus.revision(), "test")
+            .unwrap(),
+        serialized
+    );
+    let after = service.runtime.published_graph_for_test();
+    assert!(std::ptr::eq(&*published, &*after));
+    assert!(std::ptr::eq(rt.active_graph_for_test().unwrap(), &*after));
+    assert_eq!(after.generation(), graph_generation);
+    assert!(after.multi_track_fader_contract_for_test());
+    assert_eq!(after.semantic_bytes_for_test(), semantic);
+    assert_eq!(after.latency_plan_bytes_for_test(), plan);
+    let mut expected = vec![0.0; 2048];
+    for local in 0..448 {
+        let content = 1024 + local - 448;
+        let a_gain = 10.0_f64.powf(1.0 / 20.0) as f32;
+        let b_gain = 10.0_f64.powf(0.25 / 20.0) as f32;
+        for channel in 0..2 {
+            expected[local * 2 + channel] = 2.0 * source[content * 2 + channel] * a_gain
+                + dry_source[content * 2 + channel] * b_gain;
+        }
+    }
+    assert!(expected[..896].iter().all(|sample| *sample != 0.0));
+    assert!(expected[896..].iter().all(|sample| *sample == 0.0));
+    let mut continuation = vec![0.0; 2048];
+    rt.process(&mut continuation);
+    for (i, (actual, expected)) in continuation.iter().zip(&expected).enumerate() {
+        assert!(
+            (actual - expected).abs() <= 1.0e-6,
+            "continuation {i}: {actual} != {expected}"
+        );
+    }
+    service.redo(&policy, true).unwrap();
+    assert_eq!(service.project().tracks()[1].name(), "renamed");
+}
+
+#[test]
+fn m1_semantic_two_lane_control_refusals_preserve_continuous_playback() {
+    let (project, media, dry, source, dry_source) = m1_two_audible_lane_fixture();
+    let track = project.tracks()[0].id();
+    let mut service = EngineService::new_with_semantic_multi_track_fader_profile(
+        CommandBus::new(project),
+        media,
+        16,
+    )
+    .unwrap();
+    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 64);
+    service
+        .apply_batch(
+            Batch::new(
+                "rename",
+                vec![Command::RenameTrack(float_core::RenameTrack {
+                    track,
+                    name: "renamed".into(),
+                })],
+            ),
+            service_user_context(1, policy.clone()).with_confirmation(true),
+        )
+        .unwrap();
+    service.undo(&policy, true).unwrap();
+    let revision = service.bus.revision();
+    let serialized =
+        float_persist::serialize_project_json(service.project(), revision, "test").unwrap();
+    let history = service.bus.history().to_vec();
+    let cursor = service.bus.history_cursor();
+    assert!(cursor < history.len());
+    let generation = service.runtime.graph_generation();
+    let next_generation = service.next_generation;
+    service.capture_touched_instances = Some(std::collections::HashSet::new());
+    let capture = service.capture_touched_instances.clone();
+    let slots = service.event_sender().available_slots();
+    let _ = service.render_current(0, 1).unwrap();
+    let offline_plan = service
+        .offline_graph
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .graph
+        .render_audit()
+        .latency_plan_bytes;
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    let reference = |start: usize| {
+        let mut expected = vec![0.0; 2048];
+        for local in 0..1024 {
+            let frame = start + local;
+            if (448..1472).contains(&frame) {
+                let content = frame - 448;
+                let a_db = if content < 37 {
+                    0.0
+                } else if content < 149 {
+                    0.5
+                } else {
+                    1.0
+                };
+                let b_db = if content < 73 {
+                    -3.0
+                } else if content < 211 {
+                    -1.0
+                } else {
+                    0.25
+                };
+                for channel in 0..2 {
+                    expected[local * 2 + channel] =
+                        2.0 * source[content * 2 + channel] * 10.0_f64.powf(a_db / 20.0) as f32
+                            + dry_source[content * 2 + channel] * 10.0_f64.powf(b_db / 20.0) as f32;
+                }
+            }
+        }
+        expected
+    };
+    let first_expected = reference(0);
+    assert!(first_expected[896..].iter().all(|x| *x != 0.0));
+    let mut first = vec![0.0; 2048];
+    rt.process(&mut first);
+    assert_eq!(first.len(), first_expected.len());
+    for (actual, expected) in first.iter().zip(&first_expected) {
+        assert!((actual - expected).abs() <= 1.0e-6);
+    }
+    let published = service.runtime.published_graph_for_test();
+    let graph_generation = published.generation();
+    let semantic = published.semantic_bytes_for_test();
+    let plan = published.latency_plan_bytes_for_test();
+    assert!(published.multi_track_fader_contract_for_test());
+    macro_rules! unchanged {
+        () => {{
+            assert_eq!(service.event_sender().available_slots(), slots);
+            assert_eq!(service.capture_touched_instances, capture);
+            assert_eq!(service.bus.revision(), revision);
+            assert_eq!(service.bus.history(), history);
+            assert_eq!(service.bus.history_cursor(), cursor);
+            assert_eq!(
+                float_persist::serialize_project_json(
+                    service.project(),
+                    service.bus.revision(),
+                    "test"
+                )
+                .unwrap(),
+                serialized
+            );
+            assert_eq!(service.runtime.graph_generation(), generation);
+            assert_eq!(service.next_generation, next_generation);
+            let after = service.runtime.published_graph_for_test();
+            assert!(std::ptr::eq(&*published, &*after));
+            assert!(std::ptr::eq(rt.active_graph_for_test().unwrap(), &*after));
+            assert_eq!(after.generation(), graph_generation);
+            assert!(after.multi_track_fader_contract_for_test());
+            assert_eq!(after.semantic_bytes_for_test(), semantic);
+            assert_eq!(after.latency_plan_bytes_for_test(), plan);
+            assert_eq!(
+                service
+                    .offline_graph
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .graph
+                    .render_audit()
+                    .latency_plan_bytes,
+                offline_plan
+            );
+        }};
+    }
+    unchanged!();
+    for target in [track, dry] {
+        assert!(!service.preview_track_param(target, &TrackParam::Volume(Db::new(-6.0).unwrap())));
+        unchanged!();
+        for end in [false, true] {
+            assert!(
+                !service
+                    .preview_automation_value(
+                        AutomationTarget::TrackFader { track: target },
+                        -6.0,
+                        end
+                    )
+                    .unwrap()
+            );
+            unchanged!();
+        }
+        for event in m1_parameter_events(target) {
+            assert_eq!(
+                service.event_sender().send(0, event),
+                Err(crate::EventQueueError::UnsupportedProfile)
+            );
+            unchanged!();
+        }
+        let result = service.apply_batch(
+            Batch::new(
+                "pan automation",
+                vec![Command::AddAutomationPoint(
+                    float_core::AddAutomationPoint {
+                        target: format!("track:{}:pan", target.as_uuid()),
+                        at: ClipPlacement::Absolute {
+                            start: SampleTime::ZERO,
+                        },
+                        value: 0.5,
+                        curve: None,
+                    },
+                )],
+            ),
+            service_user_context(1, policy.clone()).with_confirmation(true),
+        );
+        assert!(
+            matches!(
+                result,
+                Err(EngineServiceError::Graph(
+                    GraphCompileError::UnsupportedProfile {
+                        feature: "active automation",
+                        ..
+                    }
+                ))
+            ),
+            "{result:?}"
+        );
+        unchanged!();
+    }
+    assert!(!service.preview_effect_parameter(
+        InstanceId::from_uuid(uuid::Uuid::from_u128(0xb006)),
+        "ceiling_db",
+        -6.0
+    ));
+    unchanged!();
+    let expected = reference(1024);
+    assert!(expected[..896].iter().all(|x| *x != 0.0));
+    assert!(expected[896..].iter().all(|x| *x == 0.0));
+    let mut continuation = vec![0.0; 2048];
+    rt.process(&mut continuation);
+    assert_eq!(continuation.len(), expected.len());
+    for (i, (actual, expected)) in continuation.iter().zip(&expected).enumerate() {
+        assert!(
+            (actual - expected).abs() <= 1.0e-6,
+            "continuation {i}: {actual} != {expected}"
+        );
+    }
+    unchanged!();
+    service.redo(&policy, true).unwrap();
+    assert_eq!(service.project().tracks()[0].name(), "renamed");
+}
