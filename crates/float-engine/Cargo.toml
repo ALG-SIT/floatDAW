@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+test-builtin-state-observation = ["float-plugin/test-builtin-state-observation"]
 # Non-default integration-test admission instrumentation.
 test-activation-publisher = ["float-plugin-sandbox/test-activation-publisher"]
 default = []

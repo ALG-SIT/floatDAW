@@ -1164,6 +1164,7 @@ enum CompileProfile {
     SemanticTrackFader,
     SemanticMultiTrackFader,
     SemanticCompressorMakeup,
+    SemanticTrackPan,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -1439,6 +1440,12 @@ impl GraphCompiler {
         self
     }
 
+    /// Selects own Audio track pan, fader, and compressor makeup automation.
+    pub fn with_semantic_track_pan_profile(mut self) -> Self {
+        self.profile = CompileProfile::SemanticTrackPan;
+        self
+    }
+
     /// Sets the largest block a sandboxed plug-in processes in one call.
     ///
     /// A sandbox returns each call's audio on the following call, so this is also
@@ -1513,6 +1520,7 @@ impl GraphCompiler {
                 CompileProfile::SemanticTrackFader
                     | CompileProfile::SemanticMultiTrackFader
                     | CompileProfile::SemanticCompressorMakeup
+                    | CompileProfile::SemanticTrackPan
             ) && project.loop_region().enabled()
             {
                 return Err(GraphCompileError::UnsupportedProfile {
@@ -1523,6 +1531,7 @@ impl GraphCompiler {
             let mut plugin_targets = std::collections::HashSet::new();
             for track in project.tracks() {
                 let mut track_active_lane_seen = false;
+                let mut track_pan_lane_seen = false;
                 if track.kind() == TrackKind::Midi {
                     return Err(GraphCompileError::UnsupportedProfile {
                         feature: "MIDI track",
@@ -1554,7 +1563,10 @@ impl GraphCompiler {
                             reason: "the static profile requires automation changes to rebuild",
                         });
                     }
-                    if self.profile == CompileProfile::SemanticCompressorMakeup {
+                    if matches!(
+                        self.profile,
+                        CompileProfile::SemanticCompressorMakeup | CompileProfile::SemanticTrackPan
+                    ) {
                         let valid = match lane.target() {
                             AutomationTarget::TrackFader { track: target } => {
                                 let valid = track.kind() == TrackKind::Audio
@@ -1592,12 +1604,27 @@ impl GraphCompiler {
                                     })
                                     && plugin_targets.insert((*instance_id, param_id.clone()))
                             }
-                            AutomationTarget::TrackPan { .. } => false,
+                            AutomationTarget::TrackPan { track: target } => {
+                                let valid = self.profile == CompileProfile::SemanticTrackPan
+                                    && track.kind() == TrackKind::Audio
+                                    && *target == track.id()
+                                    && !track_pan_lane_seen
+                                    && lane
+                                        .points()
+                                        .iter()
+                                        .all(|point| float_core::Pan::new(point.value).is_ok());
+                                track_pan_lane_seen = true;
+                                valid
+                            }
                         };
                         if !valid {
                             return Err(GraphCompileError::UnsupportedProfile {
                                 feature: "active automation",
-                                reason: "only unique own-fader and exact built-in compressor makeup lanes are supported",
+                                reason: if self.profile == CompileProfile::SemanticTrackPan {
+                                    "only unique own-pan, own-fader and exact built-in compressor makeup lanes are supported"
+                                } else {
+                                    "only unique own-fader and exact built-in compressor makeup lanes are supported"
+                                },
                             });
                         }
                         continue;
@@ -3360,6 +3387,15 @@ impl CompiledGraph {
     }
 
     #[cfg(test)]
+    pub(crate) fn track_pan_contract_for_test(&self) -> bool {
+        self.semantic_contract_for_test()
+            && self
+                .semantic_bundle
+                .as_ref()
+                .is_some_and(|bundle| bundle.profile == CompileProfile::SemanticTrackPan)
+    }
+
+    #[cfg(test)]
     pub(crate) fn semantic_model_eq_for_test(&self, other: &Self) -> bool {
         self.semantic_bundle == other.semantic_bundle
     }
@@ -3442,6 +3478,24 @@ impl CompiledGraph {
         if let Some(track) = self.tracks.first_mut() {
             track.instrument_processors.push(usize::MAX);
         }
+    }
+
+    #[cfg(all(test, feature = "test-builtin-state-observation"))]
+    pub(crate) fn builtin_compressor_state_words_for_test(
+        &self,
+        instance: InstanceId,
+    ) -> Option<[u64; 8]> {
+        self.tracks
+            .iter()
+            .flat_map(|track| &track.processors)
+            .find(|processor| processor.instance_id == instance)
+            .and_then(|processor| match &processor.processor {
+                CompiledProcessorKind::BuiltIn(plugin) => match plugin.as_ref() {
+                    RtPluginProcessor::Compressor(comp) => Some(comp.state_words_for_test()),
+                    _ => None,
+                },
+                _ => None,
+            })
     }
 
     /// Returns the exact retained sandbox chain for non-RT integration tests.

@@ -1151,6 +1151,25 @@ pub struct RtCompressor {
 }
 
 impl RtCompressor {
+    /// Returns exact field bits for bounded, read-only test diagnostics.
+    ///
+    /// This is not a persistence format or a coherent concurrent snapshot.
+    /// The words are sample rate, threshold, ratio, attack, release, makeup,
+    /// envelope, and minimum reduction gain (the last widened from f32 bits).
+    #[cfg(feature = "test-builtin-state-observation")]
+    pub fn state_words_for_test(&self) -> [u64; 8] {
+        [
+            self.sample_rate.to_bits(),
+            self.threshold_db.load(Ordering::Acquire),
+            self.ratio.load(Ordering::Acquire),
+            self.attack_ms.load(Ordering::Acquire),
+            self.release_ms.load(Ordering::Acquire),
+            self.makeup_gain_db.load(Ordering::Acquire),
+            self.envelope.load(Ordering::Acquire),
+            u64::from(self.minimum_reduction_gain.load(Ordering::Acquire)),
+        ]
+    }
+
     fn new(sample_rate: u32) -> Self {
         Self {
             sample_rate: f64::from(sample_rate.max(1)),
