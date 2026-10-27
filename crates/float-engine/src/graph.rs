@@ -1161,6 +1161,7 @@ enum CompileProfile {
     #[default]
     LegacyCompatible,
     StrictSupported,
+    SemanticTrackFader,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -1415,6 +1416,12 @@ impl GraphCompiler {
         self
     }
 
+    /// Selects the semantic profile with at most one Audio track fader lane.
+    pub fn with_semantic_track_fader_profile(mut self) -> Self {
+        self.profile = CompileProfile::SemanticTrackFader;
+        self
+    }
+
     /// Sets the largest block a sandboxed plug-in processes in one call.
     ///
     /// A sandbox returns each call's audio on the following call, so this is also
@@ -1482,7 +1489,15 @@ impl GraphCompiler {
         generation: u64,
         pool: &BuiltinProcessorPool,
     ) -> Result<CompiledGraph, GraphCompileError> {
-        if self.profile == CompileProfile::StrictSupported {
+        if self.profile != CompileProfile::LegacyCompatible {
+            let mut active_lanes = 0usize;
+            if self.profile == CompileProfile::SemanticTrackFader && project.loop_region().enabled()
+            {
+                return Err(GraphCompileError::UnsupportedProfile {
+                    feature: "loop",
+                    reason: "looped track-fader automation is not qualified",
+                });
+            }
             for track in project.tracks() {
                 if track.kind() == TrackKind::Midi {
                     return Err(GraphCompileError::UnsupportedProfile {
@@ -1504,15 +1519,27 @@ impl GraphCompiler {
                         });
                     }
                 }
-                if track
+                for lane in track
                     .automation()
                     .iter()
-                    .any(|lane| lane.state() == &AutomationLaneState::Active)
+                    .filter(|lane| lane.state() == &AutomationLaneState::Active)
                 {
-                    return Err(GraphCompileError::UnsupportedProfile {
-                        feature: "active automation",
-                        reason: "the static profile requires automation changes to rebuild",
-                    });
+                    active_lanes += 1;
+                    if self.profile == CompileProfile::StrictSupported {
+                        return Err(GraphCompileError::UnsupportedProfile {
+                            feature: "active automation",
+                            reason: "the static profile requires automation changes to rebuild",
+                        });
+                    }
+                    if active_lanes > 1
+                        || track.kind() != TrackKind::Audio
+                        || !matches!(lane.target(), AutomationTarget::TrackFader { track: target } if *target == track.id())
+                    {
+                        return Err(GraphCompileError::UnsupportedProfile {
+                            feature: "active automation",
+                            reason: "only one Audio track's own fader lane is supported",
+                        });
+                    }
                 }
             }
             if project
@@ -2530,7 +2557,7 @@ impl GraphCompiler {
                 track.route_tap = Some(RouteTap::new());
             }
         }
-        let semantic_bundle = if self.profile == CompileProfile::StrictSupported {
+        let semantic_bundle = if self.profile != CompileProfile::LegacyCompatible {
             Some(compile_semantic_bundle(project, &tracks)?)
         } else {
             None
@@ -4923,7 +4950,12 @@ impl CompiledGraph {
     }
 
     pub(crate) fn can_render_static_tracks_parallel(&self) -> bool {
-        self.master.is_none()
+        (self.semantic_bundle.is_none()
+            || self
+                .tracks
+                .iter()
+                .all(|track| track.track_automation.is_empty()))
+            && self.master.is_none()
             && self.sends.is_empty()
             && self.port_routes.is_empty()
             && self.tracks.iter().all(|track| {
@@ -8658,7 +8690,7 @@ impl CompiledAutomationValues {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct CompiledAutomationPoint {
     sample: u64,
     value: f64,
@@ -9263,7 +9295,7 @@ struct PreparedProcessorParameters {
     raw_latency_samples: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct PreparedTrackParameters {
     id: TrackId,
     gain_db_bits: u64,
@@ -9271,6 +9303,12 @@ struct PreparedTrackParameters {
     mute: bool,
     audible_by_solo: bool,
     clips: Vec<PreparedClipParameters>,
+    track_automation: Vec<(
+        CompiledTrackParamKind,
+        Vec<CompiledAutomationPoint>,
+        u8,
+        u64,
+    )>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9312,6 +9350,18 @@ impl PreparedSemanticState {
                     pan_bits: track.pan_bits.load(Ordering::Acquire),
                     mute: track.mute.load(Ordering::Acquire),
                     audible_by_solo: track.audible_by_solo.load(Ordering::Acquire),
+                    track_automation: track
+                        .track_automation
+                        .iter()
+                        .map(|lane| {
+                            (
+                                lane.kind,
+                                lane.values.points.clone(),
+                                lane.values.write_state.load(Ordering::Acquire),
+                                lane.values.manual_value.load(Ordering::Acquire),
+                            )
+                        })
+                        .collect(),
                     clips: track
                         .clips
                         .iter()

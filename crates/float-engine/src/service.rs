@@ -2605,6 +2605,21 @@ impl EngineService {
         )
     }
 
+    /// Constructs the semantic profile with at most one Audio track fader lane.
+    pub fn new_with_semantic_track_fader_profile(
+        bus: CommandBus,
+        media: PlaybackMedia,
+        event_capacity: usize,
+    ) -> Result<Self, EngineServiceError> {
+        Self::new_with_compiler(
+            bus,
+            media,
+            event_capacity,
+            GraphCompiler::new().with_semantic_track_fader_profile(),
+            true,
+        )
+    }
+
     /// Constructs the runtime with project-local plug-in state resolution enabled.
     pub fn new_with_project_dir(
         bus: CommandBus,
