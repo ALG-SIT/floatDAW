@@ -52,6 +52,28 @@ impl LatencyFifo {
         }
     }
 
+    /// Number of bytes owned by this FIFO's sample allocation.
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.samples
+            .len()
+            .saturating_mul(std::mem::size_of::<AtomicU32>())
+    }
+
+    /// Clears stored samples and retains the remaining fixed delay after a gap.
+    /// `delay` is the graph's fixed block delay. `priming_frames` is the
+    /// remaining zero prefix after accounting for the prior-block contribution,
+    /// not the rejected interval length.
+    pub(crate) fn clear_after_gap(&self, delay: usize, priming_frames: usize) {
+        for sample in &self.samples {
+            sample.store(0, Ordering::Relaxed);
+        }
+        self.read.store(0, Ordering::Relaxed);
+        self.len.store(
+            priming_frames.min(delay).min(self.samples.len()),
+            Ordering::Relaxed,
+        );
+    }
+
     /// Appends one sample. A full FIFO drops the oldest sample so the render
     /// path never grows; this only happens if a caller violates the contract.
     pub(crate) fn push(&self, value: f32) {
@@ -103,6 +125,15 @@ impl RouteDelay {
             cursor: AtomicUsize::new(0),
             delay: AtomicU32::new(0),
         }
+    }
+
+    /// Number of bytes owned by the two sample rings.
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.left
+            .len()
+            .checked_add(self.right.len())
+            .and_then(|samples| samples.checked_mul(std::mem::size_of::<AtomicU32>()))
+            .unwrap_or(usize::MAX)
     }
 
     /// Sets the delay, clamped to the allocated capacity.
@@ -207,6 +238,84 @@ mod tests {
             assert_eq!(output.len(), 64);
             assert!(output[..DELAY].iter().all(|sample| *sample == 0.0));
             assert_eq!(&output[DELAY..], &input[..64 - DELAY]);
+        }
+    }
+
+    #[test]
+    fn fifo_recovery_preserves_delay_when_returned_block_is_shorter_than_callback() {
+        const DELAY: usize = 128;
+        let fifo = LatencyFifo::new(DELAY);
+        // On the first resumed call, a 64-frame refusal means the child can
+        // return only 64 frames while the host requests 96.
+        fifo.clear_after_gap(DELAY, DELAY - 64);
+        for sample in 1..=64 {
+            fifo.push(sample as f32);
+        }
+        let first = (0..96).map(|_| fifo.pop()).collect::<Vec<_>>();
+        assert_eq!(first.iter().filter(|sample| **sample == 0.0).count(), 64);
+        assert_eq!(
+            &first[64..],
+            &(1..=32).map(|n| n as f32).collect::<Vec<_>>()
+        );
+        for sample in 65..=160 {
+            fifo.push(sample as f32);
+        }
+        let second = (0..96).map(|_| fifo.pop()).collect::<Vec<_>>();
+        assert_eq!(second, (33..=128).map(|n| n as f32).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn fifo_gap_rebases_against_independent_time_indexed_reference() {
+        const DELAY: usize = 7;
+        let fifo = LatencyFifo::new(DELAY);
+        let mut source_clock = 0_usize;
+        let mut previous_return = Vec::new();
+        let mut resume_origin = 0_usize;
+        let schedule = [
+            (true, 3),
+            (true, 5),
+            (false, 2),
+            (true, 2),
+            (true, 4),
+            (false, 4),
+            (false, 1),
+            (true, 1),
+            (true, 6),
+            (true, 3),
+            (false, 3),
+            (true, 2),
+            (true, 5),
+            (true, 4),
+            (true, 1),
+            (true, 6),
+        ];
+        for (step, (valid, frames)) in schedule.into_iter().enumerate() {
+            if !valid {
+                fifo.clear_after_gap(DELAY, DELAY.saturating_sub(frames));
+                previous_return = vec![0.0; frames];
+                source_clock += frames;
+                resume_origin = source_clock;
+                continue;
+            }
+            for &sample in &previous_return {
+                fifo.push(sample);
+            }
+            let input_start = source_clock;
+            let mut expected = Vec::with_capacity(frames);
+            for _ in 0..frames {
+                let frame = source_clock;
+                expected.push(if frame >= resume_origin + DELAY {
+                    (frame - DELAY + 1) as f32
+                } else {
+                    0.0
+                });
+                source_clock += 1;
+            }
+            let actual = (0..frames).map(|_| fifo.pop()).collect::<Vec<_>>();
+            assert_eq!(actual, expected, "valid step {step}");
+            previous_return = (0..frames)
+                .map(|offset| (input_start + offset + 1) as f32)
+                .collect();
         }
     }
 

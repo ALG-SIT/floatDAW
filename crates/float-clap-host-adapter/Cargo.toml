@@ -5,9 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Explicit opt-in for engine unit-test lifecycle fault injection.
+test-lifecycle = []
+
 [dependencies]
 clack-extensions = { version = "0.1.0", features = ["clack-host", "latency", "params", "state"] }
 clack-host = "0.1.0"
+clap-sys = "0.5.0"
 thiserror.workspace = true
 
 [lints.clippy]

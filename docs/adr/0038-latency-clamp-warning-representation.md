@@ -24,3 +24,12 @@ sandbox childのプラグインが`MAX_SANDBOX_LATENCY_SAMPLES = 4096`を超え�
 - UIは「Availableだが遅延補償に上限がある」と表示できる。
 - AI利用側は自然文ではなく構造化JSONと`PreviewFidelity`から警告を検出できる。
 - frontendとAPI serializerでfieldをマッピングする必要がある。`#[serde(default)]`でスキーマ互換性を保つ。
+
+## 追補（2026-10-27）：VST3起動時のレイテンシーには適用しない
+
+VST3 childが起動時のREADYで報告したレイテンシーはclampせず、PDCへそのまま渡す（ADR-0035の2026-10-27追補）。表現できない値はgraphが`PdcCapacityExceeded`で拒否するので、起動時のVST3レイテンシーについて`latency_clamped`は常に`false`になる。
+
+`latency_clamped`と`plugin_latency_clamped`は、次の二つの場合に残る。
+
+- 決定的なtest tenantとlocal代替処理が、4096 sampleを超える遅延を指定された場合
+VST3の`restartComponent(kLatencyChanged)`もraw値を公開し、`latency_clamped`をfalseにする。同じ値の再通知はREADYの値を維持する。異なる値に変わる場合の音声fenceは資格付けされていない。

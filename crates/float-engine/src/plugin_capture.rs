@@ -66,20 +66,37 @@ pub(crate) struct PluginCaptureWorker {
     join: Option<JoinHandle<()>>,
     in_flight: bool,
     cancelled: Arc<AtomicBool>,
+    #[cfg(test)]
+    test_job: Arc<std::sync::Mutex<Option<Arc<TestCaptureJob>>>>,
 }
 
 impl PluginCaptureWorker {
     pub(crate) fn spawn() -> std::io::Result<Self> {
         let (requests, jobs) = mpsc::sync_channel::<CaptureJob>(1);
         let (completed, results) = mpsc::sync_channel(1);
+        #[cfg(test)]
+        let test_job = Arc::new(std::sync::Mutex::new(None::<Arc<TestCaptureJob>>));
+        #[cfg(test)]
+        let worker_test_job = Arc::clone(&test_job);
         let join = thread::Builder::new()
             .name("float-plugin-capture".to_owned())
             .spawn(move || {
                 while let Ok(job) = jobs.recv() {
+                    #[cfg(test)]
+                    let test_job = worker_test_job.lock().unwrap().take();
                     let result =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).map_err(|_| ());
+                    #[cfg(test)]
+                    if let Some(hook) = &test_job {
+                        hook.checkpoint("publish");
+                    }
                     if completed.send(result).is_err() {
                         break;
+                    }
+                    #[cfg(test)]
+                    if let Some(hook) = &test_job {
+                        hook.publication();
+                        let _ = hook.receipt.send(());
                     }
                 }
             })?;
@@ -89,7 +106,14 @@ impl PluginCaptureWorker {
             join: Some(join),
             in_flight: false,
             cancelled: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            test_job,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_job(&mut self, job: Option<Arc<TestCaptureJob>>) {
+        *self.test_job.lock().unwrap() = job;
     }
 
     pub(crate) fn cancellation(&self) -> Arc<AtomicBool> {
@@ -145,6 +169,90 @@ impl Drop for PluginCaptureWorker {
     }
 }
 
+// These channels and locks exist only on the worker/Service nonRT test paths.
+#[cfg(test)]
+pub(crate) struct TestCaptureJob {
+    pub(crate) deadline: std::time::Instant,
+    pub(crate) published: AtomicBool,
+    pub(crate) receipt: mpsc::SyncSender<()>,
+    phases: Option<mpsc::Sender<&'static str>>,
+    release: std::sync::Mutex<mpsc::Receiver<()>>,
+    completion: std::sync::Mutex<(bool, Vec<mpsc::SyncSender<bool>>)>,
+}
+
+#[cfg(test)]
+impl TestCaptureJob {
+    pub(crate) fn new(
+        deadline: std::time::Instant,
+        receipt: mpsc::SyncSender<()>,
+        phases: Option<mpsc::Sender<&'static str>>,
+        release: mpsc::Receiver<()>,
+    ) -> Self {
+        Self {
+            deadline,
+            published: AtomicBool::new(false),
+            receipt,
+            phases,
+            release: std::sync::Mutex::new(release),
+            completion: std::sync::Mutex::new((false, Vec::new())),
+        }
+    }
+
+    pub(crate) fn checkpoint(&self, phase: &'static str) {
+        crate::service::capture_test_watchdog::phase(phase);
+        if phase == "save" {
+            // Actual result was dequeued before Service persistence; observe its Release publication.
+            while !self.published.load(Ordering::Acquire) {
+                assert!(std::time::Instant::now() < self.deadline);
+                std::thread::yield_now();
+            }
+            crate::service::capture_test_watchdog::persistence_checkpoint();
+        }
+        if let Some(phases) = &self.phases {
+            phases.send(phase).expect("phase observer dropped");
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(
+                    self.deadline
+                        .saturating_duration_since(std::time::Instant::now()),
+                )
+                .expect("capture completion outer watchdog / abandoned phase");
+        }
+    }
+
+    pub(crate) fn register(&self, response: mpsc::SyncSender<bool>) {
+        let mut state = self.completion.lock().unwrap();
+        if state.0 && self.published.load(Ordering::Acquire) {
+            let _ = response.send(true);
+        } else {
+            state.1.push(response);
+        }
+    }
+
+    pub(crate) fn complete(&self) {
+        let mut state = self.completion.lock().unwrap();
+        state.0 = true;
+        if self.published.load(Ordering::Acquire) {
+            for response in state.1.drain(..) {
+                let _ = response.send(true);
+            }
+        }
+    }
+
+    // Called only after the actual worker's completed.send succeeded. A fast
+    // Service can finish before this point; both facts are required for acknowledgement.
+    fn publication(&self) {
+        let mut state = self.completion.lock().unwrap();
+        self.published.store(true, Ordering::Release);
+        if state.0 {
+            for response in state.1.drain(..) {
+                let _ = response.send(true);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +282,41 @@ mod tests {
         assert!(worker.start(Box::new(empty)).is_err());
         release.send(()).unwrap();
         assert!(worker.shutdown());
+    }
+
+    #[test]
+    fn dropped_publication_receiver_keeps_actual_result_and_worker_healthy() {
+        if crate::service::capture_test_watchdog::run(
+            "plugin_capture::tests::dropped_publication_receiver_keeps_actual_result_and_worker_healthy",
+            false,
+        ) {
+            return;
+        }
+        let mut worker = PluginCaptureWorker::spawn().unwrap();
+        let (receipt, published) = mpsc::sync_channel(1);
+        let (_advance, advances) = mpsc::channel();
+        let hook = Arc::new(TestCaptureJob::new(
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            receipt,
+            None,
+            advances,
+        ));
+        worker.set_test_job(Some(Arc::clone(&hook)));
+        drop(published);
+        worker.start(Box::new(empty)).unwrap();
+        assert!(
+            worker
+                .results
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap()
+                .is_ok()
+        );
+        // Join makes the observation notification run before testing worker health.
+        assert!(
+            worker.shutdown(),
+            "dropped observer must not panic actual worker"
+        );
+        assert!(hook.published.load(Ordering::Acquire));
     }
 
     #[test]

@@ -1,5 +1,8 @@
 //! v3 §5 Phase 0 Track(ClipPlayer→Gain/Pan→Mute/Solo)→Master graph compiler.
 
+#[cfg(all(test, feature = "test-clap-lifecycle"))]
+static QUIESCENCE_FIXTURE_COMPILATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{
@@ -7,9 +10,23 @@ use std::sync::atomic::{
 };
 use std::sync::{Arc, Mutex};
 
+/// Fixed-size checked render failure; chain admission never blames a member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphRenderFailure {
+    /// An identified processor failed on this call.
+    Processor(InstanceId),
+    /// A retained chain failed without an identifiable member.
+    HostedChain {
+        /// Track owning the retained chain.
+        track: TrackId,
+        /// Exact adapter failure from this call.
+        failure: float_clap_host_adapter::RetainedChainFailure,
+    },
+}
+
 use float_clap_host_adapter::{
-    RetainedClapChain, RetainedClapSpec, RetainedMidiEvent, RetainedMidiMessage, RetainedNoteEvent,
-    RetainedParameterEvent,
+    RetainedChainFailure, RetainedClapChain, RetainedClapSpec, RetainedMidiEvent,
+    RetainedMidiMessage, RetainedNoteEvent, RetainedParameterEvent,
 };
 use float_core::{
     AutomationLaneState, AutomationTarget, BeatTick, ClipContent, ClipExtent, ClipPlacement,
@@ -31,6 +48,7 @@ use crate::{
 };
 
 const MAX_HOSTED_BLOCK_FRAMES: usize = 4_096;
+const MAX_GRAPH_TRACK_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PLUGIN_BUS_BUFFER_FRAMES: usize = 4_096;
 const MAX_HOSTED_EVENTS: usize = 4_096;
 const MAX_CONCURRENT_PLUGIN_STARTS: usize = 4;
@@ -41,6 +59,193 @@ const TIMELINE_MIDI_NOTE_STATES: usize = 16 * 128;
 const STOP_RELEASE_EVENT_BUDGET: usize = 1_024;
 /// Deterministic multi-bus sandbox tenant used by routing regression tests.
 const MULTIBUS_TEST_PLUGIN_ID: &str = "dev.floatdaw.sandbox-multibus-test";
+const CONTEXT_GAIN_TEST_PLUGIN_ID: &str = "dev.floatdaw.sandbox-context-gain-test";
+
+#[cfg(debug_assertions)]
+mod foreign_stage_trace {
+    use super::InstanceId;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+    const CAPACITY: usize = 4096;
+    struct Entry {
+        ready: AtomicBool,
+        id_low: AtomicU64,
+        id_high: AtomicU64,
+        timeline: AtomicU64,
+        frames: AtomicUsize,
+    }
+    impl Entry {
+        const fn new() -> Self {
+            Self {
+                ready: AtomicBool::new(false),
+                id_low: AtomicU64::new(0),
+                id_high: AtomicU64::new(0),
+                timeline: AtomicU64::new(0),
+                frames: AtomicUsize::new(0),
+            }
+        }
+    }
+    static TRACE: [Entry; CAPACITY] = [const { Entry::new() }; CAPACITY];
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn record(instance: InstanceId, timeline_start: u64, frames: usize) {
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        let entry = &TRACE[sequence % CAPACITY];
+        entry.ready.store(false, Ordering::Relaxed);
+        let id = instance.as_uuid().as_u128();
+        entry.id_low.store(id as u64, Ordering::Relaxed);
+        entry.id_high.store((id >> 64) as u64, Ordering::Relaxed);
+        entry.timeline.store(timeline_start, Ordering::Relaxed);
+        entry.frames.store(frames, Ordering::Relaxed);
+        entry.ready.store(true, Ordering::Release);
+    }
+
+    pub(super) fn take() -> Vec<(InstanceId, u64, usize)> {
+        let count = NEXT.swap(0, Ordering::AcqRel).min(CAPACITY);
+        let start = NEXT.load(Ordering::Acquire);
+        (0..count)
+            .filter_map(|offset| {
+                let entry = &TRACE[(start + offset) % CAPACITY];
+                if !entry.ready.swap(false, Ordering::AcqRel) {
+                    return None;
+                }
+                let id = u128::from(entry.id_low.load(Ordering::Relaxed))
+                    | (u128::from(entry.id_high.load(Ordering::Relaxed)) << 64);
+                Some((
+                    InstanceId::from_uuid(uuid::Uuid::from_u128(id)),
+                    entry.timeline.load(Ordering::Relaxed),
+                    entry.frames.load(Ordering::Relaxed),
+                ))
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod audio_v2_render_audit_regression {
+    use super::*;
+    use float_core::{
+        AudioClipContent, Clip, ClipContent, ClipFades, ClipId, ClipPlacement, Db, MediaAsset,
+        MediaStorageMode, MixerState, ProjectId, ProjectMeta, SampleTime, TimeSignature, Track,
+        TrackMixState,
+    };
+
+    fn graph_with_samples(samples: Vec<f32>, gain_db: f64, tracks: usize) -> CompiledGraph {
+        let sample_rate = 48_000;
+        let media_id = MediaId::from_uuid(uuid::Uuid::from_u128(0xa7d1));
+        let extent = ClipExtent::samples(samples.len() as i64).unwrap();
+        let tracks = (0..tracks)
+            .map(|index| {
+                let track_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xa7d2 + index as u128));
+                let clip = Clip::new(
+                    ClipId::from_uuid(uuid::Uuid::from_u128(0xa7d3 + index as u128)),
+                    ClipPlacement::Absolute {
+                        start: SampleTime::ZERO,
+                    },
+                    extent,
+                    ClipContent::Audio(
+                        AudioClipContent::new(
+                            media_id,
+                            SampleTime::ZERO,
+                            samples.len() as i64,
+                            StretchMode::None,
+                        )
+                        .unwrap(),
+                    ),
+                    ClipFades::default(),
+                    Db::UNITY,
+                )
+                .unwrap();
+                Track::with_clips(
+                    track_id,
+                    TrackKind::Audio,
+                    format!("Audio {index}"),
+                    vec![clip],
+                    TrackMixState {
+                        volume: Db::new(gain_db).unwrap(),
+                        ..TrackMixState::default()
+                    },
+                )
+            })
+            .collect();
+        let meta = ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(uuid::Uuid::from_u128(0xa7d4)),
+            sample_rate,
+            TempoMap::constant(sample_rate, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let project = Project::new(
+            meta,
+            tracks,
+            MixerState::default(),
+            vec![MediaAsset::new(
+                media_id,
+                None,
+                "media/proxy/render-audit.wav",
+                "render-audit",
+                MediaStorageMode::ProxyOnlyRecovered,
+            )],
+        )
+        .unwrap();
+        let media = PlaybackMedia::from([(
+            media_id,
+            MediaBuffer::new(Arc::<[f32]>::from(samples), 1, sample_rate).unwrap(),
+        )]);
+        GraphCompiler::default()
+            .compile(&project, &media, 1)
+            .unwrap()
+    }
+
+    #[test]
+    fn finite_gain_overflow_is_counted_before_track_sanitization() {
+        let graph = graph_with_samples(vec![f32::MAX; 8], 6.0, 1);
+        let before = graph
+            .render_audit()
+            .nonfinite_samples_before_sanitization
+            .unwrap();
+        let mut output = vec![0.0; 16];
+        graph.render_offline_block_checked(0, &mut output).unwrap();
+        assert!(
+            output
+                .iter()
+                .all(|sample| sample.is_finite() && *sample == 0.0)
+        );
+        assert_eq!(
+            graph.render_audit().nonfinite_samples_before_sanitization,
+            Some(before + 16)
+        );
+    }
+
+    #[test]
+    fn final_master_sum_overflow_is_counted_before_sanitization() {
+        let graph = graph_with_samples(vec![f32::MAX; 8], 0.0, 2);
+        let before = graph
+            .render_audit()
+            .nonfinite_samples_before_sanitization
+            .unwrap();
+        let mut output = vec![0.0; 16];
+        graph.render_offline_block_checked(0, &mut output).unwrap();
+        assert!(
+            output
+                .iter()
+                .all(|sample| sample.is_finite() && *sample == 0.0)
+        );
+        assert_eq!(
+            graph.render_audit().nonfinite_samples_before_sanitization,
+            Some(before + 16)
+        );
+    }
+}
+
+/// Returns test instrumentation for actual engine-to-sandbox stage executions.
+/// The trace is available only in debug builds and is absent from release builds.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn take_foreign_stage_execution_trace() -> Vec<(InstanceId, u64, usize)> {
+    foreign_stage_trace::take()
+}
 
 /// Live plug-in state captured successfully, with instances whose state was unavailable.
 pub(crate) struct ExternalPluginStateCapture {
@@ -185,6 +390,7 @@ fn preload_foreign_processors(
                 float_core::PluginBackendKind::Vst3
                     if effect.plugin_id().id != "dev.floatdaw.sandbox-gain-test"
                         && effect.plugin_id().id != "dev.floatdaw.sandbox-gain"
+                        && effect.plugin_id().id != CONTEXT_GAIN_TEST_PLUGIN_ID
                         && effect.plugin_id().id != MULTIBUS_TEST_PLUGIN_ID =>
                 {
                     let Some(target) = float_plugin::resolve_vst3_target(&effect.plugin_id().id)
@@ -822,6 +1028,14 @@ mod plugin_bus_planner_tests {
 /// v3 §5 graph compilation failure.
 #[derive(Clone, Debug, Error, PartialEq)]
 pub enum GraphCompileError {
+    /// A static support profile rejected a project feature before processor construction.
+    #[error("strict supported profile rejects {feature}: {reason}")]
+    UnsupportedProfile {
+        /// Project feature that the selected profile does not qualify.
+        feature: &'static str,
+        /// Why the feature is outside the profile.
+        reason: &'static str,
+    },
     /// An audio clip referenced a buffer not loaded by the media Service.
     #[error("media {0:?} is not loaded for playback")]
     MissingMedia(MediaId),
@@ -871,6 +1085,25 @@ pub enum GraphCompileError {
     /// A persisted plugin bus route failed descriptor or channel validation.
     #[error("invalid plugin bus route: {0}")]
     InvalidPluginBusRoute(&'static str),
+    /// The exact path latency cannot be represented by the preallocated delay lines.
+    #[error("PDC requires {required_frames} frames, capacity is {capacity_frames}")]
+    PdcCapacityExceeded {
+        /// Largest planned delay required by a track or send edge.
+        required_frames: u32,
+        /// Maximum delay that the graph can prepare.
+        capacity_frames: u32,
+    },
+    /// The compiled graph's planned mix, route-delay and transport buffers exceed their budget.
+    #[error("planned graph buffers require {required_bytes} bytes, budget is {budget_bytes}")]
+    BufferBudgetExceeded {
+        /// Bytes required by the preallocated track buffers.
+        required_bytes: usize,
+        /// Maximum bytes allowed for those buffers.
+        budget_bytes: usize,
+    },
+    /// The candidate differs from the immutable semantic or buffer plan prepared by the compiler.
+    #[error("compiled graph does not match its prepared publication contract")]
+    PreparedContractMismatch,
 }
 
 /// One graph fidelity warning associated with an effect instance.
@@ -920,6 +1153,14 @@ pub struct GraphCompiler {
     vst3_process_mode: float_plugin_sandbox::Vst3ProcessMode,
     /// Whether Audio Unit children should request the offline-render property.
     offline_rendering: bool,
+    profile: CompileProfile,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CompileProfile {
+    #[default]
+    LegacyCompatible,
+    StrictSupported,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -1139,6 +1380,7 @@ impl GraphCompiler {
             max_block_frames: 0,
             vst3_process_mode: float_plugin_sandbox::Vst3ProcessMode::Realtime,
             offline_rendering: false,
+            profile: CompileProfile::LegacyCompatible,
         }
     }
 
@@ -1152,6 +1394,7 @@ impl GraphCompiler {
             max_block_frames: 0,
             vst3_process_mode: float_plugin_sandbox::Vst3ProcessMode::Realtime,
             offline_rendering: false,
+            profile: CompileProfile::LegacyCompatible,
         }
     }
 
@@ -1162,6 +1405,13 @@ impl GraphCompiler {
     /// Overrides the environment-derived backend bypass set (tests, degrade matrix).
     pub fn with_disabled_backends(mut self, disabled: DisabledPluginBackends) -> Self {
         self.disabled_backends = disabled;
+        self
+    }
+
+    /// Restricts compilation to static Audio/Bus/Master projects with enabled built-in effects.
+    /// Unsupported project features return a structured error before any processor is created.
+    pub fn with_strict_supported_profile(mut self) -> Self {
+        self.profile = CompileProfile::StrictSupported;
         self
     }
 
@@ -1232,13 +1482,71 @@ impl GraphCompiler {
         generation: u64,
         pool: &BuiltinProcessorPool,
     ) -> Result<CompiledGraph, GraphCompileError> {
+        if self.profile == CompileProfile::StrictSupported {
+            for track in project.tracks() {
+                if track.kind() == TrackKind::Midi {
+                    return Err(GraphCompileError::UnsupportedProfile {
+                        feature: "MIDI track",
+                        reason: "the static profile supports Audio, Bus, and Master tracks",
+                    });
+                }
+                for effect in track.chain() {
+                    if !effect.enabled() {
+                        return Err(GraphCompileError::UnsupportedProfile {
+                            feature: "bypassed processor",
+                            reason: "every processor must be enabled in the static profile",
+                        });
+                    }
+                    if effect.plugin_id().backend != float_core::PluginBackendKind::BuiltIn {
+                        return Err(GraphCompileError::UnsupportedProfile {
+                            feature: "foreign processor",
+                            reason: "foreign capability mappings are not qualified",
+                        });
+                    }
+                }
+                if track
+                    .automation()
+                    .iter()
+                    .any(|lane| lane.state() == &AutomationLaneState::Active)
+                {
+                    return Err(GraphCompileError::UnsupportedProfile {
+                        feature: "active automation",
+                        reason: "the static profile requires automation changes to rebuild",
+                    });
+                }
+            }
+            if project
+                .mixer()
+                .sends()
+                .iter()
+                .any(|send| send.source_output.is_some() || send.destination_input.is_some())
+            {
+                return Err(GraphCompileError::UnsupportedProfile {
+                    feature: "plugin port route",
+                    reason: "only ordinary track sends are supported",
+                });
+            }
+        }
         let block_frames = self.max_block_frames();
+        let compiled_track_count = project
+            .tracks()
+            .iter()
+            .filter(|track| {
+                matches!(
+                    track.kind(),
+                    TrackKind::Audio | TrackKind::Midi | TrackKind::Bus | TrackKind::Master
+                )
+            })
+            .count();
+        BufferPlan::preflight_minimum(compiled_track_count, block_frames)?;
+        let route_payload_reserved = preflight_route_payload(project, block_frames)?;
         let any_solo = project.tracks().iter().any(|track| {
             matches!(track.kind(), TrackKind::Audio | TrackKind::Midi) && track.solo()
         });
         let mut tracks = Vec::new();
         let mut warnings = Vec::new();
         let mut preloaded = preload_foreign_processors(self, project, pool, block_frames);
+        let mut staged_payload_reserved = 0usize;
         for track in project.tracks().iter().filter(|track| {
             matches!(
                 track.kind(),
@@ -1380,6 +1688,8 @@ impl GraphCompiler {
                         continue;
                     }
                     if effect.plugin_id().id != "dev.floatdaw.sandbox-gain-test"
+                        && effect.plugin_id().id != "dev.floatdaw.sandbox-quiescence-test"
+                        && effect.plugin_id().id != CONTEXT_GAIN_TEST_PLUGIN_ID
                         && effect.plugin_id().id != MULTIBUS_TEST_PLUGIN_ID
                     {
                         // Any scanned VST3 resolves here: a class id or bundle
@@ -1480,6 +1790,48 @@ impl GraphCompiler {
                                 ..Default::default()
                             },
                         ) {
+                            Ok(chain) => chain,
+                            Err(_) => {
+                                warnings.push(GraphCompileWarning {
+                                    code: "plugin_unavailable",
+                                    instance_id: effect.id(),
+                                });
+                                continue;
+                            }
+                        }
+                    } else if effect.plugin_id().id == "dev.floatdaw.sandbox-quiescence-test" {
+                        let chain = match (
+                            std::env::var_os("FLOAT_PLUGIN_HOST"),
+                            SandboxGainChain::take_quiescence_test_gate_path_for_test(),
+                        ) {
+                            (Some(host), Some(gate)) => {
+                                SandboxGainChain::spawn_quiescence_test_tenant_at_path(
+                                    PathBuf::from(host),
+                                    gate,
+                                )
+                            }
+                            _ => Err(float_plugin_sandbox::SandboxError::Unhealthy),
+                        };
+                        match chain {
+                            Ok(chain) => chain,
+                            Err(_) => {
+                                warnings.push(GraphCompileWarning {
+                                    code: "plugin_unavailable",
+                                    instance_id: effect.id(),
+                                });
+                                continue;
+                            }
+                        }
+                    } else if effect.plugin_id().id == CONTEXT_GAIN_TEST_PLUGIN_ID {
+                        let chain = match std::env::var_os("FLOAT_PLUGIN_HOST") {
+                            Some(host) => SandboxGainChain::spawn_tenant(
+                                PathBuf::from(host),
+                                "builtin-test:dev.floatdaw.sandbox-context-gain",
+                                0,
+                            ),
+                            None => Err(float_plugin_sandbox::SandboxError::Unhealthy),
+                        };
+                        match chain {
                             Ok(chain) => chain,
                             Err(_) => {
                                 warnings.push(GraphCompileWarning {
@@ -2063,10 +2415,26 @@ impl GraphCompiler {
                     CompiledProcessorKind::SandboxGain(chain) if chain.is_instrument()
                 )
             });
+            let stage_bytes = staged_chain_payload_bytes(&processors, block_frames);
+            staged_payload_reserved = staged_payload_reserved.saturating_add(stage_bytes);
+            let minimum_bytes =
+                BufferPlan::minimum_payload_bytes(compiled_track_count, block_frames);
+            let required = minimum_bytes
+                .saturating_add(route_payload_reserved)
+                .saturating_add(staged_payload_reserved);
+            if required > MAX_GRAPH_TRACK_SCRATCH_BYTES {
+                return Err(GraphCompileError::BufferBudgetExceeded {
+                    required_bytes: required,
+                    budget_bytes: MAX_GRAPH_TRACK_SCRATCH_BYTES,
+                });
+            }
             let staged = build_staged_chain(&processors, block_frames);
             tracks.push(CompiledTrack {
                 staged,
                 input_lag: AtomicU32::new(0),
+                main_output_delay: crate::bus_stage::RouteDelay::new(
+                    crate::bus_stage::RouteDelay::MAX_DELAY_FRAMES,
+                ),
                 route_tap: None,
                 has_external_instrument,
                 chain_latency: std::sync::atomic::AtomicU32::new(chain_latency),
@@ -2112,6 +2480,7 @@ impl GraphCompiler {
                         || track.solo(),
                 ),
                 last_midi_sample: AtomicI64::new(i64::MIN),
+                nonfinite_samples_before_sanitization: AtomicU64::new(0),
             });
         }
         let maximum_latency = tracks
@@ -2148,6 +2517,9 @@ impl GraphCompiler {
                     gain: db_to_gain(send.gain.get()),
                     enabled: send.enabled,
                     pre_fader: send.pre_fader,
+                    delay: crate::bus_stage::RouteDelay::new(
+                        crate::bus_stage::RouteDelay::MAX_DELAY_FRAMES,
+                    ),
                 })
             })
             .collect::<Vec<_>>();
@@ -2158,6 +2530,11 @@ impl GraphCompiler {
                 track.route_tap = Some(RouteTap::new());
             }
         }
+        let semantic_bundle = if self.profile == CompileProfile::StrictSupported {
+            Some(compile_semantic_bundle(project, &tracks)?)
+        } else {
+            None
+        };
         let kinds = tracks.iter().map(|track| track.kind).collect::<Vec<_>>();
         let edges = sends
             .iter()
@@ -2170,7 +2547,21 @@ impl GraphCompiler {
                     .map(|route| (route.source_track, route.destination_track)),
             )
             .collect::<Vec<_>>();
-        let track_order = crate::bus_stage::plan_track_order(&kinds, &edges)?;
+        let legacy_serial_order = crate::bus_stage::plan_track_order(&kinds, &edges)?;
+        let serial_order = semantic_bundle.as_ref().map_or_else(
+            || legacy_serial_order.clone(),
+            |bundle| bundle.serial_order.clone(),
+        );
+        let buffer_plan =
+            BufferPlan::new(block_frames, &tracks, &sends, &port_routes, &serial_order)?;
+        let graph_ir = GraphIR::compile(
+            generation,
+            &tracks,
+            &sends,
+            &port_routes,
+            &buffer_plan,
+            &serial_order,
+        )?;
         let sample_rate = project.meta().sample_rate();
         let accent_click = Arc::new(generate_click_buffer(1000.0, 0.05, sample_rate));
         let normal_click = Arc::new(generate_click_buffer(500.0, 0.05, sample_rate));
@@ -2183,37 +2574,45 @@ impl GraphCompiler {
                     .iter()
                     .position(|track| track.kind == TrackKind::Master)
             });
-        let track_output_scratch = tracks
-            .iter()
-            .map(|_| {
-                (0..MAX_HOSTED_BLOCK_FRAMES)
-                    .map(|_| AtomicStereoSample::default())
-                    .collect()
-            })
-            .collect();
-        let track_pre_fader_scratch = tracks
-            .iter()
-            .map(|_| {
-                (0..MAX_HOSTED_BLOCK_FRAMES)
-                    .map(|_| AtomicStereoSample::default())
-                    .collect()
-            })
-            .collect();
+        let allocate_planes = |role| {
+            let mut planned = buffer_plan
+                .scratch_slots
+                .iter()
+                .filter(|slot| slot.role == role)
+                .map(|slot| (slot.physical_index, slot.frames))
+                .collect::<Vec<_>>();
+            planned.sort_unstable_by_key(|(physical_index, _)| *physical_index);
+            planned
+                .into_iter()
+                .map(|(_, frames)| (0..frames).map(|_| AtomicStereoSample::default()).collect())
+        };
+        let track_output_scratch = allocate_planes(ScratchRole::PostFader).collect();
+        let track_pre_fader_scratch = allocate_planes(ScratchRole::PreFader).collect();
+        let track_send_output_scratch = allocate_planes(ScratchRole::SendOutput).collect();
+        let track_count = tracks.len();
         let graph = CompiledGraph {
             generation,
             parameter_revision: AtomicU64::new(0),
+            static_rebuild_required_events: AtomicU64::new(0),
             last_rendered_timeline_sample: AtomicI64::new(i64::MIN),
+            transport_map: crate::transport_map::TransportMap::new(),
             tracks,
             sends,
             port_routes,
-            track_order,
+            graph_ir,
+            semantic_bundle,
             block_frames,
+            buffer_plan,
             master,
             master_meter: Arc::new(crate::metering::MasterMeter::new(sample_rate)),
+            output_nonfinite_samples_before_sanitization: AtomicU64::new(0),
             track_output_scratch,
             track_pre_fader_scratch,
+            track_send_output_scratch,
+            latency_plan: LatencyPlan::new(track_count),
             warnings,
             drop_audit: Arc::new(AtomicBool::new(false)),
+            external_rt_event_receiver_used: AtomicBool::new(false),
             tempo_map: project.meta().tempo_map().clone(),
             meter_map: project.meta().meter_map().clone(),
             sample_rate,
@@ -2223,9 +2622,12 @@ impl GraphCompiler {
             timeline_release_pending: AtomicBool::new(false),
             accent_click,
             normal_click,
+            state_lease: Arc::clone(&pool.state_lease),
+            lease_fallback_blocks: AtomicU64::new(0),
         };
-        graph.resolve_route_delays();
+        graph.resolve_pdc_checked()?;
         let mut graph = graph;
+        graph.refresh_prepared_contract();
         let uncompensated = graph
             .port_routes
             .iter()
@@ -2242,6 +2644,195 @@ impl GraphCompiler {
         );
         Ok(graph)
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SemanticProductionBundle {
+    graph: crate::semantic_graph_ir::GraphIr,
+    caps: HashMap<InstanceId, crate::semantic_graph_ir::InstanceCaps>,
+    latency: crate::semantic_graph_ir::LatencyPlan,
+    chain_latencies: HashMap<TrackId, u32>,
+    input_arrivals: HashMap<TrackId, u32>,
+    output_lags: HashMap<TrackId, u32>,
+    master_input_lag: u32,
+    endpoint_lag: u32,
+    serial_order: Vec<usize>,
+}
+
+fn compile_semantic_bundle(
+    project: &Project,
+    tracks: &[CompiledTrack],
+) -> Result<SemanticProductionBundle, GraphCompileError> {
+    use crate::semantic_graph_ir::{
+        Capacity, InstanceCaps, NodeId, SampleFormat, evaluate_latency, lower_project,
+    };
+    use std::collections::{BTreeMap, BTreeSet, HashMap as StdHashMap};
+
+    let mut caps = HashMap::new();
+    for track in project.tracks() {
+        for effect in track.chain() {
+            let compiled_track = tracks.iter().find(|candidate| candidate.id == track.id());
+            let processor = compiled_track.and_then(|candidate| {
+                candidate
+                    .processors
+                    .iter()
+                    .find(|processor| processor.instance_id == effect.id())
+            });
+            let Some(processor) = processor else {
+                return Err(GraphCompileError::UnsupportedProfile {
+                    feature: "compiled processor instance",
+                    reason: "the strict profile requires every persisted processor to have an exact compiled instance",
+                });
+            };
+            let latency = processor.latency_samples();
+            caps.insert(
+                effect.id(),
+                InstanceCaps {
+                    input_buses: BTreeSet::from([0]),
+                    output_buses: BTreeSet::from([0]),
+                    input_channels: BTreeMap::from([(0, 2)]),
+                    output_channels: BTreeMap::from([(0, 2)]),
+                    output_latency_frames: BTreeMap::from([(0, u64::from(latency))]),
+                    main_output_bus: Some(0),
+                    ..InstanceCaps::default()
+                },
+            );
+        }
+    }
+    let capacity = Capacity {
+        max_nodes: 65_536,
+        max_edges: 131_072,
+        max_delay_frames: u64::from(crate::bus_stage::RouteDelay::MAX_DELAY_FRAMES as u32),
+        sample_format: SampleFormat::PlanarF32,
+    };
+    let graph = lower_project(project, &caps, capacity).map_err(|_| {
+        GraphCompileError::UnsupportedProfile {
+            feature: "semantic graph",
+            reason: "the production semantic compiler rejected this project",
+        }
+    })?;
+    let latency =
+        evaluate_latency(&graph, &caps).map_err(|_| GraphCompileError::UnsupportedProfile {
+            feature: "semantic latency",
+            reason: "the production semantic latency plan could not be prepared",
+        })?;
+    let mut chain_latencies = HashMap::new();
+    let mut input_arrivals = HashMap::new();
+    let mut output_lags = HashMap::new();
+    for track in project.tracks() {
+        let input = latency
+            .input_arrival_frames
+            .get(&NodeId::Mix(track.id()))
+            .copied()
+            .ok_or(GraphCompileError::UnsupportedProfile {
+                feature: "semantic track input latency",
+                reason: "the evaluated semantic plan omitted a track mix input",
+            })?;
+        let output = latency
+            .output_lag_frames
+            .get(&NodeId::PostFaderTap(track.id()))
+            .copied()
+            .ok_or(GraphCompileError::UnsupportedProfile {
+                feature: "semantic track output latency",
+                reason: "the evaluated semantic plan omitted a post-fader output",
+            })?;
+        let input = u32::try_from(input).map_err(|_| GraphCompileError::UnsupportedProfile {
+            feature: "semantic latency range",
+            reason: "track input latency exceeds production range",
+        })?;
+        let output = u32::try_from(output).map_err(|_| GraphCompileError::UnsupportedProfile {
+            feature: "semantic latency range",
+            reason: "track output latency exceeds production range",
+        })?;
+        let total = output
+            .checked_sub(input)
+            .ok_or(GraphCompileError::UnsupportedProfile {
+                feature: "semantic latency order",
+                reason: "track output latency precedes its input arrival",
+            })?;
+        input_arrivals.insert(track.id(), input);
+        output_lags.insert(track.id(), output);
+        chain_latencies.insert(track.id(), total);
+    }
+    let master_id =
+        project
+            .mixer()
+            .master_track()
+            .ok_or(GraphCompileError::UnsupportedProfile {
+                feature: "semantic master output",
+                reason: "the semantic plan requires an explicit master track",
+            })?;
+    let master_input_lag = u32::try_from(
+        *latency
+            .input_arrival_frames
+            .get(&NodeId::Mix(master_id))
+            .ok_or(GraphCompileError::UnsupportedProfile {
+                feature: "semantic master input latency",
+                reason: "the evaluated semantic plan omitted the master mix input",
+            })?,
+    )
+    .map_err(|_| GraphCompileError::UnsupportedProfile {
+        feature: "semantic latency range",
+        reason: "master input latency exceeds production range",
+    })?;
+    let endpoint_lag = u32::try_from(latency.final_output_lag_frames).map_err(|_| {
+        GraphCompileError::UnsupportedProfile {
+            feature: "semantic latency range",
+            reason: "semantic output latency exceeds production range",
+        }
+    })?;
+    let track_index: StdHashMap<_, _> = tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+    let instance_owner: StdHashMap<_, _> = project
+        .tracks()
+        .iter()
+        .flat_map(|track| {
+            track
+                .chain()
+                .iter()
+                .map(move |effect| (effect.id(), track.id()))
+        })
+        .collect();
+    let owner = |node: NodeId| -> Option<TrackId> {
+        match node {
+            NodeId::Source(track)
+            | NodeId::GainPan(track)
+            | NodeId::PreFaderTap(track)
+            | NodeId::PostFaderTap(track)
+            | NodeId::Mix(track) => Some(track),
+            NodeId::Processor(instance) | NodeId::Instrument(instance) => {
+                instance_owner.get(&instance).copied()
+            }
+            NodeId::Output => None,
+        }
+    };
+    let dependencies = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.enabled)
+        .filter_map(|edge| {
+            let source = owner(edge.source)?;
+            let destination = owner(edge.destination)?;
+            (source != destination).then_some((source, destination))
+        })
+        .filter_map(|(source, destination)| {
+            Some((*track_index.get(&source)?, *track_index.get(&destination)?))
+        });
+    let mut dependencies = dependencies.collect::<Vec<_>>();
+    dependencies.sort_unstable();
+    dependencies.dedup();
+    let kinds = tracks.iter().map(|track| track.kind).collect::<Vec<_>>();
+    let serial_order = crate::bus_stage::plan_track_order(&kinds, &dependencies)?;
+    Ok(SemanticProductionBundle {
+        graph,
+        caps,
+        latency,
+        chain_latencies,
+        input_arrivals,
+        output_lags,
+        master_input_lag,
+        endpoint_lag,
+        serial_order,
+    })
 }
 
 fn generate_click_buffer(frequency: f32, duration_secs: f32, sample_rate: u32) -> Vec<f32> {
@@ -2265,21 +2856,33 @@ pub type PluginParameterMap =
 pub struct CompiledGraph {
     generation: u64,
     parameter_revision: AtomicU64,
+    static_rebuild_required_events: AtomicU64,
     last_rendered_timeline_sample: AtomicI64,
+    transport_map: crate::transport_map::TransportMap,
     tracks: Vec<CompiledTrack>,
     sends: Vec<CompiledSend>,
     /// Sends with at least one plug-in bus endpoint.
     port_routes: Vec<CompiledPortRoute>,
-    /// Audio, MIDI and bus tracks with every routing source before its destination.
-    track_order: Vec<usize>,
+    /// Track-level semantic graph and its fixed serial execution order.
+    graph_ir: GraphIR,
+    semantic_bundle: Option<SemanticProductionBundle>,
     /// Largest block handed to a sandboxed plug-in in one call.
     block_frames: usize,
+    buffer_plan: BufferPlan,
     master: Option<usize>,
     master_meter: Arc<crate::metering::MasterMeter>,
+    /// Nonfinite samples observed at the final render output before sanitization.
+    output_nonfinite_samples_before_sanitization: AtomicU64,
     track_output_scratch: Vec<Vec<AtomicStereoSample>>,
     track_pre_fader_scratch: Vec<Vec<AtomicStereoSample>>,
+    /// Post-fader track output before the track's direct-to-master PDC delay.
+    track_send_output_scratch: Vec<Vec<AtomicStereoSample>>,
+    /// Active PDC plan and its preallocated calculation workspace.
+    latency_plan: LatencyPlan,
     warnings: Vec<GraphCompileWarning>,
     drop_audit: Arc<AtomicBool>,
+    /// True once a render used the external RT event receiver whose upstream drops are opaque.
+    external_rt_event_receiver_used: AtomicBool,
     pub(crate) tempo_map: TempoMap,
     pub(crate) meter_map: MeterMap,
     pub(crate) sample_rate: u32,
@@ -2294,6 +2897,8 @@ pub struct CompiledGraph {
     timeline_release_pending: AtomicBool,
     pub(crate) accent_click: Arc<Vec<f32>>,
     pub(crate) normal_click: Arc<Vec<f32>>,
+    state_lease: Arc<crate::state_lease::StateLease>,
+    lease_fallback_blocks: AtomicU64,
 }
 
 #[derive(Clone, Copy)]
@@ -2304,6 +2909,17 @@ pub(crate) struct TransportRenderContext {
     pub(crate) loop_start: u64,
     pub(crate) loop_end: u64,
     pub(crate) timeline_epoch: u64,
+    pub(crate) transport_epoch: u64,
+}
+
+#[derive(Clone, Copy)]
+struct BlockRenderContext<'a> {
+    timeline_start: u64,
+    render_frame_base: u64,
+    frames: usize,
+    offline: bool,
+    transport: &'a SandboxTransportInfo,
+    render_transport: TransportRenderContext,
 }
 
 #[derive(Clone, Copy)]
@@ -2312,7 +2928,192 @@ struct SourceRenderMode {
     offline: bool,
 }
 
+#[derive(Clone, Copy)]
+struct SourceRenderTime {
+    timeline_sample: i64,
+    source_sample: i64,
+    render_frame: u64,
+}
+
+#[derive(Clone, Copy)]
+struct StagedSourceSampleContext<'a> {
+    transport_map: &'a crate::transport_map::TransportMap,
+    time: SourceRenderTime,
+    frame_offset: usize,
+    tempo: f64,
+    note_chase_enabled: bool,
+    mode: SourceRenderMode,
+}
+
 impl CompiledGraph {
+    /// Returns a control-side snapshot of latency provenance and observed render coverage.
+    ///
+    /// Call only while this graph is quiescent or used for private offline rendering.
+    /// The snapshot is not atomic with concurrent latency-plan updates.
+    pub fn render_audit(&self) -> crate::RenderAuditSnapshot {
+        let has_foreign = self
+            .tracks
+            .iter()
+            .flat_map(|track| &track.processors)
+            .any(|processor| !matches!(processor.processor, CompiledProcessorKind::BuiltIn(_)));
+        let has_opaque_sanitizer = self
+            .tracks
+            .iter()
+            .flat_map(|track| &track.processors)
+            .any(|processor| processor.plugin_id == "float.preamp");
+        let has_events = self.tracks.iter().any(|track| {
+            !track.midi_notes.is_empty()
+                || !track.midi_events.is_empty()
+                || !track.automation.is_empty()
+                || !track.track_automation.is_empty()
+                || !track.external_midi_processors.is_empty()
+        });
+        let tracks = self
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(index, track)| {
+                let mut prefix = 0_u32;
+                let processors = track
+                    .processors
+                    .iter()
+                    .map(|processor| {
+                        let processor_prefix = prefix;
+                        let raw = processor.latency_samples();
+                        let bypassed = processor.is_bypassed();
+                        prefix = prefix.saturating_add(if bypassed { 0 } else { raw });
+                        serde_json::json!({
+                            "instance": processor.instance_id.as_uuid().to_string(),
+                            "plugin": processor.plugin_id,
+                            "raw_latency": raw,
+                            "bypassed": bypassed,
+                            "prefix_latency": processor_prefix
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                serde_json::json!({
+                    "id": track.id.as_uuid().to_string(),
+                    "kind": format!("{:?}", track.kind),
+                    "input_lag": track.input_lag.load(Ordering::Acquire),
+                    "output_lag": self.latency_plan.output_lags[index].load(Ordering::Acquire),
+                    "chain_latency": track.chain_latency.load(Ordering::Acquire),
+                    "direct_delay": track.main_output_delay.delay(),
+                    "route_tap": track.route_tap.as_ref().map(|tap| serde_json::json!({
+                        "pre_delay": tap.pre_delay.delay(),
+                        "post_delay": tap.post_delay.delay()
+                    })),
+                    "processors": processors
+                })
+            })
+            .collect::<Vec<_>>();
+        let sends = self
+            .sends
+            .iter()
+            .map(|send| {
+                serde_json::json!({
+                    "source": self.tracks[send.source].id.as_uuid().to_string(),
+                    "destination": self.tracks[send.destination].id.as_uuid().to_string(),
+                    "gain": send.gain,
+                    "enabled": send.enabled,
+                    "pre_fader": send.pre_fader,
+                    "delay": send.delay.delay()
+                })
+            })
+            .collect::<Vec<_>>();
+        let port_routes = self
+            .port_routes
+            .iter()
+            .map(|route| {
+                serde_json::json!({
+                    "source_track": self.tracks[route.source_track].id.as_uuid().to_string(),
+                    "destination_track": self.tracks[route.destination_track].id.as_uuid().to_string(),
+                    "source": format!("{:?}", route.source),
+                    "destination": format!("{:?}", route.destination),
+                    "gain": route.gain,
+                    "enabled": route.enabled,
+                    "delay": route.delay.delay()
+                })
+            })
+            .collect::<Vec<_>>();
+        let plan = serde_json::json!({
+            "version": 1,
+            "sample_rate": self.sample_rate,
+            "quantum": self.block_frames,
+            "tracks": tracks,
+            "ordinary_sends": sends,
+            "port_routes": port_routes,
+            "edge_delays": self.graph_ir.edges.iter().filter_map(|edge| edge.send_index.map(|send_index| {
+                serde_json::json!({
+                    "source": self.tracks[edge.source].id.as_uuid().to_string(),
+                    "destination": self.tracks[edge.destination].id.as_uuid().to_string(),
+                    "delay": self.sends[send_index].delay.delay()
+                })
+            })).collect::<Vec<_>>()
+        });
+        let latency_plan_bytes = serde_json::to_vec(&plan).expect("latency plan is serializable");
+        let latency_plan_hash = blake3::hash(&latency_plan_bytes).to_hex().to_string();
+        let endpoint_lag_frames = if self.last_pdc_failure().is_some() {
+            None
+        } else if let Some(master) = self.master {
+            Some(u64::from(
+                self.latency_plan.output_lags[master].load(Ordering::Acquire),
+            ))
+        } else {
+            self.tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, track)| track.kind != TrackKind::Master)
+                .map(|(index, _)| {
+                    u64::from(self.latency_plan.output_lags[index].load(Ordering::Acquire))
+                })
+                .max()
+        };
+        let missing_codes = [
+            "plugin_unavailable",
+            "plugin_instantiate_failed",
+            "plugin_state_load_failed",
+            "plugin_mixed_backend_chain_unsupported",
+            "plugin_media_missing",
+        ];
+        let missing_plugins = self
+            .warnings
+            .iter()
+            .filter(|warning| missing_codes.contains(&warning.code))
+            .map(|warning| warning.instance_id)
+            .collect::<std::collections::HashSet<_>>()
+            .len() as u64;
+        let nonfinite_samples = (!has_foreign && !has_opaque_sanitizer).then(|| {
+            self.tracks
+                .iter()
+                .map(|track| {
+                    track
+                        .nonfinite_samples_before_sanitization
+                        .load(Ordering::Relaxed)
+                })
+                .sum::<u64>()
+                .saturating_add(
+                    self.output_nonfinite_samples_before_sanitization
+                        .load(Ordering::Relaxed),
+                )
+        });
+        crate::RenderAuditSnapshot::from_graph(
+            self.generation,
+            self.sample_rate,
+            endpoint_lag_frames,
+            latency_plan_hash,
+            latency_plan_bytes,
+            nonfinite_samples,
+            missing_plugins,
+            (!has_foreign && missing_plugins == 0)
+                .then(|| self.lease_fallback_blocks.load(Ordering::Relaxed)),
+            (!has_foreign
+                && !has_events
+                && missing_plugins == 0
+                && !self.external_rt_event_receiver_used.load(Ordering::Acquire))
+            .then_some(0),
+        )
+    }
+
     /// Returns whether an active processor parameter can be touched without changing latency.
     pub fn automation_parameter_is_latency_safe(
         &self,
@@ -2394,15 +3195,168 @@ impl CompiledGraph {
         self.generation
     }
 
+    pub(crate) fn validate_publication_contract(&self) -> Result<(), GraphCompileError> {
+        self.graph_ir.prepared.validate_semantics(self)?;
+        if self.semantic_bundle != self.graph_ir.prepared.semantic_production {
+            return Err(GraphCompileError::PreparedContractMismatch);
+        }
+        self.buffer_plan.validate(&BufferPlanValidationView {
+            tracks: &self.tracks,
+            sends: &self.sends,
+            routes: &self.port_routes,
+            serial_order: &self.graph_ir.serial_order,
+            output: &self.track_output_scratch,
+            pre_fader: &self.track_pre_fader_scratch,
+            send_output: &self.track_send_output_scratch,
+        })?;
+        self.graph_ir.validate(self)
+    }
+
+    fn refresh_prepared_contract(&mut self) {
+        let semantic = PreparedSemanticState::capture(self);
+        self.graph_ir.capture_live_signatures(
+            &self.tracks,
+            &self.sends,
+            &self.port_routes,
+            semantic,
+            self.semantic_bundle.clone(),
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn semantic_contract_for_test(&self) -> bool {
+        self.semantic_bundle.is_some()
+            && self.semantic_bundle == self.graph_ir.prepared.semantic_production
+            && self.validate_publication_contract().is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn semantic_bytes_for_test(&self) -> Vec<u8> {
+        format!("{:?}", self.semantic_bundle).into_bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn latency_plan_bytes_for_test(&self) -> Vec<u8> {
+        let load = |values: &[AtomicU32]| {
+            values
+                .iter()
+                .map(|v| v.load(Ordering::Acquire))
+                .collect::<Vec<_>>()
+        };
+        serde_json::to_vec(&(
+            load(&self.latency_plan.output_lags),
+            load(&self.latency_plan.candidates.input_lags),
+            load(&self.latency_plan.candidates.output_lags),
+            load(&self.latency_plan.candidates.chain_latencies),
+            self.latency_plan.last_failure.load(Ordering::Acquire),
+        ))
+        .unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_lowered_track_identity_for_test(&mut self) -> Option<TrackId> {
+        let node = self.graph_ir.nodes.first_mut()?;
+        let original = node.track_id;
+        node.track_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xdead));
+        Some(original)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_prepared_schedule_for_test(&mut self) {
+        if let Some(first) = self.graph_ir.serial_order.first_mut() {
+            *first = usize::MAX;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_scratch_dimensions_for_test(&mut self) {
+        if let Some(track) = self.track_output_scratch.first_mut() {
+            track.pop();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_scratch_plan_for_test(&mut self) {
+        let index = self.buffer_plan.scratch_slots.len();
+        if let Some(slot) = self.buffer_plan.scratch_slots.first_mut() {
+            slot.physical_index = index;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_generation_for_test(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_latency_contract_for_test(&mut self) {
+        if let Some(track) = self.tracks.first() {
+            track.input_lag.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_semantic_latency_snapshot_for_test(&mut self) {
+        if let Some(bundle) = &mut self.semantic_bundle {
+            bundle.latency.final_output_lag_frames =
+                bundle.latency.final_output_lag_frames.saturating_add(1);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_event_mapping_contract_for_test(&mut self) {
+        if let Some(track) = self.tracks.first_mut() {
+            track.instrument_processors.push(usize::MAX);
+        }
+    }
+
+    /// Returns the submitted sandbox input sequence for deterministic quiescence tests.
+    #[doc(hidden)]
+    pub fn sandbox_submission_sequence_for_test(&self, instance: InstanceId) -> Option<u64> {
+        self.tracks
+            .iter()
+            .flat_map(|track| &track.processors)
+            .find(|processor| processor.instance_id == instance)
+            .and_then(|processor| match &processor.processor {
+                CompiledProcessorKind::SandboxGain(chain) => {
+                    Some(chain.input_submission_sequence_for_test())
+                }
+                _ => None,
+            })
+    }
+
+    /// Observes the real helper completion watermark without consuming its output.
+    #[doc(hidden)]
+    pub fn sandbox_submission_completed_for_test(&self, instance: InstanceId) -> Option<bool> {
+        self.tracks
+            .iter()
+            .flat_map(|track| &track.processors)
+            .find(|processor| processor.instance_id == instance)
+            .and_then(|processor| match &processor.processor {
+                CompiledProcessorKind::SandboxGain(chain) => {
+                    Some(chain.input_submission_completed_for_test())
+                }
+                _ => None,
+            })
+    }
+
     /// Returns the control-side parameter revision observed by the RT processor.
     pub(crate) fn parameter_revision(&self) -> u64 {
         self.parameter_revision.load(Ordering::Acquire)
+    }
+
+    /// Number of processor mutation events rejected by the static semantic profile.
+    pub fn static_rebuild_required_event_count(&self) -> u64 {
+        self.static_rebuild_required_events.load(Ordering::Acquire)
     }
 
     /// Applies only the effect parameters named by the committed command batch.
     ///
     /// This avoids re-sending every parameter in every plug-in whenever one knob changes.
     pub(crate) fn update_effect_parameters(&self, updates: &[(InstanceId, String, f64)]) -> bool {
+        if self.semantic_bundle.is_some() && !updates.is_empty() {
+            return false;
+        }
         for (instance, parameter, value) in updates {
             let Some((track, processor)) = self.tracks.iter().find_map(|track| {
                 track
@@ -2431,6 +3385,9 @@ impl CompiledGraph {
         parameter: &str,
     ) -> Option<crate::event::RtPluginParameter> {
         use crate::event::RtPluginParameter;
+        if self.semantic_bundle.is_some() {
+            return None;
+        }
         let processor = self
             .tracks
             .iter()
@@ -2465,6 +3422,9 @@ impl CompiledGraph {
     }
 
     pub(crate) fn can_set_effect_enabled(&self, updates: &[(InstanceId, bool)]) -> bool {
+        if self.semantic_bundle.is_some() && !updates.is_empty() {
+            return false;
+        }
         updates.iter().all(|(instance, _)| {
             self.tracks.iter().any(|track| {
                 track.hosted_chain.is_none()
@@ -2482,6 +3442,9 @@ impl CompiledGraph {
     /// hosted CLAP chain, or a backend whose disabled effects are not instantiated —
     /// so the caller can fall back to a full recompile.
     pub(crate) fn set_effect_enabled(&self, updates: &[(InstanceId, bool)]) -> bool {
+        if self.semantic_bundle.is_some() && !updates.is_empty() {
+            return false;
+        }
         for (instance, enabled) in updates {
             let Some((track, processor)) = self.tracks.iter().find_map(|track| {
                 track
@@ -2601,6 +3564,7 @@ impl CompiledGraph {
             .collect();
         let sample = self.last_rendered_timeline_sample.load(Ordering::Acquire);
         BuiltinProcessorPool {
+            state_lease: Arc::clone(&self.state_lease),
             entries,
             foreign,
             clip_readers,
@@ -2944,87 +3908,271 @@ impl CompiledGraph {
 
     /// Re-calculates and updates delay compensation offsets for all tracks.
     pub fn resolve_pdc(&self) {
-        for track in &self.tracks {
-            let lat = if let Some(chain) = &track.hosted_chain {
-                chain.latency_samples()
-            } else {
-                track
-                    .processors
-                    .iter()
-                    .filter(|p| !p.is_bypassed())
-                    .map(|p| p.latency_samples())
-                    .sum()
-            };
-            track.chain_latency.store(lat, Ordering::Release);
-        }
-        let maximum_latency = self
-            .tracks
-            .iter()
-            .map(|track| track.chain_latency.load(Ordering::Acquire))
-            .max()
-            .unwrap_or(0);
-        for track in &self.tracks {
-            let chain_lat = track.chain_latency.load(Ordering::Acquire);
-            track
-                .compensated_delay
-                .store(maximum_latency.saturating_sub(chain_lat), Ordering::Release);
-        }
-        self.resolve_route_delays();
+        let _ = self.resolve_pdc_checked();
     }
 
-    /// Aligns every plug-in bus route with its destination from current latencies.
+    /// Returns the most recent failed dynamic PDC candidate, if any.
     ///
-    /// A signal's lag is how far behind the timeline it runs. Each track's input
-    /// lag is the smallest value that lets every route into it arrive no later
-    /// than its insertion point (a longest path in routing order). The common
-    /// output lag is the largest input lag plus chain latency. Tracks that feed
-    /// routes keep their minimal source lag and delay their published output up
-    /// to the common lag; every other track shifts its source as before. Route
-    /// delays then fill the remaining difference, so they are never negative
-    /// unless a bus input forces it, which is flagged. Runs without allocation,
-    /// so an RT latency change may call it.
-    fn resolve_route_delays(&self) {
-        if self.port_routes.is_empty() {
-            return;
-        }
-        self.assign_input_lags(0);
-        let common = self.common_output_lag();
-        self.assign_input_lags(common);
-        let common = self.common_output_lag();
+    /// The legacy void resolver records capacity failures here so callers cannot
+    /// mistake a rejected candidate for a successfully published delay plan.
+    pub fn last_pdc_failure(&self) -> Option<GraphCompileError> {
+        let packed = self.latency_plan.last_failure.load(Ordering::Acquire);
+        (packed != 0).then_some(GraphCompileError::PdcCapacityExceeded {
+            required_frames: (packed >> 32) as u32,
+            capacity_frames: packed as u32,
+        })
+    }
+
+    /// Returns the compiled input and output latency for a track.
+    ///
+    /// The values are read from the published PDC plan and are intended for
+    /// diagnostics and integration assertions; reading them never changes the plan.
+    pub fn track_latency_plan(&self, track_id: TrackId) -> Option<(u32, u32)> {
+        let index = self.tracks.iter().position(|track| track.id == track_id)?;
+        Some((
+            self.tracks[index].input_lag.load(Ordering::Acquire),
+            self.latency_plan.output_lags[index].load(Ordering::Acquire),
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_reported_latency_for_test(
+        &self,
+        instance: InstanceId,
+        frames: u32,
+    ) -> bool {
         for track in &self.tracks {
-            let chain = track.chain_latency.load(Ordering::Acquire);
-            let minimal = track.input_lag.load(Ordering::Acquire);
-            match track.kind {
-                TrackKind::Audio | TrackKind::Midi => {
-                    let source_lag = if track.route_tap.is_some() {
-                        minimal
-                    } else {
-                        common.saturating_sub(chain).max(minimal)
-                    };
-                    track.compensated_delay.store(source_lag, Ordering::Release);
-                    track.input_lag.store(source_lag, Ordering::Release);
-                    if let Some(tap) = &track.route_tap {
-                        let delay = common.saturating_sub(source_lag.saturating_add(chain));
-                        tap.pre_delay.set_delay(delay);
-                        tap.post_delay.set_delay(delay);
-                    }
+            for processor in &track.processors {
+                if processor.instance_id == instance {
+                    processor.latency_samples.store(frames, Ordering::Release);
+                    return self.resolve_pdc_checked().is_err();
                 }
-                TrackKind::Bus => {
-                    if let Some(tap) = &track.route_tap {
-                        let delay = common.saturating_sub(minimal.saturating_add(chain));
-                        tap.pre_delay.set_delay(delay);
-                        tap.post_delay.set_delay(delay);
-                    }
-                }
-                TrackKind::Master => {}
             }
         }
-        for route in &self.port_routes {
-            let source = self.route_source_lag(route);
+        false
+    }
+
+    /// Recalculates the active delay plan and reports capacity failures.
+    ///
+    /// On error, the previously published track and route delays remain active.
+    pub fn resolve_pdc_checked(&self) -> Result<(), GraphCompileError> {
+        if let Some(bundle) = &self.semantic_bundle {
+            for track in &self.tracks {
+                for processor in &track.processors {
+                    let Some(caps) = bundle.caps.get(&processor.instance_id) else {
+                        return Err(GraphCompileError::PreparedContractMismatch);
+                    };
+                    let Some(expected) = caps
+                        .main_output_bus
+                        .and_then(|bus| caps.output_latency_frames.get(&bus))
+                        .and_then(|latency| u32::try_from(*latency).ok())
+                    else {
+                        return Err(GraphCompileError::PreparedContractMismatch);
+                    };
+                    if processor.latency_samples() != expected {
+                        return Err(GraphCompileError::PreparedContractMismatch);
+                    }
+                }
+            }
+        }
+        for (index, track) in self.tracks.iter().enumerate() {
+            let chain_latency = if let Some(bundle) = &self.semantic_bundle {
+                *bundle
+                    .chain_latencies
+                    .get(&track.id)
+                    .ok_or(GraphCompileError::PreparedContractMismatch)?
+            } else if let Some(chain) = &track.hosted_chain {
+                chain.latency_samples()
+            } else {
+                track.processors.iter().map(|p| p.latency_samples()).sum()
+            };
+            self.latency_plan.candidates.chain_latencies[index]
+                .store(chain_latency, Ordering::Relaxed);
+        }
+        self.resolve_routing_latency()
+    }
+
+    /// Calculates and validates a complete candidate before publishing any active delays.
+    fn resolve_routing_latency(&self) -> Result<(), GraphCompileError> {
+        let inputs = &self.latency_plan.candidates.input_lags;
+        let outputs = &self.latency_plan.candidates.output_lags;
+        let chain_latencies = &self.latency_plan.candidates.chain_latencies;
+        for lag in inputs.iter().chain(outputs) {
+            lag.store(0, Ordering::Relaxed);
+        }
+        debug_assert_eq!(self.graph_ir.nodes.len(), self.tracks.len());
+        let master_input_lag = if let Some(bundle) = &self.semantic_bundle {
+            for (index, track) in self.tracks.iter().enumerate() {
+                let input = *bundle
+                    .input_arrivals
+                    .get(&track.id)
+                    .ok_or(GraphCompileError::PreparedContractMismatch)?;
+                let output = *bundle
+                    .output_lags
+                    .get(&track.id)
+                    .ok_or(GraphCompileError::PreparedContractMismatch)?;
+                inputs[index].store(input, Ordering::Relaxed);
+                outputs[index].store(output, Ordering::Relaxed);
+            }
+            bundle.master_input_lag
+        } else {
+            for &track_index in &self.graph_ir.serial_order {
+                let track = &self.tracks[track_index];
+                debug_assert_eq!(self.graph_ir.nodes[track_index].track_id, track.id);
+                let output_lag = inputs[track_index]
+                    .load(Ordering::Relaxed)
+                    .saturating_add(chain_latencies[track_index].load(Ordering::Relaxed));
+                outputs[track_index].store(output_lag, Ordering::Relaxed);
+                for (_, source, destination) in self.graph_ir.ordinary_send_edges() {
+                    if source == track_index {
+                        inputs[destination].fetch_max(output_lag, Ordering::Relaxed);
+                    }
+                }
+                for route in self
+                    .port_routes
+                    .iter()
+                    .filter(|route| route.enabled && route.source_track == track_index)
+                {
+                    let destination = &self.tracks[route.destination_track];
+                    let source_lag = self.route_source_lag_candidate(route, inputs, outputs);
+                    let needed = match route.destination {
+                        RouteDestination::TrackInput => source_lag,
+                        RouteDestination::Stage { processor, .. } => {
+                            source_lag.saturating_sub(chain_prefix_latency(destination, processor))
+                        }
+                    };
+                    inputs[route.destination_track].fetch_max(needed, Ordering::Relaxed);
+                }
+            }
+            outputs
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| self.tracks[*index].kind != TrackKind::Master)
+                .map(|(_, lag)| lag.load(Ordering::Relaxed))
+                .max()
+                .unwrap_or(0)
+        };
+        if let Some(master) = self.master {
+            inputs[master].store(master_input_lag, Ordering::Relaxed);
+            if self.semantic_bundle.is_none() {
+                outputs[master].store(
+                    master_input_lag
+                        .saturating_add(chain_latencies[master].load(Ordering::Relaxed)),
+                    Ordering::Relaxed,
+                );
+            } else if let Some(bundle) = &self.semantic_bundle
+                && outputs[master].load(Ordering::Relaxed) != bundle.endpoint_lag
+            {
+                return Err(GraphCompileError::PreparedContractMismatch);
+            }
+        }
+        let capacity = crate::bus_stage::RouteDelay::MAX_DELAY_FRAMES as u32;
+        let mut required = 0_u32;
+        for (index, track) in self.tracks.iter().enumerate() {
+            if track.kind != TrackKind::Master {
+                required = required.max(
+                    master_input_lag
+                        .saturating_sub(outputs[index].load(Ordering::Relaxed))
+                        .saturating_add(bypassed_chain_latency(track)),
+                );
+            }
+        }
+        for (_, source, destination) in self.graph_ir.ordinary_send_edges() {
+            required = required.max(
+                inputs[destination]
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(outputs[source].load(Ordering::Relaxed))
+                    .saturating_add(bypassed_chain_latency(&self.tracks[source])),
+            );
+        }
+        for route in self.port_routes.iter().filter(|route| route.enabled) {
+            let source = self.route_source_lag_candidate(route, inputs, outputs);
             let destination_track = &self.tracks[route.destination_track];
-            let destination = destination_track
-                .input_lag
-                .load(Ordering::Acquire)
+            let destination = inputs[route.destination_track]
+                .load(Ordering::Relaxed)
+                .saturating_add(match route.destination {
+                    RouteDestination::TrackInput => 0,
+                    RouteDestination::Stage { processor, .. } => {
+                        chain_prefix_latency(destination_track, processor)
+                    }
+                });
+            required = required.max(destination.saturating_sub(source));
+        }
+        if required > capacity {
+            let error = GraphCompileError::PdcCapacityExceeded {
+                required_frames: required,
+                capacity_frames: capacity,
+            };
+            self.latency_plan.last_failure.store(
+                (u64::from(required) << 32) | u64::from(capacity),
+                Ordering::Release,
+            );
+            return Err(error);
+        }
+        let history_capacity = crate::transport_map::maximum_retained_lag(self.block_frames);
+        let history_required = outputs
+            .iter()
+            .map(|lag| lag.load(Ordering::Relaxed))
+            .max()
+            .unwrap_or(0);
+        if history_required > history_capacity {
+            let error = GraphCompileError::PdcCapacityExceeded {
+                required_frames: history_required,
+                capacity_frames: history_capacity,
+            };
+            self.latency_plan.last_failure.store(
+                (u64::from(history_required) << 32) | u64::from(history_capacity),
+                Ordering::Release,
+            );
+            return Err(error);
+        }
+        // All computed delays fit. Publish the plan and update bounded delay lines.
+        for (index, track) in self.tracks.iter().enumerate() {
+            track.chain_latency.store(
+                chain_latencies[index].load(Ordering::Relaxed),
+                Ordering::Release,
+            );
+            track.input_lag.store(
+                if track.kind == TrackKind::Master {
+                    master_input_lag
+                } else {
+                    inputs[index].load(Ordering::Relaxed)
+                },
+                Ordering::Release,
+            );
+            track
+                .main_output_delay
+                .set_delay(if track.kind == TrackKind::Master {
+                    0
+                } else {
+                    master_input_lag
+                        .saturating_sub(outputs[index].load(Ordering::Relaxed))
+                        .saturating_add(bypassed_chain_latency(track))
+                });
+            track.compensated_delay.store(
+                if matches!(track.kind, TrackKind::Audio | TrackKind::Midi) {
+                    inputs[index].load(Ordering::Relaxed)
+                } else {
+                    0
+                },
+                Ordering::Release,
+            );
+            self.latency_plan.output_lags[index]
+                .store(outputs[index].load(Ordering::Relaxed), Ordering::Release);
+        }
+        for (send_index, source, destination) in self.graph_ir.ordinary_send_edges() {
+            self.sends[send_index].delay.set_delay(
+                inputs[destination]
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(outputs[source].load(Ordering::Relaxed))
+                    .saturating_add(bypassed_chain_latency(&self.tracks[source])),
+            );
+        }
+        for route in &self.port_routes {
+            let source = self.route_source_lag_candidate(route, inputs, outputs);
+            let destination_track = &self.tracks[route.destination_track];
+            let destination = inputs[route.destination_track]
+                .load(Ordering::Relaxed)
                 .saturating_add(match route.destination {
                     RouteDestination::TrackInput => 0,
                     RouteDestination::Stage { processor, .. } => {
@@ -3036,67 +4184,26 @@ impl CompiledGraph {
                 .store(destination < source, Ordering::Release);
             route.delay.set_delay(destination.saturating_sub(source));
         }
-    }
-
-    /// Stores each track's minimal input lag in routing order.
-    ///
-    /// `send_lag` is the lag at which ordinary sends arrive at a bus, which is
-    /// the common output lag once it is known.
-    fn assign_input_lags(&self, send_lag: u32) {
-        for &track_index in &self.track_order {
-            let track = &self.tracks[track_index];
-            let mut lag = 0_u32;
-            if track.kind == TrackKind::Bus
-                && self
-                    .sends
-                    .iter()
-                    .any(|send| send.enabled && send.destination == track_index)
-            {
-                lag = send_lag;
+        for track in &self.tracks {
+            if let Some(tap) = &track.route_tap {
+                tap.pre_delay.set_delay(0);
+                tap.post_delay.set_delay(0);
             }
-            for route in self
-                .port_routes
-                .iter()
-                .filter(|route| route.enabled && route.destination_track == track_index)
-            {
-                let source = self.route_source_lag(route);
-                let needed = match route.destination {
-                    RouteDestination::TrackInput => source,
-                    RouteDestination::Stage { processor, .. } => {
-                        source.saturating_sub(chain_prefix_latency(track, processor))
-                    }
-                };
-                lag = lag.max(needed);
-            }
-            track.input_lag.store(lag, Ordering::Release);
         }
+        self.latency_plan.last_failure.store(0, Ordering::Release);
+        Ok(())
     }
 
-    /// Largest lag at which any track's chain output is ready.
-    fn common_output_lag(&self) -> u32 {
-        self.tracks
-            .iter()
-            .map(|track| {
-                let chain = track.chain_latency.load(Ordering::Acquire);
-                match track.kind {
-                    TrackKind::Master => chain,
-                    _ => track
-                        .input_lag
-                        .load(Ordering::Acquire)
-                        .saturating_add(chain),
-                }
-            })
-            .max()
-            .unwrap_or(0)
-    }
-
-    fn route_source_lag(&self, route: &CompiledPortRoute) -> u32 {
+    fn route_source_lag_candidate(
+        &self,
+        route: &CompiledPortRoute,
+        inputs: &[AtomicU32],
+        outputs: &[AtomicU32],
+    ) -> u32 {
         let track = &self.tracks[route.source_track];
-        let input = track.input_lag.load(Ordering::Acquire);
+        let input = inputs[route.source_track].load(Ordering::Relaxed);
         match route.source {
-            RouteSource::TrackOutput { .. } => {
-                input.saturating_add(track.chain_latency.load(Ordering::Acquire))
-            }
+            RouteSource::TrackOutput { .. } => outputs[route.source_track].load(Ordering::Relaxed),
             RouteSource::Stage { processor, .. } => {
                 input.saturating_add(chain_prefix_latency(track, processor + 1))
             }
@@ -3144,6 +4251,34 @@ impl CompiledGraph {
             .filter(|processor| !matches!(processor.processor, CompiledProcessorKind::BuiltIn(_)))
             .map(|processor| processor.instance_id)
             .collect()
+    }
+
+    /// Only an actual inline CLAP member can take the explicit unknown-loss recovery path.
+    pub(crate) fn can_reinstantiate_unknown_clap(&self, instance: InstanceId) -> bool {
+        self.tracks.iter().any(|track| {
+            track.processors.iter().any(|processor| {
+                processor.instance_id == instance
+                    && match &processor.processor {
+                        CompiledProcessorKind::Hosted { chain_index, .. } => {
+                            track.hosted_chain.as_ref().is_some_and(|chain| {
+                                chain.can_reinstantiate_unknown_only(*chain_index)
+                            })
+                        }
+                        _ => false,
+                    }
+            })
+        })
+    }
+
+    /// Hosted chains are owned by a graph and rebuilt, never adopted from the pool.
+    pub(crate) fn has_hosted_clap_instance(&self, instance: InstanceId) -> bool {
+        self.tracks.iter().any(|track| {
+            track.hosted_chain.is_some()
+                && track.processors.iter().any(|processor| {
+                    processor.instance_id == instance
+                        && matches!(processor.processor, CompiledProcessorKind::Hosted { .. })
+                })
+        })
     }
 
     /// Captures every live external processor's opaque state outside the RT path.
@@ -3258,7 +4393,10 @@ impl CompiledGraph {
     }
 
     /// Captures retained CLAP on its owning Service thread, preserving affinity.
-    pub(crate) fn capture_hosted_plugin_states(&self) -> ExternalPluginStateCapture {
+    pub(crate) fn capture_hosted_plugin_states(
+        &self,
+        instances: Option<&[InstanceId]>,
+    ) -> ExternalPluginStateCapture {
         let mut captured = ExternalPluginStateCapture {
             states: Vec::new(),
             failed_instances: Vec::new(),
@@ -3269,6 +4407,9 @@ impl CompiledGraph {
                 let CompiledProcessorKind::Hosted { chain_index, .. } = &processor.processor else {
                     continue;
                 };
+                if instances.is_some_and(|instances| !instances.contains(&processor.instance_id)) {
+                    continue;
+                }
                 let state = track
                     .hosted_chain
                     .as_ref()
@@ -3293,6 +4434,31 @@ impl CompiledGraph {
                 let _ = chain.start_processing();
             }
         }
+        #[cfg(all(test, feature = "test-clap-lifecycle"))]
+        a1_error_contract_tests::apply_start_fault(self);
+    }
+
+    // Test callers run between blocks on the owning thread. Resolve the exact
+    // compiled Hosted index; never stop a whole graph to emulate member failure.
+    #[cfg(all(test, feature = "test-clap-lifecycle"))]
+    pub(crate) fn test_set_hosted_member_started(
+        &self,
+        instance: InstanceId,
+        started: bool,
+    ) -> bool {
+        for track in &self.tracks {
+            for processor in &track.processors {
+                if processor.instance_id == instance
+                    && let CompiledProcessorKind::Hosted { chain_index, .. } = &processor.processor
+                {
+                    return track
+                        .hosted_chain
+                        .as_ref()
+                        .is_some_and(|chain| chain.test_set_member_started(*chain_index, started));
+                }
+            }
+        }
+        false
     }
 
     pub(crate) fn stop_processing(&self) {
@@ -3322,6 +4488,7 @@ impl CompiledGraph {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn render_block(
         &self,
         timeline_start: u64,
@@ -3329,7 +4496,32 @@ impl CompiledGraph {
         events: &mut crate::event::RtEventReceiver,
         transport: TransportRenderContext,
     ) {
+        self.external_rt_event_receiver_used
+            .store(true, Ordering::Release);
         let _ = self.render_block_impl(timeline_start, output, Some(events), transport, None);
+        self.master_meter.capture(output);
+    }
+
+    // One transport segment of a Runtime-owned physical callback. The caller
+    // owns the single receiver finish boundary, including all silent exits.
+    pub(crate) fn render_callback_segment(
+        &self,
+        timeline_start: u64,
+        output: &mut [f32],
+        events: &mut crate::event::RtEventReceiver,
+        transport: TransportRenderContext,
+        event_base: usize,
+    ) {
+        self.external_rt_event_receiver_used
+            .store(true, Ordering::Release);
+        let _ = self.render_block_impl_context(
+            timeline_start,
+            output,
+            Some(events),
+            transport,
+            None,
+            Some(event_base),
+        );
         self.master_meter.capture(output);
     }
 
@@ -3374,6 +4566,7 @@ impl CompiledGraph {
                 loop_start: self.loop_region.start(),
                 loop_end: self.loop_region.end(),
                 timeline_epoch: 0,
+                transport_epoch: 0,
             },
             None,
         );
@@ -3381,12 +4574,120 @@ impl CompiledGraph {
     }
 
     /// Renders one offline block and fails if a sandboxed processor cannot produce it.
+    ///
+    /// This legacy checked API reports plug-in failures only. Strict callers must
+    /// compare the audit fallback counter before and after rendering.
     pub fn render_offline_block_checked(
         &self,
         timeline_start: u64,
         output: &mut [f32],
-    ) -> Result<(), InstanceId> {
+    ) -> Result<(), GraphRenderFailure> {
         self.render_offline_block_checked_with_target(timeline_start, output, None)
+    }
+
+    /// Attempts to acquire the graph's shared state lease.
+    pub(crate) fn try_state_lease(&self) -> Option<crate::state_lease::StateLeaseGuard> {
+        self.state_lease.try_acquire()
+    }
+
+    /// Freezes retained sandbox publishers that the candidate graph actually shares.
+    pub(crate) fn begin_sandbox_activation_quiesce(&self, candidate: &Self) {
+        for track in &self.tracks {
+            for processor in &track.processors {
+                if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor
+                    && candidate.shares_sandbox_chain(processor.instance_id, chain)
+                {
+                    chain.begin_activation_quiesce();
+                }
+            }
+        }
+    }
+
+    /// Polls each retained sandbox's live owner words and final published request.
+    pub(crate) fn sandbox_activation_quiescent(&self, candidate: &Self) -> bool {
+        let mut ready = true;
+        for track in &self.tracks {
+            for processor in &track.processors {
+                if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor
+                    && candidate.shares_sandbox_chain(processor.instance_id, chain)
+                {
+                    ready &= chain.poll_activation_quiesce();
+                }
+            }
+        }
+        ready
+    }
+
+    pub(crate) fn sandbox_activation_recreate_required(&self, candidate: &Self) -> bool {
+        self.tracks
+            .iter()
+            .flat_map(|track| &track.processors)
+            .any(|processor| {
+                if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor
+                    && candidate.shares_sandbox_chain(processor.instance_id, chain)
+                {
+                    return chain.poll_activation_quiesce_status()
+                        == float_plugin_sandbox::SandboxActivationQuiesceStatus::RecreateRequired;
+                }
+                false
+            })
+    }
+
+    pub(crate) fn sandbox_activation_quiescent_for_test(
+        &self,
+        instance: InstanceId,
+    ) -> Option<bool> {
+        self.tracks
+            .iter()
+            .flat_map(|track| &track.processors)
+            .find_map(|processor| {
+                (processor.instance_id == instance).then_some(())?;
+                match &processor.processor {
+                    CompiledProcessorKind::SandboxGain(chain) => {
+                        Some(chain.poll_activation_quiesce())
+                    }
+                    _ => None,
+                }
+            })
+    }
+
+    fn shares_sandbox_chain(&self, instance: InstanceId, expected: &Arc<SandboxGainChain>) -> bool {
+        self.tracks.iter().flat_map(|track| &track.processors).any(|processor| {
+            processor.instance_id == instance
+                && matches!(&processor.processor, CompiledProcessorKind::SandboxGain(chain) if Arc::ptr_eq(chain, expected))
+        })
+    }
+
+    pub(crate) fn has_shared_sandbox_instances(&self, candidate: &Self) -> bool {
+        self.tracks
+            .iter()
+            .flat_map(|track| &track.processors)
+            .any(|processor| {
+                matches!(&processor.processor, CompiledProcessorKind::SandboxGain(chain)
+                if candidate.shares_sandbox_chain(processor.instance_id, chain))
+            })
+    }
+
+    pub(crate) fn shares_state_lease_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state_lease, &other.state_lease)
+    }
+
+    /// Reopens only shared sandbox instances after successful candidate adoption.
+    pub(crate) fn resume_sandbox_activation_quiesce(&self, previous: &Self) {
+        for track in &self.tracks {
+            for processor in &track.processors {
+                if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor
+                    && previous.shares_sandbox_chain(processor.instance_id, chain)
+                {
+                    chain.resume_activation_quiesce();
+                }
+            }
+        }
+    }
+
+    /// Returns whether the shared graph state is quiescent.
+    pub(crate) fn state_is_quiescent(&self) -> bool {
+        self.state_lease.is_quiescent()
     }
 
     /// Renders offline with an optional selected track as the master input.
@@ -3397,7 +4698,7 @@ impl CompiledGraph {
         timeline_start: u64,
         output: &mut [f32],
         master_sum_target: Option<usize>,
-    ) -> Result<(), InstanceId> {
+    ) -> Result<(), GraphRenderFailure> {
         let failure = self.render_block_impl(
             timeline_start,
             output,
@@ -3409,9 +4710,13 @@ impl CompiledGraph {
                 loop_start: self.loop_region.start(),
                 loop_end: self.loop_region.end(),
                 timeline_epoch: 0,
+                transport_epoch: 0,
             },
             master_sum_target,
         );
+        if failure.is_some() {
+            output.fill(0.0);
+        }
         self.master_meter.capture(output);
         failure.map_or(Ok(()), Err)
     }
@@ -3646,8 +4951,14 @@ impl CompiledGraph {
                 .checked_add(frame_offset as u64)
                 .and_then(|sample| i64::try_from(sample).ok())
             {
+                let source_sample = timeline_sample
+                    .saturating_sub(i64::from(track.input_lag.load(Ordering::Relaxed)));
                 track.render_sample_pre_fader(
-                    timeline_sample,
+                    SourceRenderTime {
+                        timeline_sample,
+                        source_sample,
+                        render_frame: timeline_start + frame_offset as u64,
+                    },
                     self.tempo_at_sample(timeline_sample),
                     self.note_chase_enabled.load(Ordering::Relaxed),
                     SourceRenderMode {
@@ -3670,20 +4981,56 @@ impl CompiledGraph {
         &self,
         timeline_start: u64,
         output: &mut [f32],
+        events: Option<&mut crate::event::RtEventReceiver>,
+        transport: TransportRenderContext,
+        master_sum_target: Option<usize>,
+    ) -> Option<GraphRenderFailure> {
+        self.render_block_impl_context(
+            timeline_start,
+            output,
+            events,
+            transport,
+            master_sum_target,
+            None,
+        )
+    }
+
+    // None preserves direct-graph whole-block aging. Some(base) belongs to the
+    // Runtime physical callback, whose owner ages FIFO/overflow exactly once.
+    fn render_block_impl_context(
+        &self,
+        timeline_start: u64,
+        output: &mut [f32],
         mut events: Option<&mut crate::event::RtEventReceiver>,
         transport: TransportRenderContext,
         master_sum_target: Option<usize>,
-    ) -> Option<InstanceId> {
+        callback_event_base: Option<usize>,
+    ) -> Option<GraphRenderFailure> {
+        let event_base = callback_event_base.unwrap_or(0);
+        let Some(_state_lease) = self.try_state_lease() else {
+            output.fill(0.0);
+            self.lease_fallback_blocks.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        debug_assert_eq!(self.buffer_plan.frames_per_track, self.block_frames);
+        debug_assert!(self.buffer_plan.bytes <= MAX_GRAPH_TRACK_SCRATCH_BYTES);
         let frames = output.len() / 2;
-        if frames <= self.block_frames || self.tracks.iter().all(|track| track.staged.is_none()) {
-            return self.render_chunk(
+        if frames <= self.block_frames {
+            let failure = self.render_chunk(
                 timeline_start,
                 output,
-                events,
-                0,
+                events.as_deref_mut(),
+                event_base,
                 transport,
                 master_sum_target,
             );
+            if callback_event_base.is_none()
+                && frames != 0
+                && let Some(receiver) = events
+            {
+                receiver.finish_callback();
+            }
+            return failure;
         }
         // A sandbox call carries at most `block_frames`. Longer renders are split
         // so staged plug-ins keep a constant latency; graphs without sandboxes
@@ -3696,12 +5043,17 @@ impl CompiledGraph {
                 timeline_start.saturating_add(offset as u64),
                 &mut output[offset * 2..(offset + chunk) * 2],
                 events.as_deref_mut(),
-                offset,
+                event_base.saturating_add(offset),
                 transport,
                 master_sum_target,
             );
             first_failure = first_failure.or(failure);
             offset += chunk;
+        }
+        if callback_event_base.is_none()
+            && let Some(receiver) = events
+        {
+            receiver.finish_callback();
         }
         first_failure
     }
@@ -3742,15 +5094,111 @@ impl CompiledGraph {
         })
     }
 
-    fn relevant_render_failure(
+    fn relevant_render_failure<T>(
         &self,
-        failure: Option<InstanceId>,
+        failure: Option<T>,
         track_index: usize,
         master_sum_target: Option<usize>,
-    ) -> Option<InstanceId> {
+    ) -> Option<T> {
         failure.filter(|_| {
             self.track_reaches_master_target(track_index, master_sum_target, self.tracks.len())
         })
+    }
+
+    fn staged_transport_subspans(
+        &self,
+        render_frame_base: u64,
+        frames: usize,
+        input_lag: u32,
+        transport: TransportRenderContext,
+    ) -> Option<(
+        [float_plugin_sandbox::protocol_v2::SubspanRecord; 16],
+        usize,
+    )> {
+        use float_plugin_sandbox::protocol_v2::SubspanRecord;
+        let mut records = [SubspanRecord {
+            frame_offset: 0,
+            frames: 1,
+            content_start: 0,
+            loop_iteration: 0,
+            beat_f64_bits: 0,
+            tempo_f64_bits: 120.0_f64.to_bits(),
+            signature_numerator: 4,
+            signature_denominator: 4,
+            transport_flags: TRANSPORT_FLAG_VALID,
+            context_validity: 1,
+        }; 16];
+        let mut count = 0;
+        let mut previous: Option<crate::transport_map::TransportSnapshot> = None;
+        for frame in 0..frames {
+            let render_frame = render_frame_base.saturating_add(frame as u64);
+            let content = self
+                .transport_map
+                .lookup_context(render_frame, input_lag)
+                .or_else(|| {
+                    let content_sample = self
+                        .transport_map
+                        .preroll_projection(render_frame, input_lag)?;
+                    let beat_music = self.beat_at_sample(content_sample);
+                    let beat_tick =
+                        BeatTick::new((beat_music * TICKS_PER_QUARTER as f64).round() as i64)
+                            .unwrap_or(BeatTick::ZERO);
+                    let (signature, _) = meter_position(&self.meter_map, beat_tick);
+                    let mut flags = TRANSPORT_FLAG_VALID;
+                    if transport.playing {
+                        flags |= TRANSPORT_FLAG_PLAYING;
+                    }
+                    if transport.recording {
+                        flags |= TRANSPORT_FLAG_RECORDING;
+                    }
+                    if transport.loop_enabled && transport.loop_start < transport.loop_end {
+                        flags |= TRANSPORT_FLAG_CYCLING;
+                    }
+                    Some(crate::transport_map::TransportSnapshot {
+                        timeline_sample: content_sample,
+                        musical: crate::transport_map::MusicalSnapshot {
+                            beat: beat_music,
+                            tempo: self.tempo_at_sample(content_sample),
+                            signature_numerator: u32::from(signature.numerator()),
+                            signature_denominator: u32::from(signature.denominator()),
+                            flags,
+                        },
+                        loop_iteration: 0,
+                    })
+                })?;
+            let contiguous = previous.is_some_and(|prior| {
+                (prior.timeline_sample.checked_add(1) == Some(content.timeline_sample)
+                    || (content.musical.flags & TRANSPORT_FLAG_PLAYING == 0
+                        && prior.timeline_sample == content.timeline_sample))
+                    && prior.musical.tempo.to_bits() == content.musical.tempo.to_bits()
+                    && prior.musical.signature_numerator == content.musical.signature_numerator
+                    && prior.musical.signature_denominator == content.musical.signature_denominator
+                    && prior.musical.flags == content.musical.flags
+                    && prior.loop_iteration == content.loop_iteration
+            });
+            if contiguous {
+                records[count - 1].frames += 1;
+            } else {
+                if count == records.len() {
+                    return None;
+                }
+                records[count] = SubspanRecord {
+                    frame_offset: frame as u32,
+                    frames: 1,
+                    content_start: content.timeline_sample,
+                    loop_iteration: content.loop_iteration,
+                    beat_f64_bits: content.musical.beat.to_bits(),
+                    tempo_f64_bits: content.musical.tempo.to_bits(),
+                    signature_numerator: content.musical.signature_numerator,
+                    signature_denominator: content.musical.signature_denominator,
+                    transport_flags: content.musical.flags,
+                    context_validity: 1,
+                };
+                count += 1;
+            }
+            previous = Some(content);
+        }
+        (count != 0).then_some((records, count))
     }
 
     fn render_chunk(
@@ -3761,7 +5209,7 @@ impl CompiledGraph {
         event_base: usize,
         transport: TransportRenderContext,
         master_sum_target: Option<usize>,
-    ) -> Option<InstanceId> {
+    ) -> Option<GraphRenderFailure> {
         self.last_rendered_timeline_sample.store(
             timeline_start
                 .saturating_add((output.len() / 2).saturating_sub(1) as u64)
@@ -3769,7 +5217,47 @@ impl CompiledGraph {
             Ordering::Release,
         );
         let offline = events.is_none();
+        let timeline_start_signed = i64::try_from(timeline_start).unwrap_or(i64::MAX);
+        let render_frame_base = self.transport_map.record_with_context(
+            timeline_start_signed,
+            output.len() / 2,
+            transport.transport_epoch,
+            transport.playing,
+            transport.loop_enabled && transport.loop_start < transport.loop_end,
+            |sample| {
+                let beat_music = self.beat_at_sample(sample);
+                let beat_tick =
+                    BeatTick::new((beat_music * TICKS_PER_QUARTER as f64).round() as i64)
+                        .unwrap_or(BeatTick::ZERO);
+                let (signature, _) = meter_position(&self.meter_map, beat_tick);
+                let mut flags = TRANSPORT_FLAG_VALID;
+                if transport.playing {
+                    flags |= TRANSPORT_FLAG_PLAYING;
+                }
+                if transport.recording {
+                    flags |= TRANSPORT_FLAG_RECORDING;
+                }
+                if transport.loop_enabled && transport.loop_start < transport.loop_end {
+                    flags |= TRANSPORT_FLAG_CYCLING;
+                }
+                crate::transport_map::MusicalSnapshot {
+                    beat: beat_music,
+                    tempo: self.tempo_at_sample(sample),
+                    signature_numerator: u32::from(signature.numerator()),
+                    signature_denominator: u32::from(signature.denominator()),
+                    flags,
+                }
+            },
+        );
         let transport_info = self.transport_info(timeline_start, transport);
+        let block = BlockRenderContext {
+            timeline_start,
+            render_frame_base,
+            frames: output.len() / 2,
+            offline,
+            transport: &transport_info,
+            render_transport: transport,
+        };
         output.fill(0.0);
         let frames = output.len() / 2;
         assert!(
@@ -3787,8 +5275,13 @@ impl CompiledGraph {
             }
         }
         for track in &self.tracks {
-            if let Some(chain) = &track.hosted_chain {
-                let _ = chain.begin_block(frames);
+            if let Some(chain) = &track.hosted_chain
+                && !chain.begin_block(frames)
+            {
+                // The adapter latches failed admission. Parameter staging and
+                // process_checked cannot consume stale frames/audio from before it.
+                // Leave live/timeline release bookkeeping unacknowledged as well.
+                continue;
             }
             if track.live_midi_reset.load(Ordering::Acquire) == 1 && track.reset_live_midi(0) {
                 let _ = track.live_midi_reset.compare_exchange(
@@ -3810,17 +5303,45 @@ impl CompiledGraph {
         let release_pending = self.timeline_release_pending.load(Ordering::Acquire);
         let mut first_failure = None;
         let idle = self.timeline_idle.load(Ordering::Relaxed) || release_pending;
+        let mut receiver_blocked = false;
         for frame_offset in 0..frames {
-            if let Some(receiver) = events.as_deref_mut() {
-                while receiver
+            if !receiver_blocked && let Some(receiver) = events.as_deref_mut() {
+                while let Some(peeked) = receiver
                     .peek()
-                    .is_some_and(|event| event.sample_offset as usize <= event_base + frame_offset)
+                    .filter(|event| event.sample_offset as usize <= event_base + frame_offset)
                 {
-                    if let Some(event) = receiver.pop() {
-                        self.apply_event(BlockEvent {
-                            sample_offset: event.sample_offset.saturating_sub(event_base as u32),
-                            ..event
-                        });
+                    let event = BlockEvent {
+                        sample_offset: peeked.sample_offset.saturating_sub(event_base as u32),
+                        ..peeked
+                    };
+                    match self.try_stage_external_parameter_event(event) {
+                        Some(false) => {
+                            // One refusal per chunk, not once per remaining sample.
+                            // FIFO/overflow still owns the event and physical-callback
+                            // finish will age its offset for a later retry.
+                            receiver_blocked = true;
+                            break;
+                        }
+                        Some(true) => {
+                            if let Some(event) = receiver.pop() {
+                                #[cfg(all(test, feature = "test-clap-lifecycle"))]
+                                crate::service::inline_clap_capture_gap_tests::hooks::popped(event);
+                                #[cfg(not(all(test, feature = "test-clap-lifecycle")))]
+                                let _ = event;
+                            }
+                        }
+                        None => {
+                            if let Some(event) = receiver.pop() {
+                                #[cfg(all(test, feature = "test-clap-lifecycle"))]
+                                crate::service::inline_clap_capture_gap_tests::hooks::popped(event);
+                                self.apply_event(BlockEvent {
+                                    sample_offset: event
+                                        .sample_offset
+                                        .saturating_sub(event_base as u32),
+                                    ..event
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -3831,6 +5352,7 @@ impl CompiledGraph {
                 break;
             };
             let tempo = self.tempo_at_sample(timeline_sample);
+            let render_frame = render_frame_base + frame_offset as u64;
             for (track_index, track) in self.tracks.iter().enumerate() {
                 if matches!(track.kind, TrackKind::Audio | TrackKind::Midi) {
                     if track.hosted_chain.is_some() {
@@ -3842,29 +5364,77 @@ impl CompiledGraph {
                             offline,
                         );
                     } else if let Some(staged) = &track.staged {
+                        let source_sample = self
+                            .transport_map
+                            .lookup(render_frame, track.input_lag.load(Ordering::Acquire))
+                            .unwrap_or_else(|| {
+                                crate::transport_map::TransportMap::signed_projection(
+                                    timeline_sample,
+                                    track.input_lag.load(Ordering::Relaxed),
+                                )
+                            });
                         track.render_staged_source_sample(
                             staged,
-                            timeline_sample,
-                            frame_offset,
-                            tempo,
-                            self.note_chase_enabled.load(Ordering::Relaxed),
-                            SourceRenderMode { idle, offline },
+                            StagedSourceSampleContext {
+                                transport_map: &self.transport_map,
+                                time: SourceRenderTime {
+                                    timeline_sample,
+                                    source_sample,
+                                    render_frame,
+                                },
+                                frame_offset,
+                                tempo,
+                                note_chase_enabled: self.note_chase_enabled.load(Ordering::Relaxed),
+                                mode: SourceRenderMode { idle, offline },
+                            },
                         );
                     } else {
                         let mut left = 0.0;
                         let mut right = 0.0;
-                        track.render_sample_pre_fader(
-                            timeline_sample,
-                            tempo,
+                        let source_sample = self
+                            .transport_map
+                            .lookup(render_frame, track.input_lag.load(Ordering::Acquire))
+                            .unwrap_or_else(|| {
+                                crate::transport_map::TransportMap::signed_projection(
+                                    timeline_sample,
+                                    track.input_lag.load(Ordering::Relaxed),
+                                )
+                            });
+                        track.render_source_sample_pre_fader(
+                            SourceRenderTime {
+                                timeline_sample,
+                                source_sample,
+                                render_frame,
+                            },
                             self.note_chase_enabled.load(Ordering::Relaxed),
                             SourceRenderMode { idle, offline },
                             &mut left,
                             &mut right,
                         );
+                        self.process_track_input_frame(
+                            track,
+                            timeline_sample,
+                            render_frame,
+                            &mut left,
+                            &mut right,
+                        );
+                        let lag = track
+                            .input_lag
+                            .load(Ordering::Acquire)
+                            .saturating_add(track.chain_latency.load(Ordering::Acquire));
+                        let mix_sample = self
+                            .transport_map
+                            .lookup(render_frame, lag)
+                            .unwrap_or_else(|| {
+                                crate::transport_map::TransportMap::signed_projection(
+                                    timeline_sample,
+                                    lag,
+                                )
+                            });
                         self.publish_track_frame(
                             track_index,
                             frame_offset,
-                            timeline_sample,
+                            mix_sample,
                             left,
                             right,
                         );
@@ -3876,25 +5446,28 @@ impl CompiledGraph {
             if matches!(track.kind, TrackKind::Audio | TrackKind::Midi)
                 && track.hosted_chain.is_some()
             {
-                self.finish_hosted_track_to_scratch(track_index, timeline_start, frames);
+                let failure = self
+                    .finish_hosted_track_to_scratch(track_index, timeline_start, frames)
+                    .err();
+                first_failure = first_failure.or(self.relevant_render_failure(
+                    failure,
+                    track_index,
+                    master_sum_target,
+                ));
             }
         }
 
         // Every source is rendered once. Tracks complete in routing order so a bus
         // or a plug-in output can feed later tracks without re-running any
         // stateful processor.
-        for &track_index in &self.track_order {
+        for &track_index in &self.graph_ir.serial_order {
             let track = &self.tracks[track_index];
             match track.kind {
                 TrackKind::Audio | TrackKind::Midi => {
                     if track.staged.is_some() {
-                        let failure = self.run_stages(
-                            track_index,
-                            timeline_start,
-                            frames,
-                            offline,
-                            &transport_info,
-                        );
+                        let failure = self
+                            .run_stages(track_index, &block)
+                            .map(GraphRenderFailure::Processor);
                         first_failure = first_failure.or(self.relevant_render_failure(
                             failure,
                             track_index,
@@ -3904,13 +5477,7 @@ impl CompiledGraph {
                     }
                 }
                 TrackKind::Bus => {
-                    let failure = self.render_bus(
-                        track_index,
-                        timeline_start,
-                        frames,
-                        offline,
-                        &transport_info,
-                    );
+                    let failure = self.render_bus(track_index, &block);
                     first_failure = first_failure.or(self.relevant_render_failure(
                         failure,
                         track_index,
@@ -3947,17 +5514,45 @@ impl CompiledGraph {
                 if master.hosted_chain.is_some() {
                     master.set_hosted_input_sample(timeline_sample, frame, left, right);
                 } else if let Some(staged) = &master.staged {
-                    master.apply_staged_foreign_automation(staged, timeline_sample, frame);
-                    crate::bus_stage::store(&staged.plane_left, frame, left);
-                    crate::bus_stage::store(&staged.plane_right, frame, right);
-                } else {
-                    master.process_input_sample_pre_fader(
+                    master.apply_staged_foreign_automation(
+                        master,
+                        &self.transport_map,
+                        staged,
+                        render_frame_base + frame as u64,
+                        timeline_sample,
+                        frame,
+                    );
+                    master.process_staged_input_prefix(
+                        staged,
                         timeline_sample,
                         self.tempo_at_sample(timeline_sample),
                         &mut left,
                         &mut right,
                     );
-                    master.apply_mix(timeline_sample, &mut left, &mut right);
+                    crate::bus_stage::store(&staged.plane_left, frame, left);
+                    crate::bus_stage::store(&staged.plane_right, frame, right);
+                } else {
+                    self.process_track_input_frame(
+                        master,
+                        timeline_sample,
+                        render_frame_base + frame as u64,
+                        &mut left,
+                        &mut right,
+                    );
+                    let lag = master
+                        .input_lag
+                        .load(Ordering::Acquire)
+                        .saturating_add(master.chain_latency.load(Ordering::Acquire));
+                    let mix_sample = self
+                        .transport_map
+                        .lookup(render_frame_base + frame as u64, lag)
+                        .unwrap_or_else(|| {
+                            crate::transport_map::TransportMap::signed_projection(
+                                timeline_sample,
+                                lag,
+                            )
+                        });
+                    master.apply_mix(mix_sample, &mut left, &mut right);
                     output[frame * 2] = left;
                     output[frame * 2 + 1] = right;
                 }
@@ -3969,15 +5564,18 @@ impl CompiledGraph {
         if let Some(master_index) = self.master {
             let master = &self.tracks[master_index];
             if master.hosted_chain.is_some() {
-                self.finish_hosted_track_to_output(master_index, timeline_start, frames, output);
-            } else if master.staged.is_some() {
-                let failure = self.run_stages(
+                let failure = self
+                    .finish_hosted_track_to_output(master_index, timeline_start, frames, output)
+                    .err();
+                first_failure = first_failure.or(self.relevant_render_failure(
+                    failure,
                     master_index,
-                    timeline_start,
-                    frames,
-                    offline,
-                    &transport_info,
-                );
+                    master_sum_target,
+                ));
+            } else if master.staged.is_some() {
+                let failure = self
+                    .run_stages(master_index, &block)
+                    .map(GraphRenderFailure::Processor);
                 first_failure = first_failure.or(self.relevant_render_failure(
                     failure,
                     master_index,
@@ -3997,6 +5595,13 @@ impl CompiledGraph {
                     .live_midi_reset
                     .compare_exchange(2, 0, Ordering::AcqRel, Ordering::Acquire);
         }
+        for sample in output.iter_mut() {
+            if !sample.is_finite() {
+                self.output_nonfinite_samples_before_sanitization
+                    .fetch_add(1, Ordering::Relaxed);
+                *sample = 0.0;
+            }
+        }
         first_failure
     }
 
@@ -4004,11 +5609,14 @@ impl CompiledGraph {
     fn render_bus(
         &self,
         track_index: usize,
-        timeline_start: u64,
-        frames: usize,
-        offline: bool,
-        transport: &SandboxTransportInfo,
-    ) -> Option<InstanceId> {
+        block: &BlockRenderContext<'_>,
+    ) -> Option<GraphRenderFailure> {
+        let BlockRenderContext {
+            timeline_start,
+            render_frame_base,
+            frames,
+            ..
+        } = *block;
         let track = &self.tracks[track_index];
         for frame in 0..frames {
             let mut left = 0.0;
@@ -4018,9 +5626,10 @@ impl CompiledGraph {
                     let source = if send.pre_fader {
                         &self.track_pre_fader_scratch[send.source]
                     } else {
-                        &self.track_output_scratch[send.source]
+                        &self.track_send_output_scratch[send.source]
                     };
                     let (source_left, source_right) = source[frame].load();
+                    let (source_left, source_right) = send.delay.process(source_left, source_right);
                     left += source_left * send.gain;
                     right += source_right * send.gain;
                 }
@@ -4038,32 +5647,59 @@ impl CompiledGraph {
             if track.hosted_chain.is_some() {
                 track.set_hosted_input_sample(timeline_sample, frame, left, right);
             } else if let Some(staged) = &track.staged {
-                crate::bus_stage::store(&staged.plane_left, frame, left);
-                crate::bus_stage::store(&staged.plane_right, frame, right);
-            } else {
-                track.process_input_sample_pre_fader(
+                track.process_staged_input_prefix(
+                    staged,
                     timeline_sample,
                     self.tempo_at_sample(timeline_sample),
                     &mut left,
                     &mut right,
                 );
-                self.publish_track_frame(track_index, frame, timeline_sample, left, right);
+                crate::bus_stage::store(&staged.plane_left, frame, left);
+                crate::bus_stage::store(&staged.plane_right, frame, right);
+            } else {
+                let lag = track
+                    .input_lag
+                    .load(Ordering::Acquire)
+                    .saturating_add(track.chain_latency.load(Ordering::Acquire));
+                let mix_sample = self
+                    .transport_map
+                    .lookup(render_frame_base + frame as u64, lag)
+                    .unwrap_or_else(|| {
+                        crate::transport_map::TransportMap::signed_projection(timeline_sample, lag)
+                    });
+                self.process_track_input_frame(
+                    track,
+                    timeline_sample,
+                    render_frame_base + frame as u64,
+                    &mut left,
+                    &mut right,
+                );
+                self.publish_track_frame(track_index, frame, mix_sample, left, right);
             }
         }
         if track.hosted_chain.is_some() {
-            self.finish_hosted_track_to_scratch(track_index, timeline_start, frames);
+            return self
+                .finish_hosted_track_to_scratch(track_index, timeline_start, frames)
+                .err();
         } else if track.staged.is_some() {
             if let Some(staged) = &track.staged {
                 // Automation for the sandboxes on a bus is queued per frame, as the
                 // per-sample source render does for audio and MIDI tracks.
                 for frame in 0..frames {
                     let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
-                    track.apply_staged_foreign_automation(staged, timeline_sample, frame);
+                    track.apply_staged_foreign_automation(
+                        track,
+                        &self.transport_map,
+                        staged,
+                        render_frame_base + frame as u64,
+                        timeline_sample,
+                        frame,
+                    );
                 }
             }
-            let failure = self.run_stages(track_index, timeline_start, frames, offline, transport);
+            let failure = self.run_stages(track_index, block);
             self.finish_staged_track(track_index, timeline_start, frames, None);
-            return failure;
+            return failure.map(GraphRenderFailure::Processor);
         }
         None
     }
@@ -4086,6 +5722,8 @@ impl CompiledGraph {
         let Some(tap) = &track.route_tap else {
             self.track_pre_fader_scratch[track_index][frame].store(left, right);
             track.apply_mix(timeline_sample, &mut left, &mut right);
+            self.track_send_output_scratch[track_index][frame].store(left, right);
+            let (left, right) = track.main_output_delay.process(left, right);
             self.track_output_scratch[track_index][frame].store(left, right);
             return;
         };
@@ -4097,8 +5735,10 @@ impl CompiledGraph {
             &mut left,
             &mut right,
         );
+        self.track_send_output_scratch[track_index][frame].store(left, right);
         tap.post_fader[frame].store(left, right);
         let (post_left, post_right) = tap.post_delay.process(left, right);
+        let (post_left, post_right) = track.main_output_delay.process(post_left, post_right);
         self.track_output_scratch[track_index][frame].store(post_left, post_right);
     }
 
@@ -4152,14 +5792,15 @@ impl CompiledGraph {
     }
 
     /// Runs a staged track chain on its plane, from the first sandbox onward.
-    fn run_stages(
-        &self,
-        track_index: usize,
-        timeline_start: u64,
-        frames: usize,
-        offline: bool,
-        transport: &SandboxTransportInfo,
-    ) -> Option<InstanceId> {
+    fn run_stages(&self, track_index: usize, block: &BlockRenderContext<'_>) -> Option<InstanceId> {
+        let BlockRenderContext {
+            timeline_start,
+            render_frame_base,
+            frames,
+            offline,
+            transport,
+            render_transport,
+        } = *block;
         use crate::bus_stage::{load, store};
         let track = &self.tracks[track_index];
         let Some(staged) = &track.staged else {
@@ -4169,35 +5810,65 @@ impl CompiledGraph {
         for (segment_index, segment) in staged.segments.iter().enumerate() {
             match segment {
                 StageSegment::BuiltIn { start, end } => {
-                    for frame in 0..frames {
-                        let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
-                        for lane in track
-                            .automation
-                            .iter()
-                            .filter(|lane| (*start..*end).contains(&lane.processor))
-                        {
-                            if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64)
-                            {
-                                track.processors[lane.processor].set_parameter_rt(
-                                    None,
-                                    &lane.parameter,
-                                    value,
-                                    0,
-                                );
-                            }
+                    for (relative, processor) in track.processors[*start..*end].iter().enumerate() {
+                        if processor.is_bypassed() {
+                            continue;
                         }
-                        let mut left = load(&staged.plane_left, frame);
-                        let mut right = load(&staged.plane_right, frame);
-                        let tempo = self.tempo_at_sample(timeline_sample);
-                        for processor in &track.processors[*start..*end] {
-                            if processor.is_bypassed() {
-                                continue;
-                            }
-                            processor.set_tempo(tempo);
-                            processor.process_frame(&mut left, &mut right);
-                        }
-                        store(&staged.plane_left, frame, left);
-                        store(&staged.plane_right, frame, right);
+                        processor.process_planar_block(
+                            &staged.plane_left,
+                            &staged.plane_right,
+                            frames,
+                            |frame| {
+                                let timeline_sample = timeline_start
+                                    .saturating_add(frame as u64)
+                                    .min(i64::MAX as u64)
+                                    as i64;
+                                for lane in track
+                                    .automation
+                                    .iter()
+                                    .filter(|lane| lane.processor == start + relative)
+                                {
+                                    let lag =
+                                        track.input_lag.load(Ordering::Acquire).saturating_add(
+                                            chain_prefix_latency(track, lane.processor),
+                                        );
+                                    let content_sample = self
+                                        .transport_map
+                                        .lookup(render_frame_base.saturating_add(frame as u64), lag)
+                                        .unwrap_or_else(|| {
+                                            crate::transport_map::TransportMap::signed_projection(
+                                                timeline_sample,
+                                                lag,
+                                            )
+                                        });
+                                    if let Ok(content_sample) = u64::try_from(content_sample)
+                                        && let Some(value) = lane.rendered_value(content_sample)
+                                    {
+                                        processor.set_parameter_rt(None, &lane.parameter, value, 0);
+                                    }
+                                }
+                                let lag = track
+                                    .input_lag
+                                    .load(Ordering::Acquire)
+                                    .saturating_add(chain_prefix_latency(track, start + relative));
+                                let tempo = self
+                                    .transport_map
+                                    .lookup_context(
+                                        render_frame_base.saturating_add(frame as u64),
+                                        lag,
+                                    )
+                                    .map(|snapshot| snapshot.musical.tempo)
+                                    .unwrap_or_else(|| {
+                                        self.tempo_at_sample(
+                                            crate::transport_map::TransportMap::signed_projection(
+                                                timeline_sample,
+                                                lag,
+                                            ),
+                                        )
+                                    });
+                                processor.set_tempo(tempo);
+                            },
+                        );
                     }
                 }
                 StageSegment::Foreign(stage) => {
@@ -4244,8 +5915,138 @@ impl CompiledGraph {
                         }
                         continue;
                     }
-                    let (block, offline_failed) = if offline {
+                    let input_lag = track
+                        .input_lag
+                        .load(Ordering::Acquire)
+                        .saturating_add(chain_prefix_latency(track, stage.processor));
+                    let qualification = stage.chain.subspan_qualification();
+                    let qualified = qualification.strict_context
+                        && qualification.variable_frames
+                        && qualification.prepared_frames as usize == stage.chain.block_frames();
+                    if stage.chain.recovery_pending() && !stage.chain.recovery_admits_submission() {
+                        for sample in &staged.plane_left {
+                            sample.store(0, Ordering::Relaxed);
+                        }
+                        for sample in &staged.plane_right {
+                            sample.store(0, Ordering::Relaxed);
+                        }
+                        for segment in staged.segments.iter().skip(segment_index) {
+                            if let StageSegment::Foreign(dependent) = segment {
+                                let _ = dependent
+                                    .chain
+                                    .defer_context_interval(frames, &dependent.outputs);
+                                for buses in [&dependent.outputs, &dependent.aligned] {
+                                    for bus in buses.iter() {
+                                        for frame in 0..frames {
+                                            store(bus.left(), frame, 0.0);
+                                            if bus.channels() == 2 {
+                                                store(bus.right(), frame, 0.0);
+                                            }
+                                        }
+                                    }
+                                }
+                                for sample in &dependent.previous_left {
+                                    sample.store(0, Ordering::Relaxed);
+                                }
+                                for sample in &dependent.previous_right {
+                                    sample.store(0, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        first_failure.get_or_insert(track.processors[stage.processor].instance_id);
+                        break;
+                    }
+                    if stage.chain.recovery_ready()
+                        && stage.recovery_fifo_pending.swap(false, Ordering::AcqRel)
+                    {
+                        let priming = stage.chain.recovery_priming_frames().min(stage.fifo_delay);
+                        for fifos in &stage.fifos {
+                            for fifo in fifos {
+                                fifo.clear_after_gap(stage.fifo_delay, stage.fifo_delay - priming);
+                            }
+                        }
+                    }
+                    let (block, offline_failed) = if qualified {
+                        let Some((records, count)) = self.staged_transport_subspans(
+                            render_frame_base,
+                            frames,
+                            input_lag,
+                            render_transport,
+                        ) else {
+                            self.invalidate_refused_staged_chain(staged, segment_index, frames);
+                            first_failure
+                                .get_or_insert(track.processors[stage.processor].instance_id);
+                            break;
+                        };
+                        let first = records[0];
+                        let mut delayed_info = *transport;
+                        delayed_info.project_time_samples = first.content_start;
+                        delayed_info.project_time_music = f64::from_bits(first.beat_f64_bits);
+                        delayed_info.tempo = f64::from_bits(first.tempo_f64_bits);
+                        delayed_info.time_sig_numerator = first.signature_numerator as i32;
+                        delayed_info.time_sig_denominator = first.signature_denominator as i32;
+                        delayed_info.flags = first.transport_flags;
+                        let beat_tick = BeatTick::new(
+                            (delayed_info.project_time_music * TICKS_PER_QUARTER as f64).round()
+                                as i64,
+                        )
+                        .unwrap_or(BeatTick::ZERO);
+                        let (_, bar_start) = meter_position(&self.meter_map, beat_tick);
+                        delayed_info.bar_position_music =
+                            bar_start as f64 / TICKS_PER_QUARTER as f64;
+                        stage.chain.push_transport_info(delayed_info);
+                        let Some(context) = stage.chain.prepare_block_context(
+                            frames,
+                            render_transport.timeline_epoch,
+                            self.generation,
+                            0, // Known legacy processor-state identity; never a vendor qualification.
+                        ) else {
+                            self.invalidate_refused_staged_chain(staged, segment_index, frames);
+                            first_failure
+                                .get_or_insert(track.processors[stage.processor].instance_id);
+                            break;
+                        };
+                        let subspans = &records[..count];
+                        if offline {
+                            match stage.chain.process_bus_buffers_offline_block_checked_with_context_and_subspans(
+                                frames, &stage.inputs, &stage.outputs, context, subspans,
+                            ) {
+                                Ok(float_plugin_sandbox::SandboxOfflineBlockOutcome::Ready(block)
+                                    | float_plugin_sandbox::SandboxOfflineBlockOutcome::Priming(block)) => (block, false),
+                                Err(_) => {
+                                    first_failure.get_or_insert(track.processors[stage.processor].instance_id);
+                                    for bus in &stage.outputs {
+                                        for frame in 0..bus.frames() {
+                                            store(bus.left(), frame, 0.0);
+                                            if bus.channels() == 2 { store(bus.right(), frame, 0.0); }
+                                        }
+                                    }
+                                    (float_plugin_sandbox::SandboxBusBlock { output_frames: frames, ready: false }, true)
+                                }
+                            }
+                        } else {
+                            (
+                                stage
+                                    .chain
+                                    .process_bus_buffers_rt_block_with_context_and_subspans(
+                                        frames,
+                                        &stage.inputs,
+                                        &stage.outputs,
+                                        context,
+                                        subspans,
+                                    ),
+                                false,
+                            )
+                        }
+                    } else if offline {
+                        // Unqualified native/legacy adapters retain their existing approximate context path.
                         stage.chain.push_transport_info(*transport);
+                        #[cfg(debug_assertions)]
+                        foreign_stage_trace::record(
+                            track.processors[stage.processor].instance_id,
+                            timeline_start,
+                            frames,
+                        );
                         match stage.chain.process_bus_buffers_offline_block_checked(
                             frames,
                             &stage.inputs,
@@ -4276,6 +6077,12 @@ impl CompiledGraph {
                             }
                         }
                     } else {
+                        #[cfg(debug_assertions)]
+                        foreign_stage_trace::record(
+                            track.processors[stage.processor].instance_id,
+                            timeline_start,
+                            frames,
+                        );
                         (
                             stage.chain.process_bus_buffers_rt_block_with_transport(
                                 frames,
@@ -4289,7 +6096,7 @@ impl CompiledGraph {
                     for (position, fifos) in stage.fifos.iter().enumerate() {
                         let bus = &stage.outputs[position];
                         for frame in 0..block.output_frames.min(bus.frames()) {
-                            let (left, right) = if block.ready {
+                            let (left, right) = if block.ready && !stage.chain.recovery_pending() {
                                 let left = load(bus.left(), frame);
                                 let right = if bus.channels() == 2 {
                                     load(bus.right(), frame)
@@ -4297,6 +6104,8 @@ impl CompiledGraph {
                                     left
                                 };
                                 (left, right)
+                            } else if stage.chain.recovery_pending() {
+                                (0.0, 0.0)
                             } else if !offline_failed && Some(position) == stage.main_output {
                                 (
                                     load(&stage.previous_left, frame),
@@ -4359,6 +6168,53 @@ impl CompiledGraph {
         first_failure
     }
 
+    fn invalidate_refused_staged_chain(
+        &self,
+        staged: &StagedChain,
+        failing_segment: usize,
+        rejected_frames: usize,
+    ) {
+        use crate::bus_stage::store;
+        for sample in &staged.plane_left {
+            sample.store(0, Ordering::Relaxed);
+        }
+        for sample in &staged.plane_right {
+            sample.store(0, Ordering::Relaxed);
+        }
+        for (segment_index, segment) in staged.segments.iter().enumerate().skip(failing_segment) {
+            if let StageSegment::Foreign(stage) = segment {
+                // Preserve strict rejection for the stage that refused the
+                // interval; only later dependent stages may defer it.
+                let _ = if segment_index == failing_segment {
+                    stage
+                        .chain
+                        .reject_context_interval(rejected_frames, &stage.outputs)
+                } else {
+                    stage
+                        .chain
+                        .defer_context_interval(rejected_frames, &stage.outputs)
+                };
+                for buses in [&stage.outputs, &stage.aligned] {
+                    for bus in buses.iter() {
+                        for frame in 0..bus.frames() {
+                            store(bus.left(), frame, 0.0);
+                            if bus.channels() == 2 {
+                                store(bus.right(), frame, 0.0);
+                            }
+                        }
+                    }
+                }
+                for sample in &stage.previous_left {
+                    sample.store(0, Ordering::Relaxed);
+                }
+                for sample in &stage.previous_right {
+                    sample.store(0, Ordering::Relaxed);
+                }
+                stage.recovery_fifo_pending.store(true, Ordering::Release);
+            }
+        }
+    }
+
     /// Applies the fader stage to a staged plane and publishes the result.
     fn finish_staged_track(
         &self,
@@ -4393,18 +6249,25 @@ impl CompiledGraph {
         track_index: usize,
         timeline_start: u64,
         frames: usize,
-    ) {
+    ) -> Result<(), GraphRenderFailure> {
         let track = &self.tracks[track_index];
         let Some(chain) = &track.hosted_chain else {
-            return;
+            return Ok(());
         };
-        let _ = chain.process();
+        if let Err(failure) = chain.process_checked() {
+            for frame in 0..frames {
+                let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
+                self.publish_track_frame(track_index, frame, timeline_sample, 0.0, 0.0);
+            }
+            return Err(self.hosted_chain_failure(track_index, failure));
+        }
         for frame in 0..frames {
             if let Some((left, right)) = chain.output_frame(frame) {
                 let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
                 self.publish_track_frame(track_index, frame, timeline_sample, left, right);
             }
         }
+        Ok(())
     }
 
     fn finish_hosted_track_to_output(
@@ -4413,12 +6276,15 @@ impl CompiledGraph {
         timeline_start: u64,
         frames: usize,
         output: &mut [f32],
-    ) {
+    ) -> Result<(), GraphRenderFailure> {
         let track = &self.tracks[track_index];
         let Some(chain) = &track.hosted_chain else {
-            return;
+            return Ok(());
         };
-        let _ = chain.process();
+        if let Err(failure) = chain.process_checked() {
+            output.fill(0.0);
+            return Err(self.hosted_chain_failure(track_index, failure));
+        }
         for frame in 0..frames {
             if let Some((mut left, mut right)) = chain.output_frame(frame) {
                 let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
@@ -4426,6 +6292,26 @@ impl CompiledGraph {
                 output[frame * 2] = left;
                 output[frame * 2 + 1] = right;
             }
+        }
+        Ok(())
+    }
+
+    fn hosted_chain_failure(
+        &self,
+        track_index: usize,
+        failure: RetainedChainFailure,
+    ) -> GraphRenderFailure {
+        let track = &self.tracks[track_index];
+        if let Some(index) = failure.processor_index
+            && let Some(processor) = track.processors.iter().find(|processor| {
+                matches!(&processor.processor, CompiledProcessorKind::Hosted { chain_index, .. } if *chain_index == index)
+            })
+        {
+            return GraphRenderFailure::Processor(processor.instance_id);
+        }
+        GraphRenderFailure::HostedChain {
+            track: track.id,
+            failure,
         }
     }
 
@@ -4437,6 +6323,11 @@ impl CompiledGraph {
                 value,
                 write,
             } => {
+                if self.semantic_bundle.is_some() {
+                    self.static_rebuild_required_events
+                        .fetch_add(1, Ordering::AcqRel);
+                    return;
+                }
                 if let Some(track) = self.tracks.iter().find(|candidate| candidate.id == track) {
                     let kind = match parameter {
                         RtTrackParameter::GainDb => CompiledTrackParamKind::Fader,
@@ -4475,6 +6366,11 @@ impl CompiledGraph {
                 value,
                 write,
             } => {
+                if self.semantic_bundle.is_some() {
+                    self.static_rebuild_required_events
+                        .fetch_add(1, Ordering::AcqRel);
+                    return;
+                }
                 for track in &self.tracks {
                     let Some(processor) = track
                         .processors
@@ -4631,6 +6527,92 @@ impl CompiledGraph {
         }
     }
 
+    // Some(false): caller retains ownership. Some(true): accepted exactly once,
+    // or permanently invalid and explicitly settled with target-local uncertainty.
+    // None preserves the ordinary built-in/automation-lane apply path.
+    fn try_stage_external_parameter_event(&self, event: BlockEvent) -> Option<bool> {
+        use crate::event::RtPluginParameter;
+        use float_clap_host_adapter::RetainedParameterAdmissionError as E;
+        if self.semantic_bundle.is_some() {
+            return None;
+        }
+        let RtEvent::SetPluginParam {
+            instance,
+            parameter,
+            value,
+            write,
+        } = event.event
+        else {
+            return None;
+        };
+        let (track, index) = self.tracks.iter().find_map(|track| {
+            track
+                .processors
+                .iter()
+                .position(|processor| processor.instance_id == instance)
+                .map(|index| (track, index))
+        })?;
+        let processor = &track.processors[index];
+        if write != AutomationWrite::Commit
+            && track.automation.iter().any(|lane| {
+                lane.processor == index
+                    && (lane.matches_rt_parameter(parameter)
+                        || processor
+                            .matches_hosted_automation_parameter(parameter, &lane.parameter))
+            })
+        {
+            return None;
+        }
+        match &processor.processor {
+            CompiledProcessorKind::SandboxGain(chain) => {
+                let parameter_id = match parameter {
+                    RtPluginParameter::Vst3ParamId(id) | RtPluginParameter::AuParamId(id) => id,
+                    _ => return None,
+                };
+                let point = SandboxParameterEvent {
+                    sample_offset: event.sample_offset,
+                    parameter_id,
+                    value,
+                };
+                if !chain.parameter_event_is_valid(point) {
+                    return None;
+                }
+                Some(processor.set_parameter_event_rt(None, parameter, value, event.sample_offset))
+            }
+            CompiledProcessorKind::Hosted { chain_index, kind } => {
+                let chain = track.hosted_chain.as_ref()?;
+                let parameter_id = match parameter {
+                    RtPluginParameter::ClapParamId(id) => Some(id),
+                    _ => parameter
+                        .builtin_id()
+                        .and_then(|name| kind.parameter_id(name)),
+                };
+                let Some(parameter_id) = parameter_id else {
+                    chain.record_parameter_input_loss(*chain_index, None);
+                    return Some(true);
+                };
+                match chain.try_push_parameter_event(
+                    *chain_index,
+                    RetainedParameterEvent {
+                        sample_offset: event.sample_offset,
+                        parameter_id,
+                        value,
+                    },
+                ) {
+                    Ok(()) => Some(true),
+                    Err(E::Busy | E::Full | E::BlockNotReady) => Some(false),
+                    Err(_) => {
+                        // Invalid native ID/value/assembly is not an infinite HOL
+                        // retry. Nor may an old vendor blob erase its committed edit.
+                        chain.record_parameter_input_loss(*chain_index, Some(parameter_id));
+                        Some(true)
+                    }
+                }
+            }
+            CompiledProcessorKind::BuiltIn(_) => None,
+        }
+    }
+
     fn apply_live_note(
         &self,
         track_id: TrackId,
@@ -4729,6 +6711,57 @@ impl CompiledGraph {
         segments[index].bpm()
     }
 
+    fn beat_at_sample(&self, timeline_sample: i64) -> f64 {
+        if timeline_sample >= 0 {
+            return self
+                .tempo_map
+                .sample_to_beat(SampleTime::new(timeline_sample).unwrap_or(SampleTime::ZERO))
+                .get() as f64
+                / TICKS_PER_QUARTER as f64;
+        }
+        let initial_tempo = self.tempo_map.segments()[0].bpm();
+        timeline_sample as f64 * initial_tempo / (f64::from(self.sample_rate) * 60.0)
+    }
+
+    fn process_track_input_frame(
+        &self,
+        track: &CompiledTrack,
+        timeline_sample: i64,
+        render_frame: u64,
+        left: &mut f32,
+        right: &mut f32,
+    ) {
+        let input_lag = track.input_lag.load(Ordering::Acquire);
+        for (index, processor) in track.processors.iter().enumerate() {
+            let lag = input_lag.saturating_add(chain_prefix_latency(track, index));
+            let content_sample =
+                self.transport_map
+                    .lookup(render_frame, lag)
+                    .unwrap_or_else(|| {
+                        crate::transport_map::TransportMap::signed_projection(timeline_sample, lag)
+                    });
+            for lane in track
+                .automation
+                .iter()
+                .filter(|lane| lane.processor == index)
+            {
+                if let Some(value) = lane.rendered_value(content_sample.max(0) as u64) {
+                    processor.set_parameter_rt(
+                        track.hosted_chain.as_ref(),
+                        &lane.parameter,
+                        value,
+                        0,
+                    );
+                }
+            }
+            if processor.is_bypassed() {
+                continue;
+            }
+            processor.set_tempo(self.tempo_at_sample(content_sample));
+            processor.process_frame(left, right);
+        }
+    }
+
     fn transport_info(
         &self,
         timeline_start: u64,
@@ -4741,8 +6774,9 @@ impl CompiledGraph {
             loop_start,
             loop_end,
             timeline_epoch,
+            ..
         } = transport;
-        let sample = i64::try_from(timeline_start).unwrap_or(i64::MAX).max(0);
+        let sample = i64::try_from(timeline_start).unwrap_or(i64::MAX);
         let beat = self
             .tempo_map
             .sample_to_beat(SampleTime::new(sample).unwrap_or(SampleTime::ZERO));
@@ -4851,6 +6885,8 @@ struct CompiledTrack {
     staged: Option<StagedChain>,
     /// Timeline lag of the signal entering this track's chain, for route PDC.
     input_lag: AtomicU32,
+    /// Delay applied only to this track's direct mix output; sends use edge delays.
+    main_output_delay: crate::bus_stage::RouteDelay,
     /// Early taps and output alignment for a track that feeds plug-in bus routes.
     route_tap: Option<RouteTap>,
     id: TrackId,
@@ -4895,9 +6931,19 @@ struct CompiledTrack {
     mute: AtomicBool,
     audible_by_solo: AtomicBool,
     last_midi_sample: AtomicI64,
+    nonfinite_samples_before_sanitization: AtomicU64,
 }
 
 impl CompiledTrack {
+    fn processor_content_sample(&self, timeline_sample: i64, processor: usize) -> i64 {
+        let prefix_latency = self.processors[..processor.min(self.processors.len())]
+            .iter()
+            .filter(|processor| !processor.is_bypassed())
+            .map(CompiledProcessor::latency_samples)
+            .sum::<u32>();
+        timeline_sample.saturating_sub(i64::from(prefix_latency))
+    }
+
     fn record_timeline_note(&self, processor: usize, channel: u8, key: u8, note_on: bool) {
         let Some(ledger) = self
             .timeline_midi_ledgers
@@ -5198,17 +7244,50 @@ impl CompiledTrack {
 
     fn render_sample_pre_fader(
         &self,
-        timeline_sample: i64,
+        time: SourceRenderTime,
         tempo: f64,
         note_chase_enabled: bool,
         mode: SourceRenderMode,
         left: &mut f32,
         right: &mut f32,
     ) {
+        self.render_source_sample_pre_fader(time, note_chase_enabled, mode, left, right);
+        let SourceRenderTime {
+            timeline_sample, ..
+        } = time;
+        for lane in &self.automation {
+            if let Some(value) = lane.rendered_value(
+                self.processor_content_sample(timeline_sample, lane.processor)
+                    .max(0) as u64,
+            ) {
+                self.processors[lane.processor].set_parameter_rt(
+                    self.hosted_chain.as_ref(),
+                    &lane.parameter,
+                    value,
+                    0,
+                );
+            }
+        }
+        for processor in &self.processors {
+            if processor.is_bypassed() {
+                continue;
+            }
+            processor.set_tempo(tempo);
+            processor.process_frame(left, right);
+        }
+    }
+
+    fn render_source_sample_pre_fader(
+        &self,
+        time: SourceRenderTime,
+        note_chase_enabled: bool,
+        mode: SourceRenderMode,
+        left: &mut f32,
+        right: &mut f32,
+    ) {
+        let source_sample = time.source_sample;
         let mut track_left = 0.0;
         let mut track_right = 0.0;
-        let source_sample = timeline_sample
-            .saturating_sub(i64::from(self.compensated_delay.load(Ordering::Acquire)));
         if !mode.idle {
             for clip in &self.clips {
                 clip.render_sample(
@@ -5235,23 +7314,6 @@ impl CompiledTrack {
                     );
                 }
             }
-        }
-        for lane in &self.automation {
-            if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64) {
-                self.processors[lane.processor].set_parameter_rt(
-                    self.hosted_chain.as_ref(),
-                    &lane.parameter,
-                    value,
-                    0,
-                );
-            }
-        }
-        for processor in &self.processors {
-            if processor.is_bypassed() {
-                continue;
-            }
-            processor.set_tempo(tempo);
-            processor.process_frame(&mut track_left, &mut track_right);
         }
         *left += track_left;
         *right += track_right;
@@ -5350,18 +7412,25 @@ impl CompiledTrack {
     fn render_staged_source_sample(
         &self,
         staged: &StagedChain,
-        timeline_sample: i64,
-        frame_offset: usize,
-        tempo: f64,
-        note_chase_enabled: bool,
-        mode: SourceRenderMode,
+        context: StagedSourceSampleContext<'_>,
     ) {
+        let StagedSourceSampleContext {
+            transport_map,
+            time,
+            frame_offset,
+            tempo,
+            note_chase_enabled,
+            mode,
+        } = context;
+        let SourceRenderTime {
+            timeline_sample,
+            source_sample,
+            render_frame,
+        } = time;
         // Mute and solo silence a track at the mix point, never at its chain
         // input, so the chain stays tied to the timeline (phase 0086).
         let mut left = 0.0;
         let mut right = 0.0;
-        let source_sample = timeline_sample
-            .saturating_sub(i64::from(self.compensated_delay.load(Ordering::Acquire)));
         if !mode.idle {
             let discontinuous = if self.instrument_processors.is_empty()
                 && self.external_midi_processors.is_empty()
@@ -5393,11 +7462,21 @@ impl CompiledTrack {
             .iter()
             .filter(|lane| lane.processor < staged.first_foreign)
         {
-            if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64) {
+            if let Some(value) = lane.rendered_value(
+                self.processor_content_sample(timeline_sample, lane.processor)
+                    .max(0) as u64,
+            ) {
                 self.processors[lane.processor].set_parameter_rt(None, &lane.parameter, value, 0);
             }
         }
-        self.apply_staged_foreign_automation(staged, timeline_sample, frame_offset);
+        self.apply_staged_foreign_automation(
+            self,
+            transport_map,
+            staged,
+            render_frame,
+            timeline_sample,
+            frame_offset,
+        );
         for processor in &self.processors[..staged.first_foreign] {
             if processor.is_bypassed() {
                 continue;
@@ -5412,7 +7491,10 @@ impl CompiledTrack {
     /// Queues automation for this frame to the sandboxes of a staged chain.
     fn apply_staged_foreign_automation(
         &self,
+        track: &CompiledTrack,
+        transport_map: &crate::transport_map::TransportMap,
         staged: &StagedChain,
+        render_frame: u64,
         timeline_sample: i64,
         frame_offset: usize,
     ) {
@@ -5423,7 +7505,17 @@ impl CompiledTrack {
                     CompiledProcessorKind::SandboxGain(_)
                 )
         }) {
-            if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64) {
+            let lag = track
+                .input_lag
+                .load(Ordering::Acquire)
+                .saturating_add(chain_prefix_latency(track, lane.processor));
+            let content_sample = transport_map.lookup(render_frame, lag).unwrap_or_else(|| {
+                crate::transport_map::TransportMap::signed_projection(timeline_sample, lag)
+            });
+            if let Some(value) = u64::try_from(content_sample)
+                .ok()
+                .and_then(|sample| lane.rendered_value(sample))
+            {
                 self.processors[lane.processor].set_parameter_rt(
                     None,
                     &lane.parameter,
@@ -5434,26 +7526,32 @@ impl CompiledTrack {
         }
     }
 
-    fn process_input_sample_pre_fader(
+    /// Applies the built-in prefix before a staged chain's first foreign processor.
+    fn process_staged_input_prefix(
         &self,
+        staged: &StagedChain,
         timeline_sample: i64,
         tempo: f64,
         left: &mut f32,
         right: &mut f32,
     ) {
-        for lane in &self.automation {
-            if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64) {
-                self.processors[lane.processor].set_parameter_rt(
-                    self.hosted_chain.as_ref(),
-                    &lane.parameter,
-                    value,
-                    0,
-                );
+        for lane in self
+            .automation
+            .iter()
+            .filter(|lane| lane.processor < staged.first_foreign)
+        {
+            if let Some(value) = lane.rendered_value(
+                self.processor_content_sample(timeline_sample, lane.processor)
+                    .max(0) as u64,
+            ) {
+                self.processors[lane.processor].set_parameter_rt(None, &lane.parameter, value, 0);
             }
         }
-        for processor in &self.processors {
-            processor.set_tempo(tempo);
-            processor.process_frame(left, right);
+        for processor in &self.processors[..staged.first_foreign] {
+            if !processor.is_bypassed() {
+                processor.set_tempo(tempo);
+                processor.process_frame(left, right);
+            }
         }
     }
 
@@ -5468,7 +7566,10 @@ impl CompiledTrack {
             return;
         };
         for lane in &self.automation {
-            if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64) {
+            if let Some(value) = lane.rendered_value(
+                self.processor_content_sample(timeline_sample, lane.processor)
+                    .max(0) as u64,
+            ) {
                 self.processors[lane.processor].set_parameter_rt(
                     Some(chain),
                     &lane.parameter,
@@ -5507,7 +7608,10 @@ impl CompiledTrack {
             }
         }
         for lane in &self.automation {
-            if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64) {
+            if let Some(value) = lane.rendered_value(
+                self.processor_content_sample(timeline_sample, lane.processor)
+                    .max(0) as u64,
+            ) {
                 self.processors[lane.processor].set_parameter_rt(
                     Some(chain),
                     &lane.parameter,
@@ -5703,9 +7807,13 @@ impl CompiledTrack {
         // A processor that diverges (NaN/±inf) must not poison the whole master sum:
         // NaN + x = NaN would otherwise silence every other track. Branch-only, RT-safe.
         if !left.is_finite() {
+            self.nonfinite_samples_before_sanitization
+                .fetch_add(1, Ordering::Relaxed);
             *left = 0.0;
         }
         if !right.is_finite() {
+            self.nonfinite_samples_before_sanitization
+                .fetch_add(1, Ordering::Relaxed);
             *right = 0.0;
         }
         atomic_max_f32(&self.peak_left_bits, left.abs());
@@ -5745,6 +7853,7 @@ fn atomic_max_f32(target: &std::sync::atomic::AtomicU32, value: f32) {
 /// pre-commit review).
 #[derive(Default)]
 pub struct BuiltinProcessorPool {
+    state_lease: Arc<crate::state_lease::StateLease>,
     entries: HashMap<InstanceId, PooledProcessor>,
     clip_readers: HashMap<float_core::ClipId, PooledClipReader>,
     transport_sample: Option<i64>,
@@ -6231,6 +8340,14 @@ impl CompiledProcessor {
         self.latency_samples.load(Ordering::Acquire)
     }
 
+    fn raw_latency_samples(&self) -> u32 {
+        match &self.processor {
+            CompiledProcessorKind::SandboxGain(chain) => chain.raw_latency_samples(),
+            CompiledProcessorKind::BuiltIn(processor) => processor.latency_samples(),
+            CompiledProcessorKind::Hosted { .. } => self.latency_samples(),
+        }
+    }
+
     fn is_bypassed(&self) -> bool {
         self.bypassed.load(Ordering::Acquire)
     }
@@ -6272,6 +8389,12 @@ impl CompiledProcessor {
                     },
                 )
             }),
+            (CompiledProcessorKind::Hosted { chain_index, .. }, _) => {
+                if let Some(chain) = hosted_chain {
+                    chain.record_parameter_input_loss(*chain_index, None);
+                }
+                false
+            }
             _ => false,
         }
     }
@@ -6314,8 +8437,14 @@ impl CompiledProcessor {
             }
             CompiledProcessorKind::Hosted { chain_index, kind } => {
                 let Some(parameter_id) = kind.parameter_id(parameter) else {
+                    if let Some(chain) = hosted_chain {
+                        chain.record_parameter_input_loss(*chain_index, None);
+                    }
                     return false;
                 };
+                // The legacy adapter wrapper records any rejected generated/direct
+                // point for this member+ID. Automation and initial/control callers
+                // therefore cannot silently turn a false into a capture receipt.
                 hosted_chain.is_some_and(|chain| {
                     chain.push_parameter_event(
                         *chain_index,
@@ -6344,6 +8473,29 @@ impl CompiledProcessor {
             CompiledProcessorKind::SandboxGain(_) => {}
             CompiledProcessorKind::Hosted { .. } => {}
         }
+    }
+
+    /// Processes a bounded planar slice in place while the caller supplies frame context.
+    /// A malformed shape is rejected before touching processor state.
+    fn process_planar_block(
+        &self,
+        left: &[std::sync::atomic::AtomicU32],
+        right: &[std::sync::atomic::AtomicU32],
+        frames: usize,
+        mut prepare_frame: impl FnMut(usize),
+    ) -> bool {
+        if frames > left.len() || frames > right.len() {
+            return false;
+        }
+        for frame in 0..frames {
+            prepare_frame(frame);
+            let mut left_sample = crate::bus_stage::load(left, frame);
+            let mut right_sample = crate::bus_stage::load(right, frame);
+            self.process_frame(&mut left_sample, &mut right_sample);
+            crate::bus_stage::store(left, frame, left_sample);
+            crate::bus_stage::store(right, frame, right_sample);
+        }
+        true
     }
 
     /// Drains the processor into every reader's hold, then takes `reader`'s share.
@@ -6555,6 +8707,37 @@ struct StagedChain {
     plane_right: Vec<AtomicU32>,
 }
 
+impl StagedChain {
+    fn allocated_bytes(&self) -> usize {
+        let atomic = std::mem::size_of::<AtomicU32>();
+        checked_payload_sum([
+            checked_payload_product(self.plane_left.len(), atomic),
+            checked_payload_product(self.plane_right.len(), atomic),
+            checked_payload_sum(self.segments.iter().map(|segment| match segment {
+                StageSegment::Foreign(stage) => {
+                    let buses = [&stage.inputs, &stage.outputs, &stage.aligned];
+                    checked_payload_sum(buses.iter().flat_map(|set| set.iter()).map(|bus| {
+                        checked_payload_product(
+                            bus.left().len().saturating_add(bus.right().len()),
+                            atomic,
+                        )
+                    }))
+                    .saturating_add(checked_payload_product(stage.previous_left.len(), atomic))
+                    .saturating_add(checked_payload_product(stage.previous_right.len(), atomic))
+                    .saturating_add(checked_payload_sum(
+                        stage
+                            .fifos
+                            .iter()
+                            .flat_map(|pair| pair.iter())
+                            .map(crate::bus_stage::LatencyFifo::allocated_bytes),
+                    ))
+                }
+                StageSegment::BuiltIn { .. } => 0,
+            })),
+        ])
+    }
+}
+
 enum StageSegment {
     /// Built-in processors `start..end`, run per sample.
     BuiltIn { start: usize, end: usize },
@@ -6573,6 +8756,8 @@ struct ForeignStage {
     /// Outputs after the fixed-latency FIFO, aligned with the current block.
     aligned: Vec<float_plugin_sandbox::SandboxBusBuffer>,
     fifos: Vec<[crate::bus_stage::LatencyFifo; 2]>,
+    fifo_delay: usize,
+    recovery_fifo_pending: AtomicBool,
     /// Main input of the previous call, used as a latency-aligned dry signal
     /// whenever the sandbox cannot supply that block.
     previous_left: Vec<AtomicU32>,
@@ -6598,6 +8783,16 @@ fn chain_prefix_latency(track: &CompiledTrack, end: usize) -> u32 {
     track.processors[..end.min(track.processors.len())]
         .iter()
         .filter(|processor| !processor.is_bypassed())
+        .map(CompiledProcessor::latency_samples)
+        .sum()
+}
+
+/// Latency a bypassed processor declares but does not physically add to dry audio.
+fn bypassed_chain_latency(track: &CompiledTrack) -> u32 {
+    track
+        .processors
+        .iter()
+        .filter(|processor| processor.is_bypassed())
         .map(CompiledProcessor::latency_samples)
         .sum()
 }
@@ -6644,6 +8839,99 @@ fn build_staged_chain(
     })
 }
 
+/// Exact sample payload allocated by the staged foreign buses and their FIFOs.
+/// The descriptor vectors and Arc/plugin-private memory are deliberately excluded.
+fn staged_chain_payload_bytes(processors: &[CompiledProcessor], block_frames: usize) -> usize {
+    let layouts = processors.iter().filter_map(|processor| {
+        let CompiledProcessorKind::SandboxGain(chain) = &processor.processor else {
+            return None;
+        };
+        let frames = block_frames.max(chain.block_frames());
+        let input_channels = chain
+            .input_bus_descriptors()
+            .iter()
+            .filter(|bus| bus.active)
+            .map(|bus| bus.channels as usize)
+            .sum::<usize>();
+        let output_channels = chain
+            .output_bus_descriptors()
+            .iter()
+            .filter(|bus| bus.active)
+            .map(|bus| bus.channels as usize)
+            .sum::<usize>();
+        let output_buses = chain
+            .output_bus_descriptors()
+            .iter()
+            .filter(|bus| bus.active)
+            .count();
+        Some((frames, input_channels, output_channels, output_buses))
+    });
+    staged_payload_bytes_for_layout(block_frames, layouts)
+}
+
+fn staged_payload_bytes_for_layout(
+    block_frames: usize,
+    layouts: impl IntoIterator<Item = (usize, usize, usize, usize)>,
+) -> usize {
+    let mut samples = block_frames.saturating_mul(2); // staged chain planes
+    let delay_capacity = block_frames.saturating_mul(2).max(1);
+    for (frames, input_channels, output_channels, output_buses) in layouts {
+        samples = samples
+            .saturating_add(input_channels.saturating_mul(frames))
+            .saturating_add(output_channels.saturating_mul(frames).saturating_mul(2)) // output + aligned
+            .saturating_add(frames.saturating_mul(2)) // previous main input
+            .saturating_add(output_buses.saturating_mul(4).saturating_mul(delay_capacity));
+    }
+    checked_payload_product(samples, std::mem::size_of::<AtomicU32>())
+}
+
+/// Conservatively reserves all graph route delays and source taps before any are built.
+fn preflight_route_payload(
+    project: &Project,
+    block_frames: usize,
+) -> Result<usize, GraphCompileError> {
+    let track_count = project
+        .tracks()
+        .iter()
+        .filter(|track| {
+            matches!(
+                track.kind(),
+                TrackKind::Audio | TrackKind::Midi | TrackKind::Bus | TrackKind::Master
+            )
+        })
+        .count();
+    let sends = project.mixer().sends().len();
+    let one_delay = (crate::bus_stage::RouteDelay::MAX_DELAY_FRAMES + 1)
+        .saturating_mul(2 * std::mem::size_of::<AtomicU32>());
+    let route_delays = sends.saturating_mul(one_delay);
+    // RouteTap is allocated once per source of an actual plugin-port route,
+    // never for an ordinary SEND or an otherwise unrouted project track.
+    let route_tap_count = project
+        .mixer()
+        .sends()
+        .iter()
+        .filter(|route| route.source_output.is_some() || route.destination_input.is_some())
+        .map(|route| route.source)
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    let route_taps = route_tap_count.saturating_mul(
+        MAX_HOSTED_BLOCK_FRAMES
+            .saturating_mul(2)
+            .saturating_mul(std::mem::size_of::<AtomicStereoSample>())
+            .saturating_add(one_delay.saturating_mul(2)),
+    );
+    let reserved = route_delays.saturating_add(route_taps);
+    let required =
+        BufferPlan::minimum_payload_bytes(track_count, block_frames).saturating_add(reserved);
+    if required > MAX_GRAPH_TRACK_SCRATCH_BYTES {
+        return Err(GraphCompileError::BufferBudgetExceeded {
+            required_bytes: required,
+            budget_bytes: MAX_GRAPH_TRACK_SCRATCH_BYTES,
+        });
+    }
+    Ok(reserved)
+}
+
 impl ForeignStage {
     fn new(processor: usize, chain: Arc<SandboxGainChain>, block_frames: usize) -> Self {
         use float_plugin_sandbox::SandboxBusBuffer;
@@ -6679,6 +8967,8 @@ impl ForeignStage {
                     ]
                 })
                 .collect(),
+            fifo_delay: delay,
+            recovery_fifo_pending: AtomicBool::new(false),
             previous_left: crate::bus_stage::atomic_channel(frames),
             previous_right: crate::bus_stage::atomic_channel(frames),
             main_input: active_inputs
@@ -6715,10 +9005,25 @@ impl RouteTap {
             post_delay: crate::bus_stage::RouteDelay::new(max),
         }
     }
+
+    fn allocated_bytes(&self) -> usize {
+        checked_payload_sum([
+            checked_payload_product(
+                self.pre_fader.len(),
+                std::mem::size_of::<AtomicStereoSample>(),
+            ),
+            checked_payload_product(
+                self.post_fader.len(),
+                std::mem::size_of::<AtomicStereoSample>(),
+            ),
+            self.pre_delay.allocated_bytes(),
+            self.post_delay.allocated_bytes(),
+        ])
+    }
 }
 
 /// Where a plug-in bus route reads its signal.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RouteSource {
     /// The source track's pre- or post-fader output.
     TrackOutput { pre_fader: bool },
@@ -6731,7 +9036,7 @@ enum RouteSource {
 }
 
 /// Where a plug-in bus route delivers its signal.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RouteDestination {
     /// The destination bus track's own input.
     TrackInput,
@@ -6905,12 +9210,758 @@ fn find_stage_bus(
         })
 }
 
+struct GraphIR {
+    nodes: Vec<GraphIrNode>,
+    edges: Vec<GraphIrEdge>,
+    serial_order: Vec<usize>,
+    prepared: PreparedPlanBundle,
+}
+
+/// Immutable structural and semantic preparation snapshot emitted with a compiled graph.
+struct PreparedPlanBundle {
+    generation: u64,
+    nodes: Vec<(TrackId, TrackKind)>,
+    edges: Vec<(usize, usize, Option<usize>)>,
+    serial_order: Vec<usize>,
+    track_count: usize,
+    frames_per_track: usize,
+    scratch_bytes: usize,
+    scratch_plan: Vec<ScratchSlot>,
+    port_routes: Vec<(
+        usize,
+        RouteSource,
+        usize,
+        RouteDestination,
+        u32,
+        bool,
+        PluginBusChannelMode,
+    )>,
+    event_mapping: Vec<(Vec<InstanceId>, Vec<usize>, Vec<usize>)>,
+    latency_signature: Vec<u32>,
+    semantic: Option<PreparedSemanticState>,
+    semantic_production: Option<SemanticProductionBundle>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct PreparedSemanticState {
+    parameter_revision: u64,
+    tempo_map: TempoMap,
+    meter_map: MeterMap,
+    loop_region: float_core::LoopRegion,
+    sample_rate: u32,
+    tracks: Vec<PreparedTrackParameters>,
+    sends: Vec<PreparedSendParameters>,
+    processors: Vec<PreparedProcessorParameters>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreparedProcessorParameters {
+    instance_id: InstanceId,
+    bypassed: bool,
+    previewed: bool,
+    latency_samples: u32,
+    raw_latency_samples: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PreparedTrackParameters {
+    id: TrackId,
+    gain_db_bits: u64,
+    pan_bits: u64,
+    mute: bool,
+    audible_by_solo: bool,
+    clips: Vec<PreparedClipParameters>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreparedClipParameters {
+    id: float_core::ClipId,
+    timeline_start: i64,
+    timeline_len: usize,
+    source_start: usize,
+    source_len: usize,
+    gain_bits: u32,
+    muted: bool,
+    reversed: bool,
+    looped: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreparedSendParameters {
+    source: usize,
+    destination: usize,
+    gain_bits: u32,
+    enabled: bool,
+    pre_fader: bool,
+}
+
+impl PreparedSemanticState {
+    fn capture(graph: &CompiledGraph) -> Self {
+        Self {
+            parameter_revision: graph.parameter_revision(),
+            tempo_map: graph.tempo_map.clone(),
+            meter_map: graph.meter_map.clone(),
+            loop_region: graph.loop_region,
+            sample_rate: graph.sample_rate,
+            tracks: graph
+                .tracks
+                .iter()
+                .map(|track| PreparedTrackParameters {
+                    id: track.id,
+                    gain_db_bits: track.gain_db_bits.load(Ordering::Acquire),
+                    pan_bits: track.pan_bits.load(Ordering::Acquire),
+                    mute: track.mute.load(Ordering::Acquire),
+                    audible_by_solo: track.audible_by_solo.load(Ordering::Acquire),
+                    clips: track
+                        .clips
+                        .iter()
+                        .map(|clip| PreparedClipParameters {
+                            id: clip.id,
+                            timeline_start: clip.timeline_start,
+                            timeline_len: clip.timeline_len,
+                            source_start: clip.source_start,
+                            source_len: clip.source_len,
+                            gain_bits: clip.gain_bits.load(Ordering::Acquire),
+                            muted: clip.muted.load(Ordering::Acquire),
+                            reversed: clip.reversed.load(Ordering::Acquire),
+                            looped: clip.looped,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            sends: graph
+                .sends
+                .iter()
+                .map(|send| PreparedSendParameters {
+                    source: send.source,
+                    destination: send.destination,
+                    gain_bits: send.gain.to_bits(),
+                    enabled: send.enabled,
+                    pre_fader: send.pre_fader,
+                })
+                .collect(),
+            processors: graph
+                .tracks
+                .iter()
+                .flat_map(|track| track.processors.iter())
+                .map(|processor| PreparedProcessorParameters {
+                    instance_id: processor.instance_id,
+                    bypassed: processor.bypassed.load(Ordering::Acquire),
+                    previewed: processor.previewed.load(Ordering::Acquire),
+                    latency_samples: processor.latency_samples(),
+                    raw_latency_samples: processor.raw_latency_samples(),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl PreparedPlanBundle {
+    fn validate_semantics(&self, graph: &CompiledGraph) -> Result<(), GraphCompileError> {
+        if self.semantic.as_ref() != Some(&PreparedSemanticState::capture(graph)) {
+            return Err(GraphCompileError::PreparedContractMismatch);
+        }
+        Ok(())
+    }
+}
+
+/// One per-track audio scratch allocation and its serial schedule lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScratchSlot {
+    track: TrackId,
+    role: ScratchRole,
+    frames: usize,
+    channels: usize,
+    writer_ordinal: usize,
+    birth_ordinal: usize,
+    last_read_ordinal: usize,
+    physical_index: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScratchRole {
+    PostFader,
+    PreFader,
+    SendOutput,
+}
+
+/// Budget for graph-owned audio payloads. Persistent delay and history state is
+/// counted separately from per-block scratch and never participates in reuse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BufferPlan {
+    frames_per_track: usize,
+    bytes: usize,
+    scratch_slots: Vec<ScratchSlot>,
+    stage_payload_bytes: usize,
+    persistent_payload_bytes: usize,
+}
+
+struct BufferPlanValidationView<'a> {
+    tracks: &'a [CompiledTrack],
+    sends: &'a [CompiledSend],
+    routes: &'a [CompiledPortRoute],
+    serial_order: &'a [usize],
+    output: &'a [Vec<AtomicStereoSample>],
+    pre_fader: &'a [Vec<AtomicStereoSample>],
+    send_output: &'a [Vec<AtomicStereoSample>],
+}
+
+impl BufferPlan {
+    fn minimum_payload_bytes(track_count: usize, frames_per_track: usize) -> usize {
+        let one_delay = (crate::bus_stage::RouteDelay::MAX_DELAY_FRAMES + 1)
+            .saturating_mul(2 * std::mem::size_of::<AtomicU32>());
+        let delays = track_count.checked_mul(one_delay);
+        let scratch = track_count
+            .checked_mul(frames_per_track)
+            .and_then(|n| n.checked_mul(3))
+            .and_then(|n| n.checked_mul(std::mem::size_of::<AtomicStereoSample>()));
+        let latency = track_count
+            .checked_mul(4)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<AtomicU32>()));
+        delays
+            .and_then(|d| scratch.and_then(|s| d.checked_add(s)))
+            .and_then(|n| latency.and_then(|l| n.checked_add(l)))
+            .and_then(|n| n.checked_add(std::mem::size_of::<AtomicU64>()))
+            .and_then(|n| n.checked_add(crate::transport_map::allocated_bytes()))
+            .unwrap_or(usize::MAX)
+    }
+
+    fn preflight_minimum(
+        track_count: usize,
+        frames_per_track: usize,
+    ) -> Result<(), GraphCompileError> {
+        let required = Self::minimum_payload_bytes(track_count, frames_per_track);
+        if required > MAX_GRAPH_TRACK_SCRATCH_BYTES {
+            return Err(GraphCompileError::BufferBudgetExceeded {
+                required_bytes: required,
+                budget_bytes: MAX_GRAPH_TRACK_SCRATCH_BYTES,
+            });
+        }
+        Ok(())
+    }
+
+    fn new(
+        frames_per_track: usize,
+        tracks: &[CompiledTrack],
+        sends: &[CompiledSend],
+        port_routes: &[CompiledPortRoute],
+        serial_order: &[usize],
+    ) -> Result<Self, GraphCompileError> {
+        let track_count = tracks.len();
+        let track_scratch_bytes = track_count
+            .checked_mul(frames_per_track)
+            .and_then(|samples| samples.checked_mul(3))
+            .and_then(|samples| samples.checked_mul(std::mem::size_of::<AtomicStereoSample>()))
+            .unwrap_or(usize::MAX);
+        let stage_bytes = tracks
+            .iter()
+            .filter_map(|track| track.staged.as_ref())
+            .try_fold(0usize, |sum, staged| {
+                sum.checked_add(staged.allocated_bytes())
+            })
+            .unwrap_or(usize::MAX);
+        let delay_bytes = tracks
+            .iter()
+            .map(|track| track.main_output_delay.allocated_bytes())
+            .chain(sends.iter().map(|send| send.delay.allocated_bytes()))
+            .chain(
+                port_routes
+                    .iter()
+                    .map(|route| route.delay.allocated_bytes()),
+            )
+            .try_fold(0usize, usize::checked_add)
+            .unwrap_or(usize::MAX);
+        let route_tap_bytes = tracks
+            .iter()
+            .filter_map(|track| track.route_tap.as_ref())
+            .map(RouteTap::allocated_bytes)
+            .try_fold(0usize, usize::checked_add)
+            .unwrap_or(usize::MAX);
+        let latency_workspace_bytes = track_count
+            .checked_mul(4)
+            .and_then(|values| values.checked_mul(std::mem::size_of::<AtomicU32>()))
+            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<AtomicU64>()))
+            .unwrap_or(usize::MAX);
+        let persistent_payload_bytes = delay_bytes.saturating_add(route_tap_bytes);
+        let bytes = checked_payload_sum([
+            track_scratch_bytes,
+            stage_bytes,
+            persistent_payload_bytes,
+            latency_workspace_bytes,
+            crate::transport_map::allocated_bytes(),
+        ]);
+        if bytes > MAX_GRAPH_TRACK_SCRATCH_BYTES {
+            return Err(GraphCompileError::BufferBudgetExceeded {
+                required_bytes: bytes,
+                budget_bytes: MAX_GRAPH_TRACK_SCRATCH_BYTES,
+            });
+        }
+        let mut ordinal = serial_order
+            .iter()
+            .enumerate()
+            .map(|(position, &track)| (track, position))
+            .collect::<HashMap<_, _>>();
+        let end = serial_order.len();
+        for (index, track) in tracks.iter().enumerate() {
+            if let std::collections::hash_map::Entry::Vacant(entry) = ordinal.entry(index) {
+                if track.kind != TrackKind::Master {
+                    return Err(GraphCompileError::PreparedContractMismatch);
+                }
+                entry.insert(end);
+            }
+        }
+        let mut scratch_slots = Vec::with_capacity(track_count * 3);
+        for (track_index, track) in tracks.iter().enumerate() {
+            let writer = *ordinal
+                .get(&track_index)
+                .ok_or(GraphCompileError::PreparedContractMismatch)?;
+            for role in [
+                ScratchRole::PostFader,
+                ScratchRole::PreFader,
+                ScratchRole::SendOutput,
+            ] {
+                let mut last_read = if role == ScratchRole::PostFader {
+                    end
+                } else {
+                    writer
+                };
+                for send in sends
+                    .iter()
+                    .filter(|send| send.enabled && send.source == track_index)
+                {
+                    let reads = *ordinal
+                        .get(&send.destination)
+                        .ok_or(GraphCompileError::PreparedContractMismatch)?;
+                    if (role == ScratchRole::PreFader && send.pre_fader)
+                        || (role == ScratchRole::SendOutput && !send.pre_fader)
+                    {
+                        last_read = last_read.max(reads);
+                    }
+                }
+                for route in port_routes
+                    .iter()
+                    .filter(|route| route.enabled && route.source_track == track_index)
+                {
+                    if let RouteSource::TrackOutput { pre_fader } = route.source {
+                        let reads = *ordinal
+                            .get(&route.destination_track)
+                            .ok_or(GraphCompileError::PreparedContractMismatch)?;
+                        if (role == ScratchRole::PreFader && pre_fader)
+                            || (role == ScratchRole::PostFader && !pre_fader)
+                        {
+                            last_read = last_read.max(reads);
+                        }
+                    }
+                }
+                let physical_index = scratch_slots.len();
+                scratch_slots.push(ScratchSlot {
+                    track: track.id,
+                    role,
+                    frames: frames_per_track,
+                    channels: 2,
+                    writer_ordinal: writer,
+                    birth_ordinal: writer,
+                    last_read_ordinal: last_read,
+                    physical_index,
+                });
+            }
+        }
+        Ok(Self {
+            frames_per_track,
+            bytes,
+            scratch_slots,
+            stage_payload_bytes: stage_bytes,
+            persistent_payload_bytes,
+        })
+    }
+
+    fn validate(&self, view: &BufferPlanValidationView<'_>) -> Result<(), GraphCompileError> {
+        let BufferPlanValidationView {
+            tracks,
+            sends,
+            routes,
+            serial_order,
+            output,
+            pre_fader: pre,
+            send_output: send,
+        } = *view;
+        let rebuilt = Self::new(self.frames_per_track, tracks, sends, routes, serial_order)?;
+        if rebuilt.bytes != self.bytes
+            || rebuilt.scratch_slots != self.scratch_slots
+            || rebuilt.stage_payload_bytes != self.stage_payload_bytes
+            || rebuilt.persistent_payload_bytes != self.persistent_payload_bytes
+        {
+            return Err(GraphCompileError::PreparedContractMismatch);
+        }
+        let expected = tracks
+            .len()
+            .checked_mul(3)
+            .ok_or(GraphCompileError::PreparedContractMismatch)?;
+        if self.scratch_slots.len() != expected {
+            return Err(GraphCompileError::PreparedContractMismatch);
+        }
+        let track_ids = tracks.iter().map(|track| track.id).collect::<Vec<_>>();
+        let track_kinds = tracks.iter().map(|track| track.kind).collect::<Vec<_>>();
+        validate_scratch_slot_records(
+            &self.scratch_slots,
+            &track_ids,
+            &track_kinds,
+            self.frames_per_track,
+            serial_order,
+        )?;
+        let planes = [output, pre, send];
+        for (index, slot) in self.scratch_slots.iter().enumerate() {
+            if planes[index % 3]
+                .get(index / 3)
+                .is_none_or(|plane| plane.len() != slot.frames)
+            {
+                return Err(GraphCompileError::PreparedContractMismatch);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Preallocated workspace for the current serial latency plan.
+struct LatencyPlan {
+    output_lags: Vec<AtomicU32>,
+    candidates: LatencyCandidates,
+    last_failure: AtomicU64,
+}
+
+struct LatencyCandidates {
+    input_lags: Vec<AtomicU32>,
+    output_lags: Vec<AtomicU32>,
+    chain_latencies: Vec<AtomicU32>,
+}
+
+impl LatencyPlan {
+    fn new(track_count: usize) -> Self {
+        Self {
+            output_lags: (0..track_count).map(|_| AtomicU32::new(0)).collect(),
+            candidates: LatencyCandidates {
+                input_lags: (0..track_count).map(|_| AtomicU32::new(0)).collect(),
+                output_lags: (0..track_count).map(|_| AtomicU32::new(0)).collect(),
+                chain_latencies: (0..track_count).map(|_| AtomicU32::new(0)).collect(),
+            },
+            last_failure: AtomicU64::new(0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GraphIrNode {
+    track_id: TrackId,
+    kind: TrackKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GraphIrEdge {
+    source: usize,
+    destination: usize,
+    send_index: Option<usize>,
+}
+
+impl GraphIR {
+    fn compile(
+        generation: u64,
+        tracks: &[CompiledTrack],
+        sends: &[CompiledSend],
+        port_routes: &[CompiledPortRoute],
+        buffer_plan: &BufferPlan,
+        expected_order: &[usize],
+    ) -> Result<Self, GraphCompileError> {
+        let nodes = tracks
+            .iter()
+            .map(|track| GraphIrNode {
+                track_id: track.id,
+                kind: track.kind,
+            })
+            .collect::<Vec<_>>();
+        let mut edges = Vec::new();
+        for (send_index, send) in sends.iter().enumerate().filter(|(_, send)| send.enabled) {
+            edges.push(GraphIrEdge {
+                source: send.source,
+                destination: send.destination,
+                send_index: Some(send_index),
+            });
+        }
+        edges.extend(
+            port_routes
+                .iter()
+                .filter(|route| route.enabled)
+                .map(|route| GraphIrEdge {
+                    source: route.source_track,
+                    destination: route.destination_track,
+                    send_index: None,
+                }),
+        );
+        let kinds = nodes.iter().map(|node| node.kind).collect::<Vec<_>>();
+        let graph_edges = edges
+            .iter()
+            .map(|edge| (edge.source, edge.destination))
+            .collect::<Vec<_>>();
+        let serial_order = crate::bus_stage::plan_track_order(&kinds, &graph_edges)?;
+        if serial_order != expected_order {
+            return Err(GraphCompileError::PreparedContractMismatch);
+        }
+        let prepared = PreparedPlanBundle {
+            generation,
+            nodes: nodes
+                .iter()
+                .map(|node| (node.track_id, node.kind))
+                .collect(),
+            edges: edges
+                .iter()
+                .map(|edge| (edge.source, edge.destination, edge.send_index))
+                .collect(),
+            serial_order: serial_order.clone(),
+            track_count: tracks.len(),
+            frames_per_track: buffer_plan.frames_per_track,
+            scratch_bytes: buffer_plan.bytes,
+            scratch_plan: buffer_plan.scratch_slots.clone(),
+            port_routes: Vec::new(),
+            event_mapping: Vec::new(),
+            latency_signature: Vec::new(),
+            semantic: None,
+            semantic_production: None,
+        };
+        Ok(Self {
+            nodes,
+            edges,
+            serial_order,
+            prepared,
+        })
+    }
+
+    fn validate(&self, graph: &CompiledGraph) -> Result<(), GraphCompileError> {
+        let generation = graph.generation;
+        let tracks = &graph.tracks;
+        let sends = &graph.sends;
+        let port_routes = &graph.port_routes;
+        let block_frames = graph.block_frames;
+        let buffer_plan = &graph.buffer_plan;
+        let output = &graph.track_output_scratch;
+        let pre_fader = &graph.track_pre_fader_scratch;
+        let send_output = &graph.track_send_output_scratch;
+        let prepared = &self.prepared;
+        if generation != prepared.generation
+            || tracks.len() != prepared.track_count
+            || prepared.frames_per_track != block_frames
+            || buffer_plan.frames_per_track != prepared.frames_per_track
+            || buffer_plan.bytes != prepared.scratch_bytes
+            || buffer_plan.scratch_slots != prepared.scratch_plan
+            || output.len() != prepared.track_count
+            || pre_fader.len() != prepared.track_count
+            || send_output.len() != prepared.track_count
+            || output
+                .iter()
+                .any(|plane| plane.len() != prepared.frames_per_track)
+            || pre_fader
+                .iter()
+                .any(|plane| plane.len() != prepared.frames_per_track)
+            || send_output
+                .iter()
+                .any(|plane| plane.len() != prepared.frames_per_track)
+            || self.nodes.len() != prepared.nodes.len()
+            || self
+                .nodes
+                .iter()
+                .zip(&prepared.nodes)
+                .any(|(node, &(id, kind))| node.track_id != id || node.kind != kind)
+            || !self
+                .edges
+                .iter()
+                .map(|edge| (edge.source, edge.destination, edge.send_index))
+                .eq(prepared.edges.iter().copied())
+            || self.serial_order != prepared.serial_order
+        {
+            return Err(GraphCompileError::PreparedContractMismatch);
+        }
+        let rebuilt = Self::compile(
+            generation,
+            tracks,
+            sends,
+            port_routes,
+            buffer_plan,
+            &self.serial_order,
+        )?;
+        if self.edges != rebuilt.edges
+            || self.nodes != rebuilt.nodes
+            || self.serial_order != rebuilt.serial_order
+            || prepared.port_routes != port_route_signature(port_routes)
+            || prepared.event_mapping != event_mapping_signature(tracks)
+            || prepared.latency_signature != latency_signature(tracks, sends, port_routes)
+        {
+            return Err(GraphCompileError::PreparedContractMismatch);
+        }
+        Ok(())
+    }
+
+    fn capture_live_signatures(
+        &mut self,
+        tracks: &[CompiledTrack],
+        sends: &[CompiledSend],
+        port_routes: &[CompiledPortRoute],
+        semantic: PreparedSemanticState,
+        semantic_production: Option<SemanticProductionBundle>,
+    ) {
+        self.prepared.port_routes = port_route_signature(port_routes);
+        self.prepared.event_mapping = event_mapping_signature(tracks);
+        self.prepared.latency_signature = latency_signature(tracks, sends, port_routes);
+        self.prepared.semantic = Some(semantic);
+        self.prepared.semantic_production = semantic_production;
+    }
+
+    fn ordinary_send_edges(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+        self.edges.iter().filter_map(|edge| {
+            edge.send_index
+                .map(|send_index| (send_index, edge.source, edge.destination))
+        })
+    }
+}
+
+fn checked_payload_sum(parts: impl IntoIterator<Item = usize>) -> usize {
+    parts
+        .into_iter()
+        .try_fold(0usize, usize::checked_add)
+        .unwrap_or(usize::MAX)
+}
+
+fn checked_payload_product(left: usize, right: usize) -> usize {
+    left.saturating_mul(right)
+}
+
+fn validate_scratch_slot_records(
+    slots: &[ScratchSlot],
+    tracks: &[TrackId],
+    kinds: &[TrackKind],
+    frames: usize,
+    serial_order: &[usize],
+) -> Result<(), GraphCompileError> {
+    let expected = tracks
+        .len()
+        .checked_mul(3)
+        .ok_or(GraphCompileError::PreparedContractMismatch)?;
+    if slots.len() != expected || kinds.len() != tracks.len() {
+        return Err(GraphCompileError::PreparedContractMismatch);
+    }
+    let mut ordinals = vec![serial_order.len(); tracks.len()];
+    for (ordinal, &track) in serial_order.iter().enumerate() {
+        let Some(entry) = ordinals.get_mut(track) else {
+            return Err(GraphCompileError::PreparedContractMismatch);
+        };
+        if *entry != serial_order.len() {
+            return Err(GraphCompileError::PreparedContractMismatch);
+        }
+        *entry = ordinal;
+    }
+    for (index, kind) in kinds.iter().enumerate() {
+        if ordinals[index] == serial_order.len() && *kind != TrackKind::Master {
+            return Err(GraphCompileError::PreparedContractMismatch);
+        }
+    }
+    let mut physical = Vec::with_capacity(slots.len());
+    for (index, slot) in slots.iter().enumerate() {
+        let track_index = index / 3;
+        if track_index >= tracks.len()
+            || slot.track != tracks[track_index]
+            || slot.role
+                != [
+                    ScratchRole::PostFader,
+                    ScratchRole::PreFader,
+                    ScratchRole::SendOutput,
+                ][index % 3]
+            || slot.frames != frames
+            || slot.channels != 2
+            || slot.physical_index >= expected
+            || slot.writer_ordinal != ordinals[track_index]
+            || slot.birth_ordinal != slot.writer_ordinal
+            || slot.last_read_ordinal < slot.birth_ordinal
+            || slot.last_read_ordinal > tracks.len()
+        {
+            return Err(GraphCompileError::PreparedContractMismatch);
+        }
+        physical.push(slot.physical_index);
+    }
+    physical.sort_unstable();
+    if physical.windows(2).any(|window| window[0] == window[1]) {
+        return Err(GraphCompileError::PreparedContractMismatch);
+    }
+    Ok(())
+}
+
+fn port_route_signature(
+    routes: &[CompiledPortRoute],
+) -> Vec<(
+    usize,
+    RouteSource,
+    usize,
+    RouteDestination,
+    u32,
+    bool,
+    PluginBusChannelMode,
+)> {
+    routes
+        .iter()
+        .map(|route| {
+            (
+                route.source_track,
+                route.source,
+                route.destination_track,
+                route.destination,
+                route.gain.to_bits(),
+                route.enabled,
+                route.channel_mode,
+            )
+        })
+        .collect()
+}
+
+fn event_mapping_signature(
+    tracks: &[CompiledTrack],
+) -> Vec<(Vec<InstanceId>, Vec<usize>, Vec<usize>)> {
+    tracks
+        .iter()
+        .map(|track| {
+            (
+                track
+                    .processors
+                    .iter()
+                    .map(|processor| processor.instance_id)
+                    .collect(),
+                track.instrument_processors.clone(),
+                track.external_midi_processors.clone(),
+            )
+        })
+        .collect()
+}
+
+fn latency_signature(
+    tracks: &[CompiledTrack],
+    sends: &[CompiledSend],
+    routes: &[CompiledPortRoute],
+) -> Vec<u32> {
+    let mut signature = Vec::with_capacity(tracks.len() * 4 + sends.len() + routes.len());
+    for track in tracks {
+        signature.push(track.input_lag.load(Ordering::Acquire));
+        signature.push(track.chain_latency.load(Ordering::Acquire));
+        signature.push(track.compensated_delay.load(Ordering::Acquire));
+        signature.push(track.main_output_delay.delay());
+    }
+    signature.extend(sends.iter().map(|send| send.delay.delay()));
+    signature.extend(routes.iter().map(|route| route.delay.delay()));
+    signature
+}
+
 struct CompiledSend {
     source: usize,
     destination: usize,
     gain: f32,
     enabled: bool,
     pre_fader: bool,
+    /// Edge-specific PDC from this source output to the destination input.
+    delay: crate::bus_stage::RouteDelay,
 }
 
 #[derive(Default)]
@@ -7421,6 +10472,158 @@ fn self_clap_binary_path() -> Option<PathBuf> {
 }
 
 #[cfg(test)]
+mod hosted_clap_process_failure_tests {
+    use super::*;
+    use float_core::{
+        AudioClipContent, Clip, ClipFades, ClipId, Db, EffectInstance, MediaAsset,
+        MediaStorageMode, MixerState, PluginBackendKind, PluginId, ProjectId, ProjectMeta,
+        TimeSignature, Track, TrackMixState,
+    };
+
+    const SAMPLE_RATE: u32 = 48_000;
+    const BLOCK_FRAMES: usize = 128;
+
+    fn hosted_graph(on_master: bool) -> (CompiledGraph, InstanceId) {
+        assert!(
+            self_clap_binary_path().is_some(),
+            "set FLOAT_SELF_CLAP_PATH to the built selfCLAP fixture"
+        );
+        let media_id = MediaId::from_uuid(uuid::Uuid::from_u128(0x71_001));
+        let source_id = TrackId::from_uuid(uuid::Uuid::from_u128(0x71_002));
+        let master_id = TrackId::from_uuid(uuid::Uuid::from_u128(0x71_003));
+        let instance = InstanceId::from_uuid(uuid::Uuid::from_u128(if on_master {
+            0x71_005
+        } else {
+            0x71_004
+        }));
+        let effect = EffectInstance::new(
+            instance,
+            PluginId {
+                backend: PluginBackendKind::Clap,
+                id: "dev.floatdaw.self-eq".into(),
+            },
+            "selfCLAP regression",
+            0,
+        );
+        let clip = Clip::new(
+            ClipId::from_uuid(uuid::Uuid::from_u128(0x71_006)),
+            ClipPlacement::Absolute {
+                start: SampleTime::ZERO,
+            },
+            ClipExtent::samples(BLOCK_FRAMES as i64).unwrap(),
+            ClipContent::Audio(
+                AudioClipContent::new(
+                    media_id,
+                    SampleTime::ZERO,
+                    BLOCK_FRAMES as i64,
+                    StretchMode::None,
+                )
+                .unwrap(),
+            ),
+            ClipFades::default(),
+            Db::UNITY,
+        )
+        .unwrap();
+        let source = Track::from_parts(
+            source_id,
+            TrackKind::Audio,
+            "Source",
+            vec![clip],
+            if on_master {
+                Vec::new()
+            } else {
+                vec![effect.clone()]
+            },
+            Vec::new(),
+            TrackMixState::default(),
+        );
+        let master = Track::from_parts(
+            master_id,
+            TrackKind::Master,
+            "Master",
+            Vec::new(),
+            if on_master { vec![effect] } else { Vec::new() },
+            Vec::new(),
+            TrackMixState::default(),
+        );
+        let meta = ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(uuid::Uuid::from_u128(0x71_007)),
+            SAMPLE_RATE,
+            TempoMap::constant(SAMPLE_RATE, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let project = Project::new(
+            meta,
+            vec![source, master],
+            MixerState::with_sends(Some(master_id), Vec::new()),
+            vec![MediaAsset::new(
+                media_id,
+                None,
+                "media/proxy/self-clap-regression.wav",
+                "self-clap-regression",
+                MediaStorageMode::ProxyOnlyRecovered,
+            )],
+        )
+        .unwrap();
+        let media = PlaybackMedia::from([(
+            media_id,
+            MediaBuffer::new(
+                Arc::<[f32]>::from(vec![0.25_f32; BLOCK_FRAMES]),
+                1,
+                SAMPLE_RATE,
+            )
+            .unwrap(),
+        )]);
+        let graph = GraphCompiler::default()
+            .compile(&project, &media, 1)
+            .unwrap();
+        assert!(
+            graph.tracks.iter().any(|track| {
+                track
+                    .processors
+                    .iter()
+                    .any(|processor| processor.instance_id == instance)
+                    && track.hosted_chain.is_some()
+            }),
+            "selfCLAP fixture must compile as a hosted chain"
+        );
+        (graph, instance)
+    }
+
+    fn assert_real_clap_failure(on_master: bool) {
+        let (graph, instance) = hosted_graph(on_master);
+        let mut output = vec![0.0; BLOCK_FRAMES * 2];
+        graph.start_processing();
+        graph
+            .render_offline_block_checked(0, &mut output)
+            .expect("started selfCLAP should render successfully");
+        assert!(output.iter().any(|sample| sample.abs() > 1.0e-6));
+
+        graph.stop_processing();
+        output.fill(0.75);
+        assert_eq!(
+            graph.render_offline_block_checked(0, &mut output),
+            Err(GraphRenderFailure::Processor(instance))
+        );
+        assert!(output.iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    #[ignore = "requires a built selfCLAP fixture; set FLOAT_SELF_CLAP_PATH"]
+    fn stopped_hosted_audio_track_fails_checked_render_and_clears_stale_audio() {
+        assert_real_clap_failure(false);
+    }
+
+    #[test]
+    #[ignore = "requires a built selfCLAP fixture; set FLOAT_SELF_CLAP_PATH"]
+    fn stopped_hosted_master_fails_checked_render_and_clears_stale_audio() {
+        assert_real_clap_failure(true);
+    }
+}
+
+#[cfg(test)]
 mod automation_tests {
     use super::*;
 
@@ -7840,6 +11043,82 @@ mod stop_release_queue_tests {
             .unwrap()
     }
 
+    fn stateful_limiter_graph() -> CompiledGraph {
+        let sample_rate = 48_000;
+        let mut effect = EffectInstance::new(
+            InstanceId::from_uuid(uuid::Uuid::from_u128(0x5_710)),
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.limiter".into(),
+            },
+            "stateful block adapter limiter",
+            0,
+        );
+        effect.set_param("lookahead_ms".into(), 1.0);
+        effect.set_param("ceiling_db".into(), -9.0);
+        let track = Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::from_u128(0x5_711)),
+            TrackKind::Audio,
+            "Limiter test",
+            Vec::new(),
+            vec![effect],
+            Vec::new(),
+            TrackMixState::default(),
+        );
+        let project = Project::new(
+            ProjectMeta::new(
+                1,
+                ProjectId::from_uuid(uuid::Uuid::from_u128(0x5_712)),
+                sample_rate,
+                TempoMap::constant(sample_rate, 120.0).unwrap(),
+                TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+            vec![track],
+            MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        GraphCompiler::new()
+            .with_disabled_backends(DisabledPluginBackends::NONE)
+            .compile(&project, &PlaybackMedia::new(), 1)
+            .unwrap()
+    }
+
+    fn limiter_processor(graph: &CompiledGraph) -> &CompiledProcessor {
+        graph.tracks[0]
+            .processors
+            .iter()
+            .find(|processor| processor.plugin_id == "float.limiter")
+            .expect("fixture has a built-in limiter")
+    }
+
+    fn scheduled_limiter_context(processor: &CompiledProcessor, position: usize) {
+        let ceiling = if position % 97 < 43 { -18.0 } else { -6.0 };
+        assert!(processor.set_parameter_rt(None, "ceiling_db", ceiling, 0));
+        if let CompiledProcessorKind::BuiltIn(dsp) = &processor.processor {
+            dsp.set_tempo(83.0 + (position % 7) as f64 * 11.0);
+        }
+    }
+
+    #[test]
+    fn render_audit_reports_missing_plugin_and_unknown_foreign_coverage() {
+        let project = external_midi_project("MIDI audit");
+        let missing = GraphCompiler::new()
+            .with_disabled_backends(DisabledPluginBackends::ALL)
+            .compile(&project, &PlaybackMedia::new(), 1)
+            .unwrap();
+        let snapshot = missing.render_audit();
+        assert_eq!(snapshot.missing_plugins, 1);
+        assert_eq!(snapshot.plugin_fallback_blocks, None);
+        assert_eq!(snapshot.dropped_events, None);
+
+        let foreign = external_midi_graph().render_audit();
+        assert_eq!(foreign.nonfinite_samples_before_sanitization, None);
+        assert_eq!(foreign.plugin_fallback_blocks, None);
+        assert_eq!(foreign.dropped_events, None);
+    }
+
     #[test]
     fn inline_capture_rejects_an_unsettled_editor_boundary() {
         let graph = external_midi_graph();
@@ -7867,6 +11146,7 @@ mod stop_release_queue_tests {
                 loop_start: 0,
                 loop_end: 48_000,
                 timeline_epoch: 7,
+                transport_epoch: 0,
             },
         );
         assert_eq!(recording.flags & TRANSPORT_FLAG_VALID, TRANSPORT_FLAG_VALID);
@@ -7892,6 +11172,7 @@ mod stop_release_queue_tests {
                 loop_start: 0,
                 loop_end: 0,
                 timeline_epoch: 8,
+                transport_epoch: 0,
             },
         );
         assert_eq!(playing.flags & TRANSPORT_FLAG_RECORDING, 0);
@@ -7900,6 +11181,252 @@ mod stop_release_queue_tests {
             TRANSPORT_FLAG_PLAYING
         );
         assert_eq!(playing.flags & TRANSPORT_FLAG_CYCLING, 0);
+    }
+
+    #[test]
+    fn stateful_planar_adapter_matches_independent_frame_reference_across_partitions() {
+        for requested_partition in [0, 1, 31, 64, 127, 128, 257, 1024, 4096] {
+            let partition = requested_partition.max(1);
+            let total = (partition * 2 + 17).max(513);
+            let adapter_graph = stateful_limiter_graph();
+            let reference_graph = stateful_limiter_graph();
+            let adapter = limiter_processor(&adapter_graph);
+            let reference = limiter_processor(&reference_graph);
+            let mut expected = Vec::with_capacity(total * 2);
+            let mut actual = Vec::with_capacity(total * 2);
+            let mut saw_non_unity_processing = false;
+            let mut saw_delayed_tail = false;
+            for frame in 0..total {
+                let phase = (frame % 113) as f32 / 112.0;
+                let (left, right) = if frame >= total - 512 {
+                    (0.0, 0.0)
+                } else if frame % 71 == 0 {
+                    (0.96, -0.91)
+                } else {
+                    (phase * 1.72 - 0.86, 0.78 - phase * 1.51)
+                };
+                let (mut ref_left, mut ref_right) = (left, right);
+                scheduled_limiter_context(reference, frame);
+                reference.process_frame(&mut ref_left, &mut ref_right);
+                saw_non_unity_processing |=
+                    (ref_left - left).abs() > 1.0e-5 || (ref_right - right).abs() > 1.0e-5;
+                saw_delayed_tail |= frame >= total - 512
+                    && frame < total - 128
+                    && (ref_left.abs() > 1.0e-6 || ref_right.abs() > 1.0e-6);
+                expected.extend([ref_left, ref_right]);
+                actual.extend([left, right]);
+            }
+            assert!(saw_non_unity_processing, "partition {requested_partition}");
+            assert!(saw_delayed_tail, "partition {requested_partition}");
+
+            let mut position = 0;
+            if requested_partition == 0 {
+                let empty: [std::sync::atomic::AtomicU32; 0] = [];
+                let mut callbacks = 0;
+                assert!(adapter.process_planar_block(&empty, &empty, 0, |_| callbacks += 1));
+                assert_eq!(callbacks, 0);
+            }
+            while position < total {
+                let frames = partition.min(total - position);
+                let left = actual[position * 2..(position + frames) * 2]
+                    .iter()
+                    .step_by(2)
+                    .map(|sample| std::sync::atomic::AtomicU32::new(sample.to_bits()))
+                    .collect::<Vec<_>>();
+                let right = actual[position * 2 + 1..(position + frames) * 2]
+                    .iter()
+                    .step_by(2)
+                    .map(|sample| std::sync::atomic::AtomicU32::new(sample.to_bits()))
+                    .collect::<Vec<_>>();
+                assert!(
+                    adapter.process_planar_block(&left, &right, frames, |offset| {
+                        scheduled_limiter_context(adapter, position + offset);
+                    })
+                );
+                for frame in 0..frames {
+                    actual[(position + frame) * 2] =
+                        f32::from_bits(left[frame].load(Ordering::Relaxed));
+                    actual[(position + frame) * 2 + 1] =
+                        f32::from_bits(right[frame].load(Ordering::Relaxed));
+                }
+                position += frames;
+            }
+            assert_eq!(actual, expected, "partition {requested_partition}");
+        }
+    }
+
+    #[test]
+    fn malformed_planar_adapter_shapes_leave_samples_callback_and_dsp_state_untouched() {
+        let adapter_graph = stateful_limiter_graph();
+        let reference_graph = stateful_limiter_graph();
+        let adapter = limiter_processor(&adapter_graph);
+        let reference = limiter_processor(&reference_graph);
+        for (left_len, right_len, frames) in [(0, 1, 1), (2, 1, 2), (1, 2, 2)] {
+            let left = (0..left_len)
+                .map(|index| std::sync::atomic::AtomicU32::new((0.25 + index as f32).to_bits()))
+                .collect::<Vec<_>>();
+            let right = (0..right_len)
+                .map(|index| std::sync::atomic::AtomicU32::new((-0.5 - index as f32).to_bits()))
+                .collect::<Vec<_>>();
+            let before_left = left
+                .iter()
+                .map(|sample| sample.load(Ordering::Relaxed))
+                .collect::<Vec<_>>();
+            let before_right = right
+                .iter()
+                .map(|sample| sample.load(Ordering::Relaxed))
+                .collect::<Vec<_>>();
+            let mut callbacks = 0;
+            assert!(!adapter.process_planar_block(&left, &right, frames, |_| callbacks += 1));
+            assert_eq!(callbacks, 0);
+            assert_eq!(
+                left.iter()
+                    .map(|v| v.load(Ordering::Relaxed))
+                    .collect::<Vec<_>>(),
+                before_left
+            );
+            assert_eq!(
+                right
+                    .iter()
+                    .map(|v| v.load(Ordering::Relaxed))
+                    .collect::<Vec<_>>(),
+                before_right
+            );
+        }
+
+        let left = [std::sync::atomic::AtomicU32::new(0.93_f32.to_bits())];
+        let right = [std::sync::atomic::AtomicU32::new((-0.77_f32).to_bits())];
+        let mut adapter_callbacks = 0;
+        assert!(adapter.process_planar_block(&left, &right, 1, |frame| {
+            adapter_callbacks += 1;
+            scheduled_limiter_context(adapter, frame);
+        }));
+        scheduled_limiter_context(reference, 0);
+        let (mut expected_left, mut expected_right) = (0.93, -0.77);
+        reference.process_frame(&mut expected_left, &mut expected_right);
+        assert_eq!(adapter_callbacks, 1);
+        assert_eq!(
+            f32::from_bits(left[0].load(Ordering::Relaxed)),
+            expected_left
+        );
+        assert_eq!(
+            f32::from_bits(right[0].load(Ordering::Relaxed)),
+            expected_right
+        );
+    }
+
+    #[test]
+    fn rich_preroll_after_short_loop_uses_epoch_origin_before_lag_is_retained() {
+        let graph = external_midi_graph();
+        let snapshot_at = |sample| {
+            let beat = graph.beat_at_sample(sample);
+            let tick = BeatTick::new((beat * TICKS_PER_QUARTER as f64).round() as i64)
+                .unwrap_or(BeatTick::ZERO);
+            let (signature, _) = meter_position(&graph.meter_map, tick);
+            crate::transport_map::MusicalSnapshot {
+                beat,
+                tempo: graph.tempo_at_sample(sample),
+                signature_numerator: u32::from(signature.numerator()),
+                signature_denominator: u32::from(signature.denominator()),
+                flags: TRANSPORT_FLAG_VALID | TRANSPORT_FLAG_PLAYING | TRANSPORT_FLAG_CYCLING,
+            }
+        };
+        let first = graph
+            .transport_map
+            .record_with_context(0, 64, 11, true, true, snapshot_at);
+        let second = graph
+            .transport_map
+            .record_with_context(0, 64, 11, true, true, snapshot_at);
+        assert_eq!((first, second), (0, 64));
+
+        let (preroll, preroll_count) = graph
+            .staged_transport_subspans(
+                first,
+                224,
+                224,
+                TransportRenderContext {
+                    playing: true,
+                    recording: false,
+                    loop_enabled: true,
+                    loop_start: 0,
+                    loop_end: 64,
+                    timeline_epoch: 11,
+                    transport_epoch: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(preroll_count, 1);
+        assert_eq!(preroll[0].content_start, -224);
+        assert_eq!(preroll[0].frames, 224);
+        assert_eq!(
+            preroll[0].content_start + i64::from(preroll[0].frames) - 1,
+            -1
+        );
+
+        let (spans, count) = graph
+            .staged_transport_subspans(
+                second,
+                1,
+                224,
+                TransportRenderContext {
+                    playing: true,
+                    recording: false,
+                    loop_enabled: true,
+                    loop_start: 0,
+                    loop_end: 64,
+                    timeline_epoch: 11,
+                    transport_epoch: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(spans[0].content_start, -160);
+        assert_eq!(spans[0].loop_iteration, 0);
+        assert_eq!(
+            f64::from_bits(spans[0].tempo_f64_bits),
+            graph.tempo_at_sample(-160)
+        );
+        assert_eq!(spans[0].beat_f64_bits, graph.beat_at_sample(-160).to_bits());
+        assert_eq!(
+            spans[0].transport_flags,
+            TRANSPORT_FLAG_VALID | TRANSPORT_FLAG_PLAYING | TRANSPORT_FLAG_CYCLING
+        );
+    }
+
+    #[test]
+    fn stopped_transport_subspans_group_constant_timeline_positions() {
+        let graph = external_midi_graph();
+        graph
+            .transport_map
+            .record_with_context(24, 64, 12, false, false, |_| {
+                crate::transport_map::MusicalSnapshot {
+                    beat: 0.5,
+                    tempo: 120.0,
+                    signature_numerator: 4,
+                    signature_denominator: 4,
+                    flags: TRANSPORT_FLAG_VALID,
+                }
+            });
+        let (spans, count) = graph
+            .staged_transport_subspans(
+                0,
+                64,
+                0,
+                TransportRenderContext {
+                    playing: false,
+                    recording: false,
+                    loop_enabled: false,
+                    loop_start: 0,
+                    loop_end: 64,
+                    timeline_epoch: 12,
+                    transport_epoch: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(spans[0].content_start, 24);
+        assert_eq!(spans[0].frames, 64);
+        assert_eq!(spans[0].transport_flags, TRANSPORT_FLAG_VALID);
     }
 
     fn builtin_midi_project() -> Project {
@@ -8640,6 +12167,7 @@ mod stop_release_queue_tests {
                 loop_start: 0,
                 loop_end: 0,
                 timeline_epoch: 0,
+                transport_epoch: 0,
             },
         );
         assert!(output.iter().all(|sample| *sample == 0.0));
@@ -8662,6 +12190,7 @@ mod stop_release_queue_tests {
                 loop_start: 0,
                 loop_end: 0,
                 timeline_epoch: 0,
+                transport_epoch: 0,
             },
         );
         assert!(output.iter().any(|sample| sample.abs() > 1.0e-6));
@@ -8726,6 +12255,7 @@ mod stop_release_queue_tests {
                 loop_start: 0,
                 loop_end: 0,
                 timeline_epoch: 0,
+                transport_epoch: 0,
             },
         );
         assert!(output.iter().any(|sample| sample.abs() > 1.0e-6));
@@ -8974,6 +12504,7 @@ mod offline_streaming_media_tests {
             loop_start: 0,
             loop_end: 0,
             timeline_epoch: 0,
+            transport_epoch: 0,
         };
         let mut block = [0.0_f32; 256];
         streaming_graph.render_block(SEEK_FRAME, &mut block, &mut receiver, transport);
@@ -9046,6 +12577,1964 @@ mod offline_streaming_media_tests {
             transformed.tracks[0].clips[0].cursor.is_none(),
             "precompiled audio must not allocate another read-ahead window"
         );
+    }
+}
+
+#[cfg(test)]
+mod audio_v2_m0_send_pdc_regression {
+    use super::*;
+    use float_core::{
+        AudioClipContent, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement, Db,
+        EffectInstance, MediaAsset, MediaId, MediaStorageMode, PluginBackendKind, PluginId,
+        ProjectId, ProjectMeta, SampleTime, SendRoute, StretchMode, Track, TrackMixState,
+    };
+
+    #[test]
+    fn ordinary_send_aligns_zero_latency_source_with_delayed_bus_input() {
+        let sample_rate = 48_000;
+        let media_id = MediaId::from_uuid(uuid::Uuid::from_u128(0xa201));
+        let clip_for = |track: TrackId| {
+            Clip::new(
+                ClipId::from_uuid(track.as_uuid()),
+                ClipPlacement::Absolute {
+                    start: SampleTime::ZERO,
+                },
+                ClipExtent::samples(256).unwrap(),
+                ClipContent::Audio(
+                    AudioClipContent::new(media_id, SampleTime::ZERO, 256, StretchMode::None)
+                        .unwrap(),
+                ),
+                ClipFades::default(),
+                Db::UNITY,
+            )
+            .unwrap()
+        };
+        let delayed_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xa202));
+        let direct_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xa203));
+        let bus_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xa204));
+        let mut limiter = EffectInstance::new(
+            InstanceId::from_uuid(uuid::Uuid::from_u128(0xa205)),
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.limiter".into(),
+            },
+            "lookahead",
+            0,
+        );
+        limiter.set_param("lookahead_ms".into(), 2.0);
+        limiter.set_param("ceiling_db".into(), 0.0);
+        let delayed = Track::from_parts(
+            delayed_id,
+            TrackKind::Audio,
+            "Delayed path",
+            vec![clip_for(delayed_id)],
+            vec![limiter],
+            Vec::new(),
+            TrackMixState::default(),
+        );
+        let direct = Track::with_clips(
+            direct_id,
+            TrackKind::Audio,
+            "Direct path",
+            vec![clip_for(direct_id)],
+            TrackMixState::default(),
+        );
+        let bus = Track::new(bus_id, TrackKind::Bus, "Sum");
+        let meta = ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(uuid::Uuid::from_u128(0xa206)),
+            sample_rate,
+            TempoMap::constant(sample_rate, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let project = Project::new(
+            meta,
+            vec![delayed, direct, bus],
+            float_core::MixerState::with_sends(
+                None,
+                vec![
+                    SendRoute {
+                        source: delayed_id,
+                        destination: bus_id,
+                        gain: Db::UNITY,
+                        enabled: true,
+                        pre_fader: false,
+                        source_output: None,
+                        destination_input: None,
+                    },
+                    SendRoute {
+                        source: direct_id,
+                        destination: bus_id,
+                        gain: Db::UNITY,
+                        enabled: true,
+                        pre_fader: false,
+                        source_output: None,
+                        destination_input: None,
+                    },
+                ],
+            ),
+            vec![MediaAsset::new(
+                media_id,
+                None,
+                "media/proxy/send-pdc.wav",
+                "send-pdc-fixture",
+                MediaStorageMode::ProxyOnlyRecovered,
+            )],
+        )
+        .unwrap();
+        let media = PlaybackMedia::from([(
+            media_id,
+            MediaBuffer::new(
+                Arc::<[f32]>::from(
+                    (0..256)
+                        .map(|frame| if frame == 0 { 0.5 } else { 0.0 })
+                        .collect::<Vec<_>>(),
+                ),
+                1,
+                sample_rate,
+            )
+            .unwrap(),
+        )]);
+        let graph = GraphCompiler::default()
+            .compile(&project, &media, 1)
+            .unwrap();
+        let delayed_index = graph
+            .tracks
+            .iter()
+            .position(|track| track.id == delayed_id)
+            .unwrap();
+        let processor = &graph.tracks[delayed_index].processors[0];
+        let original_latency = processor.latency_samples();
+        processor.latency_samples.store(65_536, Ordering::Release);
+        graph.resolve_pdc_checked().unwrap();
+        let direct_index = graph
+            .tracks
+            .iter()
+            .position(|track| track.id == direct_id)
+            .unwrap();
+        assert_eq!(graph.tracks[direct_index].main_output_delay.delay(), 65_536);
+        processor
+            .latency_samples
+            .store(original_latency, Ordering::Release);
+        graph.resolve_pdc_checked().unwrap();
+        assert_eq!(graph.last_pdc_failure(), None);
+        let before_inputs = graph
+            .tracks
+            .iter()
+            .map(|track| track.input_lag.load(Ordering::Acquire))
+            .collect::<Vec<_>>();
+        let before_outputs = graph
+            .latency_plan
+            .output_lags
+            .iter()
+            .map(|lag| lag.load(Ordering::Acquire))
+            .collect::<Vec<_>>();
+        let before_chains = graph
+            .tracks
+            .iter()
+            .map(|track| track.chain_latency.load(Ordering::Acquire))
+            .collect::<Vec<_>>();
+        let before_main = graph
+            .tracks
+            .iter()
+            .map(|track| track.main_output_delay.delay())
+            .collect::<Vec<_>>();
+        let before_sends = graph
+            .sends
+            .iter()
+            .map(|send| send.delay.delay())
+            .collect::<Vec<_>>();
+        let before_routes = graph
+            .port_routes
+            .iter()
+            .map(|route| route.delay.delay())
+            .collect::<Vec<_>>();
+        processor.latency_samples.store(65_537, Ordering::Release);
+        assert!(matches!(
+            graph.resolve_pdc_checked(),
+            Err(GraphCompileError::PdcCapacityExceeded {
+                required_frames: 65_537,
+                capacity_frames: 65_536,
+            })
+        ));
+        assert_eq!(
+            graph.last_pdc_failure(),
+            Some(GraphCompileError::PdcCapacityExceeded {
+                required_frames: 65_537,
+                capacity_frames: 65_536,
+            })
+        );
+        graph.resolve_pdc();
+        assert_eq!(graph.render_audit().endpoint_lag_frames, None);
+        assert_eq!(
+            graph.last_pdc_failure(),
+            Some(GraphCompileError::PdcCapacityExceeded {
+                required_frames: 65_537,
+                capacity_frames: 65_536,
+            }),
+            "the void compatibility wrapper must keep failed admission observable"
+        );
+        assert_eq!(
+            graph
+                .tracks
+                .iter()
+                .map(|track| track.input_lag.load(Ordering::Acquire))
+                .collect::<Vec<_>>(),
+            before_inputs
+        );
+        assert_eq!(
+            graph
+                .latency_plan
+                .output_lags
+                .iter()
+                .map(|lag| lag.load(Ordering::Acquire))
+                .collect::<Vec<_>>(),
+            before_outputs
+        );
+        assert_eq!(
+            graph
+                .tracks
+                .iter()
+                .map(|track| track.chain_latency.load(Ordering::Acquire))
+                .collect::<Vec<_>>(),
+            before_chains
+        );
+        assert_eq!(
+            graph
+                .tracks
+                .iter()
+                .map(|track| track.main_output_delay.delay())
+                .collect::<Vec<_>>(),
+            before_main
+        );
+        assert_eq!(
+            graph
+                .sends
+                .iter()
+                .map(|send| send.delay.delay())
+                .collect::<Vec<_>>(),
+            before_sends
+        );
+        assert_eq!(
+            graph
+                .port_routes
+                .iter()
+                .map(|route| route.delay.delay())
+                .collect::<Vec<_>>(),
+            before_routes
+        );
+        processor
+            .latency_samples
+            .store(original_latency, Ordering::Release);
+        graph.resolve_pdc_checked().unwrap();
+        assert!(
+            graph
+                .track_output_scratch
+                .iter()
+                .all(|scratch| scratch.len() == graph.buffer_plan.frames_per_track)
+        );
+        assert!(graph.buffer_plan.frames_per_track < MAX_HOSTED_BLOCK_FRAMES * 16);
+        let bus_index = graph
+            .tracks
+            .iter()
+            .position(|track| track.id == bus_id)
+            .unwrap();
+        let mut output = vec![0.0; 512];
+        graph
+            .render_offline_block_checked_with_target(0, &mut output, Some(bus_index))
+            .unwrap();
+        let first_audible = output
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .position(|frame| frame[0].abs() > 1.0e-6);
+        assert_eq!(
+            first_audible,
+            Some(96),
+            "both ordinary sends must arrive at the Bus on the same frame"
+        );
+    }
+
+    #[test]
+    fn ordinary_send_chain_does_not_add_global_latency_to_every_source() {
+        let sample_rate = 48_000;
+        let media_id = MediaId::from_uuid(uuid::Uuid::from_u128(0xa211));
+        let clip_for = |track: TrackId| {
+            Clip::new(
+                ClipId::from_uuid(track.as_uuid()),
+                ClipPlacement::Absolute {
+                    start: SampleTime::ZERO,
+                },
+                ClipExtent::samples(512).unwrap(),
+                ClipContent::Audio(
+                    AudioClipContent::new(media_id, SampleTime::ZERO, 512, StretchMode::None)
+                        .unwrap(),
+                ),
+                ClipFades::default(),
+                Db::UNITY,
+            )
+            .unwrap()
+        };
+        let limiter = |instance, slot: &str| {
+            let mut effect = EffectInstance::new(
+                InstanceId::from_uuid(uuid::Uuid::from_u128(instance)),
+                PluginId {
+                    backend: PluginBackendKind::BuiltIn,
+                    id: "float.limiter".into(),
+                },
+                slot,
+                0,
+            );
+            effect.set_param("lookahead_ms".into(), 2.0);
+            effect.set_param("ceiling_db".into(), 0.0);
+            effect
+        };
+        let send_source_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xa212));
+        let reference_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xa213));
+        let first_bus_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xa214));
+        let output_bus_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xa215));
+        let send_source = Track::with_clips(
+            send_source_id,
+            TrackKind::Audio,
+            "Send source",
+            vec![clip_for(send_source_id)],
+            TrackMixState {
+                mute: true,
+                ..TrackMixState::default()
+            },
+        );
+        let reference = Track::from_parts(
+            reference_id,
+            TrackKind::Audio,
+            "192 frame reference",
+            vec![clip_for(reference_id)],
+            vec![limiter(0xa216, "first"), limiter(0xa217, "second")],
+            Vec::new(),
+            TrackMixState::default(),
+        );
+        let first_bus = Track::from_parts(
+            first_bus_id,
+            TrackKind::Bus,
+            "First bus",
+            Vec::new(),
+            vec![limiter(0xa218, "bus first")],
+            Vec::new(),
+            TrackMixState::default(),
+        );
+        let output_bus = Track::from_parts(
+            output_bus_id,
+            TrackKind::Bus,
+            "Output bus",
+            Vec::new(),
+            vec![limiter(0xa219, "bus second")],
+            Vec::new(),
+            TrackMixState::default(),
+        );
+        let meta = ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(uuid::Uuid::from_u128(0xa21a)),
+            sample_rate,
+            TempoMap::constant(sample_rate, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let project = Project::new(
+            meta,
+            vec![send_source, reference, first_bus, output_bus],
+            float_core::MixerState::with_sends(
+                None,
+                vec![
+                    SendRoute {
+                        source: send_source_id,
+                        destination: first_bus_id,
+                        gain: Db::UNITY,
+                        enabled: true,
+                        pre_fader: true,
+                        source_output: None,
+                        destination_input: None,
+                    },
+                    SendRoute {
+                        source: first_bus_id,
+                        destination: output_bus_id,
+                        gain: Db::UNITY,
+                        enabled: true,
+                        pre_fader: false,
+                        source_output: None,
+                        destination_input: None,
+                    },
+                ],
+            ),
+            vec![MediaAsset::new(
+                media_id,
+                None,
+                "media/proxy/send-chain.wav",
+                "send-chain",
+                MediaStorageMode::ProxyOnlyRecovered,
+            )],
+        )
+        .unwrap();
+        let media = PlaybackMedia::from([(
+            media_id,
+            MediaBuffer::new(
+                Arc::<[f32]>::from(
+                    (0..512)
+                        .map(|frame| if frame == 0 { 0.5 } else { 0.0 })
+                        .collect::<Vec<_>>(),
+                ),
+                1,
+                sample_rate,
+            )
+            .unwrap(),
+        )]);
+        let graph = GraphCompiler::default()
+            .compile(&project, &media, 1)
+            .unwrap();
+        let output_index = graph
+            .tracks
+            .iter()
+            .position(|track| track.id == output_bus_id)
+            .unwrap();
+        let mut output = vec![0.0; 1_024];
+        graph
+            .render_offline_block_checked_with_target(0, &mut output, Some(output_index))
+            .unwrap();
+        let first_audible = output
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .position(|frame| frame[0].abs() > 1.0e-6);
+        assert_eq!(
+            first_audible,
+            Some(192),
+            "Bus-to-Bus send path must preserve the declared 192-frame content time"
+        );
+    }
+
+    #[test]
+    fn master_latency_is_applied_once_after_non_master_send_alignment() {
+        let sample_rate = 48_000;
+        let media_id = MediaId::from_uuid(uuid::Uuid::from_u128(0xa22a));
+        let source_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xa22b));
+        let bus_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xa22c));
+        let master_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xa22d));
+        let limiter = |id, slot: &str, lookahead_ms| {
+            let mut effect = EffectInstance::new(
+                InstanceId::from_uuid(uuid::Uuid::from_u128(id)),
+                PluginId {
+                    backend: PluginBackendKind::BuiltIn,
+                    id: "float.limiter".into(),
+                },
+                slot,
+                0,
+            );
+            effect.set_param("lookahead_ms".into(), lookahead_ms);
+            effect.set_param("ceiling_db".into(), 0.0);
+            effect
+        };
+        let clip = Clip::new(
+            ClipId::from_uuid(uuid::Uuid::from_u128(0xa22e)),
+            ClipPlacement::Absolute {
+                start: SampleTime::ZERO,
+            },
+            ClipExtent::samples(1024).unwrap(),
+            ClipContent::Audio(
+                AudioClipContent::new(media_id, SampleTime::ZERO, 1024, StretchMode::None).unwrap(),
+            ),
+            ClipFades::default(),
+            Db::UNITY,
+        )
+        .unwrap();
+        let source = Track::from_parts(
+            source_id,
+            TrackKind::Audio,
+            "Send source",
+            vec![clip],
+            vec![limiter(0xa232, "source lookahead", 2.0)],
+            Vec::new(),
+            TrackMixState {
+                mute: true,
+                ..TrackMixState::default()
+            },
+        );
+        let bus = Track::from_parts(
+            bus_id,
+            TrackKind::Bus,
+            "Bus",
+            Vec::new(),
+            vec![limiter(0xa22f, "bus lookahead", 2.0)],
+            Vec::new(),
+            TrackMixState::default(),
+        );
+        let master = Track::from_parts(
+            master_id,
+            TrackKind::Master,
+            "Master",
+            Vec::new(),
+            vec![limiter(0xa230, "master lookahead", 5.333333)],
+            Vec::new(),
+            TrackMixState::default(),
+        );
+        let meta = ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(uuid::Uuid::from_u128(0xa231)),
+            sample_rate,
+            TempoMap::constant(sample_rate, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let project = Project::new(
+            meta,
+            vec![source, bus, master],
+            float_core::MixerState::with_sends(
+                Some(master_id),
+                vec![SendRoute {
+                    source: source_id,
+                    destination: bus_id,
+                    gain: Db::UNITY,
+                    enabled: true,
+                    pre_fader: true,
+                    source_output: None,
+                    destination_input: None,
+                }],
+            ),
+            vec![MediaAsset::new(
+                media_id,
+                None,
+                "media/proxy/master-latency.wav",
+                "master-latency",
+                MediaStorageMode::ProxyOnlyRecovered,
+            )],
+        )
+        .unwrap();
+        let media = PlaybackMedia::from([(
+            media_id,
+            MediaBuffer::new(
+                Arc::<[f32]>::from(
+                    (0..1024)
+                        .map(|frame| match frame {
+                            0 => 0.25,
+                            1 => f32::NAN,
+                            _ => 0.0,
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                1,
+                sample_rate,
+            )
+            .unwrap(),
+        )]);
+        let graph = GraphCompiler::default()
+            .compile(&project, &media, 1)
+            .unwrap();
+        let audit = graph.render_audit();
+        assert_eq!(audit.endpoint_lag_frames, Some(448));
+        assert_eq!(audit.generation, 1);
+        assert_eq!(audit.sample_rate, sample_rate);
+        assert!(audit.latency_plan_bytes.starts_with(b"{\"edge_delays\""));
+        let mut output = vec![0.0; 2048];
+        graph.render_offline_block_checked(0, &mut output).unwrap();
+        assert!(output.iter().all(|sample| sample.is_finite()));
+        assert!(
+            graph
+                .render_audit()
+                .nonfinite_samples_before_sanitization
+                .unwrap()
+                > 0
+        );
+        assert_eq!(audit.plugin_fallback_blocks, Some(0));
+        assert_eq!(audit.dropped_events, Some(0));
+        let same_plan = GraphCompiler::default()
+            .compile(&project, &media, 2)
+            .unwrap()
+            .render_audit();
+        assert_ne!(audit.generation, same_plan.generation);
+        assert_eq!(audit.latency_plan_hash, same_plan.latency_plan_hash);
+        assert!(!graph.inject_reported_latency_for_test(
+            InstanceId::from_uuid(uuid::Uuid::from_u128(0xa230)),
+            300,
+        ));
+        assert_ne!(
+            audit.latency_plan_hash,
+            graph.render_audit().latency_plan_hash
+        );
+        let frames = output
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|frame| frame[0])
+            .collect::<Vec<_>>();
+        let energy_frame = frames.iter().position(|sample| sample.abs() > 1.0e-6);
+        assert_eq!(
+            energy_frame,
+            Some(448),
+            "192 branch frames + 256 master frames"
+        );
+        assert!(
+            frames[448].abs() > 0.1,
+            "the delayed impulse must retain signal amplitude"
+        );
+        assert!(frames[..448].iter().all(|sample| sample.abs() <= 1.0e-6));
+    }
+
+    #[test]
+    fn bypassed_processor_keeps_its_declared_latency_in_the_compiled_plan() {
+        let sample_rate = 48_000;
+        let track_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xa221));
+        let media_id = MediaId::from_uuid(uuid::Uuid::from_u128(0xa224));
+        let mut limiter = EffectInstance::new(
+            InstanceId::from_uuid(uuid::Uuid::from_u128(0xa222)),
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.limiter".into(),
+            },
+            "lookahead",
+            0,
+        );
+        limiter.set_param("lookahead_ms".into(), 2.0);
+        limiter.set_param("ceiling_db".into(), 0.0);
+        let mut serialized = serde_json::to_value(&limiter).unwrap();
+        serialized["enabled"] = serde_json::Value::Bool(false);
+        let bypassed: EffectInstance = serde_json::from_value(serialized).unwrap();
+        let track = Track::from_parts(
+            track_id,
+            TrackKind::Audio,
+            "Bypassed lookahead",
+            vec![
+                Clip::new(
+                    ClipId::from_uuid(uuid::Uuid::from_u128(0xa225)),
+                    ClipPlacement::Absolute {
+                        start: SampleTime::ZERO,
+                    },
+                    ClipExtent::samples(256).unwrap(),
+                    ClipContent::Audio(
+                        AudioClipContent::new(media_id, SampleTime::ZERO, 256, StretchMode::None)
+                            .unwrap(),
+                    ),
+                    ClipFades::default(),
+                    Db::UNITY,
+                )
+                .unwrap(),
+            ],
+            vec![bypassed],
+            Vec::new(),
+            TrackMixState::default(),
+        );
+        let meta = ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(uuid::Uuid::from_u128(0xa223)),
+            sample_rate,
+            TempoMap::constant(sample_rate, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let project = Project::new(
+            meta,
+            vec![track],
+            float_core::MixerState::default(),
+            vec![MediaAsset::new(
+                media_id,
+                None,
+                "media/proxy/bypassed-lookahead.wav",
+                "bypassed-lookahead",
+                MediaStorageMode::ProxyOnlyRecovered,
+            )],
+        )
+        .unwrap();
+        let media = PlaybackMedia::from([(
+            media_id,
+            MediaBuffer::new(
+                Arc::<[f32]>::from(
+                    (0..256)
+                        .map(|frame| if frame == 0 { 0.25 } else { 0.0 })
+                        .collect::<Vec<_>>(),
+                ),
+                1,
+                sample_rate,
+            )
+            .unwrap(),
+        )]);
+        let graph = GraphCompiler::default()
+            .compile(&project, &media, 1)
+            .unwrap();
+
+        assert_eq!(
+            graph.tracks[0].chain_latency.load(Ordering::Acquire),
+            96,
+            "bypass must retain the processor's dry-path latency"
+        );
+        let mut output = vec![0.0; 512];
+        graph.render_offline_block_checked(0, &mut output).unwrap();
+        let frames = output
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|frame| frame[0])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            frames.iter().position(|sample| sample.abs() > 1.0e-6),
+            Some(96),
+            "bypassed dry output must follow its declared 96-frame latency"
+        );
+        assert!(frames[96].abs() > 0.2);
+    }
+}
+
+#[cfg(test)]
+mod audio_v2_semantic_production_profile {
+    use super::*;
+    use float_core::{
+        AudioClipContent, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement, Db,
+        EffectInstance, MediaAsset, MediaId, MediaStorageMode, MixerState, PluginBackendKind,
+        PluginId, ProjectId, ProjectMeta, SampleTime, SendRoute, StretchMode, Track, TrackMixState,
+    };
+
+    fn limiter(instance: u128, lookahead_frames: u32) -> EffectInstance {
+        let mut effect = EffectInstance::new(
+            InstanceId::from_uuid(uuid::Uuid::from_u128(instance)),
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.limiter".into(),
+            },
+            format!("limiter-{instance}"),
+            0,
+        );
+        effect.set_param(
+            "lookahead_ms".into(),
+            f64::from(lookahead_frames) * 1000.0 / 48_000.0,
+        );
+        effect.set_param("ceiling_db".into(), 0.0);
+        effect
+    }
+
+    fn production_fixture(bypass: bool) -> (Project, PlaybackMedia, TrackId, TrackId, TrackId) {
+        let sample_rate = 48_000;
+        let media_id = MediaId::from_uuid(uuid::Uuid::from_u128(0xb001));
+        let track_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xb002));
+        let dry_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xb003));
+        let bus_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xb004));
+        let master_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xb005));
+        let clip = |id: TrackId| {
+            Clip::new(
+                ClipId::from_uuid(id.as_uuid()),
+                ClipPlacement::Absolute {
+                    start: SampleTime::ZERO,
+                },
+                ClipExtent::samples(1024).unwrap(),
+                ClipContent::Audio(
+                    AudioClipContent::new(media_id, SampleTime::ZERO, 1024, StretchMode::None)
+                        .unwrap(),
+                ),
+                ClipFades::default(),
+                Db::UNITY,
+            )
+            .unwrap()
+        };
+        let mut a_limiter = limiter(0xb006, 128);
+        if bypass {
+            let mut value = serde_json::to_value(a_limiter).unwrap();
+            value["enabled"] = serde_json::Value::Bool(false);
+            a_limiter = serde_json::from_value(value).unwrap();
+        }
+        let a = Track::from_parts(
+            track_id,
+            TrackKind::Audio,
+            "A",
+            vec![clip(track_id)],
+            vec![a_limiter],
+            Vec::new(),
+            TrackMixState::default(),
+        );
+        let dry = Track::with_clips(
+            dry_id,
+            TrackKind::Audio,
+            "dry B",
+            vec![clip(dry_id)],
+            TrackMixState::default(),
+        );
+        let bus = Track::from_parts(
+            bus_id,
+            TrackKind::Bus,
+            "Bus",
+            Vec::new(),
+            vec![limiter(0xb007, 64)],
+            Vec::new(),
+            TrackMixState::default(),
+        );
+        let master = Track::from_parts(
+            master_id,
+            TrackKind::Master,
+            "Master",
+            Vec::new(),
+            vec![limiter(0xb008, 256)],
+            Vec::new(),
+            TrackMixState::default(),
+        );
+        let sends = vec![(track_id, bus_id), (bus_id, master_id), (dry_id, master_id)]
+            .into_iter()
+            .map(|(source, destination)| SendRoute {
+                source,
+                destination,
+                gain: Db::UNITY,
+                enabled: true,
+                pre_fader: false,
+                source_output: None,
+                destination_input: None,
+            })
+            .collect();
+        let meta = ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(uuid::Uuid::from_u128(0xb009)),
+            sample_rate,
+            TempoMap::constant(sample_rate, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let project = Project::new(
+            meta,
+            vec![a, dry, bus, master],
+            MixerState::with_sends(Some(master_id), sends),
+            vec![MediaAsset::new(
+                media_id,
+                None,
+                "media/proxy/semantic-production.wav",
+                "semantic-production",
+                MediaStorageMode::ProxyOnlyRecovered,
+            )],
+        )
+        .unwrap();
+        let mut samples = vec![0.0; 2048];
+        samples[0] = 0.25;
+        samples[1] = -0.125;
+        let media = PlaybackMedia::from([(
+            media_id,
+            MediaBuffer::new(Arc::<[f32]>::from(samples), 2, sample_rate).unwrap(),
+        )]);
+        (project, media, track_id, dry_id, bus_id)
+    }
+
+    #[test]
+    fn strict_profile_rejects_track_parameter_event_before_mutating_the_frozen_mix() {
+        let (project, media, a, _, _) = production_fixture(false);
+        let graph = GraphCompiler::new()
+            .with_strict_supported_profile()
+            .compile(&project, &media, 98)
+            .unwrap();
+        let track = graph.tracks.iter().find(|track| track.id == a).unwrap();
+        let before = track.gain_db_bits.load(Ordering::Acquire);
+        graph.apply_event(BlockEvent {
+            sample_offset: 0,
+            event: RtEvent::SetParam {
+                track: a,
+                parameter: RtTrackParameter::GainDb,
+                value: -6.0,
+                write: None,
+            },
+        });
+        assert_eq!(
+            track.gain_db_bits.load(Ordering::Acquire),
+            before,
+            "static semantic mix must not be mutated by an accepted RT event"
+        );
+        assert_eq!(graph.static_rebuild_required_event_count(), 1);
+        assert!(graph.validate_publication_contract().is_ok());
+    }
+
+    #[test]
+    fn strict_profile_compiles_semantic_latency_into_actual_pdc_and_impulse_render() {
+        let (project, media, a, _dry, bus) = production_fixture(false);
+        let graph = GraphCompiler::new()
+            .with_strict_supported_profile()
+            .compile(&project, &media, 91)
+            .unwrap();
+        let a_index = graph.tracks.iter().position(|track| track.id == a).unwrap();
+        let bus_index = graph
+            .tracks
+            .iter()
+            .position(|track| track.id == bus)
+            .unwrap();
+        let master_index = graph.master.unwrap();
+        assert_eq!(
+            graph.tracks[a_index].chain_latency.load(Ordering::Acquire),
+            128
+        );
+        assert_eq!(
+            graph.tracks[bus_index]
+                .chain_latency
+                .load(Ordering::Acquire),
+            64
+        );
+        assert_eq!(
+            graph.tracks[bus_index].input_lag.load(Ordering::Acquire),
+            128,
+            "bus input arrives after the 128-frame source processor"
+        );
+        assert_eq!(
+            graph.latency_plan.output_lags[bus_index].load(Ordering::Acquire),
+            192,
+            "bus output adds its own 64-frame processor"
+        );
+        assert_eq!(
+            graph.tracks[master_index].input_lag.load(Ordering::Acquire),
+            192
+        );
+        assert_eq!(
+            graph.tracks[master_index]
+                .chain_latency
+                .load(Ordering::Acquire),
+            256
+        );
+        assert_eq!(
+            graph.latency_plan.output_lags[master_index].load(Ordering::Acquire),
+            448
+        );
+        let processor = &graph.tracks[a_index].processors[0];
+        let revision = graph.parameter_revision();
+        assert!(!graph.can_set_effect_enabled(&[(processor.instance_id, false)]));
+        assert!(!graph.set_effect_enabled(&[(processor.instance_id, false)]));
+        assert!(
+            graph
+                .queued_parameter_target(processor.instance_id, "lookahead_ms")
+                .is_none()
+        );
+        assert!(!graph.update_effect_parameters(&[(
+            processor.instance_id,
+            "lookahead_ms".into(),
+            4.0,
+        )]));
+        assert!(!processor.is_bypassed());
+        assert_eq!(graph.parameter_revision(), revision);
+        graph.apply_event(BlockEvent {
+            sample_offset: 0,
+            event: RtEvent::SetPluginParam {
+                instance: processor.instance_id,
+                parameter: crate::event::RtPluginParameter::BuiltinParamId(1),
+                value: 4.0,
+                write: AutomationWrite::Commit,
+            },
+        });
+        assert_eq!(graph.static_rebuild_required_event_count(), 1);
+        assert_eq!(graph.parameter_revision(), revision);
+        let mut actual = vec![0.0; 2048];
+        graph.render_offline_block_checked(0, &mut actual).unwrap();
+        let mut expected = vec![0.0; actual.len()];
+        expected[448 * 2] = 0.75;
+        expected[448 * 2 + 1] = -0.375;
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn strict_profile_rejects_active_fader_and_pan_automation_without_legacy_fallback() {
+        let (project, media, a, _, _) = production_fixture(false);
+        for target in [
+            AutomationTarget::TrackFader { track: a },
+            AutomationTarget::TrackPan { track: a },
+        ] {
+            let lane = float_core::AutomationLane::new(
+                float_core::AutomationLaneId::from_uuid(uuid::Uuid::from_u128(0xb00b)),
+                target,
+                float_core::AutomationTimebase::Musical,
+            );
+            let mut tracks = project.tracks().to_vec();
+            let track = &tracks[0];
+            tracks[0] = Track::from_parts(
+                track.id(),
+                track.kind(),
+                track.name(),
+                track.clips().to_vec(),
+                track.chain().to_vec(),
+                vec![lane],
+                TrackMixState {
+                    volume: track.volume(),
+                    pan: track.pan(),
+                    mute: track.mute(),
+                    solo: track.solo(),
+                },
+            );
+            let candidate = Project::new(
+                project.meta().clone(),
+                tracks,
+                project.mixer().clone(),
+                project.pool().to_vec(),
+            )
+            .unwrap();
+            assert!(GraphCompiler::new().compile(&candidate, &media, 99).is_ok());
+            assert!(
+                matches!(
+                    GraphCompiler::new()
+                        .with_strict_supported_profile()
+                        .compile(&candidate, &media, 100),
+                    Err(GraphCompileError::UnsupportedProfile {
+                        feature: "active automation",
+                        ..
+                    })
+                ),
+                "unqualified active track automation must not enter the static profile"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_profile_rejects_unknown_builtin_without_fabricating_capabilities() {
+        let (project, media, _, _, _) = production_fixture(false);
+        let missing = EffectInstance::new(
+            InstanceId::from_uuid(uuid::Uuid::from_u128(0xb00a)),
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.unknown-test-effect".into(),
+            },
+            "unknown builtin",
+            1,
+        );
+        let mut tracks = project.tracks().to_vec();
+        let track = &tracks[0];
+        tracks[0] = Track::from_parts(
+            track.id(),
+            track.kind(),
+            track.name(),
+            track.clips().to_vec(),
+            vec![missing],
+            track.automation().to_vec(),
+            TrackMixState {
+                volume: track.volume(),
+                pan: track.pan(),
+                mute: track.mute(),
+                solo: track.solo(),
+            },
+        );
+        let project = Project::new(
+            project.meta().clone(),
+            tracks,
+            project.mixer().clone(),
+            project.pool().to_vec(),
+        )
+        .unwrap();
+
+        assert!(GraphCompiler::new().compile(&project, &media, 94).is_ok());
+        assert!(matches!(
+            GraphCompiler::new()
+                .with_strict_supported_profile()
+                .compile(&project, &media, 95),
+            Err(GraphCompileError::UnsupportedProfile {
+                feature: "compiled processor instance",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn semantic_production_snapshot_is_sealed_for_publication() {
+        let (project, media, _, _, _) = production_fixture(false);
+        let mut graph = GraphCompiler::new()
+            .with_strict_supported_profile()
+            .compile(&project, &media, 96)
+            .unwrap();
+        graph.corrupt_semantic_latency_snapshot_for_test();
+        assert_eq!(
+            graph.validate_publication_contract(),
+            Err(GraphCompileError::PreparedContractMismatch)
+        );
+    }
+
+    #[test]
+    fn mixed_audio_bus_semantic_schedule_rejects_a_different_structural_order() {
+        let (project, media, _, _, bus_id) = production_fixture(false);
+        let mut tracks = project.tracks().to_vec();
+        tracks.rotate_right(1);
+        let project = Project::new(
+            project.meta().clone(),
+            tracks,
+            project.mixer().clone(),
+            project.pool().to_vec(),
+        )
+        .unwrap();
+        let graph = GraphCompiler::new()
+            .with_strict_supported_profile()
+            .compile(&project, &media, 97)
+            .unwrap();
+        let bus_index = graph
+            .tracks
+            .iter()
+            .position(|track| track.id == bus_id)
+            .unwrap();
+        let audio_index = graph
+            .tracks
+            .iter()
+            .position(|track| track.id == TrackId::from_uuid(uuid::Uuid::from_u128(0xb002)))
+            .unwrap();
+        assert!(
+            graph
+                .graph_ir
+                .serial_order
+                .iter()
+                .position(|&index| index == audio_index)
+                < graph
+                    .graph_ir
+                    .serial_order
+                    .iter()
+                    .position(|&index| index == bus_index)
+        );
+        let dry_index = graph
+            .tracks
+            .iter()
+            .position(|track| track.id == TrackId::from_uuid(uuid::Uuid::from_u128(0xb003)))
+            .unwrap();
+        let conflicting = vec![bus_index, audio_index, dry_index];
+        assert!(matches!(
+            GraphIR::compile(
+                graph.generation,
+                &graph.tracks,
+                &graph.sends,
+                &graph.port_routes,
+                &graph.buffer_plan,
+                &conflicting,
+            ),
+            Err(GraphCompileError::PreparedContractMismatch)
+        ));
+    }
+
+    #[test]
+    fn strict_profile_rejects_bypass_while_legacy_keeps_its_existing_behavior() {
+        let (project, media, _, _, _) = production_fixture(true);
+        assert!(matches!(
+            GraphCompiler::new()
+                .with_strict_supported_profile()
+                .compile(&project, &media, 92),
+            Err(GraphCompileError::UnsupportedProfile {
+                feature: "bypassed processor",
+                ..
+            })
+        ));
+        assert!(GraphCompiler::new().compile(&project, &media, 93).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod audio_v2_r3_transport_map_integration {
+    use super::*;
+    use float_core::{
+        AudioClipContent, AutomationLane, Clip, ClipContent, ClipExtent, ClipFades, ClipId,
+        ClipPlacement, Db, EffectInstance, MediaAsset, MediaId, MediaStorageMode,
+        PluginBackendKind, PluginId, ProjectId, ProjectMeta, SampleTime, SendRoute, StretchMode,
+        TimeSignature, Track, TrackMixState,
+    };
+
+    #[test]
+    fn downstream_automation_step_follows_upstream_processor_content_latency() {
+        let sample_rate = 48_000;
+        let media_id = MediaId::from_uuid(uuid::Uuid::from_u128(0xa241));
+        let track_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xa242));
+        let limiter_id = InstanceId::from_uuid(uuid::Uuid::from_u128(0xa243));
+        let compressor_id = InstanceId::from_uuid(uuid::Uuid::from_u128(0xa244));
+        let mut limiter = EffectInstance::new(
+            limiter_id,
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.limiter".into(),
+            },
+            "lookahead",
+            0,
+        );
+        limiter.set_param("lookahead_ms".into(), 2.0);
+        limiter.set_param("ceiling_db".into(), 0.0);
+        let mut compressor = EffectInstance::new(
+            compressor_id,
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.comp".into(),
+            },
+            "compressor",
+            1,
+        );
+        compressor.set_param("threshold_db".into(), 0.0);
+        compressor.set_param("ratio".into(), 1.0);
+        compressor.set_param("makeup_gain_db".into(), 0.0);
+        let lane: AutomationLane = serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::from_u128(0xa245),
+            "target": {
+                "kind": "plugin",
+                "instance_id": compressor_id,
+                "stable_slot_id": "compressor",
+                "plugin_id": {"backend": "built_in", "id": "float.comp"},
+                "param_id": "makeup_gain_db"
+            },
+            "timebase": "absolute_sample",
+            "state": {"state": "active"},
+            "points": [
+                {"at": {"type": "absolute", "start": 0}, "value": 0.1, "curve": {"curve": "hold"}},
+                {"at": {"type": "absolute", "start": 200}, "value": 6.0, "curve": {"curve": "hold"}}
+            ]
+        }))
+        .unwrap();
+        let clip = Clip::new(
+            ClipId::from_uuid(uuid::Uuid::from_u128(0xa246)),
+            ClipPlacement::Absolute {
+                start: SampleTime::ZERO,
+            },
+            ClipExtent::samples(512).unwrap(),
+            ClipContent::Audio(
+                AudioClipContent::new(media_id, SampleTime::ZERO, 512, StretchMode::None).unwrap(),
+            ),
+            ClipFades::default(),
+            Db::UNITY,
+        )
+        .unwrap();
+        let track = Track::from_parts(
+            track_id,
+            TrackKind::Audio,
+            "Automation latency",
+            vec![clip],
+            vec![limiter, compressor],
+            vec![lane],
+            TrackMixState::default(),
+        );
+        let meta = ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(uuid::Uuid::from_u128(0xa247)),
+            sample_rate,
+            TempoMap::constant(sample_rate, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let project = Project::new(
+            meta,
+            vec![track],
+            float_core::MixerState::default(),
+            vec![MediaAsset::new(
+                media_id,
+                None,
+                "media/proxy/automation-latency.wav",
+                "automation-latency",
+                MediaStorageMode::ProxyOnlyRecovered,
+            )],
+        )
+        .unwrap();
+        let media = PlaybackMedia::from([(
+            media_id,
+            MediaBuffer::new(Arc::<[f32]>::from(vec![0.1_f32; 512]), 1, sample_rate).unwrap(),
+        )]);
+        let graph = GraphCompiler::default()
+            .compile(&project, &media, 1)
+            .unwrap();
+        assert_eq!(project.tracks()[0].automation().len(), 1);
+        assert_eq!(
+            project.tracks()[0].automation()[0].state(),
+            &float_core::AutomationLaneState::Active
+        );
+        assert!(
+            graph.tracks[0]
+                .processors
+                .iter()
+                .any(|processor| processor.instance_id == compressor_id)
+        );
+        assert_eq!(graph.tracks[0].automation.len(), 1);
+        let mut output = vec![0.0; 1024];
+        graph.render_offline_block_checked(0, &mut output).unwrap();
+        let frames = output
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|frame| frame[0])
+            .collect::<Vec<_>>();
+        assert!(frames[199].abs() < 0.12);
+        assert!(frames[295].abs() < 0.12);
+        assert!(
+            frames[296] > 0.18,
+            "6 dB automation must follow the 96-frame content latency; samples: {} {} {}",
+            frames[199],
+            frames[295],
+            frames[296]
+        );
+
+        // Revisit the same 64-sample loop span while the node input is 128
+        // rendered frames behind. The third pass must recover timeline zero
+        // through the graph's transport history.
+        let graph = GraphCompiler::default()
+            .compile(&project, &media, 2)
+            .unwrap();
+        graph.tracks[0].input_lag.store(128, Ordering::Release);
+        let mut first_pass = vec![0.0; 128];
+        let mut second_pass = vec![0.0; 128];
+        let mut third_pass = vec![0.0; 128];
+        let mut fourth_pass = vec![0.0; 128];
+        graph
+            .render_offline_block_checked(0, &mut first_pass)
+            .unwrap();
+        graph
+            .render_offline_block_checked(0, &mut second_pass)
+            .unwrap();
+        graph
+            .render_offline_block_checked(0, &mut third_pass)
+            .unwrap();
+        graph
+            .render_offline_block_checked(0, &mut fourth_pass)
+            .unwrap();
+        assert!(first_pass.iter().all(|sample| sample.abs() < 1e-6));
+        assert!(second_pass.iter().all(|sample| sample.abs() < 1e-6));
+        assert!(
+            fourth_pass[64] > 0.08,
+            "the fourth short-loop pass must emit the timeline-zero sample after processor latency, got {}",
+            fourth_pass[64]
+        );
+    }
+
+    #[test]
+    fn planner_derived_bus_automation_follows_multiple_short_loops() {
+        run_planner_loop_automation("bus");
+    }
+
+    #[test]
+    fn planner_derived_source_prefix_automation_follows_multiple_short_loops() {
+        run_planner_loop_automation("source");
+    }
+
+    #[test]
+    fn planner_derived_bus_fader_follows_multiple_short_loops() {
+        run_planner_loop_automation("fader");
+    }
+
+    #[test]
+    fn planner_derived_master_automation_follows_multiple_short_loops() {
+        run_planner_loop_automation("master");
+    }
+
+    #[test]
+    fn planner_derived_foreign_bus_automation_matches_looped_stereo_content() {
+        run_planner_loop_automation("foreign_bus");
+    }
+
+    #[test]
+    fn planner_derived_foreign_source_automation_matches_looped_stereo_content() {
+        run_planner_loop_automation("foreign_source");
+    }
+
+    #[test]
+    fn planner_derived_foreign_master_automation_matches_looped_stereo_content() {
+        run_planner_loop_automation("foreign_master");
+    }
+
+    #[test]
+    fn planner_rejects_latency_beyond_transport_history() {
+        run_planner_loop_automation("history");
+    }
+
+    fn run_planner_loop_automation(location: &str) {
+        let foreign = matches!(
+            location,
+            "foreign_source" | "foreign_bus" | "foreign_master"
+        );
+        let sample_rate = 48_000;
+        let media_id = MediaId::from_uuid(uuid::Uuid::from_u128(0xa251));
+        let source_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xa252));
+        let bus_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xa253));
+        let master_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xa259));
+        let limiter_id = InstanceId::from_uuid(uuid::Uuid::from_u128(0xa254));
+        let compressor_id = InstanceId::from_uuid(uuid::Uuid::from_u128(0xa255));
+        let unity_id = InstanceId::from_uuid(uuid::Uuid::from_u128(0xa25a));
+        let mut limiter = EffectInstance::new(
+            limiter_id,
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.limiter".into(),
+            },
+            "lookahead",
+            0,
+        );
+        limiter.set_param("lookahead_ms".into(), 2.0);
+        limiter.set_param("ceiling_db".into(), 0.0);
+        let mut compressor = EffectInstance::new(
+            compressor_id,
+            PluginId {
+                backend: if foreign {
+                    PluginBackendKind::Vst3
+                } else {
+                    PluginBackendKind::BuiltIn
+                },
+                id: if foreign {
+                    CONTEXT_GAIN_TEST_PLUGIN_ID.into()
+                } else {
+                    "float.comp".into()
+                },
+            },
+            "compressor",
+            0,
+        );
+        if foreign {
+            compressor.set_param("gain".into(), 0.25);
+        } else {
+            compressor.set_param("threshold_db".into(), 0.0);
+            compressor.set_param("ratio".into(), 1.0);
+            compressor.set_param("makeup_gain_db".into(), 0.0);
+        }
+        let mut unity = EffectInstance::new(
+            unity_id,
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.comp".into(),
+            },
+            "unity-after-foreign",
+            0,
+        );
+        unity.set_param("threshold_db".into(), 0.0);
+        unity.set_param("ratio".into(), 1.0);
+        unity.set_param("makeup_gain_db".into(), 0.0);
+        let lane: AutomationLane = serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::from_u128(0xa256),
+            "target": if location == "fader" {
+                serde_json::json!({"kind":"track_fader", "track":bus_id})
+            } else {
+                serde_json::json!({"kind":"plugin", "instance_id":compressor_id,
+                    "stable_slot_id":"compressor",
+                    "plugin_id": if foreign { serde_json::json!({"backend":"vst3","id":CONTEXT_GAIN_TEST_PLUGIN_ID}) } else { serde_json::json!({"backend":"built_in","id":"float.comp"}) },
+                    "param_id": if foreign { "gain" } else { "makeup_gain_db" }})
+            },
+            "timebase":"absolute_sample", "state":{"state":"active"},
+            "points":[
+                {"at":{"type":"absolute","start":0},"value": if foreign { 0.25 } else { 0.1 },"curve":{"curve":"hold"}},
+                {"at":{"type":"absolute","start":32},"value": if foreign { 0.75 } else { 6.0 },"curve":{"curve":"hold"}}
+            ]
+        }))
+        .unwrap();
+        let clip = Clip::new(
+            ClipId::from_uuid(uuid::Uuid::from_u128(0xa257)),
+            ClipPlacement::Absolute {
+                start: SampleTime::ZERO,
+            },
+            ClipExtent::samples(512).unwrap(),
+            ClipContent::Audio(
+                AudioClipContent::new(media_id, SampleTime::ZERO, 512, StretchMode::None).unwrap(),
+            ),
+            ClipFades::default(),
+            Db::UNITY,
+        )
+        .unwrap();
+        let source = Track::from_parts(
+            source_id,
+            TrackKind::Audio,
+            "Source",
+            vec![clip],
+            if location == "source" || location == "foreign_source" {
+                if foreign {
+                    vec![limiter, compressor.clone(), unity.clone()]
+                } else {
+                    vec![limiter, compressor.clone()]
+                }
+            } else {
+                vec![limiter]
+            },
+            if location == "source" || location == "foreign_source" {
+                vec![lane.clone()]
+            } else {
+                Vec::new()
+            },
+            TrackMixState::default(),
+        );
+        let bus = Track::from_parts(
+            bus_id,
+            TrackKind::Bus,
+            "Bus",
+            Vec::new(),
+            if location == "bus" || location == "foreign_bus" {
+                if foreign {
+                    vec![compressor.clone(), unity.clone()]
+                } else {
+                    vec![compressor.clone()]
+                }
+            } else {
+                Vec::new()
+            },
+            if location == "bus" || location == "foreign_bus" || location == "fader" {
+                vec![lane.clone()]
+            } else {
+                Vec::new()
+            },
+            TrackMixState::default(),
+        );
+        let mut tracks = vec![source, bus];
+        if location == "master" || location == "foreign_master" || foreign {
+            tracks.push(Track::from_parts(
+                master_id,
+                TrackKind::Master,
+                "Master",
+                vec![],
+                if location == "master" || location == "foreign_master" {
+                    if foreign {
+                        vec![compressor.clone(), unity.clone()]
+                    } else {
+                        vec![compressor.clone()]
+                    }
+                } else {
+                    Vec::new()
+                },
+                if location == "master" || location == "foreign_master" {
+                    vec![lane.clone()]
+                } else {
+                    Vec::new()
+                },
+                TrackMixState::default(),
+            ));
+        }
+        let tempo_map = if foreign {
+            TempoMap::new(
+                sample_rate,
+                vec![
+                    float_core::TempoSegment::new(BeatTick::ZERO, SampleTime::ZERO, 120.0).unwrap(),
+                    float_core::TempoSegment::new(
+                        BeatTick::new(960).unwrap(),
+                        SampleTime::new(24).unwrap(),
+                        60.0,
+                    )
+                    .unwrap(),
+                ],
+            )
+            .unwrap()
+        } else {
+            TempoMap::constant(sample_rate, 120.0).unwrap()
+        };
+        let meta = ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(uuid::Uuid::from_u128(0xa258)),
+            sample_rate,
+            tempo_map,
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let project_state = (
+            meta,
+            tracks,
+            float_core::MixerState::with_sends(
+                if foreign { Some(master_id) } else { None },
+                vec![SendRoute {
+                    source: source_id,
+                    destination: bus_id,
+                    gain: Db::UNITY,
+                    enabled: true,
+                    pre_fader: false,
+                    source_output: None,
+                    destination_input: None,
+                }],
+            ),
+            vec![MediaAsset::new(
+                media_id,
+                None,
+                "media/proxy/loop-automation.wav",
+                "loop-automation",
+                MediaStorageMode::ProxyOnlyRecovered,
+            )],
+        );
+        let project = if foreign {
+            Project::with_project_state(
+                project_state.0,
+                project_state.1,
+                project_state.2,
+                project_state.3,
+                Vec::new(),
+                Vec::new(),
+                float_core::LoopRegion::new(true, 0, 64).unwrap(),
+            )
+        } else {
+            Project::new(
+                project_state.0,
+                project_state.1,
+                project_state.2,
+                project_state.3,
+            )
+        }
+        .unwrap();
+        let media = PlaybackMedia::from([(
+            media_id,
+            MediaBuffer::new(
+                Arc::<[f32]>::from(if foreign {
+                    (0..512)
+                        .flat_map(|frame| {
+                            [0.02 + frame as f32 * 0.0001, -0.04 - frame as f32 * 0.0001]
+                        })
+                        .collect()
+                } else {
+                    vec![0.1_f32; 512]
+                }),
+                if foreign { 2 } else { 1 },
+                sample_rate,
+            )
+            .unwrap(),
+        )]);
+        let mut graph = GraphCompiler::default()
+            .compile(&project, &media, 1)
+            .unwrap();
+        if foreign {
+            let stage_payload_bytes = graph
+                .tracks
+                .iter()
+                .filter_map(|track| track.staged.as_ref())
+                .map(|staged| {
+                    let atomic = std::mem::size_of::<AtomicU32>();
+                    staged.plane_left.len() * atomic
+                        + staged.plane_right.len() * atomic
+                        + staged
+                            .segments
+                            .iter()
+                            .map(|segment| match segment {
+                                StageSegment::Foreign(stage) => {
+                                    let buses = [&stage.inputs, &stage.outputs, &stage.aligned];
+                                    buses
+                                        .iter()
+                                        .flat_map(|set| set.iter())
+                                        .map(|bus| (bus.left().len() + bus.right().len()) * atomic)
+                                        .sum::<usize>()
+                                        + stage.previous_left.len() * atomic
+                                        + stage.previous_right.len() * atomic
+                                        + stage
+                                            .fifos
+                                            .iter()
+                                            .flat_map(|pair| pair.iter())
+                                            .map(crate::bus_stage::LatencyFifo::allocated_bytes)
+                                            .sum::<usize>()
+                                }
+                                StageSegment::BuiltIn { .. } => 0,
+                            })
+                            .sum::<usize>()
+                })
+                .sum::<usize>();
+            let track_scratch_bytes = [
+                &graph.track_output_scratch,
+                &graph.track_pre_fader_scratch,
+                &graph.track_send_output_scratch,
+            ]
+            .iter()
+            .flat_map(|planes| planes.iter())
+            .map(|plane| plane.len() * std::mem::size_of::<AtomicStereoSample>())
+            .sum::<usize>();
+            let persistent_bytes = graph
+                .tracks
+                .iter()
+                .map(|track| {
+                    track.main_output_delay.allocated_bytes()
+                        + track
+                            .route_tap
+                            .as_ref()
+                            .map_or(0, RouteTap::allocated_bytes)
+                })
+                .sum::<usize>()
+                + graph
+                    .sends
+                    .iter()
+                    .map(|send| send.delay.allocated_bytes())
+                    .sum::<usize>()
+                + graph
+                    .port_routes
+                    .iter()
+                    .map(|route| route.delay.allocated_bytes())
+                    .sum::<usize>();
+            let workspace_bytes = (graph.latency_plan.output_lags.len()
+                + graph.latency_plan.candidates.input_lags.len()
+                + graph.latency_plan.candidates.output_lags.len()
+                + graph.latency_plan.candidates.chain_latencies.len())
+                * std::mem::size_of::<AtomicU32>()
+                + std::mem::size_of::<AtomicU64>()
+                + crate::transport_map::allocated_bytes();
+            let observed_payload_bytes =
+                track_scratch_bytes + stage_payload_bytes + persistent_bytes + workspace_bytes;
+            assert_eq!(
+                graph.buffer_plan.stage_payload_bytes, stage_payload_bytes,
+                "stage payload count must come from observed allocation lengths"
+            );
+            assert_eq!(
+                graph.buffer_plan.bytes, observed_payload_bytes,
+                "BufferPlan.bytes must equal independently observed owned payload; plan={}, observed={observed_payload_bytes}, stage={stage_payload_bytes}",
+                graph.buffer_plan.bytes
+            );
+            assert!(
+                graph.warnings().is_empty(),
+                "actual context-gain helper must compile without degradation warnings: {:?}",
+                graph.warnings()
+            );
+            let chain = graph
+                .tracks
+                .iter()
+                .flat_map(|track| &track.processors)
+                .find(|processor| processor.instance_id == compressor_id)
+                .and_then(|processor| match &processor.processor {
+                    CompiledProcessorKind::SandboxGain(chain) => Some(chain),
+                    _ => None,
+                })
+                .expect("the qualified probe must be the compiled foreign processor");
+            let qualification = chain.subspan_qualification();
+            assert!(qualification.strict_context && qualification.variable_frames);
+            assert_eq!(qualification.prepared_frames, 128);
+        }
+        let bus_index = graph
+            .tracks
+            .iter()
+            .position(|track| track.id == bus_id)
+            .unwrap();
+        assert_eq!(
+            graph.tracks[bus_index].input_lag.load(Ordering::Acquire),
+            if location == "foreign_source" {
+                224
+            } else {
+                96
+            }
+        );
+        if location == "foreign_bus" {
+            assert_eq!(
+                graph.tracks[bus_index].automation[0].rendered_value(32),
+                Some(0.75)
+            );
+        }
+        if foreign {
+            assert_eq!(graph.render_audit().endpoint_lag_frames, Some(224));
+            let (source_input, source_output) = graph.track_latency_plan(source_id).unwrap();
+            assert_eq!(source_input, 0);
+            assert_eq!(
+                source_output,
+                if location == "foreign_source" {
+                    224
+                } else {
+                    96
+                }
+            );
+            let (bus_input, _) = graph.track_latency_plan(bus_id).unwrap();
+            assert_eq!(
+                bus_input,
+                if location == "foreign_source" {
+                    224
+                } else {
+                    96
+                }
+            );
+        }
+
+        if location == "history" {
+            let before = graph.track_latency_plan(bus_id);
+            assert!(
+                graph.inject_reported_latency_for_test(limiter_id, 131_072),
+                "latency beyond retained history must reject PDC candidate before publication"
+            );
+            assert_eq!(graph.track_latency_plan(bus_id), before);
+            assert!(graph.last_pdc_failure().is_some());
+            return;
+        }
+
+        let mut render_frame = 0;
+        let quantum = if foreign { 64 } else { 32 };
+        for pass in 0..12 {
+            let mut output = vec![0.0_f32; quantum * 2];
+            graph
+                .render_offline_block_checked_with_target(
+                    (render_frame % 64) as u64,
+                    &mut output,
+                    if foreign { None } else { Some(bus_index) },
+                )
+                .unwrap();
+            for (frame, samples) in output.as_chunks::<2>().0.iter().enumerate() {
+                let position = render_frame + frame;
+                let expected = if foreign {
+                    let content = position as i64 - 224;
+                    if content < 0 {
+                        [0.0, 0.0]
+                    } else {
+                        let loop_position = content.rem_euclid(64) as usize;
+                        let automation = if loop_position < 32 { 0.25 } else { 0.75 };
+                        let transport_gain = (if loop_position < 24 { 1.0 } else { 0.5 })
+                            * (1.0 + (content / 64) as f32 * 0.1)
+                            * 0.75;
+                        let source_frame = content.rem_euclid(64) as usize;
+                        let gain = if location == "foreign_bus" {
+                            1.0 + automation * transport_gain
+                        } else {
+                            2.0 * automation * transport_gain
+                        };
+                        [
+                            (0.02 + source_frame as f32 * 0.0001) * gain,
+                            (-0.04 - source_frame as f32 * 0.0001) * gain,
+                        ]
+                    }
+                } else if position < 96 {
+                    [0.0, 0.0]
+                } else {
+                    let db = if ((position - 96) % 64) < 32 {
+                        0.1_f32
+                    } else {
+                        6.0_f32
+                    };
+                    let sample = 0.1 * 10.0_f32.powf(db / 20.0);
+                    [sample, sample]
+                };
+                for (channel, actual) in samples.iter().enumerate() {
+                    assert!(
+                        (actual - expected[channel]).abs() <= 1.0e-6,
+                        "pass {pass}, render frame {position}, channel {channel}: expected {}, got {actual}",
+                        expected[channel]
+                    );
+                }
+            }
+            render_frame += quantum;
+        }
+        if foreign {
+            for callback_frames in [1_usize, 31, 64, 127, 128, 257, 1_024, 4_096] {
+                let mut output = vec![0.0_f32; callback_frames * 2];
+                let mut offset = 0;
+                while offset < callback_frames {
+                    let timeline = (render_frame + offset) % 64;
+                    let chunk = (callback_frames - offset).min(64 - timeline);
+                    graph
+                        .render_offline_block_checked_with_target(
+                            timeline as u64,
+                            &mut output[offset * 2..(offset + chunk) * 2],
+                            None,
+                        )
+                        .unwrap();
+                    offset += chunk;
+                }
+                for (frame, samples) in output.as_chunks::<2>().0.iter().enumerate() {
+                    let position = render_frame + frame;
+                    let content = position as i64 - 224;
+                    let expected = if content < 0 {
+                        [0.0, 0.0]
+                    } else {
+                        let timeline = content.rem_euclid(64) as usize;
+                        let automation = if timeline < 32 { 0.25 } else { 0.75 };
+                        let tempo = if timeline < 24 { 1.0 } else { 0.5 };
+                        let context = tempo * (1.0 + (content / 64) as f32 * 0.1) * 0.75;
+                        let source = [
+                            0.02 + timeline as f32 * 0.0001,
+                            -0.04 - timeline as f32 * 0.0001,
+                        ];
+                        if location == "foreign_bus" {
+                            [
+                                source[0] * (1.0 + automation * context),
+                                source[1] * (1.0 + automation * context),
+                            ]
+                        } else {
+                            [
+                                source[0] * automation * context * 2.0,
+                                source[1] * automation * context * 2.0,
+                            ]
+                        }
+                    };
+                    for channel in 0..2 {
+                        assert!(
+                            (samples[channel] - expected[channel]).abs() <= 1.0e-6,
+                            "callback {callback_frames}, render frame {position}, channel {channel}: expected {}, got {}",
+                            expected[channel],
+                            samples[channel]
+                        );
+                    }
+                }
+                render_frame += callback_frames;
+            }
+            let submissions = graph
+                .sandbox_submission_sequence_for_test(compressor_id)
+                .expect("test plug-in is attached to the actual sandbox child");
+            assert!(
+                submissions >= 100,
+                "expected at least 100 actual helper submissions after the 64-frame loop and callback partition matrix, got {submissions}"
+            );
+            let before_rt = submissions;
+            let (_, mut events) = crate::event::event_queue(1_024);
+            let mut rt_output = [0.0_f32; 64 * 2];
+            graph.render_block(
+                0,
+                &mut rt_output,
+                &mut events,
+                TransportRenderContext {
+                    playing: true,
+                    recording: false,
+                    loop_enabled: true,
+                    loop_start: 0,
+                    loop_end: 64,
+                    timeline_epoch: 1,
+                    transport_epoch: 0,
+                },
+            );
+            assert_eq!(
+                graph.sandbox_submission_sequence_for_test(compressor_id),
+                Some(before_rt + 1),
+                "RT rendering must publish one qualified helper block per invocation"
+            );
+            let generation = graph.generation();
+            graph.corrupt_scratch_plan_for_test();
+            assert!(matches!(
+                graph.validate_publication_contract(),
+                Err(GraphCompileError::PreparedContractMismatch)
+            ));
+            assert_eq!(
+                graph.generation(),
+                generation,
+                "candidate rejection preserves the current graph generation"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod buffer_plan_tests {
+    use super::*;
+
+    #[test]
+    fn budget_preflight_rejects_large_graphs_and_checked_sum_overflow() {
+        assert!(matches!(
+            BufferPlan::preflight_minimum(4_000, MAX_HOSTED_BLOCK_FRAMES),
+            Err(GraphCompileError::BufferBudgetExceeded { .. })
+        ));
+        assert_eq!(checked_payload_sum([usize::MAX, 1]), usize::MAX);
+        assert!(matches!(
+            BufferPlan::preflight_minimum(usize::MAX, usize::MAX),
+            Err(GraphCompileError::BufferBudgetExceeded {
+                required_bytes: usize::MAX,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn stage_layout_counts_bus_channels_and_fifo_samples_exactly() {
+        let bytes = staged_payload_bytes_for_layout(4, [(8, 3, 2, 1)]);
+        assert_eq!(bytes, 112 * std::mem::size_of::<AtomicU32>());
+        assert_eq!(
+            staged_payload_bytes_for_layout(4, [(usize::MAX, usize::MAX, 0, 0)]),
+            usize::MAX
+        );
+    }
+
+    #[test]
+    fn slot_plan_tracks_serial_writer_and_rejects_duplicate_physical_writer() {
+        let ids = [
+            TrackId::from_uuid(uuid::Uuid::from_u128(1)),
+            TrackId::from_uuid(uuid::Uuid::from_u128(2)),
+        ];
+        let mut slots = Vec::new();
+        for (track_index, track) in ids.iter().enumerate() {
+            let writer = usize::from(track_index == 0);
+            for role in [
+                ScratchRole::PostFader,
+                ScratchRole::PreFader,
+                ScratchRole::SendOutput,
+            ]
+            .into_iter()
+            {
+                let index = slots.len();
+                slots.push(ScratchSlot {
+                    track: *track,
+                    role,
+                    frames: 128,
+                    channels: 2,
+                    writer_ordinal: writer,
+                    birth_ordinal: writer,
+                    last_read_ordinal: writer,
+                    physical_index: index,
+                });
+            }
+        }
+        let kinds = [TrackKind::Audio, TrackKind::Bus];
+        assert!(validate_scratch_slot_records(&slots, &ids, &kinds, 128, &[1, 0]).is_ok());
+        slots[0].last_read_ordinal = 0;
+        assert!(validate_scratch_slot_records(&slots, &ids, &kinds, 128, &[1, 0]).is_err());
+        slots[0].last_read_ordinal = 1;
+        slots[4].physical_index = slots[0].physical_index;
+        assert!(validate_scratch_slot_records(&slots, &ids, &kinds, 128, &[1, 0]).is_err());
+        slots[4].physical_index = slots.len();
+        assert!(validate_scratch_slot_records(&slots, &ids, &kinds, 128, &[1, 0]).is_err());
     }
 }
 
@@ -9221,5 +14710,36 @@ mod variable_sandbox_block_tests {
         assert_eq!(output.len(), total);
         assert!(output[..960].iter().all(|sample| *sample == 0.0));
         assert_eq!(&output[960..], &input[..total - 960]);
+    }
+}
+
+#[cfg(all(test, feature = "test-clap-lifecycle"))]
+#[path = "a1_error_contract_tests.rs"]
+pub(crate) mod a1_error_contract_tests;
+
+#[cfg(all(test, feature = "test-clap-lifecycle"))]
+#[path = "stage_context_refusal_tests.rs"]
+mod stage_context_refusal_tests;
+
+#[cfg(all(test, feature = "test-clap-lifecycle"))]
+#[path = "stage_context_refusal_dependent_repair_tests.rs"]
+mod stage_context_refusal_dependent_repair_tests;
+
+#[cfg(all(test, feature = "test-clap-lifecycle"))]
+impl CompiledGraph {
+    // Single owner, between callbacks only; hold the existing adapter admission seam.
+    pub(crate) fn g4_test_set_hosted_chain_busy(&self, instance: InstanceId, busy: bool) -> bool {
+        for track in &self.tracks {
+            for processor in &track.processors {
+                if processor.instance_id == instance
+                    && let CompiledProcessorKind::Hosted { .. } = &processor.processor
+                    && let Some(chain) = &track.hosted_chain
+                {
+                    chain.test_set_chain_busy(busy);
+                    return true;
+                }
+            }
+        }
+        false
     }
 }

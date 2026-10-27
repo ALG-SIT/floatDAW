@@ -3,8 +3,8 @@
 use super::{
     AudioBackendAdapter, AudioError, AudioInputAdapter, AudioInputStream, AudioOutputStream,
     AudioSampleFormat, BackendCapabilities, BackendEvent, CapabilitySupport, DeviceInfo,
-    InputDeviceInfo, InputStreamRequest, RtCallback, RtInputCallback, StreamRequest,
-    SupportedBufferSize,
+    InputDeviceInfo, InputStreamRequest, RtCallback, RtInputCallback, RtInputMetadataCallback,
+    StreamRequest, SupportedBufferSize,
 };
 use crate::CallbackTimingProbe;
 
@@ -38,6 +38,8 @@ pub struct NullOutputStream {
 pub struct NullInputStream {
     request: InputStreamRequest,
     callback: RtInputCallback,
+    metadata_callback: Option<RtInputMetadataCallback>,
+    capture_frame: u64,
 }
 
 impl NullInputStream {
@@ -54,6 +56,12 @@ impl NullInputStream {
             ));
         }
         (self.callback)(input);
+        if let Some(callback) = &mut self.metadata_callback {
+            callback(input, self.capture_frame, None);
+        }
+        self.capture_frame = self
+            .capture_frame
+            .saturating_add(input.len() as u64 / usize::from(self.request.channels) as u64);
         Ok(())
     }
 }
@@ -92,7 +100,31 @@ impl AudioInputAdapter for NullBackend {
                 "input sample rate, channels, and block size must be non-zero",
             ));
         }
-        Ok(NullInputStream { request, callback })
+        Ok(NullInputStream {
+            request,
+            callback,
+            metadata_callback: None,
+            capture_frame: 0,
+        })
+    }
+
+    fn open_input_with_metadata(
+        &mut self,
+        request: InputStreamRequest,
+        callback: RtInputMetadataCallback,
+    ) -> Result<Self::InputStream, AudioError> {
+        if request.channels == 0 || request.block_size == 0 || request.sample_rate == 0 {
+            return Err(AudioError::new(
+                super::AudioErrorKind::UnsupportedConfiguration,
+                "input sample rate, channels, and block size must be non-zero",
+            ));
+        }
+        Ok(NullInputStream {
+            request,
+            callback: Box::new(|_| {}),
+            metadata_callback: Some(callback),
+            capture_frame: 0,
+        })
     }
 }
 

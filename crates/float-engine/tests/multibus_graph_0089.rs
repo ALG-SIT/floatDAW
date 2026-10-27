@@ -696,10 +696,10 @@ fn aux_output_routes_to_sidechain_input_with_pdc() {
 /// - Track A (with MA): 入力 A_in。
 /// - Bus Track: エフェクトなし。
 /// - Send: source=Track A, dest=Bus Track, source_output=Some(MA, 1), destination_input=None.
-/// - Bus Track の出力に MA Aux 出力 (3 * A_in.left を mono->stereo 展開) が現れる。
-/// - Master 出力 = Track A Main 出力 (A_in) + Bus Track 出力 (3 * A_in) = 4 * A_in.
+/// - Bus Track の出力に MA Aux 出力 (3 * A_in.left を mono->stereo 展開) と通常Sendが現れる。
+/// - Master 出力 = Track A Main 出力 (A_in) + Bus Track 出力 (4 * A_in) = 5 * A_in.
 #[test]
-fn source_output_only_routes_aux_to_bus_track() {
+fn port_route_and_ordinary_send_keep_legacy_alignment_together() {
     let _guard = sandbox_child_test_guard();
     let _host = assert_host_binary_exists();
 
@@ -719,6 +719,18 @@ fn source_output_only_routes_aux_to_bus_track() {
 
     let track_a_id = track_id(89_050);
     let bus_track_id = track_id(89_051);
+    let latency_reference_id = track_id(89_052);
+    let mut latency_reference_fx = EffectInstance::new(
+        instance_id(89_052),
+        PluginId {
+            backend: PluginBackendKind::BuiltIn,
+            id: "float.limiter".to_owned(),
+        },
+        "latency-reference",
+        0,
+    );
+    latency_reference_fx.set_param("lookahead_ms".to_owned(), 10.0);
+    latency_reference_fx.set_param("ceiling_db".to_owned(), 0.0);
 
     let track_a = Track::from_parts(
         track_a_id,
@@ -731,42 +743,66 @@ fn source_output_only_routes_aux_to_bus_track() {
     );
 
     let bus_track = Track::new(bus_track_id, TrackKind::Bus, "Bus Track");
+    let latency_reference = Track::from_parts(
+        latency_reference_id,
+        TrackKind::Audio,
+        "Muted latency reference",
+        Vec::new(),
+        vec![latency_reference_fx],
+        Vec::new(),
+        TrackMixState {
+            mute: true,
+            ..TrackMixState::default()
+        },
+    );
 
     let mixer = MixerState::with_sends(
         None,
-        vec![SendRoute {
-            source: track_a_id,
-            destination: bus_track_id,
-            gain: Db::UNITY,
-            enabled: true,
-            pre_fader: false,
-            source_output: Some(PluginBusPort {
-                instance: inst_ma,
-                bus: 1, // Aux mono
-            }),
-            destination_input: None, // Bus track standard input
-        }],
+        vec![
+            SendRoute {
+                source: track_a_id,
+                destination: bus_track_id,
+                gain: Db::UNITY,
+                enabled: true,
+                pre_fader: false,
+                source_output: Some(PluginBusPort {
+                    instance: inst_ma,
+                    bus: 1, // Aux mono
+                }),
+                destination_input: None, // Bus track standard input
+            },
+            SendRoute {
+                source: track_a_id,
+                destination: bus_track_id,
+                gain: Db::UNITY,
+                enabled: true,
+                pre_fader: false,
+                source_output: None,
+                destination_input: None,
+            },
+        ],
     );
 
-    let project = build_project_with_mixer(vec![track_a, bus_track], mixer, &[media]);
+    let project =
+        build_project_with_mixer(vec![track_a, bus_track, latency_reference], mixer, &[media]);
     let playback = media_map(&[(media, 1, &source)]);
     let graph = GraphCompiler::new()
         .compile(&project, &playback, 1)
         .unwrap();
 
-    let total_frames = 512;
+    let total_frames = 1_024;
     let mut rendered = vec![0.0_f32; total_frames * 2];
     graph.render_offline_block(0, &mut rendered);
 
     // 期待値:
-    // A_main = source (遅延 128)
-    // Bus_track = 3 * source (遅延 128)
-    // Master = A_main + Bus_track = 4 * source
+    // A_main = source (遅延 480。muted latency referenceで整列)
+    // Bus_track = MA aux 3 * source + ordinary Send = 4 * source (遅延 480)
+    // Master = A_main + Bus_track = 5 * source
     let mut expected = vec![0.0_f32; total_frames * 2];
-    let latency = 128;
+    let latency = 480;
     for (frame, &s_val) in source.iter().enumerate().take(128) {
         let out_frame = latency + frame;
-        let val = 4.0 * s_val;
+        let val = 5.0 * s_val;
         expected[out_frame * 2] = val;
         expected[out_frame * 2 + 1] = val;
     }
@@ -927,23 +963,12 @@ fn destination_input_only_respects_pre_and_post_fader() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 6: exactly-once (状態を持つ処理が1ブロック1回のみ実行されること)
+// Test 6: direct and return alignment with a stateful processor
 // ---------------------------------------------------------------------------
-/// 証明: Bus 上の外部インスタンスへ2本の通常 send が合流しても、合流後の信号が
-/// 1回だけ処理され、遅延込みの位置 (t=160) に合算値で現れること。
-///
-/// 注意（オーケストレーター追記）: このテストは起点コードでも通過する。二重処理そのものの
-/// 検出力は弱く、ステージ化後の Bus 経路の回帰確認として扱う。可変ブロック長での FIFO 計数
-/// （ブロック長非依存テスト）が、1ブロック1回の呼び出し計数を実質的に検証する。
-///
-/// 期待値の導出:
-/// - Bus Track に gain tenant (child_delay = 32, latency = 160) を配置。
-/// - Track 1 と Track 2 の両方から Bus Track への send を接続。
-/// - もし1ブロック中に二重処理されると、遅延リングバッファのポインタが2倍進み、インパルスピークが
-///   想定（t=160）よりも前（t=80）に出現してしまう。
-/// - exactly-once であれば、遅延は厳密に 160 サンプル位置に出現する。
+/// Two direct impulses and their Bus return are aligned at t=160. This checks
+/// the full output waveform; separate call-count coverage proves exactly-once.
 #[test]
-fn stateful_processor_runs_exactly_once_per_block() {
+fn stateful_bus_return_aligns_with_direct_master_contributions() {
     let _guard = sandbox_child_test_guard();
     let _host = assert_host_binary_exists();
 
@@ -1031,19 +1056,10 @@ fn stateful_processor_runs_exactly_once_per_block() {
     let mut rendered = vec![0.0_f32; total_frames * 2];
     graph.render_offline_block(0, &mut rendered);
 
-    // Track 1 と Track 2 からそれぞれ 0.5 のインパルスが Bus に入り、Bus で 0.5 + 0.5 = 1.0 に合流。
-    // 遅延ラインが exactly-once で処理されていれば、ピークは厳密に t=160 に 1.0 として現れる。
-    let peak_position = rendered
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .position(|frame| (frame[0] - 1.0).abs() < 1.0e-5);
-
-    assert_eq!(
-        peak_position,
-        Some(160),
-        "stateful processor was not evaluated exactly once per block; peak position={peak_position:?}"
-    );
+    let mut expected = vec![0.0_f32; total_frames * 2];
+    expected[160 * 2] = 2.0;
+    expected[160 * 2 + 1] = 2.0;
+    assert_samples_bit_exact(&rendered, &expected);
 }
 
 // ---------------------------------------------------------------------------
@@ -1475,4 +1491,263 @@ fn plugin_block_frames_follow_device_buffer_changes() {
     assert_eq!(latency(&service), Some(256));
     assert!(!service.set_plugin_block_frames(256).unwrap());
     service.shutdown().unwrap();
+}
+
+// RFC-002 §7.3: all branches remain explicit inputs to Master. The C direct
+// contribution is retained as required by the legacy ordinary-Send semantics.
+#[test]
+fn audio_v2_reference_branch_and_interior_sidechain_impulses() {
+    let _guard = sandbox_child_test_guard();
+    let _host = assert_host_binary_exists();
+    for prefix in [0_u32, 16, 80] {
+        let a = track_id(0xa310);
+        let b = track_id(0xa311);
+        let c = track_id(0xa312);
+        let bus = track_id(0xa313);
+        let master = track_id(0xa314);
+        let sc = instance_id(0xa320);
+        let latency = |id, frames| {
+            EffectInstance::new(
+                instance_id(id),
+                PluginId {
+                    backend: PluginBackendKind::BuiltIn,
+                    id: "test.latency".into(),
+                },
+                "exact delay",
+                frames,
+            )
+        };
+        let source_track = |track, clip, media, chain| {
+            Track::from_parts(
+                track,
+                TrackKind::Audio,
+                "impulse source",
+                vec![audio_clip(clip, media, 0, 0, 32)],
+                chain,
+                Vec::new(),
+                TrackMixState::default(),
+            )
+        };
+        let ma = media_id(0xa330);
+        let mb = media_id(0xa331);
+        let mc = media_id(0xa332);
+        let mut bus_chain = Vec::new();
+        if prefix != 0 {
+            bus_chain.push(latency(0xa321, prefix));
+        }
+        bus_chain.push(EffectInstance::new(
+            sc,
+            PluginId {
+                backend: PluginBackendKind::Vst3,
+                id: "dev.floatdaw.sandbox-multibus-test".into(),
+            },
+            "main plus twice sidechain",
+            0,
+        ));
+        bus_chain.push(latency(0xa322, 32));
+        let tracks = vec![
+            source_track(a, 0xa340, ma, vec![latency(0xa323, 128)]),
+            source_track(b, 0xa341, mb, Vec::new()),
+            source_track(c, 0xa342, mc, vec![latency(0xa324, 32)]),
+            Track::from_parts(
+                bus,
+                TrackKind::Bus,
+                "return",
+                Vec::new(),
+                bus_chain,
+                Vec::new(),
+                TrackMixState::default(),
+            ),
+            Track::from_parts(
+                master,
+                TrackKind::Master,
+                "master",
+                Vec::new(),
+                vec![latency(0xa325, 256)],
+                Vec::new(),
+                TrackMixState::default(),
+            ),
+        ];
+        let sends = vec![
+            SendRoute {
+                source: a,
+                destination: bus,
+                gain: Db::UNITY,
+                enabled: true,
+                pre_fader: false,
+                source_output: None,
+                destination_input: None,
+            },
+            SendRoute {
+                source: c,
+                destination: bus,
+                gain: Db::UNITY,
+                enabled: true,
+                pre_fader: false,
+                source_output: None,
+                destination_input: Some(PluginBusPort {
+                    instance: sc,
+                    bus: 1,
+                }),
+            },
+        ];
+        let project = build_project_with_mixer(
+            tracks,
+            MixerState::with_sends(Some(master), sends),
+            &[ma, mb, mc],
+        );
+        let mut sa = [0.0_f32; 32];
+        sa[0] = 0.125;
+        let mut sb = [0.0_f32; 32];
+        sb[0] = 0.25;
+        let mut sc_input = [0.0_f32; 32];
+        sc_input[0] = 0.0625;
+        let media = media_map(&[(ma, 1, &sa), (mb, 1, &sb), (mc, 1, &sc_input)]);
+        let graph = GraphCompiler::new()
+            .with_max_block_frames(32)
+            .compile(&project, &media, 1)
+            .unwrap();
+        let mut output = vec![0.0_f32; 768 * 2];
+        graph.render_offline_block_checked(0, &mut output).unwrap();
+        // A arrives at Bus head 128; the interior sidechain join is 128+prefix.
+        // Foreign pipeline32 + suffix32 makes Bus output192+prefix.
+        // Master adds256 exactly once, so output is448+prefix.
+        let mut expected = vec![0.0_f32; output.len()];
+        let arrival = 448 + prefix as usize;
+        expected[arrival * 2] = 0.6875;
+        expected[arrival * 2 + 1] = 0.6875;
+        assert_samples_bit_exact(&output, &expected);
+    }
+}
+
+// Source/media values and loop reference are independent of planner output.
+#[test]
+fn audio_v2_loop_processor_automation_uses_prior_iteration_content() {
+    let _guard = sandbox_child_test_guard();
+    let _host = assert_host_binary_exists();
+    let a = track_id(0xa510);
+    let b = track_id(0xa511);
+    let ma = media_id(0xa520);
+    let mb = media_id(0xa521);
+    let sc = instance_id(0xa530);
+    let comp = instance_id(0xa531);
+    let delay = EffectInstance::new(
+        instance_id(0xa532),
+        PluginId {
+            backend: PluginBackendKind::BuiltIn,
+            id: "test.latency".into(),
+        },
+        "exact delay",
+        128,
+    );
+    let foreign = EffectInstance::new(
+        sc,
+        PluginId {
+            backend: PluginBackendKind::Vst3,
+            id: "dev.floatdaw.sandbox-multibus-test".into(),
+        },
+        "main plus twice sidechain",
+        0,
+    );
+    let mut compressor = EffectInstance::new(
+        comp,
+        PluginId {
+            backend: PluginBackendKind::BuiltIn,
+            id: "float.comp".into(),
+        },
+        "loop.comp",
+        0,
+    );
+    compressor.set_param("threshold_db".into(), 0.0);
+    compressor.set_param("ratio".into(), 1.0);
+    compressor.set_param("makeup_gain_db".into(), 0.0);
+    let lane: float_core::AutomationLane = serde_json::from_value(serde_json::json!({
+        "id": uuid::Uuid::from_u128(0xa540),
+        "target": {
+            "kind": "plugin", "instance_id": comp, "stable_slot_id": "loop.comp",
+            "plugin_id": {"backend": "built_in", "id": "float.comp"},
+            "param_id": "makeup_gain_db"
+        },
+        "timebase": "absolute_sample", "state": {"state": "active"},
+        "points": [
+            {"at": {"type": "absolute", "start": 0}, "value": 0.0, "curve": {"curve": "hold"}},
+            {"at": {"type": "absolute", "start": 16}, "value": 6.0, "curve": {"curve": "hold"}}
+        ]
+    }))
+    .unwrap();
+    let tracks = vec![
+        Track::from_parts(
+            a,
+            TrackKind::Audio,
+            "A",
+            vec![audio_clip(0xa550, ma, 0, 0, 64)],
+            vec![delay],
+            Vec::new(),
+            TrackMixState::default(),
+        ),
+        Track::from_parts(
+            b,
+            TrackKind::Audio,
+            "B",
+            vec![audio_clip(0xa551, mb, 0, 0, 64)],
+            vec![foreign, compressor],
+            vec![lane],
+            TrackMixState::default(),
+        ),
+    ];
+    let mixer = MixerState::with_sends(
+        None,
+        vec![SendRoute {
+            source: a,
+            destination: b,
+            gain: Db::UNITY,
+            enabled: true,
+            pre_fader: false,
+            source_output: None,
+            destination_input: Some(PluginBusPort {
+                instance: sc,
+                bus: 1,
+            }),
+        }],
+    );
+    let base = build_project_with_mixer(tracks, mixer, &[ma, mb]);
+    let project = Project::with_project_state(
+        base.meta().clone(),
+        base.tracks().to_vec(),
+        base.mixer().clone(),
+        vec![media_asset(ma), media_asset(mb)],
+        Vec::new(),
+        Vec::new(),
+        float_core::LoopRegion::new(true, 0, 64).unwrap(),
+    )
+    .unwrap();
+    let sa = [0.125_f32; 64];
+    let sb = [0.25_f32; 64];
+    let media = media_map(&[(ma, 1, &sa), (mb, 1, &sb)]);
+    let graph = GraphCompiler::new()
+        .with_max_block_frames(32)
+        .compile(&project, &media, 1)
+        .unwrap();
+    let mut output = vec![0.0_f32; 512 * 2];
+    for block in output.chunks_exact_mut(64 * 2) {
+        graph.render_offline_block_checked(0, block).unwrap();
+    }
+    // A latency128; B head128 + pipeline32; both reach Master at160.
+    // After that delay, B's compressor acts on the original 0..63 content
+    // from prior iterations, not the current globally wrapped timeline.
+    let six_db_gain = 10.0_f32.powf(6.0 / 20.0);
+    for (frame, stereo) in output.as_chunks::<2>().0.iter().enumerate() {
+        let expected = if frame < 160 {
+            0.0
+        } else {
+            let content = (frame - 160) % 64;
+            0.125 + 0.5 * if content < 16 { 1.0 } else { six_db_gain }
+        };
+        for (channel, actual) in stereo.iter().enumerate() {
+            assert!(
+                (actual - expected).abs() < 2.0e-5,
+                "render frame {frame} ch {channel}: actual={actual}, reference={expected}"
+            );
+        }
+    }
 }

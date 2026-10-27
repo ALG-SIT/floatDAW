@@ -8,6 +8,10 @@ license.workspace = true
 [features]
 default = []
 asio = ["cpal/asio"]
+# Only enables the adapter seam; graph callers are additionally cfg(test).
+test-clap-lifecycle = ["float-clap-host-adapter/test-lifecycle"]
+# Allocation audit for the non-default VST3 latency fixture.
+test-vst3-latency-fixture = ["float-plugin-sandbox/vst3-latency-fixture"]
 
 [dependencies]
 basedrop = "=0.1.3"
@@ -40,3 +44,7 @@ assert_no_alloc = { version = "1.1.2", default-features = false, features = [
 ] }
 hound.workspace = true
 tempfile = "3.27"
+
+[[test]]
+name = "audio_v2_fixture_reset_audit"
+required-features = ["test-vst3-latency-fixture"]

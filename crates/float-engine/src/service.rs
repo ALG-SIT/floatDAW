@@ -1,5 +1,18 @@
 //! v3 §2 Engine Service: CommandBus commit, compile, publish, import, and save.
 
+impl From<crate::graph::GraphRenderFailure> for EngineServiceError {
+    fn from(failure: crate::graph::GraphRenderFailure) -> Self {
+        match failure {
+            crate::graph::GraphRenderFailure::Processor(instance) => {
+                Self::OfflinePluginProcessingFailed(instance)
+            }
+            crate::graph::GraphRenderFailure::HostedChain { track, failure } => {
+                Self::OfflineHostedChainFailed { track, failure }
+            }
+        }
+    }
+}
+
 /// Persistence outcome, including runtime state intentionally deferred during playback.
 #[derive(Clone, Debug)]
 pub struct EngineSaveResult {
@@ -34,6 +47,7 @@ struct QueuedParameterEdit {
 
 struct StagedEditCapture {
     _guard: crate::transport::PluginStateCaptureGuard,
+    _control_guard: crate::runtime::PluginControlCaptureGuard,
     captured: crate::graph::ExternalPluginStateCapture,
     commit: Option<MaintenanceCommitResult>,
 }
@@ -72,7 +86,7 @@ pub struct EngineAutosaveResult {
     pub recovery_ahead_of_manifest: bool,
 }
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -95,7 +109,7 @@ use crate::{
     AutomationWrite, BlockEvent, CompiledGraph, EventQueueError, GraphCompileError, GraphCompiler,
     PlaybackMedia, PlaybackRuntime, PluginHealthSnapshot, RtEvent, RtEventSender,
     RtPluginParameter, RtProcessor, RuntimeMetrics, RuntimeShutdownError, TransportControl,
-    WorkerPoolConfig,
+    WorkerPoolConfig, WorkerPoolConstruction,
 };
 
 const MAX_EXPORT_MANIFEST_BYTES: usize = 1024 * 1024;
@@ -310,7 +324,7 @@ impl ExportArtifactFile {
 }
 
 /// Durable provenance for a successfully completed export.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExportArtifactProvenance {
     /// Manifest schema version.
@@ -337,6 +351,12 @@ pub struct ExportArtifactProvenance {
     pub rendered_end_sample: u64,
     /// Tail length in project samples.
     pub tail_samples: u64,
+    /// Sum of project frames processed by the offline graph across produced files.
+    #[serde(default)]
+    pub rendered_project_frames: u64,
+    /// Strict render completion manifests, one per produced file when strict export is used.
+    #[serde(default)]
+    pub strict_manifests: Vec<StrictExportManifest>,
     /// True when rendering completed with degraded processing.
     pub degraded: bool,
     /// Machine-readable render warnings.
@@ -351,6 +371,123 @@ pub struct ExportArtifactProvenance {
     pub manifest_path: Option<PathBuf>,
     /// Whether the manifest was atomically persisted.
     pub durable: bool,
+}
+
+/// Strict render evidence coupled to one actual published output file.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StrictExportManifest {
+    /// Final file path represented by this evidence.
+    pub path: PathBuf,
+    /// Project frames processed, including project-start preroll.
+    pub processed_project_frames: u64,
+    /// Frames actually written to this output before sample-rate conversion.
+    pub written_project_frames: u64,
+    /// Full strict render manifest validated before publication.
+    pub manifest: crate::recording::RenderManifest,
+}
+
+struct StrictRenderCompletion<'a> {
+    request: crate::recording::RenderRequest,
+    processed_project_frames: u64,
+    written_project_frames: u64,
+    readiness_notes: &'a [String],
+    readiness_override_evidence: Option<&'a str>,
+    plugin_underruns: u64,
+    audit: Option<RenderAuditSnapshots>,
+    expected_generation: u64,
+    postoutput_non_finite_samples: u64,
+}
+
+#[derive(Clone, Debug)]
+struct RenderAuditEvidence {
+    before: crate::RenderAuditSnapshot,
+    after: crate::RenderAuditSnapshot,
+    non_finite_delta: u64,
+    fallback_delta: u64,
+    dropped_events_delta: u64,
+}
+
+#[derive(Clone, Debug)]
+struct RenderAuditSnapshots {
+    before: crate::RenderAuditSnapshot,
+    after: crate::RenderAuditSnapshot,
+}
+
+fn checked_render_audit(
+    before: crate::RenderAuditSnapshot,
+    after: crate::RenderAuditSnapshot,
+    expected_generation: u64,
+    expected_sample_rate: u32,
+    requested_latency_frames: u64,
+) -> Result<RenderAuditEvidence, EngineServiceError> {
+    let degraded = || {
+        EngineServiceError::RenderContract(crate::recording::RenderError::Degraded(
+            "strict export render audit is incomplete or inconsistent",
+        ))
+    };
+    if before.generation != expected_generation
+        || after.generation != expected_generation
+        || before.sample_rate != expected_sample_rate
+        || after.sample_rate != expected_sample_rate
+        || before.latency_plan_bytes != after.latency_plan_bytes
+        || before.latency_plan_hash != after.latency_plan_hash
+        || before.latency_plan_hash
+            != blake3::hash(&before.latency_plan_bytes)
+                .to_hex()
+                .to_string()
+        || before.endpoint_lag_frames != after.endpoint_lag_frames
+        || before.endpoint_lag_frames != Some(requested_latency_frames)
+        || before.missing_plugins != 0
+        || after.missing_plugins != 0
+    {
+        return Err(degraded());
+    }
+    let (Some(non_finite_before), Some(non_finite_after)) = (
+        before.nonfinite_samples_before_sanitization,
+        after.nonfinite_samples_before_sanitization,
+    ) else {
+        return Err(degraded());
+    };
+    let (Some(fallback_before), Some(fallback_after)) =
+        (before.plugin_fallback_blocks, after.plugin_fallback_blocks)
+    else {
+        return Err(degraded());
+    };
+    let (Some(events_before), Some(events_after)) = (before.dropped_events, after.dropped_events)
+    else {
+        return Err(degraded());
+    };
+    let (Some(non_finite_delta), Some(fallback_delta), Some(dropped_events_delta)) = (
+        non_finite_after.checked_sub(non_finite_before),
+        fallback_after.checked_sub(fallback_before),
+        events_after.checked_sub(events_before),
+    ) else {
+        return Err(degraded());
+    };
+    if non_finite_delta != 0 || fallback_delta != 0 || dropped_events_delta != 0 {
+        return Err(degraded());
+    }
+    Ok(RenderAuditEvidence {
+        before,
+        after,
+        non_finite_delta,
+        fallback_delta,
+        dropped_events_delta,
+    })
+}
+
+fn render_audit_provenance(snapshot: &crate::RenderAuditSnapshot) -> serde_json::Value {
+    serde_json::json!({
+        "generation": snapshot.generation,
+        "sample_rate": snapshot.sample_rate,
+        "endpoint_lag_frames": snapshot.endpoint_lag_frames,
+        "latency_plan_hash": snapshot.latency_plan_hash,
+        "latency_plan_bytes": String::from_utf8_lossy(&snapshot.latency_plan_bytes),
+        "nonfinite_samples_before_sanitization": snapshot.nonfinite_samples_before_sanitization,
+        "missing_plugins": snapshot.missing_plugins,
+        "plugin_fallback_blocks": snapshot.plugin_fallback_blocks,
+        "dropped_events": snapshot.dropped_events,
+    })
 }
 
 fn export_manifest_path(output: &Path, job_id: &str) -> PathBuf {
@@ -566,6 +703,11 @@ pub enum ExportArtifactRecoveryError {
 struct ExportRenderWarnings {
     warnings: Vec<String>,
     readiness_notes: Vec<String>,
+    rendered_frames: u64,
+    written_frames: u64,
+    plugin_underruns: u64,
+    render_audit: Option<RenderAuditSnapshots>,
+    postoutput_non_finite_samples: u64,
 }
 
 fn classify_export_warnings(warnings: &[crate::GraphCompileWarning]) -> ExportRenderWarnings {
@@ -581,6 +723,332 @@ fn classify_export_warnings(warnings: &[crate::GraphCompileWarning]) -> ExportRe
     classified
 }
 
+fn export_render_request(
+    start_sample: u64,
+    selected_end_sample: u64,
+    tail_frames: u64,
+) -> Result<crate::recording::RenderRequest, EngineServiceError> {
+    let start = i64::try_from(start_sample).map_err(|_| GraphCompileError::InvalidTimelineRange)?;
+    let end =
+        i64::try_from(selected_end_sample).map_err(|_| GraphCompileError::InvalidTimelineRange)?;
+    Ok(crate::recording::RenderRequest {
+        start,
+        end,
+        preroll_start: 0,
+        latency_frames: 0,
+        tail: crate::recording::TailPolicy::FixedFrames(tail_frames),
+    })
+}
+
+fn build_strict_export_manifest(
+    project: &Project,
+    media: &PlaybackMedia,
+    revision: u64,
+    config: &ExportConfig,
+    output_file: &ExportArtifactFile,
+    completion: StrictRenderCompletion<'_>,
+) -> Result<StrictExportManifest, EngineServiceError> {
+    use crate::recording::{
+        PluginIdentity, Readiness, RenderManifest, StemMode, TailPolicy, validate_completion,
+    };
+    if config.target_hz != project.meta().sample_rate()
+        || config
+            .output_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            != Some("wav")
+        || !matches!(config.bits_per_sample, 16 | 24 | 32)
+        || config.is_stem
+        || project.tracks().iter().any(|track| {
+            !track.automation().is_empty()
+                || track.kind() == float_core::TrackKind::Midi
+                || track
+                    .clips()
+                    .iter()
+                    .any(|clip| matches!(clip.content, float_core::ClipContent::Midi(_)))
+        })
+    {
+        return Err(EngineServiceError::RenderContract(
+            crate::recording::RenderError::Degraded(
+                "strict export lacks observable event, stem, or resampling contract",
+            ),
+        ));
+    }
+    if project
+        .tracks()
+        .iter()
+        .flat_map(|track| track.chain())
+        .any(|effect| effect.plugin_id().backend != PluginBackendKind::BuiltIn)
+    {
+        return Err(EngineServiceError::RenderContract(
+            crate::recording::RenderError::Degraded(
+                "strict export cannot observe external processor binary and state identity",
+            ),
+        ));
+    }
+    if project
+        .tracks()
+        .iter()
+        .any(|track| !track.chain().is_empty())
+    {
+        return Err(EngineServiceError::RenderContract(
+            crate::recording::RenderError::Degraded(
+                "strict export cannot observe pre-sanitization non-finite counters for processor graphs",
+            ),
+        ));
+    }
+    let request = completion.request;
+    let processed_project_frames = completion.processed_project_frames;
+    let written_project_frames = completion.written_project_frames;
+    let readiness_notes = completion.readiness_notes;
+    let readiness_override_evidence = completion.readiness_override_evidence;
+    let plugin_underruns = completion.plugin_underruns;
+    request.plan().map_err(EngineServiceError::RenderContract)?;
+    let audit = completion.audit.ok_or(EngineServiceError::RenderContract(
+        crate::recording::RenderError::Degraded("strict export render audit is unavailable"),
+    ))?;
+    let audit = checked_render_audit(
+        audit.before,
+        audit.after,
+        completion.expected_generation,
+        project.meta().sample_rate(),
+        request.latency_frames,
+    )?;
+    let project_bytes = float_persist::serialize_project_json(
+        project,
+        ProjectRevision::new(revision),
+        env!("CARGO_PKG_VERSION"),
+    )
+    .map_err(|_| {
+        EngineServiceError::RenderContract(crate::recording::RenderError::InvalidManifest)
+    })?;
+    let project_hash = blake3::hash(&project_bytes).to_hex().to_string();
+    let latency_plan_hash = blake3::hash(&audit.after.latency_plan_bytes)
+        .to_hex()
+        .to_string();
+    let lock_hash = blake3::hash(include_bytes!("../../../Cargo.lock"))
+        .to_hex()
+        .to_string();
+    let executable_hash = std::env::current_exe()
+        .ok()
+        .and_then(|path| std::fs::read(path).ok())
+        .map(|bytes| blake3::hash(&bytes).to_hex().to_string())
+        .ok_or(EngineServiceError::RenderContract(
+            crate::recording::RenderError::Degraded("engine executable identity unavailable"),
+        ))?;
+    let mut media_hashes = Vec::new();
+    for asset in project.pool() {
+        let buffer = media
+            .get(&asset.id())
+            .ok_or(EngineServiceError::RenderContract(
+                crate::recording::RenderError::Unavailable,
+            ))?;
+        if !buffer.is_resident() {
+            return Err(EngineServiceError::RenderContract(
+                crate::recording::RenderError::Degraded(
+                    "strict export cannot attest streaming media read-ahead underruns",
+                ),
+            ));
+        }
+        let mut hasher = blake3::Hasher::new();
+        for sample in buffer.samples() {
+            if !sample.is_finite() || sample.abs() > 1.0 {
+                return Err(EngineServiceError::RenderContract(
+                    crate::recording::RenderError::Degraded(
+                        "strict export requires finite normalized resident source samples",
+                    ),
+                ));
+            }
+            hasher.update(&sample.to_le_bytes());
+        }
+        let digest = hasher.finalize().to_hex().to_string();
+        media_hashes.push(format!("{}:playback_blake3:{digest}", asset.id().as_uuid()));
+    }
+    media_hashes.sort();
+    let mut plugins = Vec::new();
+    for effect in project.tracks().iter().flat_map(|track| track.chain()) {
+        let state = serde_json::to_vec(effect).map_err(|_| {
+            EngineServiceError::RenderContract(crate::recording::RenderError::InvalidManifest)
+        })?;
+        plugins.push(PluginIdentity {
+            format: "float_builtin".to_owned(),
+            vendor: "Float".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            binary_hash: format!("blake3:{executable_hash}"),
+            abi: "float-engine-built-in-processor".to_owned(),
+            state_hash: format!("blake3:{}", blake3::hash(&state).to_hex()),
+        });
+    }
+    let mut provenance = BTreeMap::new();
+    provenance.insert(
+        "engine_executable_blake3".to_owned(),
+        executable_hash.clone(),
+    );
+    provenance.insert(
+        "plan_hash_basis".to_owned(),
+        "compiled_graph_latency_plan_bytes_v1".to_owned(),
+    );
+    provenance.insert(
+        "latency_plan_hash_basis".to_owned(),
+        "compiled_graph_latency_plan_bytes_v1".to_owned(),
+    );
+    provenance.insert(
+        "render_audit_generation".to_owned(),
+        audit.after.generation.to_string(),
+    );
+    provenance.insert(
+        "render_audit_sample_rate_hz".to_owned(),
+        audit.after.sample_rate.to_string(),
+    );
+    provenance.insert(
+        "render_audit_endpoint_lag_frames".to_owned(),
+        audit.after.endpoint_lag_frames.unwrap().to_string(),
+    );
+    provenance.insert(
+        "render_audit_latency_plan_bytes".to_owned(),
+        String::from_utf8_lossy(&audit.after.latency_plan_bytes).into_owned(),
+    );
+    provenance.insert(
+        "render_audit_before".to_owned(),
+        serde_json::to_string(&render_audit_provenance(&audit.before)).map_err(|_| {
+            EngineServiceError::RenderContract(crate::recording::RenderError::InvalidManifest)
+        })?,
+    );
+    provenance.insert(
+        "render_audit_after".to_owned(),
+        serde_json::to_string(&render_audit_provenance(&audit.after)).map_err(|_| {
+            EngineServiceError::RenderContract(crate::recording::RenderError::InvalidManifest)
+        })?,
+    );
+    provenance.insert(
+        "render_audit_non_finite_delta".to_owned(),
+        audit.non_finite_delta.to_string(),
+    );
+    provenance.insert(
+        "render_audit_fallback_delta".to_owned(),
+        audit.fallback_delta.to_string(),
+    );
+    provenance.insert(
+        "render_audit_dropped_events_delta".to_owned(),
+        audit.dropped_events_delta.to_string(),
+    );
+    provenance.insert(
+        "render_audit_postoutput_non_finite_samples".to_owned(),
+        completion.postoutput_non_finite_samples.to_string(),
+    );
+    provenance.insert(
+        "project_hash_basis".to_owned(),
+        "float-persist serialized project snapshot at captured revision and app version".to_owned(),
+    );
+    provenance.insert(
+        "project_id".to_owned(),
+        project.meta().project_id().as_uuid().to_string(),
+    );
+    provenance.insert(
+        "processed_project_frames".to_owned(),
+        processed_project_frames.to_string(),
+    );
+    provenance.insert(
+        "written_project_frames".to_owned(),
+        written_project_frames.to_string(),
+    );
+    provenance.insert(
+        "target_sample_rate_hz".to_owned(),
+        config.target_hz.to_string(),
+    );
+    provenance.insert(
+        "compiler_identity".to_owned(),
+        "rustc identity unavailable at runtime".to_owned(),
+    );
+    let mut overrides = Vec::new();
+    if let Some(evidence) = readiness_override_evidence {
+        overrides.push(format!("readiness_override:{evidence}"));
+    }
+    let range_start = request.start;
+    let range_end = request.end;
+    let manifest = RenderManifest {
+        project_revision: revision,
+        project_semantic_hash: format!("blake3:{project_hash}"),
+        plan_hash: format!("blake3:{latency_plan_hash}"),
+        engine_build: format!(
+            "float-engine {} executable blake3:{executable_hash}",
+            env!("CARGO_PKG_VERSION")
+        ),
+        compiler_and_dependency_lock: format!(
+            "rustc identity unavailable at runtime; Cargo.lock blake3:{lock_hash}"
+        ),
+        os: std::env::consts::OS.to_owned(),
+        isa_and_simd_policy: format!(
+            "target {}; runtime SIMD dispatch identity unavailable",
+            std::env::consts::ARCH
+        ),
+        sample_rate: config.target_hz,
+        channel_layout: vec!["left".to_owned(), "right".to_owned()],
+        internal_precision: "f32".to_owned(),
+        process_mode: "offline graph, fixed block processing".to_owned(),
+        quantum: OFFLINE_RENDER_BLOCK_FRAMES as u32,
+        range_start,
+        range_end,
+        preroll_policy: "process from project sample zero and trim to selected range".to_owned(),
+        latency_plan_hash: format!("blake3:{latency_plan_hash}"),
+        tail_policy: TailPolicy::FixedFrames(request.tail.frames()),
+        stem_mode: StemMode::MixContribution,
+        stem_reconstruction_guaranteed: false,
+        plugin_identities: plugins
+            .iter()
+            .map(|plugin| format!("{}:{}", plugin.format, plugin.binary_hash))
+            .collect(),
+        plugins,
+        media_hashes,
+        missing_assets: Vec::new(),
+        readiness: if readiness_notes.is_empty() {
+            vec![Readiness::ReadyConfirmed]
+        } else {
+            vec![Readiness::ReadyUnconfirmed]
+        },
+        readiness_evidence: if readiness_notes.is_empty() {
+            vec!["all referenced playback buffers were present and content-hashed".to_owned()]
+        } else {
+            readiness_notes.to_vec()
+        },
+        readiness_override: readiness_override_evidence.is_some(),
+        readiness_override_evidence: readiness_override_evidence.map(str::to_owned),
+        fallback_intervals: Vec::new(),
+        dropped_events: audit.dropped_events_delta,
+        plugin_underruns,
+        event_loss: audit.dropped_events_delta != 0,
+        non_finite_samples: audit.non_finite_delta,
+        xrun_count: 0,
+        output_frames: written_project_frames,
+        output_hash: Some(format!("blake3:{}", output_file.blake3)),
+        output_format: output_file
+            .path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or("unknown")
+            .to_owned(),
+        completion_status: "completed".to_owned(),
+        provenance,
+        random_seed: Some("no random seed used by the supported built-in graph".to_owned()),
+        dither_policy: if config.bits_per_sample == 16 {
+            "TPDF, deterministic seed 12345"
+        } else {
+            "none"
+        }
+        .to_owned(),
+        warnings: Vec::new(),
+        overrides,
+    };
+    validate_completion(&manifest, written_project_frames)
+        .map_err(EngineServiceError::RenderContract)?;
+    Ok(StrictExportManifest {
+        path: output_file.path.clone(),
+        processed_project_frames,
+        written_project_frames,
+        manifest,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_export_graph(
     offline_graph: &Mutex<Option<OfflineGraphCache>>,
@@ -588,8 +1056,7 @@ fn render_export_graph(
     project: &Project,
     media: &PlaybackMedia,
     generation: u64,
-    start_sample: u64,
-    end_sample: u64,
+    request: crate::recording::RenderRequest,
     config: &ExportConfig,
     output_path: &Path,
     progress_base: f32,
@@ -599,6 +1066,11 @@ fn render_export_graph(
     progress_callback: &dyn Fn(ExportProgress),
     cancelled: &AtomicBool,
 ) -> Result<ExportRenderWarnings, EngineServiceError> {
+    let render_plan = request.plan().map_err(EngineServiceError::RenderContract)?;
+    let start_sample = u64::try_from(render_plan.process_start)
+        .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
+    let end_sample = u64::try_from(render_plan.process_end)
+        .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
     progress_callback(ExportProgress {
         progress: progress_base,
         current_track: current_track.map(str::to_owned),
@@ -631,13 +1103,22 @@ fn render_export_graph(
             if !blocked.is_empty() {
                 return Err(EngineServiceError::ExportPluginsUnavailable(blocked));
             }
-            let render_warnings = classify_export_warnings(graph.warnings());
-            let total_frames = end_sample.saturating_sub(start_sample);
-            let total_blocks = total_frames
+            let mut render_warnings = classify_export_warnings(graph.warnings());
+            let audit_before = graph.render_audit();
+            let process_frames = end_sample.saturating_sub(start_sample);
+            let total_frames = render_plan.output_frames;
+            if process_frames < render_plan.trim_start_frames
+                || process_frames - render_plan.trim_start_frames != total_frames
+            {
+                return Err(EngineServiceError::RenderContract(
+                    crate::recording::RenderError::LengthMismatch,
+                ));
+            }
+            let total_blocks = process_frames
                 .div_ceil(OFFLINE_RENDER_BLOCK_FRAMES as u64)
                 .max(1);
             let progress_stride = total_blocks.div_ceil(200).max(1);
-            let _frames_as_usize = usize::try_from(total_frames)
+            let _frames_as_usize = usize::try_from(process_frames)
                 .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
             let mut writer = float_media::StreamingAudioExporter::create(
                 output_path,
@@ -647,15 +1128,19 @@ fn render_export_graph(
                 config.bits_per_sample,
             )?;
             let mut block = [0.0_f32; OFFLINE_RENDER_BLOCK_FRAMES * 2];
+            let health_before = graph.plugin_health();
             graph.start_processing();
             let render_result: Result<(), EngineServiceError> = (|| {
+                let mut processed_frames = 0_u64;
+                let mut written_frames = 0_u64;
+                let mut non_finite_samples = 0_u64;
                 for block_index in 0..total_blocks {
                     if cancelled.load(Ordering::Acquire) {
                         return Err(EngineServiceError::ExportCancelled);
                     }
                     let block_start = start_sample
                         .saturating_add(block_index * OFFLINE_RENDER_BLOCK_FRAMES as u64);
-                    let block_frames = (total_frames
+                    let block_frames = (process_frames
                         - block_index * OFFLINE_RENDER_BLOCK_FRAMES as u64)
                         .min(OFFLINE_RENDER_BLOCK_FRAMES as u64)
                         as usize;
@@ -665,9 +1150,30 @@ fn render_export_graph(
                             &mut block[..block_frames * 2],
                             master_sum_target,
                         )
-                        .map_err(EngineServiceError::OfflinePluginProcessingFailed)?;
+                        .map_err(EngineServiceError::from)?;
+                    processed_frames = processed_frames.checked_add(block_frames as u64).ok_or(
+                        EngineServiceError::RenderContract(
+                            crate::recording::RenderError::ArithmeticOverflow,
+                        ),
+                    )?;
                     let rendered = &block[..block_frames * 2];
-                    writer.write_interleaved(rendered)?;
+                    non_finite_samples = non_finite_samples.saturating_add(
+                        rendered.iter().filter(|sample| !sample.is_finite()).count() as u64,
+                    );
+                    let block_end = block_start.saturating_add(block_frames as u64);
+                    let write_start =
+                        block_start.max(start_sample.saturating_add(render_plan.trim_start_frames));
+                    let write_end = block_end.min(end_sample);
+                    if write_end > write_start {
+                        let first = usize::try_from(write_start - block_start)
+                            .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
+                        let frames = usize::try_from(write_end - write_start)
+                            .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
+                        writer.write_interleaved(&rendered[first * 2..(first + frames) * 2])?;
+                        written_frames = written_frames
+                            .checked_add(frames as u64)
+                            .ok_or(GraphCompileError::InvalidTimelineRange)?;
+                    }
                     if block_index % progress_stride == 0 || block_index + 1 == total_blocks {
                         progress_callback(ExportProgress {
                             progress: progress_base
@@ -682,11 +1188,51 @@ fn render_export_graph(
                         });
                     }
                 }
+                if processed_frames != process_frames || written_frames != total_frames {
+                    return Err(EngineServiceError::RenderContract(
+                        crate::recording::RenderError::LengthMismatch,
+                    ));
+                }
                 writer.finalize()?;
+                render_warnings.rendered_frames = processed_frames;
+                render_warnings.written_frames = written_frames;
+                if non_finite_samples != 0 {
+                    render_warnings.postoutput_non_finite_samples = non_finite_samples;
+                    render_warnings
+                        .warnings
+                        .push(format!("non_finite_samples:{non_finite_samples}"));
+                }
                 Ok(())
             })();
             graph.stop_processing();
             render_result?;
+            let audit_after = graph.render_audit();
+            render_warnings.render_audit = Some(RenderAuditSnapshots {
+                before: audit_before,
+                after: audit_after,
+            });
+            let health_after = graph.plugin_health();
+            let before = health_before
+                .into_iter()
+                .map(|item| (item.instance_id, item.underruns))
+                .collect::<HashMap<_, _>>();
+            for item in health_after {
+                let delta = item
+                    .underruns
+                    .saturating_sub(before.get(&item.instance_id).copied().unwrap_or(0));
+                render_warnings.plugin_underruns = render_warnings
+                    .plugin_underruns
+                    .checked_add(delta)
+                    .ok_or(EngineServiceError::RenderContract(
+                        crate::recording::RenderError::ArithmeticOverflow,
+                    ))?;
+                if delta != 0 {
+                    render_warnings.warnings.push(format!(
+                        "plugin_underrun:{}:{delta}",
+                        item.instance_id.as_uuid()
+                    ));
+                }
+            }
             Ok(render_warnings)
         },
     )
@@ -981,6 +1527,9 @@ pub enum EngineServiceError {
     /// Offline graph/render capacity is occupied by another operation.
     #[error("offline render is busy; retry later")]
     OfflineRenderBusy,
+    /// The strict render contract rejected an invalid plan or completion.
+    #[error("strict render contract failed: {0:?}")]
+    RenderContract(crate::recording::RenderError),
     /// The dedicated offline render worker has stopped unexpectedly.
     #[error("offline render worker is unavailable")]
     OfflineRenderWorkerUnavailable,
@@ -1011,6 +1560,14 @@ pub enum EngineServiceError {
     /// A sandboxed processor failed during a checked offline render block.
     #[error("offline plug-in {0:?} failed while rendering")]
     OfflinePluginProcessingFailed(InstanceId),
+    /// A retained chain failed without an identifiable guilty processor.
+    #[error("offline retained chain on track {track:?} failed: {failure:?}")]
+    OfflineHostedChainFailed {
+        /// Track owning the chain.
+        track: TrackId,
+        /// Fixed-size adapter failure.
+        failure: float_clap_host_adapter::RetainedChainFailure,
+    },
     /// The selected bus stem target was absent from the compiled offline graph.
     #[error("offline stem target {0:?} is missing from the compiled graph")]
     OfflineRenderTargetMissing(TrackId),
@@ -1325,6 +1882,7 @@ impl EngineSnapshot {
 pub struct EngineService {
     bus: CommandBus,
     compiler: GraphCompiler,
+    strict_supported_profile: bool,
     media: PlaybackMedia,
     peaks: std::collections::HashMap<MediaId, float_media::PeakPyramid>,
     runtime: PlaybackRuntime,
@@ -1343,6 +1901,10 @@ pub struct EngineService {
     plugin_editor_epochs: PluginEditorEpochs,
     #[cfg(test)]
     capture_job_override: Option<crate::plugin_capture::CaptureJob>,
+    #[cfg(test)]
+    capture_test_next: Option<Arc<crate::plugin_capture::TestCaptureJob>>,
+    #[cfg(test)]
+    capture_test_current: Option<Arc<crate::plugin_capture::TestCaptureJob>>,
 }
 
 struct OfflineGraphCache {
@@ -1540,6 +2102,7 @@ fn playback_media_signature(media: &PlaybackMedia) -> Vec<(MediaId, usize, usize
     signature
 }
 
+#[cfg(test)]
 fn with_offline_graph<T>(
     cache: &Mutex<Option<OfflineGraphCache>>,
     compiler: &GraphCompiler,
@@ -1796,16 +2359,44 @@ fn render_project_snapshot(
     end_sample: u64,
     master_sum_target: Option<TrackId>,
 ) -> Result<OfflineRender, EngineServiceError> {
-    let frames = end_sample.saturating_sub(start_sample);
+    let start = i64::try_from(start_sample).map_err(|_| GraphCompileError::InvalidTimelineRange)?;
+    let end = i64::try_from(end_sample).map_err(|_| GraphCompileError::InvalidTimelineRange)?;
+    let request = crate::recording::RenderRequest {
+        start,
+        end,
+        preroll_start: 0,
+        latency_frames: 0,
+        tail: crate::recording::TailPolicy::FixedFrames(0),
+    };
+    let plan = request.plan().map_err(EngineServiceError::RenderContract)?;
+    let process_start =
+        u64::try_from(plan.process_start).map_err(|_| GraphCompileError::InvalidTimelineRange)?;
+    let process_end =
+        u64::try_from(plan.process_end).map_err(|_| GraphCompileError::InvalidTimelineRange)?;
+    let selected_start =
+        u64::try_from(plan.requested_start).map_err(|_| GraphCompileError::InvalidTimelineRange)?;
+    let selected_end =
+        u64::try_from(plan.requested_end).map_err(|_| GraphCompileError::InvalidTimelineRange)?;
     let frame_count =
-        usize::try_from(frames).map_err(|_| GraphCompileError::InvalidTimelineRange)?;
-    let mut samples = vec![0.0; frame_count.saturating_mul(2)];
-    with_offline_graph(
+        usize::try_from(plan.output_frames).map_err(|_| GraphCompileError::InvalidTimelineRange)?;
+    let sample_count = frame_count
+        .checked_mul(2)
+        .ok_or(GraphCompileError::InvalidTimelineRange)?;
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(sample_count)
+        .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
+    samples.resize(sample_count, 0.0);
+    with_offline_graph_cancellable(
         offline_graph,
         compiler,
         project,
         media,
         generation,
+        OfflineGraphRenderContext {
+            cancelled: &AtomicBool::new(false),
+            master_sum_target,
+        },
         |graph| {
             let master_sum_target = master_sum_target
                 .map(|track_id| {
@@ -1817,19 +2408,50 @@ fn render_project_snapshot(
             let warnings = graph.warnings().to_vec();
             graph.start_processing();
             let render_result: Result<(), EngineServiceError> = (|| {
-                for (block_index, block) in samples
-                    .chunks_mut(OFFLINE_RENDER_BLOCK_FRAMES * 2)
-                    .enumerate()
-                {
-                    let block_start = start_sample
-                        .saturating_add((block_index * OFFLINE_RENDER_BLOCK_FRAMES) as u64);
+                let mut block_start = process_start;
+                let mut block_samples = vec![0.0; OFFLINE_RENDER_BLOCK_FRAMES * 2];
+                while block_start < process_end {
+                    let block_frames =
+                        (process_end - block_start).min(OFFLINE_RENDER_BLOCK_FRAMES as u64);
+                    let block_sample_count = usize::try_from(block_frames)
+                        .map_err(|_| GraphCompileError::InvalidTimelineRange)?
+                        .checked_mul(2)
+                        .ok_or(GraphCompileError::InvalidTimelineRange)?;
+                    let block_end = block_start
+                        .checked_add(block_frames)
+                        .ok_or(GraphCompileError::InvalidTimelineRange)?;
                     graph
                         .render_offline_block_checked_with_target(
                             block_start,
-                            block,
+                            &mut block_samples[..block_sample_count],
                             master_sum_target,
                         )
-                        .map_err(EngineServiceError::OfflinePluginProcessingFailed)?;
+                        .map_err(EngineServiceError::from)?;
+                    let copy_start = block_start.max(selected_start);
+                    let copy_end = block_end.min(selected_end);
+                    if copy_start < copy_end {
+                        let source_start = usize::try_from(copy_start - block_start)
+                            .map_err(|_| GraphCompileError::InvalidTimelineRange)?
+                            .checked_mul(2)
+                            .ok_or(GraphCompileError::InvalidTimelineRange)?;
+                        let destination_start = usize::try_from(copy_start - selected_start)
+                            .map_err(|_| GraphCompileError::InvalidTimelineRange)?
+                            .checked_mul(2)
+                            .ok_or(GraphCompileError::InvalidTimelineRange)?;
+                        let copy_samples = usize::try_from(copy_end - copy_start)
+                            .map_err(|_| GraphCompileError::InvalidTimelineRange)?
+                            .checked_mul(2)
+                            .ok_or(GraphCompileError::InvalidTimelineRange)?;
+                        let destination_end = destination_start
+                            .checked_add(copy_samples)
+                            .ok_or(GraphCompileError::InvalidTimelineRange)?;
+                        let source_end = source_start
+                            .checked_add(copy_samples)
+                            .ok_or(GraphCompileError::InvalidTimelineRange)?;
+                        samples[destination_start..destination_end]
+                            .copy_from_slice(&block_samples[source_start..source_end]);
+                    }
+                    block_start = block_end;
                 }
                 Ok(())
             })();
@@ -1915,11 +2537,20 @@ impl EngineService {
 
     /// Compiles an initial snapshot and constructs its Service/RT runtime.
     pub fn new(
-        mut bus: CommandBus,
+        bus: CommandBus,
         media: PlaybackMedia,
         event_capacity: usize,
     ) -> Result<Self, EngineServiceError> {
-        let compiler = GraphCompiler::new();
+        Self::new_with_compiler(bus, media, event_capacity, GraphCompiler::new(), false)
+    }
+
+    fn new_with_compiler(
+        mut bus: CommandBus,
+        media: PlaybackMedia,
+        event_capacity: usize,
+        compiler: GraphCompiler,
+        strict_supported_profile: bool,
+    ) -> Result<Self, EngineServiceError> {
         Self::register_catalog_instruments(&mut bus, None);
         let initial = compiler.compile(bus.project(), &media, 0)?;
         let project = bus.project().clone();
@@ -1928,12 +2559,17 @@ impl EngineService {
             .iter()
             .map(|(media_id, buffer)| (*media_id, float_media::PeakPyramid::build(buffer)))
             .collect();
+        let mut runtime = PlaybackRuntime::new(initial, event_capacity);
+        if strict_supported_profile {
+            runtime.restrict_parameter_events();
+        }
         Ok(Self {
             bus,
             compiler,
+            strict_supported_profile,
             media,
             peaks,
-            runtime: PlaybackRuntime::new(initial, event_capacity),
+            runtime,
             next_generation: 1,
             history_log_dir: None,
             history_writer: None,
@@ -1947,7 +2583,26 @@ impl EngineService {
             plugin_editor_epochs: PluginEditorEpochs::default(),
             #[cfg(test)]
             capture_job_override: None,
+            #[cfg(test)]
+            capture_test_next: None,
+            #[cfg(test)]
+            capture_test_current: None,
         })
+    }
+
+    /// Constructs a runtime using the static semantic supported profile.
+    pub fn new_with_strict_supported_profile(
+        bus: CommandBus,
+        media: PlaybackMedia,
+        event_capacity: usize,
+    ) -> Result<Self, EngineServiceError> {
+        Self::new_with_compiler(
+            bus,
+            media,
+            event_capacity,
+            GraphCompiler::new().with_strict_supported_profile(),
+            true,
+        )
     }
 
     /// Constructs the runtime with project-local plug-in state resolution enabled.
@@ -1982,6 +2637,7 @@ impl EngineService {
         Ok(Self {
             bus,
             compiler,
+            strict_supported_profile: false,
             media,
             peaks,
             runtime: PlaybackRuntime::new(initial, event_capacity),
@@ -1998,6 +2654,10 @@ impl EngineService {
             plugin_editor_epochs: PluginEditorEpochs::default(),
             #[cfg(test)]
             capture_job_override: None,
+            #[cfg(test)]
+            capture_test_next: None,
+            #[cfg(test)]
+            capture_test_current: None,
         })
     }
 
@@ -2318,6 +2978,16 @@ impl EngineService {
         self.runtime.take_rt_processor_with_worker_pool(config)
     }
 
+    /// Reads the actual worker scheduling reports retained by the playback runtime.
+    pub fn worker_scheduling_diagnostics(&self) -> Option<crate::SchedulingDiagnostics> {
+        self.runtime.worker_scheduling_diagnostics()
+    }
+
+    /// Reports whether explicit worker-pool construction succeeded or was rejected.
+    pub fn worker_pool_construction(&self) -> WorkerPoolConstruction {
+        self.runtime.worker_pool_construction()
+    }
+
     /// Returns Service-side master loudness and true-peak analysis.
     pub fn master_meter(&self) -> crate::MasterMeterSnapshot {
         self.runtime.master_meter()
@@ -2349,6 +3019,9 @@ impl EngineService {
         parameter: &str,
         value: f64,
     ) -> bool {
+        if self.strict_supported_profile {
+            return false;
+        }
         let Some(effect) = self
             .bus
             .project()
@@ -2378,7 +3051,7 @@ impl EngineService {
         value: f64,
         end: bool,
     ) -> Result<bool, EngineServiceError> {
-        if !value.is_finite() {
+        if self.strict_supported_profile || !value.is_finite() {
             return Ok(false);
         }
         let project = self.bus.project();
@@ -2580,6 +3253,7 @@ impl EngineService {
         if context.mode() != ApplyMode::Execute {
             return Err(EngineServiceError::ExecuteContextRequired);
         }
+        let force_rebuild = self.runtime.pdc_failure().is_some();
         let mut staged_bus = self.bus.clone();
         if batch.commands.iter().any(|command| {
             matches!(
@@ -2609,6 +3283,14 @@ impl EngineService {
                 )
         });
         let mix_only = commands_are_mix_only(&batch.commands);
+        let metadata_only = batch.commands.iter().all(|command| {
+            matches!(
+                command,
+                Command::RenameTrack(_)
+                    | Command::SetCreativeIntent(_)
+                    | Command::SetCreativeIntentVector(_)
+            )
+        });
         let capture_edits = batch
             .commands
             .iter()
@@ -2686,7 +3368,9 @@ impl EngineService {
         let queued_edit = queued_path
             .then(|| self.plan_queued_parameter_edit(&batch, draft.project()))
             .flatten();
-        let may_rebuild = !parameter_only
+        let may_rebuild = self.strict_supported_profile
+            || force_rebuild
+            || !parameter_only
             || (mix_only && !self.runtime.can_update_mix_parameters(draft.project()))
             || (queued_path && queued_edit.is_none());
         let live = self.runtime.live_external_instances();
@@ -2697,7 +3381,8 @@ impl EngineService {
             .flat_map(|track| {
                 track.chain().iter().filter_map(|effect| {
                     (live.contains(&effect.id())
-                        && (copy_sources.contains(&track.id())
+                        && (force_rebuild
+                            || copy_sources.contains(&track.id())
                             || (may_rebuild
                                 && effect.plugin_id().backend == PluginBackendKind::Clap)))
                         .then_some(effect.id())
@@ -2725,7 +3410,18 @@ impl EngineService {
         } else {
             committed_foreign_parameter_updates(staged_bus.project(), draft.project())
         };
-        let graph = if mix_only && !self.runtime.can_update_mix_parameters(draft.project()) {
+        let graph = if force_rebuild {
+            // A failed active graph may contain a dynamic vendor latency report that
+            // exceeds its delay buffers. Never adopt processors or raw runtime state
+            // from that graph while preparing the recovery candidate.
+            Some(
+                self.compiler
+                    .compile(draft.project(), &self.media, self.next_generation)?,
+            )
+        } else if mix_only
+            && !self.strict_supported_profile
+            && !self.runtime.can_update_mix_parameters(draft.project())
+        {
             Some(
                 self.compiler.compile_reusing(
                     draft.project(),
@@ -2755,6 +3451,9 @@ impl EngineService {
             )
         };
         if let Some(graph) = &graph {
+            if let Some(error) = graph.last_pdc_failure() {
+                return Err(EngineServiceError::Graph(error));
+            }
             Self::register_graph_instruments(&mut staged_bus, draft.project(), graph);
             staged_bus.validate_draft_instruments(&draft)?;
         }
@@ -2782,6 +3481,9 @@ impl EngineService {
             let updated = self.runtime.set_effect_enabled(&edit.enabled)
                 && self.runtime.update_mix_parameters(self.bus.project());
             debug_assert!(updated);
+        } else if metadata_only {
+            // Names/creative intent do not change DSP controls. Replaying every
+            // effect parameter here would invalidate untouched capture origins.
         } else if mix_only {
             // Shape was preflighted before CommandBus commit. This path only writes
             // track/clip mix atomics and never replays plug-in parameter queues.
@@ -2886,7 +3588,7 @@ impl EngineService {
             .compiler
             .project_dir()
             .ok_or(EngineServiceError::PluginStateCaptureRequired)?;
-        let (guard, captured) = self
+        let (guard, control_guard, captured) = self
             .runtime
             .capture_plugin_states_for_edit(instances)
             .ok_or(EngineServiceError::PluginStateCaptureRequired)?;
@@ -2897,6 +3599,7 @@ impl EngineService {
         }
         Ok(Some(StagedEditCapture {
             _guard: guard,
+            _control_guard: control_guard,
             captured,
             commit,
         }))
@@ -3063,6 +3766,9 @@ impl EngineService {
 
     /// Writes a live compiled-graph target without CommandBus or project-state mutation.
     pub fn preview_track_param(&self, track: TrackId, value: &TrackParam) -> bool {
+        if self.strict_supported_profile {
+            return false;
+        }
         if let TrackParam::Volume(volume) = value
             && !float_core::is_track_gain_db_valid(volume.get())
         {
@@ -3141,8 +3847,57 @@ impl EngineService {
                 .collect()
         };
         let mut candidate = self.bus.clone();
-        let capture =
-            self.stage_live_states_for_edit(&mut candidate, &self.live_clap_instances())?;
+        let required = self.live_clap_instances();
+        let mut recovering_unknown = false;
+        let capture = if let Some(selected) = instance.filter(|_| !required.is_empty()) {
+            let (guard, control_guard, captured, recover_unknown) = self
+                .runtime
+                .capture_plugin_states_for_reinstantiate(&required, selected)
+                .ok_or(EngineServiceError::PluginStateCaptureRequired)?;
+            recovering_unknown = recover_unknown;
+            // The old reference remains a recovery input, never a fresh capture receipt.
+            if recover_unknown
+                && !candidate
+                    .project()
+                    .tracks()
+                    .iter()
+                    .flat_map(|track| track.chain())
+                    .any(|effect| effect.id() == selected && effect.state_ref().is_some())
+            {
+                return Err(EngineServiceError::PluginStateCaptureRequired);
+            }
+            let commit = if required.is_empty() {
+                None
+            } else {
+                let project_dir = self
+                    .compiler
+                    .project_dir()
+                    .ok_or(EngineServiceError::PluginStateCaptureRequired)?;
+                let (failed, commit, _) = Self::stage_captured_plugin_states(
+                    project_dir,
+                    &captured,
+                    &mut candidate,
+                    false,
+                    None,
+                    false,
+                )?;
+                if required
+                    .iter()
+                    .any(|id| !(recover_unknown && *id == selected) && failed.contains(id))
+                {
+                    return Err(EngineServiceError::PluginStateCaptureRequired);
+                }
+                commit
+            };
+            Some(StagedEditCapture {
+                _guard: guard,
+                _control_guard: control_guard,
+                captured,
+                commit,
+            })
+        } else {
+            self.stage_live_states_for_edit(&mut candidate, &required)?
+        };
         let pool = self
             .runtime
             .builtin_processor_pool(candidate.project())
@@ -3153,6 +3908,26 @@ impl EngineService {
             self.next_generation,
             &pool,
         )?;
+        // CLAP load failures can compile to an empty chain with warnings. A recovery
+        // succeeds only if the selected member and every live sibling were rebuilt.
+        // Inline hosted chains are graph-owned; compile_reusing cannot adopt them.
+        if recovering_unknown
+            && (instance.is_none_or(|selected| !graph.has_hosted_clap_instance(selected))
+                || required
+                    .iter()
+                    .any(|id| !graph.live_external_instances().contains(id))
+                || graph.warnings().iter().any(|warning| {
+                    required.contains(&warning.instance_id)
+                        && matches!(
+                            warning.code,
+                            "plugin_state_load_failed"
+                                | "plugin_instantiate_failed"
+                                | "plugin_parameter_invalid"
+                        )
+                }))
+        {
+            return Err(EngineServiceError::PluginStateCaptureRequired);
+        }
         let project = candidate.project().clone();
         Self::register_graph_instruments(&mut candidate, &project, &graph);
         *offline_cache = None;
@@ -3277,7 +4052,41 @@ impl EngineService {
     /// Runs mixed-down or stemmed audio export as an asynchronous background thread job.
     pub fn export_audio(
         &mut self,
+        config: ExportConfig,
+        progress_callback: Box<dyn Fn(ExportProgress) + Send + 'static>,
+    ) -> Result<(), EngineServiceError> {
+        self.export_audio_with_strict_policy(config, None, progress_callback)
+    }
+
+    /// Runs an export that rejects readiness uncertainty and all detected degradation.
+    ///
+    /// The optional text records an explicit override for readiness uncertainty. It does not
+    /// permit missing resources, processing failures, or other degraded output.
+    pub fn export_audio_strict(
+        &mut self,
+        config: ExportConfig,
+        readiness_override_evidence: Option<String>,
+        progress_callback: Box<dyn Fn(ExportProgress) + Send + 'static>,
+    ) -> Result<(), EngineServiceError> {
+        if readiness_override_evidence
+            .as_deref()
+            .is_some_and(|evidence| evidence.trim().is_empty())
+        {
+            return Err(EngineServiceError::RenderContract(
+                crate::recording::RenderError::Degraded("empty readiness override evidence"),
+            ));
+        }
+        self.export_audio_with_strict_policy(
+            config,
+            Some(readiness_override_evidence),
+            progress_callback,
+        )
+    }
+
+    fn export_audio_with_strict_policy(
+        &mut self,
         mut config: ExportConfig,
+        strict_override: Option<Option<String>>,
         progress_callback: Box<dyn Fn(ExportProgress) + Send + 'static>,
     ) -> Result<(), EngineServiceError> {
         self.runtime.transport().stop();
@@ -3308,6 +4117,7 @@ impl EngineService {
         let export_active = Arc::clone(&self.export_active);
         let export_cancel = Arc::clone(&self.export_cancel);
         let offline_graph = Arc::clone(&self.offline_graph);
+        let strict_override = strict_override.clone();
 
         let start_sample;
         let mut end_sample;
@@ -3369,6 +4179,8 @@ impl EngineService {
             selected_end_sample,
             rendered_end_sample: end_sample,
             tail_samples: end_sample.saturating_sub(selected_end_sample),
+            rendered_project_frames: 0,
+            strict_manifests: Vec::new(),
             degraded: false,
             warnings: Vec::new(),
             readiness_notes: Vec::new(),
@@ -3415,6 +4227,11 @@ impl EngineService {
             let result = (|| -> Result<ExportProgress, EngineServiceError> {
                 let mut export_warnings = Vec::new();
                 let mut export_readiness_notes = Vec::new();
+                let mut rendered_project_frames = 0_u64;
+                let mut written_output_frames = 0_u64;
+                let mut plugin_underruns = 0_u64;
+                let mut strict_audit = None;
+                let mut postoutput_non_finite_samples = 0_u64;
                 let mut output_files: Vec<(PathBuf, PathBuf, Option<TrackId>)> = Vec::new();
                 let progress_with_job = |mut progress: ExportProgress| {
                     progress.artifact = Some(initial_artifact.clone());
@@ -3495,8 +4312,7 @@ impl EngineService {
                             &solo_project,
                             &media,
                             next_generation,
-                            start_sample,
-                            end_sample,
+                            export_render_request(start_sample, selected_end_sample, tail_frames)?,
                             &config,
                             &track_output_path,
                             track_idx as f32 / total_tracks as f32,
@@ -3508,6 +4324,21 @@ impl EngineService {
                         )?;
                         export_warnings.extend(render_result.warnings);
                         export_readiness_notes.extend(render_result.readiness_notes);
+                        rendered_project_frames = rendered_project_frames
+                            .checked_add(render_result.rendered_frames)
+                            .ok_or(EngineServiceError::RenderContract(
+                                crate::recording::RenderError::ArithmeticOverflow,
+                            ))?;
+                        written_output_frames = written_output_frames
+                            .checked_add(render_result.written_frames)
+                            .ok_or(EngineServiceError::RenderContract(
+                                crate::recording::RenderError::ArithmeticOverflow,
+                            ))?;
+                        plugin_underruns = plugin_underruns
+                            .checked_add(render_result.plugin_underruns)
+                            .ok_or(EngineServiceError::RenderContract(
+                                crate::recording::RenderError::ArithmeticOverflow,
+                            ))?;
                     }
                     if export_cancel.load(Ordering::Acquire) {
                         return Err(EngineServiceError::ExportCancelled);
@@ -3521,8 +4352,7 @@ impl EngineService {
                         &project,
                         &media,
                         next_generation,
-                        start_sample,
-                        end_sample,
+                        export_render_request(start_sample, selected_end_sample, tail_frames)?,
                         &config,
                         &staged_output,
                         0.0,
@@ -3532,11 +4362,40 @@ impl EngineService {
                         &progress_with_job,
                         &export_cancel,
                     )?;
+                    strict_audit = render_result.render_audit.clone();
+                    postoutput_non_finite_samples = render_result.postoutput_non_finite_samples;
                     export_warnings.extend(render_result.warnings);
                     export_readiness_notes.extend(render_result.readiness_notes);
+                    rendered_project_frames = rendered_project_frames
+                        .checked_add(render_result.rendered_frames)
+                        .ok_or(EngineServiceError::RenderContract(
+                            crate::recording::RenderError::ArithmeticOverflow,
+                        ))?;
+                    written_output_frames = written_output_frames
+                        .checked_add(render_result.written_frames)
+                        .ok_or(EngineServiceError::RenderContract(
+                            crate::recording::RenderError::ArithmeticOverflow,
+                        ))?;
+                    plugin_underruns = plugin_underruns
+                        .checked_add(render_result.plugin_underruns)
+                        .ok_or(EngineServiceError::RenderContract(
+                            crate::recording::RenderError::ArithmeticOverflow,
+                        ))?;
+                }
+
+                if let Some(override_evidence) = &strict_override
+                    && (!export_warnings.is_empty()
+                        || (!export_readiness_notes.is_empty() && override_evidence.is_none()))
+                {
+                    return Err(EngineServiceError::RenderContract(
+                        crate::recording::RenderError::Degraded(
+                            "strict export readiness or processing warning",
+                        ),
+                    ));
                 }
 
                 let mut completed_artifact = initial_artifact.clone();
+                completed_artifact.rendered_project_frames = rendered_project_frames;
                 export_warnings.sort();
                 export_warnings.dedup();
                 export_readiness_notes.sort();
@@ -3551,6 +4410,35 @@ impl EngineService {
                             .map_err(EngineServiceError::ExportPublication)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
+                if let Some(override_evidence) = &strict_override {
+                    let request =
+                        export_render_request(start_sample, selected_end_sample, tail_frames)?;
+                    let file = completed_artifact.files.first().ok_or(
+                        EngineServiceError::RenderContract(
+                            crate::recording::RenderError::Incomplete,
+                        ),
+                    )?;
+                    completed_artifact
+                        .strict_manifests
+                        .push(build_strict_export_manifest(
+                            &project,
+                            &media,
+                            revision.get(),
+                            &config,
+                            file,
+                            StrictRenderCompletion {
+                                request,
+                                processed_project_frames: rendered_project_frames,
+                                written_project_frames: written_output_frames,
+                                readiness_notes: &completed_artifact.readiness_notes,
+                                readiness_override_evidence: override_evidence.as_deref(),
+                                plugin_underruns,
+                                audit: strict_audit,
+                                expected_generation: next_generation,
+                                postoutput_non_finite_samples,
+                            },
+                        )?);
+                }
                 let mut bounded_manifest = completed_artifact.clone();
                 bounded_manifest.manifest_path = Some(manifest_path.clone());
                 bounded_manifest.durable = true;
@@ -3905,7 +4793,10 @@ impl EngineService {
         } else {
             committed_foreign_parameter_updates(base.project(), candidate.project())
         };
-        let graph = if mix_only && self.runtime.can_update_mix_parameters(candidate.project()) {
+        let graph = if mix_only
+            && !self.strict_supported_profile
+            && self.runtime.can_update_mix_parameters(candidate.project())
+        {
             None
         } else {
             Some(
@@ -3984,7 +4875,10 @@ impl EngineService {
         } else {
             committed_foreign_parameter_updates(base.project(), candidate.project())
         };
-        let graph = if mix_only && self.runtime.can_update_mix_parameters(candidate.project()) {
+        let graph = if mix_only
+            && !self.strict_supported_profile
+            && self.runtime.can_update_mix_parameters(candidate.project())
+        {
             None
         } else {
             Some(
@@ -4258,12 +5152,15 @@ impl EngineService {
         let active =
             self.runtime.transport().is_playing() || self.runtime.transport().is_recording();
         let mut autosave_bus = self.bus.clone();
+        let control_guard = (!active)
+            .then(|| self.runtime.begin_plugin_control_capture())
+            .flatten();
         let (incomplete, recovery_ahead_of_manifest) = if active {
             (false, false)
         } else {
             let captured = self
                 .runtime
-                .capture_external_plugin_states(self.bus.project());
+                .capture_external_plugin_states_guarded(self.bus.project(), control_guard.as_ref());
             let (failed_instances, _, recovery_ahead) =
                 Self::persist_captured_plugin_states_to_bus(
                     project_dir,
@@ -4304,9 +5201,10 @@ impl EngineService {
         project_dir: &Path,
         context: Option<ApplyContext>,
     ) -> Result<Vec<InstanceId>, EngineServiceError> {
+        let control_guard = self.runtime.begin_plugin_control_capture();
         let captured = self
             .runtime
-            .capture_external_plugin_states(self.bus.project());
+            .capture_external_plugin_states_guarded(self.bus.project(), control_guard.as_ref());
         self.persist_captured_live_plugin_states_with_context(project_dir, &captured, context)
     }
 
@@ -4808,6 +5706,8 @@ mod export_artifact_provenance_tests {
             selected_end_sample: 240,
             rendered_end_sample: 240,
             tail_samples: 0,
+            rendered_project_frames: 0,
+            strict_manifests: Vec::new(),
             degraded: false,
             warnings: Vec::new(),
             readiness_notes: Vec::new(),
@@ -4872,6 +5772,8 @@ mod export_artifact_provenance_tests {
             selected_end_sample: 1,
             rendered_end_sample: 1,
             tail_samples: 0,
+            rendered_project_frames: 0,
+            strict_manifests: Vec::new(),
             degraded: false,
             warnings: Vec::new(),
             readiness_notes: Vec::new(),
@@ -4908,6 +5810,8 @@ mod export_artifact_provenance_tests {
             selected_end_sample: 1,
             rendered_end_sample: 1,
             tail_samples: 0,
+            rendered_project_frames: 0,
+            strict_manifests: Vec::new(),
             degraded: false,
             warnings: vec!["x".repeat(1024 * 1024)],
             readiness_notes: Vec::new(),
@@ -5065,6 +5969,8 @@ mod export_artifact_provenance_tests {
             selected_end_sample: 1,
             rendered_end_sample: 1,
             tail_samples: 0,
+            rendered_project_frames: 0,
+            strict_manifests: Vec::new(),
             degraded: false,
             warnings: Vec::new(),
             readiness_notes: Vec::new(),
@@ -5103,6 +6009,8 @@ mod export_artifact_provenance_tests {
             selected_end_sample: 120,
             rendered_end_sample: 240,
             tail_samples: 120,
+            rendered_project_frames: 0,
+            strict_manifests: Vec::new(),
             degraded: false,
             warnings: Vec::new(),
             readiness_notes: Vec::new(),
@@ -5140,6 +6048,8 @@ mod export_artifact_provenance_tests {
             selected_end_sample: 64,
             rendered_end_sample: 96,
             tail_samples: 32,
+            rendered_project_frames: 0,
+            strict_manifests: Vec::new(),
             degraded: false,
             warnings: Vec::new(),
             readiness_notes: Vec::new(),
@@ -5260,6 +6170,8 @@ mod export_artifact_provenance_tests {
             selected_end_sample: 64,
             rendered_end_sample: 96,
             tail_samples: 32,
+            rendered_project_frames: 0,
+            strict_manifests: Vec::new(),
             degraded: false,
             warnings: Vec::new(),
             readiness_notes: Vec::new(),
@@ -5322,7 +6234,9 @@ mod export_artifact_provenance_tests {
         let stem_b = run_export(&mut service, output, true);
         for result in [&mix_a, &mix_b, &stem_a, &stem_b] {
             assert!(result.error.is_none(), "{:?}", result.error);
-            assert!(result.artifact.as_ref().unwrap().durable);
+            let artifact = result.artifact.as_ref().unwrap();
+            assert!(artifact.durable);
+            assert_eq!(artifact.rendered_project_frames, 128);
         }
         let manifests = [mix_a, mix_b, stem_a, stem_b]
             .map(|result| result.artifact.unwrap().manifest_path.unwrap());
@@ -5428,6 +6342,75 @@ mod export_artifact_provenance_tests {
 #[cfg(test)]
 mod export_warning_classification_tests {
     use super::*;
+
+    fn audit_snapshot() -> crate::RenderAuditSnapshot {
+        let latency_plan_bytes = br#"{"version":1}"#.to_vec();
+        crate::RenderAuditSnapshot {
+            generation: 9,
+            sample_rate: 48_000,
+            endpoint_lag_frames: Some(0),
+            latency_plan_hash: blake3::hash(&latency_plan_bytes).to_hex().to_string(),
+            latency_plan_bytes,
+            nonfinite_samples_before_sanitization: Some(4),
+            missing_plugins: 0,
+            plugin_fallback_blocks: Some(2),
+            dropped_events: Some(0),
+        }
+    }
+
+    #[test]
+    fn strict_render_audit_requires_complete_stable_zero_delta_observations() {
+        type RejectedAuditMutation = (
+            &'static str,
+            fn(&mut crate::RenderAuditSnapshot, &mut crate::RenderAuditSnapshot),
+        );
+
+        let baseline = audit_snapshot();
+        let evidence = checked_render_audit(baseline.clone(), baseline, 9, 48_000, 0).unwrap();
+        assert_eq!(evidence.non_finite_delta, 0);
+        assert_eq!(evidence.fallback_delta, 0);
+        assert_eq!(evidence.dropped_events_delta, 0);
+
+        let rejected: [RejectedAuditMutation; 12] = [
+            ("unknown nonfinite", |before, _| {
+                before.nonfinite_samples_before_sanitization = None
+            }),
+            ("unknown fallback", |_, after| {
+                after.plugin_fallback_blocks = None
+            }),
+            ("unknown events", |_, after| after.dropped_events = None),
+            ("missing plugin", |_, after| after.missing_plugins = 1),
+            ("nonfinite delta", |_, after| {
+                after.nonfinite_samples_before_sanitization = Some(5)
+            }),
+            ("fallback delta", |_, after| {
+                after.plugin_fallback_blocks = Some(3)
+            }),
+            ("event delta", |_, after| after.dropped_events = Some(1)),
+            ("counter rollback", |_, after| {
+                after.plugin_fallback_blocks = Some(1)
+            }),
+            ("plan bytes changed", |_, after| {
+                after.latency_plan_bytes = br#"{"version":2}"#.to_vec();
+                after.latency_plan_hash =
+                    blake3::hash(&after.latency_plan_bytes).to_hex().to_string();
+            }),
+            ("generation changed", |_, after| after.generation += 1),
+            ("sample rate changed", |_, after| after.sample_rate = 44_100),
+            ("latency request mismatch", |_, after| {
+                after.endpoint_lag_frames = Some(1)
+            }),
+        ];
+        for (name, mutate) in rejected {
+            let mut before = audit_snapshot();
+            let mut after = audit_snapshot();
+            mutate(&mut before, &mut after);
+            assert!(
+                checked_render_audit(before, after, 9, 48_000, 0).is_err(),
+                "{name} must fail strict audit"
+            );
+        }
+    }
 
     #[test]
     fn readiness_uncertainty_is_a_note_while_real_fidelity_warnings_remain_degraded() {
@@ -5657,6 +6640,261 @@ mod offline_graph_cache_tests {
         (project, instance)
     }
 
+    #[test]
+    fn strict_export_rejects_missing_plugin_without_publishing_audio() {
+        let (project, _) = missing_plugin_project(false);
+        let mut service =
+            EngineService::new(CommandBus::new(project), PlaybackMedia::new(), 16).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("strict.wav");
+        let (sender, receiver) = mpsc::channel();
+        service
+            .export_audio_strict(
+                ExportConfig {
+                    output_path: output.clone(),
+                    target_hz: 48_000,
+                    bits_per_sample: 24,
+                    range_kind: "all".into(),
+                    is_stem: false,
+                    tail_seconds: 0.0,
+                },
+                None,
+                Box::new(move |progress| {
+                    if progress.done {
+                        let _ = sender.send(progress);
+                    }
+                }),
+            )
+            .unwrap();
+        let terminal = receiver.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(
+            terminal
+                .error
+                .as_deref()
+                .is_some_and(|error| { error.contains("export_plugins_unavailable") })
+        );
+        assert!(!output.exists());
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn strict_export_validates_manifest_before_publishing_completed_wav() {
+        let base = empty_project();
+        let media_id = MediaId::from_uuid(uuid::Uuid::from_u128(0x9_10f));
+        let track = float_core::Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::from_u128(0x9_110)),
+            float_core::TrackKind::Audio,
+            "Strict audio fixture",
+            vec![
+                float_core::Clip::new(
+                    float_core::ClipId::from_uuid(uuid::Uuid::from_u128(0x9_111)),
+                    float_core::ClipPlacement::Absolute {
+                        start: float_core::SampleTime::ZERO,
+                    },
+                    float_core::ClipExtent::samples(128).unwrap(),
+                    float_core::ClipContent::Audio(
+                        float_core::AudioClipContent::new(
+                            media_id,
+                            float_core::SampleTime::ZERO,
+                            128,
+                            float_core::StretchMode::None,
+                        )
+                        .unwrap(),
+                    ),
+                    float_core::ClipFades::default(),
+                    float_core::Db::UNITY,
+                )
+                .unwrap(),
+            ],
+            Vec::new(),
+            Vec::new(),
+            float_core::TrackMixState::default(),
+        );
+        let project = Project::new(
+            base.meta().clone(),
+            vec![track],
+            float_core::MixerState::default(),
+            vec![float_core::MediaAsset::new(
+                media_id,
+                None,
+                "media/strict.wav",
+                "fixture-asset-hash",
+                float_core::MediaStorageMode::CopiedOriginal,
+            )],
+        )
+        .unwrap();
+        let media = PlaybackMedia::from([(
+            media_id,
+            float_media::MediaBuffer::new(
+                Arc::<[f32]>::from(vec![0.25; 128]),
+                1,
+                project.meta().sample_rate(),
+            )
+            .unwrap(),
+        )]);
+        let service = EngineService::new(CommandBus::new(project), media, 16).unwrap();
+        let (service, runtime) = EngineServiceThread::spawn(service).unwrap();
+        let retained_root = std::env::var_os("FLOAT_AUDIO_V2_STRICT_EVIDENCE_DIR");
+        let directory = if let Some(root) = retained_root.as_ref() {
+            let root = PathBuf::from(root);
+            std::fs::create_dir_all(&root).unwrap();
+            tempfile::Builder::new()
+                .prefix("strict-export-")
+                .tempdir_in(root)
+                .unwrap()
+        } else {
+            tempfile::tempdir().unwrap()
+        };
+        let output = directory.path().join("strict-success.wav");
+        let (sender, receiver) = mpsc::channel();
+        service
+            .export_audio_strict(
+                ExportConfig {
+                    output_path: output.clone(),
+                    target_hz: 48_000,
+                    bits_per_sample: 24,
+                    range_kind: "all".into(),
+                    is_stem: false,
+                    tail_seconds: 0.0,
+                },
+                None,
+                Box::new(move |progress| {
+                    if progress.done {
+                        let _ = sender.send(progress);
+                    }
+                }),
+            )
+            .unwrap();
+        let terminal = receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(terminal.error.is_none(), "{:?}", terminal.error);
+        assert!(
+            output.exists(),
+            "publication follows strict completion validation"
+        );
+        let artifact = terminal.artifact.unwrap();
+        assert!(artifact.durable);
+        assert_eq!(artifact.strict_manifests.len(), 1);
+        let strict = &artifact.strict_manifests[0];
+        assert_eq!(artifact.files.len(), 1);
+        assert_eq!(strict.path, artifact.files[0].path);
+        assert_eq!(
+            strict.processed_project_frames,
+            strict.written_project_frames
+        );
+        assert_eq!(strict.written_project_frames, 128);
+        assert_eq!(artifact.selected_start_sample, 0);
+        assert_eq!(artifact.selected_end_sample, 128);
+        assert_eq!(artifact.rendered_end_sample, 128);
+        assert_eq!(artifact.tail_samples, 0);
+        assert_eq!(artifact.rendered_project_frames, 128);
+        assert_eq!(artifact.render_revision, strict.manifest.project_revision);
+        assert_eq!(strict.manifest.range_start, 0);
+        assert_eq!(strict.manifest.range_end, 128);
+        assert_eq!(strict.manifest.output_frames, 128);
+        assert_eq!(strict.processed_project_frames, 128);
+        assert_eq!(strict.written_project_frames, 128);
+        assert!(strict.manifest.fallback_intervals.is_empty());
+        assert_eq!(strict.manifest.dropped_events, 0);
+        assert!(!strict.manifest.event_loss);
+        assert_eq!(strict.manifest.non_finite_samples, 0);
+        assert_eq!(strict.manifest.plugin_underruns, 0);
+        let samples = [0.25_f32; 128];
+        let mut media_hasher = blake3::Hasher::new();
+        for sample in samples {
+            media_hasher.update(&sample.to_le_bytes());
+        }
+        let expected_media_digest = format!(
+            "{}:playback_blake3:{}",
+            media_id.as_uuid(),
+            media_hasher.finalize().to_hex()
+        );
+        assert_eq!(strict.manifest.media_hashes, vec![expected_media_digest]);
+        assert!(strict.manifest.plugins.is_empty());
+        let audit_plan_bytes =
+            strict.manifest.provenance["render_audit_latency_plan_bytes"].as_bytes();
+        let audit_plan_hash = format!("blake3:{}", blake3::hash(audit_plan_bytes).to_hex());
+        assert_eq!(strict.manifest.plan_hash, audit_plan_hash);
+        assert_eq!(strict.manifest.latency_plan_hash, audit_plan_hash);
+        assert_eq!(
+            strict.manifest.provenance["plan_hash_basis"],
+            "compiled_graph_latency_plan_bytes_v1"
+        );
+        let audit_before: serde_json::Value =
+            serde_json::from_str(&strict.manifest.provenance["render_audit_before"]).unwrap();
+        let audit_after: serde_json::Value =
+            serde_json::from_str(&strict.manifest.provenance["render_audit_after"]).unwrap();
+        assert_eq!(audit_before["generation"], audit_after["generation"]);
+        assert_eq!(
+            audit_after["generation"].as_u64().unwrap().to_string(),
+            strict.manifest.provenance["render_audit_generation"].as_str()
+        );
+        assert_eq!(audit_after["sample_rate"], 48_000);
+        assert_eq!(audit_after["endpoint_lag_frames"], 0);
+        assert_eq!(
+            audit_before["latency_plan_bytes"],
+            audit_after["latency_plan_bytes"]
+        );
+        assert_eq!(
+            strict.manifest.provenance["render_audit_non_finite_delta"],
+            "0"
+        );
+        assert_eq!(
+            strict.manifest.provenance["render_audit_fallback_delta"],
+            "0"
+        );
+        assert_eq!(
+            strict.manifest.provenance["render_audit_dropped_events_delta"],
+            "0"
+        );
+        assert_eq!(strict.manifest.completion_status, "completed");
+        let manifest_path = artifact.manifest_path.as_ref().unwrap();
+        let persisted: ExportArtifactProvenance =
+            serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
+        assert_eq!(persisted.render_revision, artifact.render_revision);
+        assert_eq!(persisted.strict_manifests.len(), 1);
+        assert_eq!(persisted.files.len(), 1);
+        let persisted_strict = &persisted.strict_manifests[0];
+        assert_eq!(persisted_strict, strict);
+        crate::validate_completion(
+            &persisted_strict.manifest,
+            persisted_strict.written_project_frames,
+        )
+        .unwrap();
+        let mut output_file = std::fs::File::open(&output).unwrap();
+        let mut output_bytes = Vec::new();
+        output_file.read_to_end(&mut output_bytes).unwrap();
+        let actual_output_digest = format!("blake3:{}", blake3::hash(&output_bytes).to_hex());
+        assert_eq!(
+            persisted_strict.manifest.output_hash.as_deref(),
+            Some(actual_output_digest.as_str())
+        );
+        assert_eq!(
+            format!("blake3:{}", persisted.files[0].blake3),
+            actual_output_digest
+        );
+        assert_eq!(persisted.files[0].byte_length, output_bytes.len() as u64);
+        let reader = hound::WavReader::open(&output).unwrap();
+        let spec = reader.spec();
+        assert_eq!(spec.channels, 2);
+        assert_eq!(spec.sample_rate, 48_000);
+        assert_eq!(reader.duration(), 128);
+        assert!(
+            reader
+                .into_samples::<i32>()
+                .any(|sample| sample.unwrap() != 0)
+        );
+        if retained_root.is_some() {
+            eprintln!("strict export evidence output: {}", output.display());
+            eprintln!(
+                "strict export evidence manifest: {}",
+                manifest_path.display()
+            );
+            let _ = directory.keep();
+        }
+        drop(runtime);
+        service.shutdown().unwrap();
+    }
+
     fn export_once(
         project: &Project,
         output_path: &Path,
@@ -5686,8 +6924,7 @@ mod offline_graph_cache_tests {
             project,
             &media,
             1,
-            0,
-            512,
+            export_render_request(0, 512, 0).unwrap(),
             &config,
             output_path,
             0.0,
@@ -5989,7 +7226,10 @@ mod offline_graph_cache_tests {
                 graph.render_offline_block_checked_with_target(0, &mut [0.0; 512], Some(target));
             graph.stop_processing();
             if connected {
-                assert_eq!(result, Err(instance));
+                assert_eq!(
+                    result,
+                    Err(crate::graph::GraphRenderFailure::Processor(instance))
+                );
             } else {
                 assert_eq!(result, Ok(()));
             }
@@ -6063,7 +7303,14 @@ mod offline_graph_cache_tests {
             }
             let rendered = graph.render_offline_block_checked(0, &mut [0.0; 512]);
             graph.stop_processing();
-            assert_eq!(rendered, if contributes { Err(instance) } else { Ok(()) });
+            assert_eq!(
+                rendered,
+                if contributes {
+                    Err(crate::graph::GraphRenderFailure::Processor(instance))
+                } else {
+                    Ok(())
+                }
+            );
             if !contributes {
                 // Exercise the cached-graph pre-prepare health path as source stems
                 // and previews do. The silent unhealthy child must not cause its
@@ -6542,8 +7789,7 @@ mod offline_graph_cache_tests {
             &project,
             &media,
             1,
-            0,
-            512,
+            export_render_request(0, 512, 0).unwrap(),
             &config,
             &output_path,
             0.0,
@@ -6927,6 +8173,375 @@ mod offline_graph_cache_tests {
             Vec::new(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn service_render_rejects_a_project_asset_missing_from_the_playback_pool() {
+        let base = empty_project();
+        let media_id = MediaId::from_uuid(uuid::Uuid::from_u128(0x9_105));
+        let track = float_core::Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::from_u128(0x9_106)),
+            float_core::TrackKind::Audio,
+            "Missing media fixture",
+            vec![
+                float_core::Clip::new(
+                    float_core::ClipId::from_uuid(uuid::Uuid::from_u128(0x9_107)),
+                    float_core::ClipPlacement::Absolute {
+                        start: float_core::SampleTime::ZERO,
+                    },
+                    float_core::ClipExtent::samples(128).unwrap(),
+                    float_core::ClipContent::Audio(
+                        float_core::AudioClipContent::new(
+                            media_id,
+                            float_core::SampleTime::ZERO,
+                            128,
+                            float_core::StretchMode::None,
+                        )
+                        .unwrap(),
+                    ),
+                    float_core::ClipFades::default(),
+                    float_core::Db::UNITY,
+                )
+                .unwrap(),
+            ],
+            Vec::new(),
+            Vec::new(),
+            float_core::TrackMixState::default(),
+        );
+        let project = Project::new(
+            base.meta().clone(),
+            vec![track],
+            float_core::MixerState::default(),
+            vec![float_core::MediaAsset::new(
+                media_id,
+                None,
+                "media/missing.wav",
+                "missing-fixture-hash",
+                float_core::MediaStorageMode::CopiedOriginal,
+            )],
+        )
+        .unwrap();
+        let compiler = GraphCompiler::new();
+        let media = PlaybackMedia::new();
+        let cache = Mutex::new(None);
+        let result = render_project_snapshot(&cache, &compiler, &project, &media, 1, 0, 128, None);
+        assert!(
+            result.is_err(),
+            "render accepted a project whose required media was absent"
+        );
+    }
+
+    #[test]
+    fn export_render_applies_requested_range_and_tail_to_real_audio() {
+        let base = empty_project();
+        let media_id = MediaId::from_uuid(uuid::Uuid::from_u128(0x9_108));
+        let track = float_core::Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::from_u128(0x9_109)),
+            float_core::TrackKind::Audio,
+            "Range fixture",
+            vec![
+                float_core::Clip::new(
+                    float_core::ClipId::from_uuid(uuid::Uuid::from_u128(0x9_10a)),
+                    float_core::ClipPlacement::Absolute {
+                        start: float_core::SampleTime::ZERO,
+                    },
+                    float_core::ClipExtent::samples(128).unwrap(),
+                    float_core::ClipContent::Audio(
+                        float_core::AudioClipContent::new(
+                            media_id,
+                            float_core::SampleTime::ZERO,
+                            128,
+                            float_core::StretchMode::None,
+                        )
+                        .unwrap(),
+                    ),
+                    float_core::ClipFades::default(),
+                    float_core::Db::UNITY,
+                )
+                .unwrap(),
+            ],
+            Vec::new(),
+            Vec::new(),
+            float_core::TrackMixState::default(),
+        );
+        let project = Project::new(
+            base.meta().clone(),
+            vec![track],
+            float_core::MixerState::default(),
+            vec![float_core::MediaAsset::new(
+                media_id,
+                None,
+                "media/range.wav",
+                "range-fixture-hash",
+                float_core::MediaStorageMode::CopiedOriginal,
+            )],
+        )
+        .unwrap();
+        let media = PlaybackMedia::from([(
+            media_id,
+            float_media::MediaBuffer::new(
+                Arc::<[f32]>::from(
+                    (0..128)
+                        .map(|frame| (frame as f32 + 1.0) / 128.0)
+                        .collect::<Vec<_>>(),
+                ),
+                1,
+                project.meta().sample_rate(),
+            )
+            .unwrap(),
+        )]);
+        let compiler = GraphCompiler::new();
+        let cache = Mutex::new(None);
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("range.wav");
+        let config = ExportConfig {
+            output_path: output.clone(),
+            target_hz: project.meta().sample_rate(),
+            bits_per_sample: 24,
+            range_kind: "loop".into(),
+            is_stem: false,
+            tail_seconds: 0.0,
+        };
+        render_export_graph(
+            &cache,
+            &compiler,
+            &project,
+            &media,
+            1,
+            export_render_request(16, 64, 8).unwrap(),
+            &config,
+            &output,
+            0.0,
+            1.0,
+            None,
+            None,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let reader = hound::WavReader::open(&output).unwrap();
+        assert_eq!(reader.duration(), 56);
+        assert!(
+            reader
+                .into_samples::<i32>()
+                .any(|sample| sample.unwrap() != 0)
+        );
+    }
+
+    #[test]
+    fn export_range_preserves_stateful_audio_history_from_project_start() {
+        let base = empty_project();
+        let media_id = MediaId::from_uuid(uuid::Uuid::from_u128(0x9_10b));
+        let track_id = TrackId::from_uuid(uuid::Uuid::from_u128(0x9_10c));
+        let clip = float_core::Clip::new(
+            float_core::ClipId::from_uuid(uuid::Uuid::from_u128(0x9_10d)),
+            float_core::ClipPlacement::Absolute {
+                start: float_core::SampleTime::ZERO,
+            },
+            float_core::ClipExtent::samples(128).unwrap(),
+            float_core::ClipContent::Audio(
+                float_core::AudioClipContent::new(
+                    media_id,
+                    float_core::SampleTime::ZERO,
+                    128,
+                    float_core::StretchMode::None,
+                )
+                .unwrap(),
+            ),
+            float_core::ClipFades::default(),
+            float_core::Db::UNITY,
+        )
+        .unwrap();
+        let mut delay = float_core::EffectInstance::new(
+            float_core::InstanceId::from_uuid(uuid::Uuid::from_u128(0x9_10e)),
+            float_core::PluginId {
+                backend: float_core::PluginBackendKind::BuiltIn,
+                id: "float.delay".into(),
+            },
+            "history delay",
+            0,
+        );
+        delay.set_param("time_ms".into(), 1.0);
+        delay.set_param("feedback".into(), 0.5);
+        delay.set_param("mix".into(), 1.0);
+        let track = float_core::Track::from_parts(
+            track_id,
+            float_core::TrackKind::Audio,
+            "History",
+            vec![clip],
+            vec![delay],
+            Vec::new(),
+            float_core::TrackMixState::default(),
+        );
+        let project = Project::new(
+            base.meta().clone(),
+            vec![track],
+            float_core::MixerState::default(),
+            vec![float_core::MediaAsset::new(
+                media_id,
+                None,
+                "media/history.wav",
+                "history-fixture",
+                float_core::MediaStorageMode::CopiedOriginal,
+            )],
+        )
+        .unwrap();
+        let mut impulse = vec![0.0_f32; 256];
+        impulse[0] = 1.0;
+        let media = PlaybackMedia::from([(
+            media_id,
+            float_media::MediaBuffer::new(
+                Arc::<[f32]>::from(impulse),
+                1,
+                project.meta().sample_rate(),
+            )
+            .unwrap(),
+        )]);
+        let compiler = GraphCompiler::new();
+        let cache = Mutex::new(None);
+        let full =
+            render_project_snapshot(&cache, &compiler, &project, &media, 1, 0, 128, None).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("history.wav");
+        let config = ExportConfig {
+            output_path: output.clone(),
+            target_hz: 48_000,
+            bits_per_sample: 24,
+            range_kind: "loop".into(),
+            is_stem: false,
+            tail_seconds: 0.0,
+        };
+        render_export_graph(
+            &cache,
+            &compiler,
+            &project,
+            &media,
+            2,
+            export_render_request(40, 80, 7).unwrap(),
+            &config,
+            &output,
+            0.0,
+            1.0,
+            None,
+            None,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let ranged = hound::WavReader::open(&output)
+            .unwrap()
+            .into_samples::<i32>()
+            .map(|s| s.unwrap())
+            .collect::<Vec<_>>();
+        let expected = &full.samples[40 * 2..87 * 2];
+        assert_eq!(ranged.len(), expected.len());
+        assert!(
+            expected.iter().any(|sample| sample.abs() > 1e-6),
+            "fixture must place delayed energy inside the selected range"
+        );
+        for (actual, expected) in ranged.iter().zip(expected) {
+            assert!(
+                (*actual as f64 / 8_388_608.0 - f64::from(*expected)).abs() < 2e-6,
+                "range differs from full render slice"
+            );
+        }
+    }
+
+    #[test]
+    fn render_current_rejects_empty_and_reversed_ranges() {
+        let project = empty_project();
+        let service =
+            EngineService::new(CommandBus::new(project), PlaybackMedia::new(), 64).unwrap();
+
+        let empty = service.render_current(32, 32);
+        let reversed = service.render_current(64, 32);
+        assert!(empty.is_err(), "empty render ranges must be rejected");
+        assert!(reversed.is_err(), "reversed render ranges must be rejected");
+
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn render_current_range_preserves_delay_history_from_project_start() {
+        let base = empty_project();
+        let media_id = MediaId::from_uuid(uuid::Uuid::from_u128(0x9_10f));
+        let clip = float_core::Clip::new(
+            float_core::ClipId::from_uuid(uuid::Uuid::from_u128(0x9_110)),
+            float_core::ClipPlacement::Absolute {
+                start: float_core::SampleTime::ZERO,
+            },
+            float_core::ClipExtent::samples(256).unwrap(),
+            float_core::ClipContent::Audio(
+                float_core::AudioClipContent::new(
+                    media_id,
+                    float_core::SampleTime::ZERO,
+                    256,
+                    float_core::StretchMode::None,
+                )
+                .unwrap(),
+            ),
+            float_core::ClipFades::default(),
+            float_core::Db::UNITY,
+        )
+        .unwrap();
+        let mut delay = float_core::EffectInstance::new(
+            float_core::InstanceId::from_uuid(uuid::Uuid::from_u128(0x9_111)),
+            float_core::PluginId {
+                backend: float_core::PluginBackendKind::BuiltIn,
+                id: "float.delay".into(),
+            },
+            "history delay",
+            0,
+        );
+        delay.set_param("time_ms".into(), 1.0);
+        delay.set_param("feedback".into(), 0.5);
+        delay.set_param("mix".into(), 1.0);
+        let track = float_core::Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::from_u128(0x9_112)),
+            float_core::TrackKind::Audio,
+            "History",
+            vec![clip],
+            vec![delay],
+            Vec::new(),
+            float_core::TrackMixState::default(),
+        );
+        let project = Project::new(
+            base.meta().clone(),
+            vec![track],
+            float_core::MixerState::default(),
+            vec![float_core::MediaAsset::new(
+                media_id,
+                None,
+                "media/history.wav",
+                "history-fixture",
+                float_core::MediaStorageMode::CopiedOriginal,
+            )],
+        )
+        .unwrap();
+        let mut impulse = vec![0.0_f32; 256];
+        impulse[0] = 1.0;
+        let media = PlaybackMedia::from([(
+            media_id,
+            float_media::MediaBuffer::new(
+                Arc::<[f32]>::from(impulse),
+                1,
+                project.meta().sample_rate(),
+            )
+            .unwrap(),
+        )]);
+        let full_service =
+            EngineService::new(CommandBus::new(project.clone()), media.clone(), 64).unwrap();
+        let range_service = EngineService::new(CommandBus::new(project), media, 64).unwrap();
+
+        let full = full_service.render_current(0, 256).unwrap();
+        let ranged = range_service.render_current(40, 200).unwrap();
+        let expected = &full.samples[40 * 2..200 * 2];
+        assert_eq!(ranged.samples.len(), expected.len());
+        assert!(expected.iter().any(|sample| sample.abs() > 1e-6));
+        assert_eq!(ranged.samples, expected);
+
+        full_service.shutdown().unwrap();
+        range_service.shutdown().unwrap();
     }
 
     fn project_with_track() -> (Project, TrackId) {
@@ -8225,6 +9840,122 @@ mod proposal_reuse_tests {
     }
 
     #[test]
+    fn a_corrective_batch_recovers_a_dynamic_pdc_capacity_failure() {
+        let track_id = TrackId::from_uuid(uuid::Uuid::from_u128(0x9f01));
+        let instance = InstanceId::from_uuid(uuid::Uuid::from_u128(0x9f02));
+        let synth_instance = InstanceId::from_uuid(uuid::Uuid::from_u128(0x9f05));
+        let effect = EffectInstance::new(
+            instance,
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.comp".into(),
+            },
+            "latency fixture",
+            0,
+        );
+        let track = Track::from_parts(
+            track_id,
+            TrackKind::Audio,
+            "Audio",
+            vec![],
+            vec![effect],
+            vec![],
+            TrackMixState::default(),
+        );
+        let synth = Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::from_u128(0x9f06)),
+            TrackKind::Midi,
+            "Synth",
+            vec![],
+            vec![EffectInstance::new(
+                synth_instance,
+                PluginId {
+                    backend: PluginBackendKind::BuiltIn,
+                    id: "float.synth".into(),
+                },
+                "Synth",
+                0,
+            )],
+            vec![],
+            TrackMixState::default(),
+        );
+        let sample_rate = 48_000;
+        let project = Project::new(
+            ProjectMeta::new(
+                1,
+                ProjectId::from_uuid(uuid::Uuid::from_u128(0x9f03)),
+                sample_rate,
+                float_core::TempoMap::constant(sample_rate, 120.0).unwrap(),
+                TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+            vec![
+                track,
+                synth,
+                Track::new(
+                    TrackId::from_uuid(uuid::Uuid::from_u128(0x9f04)),
+                    TrackKind::Audio,
+                    "Direct",
+                ),
+            ],
+            MixerState::default(),
+            vec![],
+        )
+        .unwrap();
+        let mut service =
+            EngineService::new(CommandBus::new(project), PlaybackMedia::new(), 16).unwrap();
+        assert!(
+            service
+                .runtime
+                .inject_reported_latency_for_test(instance, 65_537)
+        );
+        assert!(matches!(
+            service.runtime.pdc_failure(),
+            Some(GraphCompileError::PdcCapacityExceeded {
+                required_frames: 65_537,
+                capacity_frames: 65_536
+            })
+        ));
+        let mut rt = service.take_rt_processor().unwrap();
+        assert!(service.trigger_instrument_note(synth_instance, 60, 110));
+        assert!(service.transport().play());
+        let mut output = [1.0_f32; 256];
+        rt.process(&mut output);
+        assert!(
+            output.iter().all(|sample| *sample == 0.0),
+            "failed PDC callbacks must be deterministic silence"
+        );
+        let revision = service.revision();
+        let generation = service.runtime.graph_generation();
+        let batch = Batch::new(
+            "Remove latency fault",
+            vec![Command::RemoveEffect(float_core::RemoveEffect {
+                track: track_id,
+                instance,
+            })],
+        );
+        let context = ApplyContext::execute(
+            Actor::User,
+            Timestamp::new(11),
+            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 16),
+        )
+        .with_confirmation(true);
+        let result = service
+            .apply_batch(batch, context)
+            .expect("the user must be able to repair a failed graph");
+        assert_eq!(result.revision().get(), revision.get() + 1);
+        assert_eq!(service.runtime.pdc_failure(), None);
+        assert_eq!(service.runtime.graph_generation(), generation + 1);
+        output.fill(0.0);
+        rt.process(&mut output);
+        assert!(output.iter().all(|sample| sample.is_finite()));
+        assert!(output.iter().any(|sample| sample.abs() > 1.0e-6));
+        assert!(service.transport().position() > 0);
+        drop(rt);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
     fn proposal_reuses_exact_foreign_instance_without_committing_builtin_changes() {
         let foreign_id = InstanceId::from_uuid(uuid::Uuid::from_u128(0x901));
         let builtin_id = InstanceId::from_uuid(uuid::Uuid::from_u128(0x902));
@@ -8357,6 +10088,11 @@ pub enum EngineServiceThreadError {
 }
 
 enum ServiceRequest {
+    #[cfg(test)]
+    CaptureCompletionFence {
+        job: Arc<crate::plugin_capture::TestCaptureJob>,
+        response: mpsc::SyncSender<bool>,
+    },
     SetProjectEditsFrozen {
         frozen: bool,
         response: Option<mpsc::SyncSender<Result<(), EngineServiceError>>>,
@@ -8605,6 +10341,12 @@ enum ServiceRequest {
         progress_callback: Box<dyn Fn(ExportProgress) + Send + 'static>,
         response: mpsc::SyncSender<Result<(), EngineServiceError>>,
     },
+    ExportAudioStrict {
+        config: ExportConfig,
+        readiness_override_evidence: Option<String>,
+        progress_callback: Box<dyn Fn(ExportProgress) + Send + 'static>,
+        response: mpsc::SyncSender<Result<(), EngineServiceError>>,
+    },
     CancelExport {
         response: mpsc::SyncSender<bool>,
     },
@@ -8847,6 +10589,28 @@ impl EngineServiceThread {
         self.requests
             .send(ServiceRequest::ExportAudio {
                 config,
+                progress_callback,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        let inner = result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(inner?)
+    }
+
+    /// Starts a strict export on the Service thread and validates its manifest before publication.
+    pub fn export_audio_strict(
+        &self,
+        config: ExportConfig,
+        readiness_override_evidence: Option<String>,
+        progress_callback: Box<dyn Fn(ExportProgress) + Send + 'static>,
+    ) -> Result<(), EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::ExportAudioStrict {
+                config,
+                readiness_override_evidence,
                 progress_callback,
                 response,
             })
@@ -9797,13 +11561,39 @@ enum PreparedSaveReply {
     ),
 }
 
+// Preserve the real send and observe its actual result, including abandoned receivers.
+#[cfg(test)]
+struct TestReplyQueue<'a, T> {
+    response: mpsc::SyncSender<T>,
+    all_queued: &'a mut bool,
+}
+
+#[cfg(test)]
+impl<T> TestReplyQueue<'_, T> {
+    fn send(self, value: T) -> Result<(), mpsc::SendError<T>> {
+        let result = self.response.send(value);
+        *self.all_queued &= result.is_ok();
+        result
+    }
+}
+
 impl PreparedSaveReply {
-    fn send(self) {
+    fn send(self, #[cfg(test)] all_queued: &mut bool) {
         match self {
             Self::Save(response, result) => {
+                #[cfg(test)]
+                let response = TestReplyQueue {
+                    response,
+                    all_queued,
+                };
                 let _ = response.send(result);
             }
             Self::Autosave(response, result) => {
+                #[cfg(test)]
+                let response = TestReplyQueue {
+                    response,
+                    all_queued,
+                };
                 let _ = response.send(result);
             }
         }
@@ -9862,6 +11652,13 @@ impl PendingSaveIntent {
         service: &mut EngineService,
         captured: &crate::graph::ExternalPluginStateCapture,
     ) -> PreparedSaveReply {
+        #[cfg(test)]
+        if let Some(hook) = &service.capture_test_current {
+            hook.checkpoint(match &self {
+                Self::Save { .. } => "save",
+                Self::Autosave { .. } => "autosave",
+            });
+        }
         match self {
             Self::Save {
                 project_dir,
@@ -9932,31 +11729,42 @@ struct PendingPluginCapture {
     origins: Vec<crate::plugin_capture::SandboxCaptureTarget>,
     intents: Vec<PendingSaveIntent>,
     transport_guard: crate::transport::PluginStateCaptureGuard,
+    control_guard: Option<crate::runtime::PluginControlCaptureGuard>,
+}
+
+// Admission identity is independent of whether the processor can produce an
+// authoritative blob. In particular, an unchanged None-token origin can join
+// the same pending incomplete Save; real edits remain monotonically touched.
+fn capture_target_identity_is_current(
+    service: &EngineService,
+    origin: &crate::plugin_capture::SandboxCaptureTarget,
+) -> bool {
+    !service
+        .capture_touched_instances
+        .as_ref()
+        .is_some_and(|touched| touched.contains(&origin.effect.id()))
+        && service
+            .bus
+            .project()
+            .tracks()
+            .iter()
+            .flat_map(|track| track.chain())
+            .find(|effect| effect.id() == origin.effect.id())
+            == Some(&origin.effect)
+        && service.runtime.matches_sandbox_capture_target(origin)
 }
 
 fn capture_target_is_current(
     service: &EngineService,
     origin: &crate::plugin_capture::SandboxCaptureTarget,
 ) -> bool {
-    if !origin
-        .editor_token
-        .is_some_and(|token| origin.chain.editor_capture_token_is_current(token))
-        || service
-            .capture_touched_instances
-            .as_ref()
-            .is_some_and(|touched| touched.contains(&origin.effect.id()))
-    {
-        return false;
-    }
-    service
-        .bus
-        .project()
-        .tracks()
-        .iter()
-        .flat_map(|track| track.chain())
-        .find(|effect| effect.id() == origin.effect.id())
-        == Some(&origin.effect)
-        && service.runtime.matches_sandbox_capture_target(origin)
+    capture_target_identity_is_current(service, origin)
+        && service
+            .runtime
+            .capture_controls_ready_for(origin.effect.id())
+        && origin
+            .editor_token
+            .is_some_and(|token| origin.chain.editor_capture_token_is_current(token))
 }
 
 fn dispatch_plugin_capture(
@@ -9974,7 +11782,7 @@ fn dispatch_plugin_capture(
             && current
                 .origins
                 .iter()
-                .all(|origin| capture_target_is_current(service, origin));
+                .all(|origin| capture_target_identity_is_current(service, origin));
         if same_targets && current.intents.len() < MAX_PENDING_SAVE_RESPONDERS {
             current.intents.push(intent);
         } else {
@@ -10001,12 +11809,27 @@ fn dispatch_plugin_capture(
         }
         return;
     };
+    let Some(control_guard) = service.runtime.begin_plugin_control_capture() else {
+        drop(transport_guard);
+        intent.fail(EngineServiceError::PluginCaptureBusy);
+        return;
+    };
+    // Refresh after callback admission is closed and the prior callback drained.
+    // Pending controls make each target incomplete, not the whole Save fail.
+    let origins = service
+        .runtime
+        .sandbox_capture_targets(service.bus.project());
     let job_targets = origins.clone();
     let cancelled = worker.cancellation();
     let job: crate::plugin_capture::CaptureJob =
         Box::new(move || crate::plugin_capture::capture_sandbox_targets(&job_targets, &cancelled));
     #[cfg(test)]
     let job = service.capture_job_override.take().unwrap_or(job);
+    #[cfg(test)]
+    {
+        service.capture_test_current = service.capture_test_next.take();
+        worker.set_test_job(service.capture_test_current.clone());
+    }
     if worker.start(job).is_err() {
         drop(transport_guard);
         intent.fail(EngineServiceError::PluginCaptureWorkerUnavailable);
@@ -10017,6 +11840,7 @@ fn dispatch_plugin_capture(
         origins,
         intents: vec![intent],
         transport_guard,
+        control_guard: Some(control_guard),
     });
 }
 
@@ -10051,7 +11875,7 @@ fn finish_plugin_capture(
     // after all sandbox waits have finished. It never crosses to the worker.
     let hosted = service
         .runtime
-        .capture_hosted_plugin_states(service.bus.project());
+        .capture_hosted_plugin_states(service.bus.project(), pending.control_guard.as_ref());
     captured.states.extend(hosted.states);
     captured.failed_instances.extend(hosted.failed_instances);
     captured.failed_instances.retain(|instance| {
@@ -10073,9 +11897,27 @@ fn finish_plugin_capture(
         .collect::<Vec<_>>();
     // A completed Save must already permit Play; do not release the guard after
     // sending a reply, which could briefly reject a user's immediate next action.
+    #[cfg(test)]
+    if let Some(hook) = &service.capture_test_current {
+        hook.checkpoint("guard");
+    }
+    drop(pending.control_guard);
     drop(pending.transport_guard);
+    #[cfg(test)]
+    if let Some(hook) = &service.capture_test_current {
+        hook.checkpoint("responses");
+    }
+    #[cfg(test)]
+    let mut all_queued = true;
     for reply in replies {
-        reply.send();
+        reply.send(
+            #[cfg(test)]
+            &mut all_queued,
+        );
+    }
+    #[cfg(test)]
+    if all_queued && let Some(hook) = &service.capture_test_current {
+        hook.complete();
     }
 }
 
@@ -10105,6 +11947,18 @@ fn service_thread_loop(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         match request {
+            #[cfg(test)]
+            ServiceRequest::CaptureCompletionFence { job, response } => {
+                if service
+                    .capture_test_current
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &job))
+                {
+                    job.register(response);
+                } else {
+                    let _ = response.send(false);
+                }
+            }
             ServiceRequest::SetProjectEditsFrozen { frozen, response } => {
                 let result = if frozen && project_edits_frozen {
                     Err(EngineServiceError::ProjectEditGateAlreadyHeld)
@@ -10395,7 +12249,15 @@ fn service_thread_loop(
                 event,
                 response,
             } => {
-                let _ = response.send(service.event_sender().send(block_frames, event));
+                let result = service.event_sender().send(block_frames, event);
+                if result.is_ok()
+                    && let RtEvent::SetPluginParam { instance, .. }
+                    | RtEvent::InstrumentNote { instance, .. } = event.event
+                    && let Some(touched) = &mut service.capture_touched_instances
+                {
+                    touched.insert(instance);
+                }
+                let _ = response.send(result);
             }
             ServiceRequest::ReleaseLiveMidi { track, response } => {
                 let queued = service.runtime.request_live_midi_reset(track);
@@ -10630,6 +12492,23 @@ fn service_thread_loop(
                 };
                 let _ = response.send(result);
             }
+            ServiceRequest::ExportAudioStrict {
+                config,
+                readiness_override_evidence,
+                progress_callback,
+                response,
+            } => {
+                let result = if project_edits_frozen {
+                    Err(EngineServiceError::ProjectEditGateBusy)
+                } else {
+                    service.export_audio_strict(
+                        config,
+                        readiness_override_evidence,
+                        progress_callback,
+                    )
+                };
+                let _ = response.send(result);
+            }
             ServiceRequest::CancelExport { response } => {
                 let _ = response.send(service.cancel_export());
             }
@@ -10641,7 +12520,7 @@ fn service_thread_loop(
             let changed = pending
                 .origins
                 .iter()
-                .filter(|origin| !capture_target_is_current(&service, origin))
+                .filter(|origin| !capture_target_identity_is_current(&service, origin))
                 .map(|origin| origin.effect.id())
                 .collect::<Vec<_>>();
             if let Some(touched) = &mut service.capture_touched_instances {
@@ -10660,7 +12539,15 @@ fn service_thread_loop(
     }
     if let Some(pending) = pending_capture {
         service.capture_touched_instances = None;
+        #[cfg(test)]
+        if let Some(hook) = &service.capture_test_current {
+            hook.checkpoint("guard");
+        }
         drop(pending.transport_guard);
+        #[cfg(test)]
+        if let Some(hook) = &service.capture_test_current {
+            hook.checkpoint("responses");
+        }
         for intent in pending.intents {
             intent.fail(EngineServiceError::PluginCaptureWorkerUnavailable);
         }
@@ -10681,6 +12568,10 @@ fn service_thread_loop(
 }
 
 #[cfg(test)]
+#[path = "capture_test_watchdog.rs"]
+pub(crate) mod capture_test_watchdog;
+
+#[cfg(test)]
 mod async_plugin_capture_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
@@ -10696,9 +12587,9 @@ mod async_plugin_capture_tests {
         let one = InstanceId::from_uuid(uuid::Uuid::from_u128(0xac02));
         let two = InstanceId::from_uuid(uuid::Uuid::from_u128(0xac03));
         let mut epochs = PluginEditorEpochs::default();
-        let x = epochs.parameter(one, "vst3:1");
+        let x = epochs.parameter(one, "vst3:0");
         let y = epochs.parameter(one, "vst3:2");
-        let other = epochs.parameter(two, "vst3:1");
+        let other = epochs.parameter(two, "vst3:0");
         let preset = epochs.preset(one);
         let processor = crate::NativePluginEditor {
             chain: Arc::new(float_plugin_sandbox::SandboxGainChain::local_fallback(0)),
@@ -10709,7 +12600,7 @@ mod async_plugin_capture_tests {
                 backend: PluginBackendKind::Vst3,
                 id: "fixture".into(),
             },
-            parameter: "vst3:1".into(),
+            parameter: "vst3:0".into(),
             parameter_epoch: x,
             preset_epoch: preset,
             processor: processor.clone(),
@@ -10731,9 +12622,9 @@ mod async_plugin_capture_tests {
                 name: "Renamed".into(),
             }),
         ]);
-        assert_eq!(epochs.parameter(one, "vst3:1"), x);
+        assert_eq!(epochs.parameter(one, "vst3:0"), x);
         assert_ne!(epochs.parameter(one, "vst3:2"), y);
-        assert_eq!(epochs.parameter(two, "vst3:1"), other);
+        assert_eq!(epochs.parameter(two, "vst3:0"), other);
         assert_eq!(epochs.preset(one), preset);
         assert!(plugin_editor_fence_matches(
             &fence,
@@ -10745,11 +12636,11 @@ mod async_plugin_capture_tests {
         for value in [0.5, 0.25] {
             epochs.advance_commands(&[Command::SetEffectParam(float_core::SetEffectParam {
                 instance: one,
-                param_id: "vst3:1".into(),
+                param_id: "vst3:0".into(),
                 value,
             })]);
         }
-        assert_ne!(epochs.parameter(one, "vst3:1"), x);
+        assert_ne!(epochs.parameter(one, "vst3:0"), x);
         assert!(!plugin_editor_fence_matches(
             &fence,
             &epochs,
@@ -10762,8 +12653,8 @@ mod async_plugin_capture_tests {
                 backend: PluginBackendKind::Vst3,
                 id: "fixture".into(),
             },
-            parameter: "vst3:1".into(),
-            parameter_epoch: epochs.parameter(one, "vst3:1"),
+            parameter: "vst3:0".into(),
+            parameter_epoch: epochs.parameter(one, "vst3:0"),
             preset_epoch: preset,
             processor: processor.clone(),
         };
@@ -10892,6 +12783,7 @@ mod async_plugin_capture_tests {
         let (mut service, _, instances) = fixture();
         let dir = tempfile::tempdir().unwrap();
         let before = service.snapshot().revision();
+        let mut all_queued = true;
         let (response, result) = mpsc::sync_channel(1);
         PendingSaveIntent::Autosave {
             project_dir: dir.path().to_owned(),
@@ -10909,7 +12801,8 @@ mod async_plugin_capture_tests {
                 sandbox_boundaries: Vec::new(),
             },
         )
-        .send();
+        .send(&mut all_queued);
+        assert!(all_queued);
         let saved = result
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
@@ -11023,6 +12916,7 @@ mod async_plugin_capture_tests {
             failed_instances: Vec::new(),
             sandbox_boundaries: Vec::new(),
         };
+        let mut all_queued = true;
         let (response, result) = mpsc::sync_channel(1);
         PendingSaveIntent::Autosave {
             project_dir: dir.path().to_owned(),
@@ -11033,7 +12927,8 @@ mod async_plugin_capture_tests {
             response,
         }
         .prepare(&mut service, &captured)
-        .send();
+        .send(&mut all_queued);
+        assert!(all_queued);
 
         let saved = result
             .recv_timeout(Duration::from_secs(2))
@@ -11072,6 +12967,7 @@ mod async_plugin_capture_tests {
     #[test]
     fn authoritative_capture_persists_blob_and_reload_does_not_apply_stale_overrides() {
         let (mut service, _, instances) = fixture();
+        let rt = calibrate_direct_fixture(&mut service);
         let instance = instances[0];
         let dir = tempfile::tempdir().unwrap();
         let editor = service.runtime.native_plugin_editor(instance).unwrap();
@@ -11115,6 +13011,7 @@ mod async_plugin_capture_tests {
             .map(|id| Arc::downgrade(&service.runtime.native_plugin_editor(*id).unwrap().chain))
             .collect::<Vec<_>>();
         drop(editor);
+        drop(rt);
         service.shutdown().unwrap();
         assert!(old_chains.iter().all(|chain| chain.upgrade().is_none()));
 
@@ -11156,6 +13053,7 @@ mod async_plugin_capture_tests {
             .unwrap();
         assert_ne!(origin_hash, replacement_hash);
 
+        let mut all_queued = true;
         let (response, result) = mpsc::sync_channel(1);
         PendingSaveIntent::Autosave {
             project_dir: dir.path().to_owned(),
@@ -11173,7 +13071,8 @@ mod async_plugin_capture_tests {
                 sandbox_boundaries: Vec::new(),
             },
         )
-        .send();
+        .send(&mut all_queued);
+        assert!(all_queued);
 
         let saved = result
             .recv_timeout(Duration::from_secs(2))
@@ -11195,6 +13094,7 @@ mod async_plugin_capture_tests {
     #[test]
     fn direct_autosave_keeps_runtime_capture_off_the_live_command_bus() {
         let (mut service, _, instances) = fixture();
+        let rt = calibrate_direct_fixture(&mut service);
         let dir = tempfile::tempdir().unwrap();
         let before_project = service.bus.project().clone();
         let before_revision = service.bus.revision();
@@ -11231,6 +13131,7 @@ mod async_plugin_capture_tests {
             }
         }
         assert!(!dir.path().join("manifests/current.json").exists());
+        drop(rt);
         service.shutdown().unwrap();
     }
 
@@ -11369,6 +13270,7 @@ mod async_plugin_capture_tests {
             failed_instances: Vec::new(),
             sandbox_boundaries: Vec::new(),
         };
+        let mut all_queued = true;
         let (response, result) = mpsc::sync_channel(1);
         PendingSaveIntent::Autosave {
             project_dir: dir.path().to_owned(),
@@ -11379,7 +13281,8 @@ mod async_plugin_capture_tests {
             response,
         }
         .prepare(&mut service, &captured)
-        .send();
+        .send(&mut all_queued);
+        assert!(all_queued);
         let saved = result
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
@@ -11445,6 +13348,179 @@ mod async_plugin_capture_tests {
         service.shutdown().unwrap();
     }
 
+    #[test]
+    fn incomplete_same_origin_coalesces_saves_and_autosave_without_callback() {
+        if capture_test_watchdog::run(
+            "service::async_plugin_capture_tests::incomplete_same_origin_coalesces_saves_and_autosave_without_callback",
+            false,
+        ) {
+            return;
+        }
+        let (job, published) = observed_capture_job();
+        let (service, rt, started, release, count, _, _) =
+            blocked_fixture_mode(false, Some(Arc::clone(&job)), false);
+        let dir = capture_test_watchdog::fixture();
+        let first = save_async(&service, dir.path());
+        started.recv_timeout(remaining(job.deadline)).unwrap();
+        let second = save_async(&service, dir.path());
+        let (response, autosave) = mpsc::sync_channel(1);
+        service
+            .requests
+            .send(ServiceRequest::Autosave {
+                project_dir: dir.path().to_path_buf(),
+                base_manifest_hash: None,
+                app_version: "incomplete-coalesce".into(),
+                sequence: 1,
+                max_generations: 2,
+                response,
+            })
+            .unwrap();
+        let fence = completion_fence(&service, &job);
+        let before = snapshot_while_blocked(&service);
+        // Always release the actual worker before asserting a possible RED.
+        let early_second = second.try_recv();
+        let early_autosave = autosave.try_recv();
+        release.send(()).unwrap();
+        await_capture_completion(&job, published, fence);
+        let first = first.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        let second = match early_second {
+            Ok(value) => value,
+            Err(mpsc::TryRecvError::Empty) => second.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Err(e) => panic!("{e:?}"),
+        };
+        let autosave = match early_autosave {
+            Ok(value) => value,
+            Err(mpsc::TryRecvError::Empty) => {
+                autosave.recv_timeout(Duration::from_secs(2)).unwrap()
+            }
+            Err(e) => panic!("{e:?}"),
+        };
+        drop(rt);
+        service.shutdown_shared().unwrap();
+        let second = second.expect("unchanged incomplete origin must coalesce, not Busy");
+        let autosave = autosave.expect("unchanged incomplete autosave must coalesce, not Busy");
+        assert!(first.plugin_state_capture_incomplete);
+        assert!(second.plugin_state_capture_incomplete);
+        assert!(autosave.plugin_state_capture_incomplete);
+        assert_eq!(count.load(Ordering::Acquire), 1);
+        let loaded = float_persist::load_project(dir.path())
+            .into_loaded()
+            .unwrap();
+        let recovered = float_persist::latest_valid_autosave(dir.path()).unwrap();
+        for project in [loaded.project(), recovered.loaded.project()] {
+            for (got, expected) in project.tracks()[0]
+                .chain()
+                .iter()
+                .zip(before.project().tracks()[0].chain())
+            {
+                assert_eq!(got.id(), expected.id());
+                assert_eq!(got.params(), expected.params());
+                assert_eq!(got.state_ref(), expected.state_ref());
+            }
+        }
+    }
+
+    fn raw_pending_capture_body(overflow: bool, before_capture: bool) {
+        let (job, published) = observed_capture_job();
+        let (service, rt, started, release, _, _, instances) =
+            blocked_fixture_with_hook(false, Some(Arc::clone(&job)));
+        let dir = capture_test_watchdog::fixture();
+        let queue = || {
+            for _ in 0..if overflow { 20 } else { 1 } {
+                service
+                    .send_event(
+                        128,
+                        BlockEvent {
+                            sample_offset: 63,
+                            event: RtEvent::SetPluginParam {
+                                instance: instances[0],
+                                parameter: crate::event::RtPluginParameter::Vst3ParamId(0),
+                                value: 0.75,
+                                write: AutomationWrite::Touch,
+                            },
+                        },
+                    )
+                    .unwrap();
+            }
+        };
+        if before_capture {
+            queue();
+        }
+        let save = save_async(&service, dir.path());
+        started.recv_timeout(remaining(job.deadline)).unwrap();
+        if !before_capture {
+            queue();
+        }
+        snapshot_while_blocked(&service);
+        let fence = completion_fence(&service, &job);
+        release.send(()).unwrap();
+        await_capture_completion(&job, published, fence);
+        let saved = save.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        let snapshot = service.snapshot().unwrap();
+        drop(rt);
+        service.shutdown_shared().unwrap();
+        assert!(saved.plugin_state_capture_incomplete);
+        let effects = snapshot.project().tracks()[0].chain();
+        assert!(
+            effects[0].state_ref().is_none(),
+            "A has unapplied raw controls"
+        );
+        assert!(
+            effects[1].state_ref().is_some(),
+            "untouched B must not inherit A FIFO/overflow fence"
+        );
+        assert_eq!(effects[1].params().get("vst3:0"), Some(&0.25));
+        let loaded = float_persist::load_project(dir.path())
+            .into_loaded()
+            .unwrap();
+        assert_eq!(loaded.project().tracks()[0].chain()[1], effects[1]);
+        assert_eq!(
+            float_persist::load_plugin_state(dir.path(), effects[1].state_ref().unwrap()).unwrap(),
+            b"barrier-captured-state"
+        );
+    }
+
+    #[test]
+    fn raw_pending_fifo_before_capture_preserves_untouched_instance() {
+        if capture_test_watchdog::run(
+            "service::async_plugin_capture_tests::raw_pending_fifo_before_capture_preserves_untouched_instance",
+            false,
+        ) {
+            return;
+        }
+        raw_pending_capture_body(false, true);
+    }
+    #[test]
+    fn raw_pending_overflow_before_capture_preserves_untouched_instance() {
+        if capture_test_watchdog::run(
+            "service::async_plugin_capture_tests::raw_pending_overflow_before_capture_preserves_untouched_instance",
+            false,
+        ) {
+            return;
+        }
+        raw_pending_capture_body(true, true);
+    }
+    #[test]
+    fn raw_pending_fifo_during_capture_preserves_untouched_instance() {
+        if capture_test_watchdog::run(
+            "service::async_plugin_capture_tests::raw_pending_fifo_during_capture_preserves_untouched_instance",
+            false,
+        ) {
+            return;
+        }
+        raw_pending_capture_body(false, false);
+    }
+    #[test]
+    fn raw_pending_overflow_during_capture_preserves_untouched_instance() {
+        if capture_test_watchdog::run(
+            "service::async_plugin_capture_tests::raw_pending_overflow_during_capture_preserves_untouched_instance",
+            false,
+        ) {
+            return;
+        }
+        raw_pending_capture_body(true, false);
+    }
+
     fn fixture() -> (EngineService, TrackId, Vec<InstanceId>) {
         let sr = 48_000;
         let meta = float_core::ProjectMeta::new(
@@ -11472,7 +13548,7 @@ mod async_plugin_capture_tests {
                     "Capture test plug-in",
                     0,
                 );
-                effect.set_param("vst3:1".into(), 0.25);
+                effect.set_param("vst3:0".into(), 0.25);
                 effect
             })
             .collect();
@@ -11510,7 +13586,100 @@ mod async_plugin_capture_tests {
     );
 
     fn blocked_fixture(panic: bool) -> StartedFixture {
+        blocked_fixture_with_hook(panic, None)
+    }
+
+    fn blocked_fixture_with_hook(
+        panic: bool,
+        hook: Option<Arc<crate::plugin_capture::TestCaptureJob>>,
+    ) -> StartedFixture {
+        blocked_fixture_mode(panic, hook, true)
+    }
+
+    fn calibrate_direct_fixture(service: &mut EngineService) -> RtProcessor {
+        let before = service.snapshot();
+        let cursor = service.bus.history_cursor();
+        let history = service.bus.shared_history();
+        let targets = service
+            .runtime
+            .sandbox_capture_targets(service.bus.project());
+        let mut rt = service.take_rt_processor().unwrap();
+        calibrate_capture_fixture(&mut rt, &targets);
+        assert_eq!(before.project(), service.bus.project());
+        assert_eq!(before.revision(), service.bus.revision());
+        assert_eq!(cursor, service.bus.history_cursor());
+        assert!(Arc::ptr_eq(&history, &service.bus.shared_history()));
+        rt
+    }
+
+    fn spawn_healthy_fixture(engine: EngineService) -> (EngineServiceThread, RtProcessor) {
+        let targets = engine.runtime.sandbox_capture_targets(engine.bus.project());
+        let before = engine.snapshot();
+        let (service, mut rt) = EngineServiceThread::spawn(engine).unwrap();
+        calibrate_capture_fixture(&mut rt, &targets);
+        let after = service.snapshot().unwrap();
+        assert_eq!(before.project(), after.project());
+        assert_eq!(before.revision(), after.revision());
+        (service, rt)
+    }
+
+    fn calibrate_capture_fixture(
+        rt: &mut RtProcessor,
+        targets: &[crate::plugin_capture::SandboxCaptureTarget],
+    ) {
+        let before: Vec<_> = targets
+            .iter()
+            .map(|target| {
+                assert!(
+                    target.chain.has_child_process(),
+                    "real same-WT helper required"
+                );
+                target.chain.input_submission_sequence_for_test()
+            })
+            .collect();
+        let mut output = [0.0; 256];
+        assert_no_alloc::reset_violation_count();
+        assert_no_alloc::assert_no_alloc(|| rt.process(&mut output));
+        assert_eq!(assert_no_alloc::violation_count(), 0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        for (target, seed) in targets.iter().zip(before) {
+            assert!(
+                target.chain.input_submission_sequence_for_test() > seed,
+                "actual callback publication"
+            );
+            let token = loop {
+                if target.chain.input_submission_completed_for_test()
+                    && let Some(token) = target.chain.editor_capture_token()
+                {
+                    break token;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "exact successful receipt/Empty input ownership required"
+                );
+                std::thread::yield_now();
+            };
+            // Token validation compares the successful output's complete identity
+            // with the submitted input. A command ACK or queue drain is not enough.
+            assert!(target.chain.editor_capture_token_is_current(token));
+            let bytes = target.chain.save_state().unwrap();
+            assert_eq!(&bytes[..4], b"FDGS");
+            assert_eq!(f64::from_le_bytes(bytes[4..12].try_into().unwrap()), 0.25);
+            assert!(target.chain.editor_capture_token_is_current(token));
+        }
+    }
+
+    fn blocked_fixture_mode(
+        panic: bool,
+        hook: Option<Arc<crate::plugin_capture::TestCaptureJob>>,
+        healthy: bool,
+    ) -> StartedFixture {
         let (mut service, track, instances) = fixture();
+        let deadline = hook.as_ref().map_or_else(
+            || std::time::Instant::now() + Duration::from_secs(30),
+            |hook| hook.deadline,
+        );
+        service.capture_test_next = hook;
         let (entered, started) = mpsc::sync_channel(1);
         let (release, blocked) = mpsc::sync_channel(1);
         let count = Arc::new(AtomicUsize::new(0));
@@ -11519,7 +13688,9 @@ mod async_plugin_capture_tests {
         service.capture_job_override = Some(Box::new(move || {
             calls.fetch_add(1, Ordering::AcqRel);
             entered.send(()).unwrap();
-            blocked.recv().unwrap();
+            blocked
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .unwrap();
             assert!(!panic, "capture panic fixture");
             crate::graph::ExternalPluginStateCapture {
                 states: captured_ids
@@ -11530,7 +13701,17 @@ mod async_plugin_capture_tests {
                 sandbox_boundaries: Vec::new(),
             }
         }));
-        let (service, rt) = EngineServiceThread::spawn(service).unwrap();
+        let targets = service
+            .runtime
+            .sandbox_capture_targets(service.bus.project());
+        let before = service.snapshot();
+        let (service, mut rt) = EngineServiceThread::spawn(service).unwrap();
+        if healthy {
+            calibrate_capture_fixture(&mut rt, &targets);
+            let after = service.snapshot().unwrap();
+            assert_eq!(before.project(), after.project());
+            assert_eq!(before.revision(), after.revision());
+        }
         (
             Arc::new(service),
             rt,
@@ -11585,7 +13766,7 @@ mod async_plugin_capture_tests {
     #[test]
     fn revision_fenced_save_captures_the_matching_snapshot() {
         let (engine, _, _) = fixture();
-        let (service, rt) = EngineServiceThread::spawn(engine).unwrap();
+        let (service, rt) = spawn_healthy_fixture(engine);
         let dir = tempfile::tempdir().unwrap();
         let inspected = service.snapshot().unwrap().revision();
         let saved = service
@@ -11626,7 +13807,7 @@ mod async_plugin_capture_tests {
                 failed_instances: Vec::new(),
                 sandbox_boundaries: Vec::new(),
             }));
-        let (service, rt) = EngineServiceThread::spawn(engine).unwrap();
+        let (service, rt) = spawn_healthy_fixture(engine);
         let dir = tempfile::tempdir().unwrap();
         let saved = service.save_project(dir.path(), "capture-test").unwrap();
         let saved_refs = saved.saved_plugin_states().to_vec();
@@ -11689,7 +13870,7 @@ mod async_plugin_capture_tests {
             &service,
             Command::SetEffectParam(float_core::SetEffectParam {
                 instance: instances[0],
-                param_id: "vst3:1".into(),
+                param_id: "vst3:0".into(),
                 value: 0.75,
             }),
         );
@@ -11718,8 +13899,16 @@ mod async_plugin_capture_tests {
 
     #[test]
     fn revision_fenced_save_rejects_changes_while_capture_is_pending() {
-        let (service, rt, started, release, count, _, instances) = blocked_fixture(false);
-        let dir = tempfile::tempdir().unwrap();
+        if capture_test_watchdog::run(
+            "service::async_plugin_capture_tests::revision_fenced_save_rejects_changes_while_capture_is_pending",
+            false,
+        ) {
+            return;
+        }
+        let (job, published) = observed_capture_job();
+        let (service, rt, started, release, count, _, instances) =
+            blocked_fixture_with_hook(false, Some(Arc::clone(&job)));
+        let dir = capture_test_watchdog::fixture();
         let inspected = service.snapshot().unwrap().revision();
         let (response, result) = mpsc::sync_channel(1);
         service
@@ -11732,17 +13921,19 @@ mod async_plugin_capture_tests {
                 response,
             })
             .unwrap();
-        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        started.recv_timeout(remaining(job.deadline)).unwrap();
         edit(
             &service,
             Command::SetEffectParam(float_core::SetEffectParam {
                 instance: instances[0],
-                param_id: "vst3:1".into(),
+                param_id: "vst3:0".into(),
                 value: 0.75,
             }),
         );
         let before = service.snapshot().unwrap();
+        let fence = completion_fence(&service, &job);
         release.send(()).unwrap();
+        await_capture_completion(&job, published, fence);
         assert!(
             matches!(result.recv_timeout(Duration::from_secs(2)).unwrap(),
             Err(EngineServiceError::Command(CommandError::StaleDraft { base, current }))
@@ -11926,11 +14117,19 @@ mod async_plugin_capture_tests {
 
     #[test]
     fn handoff_seal_waits_for_a_final_capture_to_settle() {
-        let (service, rt, started, release, _, _, _) = blocked_fixture(false);
+        if capture_test_watchdog::run(
+            "service::async_plugin_capture_tests::handoff_seal_waits_for_a_final_capture_to_settle",
+            false,
+        ) {
+            return;
+        }
+        let (job, published) = observed_capture_job();
+        let (service, rt, started, release, _, _, _) =
+            blocked_fixture_with_hook(false, Some(Arc::clone(&job)));
         let gate = service.freeze_project_edits().unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = capture_test_watchdog::fixture();
         let save = save_async(&service, dir.path());
-        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        started.recv_timeout(remaining(job.deadline)).unwrap();
 
         assert!(matches!(
             gate.seal_for_handoff(),
@@ -11938,7 +14137,9 @@ mod async_plugin_capture_tests {
                 EngineServiceError::ProjectEditGateBusy
             ))
         ));
+        let fence = completion_fence(&service, &job);
         release.send(()).unwrap();
+        await_capture_completion(&job, published, fence);
         save.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
         gate.seal_for_handoff().unwrap();
         assert!(matches!(
@@ -11954,10 +14155,18 @@ mod async_plugin_capture_tests {
 
     #[test]
     fn handoff_edit_freeze_refuses_to_race_an_inflight_capture() {
-        let (service, rt, started, release, _, _, _) = blocked_fixture(false);
-        let dir = tempfile::tempdir().unwrap();
+        if capture_test_watchdog::run(
+            "service::async_plugin_capture_tests::handoff_edit_freeze_refuses_to_race_an_inflight_capture",
+            false,
+        ) {
+            return;
+        }
+        let (job, published) = observed_capture_job();
+        let (service, rt, started, release, _, _, _) =
+            blocked_fixture_with_hook(false, Some(Arc::clone(&job)));
+        let dir = capture_test_watchdog::fixture();
         let save = save_async(&service, dir.path());
-        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        started.recv_timeout(remaining(job.deadline)).unwrap();
 
         assert!(matches!(
             service.freeze_project_edits(),
@@ -11965,7 +14174,9 @@ mod async_plugin_capture_tests {
                 EngineServiceError::ProjectEditGateBusy
             ))
         ));
+        let fence = completion_fence(&service, &job);
         release.send(()).unwrap();
+        await_capture_completion(&job, published, fence);
         save.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
         let gate = service.freeze_project_edits().unwrap();
         gate.release().unwrap();
@@ -11991,10 +14202,355 @@ mod async_plugin_capture_tests {
         service.shutdown_shared().unwrap();
     }
 
+    // One shared nonRT deadline tests eventual progress, not a two-second Save SLA.
+    // Each original two-second reply assertion still runs after the true fence.
+    fn remaining(deadline: std::time::Instant) -> Duration {
+        deadline.saturating_duration_since(std::time::Instant::now())
+    }
+
+    fn completion_fence(
+        service: &EngineServiceThread,
+        job: &Arc<crate::plugin_capture::TestCaptureJob>,
+    ) -> mpsc::Receiver<bool> {
+        let (response, receipt) = mpsc::sync_channel(1);
+        service
+            .requests
+            .send(ServiceRequest::CaptureCompletionFence {
+                job: Arc::clone(job),
+                response,
+            })
+            .unwrap();
+        receipt
+    }
+
+    // Completion acknowledges this job's actual publication and all Service reply
+    // enqueues, not the completeness of its plugin blobs. An incomplete Save still
+    // completes; that negative outcome is asserted independently on the real reply.
+    fn observed_capture_job() -> (
+        Arc<crate::plugin_capture::TestCaptureJob>,
+        mpsc::Receiver<()>,
+    ) {
+        let (receipt, published) = mpsc::sync_channel(1);
+        let (_advance, advances) = mpsc::channel();
+        let job = Arc::new(crate::plugin_capture::TestCaptureJob::new(
+            std::time::Instant::now() + Duration::from_secs(30),
+            receipt,
+            None,
+            advances,
+        ));
+        (job, published)
+    }
+
+    fn await_capture_completion(
+        job: &crate::plugin_capture::TestCaptureJob,
+        published: mpsc::Receiver<()>,
+        fence: mpsc::Receiver<bool>,
+    ) {
+        published.recv_timeout(remaining(job.deadline)).unwrap();
+        assert!(job.published.load(Ordering::Acquire));
+        assert!(
+            fence.recv_timeout(remaining(job.deadline)).unwrap(),
+            "fence must acknowledge this job, after persistence, guard release and reply enqueue"
+        );
+    }
+
+    fn completion_phases(fail_writes: bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let (receipt, published) = mpsc::sync_channel(1);
+        let (phase, phases) = mpsc::channel();
+        let (advance, advances) = mpsc::channel();
+        let job = Arc::new(crate::plugin_capture::TestCaptureJob::new(
+            deadline,
+            receipt,
+            Some(phase),
+            advances,
+        ));
+        let (service, rt, started, release, count, _, _) =
+            blocked_fixture_with_hook(false, Some(Arc::clone(&job)));
+        let dir = capture_test_watchdog::fixture();
+        let path = dir.path().join("project");
+        if fail_writes {
+            // A real file occupying the directory forces the real persistence APIs to fail.
+            std::fs::write(&path, b"directory obstruction").unwrap();
+        }
+        let first = save_async(&service, &path);
+        started.recv_timeout(remaining(deadline)).unwrap();
+        let second = save_async(&service, &path);
+        let (response, autosave) = mpsc::sync_channel(1);
+        service
+            .requests
+            .send(ServiceRequest::Autosave {
+                project_dir: path.clone(),
+                base_manifest_hash: None,
+                app_version: "completion-fence".into(),
+                sequence: 1,
+                max_generations: 2,
+                response,
+            })
+            .unwrap();
+        let fence = completion_fence(&service, &job);
+        snapshot_while_blocked(&service); // registration and both coalesced intents accepted
+        assert!(
+            matches!(fence.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "capture: premature readiness"
+        );
+        assert!(!job.published.load(Ordering::Acquire));
+        release.send(()).unwrap();
+        assert_eq!(phases.recv_timeout(remaining(deadline)).unwrap(), "publish");
+        assert!(
+            matches!(fence.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "publish: premature readiness"
+        );
+        assert!(matches!(
+            published.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        assert!(!job.published.load(Ordering::Acquire));
+        advance.send(()).unwrap();
+        published.recv_timeout(remaining(deadline)).unwrap();
+        assert!(job.published.load(Ordering::Acquire));
+        for phase in ["save", "save", "autosave", "guard", "responses"] {
+            assert_eq!(phases.recv_timeout(remaining(deadline)).unwrap(), phase);
+            assert!(
+                matches!(fence.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                "{phase}: premature readiness"
+            );
+            assert!(
+                matches!(first.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                "{phase}: first reply too early"
+            );
+            assert!(
+                matches!(second.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                "{phase}: second reply too early"
+            );
+            assert!(
+                matches!(autosave.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                "{phase}: autosave reply too early"
+            );
+            assert_eq!(
+                service.transport().plugin_state_capture_active(),
+                phase != "responses"
+            );
+            if !fail_writes {
+                if phase == "autosave" {
+                    assert!(float_persist::load_project(&path).into_loaded().is_some());
+                    assert!(float_persist::latest_valid_autosave(&path).is_none());
+                }
+                if phase == "guard" {
+                    assert!(float_persist::latest_valid_autosave(&path).is_some());
+                }
+            }
+            advance.send(()).unwrap();
+        }
+        assert!(fence.recv_timeout(remaining(deadline)).unwrap());
+        // Fence acknowledgement means each response is already queued, not merely imminent.
+        for result in [first.try_recv().unwrap(), second.try_recv().unwrap()] {
+            if fail_writes {
+                assert!(
+                    matches!(result, Err(EngineServiceError::Save(_))),
+                    "{result:?}"
+                );
+            } else {
+                assert!(!result.unwrap().plugin_state_capture_incomplete);
+            }
+        }
+        let result = autosave.try_recv().unwrap();
+        if fail_writes {
+            assert!(
+                matches!(result, Err(EngineServiceError::Save(_))),
+                "{result:?}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), b"directory obstruction");
+        } else {
+            assert!(!result.unwrap().plugin_state_capture_incomplete);
+        }
+        assert_eq!(count.load(Ordering::Acquire), 1);
+        assert!(!service.transport().plugin_state_capture_active());
+        assert!(service.transport().play());
+        service.transport().stop();
+        // Late registration binds to this completed job; another token cannot masquerade as it.
+        assert!(
+            completion_fence(&service, &job)
+                .recv_timeout(remaining(deadline))
+                .unwrap()
+        );
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let (_release, held) = mpsc::channel();
+        let foreign = Arc::new(crate::plugin_capture::TestCaptureJob::new(
+            deadline, tx, None, held,
+        ));
+        assert!(
+            !completion_fence(&service, &foreign)
+                .recv_timeout(remaining(deadline))
+                .unwrap()
+        );
+        drop(rt);
+        service.shutdown_shared().unwrap();
+        drop(service);
+    }
+
+    fn discarded_observers(publication: bool, fence: bool, save: bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let (receipt, published) = mpsc::sync_channel(1);
+        let (_advance, advances) = mpsc::channel();
+        let job = Arc::new(crate::plugin_capture::TestCaptureJob::new(
+            deadline, receipt, None, advances,
+        ));
+        let (service, rt, started, release, count, _, _) =
+            blocked_fixture_with_hook(false, Some(Arc::clone(&job)));
+        let dir = capture_test_watchdog::fixture();
+        let first = save_async(&service, dir.path());
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        let second = save_async(&service, dir.path());
+        let observed_fence = completion_fence(&service, &job);
+        snapshot_while_blocked(&service);
+        let published = if publication {
+            drop(published);
+            None
+        } else {
+            Some(published)
+        };
+        let first = if save {
+            drop(first);
+            None
+        } else {
+            Some(first)
+        };
+        let observed_fence = if fence {
+            drop(observed_fence);
+            None
+        } else {
+            Some(observed_fence)
+        };
+        release.send(()).unwrap();
+        if let Some(published) = published {
+            published.recv_timeout(remaining(deadline)).unwrap();
+        }
+        second.recv_timeout(remaining(deadline)).unwrap().unwrap();
+        // A FIFO query observes the Service after persistence and reply enqueue attempts.
+        snapshot_while_blocked(&service);
+        assert!(job.published.load(Ordering::Acquire));
+        if let Some(first) = first {
+            first.try_recv().unwrap().unwrap();
+        }
+        if let Some(fence) = observed_fence {
+            if save {
+                assert!(matches!(fence.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            } else {
+                assert!(fence.recv_timeout(remaining(deadline)).unwrap());
+            }
+        }
+        // Late fence must never report true after any actual reply enqueue failed.
+        let late = completion_fence(&service, &job);
+        snapshot_while_blocked(&service);
+        if save {
+            assert!(matches!(late.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        } else {
+            assert!(late.recv_timeout(remaining(deadline)).unwrap());
+        }
+        assert_eq!(count.load(Ordering::Acquire), 1);
+        assert!(
+            float_persist::load_project(dir.path())
+                .into_loaded()
+                .is_some()
+        );
+        assert!(!service.transport().plugin_state_capture_active());
+        assert!(service.transport().play());
+        service.transport().stop();
+        drop(rt);
+        service.shutdown_shared().unwrap();
+    }
+
+    #[test]
+    fn dropped_publication_observer_preserves_capture_and_shutdown() {
+        if capture_test_watchdog::run(
+            "service::async_plugin_capture_tests::dropped_publication_observer_preserves_capture_and_shutdown",
+            false,
+        ) {
+            return;
+        }
+        discarded_observers(true, false, false);
+    }
+
+    #[test]
+    fn dropped_completion_fence_preserves_capture_and_shutdown() {
+        if capture_test_watchdog::run(
+            "service::async_plugin_capture_tests::dropped_completion_fence_preserves_capture_and_shutdown",
+            false,
+        ) {
+            return;
+        }
+        discarded_observers(false, true, false);
+    }
+
+    #[test]
+    fn dropped_save_reply_does_not_acknowledge_completion_fence() {
+        if capture_test_watchdog::run(
+            "service::async_plugin_capture_tests::dropped_save_reply_does_not_acknowledge_completion_fence",
+            false,
+        ) {
+            return;
+        }
+        discarded_observers(false, false, true);
+    }
+
+    #[test]
+    fn dropped_observers_combined_preserve_capture_and_shutdown() {
+        if capture_test_watchdog::run(
+            "service::async_plugin_capture_tests::dropped_observers_combined_preserve_capture_and_shutdown",
+            false,
+        ) {
+            return;
+        }
+        for (publication, fence, save) in [
+            (true, true, false),
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            discarded_observers(publication, fence, save);
+        }
+    }
+
+    #[test]
+    fn capture_completion_fence_holds_every_real_phase() {
+        if capture_test_watchdog::run(
+            "service::async_plugin_capture_tests::capture_completion_fence_holds_every_real_phase",
+            false,
+        ) {
+            return;
+        }
+        completion_phases(false);
+    }
+
+    #[test]
+    fn capture_completion_fence_preserves_real_filesystem_errors_and_cleanup() {
+        if capture_test_watchdog::run(
+            "service::async_plugin_capture_tests::capture_completion_fence_preserves_real_filesystem_errors_and_cleanup",
+            false,
+        ) {
+            return;
+        }
+        completion_phases(true);
+    }
+
     #[test]
     fn blocked_capture_allows_query_edit_coalesces_saves_and_persists_latest_arrangement() {
-        let (service, rt, started, release, count, track, _) = blocked_fixture(false);
-        let dir = tempfile::tempdir().unwrap();
+        if capture_test_watchdog::run(
+            "service::async_plugin_capture_tests::blocked_capture_allows_query_edit_coalesces_saves_and_persists_latest_arrangement",
+            false,
+        ) {
+            return;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let (receipt, published) = mpsc::sync_channel(1);
+        let (_release, advances) = mpsc::channel();
+        let job = Arc::new(crate::plugin_capture::TestCaptureJob::new(
+            deadline, receipt, None, advances,
+        ));
+        let (service, rt, started, release, count, track, _) =
+            blocked_fixture_with_hook(false, Some(Arc::clone(&job)));
+        let dir = capture_test_watchdog::fixture();
         let first = save_async(&service, dir.path());
         started.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(!service.transport().play());
@@ -12028,6 +14584,12 @@ mod async_plugin_capture_tests {
             "Edited during save"
         );
         release.send(()).unwrap();
+        published.recv_timeout(remaining(deadline)).unwrap();
+        assert!(
+            completion_fence(&service, &job)
+                .recv_timeout(remaining(deadline))
+                .unwrap()
+        );
         assert!(
             !first
                 .recv_timeout(Duration::from_secs(2))
@@ -12057,6 +14619,7 @@ mod async_plugin_capture_tests {
             "Edited during save"
         );
         assert_eq!(autosaved.revision, service.snapshot().unwrap().revision());
+        assert!(!service.transport().plugin_state_capture_active());
         assert!(service.transport().play());
         service.transport().stop();
         drop(rt);
@@ -12065,15 +14628,38 @@ mod async_plugin_capture_tests {
 
     #[test]
     fn changed_then_undone_instance_drops_stale_blob_but_retains_other_captures_and_redo() {
-        let (service, rt, started, release, _, _, instances) = blocked_fixture(false);
-        let dir = tempfile::tempdir().unwrap();
+        if capture_test_watchdog::run(
+            "service::async_plugin_capture_tests::changed_then_undone_instance_drops_stale_blob_but_retains_other_captures_and_redo",
+            false,
+        ) {
+            return;
+        }
+        stale_blob_undo_redo_body();
+    }
+
+    #[test]
+    fn stale_blob_undo_redo_watchdog_reaps_real_checkpoint_stall() {
+        if capture_test_watchdog::run(
+            "service::async_plugin_capture_tests::stale_blob_undo_redo_watchdog_reaps_real_checkpoint_stall",
+            true,
+        ) {
+            return;
+        }
+        stale_blob_undo_redo_body();
+    }
+
+    fn stale_blob_undo_redo_body() {
+        let (job, published) = observed_capture_job();
+        let (service, rt, started, release, _, _, instances) =
+            blocked_fixture_with_hook(false, Some(Arc::clone(&job)));
+        let dir = capture_test_watchdog::fixture();
         let save = save_async(&service, dir.path());
-        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        started.recv_timeout(remaining(job.deadline)).unwrap();
         edit(
             &service,
             Command::SetEffectParam(float_core::SetEffectParam {
                 instance: instances[0],
-                param_id: "vst3:1".into(),
+                param_id: "vst3:0".into(),
                 value: 0.75,
             }),
         );
@@ -12084,10 +14670,12 @@ mod async_plugin_capture_tests {
             )
             .unwrap();
         assert_eq!(
-            snapshot_while_blocked(&service).project().tracks()[0].chain()[0].params()["vst3:1"],
+            snapshot_while_blocked(&service).project().tracks()[0].chain()[0].params()["vst3:0"],
             0.25
         );
+        let fence = completion_fence(&service, &job);
         release.send(()).unwrap();
+        await_capture_completion(&job, published, fence);
         assert!(
             save.recv_timeout(Duration::from_secs(2))
                 .unwrap()
@@ -12106,6 +14694,34 @@ mod async_plugin_capture_tests {
                 .is_some()
         );
         assert!(snapshot.can_redo());
+        let loaded = float_persist::load_project(dir.path())
+            .into_loaded()
+            .unwrap();
+        let effects = loaded.project().tracks()[0].chain();
+        assert_eq!(effects[0].id(), instances[0]);
+        assert_eq!(effects[1].id(), instances[1]);
+        assert_eq!(effects[0].params()["vst3:0"], 0.25);
+        assert!(effects[0].state_ref().is_none());
+        assert_eq!(
+            effects[1].state_ref(),
+            snapshot.project().tracks()[0].chain()[1].state_ref()
+        );
+        assert_eq!(
+            float_persist::load_plugin_state(dir.path(), effects[1].state_ref().unwrap()).unwrap(),
+            b"barrier-captured-state"
+        );
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+        service.redo(policy.clone(), true).unwrap();
+        assert_eq!(
+            service.snapshot().unwrap().project().tracks()[0].chain()[0].params()["vst3:0"],
+            0.75
+        );
+        service.undo(policy, true).unwrap();
+        assert_eq!(
+            service.snapshot().unwrap().project().tracks()[0].chain()[0].params()["vst3:0"],
+            0.25
+        );
+
         assert!(!service.transport().plugin_state_capture_active());
         drop(rt);
         service.shutdown_shared().unwrap();
@@ -12113,12 +14729,22 @@ mod async_plugin_capture_tests {
 
     #[test]
     fn replacing_processor_during_capture_rejects_its_retained_blob() {
-        let (service, rt, started, release, _, _, instances) = blocked_fixture(false);
-        let dir = tempfile::tempdir().unwrap();
+        if capture_test_watchdog::run(
+            "service::async_plugin_capture_tests::replacing_processor_during_capture_rejects_its_retained_blob",
+            false,
+        ) {
+            return;
+        }
+        let (job, published) = observed_capture_job();
+        let (service, rt, started, release, _, _, instances) =
+            blocked_fixture_with_hook(false, Some(Arc::clone(&job)));
+        let dir = capture_test_watchdog::fixture();
         let save = save_async(&service, dir.path());
-        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        started.recv_timeout(remaining(job.deadline)).unwrap();
         service.reinstantiate_plugin(Some(instances[0])).unwrap();
+        let fence = completion_fence(&service, &job);
         release.send(()).unwrap();
+        await_capture_completion(&job, published, fence);
         assert!(
             save.recv_timeout(Duration::from_secs(2))
                 .unwrap()
@@ -12136,17 +14762,62 @@ mod async_plugin_capture_tests {
                 .state_ref()
                 .is_some()
         );
+        let loaded = float_persist::load_project(dir.path())
+            .into_loaded()
+            .unwrap();
+        // Persistence migrates legacy metadata; every other Project field must survive.
+        let p = snapshot.project();
+        assert_eq!(p.meta().schema_version(), 1);
+        assert_eq!(
+            loaded.project().meta().schema_version(),
+            float_persist::SCHEMA_VERSION
+        );
+        let expected_meta = float_core::ProjectMeta::with_meter_map(
+            float_persist::SCHEMA_VERSION,
+            p.meta().project_id(),
+            p.meta().sample_rate(),
+            p.meta().tempo_map().clone(),
+            p.meta().meter_map().clone(),
+        )
+        .unwrap();
+        let expected = float_core::Project::with_project_state(
+            expected_meta,
+            p.tracks().to_vec(),
+            p.mixer().clone(),
+            p.pool().to_vec(),
+            p.markers().to_vec(),
+            p.creative_intents().to_vec(),
+            p.loop_region(),
+        )
+        .unwrap();
+        assert_eq!(loaded.project(), &expected);
+        let retained = loaded.project().tracks()[0].chain()[1].state_ref().unwrap();
+        assert_eq!(
+            float_persist::load_plugin_state(dir.path(), retained).unwrap(),
+            b"barrier-captured-state"
+        );
+        assert!(!service.transport().plugin_state_capture_active());
         drop(rt);
         service.shutdown_shared().unwrap();
     }
 
     #[test]
     fn panic_saves_arrangement_as_incomplete_and_releases_transport() {
-        let (service, rt, started, release, _, _, _) = blocked_fixture(true);
-        let dir = tempfile::tempdir().unwrap();
+        if capture_test_watchdog::run(
+            "service::async_plugin_capture_tests::panic_saves_arrangement_as_incomplete_and_releases_transport",
+            false,
+        ) {
+            return;
+        }
+        let (job, published) = observed_capture_job();
+        let (service, rt, started, release, _, _, _) =
+            blocked_fixture_with_hook(true, Some(Arc::clone(&job)));
+        let dir = capture_test_watchdog::fixture();
         let save = save_async(&service, dir.path());
-        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        started.recv_timeout(remaining(job.deadline)).unwrap();
+        let fence = completion_fence(&service, &job);
         release.send(()).unwrap();
+        await_capture_completion(&job, published, fence);
         assert!(
             save.recv_timeout(Duration::from_secs(2))
                 .unwrap()
@@ -12165,10 +14836,18 @@ mod async_plugin_capture_tests {
 
     #[test]
     fn pending_save_responders_are_bounded_and_shutdown_answers_all() {
-        let (service, rt, started, release, _, _, _) = blocked_fixture(false);
-        let dir = tempfile::tempdir().unwrap();
+        if capture_test_watchdog::run(
+            "service::async_plugin_capture_tests::pending_save_responders_are_bounded_and_shutdown_answers_all",
+            false,
+        ) {
+            return;
+        }
+        let (job, published) = observed_capture_job();
+        let (service, rt, started, release, _, _, _) =
+            blocked_fixture_with_hook(false, Some(Arc::clone(&job)));
+        let dir = capture_test_watchdog::fixture();
         let first = save_async(&service, dir.path());
-        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        started.recv_timeout(remaining(job.deadline)).unwrap();
         let mut accepted = vec![first];
         for _ in 1..MAX_PENDING_SAVE_RESPONDERS {
             accepted.push(save_async(&service, dir.path()));
@@ -12178,6 +14857,8 @@ mod async_plugin_capture_tests {
             excess.recv_timeout(Duration::from_secs(2)).unwrap(),
             Err(EngineServiceError::PluginCaptureBusy)
         ));
+        let fence = completion_fence(&service, &job);
+        snapshot_while_blocked(&service); // FIFO: fence registered before Shutdown exits the loop.
         drop(rt);
         let (response, shutdown) = mpsc::sync_channel(1);
         service
@@ -12185,6 +14866,7 @@ mod async_plugin_capture_tests {
             .send(ServiceRequest::Shutdown { response })
             .unwrap();
         release.send(()).unwrap();
+        await_capture_completion(&job, published, fence);
         shutdown
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
@@ -12339,6 +15021,7 @@ mod plugin_state_transaction_tests {
     }
     include!("service/clap_parameter_undo_tests.rs");
     include!("service/clap_save_pending_tests.rs");
+    include!("service/clap_application_receipt_tests.rs");
 
     fn fixture() -> (EngineService, tempfile::TempDir, RtProcessor) {
         fixture_with_vendor_value(9.0)
@@ -13313,3 +15996,22 @@ mod track_duplication_degrade_tests {
         service.shutdown().unwrap();
     }
 }
+
+#[cfg(all(test, feature = "test-clap-lifecycle"))]
+#[path = "a1_service_error_contract_tests.rs"]
+mod a1_service_error_contract_tests;
+
+#[cfg(test)]
+#[path = "capture_control_acceptance_tests.rs"]
+mod capture_control_acceptance_tests;
+
+#[cfg(all(test, feature = "test-clap-lifecycle"))]
+#[path = "service/inline_clap_capture_gap_tests.rs"]
+pub(crate) mod inline_clap_capture_gap_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "service/f2_selected_output_tests.rs"]
+mod f2_selected_output_tests;
+
+#[cfg(test)]
+mod m1_semantic_service_tests;

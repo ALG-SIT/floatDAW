@@ -1,5 +1,12 @@
 //! Real-time-safe audio and MIDI input capture plus Service-side recording finalization.
 
+#[path = "capture_clock.rs"]
+pub mod capture_clock;
+#[path = "render_contract.rs"]
+pub mod render_contract;
+pub use capture_clock::*;
+pub use render_contract::*;
+
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::BufWriter;
@@ -18,6 +25,9 @@ use thiserror::Error;
 
 use crate::{BackendEvent, EngineService, EngineServiceError};
 
+/// Backend callback that supplies source frame position and optional monotonic device time.
+pub use crate::backend::RtInputMetadataCallback;
+
 /// Errors raised outside the real-time recording callbacks.
 #[derive(Debug, Error)]
 pub enum RecordingError {
@@ -30,6 +40,14 @@ pub enum RecordingError {
     /// Temporary WAV creation or writing failed.
     #[error("recording WAV failed: {0}")]
     Wav(#[from] hound::Error),
+    /// A write or finalize failure left identifiable partial audio at the supplied path.
+    #[error("recording failed; partial audio retained at {path}: {reason}")]
+    PartialAudio {
+        /// Caller-supplied path containing the identifiable partial WAV.
+        path: PathBuf,
+        /// Underlying write or finalize failure description.
+        reason: String,
+    },
     /// Captured WAV could not be registered in content-addressed storage.
     #[error(transparent)]
     Media(#[from] float_media::MediaError),
@@ -42,6 +60,15 @@ pub enum RecordingError {
     /// Captured MIDI could not be represented in the Core time domain.
     #[error("captured MIDI time is outside the Core domain")]
     MidiTime,
+    /// A capture block changed its session or immutable stream configuration.
+    #[error("capture session, epoch, or device configuration changed")]
+    CaptureEpochChanged,
+    /// Owned capture stopped after an invalid or untagged callback.
+    #[error("owned capture stopped after a metadata fault; partial WAV at {path}")]
+    OwnedCaptureFault {
+        /// Caller-supplied path containing the partial recording.
+        path: PathBuf,
+    },
     /// The current clip schema is deliberately single-channel.
     #[error("MIDI recording currently accepts channel 1 only (received channel {0})")]
     UnsupportedMidiChannel(u8),
@@ -75,6 +102,18 @@ pub struct RecordingStatus {
     pub monitor_forward_failures: u64,
     /// Count-in length in bars (0, 1, or 2).
     pub count_in_bars: u8,
+    /// Requested audio input channels; zero in legacy snapshots means mono.
+    #[serde(default)]
+    pub capture_channels: u16,
+    /// Last recording failure retained for the status surface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_error: Option<String>,
+    /// Recoverable partial recording path, when finalization failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_file: Option<String>,
+    /// Capture gaps from the most recently finalized take.
+    #[serde(default)]
+    pub capture_gaps: Vec<capture_clock::CaptureGap>,
 }
 
 /// Lock-free producer owned exclusively by the audio input callback.
@@ -86,12 +125,42 @@ pub struct AudioInputSink {
     peak_bits: Arc<AtomicU32>,
     captured_samples: Arc<AtomicU64>,
     total_frames: Arc<AtomicU64>,
+    capture_origin_frame: Arc<AtomicU64>,
+    owned_identity: Option<CaptureIdentity>,
+    owned_session_id: Option<String>,
+    owned_fault: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CaptureIdentity {
+    stream_epoch: u64,
+    transport_epoch: u64,
+    device_config_revision: u64,
+    calibration_revision: u64,
 }
 
 #[derive(Clone, Copy)]
 struct CapturedAudioFrame {
     index: u64,
     samples: [f32; 2],
+    identity: Option<CaptureIdentity>,
+    block: Option<CapturedBlockMetadata>,
+}
+
+#[derive(Clone, Copy)]
+struct CapturedBlockMetadata {
+    stream_epoch: u64,
+    transport_epoch: u64,
+    capture_frame_start: u64,
+    retained_offset_frames: u64,
+    frames: u32,
+    channels: u16,
+    adc_monotonic_ns: Option<u64>,
+    timestamp_quality: capture_clock::TimestampQuality,
+    device_config_revision: u64,
+    calibration_revision: u64,
+    missing_frames_before: u64,
+    overrun_flags: u32,
 }
 
 /// Shared lock-free observation handle for live input UI.
@@ -100,6 +169,7 @@ pub struct AudioCaptureMonitor {
     dropped: Arc<AtomicU64>,
     peak_bits: Arc<AtomicU32>,
     captured_samples: Arc<AtomicU64>,
+    owned_fault: Arc<AtomicBool>,
 }
 
 /// Shared gate that starts audio retention at the remaining count-in boundary.
@@ -145,11 +215,165 @@ impl AudioCaptureMonitor {
     pub fn dropped_samples(&self) -> u64 {
         self.dropped.load(Ordering::Acquire)
     }
+    /// Marks a backend/device failure as making the owned take uncommittable.
+    pub fn mark_fault(&self) {
+        self.owned_fault.store(true, Ordering::Release);
+    }
 }
 
 impl AudioInputSink {
     /// Pushes one callback buffer without allocating or locking.
     pub fn push(&mut self, input: &[f32]) {
+        if self.owned_identity.is_some() {
+            self.owned_fault.store(true, Ordering::Release);
+            return;
+        }
+        let frames = u32::try_from(input.len() / self.channels).unwrap_or(u32::MAX);
+        let block = CapturedBlockMetadata {
+            stream_epoch: 0,
+            transport_epoch: 0,
+            capture_frame_start: self.next_frame,
+            retained_offset_frames: 0,
+            frames,
+            channels: self.channels as u16,
+            adc_monotonic_ns: None,
+            timestamp_quality: capture_clock::TimestampQuality::Unavailable,
+            device_config_revision: 0,
+            calibration_revision: 0,
+            missing_frames_before: 0,
+            overrun_flags: 0,
+        };
+        self.push_frames(input, None, Some(block));
+    }
+
+    /// Pushes a callback buffer with its device clock and owned session metadata.
+    pub fn push_with_metadata(
+        &mut self,
+        input: &[f32],
+        metadata: &capture_clock::CaptureBlockMetadata,
+    ) -> Result<(), RecordingError> {
+        if self.owned_fault.load(Ordering::Acquire) {
+            return Err(RecordingError::CaptureEpochChanged);
+        }
+        metadata.validate().map_err(|_| {
+            self.owned_fault.store(true, Ordering::Release);
+            RecordingError::InvalidConfiguration("invalid capture block metadata")
+        })?;
+        let identity = CaptureIdentity {
+            stream_epoch: metadata.stream_epoch,
+            transport_epoch: metadata.transport_epoch,
+            device_config_revision: metadata.device_config_revision,
+            calibration_revision: metadata.calibration_revision,
+        };
+        let frame_gap = metadata.capture_frame_start.checked_sub(self.next_frame);
+        let expected_samples = usize::try_from(metadata.frames)
+            .ok()
+            .and_then(|frames| frames.checked_mul(self.channels));
+        if self.owned_identity != Some(identity)
+            || self.owned_session_id.as_deref() != Some(metadata.session_id.as_str())
+            || usize::from(metadata.channels) != self.channels
+            || frame_gap != Some(metadata.missing_frames_before)
+            || expected_samples != Some(input.len())
+        {
+            self.owned_fault.store(true, Ordering::Release);
+            return Err(RecordingError::CaptureEpochChanged);
+        }
+        self.next_frame = metadata.capture_frame_start;
+        let block = CapturedBlockMetadata {
+            stream_epoch: metadata.stream_epoch,
+            transport_epoch: metadata.transport_epoch,
+            capture_frame_start: metadata.capture_frame_start,
+            retained_offset_frames: 0,
+            frames: metadata.frames,
+            channels: metadata.channels,
+            adc_monotonic_ns: metadata.adc_monotonic_ns,
+            timestamp_quality: metadata.timestamp_quality,
+            device_config_revision: metadata.device_config_revision,
+            calibration_revision: metadata.calibration_revision,
+            missing_frames_before: metadata.missing_frames_before,
+            overrun_flags: metadata.overrun_flags,
+        };
+        self.push_frames(input, Some(identity), Some(block));
+        Ok(())
+    }
+
+    /// Retains a suffix of an original callback while preserving that callback's geometry.
+    fn push_retained_with_metadata(
+        &mut self,
+        input: &[f32],
+        metadata: &capture_clock::CaptureBlockMetadata,
+        retained_offset_frames: u64,
+        capture_origin_frame: u64,
+    ) -> Result<(), RecordingError> {
+        if self.owned_fault.load(Ordering::Acquire) {
+            return Err(RecordingError::CaptureEpochChanged);
+        }
+        metadata.validate().map_err(|_| {
+            self.owned_fault.store(true, Ordering::Release);
+            RecordingError::InvalidConfiguration("invalid capture block metadata")
+        })?;
+        let channels = usize::from(metadata.channels);
+        let retained_frames = u64::try_from(input.len() / channels).ok();
+        let source_start = metadata
+            .capture_frame_start
+            .checked_add(retained_offset_frames);
+        let file_start = source_start.and_then(|start| start.checked_sub(capture_origin_frame));
+        let retained_end = retained_offset_frames.checked_add(retained_frames.unwrap_or(u64::MAX));
+        if !input.len().is_multiple_of(channels)
+            || retained_end.is_none_or(|end| end > u64::from(metadata.frames))
+            || file_start.is_none_or(|start| start < self.next_frame)
+        {
+            self.owned_fault.store(true, Ordering::Release);
+            return Err(RecordingError::CaptureEpochChanged);
+        }
+        let identity = CaptureIdentity {
+            stream_epoch: metadata.stream_epoch,
+            transport_epoch: metadata.transport_epoch,
+            device_config_revision: metadata.device_config_revision,
+            calibration_revision: metadata.calibration_revision,
+        };
+        if self.owned_identity != Some(identity)
+            || self.owned_session_id.as_deref() != Some(metadata.session_id.as_str())
+            || channels != self.channels
+        {
+            self.owned_fault.store(true, Ordering::Release);
+            return Err(RecordingError::CaptureEpochChanged);
+        }
+        let block = CapturedBlockMetadata {
+            stream_epoch: metadata.stream_epoch,
+            transport_epoch: metadata.transport_epoch,
+            capture_frame_start: metadata.capture_frame_start,
+            retained_offset_frames,
+            frames: metadata.frames,
+            channels: metadata.channels,
+            adc_monotonic_ns: metadata.adc_monotonic_ns,
+            timestamp_quality: metadata.timestamp_quality,
+            device_config_revision: metadata.device_config_revision,
+            calibration_revision: metadata.calibration_revision,
+            missing_frames_before: metadata.missing_frames_before,
+            overrun_flags: metadata.overrun_flags,
+        };
+        self.push_frames_at(input, Some(identity), Some(block), file_start.unwrap());
+        Ok(())
+    }
+
+    fn push_frames(
+        &mut self,
+        input: &[f32],
+        identity: Option<CaptureIdentity>,
+        block: Option<CapturedBlockMetadata>,
+    ) {
+        self.push_frames_at(input, identity, block, self.next_frame);
+    }
+
+    fn push_frames_at(
+        &mut self,
+        input: &[f32],
+        identity: Option<CaptureIdentity>,
+        block: Option<CapturedBlockMetadata>,
+        first_frame: u64,
+    ) {
+        self.next_frame = first_frame;
         let mut peak = 0.0_f32;
         let mut dropped = 0_u64;
         for frame in input.chunks_exact(self.channels) {
@@ -161,8 +385,14 @@ impl AudioInputSink {
             let captured = CapturedAudioFrame {
                 index: self.next_frame,
                 samples,
+                identity,
+                block,
             };
-            self.next_frame = self.next_frame.saturating_add(1);
+            let Some(next_frame) = self.next_frame.checked_add(1) else {
+                self.owned_fault.store(true, Ordering::Release);
+                break;
+            };
+            self.next_frame = next_frame;
             if self.producer.push(captured).is_err() {
                 dropped = dropped.saturating_add(self.channels as u64);
             } else {
@@ -183,12 +413,170 @@ impl AudioInputSink {
             dropped: Arc::clone(&self.dropped),
             peak_bits: Arc::clone(&self.peak_bits),
             captured_samples: Arc::clone(&self.captured_samples),
+            owned_fault: Arc::clone(&self.owned_fault),
         }
     }
 
     /// Converts this producer into the backend's RT callback.
     pub fn into_callback(mut self) -> crate::RtInputCallback {
         Box::new(move |input| self.push(input))
+    }
+
+    /// Converts this producer into a metadata-aware callback using its preallocated session.
+    pub fn into_owned_callback(
+        mut self,
+        metadata: capture_clock::CaptureBlockMetadata,
+    ) -> RtInputMetadataCallback {
+        let mut metadata = metadata;
+        Box::new(move |input, frame_start, timestamp_ns| {
+            if input.is_empty() {
+                self.total_frames.fetch_max(frame_start, Ordering::Release);
+                return;
+            }
+            metadata.capture_frame_start = frame_start;
+            metadata.frames =
+                u32::try_from(input.len() / usize::from(metadata.channels)).unwrap_or(u32::MAX);
+            metadata.adc_monotonic_ns = timestamp_ns;
+            metadata.timestamp_quality = if timestamp_ns.is_some() {
+                capture_clock::TimestampQuality::Adc
+            } else {
+                capture_clock::TimestampQuality::Unavailable
+            };
+            metadata.missing_frames_before = frame_start.saturating_sub(self.next_frame);
+            let _ = self.push_with_metadata(input, &metadata);
+        })
+    }
+
+    /// Converts this producer into a metadata callback that honors the shared count-in gate.
+    pub fn into_owned_capture_gated_callback(
+        self,
+        metadata: capture_clock::CaptureBlockMetadata,
+        gate: AudioCaptureGate,
+    ) -> RtInputMetadataCallback {
+        let mut sink = self;
+        let mut metadata = metadata;
+        let channels = usize::from(metadata.channels);
+        let mut remaining = 0_u64;
+        let mut observed_armed = false;
+        let mut capture_origin_frame = None;
+        let mut source_next_frame = None;
+        let mut last_source_position = None;
+        let mut count_in_watermark = None;
+        let owned_fault = Arc::clone(&sink.owned_fault);
+        Box::new(move |input, frame_start, timestamp_ns| {
+            let callback_frames = match u64::try_from(input.len() / channels) {
+                Ok(frames) => frames,
+                Err(_) => {
+                    owned_fault.store(true, Ordering::Release);
+                    return;
+                }
+            };
+            let Some(source_end) = frame_start.checked_add(callback_frames) else {
+                owned_fault.store(true, Ordering::Release);
+                return;
+            };
+            if last_source_position.is_some_and(|previous| frame_start < previous) {
+                owned_fault.store(true, Ordering::Release);
+                return;
+            }
+            last_source_position = Some(frame_start);
+            let missing_frames_before =
+                source_next_frame.map_or(0, |previous_end| frame_start - previous_end);
+            if input.is_empty() {
+                if !observed_armed {
+                    if !gate.armed.load(Ordering::Acquire) {
+                        return;
+                    }
+                    remaining = gate.samples_to_skip.load(Ordering::Relaxed);
+                    observed_armed = true;
+                    count_in_watermark = Some(metadata.capture_frame_start);
+                }
+                let previous = count_in_watermark.unwrap_or(frame_start);
+                let Some(elapsed) = frame_start.checked_sub(previous) else {
+                    owned_fault.store(true, Ordering::Release);
+                    return;
+                };
+                let consumed = remaining.min(elapsed);
+                remaining -= consumed;
+                if remaining == 0 {
+                    match previous.checked_add(consumed) {
+                        Some(origin) => {
+                            capture_origin_frame.get_or_insert(origin);
+                        }
+                        None => {
+                            owned_fault.store(true, Ordering::Release);
+                            return;
+                        }
+                    }
+                }
+                count_in_watermark = Some(frame_start);
+                if let Some(origin) = capture_origin_frame {
+                    sink.capture_origin_frame.store(origin, Ordering::Release);
+                    if let Some(take_frame) = frame_start.checked_sub(origin) {
+                        sink.total_frames.fetch_max(take_frame, Ordering::Release);
+                    } else {
+                        owned_fault.store(true, Ordering::Release);
+                    }
+                }
+                return;
+            }
+            if !observed_armed {
+                if !gate.armed.load(Ordering::Acquire) {
+                    return;
+                }
+                remaining = gate.samples_to_skip.load(Ordering::Relaxed);
+                observed_armed = true;
+                count_in_watermark = Some(frame_start);
+            }
+            source_next_frame = Some(source_end);
+            let skipped_frames = remaining.min((input.len() / channels) as u64);
+            let retained_offset_frames = skipped_frames;
+            let skip_samples = skipped_frames as usize * channels;
+            remaining -= skipped_frames;
+            count_in_watermark = Some(source_end);
+            if skip_samples < input.len() {
+                match frame_start.checked_add(skipped_frames) {
+                    Some(origin) => {
+                        capture_origin_frame.get_or_insert(origin);
+                    }
+                    None => {
+                        owned_fault.store(true, Ordering::Release);
+                        return;
+                    }
+                }
+            } else if remaining == 0 {
+                match source_end.checked_sub(0) {
+                    Some(origin) => {
+                        capture_origin_frame.get_or_insert(origin);
+                    }
+                    None => {
+                        owned_fault.store(true, Ordering::Release);
+                        return;
+                    }
+                }
+            }
+            if let Some(origin) = capture_origin_frame {
+                sink.capture_origin_frame.store(origin, Ordering::Release);
+            }
+            if skip_samples == input.len() {
+                return;
+            }
+            metadata.adc_monotonic_ns = timestamp_ns;
+            metadata.timestamp_quality = if timestamp_ns.is_some() {
+                capture_clock::TimestampQuality::Adc
+            } else {
+                capture_clock::TimestampQuality::Unavailable
+            };
+            metadata.capture_frame_start = frame_start;
+            metadata.frames = u32::try_from(input.len() / channels).unwrap_or(u32::MAX);
+            metadata.missing_frames_before = missing_frames_before;
+            let _ = sink.push_retained_with_metadata(
+                &input[skip_samples..],
+                &metadata,
+                retained_offset_frames,
+                capture_origin_frame.unwrap(),
+            );
+        })
     }
 
     /// Converts this producer into a callback that discards an exact count-in prefix.
@@ -233,8 +621,17 @@ pub struct AudioRecordingWriter {
     reported_drops: u64,
     peak_bits: Arc<AtomicU32>,
     total_frames: Arc<AtomicU64>,
+    shared_capture_origin_frame: Arc<AtomicU64>,
     next_frame: u64,
     path: PathBuf,
+    session_id: Option<String>,
+    accepted_identity: Option<CaptureIdentity>,
+    capture_metadata: Vec<capture_clock::CaptureBlockMetadata>,
+    capture_gaps: Vec<capture_clock::CaptureGap>,
+    capture_origin_frame: Option<u64>,
+    owned_fault: Arc<AtomicBool>,
+    #[cfg(test)]
+    fail_drain_after_samples: Option<u64>,
 }
 
 impl AudioRecordingWriter {
@@ -244,6 +641,53 @@ impl AudioRecordingWriter {
         sample_rate: u32,
         channels: u16,
         ring_samples: usize,
+    ) -> Result<(AudioInputSink, Self), RecordingError> {
+        if sample_rate == 0 || channels == 0 || channels > 2 || ring_samples == 0 {
+            return Err(RecordingError::InvalidConfiguration(
+                "sample rate/ring capacity must be non-zero and channels must be mono or stereo",
+            ));
+        }
+        Self::create_inner(path, sample_rate, channels, ring_samples, None)
+    }
+
+    /// Creates a writer with immutable session, stream, transport, and device revisions.
+    pub fn create_owned(
+        path: impl AsRef<Path>,
+        sample_rate: u32,
+        channels: u16,
+        ring_samples: usize,
+        session_id: String,
+        metadata: &capture_clock::CaptureBlockMetadata,
+    ) -> Result<(AudioInputSink, Self), RecordingError> {
+        if metadata.validate().is_err()
+            || metadata.session_id != session_id
+            || metadata.channels != channels
+        {
+            return Err(RecordingError::InvalidConfiguration(
+                "initial capture metadata does not match session",
+            ));
+        }
+        let identity = CaptureIdentity {
+            stream_epoch: metadata.stream_epoch,
+            transport_epoch: metadata.transport_epoch,
+            device_config_revision: metadata.device_config_revision,
+            calibration_revision: metadata.calibration_revision,
+        };
+        Self::create_inner(
+            path,
+            sample_rate,
+            channels,
+            ring_samples,
+            Some((session_id, identity)),
+        )
+    }
+
+    fn create_inner(
+        path: impl AsRef<Path>,
+        sample_rate: u32,
+        channels: u16,
+        ring_samples: usize,
+        owned: Option<(String, CaptureIdentity)>,
     ) -> Result<(AudioInputSink, Self), RecordingError> {
         if sample_rate == 0 || channels == 0 || channels > 2 || ring_samples == 0 {
             return Err(RecordingError::InvalidConfiguration(
@@ -261,7 +705,9 @@ impl AudioRecordingWriter {
         let peak_bits = Arc::new(AtomicU32::new(0));
         let captured_samples = Arc::new(AtomicU64::new(0));
         let total_frames = Arc::new(AtomicU64::new(0));
+        let capture_origin_frame = Arc::new(AtomicU64::new(u64::MAX));
         let path = path.as_ref().to_path_buf();
+        let owned_fault = Arc::new(AtomicBool::new(false));
         let writer = hound::WavWriter::create(
             &path,
             hound::WavSpec {
@@ -280,6 +726,10 @@ impl AudioRecordingWriter {
                 peak_bits: Arc::clone(&peak_bits),
                 captured_samples,
                 total_frames: Arc::clone(&total_frames),
+                capture_origin_frame: Arc::clone(&capture_origin_frame),
+                owned_identity: owned.as_ref().map(|(_, identity)| *identity),
+                owned_session_id: owned.as_ref().map(|(id, _)| id.clone()),
+                owned_fault: Arc::clone(&owned_fault),
             },
             Self {
                 consumer,
@@ -290,8 +740,17 @@ impl AudioRecordingWriter {
                 reported_drops: 0,
                 peak_bits,
                 total_frames,
+                shared_capture_origin_frame: capture_origin_frame,
                 next_frame: 0,
                 path,
+                session_id: owned.as_ref().map(|(id, _)| id.clone()),
+                accepted_identity: owned.as_ref().map(|(_, identity)| *identity),
+                capture_metadata: Vec::new(),
+                capture_gaps: Vec::new(),
+                capture_origin_frame: None,
+                owned_fault,
+                #[cfg(test)]
+                fail_drain_after_samples: None,
             },
         ))
     }
@@ -300,21 +759,153 @@ impl AudioRecordingWriter {
     pub fn drain(&mut self) -> Result<usize, RecordingError> {
         let mut count = 0;
         while let Ok(frame) = self.consumer.pop() {
+            let writer_gap = frame.index.saturating_sub(self.next_frame);
+            if writer_gap > 0 {
+                let reason = if frame
+                    .block
+                    .is_some_and(|block| block.missing_frames_before == writer_gap)
+                {
+                    capture_clock::CaptureGapReason::ExplicitBackendGap
+                } else {
+                    capture_clock::CaptureGapReason::RingOverrun
+                };
+                self.capture_gaps.push(capture_clock::CaptureGap {
+                    start_frame: self.next_frame,
+                    frames: writer_gap,
+                    reason,
+                });
+            }
+            if self.session_id.is_some() && frame.identity != self.accepted_identity {
+                self.owned_fault.store(true, Ordering::Release);
+                return Err(RecordingError::CaptureEpochChanged);
+            }
+            if let Some(block) = frame.block
+                && self
+                    .capture_metadata
+                    .last()
+                    .is_none_or(|last| last.capture_frame_start != block.capture_frame_start)
+            {
+                if self.capture_origin_frame.is_none() {
+                    self.capture_origin_frame = block
+                        .capture_frame_start
+                        .checked_add(block.retained_offset_frames)
+                        .and_then(|source_frame| source_frame.checked_sub(frame.index));
+                    if self.capture_origin_frame.is_none() {
+                        self.owned_fault.store(true, Ordering::Release);
+                        return Err(RecordingError::CaptureEpochChanged);
+                    }
+                }
+                self.capture_metadata
+                    .push(capture_clock::CaptureBlockMetadata {
+                        session_id: self.session_id.clone().unwrap_or_default(),
+                        stream_epoch: block.stream_epoch,
+                        transport_epoch: block.transport_epoch,
+                        capture_frame_start: block.capture_frame_start,
+                        frames: block.frames,
+                        channels: block.channels,
+                        adc_monotonic_ns: block.adc_monotonic_ns,
+                        timestamp_quality: block.timestamp_quality,
+                        device_config_revision: block.device_config_revision,
+                        calibration_revision: block.calibration_revision,
+                        missing_frames_before: block.missing_frames_before,
+                        overrun_flags: block.overrun_flags,
+                    });
+            }
+            #[cfg(test)]
+            if self
+                .fail_drain_after_samples
+                .is_some_and(|limit| self.samples_written >= limit)
+            {
+                self.owned_fault.store(true, Ordering::Release);
+                return Err(RecordingError::PartialAudio {
+                    path: self.path.clone(),
+                    reason: "injected writer failure".to_owned(),
+                });
+            }
             while self.next_frame < frame.index {
                 for _ in 0..self.channels {
-                    self.writer.write_sample(0.0_f32)?;
+                    self.writer.write_sample(0.0_f32).map_err(|error| {
+                        self.owned_fault.store(true, Ordering::Release);
+                        RecordingError::PartialAudio {
+                            path: self.path.clone(),
+                            reason: error.to_string(),
+                        }
+                    })?;
                     count += 1;
                 }
                 self.next_frame += 1;
             }
             for sample in &frame.samples[..usize::from(self.channels)] {
-                self.writer.write_sample(*sample)?;
+                self.writer.write_sample(*sample).map_err(|error| {
+                    self.owned_fault.store(true, Ordering::Release);
+                    RecordingError::PartialAudio {
+                        path: self.path.clone(),
+                        reason: error.to_string(),
+                    }
+                })?;
                 count += 1;
             }
             self.next_frame = frame.index.saturating_add(1);
         }
         self.samples_written = self.samples_written.saturating_add(count as u64);
         Ok(count)
+    }
+
+    fn partial_evidence_error(
+        path: &Path,
+        total_frames: u64,
+        next_frame: u64,
+        capture_origin_frame: Option<u64>,
+        metadata: &[capture_clock::CaptureBlockMetadata],
+        gaps: &[capture_clock::CaptureGap],
+        writer_reason: String,
+    ) -> RecordingError {
+        let mut gaps = gaps.to_vec();
+        if next_frame < total_frames {
+            gaps.push(capture_clock::CaptureGap {
+                start_frame: next_frame,
+                frames: total_frames - next_frame,
+                reason: capture_clock::CaptureGapReason::TrailingOverrun,
+            });
+        }
+        let sidecar = path.with_extension("capture.json");
+        let evidence = serde_json::json!({
+            "recording_state": "partial_writer_failure",
+            "transport_epoch_available": false,
+            "presentation_map_available": false,
+            "gap_metadata_quality": "unavailable_when_callback_metadata_was_not_retained",
+            "capture_origin_frame": capture_origin_frame,
+            "metadata": metadata,
+            "gaps": gaps,
+        });
+        match serde_json::to_vec_pretty(&evidence) {
+            Ok(bytes) => match std::fs::write(&sidecar, bytes) {
+                Ok(()) => RecordingError::PartialAudio {
+                    path: path.to_path_buf(),
+                    reason: format!(
+                        "{writer_reason}; capture evidence retained at {}",
+                        sidecar.display()
+                    ),
+                },
+                Err(sidecar_error) => RecordingError::PartialAudio {
+                    path: path.to_path_buf(),
+                    reason: format!(
+                        "{writer_reason}; capture evidence persistence failed: {sidecar_error}"
+                    ),
+                },
+            },
+            Err(encode_error) => RecordingError::PartialAudio {
+                path: path.to_path_buf(),
+                reason: format!(
+                    "{writer_reason}; capture evidence could not be encoded: {encode_error}"
+                ),
+            },
+        }
+    }
+
+    #[cfg(test)]
+    fn fail_drain_after_samples(&mut self, samples: u64) {
+        self.fail_drain_after_samples = Some(samples);
     }
 
     /// Returns the current input peak without locking.
@@ -336,22 +927,115 @@ impl AudioRecordingWriter {
     }
 
     /// Finalizes the temporary WAV and returns exact captured frame count and path.
-    pub fn finish(mut self) -> Result<RecordedAudio, RecordingError> {
-        self.drain()?;
+    pub fn finish(self) -> Result<RecordedAudio, RecordingError> {
+        Ok(self.finish_owned()?.recording)
+    }
+
+    /// Finalizes the temporary WAV and returns it with the retained callback metadata.
+    pub fn finish_owned(mut self) -> Result<OwnedRecordedAudio, RecordingError> {
+        if self.capture_origin_frame.is_none() {
+            let origin = self.shared_capture_origin_frame.load(Ordering::Acquire);
+            if origin != u64::MAX {
+                self.capture_origin_frame = Some(origin);
+            }
+        }
+        if let Err(error) = self.drain() {
+            return Err(Self::partial_evidence_error(
+                &self.path,
+                self.total_frames.load(Ordering::Acquire),
+                self.next_frame,
+                self.capture_origin_frame,
+                &self.capture_metadata,
+                &self.capture_gaps,
+                error.to_string(),
+            ));
+        }
+        if self.owned_fault.load(Ordering::Acquire) {
+            let total_frames = self.total_frames.load(Ordering::Acquire);
+            if self.next_frame < total_frames {
+                self.capture_gaps.push(capture_clock::CaptureGap {
+                    start_frame: self.next_frame,
+                    frames: total_frames - self.next_frame,
+                    reason: capture_clock::CaptureGapReason::TrailingOverrun,
+                });
+            }
+            let sidecar = self.path.with_extension("capture.json");
+            let evidence = serde_json::json!({
+                "recording_state": "uncommittable_partial",
+                "transport_epoch_available": false,
+                "presentation_map_available": false,
+                "gap_metadata_quality": "unavailable_when_callback_metadata_was_not_retained",
+                "capture_origin_frame": self.capture_origin_frame,
+                "metadata": self.capture_metadata,
+                "gaps": self.capture_gaps,
+            });
+            let encoded = serde_json::to_vec_pretty(&evidence).map_err(|_| {
+                RecordingError::OwnedCaptureFault {
+                    path: self.path.clone(),
+                }
+            })?;
+            std::fs::write(&sidecar, encoded).map_err(|error| RecordingError::PartialAudio {
+                path: self.path.clone(),
+                reason: format!("capture metadata could not be retained: {error}"),
+            })?;
+            self.writer
+                .finalize()
+                .map_err(|error| RecordingError::PartialAudio {
+                    path: self.path.clone(),
+                    reason: format!(
+                        "metadata retained at {} but WAV finalization failed: {error}",
+                        sidecar.display()
+                    ),
+                })?;
+            return Err(RecordingError::OwnedCaptureFault { path: self.path });
+        }
         let total_frames = self.total_frames.load(Ordering::Acquire);
+        if self.next_frame < total_frames {
+            self.capture_gaps.push(capture_clock::CaptureGap {
+                start_frame: self.next_frame,
+                frames: total_frames - self.next_frame,
+                reason: capture_clock::CaptureGapReason::TrailingOverrun,
+            });
+        }
         while self.next_frame < total_frames {
             for _ in 0..self.channels {
-                self.writer.write_sample(0.0_f32)?;
+                if let Err(error) = self.writer.write_sample(0.0_f32) {
+                    return Err(Self::partial_evidence_error(
+                        &self.path,
+                        total_frames,
+                        self.next_frame,
+                        self.capture_origin_frame,
+                        &self.capture_metadata,
+                        &self.capture_gaps,
+                        error.to_string(),
+                    ));
+                }
                 self.samples_written = self.samples_written.saturating_add(1);
             }
             self.next_frame += 1;
         }
-        self.writer.finalize()?;
-        Ok(RecordedAudio {
+        if let Err(error) = self.writer.finalize() {
+            return Err(Self::partial_evidence_error(
+                &self.path,
+                total_frames,
+                self.next_frame,
+                self.capture_origin_frame,
+                &self.capture_metadata,
+                &self.capture_gaps,
+                error.to_string(),
+            ));
+        }
+        let recording = RecordedAudio {
             path: self.path,
             frames: self.samples_written / u64::from(self.channels),
             channels: self.channels,
             dropped_samples: self.dropped.load(Ordering::Acquire),
+        };
+        Ok(OwnedRecordedAudio {
+            recording,
+            metadata: self.capture_metadata,
+            gaps: self.capture_gaps,
+            capture_origin_frame: self.capture_origin_frame,
         })
     }
 }
@@ -367,6 +1051,19 @@ pub struct RecordedAudio {
     pub channels: u16,
     /// Samples lost because the ring was full.
     pub dropped_samples: u64,
+}
+
+/// Owned capture result that preserves the legacy audio result and adds timing metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedRecordedAudio {
+    /// Legacy WAV result accepted by existing finalization and commit code.
+    pub recording: RecordedAudio,
+    /// Callback clock and epoch records retained by the non-real-time writer.
+    pub metadata: Vec<capture_clock::CaptureBlockMetadata>,
+    /// Missing frame intervals inferred from callback indices and final watermark.
+    pub gaps: Vec<capture_clock::CaptureGap>,
+    /// Original input frame represented by take-relative frame zero.
+    pub capture_origin_frame: Option<u64>,
 }
 
 /// Stable identifiers and placement used to finalize one audio take.
@@ -1451,6 +2148,127 @@ impl EngineService {
 mod input_tests {
 
     use super::*;
+
+    #[test]
+    fn owned_count_in_keeps_original_callback_geometry_and_retained_samples() {
+        let path =
+            std::env::temp_dir().join(format!("float-owned-gate-{}.wav", uuid::Uuid::new_v4()));
+        let session = "owned-count-in".to_owned();
+        let mut initial = capture_clock::CaptureBlockMetadata::legacy(0, 4, 1);
+        initial.session_id = session.clone();
+        initial.stream_epoch = 9;
+        initial.device_config_revision = 3;
+        let (sink, mut writer) =
+            AudioRecordingWriter::create_owned(&path, 48_000, 1, 32, session, &initial).unwrap();
+        let gate = AudioCaptureGate::new();
+        let mut callback = sink.into_owned_capture_gated_callback(initial.clone(), gate.clone());
+        gate.arm(2);
+        callback(&[0.1, 0.2, 0.3, 0.4], 0, Some(100));
+        callback(&[0.5, 0.6, 0.7, 0.8], 4, Some(200));
+        callback(&[], 10, None);
+        writer.drain().unwrap();
+        let owned = writer.finish_owned().unwrap();
+        assert_eq!(owned.metadata.len(), 2);
+        assert_eq!(
+            (
+                owned.metadata[0].capture_frame_start,
+                owned.metadata[0].frames,
+                owned.metadata[0].adc_monotonic_ns
+            ),
+            (0, 4, Some(100))
+        );
+        assert_eq!(
+            (
+                owned.metadata[1].capture_frame_start,
+                owned.metadata[1].frames,
+                owned.metadata[1].adc_monotonic_ns,
+                owned.metadata[1].missing_frames_before
+            ),
+            (4, 4, Some(200), 0)
+        );
+        let mut wav = hound::WavReader::open(&path).unwrap();
+        let samples: Vec<f32> = wav.samples::<f32>().map(Result::unwrap).collect();
+        assert_eq!(samples, [0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.0, 0.0]);
+        assert_eq!(owned.capture_origin_frame, Some(2));
+        assert_eq!(
+            owned.gaps,
+            [capture_clock::CaptureGap {
+                start_frame: 6,
+                frames: 2,
+                reason: capture_clock::CaptureGapReason::TrailingOverrun,
+            }]
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn owned_capture_records_exact_trailing_gap_after_overflow_and_empty_watermark() {
+        let path =
+            std::env::temp_dir().join(format!("float-owned-gap-{}.wav", uuid::Uuid::new_v4()));
+        let session = "owned-overflow".to_owned();
+        let mut initial = capture_clock::CaptureBlockMetadata::legacy(0, 2, 1);
+        initial.session_id = session.clone();
+        initial.stream_epoch = 11;
+        initial.device_config_revision = 2;
+        let (sink, mut writer) =
+            AudioRecordingWriter::create_owned(&path, 48_000, 1, 2, session, &initial).unwrap();
+        let mut callback = sink.into_owned_callback(initial);
+        callback(&[0.1, 0.2], 0, Some(500));
+        callback(&[0.3, 0.4], 2, Some(600));
+        callback(&[], 6, None);
+        writer.drain().unwrap();
+        let owned = writer.finish_owned().unwrap();
+        assert_eq!(
+            owned.gaps,
+            [capture_clock::CaptureGap {
+                start_frame: 2,
+                frames: 4,
+                reason: capture_clock::CaptureGapReason::TrailingOverrun,
+            }]
+        );
+        assert_eq!(owned.metadata.len(), 1);
+        assert_eq!(
+            (
+                owned.metadata[0].capture_frame_start,
+                owned.metadata[0].frames,
+                owned.metadata[0].adc_monotonic_ns
+            ),
+            (0, 2, Some(500))
+        );
+        let mut wav = hound::WavReader::open(&path).unwrap();
+        let samples: Vec<f32> = wav.samples::<f32>().map(Result::unwrap).collect();
+        assert_eq!(samples, [0.1, 0.2, 0.0, 0.0, 0.0, 0.0]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn owned_writer_failure_keeps_partial_wav_and_metadata_sidecar() {
+        let path = std::env::temp_dir().join(format!(
+            "float-owned-writer-failure-{}.wav",
+            uuid::Uuid::new_v4()
+        ));
+        let session = "owned-writer-failure".to_owned();
+        let mut initial = capture_clock::CaptureBlockMetadata::legacy(0, 2, 1);
+        initial.session_id = session.clone();
+        initial.stream_epoch = 12;
+        initial.device_config_revision = 2;
+        let (sink, mut writer) =
+            AudioRecordingWriter::create_owned(&path, 48_000, 1, 8, session, &initial).unwrap();
+        let mut callback = sink.into_owned_callback(initial);
+        callback(&[0.2, 0.4], 0, Some(700));
+        writer.fail_drain_after_samples(0);
+        assert!(writer.drain().is_err());
+        let error = writer.finish_owned().unwrap_err();
+        assert!(matches!(error, RecordingError::PartialAudio { .. }));
+        assert!(path.exists());
+        let sidecar = path.with_extension("capture.json");
+        let evidence: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+        assert_eq!(evidence["recording_state"], "partial_writer_failure");
+        assert_eq!(evidence["metadata"][0]["capture_frame_start"], 0);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(sidecar).unwrap();
+    }
 
     #[test]
     fn audio_capture_gate_skips_only_the_remaining_preroll() {

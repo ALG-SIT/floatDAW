@@ -4,10 +4,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use float_plugin_sandbox::{
-    MAX_SANDBOX_BLOCK_FRAMES, MIDI_PROBE_STALL_PARAMETER, PluginHealth, SandboxBusBuffer,
-    SandboxGainChain, SandboxInputBus, SandboxMidiEvent, SandboxNoteEvent, SandboxOutputBus,
-    SandboxParameterEvent, SandboxPrepareOptions, SandboxSupervisor, SandboxTransportInfo,
-    TRANSPORT_FLAG_PLAYING, TRANSPORT_FLAG_VALID,
+    MAX_SANDBOX_BLOCK_FRAMES, MIDI_PROBE_STALL_PARAMETER, PluginHealth, SandboxBlockContext,
+    SandboxBusBuffer, SandboxGainChain, SandboxInputBus, SandboxMidiEvent, SandboxNoteEvent,
+    SandboxOutputBus, SandboxParameterEvent, SandboxPrepareOptions, SandboxSupervisor,
+    SandboxTransportInfo, TRANSPORT_FLAG_CYCLING, TRANSPORT_FLAG_PLAYING, TRANSPORT_FLAG_VALID,
+    protocol_v2::SubspanRecord,
 };
 
 fn host_binary() -> &'static Path {
@@ -559,6 +560,87 @@ fn au_child_instantiates_and_renders_when_system_effect_exists() {
     assert!(output.iter().all(|sample| sample.is_finite()));
 }
 
+#[test]
+fn system_au_native_multi_span_is_rejected_without_instance_qualification() {
+    let Some((chain, component_id)) =
+        float_au::scan_effects()
+            .unwrap()
+            .into_iter()
+            .find_map(|descriptor| {
+                SandboxGainChain::spawn_au(host_binary(), &descriptor.stable_id())
+                    .ok()
+                    .map(|chain| (chain, descriptor.stable_id()))
+            })
+    else {
+        eprintln!("skipping system AU multi-span coverage: no instantiable system effect");
+        return;
+    };
+    eprintln!("system AU multi-span component: {component_id}");
+    let frames = 128;
+    let inputs = [SandboxBusBuffer::new(0, 2, chain.block_frames())];
+    let outputs = [SandboxBusBuffer::new(0, 2, chain.block_frames())];
+    let spans = [
+        SubspanRecord {
+            frame_offset: 0,
+            frames: 48,
+            content_start: 0,
+            loop_iteration: 0,
+            beat_f64_bits: 0.0_f64.to_bits(),
+            tempo_f64_bits: 120.0_f64.to_bits(),
+            signature_numerator: 4,
+            signature_denominator: 4,
+            transport_flags: TRANSPORT_FLAG_VALID | TRANSPORT_FLAG_PLAYING,
+            context_validity: 1,
+        },
+        SubspanRecord {
+            frame_offset: 48,
+            frames: 80,
+            content_start: 0,
+            loop_iteration: 1,
+            beat_f64_bits: 0.0_f64.to_bits(),
+            tempo_f64_bits: 90.0_f64.to_bits(),
+            signature_numerator: 3,
+            signature_denominator: 4,
+            transport_flags: TRANSPORT_FLAG_VALID | TRANSPORT_FLAG_CYCLING,
+            context_validity: 1,
+        },
+    ];
+    let transport = SandboxTransportInfo {
+        timeline_epoch: 1,
+        ..SandboxTransportInfo::default()
+    };
+    chain.push_transport_info(transport);
+    let context = SandboxBlockContext {
+        session_id: chain.ipc_session_id(),
+        stream_epoch: 9,
+        transport_epoch: 1,
+        plan_revision: 1,
+        state_epoch: 1,
+        render_start: 0,
+        delivery_render_start: frames as u64,
+    };
+    let result = chain.process_bus_buffers_rt_block_with_context_and_subspans(
+        frames, &inputs, &outputs, context, &spans,
+    );
+    assert!(
+        !result.ready,
+        "native AU has no vendor-backed span qualification"
+    );
+    assert!(outputs.iter().all(|bus| {
+        bus.left()
+            .iter()
+            .chain(bus.right())
+            .all(|sample| sample.load(std::sync::atomic::Ordering::Relaxed) == 0)
+    }));
+    assert_eq!(chain.health(), PluginHealth::Available);
+    assert!((0..frames).all(|frame| {
+        f32::from_bits(outputs[0].left()[frame].load(std::sync::atomic::Ordering::Relaxed))
+            .is_finite()
+            && f32::from_bits(outputs[0].right()[frame].load(std::sync::atomic::Ordering::Relaxed))
+                .is_finite()
+    }));
+}
+
 /// Renders blocks until the child has produced output for the last input.
 fn pump(chain: &SandboxGainChain, input: &[f32], output: &mut [f32], blocks: usize) {
     for _ in 0..blocks {
@@ -817,14 +899,13 @@ fn an_orphaned_child_exits_on_its_own() {
     let mut ready_content = String::new();
     while ready_started.elapsed() < Duration::from_secs(3) {
         ready_content = std::fs::read_to_string(&ready).unwrap_or_default();
-        if ready_content.trim() == "ready" {
+        if ready_content.trim_start().starts_with("ready {") {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(
-        ready_content.trim(),
-        "ready",
+    assert!(
+        ready_content.trim_start().starts_with("ready {"),
         "the orphan never reached its block loop"
     );
 
@@ -1113,6 +1194,103 @@ fn gain_tenant_main_bus_and_atomic_buffers_carry_audio() {
 }
 
 #[test]
+fn helper_processes_multi_subspan_context_in_one_original_quantum() {
+    use std::sync::atomic::Ordering;
+
+    let chain = SandboxGainChain::spawn(host_binary(), 0).unwrap();
+    let frames = 64;
+    let inputs = [SandboxBusBuffer::new(0, 2, chain.block_frames())];
+    let outputs = [SandboxBusBuffer::new(0, 2, chain.block_frames())];
+    let spans = [
+        SubspanRecord {
+            frame_offset: 0,
+            frames: 24,
+            content_start: 1_000,
+            loop_iteration: 0,
+            beat_f64_bits: 4.0_f64.to_bits(),
+            tempo_f64_bits: 120.0_f64.to_bits(),
+            signature_numerator: 4,
+            signature_denominator: 4,
+            transport_flags: TRANSPORT_FLAG_VALID | TRANSPORT_FLAG_PLAYING,
+            context_validity: 1,
+        },
+        SubspanRecord {
+            frame_offset: 24,
+            frames: 40,
+            content_start: 0,
+            loop_iteration: 1,
+            beat_f64_bits: 0.0_f64.to_bits(),
+            tempo_f64_bits: 60.0_f64.to_bits(),
+            signature_numerator: 3,
+            signature_denominator: 4,
+            transport_flags: TRANSPORT_FLAG_VALID | TRANSPORT_FLAG_CYCLING,
+            context_validity: 1,
+        },
+    ];
+    for frame in 0..frames {
+        inputs[0].left()[frame].store(1.0_f32.to_bits(), Ordering::Relaxed);
+        inputs[0].right()[frame].store((-1.0_f32).to_bits(), Ordering::Relaxed);
+    }
+
+    let mut rendered = false;
+    // This checks subspan/context processing, not a real-time scheduling deadline.
+    // Do not publish another logical callback while the first request is pending:
+    // a skipped request correctly latches InputGap and cannot satisfy strict adoption.
+    for block_index in 0..2_u64 {
+        if block_index == 1 {
+            assert_eq!(chain.input_submission_sequence_for_test(), 1);
+            let deadline = std::time::Instant::now() + Duration::from_millis(200);
+            while !chain.input_submission_completed_for_test() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "helper did not publish the first multi-subspan request"
+                );
+                std::thread::yield_now();
+            }
+        }
+        let render_start = block_index * frames as u64;
+        let transport = SandboxTransportInfo {
+            timeline_epoch: 1,
+            ..SandboxTransportInfo::default()
+        };
+        chain.push_transport_info(transport);
+        let context = SandboxBlockContext {
+            session_id: chain.ipc_session_id(),
+            stream_epoch: 7,
+            transport_epoch: 1,
+            plan_revision: 2,
+            state_epoch: 3,
+            render_start,
+            delivery_render_start: render_start + frames as u64,
+        };
+        let result = chain.process_bus_buffers_rt_block_with_context_and_subspans(
+            frames, &inputs, &outputs, context, &spans,
+        );
+        if result.ready {
+            assert_eq!(block_index, 1);
+            assert_eq!(result.output_frames, frames);
+            assert_eq!(chain.underrun_count(), 0);
+            // Independent offline reference applies tempo, loop, meter, and
+            // transport state at each content boundary without splitting Q.
+            for frame in 0..frames {
+                let expected = if frame < 24 { 1.0_f32 } else { 0.1546875_f32 };
+                let left = f32::from_bits(outputs[0].left()[frame].load(Ordering::Relaxed));
+                let right = f32::from_bits(outputs[0].right()[frame].load(Ordering::Relaxed));
+                assert_eq!(left, expected, "frame {frame}");
+                assert_eq!(right, -expected, "frame {frame}");
+            }
+            rendered = true;
+            break;
+        }
+        assert_eq!(block_index, 0, "completed request must be adopted when due");
+    }
+    assert!(
+        rendered,
+        "helper did not return a completed multi-subspan block"
+    );
+}
+
+#[test]
 fn sandbox_note_event_encodes_midi_channel() {
     let chain = SandboxGainChain::local_fallback(0);
     assert!(chain.push_note_event(SandboxNoteEvent {
@@ -1254,8 +1432,9 @@ fn unrecoverable_skip_releases_every_voice_instead_of_leaving_it_stuck() {
 
     assert!(
         wait_for_sounding_voices(&chain, 0.0),
-        "lost note-off left a voice sounding: {:?}",
-        chain.input_event_diagnostics()
+        "lost note-off left a voice sounding: {:?}; underruns={}",
+        chain.input_event_diagnostics(),
+        chain.underrun_count()
     );
     assert!(chain.input_event_diagnostics().lost_blocks > 0);
 }

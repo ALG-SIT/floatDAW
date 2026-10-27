@@ -47,25 +47,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(feature = "vst3-child")]
     if args.len() >= 6 && args[2] == "--audio-shm" && args[4] == "--vst3-bundle" {
+        let options = preparation_options(&args)?;
+        float_plugin_sandbox::validate_ipc_v2_startup(
+            option_value(&args, "--ipc-v2-handshake"),
+            options.max_block_frames,
+        )?;
         // `--vst3-class` selects one Audio Module Class of a multi-class bundle.
         let class_id = option_value(&args, "--vst3-class");
         float_plugin_sandbox::exit_plugin_child(
             float_plugin_sandbox::run_vst3_audio_child_with_options(
-                &args[3],
-                &args[5],
-                class_id,
-                preparation_options(&args)?,
+                &args[3], &args[5], class_id, options,
             ),
         );
     }
     #[cfg(feature = "au-child")]
     if args.len() >= 6 && args[2] == "--audio-shm" && args[4] == "--au-id" {
+        let options = preparation_options(&args)?;
+        float_plugin_sandbox::validate_ipc_v2_startup(
+            option_value(&args, "--ipc-v2-handshake"),
+            options.max_block_frames,
+        )?;
         float_plugin_sandbox::exit_plugin_child(
-            float_plugin_sandbox::run_au_audio_child_with_options(
-                &args[3],
-                &args[5],
-                preparation_options(&args)?,
-            ),
+            float_plugin_sandbox::run_au_audio_child_with_options(&args[3], &args[5], options),
         );
     }
     if args.len() == 4 && args[2] == "--audio-shm" {
@@ -81,7 +84,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return float_plugin_sandbox::run_multibus_audio_child(&args[3])
                 .map_err(|error| Box::new(error) as Box<dyn std::error::Error>);
         }
+        if args[1] == "builtin-test:dev.floatdaw.sandbox-context-gain" {
+            return float_plugin_sandbox::run_context_gain_audio_child(&args[3])
+                .map_err(|error| Box::new(error) as Box<dyn std::error::Error>);
+        }
         return float_plugin_sandbox::run_audio_child(&args[3])
+            .map_err(|error| Box::new(error) as Box<dyn std::error::Error>);
+    }
+    if args.len() == 6
+        && args[2] == "--audio-shm"
+        && args[4] == "--quiescence-test-gate"
+        && args[1] == "builtin-test:dev.floatdaw.sandbox-quiescence"
+    {
+        return float_plugin_sandbox::run_quiescence_test_audio_child(&args[3], &args[5])
             .map_err(|error| Box::new(error) as Box<dyn std::error::Error>);
     }
     println!("ready");

@@ -10,8 +10,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use super::{
     AudioBackendAdapter, AudioError, AudioErrorKind, AudioInputAdapter, AudioInputStream,
     AudioOutputStream, AudioSampleFormat, BackendCapabilities, BackendEvent, CapabilitySupport,
-    DeviceInfo, InputDeviceInfo, InputStreamRequest, RtCallback, RtInputCallback, StreamRequest,
-    SupportedBufferSize,
+    DeviceInfo, InputDeviceInfo, InputStreamRequest, RtCallback, RtInputCallback,
+    RtInputMetadataCallback, StreamRequest, SupportedBufferSize,
 };
 use crate::CallbackTimingProbe;
 
@@ -162,7 +162,19 @@ impl AudioInputAdapter for CpalBackend {
     fn open_input(
         &mut self,
         request: InputStreamRequest,
-        callback: RtInputCallback,
+        mut callback: RtInputCallback,
+    ) -> Result<Self::InputStream, AudioError> {
+        <Self as AudioInputAdapter>::open_input_with_metadata(
+            self,
+            request,
+            Box::new(move |samples, _, _| callback(samples)),
+        )
+    }
+
+    fn open_input_with_metadata(
+        &mut self,
+        request: InputStreamRequest,
+        callback: RtInputMetadataCallback,
     ) -> Result<Self::InputStream, AudioError> {
         if request.sample_rate == 0 || request.channels == 0 || request.block_size == 0 {
             return Err(AudioError::new(
@@ -757,7 +769,7 @@ mod callback_buffer_tests {
 fn build_input_stream<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
-    mut callback: RtInputCallback,
+    mut callback: RtInputMetadataCallback,
     maximum_samples: usize,
     source_channels: u16,
     requested_channels: u16,
@@ -769,13 +781,18 @@ where
 {
     let mut scratch = vec![0.0; maximum_samples];
     let errors = Arc::clone(error_code);
+    let mut capture_frame = 0_u64;
     device
         .build_input_stream::<T, _, _>(
             config,
-            move |input, _| {
+            move |input, info| {
                 if input.len() > scratch.len()
                     || !input.len().is_multiple_of(usize::from(source_channels))
                 {
+                    capture_frame = capture_frame
+                        .saturating_add(input.len() as u64 / u64::from(source_channels));
+                    let timestamp_ns = u64::try_from(info.timestamp().capture.as_nanos()).ok();
+                    callback(&[], capture_frame, timestamp_ns);
                     return;
                 }
                 for (destination, source) in scratch.iter_mut().zip(input) {
@@ -784,7 +801,11 @@ where
                 let samples = &mut scratch[..input.len()];
                 let output_len =
                     convert_input_channels_in_place(samples, source_channels, requested_channels);
-                callback(&samples[..output_len]);
+                let frame_start = capture_frame;
+                let frames = output_len / usize::from(requested_channels.max(1));
+                capture_frame = capture_frame.saturating_add(frames as u64);
+                let timestamp_ns = u64::try_from(info.timestamp().capture.as_nanos()).ok();
+                callback(&samples[..output_len], frame_start, timestamp_ns);
             },
             move |error| errors.store(encode_error_kind(error.kind()), Ordering::Release),
             None,

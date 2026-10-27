@@ -10,8 +10,27 @@ use serde::Deserialize;
 
 use crate::{
     AudioError, AudioErrorKind, AudioInputStream, BackendEvent, InputStreamRequest, MidiInputEvent,
-    MidiInputSink, RecordingError, RtInputCallback,
+    MidiInputSink, RecordingError, RtInputCallback, RtInputMetadataCallback,
 };
+
+/// Opens a paced WAV input whose callback includes a frame watermark and honest unavailable time.
+pub fn open_file_input_with_metadata(
+    path: &Path,
+    request: InputStreamRequest,
+    mut callback: RtInputMetadataCallback,
+) -> Result<FileInputStream, AudioError> {
+    let channels = u64::from(request.channels.max(1));
+    let mut frame = 0_u64;
+    open_file_input(
+        path,
+        request,
+        Box::new(move |samples| {
+            let start = frame;
+            frame = frame.saturating_add(samples.len() as u64 / channels);
+            callback(samples, start, None);
+        }),
+    )
+}
 
 /// Opens a WAV file as a paced, callback-driven recording input.
 pub fn open_file_input(

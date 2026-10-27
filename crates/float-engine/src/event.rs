@@ -218,6 +218,9 @@ pub fn scheduled_events_for_block(
 /// Errors raised before an event enters the fixed-capacity SPSC queue.
 #[derive(Clone, Debug, Error, PartialEq)]
 pub enum EventQueueError {
+    /// Parameter events are unavailable in the strict supported profile.
+    #[error("parameter events are unsupported in the strict supported profile")]
+    UnsupportedProfile,
     /// The event offset was outside the destination block.
     #[error("sample offset {sample_offset} is outside block length {block_frames}")]
     OffsetOutOfRange {
@@ -248,9 +251,36 @@ pub enum EventQueueError {
     OverflowMailboxesExhausted,
 }
 
+/// Sender-private identity shadow, not a copy or scan of consumer-owned payloads.
+/// MIDI without an exact instance retains the prior conservative global fence.
+#[derive(Clone, Copy)]
+enum PendingControlTarget {
+    None,
+    Instance(InstanceId),
+    All,
+}
+
+impl PendingControlTarget {
+    fn of(event: RtEvent) -> Self {
+        match event {
+            RtEvent::SetParam { .. } => Self::None,
+            RtEvent::SetPluginParam { instance, .. } | RtEvent::InstrumentNote { instance, .. } => {
+                Self::Instance(instance)
+            }
+            _ => Self::All,
+        }
+    }
+    fn affects(self, instance: InstanceId) -> bool {
+        matches!(self, Self::All) || matches!(self, Self::Instance(target) if target == instance)
+    }
+}
+
 /// Service-side producer for v3.3 §4 block events.
 pub struct RtEventSender {
     producer: Producer<BlockEvent>,
+    strict_supported_profile: bool,
+    fifo_targets: Box<[PendingControlTarget]>,
+    fifo_next: usize,
     overflow: Arc<[LatestSetParamSlot]>,
     overflow_generation: Arc<AtomicU64>,
 }
@@ -258,6 +288,14 @@ pub struct RtEventSender {
 impl RtEventSender {
     /// Enqueues one validated event for the next callback block.
     pub fn send(&mut self, block_frames: u32, event: BlockEvent) -> Result<(), EventQueueError> {
+        if self.strict_supported_profile
+            && matches!(
+                event.event,
+                RtEvent::SetParam { .. } | RtEvent::SetPluginParam { .. }
+            )
+        {
+            return Err(EventQueueError::UnsupportedProfile);
+        }
         if event.sample_offset >= block_frames {
             return Err(EventQueueError::OffsetOutOfRange {
                 sample_offset: event.sample_offset,
@@ -316,7 +354,11 @@ impl RtEventSender {
             | RtEvent::ChannelPressure { .. } => {}
         }
         match self.producer.push(event) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.fifo_targets[self.fifo_next] = PendingControlTarget::of(event.event);
+                self.fifo_next = (self.fifo_next + 1) % self.fifo_targets.len();
+                Ok(())
+            }
             Err(PushError::Full(event)) => {
                 if matches!(
                     event.event,
@@ -335,6 +377,10 @@ impl RtEventSender {
                 Ok(())
             }
         }
+    }
+
+    pub(crate) fn restrict_parameter_events(&mut self) {
+        self.strict_supported_profile = true;
     }
 
     /// Preflights an ordered commit without using overflow mailboxes. Older
@@ -357,6 +403,32 @@ impl RtEventSender {
             })
     }
 
+    /// Exact accepted FIFO/overflow membership for this instance. This is only
+    /// the host queue fence: backend acceptance is NOT successful DSP application.
+    /// The caller must additionally exclude callbacks and validate backend receipts.
+    pub(crate) fn has_pending_for(&self, instance: InstanceId) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let capacity = self.fifo_targets.len();
+        // slots() acquires the consumer head. A stale head only overestimates
+        // occupancy. Only this producer writes the shadow or advances fifo_next;
+        // consumed cells cannot be reused until rtrb releases them.
+        let occupied = capacity - self.producer.slots();
+        (0..occupied).any(|distance| {
+            self.fifo_targets[(self.fifo_next + capacity - 1 - distance) % capacity]
+                .affects(instance)
+        }) || self.overflow.iter().any(|slot| {
+            slot.state.load(Ordering::Acquire) == 2
+                && slot.event_kind.load(Ordering::Relaxed) == 1
+                && slot.target_high.load(Ordering::Relaxed)
+                    == (instance.as_uuid().as_u128() >> 64) as u64
+                && slot.target_low.load(Ordering::Relaxed) == instance.as_uuid().as_u128() as u64
+                && slot.sequence.load(Ordering::Acquire)
+                    != slot.acknowledged.load(Ordering::Acquire)
+        })
+    }
+
     /// Returns currently available queue slots.
     pub fn available_slots(&self) -> usize {
         self.producer.slots()
@@ -371,14 +443,52 @@ pub(crate) struct RtEventReceiver {
     consumed_overflow_sequences: Vec<u64>,
     observed_overflow_generation: u64,
     overflow_scan_needed: bool,
+    expired_fifo: usize,
+    expired_overflow_sequences: Vec<u64>,
 }
 
 impl RtEventReceiver {
+    // Called once after the whole callback, not after each internal graph
+    // chunk. Retained controls have missed their admitted callback; replay them
+    // at zero next time, even if that callback is shorter. Snapshot each
+    // mailbox sequence so a concurrent newer overwrite is not aged with it.
+    pub(crate) fn finish_callback(&mut self) {
+        self.expired_fifo = self.consumer.slots();
+        for (expired, slot) in self
+            .expired_overflow_sequences
+            .iter_mut()
+            .zip(self.overflow.iter())
+        {
+            *expired = slot.sequence.load(Ordering::Acquire);
+        }
+        self.overflow_cache = None;
+        self.overflow_scan_needed = true;
+    }
+
+    fn queued_head(&self) -> Option<BlockEvent> {
+        self.consumer.peek().copied().ok().map(|mut event| {
+            if self.expired_fifo != 0 {
+                event.sample_offset = 0;
+            }
+            event
+        })
+    }
+
+    fn expired_overflow_precedes_refill(&self) -> bool {
+        self.expired_fifo == 0
+            && self.overflow_cache.is_some_and(|(slot, sequence, _)| {
+                sequence <= self.expired_overflow_sequences[slot]
+            })
+    }
+
     pub(crate) fn peek(&mut self) -> Option<BlockEvent> {
         self.refresh_overflow_cache();
-        let queued = self.consumer.peek().copied().ok();
+        let queued = self.queued_head();
         match (queued, self.overflow_cache.map(|(_, _, event)| event)) {
-            (Some(queued), Some(overflow)) if overflow.sample_offset < queued.sample_offset => {
+            (Some(queued), Some(overflow))
+                if overflow.sample_offset < queued.sample_offset
+                    || self.expired_overflow_precedes_refill() =>
+            {
                 Some(overflow)
             }
             (Some(queued), _) => Some(queued),
@@ -388,9 +498,12 @@ impl RtEventReceiver {
 
     pub(crate) fn pop(&mut self) -> Option<BlockEvent> {
         self.refresh_overflow_cache();
-        let queued = self.consumer.peek().copied().ok();
+        let queued = self.queued_head();
         let use_overflow = match (queued, self.overflow_cache.map(|(_, _, event)| event)) {
-            (Some(queued), Some(overflow)) => overflow.sample_offset < queued.sample_offset,
+            (Some(queued), Some(overflow)) => {
+                overflow.sample_offset < queued.sample_offset
+                    || self.expired_overflow_precedes_refill()
+            }
             (None, Some(_)) => true,
             _ => false,
         };
@@ -406,7 +519,13 @@ impl RtEventReceiver {
             self.overflow_scan_needed = true;
             Some(event)
         } else {
-            self.consumer.pop().ok()
+            self.consumer.pop().ok().map(|mut event| {
+                if self.expired_fifo != 0 {
+                    self.expired_fifo -= 1;
+                    event.sample_offset = 0;
+                }
+                event
+            })
         }
     }
 
@@ -427,7 +546,12 @@ impl RtEventReceiver {
             .filter_map(|(slot, mailbox)| {
                 mailbox
                     .load_after(self.consumed_overflow_sequences[slot])
-                    .map(|(sequence, event)| (slot, sequence, event))
+                    .map(|(sequence, mut event)| {
+                        if sequence <= self.expired_overflow_sequences[slot] {
+                            event.sample_offset = 0;
+                        }
+                        (slot, sequence, event)
+                    })
             })
             .min_by_key(|(_, _, event)| event.sample_offset);
         if self.overflow_cache.is_none() {
@@ -447,6 +571,9 @@ pub(crate) fn event_queue(capacity: usize) -> (RtEventSender, RtEventReceiver) {
     (
         RtEventSender {
             producer,
+            strict_supported_profile: false,
+            fifo_targets: vec![PendingControlTarget::None; capacity].into_boxed_slice(),
+            fifo_next: 0,
             overflow: Arc::clone(&overflow),
             overflow_generation: Arc::clone(&overflow_generation),
         },
@@ -458,6 +585,8 @@ pub(crate) fn event_queue(capacity: usize) -> (RtEventSender, RtEventReceiver) {
             consumed_overflow_sequences: vec![0; capacity],
             observed_overflow_generation: 0,
             overflow_scan_needed: false,
+            expired_fifo: 0,
+            expired_overflow_sequences: vec![0; capacity],
         },
     )
 }
@@ -1147,5 +1276,60 @@ mod capture_queue_tests {
         assert_eq!(receiver.pop(), Some(event(4.0)));
         assert!(sender.is_empty());
         assert!(sender.can_send_committed_batch(1));
+    }
+}
+
+#[cfg(test)]
+#[path = "event_callback_backlog_tests.rs"]
+mod callback_backlog_tests;
+
+#[cfg(test)]
+mod pending_capture_identity_tests {
+    use super::*;
+    fn instance(value: u128) -> InstanceId {
+        InstanceId::from_uuid(Uuid::from_u128(value))
+    }
+    fn event(instance: InstanceId, offset: u32, value: f64) -> BlockEvent {
+        BlockEvent {
+            sample_offset: offset,
+            event: RtEvent::SetPluginParam {
+                instance,
+                parameter: RtPluginParameter::Vst3ParamId(0),
+                value,
+                write: AutomationWrite::Touch,
+            },
+        }
+    }
+    #[test]
+    fn sender_shadow_tracks_fifo_wrap_and_overwritten_overflow_by_instance() {
+        let (mut sender, mut receiver) = event_queue(2);
+        let a = instance(1);
+        let b = instance(2);
+        let c = instance(3);
+        sender.send(8, event(a, 0, 0.1)).unwrap();
+        sender.send(8, event(b, 1, 0.2)).unwrap();
+        sender.send(8, event(a, 0, 0.3)).unwrap();
+        sender.send(8, event(a, 0, 0.4)).unwrap();
+        assert!(sender.has_pending_for(a));
+        assert!(sender.has_pending_for(b));
+        assert!(!sender.has_pending_for(c));
+        assert_eq!(receiver.pop(), Some(event(a, 0, 0.1)));
+        assert!(sender.has_pending_for(a));
+        assert_eq!(receiver.pop(), Some(event(a, 0, 0.4)));
+        assert!(!sender.has_pending_for(a));
+        assert!(sender.has_pending_for(b));
+        assert_eq!(receiver.pop(), Some(event(b, 1, 0.2)));
+        assert!(!sender.has_pending_for(b));
+        for step in 0..40 {
+            let id = if step % 2 == 0 { a } else { b };
+            sender.send(8, event(id, 0, 0.5)).unwrap();
+            assert!(sender.has_pending_for(id));
+            assert!(!sender.has_pending_for(c));
+            receiver.pop().unwrap();
+            assert!(!sender.has_pending_for(a));
+            assert!(!sender.has_pending_for(b));
+        }
+        assert!(sender.send(8, event(a, 0, f64::NAN)).is_err());
+        assert!(!sender.has_pending_for(a));
     }
 }

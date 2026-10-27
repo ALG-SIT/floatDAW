@@ -745,6 +745,40 @@ mod tests {
                 .len(),
             1
         );
+        let media_dir = directory.path().join("test.floatproj").join("media");
+        let evidence_dir = media_dir.join("capture-evidence");
+        let sidecar = std::fs::read_dir(&evidence_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .expect("owned audio capture metadata sidecar is persisted");
+        let evidence: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+        assert_eq!(evidence["transport_epoch_available"], false);
+        assert_eq!(evidence["presentation_map_available"], false);
+        assert_eq!(evidence["metadata"][0]["session_id"], session_id);
+        let recovered_track_id = track.as_uuid().to_string();
+        assert_eq!(
+            evidence["media_asset"]["track_id"].as_str(),
+            Some(recovered_track_id.as_str())
+        );
+        assert!(
+            !evidence["media_asset"]["content_hash"]
+                .as_str()
+                .unwrap()
+                .is_empty()
+        );
+        let media_id = evidence["media_asset"]["media_id"]
+            .as_str()
+            .expect("recovered audio has a media identity");
+        assert_eq!(
+            sidecar.file_stem().and_then(|stem| stem.to_str()),
+            Some(media_id)
+        );
         booted.runtime.close_session().unwrap();
     }
 

@@ -19,8 +19,8 @@ use float_engine::{
     AudioCaptureGate, AudioCaptureMonitor, AudioInputAdapter, AudioInputStream,
     AudioRecordingWriter, CpalBackend, EngineServiceThread, EngineServiceThreadError, ExportConfig,
     ExportProgress, InjectedMidiEvent, InjectedMidiInput, InputDeviceInfo, InputStreamRequest,
-    MidiCaptureGate, MidiCaptureMonitor, MidiInputStream, MidiRecordingWriter, RecordedAudio,
-    RecordingError, RecordingStatus, open_file_input,
+    MidiCaptureGate, MidiCaptureMonitor, MidiInputStream, MidiRecordingWriter, OwnedRecordedAudio,
+    RecordingError, RecordingStatus, open_file_input_with_metadata,
 };
 use float_media::MediaImportService;
 use float_media::MissingFileResolution;
@@ -903,7 +903,7 @@ enum ActiveRecording {
     Audio {
         stream: Box<dyn AudioInputStream + Send>,
         stop: Arc<AtomicBool>,
-        writer: JoinHandle<Result<RecordedAudio, RecordingError>>,
+        writer: JoinHandle<Result<OwnedRecordedAudio, RecordingError>>,
         temporary_path: PathBuf,
         monitor: AudioCaptureMonitor,
         start_sample: u64,
@@ -1457,6 +1457,24 @@ impl DesktopFacade {
         input_source: Option<String>,
         count_in_bars: u8,
     ) -> Result<RecordingStatus, DesktopError> {
+        self.arm_recording_with_channels(track, input_source, count_in_bars, 1)
+    }
+
+    /// Arms audio capture with an explicit mono or stereo input channel count.
+    /// The current desktop UI calls [`Self::arm_recording`] and therefore remains mono.
+    pub fn arm_recording_with_channels(
+        &self,
+        track: Option<TrackId>,
+        input_source: Option<String>,
+        count_in_bars: u8,
+        capture_channels: u16,
+    ) -> Result<RecordingStatus, DesktopError> {
+        if !matches!(capture_channels, 1 | 2) {
+            return Err(RecordingError::InvalidConfiguration(
+                "audio capture channels must be mono or stereo",
+            )
+            .into());
+        }
         let _operation = self
             .recording_operation
             .lock()
@@ -1526,6 +1544,7 @@ impl DesktopFacade {
         controller.status.armed_track = track;
         controller.status.input_source = input_source;
         controller.status.count_in_bars = count_in_bars;
+        controller.status.capture_channels = capture_channels;
         Ok(controller.status.clone())
     }
 
@@ -1697,6 +1716,10 @@ impl DesktopFacade {
             .ok_or(RecordingError::InvalidConfiguration(
                 "armed track does not exist",
             ))?;
+        let session_id = Uuid::new_v4().to_string();
+        controller.status.recording_error = None;
+        controller.status.partial_file = None;
+        controller.status.capture_gaps.clear();
         let start_sample = self.service.transport().position();
         let record_start_sample;
         let count_in = float_engine::count_in_samples_at(
@@ -1743,18 +1766,34 @@ impl DesktopFacade {
                 .map_err(|_| {
                     RecordingError::InvalidConfiguration("could not create recording directory")
                 })?;
-                let (sink, mut writer) =
-                    AudioRecordingWriter::create(&path, sample_rate, 1, sample_rate as usize * 10)?;
+                let stream_epoch =
+                    u64::from_le_bytes(Uuid::new_v4().as_bytes()[..8].try_into().unwrap_or([1; 8]))
+                        .max(1);
+                let capture_channels = controller.status.capture_channels.max(1);
+                let mut initial_metadata =
+                    float_engine::CaptureBlockMetadata::legacy(0, 1, capture_channels);
+                initial_metadata.session_id = session_id.clone();
+                initial_metadata.stream_epoch = stream_epoch;
+                initial_metadata.device_config_revision = 1;
+                let (sink, mut writer) = AudioRecordingWriter::create_owned(
+                    &path,
+                    sample_rate,
+                    capture_channels,
+                    sample_rate as usize * 10,
+                    session_id.clone(),
+                    &initial_metadata,
+                )?;
                 let monitor = sink.monitor();
                 let mut backend = CpalBackend::new();
                 let request = InputStreamRequest {
                     device_id: audio_input_device_id(controller.status.input_source.as_deref()),
                     sample_rate,
-                    channels: 1,
+                    channels: capture_channels,
                     block_size: 256,
                 };
                 let capture_gate = AudioCaptureGate::new();
-                let callback = sink.into_capture_gated_callback(capture_gate.clone());
+                let callback =
+                    sink.into_owned_capture_gated_callback(initial_metadata, capture_gate.clone());
                 let stream: Box<dyn AudioInputStream + Send> = match controller
                     .status
                     .input_source
@@ -1762,12 +1801,12 @@ impl DesktopFacade {
                     .and_then(|source| source.strip_prefix("file:"))
                 {
                     Some(path) => Box::new(
-                        open_file_input(Path::new(path), request, callback)
+                        open_file_input_with_metadata(Path::new(path), request, callback)
                             .map_err(RecordingError::from)?,
                     ),
                     None => Box::new(
                         backend
-                            .open_input(request, callback)
+                            .open_input_with_metadata(request, callback)
                             .map_err(RecordingError::from)?,
                     ),
                 };
@@ -1782,11 +1821,47 @@ impl DesktopFacade {
                 let worker = std::thread::Builder::new()
                     .name("float-recording-writer".to_owned())
                     .spawn(move || {
+                        let mut drain_error = None;
                         while !worker_stop.load(Ordering::Acquire) {
-                            writer.drain()?;
+                            if let Err(error) = writer.drain() {
+                                drain_error = Some(error);
+                                break;
+                            }
                             std::thread::sleep(std::time::Duration::from_millis(4));
                         }
-                        writer.finish()
+                        let owned = writer.finish_owned();
+                        if let Some(error) = drain_error {
+                            return Err(error);
+                        }
+                        let owned = owned?;
+                        let metadata_path = owned.recording.path.with_extension("capture.json");
+                        let envelope = serde_json::json!({
+                            "transport_epoch_available": false,
+                            "presentation_map_available": false,
+                            "gap_metadata_quality": "unavailable_when_callback_metadata_was_not_retained",
+                            "recording": {
+                                "frames": owned.recording.frames,
+                                "channels": owned.recording.channels,
+                                "dropped_samples": owned.recording.dropped_samples,
+                            },
+                            "metadata": &owned.metadata,
+                            "gaps": &owned.gaps,
+                            "capture_origin_frame": owned.capture_origin_frame,
+                        });
+                        std::fs::write(
+                            metadata_path,
+                            serde_json::to_vec_pretty(&envelope).map_err(|_| {
+                                RecordingError::InvalidConfiguration(
+                                    "could not serialize capture metadata",
+                                )
+                            })?,
+                        )
+                        .map_err(|_| {
+                            RecordingError::InvalidConfiguration(
+                                "could not persist capture metadata",
+                            )
+                        })?;
+                        Ok(owned)
                     })
                     .map_err(|_| {
                         RecordingError::InvalidConfiguration("could not start disk writer")
@@ -1905,7 +1980,7 @@ impl DesktopFacade {
         controller.status.monitor_dropped_events = monitor_dropped;
         controller.status.monitor_forward_failures = monitor_failures;
         controller.status.recording = true;
-        controller.status.recording_session_id = Some(Uuid::new_v4().to_string());
+        controller.status.recording_session_id = Some(session_id);
         controller.recording_start_revision =
             Some(expected_revision.unwrap_or(snapshot.revision()));
         controller.transport_guard = Some(transport_guard);
@@ -2064,7 +2139,13 @@ impl DesktopFacade {
                 start_sample,
                 track,
             } => {
-                let _ = stream.poll_events();
+                if stream
+                    .poll_events()
+                    .iter()
+                    .any(|event| matches!(event, float_engine::BackendEvent::StreamError { .. }))
+                {
+                    monitor.mark_fault();
+                }
                 stop.store(true, Ordering::Release);
                 let writer_result = writer.join();
                 let mut controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
@@ -2075,17 +2156,36 @@ impl DesktopFacade {
                 controller.status.recording = false;
                 controller.capture_clock_started = None;
                 controller.transport_guard = None;
-                controller.pending = Some(PendingRecordingTake::RawAudio {
-                    temporary_path: temporary_path.clone(),
-                    start_sample,
-                    track,
-                    take,
-                });
-                drop(controller);
                 match writer_result {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(error)) => return Err(error.into()),
+                    Ok(Ok(owned)) => {
+                        controller.status.capture_gaps = owned.gaps;
+                        controller.pending = Some(PendingRecordingTake::RawAudio {
+                            temporary_path,
+                            start_sample,
+                            track,
+                            take,
+                        });
+                    }
+                    Ok(Err(error)) => {
+                        controller.pending = None;
+                        controller.status.recording_error = Some(error.to_string());
+                        controller.status.partial_file = Some(temporary_path.display().to_string());
+                        if let Ok(bytes) =
+                            std::fs::read(temporary_path.with_extension("capture.json"))
+                            && let Ok(evidence) =
+                                serde_json::from_slice::<serde_json::Value>(&bytes)
+                            && let Ok(gaps) = serde_json::from_value(evidence["gaps"].clone())
+                        {
+                            controller.status.capture_gaps = gaps;
+                        }
+                        drop(controller);
+                        return Err(error.into());
+                    }
                     Err(_) => {
+                        controller.pending = None;
+                        controller.status.recording_error = Some("disk writer panicked".to_owned());
+                        controller.status.partial_file = Some(temporary_path.display().to_string());
+                        drop(controller);
                         return Err(RecordingError::InvalidConfiguration(
                             "disk writer panicked; the temporary take was preserved",
                         )
@@ -2204,6 +2304,43 @@ impl DesktopFacade {
                 MediaImportService::new(&self.project_dir, snapshot.project().meta().sample_rate());
             let media_id = MediaId::from_uuid(Uuid::new_v4());
             let imported = importer.import_wav(temporary_path, media_id)?;
+            let clip_id = ClipId::from_uuid(Uuid::new_v4());
+            let raw_sidecar = temporary_path.with_extension("capture.json");
+            let mut evidence: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&raw_sidecar).map_err(|_| {
+                    RecordingError::InvalidConfiguration("capture metadata sidecar is missing")
+                })?)
+                .map_err(|_| {
+                    RecordingError::InvalidConfiguration("capture metadata sidecar is invalid")
+                })?;
+            evidence["media_asset"] = serde_json::json!({
+                "media_id": media_id,
+                "content_hash": imported.asset().hash(),
+                "clip_id": clip_id,
+                "track_id": track,
+                "take_number": take,
+                "session_id": self.recording.lock().map_err(|_| DesktopError::StateLock)?.status.recording_session_id.clone(),
+            });
+            let durable_sidecar = self
+                .project_dir
+                .join("media")
+                .join("capture-evidence")
+                .join(format!("{}.json", media_id.as_uuid()));
+            std::fs::create_dir_all(durable_sidecar.parent().ok_or(
+                RecordingError::InvalidConfiguration("capture sidecar has no parent"),
+            )?)
+            .map_err(|_| {
+                RecordingError::InvalidConfiguration("could not create capture evidence directory")
+            })?;
+            std::fs::write(
+                &durable_sidecar,
+                serde_json::to_vec_pretty(&evidence).map_err(|_| {
+                    RecordingError::InvalidConfiguration("could not encode capture evidence")
+                })?,
+            )
+            .map_err(|_| {
+                RecordingError::InvalidConfiguration("could not persist capture evidence")
+            })?;
             let len = i64::try_from(imported.buffer().frames())
                 .map_err(|_| RecordingError::InvalidConfiguration("recording is too long"))?;
             let batch = Batch::new(
@@ -2214,7 +2351,7 @@ impl DesktopFacade {
                     }),
                     Command::AddClip(AddClip {
                         track: *track,
-                        clip: ClipId::from_uuid(Uuid::new_v4()),
+                        clip: clip_id,
                         placement: ClipPlacement::Absolute {
                             start: SampleTime::new(i64::try_from(*start_sample).map_err(|_| {
                                 RecordingError::InvalidConfiguration("start is too large")
@@ -2283,6 +2420,9 @@ impl DesktopFacade {
             // The project commit already succeeded. Retain the path in diagnostics via
             // stderr, but never report the recording as uncommitted and invite duplication.
             eprintln!("float-desktop: could not remove committed temporary take: {error}");
+        }
+        if let PendingRecordingTake::Audio { temporary_path, .. } = &pending {
+            let _ = std::fs::remove_file(temporary_path.with_extension("capture.json"));
         }
         if let PendingRecordingTake::Midi { dropped, .. } = pending {
             controller.status.dropped_samples = dropped;

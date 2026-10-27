@@ -220,6 +220,9 @@ pub type RtCallback = Box<dyn FnMut(&mut [f32]) + Send + 'static>;
 /// RT input callback receiving normalized interleaved f32 samples.
 pub type RtInputCallback = Box<dyn FnMut(&[f32]) + Send + 'static>;
 
+/// RT input callback with backend capture-frame and timestamp observations.
+pub type RtInputMetadataCallback = Box<dyn FnMut(&[f32], u64, Option<u64>) + Send + 'static>;
+
 /// Stable input device description.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InputDeviceInfo {
@@ -267,6 +270,24 @@ pub trait AudioInputAdapter {
         request: InputStreamRequest,
         callback: RtInputCallback,
     ) -> Result<Self::InputStream, AudioError>;
+
+    /// Opens input with a capture-frame watermark and optional monotonic timestamp.
+    fn open_input_with_metadata(
+        &mut self,
+        request: InputStreamRequest,
+        mut callback: RtInputMetadataCallback,
+    ) -> Result<Self::InputStream, AudioError> {
+        let channels = u64::from(request.channels.max(1));
+        let mut frame = 0_u64;
+        self.open_input(
+            request,
+            Box::new(move |samples| {
+                let frames = samples.len() as u64 / channels;
+                callback(samples, frame, None);
+                frame = frame.saturating_add(frames);
+            }),
+        )
+    }
 }
 
 /// v3 §5.1 opened output stream without backend-specific types.

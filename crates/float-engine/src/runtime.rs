@@ -1,8 +1,8 @@
 //! v3.2 §2 SharedCell graph publication, deferred retirement, and RT processing.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use basedrop::{Collector, Handle, Shared, SharedCell};
 use thiserror::Error;
@@ -37,6 +37,40 @@ pub struct RuntimeMetrics {
     pub callback_median_ns: u64,
     /// 99th percentile selected callback timing measurement in nanoseconds.
     pub callback_p99_ns: u64,
+}
+
+/// Snapshot of graph activation and deferred callback state.
+///
+/// This reports callback selection, core DSP worker draining, and retained sandbox helper
+/// draining. A helper timeout remains deferred until the helper actually completes; the
+/// callback may then resume the frozen state. The barrier does not qualify native plug-in
+/// state handoff and is not a transition-finished receipt. The control-thread snapshot is
+/// not atomic with graph publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActivationStatus {
+    /// Generation currently published by the runtime graph cell.
+    pub published_generation: u64,
+    /// Generation selected by the callback, when a graph has been activated.
+    pub callback_active_generation: Option<u64>,
+    /// Render end watermark being drained while activation is deferred.
+    pub quiescing_render_end: Option<u64>,
+    /// Number of callbacks deferred while the previous core DSP state drains.
+    pub deferred_callbacks: u64,
+    /// Why callback activation remains deferred, when applicable.
+    pub deferred_reason: Option<ActivationDeferredReason>,
+    /// The retained foreign helper state no longer matches the frozen transport state.
+    pub recreate_required: bool,
+}
+
+/// Callback-visible reason that a published generation has not been selected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivationDeferredReason {
+    /// The prior generation still owns work or mutable DSP state.
+    Busy,
+    /// The helper completed after the retained transport state changed.
+    RecreateRequired,
+    /// A helper remained in flight past the configured deadline.
+    HelperTimeout,
 }
 
 /// Error returned when shutdown ordering violates v3.2 §2 ownership.
@@ -82,9 +116,57 @@ struct GraphRuntime {
 struct RtMetricsProbe {
     processed_blocks: AtomicU64,
     callback_active: AtomicBool,
+    capture_callback_gate: AtomicU8,
     callback_timing: CallbackTimingProbe,
     worker_xrun_count: AtomicU64,
     sample_rate: AtomicU64,
+    active_generation: AtomicU64,
+    activated: AtomicBool,
+    quiescing: AtomicBool,
+    published_loop_change: AtomicBool,
+    quiescing_render_end: AtomicU64,
+    deferred_callbacks: AtomicU64,
+    deferred_reason: AtomicU64,
+    activation_timeout_ns: AtomicU64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FrozenTransportIdentity {
+    position: u64,
+    seek_epoch: u64,
+    stop_epoch: u64,
+    playing: bool,
+    loop_start: u64,
+    loop_end: u64,
+    loop_enabled: bool,
+    recording: bool,
+}
+
+impl FrozenTransportIdentity {
+    fn from_transport(transport: &TransportState) -> Self {
+        Self {
+            position: transport.position(),
+            seek_epoch: transport.seek_epoch(),
+            stop_epoch: transport.stop_epoch(),
+            playing: transport.playing(),
+            loop_start: transport.loop_start(),
+            loop_end: transport.loop_end(),
+            loop_enabled: transport.loop_enabled(),
+            recording: transport.recording(),
+        }
+    }
+}
+
+// Bit 0 belongs to the sole callback; bit 1 excludes new callbacks for the
+// nonRT capture transaction. A CAS, not an is_active sample,
+// closes the admission race. No callback waits or takes a lock.
+pub(crate) struct PluginControlCaptureGuard(Arc<RtMetricsProbe>);
+impl Drop for PluginControlCaptureGuard {
+    fn drop(&mut self) {
+        self.0
+            .capture_callback_gate
+            .fetch_and(!2, Ordering::Release);
+    }
 }
 
 impl RtMetricsProbe {
@@ -92,9 +174,18 @@ impl RtMetricsProbe {
         Self {
             processed_blocks: AtomicU64::new(0),
             callback_active: AtomicBool::new(false),
+            capture_callback_gate: AtomicU8::new(0),
             callback_timing: CallbackTimingProbe::new(),
             worker_xrun_count: AtomicU64::new(0),
             sample_rate: AtomicU64::new(u64::from(sample_rate)),
+            active_generation: AtomicU64::new(0),
+            activated: AtomicBool::new(false),
+            quiescing: AtomicBool::new(false),
+            published_loop_change: AtomicBool::new(false),
+            quiescing_render_end: AtomicU64::new(0),
+            deferred_callbacks: AtomicU64::new(0),
+            deferred_reason: AtomicU64::new(0),
+            activation_timeout_ns: AtomicU64::new(2_000_000_000),
         }
     }
 
@@ -296,6 +387,19 @@ pub struct PlaybackRuntime {
     output_tap: crate::OutputTap,
     output_tap_sink: Option<crate::OutputTapSink>,
     rt_metrics: Arc<RtMetricsProbe>,
+    worker_pool_construction: WorkerPoolConstruction,
+    worker_scheduling_diagnostics: Option<crate::SchedulingDiagnostics>,
+}
+
+/// Result of constructing the explicitly requested deadline worker pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerPoolConstruction {
+    /// The serial runtime path was selected.
+    NotRequested,
+    /// The requested worker pool and all worker threads were created.
+    Accepted,
+    /// Pool allocation or worker/reaper startup was rejected.
+    Rejected,
 }
 
 impl PlaybackRuntime {
@@ -321,12 +425,58 @@ impl PlaybackRuntime {
             output_tap,
             output_tap_sink: Some(output_tap_sink),
             rt_metrics: Arc::new(RtMetricsProbe::new(sample_rate)),
+            worker_pool_construction: WorkerPoolConstruction::NotRequested,
+            worker_scheduling_diagnostics: None,
         }
+    }
+
+    pub(crate) fn restrict_parameter_events(&mut self) {
+        self.event_sender.restrict_parameter_events();
+    }
+
+    /// Sets the helper drain deadline before transferring the callback processor.
+    pub fn set_activation_helper_timeout(&self, timeout: Duration) {
+        self.rt_metrics.activation_timeout_ns.store(
+            u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Release,
+        );
     }
 
     /// Returns the non-RT handle of the master output tap used for capture and verification.
     pub fn output_tap(&self) -> crate::OutputTap {
         self.output_tap.clone()
+    }
+
+    /// Reads the currently published and callback activation generations.
+    ///
+    /// Includes retained sandbox helper draining. Timeout keeps activation deferred until
+    /// actual helper completion, after which the callback may resume the frozen state.
+    /// This does not qualify native plug-in handoff or provide a transition-finished receipt.
+    pub fn activation_status(&self) -> ActivationStatus {
+        let published_generation = self.graph.current.get().generation();
+        let callback_active_generation = self
+            .rt_metrics
+            .activated
+            .load(Ordering::Acquire)
+            .then(|| self.rt_metrics.active_generation.load(Ordering::Acquire));
+        let quiescing_render_end = self
+            .rt_metrics
+            .quiescing
+            .load(Ordering::Acquire)
+            .then(|| self.rt_metrics.quiescing_render_end.load(Ordering::Acquire));
+        ActivationStatus {
+            published_generation,
+            callback_active_generation,
+            quiescing_render_end,
+            deferred_callbacks: self.rt_metrics.deferred_callbacks.load(Ordering::Acquire),
+            deferred_reason: match self.rt_metrics.deferred_reason.load(Ordering::Acquire) {
+                1 => Some(ActivationDeferredReason::Busy),
+                2 => Some(ActivationDeferredReason::RecreateRequired),
+                3 => Some(ActivationDeferredReason::HelperTimeout),
+                _ => None,
+            },
+            recreate_required: self.rt_metrics.deferred_reason.load(Ordering::Acquire) == 2,
+        }
     }
 
     /// Returns runtime-only transport control for UI/Service observation.
@@ -350,9 +500,11 @@ impl PlaybackRuntime {
         self.event_receiver.take().map(|events| RtProcessor {
             current: Arc::clone(&self.graph.current),
             active_graph: None,
+            activation_baseline_graph: Some(self.graph.current.get()),
             transport: Arc::clone(&self.rt_transport),
             events,
             output_tap,
+            render_frame_cursor: 0,
             processed_blocks: 0,
             rt_metrics: Arc::clone(&self.rt_metrics),
             worker_pool: None,
@@ -367,7 +519,14 @@ impl PlaybackRuntime {
             active_parameter_revision: 0,
             active_seek_epoch: 0,
             active_stop_epoch: 0,
+            transport_epoch: 0,
             timeline_epoch: 0,
+            activation_transport_snapshot: None,
+            last_rendered_transport_snapshot: Some(FrozenTransportIdentity::from_transport(
+                &self.rt_transport,
+            )),
+            quiesce_started_at: None,
+            post_render_seek_for_test: None,
         })
     }
 
@@ -380,12 +539,20 @@ impl PlaybackRuntime {
         self.event_receiver.take().map(|events| {
             let current = Arc::clone(&self.graph.current);
             let worker_pool = DeadlineWorkerPool::new(Arc::clone(&current), config);
+            self.worker_pool_construction = if let Some(pool) = &worker_pool {
+                self.worker_scheduling_diagnostics = Some(pool.scheduling_diagnostics());
+                WorkerPoolConstruction::Accepted
+            } else {
+                WorkerPoolConstruction::Rejected
+            };
             RtProcessor {
                 current,
                 active_graph: None,
+                activation_baseline_graph: Some(self.graph.current.get()),
                 transport: Arc::clone(&self.rt_transport),
                 events,
                 output_tap,
+                render_frame_cursor: 0,
                 processed_blocks: 0,
                 rt_metrics: Arc::clone(&self.rt_metrics),
                 worker_pool,
@@ -400,15 +567,61 @@ impl PlaybackRuntime {
                 active_parameter_revision: 0,
                 active_seek_epoch: 0,
                 active_stop_epoch: 0,
+                transport_epoch: 0,
                 timeline_epoch: 0,
+                activation_transport_snapshot: None,
+                last_rendered_transport_snapshot: Some(FrozenTransportIdentity::from_transport(
+                    &self.rt_transport,
+                )),
+                quiesce_started_at: None,
+                post_render_seek_for_test: None,
             }
         })
     }
 
+    /// Returns the actual read-only worker reports retained for this runtime.
+    pub fn worker_scheduling_diagnostics(&self) -> Option<crate::SchedulingDiagnostics> {
+        self.worker_scheduling_diagnostics.clone()
+    }
+
+    /// Reports whether the explicit worker-pool request was accepted or rejected.
+    pub fn worker_pool_construction(&self) -> WorkerPoolConstruction {
+        self.worker_pool_construction
+    }
+
+    #[cfg(test)]
+    pub(crate) fn published_graph_for_test(&self) -> Shared<CompiledGraph> {
+        self.graph.current.get()
+    }
+
     /// Publishes a Service-compiled graph and attempts deferred reclamation.
-    pub fn publish(&mut self, mut graph: CompiledGraph) {
+    ///
+    /// Candidates must have a coherent PDC plan. Service callers validate this
+    /// before committing the matching CommandBus draft.
+    pub fn publish(&mut self, graph: CompiledGraph) {
+        self.try_publish(graph)
+            .expect("only a PDC-coherent graph can be published");
+    }
+
+    /// Rejects an incoherent PDC candidate without replacing the active graph.
+    pub fn try_publish(
+        &mut self,
+        mut graph: CompiledGraph,
+    ) -> Result<(), crate::GraphCompileError> {
+        if let Some(error) = graph.last_pdc_failure() {
+            return Err(error);
+        }
+        graph.validate_publication_contract()?;
         graph.inherit_master_meter(&self.graph.current.get());
         let loop_region = graph.loop_region;
+        if self.transport.loop_enabled() != loop_region.enabled()
+            || self.transport.loop_start() != loop_region.start()
+            || self.transport.loop_end() != loop_region.end()
+        {
+            self.rt_metrics
+                .published_loop_change
+                .store(true, Ordering::Release);
+        }
         self.rt_metrics
             .sample_rate
             .store(u64::from(graph.sample_rate), Ordering::Release);
@@ -418,6 +631,7 @@ impl PlaybackRuntime {
             loop_region.end(),
         );
         self.graph.publish(graph);
+        Ok(())
     }
 
     /// Updates graph-shape-invariant parameters without replacing the active graph.
@@ -539,6 +753,22 @@ impl PlaybackRuntime {
         self.graph.current.get().generation()
     }
 
+    pub(crate) fn pdc_failure(&self) -> Option<crate::GraphCompileError> {
+        self.graph.current.get().last_pdc_failure()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_reported_latency_for_test(
+        &self,
+        instance: InstanceId,
+        frames: u32,
+    ) -> bool {
+        self.graph
+            .current
+            .get()
+            .inject_reported_latency_for_test(instance, frames)
+    }
+
     /// Returns current plug-in health from the published graph.
     pub fn plugin_health(&self) -> Vec<PluginHealthSnapshot> {
         self.graph.plugin_health()
@@ -569,38 +799,65 @@ impl PlaybackRuntime {
     /// Captures live external plug-in states while holding stopped transport.
     /// If play or recording owns transport, returns all external instances as
     /// failed without changing transport or contacting plug-in workers.
+    #[cfg(test)]
     pub(crate) fn capture_external_plugin_states(
         &self,
         project: &Project,
     ) -> crate::graph::ExternalPluginStateCapture {
+        let control_guard = self.begin_plugin_control_capture();
+        self.capture_external_plugin_states_guarded(project, control_guard.as_ref())
+    }
+
+    /// Borrows this runtime's callback exclusion; the caller retains it through adoption.
+    /// Missing or foreign guards fail capture without contacting plug-in workers.
+    pub(crate) fn capture_external_plugin_states_guarded(
+        &self,
+        project: &Project,
+        control_guard: Option<&PluginControlCaptureGuard>,
+    ) -> crate::graph::ExternalPluginStateCapture {
+        if !control_guard.is_some_and(|guard| Arc::ptr_eq(&guard.0, &self.rt_metrics)) {
+            return Self::failed_external_plugin_state_capture(project);
+        }
         let Some(_capture_guard) = self.transport.begin_plugin_state_capture() else {
-            let failed_instances = project
+            return Self::failed_external_plugin_state_capture(project);
+        };
+        // The exact guard has closed callback admission and drained the prior
+        // callback before either readiness or vendor state can be observed.
+        #[cfg(all(test, feature = "test-clap-lifecycle"))]
+        crate::service::inline_clap_capture_gap_tests::hooks::readiness_checkpoint();
+        // A committed parameter may still exist only in the FIFO or overflow
+        // mailbox. Keep its durable override until the real callback applies it;
+        // an older vendor snapshot must not clear that override during Save.
+        let (pending, eligible): (Vec<_>, Vec<_>) = self
+            .live_external_instances()
+            .into_iter()
+            .partition(|instance| self.event_sender.has_pending_for(*instance));
+        let mut capture = if pending.is_empty() {
+            self.graph.current.get().capture_external_plugin_states()
+        } else {
+            self.graph
+                .current
+                .get()
+                .capture_external_plugin_states_matching(Some(&eligible))
+        };
+        capture.failed_instances.extend(pending);
+        capture
+    }
+
+    fn failed_external_plugin_state_capture(
+        project: &Project,
+    ) -> crate::graph::ExternalPluginStateCapture {
+        crate::graph::ExternalPluginStateCapture {
+            states: Vec::new(),
+            failed_instances: project
                 .tracks()
                 .iter()
                 .flat_map(|track| track.chain())
                 .filter(|effect| effect.plugin_id().backend != PluginBackendKind::BuiltIn)
                 .map(|effect| effect.id())
-                .collect();
-            return crate::graph::ExternalPluginStateCapture {
-                states: Vec::new(),
-                failed_instances,
-                sandbox_boundaries: Vec::new(),
-            };
-        };
-        while self.rt_metrics.callback_active.load(Ordering::Acquire) {
-            std::thread::yield_now();
+                .collect(),
+            sandbox_boundaries: Vec::new(),
         }
-        // A committed parameter may still exist only in the FIFO or overflow
-        // mailbox. Keep its durable override until the real callback applies it;
-        // an older vendor snapshot must not clear that override during Save.
-        if !self.event_sender.is_empty() {
-            return crate::graph::ExternalPluginStateCapture {
-                states: Vec::new(),
-                failed_instances: self.live_external_instances(),
-                sandbox_boundaries: Vec::new(),
-            };
-        }
-        self.graph.current.get().capture_external_plugin_states()
     }
 
     pub(crate) fn live_external_instances(&self) -> Vec<InstanceId> {
@@ -612,15 +869,17 @@ impl PlaybackRuntime {
         instances: &[InstanceId],
     ) -> Option<(
         crate::transport::PluginStateCaptureGuard,
+        PluginControlCaptureGuard,
         crate::graph::ExternalPluginStateCapture,
     )> {
         let guard = self.transport.begin_plugin_state_capture()?;
-        while self.rt_metrics.callback_active.load(Ordering::Acquire) {
-            std::thread::yield_now();
-        }
+        let control_guard = self.begin_plugin_control_capture()?;
         // Snapshotting before committed control events reach the processor would
         // clear their overrides with an older blob. Retry after the callback drains.
-        if !self.event_sender.is_empty() {
+        if instances
+            .iter()
+            .any(|instance| self.event_sender.has_pending_for(*instance))
+        {
             return None;
         }
         let captured = self
@@ -628,14 +887,79 @@ impl PlaybackRuntime {
             .current
             .get()
             .capture_external_plugin_states_matching(Some(instances));
-        Some((guard, captured))
+        Some((guard, control_guard, captured))
+    }
+
+    /// Captures siblings while retaining both fences through selected replacement.
+    /// The selected member is omitted only for unknown-only, irrecoverable input loss.
+    pub(crate) fn capture_plugin_states_for_reinstantiate(
+        &self,
+        instances: &[InstanceId],
+        selected: InstanceId,
+    ) -> Option<(
+        crate::transport::PluginStateCaptureGuard,
+        PluginControlCaptureGuard,
+        crate::graph::ExternalPluginStateCapture,
+        bool,
+    )> {
+        let guard = self.transport.begin_plugin_state_capture()?;
+        let control_guard = self.begin_plugin_control_capture()?;
+        if instances
+            .iter()
+            .chain(std::iter::once(&selected))
+            .any(|instance| self.event_sender.has_pending_for(*instance))
+        {
+            return None;
+        }
+        let graph = self.graph.current.get();
+        let recover_unknown =
+            instances.contains(&selected) && graph.can_reinstantiate_unknown_clap(selected);
+        let required = instances
+            .iter()
+            .copied()
+            .filter(|instance| !recover_unknown || *instance != selected)
+            .collect::<Vec<_>>();
+        let captured = graph.capture_external_plugin_states_matching(Some(&required));
+        Some((guard, control_guard, captured, recover_unknown))
+    }
+
+    pub(crate) fn begin_plugin_control_capture(&self) -> Option<PluginControlCaptureGuard> {
+        let previous = self
+            .rt_metrics
+            .capture_callback_gate
+            .fetch_or(2, Ordering::AcqRel);
+        if previous & 2 != 0 {
+            return None;
+        }
+        let guard = PluginControlCaptureGuard(Arc::clone(&self.rt_metrics));
+        while self
+            .rt_metrics
+            .capture_callback_gate
+            .load(Ordering::Acquire)
+            & 1
+            != 0
+        {
+            std::thread::yield_now();
+        }
+        Some(guard)
+    }
+
+    pub(crate) fn capture_controls_ready_for(&self, instance: InstanceId) -> bool {
+        !self.rt_metrics.callback_active.load(Ordering::Acquire)
+            && !self.event_sender.has_pending_for(instance)
     }
 
     pub(crate) fn sandbox_capture_targets(
         &self,
         project: &float_core::Project,
     ) -> Vec<crate::plugin_capture::SandboxCaptureTarget> {
-        self.graph.current.get().sandbox_capture_targets(project)
+        let mut targets = self.graph.current.get().sandbox_capture_targets(project);
+        for target in &mut targets {
+            if !self.capture_controls_ready_for(target.effect.id()) {
+                target.editor_token = None;
+            }
+        }
+        targets
     }
 
     pub(crate) fn matches_sandbox_capture_target(
@@ -651,13 +975,9 @@ impl PlaybackRuntime {
     pub(crate) fn capture_hosted_plugin_states(
         &self,
         project: &Project,
+        control_guard: Option<&PluginControlCaptureGuard>,
     ) -> crate::graph::ExternalPluginStateCapture {
-        while self.rt_metrics.callback_active.load(Ordering::Acquire) {
-            std::thread::yield_now();
-        }
-        // Recheck at async sandbox completion: edits may have queued CLAP
-        // writes while the worker was acquiring the other processors' state.
-        if !self.event_sender.is_empty() {
+        if !control_guard.is_some_and(|guard| Arc::ptr_eq(&guard.0, &self.rt_metrics)) {
             return crate::graph::ExternalPluginStateCapture {
                 states: Vec::new(),
                 failed_instances: project
@@ -670,7 +990,22 @@ impl PlaybackRuntime {
                 sandbox_boundaries: Vec::new(),
             };
         }
-        self.graph.current.get().capture_hosted_plugin_states()
+        // Recheck at async sandbox completion: edits may have queued CLAP
+        // writes while the worker was acquiring the other processors' state.
+        let (pending, eligible): (Vec<_>, Vec<_>) = project
+            .tracks()
+            .iter()
+            .flat_map(|track| track.chain())
+            .filter(|effect| effect.plugin_id().backend == PluginBackendKind::Clap)
+            .map(|effect| effect.id())
+            .partition(|instance| self.event_sender.has_pending_for(*instance));
+        let mut capture = self
+            .graph
+            .current
+            .get()
+            .capture_hosted_plugin_states(Some(&eligible));
+        capture.failed_instances.extend(pending);
+        capture
     }
 
     /// Drains lock-free post-fader peaks accumulated by the RT graph.
@@ -792,10 +1127,12 @@ struct OutputTransition {
 pub struct RtProcessor {
     current: Arc<SharedCell<CompiledGraph>>,
     active_graph: Option<Shared<CompiledGraph>>,
+    activation_baseline_graph: Option<Shared<CompiledGraph>>,
     transport: Arc<TransportState>,
     events: RtEventReceiver,
     /// Master output tap; `None` only if a runtime detached two processors (impossible).
     output_tap: Option<crate::OutputTapSink>,
+    render_frame_cursor: u64,
     processed_blocks: u64,
     rt_metrics: Arc<RtMetricsProbe>,
     worker_pool: Option<DeadlineWorkerPool>,
@@ -805,7 +1142,12 @@ pub struct RtProcessor {
     active_parameter_revision: u64,
     active_seek_epoch: u64,
     active_stop_epoch: u64,
+    transport_epoch: u64,
     timeline_epoch: u64,
+    activation_transport_snapshot: Option<FrozenTransportIdentity>,
+    last_rendered_transport_snapshot: Option<FrozenTransportIdentity>,
+    quiesce_started_at: Option<Instant>,
+    post_render_seek_for_test: Option<(TransportControl, u64)>,
 }
 
 impl RtProcessor {
@@ -815,18 +1157,45 @@ impl RtProcessor {
     /// a capture is an exact copy of what the backend received.
     pub fn process(&mut self, output: &mut [f32]) {
         let callback_metrics = Arc::clone(&self.rt_metrics);
+        if callback_metrics
+            .capture_callback_gate
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            #[cfg(all(test, feature = "test-clap-lifecycle"))]
+            crate::service::inline_clap_capture_gap_tests::hooks::callback_denied();
+            output.fill(0.0);
+            if let Some(tap) = &mut self.output_tap {
+                tap.push(output);
+            }
+            return;
+        }
         callback_metrics
             .callback_active
             .store(true, Ordering::Release);
-        struct CallbackGuard<'a>(&'a AtomicBool);
+        struct CallbackGuard<'a>(&'a RtMetricsProbe);
         impl Drop for CallbackGuard<'_> {
             fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
+                self.0.callback_active.store(false, Ordering::Release);
+                self.0
+                    .capture_callback_gate
+                    .fetch_and(!1, Ordering::Release);
             }
         }
-        let _callback_guard = CallbackGuard(&callback_metrics.callback_active);
+        let _callback_guard = CallbackGuard(&callback_metrics);
         let started = Instant::now();
         self.process_untapped(output);
+        // Receiver offsets belong to this admitted physical callback, not to
+        // graph chunks or loop/transport segments. Keep this under CallbackGuard
+        // so capture cannot observe a partially completed callback boundary.
+        if !output.is_empty() && output.len().is_multiple_of(2) {
+            self.events.finish_callback();
+        }
+        if !self.rt_metrics.quiescing.load(Ordering::Acquire) {
+            self.render_frame_cursor = self
+                .render_frame_cursor
+                .saturating_add((output.len() / 2) as u64);
+        }
         if let Some(tap) = &mut self.output_tap {
             tap.push(output);
         }
@@ -866,6 +1235,7 @@ impl RtProcessor {
         let seek_changed = seek_epoch != self.active_seek_epoch;
         if seek_changed || stop_changed {
             self.timeline_epoch = self.timeline_epoch.wrapping_add(1);
+            self.transport_epoch = self.transport_epoch.wrapping_add(1);
         }
         if seek_changed {
             self.transition.remaining = 0;
@@ -881,14 +1251,203 @@ impl RtProcessor {
             .active_graph
             .as_ref()
             .is_none_or(|active| active.generation() != published.generation());
+        let candidate_replaced_before_first_callback = self.active_graph.is_none()
+            && self
+                .activation_baseline_graph
+                .as_ref()
+                .is_some_and(|baseline| baseline.generation() != published.generation());
+        let transport_snapshot = FrozenTransportIdentity {
+            position: initial_position,
+            seek_epoch,
+            stop_epoch,
+            playing,
+            loop_start,
+            loop_end,
+            loop_enabled,
+            recording,
+        };
+        let shared_sandbox = (changed && self.active_graph.is_some()
+            || candidate_replaced_before_first_callback)
+            && self.active_graph.as_ref().map_or_else(
+                || {
+                    self.activation_baseline_graph
+                        .as_ref()
+                        .is_some_and(|baseline| baseline.has_shared_sandbox_instances(&published))
+                },
+                |active| active.has_shared_sandbox_instances(&published),
+            );
+        let shared_core_state = changed
+            && self
+                .active_graph
+                .as_ref()
+                .is_some_and(|graph| graph.shares_state_lease_with(&published));
+        let worker_busy = self
+            .worker_pool
+            .as_mut()
+            .is_some_and(|pool| !pool.poll_quiescent());
+        if worker_busy && shared_core_state {
+            let watermark = self
+                .worker_pool
+                .as_ref()
+                .map_or(self.render_frame_cursor, |pool| {
+                    pool.submitted_render_end().max(self.render_frame_cursor)
+                });
+            if self.rt_metrics.quiescing_render_end.load(Ordering::Relaxed) == 0 {
+                self.rt_metrics
+                    .quiescing_render_end
+                    .store(watermark, Ordering::Relaxed);
+            }
+            self.rt_metrics.quiescing.store(true, Ordering::Release);
+            self.rt_metrics.deferred_reason.store(1, Ordering::Release);
+            self.rt_metrics
+                .deferred_callbacks
+                .fetch_add(1, Ordering::Relaxed);
+            output.fill(0.0);
+            return;
+        }
+        if shared_sandbox
+            && let Some(active) = self
+                .active_graph
+                .as_ref()
+                .or(self.activation_baseline_graph.as_ref())
+        {
+            self.quiesce_started_at.get_or_insert_with(Instant::now);
+            let frozen = self
+                .activation_transport_snapshot
+                .get_or_insert(transport_snapshot);
+            if *frozen != transport_snapshot
+                || self
+                    .rt_metrics
+                    .published_loop_change
+                    .load(Ordering::Acquire)
+                || self
+                    .last_rendered_transport_snapshot
+                    .is_some_and(|last| last != transport_snapshot)
+            {
+                self.rt_metrics.deferred_reason.store(2, Ordering::Release);
+            }
+            active.begin_sandbox_activation_quiesce(&published);
+        }
+        if shared_sandbox && self.rt_metrics.deferred_reason.load(Ordering::Acquire) == 2 {
+            if self.rt_metrics.quiescing_render_end.load(Ordering::Relaxed) == 0 {
+                let watermark = self
+                    .worker_pool
+                    .as_ref()
+                    .map_or(self.render_frame_cursor, |pool| {
+                        pool.submitted_render_end().max(self.render_frame_cursor)
+                    });
+                self.rt_metrics
+                    .quiescing_render_end
+                    .store(watermark, Ordering::Relaxed);
+            }
+            self.rt_metrics.quiescing.store(true, Ordering::Release);
+            self.rt_metrics
+                .deferred_callbacks
+                .fetch_add(1, Ordering::Relaxed);
+            output.fill(0.0);
+            return;
+        }
+        // The old core worker watermark is drained before helper admission closes.
+        // No new old-plan work is submitted while this candidate remains published.
+        let sandbox_recreate_required = shared_sandbox
+            && self
+                .active_graph
+                .as_ref()
+                .or(self.activation_baseline_graph.as_ref())
+                .is_some_and(|graph| graph.sandbox_activation_recreate_required(&published));
+        if sandbox_recreate_required {
+            let watermark = self
+                .worker_pool
+                .as_ref()
+                .map_or(self.render_frame_cursor, |pool| {
+                    pool.submitted_render_end().max(self.render_frame_cursor)
+                });
+            if self.rt_metrics.quiescing_render_end.load(Ordering::Relaxed) == 0 {
+                self.rt_metrics
+                    .quiescing_render_end
+                    .store(watermark, Ordering::Relaxed);
+            }
+            self.rt_metrics.quiescing.store(true, Ordering::Release);
+            self.rt_metrics.deferred_reason.store(2, Ordering::Release);
+            self.rt_metrics
+                .deferred_callbacks
+                .fetch_add(1, Ordering::Relaxed);
+            output.fill(0.0);
+            return;
+        }
+        let sandbox_busy = shared_sandbox
+            && self
+                .active_graph
+                .as_ref()
+                .or(self.activation_baseline_graph.as_ref())
+                .is_some_and(|graph| !graph.sandbox_activation_quiescent(&published));
+        let shared_core_state_busy = changed
+            && self.active_graph.as_ref().is_some_and(|graph| {
+                graph.shares_state_lease_with(&published) && !graph.state_is_quiescent()
+            });
+        if changed && ((worker_busy && shared_core_state) || sandbox_busy || shared_core_state_busy)
+        {
+            if sandbox_busy
+                && self.quiesce_started_at.is_some_and(|started| {
+                    started.elapsed().as_nanos()
+                        >= u128::from(
+                            self.rt_metrics
+                                .activation_timeout_ns
+                                .load(Ordering::Acquire),
+                        )
+                })
+            {
+                self.rt_metrics.deferred_reason.store(3, Ordering::Release);
+            }
+            let watermark = self
+                .worker_pool
+                .as_ref()
+                .map_or(self.render_frame_cursor, |pool| {
+                    pool.submitted_render_end().max(self.render_frame_cursor)
+                });
+            if self.rt_metrics.quiescing_render_end.load(Ordering::Relaxed) == 0 {
+                self.rt_metrics
+                    .quiescing_render_end
+                    .store(watermark, Ordering::Relaxed);
+            }
+            self.rt_metrics.quiescing.store(true, Ordering::Release);
+            if self.rt_metrics.deferred_reason.load(Ordering::Acquire) != 3 {
+                self.rt_metrics.deferred_reason.store(1, Ordering::Release);
+            }
+            self.rt_metrics
+                .deferred_callbacks
+                .fetch_add(1, Ordering::Relaxed);
+            output.fill(0.0);
+            return;
+        }
+        self.rt_metrics.quiescing.store(false, Ordering::Release);
+        self.rt_metrics.deferred_reason.store(0, Ordering::Release);
+        self.activation_transport_snapshot = None;
+        self.quiesce_started_at = None;
+        self.rt_metrics
+            .published_loop_change
+            .store(false, Ordering::Release);
         if changed {
+            let active_generation = published.generation();
             if let Some(active) = self.active_graph.take() {
+                published.resume_sandbox_activation_quiesce(&active);
                 active.stop_processing();
                 drop(active);
+            } else if let Some(baseline) = self.activation_baseline_graph.take() {
+                published.resume_sandbox_activation_quiesce(&baseline);
+                drop(baseline);
             }
             published.start_processing();
             self.active_parameter_revision = published.parameter_revision();
             self.active_graph = Some(published);
+            self.activation_baseline_graph = None;
+            self.rt_metrics
+                .active_generation
+                .store(active_generation, Ordering::Relaxed);
+            self.rt_metrics.activated.store(true, Ordering::Release);
+            self.rt_metrics
+                .quiescing_render_end
+                .store(0, Ordering::Release);
         } else {
             drop(published);
         }
@@ -896,6 +1455,13 @@ impl RtProcessor {
             .active_graph
             .as_ref()
             .expect("active graph was just installed");
+        // A dynamic latency change can outgrow preallocated compensation after
+        // the graph is already active. Keep the callback deterministic and silent
+        // until a coherent plan succeeds; the graph retains the structured cause.
+        if active.last_pdc_failure().is_some() {
+            output.fill(0.0);
+            return;
+        }
         active.set_note_chase_enabled(self.transport.note_chase_enabled());
         // Stopped is not silent. The timeline contributes nothing, but the graph
         // still runs so an auditioned pad, a live note and a ringing tail are
@@ -905,7 +1471,7 @@ impl RtProcessor {
             active.request_timeline_stop_release();
         }
         if !playing {
-            active.render_block(
+            active.render_callback_segment(
                 position,
                 output,
                 &mut self.events,
@@ -916,8 +1482,14 @@ impl RtProcessor {
                     loop_start,
                     loop_end,
                     timeline_epoch: self.timeline_epoch,
+                    transport_epoch: self.transport_epoch,
                 },
+                0,
             );
+            if let Some((transport, sample)) = self.post_render_seek_for_test.take() {
+                assert!(transport.seek(sample));
+            }
+            self.last_rendered_transport_snapshot = Some(transport_snapshot);
             return;
         }
         let declick_samples = active.declick_ramp_samples();
@@ -956,10 +1528,17 @@ impl RtProcessor {
             if chunk_frames > 0 {
                 let chunk_output = &mut output[offset * 2..(offset + chunk_frames) * 2];
                 let rendered_by_workers = self.worker_pool.as_mut().is_some_and(|pool| {
-                    self.events.peek().is_none() && pool.try_render(active, position, chunk_output)
+                    self.events.peek().is_none()
+                        && pool.try_render(
+                            active,
+                            position,
+                            self.render_frame_cursor.saturating_add(offset as u64),
+                            self.transport_epoch,
+                            chunk_output,
+                        )
                 });
                 if !rendered_by_workers {
-                    active.render_block(
+                    active.render_callback_segment(
                         position,
                         chunk_output,
                         &mut self.events,
@@ -970,7 +1549,9 @@ impl RtProcessor {
                             loop_start,
                             loop_end,
                             timeline_epoch: self.timeline_epoch,
+                            transport_epoch: self.transport_epoch,
                         },
+                        offset,
                     );
                 } else {
                     active.capture_master_output(chunk_output);
@@ -1114,6 +1695,12 @@ impl RtProcessor {
 
         self.transport
             .advance_if_unchanged(initial_position, position);
+        if let Some((transport, sample)) = self.post_render_seek_for_test.take() {
+            assert!(transport.seek(sample));
+        }
+        let mut rendered_snapshot = transport_snapshot;
+        rendered_snapshot.position = position;
+        self.last_rendered_transport_snapshot = Some(rendered_snapshot);
         self.processed_blocks = self.processed_blocks.saturating_add(1);
         self.rt_metrics
             .processed_blocks
@@ -1130,6 +1717,58 @@ impl RtProcessor {
         self.worker_pool
             .as_ref()
             .map_or(0, DeadlineWorkerPool::xrun_count)
+    }
+
+    #[doc(hidden)]
+    pub fn hold_worker_pool_for_test(&mut self, hold: bool) {
+        if let Some(pool) = &self.worker_pool {
+            pool.hold_for_test(hold);
+        }
+    }
+
+    /// Arms a one-shot atomic seek at the post-render, pre-snapshot test boundary.
+    #[doc(hidden)]
+    pub fn seek_after_render_for_test(&mut self, transport: TransportControl, sample: u64) {
+        self.post_render_seek_for_test = Some((transport, sample));
+    }
+
+    #[doc(hidden)]
+    pub fn worker_submission_watermark_for_test(&self) -> u64 {
+        self.worker_pool
+            .as_ref()
+            .map_or(0, DeadlineWorkerPool::submission_watermark_for_test)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_graph_for_test(&self) -> Option<&CompiledGraph> {
+        self.active_graph.as_deref()
+    }
+
+    #[doc(hidden)]
+    pub fn active_generation_for_test(&self) -> Option<u64> {
+        self.active_graph.as_ref().map(|graph| graph.generation())
+    }
+
+    #[doc(hidden)]
+    pub fn sandbox_submission_sequence_for_test(&self, instance: InstanceId) -> Option<u64> {
+        self.active_graph
+            .as_ref()?
+            .sandbox_submission_sequence_for_test(instance)
+    }
+
+    /// Reads actual helper completion outside a callback; never waits or consumes a receipt.
+    #[doc(hidden)]
+    pub fn sandbox_submission_completed_for_test(&self, instance: InstanceId) -> Option<bool> {
+        self.active_graph
+            .as_ref()?
+            .sandbox_submission_completed_for_test(instance)
+    }
+
+    #[doc(hidden)]
+    pub fn sandbox_activation_quiescent_for_test(&self, instance: InstanceId) -> Option<bool> {
+        self.active_graph
+            .as_ref()?
+            .sandbox_activation_quiescent_for_test(instance)
     }
 
     #[doc(hidden)]
@@ -1170,7 +1809,7 @@ impl Drop for RtProcessor {
 #[cfg(test)]
 mod plugin_parameter_cache_tests {
     use super::*;
-    use crate::{AutomationWrite, BlockEvent, GraphCompiler, PlaybackMedia};
+    use crate::{AutomationWrite, BlockEvent, GraphCompileError, GraphCompiler, PlaybackMedia};
     use float_core::{
         AudioClipContent, BeatTick, Clip, ClipContent, ClipExtent, ClipFades, ClipId,
         ClipPlacement, Db, EffectInstance, InstanceId, MediaAsset, MediaId, MediaStorageMode,
@@ -1289,6 +1928,480 @@ mod plugin_parameter_cache_tests {
             .compile(project, media, 1)
             .expect("compile test project");
         PlaybackRuntime::new(graph, 32)
+    }
+
+    fn audio_only_project(project: &Project, track_gain: f64) -> Project {
+        let track = &project.tracks()[0];
+        Project::new(
+            project.meta().clone(),
+            vec![Track::from_parts(
+                track.id(),
+                track.kind(),
+                track.name(),
+                track.clips().to_vec(),
+                Vec::new(),
+                Vec::new(),
+                TrackMixState {
+                    volume: Db::new(track_gain).unwrap(),
+                    ..TrackMixState::default()
+                },
+            )],
+            project.mixer().clone(),
+            project.pool().to_vec(),
+        )
+        .unwrap()
+    }
+
+    // Observation only: call between callbacks, with stopped transport. This uses
+    // the actual hosted chain save_state path, bypassing Service pending fences.
+    impl RtProcessor {
+        pub(crate) fn g4_hosted_vendor_states_for_test(&self) -> Vec<(InstanceId, Vec<u8>)> {
+            let captured = self.current.get().capture_hosted_plugin_states(None);
+            assert!(captured.failed_instances.is_empty());
+            captured.states
+        }
+    }
+
+    fn g4_loop_offset63_case(overflow: bool) {
+        let (with_plugin, _) = project(0.0, 0.0, 0.0, false);
+        let base = audio_only_project(&with_plugin, 0.0);
+        // Distinct time-indexed channels expose a wrong source position as well
+        // as a wrong event position. The callback wraps after physical frame 31.
+        let source = |frame: usize| [0.125 + frame as f32 / 1024.0, -0.25 + frame as f32 / 2048.0];
+        let media_id = MediaId::from_uuid(uuid::Uuid::from_u128(MEDIA_ID));
+        let media = PlaybackMedia::from([(
+            media_id,
+            float_media::MediaBuffer::new((0..128).flat_map(source).collect::<Vec<_>>(), 2, 48_000)
+                .unwrap(),
+        )]);
+        // Independent sample-domain oracle: the first half fades out toward
+        // loop_end; the second half also fades in from the wrap. Track SetParam
+        // is immediate (no mix ramp or effect parameter revision transition).
+        let expected = |changed: bool| -> [f32; 128] {
+            let mut output = [0.0; 128];
+            for physical in 0..64 {
+                let local = physical % 32;
+                let fade_out = (32 - local) as f32 / 720.0;
+                let fade = if physical < 32 {
+                    fade_out
+                } else {
+                    fade_out.min(local as f32 / 720.0)
+                };
+                let gain = if changed && physical == 63 {
+                    10.0_f32.powf(6.0 / 20.0)
+                } else {
+                    1.0
+                };
+                let stereo = source(local);
+                for channel in 0..2 {
+                    output[physical * 2 + channel] = stereo[channel] * gain * fade;
+                }
+            }
+            output
+        };
+        let render = |change: bool| {
+            let graph = GraphCompiler::new().compile(&base, &media, 1).unwrap();
+            let mut runtime = PlaybackRuntime::new(graph, 1);
+            let control = runtime.transport();
+            assert!(control.set_loop(true, 0, 32));
+            let mut rt = runtime.take_rt_processor().unwrap();
+            if overflow {
+                // Occupy the sole FIFO slot with an inert, valid event. The
+                // offset63 gain event must therefore use an overflow mailbox.
+                runtime
+                    .event_sender()
+                    .send(
+                        64,
+                        BlockEvent {
+                            sample_offset: 0,
+                            event: crate::RtEvent::SetParam {
+                                track: base.tracks()[0].id(),
+                                parameter: crate::RtTrackParameter::Pan,
+                                value: 0.0,
+                                write: None,
+                            },
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(runtime.event_sender().available_slots(), 0);
+            }
+            if change {
+                runtime
+                    .event_sender()
+                    .send(
+                        64,
+                        BlockEvent {
+                            sample_offset: 63,
+                            event: crate::RtEvent::SetParam {
+                                track: base.tracks()[0].id(),
+                                parameter: crate::RtTrackParameter::GainDb,
+                                value: 6.0,
+                                write: None,
+                            },
+                        },
+                    )
+                    .unwrap();
+            }
+            let mut output = [0.0; 128];
+            control.play();
+            assert_no_alloc::reset_violation_count();
+            assert_no_alloc::assert_no_alloc(|| rt.process(&mut output));
+            assert_eq!(assert_no_alloc::violation_count(), 0);
+            drop(rt);
+            runtime.shutdown().unwrap();
+            output
+        };
+        let assert_samples = |got: &[f32; 128], want: &[f32; 128], label: &str| {
+            for frame in 0..64 {
+                for channel in 0..2 {
+                    let i = frame * 2 + channel;
+                    assert!(
+                        (got[i] - want[i]).abs() < 1.0e-7,
+                        "{label}: overflow={overflow}, physical={frame}, channel={channel}, got={}, expected={}",
+                        got[i],
+                        want[i]
+                    );
+                }
+            }
+        };
+        assert_samples(&render(false), &expected(false), "oracle calibration");
+        let got = render(true);
+        // A failure at physical 33 (32 has zero loop fade) identifies premature
+        // consumption at the second chunk, before the intended physical 63.
+        assert_samples(&got, &expected(true), "offset63 must remain callback-local");
+    }
+
+    #[test]
+    fn g4_runtime_loop_split_preserves_fifo_offset63() {
+        g4_loop_offset63_case(false);
+    }
+
+    #[test]
+    fn g4_runtime_loop_split_preserves_overflow_offset63() {
+        g4_loop_offset63_case(true);
+    }
+
+    #[cfg(feature = "test-clap-lifecycle")]
+    impl RtProcessor {
+        pub(crate) fn g4_set_hosted_member_started_for_test(
+            &self,
+            instance: InstanceId,
+            started: bool,
+        ) -> bool {
+            self.current
+                .get()
+                .test_set_hosted_member_started(instance, started)
+        }
+
+        pub(crate) fn g4_set_hosted_chain_busy_for_test(
+            &self,
+            instance: InstanceId,
+            busy: bool,
+        ) -> bool {
+            self.current
+                .get()
+                .g4_test_set_hosted_chain_busy(instance, busy)
+        }
+    }
+
+    fn audio_only_project_with_tempo(project: &Project, track_gain: f64, tempo: f64) -> Project {
+        let track = &project.tracks()[0];
+        let sample_rate = project.meta().sample_rate();
+        let meta = ProjectMeta::with_meter_map(
+            project.meta().schema_version(),
+            project.meta().project_id(),
+            sample_rate,
+            TempoMap::constant(sample_rate, tempo).unwrap(),
+            project.meta().meter_map().clone(),
+        )
+        .unwrap();
+        Project::new(
+            meta,
+            vec![Track::from_parts(
+                track.id(),
+                track.kind(),
+                track.name(),
+                track.clips().to_vec(),
+                Vec::new(),
+                Vec::new(),
+                TrackMixState {
+                    volume: Db::new(track_gain).unwrap(),
+                    ..TrackMixState::default()
+                },
+            )],
+            project.mixer().clone(),
+            project.pool().to_vec(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn try_publish_rejects_candidate_with_stale_lowered_track_identity_before_side_effects() {
+        let (with_plugin, media) = project(0.0, 0.0, 0.0, false);
+        let base = audio_only_project(&with_plugin, 0.0);
+        let track = &base.tracks()[0];
+        let project = Project::new(
+            base.meta().clone(),
+            vec![Track::from_parts(
+                track.id(),
+                track.kind(),
+                track.name(),
+                track.clips().to_vec(),
+                Vec::new(),
+                Vec::new(),
+                TrackMixState::default(),
+            )],
+            base.mixer().clone(),
+            base.pool().to_vec(),
+        )
+        .unwrap();
+        let initial = GraphCompiler::new()
+            .compile(&project, &media, 7)
+            .expect("compile initial graph");
+        let mut runtime = PlaybackRuntime::new(initial, 32);
+        let mut processor = runtime.take_rt_processor().expect("RT processor");
+        runtime.transport().play();
+        let mut first_output = vec![0.0; 32];
+        processor.process(&mut first_output);
+        let active_generation = processor.active_generation_for_test();
+        assert_eq!(active_generation, Some(7));
+
+        let mut candidate = GraphCompiler::new()
+            .compile(&project, &media, 8)
+            .expect("compile candidate graph");
+        let original_track = candidate
+            .corrupt_lowered_track_identity_for_test()
+            .expect("compiled candidate has lowered track node");
+        let previous_sample_rate = runtime.rt_metrics.sample_rate.load(Ordering::Acquire);
+        let previous_loop = (
+            runtime.transport.loop_enabled(),
+            runtime.transport.loop_start(),
+            runtime.transport.loop_end(),
+        );
+        let previous_swaps = runtime.graph.graph_swaps;
+
+        let result = runtime.try_publish(candidate);
+
+        assert!(
+            result.is_err(),
+            "inconsistent lowered identity was published"
+        );
+        assert_eq!(runtime.graph.current.get().generation(), 7);
+        assert_eq!(runtime.graph.graph_swaps, previous_swaps);
+        assert_eq!(
+            runtime.rt_metrics.sample_rate.load(Ordering::Acquire),
+            previous_sample_rate
+        );
+        assert_eq!(
+            (
+                runtime.transport.loop_enabled(),
+                runtime.transport.loop_start(),
+                runtime.transport.loop_end()
+            ),
+            previous_loop
+        );
+        assert_eq!(processor.active_generation_for_test(), active_generation);
+        let mut after_rejection = vec![0.0; 32];
+        processor.process(&mut after_rejection);
+        assert!(after_rejection.iter().any(|sample| *sample != 0.0));
+        assert_eq!(processor.active_generation_for_test(), active_generation);
+        assert_ne!(
+            original_track,
+            TrackId::from_uuid(uuid::Uuid::from_u128(0xdead))
+        );
+    }
+
+    #[test]
+    fn try_publish_rejects_candidate_with_schedule_that_differs_from_prepared_contract() {
+        let (project, media) = project(0.0, 0.0, 0.0, false);
+        let initial = GraphCompiler::new().compile(&project, &media, 11).unwrap();
+        let mut runtime = PlaybackRuntime::new(initial, 32);
+        let mut candidate = GraphCompiler::new().compile(&project, &media, 12).unwrap();
+        candidate.corrupt_prepared_schedule_for_test();
+
+        assert!(runtime.try_publish(candidate).is_err());
+        assert_eq!(runtime.graph.current.get().generation(), 11);
+        assert_eq!(runtime.graph.graph_swaps, 0);
+    }
+
+    #[test]
+    fn try_publish_rejects_candidate_with_changed_mix_after_preparation() {
+        let (with_plugin, media) = project(0.0, 0.0, 0.0, false);
+        let base = audio_only_project(&with_plugin, 0.0);
+        let initial = GraphCompiler::new().compile(&base, &media, 61).unwrap();
+        let mut runtime = PlaybackRuntime::new(initial, 32);
+        let mut processor = runtime.take_rt_processor().expect("RT processor");
+        runtime.transport().play();
+        let mut before = vec![0.0; 32];
+        processor.process(&mut before);
+        let active_generation = processor.active_generation_for_test();
+        assert_eq!(active_generation, Some(61));
+        assert!(before.iter().any(|sample| *sample != 0.0));
+
+        let candidate = GraphCompiler::new().compile(&base, &media, 62).unwrap();
+        let changed_mix = audio_only_project(&base, -6.0);
+        assert!(candidate.update_mix_parameters(&changed_mix));
+        let result = runtime.try_publish(candidate);
+
+        assert_eq!(result, Err(GraphCompileError::PreparedContractMismatch));
+        assert_eq!(runtime.graph.current.get().generation(), 61);
+        assert_eq!(runtime.graph.graph_swaps, 0);
+        assert_eq!(processor.active_generation_for_test(), active_generation);
+        assert!(runtime.transport().is_playing());
+        let mut after = vec![0.0; 32];
+        processor.process(&mut after);
+        assert!(after.iter().any(|sample| *sample != 0.0));
+        assert_eq!(processor.active_generation_for_test(), active_generation);
+    }
+
+    #[test]
+    fn try_publish_rejects_candidate_after_builtin_preview_without_changing_generation() {
+        let (project, media) = project(0.0, 0.0, 0.0, false);
+        let initial = GraphCompiler::new().compile(&project, &media, 91).unwrap();
+        let mut runtime = PlaybackRuntime::new(initial, 32);
+        let candidate = GraphCompiler::new().compile(&project, &media, 92).unwrap();
+        let builtin = InstanceId::from_uuid(uuid::Uuid::from_u128(BUILTIN_ID));
+
+        assert!(candidate.preview_effect_parameter(builtin, "mix", 0.3));
+        assert_eq!(
+            candidate.parameter_revision(),
+            runtime.graph.current.get().parameter_revision()
+        );
+        assert_eq!(
+            runtime.try_publish(candidate),
+            Err(GraphCompileError::PreparedContractMismatch)
+        );
+        assert_eq!(runtime.graph.current.get().generation(), 91);
+        assert_eq!(runtime.graph.graph_swaps, 0);
+    }
+
+    #[test]
+    fn try_publish_rejects_candidate_with_changed_tempo_map_after_preparation() {
+        let (with_plugin, media) = project(0.0, 0.0, 0.0, false);
+        let base = audio_only_project(&with_plugin, 0.0);
+        let initial = GraphCompiler::new().compile(&base, &media, 71).unwrap();
+        let mut runtime = PlaybackRuntime::new(initial, 32);
+        let mut candidate = GraphCompiler::new().compile(&base, &media, 72).unwrap();
+        candidate.tempo_map = TempoMap::constant(base.meta().sample_rate(), 90.0).unwrap();
+
+        let result = runtime.try_publish(candidate);
+
+        assert_eq!(result, Err(GraphCompileError::PreparedContractMismatch));
+        assert_eq!(runtime.graph.current.get().generation(), 71);
+        assert_eq!(runtime.graph.graph_swaps, 0);
+    }
+
+    #[test]
+    fn try_publish_accepts_unchanged_and_freshly_compiled_tempo_and_mix_candidates() {
+        let (with_plugin, media) = project(0.0, 0.0, 0.0, false);
+        let base = audio_only_project(&with_plugin, 0.0);
+        let initial = GraphCompiler::new().compile(&base, &media, 81).unwrap();
+        let mut runtime = PlaybackRuntime::new(initial, 32);
+
+        let unchanged = GraphCompiler::new().compile(&base, &media, 82).unwrap();
+        runtime.try_publish(unchanged).unwrap();
+        assert_eq!(runtime.graph.current.get().generation(), 82);
+
+        let changed = audio_only_project_with_tempo(&base, -6.0, 90.0);
+        let fresh = GraphCompiler::new().compile(&changed, &media, 83).unwrap();
+        runtime.try_publish(fresh).unwrap();
+        assert_eq!(runtime.graph.current.get().generation(), 83);
+        assert_eq!(runtime.graph.graph_swaps, 2);
+    }
+
+    #[test]
+    fn try_publish_rejects_candidate_with_generation_outside_prepared_contract() {
+        let (project, media) = project(0.0, 0.0, 0.0, false);
+        let initial = GraphCompiler::new().compile(&project, &media, 31).unwrap();
+        let mut runtime = PlaybackRuntime::new(initial, 32);
+        let mut candidate = GraphCompiler::new().compile(&project, &media, 32).unwrap();
+        candidate.corrupt_generation_for_test();
+
+        assert!(runtime.try_publish(candidate).is_err());
+        assert_eq!(runtime.graph.current.get().generation(), 31);
+        assert_eq!(runtime.graph.graph_swaps, 0);
+    }
+
+    #[test]
+    fn try_publish_rejects_candidate_with_latency_mapping_outside_prepared_contract() {
+        let (project, media) = project(0.0, 0.0, 0.0, false);
+        let initial = GraphCompiler::new().compile(&project, &media, 41).unwrap();
+        let mut runtime = PlaybackRuntime::new(initial, 32);
+        let mut candidate = GraphCompiler::new().compile(&project, &media, 42).unwrap();
+        candidate.corrupt_latency_contract_for_test();
+
+        assert!(runtime.try_publish(candidate).is_err());
+        assert_eq!(runtime.graph.current.get().generation(), 41);
+        assert_eq!(runtime.graph.graph_swaps, 0);
+    }
+
+    #[test]
+    fn try_publish_rejects_mutated_semantic_snapshot_and_keeps_active_audio() {
+        let (with_plugin, media) = project(0.0, 0.0, 0.0, false);
+        let base = audio_only_project(&with_plugin, 0.0);
+        let master_id = TrackId::from_uuid(uuid::Uuid::from_u128(0x71_010));
+        let mut tracks = base.tracks().to_vec();
+        tracks.push(Track::new(master_id, TrackKind::Master, "Master"));
+        let project = Project::new(
+            base.meta().clone(),
+            tracks,
+            MixerState::new(Some(master_id)),
+            base.pool().to_vec(),
+        )
+        .unwrap();
+        let initial = GraphCompiler::new()
+            .with_strict_supported_profile()
+            .compile(&project, &media, 101)
+            .unwrap();
+        let mut runtime = PlaybackRuntime::new(initial, 32);
+        let mut processor = runtime.take_rt_processor().expect("RT processor");
+        runtime.transport().play();
+        let mut before = vec![0.0; 32];
+        processor.process(&mut before);
+        assert!(before.iter().any(|sample| *sample != 0.0));
+
+        let mut candidate = GraphCompiler::new()
+            .with_strict_supported_profile()
+            .compile(&project, &media, 102)
+            .unwrap();
+        candidate.corrupt_semantic_latency_snapshot_for_test();
+
+        assert_eq!(
+            runtime.try_publish(candidate),
+            Err(GraphCompileError::PreparedContractMismatch)
+        );
+        assert_eq!(runtime.graph.current.get().generation(), 101);
+        assert_eq!(runtime.graph.graph_swaps, 0);
+        let mut after = vec![0.0; 32];
+        processor.process(&mut after);
+        assert!(after.iter().any(|sample| *sample != 0.0));
+        assert_eq!(processor.active_generation_for_test(), Some(101));
+    }
+
+    #[test]
+    fn try_publish_rejects_candidate_with_event_mapping_outside_prepared_contract() {
+        let (project, media) = project(0.0, 0.0, 0.0, false);
+        let initial = GraphCompiler::new().compile(&project, &media, 51).unwrap();
+        let mut runtime = PlaybackRuntime::new(initial, 32);
+        let mut candidate = GraphCompiler::new().compile(&project, &media, 52).unwrap();
+        candidate.corrupt_event_mapping_contract_for_test();
+
+        assert!(runtime.try_publish(candidate).is_err());
+        assert_eq!(runtime.graph.current.get().generation(), 51);
+        assert_eq!(runtime.graph.graph_swaps, 0);
+    }
+
+    #[test]
+    fn try_publish_rejects_candidate_with_scratch_dimensions_outside_prepared_contract() {
+        let (project, media) = project(0.0, 0.0, 0.0, false);
+        let initial = GraphCompiler::new().compile(&project, &media, 21).unwrap();
+        let mut runtime = PlaybackRuntime::new(initial, 32);
+        let mut candidate = GraphCompiler::new().compile(&project, &media, 22).unwrap();
+        candidate.corrupt_scratch_dimensions_for_test();
+
+        assert!(runtime.try_publish(candidate).is_err());
+        assert_eq!(runtime.graph.current.get().generation(), 21);
+        assert_eq!(runtime.graph.graph_swaps, 0);
     }
 
     #[test]

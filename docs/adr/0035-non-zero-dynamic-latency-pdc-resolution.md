@@ -35,3 +35,11 @@ Task 0021のcloseout review §6.4で、上記「delay バッファー lengthの�
 - `host-checker`やlook-ahead limiterのような動的レイテンシー プラグインの変更を再生中に反映し、位相ずれを補正する。
 - 補正値はアトミックかつ非同期に更新する。`pdc_resolve_during_callback_path_is_allocation_free`回帰テストで、コールバック経路がメモリを確保しないことを確認する。Task 0021レポート§6.4も根拠とする。
 - レイテンシー変更が頻繁な場合でもRT delay lineはresizeしない。4096-sample clampは既知の制限であり、超過検出の表示はTask 0023に割り当てる。上限を動的に増やす場合はRT resizeではなく、将来の非RT グラフ再コンパイルで行う。
+
+### 追補（2026-10-27）：VST3起動時のレイテンシーをclampしない
+
+上記の4096-sample clampは、決定的なtest tenantとlocal代替処理が持つ固定長delay lineの上限である。VST3 childではプラグイン自身が遅延を加えるので、PDCへ報告する値をこの上限で切ると、補償だけが不足する。4113 sampleを報告して実際に4113 sample遅らせるVST3 childでは、dryトラックの補償が4096 sampleで止まり、出力が17 sampleずれた。
+
+そこで、VST3 childのREADYで受け取ったレイテンシーは、clampせずに`child_delay_samples`へ書き込む。graphはこの値をPDCのdelay容量（65536 frame）とtransport履歴の容量と比べ、収まらない場合はcompile全体を`GraphCompileError::PdcCapacityExceeded`で拒否する。Serviceはそのbatchを適用せず、公開中のgraph、revision、historyを維持する。
+
+`restartComponent(kLatencyChanged)`の通知もraw値を公開する。同じ値の再通知ではREADY時の補償値を維持する。異なる値への変更ではgraphの再compileと容量検査が必要であり、旧graphとchildの音声の切替を保証するfenceは資格付けされていない。

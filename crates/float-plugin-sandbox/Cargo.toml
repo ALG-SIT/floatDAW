@@ -46,6 +46,8 @@ au-child = ["dep:float-au"]
 # Test support only: exposes a child entry point for the assembled native Space test.
 native-test-support = []
 vst3-child = ["dep:float-vst3"]
+# Test support only: the VST3-protocol latency fixture child and its tests.
+vst3-latency-fixture = []
 
 [dev-dependencies]
 float-au = { path = "../float-au" }
@@ -53,6 +55,8 @@ float-vst3 = { path = "../float-vst3" }
 
 [build-dependencies]
 cc = "1.2"
+serde_json.workspace = true
+sha2.workspace = true
 
 [lints.rust]
 missing_docs = "warn"
@@ -63,3 +67,11 @@ all = "warn"
 [[example]]
 name = "assembled_space_child"
 required-features = ["native-test-support"]
+
+[[example]]
+name = "vst3_latency_fixture_child"
+required-features = ["vst3-latency-fixture"]
+
+[[test]]
+name = "vst3_latency_fixture_admission"
+required-features = ["vst3-latency-fixture"]

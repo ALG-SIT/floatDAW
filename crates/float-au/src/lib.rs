@@ -20,6 +20,563 @@ pub type EditorEventCallback = extern "C" fn(*mut std::ffi::c_void, u32, u32, f6
 /// Maximum number of AU audio elements accepted by this adapter.
 pub const MAX_AUDIO_BUSES: usize = 16;
 
+/// AU automation interpolation. Values use the AU's display domain.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AuAutomationCurve {
+    /// Linear interpolation.
+    Linear,
+    /// Power interpolation with a finite positive exponent.
+    Power(f64),
+    /// Hold the old value through `start - 1`, then change at `start`.
+    Step,
+}
+
+/// A block-local AU parameter automation segment over `[start, end)`.
+/// Linear and Power segments with one sample emit `to` at `start`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AuAutomationSegment {
+    /// AU parameter identifier.
+    pub parameter_id: u32,
+    /// First affected sample.
+    pub start: u32,
+    /// End sample offset, exclusive.
+    pub end: u32,
+    /// Start display-domain value.
+    pub from: f64,
+    /// End display-domain value.
+    pub to: f64,
+    /// Minimum value reported by the AU parameter metadata.
+    pub min_value: f64,
+    /// Maximum value reported by the AU parameter metadata.
+    pub max_value: f64,
+    /// Curve.
+    pub curve: AuAutomationCurve,
+}
+
+/// Immutable automation points prepared off the audio thread.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreparedAuAutomation {
+    points: Vec<(u32, u32, f64)>,
+    extra: Vec<u8>,
+    capacity: AuAutomationCapacity,
+    frame_count: u32,
+    subspan_boundaries: Vec<u32>,
+}
+
+impl PreparedAuAutomation {
+    /// Returns the immutable points prepared for the original quantum.
+    pub fn points(&self) -> &[(u32, u32, f64)] {
+        &self.points
+    }
+
+    /// Returns the original quantum frame count.
+    pub fn frame_count(&self) -> u32 {
+        self.frame_count
+    }
+
+    /// Returns the immutable internal boundaries used to validate prepared subspans.
+    pub fn subspan_boundaries(&self) -> &[u32] {
+        &self.subspan_boundaries
+    }
+
+    /// Returns the checked capacity measured from the exact points applied by this object.
+    pub fn capacity(&self) -> AuAutomationCapacity {
+        self.capacity
+    }
+
+    /// Returns the immutable auxiliary bytes retained with this prepared payload.
+    pub fn extra_bytes(&self) -> &[u8] {
+        &self.extra
+    }
+}
+
+/// Independent limits for an AU automation payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuAutomationCapacityLimits {
+    /// Maximum generated points.
+    pub max_records: usize,
+    /// Maximum generated record bytes.
+    pub max_record_bytes: usize,
+    /// Maximum auxiliary bytes.
+    pub max_extra_bytes: usize,
+    /// Maximum generated subspans.
+    pub max_subspans: usize,
+    /// Maximum bytes occupied by subspan descriptors.
+    pub max_subspan_bytes: usize,
+    /// Maximum aligned total bytes.
+    pub max_total_bytes: usize,
+    /// Power-of-two payload alignment.
+    pub alignment: usize,
+}
+
+/// Exact AU automation payload capacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuAutomationCapacity {
+    /// Generated point count.
+    pub record_count: usize,
+    /// Generated record bytes.
+    pub record_bytes: usize,
+    /// Auxiliary bytes.
+    pub extra_bytes: usize,
+    /// Number of generated subspans.
+    pub subspan_count: usize,
+    /// Bytes occupied by subspan descriptors.
+    pub subspan_bytes: usize,
+    /// Final aligned payload bytes.
+    pub total_bytes: usize,
+}
+
+/// Default AU automation capacity.
+pub const DEFAULT_AU_AUTOMATION_CAPACITY: AuAutomationCapacityLimits = AuAutomationCapacityLimits {
+    max_records: MAX_AU_AUTOMATION_POINTS,
+    max_record_bytes: MAX_AU_AUTOMATION_POINTS * 40,
+    max_extra_bytes: 64 * 1024,
+    max_subspans: 4097,
+    max_subspan_bytes: 4097 * 64,
+    max_total_bytes: 256 * 1024,
+    alignment: 64,
+};
+
+/// Maximum expanded AU automation points.
+pub const MAX_AU_AUTOMATION_POINTS: usize = 4096;
+
+/// Expands bounded AU automation without imposing normalized-domain limits.
+pub fn prepare_au_automation(
+    segments: &[AuAutomationSegment],
+) -> Result<PreparedAuAutomation, AuError> {
+    let frames = segments.iter().map(|s| s.end).max().unwrap_or(0);
+    prepare_au_automation_bounded(segments, &[], frames, &[], DEFAULT_AU_AUTOMATION_CAPACITY)
+}
+
+/// Expands AU segments and boundaries against parameter metadata bounds.
+/// `frame_count` defines the block span, including when `segments` is empty. Boundaries must
+/// be strictly increasing offsets inside `(0, frame_count)`; parameter records use 40 bytes.
+pub fn prepare_au_automation_bounded(
+    segments: &[AuAutomationSegment],
+    subspan_boundaries: &[u32],
+    frame_count: u32,
+    extra: &[u8],
+    limits: AuAutomationCapacityLimits,
+) -> Result<PreparedAuAutomation, AuError> {
+    if limits.alignment < 8 || !limits.alignment.is_power_of_two() {
+        return Err(AuError::InvalidBuffer);
+    }
+    let subspan_count = subspan_boundaries
+        .len()
+        .checked_add(1)
+        .ok_or(AuError::InvalidBuffer)?;
+    let subspan_bytes = subspan_count
+        .checked_mul(64)
+        .ok_or(AuError::InvalidBuffer)?;
+    if subspan_count > limits.max_subspans
+        || subspan_bytes > limits.max_subspan_bytes
+        || extra.len() > limits.max_extra_bytes
+        || subspan_boundaries
+            .iter()
+            .any(|&b| b == 0 || b >= frame_count)
+        || subspan_boundaries.windows(2).any(|w| w[0] >= w[1])
+    {
+        return Err(AuError::InvalidBuffer);
+    }
+    let mut points = Vec::new();
+    for s in segments {
+        let lane_start = points.len();
+        if s.start >= s.end
+            || s.end > frame_count
+            || !s.from.is_finite()
+            || !s.to.is_finite()
+            || !(s.from as f32).is_finite()
+            || !(s.to as f32).is_finite()
+            || !s.min_value.is_finite()
+            || !s.max_value.is_finite()
+            || s.min_value > s.max_value
+            || s.from < s.min_value
+            || s.from > s.max_value
+            || s.to < s.min_value
+            || s.to > s.max_value
+            || matches!(s.curve, AuAutomationCurve::Power(p) if !p.is_finite() || p <= 0.0)
+        {
+            return Err(AuError::InvalidBuffer);
+        }
+        let n = (s.end - s.start) as usize;
+        let add = if matches!(s.curve, AuAutomationCurve::Linear) {
+            n
+        } else if matches!(s.curve, AuAutomationCurve::Step) {
+            if s.start > 0 { 2 } else { 1 }
+        } else {
+            n
+        };
+        let boundary_points = subspan_boundaries
+            .iter()
+            .filter(|&&b| b > s.start && b < s.end && matches!(s.curve, AuAutomationCurve::Step))
+            .count();
+        let add = add
+            .checked_add(boundary_points)
+            .ok_or(AuError::InvalidBuffer)?;
+        if points
+            .len()
+            .checked_add(add)
+            .ok_or(AuError::InvalidBuffer)?
+            > limits.max_records
+            || points
+                .len()
+                .checked_add(add)
+                .ok_or(AuError::InvalidBuffer)?
+                > MAX_AU_AUTOMATION_POINTS
+        {
+            return Err(AuError::InvalidBuffer);
+        }
+        let next = points
+            .len()
+            .checked_add(add)
+            .ok_or(AuError::InvalidBuffer)?;
+        let preflight_record_bytes = next.checked_mul(40).ok_or(AuError::InvalidBuffer)?;
+        let preflight_total =
+            checked_automation_footprint(next, extra.len(), subspan_count, limits.alignment)
+                .map(|(_, _, total)| total)
+                .ok_or(AuError::InvalidBuffer)?;
+        if preflight_record_bytes > limits.max_record_bytes
+            || preflight_total > limits.max_total_bytes
+        {
+            return Err(AuError::InvalidBuffer);
+        }
+        match s.curve {
+            AuAutomationCurve::Linear => {
+                for i in 0..n {
+                    let t = if n == 1 {
+                        1.0
+                    } else {
+                        i as f64 / (n - 1) as f64
+                    };
+                    points.push((
+                        s.parameter_id,
+                        s.start + i as u32,
+                        s.from + (s.to - s.from) * t,
+                    ));
+                }
+            }
+            AuAutomationCurve::Step => {
+                if s.start > 0 {
+                    points.push((s.parameter_id, s.start - 1, s.from));
+                }
+                points.push((s.parameter_id, s.start, s.to));
+            }
+            AuAutomationCurve::Power(p) => {
+                for i in 0..n {
+                    let t = if n == 1 {
+                        1.0
+                    } else {
+                        i as f64 / (n - 1) as f64
+                    };
+                    points.push((
+                        s.parameter_id,
+                        s.start + i as u32,
+                        s.from + (s.to - s.from) * t.powf(p),
+                    ));
+                }
+            }
+        }
+        for &boundary in subspan_boundaries
+            .iter()
+            .filter(|&&b| b > s.start && b < s.end && matches!(s.curve, AuAutomationCurve::Step))
+        {
+            let t = f64::from(boundary - s.start) / f64::from(s.end - s.start - 1);
+            let value = match s.curve {
+                AuAutomationCurve::Step => s.to,
+                AuAutomationCurve::Linear => s.from + (s.to - s.from) * t,
+                AuAutomationCurve::Power(p) => s.from + (s.to - s.from) * t.powf(p),
+            };
+            points.push((s.parameter_id, boundary, value));
+        }
+        points[lane_start..].sort_by_key(|point| point.1);
+    }
+    let record_count = points.len();
+    if record_count > limits.max_records {
+        return Err(AuError::InvalidBuffer);
+    }
+    let record_bytes = record_count.checked_mul(40).ok_or(AuError::InvalidBuffer)?;
+    if record_bytes > limits.max_record_bytes {
+        return Err(AuError::InvalidBuffer);
+    }
+    let (_, _, total_bytes) =
+        checked_automation_footprint(record_count, extra.len(), subspan_count, limits.alignment)
+            .ok_or(AuError::InvalidBuffer)?;
+    if total_bytes > limits.max_total_bytes {
+        return Err(AuError::InvalidBuffer);
+    }
+    Ok(PreparedAuAutomation {
+        points,
+        extra: extra.to_vec(),
+        frame_count,
+        subspan_boundaries: subspan_boundaries.to_vec(),
+        capacity: AuAutomationCapacity {
+            record_count,
+            record_bytes,
+            extra_bytes: extra.len(),
+            subspan_count,
+            subspan_bytes,
+            total_bytes,
+        },
+    })
+}
+
+#[cfg(test)]
+mod automation_prepare_tests {
+    use super::*;
+
+    fn fixture() -> Vec<AuAutomationSegment> {
+        vec![
+            AuAutomationSegment {
+                parameter_id: 2,
+                start: 0,
+                end: 3,
+                from: -10.0,
+                to: 10.0,
+                min_value: -20.0,
+                max_value: 20.0,
+                curve: AuAutomationCurve::Power(2.0),
+            },
+            AuAutomationSegment {
+                parameter_id: 1,
+                start: 3,
+                end: 5,
+                from: 0.25,
+                to: 0.75,
+                min_value: 0.0,
+                max_value: 1.0,
+                curve: AuAutomationCurve::Step,
+            },
+        ]
+    }
+
+    #[test]
+    fn capacity_counts_generated_lane_points_step_predecessor_and_loop_boundaries() {
+        let prepared = prepare_au_automation_bounded(
+            &fixture(),
+            &[2, 4],
+            5,
+            &[0; 5],
+            DEFAULT_AU_AUTOMATION_CAPACITY,
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.capacity(),
+            AuAutomationCapacity {
+                record_count: 6,
+                record_bytes: 240,
+                extra_bytes: 5,
+                subspan_count: 3,
+                subspan_bytes: 192,
+                total_bytes: 448
+            }
+        );
+        assert!(prepared.points.contains(&(1, 2, 0.25)));
+        assert!(prepared.points.contains(&(1, 3, 0.75)));
+    }
+
+    #[test]
+    fn each_capacity_resource_rejects_one_over_and_arithmetic_overflow() {
+        let make = |limits: AuAutomationCapacityLimits, extra| {
+            prepare_au_automation_bounded(&fixture(), &[2, 4], 5, &vec![0; extra], limits)
+        };
+        let mut l = DEFAULT_AU_AUTOMATION_CAPACITY;
+        l.max_records = 5;
+        assert!(make(l, 5).is_err());
+        let mut l = DEFAULT_AU_AUTOMATION_CAPACITY;
+        l.max_record_bytes = 239;
+        assert!(make(l, 5).is_err());
+        let mut l = DEFAULT_AU_AUTOMATION_CAPACITY;
+        l.max_extra_bytes = 4;
+        assert!(make(l, 5).is_err());
+        let mut l = DEFAULT_AU_AUTOMATION_CAPACITY;
+        l.max_subspans = 2;
+        assert!(make(l, 5).is_err());
+        let mut l = DEFAULT_AU_AUTOMATION_CAPACITY;
+        l.max_subspan_bytes = 191;
+        assert!(make(l, 5).is_err());
+        let mut l = DEFAULT_AU_AUTOMATION_CAPACITY;
+        l.max_total_bytes = 447;
+        assert!(make(l, 5).is_err());
+        let mut l = DEFAULT_AU_AUTOMATION_CAPACITY;
+        l.alignment = 3;
+        assert!(make(l, 5).is_err());
+    }
+
+    #[test]
+    fn exact_independent_limits_accept_and_boundaries_must_be_strictly_sorted() {
+        let mut limits = DEFAULT_AU_AUTOMATION_CAPACITY;
+        limits.max_records = 6;
+        limits.max_record_bytes = 240;
+        limits.max_extra_bytes = 5;
+        limits.max_subspans = 3;
+        limits.max_subspan_bytes = 192;
+        limits.max_total_bytes = 448;
+        let ok = prepare_au_automation_bounded(&fixture(), &[2, 4], 5, &[0; 5], limits).unwrap();
+        assert_eq!(ok.capacity().total_bytes, 448);
+        assert!(prepare_au_automation_bounded(&fixture(), &[4, 2], 5, &[], limits).is_err());
+        assert!(prepare_au_automation_bounded(&fixture(), &[2, 2], 5, &[], limits).is_err());
+        assert!(prepare_au_automation_bounded(&fixture(), &[5], 5, &[], limits).is_err());
+    }
+
+    #[test]
+    fn display_values_must_fit_explicit_parameter_domain() {
+        let mut segment = fixture()[0];
+        segment.from = -21.0;
+        assert!(prepare_au_automation(&[segment]).is_err());
+        segment.from = f64::NAN;
+        assert!(prepare_au_automation(&[segment]).is_err());
+    }
+    #[test]
+    fn step_and_display_domain_are_preserved() {
+        let e = prepare_au_automation(&[AuAutomationSegment {
+            parameter_id: 2,
+            start: 3,
+            end: 4,
+            from: -20.0,
+            to: 140.0,
+            min_value: -100.0,
+            max_value: 200.0,
+            curve: AuAutomationCurve::Step,
+        }])
+        .unwrap();
+        assert_eq!(e.points, vec![(2, 2, -20.0), (2, 3, 140.0)]);
+    }
+
+    #[test]
+    fn zero_parameter_id_and_empty_resolved_source_are_valid() {
+        let segment = AuAutomationSegment {
+            parameter_id: 0,
+            start: 0,
+            end: 2,
+            from: -2.0,
+            to: 2.0,
+            min_value: -4.0,
+            max_value: 4.0,
+            curve: AuAutomationCurve::Linear,
+        };
+        let prepared =
+            prepare_au_automation_bounded(&[segment], &[], 2, &[], DEFAULT_AU_AUTOMATION_CAPACITY)
+                .unwrap();
+        assert_eq!(prepared.points, vec![(0, 0, -2.0), (0, 1, 2.0)]);
+        let empty = prepare_au_automation_bounded(&[], &[], 2, &[], DEFAULT_AU_AUTOMATION_CAPACITY)
+            .unwrap();
+        assert!(empty.points.is_empty());
+        assert_eq!(empty.capacity().subspan_count, 1);
+    }
+
+    #[test]
+    fn au_linear_expands_every_integer_sample_without_host_ramp_semantics() {
+        let s = AuAutomationSegment {
+            parameter_id: 1,
+            start: 2,
+            end: 5,
+            from: 0.0,
+            to: 1.0,
+            min_value: 0.0,
+            max_value: 1.0,
+            curve: AuAutomationCurve::Linear,
+        };
+        assert_eq!(
+            prepare_au_automation(&[s]).unwrap().points,
+            vec![(1, 2, 0.0), (1, 3, 0.5), (1, 4, 1.0)]
+        );
+    }
+
+    #[test]
+    fn original_quantum_curves_keep_split_24_points() {
+        let segment = |parameter_id, start, end, from, to, curve| AuAutomationSegment {
+            parameter_id,
+            start,
+            end,
+            from,
+            to,
+            min_value: 0.0,
+            max_value: 1.0,
+            curve,
+        };
+        for (id, curve) in [
+            (1, AuAutomationCurve::Linear),
+            (2, AuAutomationCurve::Power(2.0)),
+            (3, AuAutomationCurve::Step),
+        ] {
+            let prepared = prepare_au_automation_bounded(
+                &[segment(
+                    id,
+                    if id == 3 { 16 } else { 0 },
+                    64,
+                    0.0,
+                    1.0,
+                    curve,
+                )],
+                &[24],
+                64,
+                &[],
+                DEFAULT_AU_AUTOMATION_CAPACITY,
+            )
+            .unwrap();
+            assert_eq!(prepared.frame_count(), 64);
+            assert_eq!(prepared.subspan_boundaries(), &[24]);
+            let points = prepared
+                .points()
+                .iter()
+                .filter(|(parameter_id, _, _)| *parameter_id == id)
+                .map(|(_, offset, value)| (*offset, *value))
+                .collect::<Vec<_>>();
+            match curve {
+                AuAutomationCurve::Linear => {
+                    for offset in [0, 23, 24, 63] {
+                        assert!(points.contains(&(offset, f64::from(offset) / 63.0)));
+                    }
+                    assert_eq!(points.len(), 64);
+                }
+                AuAutomationCurve::Power(exponent) => {
+                    for offset in 0..64 {
+                        let t = f64::from(offset) / 63.0;
+                        assert!(points.contains(&(offset, t.powf(exponent))));
+                    }
+                    assert_eq!(points.len(), 64);
+                }
+                AuAutomationCurve::Step => {
+                    assert_eq!(points, vec![(15, 0.0), (16, 1.0), (24, 1.0)]);
+                    let value_at = |sample| {
+                        points
+                            .iter()
+                            .rev()
+                            .find(|(offset, _)| *offset <= sample)
+                            .map(|p| p.1)
+                    };
+                    assert_eq!(value_at(0), None);
+                    for sample in [23, 24, 63] {
+                        assert_eq!(value_at(sample), Some(1.0));
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn expansion_limit_and_malformed_curve_fail_closed() {
+        let s = |end, curve| AuAutomationSegment {
+            parameter_id: 1,
+            start: 0,
+            end,
+            from: 0.0,
+            to: 1.0,
+            min_value: 0.0,
+            max_value: 1.0,
+            curve,
+        };
+        assert_eq!(
+            prepare_au_automation(&[s(4096, AuAutomationCurve::Power(1.0))])
+                .unwrap()
+                .points
+                .len(),
+            4096
+        );
+        assert!(prepare_au_automation(&[s(4097, AuAutomationCurve::Power(1.0))]).is_err());
+        assert!(prepare_au_automation(&[s(2, AuAutomationCurve::Power(0.0))]).is_err());
+    }
+}
+
 #[cfg(any(target_os = "macos", test))]
 const AUDIO_UNIT_RENDER_OUTPUT_IS_SILENCE: u32 = 1 << 4;
 
@@ -761,6 +1318,53 @@ impl AuProcessor {
     ) -> Result<(), AuError> {
         self.inner_mut()
             .set_parameter(parameter_id, value, sample_offset)
+    }
+
+    /// Applies pre-expanded points through AudioUnitSetParameter's buffer offsets.
+    pub fn apply_prepared_automation(
+        &mut self,
+        events: &PreparedAuAutomation,
+    ) -> Result<(), AuError> {
+        for &(id, offset, value) in &events.points {
+            self.set_parameter(id, value, offset)?;
+        }
+        Ok(())
+    }
+
+    /// Applies one validated original-quantum subspan, rebasing offsets to its start.
+    /// This method does not create or split Audio Unit transport contexts.
+    pub fn apply_prepared_automation_subspan(
+        &mut self,
+        events: &PreparedAuAutomation,
+        start: u32,
+        end: u32,
+    ) -> Result<(), AuError> {
+        if start >= end || end > events.frame_count {
+            return Err(AuError::InvalidBuffer);
+        }
+        let boundary_index = |offset| {
+            if offset == 0 {
+                Some(0)
+            } else if offset == events.frame_count {
+                Some(events.subspan_boundaries.len() + 1)
+            } else {
+                events
+                    .subspan_boundaries
+                    .binary_search(&offset)
+                    .ok()
+                    .map(|index| index + 1)
+            }
+        };
+        if !matches!((boundary_index(start), boundary_index(end)), (Some(a), Some(b)) if b == a + 1)
+        {
+            return Err(AuError::InvalidBuffer);
+        }
+        for &(id, offset, value) in &events.points {
+            if (start..end).contains(&offset) {
+                self.set_parameter(id, value, offset - start)?;
+            }
+        }
+        Ok(())
     }
 
     /// Reads one global-scope parameter.
@@ -3088,5 +3692,78 @@ mod tests {
         processor.process_interleaved(&input, &mut output).unwrap();
         assert_eq!(output.len(), input.len());
         assert!(output.iter().all(|sample| sample.is_finite()));
+    }
+}
+
+#[cfg(test)]
+mod automation_abi_boundary_tests {
+    use super::*;
+    #[test]
+    fn prepared_display_values_must_fit_audio_unit_parameter_scalar() {
+        let segment = AuAutomationSegment {
+            parameter_id: 0,
+            start: 0,
+            end: 2,
+            from: f64::MAX,
+            to: f64::MAX,
+            min_value: -f64::MAX,
+            max_value: f64::MAX,
+            curve: AuAutomationCurve::Linear,
+        };
+        assert!(
+            prepare_au_automation_bounded(&[segment], &[], 2, &[], DEFAULT_AU_AUTOMATION_CAPACITY)
+                .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod automation_alignment_regressions {
+    use super::*;
+    #[test]
+    fn wire_subspans_require_eight_byte_alignment() {
+        let mut limits = DEFAULT_AU_AUTOMATION_CAPACITY;
+        limits.alignment = 1;
+        assert!(prepare_au_automation_bounded(&[], &[], 1, &[], limits).is_err());
+    }
+}
+
+// Shared by planning and its arithmetic boundary tests; no allocation.
+fn checked_automation_footprint(
+    records: usize,
+    extra: usize,
+    subspans: usize,
+    alignment: usize,
+) -> Option<(usize, usize, usize)> {
+    if alignment < 8 || !alignment.is_power_of_two() {
+        return None;
+    }
+    let record_bytes = records.checked_mul(40)?;
+    let subspan_bytes = subspans.checked_mul(64)?;
+    let subspan_start = record_bytes.checked_add(extra)?.checked_add(7)? & !7;
+    let total = subspan_start
+        .checked_add(subspan_bytes)?
+        .checked_add(alignment - 1)?
+        & !(alignment - 1);
+    Some((record_bytes, subspan_bytes, total))
+}
+
+#[cfg(test)]
+mod automation_arithmetic_regressions {
+    use super::*;
+    #[test]
+    fn checked_wire_footprint_rejects_every_overflow_stage() {
+        assert!(checked_automation_footprint(usize::MAX, 0, 1, 64).is_none());
+        assert!(checked_automation_footprint(1, usize::MAX, 1, 64).is_none());
+        assert!(checked_automation_footprint(1, 0, usize::MAX, 64).is_none());
+        assert!(checked_automation_footprint(0, usize::MAX - 7, 1, 64).is_none());
+        assert_eq!(
+            checked_automation_footprint(6, 5, 3, 64),
+            Some((240, 192, 448))
+        );
+        assert_eq!(
+            checked_automation_footprint(1, 1, 1, 8),
+            Some((40, 64, 112))
+        );
     }
 }

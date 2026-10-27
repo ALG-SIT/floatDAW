@@ -1700,6 +1700,7 @@ version = "0.1.0"
 dependencies = [
  "clack-extensions",
  "clack-host",
+ "clap-sys",
  "thiserror 2.0.18",
 ]
 

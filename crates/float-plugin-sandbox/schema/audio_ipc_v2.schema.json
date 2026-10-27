@@ -1,0 +1,14 @@
+{
+  "protocol_major": 2,
+  "profile": 1,
+  "profile_note": "planar F32LE buses, fixed event records, and one transport subspan per slot",
+  "endianness": "little",
+  "header_bytes": 256,
+  "header_alignment": 128,
+  "bus_record_bytes": 32,
+  "event_record_bytes": 40,
+  "event_capacity": 512,
+  "subspan_record_bytes": 64,
+  "slot_owner": {"Empty": 0, "Writing": 1, "Ready": 2, "Reading": 3},
+  "event_kind": {"ParameterPoint": 1, "Midi1ChannelMessage": 2, "ReleaseAll": 3}
+}

@@ -22,6 +22,258 @@ fn id(value: u128) -> Uuid {
     Uuid::from_u128(value)
 }
 
+fn strict_export_fixture(
+    clip_gain_db: f64,
+    track_gain_db: f64,
+) -> (Project, HashMap<MediaId, float_media::MediaBuffer>) {
+    let media_id = MediaId::from_uuid(id(0x_f601));
+    let track_id = TrackId::from_uuid(id(0x_f602));
+    let clip = float_core::Clip::new(
+        ClipId::from_uuid(id(0x_f603)),
+        ClipPlacement::Absolute {
+            start: SampleTime::ZERO,
+        },
+        ClipExtent::samples(128).unwrap(),
+        ClipContent::Audio(
+            AudioClipContent::new(media_id, SampleTime::ZERO, 128, StretchMode::None).unwrap(),
+        ),
+        float_core::ClipFades::default(),
+        Db::new(clip_gain_db).unwrap(),
+    )
+    .unwrap();
+    let track = Track::from_parts(
+        track_id,
+        TrackKind::Audio,
+        "strict sanitizer fixture",
+        vec![clip],
+        Vec::new(),
+        Vec::new(),
+        TrackMixState {
+            volume: Db::new(track_gain_db).unwrap(),
+            ..TrackMixState::default()
+        },
+    );
+    let project = Project::new(
+        ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(id(0x_f604)),
+            48_000,
+            float_core::TempoMap::constant(48_000, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap(),
+        vec![track],
+        MixerState::default(),
+        vec![float_core::MediaAsset::new(
+            media_id,
+            None,
+            "media/strict-sanitizer.wav",
+            "fixture-hash",
+            float_core::MediaStorageMode::CopiedOriginal,
+        )],
+    )
+    .unwrap();
+    let media = HashMap::from([(
+        media_id,
+        float_media::MediaBuffer::new(std::sync::Arc::<[f32]>::from(vec![0.25; 128]), 1, 48_000)
+            .unwrap(),
+    )]);
+    (project, media)
+}
+
+fn strict_export_config(output_path: std::path::PathBuf) -> float_engine::ExportConfig {
+    float_engine::ExportConfig {
+        output_path,
+        target_hz: 48_000,
+        bits_per_sample: 24,
+        range_kind: "all".into(),
+        is_stem: false,
+        tail_seconds: 0.0,
+    }
+}
+
+fn strict_export_manifest_snapshot(
+    directory: &std::path::Path,
+) -> HashMap<std::path::PathBuf, Vec<u8>> {
+    std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            (path.clone(), std::fs::read(path).unwrap())
+        })
+        .collect()
+}
+
+fn run_strict_export(
+    service: &EngineServiceThread,
+    output: std::path::PathBuf,
+) -> float_engine::ExportProgress {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    service
+        .export_audio_strict(
+            strict_export_config(output),
+            None,
+            Box::new(move |progress| {
+                if progress.done {
+                    let _ = sender.send(progress);
+                }
+            }),
+        )
+        .unwrap();
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap()
+}
+
+fn assert_failed_strict_export_has_no_durable_artifact(terminal: &float_engine::ExportProgress) {
+    let error = terminal.error.as_deref().expect("strict export must fail");
+    println!("strict export terminal error: {error}");
+    if let Some(artifact) = &terminal.artifact {
+        assert!(
+            !artifact.durable,
+            "failed strict export provenance must not be durable"
+        );
+        assert!(
+            artifact.strict_manifests.is_empty(),
+            "failed strict export must not retain completed strict manifests"
+        );
+    }
+}
+
+#[test]
+fn strict_export_rejects_finite_db_gain_conversion_overflow_without_publishing() {
+    assert!(Db::new(10_000.0).is_ok());
+    assert!(!(10.0_f64.powf(10_000.0 / 20.0) as f32).is_finite());
+    let directory = tempdir().unwrap();
+    let output = directory.path().join("overflow.wav");
+    let (project, media) = strict_export_fixture(10_000.0, 0.0);
+    let service = EngineService::new(CommandBus::new(project), media, 16).unwrap();
+    let (service, runtime) = EngineServiceThread::spawn(service).unwrap();
+    let before = strict_export_manifest_snapshot(directory.path());
+    let terminal = run_strict_export(&service, output.clone());
+    assert_failed_strict_export_has_no_durable_artifact(&terminal);
+    assert!(!output.exists(), "failed export must not publish an output");
+    assert_eq!(
+        strict_export_manifest_snapshot(directory.path()),
+        before,
+        "failure must not create or change manifests"
+    );
+    drop(runtime);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn strict_export_rejects_finite_linear_gain_product_overflow_and_preserves_existing_artifacts() {
+    let directory = tempdir().unwrap();
+    let output = directory.path().join("stable.wav");
+    let (project, media) = strict_export_fixture(0.0, 0.0);
+    let service = EngineService::new(CommandBus::new(project), media, 16).unwrap();
+    let (control_service, runtime) = EngineServiceThread::spawn(service).unwrap();
+    let control = run_strict_export(&control_service, output.clone());
+    assert!(
+        control.error.is_none(),
+        "unity control export should complete: {:?}",
+        control.error
+    );
+    assert!(output.exists());
+    let artifact = control
+        .artifact
+        .as_ref()
+        .expect("successful strict export must include provenance");
+    assert!(artifact.durable);
+    assert_eq!(artifact.strict_manifests.len(), 1);
+    let strict = &artifact.strict_manifests[0];
+    println!(
+        "unity strict manifest: path={} processed_project_frames={} written_project_frames={} manifest={:?}",
+        strict.path.display(),
+        strict.processed_project_frames,
+        strict.written_project_frames,
+        strict.manifest
+    );
+    let manifest_path = artifact
+        .manifest_path
+        .as_ref()
+        .expect("durable export must have a manifest path");
+    assert!(manifest_path.exists());
+    let persisted: float_engine::ExportArtifactProvenance =
+        serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
+    assert_eq!(
+        persisted.strict_manifests, artifact.strict_manifests,
+        "persisted strict manifest must exactly match terminal provenance"
+    );
+    let recovered = float_engine::recover_export_artifact(
+        manifest_path,
+        artifact.project_id,
+        Some(&artifact.job_id),
+    )
+    .unwrap();
+    assert_eq!(
+        recovered.files, artifact.files,
+        "recovery must validate the actual output files"
+    );
+    let decoded = hound::WavReader::open(&output)
+        .unwrap()
+        .into_samples::<i32>()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        decoded.len(),
+        256,
+        "mono source is exported as 128 stereo frames"
+    );
+    assert!(
+        decoded.iter().all(|sample| *sample != 0),
+        "unity control must contain audible PCM values"
+    );
+    drop(runtime);
+    control_service.shutdown().unwrap();
+
+    let output_before = std::fs::read(&output).unwrap();
+    let manifests_before = strict_export_manifest_snapshot(directory.path());
+    // Each 600 dB conversion is finite (~1e30); their f32 product overflows.
+    let linear_gain = 10.0_f64.powf(600.0 / 20.0) as f32;
+    assert!(linear_gain.is_finite());
+    assert!((0.25_f32 * linear_gain).is_finite());
+    assert!((0.25_f32 * linear_gain * linear_gain).is_infinite());
+    let (project, media) = strict_export_fixture(600.0, 600.0);
+    let service = EngineService::new(CommandBus::new(project), media, 16).unwrap();
+    let (overflow_service, overflow_runtime) = EngineServiceThread::spawn(service).unwrap();
+    let terminal = run_strict_export(&overflow_service, output.clone());
+    assert_failed_strict_export_has_no_durable_artifact(&terminal);
+    assert_eq!(
+        std::fs::read(&output).unwrap(),
+        output_before,
+        "failed overwrite must preserve the valid WAV byte-for-byte"
+    );
+    assert_eq!(
+        strict_export_manifest_snapshot(directory.path()),
+        manifests_before,
+        "failed overwrite must preserve every existing manifest"
+    );
+    drop(overflow_runtime);
+    overflow_service.shutdown().unwrap();
+
+    // A finite clip gain conversion overflows f32 before the existing output is published.
+    assert!(!(10.0_f64.powf(10_000.0 / 20.0) as f32).is_finite());
+    let (project, media) = strict_export_fixture(10_000.0, 0.0);
+    let service = EngineService::new(CommandBus::new(project), media, 16).unwrap();
+    let (conversion_service, conversion_runtime) = EngineServiceThread::spawn(service).unwrap();
+    let terminal = run_strict_export(&conversion_service, output.clone());
+    assert_failed_strict_export_has_no_durable_artifact(&terminal);
+    assert_eq!(
+        std::fs::read(&output).unwrap(),
+        output_before,
+        "failed conversion-overflow overwrite must preserve the valid WAV byte-for-byte"
+    );
+    assert_eq!(
+        strict_export_manifest_snapshot(directory.path()),
+        manifests_before,
+        "failed conversion-overflow overwrite must preserve every existing manifest"
+    );
+    drop(conversion_runtime);
+    conversion_service.shutdown().unwrap();
+}
+
 #[test]
 fn committed_audio_edits_are_reflected_offline_and_in_the_worker_pool_rt_graph() {
     let project_dir = tempdir().unwrap();
@@ -106,10 +358,14 @@ fn committed_audio_edits_are_reflected_offline_and_in_the_worker_pool_rt_graph()
     let rt = service
         .take_rt_processor_with_worker_pool(WorkerPoolConfig::new(2, 16, 8, 1_000_000))
         .unwrap();
+    assert_eq!(
+        service.worker_pool_construction(),
+        float_engine::WorkerPoolConstruction::Accepted
+    );
+    let scheduling_diagnostics = service.worker_scheduling_diagnostics().unwrap();
     let mut rt = rt;
     let mut timestamp = 3;
     let mut verify_count = 0;
-    let mut previous_healthy: Option<Vec<f32>> = None;
     let mut verify = |service: &mut EngineService, command: Command| {
         if verify_count == 1 {
             rt.force_next_worker_pool_miss_for_test();
@@ -134,7 +390,6 @@ fn committed_audio_edits_are_reflected_offline_and_in_the_worker_pool_rt_graph()
             let xruns_after = rt.xrun_count();
             if xruns_after == xruns_before {
                 assert_eq!(live.as_slice(), offline.samples.as_slice());
-                previous_healthy = Some(live.to_vec());
                 return offline.samples;
             }
 
@@ -143,18 +398,10 @@ fn committed_audio_edits_are_reflected_offline_and_in_the_worker_pool_rt_graph()
                 xruns_before + 1,
                 "unexpected xrun counter jump"
             );
-            if let Some(previous) = &previous_healthy {
-                assert_eq!(
-                    live.as_slice(),
-                    previous.as_slice(),
-                    "deadline fallback must be the previous complete block"
-                );
-            } else {
-                assert!(
-                    live.iter().all(|sample| *sample == 0.0),
-                    "the first deadline fallback must be the initialized silent block"
-                );
-            }
+            assert!(
+                live.iter().all(|sample| *sample == 0.0),
+                "seek starts a new transport epoch; deadline fallback must not replay the previous epoch"
+            );
             assert!(
                 attempt < 31,
                 "worker pool did not produce a healthy block after bounded retries"
@@ -260,6 +507,32 @@ fn committed_audio_edits_are_reflected_offline_and_in_the_worker_pool_rt_graph()
     assert!(deleted[12..].iter().all(|sample| *sample == 0.0));
     drop(rt);
     service.shutdown().unwrap();
+    let report = scheduling_diagnostics
+        .worker_report(0)
+        .expect("service diagnostic handle survives RT and service shutdown");
+    assert_eq!(report.requested, None);
+    assert_eq!(report.reason, float_engine::SchedulingReason::NotRequested);
+}
+
+#[test]
+fn service_shutdown_immediately_after_rt_drop_keeps_real_worker_diagnostics() {
+    let (project, media) = strict_export_fixture(1.0, 1.0);
+    let mut service = EngineService::new(CommandBus::new(project), media, 8).unwrap();
+    let rt = service
+        .take_rt_processor_with_worker_pool(WorkerPoolConfig::new(2, 128, 2, 1_000_000))
+        .unwrap();
+    let diagnostics = service.worker_scheduling_diagnostics().unwrap();
+    assert_eq!(
+        service.worker_pool_construction(),
+        float_engine::WorkerPoolConstruction::Accepted
+    );
+    drop(rt);
+    service.shutdown().unwrap();
+    let report = diagnostics
+        .worker_report(0)
+        .expect("real worker report remains readable after immediate shutdown");
+    assert_eq!(report.requested, None);
+    assert_eq!(report.reason, float_engine::SchedulingReason::NotRequested);
 }
 
 fn context(timestamp: i64) -> ApplyContext {
@@ -272,6 +545,15 @@ fn context(timestamp: i64) -> ApplyContext {
 
 #[test]
 fn save_captures_live_opaque_plugin_state_once_and_reload_accepts_the_blob() {
+    opaque_state_save_pair(true);
+}
+
+#[test]
+fn save_without_callback_preserves_initial_opaque_override_and_marks_incomplete() {
+    opaque_state_save_pair(false);
+}
+
+fn opaque_state_save_pair(healthy: bool) {
     let project_dir = tempdir().unwrap();
     let instance = InstanceId::from_uuid(id(9_001));
     let mut effect = EffectInstance::new(
@@ -315,10 +597,51 @@ fn save_captures_live_opaque_plugin_state_once_and_reload_accepts_the_blob() {
     )
     .unwrap();
 
+    let before = service.project().clone();
+    let mut rt = None;
+    if healthy {
+        let mut processor = service.take_rt_processor().unwrap();
+        assert_no_alloc::reset_violation_count();
+        assert_no_alloc::assert_no_alloc(|| processor.process(&mut [0.0_f32; 256]));
+        assert_eq!(assert_no_alloc::violation_count(), 0);
+        assert!(
+            processor
+                .sandbox_submission_sequence_for_test(instance)
+                .unwrap()
+                > 0
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while processor.sandbox_submission_completed_for_test(instance) != Some(true) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "real helper completion"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(service.project(), &before);
+        rt = Some(processor);
+    }
+
     let first = service
         .save_project(project_dir.path(), env!("CARGO_PKG_VERSION"))
         .unwrap();
     let first_revision = first.manifest().project_revision();
+    if !healthy {
+        assert!(first.plugin_state_capture_incomplete);
+        let loaded = float_persist::load_project(project_dir.path())
+            .into_loaded()
+            .unwrap();
+        let effect = &loaded.project().tracks()[0].chain()[0];
+        assert_eq!(effect.params().get("gain"), Some(&0.25));
+        assert!(effect.state_ref().is_none());
+        assert_eq!(service.project(), &before);
+        service.shutdown().unwrap();
+        return;
+    }
+    assert!(
+        !first.plugin_state_capture_incomplete,
+        "exact successful backend receipt required"
+    );
     let state_ref = service.project().tracks()[0].chain()[0]
         .state_ref()
         .cloned()
@@ -329,10 +652,14 @@ fn save_captures_live_opaque_plugin_state_once_and_reload_accepts_the_blob() {
             .is_empty()
     );
 
+    let bytes = float_persist::load_plugin_state(project_dir.path(), &state_ref).unwrap();
+    assert_eq!(&bytes[..4], b"FDGS");
+    assert_eq!(f64::from_le_bytes(bytes[4..12].try_into().unwrap()), 0.25);
     let second = service
         .save_project(project_dir.path(), env!("CARGO_PKG_VERSION"))
         .unwrap();
     assert_eq!(second.manifest().project_revision(), first_revision);
+    drop(rt);
     service.shutdown().unwrap();
 
     let loaded = float_persist::load_project(project_dir.path())

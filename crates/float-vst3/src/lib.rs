@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use thiserror::Error;
 
@@ -49,6 +50,873 @@ pub unsafe fn native_view_set_content_scale(view: *mut std::ffi::c_void, factor:
 
 /// Maximum number of audio buses accepted by the adapter.
 pub const MAX_AUDIO_BUSES: usize = 16;
+
+/// Automation segment interpolation supported by the VST3 adapter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AutomationCurve {
+    /// Linear interpolation in normalized parameter space.
+    Linear,
+    /// Power curve with a finite positive exponent.
+    Power(f64),
+    /// Hold the old value through `start - 1`, then change at `start`.
+    Step,
+}
+
+/// One block-local automation segment over the half-open range `[start, end)`.
+/// A one-sample Linear or Power segment emits `to` at `start`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AutomationSegment {
+    /// Parameter identifier.
+    pub parameter_id: u32,
+    /// Start sample offset.
+    pub start: u32,
+    /// End sample offset, exclusive.
+    pub end: u32,
+    /// Start normalized value.
+    pub from: f64,
+    /// End normalized value.
+    pub to: f64,
+    /// Interpolation curve.
+    pub curve: AutomationCurve,
+}
+
+/// Immutable, bounded parameter points prepared outside the audio thread.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreparedAutomationEvents {
+    points: Vec<(u32, i32, f64)>,
+    extra: Vec<u8>,
+    capacity: AutomationCapacity,
+    frame_count: u32,
+    subspan_boundaries: Vec<u32>,
+}
+
+impl PreparedAutomationEvents {
+    /// Returns the immutable points prepared for the original quantum.
+    pub fn points(&self) -> &[(u32, i32, f64)] {
+        &self.points
+    }
+
+    /// Returns the validated frame count of the original quantum.
+    pub fn frame_count(&self) -> u32 {
+        self.frame_count
+    }
+
+    /// Returns the immutable internal boundaries used to validate prepared subspans.
+    pub fn subspan_boundaries(&self) -> &[u32] {
+        &self.subspan_boundaries
+    }
+
+    /// Returns the checked capacity measured from the exact points applied by this object.
+    pub fn capacity(&self) -> AutomationCapacity {
+        self.capacity
+    }
+
+    /// Returns the immutable auxiliary bytes retained with this prepared payload.
+    pub fn extra_bytes(&self) -> &[u8] {
+        &self.extra
+    }
+}
+
+/// Independent limits used while preparing a VST3 automation payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutomationCapacityLimits {
+    /// Maximum number of generated parameter records.
+    pub max_records: usize,
+    /// Maximum bytes occupied by parameter records.
+    pub max_record_bytes: usize,
+    /// Maximum caller supplied auxiliary bytes.
+    pub max_extra_bytes: usize,
+    /// Maximum number of generated subspans.
+    pub max_subspans: usize,
+    /// Maximum bytes occupied by subspan descriptors.
+    pub max_subspan_bytes: usize,
+    /// Maximum final byte count after alignment.
+    pub max_total_bytes: usize,
+    /// Alignment applied to the complete payload.
+    pub alignment: usize,
+}
+
+/// Exact capacity of an immutable prepared automation payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutomationCapacity {
+    /// Generated parameter records.
+    pub record_count: usize,
+    /// Bytes occupied by generated records.
+    pub record_bytes: usize,
+    /// Caller supplied auxiliary bytes.
+    pub extra_bytes: usize,
+    /// Generated block subspans.
+    pub subspan_count: usize,
+    /// Bytes occupied by subspan descriptors.
+    pub subspan_bytes: usize,
+    /// Aligned payload byte count.
+    pub total_bytes: usize,
+}
+
+/// Default bounded VST3 automation capacity.
+pub const DEFAULT_AUTOMATION_CAPACITY: AutomationCapacityLimits = AutomationCapacityLimits {
+    max_records: MAX_AUTOMATION_POINTS,
+    max_record_bytes: MAX_AUTOMATION_POINTS * 40,
+    max_extra_bytes: 64 * 1024,
+    max_subspans: 4097,
+    max_subspan_bytes: 4097 * 64,
+    max_total_bytes: 256 * 1024,
+    alignment: 64,
+};
+
+/// Maximum expanded automation points accepted by this adapter.
+pub const MAX_AUTOMATION_POINTS: usize = 4096;
+
+// Keep these limits aligned with ParameterChanges and ParamValueQueue in bridge.cpp.
+const MAX_NATIVE_PARAMETER_QUEUES: usize = 256;
+const MAX_NATIVE_POINTS_PER_PARAMETER: usize = 256;
+
+/// Expands automation segments before processing; rejects over-budget input.
+pub fn prepare_automation(
+    segments: &[AutomationSegment],
+) -> Result<PreparedAutomationEvents, Vst3Error> {
+    let frames = segments.iter().map(|s| s.end).max().unwrap_or(0);
+    prepare_automation_bounded(segments, &[], frames, &[], DEFAULT_AUTOMATION_CAPACITY)
+}
+
+/// Expands segments and validated block subspan boundaries, then measures the retained payload.
+/// `frame_count` defines the block span, including when `segments` is empty. Boundaries must
+/// be strictly increasing offsets inside `(0, frame_count)`; parameter records use 40 bytes.
+pub fn prepare_automation_bounded(
+    segments: &[AutomationSegment],
+    subspan_boundaries: &[u32],
+    frame_count: u32,
+    extra: &[u8],
+    limits: AutomationCapacityLimits,
+) -> Result<PreparedAutomationEvents, Vst3Error> {
+    if limits.alignment < 8 || !limits.alignment.is_power_of_two() {
+        return Err(Vst3Error::InvalidBuffer {
+            reason: "invalid automation alignment",
+        });
+    }
+    let subspan_count =
+        subspan_boundaries
+            .len()
+            .checked_add(1)
+            .ok_or(Vst3Error::InvalidBuffer {
+                reason: "automation capacity overflow",
+            })?;
+    let subspan_bytes = subspan_count
+        .checked_mul(64)
+        .ok_or(Vst3Error::InvalidBuffer {
+            reason: "automation capacity overflow",
+        })?;
+    if frame_count > i32::MAX as u32
+        || subspan_count > limits.max_subspans
+        || subspan_bytes > limits.max_subspan_bytes
+        || extra.len() > limits.max_extra_bytes
+        || subspan_boundaries
+            .iter()
+            .any(|&b| b == 0 || b >= frame_count)
+        || subspan_boundaries.windows(2).any(|w| w[0] >= w[1])
+    {
+        return Err(Vst3Error::InvalidBuffer {
+            reason: "automation capacity budget exceeded",
+        });
+    }
+    let mut points = Vec::new();
+    for s in segments {
+        let lane_start = points.len();
+        if s.start >= s.end
+            || s.start > i32::MAX as u32
+            || s.end.saturating_sub(1) > i32::MAX as u32
+            || s.end > frame_count
+            || !s.from.is_finite()
+            || !s.to.is_finite()
+            || s.from < 0.0
+            || s.from > 1.0
+            || s.to < 0.0
+            || s.to > 1.0
+            || matches!(s.curve, AutomationCurve::Power(p) if !p.is_finite() || p <= 0.0)
+        {
+            return Err(Vst3Error::InvalidBuffer {
+                reason: "malformed automation segment",
+            });
+        }
+        let n = usize::try_from(s.end - s.start).map_err(|_| Vst3Error::InvalidBuffer {
+            reason: "automation capacity overflow",
+        })?;
+        let add = if matches!(s.curve, AutomationCurve::Linear) {
+            if n == 1 { 1 } else { 2 }
+        } else if matches!(s.curve, AutomationCurve::Step) {
+            if s.start > 0 { 2 } else { 1 }
+        } else {
+            n
+        };
+        let boundary_points = subspan_boundaries
+            .iter()
+            .filter(|&&b| {
+                b > s.start
+                    && b < s.end
+                    && (matches!(s.curve, AutomationCurve::Step)
+                        || matches!(s.curve, AutomationCurve::Linear))
+            })
+            .try_fold(0_usize, |count, &boundary| {
+                let add = if matches!(s.curve, AutomationCurve::Linear) {
+                    if boundary == s.end - 1 { 1 } else { 2 }
+                } else {
+                    1
+                };
+                count.checked_add(add)
+            })
+            .ok_or(Vst3Error::InvalidBuffer {
+                reason: "automation capacity overflow",
+            })?;
+        let add = add
+            .checked_add(boundary_points)
+            .ok_or(Vst3Error::InvalidBuffer {
+                reason: "automation capacity overflow",
+            })?;
+        let next = points
+            .len()
+            .checked_add(add)
+            .ok_or(Vst3Error::InvalidBuffer {
+                reason: "automation capacity overflow",
+            })?;
+        if next > limits.max_records || next > MAX_AUTOMATION_POINTS {
+            return Err(Vst3Error::InvalidBuffer {
+                reason: "automation point budget exceeded",
+            });
+        }
+        let preflight_record_bytes = next.checked_mul(40).ok_or(Vst3Error::InvalidBuffer {
+            reason: "automation capacity overflow",
+        })?;
+        let preflight_total =
+            checked_automation_footprint(next, extra.len(), subspan_count, limits.alignment)
+                .map(|(_, _, total)| total)
+                .ok_or(Vst3Error::InvalidBuffer {
+                    reason: "automation capacity overflow",
+                })?;
+        if preflight_record_bytes > limits.max_record_bytes
+            || preflight_total > limits.max_total_bytes
+        {
+            return Err(Vst3Error::InvalidBuffer {
+                reason: "automation capacity budget exceeded",
+            });
+        }
+        match s.curve {
+            AutomationCurve::Linear if n == 1 => {
+                points.push((s.parameter_id, s.start as i32, s.to));
+            }
+            AutomationCurve::Linear => {
+                points.push((
+                    s.parameter_id,
+                    i32::try_from(s.start).map_err(|_| Vst3Error::InvalidBuffer {
+                        reason: "sample offset overflow",
+                    })?,
+                    s.from,
+                ));
+                points.push((
+                    s.parameter_id,
+                    i32::try_from(s.end - 1).map_err(|_| Vst3Error::InvalidBuffer {
+                        reason: "sample offset overflow",
+                    })?,
+                    s.to,
+                ));
+            }
+            AutomationCurve::Step => {
+                if s.start > 0 {
+                    points.push((
+                        s.parameter_id,
+                        i32::try_from(s.start - 1).map_err(|_| Vst3Error::InvalidBuffer {
+                            reason: "sample offset overflow",
+                        })?,
+                        s.from,
+                    ));
+                }
+                points.push((
+                    s.parameter_id,
+                    i32::try_from(s.start).map_err(|_| Vst3Error::InvalidBuffer {
+                        reason: "sample offset overflow",
+                    })?,
+                    s.to,
+                ));
+            }
+            AutomationCurve::Power(p) => {
+                for i in 0..n {
+                    let t = if n == 1 {
+                        1.0
+                    } else {
+                        i as f64 / (n - 1) as f64
+                    };
+                    points.push((
+                        s.parameter_id,
+                        i32::try_from(
+                            s.start
+                                .checked_add(u32::try_from(i).map_err(|_| {
+                                    Vst3Error::InvalidBuffer {
+                                        reason: "sample offset overflow",
+                                    }
+                                })?)
+                                .ok_or(Vst3Error::InvalidBuffer {
+                                    reason: "sample offset overflow",
+                                })?,
+                        )
+                        .map_err(|_| Vst3Error::InvalidBuffer {
+                            reason: "sample offset overflow",
+                        })?,
+                        s.from + (s.to - s.from) * t.powf(p),
+                    ));
+                }
+            }
+        }
+        for &boundary in subspan_boundaries.iter().filter(|&&b| {
+            b > s.start
+                && b < s.end
+                && (matches!(s.curve, AutomationCurve::Step)
+                    || matches!(s.curve, AutomationCurve::Linear))
+        }) {
+            if matches!(s.curve, AutomationCurve::Linear) {
+                let before = boundary - 1;
+                let value_at = |sample: u32| {
+                    let t = f64::from(sample - s.start) / f64::from(s.end - s.start - 1);
+                    s.from + (s.to - s.from) * t
+                };
+                points.push((
+                    s.parameter_id,
+                    i32::try_from(before).map_err(|_| Vst3Error::InvalidBuffer {
+                        reason: "sample offset overflow",
+                    })?,
+                    value_at(before),
+                ));
+                if boundary == s.end - 1 {
+                    continue;
+                }
+                points.push((
+                    s.parameter_id,
+                    i32::try_from(boundary).map_err(|_| Vst3Error::InvalidBuffer {
+                        reason: "sample offset overflow",
+                    })?,
+                    value_at(boundary),
+                ));
+                continue;
+            }
+            if matches!(s.curve, AutomationCurve::Linear | AutomationCurve::Power(_))
+                && boundary == s.end - 1
+            {
+                continue;
+            }
+            let t = f64::from(boundary - s.start) / f64::from(s.end - s.start - 1);
+            let value = match s.curve {
+                AutomationCurve::Step => s.to,
+                AutomationCurve::Linear => s.from + (s.to - s.from) * t,
+                AutomationCurve::Power(p) => s.from + (s.to - s.from) * t.powf(p),
+            };
+            points.push((
+                s.parameter_id,
+                i32::try_from(boundary).map_err(|_| Vst3Error::InvalidBuffer {
+                    reason: "sample offset overflow",
+                })?,
+                value,
+            ));
+        }
+        points[lane_start..].sort_by_key(|point| point.1);
+    }
+    // Keep source lane and within-lane point order unchanged for deterministic application.
+    let record_count = points.len();
+    validate_native_automation_capacity(&points)?;
+    if record_count > limits.max_records {
+        return Err(Vst3Error::InvalidBuffer {
+            reason: "automation record budget exceeded",
+        });
+    }
+    let record_bytes = record_count
+        .checked_mul(40)
+        .ok_or(Vst3Error::InvalidBuffer {
+            reason: "automation capacity overflow",
+        })?;
+    if record_bytes > limits.max_record_bytes {
+        return Err(Vst3Error::InvalidBuffer {
+            reason: "automation record byte budget exceeded",
+        });
+    }
+    let (_, _, total_bytes) =
+        checked_automation_footprint(record_count, extra.len(), subspan_count, limits.alignment)
+            .ok_or(Vst3Error::InvalidBuffer {
+                reason: "automation capacity overflow",
+            })?;
+    if total_bytes > limits.max_total_bytes {
+        return Err(Vst3Error::InvalidBuffer {
+            reason: "automation total byte budget exceeded",
+        });
+    }
+    Ok(PreparedAutomationEvents {
+        points,
+        extra: extra.to_vec(),
+        frame_count,
+        subspan_boundaries: subspan_boundaries.to_vec(),
+        capacity: AutomationCapacity {
+            record_count,
+            record_bytes,
+            extra_bytes: extra.len(),
+            subspan_count,
+            subspan_bytes,
+            total_bytes,
+        },
+    })
+}
+
+fn validate_native_automation_capacity(points: &[(u32, i32, f64)]) -> Result<(), Vst3Error> {
+    let mut distinct_parameters = 0_usize;
+    for (index, (parameter_id, _, _)) in points.iter().enumerate() {
+        if points[..index]
+            .iter()
+            .any(|(earlier_id, _, _)| earlier_id == parameter_id)
+        {
+            continue;
+        }
+        distinct_parameters =
+            distinct_parameters
+                .checked_add(1)
+                .ok_or(Vst3Error::InvalidBuffer {
+                    reason: "native automation parameter queue capacity overflow",
+                })?;
+        if distinct_parameters > MAX_NATIVE_PARAMETER_QUEUES {
+            return Err(Vst3Error::InvalidBuffer {
+                reason: "native automation parameter queue capacity exceeded",
+            });
+        }
+        let point_count = points
+            .iter()
+            .filter(|(candidate_id, _, _)| candidate_id == parameter_id)
+            .count();
+        if point_count > MAX_NATIVE_POINTS_PER_PARAMETER {
+            return Err(Vst3Error::InvalidBuffer {
+                reason: "native automation point capacity exceeded",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_native_automation_subspan_capacity(
+    points: &[(u32, i32, f64)],
+    start: i32,
+    end: i32,
+) -> Result<(), Vst3Error> {
+    let selected = |point: &(u32, i32, f64)| (start..end).contains(&point.1);
+    let mut queues = 0;
+    for (index, point) in points
+        .iter()
+        .enumerate()
+        .filter(|(_, point)| selected(point))
+    {
+        if points[..index]
+            .iter()
+            .any(|earlier| selected(earlier) && earlier.0 == point.0)
+        {
+            continue;
+        }
+        queues += 1;
+        if queues > MAX_NATIVE_PARAMETER_QUEUES {
+            return Err(Vst3Error::InvalidBuffer {
+                reason: "native automation parameter queue capacity exceeded",
+            });
+        }
+        if points
+            .iter()
+            .filter(|candidate| selected(candidate) && candidate.0 == point.0)
+            .count()
+            > MAX_NATIVE_POINTS_PER_PARAMETER
+        {
+            return Err(Vst3Error::InvalidBuffer {
+                reason: "native automation point capacity exceeded",
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod automation_prepare_tests {
+    use super::*;
+
+    fn fixture() -> Vec<AutomationSegment> {
+        vec![
+            AutomationSegment {
+                parameter_id: 2,
+                start: 0,
+                end: 3,
+                from: 0.0,
+                to: 1.0,
+                curve: AutomationCurve::Power(2.0),
+            },
+            AutomationSegment {
+                parameter_id: 1,
+                start: 3,
+                end: 5,
+                from: 0.25,
+                to: 0.75,
+                curve: AutomationCurve::Step,
+            },
+        ]
+    }
+
+    #[test]
+    fn capacity_counts_generated_lane_points_step_predecessor_and_loop_boundaries() {
+        let prepared = prepare_automation_bounded(
+            &fixture(),
+            &[2, 4],
+            5,
+            &[0; 5],
+            DEFAULT_AUTOMATION_CAPACITY,
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.points,
+            vec![
+                (2, 0, 0.0),
+                (2, 1, 0.25),
+                (2, 2, 1.0),
+                (1, 2, 0.25),
+                (1, 3, 0.75),
+                (1, 4, 0.75)
+            ]
+        );
+        assert_eq!(
+            prepared.capacity(),
+            AutomationCapacity {
+                record_count: 6,
+                record_bytes: 240,
+                extra_bytes: 5,
+                subspan_count: 3,
+                subspan_bytes: 192,
+                total_bytes: 448
+            }
+        );
+    }
+
+    #[test]
+    fn each_capacity_resource_rejects_one_over_and_arithmetic_overflow() {
+        let make = |limits: AutomationCapacityLimits, extra| {
+            prepare_automation_bounded(&fixture(), &[2, 4], 5, &vec![0; extra], limits)
+        };
+        let mut l = DEFAULT_AUTOMATION_CAPACITY;
+        l.max_records = 5;
+        assert!(make(l, 5).is_err());
+        let mut l = DEFAULT_AUTOMATION_CAPACITY;
+        l.max_record_bytes = 239;
+        assert!(make(l, 5).is_err());
+        let mut l = DEFAULT_AUTOMATION_CAPACITY;
+        l.max_extra_bytes = 4;
+        assert!(make(l, 5).is_err());
+        let mut l = DEFAULT_AUTOMATION_CAPACITY;
+        l.max_subspans = 2;
+        assert!(make(l, 5).is_err());
+        let mut l = DEFAULT_AUTOMATION_CAPACITY;
+        l.max_subspan_bytes = 191;
+        assert!(make(l, 5).is_err());
+        let mut l = DEFAULT_AUTOMATION_CAPACITY;
+        l.max_total_bytes = 447;
+        assert!(make(l, 5).is_err());
+        let mut l = DEFAULT_AUTOMATION_CAPACITY;
+        l.alignment = 3;
+        assert!(make(l, 5).is_err());
+    }
+
+    #[test]
+    fn exact_independent_limits_accept_and_boundaries_must_be_strictly_sorted() {
+        let mut limits = DEFAULT_AUTOMATION_CAPACITY;
+        limits.max_records = 6;
+        limits.max_record_bytes = 240;
+        limits.max_extra_bytes = 5;
+        limits.max_subspans = 3;
+        limits.max_subspan_bytes = 192;
+        limits.max_total_bytes = 448;
+        let ok = prepare_automation_bounded(&fixture(), &[2, 4], 5, &[0; 5], limits).unwrap();
+        assert_eq!(ok.capacity().total_bytes, 448);
+        assert!(prepare_automation_bounded(&fixture(), &[4, 2], 5, &[], limits).is_err());
+        assert!(prepare_automation_bounded(&fixture(), &[2, 2], 5, &[], limits).is_err());
+        assert!(prepare_automation_bounded(&fixture(), &[5], 5, &[], limits).is_err());
+    }
+
+    #[test]
+    fn normalized_values_must_be_finite_and_within_zero_to_one() {
+        let mut segment = fixture()[0];
+        segment.from = -0.01;
+        assert!(prepare_automation(&[segment]).is_err());
+        segment.from = f64::NAN;
+        assert!(prepare_automation(&[segment]).is_err());
+    }
+    #[test]
+    fn step_keeps_predecessor_and_exact_transition() {
+        let e = prepare_automation(&[AutomationSegment {
+            parameter_id: 8,
+            start: 4,
+            end: 5,
+            from: 0.2,
+            to: 0.8,
+            curve: AutomationCurve::Step,
+        }])
+        .unwrap();
+        assert_eq!(e.points, vec![(8, 3, 0.2), (8, 4, 0.8)]);
+    }
+
+    #[test]
+    fn linear_and_power_cover_the_inclusive_integer_samples() {
+        let linear = AutomationSegment {
+            parameter_id: 1,
+            start: 2,
+            end: 5,
+            from: 0.0,
+            to: 1.0,
+            curve: AutomationCurve::Linear,
+        };
+        let power = AutomationSegment {
+            curve: AutomationCurve::Power(2.0),
+            ..linear
+        };
+        let l = prepare_automation(&[linear]).unwrap();
+        let p = prepare_automation(&[power]).unwrap();
+        assert_eq!(l.points, vec![(1, 2, 0.0), (1, 4, 1.0)]);
+        assert_eq!(p.points, vec![(1, 2, 0.0), (1, 3, 0.25), (1, 4, 1.0)]);
+    }
+
+    #[test]
+    fn linear_points_preserve_original_quantum_values_at_subspan_edges() {
+        let segment = AutomationSegment {
+            parameter_id: 7,
+            start: 0,
+            end: 64,
+            from: 0.0,
+            to: 1.0,
+            curve: AutomationCurve::Linear,
+        };
+        let prepared =
+            prepare_automation_bounded(&[segment], &[24], 64, &[], DEFAULT_AUTOMATION_CAPACITY)
+                .unwrap();
+        let samples = prepared
+            .points
+            .iter()
+            .map(|&(_, offset, value)| (offset, value))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            samples,
+            vec![(0, 0.0), (23, 23.0 / 63.0), (24, 24.0 / 63.0), (63, 1.0)]
+        );
+    }
+
+    #[test]
+    fn linear_final_sample_split_preserves_predecessor_and_endpoint_when_rebased() {
+        let segment = AutomationSegment {
+            parameter_id: 7,
+            start: 0,
+            end: 64,
+            from: 0.0,
+            to: 1.0,
+            curve: AutomationCurve::Linear,
+        };
+        // Derive expected values from the original source ramp, independently of the plan.
+        let source_value = |sample: u32| f64::from(sample) / 63.0;
+        for boundary in [1, 63] {
+            let expected_record_count = if boundary == 1 { 4 } else { 3 };
+            let mut exact_limits = DEFAULT_AUTOMATION_CAPACITY;
+            exact_limits.max_records = expected_record_count;
+            let prepared =
+                prepare_automation_bounded(&[segment], &[boundary], 64, &[], exact_limits).unwrap();
+            assert_eq!(prepared.points().len(), expected_record_count);
+            assert_eq!(prepared.capacity().record_count, expected_record_count);
+            let mut one_under = exact_limits;
+            one_under.max_records -= 1;
+            assert!(
+                prepare_automation_bounded(&[segment], &[boundary], 64, &[], one_under).is_err()
+            );
+            let left = prepared
+                .points()
+                .iter()
+                .filter(|&&(_, offset, _)| (0..boundary as i32).contains(&offset))
+                .map(|&(_, offset, value)| (offset, value))
+                .collect::<Vec<_>>();
+            assert!(left.iter().any(|&(offset, value)| {
+                offset == boundary as i32 - 1 && value == source_value(boundary - 1)
+            }));
+            let right = prepared
+                .points()
+                .iter()
+                .filter(|&&(_, offset, _)| (boundary as i32..64).contains(&offset))
+                .map(|&(_, offset, value)| (offset - boundary as i32, value))
+                .collect::<Vec<_>>();
+            assert!(right.contains(&(0, source_value(boundary))));
+            if boundary == 63 {
+                assert_eq!(right, vec![(0, source_value(63))]);
+            }
+        }
+    }
+
+    #[test]
+    fn original_quantum_curves_keep_split_24_points() {
+        let segment = |parameter_id, start, end, from, to, curve| AutomationSegment {
+            parameter_id,
+            start,
+            end,
+            from,
+            to,
+            curve,
+        };
+        for (id, curve) in [
+            (1, AutomationCurve::Linear),
+            (2, AutomationCurve::Power(2.0)),
+            (3, AutomationCurve::Step),
+        ] {
+            let prepared = prepare_automation_bounded(
+                &[segment(
+                    id,
+                    if id == 3 { 16 } else { 0 },
+                    64,
+                    0.0,
+                    1.0,
+                    curve,
+                )],
+                &[24],
+                64,
+                &[],
+                DEFAULT_AUTOMATION_CAPACITY,
+            )
+            .unwrap();
+            assert_eq!(prepared.frame_count(), 64);
+            assert_eq!(prepared.subspan_boundaries(), &[24]);
+            let points = prepared
+                .points()
+                .iter()
+                .filter(|(parameter_id, _, _)| *parameter_id == id)
+                .map(|(_, offset, value)| (*offset, *value))
+                .collect::<Vec<_>>();
+            match curve {
+                AutomationCurve::Linear => {
+                    assert_eq!(
+                        points,
+                        vec![(0, 0.0), (23, 23.0 / 63.0), (24, 24.0 / 63.0), (63, 1.0)]
+                    );
+                }
+                AutomationCurve::Power(exponent) => {
+                    assert_eq!(points.len(), 64);
+                    for offset in 0..64 {
+                        let t = f64::from(offset) / 63.0;
+                        assert!(points.contains(&(offset, t.powf(exponent))));
+                    }
+                }
+                AutomationCurve::Step => {
+                    assert_eq!(points, vec![(15, 0.0), (16, 1.0), (24, 1.0)]);
+                    let value_at = |sample| {
+                        points
+                            .iter()
+                            .rev()
+                            .find(|(offset, _)| *offset <= sample)
+                            .map(|p| p.1)
+                    };
+                    assert_eq!(value_at(0), None);
+                    for sample in [23, 24, 63] {
+                        assert_eq!(value_at(sample), Some(1.0));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_automation_admission_requires_a_fresh_clear_and_is_one_shot() {
+        let plan = prepare_automation(&[AutomationSegment {
+            parameter_id: 4,
+            start: 0,
+            end: 256,
+            from: 0.0,
+            to: 1.0,
+            curve: AutomationCurve::Power(2.0),
+        }])
+        .unwrap();
+        assert_eq!(plan.points.len(), 256);
+        validate_native_automation_capacity(&plan.points).unwrap();
+
+        let admission = PreparedAutomationAdmission::new();
+        assert!(!admission.reserve_prepared());
+        admission.mark_cleared();
+        assert!(admission.reserve_prepared());
+        assert!(admission.reject_if_prepared_owned().is_err());
+        assert!(!admission.reserve_prepared());
+        admission.mark_cleared();
+        admission.invalidate();
+        assert!(!admission.reserve_prepared());
+        admission.mark_cleared();
+        assert!(admission.reserve_prepared());
+        assert!(admission.reject_if_prepared_owned().is_err());
+        admission.mark_cleared();
+        assert!(admission.reserve_prepared());
+    }
+
+    #[test]
+    fn generated_points_fit_the_native_vst3_queue_before_publication() {
+        let exact = (0..MAX_NATIVE_POINTS_PER_PARAMETER)
+            .map(|offset| (4, offset as i32, offset as f64))
+            .collect::<Vec<_>>();
+        assert!(validate_native_automation_capacity(&exact).is_ok());
+        let mut one_over = exact.clone();
+        one_over.push((4, 256, 256.0));
+        assert!(matches!(
+            validate_native_automation_capacity(&one_over),
+            Err(Vst3Error::InvalidBuffer {
+                reason: "native automation point capacity exceeded"
+            })
+        ));
+        let too_many_queues = (0..=MAX_NATIVE_PARAMETER_QUEUES)
+            .map(|id| (id as u32, 0, 0.0))
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            validate_native_automation_capacity(&too_many_queues),
+            Err(Vst3Error::InvalidBuffer {
+                reason: "native automation parameter queue capacity exceeded"
+            })
+        ));
+        let segment = |end| AutomationSegment {
+            parameter_id: 4,
+            start: 0,
+            end,
+            from: 0.0,
+            to: 1.0,
+            curve: AutomationCurve::Power(2.0),
+        };
+        assert!(prepare_automation_bounded(
+            &[segment(256)],
+            &[],
+            256,
+            &[],
+            DEFAULT_AUTOMATION_CAPACITY,
+        )
+        .is_ok());
+        assert!(prepare_automation_bounded(
+            &[segment(257)],
+            &[],
+            257,
+            &[],
+            DEFAULT_AUTOMATION_CAPACITY,
+        )
+        .is_err());
+    }
+    #[test]
+    fn expansion_limit_and_curve_validation() {
+        let s = |end, curve| AutomationSegment {
+            parameter_id: 1,
+            start: 0,
+            end,
+            from: 0.0,
+            to: 1.0,
+            curve,
+        };
+        assert_eq!(
+            prepare_automation(&[s(256, AutomationCurve::Power(1.0))])
+                .unwrap()
+                .points
+                .len(),
+            256
+        );
+        assert!(prepare_automation(&[s(257, AutomationCurve::Power(1.0))]).is_err());
+        assert!(prepare_automation(&[s(2, AutomationCurve::Power(f64::NAN))]).is_err());
+    }
+}
 
 /// Processing mode selected before a VST3 component is activated.
 ///
@@ -423,6 +1291,59 @@ pub struct Vst3Processor {
 
 struct Vst3ProcessorOwner {
     raw: *mut ffi::FloatVst3Handle,
+    automation_admission: PreparedAutomationAdmission,
+}
+
+/// Shared assembly policy, not a concurrent native-queue exclusion lease.
+///
+/// The existing child worker/main-thread protocol must serialize native access.
+/// A fresh explicit clear can be reserved once by a prepared plan; that plan
+/// owns the parameter queues until processing succeeds or the caller explicitly
+/// clears them. Legacy/control writers publish Unknown before entering FFI.
+/// If native code fails after a partial write, Unknown is retained: restoring a
+/// fresh-clear proof would allow a prepared packet over potentially dirty data.
+/// A failed process retains PreparedOwned because consumption is not proven.
+struct PreparedAutomationAdmission(AtomicU8);
+
+const QUEUE_UNKNOWN: u8 = 0;
+const QUEUE_FRESH_CLEARED: u8 = 1;
+const QUEUE_PREPARED_OWNED: u8 = 2;
+
+impl PreparedAutomationAdmission {
+    fn new() -> Self {
+        Self(AtomicU8::new(QUEUE_UNKNOWN))
+    }
+
+    fn mark_cleared(&self) {
+        self.0.store(QUEUE_FRESH_CLEARED, Ordering::Release);
+    }
+
+    // Call only after rejecting PreparedOwned, or after successful processing.
+    // Release/Acquire publish assembly decisions; they do not serialize FFI.
+    fn invalidate(&self) {
+        self.0.store(QUEUE_UNKNOWN, Ordering::Release);
+    }
+
+    fn reserve_prepared(&self) -> bool {
+        self.0
+            .compare_exchange(
+                QUEUE_FRESH_CLEARED,
+                QUEUE_PREPARED_OWNED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn reject_if_prepared_owned(&self) -> Result<(), Vst3Error> {
+        if self.0.load(Ordering::Acquire) == QUEUE_PREPARED_OWNED {
+            Err(Vst3Error::InvalidBuffer {
+                reason: "prepared automation owns the pending parameter queue; process or clear it first",
+            })
+        } else {
+            Ok(())
+        }
+    }
 }
 
 // SAFETY: the native handle is an opaque child-owned object. The owner only
@@ -502,7 +1423,10 @@ impl Vst3Processor {
             process_mode,
         )
         .map(|raw| Self {
-            owner: Arc::new(Vst3ProcessorOwner { raw }),
+            owner: Arc::new(Vst3ProcessorOwner {
+                raw,
+                automation_admission: PreparedAutomationAdmission::new(),
+            }),
         })
     }
 
@@ -551,6 +1475,8 @@ impl Vst3Processor {
         parameter_id: u32,
         value: f64,
     ) -> Result<(), Vst3Error> {
+        self.owner.automation_admission.reject_if_prepared_owned()?;
+        self.invalidate_prepared_automation_admission();
         ffi::set_parameter_normalized(self.owner.raw, parameter_id, value)
     }
 
@@ -564,12 +1490,15 @@ impl Vst3Processor {
         parameter_id: u32,
         value: f64,
     ) -> Result<(), Vst3Error> {
+        self.owner.automation_admission.reject_if_prepared_owned()?;
+        self.invalidate_prepared_automation_admission();
         ffi::restore_parameter_normalized(self.owner.raw, parameter_id, value)
     }
 
     /// Clears any accumulated parameter changes.
     pub fn clear_parameter_changes(&mut self) {
         ffi::clear_parameter_changes(self.owner.raw);
+        self.owner.automation_admission.mark_cleared();
     }
 
     /// Installs a non-RT callback for controller gesture events.
@@ -586,8 +1515,94 @@ impl Vst3Processor {
     }
 
     /// Accumulates one parameter change for the next processing block.
-    pub fn add_parameter_change(&mut self, parameter_id: u32, sample_offset: i32, value: f64) {
+    ///
+    /// Returns an ownership error before FFI while a prepared plan is pending.
+    /// Process that plan or explicitly clear its parameter queues before mixing
+    /// legacy changes. Existing legacy-only native capacity behavior is unchanged.
+    pub fn add_parameter_change(
+        &mut self,
+        parameter_id: u32,
+        sample_offset: i32,
+        value: f64,
+    ) -> Result<(), Vst3Error> {
+        self.owner.automation_admission.reject_if_prepared_owned()?;
+        self.invalidate_prepared_automation_admission();
         ffi::add_parameter_change(self.owner.raw, parameter_id, sample_offset, value);
+        Ok(())
+    }
+
+    /// Queues all points from a previously validated automation preparation.
+    ///
+    /// Requires a fresh explicit parameter clear with no intervening legacy
+    /// writer. On success, subsequent parameter/control writes are rejected
+    /// until a successful process call or another explicit parameter clear.
+    pub fn apply_prepared_automation(
+        &mut self,
+        events: &PreparedAutomationEvents,
+    ) -> Result<(), Vst3Error> {
+        validate_native_automation_capacity(&events.points)?;
+        self.reserve_prepared_automation_admission()?;
+        for &(id, offset, value) in &events.points {
+            ffi::add_parameter_change(self.owner.raw, id, offset, value);
+        }
+        Ok(())
+    }
+
+    /// Applies prepared points in one validated original-quantum subspan.
+    /// Clear the native parameter queues immediately before each application.
+    /// This method rebases event offsets; it does not set or split VST3 transport contexts.
+    pub fn apply_prepared_automation_subspan(
+        &mut self,
+        events: &PreparedAutomationEvents,
+        start: u32,
+        end: u32,
+    ) -> Result<(), Vst3Error> {
+        if start >= end || end > events.frame_count {
+            return Err(Vst3Error::InvalidBuffer {
+                reason: "invalid prepared automation subspan",
+            });
+        }
+        let boundary_index = |offset| {
+            if offset == 0 {
+                Some(0)
+            } else if offset == events.frame_count {
+                Some(events.subspan_boundaries.len() + 1)
+            } else {
+                events
+                    .subspan_boundaries
+                    .binary_search(&offset)
+                    .ok()
+                    .map(|index| index + 1)
+            }
+        };
+        if !matches!((boundary_index(start), boundary_index(end)), (Some(a), Some(b)) if b == a + 1)
+        {
+            return Err(Vst3Error::InvalidBuffer {
+                reason: "unprepared automation subspan boundary",
+            });
+        }
+        validate_native_automation_subspan_capacity(&events.points, start as i32, end as i32)?;
+        self.reserve_prepared_automation_admission()?;
+        for &(id, offset, value) in &events.points {
+            if (start as i32..end as i32).contains(&offset) {
+                ffi::add_parameter_change(self.owner.raw, id, offset - start as i32, value);
+            }
+        }
+        Ok(())
+    }
+
+    fn reserve_prepared_automation_admission(&self) -> Result<(), Vst3Error> {
+        self.owner
+            .automation_admission
+            .reserve_prepared()
+            .then_some(())
+            .ok_or(Vst3Error::InvalidBuffer {
+                reason: "clear_parameter_changes is required before prepared automation",
+            })
+    }
+
+    fn invalidate_prepared_automation_admission(&self) {
+        self.owner.automation_admission.invalidate();
     }
 
     /// Clears MIDI note events accumulated for the next processing block.
@@ -602,7 +1617,7 @@ impl Vst3Processor {
         key: u8,
         velocity: u8,
         note_on: bool,
-    ) -> bool {
+    ) -> Result<bool, Vst3Error> {
         self.add_midi_event(
             sample_offset,
             if note_on { 0x90 } else { 0x80 },
@@ -612,8 +1627,28 @@ impl Vst3Processor {
     }
 
     /// Accumulates one sample-accurate raw MIDI channel event for the next block.
-    pub fn add_midi_event(&mut self, sample_offset: i32, status: u8, data1: u8, data2: u8) -> bool {
-        ffi::add_midi_event(self.owner.raw, sample_offset, status, data1, data2)
+    ///
+    /// The bridge may map controllers to parameter queues. Without native
+    /// mapping introspection, all MIDI appends conservatively return an ownership
+    /// error while a prepared plan owns those queues, including note messages.
+    /// `Ok(false)` retains the historical native unsupported/full-event result;
+    /// `Err` means ownership rejection and occurs before touching native storage.
+    pub fn add_midi_event(
+        &mut self,
+        sample_offset: i32,
+        status: u8,
+        data1: u8,
+        data2: u8,
+    ) -> Result<bool, Vst3Error> {
+        self.owner.automation_admission.reject_if_prepared_owned()?;
+        self.owner.automation_admission.invalidate();
+        Ok(ffi::add_midi_event(
+            self.owner.raw,
+            sample_offset,
+            status,
+            data1,
+            data2,
+        ))
     }
 
     /// Sets host playback and transport state for the next processing block.
@@ -654,13 +1689,17 @@ impl Vst3Processor {
             .min(input_right.len())
             .min(output_left.len())
             .min(output_right.len());
-        ffi::process(
+        let result = ffi::process(
             self.owner.raw,
             &input_left[..frames],
             &input_right[..frames],
             &mut output_left[..frames],
             &mut output_right[..frames],
-        )
+        );
+        if result.is_ok() {
+            self.owner.automation_admission.invalidate();
+        }
+        result
     }
 
     /// Processes all audio buses with caller-owned, preallocated buffers.
@@ -673,7 +1712,11 @@ impl Vst3Processor {
         inputs: &[Vst3InputBus<'_>],
         outputs: &mut [Vst3OutputBus<'_>],
     ) -> Result<(), Vst3Error> {
-        ffi::process_buses(self.owner.raw, inputs, outputs)
+        let result = ffi::process_buses(self.owner.raw, inputs, outputs);
+        if result.is_ok() {
+            self.owner.automation_admission.invalidate();
+        }
+        result
     }
 
     /// Captures the component state bytes via `IComponent::getState`.
@@ -683,6 +1726,8 @@ impl Vst3Processor {
 
     /// Restores component state bytes via `IComponent::setState`.
     pub fn set_state(&mut self, state: &[u8]) -> Result<(), Vst3Error> {
+        self.owner.automation_admission.reject_if_prepared_owned()?;
+        self.invalidate_prepared_automation_admission();
         ffi::set_state(self.owner.raw, state)
     }
 
@@ -691,6 +1736,8 @@ impl Vst3Processor {
     /// Controller state is a main-thread operation and is exposed separately by
     /// [`Vst3EditorHost::set_controller_component_state`].
     pub fn set_component_state(&mut self, state: &[u8]) -> Result<(), Vst3Error> {
+        self.owner.automation_admission.reject_if_prepared_owned()?;
+        self.invalidate_prepared_automation_admission();
         ffi::set_component_state(self.owner.raw, state)
     }
 
@@ -738,11 +1785,15 @@ impl Vst3EditorHost {
         parameter_id: u32,
         value: f64,
     ) -> Result<(), Vst3Error> {
+        self.owner.automation_admission.reject_if_prepared_owned()?;
+        self.owner.automation_admission.invalidate();
         ffi::restore_controller_parameter(self.owner.raw, parameter_id, value)
     }
 
     /// Restores controller state on the caller's (child main) thread.
     pub fn set_controller_component_state(&self, state: &[u8]) -> Result<(), Vst3Error> {
+        self.owner.automation_admission.reject_if_prepared_owned()?;
+        self.owner.automation_admission.invalidate();
         ffi::set_controller_state(self.owner.raw, state)
     }
 
@@ -779,6 +1830,8 @@ impl Vst3EditorHost {
     /// VST3 specifies `IComponent::setState` as a UI/control-thread operation;
     /// callers must quiesce the processing worker before invoking this method.
     pub fn set_component_state(&self, state: &[u8]) -> Result<(), Vst3Error> {
+        self.owner.automation_admission.reject_if_prepared_owned()?;
+        self.owner.automation_admission.invalidate();
         ffi::set_component_state(self.owner.raw, state)
     }
 
@@ -788,6 +1841,8 @@ impl Vst3EditorHost {
     /// VST3 requires `IComponent::setActive` on the UI/control thread; calling
     /// this while the component is processing or from its audio worker is invalid.
     pub fn restart_component(&self) -> Result<(), Vst3Error> {
+        self.owner.automation_admission.reject_if_prepared_owned()?;
+        self.owner.automation_admission.invalidate();
         // SAFETY: the owner keeps the native handle alive; callers must invoke this
         // control operation from the VST3 designated main/control thread.
         if ffi::restart_component_result(self.owner.raw) {
@@ -815,6 +1870,7 @@ impl Vst3View {
             frame: std::cell::Cell::new(std::ptr::null_mut()),
             owner: Arc::new(Vst3ProcessorOwner {
                 raw: std::ptr::null_mut(),
+                automation_admission: PreparedAutomationAdmission::new(),
             }),
         }
     }
@@ -1993,7 +3049,22 @@ mod ffi {
 
     use super::Vst3Error;
 
+    #[cfg(not(test))]
     pub enum FloatVst3Handle {}
+
+    #[cfg(test)]
+    pub struct FloatVst3Handle {
+        parameters: Vec<(u32, i32, f64)>,
+        notes: Vec<(i32, u8, u8, u8)>,
+        calls: Vec<&'static str>,
+        ffi_calls: usize,
+        dropped: usize,
+        observed_admission: Vec<u8>,
+        admission: *const super::PreparedAutomationAdmission,
+        fail_next_process: bool,
+        fail_next_process_buses: bool,
+        fail_next_write: bool,
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -2048,7 +3119,15 @@ mod ffi {
         })
     }
 
-    pub fn destroy(_raw: *mut FloatVst3Handle) {}
+    pub fn destroy(raw: *mut FloatVst3Handle) {
+        #[cfg(test)]
+        if !raw.is_null() {
+            // SAFETY: test handles are allocated by `test_support::processor`.
+            unsafe { drop(Box::from_raw(raw)) };
+        }
+        #[cfg(not(test))]
+        let _ = raw;
+    }
 
     pub fn latency_samples(_raw: *mut FloatVst3Handle) -> u32 {
         0
@@ -2064,8 +3143,22 @@ mod ffi {
         0
     }
 
-    pub fn restart_component_result(_raw: *mut FloatVst3Handle) -> bool {
-        false
+    pub fn restart_component_result(raw: *mut FloatVst3Handle) -> bool {
+        #[cfg(test)]
+        {
+            with_test_handle(raw, |handle| {
+                handle.ffi_calls += 1;
+                handle.calls.push("restart");
+                record_test_write(handle);
+                push_test_parameter(handle, 4, 0, 0.3);
+            });
+            true
+        }
+        #[cfg(not(test))]
+        {
+            let _ = raw;
+            false
+        }
     }
 
     pub fn set_editor_event_sink(
@@ -2076,52 +3169,151 @@ mod ffi {
     }
 
     pub fn set_parameter_normalized(
-        _raw: *mut FloatVst3Handle,
-        _parameter_id: u32,
-        _value: f64,
+        raw: *mut FloatVst3Handle,
+        parameter_id: u32,
+        value: f64,
     ) -> Result<(), Vst3Error> {
-        Err(Vst3Error::SdkUnavailable {
-            reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
-        })
+        #[cfg(test)]
+        {
+            let failed = with_test_handle(raw, |handle| {
+                handle.ffi_calls += 1;
+                handle.calls.push("set_parameter");
+                record_test_write(handle);
+                push_test_parameter(handle, parameter_id, -1, value);
+                std::mem::take(&mut handle.fail_next_write)
+            });
+            if failed {
+                return Err(Vst3Error::Runtime {
+                    reason: "injected fallback write failure".to_owned(),
+                });
+            }
+            Ok(())
+        }
+        #[cfg(not(test))]
+        {
+            let _ = (raw, parameter_id, value);
+            Err(Vst3Error::SdkUnavailable {
+                reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
+            })
+        }
     }
 
     pub fn restore_parameter_normalized(
-        _raw: *mut FloatVst3Handle,
-        _parameter_id: u32,
-        _value: f64,
+        raw: *mut FloatVst3Handle,
+        parameter_id: u32,
+        value: f64,
     ) -> Result<(), Vst3Error> {
-        Err(Vst3Error::SdkUnavailable {
-            reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
-        })
+        #[cfg(test)]
+        {
+            with_test_handle(raw, |handle| {
+                handle.ffi_calls += 1;
+                handle.calls.push("restore_parameter");
+                record_test_write(handle);
+                push_test_parameter(handle, parameter_id, -2, value);
+            });
+            Ok(())
+        }
+        #[cfg(not(test))]
+        {
+            let _ = (raw, parameter_id, value);
+            Err(Vst3Error::SdkUnavailable {
+                reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
+            })
+        }
     }
 
     pub fn restore_controller_parameter(
-        _raw: *mut FloatVst3Handle,
-        _parameter_id: u32,
-        _value: f64,
+        raw: *mut FloatVst3Handle,
+        parameter_id: u32,
+        value: f64,
     ) -> Result<(), Vst3Error> {
-        Err(Vst3Error::SdkUnavailable {
-            reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
-        })
+        #[cfg(test)]
+        {
+            with_test_handle(raw, |handle| {
+                handle.ffi_calls += 1;
+                handle.calls.push("restore_controller");
+                record_test_write(handle);
+                push_test_parameter(handle, parameter_id, -3, value);
+            });
+            Ok(())
+        }
+        #[cfg(not(test))]
+        {
+            let _ = (raw, parameter_id, value);
+            Err(Vst3Error::SdkUnavailable {
+                reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
+            })
+        }
     }
 
-    pub fn clear_parameter_changes(_raw: *mut FloatVst3Handle) {}
-    pub fn add_parameter_change(
-        _raw: *mut FloatVst3Handle,
-        _parameter_id: u32,
-        _sample_offset: i32,
-        _value: f64,
-    ) {
+    pub fn clear_parameter_changes(raw: *mut FloatVst3Handle) {
+        #[cfg(test)]
+        {
+            with_test_handle(raw, |handle| {
+                handle.ffi_calls += 1;
+                handle.calls.push("clear_parameters");
+                handle.parameters.clear();
+            });
+        }
+        #[cfg(not(test))]
+        let _ = raw;
     }
-    pub fn clear_note_events(_raw: *mut FloatVst3Handle) {}
+    pub fn add_parameter_change(
+        raw: *mut FloatVst3Handle,
+        parameter_id: u32,
+        sample_offset: i32,
+        value: f64,
+    ) {
+        #[cfg(test)]
+        {
+            with_test_handle(raw, |handle| {
+                handle.ffi_calls += 1;
+                handle.calls.push("add_parameter");
+                record_test_write(handle);
+                push_test_parameter(handle, parameter_id, sample_offset, value);
+            });
+        }
+        #[cfg(not(test))]
+        let _ = (raw, parameter_id, sample_offset, value);
+    }
+    pub fn clear_note_events(raw: *mut FloatVst3Handle) {
+        #[cfg(test)]
+        {
+            with_test_handle(raw, |handle| {
+                handle.ffi_calls += 1;
+                handle.calls.push("clear_notes");
+                handle.notes.clear();
+            });
+        }
+        #[cfg(not(test))]
+        let _ = raw;
+    }
     pub fn add_midi_event(
-        _raw: *mut FloatVst3Handle,
-        _sample_offset: i32,
-        _status: u8,
-        _data1: u8,
-        _data2: u8,
+        raw: *mut FloatVst3Handle,
+        sample_offset: i32,
+        status: u8,
+        data1: u8,
+        data2: u8,
     ) -> bool {
-        false
+        #[cfg(test)]
+        {
+            with_test_handle(raw, |handle| {
+                handle.ffi_calls += 1;
+                handle.calls.push("add_midi");
+                record_test_write(handle);
+                if status & 0xf0 == 0xb0 {
+                    push_test_parameter(handle, 1, sample_offset, f64::from(data2 & 0x7f) / 127.0);
+                } else {
+                    handle.notes.push((sample_offset, status, data1, data2));
+                }
+            });
+            true
+        }
+        #[cfg(not(test))]
+        {
+            let _ = (raw, sample_offset, status, data1, data2);
+            false
+        }
     }
     pub fn set_transport_context(
         _raw: *mut FloatVst3Handle,
@@ -2163,25 +3355,65 @@ mod ffi {
     }
 
     pub fn process(
-        _raw: *mut FloatVst3Handle,
+        raw: *mut FloatVst3Handle,
         _input_left: &[f32],
         _input_right: &[f32],
         _output_left: &mut [f32],
         _output_right: &mut [f32],
     ) -> Result<(), Vst3Error> {
-        Err(Vst3Error::SdkUnavailable {
-            reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
-        })
+        #[cfg(test)]
+        {
+            let failed = with_test_handle(raw, |handle| {
+                handle.ffi_calls += 1;
+                handle.calls.push("process");
+                handle.parameters.clear();
+                handle.notes.clear();
+                std::mem::take(&mut handle.fail_next_process)
+            });
+            if failed {
+                return Err(Vst3Error::Runtime {
+                    reason: "injected fallback process failure".to_owned(),
+                });
+            }
+            Ok(())
+        }
+        #[cfg(not(test))]
+        {
+            let _ = raw;
+            Err(Vst3Error::SdkUnavailable {
+                reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
+            })
+        }
     }
 
     pub fn process_buses(
-        _raw: *mut FloatVst3Handle,
+        raw: *mut FloatVst3Handle,
         _inputs: &[super::Vst3InputBus<'_>],
         _outputs: &mut [super::Vst3OutputBus<'_>],
     ) -> Result<(), Vst3Error> {
-        Err(Vst3Error::SdkUnavailable {
-            reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
-        })
+        #[cfg(test)]
+        {
+            let failed = with_test_handle(raw, |handle| {
+                handle.ffi_calls += 1;
+                handle.calls.push("process_buses");
+                handle.parameters.clear();
+                handle.notes.clear();
+                std::mem::take(&mut handle.fail_next_process_buses)
+            });
+            if failed {
+                return Err(Vst3Error::Runtime {
+                    reason: "injected fallback bus process failure".to_owned(),
+                });
+            }
+            Ok(())
+        }
+        #[cfg(not(test))]
+        {
+            let _ = raw;
+            Err(Vst3Error::SdkUnavailable {
+                reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
+            })
+        }
     }
 
     pub fn get_state(_raw: *mut FloatVst3Handle) -> Result<Vec<u8>, Vst3Error> {
@@ -2190,32 +3422,82 @@ mod ffi {
         })
     }
 
-    pub fn set_state(_raw: *mut FloatVst3Handle, _state: &[u8]) -> Result<(), Vst3Error> {
-        Err(Vst3Error::SdkUnavailable {
-            reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
-        })
+    pub fn set_state(raw: *mut FloatVst3Handle, _state: &[u8]) -> Result<(), Vst3Error> {
+        #[cfg(test)]
+        {
+            with_test_handle(raw, |handle| {
+                handle.ffi_calls += 1;
+                handle.calls.push("set_state");
+                record_test_write(handle);
+                push_test_parameter(handle, 4, 0, 0.3);
+            });
+            Ok(())
+        }
+        #[cfg(not(test))]
+        {
+            let _ = raw;
+            Err(Vst3Error::SdkUnavailable {
+                reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
+            })
+        }
     }
 
-    pub fn set_component_state(_raw: *mut FloatVst3Handle, _state: &[u8]) -> Result<(), Vst3Error> {
-        Err(Vst3Error::SdkUnavailable {
-            reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
-        })
+    pub fn set_component_state(raw: *mut FloatVst3Handle, _state: &[u8]) -> Result<(), Vst3Error> {
+        #[cfg(test)]
+        {
+            with_test_handle(raw, |handle| {
+                handle.ffi_calls += 1;
+                handle.calls.push("set_component_state");
+                record_test_write(handle);
+                push_test_parameter(handle, 4, 0, 0.3);
+            });
+            Ok(())
+        }
+        #[cfg(not(test))]
+        {
+            let _ = raw;
+            Err(Vst3Error::SdkUnavailable {
+                reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
+            })
+        }
     }
 
-    pub fn set_controller_state(
-        _raw: *mut FloatVst3Handle,
-        _state: &[u8],
-    ) -> Result<(), Vst3Error> {
-        Err(Vst3Error::SdkUnavailable {
-            reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
-        })
+    pub fn set_controller_state(raw: *mut FloatVst3Handle, _state: &[u8]) -> Result<(), Vst3Error> {
+        #[cfg(test)]
+        {
+            with_test_handle(raw, |handle| {
+                handle.ffi_calls += 1;
+                handle.calls.push("set_controller_state");
+                record_test_write(handle);
+                push_test_parameter(handle, 4, 0, 0.3);
+            });
+            Ok(())
+        }
+        #[cfg(not(test))]
+        {
+            let _ = raw;
+            Err(Vst3Error::SdkUnavailable {
+                reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
+            })
+        }
     }
 
     pub fn create_view(_raw: *mut FloatVst3Handle) -> *mut std::ffi::c_void {
+        #[cfg(test)]
+        return Box::into_raw(Box::new(0_u8)).cast();
+        #[cfg(not(test))]
         std::ptr::null_mut()
     }
 
-    pub unsafe fn float_vst3_view_destroy(_view: *mut std::ffi::c_void) {}
+    pub unsafe fn float_vst3_view_destroy(view: *mut std::ffi::c_void) {
+        #[cfg(test)]
+        if !view.is_null() {
+            // SAFETY: allocated by the fallback test create_view function.
+            unsafe { drop(Box::from_raw(view.cast::<u8>())) };
+        }
+        #[cfg(not(test))]
+        let _ = view;
+    }
     pub unsafe fn float_vst3_view_get_size(
         _view: *mut std::ffi::c_void,
         _width: *mut std::os::raw::c_int,
@@ -2270,6 +3552,127 @@ mod ffi {
         _frame: *mut std::ffi::c_void,
     ) -> i32 {
         0
+    }
+
+    #[cfg(test)]
+    fn with_test_handle<T>(
+        raw: *mut FloatVst3Handle,
+        f: impl FnOnce(&mut FloatVst3Handle) -> T,
+    ) -> T {
+        // SAFETY: test_support constructs this live handle, and each fallback test uses it serially.
+        f(unsafe { &mut *raw })
+    }
+
+    #[cfg(test)]
+    fn record_test_write(handle: &mut FloatVst3Handle) {
+        if !handle.admission.is_null() {
+            // SAFETY: test_support points to the processor owner's live admission atomic.
+            handle.observed_admission.push(unsafe {
+                (*handle.admission)
+                    .0
+                    .load(std::sync::atomic::Ordering::Acquire)
+            });
+        }
+    }
+
+    #[cfg(test)]
+    fn push_test_parameter(handle: &mut FloatVst3Handle, id: u32, offset: i32, value: f64) {
+        let id_count = handle
+            .parameters
+            .iter()
+            .filter(|point| point.0 == id)
+            .count();
+        let unique_ids = handle
+            .parameters
+            .iter()
+            .map(|point| point.0)
+            .collect::<std::collections::BTreeSet<_>>();
+        if id_count >= 256 || (id_count == 0 && unique_ids.len() >= 256) {
+            handle.dropped += 1;
+        } else {
+            handle.parameters.push((id, offset, value));
+        }
+    }
+
+    #[cfg(test)]
+    pub mod test_support {
+        use super::FloatVst3Handle;
+        use super::with_test_handle;
+        use crate::{PreparedAutomationAdmission, Vst3Processor, Vst3ProcessorOwner};
+        use std::sync::Arc;
+
+        pub fn processor() -> Vst3Processor {
+            let admission = PreparedAutomationAdmission::new();
+            let raw = Box::into_raw(Box::new(FloatVst3Handle {
+                parameters: Vec::new(),
+                notes: Vec::new(),
+                calls: Vec::new(),
+                ffi_calls: 0,
+                dropped: 0,
+                observed_admission: Vec::new(),
+                admission: std::ptr::null(),
+                fail_next_process: false,
+                fail_next_process_buses: false,
+                fail_next_write: false,
+            }));
+            let owner = Arc::new(Vst3ProcessorOwner {
+                raw,
+                automation_admission: admission,
+            });
+            with_test_handle(raw, |handle| handle.admission = &owner.automation_admission);
+            Vst3Processor { owner }
+        }
+
+        #[derive(Debug, Clone, PartialEq)]
+        pub struct Snapshot {
+            pub parameters: Vec<(u32, i32, f64)>,
+            pub notes: Vec<(i32, u8, u8, u8)>,
+            pub calls: Vec<&'static str>,
+            pub ffi_calls: usize,
+            pub dropped: usize,
+            pub observed_admission: Vec<u8>,
+            pub admission: u8,
+        }
+
+        pub fn snapshot(processor: &Vst3Processor) -> Snapshot {
+            // SAFETY: the processor retains its live test handle; this test reads it serially.
+            unsafe {
+                let handle = &*processor.owner.raw;
+                Snapshot {
+                    parameters: handle.parameters.clone(),
+                    notes: handle.notes.clone(),
+                    calls: handle.calls.clone(),
+                    ffi_calls: handle.ffi_calls,
+                    dropped: handle.dropped,
+                    observed_admission: handle.observed_admission.clone(),
+                    admission: processor
+                        .owner
+                        .automation_admission
+                        .0
+                        .load(std::sync::atomic::Ordering::Acquire),
+                }
+            }
+        }
+
+        pub fn fail_next_process(processor: &mut Vst3Processor, buses: bool) {
+            // SAFETY: tests use each handle from one thread at a time.
+            unsafe {
+                if buses {
+                    (*processor.owner.raw).fail_next_process_buses = true;
+                } else {
+                    (*processor.owner.raw).fail_next_process = true;
+                }
+            }
+        }
+
+        pub fn fail_next_write(processor: &mut Vst3Processor) {
+            // SAFETY: tests use each handle from one thread at a time.
+            unsafe { (*processor.owner.raw).fail_next_write = true };
+        }
+
+        pub fn owner_count(processor: &Vst3Processor) -> usize {
+            Arc::strong_count(&processor.owner)
+        }
     }
 }
 
@@ -2486,7 +3889,7 @@ mod tests {
         let silence = [0.0_f32; 128];
         let mut left = [0.0_f32; 128];
         let mut right = [0.0_f32; 128];
-        assert!(processor.add_note_event(0, 69, 100, true));
+        assert!(processor.add_note_event(0, 69, 100, true).unwrap());
         let mut audible = false;
         for _ in 0..8 {
             processor
@@ -2716,3 +4119,85 @@ mod native_callback_degrade_tests {
         assert_eq!((width, height), (320, 200));
     }
 }
+
+#[cfg(test)]
+mod automation_abi_boundary_tests {
+    use super::*;
+    #[test]
+    fn single_point_offset_must_fit_native_signed_sample_offset() {
+        let start = i32::MAX as u32 + 1;
+        let segment = AutomationSegment {
+            parameter_id: 0,
+            start,
+            end: start + 1,
+            from: 0.0,
+            to: 1.0,
+            curve: AutomationCurve::Linear,
+        };
+        assert!(
+            prepare_automation_bounded(
+                &[segment],
+                &[],
+                start + 1,
+                &[],
+                DEFAULT_AUTOMATION_CAPACITY
+            )
+            .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod automation_alignment_regressions {
+    use super::*;
+    #[test]
+    fn wire_subspans_require_eight_byte_alignment() {
+        let mut limits = DEFAULT_AUTOMATION_CAPACITY;
+        limits.alignment = 1;
+        assert!(prepare_automation_bounded(&[], &[], 1, &[], limits).is_err());
+    }
+}
+
+// Shared by planning and its arithmetic boundary tests; no allocation.
+fn checked_automation_footprint(
+    records: usize,
+    extra: usize,
+    subspans: usize,
+    alignment: usize,
+) -> Option<(usize, usize, usize)> {
+    if alignment < 8 || !alignment.is_power_of_two() {
+        return None;
+    }
+    let record_bytes = records.checked_mul(40)?;
+    let subspan_bytes = subspans.checked_mul(64)?;
+    let subspan_start = record_bytes.checked_add(extra)?.checked_add(7)? & !7;
+    let total = subspan_start
+        .checked_add(subspan_bytes)?
+        .checked_add(alignment - 1)?
+        & !(alignment - 1);
+    Some((record_bytes, subspan_bytes, total))
+}
+
+#[cfg(test)]
+mod automation_arithmetic_regressions {
+    use super::*;
+    #[test]
+    fn checked_wire_footprint_rejects_every_overflow_stage() {
+        assert!(checked_automation_footprint(usize::MAX, 0, 1, 64).is_none());
+        assert!(checked_automation_footprint(1, usize::MAX, 1, 64).is_none());
+        assert!(checked_automation_footprint(1, 0, usize::MAX, 64).is_none());
+        assert!(checked_automation_footprint(0, usize::MAX - 7, 1, 64).is_none());
+        assert_eq!(
+            checked_automation_footprint(6, 5, 3, 64),
+            Some((240, 192, 448))
+        );
+        assert_eq!(
+            checked_automation_footprint(1, 1, 1, 8),
+            Some((40, 64, 112))
+        );
+    }
+}
+
+// No-SDK wrapper regressions run in the normal Cargo unit-test target.
+#[cfg(all(test, not(float_vst3_sdk_bridge)))]
+mod event_curve_durability_tests;
