@@ -3337,6 +3337,19 @@ impl CompiledGraph {
         }
     }
 
+    /// Returns the exact retained sandbox chain for non-RT integration tests.
+    #[cfg(feature = "test-activation-publisher")]
+    pub fn sandbox_chain_for_test(&self, instance: InstanceId) -> Option<Arc<SandboxGainChain>> {
+        self.tracks
+            .iter()
+            .flat_map(|track| &track.processors)
+            .find(|processor| processor.instance_id == instance)
+            .and_then(|processor| match &processor.processor {
+                CompiledProcessorKind::SandboxGain(chain) => Some(Arc::clone(chain)),
+                _ => None,
+            })
+    }
+
     /// Returns the submitted sandbox input sequence for deterministic quiescence tests.
     #[doc(hidden)]
     pub fn sandbox_submission_sequence_for_test(&self, instance: InstanceId) -> Option<u64> {

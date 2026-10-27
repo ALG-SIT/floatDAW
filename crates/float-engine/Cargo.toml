@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+# Non-default integration-test admission instrumentation.
+test-activation-publisher = ["float-plugin-sandbox/test-activation-publisher"]
 default = []
 asio = ["cpal/asio"]
 # Only enables the adapter seam; graph callers are additionally cfg(test).
@@ -48,3 +50,7 @@ tempfile = "3.27"
 [[test]]
 name = "audio_v2_fixture_reset_audit"
 required-features = ["test-vst3-latency-fixture"]
+
+[[test]]
+name = "activation_publisher"
+required-features = ["test-activation-publisher"]

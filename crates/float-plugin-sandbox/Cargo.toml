@@ -41,6 +41,8 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [features]
+# Non-default integration-test admission instrumentation.
+test-activation-publisher = []
 default = ["vst3-child", "au-child"]
 au-child = ["dep:float-au"]
 # Test support only: exposes a child entry point for the assembled native Space test.

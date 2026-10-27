@@ -1744,6 +1744,16 @@ impl RtProcessor {
         self.active_graph.as_deref()
     }
 
+    /// Returns the actual adopted sandbox chain for non-RT integration tests.
+    #[cfg(feature = "test-activation-publisher")]
+    #[doc(hidden)]
+    pub fn adopted_sandbox_chain_for_test(
+        &self,
+        instance: InstanceId,
+    ) -> Option<Arc<float_plugin_sandbox::SandboxGainChain>> {
+        self.active_graph.as_ref()?.sandbox_chain_for_test(instance)
+    }
+
     #[doc(hidden)]
     pub fn active_generation_for_test(&self) -> Option<u64> {
         self.active_graph.as_ref().map(|graph| graph.generation())

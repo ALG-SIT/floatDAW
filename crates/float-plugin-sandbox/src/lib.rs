@@ -771,6 +771,12 @@ impl SandboxQuiescenceTestGate {
         mmap_owner_load(&self.mmap) == protocol_v2::SlotOwner::Ready as u32
     }
 
+    /// Rearms only after the previous submission has completed.
+    #[cfg(feature = "test-activation-publisher")]
+    pub fn rearm_for_test(&self) {
+        mmap_owner_store(&self.mmap, protocol_v2::SlotOwner::Empty);
+    }
+
     /// Releases the child processor after the test has observed entry.
     pub fn release(&self) {
         mmap_owner_store(&self.mmap, protocol_v2::SlotOwner::Writing);
@@ -1758,10 +1764,12 @@ pub struct SandboxGainChain {
     recovery_render_minimum: Arc<AtomicU64>,
     recovery_ack_generation: Arc<AtomicU64>,
     strict_receipt_certificate: Arc<StrictReceiptCertificate>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-activation-publisher"))]
     submission_test_barrier: SubmissionTestBarrier,
     quiesce_watermark: AtomicU64,
     quiesce_complete: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "test-activation-publisher")]
+    validated_watermark_for_test: AtomicU64,
     quiesce_recreate_required: std::sync::atomic::AtomicBool,
     stream_epoch: AtomicU64,
     render_cursor: AtomicU64,
@@ -1799,7 +1807,7 @@ pub struct SandboxGainChain {
     control_request_lock: Mutex<()>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-activation-publisher"))]
 #[derive(Default)]
 struct SubmissionTestBarrier {
     enabled: std::sync::atomic::AtomicBool,
@@ -1807,7 +1815,7 @@ struct SubmissionTestBarrier {
     released: std::sync::atomic::AtomicBool,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-activation-publisher"))]
 impl SubmissionTestBarrier {
     fn after_admission(&self) {
         use std::sync::atomic::Ordering;
@@ -2362,6 +2370,64 @@ impl Drop for SandboxSubmissionGuard<'_> {
 }
 
 impl SandboxGainChain {
+    /// Arms the bounded admission barrier; call only when no submission is in flight.
+    #[cfg(feature = "test-activation-publisher")]
+    pub fn arm_submission_barrier_for_test(&self) {
+        self.submission_test_barrier
+            .admitted
+            .store(false, Ordering::Release);
+        self.submission_test_barrier
+            .released
+            .store(false, Ordering::Release);
+        self.submission_test_barrier
+            .enabled
+            .store(true, Ordering::Release);
+    }
+
+    /// Observes admission before publication.
+    #[cfg(feature = "test-activation-publisher")]
+    pub fn submission_barrier_admitted_for_test(&self) -> bool {
+        self.submission_test_barrier
+            .admitted
+            .load(Ordering::Acquire)
+    }
+
+    /// Releases the bounded barrier and disarms it for later callbacks.
+    #[cfg(feature = "test-activation-publisher")]
+    pub fn release_submission_barrier_for_test(&self) {
+        self.submission_test_barrier
+            .enabled
+            .store(false, Ordering::Release);
+        self.submission_test_barrier
+            .released
+            .store(true, Ordering::Release);
+    }
+
+    /// Reads the actual frozen publication watermark, or None while unset.
+    #[cfg(feature = "test-activation-publisher")]
+    pub fn quiesce_watermark_for_test(&self) -> Option<u64> {
+        let value = self.quiesce_watermark.load(Ordering::Acquire);
+        (value != QUIESCE_WATERMARK_UNSET).then_some(value)
+    }
+
+    /// Reads the exact watermark validated by the actual receipt branch.
+    #[cfg(feature = "test-activation-publisher")]
+    pub fn validated_watermark_for_test(&self) -> u64 {
+        self.validated_watermark_for_test.load(Ordering::Acquire)
+    }
+
+    /// Reads the last submitted legacy transport snapshot without consuming it.
+    #[cfg(feature = "test-activation-publisher")]
+    pub fn last_transport_for_test(&self) -> Option<SandboxTransportInfo> {
+        let sequence = self.transport.input_sequence().load(Ordering::Acquire);
+        (sequence != 0)
+            .then(|| {
+                self.transport
+                    .try_read_transport_info(sequence as usize % SANDBOX_RING_BLOCKS)
+            })
+            .flatten()
+    }
+
     /// Configures the deterministic quiescence-test tenant gate for graph compilation.
     #[doc(hidden)]
     pub fn set_quiescence_test_gate_path_for_test(path: Option<&Path>) {
@@ -2402,6 +2468,13 @@ impl SandboxGainChain {
         QUIESCENCE_TEST_GATE_PATH
             .get()
             .and_then(|gate| gate.lock().ok().and_then(|path| path.clone()))
+    }
+
+    /// Returns the exact spawned helper PID for the parent-death regression.
+    #[cfg(feature = "test-activation-publisher")]
+    #[doc(hidden)]
+    pub fn child_pid_for_test(&self) -> u32 {
+        self.child.lock().unwrap().as_ref().unwrap().id()
     }
 
     /// Starts the deterministic quiescence-test child with its separate gate mapping.
@@ -2601,6 +2674,9 @@ impl SandboxGainChain {
             });
         self.transport.end_output_read(watermark);
         if valid {
+            #[cfg(feature = "test-activation-publisher")]
+            self.validated_watermark_for_test
+                .store(watermark, Ordering::Release);
             self.quiesce_complete.store(true, Ordering::Release);
             SandboxActivationQuiesceStatus::Ready
         } else {
@@ -3241,10 +3317,12 @@ impl SandboxGainChain {
             recovery_render_minimum,
             recovery_ack_generation,
             strict_receipt_certificate,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-activation-publisher"))]
             submission_test_barrier: SubmissionTestBarrier::default(),
             quiesce_watermark: AtomicU64::new(0),
             quiesce_complete: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "test-activation-publisher")]
+            validated_watermark_for_test: AtomicU64::new(0),
             quiesce_recreate_required: std::sync::atomic::AtomicBool::new(false),
             stream_epoch: AtomicU64::new(1),
             render_cursor: AtomicU64::new(0),
@@ -5167,7 +5245,7 @@ impl SandboxGainChain {
                 ready: false,
             };
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-activation-publisher"))]
         self.submission_test_barrier.after_admission();
         let previous_frames = self.last_block_frames.load(Ordering::Acquire);
         let block = self.reject_subspan_packet(frames, outputs, previous_frames);
@@ -5417,7 +5495,7 @@ impl SandboxGainChain {
             outputs.zero(frames.min(self.block_frames));
             return SandboxBlockStatus::Failed;
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-activation-publisher"))]
         self.submission_test_barrier.after_admission();
         let output_frames = self
             .last_block_frames
@@ -6753,7 +6831,7 @@ fn run_audio_child_with_delay<D: ChildDelayLine>(
     let mut pending_continuity: Option<PendingContinuity> = None;
     let mut last_continuity_generation = 0_u64;
     let _scheduling = AudioWorkerScheduling::enter_pro_audio();
-    while child_process_health_allows_work(transport.health().load(Ordering::Acquire)) {
+    'audio: while child_process_health_allows_work(transport.health().load(Ordering::Acquire)) {
         if parent.parent_is_gone() {
             break;
         }
@@ -6890,9 +6968,12 @@ fn run_audio_child_with_delay<D: ChildDelayLine>(
             && mmap_owner_load(gate) == protocol_v2::SlotOwner::Empty as u32
         {
             mmap_owner_store(gate, protocol_v2::SlotOwner::Ready);
-            while mmap_owner_load(gate) != protocol_v2::SlotOwner::Writing as u32
-                && child_process_health_allows_work(transport.health().load(Ordering::Acquire))
-            {
+            while mmap_owner_load(gate) != protocol_v2::SlotOwner::Writing as u32 {
+                if !child_process_health_allows_work(transport.health().load(Ordering::Acquire))
+                    || parent.parent_is_gone()
+                {
+                    break 'audio;
+                }
                 std::thread::yield_now();
             }
         }

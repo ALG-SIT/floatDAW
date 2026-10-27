@@ -7937,17 +7937,25 @@ mod offline_graph_cache_tests {
             graph,
             prepared: Vec::new(),
         }));
-        // The local fallback models a loader independently of process() count:
-        // its samples become available only after wall time since restoration.
+        // A helper-or-local control producer models loader readiness independently
+        // of process() count, making samples available after wall time.
         let loader = thread::spawn(move || {
             thread::sleep(Duration::from_millis(100));
-            assert!(
-                chain.push_parameter_event(float_plugin_sandbox::SandboxParameterEvent {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                if chain.push_parameter_event(float_plugin_sandbox::SandboxParameterEvent {
                     sample_offset: 0,
                     parameter_id: 0,
                     value: 1.0,
-                })
-            );
+                }) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "loader gain event was not accepted within one second"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
         });
         let started = Instant::now();
         let render = render_project_snapshot(
