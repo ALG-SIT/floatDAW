@@ -1163,6 +1163,7 @@ enum CompileProfile {
     StrictSupported,
     SemanticTrackFader,
     SemanticMultiTrackFader,
+    SemanticCompressorMakeup,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -1432,6 +1433,12 @@ impl GraphCompiler {
         self
     }
 
+    /// Selects the semantic compressor makeup automation profile.
+    pub fn with_semantic_compressor_makeup_profile(mut self) -> Self {
+        self.profile = CompileProfile::SemanticCompressorMakeup;
+        self
+    }
+
     /// Sets the largest block a sandboxed plug-in processes in one call.
     ///
     /// A sandbox returns each call's audio on the following call, so this is also
@@ -1503,7 +1510,9 @@ impl GraphCompiler {
             let mut active_lane_seen = false;
             if matches!(
                 self.profile,
-                CompileProfile::SemanticTrackFader | CompileProfile::SemanticMultiTrackFader
+                CompileProfile::SemanticTrackFader
+                    | CompileProfile::SemanticMultiTrackFader
+                    | CompileProfile::SemanticCompressorMakeup
             ) && project.loop_region().enabled()
             {
                 return Err(GraphCompileError::UnsupportedProfile {
@@ -1511,6 +1520,7 @@ impl GraphCompiler {
                     reason: "looped track-fader automation is not qualified",
                 });
             }
+            let mut plugin_targets = std::collections::HashSet::new();
             for track in project.tracks() {
                 let mut track_active_lane_seen = false;
                 if track.kind() == TrackKind::Midi {
@@ -1543,6 +1553,54 @@ impl GraphCompiler {
                             feature: "active automation",
                             reason: "the static profile requires automation changes to rebuild",
                         });
+                    }
+                    if self.profile == CompileProfile::SemanticCompressorMakeup {
+                        let valid = match lane.target() {
+                            AutomationTarget::TrackFader { track: target } => {
+                                let valid = track.kind() == TrackKind::Audio
+                                    && *target == track.id()
+                                    && !track_active_lane_seen;
+                                track_active_lane_seen = true;
+                                valid
+                            }
+                            AutomationTarget::Plugin {
+                                instance_id,
+                                stable_slot_id,
+                                plugin_id,
+                                param_id,
+                            } => {
+                                let effect = track.chain().iter().find(|effect| {
+                                    effect.id() == *instance_id
+                                        && effect.stable_slot_id() == stable_slot_id
+                                        && effect.plugin_id() == plugin_id
+                                });
+                                let metadata = float_core::builtin_effect_parameters(&plugin_id.id)
+                                    .and_then(|parameters| {
+                                        parameters.iter().find(|parameter| parameter.id == param_id)
+                                    });
+                                track.kind() == TrackKind::Audio
+                                    && effect.is_some()
+                                    && plugin_id.backend == float_core::PluginBackendKind::BuiltIn
+                                    && plugin_id.id == "float.comp"
+                                    && param_id == "makeup_gain_db"
+                                    && metadata.is_some_and(|parameter| {
+                                        lane.points().iter().all(|point| {
+                                            point.value.is_finite()
+                                                && (parameter.min..=parameter.max)
+                                                    .contains(&point.value)
+                                        })
+                                    })
+                                    && plugin_targets.insert((*instance_id, param_id.clone()))
+                            }
+                            AutomationTarget::TrackPan { .. } => false,
+                        };
+                        if !valid {
+                            return Err(GraphCompileError::UnsupportedProfile {
+                                feature: "active automation",
+                                reason: "only unique own-fader and exact built-in compressor makeup lanes are supported",
+                            });
+                        }
+                        continue;
                     }
                     if self.profile == CompileProfile::SemanticMultiTrackFader
                         && track_active_lane_seen
@@ -3290,6 +3348,20 @@ impl CompiledGraph {
                 .semantic_bundle
                 .as_ref()
                 .is_some_and(|bundle| bundle.profile == CompileProfile::SemanticMultiTrackFader)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compressor_makeup_contract_for_test(&self) -> bool {
+        self.semantic_contract_for_test()
+            && self
+                .semantic_bundle
+                .as_ref()
+                .is_some_and(|bundle| bundle.profile == CompileProfile::SemanticCompressorMakeup)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn semantic_model_eq_for_test(&self, other: &Self) -> bool {
+        self.semantic_bundle == other.semantic_bundle
     }
 
     #[cfg(test)]

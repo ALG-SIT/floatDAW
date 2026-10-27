@@ -2645,6 +2645,21 @@ impl EngineService {
         )
     }
 
+    /// Constructs the semantic compressor makeup automation profile.
+    pub fn new_with_semantic_compressor_makeup_profile(
+        bus: CommandBus,
+        media: PlaybackMedia,
+        event_capacity: usize,
+    ) -> Result<Self, EngineServiceError> {
+        Self::new_with_compiler(
+            bus,
+            media,
+            event_capacity,
+            GraphCompiler::new().with_semantic_compressor_makeup_profile(),
+            true,
+        )
+    }
+
     /// Constructs a project runtime without loading app-disabled plugin identifiers.
     pub fn new_with_plugin_exclusions(
         mut bus: CommandBus,
@@ -16056,3 +16071,12 @@ mod m1_semantic_service_tests;
 
 #[cfg(test)]
 mod m1_multi_profile_guard_tests;
+
+#[cfg(test)]
+mod m1_compressor_makeup_tests;
+
+#[cfg(test)]
+mod m1_compressor_makeup_history_tests;
+
+#[cfg(test)]
+mod m1_compressor_makeup_rejection_tests;
