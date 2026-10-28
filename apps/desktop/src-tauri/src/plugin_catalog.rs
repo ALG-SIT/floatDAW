@@ -300,6 +300,10 @@ impl PluginCatalogManager {
         settings: &crate::settings::PluginSettings,
         lock_wait_timeout: Duration,
     ) -> Result<u64, String> {
+        #[cfg(test)]
+        if intercept_admission() {
+            return Ok(0);
+        }
         let mut state = self.lock_state();
         if state.started.is_some() {
             if scan_slot_expired(state.started) {
@@ -523,6 +527,44 @@ impl PluginCatalogManager {
     pub(crate) fn subscriber_count_for_test(&self) -> usize {
         self.lock_state().subscribers.len()
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static ADMISSION_COUNT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct AdmissionGuard;
+
+#[cfg(test)]
+impl AdmissionGuard {
+    pub(crate) fn new() -> Self {
+        ADMISSION_COUNT.with(|count| assert!(count.replace(Some(0)).is_none()));
+        Self
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        ADMISSION_COUNT.with(|count| count.get().expect("admission guard is active"))
+    }
+}
+
+#[cfg(test)]
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        ADMISSION_COUNT.with(|count| count.set(None));
+    }
+}
+
+#[cfg(test)]
+fn intercept_admission() -> bool {
+    ADMISSION_COUNT.with(|count| match count.get() {
+        Some(value) => {
+            count.set(Some(value + 1));
+            true
+        }
+        None => false,
+    })
 }
 
 fn snapshot_of(state: &CatalogState) -> PluginCatalogSnapshot {

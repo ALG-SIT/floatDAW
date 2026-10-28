@@ -95,11 +95,15 @@ pub fn work_root() -> std::path::PathBuf {
     std::env::temp_dir().join(identifier).join("working")
 }
 
+pub(crate) fn builtin_only_catalog(no_audio: bool, music_engine: Option<&std::ffi::OsStr>) -> bool {
+    no_audio && music_engine == Some(std::ffi::OsStr::new("1"))
+}
+
 fn headless_catalog(
     no_audio: bool,
     music_engine: Option<&std::ffi::OsStr>,
 ) -> Option<crate::plugin_catalog::PluginCatalogManager> {
-    if no_audio && music_engine == Some(std::ffi::OsStr::new("1")) {
+    if builtin_only_catalog(no_audio, music_engine) {
         None
     } else {
         Some(crate::plugin_catalog::PluginCatalogManager::default())

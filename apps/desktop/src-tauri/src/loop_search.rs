@@ -93,8 +93,50 @@ struct LoopIndex {
     last_error: Option<String>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static ADMISSION_COUNT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct AdmissionGuard;
+
+#[cfg(test)]
+impl AdmissionGuard {
+    pub(crate) fn new() -> Self {
+        ADMISSION_COUNT.with(|count| assert!(count.replace(Some(0)).is_none()));
+        Self
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        ADMISSION_COUNT.with(|count| count.get().expect("admission guard is active"))
+    }
+}
+
+#[cfg(test)]
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        ADMISSION_COUNT.with(|count| count.set(None));
+    }
+}
+
+#[cfg(test)]
+fn intercept_admission() -> bool {
+    ADMISSION_COUNT.with(|count| match count.get() {
+        Some(value) => {
+            count.set(Some(value + 1));
+            true
+        }
+        None => false,
+    })
+}
+
 /// Starts a low-priority worker that incrementally refreshes the persistent index.
 pub(crate) fn start_background_indexer(config_dir: PathBuf) {
+    #[cfg(test)]
+    if intercept_admission() {
+        return;
+    }
     if INDEXER_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }

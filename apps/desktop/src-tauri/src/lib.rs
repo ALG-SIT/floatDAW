@@ -2006,22 +2006,13 @@ fn initialize_desktop_runtime(
         "desktop startup must not run on the main thread"
     );
 
-    // Discover installed plug-ins as soon as the startup worker begins, before
-    // project selection or engine construction. Catalog restore is cheap and
-    // preserves the last known entries while changed/new VST3 bundles are
-    // inspected in the catalog's isolated background worker.
     let config_dir = config_dir_for_app(&app).map_err(std::io::Error::other)?;
-    if let Some(catalog) = app.try_state::<crate::plugin_catalog::PluginCatalogManager>() {
-        let settings = crate::settings::load_settings(&config_dir.join("settings.json"))
-            .unwrap_or_else(|_| crate::settings::AppSettings::default());
-        let _ = catalog.restore_cache(&config_dir, &settings.plugins.disabled);
-        // A scan may already be active if another startup path requested it;
-        // never create a second scanner worker.
-        let _ = catalog.start_scan(&settings.plugins);
-    }
-
-    // Background loop indexing shares this startup worker and config root.
-    crate::loop_search::start_background_indexer(config_dir.clone());
+    let builtin_only = crate::headless::builtin_only_catalog(
+        args.no_audio,
+        std::env::var_os("FLOAT_MUSIC_MAKING_ENGINE").as_deref(),
+    );
+    let catalog = app.try_state::<crate::plugin_catalog::PluginCatalogManager>();
+    discover_native_startup(&config_dir, catalog.as_deref(), builtin_only);
 
     if args.project.is_none() {
         launch_document.set_state(StartupPhase::Hub, None);
@@ -2032,7 +2023,13 @@ fn initialize_desktop_runtime(
         loop {
             let selected = select_project_dir(args, launch_document)?;
             launch_document.set_state(StartupPhase::Loading, None);
-            match initialize_selected_runtime(app.clone(), args, launch_document, selected) {
+            match initialize_selected_runtime(
+                app.clone(),
+                args,
+                launch_document,
+                selected,
+                builtin_only,
+            ) {
                 Ok(()) => return Ok(()),
                 Err(error) => {
                     launch_document.set_state(StartupPhase::Error, Some(error.to_string()))
@@ -2041,7 +2038,51 @@ fn initialize_desktop_runtime(
         }
     }
     let selected = select_project_dir(args, launch_document)?;
-    initialize_selected_runtime(app, args, launch_document, selected)
+    initialize_selected_runtime(app, args, launch_document, selected, builtin_only)
+}
+
+fn discover_native_startup(
+    config_dir: &Path,
+    catalog: Option<&crate::plugin_catalog::PluginCatalogManager>,
+    builtin_only: bool,
+) {
+    if let Some(catalog) = catalog {
+        let settings = crate::settings::load_settings(&config_dir.join("settings.json"))
+            .unwrap_or_else(|_| crate::settings::AppSettings::default());
+        if builtin_only {
+            catalog.seed_builtin_only(&settings.plugins.disabled);
+        } else {
+            let _ = catalog.restore_cache(config_dir, &settings.plugins.disabled);
+            let _ = catalog.start_scan(&settings.plugins);
+        }
+    }
+    if !builtin_only {
+        crate::loop_search::start_background_indexer(config_dir.to_path_buf());
+    }
+}
+
+fn selected_boot_options(
+    selected: SelectedProject,
+    app_version: String,
+    config_dir: PathBuf,
+    work_root: PathBuf,
+    no_audio: bool,
+    catalog: Option<crate::plugin_catalog::PluginCatalogManager>,
+    builtin_only: bool,
+) -> BootOptions {
+    BootOptions {
+        project_dir: selected.path,
+        force_new: selected.force_new,
+        app_version,
+        config_dir,
+        work_root,
+        audio: if no_audio {
+            AudioMode::Null
+        } else {
+            AudioMode::Device
+        },
+        plugin_catalog: if builtin_only { None } else { catalog },
+    }
 }
 
 fn initialize_selected_runtime(
@@ -2049,22 +2090,18 @@ fn initialize_selected_runtime(
     args: &LaunchArgs,
     launch_document: &LaunchDocument,
     selected: SelectedProject,
+    builtin_only: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let options = BootOptions {
-        project_dir: selected.path,
-        force_new: selected.force_new,
-        app_version: app.package_info().version.to_string(),
-        config_dir: config_dir_for_app(&app).map_err(std::io::Error::other)?,
-        work_root: crate::headless::work_root(),
-        audio: if args.no_audio {
-            AudioMode::Null
-        } else {
-            AudioMode::Device
-        },
-        plugin_catalog: app
-            .try_state::<crate::plugin_catalog::PluginCatalogManager>()
+    let options = selected_boot_options(
+        selected,
+        app.package_info().version.to_string(),
+        config_dir_for_app(&app).map_err(std::io::Error::other)?,
+        crate::headless::work_root(),
+        args.no_audio,
+        app.try_state::<crate::plugin_catalog::PluginCatalogManager>()
             .map(|catalog| catalog.inner().clone()),
-    };
+        builtin_only,
+    );
     let booted = if args.dialogs_allowed() {
         boot_runtime(&options, &DialogPrompter { app: &app })
     } else {
@@ -2587,19 +2624,71 @@ mod startup_tests {
             .unwrap(),
         )
         .unwrap();
-        let booted = boot_runtime(
-            &BootOptions {
-                project_dir: directory.path().join("catalog-boot"),
+        let scan_guard = crate::plugin_catalog::AdmissionGuard::new();
+        let index_guard = crate::loop_search::AdmissionGuard::new();
+        let music = Some(std::ffi::OsStr::new("1"));
+        for (no_audio, engine) in [(true, None), (false, music)] {
+            let catalog = crate::plugin_catalog::PluginCatalogManager::default();
+            let scan_before = scan_guard.count();
+            let index_before = index_guard.count();
+            let builtin_only = crate::headless::builtin_only_catalog(no_audio, engine);
+            discover_native_startup(&config, Some(&catalog), builtin_only);
+            assert_eq!(scan_guard.count() - scan_before, 1);
+            assert_eq!(index_guard.count() - index_before, 1);
+            let options = selected_boot_options(
+                SelectedProject {
+                    path: directory.path().join("ordinary"),
+                    force_new: true,
+                },
+                "test".into(),
+                config.clone(),
+                directory.path().join("work"),
+                no_audio,
+                Some(catalog),
+                builtin_only,
+            );
+            assert!(options.plugin_catalog.is_some());
+            assert!(if no_audio {
+                matches!(options.audio, AudioMode::Null)
+            } else {
+                matches!(options.audio, AudioMode::Device)
+            });
+        }
+        let catalog = crate::plugin_catalog::PluginCatalogManager::default();
+        let builtin_only = crate::headless::builtin_only_catalog(true, music);
+        let scan_before = scan_guard.count();
+        let index_before = index_guard.count();
+        discover_native_startup(&config, Some(&catalog), builtin_only);
+        let app_snapshot = catalog.snapshot();
+        let app_has_builtin = app_snapshot
+            .plugins
+            .iter()
+            .any(|p| p.id == "builtin:float.synth" && p.available && p.enabled);
+        let app_has_foreign = app_snapshot.plugins.iter().any(|p| p.id == id);
+        let options = selected_boot_options(
+            SelectedProject {
+                path: directory.path().join("catalog-boot"),
                 force_new: true,
-                app_version: "test".into(),
-                config_dir: config,
-                work_root: directory.path().join("work"),
-                audio: AudioMode::Null,
-                plugin_catalog: None,
             },
-            &crate::boot::NonInteractivePrompter::default(),
-        )
-        .unwrap();
+            "test".into(),
+            config,
+            directory.path().join("work"),
+            true,
+            Some(catalog),
+            builtin_only,
+        );
+        assert_eq!(scan_guard.count() - scan_before, 0);
+        assert_eq!(index_guard.count() - index_before, 0);
+        assert!(app_has_builtin);
+        assert!(!app_has_foreign);
+        assert!(matches!(options.audio, AudioMode::Null));
+        assert!(options.plugin_catalog.is_none());
+        let scan_before = scan_guard.count();
+        let index_before = index_guard.count();
+        let booted =
+            boot_runtime(&options, &crate::boot::NonInteractivePrompter::default()).unwrap();
+        assert_eq!(scan_guard.count(), scan_before);
+        assert_eq!(index_guard.count(), index_before);
         let snapshot = booted.runtime.catalog.snapshot();
         assert!(
             snapshot
