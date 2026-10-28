@@ -285,7 +285,67 @@ pub struct RtEventSender {
     overflow_generation: Arc<AtomicU64>,
 }
 
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RtEventSenderSnapshot {
+    pub(crate) fifo_occupied: usize,
+    fifo_next: usize,
+    fifo_targets: Vec<(u8, Option<InstanceId>)>,
+    overflow_generation: u64,
+    overflow: Vec<OverflowSlotSnapshot>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+struct OverflowSlotSnapshot {
+    acknowledged: u64,
+    state: u8,
+    sequence: u64,
+    sample_offset: u32,
+    target_high: u64,
+    target_low: u64,
+    event_kind: u8,
+    parameter: u64,
+    write: u8,
+    value_bits: u64,
+}
+
 impl RtEventSender {
+    // The caller must ensure no callback executes during these loads.
+    #[cfg(test)]
+    pub(crate) fn snapshot_for_test(&self) -> RtEventSenderSnapshot {
+        RtEventSenderSnapshot {
+            fifo_occupied: self.fifo_targets.len() - self.producer.slots(),
+            fifo_next: self.fifo_next,
+            fifo_targets: self
+                .fifo_targets
+                .iter()
+                .map(|target| match target {
+                    PendingControlTarget::None => (0, None),
+                    PendingControlTarget::Instance(instance) => (1, Some(*instance)),
+                    PendingControlTarget::All => (2, None),
+                })
+                .collect(),
+            overflow_generation: self.overflow_generation.load(Ordering::Acquire),
+            overflow: self
+                .overflow
+                .iter()
+                .map(|slot| OverflowSlotSnapshot {
+                    acknowledged: slot.acknowledged.load(Ordering::Acquire),
+                    state: slot.state.load(Ordering::Acquire),
+                    sequence: slot.sequence.load(Ordering::Acquire),
+                    sample_offset: slot.sample_offset.load(Ordering::Relaxed),
+                    target_high: slot.target_high.load(Ordering::Relaxed),
+                    target_low: slot.target_low.load(Ordering::Relaxed),
+                    event_kind: slot.event_kind.load(Ordering::Relaxed),
+                    parameter: slot.parameter.load(Ordering::Relaxed),
+                    write: slot.write.load(Ordering::Relaxed),
+                    value_bits: slot.value_bits.load(Ordering::Relaxed),
+                })
+                .collect(),
+        }
+    }
+
     /// Enqueues one validated event for the next callback block.
     pub fn send(&mut self, block_frames: u32, event: BlockEvent) -> Result<(), EventQueueError> {
         if self.strict_supported_profile
@@ -1331,5 +1391,21 @@ mod pending_capture_identity_tests {
         }
         assert!(sender.send(8, event(a, 0, f64::NAN)).is_err());
         assert!(!sender.has_pending_for(a));
+    }
+}
+
+#[cfg(test)]
+mod sender_snapshot_calibration {
+    use super::event_queue;
+
+    #[test]
+    fn sequence_and_acknowledgement_changes_are_observable() {
+        let (sender, _receiver) = event_queue(1);
+        let original = sender.snapshot_for_test();
+        let mut changed = original.clone();
+        changed.overflow[0].sequence += 2;
+        changed.overflow[0].acknowledged += 2;
+        assert_ne!(changed, original);
+        assert_eq!(sender.snapshot_for_test(), original);
     }
 }

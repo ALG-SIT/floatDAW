@@ -1145,6 +1145,8 @@ pub struct PluginHealthSnapshot {
 pub struct GraphCompiler {
     precompile_cache: Arc<Mutex<PrecompileCache>>,
     project_dir: Option<PathBuf>,
+    captured_state_locations: HashMap<(InstanceId, String), PathBuf>,
+    captured_effect_bindings: Vec<CapturedEffectBinding>,
     disabled_backends: DisabledPluginBackends,
     disabled_plugins: std::collections::HashSet<String>,
     /// Largest render block handed to a sandboxed plug-in; `0` means the default.
@@ -1154,6 +1156,15 @@ pub struct GraphCompiler {
     /// Whether Audio Unit children should request the offline-render property.
     offline_rendering: bool,
     profile: CompileProfile,
+}
+
+#[derive(Clone)]
+struct CapturedEffectBinding {
+    before: float_core::EffectInstance,
+    after: float_core::EffectInstance,
+    state_ref: float_core::StateBlobRef,
+    project_dir: PathBuf,
+    verified_bytes: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1167,6 +1178,7 @@ enum CompileProfile {
     SemanticTrackPan,
     SemanticBusFader,
     SemanticBusPan,
+    SemanticSelfClap,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -1395,6 +1407,8 @@ impl GraphCompiler {
         Self {
             precompile_cache: Arc::new(Mutex::new(PrecompileCache::default())),
             project_dir: None,
+            captured_state_locations: HashMap::new(),
+            captured_effect_bindings: Vec::new(),
             disabled_backends: DisabledPluginBackends::from_env(),
             disabled_plugins: Default::default(),
             max_block_frames: 0,
@@ -1409,6 +1423,8 @@ impl GraphCompiler {
         Self {
             precompile_cache: Arc::new(Mutex::new(PrecompileCache::default())),
             project_dir: Some(project_dir.into()),
+            captured_state_locations: HashMap::new(),
+            captured_effect_bindings: Vec::new(),
             disabled_backends: DisabledPluginBackends::from_env(),
             disabled_plugins: Default::default(),
             max_block_frames: 0,
@@ -1420,6 +1436,81 @@ impl GraphCompiler {
 
     pub(crate) fn project_dir(&self) -> Option<&std::path::Path> {
         self.project_dir.as_deref()
+    }
+
+    pub(crate) fn register_captured_state_location(
+        &mut self,
+        before: float_core::EffectInstance,
+        after: float_core::EffectInstance,
+        state_ref: float_core::StateBlobRef,
+        project_dir: &std::path::Path,
+        verified_bytes: Vec<u8>,
+    ) {
+        if self.profile == CompileProfile::SemanticSelfClap {
+            self.captured_state_locations.insert(
+                (after.id(), state_ref.hash.clone()),
+                project_dir.to_path_buf(),
+            );
+            if before.plugin_id().backend != float_core::PluginBackendKind::Clap
+                || before.plugin_id().id != "dev.floatdaw.self-eq"
+                || before.id() != after.id()
+                || before.plugin_id() != after.plugin_id()
+            {
+                return;
+            }
+            // A verified copy of the same blob keeps earlier descriptor proofs usable
+            // after Save As, even if the previous project directory disappears.
+            for binding in &mut self.captured_effect_bindings {
+                if binding.after.id() == after.id()
+                    && binding.state_ref == state_ref
+                    && binding.verified_bytes == verified_bytes
+                {
+                    binding.project_dir = project_dir.to_path_buf();
+                }
+            }
+            if before != after {
+                self.captured_effect_bindings.push(CapturedEffectBinding {
+                    before,
+                    after,
+                    state_ref,
+                    project_dir: project_dir.to_path_buf(),
+                    verified_bytes,
+                });
+            }
+        }
+    }
+
+    fn captured_effect_equivalent(
+        &self,
+        before: &float_core::EffectInstance,
+        after: &float_core::EffectInstance,
+    ) -> bool {
+        if before == after {
+            return true;
+        }
+        let mut reachable = vec![before];
+        let mut cursor = 0;
+        while cursor < reachable.len() {
+            let current = reachable[cursor];
+            for binding in &self.captured_effect_bindings {
+                if &binding.before != current
+                    || binding.after.id() != after.id()
+                    || binding.after.state_ref() != Some(&binding.state_ref)
+                    || !float_persist::load_plugin_state(&binding.project_dir, &binding.state_ref)
+                        .is_ok_and(|bytes| bytes == binding.verified_bytes)
+                {
+                    continue;
+                }
+                if &binding.after == after {
+                    return true;
+                }
+                if !reachable.contains(&&binding.after) {
+                    reachable.push(&binding.after);
+                }
+            }
+            cursor += 1;
+        }
+        false
     }
 
     /// Overrides the environment-derived backend bypass set (tests, degrade matrix).
@@ -1471,6 +1562,12 @@ impl GraphCompiler {
     /// Selects own Audio and Bus pan and fader, plus compressor makeup automation.
     pub fn with_semantic_bus_pan_profile(mut self) -> Self {
         self.profile = CompileProfile::SemanticBusPan;
+        self
+    }
+
+    /// Selects static built-in and self-EQ CLAP chains with zero hosted latency.
+    pub fn with_semantic_self_clap_profile(mut self) -> Self {
+        self.profile = CompileProfile::SemanticSelfClap;
         self
     }
 
@@ -1528,19 +1625,62 @@ impl GraphCompiler {
         self.compile_reusing(project, media, generation, &BuiltinProcessorPool::default())
     }
 
-    /// Compiles a graph that adopts still-matching built-in processors from `pool`.
-    ///
-    /// This is what keeps a reverb tail alive across a structural edit. Only pass a
-    /// pool taken from the graph this compile will replace: the adopted processors
-    /// are the live ones, so applying parameters to them is immediately audible, and
-    /// a proposal that may never commit must not do that.
-    pub fn compile_reusing(
+    pub(crate) fn is_semantic_self_clap_profile(&self) -> bool {
+        self.profile == CompileProfile::SemanticSelfClap
+    }
+
+    pub(crate) fn validate_self_clap_rebuild(
         &self,
-        project: &Project,
-        media: &PlaybackMedia,
-        generation: u64,
-        pool: &BuiltinProcessorPool,
-    ) -> Result<CompiledGraph, GraphCompileError> {
+        before: &Project,
+        after: &Project,
+    ) -> Result<(), GraphCompileError> {
+        if !self.is_semantic_self_clap_profile() {
+            return Ok(());
+        }
+        self.validate_compile_profile(after)?;
+        if before.meta().sample_rate() != after.meta().sample_rate()
+            || before.meta().tempo_map() != after.meta().tempo_map()
+            || before.loop_region() != after.loop_region()
+        {
+            return Err(GraphCompileError::UnsupportedProfile {
+                feature: "self-CLAP timing change",
+                reason: "sample rate, tempo map and loop must remain unchanged",
+            });
+        }
+        let owns_self_eq = |track: &&float_core::Track| {
+            track.chain().iter().any(|effect| {
+                effect.plugin_id().backend == float_core::PluginBackendKind::Clap
+                    && effect.plugin_id().id == "dev.floatdaw.self-eq"
+            })
+        };
+        let old = before
+            .tracks()
+            .iter()
+            .filter(owns_self_eq)
+            .collect::<Vec<_>>();
+        let new = after
+            .tracks()
+            .iter()
+            .filter(owns_self_eq)
+            .collect::<Vec<_>>();
+        if old.len() != new.len()
+            || old.iter().any(|track| {
+                !new.iter().any(|candidate| {
+                    candidate.id() == track.id()
+                        && candidate.kind() == track.kind()
+                        && candidate.chain() == track.chain()
+                })
+            })
+        {
+            return Err(GraphCompileError::UnsupportedProfile {
+                feature: "self-CLAP program change",
+                reason: "self-EQ track identity, kind and ordered effect descriptors must remain unchanged",
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_compile_profile(&self, project: &Project) -> Result<(), GraphCompileError> {
         if self.profile != CompileProfile::LegacyCompatible {
             let mut active_lane_seen = false;
             if matches!(
@@ -1551,6 +1691,7 @@ impl GraphCompiler {
                     | CompileProfile::SemanticTrackPan
                     | CompileProfile::SemanticBusFader
                     | CompileProfile::SemanticBusPan
+                    | CompileProfile::SemanticSelfClap
             ) && project.loop_region().enabled()
             {
                 return Err(GraphCompileError::UnsupportedProfile {
@@ -1568,6 +1709,16 @@ impl GraphCompiler {
                         reason: "the static profile supports Audio, Bus, and Master tracks",
                     });
                 }
+                if self.profile == CompileProfile::SemanticSelfClap
+                    && track.clips().iter().any(|clip| {
+                        matches!(&clip.content, float_core::ClipContent::Audio(audio) if audio.looped)
+                    })
+                {
+                    return Err(GraphCompileError::UnsupportedProfile {
+                        feature: "looped clip",
+                        reason: "looped audio is not qualified for the self-CLAP profile",
+                    });
+                }
                 for effect in track.chain() {
                     if !effect.enabled() {
                         return Err(GraphCompileError::UnsupportedProfile {
@@ -1575,19 +1726,54 @@ impl GraphCompiler {
                             reason: "every processor must be enabled in the static profile",
                         });
                     }
-                    if effect.plugin_id().backend != float_core::PluginBackendKind::BuiltIn {
+                    if effect.plugin_id().backend != float_core::PluginBackendKind::BuiltIn
+                        && !(self.profile == CompileProfile::SemanticSelfClap
+                            && effect.plugin_id().backend == float_core::PluginBackendKind::Clap
+                            && effect.plugin_id().id == "dev.floatdaw.self-eq")
+                    {
                         return Err(GraphCompileError::UnsupportedProfile {
                             feature: "foreign processor",
                             reason: "foreign capability mappings are not qualified",
                         });
                     }
+                    if self.profile == CompileProfile::SemanticSelfClap
+                        && effect.plugin_id().backend == float_core::PluginBackendKind::Clap
+                        && effect.params().iter().any(|(name, value)| {
+                            !float_dsp::EQ_PARAMETERS.iter().any(|parameter| {
+                                parameter.id == name
+                                    && value.is_finite()
+                                    && (parameter.min..=parameter.max).contains(value)
+                            })
+                        })
+                    {
+                        return Err(GraphCompileError::UnsupportedProfile {
+                            feature: "self-CLAP parameter",
+                            reason: "self-EQ parameters must have valid IDs and values",
+                        });
+                    }
+                }
+                if self.profile == CompileProfile::SemanticSelfClap
+                    && track.chain().iter().any(|effect| {
+                        effect.plugin_id().backend == float_core::PluginBackendKind::Clap
+                    })
+                    && track.chain().iter().any(|effect| {
+                        effect.plugin_id().backend != float_core::PluginBackendKind::Clap
+                    })
+                {
+                    return Err(GraphCompileError::UnsupportedProfile {
+                        feature: "mixed backend chain",
+                        reason: "self-EQ chains cannot contain other backends",
+                    });
                 }
                 for lane in track
                     .automation()
                     .iter()
                     .filter(|lane| lane.state() == &AutomationLaneState::Active)
                 {
-                    if self.profile == CompileProfile::StrictSupported {
+                    if matches!(
+                        self.profile,
+                        CompileProfile::StrictSupported | CompileProfile::SemanticSelfClap
+                    ) {
                         return Err(GraphCompileError::UnsupportedProfile {
                             feature: "active automation",
                             reason: "the static profile requires automation changes to rebuild",
@@ -1710,6 +1896,23 @@ impl GraphCompiler {
                 });
             }
         }
+        Ok(())
+    }
+
+    /// Compiles a graph that adopts still-matching built-in processors from `pool`.
+    ///
+    /// This is what keeps a reverb tail alive across a structural edit. Only pass a
+    /// pool taken from the graph this compile will replace: the adopted processors
+    /// are the live ones, so applying parameters to them is immediately audible, and
+    /// a proposal that may never commit must not do that.
+    pub fn compile_reusing(
+        &self,
+        project: &Project,
+        media: &PlaybackMedia,
+        generation: u64,
+        pool: &BuiltinProcessorPool,
+    ) -> Result<CompiledGraph, GraphCompileError> {
+        self.validate_compile_profile(project)?;
         let block_frames = self.max_block_frames();
         let compiled_track_count = project
             .tracks()
@@ -1761,7 +1964,13 @@ impl GraphCompiler {
                     continue;
                 }
                 let state = if let Some(state_ref) = effect.state_ref() {
-                    let Some(project_dir) = &self.project_dir else {
+                    let captured_dir = (self.profile == CompileProfile::SemanticSelfClap)
+                        .then(|| {
+                            self.captured_state_locations
+                                .get(&(effect.id(), state_ref.hash.clone()))
+                        })
+                        .flatten();
+                    let Some(project_dir) = captured_dir.or(self.project_dir.as_ref()) else {
                         warnings.push(GraphCompileWarning {
                             code: "plugin_state_load_failed",
                             instance_id: effect.id(),
@@ -2295,15 +2504,35 @@ impl GraphCompiler {
                 }
             }
             let hosted_chain = if hosted_specs.len() == enabled_effects.len() && clap_only {
-                match self_clap_binary_path().and_then(|path| {
-                    RetainedClapChain::load(
-                        path,
-                        project.meta().sample_rate(),
-                        MAX_HOSTED_BLOCK_FRAMES,
-                        MAX_HOSTED_EVENTS,
-                        &hosted_specs,
-                    )
-                    .ok()
+                let retained = (self.profile == CompileProfile::SemanticSelfClap
+                    && !self.offline_rendering)
+                    .then(|| pool.hosted.get(&track.id()))
+                    .flatten()
+                    .filter(|entry| {
+                        entry.kind == track.kind()
+                            && entry.sample_rate == project.meta().sample_rate()
+                            && entry.effects.len() == track.chain().len()
+                            && entry
+                                .effects
+                                .iter()
+                                .zip(track.chain())
+                                .all(|(before, after)| {
+                                    self.captured_effect_equivalent(before, after)
+                                })
+                    })
+                    .map(|entry| Arc::clone(&entry.chain));
+                match retained.or_else(|| {
+                    self_clap_binary_path().and_then(|path| {
+                        RetainedClapChain::load(
+                            path,
+                            project.meta().sample_rate(),
+                            MAX_HOSTED_BLOCK_FRAMES,
+                            MAX_HOSTED_EVENTS,
+                            &hosted_specs,
+                        )
+                        .ok()
+                        .map(Arc::new)
+                    })
                 }) {
                     Some(chain) => {
                         processors = hosted_processors;
@@ -2377,7 +2606,7 @@ impl GraphCompiler {
                             continue;
                         }
                         if processors[processor].set_parameter_rt(
-                            hosted_chain.as_ref(),
+                            hosted_chain.as_deref(),
                             param_id,
                             points[0].value,
                             0,
@@ -2608,7 +2837,7 @@ impl GraphCompiler {
                         .map(CompiledProcessor::latency_samples)
                         .sum()
                 },
-                RetainedClapChain::latency_samples,
+                |chain| chain.latency_samples(),
             );
             let instrument_processors: Vec<usize> = processors
                 .iter()
@@ -2762,6 +2991,12 @@ impl GraphCompiler {
                 track.route_tap = Some(RouteTap::new());
             }
         }
+        if self.profile == CompileProfile::SemanticSelfClap && !warnings.is_empty() {
+            return Err(GraphCompileError::UnsupportedProfile {
+                feature: "processor loading",
+                reason: "the self-CLAP profile requires all processors to load without warnings",
+            });
+        }
         let semantic_bundle = if self.profile != CompileProfile::LegacyCompatible {
             Some(compile_semantic_bundle(project, &tracks, self.profile)?)
         } else {
@@ -2908,6 +3143,37 @@ fn compile_semantic_bundle(
 
     let mut caps = HashMap::new();
     for track in project.tracks() {
+        if profile == CompileProfile::SemanticSelfClap
+            && track
+                .chain()
+                .iter()
+                .any(|effect| effect.plugin_id().backend == float_core::PluginBackendKind::Clap)
+        {
+            let compiled = tracks.iter().find(|candidate| candidate.id == track.id());
+            let exact = compiled.is_some_and(|compiled| {
+                compiled
+                    .hosted_chain
+                    .as_ref()
+                    .is_some_and(|chain| chain.latency_samples() == 0)
+                    && compiled.processors.len() == track.chain().len()
+                    && compiled
+                        .processors
+                        .iter()
+                        .zip(track.chain())
+                        .enumerate()
+                        .all(|(index, (processor, effect))| {
+                            processor.instance_id == effect.id()
+                                && processor.plugin_id == effect.plugin_id().id
+                                && matches!(&processor.processor, CompiledProcessorKind::Hosted { chain_index, kind: HostedProcessorKind::Eq } if *chain_index == index)
+                        })
+            });
+            if !exact {
+                return Err(GraphCompileError::UnsupportedProfile {
+                    feature: "self-CLAP chain",
+                    reason: "the complete self-EQ chain must load with zero latency",
+                });
+            }
+        }
         for effect in track.chain() {
             let compiled_track = tracks.iter().find(|candidate| candidate.id == track.id());
             let processor = compiled_track.and_then(|candidate| {
@@ -3535,6 +3801,44 @@ impl CompiledGraph {
     }
 
     #[cfg(test)]
+    pub(crate) fn self_clap_contract_for_test(&self) -> bool {
+        self.semantic_contract_for_test()
+            && self
+                .semantic_bundle
+                .as_ref()
+                .is_some_and(|bundle| bundle.profile == CompileProfile::SemanticSelfClap)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inline_clap_identity_for_test(
+        &self,
+        instance: InstanceId,
+    ) -> Option<(usize, u32)> {
+        self.tracks.iter().find_map(|track| {
+            let chain = track.hosted_chain.as_ref()?;
+            track
+                .processors
+                .iter()
+                .any(|processor| {
+                    processor.instance_id == instance
+                        && matches!(&processor.processor, CompiledProcessorKind::Hosted { .. })
+                })
+                .then(|| (Arc::as_ptr(chain) as usize, chain.latency_samples()))
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn semantic_instance_latency_for_test(&self, instance: InstanceId) -> Option<u64> {
+        self.semantic_bundle
+            .as_ref()?
+            .caps
+            .get(&instance)?
+            .output_latency_frames
+            .get(&0)
+            .copied()
+    }
+
+    #[cfg(test)]
     pub(crate) fn builtin_processor_identity_for_test(
         &self,
         instance: InstanceId,
@@ -3727,7 +4031,7 @@ impl CompiledGraph {
             }) else {
                 return false;
             };
-            if !processor.set_parameter_rt(track.hosted_chain.as_ref(), parameter, *value, 0) {
+            if !processor.set_parameter_rt(track.hosted_chain.as_deref(), parameter, *value, 0) {
                 return false;
             }
         }
@@ -3942,6 +4246,32 @@ impl CompiledGraph {
                 }
             }
         }
+        let mut hosted = HashMap::new();
+        if self
+            .semantic_bundle
+            .as_ref()
+            .is_some_and(|bundle| bundle.profile == CompileProfile::SemanticSelfClap)
+        {
+            for compiled in &self.tracks {
+                if let (Some(chain), Some(track)) = (
+                    compiled.hosted_chain.as_ref(),
+                    live_project
+                        .tracks()
+                        .iter()
+                        .find(|track| track.id() == compiled.id),
+                ) {
+                    hosted.insert(
+                        compiled.id,
+                        PooledHostedChain {
+                            effects: track.chain().to_vec(),
+                            kind: track.kind(),
+                            sample_rate: self.sample_rate,
+                            chain: Arc::clone(chain),
+                        },
+                    );
+                }
+            }
+        }
         let clip_readers = self
             .tracks
             .iter()
@@ -3969,6 +4299,7 @@ impl CompiledGraph {
             state_lease: Arc::clone(&self.state_lease),
             entries,
             foreign,
+            hosted,
             clip_readers,
             transport_sample: (sample != i64::MIN).then_some(sample),
             track_delays: self
@@ -4016,6 +4347,13 @@ impl CompiledGraph {
 
     /// Applies graph-shape-invariant project parameters through RT-safe atomics.
     pub(crate) fn update_parameters(&self, project: &Project) -> bool {
+        if self
+            .semantic_bundle
+            .as_ref()
+            .is_some_and(|bundle| bundle.profile == CompileProfile::SemanticSelfClap)
+        {
+            return false;
+        }
         if self.tracks.len() != project.tracks().len() {
             return false;
         }
@@ -4096,7 +4434,7 @@ impl CompiledGraph {
                 processor.set_bypassed(!effect.enabled());
                 for (parameter, value) in effect.params() {
                     if !processor.set_parameter_rt(
-                        compiled.hosted_chain.as_ref(),
+                        compiled.hosted_chain.as_deref(),
                         parameter,
                         *value,
                         0,
@@ -4678,7 +5016,7 @@ impl CompiledGraph {
             track.hosted_chain.is_some()
                 && track.processors.iter().any(|processor| {
                     processor.instance_id == instance
-                        && matches!(processor.processor, CompiledProcessorKind::Hosted { .. })
+                        && matches!(&processor.processor, CompiledProcessorKind::Hosted { .. })
                 })
         })
     }
@@ -4838,6 +5176,40 @@ impl CompiledGraph {
         }
         #[cfg(all(test, feature = "test-clap-lifecycle"))]
         a1_error_contract_tests::apply_start_fault(self);
+    }
+
+    pub(crate) fn start_processing_reusing(&self, previous: Option<&Self>) {
+        for track in &self.tracks {
+            if let Some(chain) = &track.hosted_chain
+                && !previous.is_some_and(|graph| {
+                    graph.tracks.iter().any(|other| {
+                        other
+                            .hosted_chain
+                            .as_ref()
+                            .is_some_and(|other_chain| Arc::ptr_eq(chain, other_chain))
+                    })
+                })
+            {
+                let _ = chain.start_processing();
+            }
+        }
+        #[cfg(all(test, feature = "test-clap-lifecycle"))]
+        a1_error_contract_tests::apply_start_fault(self);
+    }
+
+    pub(crate) fn stop_processing_reusing(&self, next: &Self) {
+        for track in &self.tracks {
+            if let Some(chain) = &track.hosted_chain
+                && !next.tracks.iter().any(|other| {
+                    other
+                        .hosted_chain
+                        .as_ref()
+                        .is_some_and(|other_chain| Arc::ptr_eq(chain, other_chain))
+                })
+            {
+                chain.stop_processing();
+            }
+        }
     }
 
     // Test callers run between blocks on the owning thread. Resolve the exact
@@ -5082,13 +5454,28 @@ impl CompiledGraph {
     /// while the callback keeps rendering it. Runtime in-place writes are tracked
     /// separately and invalidate that description.
     pub(crate) fn describes_processors_by_program(&self) -> bool {
-        self.semantic_bundle.is_some()
+        let Some(bundle) = &self.semantic_bundle else {
+            return false;
+        };
+        self.tracks.iter().all(|track| {
+            track.hosted_chain.is_none()
+                || (bundle.profile == CompileProfile::SemanticSelfClap
+                    && track
+                        .processors
+                        .iter()
+                        .enumerate()
+                        .all(|(index, processor)| {
+                            matches!(&processor.processor, CompiledProcessorKind::Hosted {
+                            chain_index, kind: HostedProcessorKind::Eq
+                        } if *chain_index == index)
+                        }))
+        })
     }
 
     /// Whether `candidate` may receive this graph's fixed-PDC history at adoption.
     ///
-    /// Only the explicit semantic Bus fader and Bus pan profiles are eligible. Its delays are fixed
-    /// by the prepared contract, so a later PDC recalculation cannot change them.
+    /// Semantic Bus fader and pan profiles, and matching self-CLAP profiles,
+    /// use delays fixed by the prepared contract.
     pub(crate) fn pdc_history_copy_applicable(&self, candidate: &Self) -> bool {
         let bus_fader = |graph: &Self| {
             graph.semantic_bundle.as_ref().is_some_and(|bundle| {
@@ -5098,8 +5485,13 @@ impl CompiledGraph {
                 )
             })
         };
-        bus_fader(self)
-            && bus_fader(candidate)
+        let self_clap = |graph: &Self| {
+            graph
+                .semantic_bundle
+                .as_ref()
+                .is_some_and(|bundle| bundle.profile == CompileProfile::SemanticSelfClap)
+        };
+        ((bus_fader(self) && bus_fader(candidate)) || (self_clap(self) && self_clap(candidate)))
             && self.sample_rate == candidate.sample_rate
             && self.tempo_map == candidate.tempo_map
             && self.last_pdc_failure().is_none()
@@ -5134,6 +5526,10 @@ impl CompiledGraph {
             };
             Some(lease)
         };
+        let allow_hosted = self
+            .semantic_bundle
+            .as_ref()
+            .is_some_and(|bundle| bundle.profile == CompileProfile::SemanticSelfClap);
         let send_base = candidate.tracks.len();
         // A separate source-program plan avoids tying send eligibility to the
         // source's main-output ring. The bounded fixed point handles nested buses
@@ -5161,6 +5557,8 @@ impl CompiledGraph {
                         source,
                         target,
                         target.kind == TrackKind::Bus,
+                        allow_hosted,
+                        false,
                     )
                 {
                     candidate.pdc_history_plan[source_base + index]
@@ -5181,10 +5579,25 @@ impl CompiledGraph {
                             source_index,
                             index,
                             source_base,
-                        ) && pdc_history_track_program_compatible(source, target, true)
+                        ) && pdc_history_track_program_compatible(
+                            source,
+                            target,
+                            true,
+                            allow_hosted,
+                            false,
+                        )
                     } else {
                         candidate.pdc_history_plan[source_base + index].load(Ordering::Relaxed)
                             == source_index + 1
+                            || (allow_hosted
+                                && target.kind == TrackKind::Audio
+                                && pdc_history_track_program_compatible(
+                                    source,
+                                    target,
+                                    false,
+                                    allow_hosted,
+                                    true,
+                                ))
                     };
                     program
                         && (target.kind != TrackKind::Bus || target.main_output_delay.delay() != 0)
@@ -7073,7 +7486,7 @@ impl CompiledGraph {
                             return;
                         }
                         track.processors[processor].set_parameter_event_rt(
-                            track.hosted_chain.as_ref(),
+                            track.hosted_chain.as_deref(),
                             parameter,
                             value,
                             event.sample_offset,
@@ -7092,7 +7505,7 @@ impl CompiledGraph {
                         lane.apply_write(write, value);
                     } else {
                         track.processors[processor].set_parameter_rt(
-                            track.hosted_chain.as_ref(),
+                            track.hosted_chain.as_deref(),
                             parameter_name,
                             value,
                             event.sample_offset,
@@ -7316,7 +7729,7 @@ impl CompiledGraph {
             }
             for &processor in &track.external_midi_processors {
                 let sent = track.processors[processor].note_on_external(
-                    track.hosted_chain.as_ref(),
+                    track.hosted_chain.as_deref(),
                     key,
                     velocity,
                     channel,
@@ -7336,7 +7749,7 @@ impl CompiledGraph {
             }
             for &processor in &track.external_midi_processors {
                 let sent = track.processors[processor].note_off_external(
-                    track.hosted_chain.as_ref(),
+                    track.hosted_chain.as_deref(),
                     key,
                     channel,
                     sample_offset,
@@ -7370,7 +7783,7 @@ impl CompiledGraph {
         }
         for &processor in &track.external_midi_processors {
             let sent = track.processors[processor].midi_event_external(
-                track.hosted_chain.as_ref(),
+                track.hosted_chain.as_deref(),
                 kind,
                 channel,
                 sample_offset,
@@ -7425,7 +7838,7 @@ impl CompiledGraph {
             {
                 if let Some(value) = lane.rendered_value(content_sample.max(0) as u64) {
                     processor.set_parameter_rt(
-                        track.hosted_chain.as_ref(),
+                        track.hosted_chain.as_deref(),
                         &lane.parameter,
                         value,
                         0,
@@ -7562,12 +7975,21 @@ impl Drop for CompiledGraph {
 ///
 /// Compares the live values each graph would use now: immutable source storage,
 /// clip geometry and fades, the adopted built-in instances, automation, mix, and
-/// PDC lags. Streaming cursors, foreign or hosted chains, and MIDI are not covered.
+/// PDC lags. Hosted EQ chains must be the same retained chain. Streaming cursors,
+/// foreign chains, and MIDI are not covered.
 fn pdc_history_track_program_compatible(
     source: &CompiledTrack,
     target: &CompiledTrack,
     ignore_bus_mix_automation: bool,
+    allow_hosted: bool,
+    ignore_own_output_mix: bool,
 ) -> bool {
+    let same_hosted_chain = match (&source.hosted_chain, &target.hosted_chain) {
+        (Some(source), Some(target)) => allow_hosted && Arc::ptr_eq(source, target),
+        _ => false,
+    };
+    let hosted_compatible =
+        (source.hosted_chain.is_none() && target.hosted_chain.is_none()) || same_hosted_chain;
     let load32 = |value: &AtomicU32| value.load(Ordering::Acquire);
     let load64 = |value: &AtomicU64| value.load(Ordering::Acquire);
     let flag = |value: &AtomicBool| value.load(Ordering::Acquire);
@@ -7577,8 +7999,7 @@ fn pdc_history_track_program_compatible(
         && source.sample_rate == target.sample_rate
         && source.staged.is_none()
         && target.staged.is_none()
-        && source.hosted_chain.is_none()
-        && target.hosted_chain.is_none()
+        && hosted_compatible
         && source.route_tap.is_none()
         && target.route_tap.is_none()
         && source.midi_notes.is_empty()
@@ -7590,8 +8011,9 @@ fn pdc_history_track_program_compatible(
         && load32(&source.compensated_delay) == load32(&target.compensated_delay)
         && load32(&source.mix_ramp_remaining) == 0
         && load32(&target.mix_ramp_remaining) == 0
-        && load64(&source.gain_db_bits) == load64(&target.gain_db_bits)
-        && load64(&source.pan_bits) == load64(&target.pan_bits)
+        && ((ignore_own_output_mix && source.kind == TrackKind::Audio && same_hosted_chain)
+            || (load64(&source.gain_db_bits) == load64(&target.gain_db_bits)
+                && load64(&source.pan_bits) == load64(&target.pan_bits)))
         && flag(&source.mute) == flag(&target.mute)
         && flag(&source.audible_by_solo) == flag(&target.audible_by_solo)
         && source.clips.len() == target.clips.len()
@@ -7605,7 +8027,9 @@ fn pdc_history_track_program_compatible(
             .processors
             .iter()
             .zip(&target.processors)
-            .all(|(source, target)| pdc_history_processor_compatible(source, target))
+            .all(|(source, target)| {
+                pdc_history_processor_compatible(source, target, same_hosted_chain)
+            })
         && source.automation.len() == target.automation.len()
         && source
             .automation
@@ -7699,20 +8123,34 @@ fn pdc_history_clip_compatible(source: &CompiledClip, target: &CompiledClip) -> 
         && fade(source.fade_out, target.fade_out)
 }
 
-/// Built-ins match only when the candidate adopted the same live instance.
+/// Processors match only when the candidate adopted the same live instance.
 fn pdc_history_processor_compatible(
     source: &CompiledProcessor,
     target: &CompiledProcessor,
+    same_hosted_chain: bool,
 ) -> bool {
     source.instance_id == target.instance_id
         && source.plugin_id == target.plugin_id
         && source.latency_samples() == target.latency_samples()
         && source.is_bypassed() == target.is_bypassed()
-        && matches!(
+        && (matches!(
             (&source.processor, &target.processor),
             (CompiledProcessorKind::BuiltIn(source), CompiledProcessorKind::BuiltIn(target))
                 if Arc::ptr_eq(source, target)
-        )
+        ) || (same_hosted_chain
+            && matches!(
+                (&source.processor, &target.processor),
+                (
+                    CompiledProcessorKind::Hosted {
+                        chain_index: source,
+                        kind: HostedProcessorKind::Eq,
+                    },
+                    CompiledProcessorKind::Hosted {
+                        chain_index: target,
+                        kind: HostedProcessorKind::Eq,
+                    }
+                ) if source == target
+            )))
 }
 
 fn pdc_history_values_compatible(
@@ -7765,7 +8203,7 @@ struct CompiledTrack {
     has_external_instrument: bool,
     automation: Vec<CompiledAutomation>,
     track_automation: Vec<CompiledTrackParam>,
-    hosted_chain: Option<RetainedClapChain>,
+    hosted_chain: Option<Arc<RetainedClapChain>>,
     chain_latency: std::sync::atomic::AtomicU32,
     compensated_delay: std::sync::atomic::AtomicU32,
     gain_db_bits: AtomicU64,
@@ -7917,7 +8355,7 @@ impl CompiledTrack {
                         true
                     }
                     _ => processor.midi_event_external(
-                        self.hosted_chain.as_ref(),
+                        self.hosted_chain.as_deref(),
                         MidiEventKind::ControlChange {
                             controller: 64,
                             value: 0,
@@ -7954,7 +8392,7 @@ impl CompiledTrack {
                                 true
                             }
                             _ => processor.note_off_external(
-                                self.hosted_chain.as_ref(),
+                                self.hosted_chain.as_deref(),
                                 key,
                                 channel,
                                 sample_offset,
@@ -8026,7 +8464,7 @@ impl CompiledTrack {
                 let controller = if next.is_multiple_of(2) { 64 } else { 123 };
                 if budget == 0
                     || !self.processors[processor].midi_event_external(
-                        self.hosted_chain.as_ref(),
+                        self.hosted_chain.as_deref(),
                         MidiEventKind::ControlChange {
                             controller,
                             value: 0,
@@ -8048,7 +8486,7 @@ impl CompiledTrack {
                     for &processor in &self.external_midi_processors {
                         if budget == 0
                             || !self.processors[processor].note_off_external(
-                                self.hosted_chain.as_ref(),
+                                self.hosted_chain.as_deref(),
                                 key,
                                 channel,
                                 sample_offset,
@@ -8108,7 +8546,7 @@ impl CompiledTrack {
                     .max(0) as u64,
             ) {
                 self.processors[lane.processor].set_parameter_rt(
-                    self.hosted_chain.as_ref(),
+                    self.hosted_chain.as_deref(),
                     &lane.parameter,
                     value,
                     0,
@@ -8525,7 +8963,7 @@ impl CompiledTrack {
             self.for_each_controller_chase(source_sample, |channel, kind| {
                 for &processor in &self.external_midi_processors {
                     let sent = self.processors[processor].midi_event_external(
-                        self.hosted_chain.as_ref(),
+                        self.hosted_chain.as_deref(),
                         kind,
                         channel,
                         sample_offset,
@@ -8540,7 +8978,7 @@ impl CompiledTrack {
                     if note.active_at(source_sample) {
                         for &processor in &self.external_midi_processors {
                             let sent = self.processors[processor].note_on_external(
-                                self.hosted_chain.as_ref(),
+                                self.hosted_chain.as_deref(),
                                 note.key,
                                 note.velocity,
                                 note.channel,
@@ -8558,7 +8996,7 @@ impl CompiledTrack {
             if event.event_at(source_sample) {
                 for &processor in &self.external_midi_processors {
                     let sent = self.processors[processor].midi_event_external(
-                        self.hosted_chain.as_ref(),
+                        self.hosted_chain.as_deref(),
                         event.kind,
                         event.channel,
                         sample_offset,
@@ -8573,7 +9011,7 @@ impl CompiledTrack {
             let note = &self.midi_notes[note_index];
             for &processor in &self.external_midi_processors {
                 let sent = self.processors[processor].note_off_external(
-                    self.hosted_chain.as_ref(),
+                    self.hosted_chain.as_deref(),
                     note.key,
                     note.channel,
                     sample_offset,
@@ -8587,7 +9025,7 @@ impl CompiledTrack {
             if !note.muted.load(Ordering::Acquire) {
                 for &processor in &self.external_midi_processors {
                     let sent = self.processors[processor].note_on_external(
-                        self.hosted_chain.as_ref(),
+                        self.hosted_chain.as_deref(),
                         note.key,
                         note.velocity,
                         note.channel,
@@ -8690,7 +9128,8 @@ fn atomic_max_f32(target: &std::sync::atomic::AtomicU32, value: f32) {
 /// new graph can adopt the live instance instead of building a fresh one.
 ///
 /// Unchanged sandbox processors are retained too, so unrelated edits preserve
-/// native windows and live state. Hosted CLAP chains remain independently owned.
+/// native windows and live state. The static self-CLAP profile also retains
+/// unchanged hosted chains from the graph that is actually rendering.
 ///
 /// An adopted processor is the one the callback is rendering right now, and a
 /// compile may be building a graph that is never published — a proposal, a batch
@@ -8706,7 +9145,15 @@ pub struct BuiltinProcessorPool {
     transport_sample: Option<i64>,
     track_delays: HashMap<TrackId, u32>,
     foreign: HashMap<InstanceId, PooledForeignProcessor>,
+    hosted: HashMap<TrackId, PooledHostedChain>,
     allow_foreign_mutable_updates: bool,
+}
+
+struct PooledHostedChain {
+    effects: Vec<float_core::EffectInstance>,
+    kind: TrackKind,
+    sample_rate: u32,
+    chain: Arc<RetainedClapChain>,
 }
 
 struct PooledClipReader {
@@ -8765,6 +9212,7 @@ impl BuiltinProcessorPool {
     /// compiling a draft that is later rejected cannot affect live audio.
     pub fn without_builtins(mut self) -> Self {
         self.entries.clear();
+        self.hosted.clear();
         self
     }
 
@@ -8796,6 +9244,8 @@ impl BuiltinProcessorPool {
     ) -> Self {
         for instance in instances {
             self.foreign.remove(&instance);
+            self.hosted
+                .retain(|_, entry| !entry.effects.iter().any(|effect| effect.id() == instance));
         }
         self
     }
@@ -11358,7 +11808,7 @@ fn apply_gain(sample: f32, gain: f32) -> f32 {
     if gain == 1.0 { sample } else { sample * gain }
 }
 
-fn self_clap_binary_path() -> Option<PathBuf> {
+pub(crate) fn self_clap_binary_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("FLOAT_SELF_CLAP_PATH").map(PathBuf::from)
         && path.is_file()
     {

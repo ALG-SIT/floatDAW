@@ -2714,6 +2714,21 @@ impl EngineService {
         )
     }
 
+    /// Constructs the static semantic profile with self-EQ CLAP chains.
+    pub fn new_with_semantic_self_clap_profile(
+        bus: CommandBus,
+        media: PlaybackMedia,
+        event_capacity: usize,
+    ) -> Result<Self, EngineServiceError> {
+        Self::new_with_compiler(
+            bus,
+            media,
+            event_capacity,
+            GraphCompiler::new().with_semantic_self_clap_profile(),
+            true,
+        )
+    }
+
     /// Constructs a project runtime without loading app-disabled plugin identifiers.
     pub fn new_with_plugin_exclusions(
         mut bus: CommandBus,
@@ -3446,6 +3461,15 @@ impl EngineService {
         else {
             unreachable!("propose context must return a draft");
         };
+        self.compiler
+            .validate_self_clap_rebuild(self.bus.project(), draft.project())?;
+        // An explicit preset load can reload native state even when the reference
+        // equals the current one. Recovery likewise cannot reuse a failed graph.
+        if self.compiler.is_semantic_self_clap_profile()
+            && (force_rebuild || !preset_reloads.is_empty())
+        {
+            return Err(EngineServiceError::PluginStateCaptureRequired);
+        }
         // CLAP chains own their processors and are reconstructed as a unit. Capture
         // their fresh state before any possible rebuild. Copied sandbox instances
         // also need fresh blobs: a clone cannot adopt its source's live processor.
@@ -3674,7 +3698,10 @@ impl EngineService {
         bus: &mut CommandBus,
         instances: &[InstanceId],
     ) -> Result<Option<StagedEditCapture>, EngineServiceError> {
-        if instances.is_empty() {
+        // The self-CLAP profile has no native editor or direct parameter path;
+        // its validated project is the authoritative program. Callers validate
+        // candidate changes before reaching this edit-preparation helper.
+        if instances.is_empty() || self.compiler.is_semantic_self_clap_profile() {
             return Ok(None);
         }
         let project_dir = self
@@ -3685,8 +3712,15 @@ impl EngineService {
             .runtime
             .capture_plugin_states_for_edit(instances)
             .ok_or(EngineServiceError::PluginStateCaptureRequired)?;
-        let (failed, commit, _) =
-            Self::stage_captured_plugin_states(project_dir, &captured, bus, false, None, false)?;
+        let (failed, commit, _) = Self::stage_captured_plugin_states(
+            project_dir,
+            &captured,
+            bus,
+            false,
+            None,
+            false,
+            None,
+        )?;
         if instances.iter().any(|id| failed.contains(id)) {
             return Err(EngineServiceError::PluginStateCaptureRequired);
         }
@@ -3829,6 +3863,9 @@ impl EngineService {
         &mut self,
         instances: &[InstanceId],
     ) -> Result<(), EngineServiceError> {
+        if self.compiler.is_semantic_self_clap_profile() {
+            return Err(EngineServiceError::PluginStateCaptureRequired);
+        }
         let mut candidate = self.bus.clone();
         let capture =
             self.stage_live_states_for_edit(&mut candidate, &self.live_clap_instances())?;
@@ -3893,6 +3930,8 @@ impl EngineService {
         let ApplyBatchResult::Proposed(draft) = self.bus.apply_batch(batch, context)? else {
             unreachable!("propose context must return a draft");
         };
+        self.compiler
+            .validate_self_clap_rebuild(self.bus.project(), draft.project())?;
         let pool = self
             .runtime
             .builtin_processor_pool(self.bus.project())
@@ -3921,6 +3960,9 @@ impl EngineService {
         &mut self,
         instance: Option<InstanceId>,
     ) -> Result<ProjectRevision, EngineServiceError> {
+        if self.compiler.is_semantic_self_clap_profile() {
+            return Err(EngineServiceError::PluginStateCaptureRequired);
+        }
         // Export may hold this mutex while rendering a long project. Refuse before
         // compiling or publishing so a UI retry never stalls the Service thread.
         let mut offline_cache = match self.offline_graph.try_lock() {
@@ -3974,6 +4016,7 @@ impl EngineService {
                     false,
                     None,
                     false,
+                    None,
                 )?;
                 if required
                     .iter()
@@ -4046,7 +4089,13 @@ impl EngineService {
         sample_rate: u32,
     ) -> Result<ProjectRevision, EngineServiceError> {
         // Validate conversion before vendor capture or persistent side effects.
-        self.bus.project().resample(sample_rate)?;
+        let resampled = self.bus.project().resample(sample_rate)?;
+        self.compiler
+            .validate_self_clap_rebuild(self.bus.project(), &resampled)?;
+        if self.compiler.is_semantic_self_clap_profile() {
+            // Even an unchanged rate must not compile a fresh hosted processor.
+            return Ok(self.bus.revision());
+        }
         let mut candidate = self.bus.clone();
         let capture = self
             .stage_live_states_for_edit(&mut candidate, &self.runtime.live_external_instances())?;
@@ -4838,6 +4887,7 @@ impl EngineService {
             return Ok(false);
         }
         let mut candidate = self.bus.clone();
+        compiler.validate_self_clap_rebuild(self.bus.project(), candidate.project())?;
         let capture =
             self.stage_live_states_for_edit(&mut candidate, &self.live_clap_instances())?;
         let publication = self.runtime.begin_publication(candidate.project())?;
@@ -4875,6 +4925,8 @@ impl EngineService {
         let mut base = self.bus.clone();
         let mut candidate = base.clone();
         let mut result = candidate.undo(policy, confirmed)?;
+        self.compiler
+            .validate_self_clap_rebuild(self.bus.project(), candidate.project())?;
         let mix_only =
             mix_only && projects_differ_only_in_mix(self.bus.project(), candidate.project());
         // Permission/history validation above must succeed before capture has any
@@ -4958,6 +5010,8 @@ impl EngineService {
         let mut base = self.bus.clone();
         let mut candidate = base.clone();
         let mut result = candidate.redo(policy, confirmed)?;
+        self.compiler
+            .validate_self_clap_rebuild(self.bus.project(), candidate.project())?;
         let mix_only =
             mix_only && projects_differ_only_in_mix(self.bus.project(), candidate.project());
         // Permission/history validation above must succeed before capture has any
@@ -5325,14 +5379,55 @@ impl EngineService {
         captured: &crate::graph::ExternalPluginStateCapture,
         context: Option<ApplyContext>,
     ) -> Result<Vec<InstanceId>, EngineServiceError> {
-        let (failed_instances, result, _) =
-            Self::persist_captured_plugin_states_to_bus_with_context(
-                project_dir,
-                captured,
-                &mut self.bus,
-                false,
-                context,
-            )?;
+        let mut stored = Vec::new();
+        let semantic_self_clap = self.compiler.is_semantic_self_clap_profile();
+        let before_effects = semantic_self_clap.then(|| {
+            self.bus
+                .project()
+                .tracks()
+                .iter()
+                .flat_map(|track| track.chain())
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        let (failed_instances, result, _) = Self::stage_captured_plugin_states(
+            project_dir,
+            captured,
+            &mut self.bus,
+            false,
+            context,
+            true,
+            semantic_self_clap.then_some(&mut stored),
+        )?;
+        if semantic_self_clap {
+            for (instance, state_ref, bytes) in stored {
+                let before = before_effects
+                    .as_ref()
+                    .and_then(|effects| effects.iter().find(|effect| effect.id() == instance));
+                let after = self
+                    .bus
+                    .project()
+                    .tracks()
+                    .iter()
+                    .flat_map(|track| track.chain())
+                    .find(|effect| {
+                        effect.id() == instance && effect.state_ref() == Some(&state_ref)
+                    });
+                if let (Some(before), Some(after)) = (before, after)
+                    && !failed_instances.contains(&instance)
+                    && float_persist::load_plugin_state(project_dir, &state_ref)
+                        .is_ok_and(|loaded| loaded == bytes)
+                {
+                    self.compiler.register_captured_state_location(
+                        before.clone(),
+                        after.clone(),
+                        state_ref,
+                        project_dir,
+                        bytes,
+                    );
+                }
+            }
+        }
         if let Some(result) = result {
             self.log_history_entry(result.audit_entry(), result.revision());
             self.notify_revision();
@@ -5371,6 +5466,7 @@ impl EngineService {
             recovery_projection,
             context,
             true,
+            None,
         )
     }
 
@@ -5381,6 +5477,7 @@ impl EngineService {
         recovery_projection: bool,
         context: Option<ApplyContext>,
         update_runtime: bool,
+        mut stored: Option<&mut Vec<(InstanceId, float_core::StateBlobRef, Vec<u8>)>>,
     ) -> Result<(Vec<InstanceId>, Option<MaintenanceCommitResult>, bool), EngineServiceError> {
         let mut failed_instances = captured.failed_instances.clone();
         let successful_instances = captured
@@ -5500,6 +5597,9 @@ impl EngineService {
                     continue;
                 }
             };
+            if let Some(stored) = stored.as_deref_mut() {
+                stored.push((instance, state_ref.clone(), bytes.clone()));
+            }
             if committed_hash.as_deref() == Some(state_ref.hash.as_str())
                 && !editor_authoritative
                 && !(hosted_snapshot && has_overrides)
@@ -16125,6 +16225,9 @@ mod f2_selected_output_tests;
 
 #[cfg(test)]
 mod m1_semantic_service_tests;
+
+#[cfg(test)]
+mod m1_self_clap_tests;
 
 #[cfg(test)]
 mod m1_multi_profile_guard_tests;

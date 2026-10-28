@@ -1820,13 +1820,16 @@ impl RtProcessor {
             let actual_address = std::ptr::from_ref::<CompiledGraph>(&published) as usize;
             if let Some(active) = self.active_graph.take() {
                 published.resume_sandbox_activation_quiesce(&active);
-                active.stop_processing();
+                active.stop_processing_reusing(&published);
+                published.start_processing_reusing(Some(&active));
                 drop(active);
-            } else if let Some(baseline) = self.activation_baseline_graph.take() {
-                published.resume_sandbox_activation_quiesce(&baseline);
-                drop(baseline);
+            } else {
+                if let Some(baseline) = self.activation_baseline_graph.take() {
+                    published.resume_sandbox_activation_quiesce(&baseline);
+                    drop(baseline);
+                }
+                published.start_processing_reusing(None);
             }
-            published.start_processing();
             self.active_parameter_revision = published.parameter_revision();
             self.active_graph = Some(published);
             self.activation_baseline_graph = None;

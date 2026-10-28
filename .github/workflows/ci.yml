@@ -227,6 +227,8 @@ jobs:
         with:
           prefix-key: v1-test
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build self-CLAP fixture
+        run: cargo build --locked -p float-self-clap
       - name: Test engine unit regressions before full workspace build
         run: |
           ulimit -l
