@@ -128,10 +128,30 @@ pub fn open_project_service_with_plugin_exclusions(
     plan: ProjectOpenPlan,
     disabled_plugins: Vec<String>,
 ) -> Result<(Arc<EngineServiceThread>, RtProcessor, ProjectOpenDecision), ProjectOpenError> {
+    open_project_service_with_profile(project_dir, app_version, plan, disabled_plugins, false)
+}
+
+/// Opens an approved project with the semantic music-making engine; errors never fall back.
+pub fn open_music_making_project_service_with_plugin_exclusions(
+    project_dir: impl AsRef<Path>,
+    app_version: &str,
+    plan: ProjectOpenPlan,
+    disabled_plugins: Vec<String>,
+) -> Result<(Arc<EngineServiceThread>, RtProcessor, ProjectOpenDecision), ProjectOpenError> {
+    open_project_service_with_profile(project_dir, app_version, plan, disabled_plugins, true)
+}
+
+fn open_project_service_with_profile(
+    project_dir: impl AsRef<Path>,
+    app_version: &str,
+    plan: ProjectOpenPlan,
+    disabled_plugins: Vec<String>,
+    music_making: bool,
+) -> Result<(Arc<EngineServiceThread>, RtProcessor, ProjectOpenDecision), ProjectOpenError> {
     let project_dir = project_dir.as_ref();
     let (project, revision, decision) = match plan {
         ProjectOpenPlan::CreateNew => {
-            let project = new_project()?;
+            let project = new_project(music_making)?;
             float_persist::save_project(project_dir, &project, ProjectRevision::ZERO, app_version)?;
             (project, ProjectRevision::ZERO, ProjectOpenDecision::Created)
         }
@@ -200,13 +220,23 @@ pub fn open_project_service_with_plugin_exclusions(
     }
 
     let bus = CommandBus::with_revision(project, revision);
-    let mut service = EngineService::new_with_plugin_exclusions(
-        bus,
-        playback_media,
-        256,
-        project_dir,
-        disabled_plugins,
-    )?;
+    let mut service = if music_making {
+        EngineService::new_music_making_with_plugin_exclusions(
+            bus,
+            playback_media,
+            256,
+            project_dir,
+            disabled_plugins,
+        )?
+    } else {
+        EngineService::new_with_plugin_exclusions(
+            bus,
+            playback_media,
+            256,
+            project_dir,
+            disabled_plugins,
+        )?
+    };
     for (media_id, peaks) in peak_pyramids {
         service.install_peak_pyramid(media_id, peaks);
     }
@@ -214,7 +244,7 @@ pub fn open_project_service_with_plugin_exclusions(
     Ok((Arc::new(service), rt, decision))
 }
 
-fn new_project() -> Result<Project, ProjectOpenError> {
+fn new_project(music_making: bool) -> Result<Project, ProjectOpenError> {
     let sample_rate = 48_000;
     let tempo_map = float_core::TempoMap::constant(sample_rate, 120.0)?;
     let meta = ProjectMeta::new(
@@ -224,10 +254,45 @@ fn new_project() -> Result<Project, ProjectOpenError> {
         tempo_map,
         TimeSignature::new(4, 4)?,
     )?;
-    Ok(Project::new(
-        meta,
-        Vec::new(),
-        MixerState::default(),
-        Vec::new(),
-    )?)
+    let (tracks, mixer) = if music_making {
+        let master = float_core::TrackId::from_uuid(Uuid::new_v4());
+        (
+            vec![float_core::Track::new(
+                master,
+                float_core::TrackKind::Master,
+                "Master",
+            )],
+            MixerState::new(Some(master)),
+        )
+    } else {
+        (Vec::new(), MixerState::default())
+    };
+    Ok(Project::new(meta, tracks, mixer, Vec::new())?)
+}
+
+#[cfg(test)]
+mod new_music_project_tests {
+    use super::*;
+
+    #[test]
+    fn public_music_factory_creates_openable_new_song_with_master() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, _rt, decision) = open_music_making_project_service_with_plugin_exclusions(
+            dir.path(),
+            "test",
+            ProjectOpenPlan::CreateNew,
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(decision, ProjectOpenDecision::Created);
+        let loaded = float_persist::load_project(dir.path())
+            .into_loaded()
+            .unwrap();
+        let project = loaded.project();
+        let master = project.mixer().master_track().expect("new song has master");
+        assert_eq!(project.tracks().len(), 1);
+        assert_eq!(project.tracks()[0].id(), master);
+        assert_eq!(project.tracks()[0].kind(), float_core::TrackKind::Master);
+        drop(service);
+    }
 }

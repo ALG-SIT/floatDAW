@@ -1652,7 +1652,7 @@ fn test_refine_draft_with_model_success_and_degrade_and_routing_violation() {
         assert!(status.success());
     }
 
-    let worker_bin = root_dir.join("target/debug/ml-worker");
+    let worker_bin = worker_binary_from_target_dir();
     // Ensure ml-worker is compiled
     let status = std::process::Command::new("cargo")
         .args(["build", "-p", "float-ml-worker"])

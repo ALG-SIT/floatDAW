@@ -2729,17 +2729,58 @@ impl EngineService {
         )
     }
 
-    /// Constructs a project runtime without loading app-disabled plugin identifiers.
-    pub fn new_with_plugin_exclusions(
-        mut bus: CommandBus,
+    /// Constructs the opt-in semantic music-making runtime with project-local state.
+    pub fn new_music_making_with_plugin_exclusions(
+        bus: CommandBus,
         media: PlaybackMedia,
         event_capacity: usize,
         project_dir: impl Into<PathBuf>,
         disabled_plugins: Vec<String>,
     ) -> Result<Self, EngineServiceError> {
+        Self::new_project_with_profile(
+            bus,
+            media,
+            event_capacity,
+            project_dir,
+            disabled_plugins,
+            true,
+        )
+    }
+
+    /// Constructs a project runtime without loading app-disabled plugin identifiers.
+    pub fn new_with_plugin_exclusions(
+        bus: CommandBus,
+        media: PlaybackMedia,
+        event_capacity: usize,
+        project_dir: impl Into<PathBuf>,
+        disabled_plugins: Vec<String>,
+    ) -> Result<Self, EngineServiceError> {
+        Self::new_project_with_profile(
+            bus,
+            media,
+            event_capacity,
+            project_dir,
+            disabled_plugins,
+            false,
+        )
+    }
+
+    fn new_project_with_profile(
+        mut bus: CommandBus,
+        media: PlaybackMedia,
+        event_capacity: usize,
+        project_dir: impl Into<PathBuf>,
+        disabled_plugins: Vec<String>,
+        music_making: bool,
+    ) -> Result<Self, EngineServiceError> {
         let project_dir = project_dir.into();
         let compiler = GraphCompiler::with_project_dir(project_dir.clone())
             .with_disabled_plugins(disabled_plugins);
+        let compiler = if music_making {
+            compiler.with_semantic_music_making_profile()
+        } else {
+            compiler
+        };
         Self::register_catalog_instruments(&mut bus, None);
         let initial = compiler.compile(bus.project(), &media, 0)?;
         let project = bus.project().clone();
@@ -2748,13 +2789,17 @@ impl EngineService {
             .iter()
             .map(|(media_id, buffer)| (*media_id, float_media::PeakPyramid::build(buffer)))
             .collect();
+        let mut runtime = PlaybackRuntime::new(initial, event_capacity);
+        if music_making {
+            runtime.restrict_parameter_events();
+        }
         Ok(Self {
             bus,
             compiler,
-            strict_supported_profile: false,
+            strict_supported_profile: music_making,
             media,
             peaks,
-            runtime: PlaybackRuntime::new(initial, event_capacity),
+            runtime,
             next_generation: 1,
             history_writer: open_history_writer(&project_dir),
             history_log_dir: Some(project_dir),

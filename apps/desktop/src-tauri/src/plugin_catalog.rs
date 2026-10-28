@@ -192,6 +192,15 @@ impl PluginCatalogManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Populate a private catalog without discovering external plug-ins.
+    pub(crate) fn seed_builtin_only(&self, disabled: &[String]) {
+        let mut state = self.lock_state();
+        state.plugins = catalog_entries(BuiltInBackend.scan(&[]), disabled);
+        state.disabled = disabled.to_vec();
+        state.status.phase = PluginScanPhase::Ready;
+        state.status.discovered = state.plugins.len();
+    }
+
     /// Restores the app-owned catalog once; current preferences always win over cache.
     pub fn restore_cache(
         &self,
@@ -746,6 +755,39 @@ mod tests {
         assert!(matches!(restored.status.phase, PluginScanPhase::Ready));
         manager.apply_disabled(&[]).unwrap();
         assert!(manager.snapshot().plugins[0].enabled);
+    }
+
+    #[test]
+    fn private_catalog_seeds_real_builtins_without_external_scan() {
+        let manager = PluginCatalogManager::default();
+        manager.seed_builtin_only(&["builtin:float.eq".into()]);
+        let snapshot = manager.snapshot();
+        let expected = catalog_entries(BuiltInBackend.scan(&[]), &["builtin:float.eq".into()]);
+        assert!(!expected.is_empty());
+        assert_eq!(snapshot.plugins.len(), expected.len());
+        for entry in &expected {
+            let actual = snapshot
+                .plugins
+                .iter()
+                .find(|item| item.id == entry.id)
+                .unwrap();
+            assert_eq!(actual.enabled, entry.enabled);
+            assert_eq!(actual.backend, BackendKind::BuiltIn);
+        }
+        assert!(
+            snapshot
+                .plugins
+                .iter()
+                .any(|item| item.id == "builtin:float.synth")
+        );
+        assert!(
+            snapshot
+                .plugins
+                .iter()
+                .any(|item| item.id == "builtin:float.eq" && !item.enabled)
+        );
+        assert_eq!(snapshot.status.scan_id, 0);
+        assert!(!snapshot.status.worker_running);
     }
 
     #[test]

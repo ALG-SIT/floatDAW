@@ -145,6 +145,8 @@ pub fn boot_runtime<P: StartupPrompter>(
     let project_dir = &location.work_dir;
     let catalog = options.plugin_catalog.clone().unwrap_or_default();
     let should_scan_catalog = options.plugin_catalog.is_some();
+    let music_making =
+        std::env::var_os("FLOAT_MUSIC_MAKING_ENGINE").as_deref() == Some(std::ffi::OsStr::new("1"));
 
     // v3 §8 Phase 1: unclean shutdown detection + autosave recovery proposal.
     let (session_guard, session_state) =
@@ -178,18 +180,30 @@ pub fn boot_runtime<P: StartupPrompter>(
         // startup may already have completed its scan while the hub was open;
         // opening a project must not start the same discovery pass again.
         let _ = catalog.restore_cache(&options.config_dir, &settings.plugins.disabled);
+        if music_making && !should_scan_catalog {
+            catalog.seed_builtin_only(&settings.plugins.disabled);
+        }
         if should_scan_catalog {
             crate::loop_search::start_background_indexer(options.config_dir.clone());
             if catalog.snapshot().status.scan_id == 0 {
                 let _ = catalog.start_scan(&settings.plugins);
             }
         }
-        let (service, rt, decision) = open_project_service_with_plugin_exclusions(
-            project_dir,
-            &options.app_version,
-            plan,
-            settings.plugins.disabled.clone(),
-        )?;
+        let (service, rt, decision) = if music_making {
+            float_tools::open_music_making_project_service_with_plugin_exclusions(
+                project_dir,
+                &options.app_version,
+                plan,
+                settings.plugins.disabled.clone(),
+            )?
+        } else {
+            open_project_service_with_plugin_exclusions(
+                project_dir,
+                &options.app_version,
+                plan,
+                settings.plugins.disabled.clone(),
+            )?
+        };
         if force_new && let Some(container) = &location.container {
             // A new single-file project exists only once its first commit is packed.
             float_persist::container::pack_container(project_dir, container)?;

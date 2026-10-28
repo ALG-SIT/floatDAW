@@ -95,6 +95,17 @@ pub fn work_root() -> std::path::PathBuf {
     std::env::temp_dir().join(identifier).join("working")
 }
 
+fn headless_catalog(
+    no_audio: bool,
+    music_engine: Option<&std::ffi::OsStr>,
+) -> Option<crate::plugin_catalog::PluginCatalogManager> {
+    if no_audio && music_engine == Some(std::ffi::OsStr::new("1")) {
+        None
+    } else {
+        Some(crate::plugin_catalog::PluginCatalogManager::default())
+    }
+}
+
 /// Runs the headless runtime until asked to stop. Returns after a clean shutdown.
 pub fn run_headless(args: &LaunchArgs) -> Result<(), Box<dyn std::error::Error>> {
     let project_dir = args
@@ -112,9 +123,12 @@ pub fn run_headless(args: &LaunchArgs) -> Result<(), Box<dyn std::error::Error>>
         } else {
             AudioMode::Device
         },
-        // Keep the projectless catalog available to the shared agent API and
-        // start the same background discovery pass used by the desktop shell.
-        plugin_catalog: Some(crate::plugin_catalog::PluginCatalogManager::default()),
+        // A private no-device music-engine run avoids third-party discovery.
+        // Other headless and GUI launches retain their existing scan behavior.
+        plugin_catalog: headless_catalog(
+            args.no_audio,
+            std::env::var_os("FLOAT_MUSIC_MAKING_ENGINE").as_deref(),
+        ),
     };
     let prompter = NonInteractivePrompter {
         on_unclean: args.on_unclean,
@@ -190,5 +204,19 @@ fn install_signal_handlers(stop: Arc<AtomicBool>) {
                 }
             })
             .ok();
+    }
+}
+
+#[cfg(test)]
+mod catalog_selection_tests {
+    use super::headless_catalog;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn scan_is_suppressed_only_for_no_audio_music_engine() {
+        assert!(headless_catalog(true, Some(OsStr::new("1"))).is_none());
+        assert!(headless_catalog(false, Some(OsStr::new("1"))).is_some());
+        assert!(headless_catalog(true, None).is_some());
+        assert!(headless_catalog(true, Some(OsStr::new("0"))).is_some());
     }
 }

@@ -2329,3 +2329,479 @@ fn m1_semantic_two_lane_control_refusals_preserve_continuous_playback() {
     service.redo(&policy, true).unwrap();
     assert_eq!(service.project().tracks()[0].name(), "renamed");
 }
+
+#[test]
+fn music_making_synth_midi_reaches_semantic_rt_and_offline() {
+    use float_core::{BeatTick, MidiClipContent, Note};
+    let ticks = BeatTick::new(960_000).unwrap();
+    let midi = Track::from_parts(
+        TrackId::from_uuid(uuid::Uuid::from_u128(0xce01)),
+        TrackKind::Midi,
+        "Synth",
+        vec![
+            Clip::new(
+                ClipId::from_uuid(uuid::Uuid::from_u128(0xce02)),
+                ClipPlacement::Musical {
+                    start: BeatTick::ZERO,
+                },
+                ClipExtent::Musical { len: ticks },
+                ClipContent::Midi(MidiClipContent {
+                    notes: vec![Note {
+                        channel: 0,
+                        start: BeatTick::ZERO,
+                        len: ticks,
+                        key: 60,
+                        velocity: 110,
+                    }],
+                    events: vec![],
+                    local_start: BeatTick::ZERO,
+                    local_len: ticks,
+                }),
+                ClipFades::default(),
+                Db::UNITY,
+            )
+            .unwrap(),
+        ],
+        vec![EffectInstance::new(
+            InstanceId::from_uuid(uuid::Uuid::from_u128(0xce03)),
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.synth".into(),
+            },
+            "synth",
+            0,
+        )],
+        vec![],
+        TrackMixState::default(),
+    );
+    let audio = Track::new(
+        TrackId::from_uuid(uuid::Uuid::from_u128(0xce04)),
+        TrackKind::Audio,
+        "Audio",
+    );
+    let master_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xce05));
+    let master = Track::new(master_id, TrackKind::Master, "Master");
+    let project = Project::new(
+        ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(uuid::Uuid::from_u128(0xce06)),
+            48_000,
+            TempoMap::constant(48_000, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap(),
+        vec![midi, audio, master],
+        MixerState::with_sends(Some(master_id), vec![]),
+        vec![],
+    )
+    .unwrap();
+    assert!(
+        EngineService::new_with_strict_supported_profile(
+            CommandBus::new(project.clone()),
+            PlaybackMedia::new(),
+            16
+        )
+        .is_err()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = EngineService::new_music_making_with_plugin_exclusions(
+        CommandBus::new(project),
+        PlaybackMedia::new(),
+        16,
+        dir.path(),
+        vec![],
+    )
+    .unwrap();
+    let offline = service.render_current(0, 4096).unwrap().samples;
+    assert!(
+        offline.iter().any(|sample| sample.abs() > 1e-6),
+        "offline synth is silent"
+    );
+    let cache = service.offline_graph.lock().unwrap();
+    let offline_graph = &cache.as_ref().unwrap().graph;
+    assert!(offline_graph.semantic_contract_for_test());
+    assert!(
+        String::from_utf8(offline_graph.semantic_bytes_for_test())
+            .unwrap()
+            .contains("SemanticMusicMaking")
+    );
+    drop(cache);
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    let mut samples = vec![0.0; 8192];
+    rt.process(&mut samples);
+    let active = rt.active_graph_for_test().expect("callback graph");
+    assert!(active.semantic_contract_for_test());
+    assert!(
+        String::from_utf8(active.semantic_bytes_for_test())
+            .unwrap()
+            .contains("SemanticMusicMaking")
+    );
+    assert!(std::ptr::eq(
+        active,
+        &*service.runtime.published_graph_for_test()
+    ));
+    assert!(
+        samples.iter().any(|sample| sample.abs() > 1e-6),
+        "RT synth is silent"
+    );
+}
+
+// Append inside service::m1_semantic_service_tests; uses that module's imports/helpers.
+fn music_flow_project(
+    audio_on: bool,
+    midi_on: bool,
+    eq_on: bool,
+    send_on: bool,
+    automation_on: bool,
+) -> (Project, PlaybackMedia) {
+    use float_core::{BeatTick, MidiClipContent, Note};
+    let (base, media, audio_id, _) = track_fader_fixture();
+    let bus_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xdf01));
+    let master_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xdf02));
+    let midi_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xdf03));
+    let original = &base.tracks()[0];
+    let mut eq = EffectInstance::new(
+        InstanceId::from_uuid(uuid::Uuid::from_u128(0xdf04)),
+        PluginId {
+            backend: PluginBackendKind::BuiltIn,
+            id: "float.eq".into(),
+        },
+        "EQ",
+        0,
+    );
+    eq.set_param("low_gain_db".into(), 12.0);
+    let audio = Track::from_parts(
+        audio_id,
+        TrackKind::Audio,
+        "Audio",
+        if audio_on {
+            original.clips().to_vec()
+        } else {
+            vec![]
+        },
+        if eq_on { vec![eq] } else { vec![] },
+        if automation_on {
+            original.automation().to_vec()
+        } else {
+            vec![]
+        },
+        TrackMixState::default(),
+    );
+    let ticks = BeatTick::new(960_000).unwrap();
+    let note_clip = Clip::new(
+        ClipId::from_uuid(uuid::Uuid::from_u128(0xdf05)),
+        ClipPlacement::Musical {
+            start: BeatTick::ZERO,
+        },
+        ClipExtent::Musical { len: ticks },
+        ClipContent::Midi(MidiClipContent {
+            notes: vec![Note {
+                channel: 0,
+                start: BeatTick::ZERO,
+                len: ticks,
+                key: 60,
+                velocity: 110,
+            }],
+            events: vec![],
+            local_start: BeatTick::ZERO,
+            local_len: ticks,
+        }),
+        ClipFades::default(),
+        Db::UNITY,
+    )
+    .unwrap();
+    let midi = Track::from_parts(
+        midi_id,
+        TrackKind::Midi,
+        "Synth",
+        if midi_on { vec![note_clip] } else { vec![] },
+        vec![EffectInstance::new(
+            InstanceId::from_uuid(uuid::Uuid::from_u128(0xdf06)),
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.synth".into(),
+            },
+            "synth",
+            0,
+        )],
+        vec![],
+        TrackMixState::default(),
+    );
+    let route = |source, destination| SendRoute {
+        source,
+        destination,
+        gain: Db::UNITY,
+        enabled: true,
+        pre_fader: false,
+        source_output: None,
+        destination_input: None,
+    };
+    let mut sends = vec![route(bus_id, master_id), route(midi_id, master_id)];
+    if send_on {
+        sends.push(route(audio_id, bus_id));
+    }
+    let project = Project::new(
+        base.meta().clone(),
+        vec![
+            audio,
+            midi,
+            Track::new(bus_id, TrackKind::Bus, "Bus"),
+            Track::new(master_id, TrackKind::Master, "Master"),
+        ],
+        MixerState::with_sends(Some(master_id), sends),
+        base.pool().to_vec(),
+    )
+    .unwrap();
+    (project, media)
+}
+
+fn music_flow_render(project: Project, media: PlaybackMedia, dir: &std::path::Path) -> Vec<f32> {
+    let service = EngineService::new_music_making_with_plugin_exclusions(
+        CommandBus::new(project),
+        media,
+        16,
+        dir,
+        vec![],
+    )
+    .unwrap();
+    service.render_current(0, 4096).unwrap().samples
+}
+
+#[test]
+fn music_making_audio_midi_fx_send_automation_save_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let (project, media) = music_flow_project(true, true, true, true, true);
+    let mut service = EngineService::new_music_making_with_plugin_exclusions(
+        CommandBus::new(project.clone()),
+        media.clone(),
+        16,
+        dir.path(),
+        vec![],
+    )
+    .unwrap();
+    let full = service.render_current(0, 4096).unwrap().samples;
+    assert!(full.iter().any(|s| s.abs() > 1e-6), "full mix is silent");
+    for (name, flags) in [
+        ("audio", (false, true, true, true, true)),
+        ("midi", (true, false, true, true, true)),
+        ("EQ", (true, true, false, true, true)),
+        ("send/bus", (true, true, true, false, true)),
+        ("automation", (true, true, true, true, false)),
+    ] {
+        let (control, control_media) =
+            music_flow_project(flags.0, flags.1, flags.2, flags.3, flags.4);
+        let rendered = music_flow_render(control, control_media, dir.path());
+        assert_eq!(full.len(), rendered.len());
+        assert!(
+            full.iter()
+                .zip(&rendered)
+                .any(|(a, b)| (a - b).abs() > 1e-6),
+            "{name} made no audible difference"
+        );
+    }
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    let mut initial_rt = vec![0.0; 256];
+    rt.process(&mut initial_rt);
+    let before_generation = rt.active_graph_for_test().unwrap().generation();
+    let before_revision = service.bus.revision();
+    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 64);
+    service
+        .apply_batch(
+            Batch::new(
+                "synth gain",
+                vec![Command::SetTrackParam(float_core::SetTrackParam {
+                    track: TrackId::from_uuid(uuid::Uuid::from_u128(0xdf03)),
+                    value: float_core::TrackParam::Volume(Db::new(-6.0).unwrap()),
+                })],
+            ),
+            service_user_context(1, policy).with_confirmation(true),
+        )
+        .unwrap();
+    assert_ne!(service.bus.revision(), before_revision);
+    let published = service.runtime.published_graph_for_test();
+    assert!(published.generation() > before_generation);
+    assert!(published.semantic_contract_for_test());
+    assert!(
+        String::from_utf8(published.semantic_bytes_for_test())
+            .unwrap()
+            .contains("SemanticMusicMaking")
+    );
+    let mut adopted_output = vec![0.0; 4096];
+    for block in adopted_output.chunks_mut(128) {
+        rt.process(block);
+    }
+    let active = rt.active_graph_for_test().unwrap();
+    assert!(std::ptr::eq(active, &*published));
+    assert!(active.semantic_contract_for_test());
+    assert!(
+        String::from_utf8(active.semantic_bytes_for_test())
+            .unwrap()
+            .contains("SemanticMusicMaking")
+    );
+    assert!(
+        adopted_output.iter().any(|s| s.abs() > 1e-6),
+        "adopted graph is silent"
+    );
+    let edited = service.render_current(0, 4096).unwrap().samples;
+    assert!(
+        full.iter().zip(&edited).any(|(a, b)| (a - b).abs() > 1e-6),
+        "gain edit made no audible difference"
+    );
+    let project = service.project().clone();
+    service.transport().stop();
+    service.save_project(dir.path(), "music-flow-test").unwrap();
+    let loaded = float_persist::load_project(dir.path())
+        .into_loaded()
+        .unwrap();
+    let reloaded = loaded.project().clone();
+    assert_eq!(
+        serde_json::to_value(project.tracks()).unwrap(),
+        serde_json::to_value(reloaded.tracks()).unwrap(),
+        "clips, notes, effects, automation and track mix must survive"
+    );
+    assert_eq!(
+        project.mixer(),
+        reloaded.mixer(),
+        "sends and master must survive"
+    );
+    assert_eq!(
+        serde_json::to_value(project.pool()).unwrap(),
+        serde_json::to_value(reloaded.pool()).unwrap(),
+        "audio media references must survive"
+    );
+    // Media is the real in-memory PlaybackMedia; this does not test disk media rehydration.
+    let rerender = music_flow_render(reloaded, media, dir.path());
+    assert!(
+        rerender.iter().any(|s| s.abs() > 1e-6),
+        "reloaded mix is silent"
+    );
+    assert_eq!(full.len(), rerender.len());
+    assert!(
+        edited
+            .iter()
+            .zip(&rerender)
+            .all(|(a, b)| (a - b).abs() < 1e-5),
+        "save/reload changed rendered mix"
+    );
+}
+
+fn music_rt_admission_fixture() -> (Project, PlaybackMedia, tempfile::TempDir) {
+    let (project, media) = music_flow_project(true, true, true, true, true);
+    (project, media, tempfile::tempdir().unwrap())
+}
+
+fn music_rt_parameter_event(plugin: bool) -> crate::BlockEvent {
+    let event = if plugin {
+        crate::RtEvent::SetPluginParam {
+            instance: InstanceId::from_uuid(uuid::Uuid::from_u128(0xdf04)),
+            parameter: crate::RtPluginParameter::from_builtin_id("low_gain_db").unwrap(),
+            value: -6.0,
+            write: crate::AutomationWrite::Touch,
+        }
+    } else {
+        crate::RtEvent::SetParam {
+            track: TrackId::from_uuid(uuid::Uuid::from_u128(0xb002)),
+            parameter: crate::RtTrackParameter::GainDb,
+            value: -6.0,
+            write: Some(crate::AutomationWrite::Touch),
+        }
+    };
+    crate::BlockEvent {
+        sample_offset: 0,
+        event,
+    }
+}
+
+fn music_rt_direct_rejection(plugin: bool) {
+    let (project, media, dir) = music_rt_admission_fixture();
+    let mut service = EngineService::new_music_making_with_plugin_exclusions(
+        CommandBus::new(project),
+        media,
+        16,
+        dir.path(),
+        vec![],
+    )
+    .unwrap();
+    assert_eq!(
+        service
+            .event_sender()
+            .send(1024, music_rt_parameter_event(plugin)),
+        Err(crate::EventQueueError::UnsupportedProfile)
+    );
+}
+
+fn music_rt_thread_rejection(plugin: bool) {
+    let (project, media, dir) = music_rt_admission_fixture();
+    let service = EngineService::new_music_making_with_plugin_exclusions(
+        CommandBus::new(project),
+        media,
+        16,
+        dir.path(),
+        vec![],
+    )
+    .unwrap();
+    let (thread, rt) = EngineServiceThread::spawn(service).unwrap();
+    let result = thread.send_event(1024, music_rt_parameter_event(plugin));
+    drop(rt);
+    thread.shutdown_shared().unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(EngineServiceThreadError::Service(
+                EngineServiceError::Event(crate::EventQueueError::UnsupportedProfile)
+            ))
+        ),
+        "actual: {result:?}"
+    );
+}
+
+#[test]
+fn music_rt_direct_track_parameter_rejected() {
+    music_rt_direct_rejection(false);
+}
+#[test]
+fn music_rt_direct_plugin_parameter_rejected() {
+    music_rt_direct_rejection(true);
+}
+#[test]
+fn music_rt_thread_track_parameter_rejected() {
+    music_rt_thread_rejection(false);
+}
+#[test]
+fn music_rt_thread_plugin_parameter_rejected() {
+    music_rt_thread_rejection(true);
+}
+
+#[test]
+fn music_rt_midi_and_legacy_parameter_admission() {
+    let (project, media, dir) = music_rt_admission_fixture();
+    let mut legacy =
+        EngineService::new(CommandBus::new(project.clone()), media.clone(), 16).unwrap();
+    for plugin in [false, true] {
+        assert_eq!(
+            legacy
+                .event_sender()
+                .send(1024, music_rt_parameter_event(plugin)),
+            Ok(())
+        );
+    }
+    let mut music = EngineService::new_music_making_with_plugin_exclusions(
+        CommandBus::new(project),
+        media,
+        16,
+        dir.path(),
+        vec![],
+    )
+    .unwrap();
+    let note = crate::BlockEvent {
+        sample_offset: 0,
+        event: crate::RtEvent::NoteOn {
+            track: TrackId::from_uuid(uuid::Uuid::from_u128(0xdf03)),
+            key: 60,
+            velocity: 100,
+        },
+    };
+    assert_eq!(music.event_sender().send(1024, note), Ok(()));
+}

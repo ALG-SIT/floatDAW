@@ -2548,6 +2548,72 @@ mod startup_tests {
     }
 
     #[test]
+    fn music_private_catalog_boot_excludes_cached_foreign_plugins() {
+        const CHILD: &str = "FLOAT_TEST_MUSIC_CATALOG_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "startup_tests::music_private_catalog_boot_excludes_cached_foreign_plugins",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("FLOAT_MUSIC_MAKING_ENGINE", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config");
+        std::fs::create_dir(&config).unwrap();
+        let id = "vst3:00112233445566778899AABBCCDDEEFF";
+        std::fs::write(
+            config.join("plugin-catalog.json"),
+            serde_json::to_vec(&vec![crate::plugin_catalog::PluginCatalogEntry {
+                id: id.into(),
+                name: "Cached instrument".into(),
+                backend: float_plugin::BackendKind::Vst3,
+                role: float_plugin::PluginCapability::Instrument,
+                available: true,
+                availability_reason: None,
+                enabled: true,
+                bundle_path: None,
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+        let booted = boot_runtime(
+            &BootOptions {
+                project_dir: directory.path().join("catalog-boot"),
+                force_new: true,
+                app_version: "test".into(),
+                config_dir: config,
+                work_root: directory.path().join("work"),
+                audio: AudioMode::Null,
+                plugin_catalog: None,
+            },
+            &crate::boot::NonInteractivePrompter::default(),
+        )
+        .unwrap();
+        let snapshot = booted.runtime.catalog.snapshot();
+        assert!(
+            snapshot
+                .plugins
+                .iter()
+                .any(|p| p.id == "builtin:float.synth" && p.available && p.enabled)
+        );
+        assert!(!snapshot.plugins.iter().any(|p| p.id == id));
+        booted.runtime.shutdown().unwrap();
+        drop(booted);
+        directory.close().unwrap();
+    }
+
+    #[test]
     fn headless_boot_restores_catalog_before_background_sound_learning() {
         let directory = tempfile::tempdir().unwrap();
         let config = directory.path().join("config");

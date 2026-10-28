@@ -59,6 +59,13 @@ impl LatencyFifo {
             .saturating_mul(std::mem::size_of::<AtomicU32>())
     }
 
+    /// Clears history without changing the running FIFO clock.
+    pub(crate) fn clear_samples(&self) {
+        for sample in &self.samples {
+            sample.store(0, Ordering::Relaxed);
+        }
+    }
+
     /// Clears stored samples and retains the remaining fixed delay after a gap.
     /// `delay` is the graph's fixed block delay. `priming_frames` is the
     /// remaining zero prefix after accounting for the prior-block contribution,

@@ -1179,6 +1179,7 @@ enum CompileProfile {
     SemanticBusFader,
     SemanticBusPan,
     SemanticSelfClap,
+    SemanticMusicMaking,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -1565,6 +1566,12 @@ impl GraphCompiler {
         self
     }
 
+    /// Selects the experimental semantic music-making profile with stock instruments.
+    pub fn with_semantic_music_making_profile(mut self) -> Self {
+        self.profile = CompileProfile::SemanticMusicMaking;
+        self
+    }
+
     /// Selects static built-in and self-EQ CLAP chains with zero hosted latency.
     pub fn with_semantic_self_clap_profile(mut self) -> Self {
         self.profile = CompileProfile::SemanticSelfClap;
@@ -1692,6 +1699,7 @@ impl GraphCompiler {
                     | CompileProfile::SemanticBusFader
                     | CompileProfile::SemanticBusPan
                     | CompileProfile::SemanticSelfClap
+                    | CompileProfile::SemanticMusicMaking
             ) && project.loop_region().enabled()
             {
                 return Err(GraphCompileError::UnsupportedProfile {
@@ -1703,7 +1711,9 @@ impl GraphCompiler {
             for track in project.tracks() {
                 let mut track_active_lane_seen = false;
                 let mut track_pan_lane_seen = false;
-                if track.kind() == TrackKind::Midi {
+                if track.kind() == TrackKind::Midi
+                    && self.profile != CompileProfile::SemanticMusicMaking
+                {
                     return Err(GraphCompileError::UnsupportedProfile {
                         feature: "MIDI track",
                         reason: "the static profile supports Audio, Bus, and Master tracks",
@@ -1785,14 +1795,18 @@ impl GraphCompiler {
                             | CompileProfile::SemanticTrackPan
                             | CompileProfile::SemanticBusFader
                             | CompileProfile::SemanticBusPan
+                            | CompileProfile::SemanticMusicMaking
                     ) {
                         let valid = match lane.target() {
                             AutomationTarget::TrackFader { track: target } => {
-                                let valid = (track.kind() == TrackKind::Audio
+                                let valid = ((track.kind() == TrackKind::Audio
+                                    || (self.profile == CompileProfile::SemanticMusicMaking
+                                        && track.kind() == TrackKind::Midi))
                                     || (matches!(
                                         self.profile,
                                         CompileProfile::SemanticBusFader
                                             | CompileProfile::SemanticBusPan
+                                            | CompileProfile::SemanticMusicMaking
                                     ) && track.kind() == TrackKind::Bus))
                                     && *target == track.id()
                                     && !track_active_lane_seen;
@@ -1834,9 +1848,15 @@ impl GraphCompiler {
                                     CompileProfile::SemanticTrackPan
                                         | CompileProfile::SemanticBusFader
                                         | CompileProfile::SemanticBusPan
-                                ) && (track.kind() == TrackKind::Audio
-                                    || (self.profile == CompileProfile::SemanticBusPan
-                                        && track.kind() == TrackKind::Bus))
+                                        | CompileProfile::SemanticMusicMaking
+                                ) && ((track.kind() == TrackKind::Audio
+                                    || (self.profile == CompileProfile::SemanticMusicMaking
+                                        && track.kind() == TrackKind::Midi))
+                                    || (matches!(
+                                        self.profile,
+                                        CompileProfile::SemanticBusPan
+                                            | CompileProfile::SemanticMusicMaking
+                                    ) && track.kind() == TrackKind::Bus))
                                     && *target == track.id()
                                     && !track_pan_lane_seen
                                     && lane
@@ -2380,7 +2400,9 @@ impl GraphCompiler {
                 } else if has_active_plugin_automation(track, effect.id()) {
                     (matches!(
                         self.profile,
-                        CompileProfile::SemanticBusFader | CompileProfile::SemanticBusPan
+                        CompileProfile::SemanticBusFader
+                            | CompileProfile::SemanticBusPan
+                            | CompileProfile::SemanticMusicMaking
                     ) && !self.offline_rendering)
                         .then(|| {
                             pool.adopt_automated(
@@ -4141,7 +4163,9 @@ impl CompiledGraph {
         let bus_fader = self.semantic_bundle.as_ref().is_some_and(|bundle| {
             matches!(
                 bundle.profile,
-                CompileProfile::SemanticBusFader | CompileProfile::SemanticBusPan
+                CompileProfile::SemanticBusFader
+                    | CompileProfile::SemanticBusPan
+                    | CompileProfile::SemanticMusicMaking
             )
         });
         let mut live_params = HashMap::new();
@@ -4588,7 +4612,7 @@ impl CompiledGraph {
                 });
             }
         }
-        let mut latency_changed = false;
+        let mut latency_updates = Vec::new();
         for track in &self.tracks {
             for processor in &track.processors {
                 if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor {
@@ -4616,16 +4640,27 @@ impl CompiledGraph {
                     let current_lat = processor.latency_samples.load(Ordering::Acquire);
                     let dynamic_lat = sandbox_latency(chain, self.block_frames);
                     if current_lat != dynamic_lat {
-                        processor
-                            .latency_samples
-                            .store(dynamic_lat, Ordering::Release);
-                        latency_changed = true;
+                        latency_updates.push((processor, dynamic_lat));
                     }
                 }
             }
         }
-        if latency_changed {
-            self.resolve_pdc();
+        if !latency_updates.is_empty()
+            && let Some(_lease) = self.try_state_lease()
+        {
+            let mut old_latencies = Vec::with_capacity(latency_updates.len());
+            for (processor, dynamic_lat) in latency_updates {
+                let old = processor.latency_samples.load(Ordering::Acquire);
+                old_latencies.push((processor, old));
+                processor
+                    .latency_samples
+                    .store(dynamic_lat, Ordering::Release);
+            }
+            if self.resolve_pdc_checked().is_err() {
+                for (processor, old) in old_latencies {
+                    processor.latency_samples.store(old, Ordering::Release);
+                }
+            }
         }
         health
     }
@@ -5481,7 +5516,9 @@ impl CompiledGraph {
             graph.semantic_bundle.as_ref().is_some_and(|bundle| {
                 matches!(
                     bundle.profile,
-                    CompileProfile::SemanticBusFader | CompileProfile::SemanticBusPan
+                    CompileProfile::SemanticBusFader
+                        | CompileProfile::SemanticBusPan
+                        | CompileProfile::SemanticMusicMaking
                 )
             })
         };
@@ -7057,6 +7094,12 @@ impl CompiledGraph {
                             }
                         }
                     }
+                    let accepted_latency = track.processors[stage.processor].latency_samples();
+                    let before_latency = sandbox_latency(&stage.chain, self.block_frames);
+                    let committed_changed = stage
+                        .committed_latency
+                        .swap(accepted_latency, Ordering::Relaxed)
+                        != accepted_latency;
                     let (block, offline_failed) = if qualified {
                         let Some((records, count)) = self.staged_transport_subspans(
                             render_frame_base,
@@ -7184,10 +7227,27 @@ impl CompiledGraph {
                             false,
                         )
                     };
+                    let isolate = committed_changed
+                        || before_latency != accepted_latency
+                        || sandbox_latency(&stage.chain, self.block_frames) != accepted_latency;
+                    if isolate {
+                        stage.awaiting_fresh_ready.store(true, Ordering::Relaxed);
+                        for fifos in &stage.fifos {
+                            for fifo in fifos {
+                                fifo.clear_samples();
+                            }
+                        }
+                    }
+                    let waiting = stage.awaiting_fresh_ready.load(Ordering::Relaxed);
+                    if waiting && !isolate && block.ready {
+                        stage.awaiting_fresh_ready.store(false, Ordering::Relaxed);
+                    }
                     for (position, fifos) in stage.fifos.iter().enumerate() {
                         let bus = &stage.outputs[position];
                         for frame in 0..block.output_frames.min(bus.frames()) {
-                            let (left, right) = if block.ready && !stage.chain.recovery_pending() {
+                            let (left, right) = if isolate || (waiting && !block.ready) {
+                                (0.0, 0.0)
+                            } else if block.ready && !stage.chain.recovery_pending() {
                                 let left = load(bus.left(), frame);
                                 let right = if bus.channels() == 2 {
                                     load(bus.right(), frame)
@@ -10108,6 +10168,8 @@ struct ForeignStage {
     fifos: Vec<[crate::bus_stage::LatencyFifo; 2]>,
     fifo_delay: usize,
     recovery_fifo_pending: AtomicBool,
+    committed_latency: AtomicU32,
+    awaiting_fresh_ready: AtomicBool,
     /// Main input of the previous call, used as a latency-aligned dry signal
     /// whenever the sandbox cannot supply that block.
     previous_left: Vec<AtomicU32>,
@@ -10319,6 +10381,8 @@ impl ForeignStage {
                 .collect(),
             fifo_delay: delay,
             recovery_fifo_pending: AtomicBool::new(false),
+            committed_latency: AtomicU32::new(sandbox_latency(&chain, block_frames)),
+            awaiting_fresh_ready: AtomicBool::new(false),
             previous_left: crate::bus_stage::atomic_channel(frames),
             previous_right: crate::bus_stage::atomic_channel(frames),
             main_input: active_inputs
