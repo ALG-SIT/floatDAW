@@ -5373,6 +5373,288 @@ fn test_loop_playback_wrap() {
 }
 
 #[test]
+fn music_static_audio_cycle_crosses_callback_boundary() {
+    let id = media_id(999);
+    let source: Vec<f32> = (0..100)
+        .flat_map(|i| [i as f32, -(i as f32) - 3.0])
+        .collect();
+    let master = track_id(3);
+    let project = build_project_with_mixer(
+        vec![
+            audio_track(
+                2,
+                vec![audio_clip(1, id, 0, 0, 100)],
+                TrackMixState::default(),
+            ),
+            Track::new(master, TrackKind::Master, "Master"),
+        ],
+        MixerState::with_sends(Some(master), vec![]),
+        &[id],
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let mut service = EngineService::new_music_making_with_plugin_exclusions(
+        CommandBus::new(project),
+        media_map(&[(id, 2, &source)]),
+        64,
+        directory.path(),
+        vec![],
+    )
+    .unwrap();
+    service
+        .apply_batch(
+            Batch::new(
+                "Set project cycle",
+                vec![Command::SetLoopRegion(SetLoopRegion {
+                    enabled: true,
+                    start_sample: 20,
+                    end_sample: 60,
+                })],
+            ),
+            ApplyContext::execute(
+                Actor::User,
+                Timestamp::new(64),
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        service.project().loop_region(),
+        float_core::LoopRegion::new(true, 20, 60).unwrap()
+    );
+
+    let (output, service) = render(service, 40, 1, 50);
+    assert_eq!(output.len(), 50 * 2);
+    let ramp = (SAMPLE_RATE / 1_000 * 15) as f32;
+    // Derive the interleaved reference from timeline position, not rendered output.
+    let expected_waveform: Vec<f32> = (0..50)
+        .flat_map(|frame| {
+            let (position, gain) = if frame < 20 {
+                (40 + frame, (20 - frame) as f32 / ramp)
+            } else {
+                let offset = frame - 20;
+                (
+                    20 + offset,
+                    (offset as f32 / ramp).min((40 - offset) as f32 / ramp),
+                )
+            };
+            let left = position as f32;
+            let right = -left - 3.0;
+            [left * gain * 1.0, right * gain * 1.0]
+        })
+        .collect();
+    assert_eq!(output.len(), expected_waveform.len());
+    for (actual, expected) in output.iter().zip(&expected_waveform) {
+        assert!((actual - expected).abs() < 1e-5);
+    }
+    for frame in 0..50 {
+        let (sample, gain) = if frame < 20 {
+            ((40 + frame) as f32, (20 - frame) as f32 / ramp)
+        } else {
+            let offset = frame - 20;
+            (
+                (20 + offset) as f32,
+                (offset as f32 / ramp).min((40 - offset) as f32 / ramp),
+            )
+        };
+        let expected = sample * gain;
+        let expected_right = (-sample - 3.0) * gain;
+        assert_eq!(
+            output[frame * 2].to_bits(),
+            expected.to_bits(),
+            "left frame {frame}"
+        );
+        assert_eq!(
+            output[frame * 2 + 1].to_bits(),
+            expected_right.to_bits(),
+            "right frame {frame}"
+        );
+    }
+    assert_eq!(service.transport().position(), 50);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn music_static_two_audio_tracks_sum_across_cycle() {
+    let id = media_id(998);
+    let source: Vec<f32> = (0..100)
+        .flat_map(|i| [i as f32, -(i as f32) - 3.0])
+        .collect();
+    let master = track_id(3);
+    let project = build_project_with_mixer(
+        vec![
+            audio_track(
+                2,
+                vec![audio_clip(1, id, 0, 0, 100)],
+                TrackMixState::default(),
+            ),
+            audio_track(
+                4,
+                vec![audio_clip(5, id, 0, 0, 100)],
+                TrackMixState::default(),
+            ),
+            Track::new(master, TrackKind::Master, "Master"),
+        ],
+        MixerState::with_sends(Some(master), vec![]),
+        &[id],
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let mut service = EngineService::new_music_making_with_plugin_exclusions(
+        CommandBus::new(project),
+        media_map(&[(id, 2, &source)]),
+        64,
+        directory.path(),
+        vec![],
+    )
+    .unwrap();
+    service
+        .apply_batch(
+            Batch::new(
+                "Set project cycle",
+                vec![Command::SetLoopRegion(SetLoopRegion {
+                    enabled: true,
+                    start_sample: 20,
+                    end_sample: 60,
+                })],
+            ),
+            ApplyContext::execute(
+                Actor::User,
+                Timestamp::new(64),
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+            ),
+        )
+        .unwrap();
+    let (output, service) = render(service, 40, 1, 50);
+    assert_eq!(output.len(), 50 * 2);
+    let ramp = (SAMPLE_RATE / 1_000 * 15) as f32;
+    // Derive the interleaved reference from timeline position, not rendered output.
+    let expected_waveform: Vec<f32> = (0..50)
+        .flat_map(|frame| {
+            let (position, gain) = if frame < 20 {
+                (40 + frame, (20 - frame) as f32 / ramp)
+            } else {
+                let offset = frame - 20;
+                (
+                    20 + offset,
+                    (offset as f32 / ramp).min((40 - offset) as f32 / ramp),
+                )
+            };
+            let left = position as f32;
+            let right = -left - 3.0;
+            [left * gain * 2.0, right * gain * 2.0]
+        })
+        .collect();
+    assert_eq!(output.len(), expected_waveform.len());
+    for (actual, expected) in output.iter().zip(&expected_waveform) {
+        assert!((actual - expected).abs() < 1e-5);
+    }
+    for frame in 0..50 {
+        let (sample, gain) = if frame < 20 {
+            ((40 + frame) as f32, (20 - frame) as f32 / ramp)
+        } else {
+            let offset = frame - 20;
+            (
+                (20 + offset) as f32,
+                (offset as f32 / ramp).min((40 - offset) as f32 / ramp),
+            )
+        };
+        let expected = sample * gain * 2.0;
+        let expected_right = (-sample - 3.0) * gain * 2.0;
+        assert!(
+            (output[frame * 2] - expected).abs() < 1e-5,
+            "left frame {frame}"
+        );
+        assert!(
+            (output[frame * 2 + 1] - expected_right).abs() < 1e-5,
+            "right frame {frame}"
+        );
+    }
+    assert_eq!(service.transport().position(), 50);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn music_cycle_rejects_unqualified_shapes_without_mutation() {
+    for shape in ["looped clip", "pan automation"] {
+        let id = media_id(997);
+        let source = [0.25_f32; 100];
+        let master = track_id(3);
+        let mut clip = audio_clip(1, id, 0, 0, 100);
+        if shape == "looped clip" {
+            let ClipContent::Audio(audio) = &mut clip.content else {
+                unreachable!()
+            };
+            audio.looped = true;
+        }
+        let lanes = if shape == "pan automation" {
+            vec![float_core::AutomationLane::new(
+                float_core::AutomationLaneId::from_uuid(Uuid::from_u128(10)),
+                float_core::AutomationTarget::TrackPan { track: track_id(2) },
+                float_core::AutomationTimebase::AbsoluteSample,
+            )]
+        } else {
+            vec![]
+        };
+        let mut tracks = vec![Track::from_parts(
+            track_id(2),
+            TrackKind::Audio,
+            "Audio",
+            vec![clip],
+            vec![],
+            lanes,
+            TrackMixState::default(),
+        )];
+        tracks.push(Track::new(master, TrackKind::Master, "Master"));
+        let project =
+            build_project_with_mixer(tracks, MixerState::with_sends(Some(master), vec![]), &[id]);
+        let directory = tempfile::tempdir().unwrap();
+        let mut service = EngineService::new_music_making_with_plugin_exclusions(
+            CommandBus::new(project),
+            media_map(&[(id, 1, &source)]),
+            64,
+            directory.path(),
+            vec![],
+        )
+        .unwrap();
+        service.transport().seek(17);
+        let before = service.snapshot();
+        let position = service.transport().position();
+        let result = service.apply_batch(
+            Batch::new(
+                "Set project cycle",
+                vec![Command::SetLoopRegion(SetLoopRegion {
+                    enabled: true,
+                    start_sample: 20,
+                    end_sample: 60,
+                })],
+            ),
+            ApplyContext::execute(
+                Actor::User,
+                Timestamp::new(64),
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+            ),
+        );
+        assert!(
+            matches!(
+                &result,
+                Err(EngineServiceError::Graph(
+                    GraphCompileError::UnsupportedProfile {
+                        feature: "loop",
+                        ..
+                    }
+                ))
+            ),
+            "{shape}: {result:?}"
+        );
+        let after = service.snapshot();
+        assert_eq!(after.revision(), before.revision(), "{shape}");
+        assert_eq!(after.project(), before.project(), "{shape}");
+        assert_eq!(after.history(), before.history(), "{shape}");
+        assert_eq!(service.transport().position(), position, "{shape}");
+        service.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn loop_wrap_and_note_chase_are_allocation_free() {
     let track = midi_synth_track(
         64_100,

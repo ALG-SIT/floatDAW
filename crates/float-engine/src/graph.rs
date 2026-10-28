@@ -1701,10 +1701,33 @@ impl GraphCompiler {
                     | CompileProfile::SemanticSelfClap
                     | CompileProfile::SemanticMusicMaking
             ) && project.loop_region().enabled()
+                && !(self.profile == CompileProfile::SemanticMusicMaking
+                    && project.mixer().master_track().is_some_and(|master| {
+                        project.tracks().iter().filter(|track| track.kind() == TrackKind::Master).count() == 1
+                            && project.track(master).is_some_and(|track| track.kind() == TrackKind::Master)
+                    })
+                    && project.tracks().iter().any(|track| track.kind() == TrackKind::Audio)
+                    && project.tracks().iter().all(|track| {
+                        matches!(track.kind(), TrackKind::Audio | TrackKind::Midi | TrackKind::Bus | TrackKind::Master)
+                            && track.chain().iter().all(|effect| {
+                                effect.enabled()
+                                    && effect.plugin_id().backend == float_core::PluginBackendKind::BuiltIn
+                            })
+                            && track.automation().iter().all(|lane| {
+                                lane.state() != &AutomationLaneState::Active
+                                    || matches!(lane.target(), AutomationTarget::TrackFader { track: target } if *target == track.id() && track.kind() != TrackKind::Master)
+                            })
+                            && track.clips().iter().all(|clip| {
+                                match &clip.content {
+                                    float_core::ClipContent::Audio(audio) => !audio.looped,
+                                    float_core::ClipContent::Midi(_) => true,
+                                }
+                            })
+                    }))
             {
                 return Err(GraphCompileError::UnsupportedProfile {
                     feature: "loop",
-                    reason: "looped track-fader automation is not qualified",
+                    reason: "loop requires the Music profile with built-in processors, unlooped clips and own-fader automation",
                 });
             }
             let mut plugin_targets = std::collections::HashSet::new();

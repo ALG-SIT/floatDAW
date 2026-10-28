@@ -2805,3 +2805,199 @@ fn music_rt_midi_and_legacy_parameter_admission() {
     };
     assert_eq!(music.event_sender().send(1024, note), Ok(()));
 }
+
+#[test]
+fn music_loop_publication_is_adopted_semantic_music_graph() {
+    let (base, media, audio_id, _) = track_fader_fixture();
+    let original = &base.tracks()[0];
+    let audio = Track::with_clips(
+        audio_id,
+        TrackKind::Audio,
+        "Audio",
+        original.clips().to_vec(),
+        TrackMixState::default(),
+    );
+    let master_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xee01));
+    let project = Project::new(
+        base.meta().clone(),
+        vec![audio, Track::new(master_id, TrackKind::Master, "Master")],
+        MixerState::with_sends(Some(master_id), vec![]),
+        base.pool().to_vec(),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = EngineService::new_music_making_with_plugin_exclusions(
+        CommandBus::new(project),
+        media,
+        16,
+        dir.path(),
+        vec![],
+    )
+    .unwrap();
+    service
+        .apply_batch(
+            Batch::new(
+                "Set project cycle",
+                vec![Command::SetLoopRegion(float_core::SetLoopRegion {
+                    enabled: true,
+                    start_sample: 20,
+                    end_sample: 60,
+                })],
+            ),
+            service_user_context(1, CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8)),
+        )
+        .unwrap();
+    assert_eq!(
+        service.project().loop_region(),
+        float_core::LoopRegion::new(true, 20, 60).unwrap()
+    );
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    rt.process(&mut [0.0_f32; 32]);
+    let active = rt.active_graph_for_test().expect("callback graph");
+    assert!(active.semantic_contract_for_test());
+    assert!(
+        String::from_utf8(active.semantic_bytes_for_test())
+            .unwrap()
+            .contains("SemanticMusicMaking")
+    );
+    assert!(std::ptr::eq(
+        active,
+        &*service.runtime.published_graph_for_test()
+    ));
+}
+
+#[test]
+fn music_loop_wraps_mixed_graph_after_public_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let render = |flags: (bool, bool, bool, bool, bool)| {
+        let (project, media) = music_flow_project(flags.0, flags.1, flags.2, flags.3, flags.4);
+        let mut service = EngineService::new_music_making_with_plugin_exclusions(
+            CommandBus::new(project),
+            media,
+            16,
+            dir.path(),
+            vec![],
+        )
+        .unwrap();
+        let transport = service.transport();
+        let mut rt = service.take_rt_processor().unwrap();
+        rt.process(&mut [0.0_f32; 128]);
+        let revision = service.snapshot().revision();
+        service
+            .apply_batch(
+                Batch::new(
+                    "synth gain",
+                    vec![Command::SetTrackParam(float_core::SetTrackParam {
+                        track: TrackId::from_uuid(uuid::Uuid::from_u128(0xdf03)),
+                        value: float_core::TrackParam::Volume(Db::new(-6.0).unwrap()),
+                    })],
+                ),
+                service_user_context(
+                    1,
+                    CommandPolicy::for_level(
+                        PermissionLevel::ExecuteDestructiveRequiresConfirm,
+                        64,
+                    ),
+                )
+                .with_confirmation(true),
+            )
+            .unwrap();
+        assert!(service.snapshot().revision() > revision);
+        assert_eq!(
+            service.project().tracks()[1].volume(),
+            Db::new(-6.0).unwrap()
+        );
+        let revision = service.snapshot().revision();
+        service
+            .apply_batch(
+                Batch::new(
+                    "Set project cycle",
+                    vec![Command::SetLoopRegion(float_core::SetLoopRegion {
+                        enabled: true,
+                        start_sample: 460,
+                        end_sample: 640,
+                    })],
+                ),
+                service_user_context(1, CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8)),
+            )
+            .expect("Music loop must accept the supported mixed graph");
+        assert!(service.snapshot().revision() > revision);
+        assert_eq!(
+            service.project().loop_region(),
+            float_core::LoopRegion::new(true, 460, 640).unwrap()
+        );
+        transport.seek(620);
+        transport.play();
+        let mut output = vec![0.0_f32; 512];
+        for (block, expected_position) in output.chunks_mut(128).zip([504, 568, 632, 516]) {
+            rt.process(block);
+            assert_eq!(transport.position(), expected_position);
+        }
+        let active = rt.active_graph_for_test().expect("callback graph");
+        assert!(std::ptr::eq(
+            active,
+            &*service.runtime.published_graph_for_test()
+        ));
+        assert!(active.semantic_contract_for_test());
+        // 20 frames reach the end, then 236 frames wrap through a 180-frame loop.
+        assert_eq!(transport.position(), 516);
+        assert!(transport.loop_enabled());
+        assert_eq!((transport.loop_start(), transport.loop_end()), (460, 640));
+        // The first sample at each wrap is muted by the de-click ramp.
+        assert_eq!(&output[40..42], &[0.0, 0.0]);
+        assert_eq!(&output[400..402], &[0.0, 0.0]);
+        drop(rt);
+        service.shutdown().unwrap();
+        output
+    };
+
+    // With EQ removed, subtracting the otherwise identical MIDI-only mix isolates
+    // the stereo clip. Its unity direct and post-fader bus paths each reach master.
+    let mixed_without_eq = render((true, true, false, true, true));
+    let midi_only = render((false, true, false, true, true));
+    let fader_gain = 10.0_f64.powf(1.0 / 20.0) as f32;
+    let ramp = 720.0_f32; // 15 ms at 48 kHz
+    for frame in 0..256 {
+        let (position, fade) = if frame < 20 {
+            (620 + frame, (20 - frame) as f32 / ramp)
+        } else {
+            let offset = (frame - 20) % 180;
+            (
+                460 + offset,
+                (offset as f32 / ramp).min((180 - offset) as f32 / ramp),
+            )
+        };
+        let source = [
+            0.01 + (position % 17) as f32 * 0.0001,
+            -0.02 - (position % 23) as f32 * 0.0001,
+        ];
+        for channel in 0..2 {
+            let expected = source[channel] * fader_gain * 2.0 * fade;
+            let actual = mixed_without_eq[frame * 2 + channel] - midi_only[frame * 2 + channel];
+            assert!(
+                (actual - expected).abs() < 1.0e-6,
+                "frame {frame}, channel {channel}: expected {expected}, got {actual}"
+            );
+        }
+    }
+
+    let full = render((true, true, true, true, true));
+    assert!(full[40..].iter().any(|sample| sample.abs() > 1e-6));
+    for (name, flags) in [
+        ("audio", (false, true, true, true, true)),
+        ("MIDI synth", (true, false, true, true, true)),
+        ("EQ", (true, true, false, true, true)),
+        ("send and bus", (true, true, true, false, true)),
+        ("gain automation", (true, true, true, true, false)),
+    ] {
+        let control = render(flags);
+        assert!(
+            full[40..]
+                .iter()
+                .zip(&control[40..])
+                .any(|(a, b)| (a - b).abs() > 1e-6),
+            "{name} must affect output after the loop boundary"
+        );
+    }
+}
