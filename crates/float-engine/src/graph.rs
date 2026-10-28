@@ -1166,6 +1166,7 @@ enum CompileProfile {
     SemanticCompressorMakeup,
     SemanticTrackPan,
     SemanticBusFader,
+    SemanticBusPan,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -1467,6 +1468,12 @@ impl GraphCompiler {
         self
     }
 
+    /// Selects own Audio and Bus pan and fader, plus compressor makeup automation.
+    pub fn with_semantic_bus_pan_profile(mut self) -> Self {
+        self.profile = CompileProfile::SemanticBusPan;
+        self
+    }
+
     /// Sets the largest block a sandboxed plug-in processes in one call.
     ///
     /// A sandbox returns each call's audio on the following call, so this is also
@@ -1543,6 +1550,7 @@ impl GraphCompiler {
                     | CompileProfile::SemanticCompressorMakeup
                     | CompileProfile::SemanticTrackPan
                     | CompileProfile::SemanticBusFader
+                    | CompileProfile::SemanticBusPan
             ) && project.loop_region().enabled()
             {
                 return Err(GraphCompileError::UnsupportedProfile {
@@ -1590,12 +1598,16 @@ impl GraphCompiler {
                         CompileProfile::SemanticCompressorMakeup
                             | CompileProfile::SemanticTrackPan
                             | CompileProfile::SemanticBusFader
+                            | CompileProfile::SemanticBusPan
                     ) {
                         let valid = match lane.target() {
                             AutomationTarget::TrackFader { track: target } => {
                                 let valid = (track.kind() == TrackKind::Audio
-                                    || (self.profile == CompileProfile::SemanticBusFader
-                                        && track.kind() == TrackKind::Bus))
+                                    || (matches!(
+                                        self.profile,
+                                        CompileProfile::SemanticBusFader
+                                            | CompileProfile::SemanticBusPan
+                                    ) && track.kind() == TrackKind::Bus))
                                     && *target == track.id()
                                     && !track_active_lane_seen;
                                 track_active_lane_seen = true;
@@ -1635,7 +1647,10 @@ impl GraphCompiler {
                                     self.profile,
                                     CompileProfile::SemanticTrackPan
                                         | CompileProfile::SemanticBusFader
-                                ) && track.kind() == TrackKind::Audio
+                                        | CompileProfile::SemanticBusPan
+                                ) && (track.kind() == TrackKind::Audio
+                                    || (self.profile == CompileProfile::SemanticBusPan
+                                        && track.kind() == TrackKind::Bus))
                                     && *target == track.id()
                                     && !track_pan_lane_seen
                                     && lane
@@ -1649,7 +1664,9 @@ impl GraphCompiler {
                         if !valid {
                             return Err(GraphCompileError::UnsupportedProfile {
                                 feature: "active automation",
-                                reason: if self.profile == CompileProfile::SemanticBusFader {
+                                reason: if self.profile == CompileProfile::SemanticBusPan {
+                                    "only unique own-Audio and own-Bus pan and fader, and exact built-in compressor makeup lanes are supported"
+                                } else if self.profile == CompileProfile::SemanticBusFader {
                                     "only unique own-Audio pan and fader, own-Bus fader, and exact built-in compressor makeup lanes are supported"
                                 } else if self.profile == CompileProfile::SemanticTrackPan {
                                     "only unique own-pan, own-fader and exact built-in compressor makeup lanes are supported"
@@ -2152,7 +2169,10 @@ impl GraphCompiler {
                 {
                     None
                 } else if has_active_plugin_automation(track, effect.id()) {
-                    (self.profile == CompileProfile::SemanticBusFader && !self.offline_rendering)
+                    (matches!(
+                        self.profile,
+                        CompileProfile::SemanticBusFader | CompileProfile::SemanticBusPan
+                    ) && !self.offline_rendering)
                         .then(|| {
                             pool.adopt_automated(
                                 effect,
@@ -3506,6 +3526,35 @@ impl CompiledGraph {
     }
 
     #[cfg(test)]
+    pub(crate) fn bus_pan_contract_for_test(&self) -> bool {
+        self.semantic_contract_for_test()
+            && self
+                .semantic_bundle
+                .as_ref()
+                .is_some_and(|bundle| bundle.profile == CompileProfile::SemanticBusPan)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn builtin_processor_identity_for_test(
+        &self,
+        instance: InstanceId,
+    ) -> Option<usize> {
+        self.tracks
+            .iter()
+            .flat_map(|track| &track.processors)
+            .find(|processor| processor.instance_id == instance)
+            .and_then(|processor| match &processor.processor {
+                CompiledProcessorKind::BuiltIn(processor) => Some(Arc::as_ptr(processor) as usize),
+                _ => None,
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepared_contract_identity_for_test(&self) -> usize {
+        std::ptr::addr_of!(self.graph_ir.prepared) as usize
+    }
+
+    #[cfg(test)]
     pub(crate) fn semantic_model_eq_for_test(&self, other: &Self) -> bool {
         self.semantic_bundle == other.semantic_bundle
     }
@@ -3785,10 +3834,12 @@ impl CompiledGraph {
     /// processor only to a compile that would write those same values back — see
     /// [`BuiltinProcessorPool`].
     pub fn builtin_processor_pool(&self, live_project: &Project) -> BuiltinProcessorPool {
-        let bus_fader = self
-            .semantic_bundle
-            .as_ref()
-            .is_some_and(|bundle| bundle.profile == CompileProfile::SemanticBusFader);
+        let bus_fader = self.semantic_bundle.as_ref().is_some_and(|bundle| {
+            matches!(
+                bundle.profile,
+                CompileProfile::SemanticBusFader | CompileProfile::SemanticBusPan
+            )
+        });
         let mut live_params = HashMap::new();
         let mut live_media = HashMap::new();
         let mut live_programs = HashMap::new();
@@ -5036,14 +5087,16 @@ impl CompiledGraph {
 
     /// Whether `candidate` may receive this graph's fixed-PDC history at adoption.
     ///
-    /// Only the explicit semantic Bus fader profile is eligible. Its delays are fixed
+    /// Only the explicit semantic Bus fader and Bus pan profiles are eligible. Its delays are fixed
     /// by the prepared contract, so a later PDC recalculation cannot change them.
     pub(crate) fn pdc_history_copy_applicable(&self, candidate: &Self) -> bool {
         let bus_fader = |graph: &Self| {
-            graph
-                .semantic_bundle
-                .as_ref()
-                .is_some_and(|bundle| bundle.profile == CompileProfile::SemanticBusFader)
+            graph.semantic_bundle.as_ref().is_some_and(|bundle| {
+                matches!(
+                    bundle.profile,
+                    CompileProfile::SemanticBusFader | CompileProfile::SemanticBusPan
+                )
+            })
         };
         bus_fader(self)
             && bus_fader(candidate)
@@ -7513,7 +7566,7 @@ impl Drop for CompiledGraph {
 fn pdc_history_track_program_compatible(
     source: &CompiledTrack,
     target: &CompiledTrack,
-    ignore_bus_fader: bool,
+    ignore_bus_mix_automation: bool,
 ) -> bool {
     let load32 = |value: &AtomicU32| value.load(Ordering::Acquire);
     let load64 = |value: &AtomicU64| value.load(Ordering::Acquire);
@@ -7567,32 +7620,44 @@ fn pdc_history_track_program_compatible(
             .track_automation
             .iter()
             .filter(|lane| {
-                !(ignore_bus_fader
+                !(ignore_bus_mix_automation
                     && source.kind == TrackKind::Bus
-                    && lane.kind == CompiledTrackParamKind::Fader)
+                    && matches!(
+                        lane.kind,
+                        CompiledTrackParamKind::Fader | CompiledTrackParamKind::Pan
+                    ))
             })
             .count()
             == target
                 .track_automation
                 .iter()
                 .filter(|lane| {
-                    !(ignore_bus_fader
+                    !(ignore_bus_mix_automation
                         && target.kind == TrackKind::Bus
-                        && lane.kind == CompiledTrackParamKind::Fader)
+                        && matches!(
+                            lane.kind,
+                            CompiledTrackParamKind::Fader | CompiledTrackParamKind::Pan
+                        ))
                 })
                 .count()
         && source
             .track_automation
             .iter()
             .filter(|lane| {
-                !(ignore_bus_fader
+                !(ignore_bus_mix_automation
                     && source.kind == TrackKind::Bus
-                    && lane.kind == CompiledTrackParamKind::Fader)
+                    && matches!(
+                        lane.kind,
+                        CompiledTrackParamKind::Fader | CompiledTrackParamKind::Pan
+                    ))
             })
             .zip(target.track_automation.iter().filter(|lane| {
-                !(ignore_bus_fader
+                !(ignore_bus_mix_automation
                     && target.kind == TrackKind::Bus
-                    && lane.kind == CompiledTrackParamKind::Fader)
+                    && matches!(
+                        lane.kind,
+                        CompiledTrackParamKind::Fader | CompiledTrackParamKind::Pan
+                    ))
             }))
             .all(|(source, target)| {
                 source.kind == target.kind
