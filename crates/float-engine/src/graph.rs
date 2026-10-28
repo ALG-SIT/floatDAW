@@ -6,7 +6,7 @@ static QUIESCENCE_FIXTURE_COMPILATION: std::sync::Mutex<()> = std::sync::Mutex::
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{
-    AtomicBool, AtomicI64, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering,
+    AtomicBool, AtomicI64, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
 use std::sync::{Arc, Mutex};
 
@@ -1165,6 +1165,7 @@ enum CompileProfile {
     SemanticMultiTrackFader,
     SemanticCompressorMakeup,
     SemanticTrackPan,
+    SemanticBusFader,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -1363,6 +1364,20 @@ fn resolve_plugin_media(
     (resolved, missing)
 }
 
+/// Active lanes that drive parameters of one effect on `track`, in project order.
+fn active_plugin_lanes(
+    track: &float_core::Track,
+    instance: InstanceId,
+) -> impl Iterator<Item = &float_core::AutomationLane> {
+    track.automation().iter().filter(move |lane| {
+        lane.state() == &AutomationLaneState::Active
+            && matches!(
+                lane.target(),
+                AutomationTarget::Plugin { instance_id, .. } if *instance_id == instance
+            )
+    })
+}
+
 fn has_active_plugin_automation(track: &float_core::Track, instance: InstanceId) -> bool {
     track.automation().iter().any(|lane| {
         lane.state() == &AutomationLaneState::Active
@@ -1446,6 +1461,12 @@ impl GraphCompiler {
         self
     }
 
+    /// Selects Audio pan, fader, and compressor makeup, plus own Bus fader automation.
+    pub fn with_semantic_bus_fader_profile(mut self) -> Self {
+        self.profile = CompileProfile::SemanticBusFader;
+        self
+    }
+
     /// Sets the largest block a sandboxed plug-in processes in one call.
     ///
     /// A sandbox returns each call's audio on the following call, so this is also
@@ -1521,6 +1542,7 @@ impl GraphCompiler {
                     | CompileProfile::SemanticMultiTrackFader
                     | CompileProfile::SemanticCompressorMakeup
                     | CompileProfile::SemanticTrackPan
+                    | CompileProfile::SemanticBusFader
             ) && project.loop_region().enabled()
             {
                 return Err(GraphCompileError::UnsupportedProfile {
@@ -1565,11 +1587,15 @@ impl GraphCompiler {
                     }
                     if matches!(
                         self.profile,
-                        CompileProfile::SemanticCompressorMakeup | CompileProfile::SemanticTrackPan
+                        CompileProfile::SemanticCompressorMakeup
+                            | CompileProfile::SemanticTrackPan
+                            | CompileProfile::SemanticBusFader
                     ) {
                         let valid = match lane.target() {
                             AutomationTarget::TrackFader { track: target } => {
-                                let valid = track.kind() == TrackKind::Audio
+                                let valid = (track.kind() == TrackKind::Audio
+                                    || (self.profile == CompileProfile::SemanticBusFader
+                                        && track.kind() == TrackKind::Bus))
                                     && *target == track.id()
                                     && !track_active_lane_seen;
                                 track_active_lane_seen = true;
@@ -1605,8 +1631,11 @@ impl GraphCompiler {
                                     && plugin_targets.insert((*instance_id, param_id.clone()))
                             }
                             AutomationTarget::TrackPan { track: target } => {
-                                let valid = self.profile == CompileProfile::SemanticTrackPan
-                                    && track.kind() == TrackKind::Audio
+                                let valid = matches!(
+                                    self.profile,
+                                    CompileProfile::SemanticTrackPan
+                                        | CompileProfile::SemanticBusFader
+                                ) && track.kind() == TrackKind::Audio
                                     && *target == track.id()
                                     && !track_pan_lane_seen
                                     && lane
@@ -1620,7 +1649,9 @@ impl GraphCompiler {
                         if !valid {
                             return Err(GraphCompileError::UnsupportedProfile {
                                 feature: "active automation",
-                                reason: if self.profile == CompileProfile::SemanticTrackPan {
+                                reason: if self.profile == CompileProfile::SemanticBusFader {
+                                    "only unique own-Audio pan and fader, own-Bus fader, and exact built-in compressor makeup lanes are supported"
+                                } else if self.profile == CompileProfile::SemanticTrackPan {
                                     "only unique own-pan, own-fader and exact built-in compressor makeup lanes are supported"
                                 } else {
                                     "only unique own-fader and exact built-in compressor makeup lanes are supported"
@@ -1689,6 +1720,8 @@ impl GraphCompiler {
             )
         }) {
             let mut processors = Vec::new();
+            // Automated built-ins kept live with the lane values their live graph accepted.
+            let mut kept_automated: Vec<(InstanceId, &AcceptedLanes)> = Vec::new();
             let enabled_effects = track
                 .chain()
                 .iter()
@@ -2105,6 +2138,43 @@ impl GraphCompiler {
                         instance_id: effect.id(),
                     });
                 }
+                // An automated parameter is written from the lane below, and that
+                // write would be audible on an adopted processor before this graph is
+                // published, so those effects are never adopted.
+                //
+                // The live semantic Bus fader profile is the one exception: when the
+                // base parameters and the whole active lane program equal the live
+                // ones, it keeps the live instance and writes nothing to it. The
+                // callback applies the lane values after publication.
+                let adopted = if effect.plugin_id().backend
+                    != float_core::PluginBackendKind::BuiltIn
+                    || state.is_some()
+                {
+                    None
+                } else if has_active_plugin_automation(track, effect.id()) {
+                    (self.profile == CompileProfile::SemanticBusFader && !self.offline_rendering)
+                        .then(|| {
+                            pool.adopt_automated(
+                                effect,
+                                project.meta().sample_rate(),
+                                project.meta().tempo_map(),
+                                active_plugin_lanes(track, effect.id()),
+                            )
+                        })
+                        .flatten()
+                        .map(|(processor, accepted)| {
+                            kept_automated.push((effect.id(), accepted));
+                            processor
+                        })
+                } else {
+                    pool.adopt(
+                        effect.id(),
+                        &effect.plugin_id().id,
+                        project.meta().sample_rate(),
+                        effect.params(),
+                        effect.media_slots(),
+                    )
+                };
                 let processor = match effect.plugin_id().backend {
                     float_core::PluginBackendKind::BuiltIn => match state.as_deref() {
                         // A persisted state blob is the authority, so never adopt.
@@ -2116,21 +2186,7 @@ impl GraphCompiler {
                             &pad_media,
                         )
                         .map(Arc::new),
-                        // An automated parameter is written from the lane below, and
-                        // that write would be audible on an adopted processor before
-                        // this graph is published, so those effects are never adopted.
-                        None => match (!has_active_plugin_automation(track, effect.id()))
-                            .then(|| {
-                                pool.adopt(
-                                    effect.id(),
-                                    &effect.plugin_id().id,
-                                    project.meta().sample_rate(),
-                                    effect.params(),
-                                    effect.media_slots(),
-                                )
-                            })
-                            .flatten()
-                        {
+                        None => match adopted {
                             // Adoption carries DSP memory only. Parameters need no
                             // work: the pool proved they already match, and every
                             // parameter the project does not name is still at the
@@ -2194,7 +2250,11 @@ impl GraphCompiler {
                         continue;
                     }
                 }
-                if let Some(processor) = processors.last() {
+                if let Some(processor) = processors.last().filter(|processor| {
+                    !kept_automated
+                        .iter()
+                        .any(|(instance, _)| *instance == processor.instance_id)
+                }) {
                     // One rejected parameter must not cost the whole effect. Dropping
                     // the processor here turned a single bad value — a legacy project,
                     // a renamed parameter — into a silently bypassed effect. The
@@ -2279,6 +2339,23 @@ impl GraphCompiler {
                         else {
                             continue;
                         };
+                        if let Some((_, accepted)) = kept_automated
+                            .iter()
+                            .find(|(instance, _)| instance == instance_id)
+                        {
+                            // A kept live instance is never written while compiling. Its
+                            // live graph already accepted exactly this lane.
+                            if accepted.iter().any(|(parameter, accepted)| {
+                                parameter == param_id && *accepted == points
+                            }) {
+                                automation.push(CompiledAutomation {
+                                    processor,
+                                    parameter: param_id.clone(),
+                                    values: CompiledAutomationValues::new(points),
+                                });
+                            }
+                            continue;
+                        }
                         if processors[processor].set_parameter_rt(
                             hosted_chain.as_ref(),
                             param_id,
@@ -2725,6 +2802,9 @@ impl GraphCompiler {
         let track_pre_fader_scratch = allocate_planes(ScratchRole::PreFader).collect();
         let track_send_output_scratch = allocate_planes(ScratchRole::SendOutput).collect();
         let track_count = tracks.len();
+        let pdc_history_plan = (0..2 * track_count + sends.len())
+            .map(|_| AtomicUsize::new(0))
+            .collect();
         let graph = CompiledGraph {
             generation,
             parameter_revision: AtomicU64::new(0),
@@ -2759,6 +2839,7 @@ impl GraphCompiler {
             normal_click,
             state_lease: Arc::clone(&pool.state_lease),
             lease_fallback_blocks: AtomicU64::new(0),
+            pdc_history_plan,
         };
         graph.resolve_pdc_checked()?;
         let mut graph = graph;
@@ -3037,6 +3118,26 @@ pub struct CompiledGraph {
     pub(crate) normal_click: Arc<Vec<f32>>,
     state_lease: Arc<crate::state_lease::StateLease>,
     lease_fallback_blocks: AtomicU64,
+    /// Validated output and send sources, followed by per-track input sources.
+    /// `0` means not copied; otherwise the source index in the actual active graph plus one.
+    pdc_history_plan: Box<[AtomicUsize]>,
+}
+
+/// Result of copying fixed-PDC history into a graph at callback adoption.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PdcHistoryCopy {
+    /// No adoption has requested a copy.
+    #[default]
+    NotAttempted,
+    /// The pair is outside the explicit semantic Bus fader profile or its PDC is invalid.
+    NotApplicable,
+    /// A state lease or core worker was busy; nothing was written.
+    Busy,
+    /// Every validated delay line received the active history.
+    Copied {
+        /// Number of delay lines whose history was copied.
+        delays: usize,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -3396,6 +3497,15 @@ impl CompiledGraph {
     }
 
     #[cfg(test)]
+    pub(crate) fn bus_fader_contract_for_test(&self) -> bool {
+        self.semantic_contract_for_test()
+            && self
+                .semantic_bundle
+                .as_ref()
+                .is_some_and(|bundle| bundle.profile == CompileProfile::SemanticBusFader)
+    }
+
+    #[cfg(test)]
     pub(crate) fn semantic_model_eq_for_test(&self, other: &Self) -> bool {
         self.semantic_bundle == other.semantic_bundle
     }
@@ -3675,30 +3785,70 @@ impl CompiledGraph {
     /// processor only to a compile that would write those same values back — see
     /// [`BuiltinProcessorPool`].
     pub fn builtin_processor_pool(&self, live_project: &Project) -> BuiltinProcessorPool {
+        let bus_fader = self
+            .semantic_bundle
+            .as_ref()
+            .is_some_and(|bundle| bundle.profile == CompileProfile::SemanticBusFader);
         let mut live_params = HashMap::new();
         let mut live_media = HashMap::new();
+        let mut live_programs = HashMap::new();
         for track in live_project.tracks() {
             for effect in track.chain().iter() {
                 live_media.insert(effect.id(), effect.media_slots().to_vec());
                 // A state blob and an automation lane both drive parameters that the
                 // project's map does not describe, so what the processor holds cannot
                 // be predicted from it.
-                let predictable = effect.state_ref().is_none()
-                    && !has_active_plugin_automation(track, effect.id());
+                let automated = has_active_plugin_automation(track, effect.id());
+                let predictable = effect.state_ref().is_none() && !automated;
                 live_params.insert(effect.id(), predictable.then(|| effect.params().clone()));
+                if bus_fader && automated && effect.state_ref().is_none() {
+                    live_programs.insert(
+                        effect.id(),
+                        (
+                            effect.clone(),
+                            active_plugin_lanes(track, effect.id())
+                                .cloned()
+                                .collect::<Vec<_>>(),
+                        ),
+                    );
+                }
             }
         }
         let mut entries = HashMap::new();
         for track in &self.tracks {
-            for processor in &track.processors {
+            for (index, processor) in track.processors.iter().enumerate() {
                 if let CompiledProcessorKind::BuiltIn(builtin) = &processor.processor
                     && !processor.previewed.load(Ordering::Acquire)
                 {
+                    // Only lanes this graph accepted and renders from its own program,
+                    // never from a touch or latch value, describe the live writes.
+                    let automated =
+                        live_programs
+                            .remove(&processor.instance_id)
+                            .and_then(|(effect, lanes)| {
+                                let lanes_compiled = track
+                                    .automation
+                                    .iter()
+                                    .filter(|lane| lane.processor == index)
+                                    .map(|lane| {
+                                        (lane.values.write_state.load(Ordering::Acquire) == 0).then(
+                                            || (lane.parameter.clone(), lane.values.points.clone()),
+                                        )
+                                    })
+                                    .collect::<Option<Vec<_>>>()?;
+                                Some(AutomatedBuiltinProgram {
+                                    effect,
+                                    lanes,
+                                    tempo_map: live_project.meta().tempo_map().clone(),
+                                    accepted: lanes_compiled,
+                                })
+                            });
                     entries.insert(
                         processor.instance_id,
                         PooledProcessor {
                             plugin_id: processor.plugin_id.clone(),
                             sample_rate: self.sample_rate,
+                            automated,
                             live_params: live_params
                                 .remove(&processor.instance_id)
                                 .unwrap_or_default(),
@@ -4871,6 +5021,275 @@ impl CompiledGraph {
 
     pub(crate) fn shares_state_lease_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.state_lease, &other.state_lease)
+    }
+
+    /// Whether this graph's processors keep the program they were compiled from.
+    ///
+    /// A semantic graph drops every RT plug-in parameter and lane write event, and
+    /// its strict Service never writes processor parameters in place. The committed
+    /// project of the moment it is displaced therefore still describes its processors
+    /// while the callback keeps rendering it. Runtime in-place writes are tracked
+    /// separately and invalidate that description.
+    pub(crate) fn describes_processors_by_program(&self) -> bool {
+        self.semantic_bundle.is_some()
+    }
+
+    /// Whether `candidate` may receive this graph's fixed-PDC history at adoption.
+    ///
+    /// Only the explicit semantic Bus fader profile is eligible. Its delays are fixed
+    /// by the prepared contract, so a later PDC recalculation cannot change them.
+    pub(crate) fn pdc_history_copy_applicable(&self, candidate: &Self) -> bool {
+        let bus_fader = |graph: &Self| {
+            graph
+                .semantic_bundle
+                .as_ref()
+                .is_some_and(|bundle| bundle.profile == CompileProfile::SemanticBusFader)
+        };
+        bus_fader(self)
+            && bus_fader(candidate)
+            && self.sample_rate == candidate.sample_rate
+            && self.tempo_map == candidate.tempo_map
+            && self.last_pdc_failure().is_none()
+            && candidate.last_pdc_failure().is_none()
+    }
+
+    /// Copies fixed-PDC history from this graph, the one the callback actually
+    /// rendered, into the published `candidate` it is about to adopt.
+    ///
+    /// The RT caller must have checked that core workers are quiescent and that the
+    /// transport continued without a seek, stop, or loop since this graph last
+    /// rendered. Both state leases are taken without waiting; if either is held,
+    /// nothing is written. Every pair is validated before any history is copied.
+    ///
+    /// A Bus output delay holds samples already scaled by its previous fader.
+    /// Its history is retained when its incoming program and processing are
+    /// compatible, even if its own fader automation changed. Downstream paths
+    /// retain their already-rendered input under the same causal rule.
+    pub(crate) fn copy_pdc_history_into(&self, candidate: &Self) -> PdcHistoryCopy {
+        if !self.pdc_history_copy_applicable(candidate) {
+            return PdcHistoryCopy::NotApplicable;
+        }
+        let Some(_source_lease) = self.try_state_lease() else {
+            return PdcHistoryCopy::Busy;
+        };
+        // One lease may cover both graphs; it must not be acquired twice.
+        let _candidate_lease = if self.shares_state_lease_with(candidate) {
+            None
+        } else {
+            let Some(lease) = candidate.try_state_lease() else {
+                return PdcHistoryCopy::Busy;
+            };
+            Some(lease)
+        };
+        let send_base = candidate.tracks.len();
+        // A separate source-program plan avoids tying send eligibility to the
+        // source's main-output ring. The bounded fixed point handles nested buses
+        // without recursion or allocation on the callback.
+        let source_base = send_base + candidate.sends.len();
+        for slot in &candidate.pdc_history_plan[source_base..] {
+            slot.store(0, Ordering::Relaxed);
+        }
+        for _ in 0..candidate.tracks.len() {
+            for (index, target) in candidate.tracks.iter().enumerate() {
+                let Some(source_index) = self.tracks.iter().position(|track| track.id == target.id)
+                else {
+                    continue;
+                };
+                let source = &self.tracks[source_index];
+                let incoming = target.kind != TrackKind::Bus
+                    || self.pdc_bus_incoming_compatible(
+                        candidate,
+                        source_index,
+                        index,
+                        source_base,
+                    );
+                if incoming
+                    && pdc_history_track_program_compatible(
+                        source,
+                        target,
+                        target.kind == TrackKind::Bus,
+                    )
+                {
+                    candidate.pdc_history_plan[source_base + index]
+                        .store(source_index + 1, Ordering::Relaxed);
+                }
+            }
+        }
+        for (index, target) in candidate.tracks.iter().enumerate() {
+            let source = self
+                .tracks
+                .iter()
+                .position(|track| track.id == target.id)
+                .filter(|&source_index| {
+                    let source = &self.tracks[source_index];
+                    let program = if target.kind == TrackKind::Bus {
+                        self.pdc_bus_incoming_compatible(
+                            candidate,
+                            source_index,
+                            index,
+                            source_base,
+                        ) && pdc_history_track_program_compatible(source, target, true)
+                    } else {
+                        candidate.pdc_history_plan[source_base + index].load(Ordering::Relaxed)
+                            == source_index + 1
+                    };
+                    program
+                        && (target.kind != TrackKind::Bus || target.main_output_delay.delay() != 0)
+                        && target
+                            .main_output_delay
+                            .history_compatible_with(&source.main_output_delay)
+                });
+            candidate.pdc_history_plan[index]
+                .store(source.map_or(0, |source| source + 1), Ordering::Relaxed);
+        }
+        for (index, target) in candidate.sends.iter().enumerate() {
+            // Pair each ordinary route with the first unused compatible donor.
+            // The delay stores pre-gain samples, so gain is not part of this
+            // equivalence class. Earlier assignments make duplicate routes a
+            // one-to-one, ordered mapping rather than reusing one ring.
+            let source = self
+                .sends
+                .iter()
+                .enumerate()
+                .find(|(source_index, source)| {
+                    source.enabled
+                        && target.enabled
+                        && source.pre_fader == target.pre_fader
+                        && self.tracks[source.destination].id
+                            == candidate.tracks[target.destination].id
+                        && candidate.pdc_history_plan[source_base + target.source]
+                            .load(Ordering::Relaxed)
+                            == source.source + 1
+                        && target.delay.history_compatible_with(&source.delay)
+                        && !candidate.pdc_history_plan[send_base..send_base + index]
+                            .iter()
+                            .any(|slot| slot.load(Ordering::Relaxed) == source_index + 1)
+                });
+            candidate.pdc_history_plan[send_base + index].store(
+                source.map_or(0, |(source_index, _)| source_index + 1),
+                Ordering::Relaxed,
+            );
+        }
+        let mut delays = 0;
+        for (index, target) in candidate.tracks.iter().enumerate() {
+            let slot = &candidate.pdc_history_plan[index];
+            let Some(source) = slot.load(Ordering::Relaxed).checked_sub(1) else {
+                continue;
+            };
+            if target
+                .main_output_delay
+                .copy_compatible_history_from(&self.tracks[source].main_output_delay)
+            {
+                delays += 1;
+            } else {
+                slot.store(0, Ordering::Relaxed);
+            }
+        }
+        for (index, target) in candidate.sends.iter().enumerate() {
+            let slot = &candidate.pdc_history_plan[send_base + index];
+            let Some(source) = slot.load(Ordering::Relaxed).checked_sub(1) else {
+                continue;
+            };
+            if target
+                .delay
+                .copy_compatible_history_from(&self.sends[source].delay)
+            {
+                delays += 1;
+            } else {
+                slot.store(0, Ordering::Relaxed);
+            }
+        }
+        PdcHistoryCopy::Copied { delays }
+    }
+
+    fn pdc_bus_incoming_compatible(
+        &self,
+        candidate: &Self,
+        source_bus: usize,
+        target_bus: usize,
+        source_base: usize,
+    ) -> bool {
+        if self
+            .port_routes
+            .iter()
+            .any(|route| route.destination_track == source_bus)
+            || candidate
+                .port_routes
+                .iter()
+                .any(|route| route.destination_track == target_bus)
+        {
+            return false;
+        }
+        let mut old = self
+            .sends
+            .iter()
+            .filter(|send| send.enabled && send.destination == source_bus);
+        let mut new = candidate
+            .sends
+            .iter()
+            .filter(|send| send.enabled && send.destination == target_bus);
+        loop {
+            match (old.next(), new.next()) {
+                (None, None) => return true,
+                (Some(source), Some(target)) => {
+                    if source.pre_fader != target.pre_fader
+                        || source.gain.to_bits() != target.gain.to_bits()
+                        || candidate.pdc_history_plan[source_base + target.source]
+                            .load(Ordering::Relaxed)
+                            != source.source + 1
+                        || !target.delay.history_compatible_with(&source.delay)
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    /// Whether adoption copied PDC history into this track's direct output delay.
+    #[cfg(test)]
+    pub(crate) fn pdc_history_copied_for_test(&self, track: TrackId) -> bool {
+        self.tracks
+            .iter()
+            .position(|candidate| candidate.id == track)
+            .is_some_and(|index| self.pdc_history_plan[index].load(Ordering::Relaxed) != 0)
+    }
+
+    /// Whether adoption copied PDC history into one send delay.
+    #[cfg(test)]
+    pub(crate) fn pdc_send_history_copied_for_test(&self, send: usize) -> bool {
+        self.pdc_history_plan[self.tracks.len() + send].load(Ordering::Relaxed) != 0
+    }
+
+    /// Samples the next reads of one track's direct output delay will return.
+    #[cfg(test)]
+    pub(crate) fn main_output_history_for_test(&self, track: TrackId) -> Vec<(u32, u32)> {
+        self.tracks
+            .iter()
+            .find(|candidate| candidate.id == track)
+            .expect("track exists")
+            .main_output_delay
+            .pending_history_bits_for_test()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn main_output_delay_frames_for_test(&self, track: TrackId) -> Option<u32> {
+        self.tracks
+            .iter()
+            .find(|candidate| candidate.id == track)
+            .map(|track| track.main_output_delay.delay())
+    }
+
+    /// Whether one track's direct output delay has never been written.
+    #[cfg(test)]
+    pub(crate) fn main_output_delay_pristine_for_test(&self, track: TrackId) -> bool {
+        self.tracks
+            .iter()
+            .find(|candidate| candidate.id == track)
+            .expect("track exists")
+            .main_output_delay
+            .is_pristine_for_test()
     }
 
     /// Reopens only shared sandbox instances after successful candidate adoption.
@@ -7086,6 +7505,163 @@ impl Drop for CompiledGraph {
     }
 }
 
+/// Whether a track has compatible processing and source program in both graphs.
+///
+/// Compares the live values each graph would use now: immutable source storage,
+/// clip geometry and fades, the adopted built-in instances, automation, mix, and
+/// PDC lags. Streaming cursors, foreign or hosted chains, and MIDI are not covered.
+fn pdc_history_track_program_compatible(
+    source: &CompiledTrack,
+    target: &CompiledTrack,
+    ignore_bus_fader: bool,
+) -> bool {
+    let load32 = |value: &AtomicU32| value.load(Ordering::Acquire);
+    let load64 = |value: &AtomicU64| value.load(Ordering::Acquire);
+    let flag = |value: &AtomicBool| value.load(Ordering::Acquire);
+    source.id == target.id
+        && source.kind == target.kind
+        && matches!(source.kind, TrackKind::Audio | TrackKind::Bus)
+        && source.sample_rate == target.sample_rate
+        && source.staged.is_none()
+        && target.staged.is_none()
+        && source.hosted_chain.is_none()
+        && target.hosted_chain.is_none()
+        && source.route_tap.is_none()
+        && target.route_tap.is_none()
+        && source.midi_notes.is_empty()
+        && target.midi_notes.is_empty()
+        && source.midi_events.is_empty()
+        && target.midi_events.is_empty()
+        && load32(&source.input_lag) == load32(&target.input_lag)
+        && load32(&source.chain_latency) == load32(&target.chain_latency)
+        && load32(&source.compensated_delay) == load32(&target.compensated_delay)
+        && load32(&source.mix_ramp_remaining) == 0
+        && load32(&target.mix_ramp_remaining) == 0
+        && load64(&source.gain_db_bits) == load64(&target.gain_db_bits)
+        && load64(&source.pan_bits) == load64(&target.pan_bits)
+        && flag(&source.mute) == flag(&target.mute)
+        && flag(&source.audible_by_solo) == flag(&target.audible_by_solo)
+        && source.clips.len() == target.clips.len()
+        && source
+            .clips
+            .iter()
+            .zip(&target.clips)
+            .all(|(source, target)| pdc_history_clip_compatible(source, target))
+        && source.processors.len() == target.processors.len()
+        && source
+            .processors
+            .iter()
+            .zip(&target.processors)
+            .all(|(source, target)| pdc_history_processor_compatible(source, target))
+        && source.automation.len() == target.automation.len()
+        && source
+            .automation
+            .iter()
+            .zip(&target.automation)
+            .all(|(source, target)| {
+                source.processor == target.processor
+                    && source.parameter == target.parameter
+                    && pdc_history_values_compatible(&source.values, &target.values)
+            })
+        && source
+            .track_automation
+            .iter()
+            .filter(|lane| {
+                !(ignore_bus_fader
+                    && source.kind == TrackKind::Bus
+                    && lane.kind == CompiledTrackParamKind::Fader)
+            })
+            .count()
+            == target
+                .track_automation
+                .iter()
+                .filter(|lane| {
+                    !(ignore_bus_fader
+                        && target.kind == TrackKind::Bus
+                        && lane.kind == CompiledTrackParamKind::Fader)
+                })
+                .count()
+        && source
+            .track_automation
+            .iter()
+            .filter(|lane| {
+                !(ignore_bus_fader
+                    && source.kind == TrackKind::Bus
+                    && lane.kind == CompiledTrackParamKind::Fader)
+            })
+            .zip(target.track_automation.iter().filter(|lane| {
+                !(ignore_bus_fader
+                    && target.kind == TrackKind::Bus
+                    && lane.kind == CompiledTrackParamKind::Fader)
+            }))
+            .all(|(source, target)| {
+                source.kind == target.kind
+                    && pdc_history_values_compatible(&source.values, &target.values)
+            })
+}
+
+fn pdc_history_clip_compatible(source: &CompiledClip, target: &CompiledClip) -> bool {
+    let fade = |source: Option<CompiledFade>, target: Option<CompiledFade>| match (source, target) {
+        (None, None) => true,
+        (Some(source), Some(target)) => {
+            source.samples == target.samples && source.curve == target.curve
+        }
+        _ => false,
+    };
+    let precompiled = match (&source.precompiled, &target.precompiled) {
+        (None, None) => true,
+        (Some(source), Some(target)) => Arc::ptr_eq(source, target),
+        _ => false,
+    };
+    source.id == target.id
+        && source.timeline_start == target.timeline_start
+        && source.timeline_len == target.timeline_len
+        && source.source_start == target.source_start
+        && source.source_len == target.source_len
+        && source.channels == target.channels
+        && source.looped == target.looped
+        && source.buffer.is_resident()
+        && source.buffer.shares_storage_with(&target.buffer)
+        && source.buffer.sample_rate() == target.buffer.sample_rate()
+        && source.buffer.channels() == target.buffer.channels()
+        && source.cursor.is_none()
+        && target.cursor.is_none()
+        && precompiled
+        && source.gain_bits.load(Ordering::Acquire) == target.gain_bits.load(Ordering::Acquire)
+        && source.muted.load(Ordering::Acquire) == target.muted.load(Ordering::Acquire)
+        && source.reversed.load(Ordering::Acquire) == target.reversed.load(Ordering::Acquire)
+        && fade(source.fade_in, target.fade_in)
+        && fade(source.fade_out, target.fade_out)
+}
+
+/// Built-ins match only when the candidate adopted the same live instance.
+fn pdc_history_processor_compatible(
+    source: &CompiledProcessor,
+    target: &CompiledProcessor,
+) -> bool {
+    source.instance_id == target.instance_id
+        && source.plugin_id == target.plugin_id
+        && source.latency_samples() == target.latency_samples()
+        && source.is_bypassed() == target.is_bypassed()
+        && matches!(
+            (&source.processor, &target.processor),
+            (CompiledProcessorKind::BuiltIn(source), CompiledProcessorKind::BuiltIn(target))
+                if Arc::ptr_eq(source, target)
+        )
+}
+
+fn pdc_history_values_compatible(
+    source: &CompiledAutomationValues,
+    target: &CompiledAutomationValues,
+) -> bool {
+    let write_state = source.write_state.load(Ordering::Acquire);
+    source.points == target.points
+        && write_state == target.write_state.load(Ordering::Acquire)
+        && (write_state == 0
+            || source.manual_value.load(Ordering::Acquire)
+                == target.manual_value.load(Ordering::Acquire))
+}
+
 struct CompiledTrack {
     /// Block-staged chain for tracks hosting sandboxed plug-ins.
     staged: Option<StagedChain>,
@@ -8096,6 +8672,24 @@ struct PooledProcessor {
     media_slots: Vec<Option<float_core::MediaId>>,
     processor: Arc<RtPluginProcessor>,
     timeline_midi_ledger: Option<Arc<TimelineMidiLedger>>,
+    /// Semantic Bus fader profile only: the live lane program of an automated instance.
+    automated: Option<AutomatedBuiltinProgram>,
+}
+
+/// Plug-in lanes a live graph accepted for one processor, as compiled points.
+type AcceptedLanes = [(String, Vec<CompiledAutomationPoint>)];
+
+/// What a live automated built-in renders from, captured from its committed project.
+///
+/// The automated parameter's current value depends on where the lane was last
+/// evaluated, so equality here never means that a compile may write a value. It
+/// only means the next graph would drive the same instance from the same program.
+struct AutomatedBuiltinProgram {
+    effect: float_core::EffectInstance,
+    lanes: Vec<float_core::AutomationLane>,
+    tempo_map: TempoMap,
+    /// Lanes the live graph accepted for this processor, as compiled points.
+    accepted: Vec<(String, Vec<CompiledAutomationPoint>)>,
 }
 
 impl BuiltinProcessorPool {
@@ -8106,6 +8700,16 @@ impl BuiltinProcessorPool {
     /// compiling a draft that is later rejected cannot affect live audio.
     pub fn without_builtins(mut self) -> Self {
         self.entries.clear();
+        self
+    }
+
+    /// Replaces the reusable foreign processors with those offered by `other`.
+    ///
+    /// Built-in processors, clip readers, and the state lease stay with this pool's
+    /// source graph, the one the callback renders; foreign processors follow the
+    /// published graph and the project that describes it.
+    pub(crate) fn with_foreign_from(mut self, other: Self) -> Self {
+        self.foreign = other.foreign;
         self
     }
 
@@ -8182,6 +8786,31 @@ impl BuiltinProcessorPool {
             && entry.live_params.as_ref() == Some(params)
             && entry.media_slots == media_slots)
             .then(|| Arc::clone(&entry.processor))
+    }
+
+    /// Returns a live automated built-in whose whole input program is unchanged.
+    ///
+    /// The effect instance (base parameters, media, enabled state, no state blob),
+    /// every active lane driving it, and the tempo map that resolves those lanes
+    /// must equal the live ones. The caller must not write any parameter to the
+    /// returned processor and may only reuse lanes listed in the returned slice.
+    fn adopt_automated<'a>(
+        &self,
+        effect: &float_core::EffectInstance,
+        sample_rate: u32,
+        tempo_map: &TempoMap,
+        lanes: impl Iterator<Item = &'a float_core::AutomationLane>,
+    ) -> Option<(Arc<RtPluginProcessor>, &AcceptedLanes)> {
+        let entry = self.entries.get(&effect.id())?;
+        let program = entry.automated.as_ref()?;
+        (effect.state_ref().is_none()
+            && entry.plugin_id == effect.plugin_id().id
+            && entry.sample_rate == sample_rate
+            && entry.media_slots == effect.media_slots()
+            && program.effect == *effect
+            && program.tempo_map == *tempo_map
+            && program.lanes.iter().eq(lanes))
+        .then(|| (Arc::clone(&entry.processor), program.accepted.as_slice()))
     }
 
     /// Returns whether a built-in processor for `instance` is offered for adoption.
@@ -14761,6 +15390,9 @@ mod buffer_plan_tests {
         assert!(validate_scratch_slot_records(&slots, &ids, &kinds, 128, &[1, 0]).is_err());
     }
 }
+
+#[cfg(test)]
+mod pdc_continuity_tests;
 
 #[cfg(test)]
 mod variable_sandbox_block_tests {

@@ -13,6 +13,12 @@ impl From<crate::graph::GraphRenderFailure> for EngineServiceError {
     }
 }
 
+impl From<crate::runtime::GraphPublicationConflict> for EngineServiceError {
+    fn from(_: crate::runtime::GraphPublicationConflict) -> Self {
+        Self::GraphPublicationConflict
+    }
+}
+
 /// Persistence outcome, including runtime state intentionally deferred during playback.
 #[derive(Clone, Debug)]
 pub struct EngineSaveResult {
@@ -1482,6 +1488,9 @@ pub enum EngineServiceError {
     /// `apply_batch` requires an execute context; proposals remain Core-owned.
     #[error("EngineService apply_batch requires ApplyMode::Execute")]
     ExecuteContextRequired,
+    /// No processor source matches the callback's actual graph; nothing was committed.
+    #[error("graph publication conflicts with the callback's actual active graph")]
+    GraphPublicationConflict,
     /// A native editor gesture's target parameter, preset lineage, or processor changed.
     #[error("native plug-in parameter gesture conflicts with a newer edit")]
     PluginEditorGestureConflict,
@@ -2675,6 +2684,21 @@ impl EngineService {
         )
     }
 
+    /// Constructs the semantic Audio and Bus fader automation profile.
+    pub fn new_with_semantic_bus_fader_profile(
+        bus: CommandBus,
+        media: PlaybackMedia,
+        event_capacity: usize,
+    ) -> Result<Self, EngineServiceError> {
+        Self::new_with_compiler(
+            bus,
+            media,
+            event_capacity,
+            GraphCompiler::new().with_semantic_bus_fader_profile(),
+            true,
+        )
+    }
+
     /// Constructs a project runtime without loading app-disabled plugin identifiers.
     pub fn new_with_plugin_exclusions(
         mut bus: CommandBus,
@@ -3470,7 +3494,10 @@ impl EngineService {
         } else {
             committed_foreign_parameter_updates(staged_bus.project(), draft.project())
         };
+        // Callback adoption stays reserved from processor selection through publication.
+        let mut publication = None;
         let graph = if force_rebuild {
+            publication = Some(self.runtime.begin_publication(staged_bus.project())?);
             // A failed active graph may contain a dynamic vendor latency report that
             // exceeds its delay buffers. Never adopt processors or raw runtime state
             // from that graph while preparing the recovery candidate.
@@ -3478,25 +3505,12 @@ impl EngineService {
                 self.compiler
                     .compile(draft.project(), &self.media, self.next_generation)?,
             )
-        } else if mix_only
-            && !self.strict_supported_profile
-            && !self.runtime.can_update_mix_parameters(draft.project())
-        {
-            Some(
-                self.compiler.compile_reusing(
-                    draft.project(),
-                    &self.media,
-                    self.next_generation,
-                    &self
-                        .runtime
-                        .builtin_processor_pool(staged_bus.project())
-                        .with_foreign_mutable_updates()
-                        .without_foreign_instances(preset_reloads.iter().copied()),
-                )?,
-            )
         } else if parameter_only && !may_rebuild {
+            // A mix-only edit the live graph cannot apply already sets may_rebuild.
             None
         } else {
+            let reserved =
+                publication.insert(self.runtime.begin_publication(staged_bus.project())?);
             Some(
                 self.compiler.compile_reusing(
                     draft.project(),
@@ -3504,7 +3518,7 @@ impl EngineService {
                     self.next_generation,
                     &self
                         .runtime
-                        .builtin_processor_pool(staged_bus.project())
+                        .publication_pool(reserved, staged_bus.project())
                         .with_foreign_mutable_updates()
                         .without_foreign_instances(preset_reloads.iter().copied()),
                 )?,
@@ -3526,7 +3540,8 @@ impl EngineService {
             touched.extend(capture_edits);
         }
         if let Some(graph) = graph {
-            self.runtime.publish(graph);
+            let publication = publication.expect("every compiled graph has a reservation");
+            self.runtime.publish_reserved(publication, graph);
             self.next_generation = self.next_generation.saturating_add(1);
             self.apply_committed_foreign_parameter_updates(&foreign_parameter_updates)?;
         } else if let Some(edit) = queued_edit {
@@ -3567,13 +3582,16 @@ impl EngineService {
                 .map(|updates| self.available_foreign_parameter_targets(updates))
                 .unwrap_or_default();
             if failed_foreign_targets.is_empty() {
+                let publication = self.runtime.begin_publication(self.bus.project())?;
                 let graph = self.compiler.compile_reusing(
                     self.bus.project(),
                     &self.media,
                     self.next_generation,
-                    &self.runtime.builtin_processor_pool(self.bus.project()),
+                    &self
+                        .runtime
+                        .publication_pool(&publication, self.bus.project()),
                 )?;
-                self.runtime.publish(graph);
+                self.runtime.publish_reserved(publication, graph);
                 self.next_generation = self.next_generation.saturating_add(1);
             } else {
                 self.rebuild_foreign_parameter_targets(&failed_foreign_targets)?;
@@ -3799,9 +3817,10 @@ impl EngineService {
         let mut candidate = self.bus.clone();
         let capture =
             self.stage_live_states_for_edit(&mut candidate, &self.live_clap_instances())?;
+        let publication = self.runtime.begin_publication(candidate.project())?;
         let pool = self
             .runtime
-            .builtin_processor_pool(candidate.project())
+            .publication_pool(&publication, candidate.project())
             .without_foreign_instances(instances.iter().copied());
         let graph = self.compiler.compile_reusing(
             candidate.project(),
@@ -3813,7 +3832,7 @@ impl EngineService {
         Self::register_graph_instruments(&mut candidate, &project, &graph);
         self.bus = candidate;
         self.commit_edit_capture(capture.as_ref());
-        self.runtime.publish(graph);
+        self.runtime.publish_reserved(publication, graph);
         self.next_generation = self.next_generation.saturating_add(1);
         if capture
             .as_ref()
@@ -3958,9 +3977,10 @@ impl EngineService {
         } else {
             self.stage_live_states_for_edit(&mut candidate, &required)?
         };
+        let publication = self.runtime.begin_publication(candidate.project())?;
         let pool = self
             .runtime
-            .builtin_processor_pool(candidate.project())
+            .publication_pool(&publication, candidate.project())
             .without_foreign_instances(retry_instances);
         let graph = self.compiler.compile_reusing(
             candidate.project(),
@@ -3994,7 +4014,7 @@ impl EngineService {
         drop(offline_cache);
         self.bus = candidate;
         self.commit_edit_capture(capture.as_ref());
-        self.runtime.publish(graph);
+        self.runtime.publish_reserved(publication, graph);
         self.next_generation = self.next_generation.saturating_add(1);
         if capture
             .as_ref()
@@ -4041,6 +4061,8 @@ impl EngineService {
         // Persist only after every converted buffer and the replacement graph are ready.
         // Proxies are rate-scoped, and atomic replacement keeps existing mmap readers on the
         // complete old inode instead of truncating a file they may still be consuming.
+        // Reserve first so a publication conflict leaves no persisted side effect.
+        let publication = self.runtime.begin_publication(candidate.project())?;
         if let Some(project_dir) = &self.history_log_dir {
             for (media_id, buffer) in &draft_media {
                 if let Some(asset) = draft_project.media_asset(*media_id) {
@@ -4062,7 +4084,7 @@ impl EngineService {
             .iter()
             .map(|(media_id, buffer)| (*media_id, float_media::PeakPyramid::build(buffer)))
             .collect();
-        self.runtime.publish(graph);
+        self.runtime.publish_reserved(publication, graph);
         self.next_generation = self.next_generation.saturating_add(1);
         let revision = self.bus.revision();
         for subscriber in &self.revision_subscribers {
@@ -4803,16 +4825,19 @@ impl EngineService {
         let mut candidate = self.bus.clone();
         let capture =
             self.stage_live_states_for_edit(&mut candidate, &self.live_clap_instances())?;
+        let publication = self.runtime.begin_publication(candidate.project())?;
         let graph = compiler.compile_reusing(
             candidate.project(),
             &self.media,
             self.next_generation,
-            &self.runtime.builtin_processor_pool(candidate.project()),
+            &self
+                .runtime
+                .publication_pool(&publication, candidate.project()),
         )?;
         self.bus = candidate;
         self.commit_edit_capture(capture.as_ref());
         self.compiler = compiler;
-        self.runtime.publish(graph);
+        self.runtime.publish_reserved(publication, graph);
         self.next_generation = self.next_generation.saturating_add(1);
         if capture
             .as_ref()
@@ -4859,24 +4884,25 @@ impl EngineService {
         {
             None
         } else {
-            Some(
-                self.compiler.compile_reusing(
-                    candidate.project(),
-                    &self.media,
-                    self.next_generation,
-                    &self
-                        .runtime
-                        .builtin_processor_pool(base.project())
-                        .with_foreign_mutable_updates(),
-                )?,
-            )
+            // Callback adoption stays reserved from processor selection through publication.
+            let publication = self.runtime.begin_publication(base.project())?;
+            let graph = self.compiler.compile_reusing(
+                candidate.project(),
+                &self.media,
+                self.next_generation,
+                &self
+                    .runtime
+                    .publication_pool(&publication, base.project())
+                    .with_foreign_mutable_updates(),
+            )?;
+            Some((publication, graph))
         };
         self.bus = candidate;
         self.commit_edit_capture(capture.as_ref());
         self.plugin_editor_epochs.advance_commands(&epoch_commands);
         self.mark_capture_parameter_updates(&foreign_parameter_updates);
-        if let Some(graph) = graph {
-            self.runtime.publish(graph);
+        if let Some((publication, graph)) = graph {
+            self.runtime.publish_reserved(publication, graph);
             self.next_generation = self.next_generation.saturating_add(1);
             self.apply_committed_foreign_parameter_updates(&foreign_parameter_updates)?;
         } else {
@@ -4941,24 +4967,25 @@ impl EngineService {
         {
             None
         } else {
-            Some(
-                self.compiler.compile_reusing(
-                    candidate.project(),
-                    &self.media,
-                    self.next_generation,
-                    &self
-                        .runtime
-                        .builtin_processor_pool(base.project())
-                        .with_foreign_mutable_updates(),
-                )?,
-            )
+            // Callback adoption stays reserved from processor selection through publication.
+            let publication = self.runtime.begin_publication(base.project())?;
+            let graph = self.compiler.compile_reusing(
+                candidate.project(),
+                &self.media,
+                self.next_generation,
+                &self
+                    .runtime
+                    .publication_pool(&publication, base.project())
+                    .with_foreign_mutable_updates(),
+            )?;
+            Some((publication, graph))
         };
         self.bus = candidate;
         self.commit_edit_capture(capture.as_ref());
         self.plugin_editor_epochs.advance_commands(&epoch_commands);
         self.mark_capture_parameter_updates(&foreign_parameter_updates);
-        if let Some(graph) = graph {
-            self.runtime.publish(graph);
+        if let Some((publication, graph)) = graph {
+            self.runtime.publish_reserved(publication, graph);
             self.next_generation = self.next_generation.saturating_add(1);
             self.apply_committed_foreign_parameter_updates(&foreign_parameter_updates)?;
         } else {
@@ -16089,6 +16116,15 @@ mod m1_multi_profile_guard_tests;
 
 #[cfg(test)]
 mod m1_track_pan_tests;
+
+#[cfg(test)]
+mod m1_bus_fader_tests;
+
+#[cfg(test)]
+mod m1_bus_fader_history_tests;
+
+#[cfg(test)]
+mod m1_bus_fader_rejection_tests;
 
 #[cfg(test)]
 mod m1_track_pan_history_tests;

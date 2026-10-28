@@ -147,6 +147,75 @@ impl RouteDelay {
         self.delay.load(Ordering::Acquire)
     }
 
+    /// Whether [`Self::copy_compatible_history_from`] would accept `source`.
+    ///
+    /// Reads only capacities and delays, so a caller can validate every pair
+    /// before it writes any history.
+    pub(crate) fn history_compatible_with(&self, source: &Self) -> bool {
+        let capacity = self.left.len();
+        capacity == source.left.len()
+            && self.right.len() == source.right.len()
+            && capacity == self.right.len()
+            && self.delay.load(Ordering::Acquire) == source.delay.load(Ordering::Acquire)
+    }
+
+    /// Copies the active history from a compatible route in O(active delay).
+    ///
+    /// The caller must hold exclusive, coherent rendering leases for both routes
+    /// and ensure source workers are quiescent. Atomic fields alone do not provide
+    /// a coherent snapshot during concurrent rendering.
+    pub(crate) fn copy_compatible_history_from(&self, source: &Self) -> bool {
+        if !self.history_compatible_with(source) {
+            return false;
+        }
+        let capacity = self.left.len();
+        let delay = self.delay.load(Ordering::Acquire) as usize;
+        let cursor = source.cursor.load(Ordering::Relaxed);
+        let start = (cursor + capacity - delay) % capacity;
+        for offset in 0..delay {
+            let index = (start + offset) % capacity;
+            self.left[index].store(
+                source.left[index].load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            self.right[index].store(
+                source.right[index].load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+        }
+        self.cursor.store(cursor, Ordering::Relaxed);
+        true
+    }
+
+    /// Returns the samples the next `delay` reads will return, oldest first.
+    #[cfg(test)]
+    pub(crate) fn pending_history_bits_for_test(&self) -> Vec<(u32, u32)> {
+        let capacity = self.left.len();
+        let delay = self.delay() as usize;
+        let cursor = self.cursor.load(Ordering::Relaxed);
+        let start = (cursor + capacity - delay) % capacity;
+        (0..delay)
+            .map(|offset| {
+                let index = (start + offset) % capacity;
+                (
+                    self.left[index].load(Ordering::Relaxed),
+                    self.right[index].load(Ordering::Relaxed),
+                )
+            })
+            .collect()
+    }
+
+    /// Whether every stored sample is zero and the cursor is at its origin.
+    #[cfg(test)]
+    pub(crate) fn is_pristine_for_test(&self) -> bool {
+        self.cursor.load(Ordering::Relaxed) == 0
+            && self
+                .left
+                .iter()
+                .chain(&self.right)
+                .all(|sample| sample.load(Ordering::Relaxed) == 0)
+    }
+
     /// Writes one frame and returns the frame written `delay` frames earlier.
     pub(crate) fn process(&self, left: f32, right: f32) -> (f32, f32) {
         let capacity = self.left.len();
@@ -338,6 +407,128 @@ mod tests {
         );
         route.set_delay(1_000);
         assert_eq!(route.delay(), 4);
+    }
+
+    fn m1_bus_fader_pdc_history_input(frame: usize) -> (f32, f32) {
+        ((frame as f32 + 1.0) * 0.25, -((frame as f32 + 3.0) * 0.5))
+    }
+
+    fn m1_bus_fader_pdc_history_snapshot(route: &RouteDelay) -> (Vec<u32>, Vec<u32>, usize, u32) {
+        (
+            route
+                .left
+                .iter()
+                .map(|x| x.load(Ordering::Relaxed))
+                .collect(),
+            route
+                .right
+                .iter()
+                .map(|x| x.load(Ordering::Relaxed))
+                .collect(),
+            route.cursor.load(Ordering::Relaxed),
+            route.delay(),
+        )
+    }
+
+    #[test]
+    fn m1_bus_fader_pdc_history_continues_across_wraps_and_delay_limits() {
+        for (max_delay, delay) in [
+            (4, 0),
+            (4, 1),
+            (4, 4),
+            (RouteDelay::MAX_DELAY_FRAMES, RouteDelay::MAX_DELAY_FRAMES),
+        ] {
+            let source = RouteDelay::new(max_delay);
+            let target = RouteDelay::new(max_delay);
+            source.set_delay(delay as u32);
+            target.set_delay(delay as u32);
+            let capacity = max_delay + 1;
+            let prefix = capacity * 2 + capacity / 2;
+            for frame in 0..prefix {
+                let (left, right) = m1_bus_fader_pdc_history_input(frame);
+                source.process(left, right);
+                target.process(-left, -right);
+            }
+            let before_source = m1_bus_fader_pdc_history_snapshot(&source);
+            let before_target = m1_bus_fader_pdc_history_snapshot(&target);
+            assert!(target.copy_compatible_history_from(&source));
+            assert_eq!(m1_bus_fader_pdc_history_snapshot(&source), before_source);
+            let after = m1_bus_fader_pdc_history_snapshot(&target);
+            assert_eq!(after.0.len(), capacity);
+            assert_eq!(after.1.len(), capacity);
+            assert_eq!(after.2, before_source.2);
+            assert_eq!(after.3, delay as u32);
+            for index in 0..capacity {
+                let start = (before_source.2 + capacity - delay) % capacity;
+                let in_history = (index + capacity - start) % capacity < delay;
+                assert_eq!(
+                    after.0[index],
+                    if in_history {
+                        before_source.0[index]
+                    } else {
+                        before_target.0[index]
+                    }
+                );
+                assert_eq!(
+                    after.1[index],
+                    if in_history {
+                        before_source.1[index]
+                    } else {
+                        before_target.1[index]
+                    }
+                );
+            }
+            for frame in prefix..prefix + capacity * 3 {
+                let input = m1_bus_fader_pdc_history_input(frame);
+                let expected = m1_bus_fader_pdc_history_input(frame - delay);
+                let actual = target.process(input.0, input.1);
+                let continued = source.process(input.0, input.1);
+                assert_eq!(
+                    (actual.0.to_bits(), actual.1.to_bits()),
+                    (expected.0.to_bits(), expected.1.to_bits())
+                );
+                assert_eq!(
+                    (actual.0.to_bits(), actual.1.to_bits()),
+                    (continued.0.to_bits(), continued.1.to_bits())
+                );
+            }
+            let source_before = m1_bus_fader_pdc_history_snapshot(&source);
+            for frame in 0..capacity * 2 {
+                let input = m1_bus_fader_pdc_history_input(frame);
+                target.process(-input.0, input.1 * 2.0);
+            }
+            assert_eq!(m1_bus_fader_pdc_history_snapshot(&source), source_before);
+        }
+    }
+
+    #[test]
+    fn m1_bus_fader_pdc_history_rejects_incompatible_without_mutation() {
+        for (source_capacity, source_delay) in [(5, 2), (4, 1)] {
+            let source = RouteDelay::new(source_capacity);
+            let target = RouteDelay::new(4);
+            let control = RouteDelay::new(4);
+            source.set_delay(source_delay);
+            target.set_delay(2);
+            control.set_delay(2);
+            for frame in 0..13 {
+                let input = m1_bus_fader_pdc_history_input(frame);
+                source.process(-input.0, input.1);
+                target.process(input.0, input.1);
+                control.process(input.0, input.1);
+            }
+            let before = m1_bus_fader_pdc_history_snapshot(&target);
+            assert!(!target.copy_compatible_history_from(&source));
+            assert_eq!(m1_bus_fader_pdc_history_snapshot(&target), before);
+            for frame in 13..33 {
+                let input = m1_bus_fader_pdc_history_input(frame);
+                let actual = target.process(input.0, input.1);
+                let expected = control.process(input.0, input.1);
+                assert_eq!(
+                    (actual.0.to_bits(), actual.1.to_bits()),
+                    (expected.0.to_bits(), expected.1.to_bits())
+                );
+            }
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! v3.2 §2 SharedCell graph publication, deferred retirement, and RT processing.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use basedrop::{Collector, Handle, Shared, SharedCell};
@@ -84,6 +84,92 @@ pub enum RuntimeShutdownError {
     CollectorNotEmpty,
 }
 
+/// The Service cannot select a processor source matching the callback's actual graph.
+///
+/// Returned before any graph is compiled or published, so callers can refuse the edit
+/// without changing project, history, or generation state.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error("graph publication conflicts with the callback's actual active graph")]
+pub(crate) struct GraphPublicationConflict;
+
+const ADOPTION_FREE: u8 = 0;
+const ADOPTION_CALLBACK: u8 = 1;
+const ADOPTION_SERVICE: u8 = 2;
+
+/// Callback side of the adoption exclusion. Held from before the published graph is
+/// read until the actual active graph is recorded; every return releases it.
+struct CallbackAdoption<'a>(&'a RtMetricsProbe);
+
+impl<'a> CallbackAdoption<'a> {
+    fn try_acquire(metrics: &'a RtMetricsProbe) -> Option<Self> {
+        metrics
+            .adoption_owner
+            .compare_exchange(
+                ADOPTION_FREE,
+                ADOPTION_CALLBACK,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .ok()
+            .map(|_| Self(metrics))
+    }
+}
+
+impl Drop for CallbackAdoption<'_> {
+    fn drop(&mut self) {
+        self.0
+            .adoption_owner
+            .store(ADOPTION_FREE, Ordering::Release);
+    }
+}
+
+/// Where a reserved publication takes its built-in processors from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublicationSource {
+    /// The published graph, described by the caller's committed project.
+    Published,
+    /// The retained graph the callback still renders, described by its own program.
+    Retained,
+}
+
+/// Service-owned exclusion of callback adoption, held from processor-pool selection
+/// through compilation to publication.
+///
+/// While held, the callback keeps rendering its actual graph but never adopts a
+/// published one, so the source chosen here stays the graph the callback renders.
+/// Dropping the reservation without publishing changes nothing.
+pub(crate) struct GraphPublication {
+    metrics: Arc<RtMetricsProbe>,
+    source: PublicationSource,
+    /// Committed project of the outgoing graph, kept only when that graph is the
+    /// callback's actual graph and its processors cannot be written in place.
+    outgoing_program: Option<Project>,
+}
+
+impl GraphPublication {
+    /// Whether this publication adopts processors from the retained actual graph.
+    #[cfg(test)]
+    pub(crate) fn uses_retained_program_for_test(&self) -> bool {
+        self.source == PublicationSource::Retained
+    }
+}
+
+impl Drop for GraphPublication {
+    fn drop(&mut self) {
+        self.metrics
+            .adoption_owner
+            .store(ADOPTION_FREE, Ordering::Release);
+    }
+}
+
+/// A displaced graph the callback still renders, kept until the callback moves on.
+struct RetainedActive {
+    graph: Shared<CompiledGraph>,
+    /// Committed project the graph's processors held when it was displaced. `None`
+    /// when the graph accepts in-place processor writes, so no snapshot describes it.
+    program: Option<Project>,
+}
+
 struct RetirePlan {
     drop_audit: Arc<AtomicBool>,
 }
@@ -111,6 +197,12 @@ struct GraphRuntime {
     /// Static parameter descriptors of the published graph. The map is built once per
     /// publication and shared by every snapshot instead of deep-cloning names and units.
     plugin_parameters_cache: std::sync::Mutex<Option<Arc<PluginParameterMap>>>,
+    /// The one displaced graph the callback may still render. Never re-published and
+    /// never read by the callback; released once the callback adopts a newer graph.
+    retained: Option<RetainedActive>,
+    /// Set by any in-place processor write after `retained` was displaced. Once set,
+    /// the retained program no longer describes its processors until replaced.
+    retained_program_invalidated: AtomicBool,
 }
 
 struct RtMetricsProbe {
@@ -128,6 +220,13 @@ struct RtMetricsProbe {
     deferred_callbacks: AtomicU64,
     deferred_reason: AtomicU64,
     activation_timeout_ns: AtomicU64,
+    /// Adoption ownership: free, callback, or Service publication. Not a metric.
+    adoption_owner: AtomicU8,
+    /// Address of the graph the callback actually renders; 0 before the first
+    /// adoption and after the processor detaches. Written only under adoption ownership.
+    actual_graph: AtomicUsize,
+    /// Generation of `actual_graph`, written with it.
+    actual_generation: AtomicU64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -186,7 +285,19 @@ impl RtMetricsProbe {
             deferred_callbacks: AtomicU64::new(0),
             deferred_reason: AtomicU64::new(0),
             activation_timeout_ns: AtomicU64::new(2_000_000_000),
+            adoption_owner: AtomicU8::new(ADOPTION_FREE),
+            actual_graph: AtomicUsize::new(0),
+            actual_generation: AtomicU64::new(0),
         }
+    }
+
+    /// Identity of the callback's actual graph, or `None` before adoption or after detach.
+    ///
+    /// The address is compared only with graphs the caller keeps alive, so a reused
+    /// allocation can never match a different live graph.
+    fn actual_graph(&self) -> Option<(usize, u64)> {
+        let address = self.actual_graph.load(Ordering::Acquire);
+        (address != 0).then(|| (address, self.actual_generation.load(Ordering::Acquire)))
     }
 
     fn summary(&self) -> (u64, CallbackTimingSummary, u64) {
@@ -211,7 +322,37 @@ impl GraphRuntime {
             graph_swaps: 0,
             graphs_retired: 0,
             plugin_parameters_cache: std::sync::Mutex::new(None),
+            retained: None,
+            retained_program_invalidated: AtomicBool::new(false),
         }
+    }
+
+    fn graph_address(graph: &CompiledGraph) -> usize {
+        std::ptr::from_ref(graph) as usize
+    }
+
+    fn retained_matches(&self, address: usize) -> bool {
+        self.retained
+            .as_ref()
+            .is_some_and(|retained| Self::graph_address(&retained.graph) == address)
+    }
+
+    /// Releases the retained graph once the callback no longer renders it.
+    ///
+    /// The callback only ever adopts the published graph, and the retained graph is
+    /// never published again, so a mismatch observed once is permanent. No adoption
+    /// ownership is needed to make this decision.
+    fn release_retained_if_detached(&mut self, actual: Option<(usize, u64)>) {
+        if self.retained.is_some()
+            && !actual.is_some_and(|(address, _)| self.retained_matches(address))
+        {
+            self.retained = None;
+        }
+    }
+
+    fn invalidate_retained_program(&self) {
+        self.retained_program_invalidated
+            .store(true, Ordering::Release);
     }
 
     fn publish(&mut self, graph: CompiledGraph) {
@@ -232,6 +373,8 @@ impl GraphRuntime {
     }
 
     fn update_parameters(&self, project: &float_core::Project) -> bool {
+        // Published processors may be shared with the retained graph.
+        self.invalidate_retained_program();
         self.current.get().update_parameters(project)
     }
 
@@ -244,10 +387,16 @@ impl GraphRuntime {
     }
 
     fn update_effect_parameters(&self, updates: &[(InstanceId, String, f64)]) -> bool {
+        if !updates.is_empty() {
+            self.invalidate_retained_program();
+        }
         self.current.get().update_effect_parameters(updates)
     }
 
     fn set_effect_enabled(&self, updates: &[(InstanceId, bool)]) -> bool {
+        if !updates.is_empty() {
+            self.invalidate_retained_program();
+        }
         self.current.get().set_effect_enabled(updates)
     }
 
@@ -306,6 +455,7 @@ impl GraphRuntime {
     }
 
     fn preview_effect_parameter(&self, instance: InstanceId, parameter: &str, value: f64) -> bool {
+        self.invalidate_retained_program();
         self.current
             .get()
             .preview_effect_parameter(instance, parameter, value)
@@ -344,8 +494,13 @@ impl GraphRuntime {
             graph_swaps,
             mut graphs_retired,
             plugin_parameters_cache: _,
+            retained,
+            retained_program_invalidated: _,
         } = self;
         let cell = Arc::try_unwrap(current).map_err(|_| RuntimeShutdownError::RtStillAttached)?;
+        // The callback has detached, so the retained graph has no renderer left. Release
+        // it before draining so its pending retire plan can complete.
+        drop(retained);
         let final_graph = cell.into_inner();
         let final_plan = RetirePlan {
             drop_audit: final_graph.drop_audit(),
@@ -527,6 +682,7 @@ impl PlaybackRuntime {
             )),
             quiesce_started_at: None,
             post_render_seek_for_test: None,
+            pdc_history_copy: crate::graph::PdcHistoryCopy::NotAttempted,
         })
     }
 
@@ -575,6 +731,7 @@ impl PlaybackRuntime {
                 )),
                 quiesce_started_at: None,
                 post_render_seek_for_test: None,
+                pdc_history_copy: crate::graph::PdcHistoryCopy::NotAttempted,
             }
         })
     }
@@ -604,15 +761,175 @@ impl PlaybackRuntime {
     }
 
     /// Rejects an incoherent PDC candidate without replacing the active graph.
-    pub fn try_publish(
+    ///
+    /// Callers without a committed project description take an adoption reservation
+    /// here. The displaced graph is retained by identity only, so later publications
+    /// fall back to the published processor pool.
+    pub fn try_publish(&mut self, graph: CompiledGraph) -> Result<(), crate::GraphCompileError> {
+        let publication = GraphPublication {
+            metrics: self.acquire_publication(),
+            source: PublicationSource::Published,
+            outgoing_program: None,
+        };
+        self.try_publish_reserved(publication, graph)
+    }
+
+    /// Spins until the Service owns callback adoption. The callback holds it only
+    /// across one adoption decision and never waits, so the wait is bounded.
+    fn acquire_publication(&self) -> Arc<RtMetricsProbe> {
+        loop {
+            match self.rt_metrics.adoption_owner.compare_exchange(
+                ADOPTION_FREE,
+                ADOPTION_SERVICE,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Arc::clone(&self.rt_metrics),
+                Err(ADOPTION_SERVICE) => {
+                    panic!("a Service graph publication is already reserved");
+                }
+                Err(_) => std::thread::yield_now(),
+            }
+        }
+    }
+
+    /// Reserves callback adoption and selects the processor source for one publication.
+    ///
+    /// `outgoing_project` is the committed project the published graph renders, the
+    /// same project a caller passes to [`Self::publication_pool`]. While the returned
+    /// reservation lives, the callback renders its actual graph but adopts nothing.
+    /// Fails before any compile when this Service already holds a reservation or when
+    /// the callback's actual graph is neither the published nor the retained graph.
+    pub(crate) fn begin_publication(
+        &self,
+        outgoing_project: &Project,
+    ) -> Result<GraphPublication, GraphPublicationConflict> {
+        loop {
+            match self.rt_metrics.adoption_owner.compare_exchange(
+                ADOPTION_FREE,
+                ADOPTION_SERVICE,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                // The Service is serialized; a second reservation would wait on itself.
+                Err(ADOPTION_SERVICE) => return Err(GraphPublicationConflict),
+                Err(_) => std::thread::yield_now(),
+            }
+        }
+        let mut publication = GraphPublication {
+            metrics: Arc::clone(&self.rt_metrics),
+            source: PublicationSource::Published,
+            outgoing_program: None,
+        };
+        let outgoing = self.graph.current.get();
+        match self.rt_metrics.actual_graph() {
+            None => {}
+            Some((address, _)) if address == GraphRuntime::graph_address(&outgoing) => {
+                if outgoing.describes_processors_by_program() {
+                    publication.outgoing_program = Some(outgoing_project.clone());
+                }
+            }
+            Some((address, _)) if self.graph.retained_matches(address) => {
+                let retained = self
+                    .graph
+                    .retained
+                    .as_ref()
+                    .expect("retained graph matched");
+                if retained.program.is_some()
+                    && retained.graph.describes_processors_by_program()
+                    && outgoing.describes_processors_by_program()
+                    && !self
+                        .graph
+                        .retained_program_invalidated
+                        .load(Ordering::Acquire)
+                {
+                    publication.source = PublicationSource::Retained;
+                }
+            }
+            // Dropping the reservation releases adoption without side effects.
+            Some(_) => return Err(GraphPublicationConflict),
+        }
+        Ok(publication)
+    }
+
+    /// Returns the processor pool for a reserved publication.
+    ///
+    /// Built-in processors, clip readers, and the state lease come from the graph the
+    /// callback actually renders. A retained graph is described by its own displaced
+    /// program, never by `live_project`, which describes only the published graph and
+    /// still supplies its reusable foreign processors.
+    pub(crate) fn publication_pool(
+        &self,
+        publication: &GraphPublication,
+        live_project: &Project,
+    ) -> crate::graph::BuiltinProcessorPool {
+        assert!(Arc::ptr_eq(&publication.metrics, &self.rt_metrics));
+        let published = self
+            .graph
+            .current
+            .get()
+            .builtin_processor_pool(live_project);
+        if publication.source == PublicationSource::Published
+            || self
+                .graph
+                .retained_program_invalidated
+                .load(Ordering::Acquire)
+        {
+            return published;
+        }
+        let retained = self
+            .graph
+            .retained
+            .as_ref()
+            .expect("a retained source stays retained while reserved");
+        let program = retained
+            .program
+            .as_ref()
+            .expect("a retained source has a program");
+        retained
+            .graph
+            .builtin_processor_pool(program)
+            .with_foreign_from(published)
+    }
+
+    /// Publishes a graph compiled under `publication`, consuming the reservation.
+    ///
+    /// Expects a PDC-coherent graph, as [`Self::publish`] does.
+    pub(crate) fn publish_reserved(&mut self, publication: GraphPublication, graph: CompiledGraph) {
+        assert!(Arc::ptr_eq(&publication.metrics, &self.rt_metrics));
+        self.try_publish_reserved(publication, graph)
+            .expect("only a PDC-coherent graph can be published");
+    }
+
+    fn try_publish_reserved(
         &mut self,
+        mut publication: GraphPublication,
         mut graph: CompiledGraph,
     ) -> Result<(), crate::GraphCompileError> {
         if let Some(error) = graph.last_pdc_failure() {
             return Err(error);
         }
         graph.validate_publication_contract()?;
-        graph.inherit_master_meter(&self.graph.current.get());
+        let outgoing = self.graph.current.get();
+        // Adoption is owned by this publication, so the callback's actual graph cannot
+        // change until the reservation drops after the swap below.
+        match self.rt_metrics.actual_graph() {
+            Some((address, _)) if address == GraphRuntime::graph_address(&outgoing) => {
+                self.graph.retained = Some(RetainedActive {
+                    graph: Shared::clone(&outgoing),
+                    program: publication.outgoing_program.take(),
+                });
+                self.graph
+                    .retained_program_invalidated
+                    .store(false, Ordering::Release);
+            }
+            Some((address, _)) if self.graph.retained_matches(address) => {}
+            // Never adopted, detached, or (unreachable) unknown: nothing to retain.
+            _ => self.graph.retained = None,
+        }
+        graph.inherit_master_meter(&outgoing);
+        drop(outgoing);
         let loop_region = graph.loop_region;
         if self.transport.loop_enabled() != loop_region.enabled()
             || self.transport.loop_start() != loop_region.start()
@@ -722,7 +1039,18 @@ impl PlaybackRuntime {
 
     /// Runs the Service-owned basedrop Collector and completes ready retire plans.
     pub fn collect_retired(&mut self) {
+        let actual = self.rt_metrics.actual_graph();
+        self.graph.release_retained_if_detached(actual);
         self.graph.collect();
+    }
+
+    /// Generation of the retained displaced graph, if the callback may still render it.
+    #[cfg(test)]
+    pub(crate) fn retained_generation_for_test(&self) -> Option<u64> {
+        self.graph
+            .retained
+            .as_ref()
+            .map(|retained| retained.graph.generation())
     }
 
     /// Returns Service-side graph counters and an atomic snapshot of RT callback metrics.
@@ -1148,6 +1476,8 @@ pub struct RtProcessor {
     last_rendered_transport_snapshot: Option<FrozenTransportIdentity>,
     quiesce_started_at: Option<Instant>,
     post_render_seek_for_test: Option<(TransportControl, u64)>,
+    /// Outcome of the most recent adoption-time PDC history copy.
+    pdc_history_copy: crate::graph::PdcHistoryCopy,
 }
 
 impl RtProcessor {
@@ -1246,11 +1576,30 @@ impl RtProcessor {
         let loop_start = self.transport.loop_start();
         let loop_end = self.transport.loop_end();
 
+        // Take adoption ownership before reading the published graph, so a Service
+        // publication cannot replace it between this read and the adoption below.
+        let adoption_metrics = Arc::clone(&self.rt_metrics);
+        let adoption = CallbackAdoption::try_acquire(&adoption_metrics);
         let published = self.current.get();
-        let changed = self
+        let published_changed = self
             .active_graph
             .as_ref()
             .is_none_or(|active| active.generation() != published.generation());
+        // A Service publication is selecting its processors from the graph this callback
+        // renders. Keep rendering that graph without adopting; with nothing adopted yet,
+        // or with a quiesce in progress, stay silent and leave the quiesce untouched.
+        let rendering_unadopted = adoption.is_none() && published_changed;
+        if rendering_unadopted
+            && (self.active_graph.is_none()
+                || self.quiesce_started_at.is_some()
+                || self.activation_transport_snapshot.is_some()
+                || self.rt_metrics.quiescing.load(Ordering::Acquire)
+                || self.rt_metrics.deferred_reason.load(Ordering::Acquire) != 0)
+        {
+            output.fill(0.0);
+            return;
+        }
+        let changed = adoption.is_some() && published_changed;
         let candidate_replaced_before_first_callback = self.active_graph.is_none()
             && self
                 .activation_baseline_graph
@@ -1420,15 +1769,55 @@ impl RtProcessor {
             output.fill(0.0);
             return;
         }
-        self.rt_metrics.quiescing.store(false, Ordering::Release);
-        self.rt_metrics.deferred_reason.store(0, Ordering::Release);
-        self.activation_transport_snapshot = None;
-        self.quiesce_started_at = None;
-        self.rt_metrics
-            .published_loop_change
-            .store(false, Ordering::Release);
+        // Fixed-PDC history lives in per-graph delay lines. Copy it from the graph this
+        // callback actually rendered, never from an intermediate published graph that
+        // was replaced before adoption. A seek, stop, or loop breaks continuity.
+        let pdc_history_continuous = changed
+            && playing
+            && !(loop_enabled && loop_start < loop_end)
+            && self.last_rendered_transport_snapshot == Some(transport_snapshot);
+        if pdc_history_continuous && let Some(active) = self.active_graph.as_ref() {
+            let copy = if worker_busy && active.pdc_history_copy_applicable(&published) {
+                crate::graph::PdcHistoryCopy::Busy
+            } else {
+                active.copy_pdc_history_into(&published)
+            };
+            self.pdc_history_copy = copy;
+            if self.pdc_history_copy == crate::graph::PdcHistoryCopy::Busy {
+                // An old core worker or lease holder may still write the source history.
+                let watermark = self
+                    .worker_pool
+                    .as_ref()
+                    .map_or(self.render_frame_cursor, |pool| {
+                        pool.submitted_render_end().max(self.render_frame_cursor)
+                    });
+                if self.rt_metrics.quiescing_render_end.load(Ordering::Relaxed) == 0 {
+                    self.rt_metrics
+                        .quiescing_render_end
+                        .store(watermark, Ordering::Relaxed);
+                }
+                self.rt_metrics.quiescing.store(true, Ordering::Release);
+                self.rt_metrics.deferred_reason.store(1, Ordering::Release);
+                self.rt_metrics
+                    .deferred_callbacks
+                    .fetch_add(1, Ordering::Relaxed);
+                output.fill(0.0);
+                return;
+            }
+        }
+        // An unadopted published graph keeps its pending loop change for its own adoption.
+        if !rendering_unadopted {
+            self.rt_metrics.quiescing.store(false, Ordering::Release);
+            self.rt_metrics.deferred_reason.store(0, Ordering::Release);
+            self.activation_transport_snapshot = None;
+            self.quiesce_started_at = None;
+            self.rt_metrics
+                .published_loop_change
+                .store(false, Ordering::Release);
+        }
         if changed {
             let active_generation = published.generation();
+            let actual_address = std::ptr::from_ref::<CompiledGraph>(&published) as usize;
             if let Some(active) = self.active_graph.take() {
                 published.resume_sandbox_activation_quiesce(&active);
                 active.stop_processing();
@@ -1444,6 +1833,13 @@ impl RtProcessor {
             self.rt_metrics
                 .active_generation
                 .store(active_generation, Ordering::Relaxed);
+            // Ownership record for Service publication, distinct from the metric above.
+            self.rt_metrics
+                .actual_generation
+                .store(active_generation, Ordering::Release);
+            self.rt_metrics
+                .actual_graph
+                .store(actual_address, Ordering::Release);
             self.rt_metrics.activated.store(true, Ordering::Release);
             self.rt_metrics
                 .quiescing_render_end
@@ -1451,6 +1847,7 @@ impl RtProcessor {
         } else {
             drop(published);
         }
+        drop(adoption);
         let active = self
             .active_graph
             .as_ref()
@@ -1527,8 +1924,10 @@ impl RtProcessor {
 
             if chunk_frames > 0 {
                 let chunk_output = &mut output[offset * 2..(offset + chunk_frames) * 2];
+                // Workers render the published generation; an unadopted one renders serially.
                 let rendered_by_workers = self.worker_pool.as_mut().is_some_and(|pool| {
-                    self.events.peek().is_none()
+                    !rendering_unadopted
+                        && self.events.peek().is_none()
                         && pool.try_render(
                             active,
                             position,
@@ -1759,6 +2158,12 @@ impl RtProcessor {
         self.active_graph.as_ref().map(|graph| graph.generation())
     }
 
+    /// Outcome of the most recent adoption-time PDC history copy.
+    #[cfg(test)]
+    pub(crate) fn pdc_history_copy_for_test(&self) -> crate::graph::PdcHistoryCopy {
+        self.pdc_history_copy
+    }
+
     #[doc(hidden)]
     pub fn sandbox_submission_sequence_for_test(&self, instance: InstanceId) -> Option<u64> {
         self.active_graph
@@ -1810,6 +2215,9 @@ impl RtProcessor {
 
 impl Drop for RtProcessor {
     fn drop(&mut self) {
+        // Clear the ownership record before releasing the graph it names, so the
+        // Service never matches an address this processor no longer keeps alive.
+        self.rt_metrics.actual_graph.store(0, Ordering::Release);
         if let Some(active) = self.active_graph.take() {
             active.stop_processing();
         }
@@ -2556,6 +2964,262 @@ mod plugin_parameter_cache_tests {
         );
         assert!(runtime.transport.is_recording());
         drop(recording);
+        runtime.shutdown().unwrap();
+    }
+
+    /// Audio-only project and media; 16-frame blocks stay inside the 128-frame clip.
+    fn reservation_project() -> (Project, PlaybackMedia) {
+        let (with_plugin, media) = project(0.0, 0.0, 0.0, false);
+        (audio_only_project(&with_plugin, 0.0), media)
+    }
+
+    /// The same audio with a Master track, compiled as a semantic graph.
+    fn reservation_semantic_project() -> (Project, PlaybackMedia) {
+        let (base, media) = reservation_project();
+        let master_id = TrackId::from_uuid(uuid::Uuid::from_u128(0x71_020));
+        let mut tracks = base.tracks().to_vec();
+        tracks.push(Track::new(master_id, TrackKind::Master, "Master"));
+        let project = Project::new(
+            base.meta().clone(),
+            tracks,
+            MixerState::new(Some(master_id)),
+            base.pool().to_vec(),
+        )
+        .unwrap();
+        (project, media)
+    }
+
+    fn reservation_graph(
+        project: &Project,
+        media: &PlaybackMedia,
+        generation: u64,
+    ) -> CompiledGraph {
+        GraphCompiler::new()
+            .compile(project, media, generation)
+            .unwrap()
+    }
+
+    fn reservation_block(rt: &mut RtProcessor) -> Vec<f32> {
+        let mut output = vec![0.0; 32];
+        rt.process(&mut output);
+        output
+    }
+
+    #[test]
+    fn reservation_keeps_old_active_rendering_and_defers_adoption() {
+        let (project, media) = reservation_project();
+        // Independent oracle: the same graph rendering two blocks with no publication.
+        let mut reference = PlaybackRuntime::new(reservation_graph(&project, &media, 201), 32);
+        let mut reference_rt = reference.take_rt_processor().unwrap();
+        reference.transport().play();
+        reservation_block(&mut reference_rt);
+        let expected = reservation_block(&mut reference_rt);
+        assert!(expected.iter().any(|sample| *sample != 0.0));
+
+        let mut runtime = PlaybackRuntime::new(reservation_graph(&project, &media, 201), 32);
+        let mut rt = runtime.take_rt_processor().unwrap();
+        runtime.transport().play();
+        reservation_block(&mut rt);
+        assert_eq!(rt.active_generation_for_test(), Some(201));
+        runtime
+            .try_publish(reservation_graph(&project, &media, 202))
+            .unwrap();
+        assert_eq!(runtime.retained_generation_for_test(), Some(201));
+
+        let publication = runtime.begin_publication(&project).unwrap();
+        assert!(!publication.uses_retained_program_for_test());
+        let held = reservation_block(&mut rt);
+        assert_eq!(rt.active_generation_for_test(), Some(201));
+        assert_eq!(held, expected, "the old active graph renders normally");
+
+        drop(publication);
+        reservation_block(&mut rt);
+        assert_eq!(rt.active_generation_for_test(), Some(202));
+        assert_eq!(runtime.retained_generation_for_test(), Some(201));
+        runtime.collect_retired();
+        assert_eq!(runtime.retained_generation_for_test(), None);
+        drop((rt, reference_rt));
+        runtime.shutdown().unwrap();
+        reference.shutdown().unwrap();
+    }
+
+    #[test]
+    fn reservation_nested_and_failed_publications_release_without_side_effects() {
+        let (project, media) = reservation_project();
+        let mut runtime = PlaybackRuntime::new(reservation_graph(&project, &media, 211), 32);
+        let mut rt = runtime.take_rt_processor().unwrap();
+        runtime.transport().play();
+
+        let first = runtime.begin_publication(&project).unwrap();
+        assert_eq!(
+            runtime.begin_publication(&project).err(),
+            Some(GraphPublicationConflict)
+        );
+        // Nothing was adopted yet: the first callback stays silent instead of adopting.
+        let silent = reservation_block(&mut rt);
+        assert!(silent.iter().all(|sample| *sample == 0.0));
+        assert_eq!(rt.active_generation_for_test(), None);
+        drop(first);
+        assert_eq!(runtime.graph.graph_swaps, 0);
+        assert_eq!(runtime.graph.current.get().generation(), 211);
+
+        let audible = reservation_block(&mut rt);
+        assert!(audible.iter().any(|sample| *sample != 0.0));
+        assert_eq!(rt.active_generation_for_test(), Some(211));
+
+        let publication = runtime.begin_publication(&project).unwrap();
+        let mut candidate = reservation_graph(&project, &media, 212);
+        candidate.corrupt_generation_for_test();
+        assert!(
+            runtime
+                .try_publish_reserved(publication, candidate)
+                .is_err()
+        );
+        assert_eq!(runtime.graph.graph_swaps, 0);
+        assert_eq!(runtime.retained_generation_for_test(), None);
+        // The early return released adoption: a new reservation is granted at once.
+        drop(runtime.begin_publication(&project).unwrap());
+        reservation_block(&mut rt);
+        assert_eq!(rt.active_generation_for_test(), Some(211));
+        drop(rt);
+        runtime.shutdown().unwrap();
+    }
+
+    #[test]
+    fn reservation_retains_actual_across_unadopted_publications() {
+        let (project, media) = reservation_project();
+        let mut runtime = PlaybackRuntime::new(reservation_graph(&project, &media, 301), 32);
+        let mut rt = runtime.take_rt_processor().unwrap();
+        runtime.transport().play();
+        reservation_block(&mut rt);
+        for generation in 302..=304 {
+            runtime
+                .try_publish(reservation_graph(&project, &media, generation))
+                .unwrap();
+            assert_eq!(runtime.retained_generation_for_test(), Some(301));
+        }
+        // 302 and 303 were never rendered; only the actual graph stays retained.
+        let metrics = runtime.metrics();
+        assert_eq!(metrics.graph_swaps, 3);
+        assert_eq!(metrics.graphs_retired, 2);
+
+        reservation_block(&mut rt);
+        assert_eq!(rt.active_generation_for_test(), Some(304));
+        runtime.collect_retired();
+        assert_eq!(runtime.retained_generation_for_test(), None);
+        assert_eq!(runtime.metrics().graphs_retired, 3);
+        drop(rt);
+        let final_metrics = runtime.shutdown().unwrap();
+        assert_eq!(final_metrics.graphs_retired, 4);
+    }
+
+    #[test]
+    fn reservation_rebinds_retained_when_the_actual_graph_changes() {
+        let (project, media) = reservation_project();
+        let mut runtime = PlaybackRuntime::new(reservation_graph(&project, &media, 401), 32);
+        let mut rt = runtime.take_rt_processor().unwrap();
+        runtime.transport().play();
+        reservation_block(&mut rt);
+        runtime
+            .try_publish(reservation_graph(&project, &media, 402))
+            .unwrap();
+        assert_eq!(runtime.retained_generation_for_test(), Some(401));
+        reservation_block(&mut rt);
+        assert_eq!(rt.active_generation_for_test(), Some(402));
+
+        runtime
+            .try_publish(reservation_graph(&project, &media, 403))
+            .unwrap();
+        assert_eq!(runtime.retained_generation_for_test(), Some(402));
+        assert_eq!(runtime.metrics().graphs_retired, 1, "401 was reclaimed");
+        drop(rt);
+        runtime.shutdown().unwrap();
+    }
+
+    #[test]
+    fn reservation_before_first_callback_uses_the_published_graph() {
+        let (project, media) = reservation_project();
+        let mut runtime = PlaybackRuntime::new(reservation_graph(&project, &media, 501), 32);
+        let mut rt = runtime.take_rt_processor().unwrap();
+        runtime.transport().play();
+        runtime
+            .try_publish(reservation_graph(&project, &media, 502))
+            .unwrap();
+        assert_eq!(runtime.retained_generation_for_test(), None);
+        let publication = runtime.begin_publication(&project).unwrap();
+        assert!(!publication.uses_retained_program_for_test());
+        drop(publication);
+        let audible = reservation_block(&mut rt);
+        assert!(audible.iter().any(|sample| *sample != 0.0));
+        assert_eq!(rt.active_generation_for_test(), Some(502));
+        drop(rt);
+        runtime.shutdown().unwrap();
+    }
+
+    #[test]
+    fn reservation_detach_releases_retained_before_shutdown() {
+        let (project, media) = reservation_project();
+        let mut runtime = PlaybackRuntime::new(reservation_graph(&project, &media, 601), 32);
+        let mut rt = runtime.take_rt_processor().unwrap();
+        runtime.transport().play();
+        reservation_block(&mut rt);
+        runtime
+            .try_publish(reservation_graph(&project, &media, 602))
+            .unwrap();
+        assert_eq!(runtime.retained_generation_for_test(), Some(601));
+        drop(rt);
+        assert_eq!(runtime.rt_metrics.actual_graph(), None);
+        runtime.collect_retired();
+        assert_eq!(runtime.retained_generation_for_test(), None);
+        assert_eq!(runtime.metrics().graphs_retired, 1);
+        let metrics = runtime.shutdown().unwrap();
+        assert_eq!(metrics.graph_swaps, 1);
+        assert_eq!(metrics.graphs_retired, 2);
+    }
+
+    #[test]
+    fn reservation_in_place_write_invalidates_retained_program() {
+        let (project, media) = reservation_semantic_project();
+        let compiler = GraphCompiler::new().with_strict_supported_profile();
+        let graph = |generation| compiler.compile(&project, &media, generation).unwrap();
+        let first = graph(701);
+        assert!(first.describes_processors_by_program());
+        let mut runtime = PlaybackRuntime::new(first, 32);
+        let mut rt = runtime.take_rt_processor().unwrap();
+        runtime.transport().play();
+        reservation_block(&mut rt);
+
+        let publication = runtime.begin_publication(&project).unwrap();
+        assert!(!publication.uses_retained_program_for_test());
+        runtime.publish_reserved(publication, graph(702));
+        assert_eq!(runtime.retained_generation_for_test(), Some(701));
+        let publication = runtime.begin_publication(&project).unwrap();
+        assert!(publication.uses_retained_program_for_test());
+        drop(publication);
+
+        // Any in-place processor write may reach processors shared with the retained
+        // graph, even when the published graph refuses it.
+        let instance = InstanceId::from_uuid(uuid::Uuid::from_u128(BUILTIN_ID));
+        runtime.update_effect_parameters(&[(instance, "mix".into(), 0.3)]);
+        let publication = runtime.begin_publication(&project).unwrap();
+        assert!(!publication.uses_retained_program_for_test());
+        drop(publication);
+        // Writing nothing afterwards never restores eligibility.
+        runtime.update_effect_parameters(&[]);
+        let publication = runtime.begin_publication(&project).unwrap();
+        assert!(!publication.uses_retained_program_for_test());
+        drop(publication);
+
+        // A newly displaced actual graph gets a fresh committed description.
+        reservation_block(&mut rt);
+        assert_eq!(rt.active_generation_for_test(), Some(702));
+        let publication = runtime.begin_publication(&project).unwrap();
+        runtime.publish_reserved(publication, graph(703));
+        assert_eq!(runtime.retained_generation_for_test(), Some(702));
+        let publication = runtime.begin_publication(&project).unwrap();
+        assert!(publication.uses_retained_program_for_test());
+        drop(publication);
+        drop(rt);
         runtime.shutdown().unwrap();
     }
 }
