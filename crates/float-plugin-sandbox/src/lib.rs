@@ -11700,13 +11700,20 @@ impl SandboxTransport {
     fn rebase_producer_after_epoch_ack(&self, epoch: u64) -> bool {
         if self.pending_epoch_reset().is_some()
             || self.epoch_gate().load(Ordering::Acquire) & EPOCH_GATE_BARRIER != 0
-            || self.atomic_u32(EPOCH_ACCEPTED_VALID).load(Ordering::Acquire) == 0
-            || self.atomic_u64(EPOCH_ACCEPTED_TARGET).load(Ordering::Acquire) != epoch
+            || self
+                .atomic_u32(EPOCH_ACCEPTED_VALID)
+                .load(Ordering::Acquire)
+                == 0
+            || self
+                .atomic_u64(EPOCH_ACCEPTED_TARGET)
+                .load(Ordering::Acquire)
+                != epoch
             || !child_process_health_allows_work(self.health().load(Ordering::Acquire))
         {
             return false;
         }
-        self.producer_rebase_authorized.store(true, Ordering::Release);
+        self.producer_rebase_authorized
+            .store(true, Ordering::Release);
         self.producer_initialized.store(false, Ordering::Release);
         true
     }
@@ -14646,8 +14653,12 @@ mod editor_event_tests {
         let publish = |sequence: u64, render: u64, stream: u64| {
             let block = sequence as usize % SANDBOX_RING_BLOCKS;
             make_input_ready(&owner, sequence, 64);
-            owner.input_render_start(block).store(render, Ordering::Release);
-            owner.input_stream_epoch(block).store(stream, Ordering::Release);
+            owner
+                .input_render_start(block)
+                .store(render, Ordering::Release);
+            owner
+                .input_stream_epoch(block)
+                .store(stream, Ordering::Release);
             assert!(worker.begin_output_block(sequence));
             worker.publish_output_block(sequence);
             worker.read_output_header(block).unwrap().status
@@ -14679,7 +14690,9 @@ mod editor_event_tests {
             let publish = |sequence: u64, render: u64| {
                 let block = sequence as usize % SANDBOX_RING_BLOCKS;
                 make_input_ready(&owner, sequence, 64);
-                owner.input_render_start(block).store(render, Ordering::Release);
+                owner
+                    .input_render_start(block)
+                    .store(render, Ordering::Release);
                 assert!(worker.begin_output_block(sequence));
                 worker.publish_output_block(sequence);
                 worker.read_output_header(block).unwrap().status
@@ -14707,7 +14720,9 @@ mod editor_event_tests {
         let publish = |sequence: u64, render: u64| {
             let block = sequence as usize % SANDBOX_RING_BLOCKS;
             make_input_ready(&owner, sequence, 64);
-            owner.input_render_start(block).store(render, Ordering::Release);
+            owner
+                .input_render_start(block)
+                .store(render, Ordering::Release);
             assert!(worker.begin_output_block(sequence));
             worker.publish_output_block(sequence);
             worker.read_output_header(block).unwrap().status
