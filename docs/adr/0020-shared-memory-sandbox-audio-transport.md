@@ -30,3 +30,13 @@ Task 0016で確認したのは、process内の決定的sandbox-gain ブリッジ
 - 決定的sandbox-gain トランスポート テストで、host/child process境界を実際にaudioが通過する。
 - ホストのRT処理はアトミックな読み書きと固定範囲の走査に制限される。
 - file-backed マッピングはmacOSとWindowsで使える。将来named shared-memory handleへ置き換えてもRT契約は変えない。
+
+## 追補: VST3のepoch切り替えとMIDI回復（2026-10-29）
+
+音声ブロックのretireとMIDIイベントの配送完了は区別する。VST3の停止epochで処理を中断し、main threadでcomponentを再起動する場合、音声のsequenceとは別に配送済みイベントのsequenceを保持する。deactivate/reactivateだけでは、プラグインの保持音やsustainが必ず解放されるとは限らない。
+
+再起動後は、retire済みでも同じgenerationが残っている入力からMIDIを既存の固定容量collectorへ回復し、新しいイベントより先に配送する。Empty slotはCASでReadingとして取得し、上書き済みgenerationは読み取らない。回復範囲を失った場合は既存のfail-closed方針で保持中の音とsustainを明示的に解放する。この異常系ではlive音も解放され得るが、通常の停止ではtimeline以外の音を一律に切らない。
+
+明示的なstate load/resetが回復に割り込んだ場合は古いイベントの再生を打ち切り、既に配送した音とsustainの解放を次の新しい音より先に積む。retire済みのparameter変更を新しいstateへ再適用しない。共有メモリのlayout、Command、保存schemaは変更せず、新しいunsafe、RTの割り当て、ロック、I/Oも追加しない。
+
+WindowsのMassive Xで停止後の持続音を修正前に再現し、同じプロジェクトの同じ停止位置で修正後のrelease減衰を数値確認した。条件と検証限界は[検証報告](../reports/2026-10-29-transport-hub-track-controls.md)を参照。
