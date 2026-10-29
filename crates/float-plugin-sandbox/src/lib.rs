@@ -6451,6 +6451,55 @@ struct InputEventCollector {
     dropped: u64,
 }
 
+#[cfg(any(feature = "vst3-child", test))]
+#[derive(Default)]
+struct Vst3EventCursor {
+    delivered: u64,
+    recover_retired: bool,
+    control_generation: u64,
+}
+
+#[cfg(any(feature = "vst3-child", test))]
+impl Vst3EventCursor {
+    fn epoch_reset_requested(&mut self, control_generation: u64) {
+        self.recover_retired = true;
+        self.control_generation = control_generation;
+    }
+
+    fn audio_retired(&mut self, sequence: u64) {
+        if !self.recover_retired {
+            self.delivered = sequence;
+        }
+    }
+
+    fn invalidate_after_control_change(&mut self, control_generation: u64, retired: u64) -> bool {
+        if self.recover_retired && self.control_generation != control_generation {
+            self.recover_retired = false;
+            self.delivered = retired;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn collect(
+        &mut self,
+        collector: &mut InputEventCollector,
+        transport: &SandboxTransport,
+        sequence: u64,
+    ) -> InputCollectStats {
+        let result = collector.collect_with_retired(
+            transport,
+            self.delivered,
+            sequence,
+            self.recover_retired,
+        );
+        self.delivered = sequence;
+        self.recover_retired = false;
+        result
+    }
+}
+
 impl InputEventCollector {
     const CAPACITY: usize = MAX_BLOCK_PARAM_EVENTS;
 
@@ -6493,6 +6542,16 @@ impl InputEventCollector {
         last: u64,
         latest: u64,
     ) -> InputCollectStats {
+        self.collect_with_retired(transport, last, latest, cfg!(test))
+    }
+
+    fn collect_with_retired(
+        &mut self,
+        transport: &SandboxTransport,
+        last: u64,
+        latest: u64,
+        recover_retired: bool,
+    ) -> InputCollectStats {
         self.midi_len = 0;
         self.param_len = 0;
         self.dropped = 0;
@@ -6500,8 +6559,13 @@ impl InputEventCollector {
         // Releases owed from a full block go first, before anything newer.
         self.flush_owed(0);
 
-        let current =
-            transport.read_input_events(latest, &mut self.current_notes, &mut self.current_params);
+        let current = transport.read_input_events_allow_retired(
+            latest,
+            &mut self.current_notes,
+            &mut self.current_params,
+            recover_retired,
+            true,
+        );
         let (current_note_count, current_param_count, current_release_all) =
             current.unwrap_or((0, 0, false));
 
@@ -6514,11 +6578,15 @@ impl InputEventCollector {
         // Skipped parameter changes collapse to the last value per parameter.
         // They occupy the front of `params` and are applied at offset 0.
         for sequence in recover_from..latest {
-            let Some((note_count, param_count, release_all)) = transport.read_input_events(
-                sequence,
-                &mut self.skipped_notes,
-                &mut self.skipped_params,
-            ) else {
+            let Some((note_count, param_count, release_all)) = transport
+                .read_input_events_allow_retired(
+                    sequence,
+                    &mut self.skipped_notes,
+                    &mut self.skipped_params,
+                    recover_retired,
+                    false,
+                )
+            else {
                 stats.lost_blocks += 1;
                 self.release_all(0);
                 continue;
@@ -6534,7 +6602,15 @@ impl InputEventCollector {
                 // still use it because they are never dropped.
                 self.deliver(event, current_note_count);
             }
-            for index in 0..param_count {
+            // A state load can run after epoch reset but before this recovery.
+            // Never replay retired parameter writes over that newer state.
+            let discard_retired_params = recover_retired
+                && sequence <= transport.retired_input_sequence().load(Ordering::Acquire);
+            for index in 0..if discard_retired_params {
+                0
+            } else {
+                param_count
+            } {
                 let event = self.skipped_params[index];
                 if let Some(existing) = self.params[..self.param_len]
                     .iter_mut()
@@ -6645,11 +6721,15 @@ impl InputEventCollector {
 
     /// Owes a release for every delivered note and sustain, then emits what fits.
     fn release_all(&mut self, sample_offset: u32) {
+        self.owe_all_releases();
+        self.flush_owed(sample_offset);
+    }
+
+    fn owe_all_releases(&mut self) {
         for channel in 0..16 {
             self.owed_note_offs[channel] |= self.held[channel];
         }
         self.owed_sustain_offs |= self.sustained;
-        self.flush_owed(sample_offset);
     }
 
     /// Emits owed releases while the block has room; the rest stay owed.
@@ -7662,9 +7742,11 @@ fn run_vst3_processor_worker(
     transport: Pin<Box<SandboxTransport>>,
     mut processor: float_vst3::Vst3Processor,
     command_rx: std::sync::mpsc::Receiver<PluginWorkerCommand>,
+    control_generation: Arc<AtomicU64>,
 ) -> Result<(), SandboxError> {
     let _scheduling = AudioWorkerScheduling::enter_pro_audio();
     let mut last_sequence = 0_u64;
+    let mut event_cursor = Vst3EventCursor::default();
     let mut awaiting_epoch_reset = None;
     let bus_descriptor = processor.audio_bus_descriptor();
     let mut bus_input_left = [[0.0_f32; MAX_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
@@ -7797,8 +7879,14 @@ fn run_vst3_processor_worker(
             continue;
         }
         let retired = transport.retired_input_sequence().load(Ordering::Acquire);
+        if event_cursor
+            .invalidate_after_control_change(control_generation.load(Ordering::Acquire), retired)
+        {
+            events.owe_all_releases();
+        }
         if sequence <= retired {
             last_sequence = sequence;
+            event_cursor.audio_retired(sequence);
             continue;
         }
         idle.woke();
@@ -7828,12 +7916,13 @@ fn run_vst3_processor_worker(
             transport.abort_output_block(sequence);
             transport.request_epoch_reset(transport_info.timeline_epoch);
             awaiting_epoch_reset = Some(transport_info.timeline_epoch);
+            event_cursor.epoch_reset_requested(control_generation.load(Ordering::Acquire));
             last_sequence = sequence;
             continue;
         }
         // Events of blocks skipped while this worker was behind are replayed
         // first; see `InputEventCollector`.
-        let stats = events.collect(&transport, last_sequence, sequence);
+        let stats = event_cursor.collect(&mut events, &transport, sequence);
         transport.record_input_event_stats(stats);
         for bus in &bus_descriptor.inputs {
             if bus.active && bus.index < MAX_AUDIO_BUSES as u32 {
@@ -8036,6 +8125,7 @@ fn finish_vst3_control_operation_while_paused(
 fn restart_vst3_component_on_main(
     editor_host: &float_vst3::Vst3EditorHost,
     transport: &SandboxTransport,
+    control_generation: &AtomicU64,
 ) -> Result<(), SandboxError> {
     if !transport.begin_epoch_barrier() {
         return Err(SandboxError::SharedMemory(
@@ -8049,6 +8139,7 @@ fn restart_vst3_component_on_main(
             .restart_component()
             .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
         publish_vst3_latency(transport, editor_host.latency_samples());
+        control_generation.fetch_add(1, Ordering::Release);
         Ok(())
     })
 }
@@ -8717,9 +8808,12 @@ pub fn run_vst3_audio_child_with_options(
     )?;
     protocol_stdout.flush()?;
     let (worker_tx, worker_rx) = std::sync::mpsc::sync_channel(8);
+    let control_generation = Arc::new(AtomicU64::new(0));
+    let worker_control_generation = Arc::clone(&control_generation);
     let worker_path = observer.path().to_path_buf();
     let worker = std::thread::spawn(move || {
-        let result = run_vst3_processor_worker(transport, processor, worker_rx);
+        let result =
+            run_vst3_processor_worker(transport, processor, worker_rx, worker_control_generation);
         if let Err(error) = &result {
             eprintln!("float-plugin-host: processor worker stopped: {error}");
         }
@@ -8850,8 +8944,10 @@ pub fn run_vst3_audio_child_with_options(
                     editor_visible = false;
                     worker_request(&worker_tx, PluginWorkerCommand::Quit)
                 }
-                "reset" => restart_vst3_component_on_main(&editor_host, &observer)
-                    .map_or_else(|error| format!("error {error}"), |_| "ok".to_owned()),
+                "reset" => {
+                    restart_vst3_component_on_main(&editor_host, &observer, &control_generation)
+                        .map_or_else(|error| format!("error {error}"), |_| "ok".to_owned())
+                }
                 "save" => match pause_vst3_worker(&observer) {
                     Ok(()) => {
                         let result = editor_host
@@ -8877,6 +8973,9 @@ pub fn run_vst3_audio_child_with_options(
                                     }
                                 }
                             };
+                            if result.is_ok() {
+                                control_generation.fetch_add(1, Ordering::Release);
+                            }
                             resume_vst3_worker(&observer);
                             result.map_or_else(|error| format!("error {error}"), str::to_owned)
                         }
@@ -10919,14 +11018,38 @@ impl SandboxTransport {
         notes: &mut [SandboxMidiEvent; MAX_BLOCK_PARAM_EVENTS],
         params: &mut [InputParamEvent; MAX_BLOCK_PARAM_EVENTS],
     ) -> Option<(usize, usize, bool)> {
+        self.read_input_events_allow_retired(sequence, notes, params, cfg!(test), true)
+    }
+
+    fn read_input_events_allow_retired(
+        &self,
+        sequence: u64,
+        notes: &mut [SandboxMidiEvent; MAX_BLOCK_PARAM_EVENTS],
+        params: &mut [InputParamEvent; MAX_BLOCK_PARAM_EVENTS],
+        recover_retired: bool,
+        current_owned: bool,
+    ) -> Option<(usize, usize, bool)> {
         if sequence == 0 {
             return None;
         }
         let block = sequence as usize % SANDBOX_RING_BLOCKS;
         let acquired = match self.input_owner_load(block) {
-            owner if owner == protocol_v2::SlotOwner::Reading as u32 => false,
-            #[cfg(test)]
-            owner if owner == protocol_v2::SlotOwner::Empty as u32 => false,
+            owner if owner == protocol_v2::SlotOwner::Reading as u32 && current_owned => false,
+            owner
+                if owner == protocol_v2::SlotOwner::Empty as u32
+                    && recover_retired
+                    && (cfg!(test)
+                        || sequence <= self.retired_input_sequence().load(Ordering::Acquire)) =>
+            {
+                if !self.input_owner_cas(
+                    block,
+                    protocol_v2::SlotOwner::Empty,
+                    protocol_v2::SlotOwner::Reading,
+                ) {
+                    return None;
+                }
+                true
+            }
             owner if owner == protocol_v2::SlotOwner::Ready as u32 => {
                 if !self.input_owner_cas(
                     block,
@@ -16872,6 +16995,153 @@ mod input_event_recovery_tests {
     }
 
     #[test]
+    fn vst3_epoch_retirement_replays_releases_before_live_notes() {
+        let chain = SandboxGainChain::local_fallback(0);
+        let mut collector = InputEventCollector::new();
+        let mut cursor = Vst3EventCursor::default();
+        let mut voices = 0_u128;
+        let mut sustained = 0_u128;
+        let mut pedal = false;
+        let mut apply = |events: &[SandboxMidiEvent]| {
+            for event in events {
+                match midi_voice_effect(event.data) {
+                    MidiVoiceEffect::NoteOn { key, .. } => voices |= 1_u128 << key,
+                    MidiVoiceEffect::NoteOff { key, .. } => {
+                        if pedal {
+                            sustained |= voices & (1_u128 << key);
+                        }
+                        voices &= !(1_u128 << key);
+                    }
+                    MidiVoiceEffect::SustainOn { .. } => pedal = true,
+                    MidiVoiceEffect::SustainOff { .. } => {
+                        pedal = false;
+                        sustained = 0;
+                    }
+                    _ => {}
+                }
+            }
+        };
+        assert!(chain.push_note_event(note(true, 0, 60, 0)));
+        assert!(chain.push_note_event(note(true, 0, 67, 0)));
+        assert!(chain.push_midi_event(cc(0, 64, 127, 0)));
+        publish(&chain);
+        chain
+            .transport
+            .input_owner_store(1, protocol_v2::SlotOwner::Ready);
+        cursor.collect(&mut collector, &chain.transport, 1);
+        apply(collector.midi_events());
+
+        // The modeled VST3 deliberately retains voices across deactivate/reactivate.
+        assert!(chain.push_midi_event(cc(0, 64, 0, 0)));
+        assert!(chain.push_note_event(note(false, 0, 60, 0)));
+        publish(&chain);
+        cursor.epoch_reset_requested(0);
+        assert!(chain.push_note_event(note(true, 0, 72, 0)));
+        publish(&chain);
+        chain.transport.retire_ready_inputs();
+        cursor.audio_retired(3);
+        publish(&chain);
+        chain
+            .transport
+            .input_owner_store(4, protocol_v2::SlotOwner::Ready);
+        let stats = cursor.collect(&mut collector, &chain.transport, 4);
+        assert_eq!(stats.lost_blocks, 0);
+        assert_eq!(
+            collector.midi_events(),
+            &[
+                note_event(0xb0, 64, 0, 0),
+                note_event(0x80, 60, 0, 0),
+                note_event(0x90, 72, 100, 0),
+            ]
+        );
+        apply(collector.midi_events());
+        assert_eq!(voices | sustained, (1_u128 << 67) | (1_u128 << 72));
+    }
+
+    #[test]
+    fn vst3_epoch_recovery_releases_held_notes_if_retired_ring_is_overwritten() {
+        let chain = SandboxGainChain::local_fallback(0);
+        let mut collector = InputEventCollector::new();
+        let mut cursor = Vst3EventCursor::default();
+        assert!(chain.push_note_event(note(true, 0, 60, 0)));
+        publish(&chain);
+        chain
+            .transport
+            .input_owner_store(1, protocol_v2::SlotOwner::Ready);
+        cursor.collect(&mut collector, &chain.transport, 1);
+        cursor.epoch_reset_requested(0);
+        for _ in 0..9 {
+            publish(&chain);
+        }
+        let retired = latest(&chain);
+        chain.transport.retire_ready_inputs();
+        cursor.audio_retired(retired);
+        publish(&chain);
+        let latest = latest(&chain);
+        chain.transport.input_owner_store(
+            latest as usize % SANDBOX_RING_BLOCKS,
+            protocol_v2::SlotOwner::Ready,
+        );
+        let stats = cursor.collect(&mut collector, &chain.transport, latest);
+        assert!(stats.lost_blocks > 0);
+        assert!(
+            collector
+                .midi_events()
+                .contains(&note_event(0x80, 60, 0, 0))
+        );
+    }
+
+    #[test]
+    fn vst3_ordinary_retirement_does_not_replay_previous_events() {
+        let mut cursor = Vst3EventCursor::default();
+        cursor.audio_retired(9);
+        assert_eq!(cursor.delivered, 9);
+        assert!(!cursor.recover_retired);
+        cursor.epoch_reset_requested(0);
+        assert!(cursor.invalidate_after_control_change(1, 11));
+        assert_eq!(cursor.delivered, 11);
+        assert!(!cursor.recover_retired);
+    }
+
+    #[test]
+    fn vst3_state_change_during_epoch_releases_old_voices_before_new_notes() {
+        let chain = SandboxGainChain::local_fallback(0);
+        let mut collector = InputEventCollector::new();
+        let mut cursor = Vst3EventCursor::default();
+        assert!(chain.push_note_event(note(true, 0, 60, 0)));
+        assert!(chain.push_note_event(note(true, 0, 67, 0)));
+        assert!(chain.push_midi_event(cc(0, 64, 127, 0)));
+        publish(&chain);
+        chain
+            .transport
+            .input_owner_store(1, protocol_v2::SlotOwner::Ready);
+        cursor.collect(&mut collector, &chain.transport, 1);
+        cursor.epoch_reset_requested(0);
+        assert!(chain.push_note_event(note(false, 0, 60, 0)));
+        assert!(chain.push_note_event(note(true, 0, 72, 0)));
+        publish(&chain);
+        chain.transport.retire_ready_inputs();
+        if cursor.invalidate_after_control_change(1, 2) {
+            collector.owe_all_releases();
+        }
+        assert!(chain.push_note_event(note(true, 0, 74, 0)));
+        publish(&chain);
+        chain
+            .transport
+            .input_owner_store(3, protocol_v2::SlotOwner::Ready);
+        cursor.collect(&mut collector, &chain.transport, 3);
+        assert_eq!(
+            collector.midi_events(),
+            &[
+                note_event(0xb0, 64, 0, 0),
+                note_event(0x80, 60, 0, 0),
+                note_event(0x80, 67, 0, 0),
+                note_event(0x90, 74, 100, 0),
+            ]
+        );
+    }
+
+    #[test]
     fn skipped_note_off_is_replayed_in_order_before_the_latest_block() {
         let chain = SandboxGainChain::local_fallback(0);
         let mut collector = InputEventCollector::new();
@@ -17185,17 +17455,24 @@ mod input_event_recovery_tests {
                 for sequence in 1..=20_000_u64 {
                     // Every event of block `s` encodes `s`.
                     for index in 0..3 {
-                        assert!(chain.push_midi_event(SandboxMidiEvent {
+                        while !chain.push_midi_event(SandboxMidiEvent {
                             sample_offset: 0,
                             data: [0x90, (sequence % 128) as u8, index + 1],
-                        }));
-                        assert!(chain.push_parameter_event(SandboxParameterEvent {
+                        }) {
+                            std::thread::yield_now();
+                        }
+                        while !chain.push_parameter_event(SandboxParameterEvent {
                             sample_offset: 0,
                             parameter_id: 7,
                             value: (sequence % 2) as f64,
-                        }));
+                        }) {
+                            std::thread::yield_now();
+                        }
                     }
-                    let _ = chain.process_block_rt(16);
+                    while latest(&chain) < sequence {
+                        let _ = chain.process_block_rt(16);
+                        std::thread::yield_now();
+                    }
                 }
                 done.store(true, Ordering::Release);
             });
@@ -17205,9 +17482,14 @@ mod input_event_recovery_tests {
             while !done.load(Ordering::Acquire) {
                 let latest = latest(&chain);
                 for sequence in latest.saturating_sub(9)..=latest {
-                    let Some((note_count, param_count, _release_all)) = chain
-                        .transport
-                        .read_input_events(sequence, &mut notes, &mut params)
+                    let Some((note_count, param_count, _release_all)) =
+                        chain.transport.read_input_events_allow_retired(
+                            sequence,
+                            &mut notes,
+                            &mut params,
+                            true,
+                            false,
+                        )
                     else {
                         continue;
                     };

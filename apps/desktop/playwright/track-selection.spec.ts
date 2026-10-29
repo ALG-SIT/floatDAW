@@ -134,7 +134,7 @@ test("duplicate menu and primary shortcut use exact IPC arguments, retain source
   await selectHeader(page, "A"); await selectHeader(page, "Master", ["ControlOrMeta"]); await selectHeader(page, "B", ["ControlOrMeta"]);
   await expect(page.locator(".track-header.selected")).toHaveCount(3);
   for (const name of ["A", "Master", "B"]) await expect(header(page, name)).toHaveClass(/selected/);
-  await header(page, "B").getByRole("button", { name: "B, more actions", exact: true }).click();
+  await header(page, "B").click({ button: "right" });
   await page.getByRole("menuitem", { name: "Duplicate selected tracks", exact: true }).click();
   await expect(page.locator(".track-header")).toHaveCount(7);
   expect((await calls(page))[0]).toEqual({ command: "duplicate_tracks", args: { trackIds: ["A", "B"], baseRevision: 0 } });
@@ -161,7 +161,7 @@ test("native text selection is scoped, controls cannot drag a track, and deletio
   await setup(page);
   await selectHeader(page, "B"); await selectHeader(page, "C", ["ControlOrMeta"]);
   await expect(header(page, "B")).toHaveAttribute("draggable", "false");
-  await expect(header(page, "B").locator(".track-reorder-handle")).toHaveAttribute("draggable", "true");
+  await expect(header(page, "B").locator(".track-reorder-handle")).toHaveCount(0);
   expect(await header(page, "B").evaluate(el => getComputedStyle(el).userSelect)).toBe("none");
   await header(page, "B").locator("strong").dblclick();
   const input = header(page, "B").getByRole("textbox", { name: "Track name", exact: true });

@@ -41,7 +41,7 @@ it("renders transient arm state and filters the audio input selector", () => {
   expect(html).toContain('max="6"');
 });
 
-describe("pointer reorder on the dedicated handle", () => {
+describe("pointer reorder on the track header", () => {
   const ptr = (type: string, y: number, init: Record<string, unknown> = {}) =>
     Object.assign(new Event(type, { bubbles: true, cancelable: true }), { pointerId: 1, clientY: y, clientX: 5, button: 0, ...init });
   let host: HTMLDivElement; let root: ReturnType<typeof createRoot>; let onReorder: Mock<(trackId: string, toIndex: number) => void>; let onSelect: Mock<(modifiers: TrackSelectionModifiers) => void>;
@@ -49,7 +49,7 @@ describe("pointer reorder on the dedicated handle", () => {
     onReorder = vi.fn<(trackId: string, toIndex: number) => void>(); onSelect = vi.fn<(modifiers: TrackSelectionModifiers) => void>();
     host = document.createElement("div"); document.body.append(host); root = createRoot(host);
     await act(async () => root.render(<I18nProvider initialLanguage="en"><div>
-      {[0, 1, 2].map(i => <TrackHeader key={i} {...defaultProps} track={{ ...track, track_id: `t${i}`, name: `T${i}` }} index={i} busy={busy} onReorder={onReorder} onSelect={onSelect} />)}
+      {[0, 1, 2].map(i => <TrackHeader key={i} {...defaultProps} track={{ ...track, track_id: `t${i}`, name: `T${i}` }} index={i} isLast={i === 2} busy={busy} onReorder={onReorder} onSelect={onSelect} />)}
     </div></I18nProvider>));
     const list = host.querySelector<HTMLElement>(".track-header")!.parentElement!;
     list.getBoundingClientRect = () => ({ top: 0, bottom: 300, left: 0, right: 300, width: 300, height: 300, x: 0, y: 0, toJSON() {} });
@@ -58,7 +58,7 @@ describe("pointer reorder on the dedicated handle", () => {
     });
   };
   afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
-  const handle = (i: number) => host.querySelectorAll<HTMLElement>(".track-reorder-handle")[i];
+  const handle = (i: number) => host.querySelectorAll<HTMLElement>(".track-header")[i];
 
   it("release over another header sends exactly one reorder and leaves selection alone", async () => {
     await mountThree();
@@ -106,9 +106,17 @@ describe("pointer reorder on the dedicated handle", () => {
     await act(async () => { handle(0).dispatchEvent(ptr("pointerdown", 50)); window.dispatchEvent(ptr("pointermove", 250)); window.dispatchEvent(ptr("pointerup", 250)); });
     expect(onReorder).not.toHaveBeenCalled();
   });
+  it("ignores interactive controls and supports keyboard reorder", async () => {
+    await mountThree();
+    const control = handle(0).querySelector("input[type=range]")!;
+    await act(async () => { control.dispatchEvent(ptr("pointerdown", 50)); window.dispatchEvent(ptr("pointermove", 250)); window.dispatchEvent(ptr("pointerup", 250)); });
+    expect(onReorder).not.toHaveBeenCalled();
+    await act(async () => handle(0).dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", altKey: true, bubbles: true, cancelable: true })));
+    expect(onReorder).toHaveBeenCalledExactlyOnceWith("t0", 1);
+  });
   it("is not HTML5-draggable (Tauri owns native drag sessions)", async () => {
     await mountThree();
-    expect(handle(0).getAttribute("draggable")).toBeNull();
+    expect(handle(0).getAttribute("draggable")).toBe("false");
   });
 });
 
@@ -265,9 +273,8 @@ describe("context menu (B: expanded menu items)", () => {
     // We test the structure by checking the closed state renders the … button
     // and no menu items are leaked into the DOM when closed.
     const html = renderToString(<TrackHeader {...defaultProps} />);
-    // Menu button is always present
-    expect(html).toContain('more actions');
-    expect(html).toContain('data-icon="more"');
+    expect(html).not.toContain('class="track-menu"');
+    expect(html).toContain('aria-haspopup="menu"');
     // When closed, menu items must not be present
     expect(html).not.toContain('track-delete-menu');
   });
@@ -410,14 +417,14 @@ describe("track color picker & context menu popovers", () => {
       );
     });
 
-    const menuButton = host.querySelector<HTMLButtonElement>(".track-menu")!;
+    const menuButton = host.querySelector<HTMLElement>(".track-header")!;
     expect(menuButton.getAttribute("aria-expanded")).toBe("false");
     expect(menuButton.getAttribute("aria-haspopup")).toBe("menu");
     expect(document.body.querySelector(".track-context-menu")).toBeNull();
 
     // Open menu
     await act(async () => {
-      menuButton.click();
+      menuButton.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
     });
     expect(menuButton.getAttribute("aria-expanded")).toBe("true");
     const menu = document.body.querySelector<HTMLDivElement>(".track-context-menu")!;
@@ -445,11 +452,11 @@ describe("track color picker & context menu popovers", () => {
       );
     });
 
-    const menuButton = host.querySelector<HTMLButtonElement>(".track-menu")!;
+    const menuButton = host.querySelector<HTMLElement>(".track-header")!;
 
     // 1. Outside pointer dismiss
     await act(async () => {
-      menuButton.click();
+      menuButton.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
     });
     expect(document.body.querySelector(".track-context-menu")).not.toBeNull();
 
@@ -460,7 +467,7 @@ describe("track color picker & context menu popovers", () => {
 
     // 2. Outside focus dismiss
     await act(async () => {
-      menuButton.click();
+      menuButton.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
     });
     expect(document.body.querySelector(".track-context-menu")).not.toBeNull();
 
@@ -480,7 +487,7 @@ describe("track color picker & context menu popovers", () => {
     });
 
     const colorChip = host.querySelector<HTMLButtonElement>(".track-color-chip")!;
-    const menuButton = host.querySelector<HTMLButtonElement>(".track-menu")!;
+    const menuButton = host.querySelector<HTMLElement>(".track-header")!;
 
     // Open color picker
     await act(async () => {
@@ -491,7 +498,7 @@ describe("track color picker & context menu popovers", () => {
 
     // Opening context menu closes color picker
     await act(async () => {
-      menuButton.click();
+      menuButton.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
     });
     expect(document.body.querySelector(".track-color-palette")).toBeNull();
     expect(document.body.querySelector(".track-context-menu")).not.toBeNull();
@@ -505,7 +512,7 @@ describe("track color picker & context menu popovers", () => {
 
     // Clicking "Change color" from context menu opens color picker and closes menu
     await act(async () => {
-      menuButton.click();
+      menuButton.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
     });
     expect(document.body.querySelector(".track-context-menu")).not.toBeNull();
     const changeColorBtn = [...document.body.querySelectorAll<HTMLButtonElement>(".track-context-menu button")]
@@ -723,9 +730,9 @@ describe("inline track rename", () => {
       );
     });
 
-    const menuButton = host.querySelector<HTMLButtonElement>(".track-menu")!;
+    const menuButton = host.querySelector<HTMLElement>(".track-header")!;
     await act(async () => {
-      menuButton.click();
+      menuButton.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
     });
 
     const renameBtn = [...document.body.querySelectorAll<HTMLButtonElement>(".track-context-menu button")]
@@ -770,7 +777,7 @@ describe("inline automation clear confirm and menu divider", () => {
     document.body.append(host);
     const root = createRoot(host);
     await act(async () => root.render(<I18nProvider initialLanguage="en"><TrackHeader {...defaultProps} /></I18nProvider>));
-    await act(async () => host.querySelector<HTMLButtonElement>(".track-menu")!.click());
+    await act(async () => host.querySelector<HTMLElement>(".track-header")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
     const divider = document.body.querySelector(".track-context-menu hr[role=separator]")!;
     expect(divider.nextElementSibling?.classList.contains("track-delete-item")).toBe(true);
     await act(async () => root.unmount());

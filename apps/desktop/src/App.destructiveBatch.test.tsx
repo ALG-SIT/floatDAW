@@ -153,7 +153,7 @@ it("TrackHeader automation clear sends the displayed revision through the actual
 });
 
 const deleteTrack = async () => {
-  await click(button(header("A"), "A, more actions"));
+  await act(async () => header("A").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
   await click(document.body.querySelector('[role="menu"][aria-label="A, more actions"] .track-delete-item')!);
 };
 const editGain = async () => {

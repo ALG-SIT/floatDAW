@@ -12,20 +12,12 @@
 :is(.track-header, .channel-strip, .device-chain-wrap) :is(button, img, svg) {
   -webkit-user-drag: none;
 }
-.track-reorder-handle {
-  flex: 0 0 auto;
-  padding: 0 2px;
-  min-width: 14px;
-  cursor: grab;
-  opacity: 0.65;
-}
-.track-reorder-handle:active { cursor: grabbing; }
 .track-header[aria-current="true"], .channel-strip[aria-current="true"] { outline: 1px solid var(--accent); outline-offset: -1px; }
 .track-header:focus-visible, .channel-strip:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .track-bulk-hint { margin: 6px 0; font-size: 11px; color: var(--text-secondary); }
-.track-header .track-header-title { grid-template-columns: auto auto minmax(0, 1fr) auto auto; }
+.track-header .track-header-title { grid-template-columns: auto minmax(0, 1fr) auto; }
 
-.track-header .track-reorder-handle { -webkit-user-drag: none; touch-action: none; user-select: none; }
+.track-header-title strong { cursor: grab; touch-action: none; }
 .track-header.reordering { opacity: 0.6; }
 .track-header.reorder-target { box-shadow: inset 0 2px 0 var(--accent); }
 body.track-reorder-active, body.track-reorder-active * { cursor: grabbing !important; user-select: none; }

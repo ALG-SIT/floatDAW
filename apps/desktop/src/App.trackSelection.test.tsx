@@ -81,7 +81,7 @@ const select = (name: string, modifiers = {}) => click(header(name).querySelecto
 
 it("duplicates selected non-master tracks through the exact IPC, refreshes opaque results, preserves focus, and protects typing", async () => {
   await select("A"); await select("Master", { ctrlKey: true }); await select("B", { metaKey: true });
-  await click(button(header("B"), "B, more actions"));
+  await act(async () => header("B").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
   await click(button(document.body.querySelector('[role="menu"][aria-label="B, more actions"]')!, "Duplicate selected tracks"));
   expect(edits).toEqual([{ command: "duplicate_tracks", args: { trackIds: ["A", "B"], baseRevision: 0 } }]);
   expect(host.querySelectorAll(".track-header").length).toBe(7);

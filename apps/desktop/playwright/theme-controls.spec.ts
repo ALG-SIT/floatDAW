@@ -130,10 +130,10 @@ test('menus, device controls, inspector and mixer remain themed and fit the comp
     expect(b.x + b.width).toBeLessThanOrEqual(headerBox.x + headerBox.width);
     expect(b.y + b.height).toBeLessThanOrEqual(headerBox.y + headerBox.height);
   }
-  await header.getByRole('button', { name: /more actions/ }).click();
+  await header.click({ button: 'right' });
   await expect(page.locator('.track-context-menu')).toHaveCSS('background-color', 'rgb(251, 250, 248)');
   await page.screenshot({ path: '../../artifacts/theme-controls/track-menu.png' });
-  await header.getByRole('button', { name: /more actions/ }).click();
+  await page.keyboard.press('Escape');
   await page.locator('.track-header-title strong').click();
   const deviceSection = page.locator('.ci-device-section');
   await expect(deviceSection).toBeVisible();

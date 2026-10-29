@@ -612,6 +612,8 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             }))
         }
         "wait_until_ready" => ok(Value::Null),
+        // A runtime-scoped RPC is already past the projectless hub handshake.
+        // Only the native shell's startup query may acknowledge a visible hub.
         "get_startup_state" => ok(crate::StartupState {
             phase: crate::StartupPhase::Ready,
             non_interactive: true,

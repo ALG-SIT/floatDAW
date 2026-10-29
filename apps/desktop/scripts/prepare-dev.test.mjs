@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import path from "node:path";
 import { prepareDev } from "./prepare-dev.mjs";
 
 test("Tauri development prepares both helpers before starting Vite", () => {
@@ -39,12 +40,12 @@ test("macOS development runs plug-in hosts from a signed helper bundle", () => {
     signBundle: (options) => signatures.push(options),
   });
   assert.deepEqual(bundles, [{
-    bundleTargetDir: "/workspace/target/debug/FloatPluginHost.app",
-    sourceBinaryPath: "/workspace/target/debug/float-plugin-host",
+    bundleTargetDir: path.normalize("/workspace/target/debug/FloatPluginHost.app"),
+    sourceBinaryPath: path.normalize("/workspace/target/debug/float-plugin-host"),
   }]);
-  assert.equal(signatures[0].bundleTargetDir, "/workspace/target/debug/FloatPluginHost.app");
+  assert.equal(signatures[0].bundleTargetDir, path.normalize("/workspace/target/debug/FloatPluginHost.app"));
   assert.equal(signatures[0].identity, "-");
-  assert.equal(signatures[0].entitlementsPath, "/workspace/apps/desktop/scripts/plugin-host.entitlements.plist");
+  assert.equal(signatures[0].entitlementsPath, path.normalize("/workspace/apps/desktop/scripts/plugin-host.entitlements.plist"));
 });
 
 test("the helper bundle follows CARGO_TARGET_DIR and the release setting", () => {
@@ -57,5 +58,5 @@ test("the helper bundle follows CARGO_TARGET_DIR and the release setting", () =>
     createBundle: (options) => { bundle = options; return { bundleTargetDir: options.bundleTargetDir }; },
     signBundle: () => {},
   });
-  assert.equal(bundle.bundleTargetDir, "/cache/target/release/FloatPluginHost.app");
+  assert.equal(bundle.bundleTargetDir, path.normalize("/cache/target/release/FloatPluginHost.app"));
 });

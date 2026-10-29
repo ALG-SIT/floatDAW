@@ -674,6 +674,7 @@ impl PlaybackRuntime {
             active_parameter_revision: 0,
             active_seek_epoch: 0,
             active_stop_epoch: 0,
+            pending_timeline_stop_release: false,
             transport_epoch: 0,
             timeline_epoch: 0,
             activation_transport_snapshot: None,
@@ -723,6 +724,7 @@ impl PlaybackRuntime {
                 active_parameter_revision: 0,
                 active_seek_epoch: 0,
                 active_stop_epoch: 0,
+                pending_timeline_stop_release: false,
                 transport_epoch: 0,
                 timeline_epoch: 0,
                 activation_transport_snapshot: None,
@@ -1470,6 +1472,8 @@ pub struct RtProcessor {
     active_parameter_revision: u64,
     active_seek_epoch: u64,
     active_stop_epoch: u64,
+    // Observing a stop is not delivery: graph adoption or PDC can defer rendering.
+    pending_timeline_stop_release: bool,
     transport_epoch: u64,
     timeline_epoch: u64,
     activation_transport_snapshot: Option<FrozenTransportIdentity>,
@@ -1561,6 +1565,7 @@ impl RtProcessor {
         let stop_changed = stop_epoch != self.active_stop_epoch;
         if stop_changed {
             self.active_stop_epoch = stop_epoch;
+            self.pending_timeline_stop_release = true;
         }
         let seek_changed = seek_epoch != self.active_seek_epoch;
         if seek_changed || stop_changed {
@@ -1867,8 +1872,9 @@ impl RtProcessor {
         // still runs so an auditioned pad, a live note and a ringing tail are
         // heard, and so a preview gesture is audible with the transport parked.
         active.set_timeline_idle(!playing);
-        if stop_changed {
+        if self.pending_timeline_stop_release {
             active.request_timeline_stop_release();
+            self.pending_timeline_stop_release = false;
         }
         if !playing {
             active.render_callback_segment(
@@ -2234,8 +2240,9 @@ mod plugin_parameter_cache_tests {
     use float_core::{
         AudioClipContent, BeatTick, Clip, ClipContent, ClipExtent, ClipFades, ClipId,
         ClipPlacement, Db, EffectInstance, InstanceId, MediaAsset, MediaId, MediaStorageMode,
-        MixerState, PluginBackendKind, PluginId, Project, ProjectId, ProjectMeta, SampleTime,
-        TICKS_PER_QUARTER, TempoMap, TimeSignature, Track, TrackId, TrackKind, TrackMixState,
+        MidiClipContent, MidiEvent, MidiEventKind, MixerState, Note, PluginBackendKind, PluginId,
+        Project, ProjectId, ProjectMeta, SampleTime, TICKS_PER_QUARTER, TempoMap, TimeSignature,
+        Track, TrackId, TrackKind, TrackMixState,
     };
 
     const FOREIGN_ID: u128 = 0x71_001;
@@ -2875,6 +2882,93 @@ mod plugin_parameter_cache_tests {
         rt.process(&mut [0.0_f32; 256]);
         let after_rt_write = runtime.graph.plugin_parameters();
         assert!(Arc::ptr_eq(&initial, &after_rt_write));
+        drop(rt);
+        runtime.shutdown().unwrap();
+    }
+
+    #[test]
+    fn stop_release_survives_pdc_failure_early_return() {
+        let (base, _) = project(0.0, 0.0, 0.0, false);
+        let len = BeatTick::new(TICKS_PER_QUARTER * 32).unwrap();
+        let clip = Clip::new(
+            ClipId::from_uuid(uuid::Uuid::from_u128(CLIP_ID)),
+            ClipPlacement::Musical {
+                start: BeatTick::ZERO,
+            },
+            ClipExtent::Musical { len },
+            ClipContent::Midi(MidiClipContent {
+                notes: vec![Note {
+                    channel: 0,
+                    start: BeatTick::ZERO,
+                    len,
+                    key: 60,
+                    velocity: 110,
+                }],
+                events: vec![MidiEvent {
+                    channel: 0,
+                    at: BeatTick::ZERO,
+                    kind: MidiEventKind::ControlChange {
+                        controller: 64,
+                        value: 127,
+                    },
+                }],
+                local_start: BeatTick::ZERO,
+                local_len: len,
+            }),
+            ClipFades::default(),
+            Db::UNITY,
+        )
+        .unwrap();
+        let mut synth = EffectInstance::new(
+            InstanceId::from_uuid(uuid::Uuid::from_u128(BUILTIN_ID)),
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.synth".into(),
+            },
+            "Synth",
+            0,
+        );
+        synth.set_param("release_ms".into(), 1.0);
+        let track = Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::from_u128(TRACK_ID)),
+            TrackKind::Midi,
+            "MIDI",
+            vec![clip],
+            vec![synth],
+            Vec::new(),
+            TrackMixState::default(),
+        );
+        let base = Project::new(
+            base.meta().clone(),
+            vec![track],
+            MixerState::default(),
+            vec![],
+        )
+        .unwrap();
+        let media = PlaybackMedia::new();
+        let mut runtime = runtime(&base, &media);
+        let control = runtime.transport();
+        let mut rt = runtime.take_rt_processor().unwrap();
+        let mut output = [0.0_f32; 256];
+        control.play();
+        rt.process(&mut output);
+        assert!(output.iter().any(|sample| sample.abs() > 1.0e-3));
+        control.set_note_chase_enabled(false);
+        let graph = runtime.graph.current.get();
+        let instance = InstanceId::from_uuid(uuid::Uuid::from_u128(BUILTIN_ID));
+        assert!(graph.inject_reported_latency_for_test(instance, 131_072));
+        control.stop();
+        rt.process(&mut output);
+        control.play();
+        assert!(!graph.inject_reported_latency_for_test(instance, 0));
+        drop(graph);
+        for _ in 0..400 {
+            rt.process(&mut output);
+        }
+        assert!(
+            output.iter().all(|sample| sample.abs() < 1.0e-5),
+            "held timeline note must release after PDC recovers"
+        );
         drop(rt);
         runtime.shutdown().unwrap();
     }
