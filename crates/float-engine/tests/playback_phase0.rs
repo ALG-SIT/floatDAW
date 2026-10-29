@@ -6168,3 +6168,231 @@ fn app_disabled_plugin_is_bypassed_before_instantiation_without_changing_project
     assert_eq!(service.snapshot().project(), &original);
     service.shutdown().unwrap();
 }
+
+/// Run with real SDK bundles and FLOAT_PLUGIN_HOST; no missing-fixture skip.
+#[test]
+#[ignore = "requires FLOAT_PLUGIN_HOST, FLOAT_VST3_SYNTH_BUNDLE and FLOAT_VST3_AGAIN_BUNDLE"]
+fn music_profile_vst3_instrument_and_effect_render() {
+    let _guard = sandbox_child_test_guard();
+    let synth = std::env::var("FLOAT_VST3_SYNTH_BUNDLE").expect("synth bundle required");
+    let effect = std::env::var("FLOAT_VST3_AGAIN_BUNDLE").expect("effect bundle required");
+    assert!(std::path::Path::new(&synth).exists());
+    assert!(std::path::Path::new(&effect).exists());
+    assert!(std::path::Path::new(&std::env::var("FLOAT_PLUGIN_HOST").unwrap()).is_file());
+    let cache = tempfile::tempdir().unwrap();
+    // Run this ignored test in isolation: the cache directory is process-wide.
+    assert!(float_plugin::use_vst3_cache_dir(cache.path().to_path_buf()));
+    let descriptors =
+        float_plugin::Vst3Backend.scan_in(&[synth.into(), effect.into()], cache.path());
+    let synth = descriptors
+        .iter()
+        .find(|d| d.capability == float_plugin::PluginCapability::Instrument)
+        .expect("scanner must find the instrument class")
+        .plugin_id
+        .id
+        .clone();
+    let effect = descriptors
+        .iter()
+        .find(|d| {
+            d.capability == float_plugin::PluginCapability::Effect
+                && d.bundle_path.as_deref().is_some_and(|p| {
+                    p == std::path::Path::new(&std::env::var("FLOAT_VST3_AGAIN_BUNDLE").unwrap())
+                })
+        })
+        .expect("scanner must find the AGain effect class")
+        .plugin_id
+        .id
+        .clone();
+    assert!(
+        float_plugin::resolve_vst3_target(&synth)
+            .unwrap()
+            .class_id
+            .is_some()
+    );
+    assert!(
+        float_plugin::resolve_vst3_target(&effect)
+            .unwrap()
+            .class_id
+            .is_some()
+    );
+    let plugin = |id, path: String, slot| {
+        EffectInstance::new(
+            InstanceId::from_uuid(Uuid::from_u128(id)),
+            PluginId {
+                backend: PluginBackendKind::Vst3,
+                id: path,
+            },
+            slot,
+            0,
+        )
+    };
+    let mut again = plugin(81_003, effect, "effect");
+    again.set_param("gain".to_owned(), 0.25);
+    let make_midi = |chain| {
+        Track::from_parts(
+            track_id(81_001),
+            TrackKind::Midi,
+            "VST3 MIDI",
+            vec![midi_clip(
+                81_001,
+                0,
+                1_920,
+                vec![midi_note(0, 1_920, 69, 100)],
+            )],
+            chain,
+            Vec::new(),
+            TrackMixState::default(),
+        )
+    };
+    let master = track_id(81_004);
+    let make_project = |chain| {
+        build_project_with_mixer(
+            vec![
+                make_midi(chain),
+                Track::new(master, TrackKind::Master, "Master"),
+            ],
+            MixerState::with_sends(Some(master), vec![]),
+            &[],
+        )
+    };
+    let control_project = make_project(vec![plugin(81_002, synth.clone(), "instrument")]);
+    let project = make_project(vec![plugin(81_002, synth, "instrument"), again]);
+    let directory = tempfile::tempdir().unwrap();
+    let mut control = EngineService::new_music_making_with_plugin_exclusions(
+        CommandBus::new(control_project),
+        PlaybackMedia::new(),
+        64,
+        directory.path(),
+        vec![],
+    )
+    .unwrap();
+    control
+        .apply_batch(
+            Batch::new(
+                "volume",
+                vec![Command::SetTrackParam(SetTrackParam {
+                    track: track_id(81_001),
+                    value: TrackParam::Volume(Db::new(-1.0).unwrap()),
+                })],
+            ),
+            ApplyContext::execute(
+                Actor::User,
+                Timestamp::new(1),
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+            ),
+        )
+        .unwrap();
+    let control_audio = control.render_current(0, 4096).unwrap();
+    control.shutdown().unwrap();
+    let mut service = EngineService::new_music_making_with_plugin_exclusions(
+        CommandBus::new(project),
+        PlaybackMedia::new(),
+        64,
+        directory.path(),
+        vec![],
+    )
+    .unwrap();
+    service
+        .apply_batch(
+            Batch::new(
+                "volume",
+                vec![Command::SetTrackParam(SetTrackParam {
+                    track: track_id(81_001),
+                    value: TrackParam::Volume(Db::new(-1.0).unwrap()),
+                })],
+            ),
+            ApplyContext::execute(
+                Actor::User,
+                Timestamp::new(1),
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+            ),
+        )
+        .unwrap();
+    let snapshot = service.snapshot();
+    assert_eq!(snapshot.plugin_health().len(), 2);
+    assert!(
+        snapshot
+            .plugin_health()
+            .iter()
+            .all(|p| p.health == float_plugin_sandbox::PluginHealth::Available)
+    );
+    let rendered = service.render_current(0, 4096).unwrap();
+    assert!(rendered.samples.iter().any(|x| x.abs() > 1e-6));
+    assert!(rendered.samples.iter().all(|x| x.is_finite()));
+    assert!(
+        rendered
+            .samples
+            .iter()
+            .zip(&control_audio.samples)
+            .any(|(effect, control)| (effect - control).abs() > 1e-5),
+        "AGain must change the instrument output"
+    );
+    let (rt_audio, mut service) = render_sandbox(service, 0, 64, 64);
+    assert!(
+        rt_audio.iter().any(|x| x.abs() > 1e-6),
+        "RT output is silent"
+    );
+    assert!(rt_audio.iter().all(|x| x.is_finite()));
+    service.transport().stop();
+    let save_as = tempfile::tempdir().unwrap();
+    let saved = service
+        .save_project(save_as.path(), "vst3-music-test")
+        .unwrap();
+    assert!(!saved.plugin_state_capture_deferred);
+    assert!(
+        !saved.plugin_state_capture_incomplete,
+        "{:?}",
+        saved.plugin_state_capture_failed_instances
+    );
+    assert_eq!(saved.saved_plugin_states().len(), 2);
+    // Recompile after Save As while the compiler was created for the original directory.
+    service
+        .apply_batch(
+            Batch::new(
+                "recompile after save as",
+                vec![Command::SetTrackParam(SetTrackParam {
+                    track: track_id(81_001),
+                    value: TrackParam::Volume(Db::new(-2.0).unwrap()),
+                })],
+            ),
+            ApplyContext::execute(
+                Actor::User,
+                Timestamp::new(2),
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+            ),
+        )
+        .unwrap();
+    assert!(
+        service
+            .render_current(0, 4096)
+            .unwrap()
+            .samples
+            .iter()
+            .any(|x| x.abs() > 1e-6)
+    );
+    let loaded = float_persist::load_project(save_as.path())
+        .into_loaded()
+        .unwrap();
+    let reopened = EngineService::new_music_making_with_plugin_exclusions(
+        CommandBus::new(loaded.project().clone()),
+        PlaybackMedia::new(),
+        64,
+        save_as.path(),
+        vec![],
+    )
+    .unwrap();
+    let restored = reopened.render_current(0, 4096).unwrap();
+    assert!(restored.samples.iter().any(|x| x.abs() > 1e-6));
+    assert!(restored.samples.iter().all(|x| x.is_finite()));
+    assert_eq!(restored.samples.len(), rendered.samples.len());
+    assert!(
+        restored
+            .samples
+            .iter()
+            .zip(&rendered.samples)
+            .all(|(a, b)| (a - b).abs() < 1e-4),
+        "reopened output differs from saved state"
+    );
+    reopened.shutdown().unwrap();
+    service.shutdown().unwrap();
+}

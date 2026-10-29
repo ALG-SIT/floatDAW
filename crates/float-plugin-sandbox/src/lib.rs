@@ -1764,6 +1764,8 @@ pub struct SandboxGainChain {
     recovery_render_minimum: Arc<AtomicU64>,
     recovery_ack_generation: Arc<AtomicU64>,
     strict_receipt_certificate: Arc<StrictReceiptCertificate>,
+    activation_receipt_certificate: StrictReceiptCertificate,
+    activation_certificate_writer: std::sync::atomic::AtomicBool,
     #[cfg(any(test, feature = "test-activation-publisher"))]
     submission_test_barrier: SubmissionTestBarrier,
     quiesce_watermark: AtomicU64,
@@ -2607,9 +2609,6 @@ impl SandboxGainChain {
             return SandboxActivationQuiesceStatus::Pending;
         }
         let block = watermark as usize % SANDBOX_RING_BLOCKS;
-        if !self.transport.begin_output_read_for_quiesce(watermark) {
-            return SandboxActivationQuiesceStatus::Pending;
-        }
         let input_stream = self
             .transport
             .input_stream_epoch(block)
@@ -2654,6 +2653,45 @@ impl SandboxGainChain {
                     == input_transport
                 && self.transport.pending_epoch_reset().is_none()
                 && self.transport.epoch_gate().load(Ordering::Acquire) & EPOCH_GATE_BARRIER == 0);
+        if !self.transport.begin_output_read_for_quiesce(watermark) {
+            if self.transport.output_owner_load(block) == protocol_v2::SlotOwner::Empty as u32 {
+                let cert = &self.activation_receipt_certificate;
+                let certified = wrapper_context_matches
+                    && accepted_native_epoch_matches
+                    && self
+                        .transport
+                        .input_generation(block)
+                        .load(Ordering::Acquire)
+                        == watermark
+                    && cert.sequence.load(Ordering::Acquire) == watermark
+                    && cert.session.load(Ordering::Relaxed) == self.transport.session_id
+                    && cert.stream.load(Ordering::Relaxed) == input_stream
+                    && cert.transport.load(Ordering::Relaxed) == input_transport
+                    && cert.plan.load(Ordering::Relaxed) == input_plan
+                    && cert.state.load(Ordering::Relaxed) == input_state
+                    && cert.render_start.load(Ordering::Relaxed) == input_render
+                    && cert.delivery_start.load(Ordering::Relaxed) == input_delivery
+                    && cert.frames.load(Ordering::Relaxed)
+                        == u64::from(
+                            self.transport
+                                .input_frame_count(block)
+                                .load(Ordering::Acquire),
+                        )
+                    && cert.layout.load(Ordering::Relaxed) == 1
+                    && cert.status.load(Ordering::Relaxed) == 0;
+                if certified {
+                    #[cfg(feature = "test-activation-publisher")]
+                    self.validated_watermark_for_test
+                        .store(watermark, Ordering::Release);
+                    self.quiesce_complete.store(true, Ordering::Release);
+                    return SandboxActivationQuiesceStatus::Ready;
+                }
+                self.quiesce_recreate_required
+                    .store(true, Ordering::Release);
+                return SandboxActivationQuiesceStatus::RecreateRequired;
+            }
+            return SandboxActivationQuiesceStatus::Pending;
+        }
         let header = self.transport.read_output_header(block);
         let valid = wrapper_context_matches
             && accepted_native_epoch_matches
@@ -3317,6 +3355,8 @@ impl SandboxGainChain {
             recovery_render_minimum,
             recovery_ack_generation,
             strict_receipt_certificate,
+            activation_receipt_certificate: StrictReceiptCertificate::new(),
+            activation_certificate_writer: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "test-activation-publisher"))]
             submission_test_barrier: SubmissionTestBarrier::default(),
             quiesce_watermark: AtomicU64::new(0),
@@ -4281,6 +4321,26 @@ impl SandboxGainChain {
             }
         }
         Some(sequence)
+    }
+
+    /// Waits for the final published DSP request before a stopped, guarded
+    /// state capture. The caller must already exclude audio callbacks; this is
+    /// control-thread only and never relaxes the receipt or editor checks.
+    pub fn editor_capture_token_after_settlement(&self) -> Option<SandboxEditorCaptureToken> {
+        let deadline = Instant::now() + SANDBOX_HEARTBEAT_DEADLINE;
+        while self.settled_control_input_sequence().is_none() {
+            if self.recovery_pending()
+                || !matches!(
+                    self.health(),
+                    PluginHealth::Available | PluginHealth::BypassedUnhealthy
+                )
+                || Instant::now() >= deadline
+            {
+                return None;
+            }
+            std::thread::yield_now();
+        }
+        self.editor_capture_token()
     }
 
     /// Returns a drained editor boundary only after accepted controls have actually completed.
@@ -5770,6 +5830,19 @@ impl SandboxGainChain {
         }
         if strict_output_status && let Some(header) = output_header.as_ref() {
             self.strict_receipt_certificate.store(header);
+        }
+        // Activation has a separate certificate so legacy reads cannot attest
+        // strict recovery. Never wait on another real-time publisher.
+        if let Some(header) = output_header.as_ref()
+            && header.status == 0
+            && self
+                .activation_certificate_writer
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.activation_receipt_certificate.store(header);
+            self.activation_certificate_writer
+                .store(false, Ordering::Release);
         }
         let previous_frames = self
             .transport
@@ -7592,6 +7665,7 @@ fn run_vst3_processor_worker(
 ) -> Result<(), SandboxError> {
     let _scheduling = AudioWorkerScheduling::enter_pro_audio();
     let mut last_sequence = 0_u64;
+    let mut awaiting_epoch_reset = None;
     let bus_descriptor = processor.audio_bus_descriptor();
     let mut bus_input_left = [[0.0_f32; MAX_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
     let mut bus_input_right = [[0.0_f32; MAX_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
@@ -7703,6 +7777,20 @@ fn run_vst3_processor_worker(
                 .fetch_and(!RESTART_PAUSED, Ordering::AcqRel);
             continue;
         }
+        // Main owns the epoch barrier and component restart. After requesting
+        // a reset, leave pause acknowledgement available but do not consume
+        // another input until main has completed the deferred reset.
+        if transport.pending_epoch_reset().is_some() {
+            idle.idle();
+            continue;
+        }
+        if let Some(epoch) = awaiting_epoch_reset {
+            if !transport.rebase_producer_after_epoch_ack(epoch) {
+                idle.idle();
+                continue;
+            }
+            awaiting_epoch_reset = None;
+        }
         let sequence = transport.input_sequence().load(Ordering::Acquire);
         if sequence == last_sequence {
             idle.idle();
@@ -7738,12 +7826,8 @@ fn run_vst3_processor_worker(
         };
         if transport.observe_timeline_epoch(transport_info.timeline_epoch) {
             transport.abort_output_block(sequence);
-            if !transport.begin_epoch_barrier() {
-                return Err(SandboxError::SharedMemory(
-                    "audio publications did not quiesce for the epoch barrier".to_owned(),
-                ));
-            }
             transport.request_epoch_reset(transport_info.timeline_epoch);
+            awaiting_epoch_reset = Some(transport_info.timeline_epoch);
             last_sequence = sequence;
             continue;
         }
@@ -11611,6 +11695,22 @@ impl SandboxTransport {
             .then(|| self.atomic_u64(EPOCH_RESET_TARGET).load(Ordering::Acquire))
     }
 
+    // Called only by the producer that requested this epoch. The control mapping
+    // cannot reset producer-local continuity state on the worker's behalf.
+    fn rebase_producer_after_epoch_ack(&self, epoch: u64) -> bool {
+        if self.pending_epoch_reset().is_some()
+            || self.epoch_gate().load(Ordering::Acquire) & EPOCH_GATE_BARRIER != 0
+            || self.atomic_u32(EPOCH_ACCEPTED_VALID).load(Ordering::Acquire) == 0
+            || self.atomic_u64(EPOCH_ACCEPTED_TARGET).load(Ordering::Acquire) != epoch
+            || !child_process_health_allows_work(self.health().load(Ordering::Acquire))
+        {
+            return false;
+        }
+        self.producer_rebase_authorized.store(true, Ordering::Release);
+        self.producer_initialized.store(false, Ordering::Release);
+        true
+    }
+
     fn complete_epoch_reset(&self, epoch: u64) {
         self.producer_rebase_authorized
             .store(true, Ordering::Release);
@@ -14539,6 +14639,89 @@ mod editor_event_tests {
     }
 
     #[test]
+    fn vst3_epoch_reset_rebases_worker_mapping_not_observer() {
+        let owner = SandboxTransport::create(0).unwrap();
+        let worker = SandboxTransport::open(owner.path()).unwrap();
+        let observer = SandboxTransport::open_observer(owner.path()).unwrap();
+        let publish = |sequence: u64, render: u64, stream: u64| {
+            let block = sequence as usize % SANDBOX_RING_BLOCKS;
+            make_input_ready(&owner, sequence, 64);
+            owner.input_render_start(block).store(render, Ordering::Release);
+            owner.input_stream_epoch(block).store(stream, Ordering::Release);
+            assert!(worker.begin_output_block(sequence));
+            worker.publish_output_block(sequence);
+            worker.read_output_header(block).unwrap().status
+        };
+        assert!(!worker.observe_timeline_epoch(1));
+        assert_eq!(publish(1, 0, 1), 0);
+        assert_eq!(publish(3, 64, 1), 2);
+        assert!(worker.observe_timeline_epoch(2));
+        worker.request_epoch_reset(2);
+        assert!(!worker.rebase_producer_after_epoch_ack(2));
+        assert!(observer.begin_epoch_barrier());
+        observer.complete_epoch_reset(2);
+        assert!(!worker.rebase_producer_after_epoch_ack(2));
+        observer.end_epoch_barrier();
+        assert!(!worker.rebase_producer_after_epoch_ack(3));
+        // Worker consumes the matching acknowledgement after the barrier.
+        assert!(worker.rebase_producer_after_epoch_ack(2));
+        assert_eq!(publish(4, 512, 2), 0);
+        assert_eq!(publish(5, 576, 2), 0);
+        assert_eq!(publish(7, 640, 2), 2);
+    }
+
+    #[test]
+    fn vst3_epoch_reset_failed_or_mismatched_ack_keeps_gap() {
+        for failure in 0..2 {
+            let owner = SandboxTransport::create(0).unwrap();
+            let worker = SandboxTransport::open(owner.path()).unwrap();
+            let observer = SandboxTransport::open_observer(owner.path()).unwrap();
+            let publish = |sequence: u64, render: u64| {
+                let block = sequence as usize % SANDBOX_RING_BLOCKS;
+                make_input_ready(&owner, sequence, 64);
+                owner.input_render_start(block).store(render, Ordering::Release);
+                assert!(worker.begin_output_block(sequence));
+                worker.publish_output_block(sequence);
+                worker.read_output_header(block).unwrap().status
+            };
+            assert!(!worker.observe_timeline_epoch(1));
+            assert_eq!(publish(1, 0), 0);
+            assert_eq!(publish(3, 64), 2);
+            worker.request_epoch_reset(2);
+            if failure == 0 {
+                // Failed restart leaves the request pending and health crashed.
+                observer.health().store(HEALTH_CRASHED, Ordering::Release);
+            } else {
+                observer.complete_epoch_reset(3);
+            }
+            assert!(!worker.rebase_producer_after_epoch_ack(2));
+            assert_eq!(publish(4, 128), 2);
+        }
+    }
+
+    #[test]
+    fn vst3_epoch_rebase_still_detects_render_gap() {
+        let owner = SandboxTransport::create(0).unwrap();
+        let worker = SandboxTransport::open(owner.path()).unwrap();
+        let observer = SandboxTransport::open_observer(owner.path()).unwrap();
+        let publish = |sequence: u64, render: u64| {
+            let block = sequence as usize % SANDBOX_RING_BLOCKS;
+            make_input_ready(&owner, sequence, 64);
+            owner.input_render_start(block).store(render, Ordering::Release);
+            assert!(worker.begin_output_block(sequence));
+            worker.publish_output_block(sequence);
+            worker.read_output_header(block).unwrap().status
+        };
+        assert!(!worker.observe_timeline_epoch(1));
+        assert_eq!(publish(1, 0), 0);
+        worker.request_epoch_reset(2);
+        observer.complete_epoch_reset(2);
+        assert!(worker.rebase_producer_after_epoch_ack(2));
+        assert_eq!(publish(2, 512), 0);
+        assert_eq!(publish(3, 640), 2);
+    }
+
+    #[test]
     fn first_observed_noninitial_sequence_is_an_input_gap() {
         let transport = SandboxTransport::anonymous(0).unwrap();
         make_input_ready(&transport, 3, 64);
@@ -14631,6 +14814,206 @@ mod editor_event_tests {
             chain.poll_activation_quiesce_status(),
             SandboxActivationQuiesceStatus::RecreateRequired
         );
+        assert_eq!(
+            chain.poll_activation_quiesce_status(),
+            SandboxActivationQuiesceStatus::RecreateRequired
+        );
+    }
+
+    #[test]
+    fn quiesce_accepts_certified_consumed_final_ok_receipt() {
+        let chain = SandboxGainChain::local_fallback(0);
+        assert!(!chain.process_block_rt(64));
+        let sequence = chain.transport.input_sequence().load(Ordering::Acquire);
+        let block = sequence as usize % SANDBOX_RING_BLOCKS;
+        assert!(chain.transport.begin_output_read_for_quiesce(sequence));
+        let header = chain.transport.read_output_header(block).unwrap();
+        assert_eq!(header.status, 0);
+        chain.activation_receipt_certificate.store(&header);
+        chain.transport.end_output_read(sequence);
+        chain.begin_activation_quiesce();
+        assert_eq!(
+            chain.poll_activation_quiesce_status(),
+            SandboxActivationQuiesceStatus::Ready
+        );
+    }
+
+    #[test]
+    fn consumed_certificate_requires_accepted_native_epoch() {
+        for accepted in [false, true] {
+            let mut chain = SandboxGainChain::local_fallback(0);
+            assert!(!chain.process_block_rt(64));
+            let sequence = chain.transport.input_sequence().load(Ordering::Acquire);
+            let block = sequence as usize % SANDBOX_RING_BLOCKS;
+            assert!(chain.transport.begin_output_read_for_quiesce(sequence));
+            let header = chain.transport.read_output_header(block).unwrap();
+            chain.activation_receipt_certificate.store(&header);
+            chain.transport.end_output_read(sequence);
+            chain.reset_requires_control_thread = true;
+            chain
+                .transport
+                .atomic_u32(EPOCH_ACCEPTED_VALID)
+                .store(u32::from(accepted), Ordering::Release);
+            chain
+                .transport
+                .atomic_u64(EPOCH_ACCEPTED_TARGET)
+                .store(header.transport_epoch, Ordering::Release);
+            chain.begin_activation_quiesce();
+            assert_eq!(
+                chain.poll_activation_quiesce_status(),
+                if accepted {
+                    SandboxActivationQuiesceStatus::Ready
+                } else {
+                    SandboxActivationQuiesceStatus::RecreateRequired
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_bus_consumption_certifies_real_successful_sequence() {
+        let chain = SandboxGainChain::local_fallback(0);
+        let input = SandboxBusBuffer::new(0, 2, chain.block_frames);
+        let output = SandboxBusBuffer::new(0, 2, chain.block_frames);
+        assert!(
+            !chain
+                .process_bus_buffers_rt_block(
+                    64,
+                    std::slice::from_ref(&input),
+                    std::slice::from_ref(&output)
+                )
+                .ready
+        );
+        assert!(
+            chain
+                .process_bus_buffers_rt_block(64, &[input], &[output])
+                .ready
+        );
+        assert_eq!(chain.output_sequence.load(Ordering::Acquire), 1);
+        assert_eq!(
+            chain.transport.output_owner_load(1),
+            protocol_v2::SlotOwner::Empty as u32
+        );
+        assert_eq!(
+            chain
+                .activation_receipt_certificate
+                .sequence
+                .load(Ordering::Acquire),
+            1
+        );
+        assert_eq!(
+            chain
+                .activation_receipt_certificate
+                .status
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            chain
+                .strict_receipt_certificate
+                .sequence
+                .load(Ordering::Acquire),
+            0
+        );
+    }
+
+    #[test]
+    fn legacy_bus_does_not_certify_consumed_input_gap() {
+        let chain = SandboxGainChain::local_fallback(0);
+        let input = SandboxBusBuffer::new(0, 2, chain.block_frames);
+        let output = SandboxBusBuffer::new(0, 2, chain.block_frames);
+        let process = || {
+            chain.process_bus_buffers_rt_block(
+                64,
+                std::slice::from_ref(&input),
+                std::slice::from_ref(&output),
+            )
+        };
+        let _ = process();
+        chain
+            .transport
+            .input_owner_store(2, protocol_v2::SlotOwner::Ready);
+        let _ = process();
+        chain
+            .transport
+            .input_owner_store(2, protocol_v2::SlotOwner::Empty);
+        let _ = process();
+        let _ = process();
+        let sequence = chain.transport.input_sequence().load(Ordering::Acquire);
+        let block = sequence as usize % SANDBOX_RING_BLOCKS;
+        assert_eq!(chain.transport.read_output_header(block).unwrap().status, 2);
+        let _ = process();
+        assert_eq!(chain.output_sequence.load(Ordering::Acquire), sequence);
+        assert_eq!(
+            chain.transport.output_owner_load(block),
+            protocol_v2::SlotOwner::Empty as u32
+        );
+        assert_ne!(
+            chain
+                .activation_receipt_certificate
+                .sequence
+                .load(Ordering::Acquire),
+            sequence
+        );
+    }
+
+    #[test]
+    fn quiesce_rejects_consumed_bad_certificates_and_inflight_owner() {
+        for case in 0..5 {
+            let chain = SandboxGainChain::local_fallback(0);
+            assert!(!chain.process_block_rt(64));
+            let sequence = chain.transport.input_sequence().load(Ordering::Acquire);
+            let block = sequence as usize % SANDBOX_RING_BLOCKS;
+            assert!(chain.transport.begin_output_read_for_quiesce(sequence));
+            let mut header = chain.transport.read_output_header(block).unwrap();
+            match case {
+                0 => header.status = 2,
+                1 => header.session_id += 1,
+                2 => header.input_render_start += 1,
+                3 => header.frames += 1,
+                _ => {}
+            }
+            chain.activation_receipt_certificate.store(&header);
+            chain.transport.end_output_read(sequence);
+            if case == 4 {
+                chain.transport.output_owner_store(
+                    (block + 1) % SANDBOX_RING_BLOCKS,
+                    protocol_v2::SlotOwner::Writing,
+                );
+            }
+            chain.begin_activation_quiesce();
+            assert_eq!(
+                chain.poll_activation_quiesce_status(),
+                if case == 4 {
+                    SandboxActivationQuiesceStatus::Pending
+                } else {
+                    SandboxActivationQuiesceStatus::RecreateRequired
+                },
+                "case {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn quiesce_rejects_consumed_final_input_gap_instead_of_waiting_forever() {
+        let chain = SandboxGainChain::local_fallback(0);
+        assert!(!chain.process_block_rt(64));
+        let blocked = 2 % SANDBOX_RING_BLOCKS;
+        chain
+            .transport
+            .input_owner_store(blocked, protocol_v2::SlotOwner::Ready);
+        assert!(!chain.process_block_rt(64));
+        chain
+            .transport
+            .input_owner_store(blocked, protocol_v2::SlotOwner::Empty);
+        let _ = chain.process_block_rt(64);
+        let _ = chain.process_block_rt(64);
+        let sequence = chain.transport.input_sequence().load(Ordering::Acquire);
+        let block = sequence as usize % SANDBOX_RING_BLOCKS;
+        assert_eq!(chain.transport.read_output_header(block).unwrap().status, 2);
+        assert!(chain.transport.begin_output_read_for_quiesce(sequence));
+        chain.transport.end_output_read(sequence);
+        chain.begin_activation_quiesce();
         assert_eq!(
             chain.poll_activation_quiesce_status(),
             SandboxActivationQuiesceStatus::RecreateRequired

@@ -2035,7 +2035,10 @@ int32_t float_vst3_add_midi_event(FloatVst3Handle* handle, int32_t sample_offset
                 return 1;
             }
         }
-        return 0;
+        // A valid controller without an IMidiMapping target is ignored by this
+        // VST3 instance, not a failed input-event enqueue. Other failures below
+        // (including a full note-event list) must still abort the block.
+        return 1;
     }
     if (message != 0x80 && message != 0x90) return 0;
     Event event {};

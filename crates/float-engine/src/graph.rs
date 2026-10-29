@@ -1447,12 +1447,16 @@ impl GraphCompiler {
         project_dir: &std::path::Path,
         verified_bytes: Vec<u8>,
     ) {
-        if self.profile == CompileProfile::SemanticSelfClap {
+        if matches!(
+            self.profile,
+            CompileProfile::SemanticSelfClap | CompileProfile::SemanticMusicMaking
+        ) {
             self.captured_state_locations.insert(
                 (after.id(), state_ref.hash.clone()),
                 project_dir.to_path_buf(),
             );
-            if before.plugin_id().backend != float_core::PluginBackendKind::Clap
+            if self.profile != CompileProfile::SemanticSelfClap
+                || before.plugin_id().backend != float_core::PluginBackendKind::Clap
                 || before.plugin_id().id != "dev.floatdaw.self-eq"
                 || before.id() != after.id()
                 || before.plugin_id() != after.plugin_id()
@@ -1632,6 +1636,13 @@ impl GraphCompiler {
         self.compile_reusing(project, media, generation, &BuiltinProcessorPool::default())
     }
 
+    pub(crate) fn tracks_captured_state_locations(&self) -> bool {
+        matches!(
+            self.profile,
+            CompileProfile::SemanticSelfClap | CompileProfile::SemanticMusicMaking
+        )
+    }
+
     pub(crate) fn is_semantic_self_clap_profile(&self) -> bool {
         self.profile == CompileProfile::SemanticSelfClap
     }
@@ -1760,6 +1771,8 @@ impl GraphCompiler {
                         });
                     }
                     if effect.plugin_id().backend != float_core::PluginBackendKind::BuiltIn
+                        && !(self.profile == CompileProfile::SemanticMusicMaking
+                            && effect.plugin_id().backend == float_core::PluginBackendKind::Vst3)
                         && !(self.profile == CompileProfile::SemanticSelfClap
                             && effect.plugin_id().backend == float_core::PluginBackendKind::Clap
                             && effect.plugin_id().id == "dev.floatdaw.self-eq")
@@ -2007,12 +2020,15 @@ impl GraphCompiler {
                     continue;
                 }
                 let state = if let Some(state_ref) = effect.state_ref() {
-                    let captured_dir = (self.profile == CompileProfile::SemanticSelfClap)
-                        .then(|| {
-                            self.captured_state_locations
-                                .get(&(effect.id(), state_ref.hash.clone()))
-                        })
-                        .flatten();
+                    let captured_dir = matches!(
+                        self.profile,
+                        CompileProfile::SemanticSelfClap | CompileProfile::SemanticMusicMaking
+                    )
+                    .then(|| {
+                        self.captured_state_locations
+                            .get(&(effect.id(), state_ref.hash.clone()))
+                    })
+                    .flatten();
                     let Some(project_dir) = captured_dir.or(self.project_dir.as_ref()) else {
                         warnings.push(GraphCompileWarning {
                             code: "plugin_state_load_failed",
@@ -2054,6 +2070,11 @@ impl GraphCompiler {
                 if let Some((chain, timeline_midi_ledger)) =
                     pool.adopt_foreign(effect, project.meta().sample_rate(), block_frames)
                 {
+                    if self.profile == CompileProfile::SemanticMusicMaking
+                        && effect.plugin_id().backend == float_core::PluginBackendKind::Vst3
+                    {
+                        validate_music_vst3_chain(&chain, track.kind())?;
+                    }
                     processors.push(CompiledProcessor {
                         instance_id: effect.id(),
                         plugin_id: effect.plugin_id().id.clone(),
@@ -2166,6 +2187,9 @@ impl GraphCompiler {
                             });
                             continue;
                         };
+                        if self.profile == CompileProfile::SemanticMusicMaking {
+                            validate_music_vst3_chain(&chain, track.kind())?;
+                        }
                         let reflected = effect.state_ref().map(|state_ref| state_ref.hash.clone());
                         if let Some(state) = state.as_deref() {
                             match chain.load_state_detailed(state) {
@@ -3036,6 +3060,16 @@ impl GraphCompiler {
                 track.route_tap = Some(RouteTap::new());
             }
         }
+        if self.profile == CompileProfile::SemanticMusicMaking
+            && warnings
+                .iter()
+                .any(|warning| warning.code == "plugin_controller_state_restore_failed")
+        {
+            return Err(GraphCompileError::UnsupportedProfile {
+                feature: "VST3 state restore",
+                reason: "the plug-in controller rejected its persisted state",
+            });
+        }
         if self.profile == CompileProfile::SemanticSelfClap && !warnings.is_empty() {
             return Err(GraphCompileError::UnsupportedProfile {
                 feature: "processor loading",
@@ -3176,6 +3210,46 @@ struct SemanticProductionBundle {
     serial_order: Vec<usize>,
 }
 
+fn validate_music_vst3_chain(
+    chain: &SandboxGainChain,
+    track_kind: TrackKind,
+) -> Result<(), GraphCompileError> {
+    if !chain.is_cross_process() {
+        return Err(GraphCompileError::UnsupportedProfile {
+            feature: "VST3 sandbox",
+            reason: "Music VST3 requires an isolated child process",
+        });
+    }
+    use float_plugin_sandbox::SandboxBusRole;
+    let valid_main = |bus: &&float_plugin_sandbox::SandboxBusDescriptor| {
+        bus.index == 0 && bus.channels == 2 && bus.role == SandboxBusRole::Main
+    };
+    let inputs = chain
+        .input_bus_descriptors()
+        .iter()
+        .filter(|bus| bus.active)
+        .collect::<Vec<_>>();
+    let outputs = chain
+        .output_bus_descriptors()
+        .iter()
+        .filter(|bus| bus.active)
+        .collect::<Vec<_>>();
+    let valid_inputs = if chain.is_instrument() {
+        track_kind == TrackKind::Midi
+            && chain.accepts_midi()
+            && (inputs.is_empty() || (inputs.len() == 1 && valid_main(&inputs[0])))
+    } else {
+        inputs.len() == 1 && valid_main(&inputs[0])
+    };
+    if !valid_inputs || outputs.len() != 1 || !valid_main(&outputs[0]) {
+        return Err(GraphCompileError::UnsupportedProfile {
+            feature: "VST3 bus layout",
+            reason: "Music VST3 requires one stereo main output and a stereo main input, or no input for a MIDI instrument",
+        });
+    }
+    Ok(())
+}
+
 fn compile_semantic_bundle(
     project: &Project,
     tracks: &[CompiledTrack],
@@ -3233,10 +3307,33 @@ fn compile_semantic_bundle(
                     reason: "the strict profile requires every persisted processor to have an exact compiled instance",
                 });
             };
+            if profile == CompileProfile::SemanticMusicMaking
+                && effect.plugin_id().backend == float_core::PluginBackendKind::Vst3
+            {
+                let CompiledProcessorKind::SandboxGain(chain) = &processor.processor else {
+                    return Err(GraphCompileError::UnsupportedProfile {
+                        feature: "VST3 sandbox",
+                        reason: "the VST3 instance must be hosted in the sandbox",
+                    });
+                };
+                validate_music_vst3_chain(chain, track.kind())?;
+            }
             let latency = processor.latency_samples();
+            // The semantic track chain carries stereo between nodes. A zero-input
+            // instrument ignores its virtual chain input; its actual output and
+            // all active buses were checked above before constructing this edge.
             caps.insert(
                 effect.id(),
                 InstanceCaps {
+                    role: match &processor.processor {
+                        CompiledProcessorKind::BuiltIn(plugin) if plugin.is_instrument() => {
+                            crate::semantic_graph_ir::InstanceRole::Instrument
+                        }
+                        CompiledProcessorKind::SandboxGain(chain) if chain.is_instrument() => {
+                            crate::semantic_graph_ir::InstanceRole::Instrument
+                        }
+                        _ => crate::semantic_graph_ir::InstanceRole::Effect,
+                    },
                     input_buses: BTreeSet::from([0]),
                     output_buses: BTreeSet::from([0]),
                     input_channels: BTreeMap::from([(0, 2)]),
@@ -5107,7 +5204,7 @@ impl CompiledGraph {
                             failed_instances.push(processor.instance_id);
                             continue;
                         }
-                        let Some(token) = chain.editor_capture_token() else {
+                        let Some(token) = chain.editor_capture_token_after_settlement() else {
                             failed_instances.push(processor.instance_id);
                             continue;
                         };

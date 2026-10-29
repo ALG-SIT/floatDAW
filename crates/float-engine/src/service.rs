@@ -5425,8 +5425,8 @@ impl EngineService {
         context: Option<ApplyContext>,
     ) -> Result<Vec<InstanceId>, EngineServiceError> {
         let mut stored = Vec::new();
-        let semantic_self_clap = self.compiler.is_semantic_self_clap_profile();
-        let before_effects = semantic_self_clap.then(|| {
+        let semantic_captured_states = self.compiler.tracks_captured_state_locations();
+        let before_effects = semantic_captured_states.then(|| {
             self.bus
                 .project()
                 .tracks()
@@ -5442,9 +5442,9 @@ impl EngineService {
             false,
             context,
             true,
-            semantic_self_clap.then_some(&mut stored),
+            semantic_captured_states.then_some(&mut stored),
         )?;
-        if semantic_self_clap {
+        if semantic_captured_states {
             for (instance, state_ref, bytes) in stored {
                 let before = before_effects
                     .as_ref()
@@ -12069,11 +12069,20 @@ fn dispatch_plugin_capture(
         intent.fail(EngineServiceError::PluginCaptureBusy);
         return;
     };
-    // Refresh after callback admission is closed and the prior callback drained.
-    // Pending controls make each target incomplete, not the whole Save fail.
-    let origins = service
+    // With the transport and callback gates held, a final RT sandbox block may
+    // still be completing. Refresh only ready host-control targets after the
+    // child has published its receipt; preserve the token's later rechecks.
+    let mut origins = service
         .runtime
         .sandbox_capture_targets(service.bus.project());
+    for target in &mut origins {
+        if service
+            .runtime
+            .capture_controls_ready_for(target.effect.id())
+        {
+            target.editor_token = target.chain.editor_capture_token_after_settlement();
+        }
+    }
     let job_targets = origins.clone();
     let cancelled = worker.cancellation();
     let job: crate::plugin_capture::CaptureJob =
