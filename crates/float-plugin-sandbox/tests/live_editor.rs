@@ -226,3 +226,71 @@ fn live_vital_editor_reports_parked_window_idle_cpu_and_rss() {
     );
     assert_eq!(chain.poll_health(), PluginHealth::IntentionallyClosed);
 }
+
+#[test]
+#[ignore = "requires macOS, Saturation Knob VST3 installed, and an interactive desktop session"]
+fn live_saturation_knob_editor_opens_closes_and_reopens() {
+    let host: std::path::PathBuf = env!("CARGO_BIN_EXE_float-plugin-host").into();
+    let bundle = Path::new("/Library/Audio/Plug-Ins/VST3/Saturation Knob.vst3");
+    assert!(
+        bundle.exists(),
+        "missing Saturation Knob VST3 bundle: {bundle:?}"
+    );
+    let chain = SandboxGainChain::spawn_vst3(&host, bundle, None)
+        .expect("Saturation Knob must instantiate");
+    assert_eq!(chain.poll_health(), PluginHealth::Available);
+    for cycle in 1..=2 {
+        let size = chain
+            .open_editor("Saturation Knob lifecycle regression")
+            .unwrap_or_else(|error| {
+                panic!(
+                    "cycle {cycle}: editor open failed: {error}; health={:?}",
+                    chain.poll_health()
+                )
+            });
+        assert!(
+            size.0 > 0 && size.1 > 0,
+            "cycle {cycle}: invalid editor size"
+        );
+        assert!(
+            chain.editor_status().unwrap().is_some(),
+            "cycle {cycle}: editor not open"
+        );
+        chain
+            .close_editor()
+            .unwrap_or_else(|error| panic!("cycle {cycle}: close failed: {error}"));
+        assert_eq!(
+            chain.editor_status().unwrap(),
+            None,
+            "cycle {cycle}: editor still open"
+        );
+    }
+    assert!(
+        chain.shutdown_child_with_status(),
+        "helper must shut down cleanly"
+    );
+}
+
+#[test]
+#[ignore = "requires macOS, Kontakt 8 VST3 installed, and an interactive desktop session"]
+fn live_kontakt_vst3_editor_opens_closes_and_reopens() {
+    let host: std::path::PathBuf = env!("CARGO_BIN_EXE_float-plugin-host").into();
+    let chain = SandboxGainChain::spawn_vst3(&host, Path::new(KONTAKT_VST3), None)
+        .expect("Kontakt VST3 must instantiate");
+    for cycle in 1..=2 {
+        let size = chain
+            .open_editor("Kontakt lifecycle regression")
+            .unwrap_or_else(|e| {
+                panic!(
+                    "cycle {cycle}: open failed: {e}; health={:?}",
+                    chain.poll_health()
+                )
+            });
+        assert!(size.0 > 0 && size.1 > 0);
+        assert!(chain.editor_status().unwrap().is_some());
+        chain.close_editor().expect("editor close");
+        assert_eq!(chain.editor_status().unwrap(), None);
+    }
+    chain.shutdown_child();
+    assert_eq!(chain.poll_health(), PluginHealth::IntentionallyClosed);
+}

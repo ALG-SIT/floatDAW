@@ -1804,7 +1804,7 @@ pub struct SandboxGainChain {
     accepts_midi: bool,
     is_instrument: bool,
     offline_rendering_enabled: Option<bool>,
-    control_tx: Mutex<Option<std::sync::mpsc::SyncSender<String>>>,
+    control_tx: Mutex<Option<std::sync::mpsc::SyncSender<(String, Duration)>>>,
     control_rx: Mutex<Option<std::sync::mpsc::Receiver<String>>>,
     control_request_lock: Mutex<()>,
 }
@@ -2084,7 +2084,7 @@ fn rebase_pending_parameter_events(transport: &SandboxTransport, sequence: u64) 
 struct ControlBrokerContext {
     stdin: ChildStdin,
     responses_from_child: std::sync::mpsc::Receiver<String>,
-    requests: std::sync::mpsc::Receiver<String>,
+    requests: std::sync::mpsc::Receiver<(String, Duration)>,
     responses: std::sync::mpsc::SyncSender<String>,
     transport: Arc<SandboxTransport>,
     submission_gate: Arc<AtomicUsize>,
@@ -2330,7 +2330,7 @@ fn control_broker(context: ControlBrokerContext) {
                 }
             }
         }
-        let command = match requests.recv_timeout(Duration::from_millis(10)) {
+        let (command, timeout) = match requests.recv_timeout(Duration::from_millis(10)) {
             Ok(command) => command,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -2338,7 +2338,7 @@ fn control_broker(context: ControlBrokerContext) {
         if stdin.write_all(command.as_bytes()).is_err() || stdin.flush().is_err() {
             break;
         }
-        let response_deadline = Instant::now() + SANDBOX_CONTROL_TIMEOUT;
+        let response_deadline = Instant::now() + timeout;
         let response = loop {
             let remaining = response_deadline.saturating_duration_since(Instant::now());
             match responses_from_child.recv_timeout(remaining) {
@@ -3529,7 +3529,7 @@ impl SandboxGainChain {
             .as_ref()
             .cloned()
             .ok_or(SandboxError::Unhealthy)?;
-        tx.try_send(cmd.to_owned())
+        tx.try_send((cmd.to_owned(), timeout))
             .map_err(|_| SandboxError::Unhealthy)?;
         let response = self
             .control_rx
@@ -13125,6 +13125,198 @@ mod offline_block_result_tests {
 }
 
 #[cfg(test)]
+mod control_broker_timeout_tests {
+    use super::*;
+    use std::io::{BufRead, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+
+    struct BrokerFixture {
+        child: std::process::Child,
+        commands: Receiver<String>,
+        reader: Option<std::thread::JoinHandle<()>>,
+        requests: SyncSender<(String, Duration)>,
+        child_responses: Sender<String>,
+        responses: Receiver<String>,
+        broker: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl BrokerFixture {
+        fn new() -> Self {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "control_broker_timeout_tests::echo_child",
+                    "--nocapture",
+                ])
+                .env("FLOAT_BROKER_ECHO_CHILD", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let stdin = child.stdin.take().unwrap();
+            let stdout = child.stdout.take().unwrap();
+            let (command_tx, commands) = mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                for line in std::io::BufReader::new(stdout).lines() {
+                    match line {
+                        Ok(line) => {
+                            if command_tx.send(line).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            let (requests, request_rx) = mpsc::sync_channel(1);
+            let (child_responses, child_response_rx) = mpsc::channel();
+            let (response_tx, responses) = mpsc::sync_channel(1);
+            let chain = SandboxGainChain::local_fallback(0);
+            let broker = std::thread::spawn(move || {
+                control_broker(ControlBrokerContext {
+                    stdin,
+                    responses_from_child: child_response_rx,
+                    requests: request_rx,
+                    responses: response_tx,
+                    transport: Arc::clone(&chain.transport),
+                    submission_gate: Arc::new(AtomicUsize::new(0)),
+                    recovery_phase: Arc::new(AtomicUsize::new(RECOVERY_RUNNING)),
+                    recovery_generation: Arc::new(AtomicU64::new(0)),
+                    recovery_watermark: Arc::new(AtomicU64::new(0)),
+                    recovery_render_minimum: Arc::new(AtomicU64::new(0)),
+                    recovery_ack_generation: Arc::new(AtomicU64::new(0)),
+                    strict_receipt_certificate: Arc::new(StrictReceiptCertificate::new()),
+                    input_sequence: Arc::new(AtomicU64::new(0)),
+                })
+            });
+            Self {
+                child,
+                commands,
+                reader: Some(reader),
+                requests,
+                child_responses,
+                responses,
+                broker: Some(broker),
+            }
+        }
+
+        fn request(&mut self, command: &str, timeout: Duration) {
+            self.requests
+                .send((format!("{command}\n"), timeout))
+                .unwrap();
+            self.await_echo(command, Duration::from_secs(2)).unwrap();
+        }
+
+        fn await_echo(
+            &self,
+            command: &str,
+            timeout: Duration,
+        ) -> Result<(), mpsc::RecvTimeoutError> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let line = self
+                    .commands
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+                if let Some(echo) = line.strip_prefix("BROKER_ECHO:") {
+                    assert_eq!(echo, command);
+                    return Ok(());
+                }
+            }
+        }
+
+        fn cleanup(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let (replacement, _) = mpsc::sync_channel(1);
+            drop(std::mem::replace(&mut self.requests, replacement));
+            let (_, replacement) = mpsc::sync_channel(1);
+            drop(std::mem::replace(&mut self.responses, replacement));
+            if let Some(broker) = self.broker.take() {
+                let _ = broker.join();
+            }
+            if let Some(reader) = self.reader.take() {
+                let _ = reader.join();
+            }
+        }
+    }
+
+    impl Drop for BrokerFixture {
+        fn drop(&mut self) {
+            self.cleanup();
+        }
+    }
+
+    #[test]
+    fn echo_child() {
+        if std::env::var_os("FLOAT_BROKER_ECHO_CHILD").is_none() {
+            return;
+        }
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        let mut stdout = stdout.lock();
+        for line in stdin.lock().lines() {
+            writeln!(stdout, "\nBROKER_ECHO:{}", line.unwrap()).unwrap();
+            stdout.flush().unwrap();
+        }
+    }
+
+    #[test]
+    fn missing_echo_times_out_with_live_child_and_cleans_up() {
+        let mut fixture = BrokerFixture::new();
+        let started = Instant::now();
+        assert_eq!(
+            fixture.await_echo("dropped", Duration::from_millis(200)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(fixture.child.try_wait().unwrap().is_none());
+        fixture.cleanup();
+        assert!(fixture.child.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn long_command_budget_retains_late_response_and_next_command() {
+        let mut fixture = BrokerFixture::new();
+        fixture.request("save", Duration::from_secs(3));
+        // The fake child delays its response beyond the old 750ms deadline.
+        std::thread::sleep(Duration::from_millis(950));
+        fixture.child_responses.send("saved\n".to_owned()).unwrap();
+        assert_eq!(
+            fixture
+                .responses
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap(),
+            "saved"
+        );
+        fixture.request("next", Duration::from_secs(1));
+        fixture
+            .child_responses
+            .send("continued\n".to_owned())
+            .unwrap();
+        assert_eq!(
+            fixture
+                .responses
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap(),
+            "continued"
+        );
+    }
+
+    #[test]
+    fn short_command_budget_closes_broker_without_response() {
+        let mut fixture = BrokerFixture::new();
+        fixture.request("short", Duration::from_millis(150));
+        let started = Instant::now();
+        assert_eq!(
+            fixture.responses.recv_timeout(Duration::from_millis(600)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert!(started.elapsed() < Duration::from_millis(600));
+    }
+}
+
+#[cfg(test)]
 mod editor_event_tests {
     use super::*;
 
@@ -15808,7 +16000,7 @@ mod editor_event_tests {
 
         let child_transport = std::sync::Arc::clone(&chain);
         let child = std::thread::spawn(move || {
-            assert_eq!(command_rx.recv().unwrap(), "editor_close\n");
+            assert_eq!(command_rx.recv().unwrap().0, "editor_close\n");
             child_transport
                 .transport
                 .push_editor_event(editor_event(SandboxEditorEventKind::WindowClosed, 0));
@@ -15909,7 +16101,7 @@ mod editor_event_tests {
         let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
         let child = std::thread::spawn(move || {
-            let command = command_rx.recv().unwrap();
+            let command = command_rx.recv().unwrap().0;
             assert!(command.starts_with("editor_restore 9 "));
             entered_tx.send(()).unwrap();
             release_rx.recv().unwrap();

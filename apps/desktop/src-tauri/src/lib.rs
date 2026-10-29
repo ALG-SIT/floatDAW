@@ -718,6 +718,12 @@ fn use_persistent_vst3_scan_cache() {
 /// Builds and runs the Phase 0 desktop application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "macos")]
+    if tauri::is_dev()
+        && let Some(code) = handoff_supervisor::run_if_requested(std::env::args_os())
+    {
+        std::process::exit(code);
+    }
     use_persistent_vst3_scan_cache();
     let args = match LaunchArgs::from_process() {
         Ok(args) => args,
@@ -753,6 +759,7 @@ pub fn run() {
 
     let launch_document = Arc::new(LaunchDocument::default());
     let handoff_successor = Arc::new(HandoffSuccessor::default());
+    let handoff_windows = Arc::new(HandoffWindows::default());
     if let Ok(mut state) = launch_document.state.lock() {
         state.non_interactive = !args.dialogs_allowed();
     }
@@ -760,6 +767,10 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::clone(&launch_document))
         .manage(Arc::clone(&handoff_successor))
+        .manage(Arc::clone(&handoff_windows))
+        .manage(HandoffAudioPolicy {
+            no_audio: args.no_audio,
+        })
         .manage(crate::native_plugin_editors::NativeEditors::default());
     let builder = manage_app_level_state(builder);
     // Embedded WebDriver server (E2E test access to the WKWebView). Compiled ONLY
@@ -882,6 +893,15 @@ pub fn run() {
                     }
                 }
             }
+            if let tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::Destroyed,
+                ..
+            } = &event
+                && let Some(code) = handoff_windows.destroyed(label)
+            {
+                app_handle.exit(code);
+            }
             if let tauri::RunEvent::Exit = event {
                 if let Some(geometry) =
                     app_handle.try_state::<Arc<crate::window_geometry::GeometryPersister>>()
@@ -911,9 +931,16 @@ pub fn run() {
     // Finish normal Tauri/runtime cleanup first, then keep that process alive until
     // its successor closes. Waiting inside the event callback would block WebView
     // teardown and retain the old project's native resources.
+    #[cfg(target_os = "macos")]
+    if tauri::is_dev() {
+        handoff_successor.exec_supervisor();
+    }
     handoff_successor.wait();
     std::process::exit(exit_code);
 }
+
+#[cfg(target_os = "macos")]
+mod handoff_supervisor;
 
 /// Tracks a development handoff without keeping the old Tauri event loop alive.
 #[derive(Default)]
@@ -936,6 +963,27 @@ impl HandoffSuccessor {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    fn exec_supervisor(&self) {
+        let child = self
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(child) = child.as_ref() {
+            match std::env::current_exe() {
+                Ok(exe) => {
+                    let error = handoff_supervisor::exec(&exe, child.id());
+                    eprintln!(
+                        "Could not exec project handoff supervisor: {error}; falling back to child wait"
+                    );
+                }
+                Err(error) => eprintln!(
+                    "Could not locate project handoff supervisor: {error}; falling back to child wait"
+                ),
+            }
+        }
+    }
+
     fn wait(&self) {
         let child = self
             .child
@@ -949,6 +997,74 @@ impl HandoffSuccessor {
                 eprintln!("Could not wait for the project handoff process: {error}");
             }
         }
+    }
+}
+
+/// Audio-device policy survives transitions to the hub and other projects.
+struct HandoffAudioPolicy {
+    no_audio: bool,
+}
+
+fn handoff_command(
+    exe: &std::path::Path,
+    project_path: Option<&std::path::Path>,
+    no_audio: bool,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(exe);
+    if let Some(project_path) = project_path {
+        command.arg("--project").arg(project_path);
+    }
+    if no_audio {
+        command.arg("--no-audio");
+    }
+    command
+}
+
+#[derive(Default)]
+struct HandoffWindows {
+    pending: Mutex<Option<(std::collections::HashSet<String>, i32)>>,
+}
+
+impl HandoffWindows {
+    fn begin(&self, labels: impl IntoIterator<Item = String>, code: i32) -> bool {
+        let labels: std::collections::HashSet<_> = labels.into_iter().collect();
+        if labels.is_empty() {
+            return false;
+        }
+        *self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((labels, code));
+        true
+    }
+
+    fn destroyed(&self, label: &str) -> Option<i32> {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (labels, _) = pending.as_mut()?;
+        if !labels.remove(label) || !labels.is_empty() {
+            return None;
+        }
+        pending.take().map(|(_, code)| code)
+    }
+}
+
+fn request_development_handoff_exit<W>(
+    windows: impl IntoIterator<Item = (String, W)>,
+    state: &HandoffWindows,
+    code: i32,
+    mut destroy: impl FnMut(W),
+    exit: impl FnOnce(),
+) {
+    let windows: Vec<_> = windows.into_iter().collect();
+    if !state.begin(windows.iter().map(|(label, _)| label.clone()), code) {
+        exit();
+        return;
+    }
+    for (_, window) in windows {
+        destroy(window);
     }
 }
 
@@ -1041,10 +1157,8 @@ impl<R: tauri::Runtime> HandoffEnv for TauriHandoffEnv<'_, R> {
         exe: &std::path::Path,
         project_path: Option<&std::path::Path>,
     ) -> Result<(), Self::Error> {
-        let mut command = std::process::Command::new(exe);
-        if let Some(project_path) = project_path {
-            command.arg("--project").arg(project_path);
-        }
+        let no_audio = self.app_handle.state::<HandoffAudioPolicy>().no_audio;
+        let mut command = handoff_command(exe, project_path, no_audio);
         self.app_handle
             .state::<Arc<HandoffSuccessor>>()
             .spawn(&mut command, tauri::is_dev())
@@ -1056,14 +1170,20 @@ impl<R: tauri::Runtime> HandoffEnv for TauriHandoffEnv<'_, R> {
             if self
                 .app_handle
                 .run_on_main_thread(move || {
-                    // cleanup_before_exit only hides Windows webviews. Destroy
-                    // them while the event loop still runs, before this process
-                    // becomes a launcher waiting for its successor. Queue exit
-                    // on the same thread so last-window exit cannot race it.
-                    for window in app.webview_windows().into_values() {
-                        let _ = window.destroy();
-                    }
-                    app.exit(code);
+                    // Destroy is queued by Wry. Keep the loop alive until the
+                    // native Destroyed events arrive; only then request exit.
+                    // Wry may independently exit after its last window event.
+                    request_development_handoff_exit(
+                        app.webview_windows(),
+                        &app.state::<Arc<HandoffWindows>>(),
+                        code,
+                        |window| {
+                            if let Err(error) = window.destroy() {
+                                eprintln!("Could not destroy handoff window: {error}");
+                            }
+                        },
+                        || app.exit(code),
+                    );
                 })
                 .is_ok()
             {
@@ -2539,6 +2659,39 @@ mod startup_tests {
     }
 
     #[test]
+    fn development_handoff_waits_for_destroyed_events_before_exit() {
+        let actions = std::cell::RefCell::new(Vec::new());
+        let state = HandoffWindows::default();
+        request_development_handoff_exit(
+            [("main".into(), "main"), ("secondary".into(), "secondary")],
+            &state,
+            0,
+            |window| actions.borrow_mut().push(window),
+            || actions.borrow_mut().push("exit"),
+        );
+        assert_eq!(*actions.borrow(), ["main", "secondary"]);
+        assert_eq!(state.destroyed("unrelated"), None);
+        assert_eq!(state.destroyed("main"), None);
+        assert_eq!(state.destroyed("main"), None);
+        assert_eq!(state.destroyed("secondary"), Some(0));
+        assert_eq!(state.destroyed("secondary"), None);
+    }
+
+    #[test]
+    fn development_handoff_without_windows_exits_immediately() {
+        let state = HandoffWindows::default();
+        let exited = std::cell::Cell::new(false);
+        request_development_handoff_exit(
+            std::iter::empty::<(String, ())>(),
+            &state,
+            0,
+            |_| panic!("no window"),
+            || exited.set(true),
+        );
+        assert!(exited.get());
+    }
+
+    #[test]
     fn failed_handoff_spawn_does_not_leave_a_successor_to_wait_for() {
         let successor = HandoffSuccessor::default();
         let directory = tempfile::tempdir().unwrap();
@@ -2546,6 +2699,23 @@ mod startup_tests {
         assert!(successor.spawn(&mut command, true).is_err());
         assert!(successor.child.lock().unwrap().is_none());
         successor.wait();
+    }
+
+    #[test]
+    fn successor_preserves_no_audio_for_hub_and_project_handoffs() {
+        for project in [None, Some(std::path::Path::new("test.floatproj"))] {
+            for no_audio in [false, true] {
+                let command =
+                    handoff_command(std::path::Path::new("float-test"), project, no_audio);
+                let argv: Vec<_> = command
+                    .get_args()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect();
+                let parsed = LaunchArgs::parse(argv, false).unwrap();
+                assert_eq!(parsed.no_audio, no_audio);
+                assert_eq!(parsed.project.as_deref(), project);
+            }
+        }
     }
 
     #[test]
