@@ -182,8 +182,7 @@ it("mixer strips have no duplicate button while the track header menu keeps dupl
   expect(host.querySelectorAll(".channel-strip").length).toBeGreaterThan(0);
   expect(host.querySelector(".channel-strip .strip-duplicate")).toBeNull();
   const header = host.querySelector<HTMLElement>(".track-header")!;
-  const more = Array.from(header.querySelectorAll<HTMLButtonElement>("button")).find(b => b.getAttribute("aria-label")?.endsWith("more actions"))!;
-  await click(more);
+  await act(async () => header.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
   const menu = document.body.querySelector('[role="menu"]')!;
   expect(Array.from(menu.querySelectorAll("button")).some(b => /Duplicate/.test(b.textContent ?? ""))).toBe(true);
 });

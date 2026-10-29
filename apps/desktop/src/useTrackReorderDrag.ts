@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useRef } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
+import { isTrackControl } from "./trackSelection";
 
-/** Pointer travel (CSS px) before a press on the handle becomes a reorder drag. */
+/** Pointer travel (CSS px) before a press on the header becomes a reorder drag. */
 export const REORDER_DRAG_THRESHOLD_PX = 4;
 const EDGE_SCROLL_ZONE_PX = 28;
 const EDGE_SCROLL_STEP_PX = 14;
 
 /**
- * Track reorder by pointer events on the dedicated handle.
+ * Track reorder by pointer events on the track header.
  *
  * HTML5 drag-and-drop is not usable here: Tauri's window drag-drop handler takes over native drag
  * sessions in WKWebView (macOS) and WebView2 (Windows), so `dragover`/`drop` inside the page are not
@@ -15,7 +16,7 @@ const EDGE_SCROLL_STEP_PX = 14;
  * - a press that never moves past the threshold is a plain click and sends nothing;
  * - Escape, pointercancel, window blur or an unmount cancel with nothing sent;
  * - release over another header sends exactly one reorder; a busy project sends none;
- * - selection is never touched (the handle swallows its own click).
+ * - a completed drag suppresses the following selection click.
  * The nearest scrollable ancestor of the header list auto-scrolls near its edges.
  */
 export function useTrackReorderDrag(opts: {
@@ -26,10 +27,13 @@ export function useTrackReorderDrag(opts: {
   const latest = useRef(opts);
   latest.current = opts;
   const cleanup = useRef<(() => void) | null>(null);
+  const suppressClick = useRef(false);
   useEffect(() => () => cleanup.current?.(), []);
 
-  const onPointerDown = useCallback((event: ReactPointerEvent<HTMLButtonElement>) => {
-    if (event.button !== 0 || latest.current.busy || cleanup.current) return;
+  const onPointerDown = useCallback((event: ReactPointerEvent<HTMLElement>) => {
+    if (event.button !== 0 || latest.current.busy || cleanup.current || isTrackControl(event.target)
+      || (event.target instanceof Element && event.target.closest("button"))) return;
+    suppressClick.current = false;
     const handle = event.currentTarget;
     const found = handle.closest<HTMLElement>(".track-header");
     if (!found) return;
@@ -118,6 +122,7 @@ export function useTrackReorderDrag(opts: {
       if (!dragging) {
         if (Math.abs(e.clientY - startY) < REORDER_DRAG_THRESHOLD_PX) return;
         dragging = true;
+        try { handle.setPointerCapture(pointerId); } catch { /* synthetic pointers cannot be captured */ }
         source.classList.add("reordering");
         document.body.classList.add("track-reorder-active");
         raf = requestAnimationFrame(autoScroll);
@@ -129,6 +134,7 @@ export function useTrackReorderDrag(opts: {
       if (e.pointerId !== pointerId) return;
       const wasDragging = dragging;
       const index = wasDragging ? targetIndex(e.clientX, e.clientY) : null;
+      if (wasDragging) suppressClick.current = true;
       finish();
       const { busy, trackId, onReorder } = latest.current;
       if (!wasDragging || busy || index === null) return;
@@ -142,7 +148,6 @@ export function useTrackReorderDrag(opts: {
       e.stopPropagation();
       finish();
     }
-    try { handle.setPointerCapture(pointerId); } catch { /* synthetic pointers cannot be captured */ }
     window.addEventListener("pointermove", onMove, true);
     window.addEventListener("pointerup", onUp, true);
     window.addEventListener("pointercancel", onCancel, true);
@@ -151,5 +156,12 @@ export function useTrackReorderDrag(opts: {
     cleanup.current = finish;
   }, []);
 
-  return { onPointerDown };
+  const onClickCapture = useCallback((event: React.MouseEvent<HTMLElement>) => {
+    if (!suppressClick.current) return;
+    suppressClick.current = false;
+    event.preventDefault();
+    event.stopPropagation();
+  }, []);
+
+  return { onPointerDown, onClickCapture };
 }

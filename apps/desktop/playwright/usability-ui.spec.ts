@@ -130,7 +130,7 @@ test.describe("track reorder by pointer on the dedicated handle", () => {
     await setup(page);
     await page.locator(".track-header").nth(1).locator("strong").first().click();
     await expect(page.locator(".track-header").nth(1)).toHaveAttribute("aria-current", "true");
-    const from = await centre(page, ".track-reorder-handle", 0);
+    const from = await centre(page, ".track-header-title strong", 0);
     const to = await centre(page, ".track-header", 2);
     await page.mouse.move(from.x, from.y); await page.mouse.down();
     await page.mouse.move(from.x, from.y + 20, { steps: 4 }); await page.mouse.move(from.x, to.y, { steps: 12 });
@@ -142,7 +142,7 @@ test.describe("track reorder by pointer on the dedicated handle", () => {
   });
   test("press without move, Escape and cancel-by-leaving-before-threshold send nothing", async ({ page }) => {
     await setup(page);
-    const from = await centre(page, ".track-reorder-handle", 0);
+    const from = await centre(page, ".track-header-title strong", 0);
     const to = await centre(page, ".track-header", 2);
     await page.mouse.move(from.x, from.y); await page.mouse.down(); await page.mouse.up();
     await page.mouse.move(from.x, from.y); await page.mouse.down(); await page.mouse.move(from.x, to.y, { steps: 10 });
@@ -212,7 +212,7 @@ test.describe("reorder drop validity under page zoom (physical pointer)", () => 
       await expect(page.locator(".track-header")).toHaveCount(3);
       await page.evaluate(z => { document.documentElement.style.zoom = String(z); }, zoom);
       const reorders = () => page.evaluate(() => (window as unknown as { __reorders: unknown[] }).__reorders.length);
-      const handle = (await page.locator(".track-reorder-handle").first().boundingBox())!;
+      const handle = (await page.locator(".track-header-title strong").first().boundingBox())!;
       const list = (await page.locator(".track-header").first().evaluate(el => { const r = el.parentElement!.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom }; }));
       const third = (await page.locator(".track-header").nth(2).boundingBox())!;
       const sx = handle.x + handle.width / 2, sy = handle.y + handle.height / 2;

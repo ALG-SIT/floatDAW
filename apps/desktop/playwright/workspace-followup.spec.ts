@@ -210,9 +210,9 @@ test("track menus support keyboard navigation and Escape abandons a renamed trac
   await installTauriFixture(page, { tracks: [track] });
   await page.goto("/");
   const header = page.locator(".track-header").first();
-  const trigger = header.getByRole("button", { name: "Piano, more actions" });
-  await trigger.click();
-  const menu = header.getByRole("menu");
+  const trigger = header;
+  await trigger.click({ button: "right" });
+  const menu = page.getByRole("menu", { name: "Piano, more actions" });
   await expect(menu.getByRole("menuitem", { name: "Rename", exact: true })).toBeFocused();
   await page.keyboard.press("End");
   await expect(menu.getByRole("menuitem", { name: "Delete track", exact: true })).toBeFocused();

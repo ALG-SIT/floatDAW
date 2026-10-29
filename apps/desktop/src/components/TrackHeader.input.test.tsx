@@ -27,8 +27,8 @@ beforeEach(async () => {
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
 const menu = () => document.body.querySelector<HTMLElement>('.track-context-menu');
-const trigger = () => host.querySelector<HTMLButtonElement>('.track-menu')!;
-async function open() { await act(async () => trigger().click()); }
+const trigger = () => host.querySelector<HTMLElement>('.track-header')!;
+async function open() { await act(async () => trigger().dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }))); }
 // jsdom has no mouse focus default. Reproduce WebKit's real order: primary
 // pointerdown -> mousedown -> uncancelled ancestor focus -> mouseup -> click.
 // Flush the focus-triggered unmount before release, just as the browser does.
@@ -88,7 +88,7 @@ it("leaves non-primary presses and genuine outside focus/pointer dismissal intac
     expect(event.defaultPrevented).toBe(false);
     expect(menu()).not.toBeNull();
   }
-  await act(async () => host.querySelector<HTMLElement>('.track-header')!.focus());
+  await act(async () => host.querySelector<HTMLElement>('.track-color-chip')!.focus());
   expect(menu()).toBeNull();
   await open();
   await act(async () => document.body.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true })));
@@ -116,7 +116,7 @@ it.each([[1, 1], [1, 1.25], [1, 1.5], [1.25, 1], [1.5, 1], [1.25, 1.5], [1.5, 1.
   let anchor = { left: 900, right: 930, top: 730, bottom: 750 };
   const rect = (left: number, top: number, width: number, height: number): DOMRect => new DOMRect(left, top, width, height);
   const measurement = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function(this: HTMLElement) {
-    if (this.classList.contains('track-menu')) return rect(anchor.left, anchor.top, 30, 20);
+    if (this.classList.contains('track-header')) return rect(anchor.left, anchor.top, 30, 20);
     if (this.classList.contains('track-context-menu')) return rect(0, 0, 160 * zoom, 150 * zoom);
     return rect(0, 0, 0, 0);
   });
@@ -181,7 +181,7 @@ it.each([[1, 1.5], [1.5, 1], [1.25, 1.5]])("limits a portaled menu to a short na
   document.documentElement.style.zoom = String(rootZoom);
   document.body.style.zoom = String(bodyZoom);
   const measurement = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function(this: HTMLElement) {
-    if (this.classList.contains('track-menu')) return new DOMRect(130, 60, 20, 20);
+    if (this.classList.contains('track-header')) return new DOMRect(130, 60, 20, 20);
     if (this.classList.contains('track-context-menu')) return new DOMRect(0, 0, 144, 84);
     return new DOMRect();
   });

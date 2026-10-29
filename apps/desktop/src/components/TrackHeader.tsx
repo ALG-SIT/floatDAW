@@ -108,7 +108,7 @@ export default function TrackHeader({
   const isCancellingRef = useRef(false);
   const colorTriggerRef = useRef<HTMLButtonElement>(null);
   const colorPaletteRef = useRef<HTMLDivElement>(null);
-  const menuTriggerRef = useRef<HTMLButtonElement>(null);
+  const menuTriggerRef = useRef<HTMLElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
   const automationPickerTriggerRef = useRef<HTMLButtonElement>(null);
@@ -208,7 +208,7 @@ export default function TrackHeader({
       if (
         !(target instanceof Node) ||
         menuRef.current?.contains(target) ||
-        menuTriggerRef.current?.contains(target)
+        menuTriggerRef.current === target
       ) return;
       setMenu(false);
     };
@@ -217,7 +217,7 @@ export default function TrackHeader({
       if (
         target instanceof Node &&
         !menuRef.current?.contains(target) &&
-        !menuTriggerRef.current?.contains(target)
+        menuTriggerRef.current !== target
       ) {
         setMenu(false);
       }
@@ -345,12 +345,25 @@ export default function TrackHeader({
   return (
     <>
     <article
+      ref={menuTriggerRef}
+      {...reorderDrag}
+      onContextMenu={event => { event.preventDefault(); setPickerOpen(false); setMenu(true); }}
       className={`track-header${selected ? " selected" : ""}`}
       aria-label={t("track.headerAriaLabel", { name: track.name, kind: track.kind })}
       aria-current={active ? "true" : undefined}
+      aria-haspopup="menu"
+      aria-expanded={menu}
       tabIndex={0}
       onClick={event => { if (!isTrackControl(event.target)) onSelect(event); }}
-      onKeyDown={event => { if (event.key === "Enter" && event.target === event.currentTarget) { event.preventDefault(); onSelect(event); } }}
+      onKeyDown={event => {
+        if (event.target !== event.currentTarget) return;
+        if (event.key === "Enter") { event.preventDefault(); onSelect(event); }
+        else if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) { event.preventDefault(); setPickerOpen(false); setMenu(true); }
+        else if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+          event.preventDefault();
+          if (!busy && ((event.key === "ArrowUp" && index > 0) || (event.key === "ArrowDown" && !isLast))) onReorder(track.track_id, index + (event.key === "ArrowUp" ? -1 : 1));
+        }
+      }}
       style={{ borderLeftColor: activeColor, height: `${headerHeight}px` }}
       data-track-index={index}
       data-track-id={track.track_id}
@@ -358,10 +371,6 @@ export default function TrackHeader({
       onDragStart={event => event.preventDefault()}
     >
       <div className="track-header-title">
-        <button type="button" className="track-reorder-handle" {...reorderDrag}
-          aria-label={t("trackBulk.reorder", { name: track.name })} title={t("trackBulk.reorder", { name: track.name })}
-          disabled={busy}
-          onClick={event => event.stopPropagation()}>⋮⋮</button>
         <div className="track-color-picker-container" style={{ position: "relative", display: "inline-block", marginRight: "6px" }}>
           <button
             ref={colorTriggerRef}
@@ -514,21 +523,6 @@ export default function TrackHeader({
           </strong>
         )}
         <small>{track.kind.toUpperCase()}</small>
-        <button
-          ref={menuTriggerRef}
-          type="button"
-          className="track-menu"
-          aria-label={t("track.moreActionsAriaLabel", { name: track.name })}
-          aria-expanded={menu}
-          aria-haspopup="menu"
-          onClick={(e) => {
-            e.stopPropagation();
-            setPickerOpen(false);
-            setMenu((open) => !open);
-          }}
-        >
-          <Icon name="more" />
-        </button>
         {menu && createPortal(
           <div
             ref={menuRef}
@@ -691,31 +685,6 @@ export default function TrackHeader({
               ))}
           </select>
         )}
-        <div
-          className="track-reorder-buttons"
-          style={{ display: "none" }} /* Hide original reorder buttons since we have DnD */
-        >
-          <button
-            style={{ padding: "0 4px", fontSize: "10px", height: "14px", lineHeight: "1" }}
-            disabled={index === 0}
-            onClick={(e) => {
-              e.stopPropagation();
-              onReorder(track.track_id, index - 1);
-            }}
-          >
-            ▲
-          </button>
-          <button
-            style={{ padding: "0 4px", fontSize: "10px", height: "14px", lineHeight: "1" }}
-            disabled={isLast}
-            onClick={(e) => {
-              e.stopPropagation();
-              onReorder(track.track_id, index + 1);
-            }}
-          >
-            ▼
-          </button>
-        </div>
       </div>
       <PeakMeter trackId={track.track_id} orientation="horizontal" />
       {expanded && (
