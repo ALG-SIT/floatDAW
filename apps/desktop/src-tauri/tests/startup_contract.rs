@@ -239,6 +239,7 @@ struct MockHandoffEnv {
     reacquire_session_result: Result<(), String>,
     current_exe_result: Result<std::path::PathBuf, String>,
     spawn_child_result: Result<(), String>,
+    successor_cleanup_failed: bool,
     calls: std::sync::Mutex<Vec<String>>,
     exit_code: std::sync::Mutex<Option<i32>>,
 }
@@ -250,6 +251,7 @@ impl MockHandoffEnv {
             reacquire_session_result: Ok(()),
             current_exe_result: Ok(std::path::PathBuf::from("/bin/float")),
             spawn_child_result: Ok(()),
+            successor_cleanup_failed: false,
             calls: std::sync::Mutex::new(Vec::new()),
             exit_code: std::sync::Mutex::new(None),
         }
@@ -291,6 +293,27 @@ impl float_desktop::HandoffEnv for MockHandoffEnv {
         self.record_call("exit");
         *self.exit_code.lock().unwrap() = Some(code);
     }
+
+    fn successor_cleanup_failed(&self) -> bool {
+        self.successor_cleanup_failed
+    }
+}
+
+#[test]
+fn failed_child_cleanup_forbids_session_rollback() {
+    let mut env = MockHandoffEnv::new();
+    env.spawn_child_result = Err("successor could not be terminated".into());
+    env.successor_cleanup_failed = true;
+    let result = float_desktop::execute_handoff(&env, None);
+    assert!(matches!(
+        result,
+        Err(float_desktop::HandoffFailure::Fatal(_))
+    ));
+    assert_eq!(
+        *env.calls.lock().unwrap(),
+        ["close_session", "current_exe", "spawn_child"]
+    );
+    assert_eq!(*env.exit_code.lock().unwrap(), None);
 }
 
 #[test]

@@ -33,6 +33,7 @@ mod factory_instruments;
 mod factory_kit;
 /// Headless (no window, no Tauri) entry point.
 pub mod headless;
+mod hub_handoff;
 pub mod jev_router;
 /// Launch argument parsing.
 pub mod launch;
@@ -162,6 +163,7 @@ pub struct LaunchDocument {
     path: Mutex<Option<SelectedProject>>,
     ready: Condvar,
     state: Mutex<StartupState>,
+    hub_handoff: Mutex<Option<hub_handoff::ChildGate>>,
 }
 
 impl Default for StartupState {
@@ -175,11 +177,44 @@ impl Default for StartupState {
 }
 
 impl LaunchDocument {
+    fn ensure_hub_committed(&self) -> Result<(), String> {
+        let mut gate = self
+            .hub_handoff
+            .lock()
+            .map_err(|_| "hub handoff unavailable")?;
+        if let Some(gate) = gate.as_mut()
+            && !gate
+                .selection_allowed()
+                .map_err(|_| "could not confirm hub handoff")?
+        {
+            return Err("The project hub is still connecting. Please try again shortly.".into());
+        }
+        Ok(())
+    }
+
+    fn frontend_startup_state(&self) -> Result<StartupState, String> {
+        let state = self.state();
+        if state.phase == StartupPhase::Hub {
+            let mut gate = self
+                .hub_handoff
+                .lock()
+                .map_err(|_| "hub handoff unavailable")?;
+            if let Some(gate) = gate.as_mut() {
+                gate.observe_ready()
+                    .map_err(|_| "could not acknowledge hub readiness")?;
+                gate.selection_allowed()
+                    .map_err(|_| "could not confirm hub handoff")?;
+            }
+        }
+        Ok(state)
+    }
+
     pub(crate) fn prepare_project(
         &self,
         path: PathBuf,
         prepare: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
+        self.ensure_hub_committed()?;
         {
             let mut state = self.state.lock().map_err(|_| "startup state unavailable")?;
             if !matches!(state.phase, StartupPhase::Hub | StartupPhase::Error) {
@@ -227,6 +262,7 @@ impl LaunchDocument {
     }
 
     pub(crate) fn choose(&self, path: PathBuf, kind: StartupProjectKind) -> Result<(), String> {
+        self.ensure_hub_committed()?;
         if path.as_os_str().is_empty() {
             return Err("project path is empty".to_owned());
         }
@@ -375,6 +411,11 @@ pub trait HandoffEnv {
         project_path: Option<&std::path::Path>,
     ) -> Result<(), Self::Error>;
 
+    /// A successor whose termination could not be confirmed forbids session rollback.
+    fn successor_cleanup_failed(&self) -> bool {
+        false
+    }
+
     /// Exits the current process with the given status code.
     fn exit(&self, code: i32);
 }
@@ -417,6 +458,11 @@ impl std::fmt::Display for HandoffFailure {
 
 /// Classifies an aborted handoff by whether the session guard survived the abort.
 fn abort_handoff<E: HandoffEnv>(env: &E, cause: String) -> HandoffFailure {
+    if env.successor_cleanup_failed() {
+        return HandoffFailure::Fatal(format!(
+            "{cause} The successor could not be stopped safely; the session cannot be restored."
+        ));
+    }
     match env.reacquire_session() {
         Ok(()) => HandoffFailure::Recoverable(format!("{cause} Session lock was restored.")),
         Err(reacquire_err) => HandoffFailure::Fatal(format!(
@@ -757,7 +803,11 @@ pub fn run() {
         }
     }
 
-    let launch_document = Arc::new(LaunchDocument::default());
+    let hub_gate = hub_handoff::ChildGate::from_env();
+    let launch_document = Arc::new(LaunchDocument {
+        hub_handoff: Mutex::new(hub_gate),
+        ..LaunchDocument::default()
+    });
     let handoff_successor = Arc::new(HandoffSuccessor::default());
     let handoff_windows = Arc::new(HandoffWindows::default());
     if let Ok(mut state) = launch_document.state.lock() {
@@ -903,6 +953,11 @@ pub fn run() {
                 app_handle.exit(code);
             }
             if let tauri::RunEvent::Exit = event {
+                if let Some(document) = app_handle.try_state::<Arc<LaunchDocument>>()
+                    && let Ok(mut gate) = document.hub_handoff.lock()
+                {
+                    gate.take();
+                }
                 if let Some(geometry) =
                     app_handle.try_state::<Arc<crate::window_geometry::GeometryPersister>>()
                 {
@@ -946,9 +1001,33 @@ mod handoff_supervisor;
 #[derive(Default)]
 struct HandoffSuccessor {
     child: Mutex<Option<std::process::Child>>,
+    cleanup_failed: std::sync::atomic::AtomicBool,
 }
 
 impl HandoffSuccessor {
+    fn spawn_ready_hub(
+        &self,
+        command: &mut std::process::Command,
+        development: bool,
+    ) -> Result<(), String> {
+        let mut child = self.child.lock().map_err(|_| "handoff lock poisoned")?;
+        if child.is_some() {
+            return Err("a project handoff is already in progress".into());
+        }
+        let successor =
+            hub_handoff::spawn_hub(command, Duration::from_secs(180)).map_err(|error| {
+                self.cleanup_failed.store(
+                    error.child_may_be_alive,
+                    std::sync::atomic::Ordering::Release,
+                );
+                error.to_string()
+            })?;
+        if development {
+            *child = Some(successor);
+        }
+        Ok(())
+    }
+
     fn spawn(&self, command: &mut std::process::Command, development: bool) -> Result<(), String> {
         // Acquire before spawning: any failure must leave the existing handoff
         // rollback path in charge, without an untracked successor process.
@@ -1011,6 +1090,7 @@ fn handoff_command(
     no_audio: bool,
 ) -> std::process::Command {
     let mut command = std::process::Command::new(exe);
+    command.env_remove(hub_handoff::HANDOFF_ENV);
     if let Some(project_path) = project_path {
         command.arg("--project").arg(project_path);
     }
@@ -1159,9 +1239,19 @@ impl<R: tauri::Runtime> HandoffEnv for TauriHandoffEnv<'_, R> {
     ) -> Result<(), Self::Error> {
         let no_audio = self.app_handle.state::<HandoffAudioPolicy>().no_audio;
         let mut command = handoff_command(exe, project_path, no_audio);
+        let successor = self.app_handle.state::<Arc<HandoffSuccessor>>();
+        if project_path.is_none() {
+            successor.spawn_ready_hub(&mut command, tauri::is_dev())
+        } else {
+            successor.spawn(&mut command, tauri::is_dev())
+        }
+    }
+
+    fn successor_cleanup_failed(&self) -> bool {
         self.app_handle
             .state::<Arc<HandoffSuccessor>>()
-            .spawn(&mut command, tauri::is_dev())
+            .cleanup_failed
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn exit(&self, code: i32) {
@@ -2135,11 +2225,12 @@ fn initialize_desktop_runtime(
     discover_native_startup(&config_dir, catalog.as_deref(), builtin_only);
 
     if args.project.is_none() {
+        let window = app
+            .get_webview_window("main")
+            .ok_or_else(|| std::io::Error::other("project hub main window is unavailable"))?;
+        window.show()?;
+        window.set_focus()?;
         launch_document.set_state(StartupPhase::Hub, None);
-        if let Some(window) = app.get_webview_window("main") {
-            window.show()?;
-            window.set_focus()?;
-        }
         loop {
             let selected = select_project_dir(args, launch_document)?;
             launch_document.set_state(StartupPhase::Loading, None);
@@ -2597,6 +2688,54 @@ fn spawn_event_pump<S: EventSink>(
 #[cfg(test)]
 mod startup_tests {
     use super::*;
+
+    #[test]
+    fn hub_frontend_readiness_gates_project_selection_and_template_writes() {
+        let projects = tempfile::tempdir().unwrap();
+        let pending_project = projects.path().join("pending.floatproj");
+        let directory =
+            std::env::temp_dir().join(format!("float-hub-handoff-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let document = LaunchDocument {
+            hub_handoff: Mutex::new(Some(hub_handoff::ChildGate::new(directory.clone()))),
+            ..LaunchDocument::default()
+        };
+        assert_eq!(
+            document.frontend_startup_state().unwrap().phase,
+            StartupPhase::Loading
+        );
+        assert!(!directory.join("ready").exists());
+        document.set_state(StartupPhase::Hub, None);
+        document.frontend_startup_state().unwrap();
+        assert!(directory.join("ready").exists());
+        assert!(
+            document
+                .choose(pending_project.clone(), StartupProjectKind::New)
+                .is_err()
+        );
+        let prepared = std::sync::atomic::AtomicBool::new(false);
+        assert!(
+            document
+                .prepare_project(pending_project.clone(), || {
+                    prepared.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(!prepared.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!pending_project.exists());
+        assert_eq!(document.state().phase, StartupPhase::Hub);
+        assert!(document.path.lock().unwrap().is_none());
+        std::fs::write(directory.join("committed"), b"committed").unwrap();
+        document
+            .choose(
+                projects.path().join("accepted.floatproj"),
+                StartupProjectKind::New,
+            )
+            .unwrap();
+        assert_eq!(document.state().phase, StartupPhase::Loading);
+        assert!(!directory.exists());
+    }
 
     #[test]
     #[ignore = "subprocess fixture for development handoff supervision"]

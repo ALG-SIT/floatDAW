@@ -96,7 +96,7 @@ pub async fn wait_until_ready(app: tauri::AppHandle) -> Result<(), String> {
 pub async fn get_startup_state(
     state: State<'_, std::sync::Arc<crate::LaunchDocument>>,
 ) -> Result<crate::StartupState, String> {
-    Ok(state.state())
+    state.frontend_startup_state()
 }
 
 /// Selects a project for the startup worker. The native picker is used only when no path is supplied.
@@ -107,6 +107,7 @@ pub async fn choose_startup_project(
     kind: String,
     path: Option<String>,
 ) -> Result<(), String> {
+    state.ensure_hub_committed()?;
     let kind = match kind.as_str() {
         "new" => crate::StartupProjectKind::New,
         "open" => crate::StartupProjectKind::Open,
@@ -263,6 +264,7 @@ pub async fn create_startup_from_template(
     template_id: String,
     path: Option<String>,
 ) -> Result<(), String> {
+    state.ensure_hub_committed()?;
     if !matches!(
         state.state().phase,
         crate::StartupPhase::Hub | crate::StartupPhase::Error
