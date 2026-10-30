@@ -466,3 +466,15 @@ it.each([
   expect(step?.textContent).toContain("measurement r17 · observed r19");
   expect(step?.textContent).toContain("-1.50 dBTP");
 });
+
+it("locks Partner controls for visitors without disabling the conversation container", async () => {
+  await act(async () => {
+    root.render(<I18nProvider initialLanguage="ja"><ExternalPartnerPanel agent="codex" active locked onBusy={() => {}} /></I18nProvider>);
+  });
+  const panel = container.querySelector("fieldset.acp-panel");
+  expect(panel?.hasAttribute("disabled")).toBe(true);
+  expect(container.querySelector("input")?.matches(":disabled")).toBe(true);
+  await act(async () => button("Codexに接続").click());
+  expect(mockInvoke).not.toHaveBeenCalled();
+  expect(container.querySelector(".acp-conversation")?.getAttribute("tabindex")).toBe("0");
+});

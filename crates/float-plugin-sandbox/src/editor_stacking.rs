@@ -23,6 +23,14 @@ use std::ffi::c_int;
 /// it beyond comparing process ids, so a wrong value only disables floating.
 pub const HOST_PID_ENV: &str = "FLOAT_HOST_PID";
 
+/// Optional foreground owner when a dedicated window uses a separate DAW worker.
+pub const OWNER_PID_ENV: &str = "FLOAT_EDITOR_OWNER_PID";
+
+/// Select a validated UI owner, retaining the normal worker PID as the fallback.
+pub fn editor_owner_pid(value: Option<&str>, worker_pid: u32) -> u32 {
+    parse_host_pid(value).unwrap_or(worker_pid)
+}
+
 /// Parses the host pid from the environment value; rejects empty, zero or non-numeric input.
 pub fn parse_host_pid(value: Option<&str>) -> Option<u32> {
     value?.trim().parse::<u32>().ok().filter(|pid| *pid != 0)
@@ -78,6 +86,13 @@ pub extern "C" fn should_float_c(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn renderer_owner_pid_requires_a_valid_nonzero_pid() {
+        assert_eq!(super::editor_owner_pid(Some("123"), 42), 123);
+        for value in [None, Some("0"), Some("invalid"), Some("-1")] {
+            assert_eq!(super::editor_owner_pid(value, 42), 42);
+        }
+    }
     use super::*;
 
     const HOST: u32 = 100;

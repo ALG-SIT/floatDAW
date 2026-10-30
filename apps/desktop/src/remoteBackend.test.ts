@@ -22,6 +22,20 @@ describe("remoteBackend", () => {
     expect(camelToSnake("already_snake")).toBe("already_snake");
   });
 
+  it("uses the same-origin exhibition proxy without exposing a bearer token", async () => {
+    window.history.replaceState(null, "", "/?exhibitionDaw=1");
+    try {
+      const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ result: { revision: 0 } }) });
+      vi.stubGlobal("fetch", fetchMock);
+      expect(installRemoteBackend()).toBe(true);
+      await window.__TAURI_INTERNALS__!.invoke("query_state");
+      expect(fetchMock.mock.calls[0][0]).toBe(`${window.location.origin}/exhibition/backend/invoke/query_state`);
+      expect(fetchMock.mock.calls[0][1].headers.Authorization).toBeUndefined();
+    } finally {
+      window.history.replaceState(null, "", "/");
+    }
+  });
+
   it("converts only top-level object keys", () => {
     const input = {
       trackId: "track-1",

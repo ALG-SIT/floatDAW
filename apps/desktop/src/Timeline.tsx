@@ -106,6 +106,13 @@ interface Props {
 }
 
 interface ViewState { startSample: number; samplesPerPixel: number }
+
+/** Keeps the transport visible while clamping follow movement to the song bounds. */
+export function followTimelinePlayhead(current: ViewState, playhead: number, visible: number, projectEnd: number): ViewState {
+  if (playhead <= current.startSample + visible * 0.9 && playhead >= current.startSample) return current;
+  const startSample = Math.min(Math.max(0, projectEnd - visible), Math.max(0, playhead - visible * 0.15));
+  return startSample === current.startSample ? current : { ...current, startSample };
+}
 /** Geometry shared by the tempo lane and arrangement clips, in CSS pixels. */
 export function timelineTempoViewport(view: ViewState, width: number, timebase: Viewport) {
   return {
@@ -671,10 +678,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     const vp = buildViewport();
     if (!vp) return;
     const visible = vp.endSample - vp.startSample;
-    if (playheadSample > vp.startSample + visible * 0.9 || playheadSample < vp.startSample) {
-      const maxStart = Math.max(0, projectEnd - visible);
-      setView((current) => ({ ...current, startSample: Math.min(maxStart, Math.max(0, playheadSample - visible * 0.15)) }));
-    }
+    setView(current => followTimelinePlayhead(current, playheadSample, visible, projectEnd));
   }, [buildViewport, followPlayhead, playheadSample, playing, projectEnd]);
 
   const zoom = useCallback((factor: number, anchorCssX?: number) => {

@@ -68,6 +68,10 @@ regex = "1.12"
 schemars.workspace = true
 tauri = { version = "2.11.2", features = [] }
 tauri-plugin-dialog = "2.7.1"
+# Already used by Tauri. The exhibition renderer has no privileged IPC bootstrap;
+# authenticated Automation stays in the native DAW worker (MIT / Apache-2.0).
+tao = "0.35.3"
+wry = "0.55.1"
 tempfile = "3.27"
 thiserror.workspace = true
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "time", "net", "sync", "process", "io-util"] }

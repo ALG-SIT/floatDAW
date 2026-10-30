@@ -28,6 +28,7 @@ mod commands;
 mod conversation_log;
 /// Backend event delivery abstraction.
 pub mod events;
+pub mod exhibition_app;
 mod facade;
 mod factory_instruments;
 mod factory_kit;
@@ -764,6 +765,13 @@ fn use_persistent_vst3_scan_cache() {
 /// Builds and runs the Phase 0 desktop application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if std::env::args().any(|arg| arg == "--exhibition") {
+        if let Err(error) = exhibition_app::run() {
+            eprintln!("Exhibition startup failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     #[cfg(target_os = "macos")]
     if tauri::is_dev()
         && let Some(code) = handoff_supervisor::run_if_requested(std::env::args_os())
@@ -837,6 +845,22 @@ pub fn run() {
     let builder = builder.invoke_handler(e2e_invoke_handler());
     let startup_document = Arc::clone(&launch_document);
     let startup_args = args.clone();
+    let mut context = tauri::generate_context!();
+    if args.exhibition_worker {
+        let origin = match std::env::var("FLOAT_EXHIBITION_ORIGIN")
+            .ok()
+            .and_then(|value| exhibition_app::worker_origin(&value).ok())
+        {
+            Some(origin) => origin,
+            None => {
+                eprintln!("Exhibition worker requires its loopback asset origin");
+                std::process::exit(2);
+            }
+        };
+        context.config_mut().build.dev_url = Some(origin);
+        // Own detached editors without an invisible main WebView parent.
+        context.config_mut().app.windows.clear();
+    }
     let exit_code = builder
         .on_menu_event(|app, event| {
             let action = event.id().as_ref();
@@ -862,8 +886,12 @@ pub fn run() {
             let app_handle = app.handle().clone();
             // The menu reads settings through the path resolver, which Tauri
             // only manages after the builder's menu hook has already run.
-            app.set_menu(build_native_menu(&app_handle)?)?;
-            if let Some(window) = app.get_webview_window("main") {
+            if !startup_args.exhibition_worker {
+                app.set_menu(build_native_menu(&app_handle)?)?;
+            }
+            if let Some(window) = app.get_webview_window("main")
+                && !startup_args.exhibition_worker
+            {
                 if let Some(geom) = load_window_geometry(&app_handle)
                     && geom.width.is_finite()
                     && geom.height.is_finite()
@@ -918,7 +946,7 @@ pub fn run() {
                 .expect("failed to spawn desktop startup thread");
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("failed to build Float DAW desktop")
         .run_return(move |app_handle, event| {
             // RunEvent::Opened is delivered on the main (event-loop) thread. Nothing in this
@@ -2325,7 +2353,9 @@ fn initialize_selected_runtime(
         )
     };
     let booted = booted?;
-    record_recent_project(&options.config_dir, &options.project_dir);
+    if !args.exhibition_worker {
+        record_recent_project(&options.config_dir, &options.project_dir);
+    }
     let BootedRuntime {
         runtime,
         facade,
@@ -2393,6 +2423,13 @@ fn initialize_selected_runtime(
                 return Err(error);
             }
         };
+        if args.exhibition_worker {
+            use std::io::Write;
+            let mut stdout = std::io::stdout().lock();
+            serde_json::to_writer(&mut stdout, server.discovery())?;
+            writeln!(stdout)?;
+            stdout.flush()?;
+        }
         // RPC `shutdown` must end the GUI process too, not just flip a flag.
         let shutdown_app = app.clone();
         let shutdown_ctx = server.context();
@@ -2423,7 +2460,9 @@ fn initialize_selected_runtime(
         facade,
         Arc::clone(&runtime.shutdown_requested),
     ));
-    if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = app.get_webview_window("main")
+        && !args.exhibition_worker
+    {
         // Experimental private-WebKit-API keep-alive: OFF by default. Not proven
         // independently effective (see report §config-matrix); isolated to a
         // default-off cargo feature so production ships without the private API.

@@ -989,7 +989,13 @@ fn sandbox_command(executable: &Path) -> Command {
     // foreground; see `editor_stacking`.
     command.env(
         editor_stacking::HOST_PID_ENV,
-        std::process::id().to_string(),
+        editor_stacking::editor_owner_pid(
+            std::env::var(editor_stacking::OWNER_PID_ENV)
+                .ok()
+                .as_deref(),
+            std::process::id(),
+        )
+        .to_string(),
     );
     #[cfg(windows)]
     let command = {

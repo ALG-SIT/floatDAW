@@ -7,12 +7,14 @@
     "@wdio/native-utils": "2.5.0"
   },
   "scripts": {
+    "exhibition": "node scripts/exhibition.mjs",
+    "exhibition:app": "node scripts/exhibition-native.mjs",
     "dev": "vite --host 127.0.0.1 --port 1420",
     "dev:tauri": "node scripts/prepare-dev.mjs && bun run dev",
     "build": "tsc -b && vite build",
     "build:test": "tsc -b && vite build --mode test",
     "bundle": "node scripts/prepare-sidecars.mjs && tauri build --config src-tauri/binaries/sidecars.bundle.conf.json",
-    "test": "vitest run && node --test scripts/prepare-sidecars.test.mjs scripts/prepare-dev.test.mjs",
+    "test": "vitest run && node --test scripts/prepare-sidecars.test.mjs scripts/prepare-dev.test.mjs scripts/exhibition-runner.test.mjs",
     "test:sidecars": "node --test scripts/prepare-sidecars.test.mjs",
     "test:ui": "playwright test",
     "test:ui:headed": "playwright test --headed",

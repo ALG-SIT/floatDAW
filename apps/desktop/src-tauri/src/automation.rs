@@ -41,6 +41,7 @@ use float_engine::InjectedMidiEvent;
 use float_tools::SampleRange;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tauri::Manager;
 use uuid::Uuid;
 
 use crate::DesktopRuntime;
@@ -631,11 +632,31 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                 .as_ref()
                 .ok_or_else(|| RpcError::new("plugin editor windows require the desktop shell"))?;
             let instance = param(params, "instance_id")?;
-            crate::plugin_editors::open(app, facade, instance)
-                .map_err(RpcError::new)
-                .and_then(|opened| {
-                    serde_json::to_value(opened).map_err(|error| RpcError::new(error.to_string()))
-                })
+            let opened = if std::env::var_os("FLOAT_EXHIBITION_ORIGIN").is_some() {
+                // WebView2 creation must run on the worker's UI thread. The
+                // renderer and RT device remain in their separate execution paths.
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let owner = app.clone();
+                let editor_facade = facade.clone();
+                app.run_on_main_thread(move || {
+                    eprintln!("Exhibition editor: opening on UI thread");
+                    let result = crate::plugin_editors::open(&owner, &editor_facade, instance);
+                    eprintln!("Exhibition editor: open completed={}", result.is_ok());
+                    if let Err(std::sync::mpsc::SendError(Ok(opened))) = tx.send(result)
+                        && let Some(label) = opened.window_label
+                        && let Some(window) = owner.get_webview_window(&label)
+                    {
+                        // Do not leave a late window behind after the caller timed out.
+                        let _ = window.close();
+                    }
+                }).map_err(|_| RpcError::new("editor UI thread is unavailable"))?;
+                rx.recv_timeout(Duration::from_secs(15))
+                    .map_err(|_| RpcError::new("editor window creation timed out"))?
+                    .map_err(RpcError::new)?
+            } else {
+                crate::plugin_editors::open(app, facade, instance).map_err(RpcError::new)?
+            };
+            serde_json::to_value(opened).map_err(|error| RpcError::new(error.to_string()))
         }
         "close_plugin_editor" => {
             let app = ctx

@@ -29,6 +29,7 @@ export function convertTopLevelArgs(args?: Record<string, unknown>): Record<stri
 
 export function isRemoteBackendEnabled(): boolean {
   if (typeof window === "undefined") return false;
+  if (new URLSearchParams(window.location.search).get("exhibitionDaw") === "1") return true;
   try {
     return Boolean(import.meta.env?.VITE_FLOAT_REMOTE_BACKEND);
   } catch {
@@ -71,6 +72,11 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
 
   let backendUrl = customUrl;
   let token = customToken;
+
+  if (!backendUrl && new URLSearchParams(window.location.search).get("exhibitionDaw") === "1") {
+    backendUrl = `${window.location.origin}/exhibition/backend`;
+    token = "";
+  }
 
   if (!backendUrl) {
     try {

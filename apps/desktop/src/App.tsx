@@ -4,6 +4,7 @@ import { TempoLane } from "./components/TempoLane";
 import { AppIcon } from "./components/AppIcon";
 import { TransportTempoInput } from "./components/TransportTempoInput";
 import ExternalPartnerPanel from "./components/ExternalPartnerPanel";
+import { isExhibitionDaw } from "./exhibition";
 import { PartnerComposer } from "./components/PartnerComposer";
 import { PartnerMessageFrame } from "./components/PartnerMessageFrame";
 import { readPartnerBackendPreference, writePartnerBackendPreference, subscribePartnerBackendPreference, type PartnerBackend, type AcpAgent, type AcpSettingsController } from "./acp";
@@ -1229,6 +1230,8 @@ function MediaIssuesBanner({
 }
 
 export default function App({ skipProjectStart = false, pluginCatalogVersion }: { skipProjectStart?: boolean; pluginCatalogVersion?: string } = {}) {
+  const exhibition = isExhibitionDaw();
+  const exhibitionShowcase = exhibition && new URLSearchParams(window.location.search).get("exhibitionShowcase") === "1";
   const auditionSchedulerRef = useRef<AuditionScheduler | null>(null);
   if (!auditionSchedulerRef.current) {
     auditionSchedulerRef.current = new AuditionScheduler((instanceId, note, velocity) => {
@@ -1251,11 +1254,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
   const timelineRef = useRef<TimelineRef | null>(null);
   const pendingTimelineSource = useRef<"ui" | "keyboard">("ui");
-  const { t, setLanguage } = useI18n();
+  const { t, setLanguage, language } = useI18n();
   const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
   const appSettingsRef = useRef(appSettings);
   useEffect(() => { appSettingsRef.current = appSettings; }, [appSettings]);
-  const [showProjectStart, setShowProjectStart] = useState(!skipProjectStart);
+  const [showProjectStart, setShowProjectStart] = useState(!skipProjectStart && !exhibition);
   const [loopEntries, setLoopEntries] = useState<LoopEntry[]>([]);
   const [loopSearch, setLoopSearch] = useState<{ query: string; results: SemanticLoopResult[]; semantic_available: boolean; degrade_code?: string; index?: { indexing: boolean; retry_pending?: boolean; retry_after_seconds?: number | null } } | null>(null);
   const [loopSearchBusy, setLoopSearchBusy] = useState<string | null>(null);
@@ -1322,12 +1325,12 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const [playingPreview, setPlayingPreview] = useState<string | null>(null);
   const [aiAnnouncement, setAiAnnouncement] = useState("");
   type PartnerBackendChoice = "builtin" | "codex" | "claude" | "antigravity" | "opencode";
-  const [partnerBackend, setPartnerBackendState] = useState<PartnerBackendChoice>(() => readPartnerBackendPreference() as PartnerBackendChoice);
+  const [partnerBackend, setPartnerBackendState] = useState<PartnerBackendChoice>(() => exhibition ? "codex" : readPartnerBackendPreference() as PartnerBackendChoice);
   const setPartnerBackend = useCallback((backend: PartnerBackendChoice) => {
     setPartnerBackendState(backend);
     writePartnerBackendPreference(backend as PartnerBackend);
   }, []);
-  useEffect(() => subscribePartnerBackendPreference((backend) => setPartnerBackendState(backend as PartnerBackendChoice)), []);
+  useEffect(() => exhibition ? undefined : subscribePartnerBackendPreference((backend) => setPartnerBackendState(backend as PartnerBackendChoice)), [exhibition]);
   const [acpControllers, setAcpControllers] = useState<{
     codex: AcpSettingsController | null;
     claude: AcpSettingsController | null;
@@ -1537,10 +1540,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const [browserTab, setBrowserTab] = useState<"inspector" | "loops" | "sections">("inspector");
   const [showAddTrack, setShowAddTrack] = useState(false);
   const [contextTab, setContextTab] = useState<"partner" | "history" | "analysis">("partner");
-  const [layoutProfile, setLayoutProfile] = useState<"compose" | "mix" | "partner">("compose");
+  const [layoutProfile, setLayoutProfile] = useState<"compose" | "mix" | "partner">(exhibition ? "partner" : "compose");
   const [tempoMapOpen, setTempoMapOpen] = useState(false);
   const [browserOpen, setBrowserOpen] = useState(true);
-  const [contextOpen, setContextOpen] = useState(false);
+  const [contextOpen, setContextOpen] = useState(exhibition);
   const [selectedSectionId, setSelectedSectionId] = useState<string | null>(null);
   const panelOpener = useRef<HTMLElement | null>(null);
   const closeContext = useCallback(() => {
@@ -1619,6 +1622,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
   const [bottomTab, setBottomTab] = useState<BottomTab>("mixer");
   const [bottomHeight, setBottomHeight] = useState(() => {
+    if (exhibition) return Math.max(180, Math.min(280, Math.round(window.innerHeight * 0.28)));
     let saved: string | null = null;
     if (typeof window !== "undefined") {
       saved = localStorage.getItem("float-bottom-height");
@@ -2184,6 +2188,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const { notice: undoNotice, show: showUndoNotice, dismiss: dismissUndoNotice, canUndo: undoNoticeCanUndo } = useUndoNotice(ui.project?.revision);
   const saveGateRef = useRef(false);
   const saveProject = useCallback(async () => {
+    if (exhibitionShowcase) return;
     if (saveGateRef.current) return;
     saveGateRef.current = true;
     setIsSaving(true);
@@ -2205,7 +2210,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       saveGateRef.current = false;
       setIsSaving(false);
     }
-  }, [run]);
+  }, [run, exhibitionShowcase]);
 
   const refreshProductionSnapshot = useCallback(async () => {
     const project = await invoke<DesktopStateType>("query_state");
@@ -2496,6 +2501,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
 
   const openSettings = useCallback(async () => {
+    if (exhibition) return;
     setSettingsError(null);
     setSettingsNotice(null);
     try {
@@ -2511,7 +2517,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       setSettingsError(String(error));
     }
     setShowSettings(true);
-  }, []);
+  }, [exhibition]);
 
   const persistSettings = useCallback(
     async (next: AppSettings, applyAudio: boolean) => {
@@ -2724,7 +2730,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       try {
         const loaded = await invoke<AppSettings>("get_app_settings");
         setAppSettings(loaded);
-        setLanguage(resolveLanguage(loaded.general.language));
+        if (!exhibition) setLanguage(resolveLanguage(loaded.general.language));
       } catch {
         /* settings backend unavailable (e.g. tests) */
       }
@@ -3622,7 +3628,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   // Tabs that cannot work in the current context are hidden rather than shown disabled. The
   // requested tab is remembered, but the visible one falls back to the first available tab.
   const availableBottomTabs = availableBottomTabsFor({
-    hasTracks: tracks.length > 0,
+    hasTracks: exhibition || tracks.length > 0,
     hasSelectedTrack: !!selectedTrack,
     selectedClipIsMidi: selectedClip?.clip.content.type === "midi",
     hasSelectedClip: !!selectedClip,
@@ -4006,7 +4012,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     group, label: options.label ?? t(labelKey), keywords: defaultT(labelKey), icon, action, shortcut: options.shortcut, disabled: options.disabled,
   });
   const isPlaying = (transport ?? ui.project?.transport)?.playing ?? false;
-  const cannotSwitchProject = ui.busy || isExporting || isCaptureActive || !!importActivity || aiGenerating || !!ui.project?.recording.recording || recordingTakePending;
+  const cannotSwitchProject = exhibition || ui.busy || isExporting || isCaptureActive || !!importActivity || aiGenerating || !!ui.project?.recording.recording || recordingTakePending;
   const paletteCommands = [
     paletteItem("transport", isPlaying ? "transport.stop" : "transport.play", isPlaying ? "stop" : "play", () => void controlTransport(isPlaying ? "stop" : "play"), { shortcut: shortcutHint("play") }),
     paletteItem("transport", "transport.record", "record", () => void toggleRecording(), { shortcut: shortcutHint("record"), disabled: !ui.project?.recording.recording && !recordingTakePending && !recordTargetTrack }),
@@ -4034,7 +4040,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     paletteItem("app", "transport.exportWav", "exportFile", () => setShowExportDialog(true)),
     paletteItem("app", "app.settings", "settings", () => void openSettings(), { shortcut: shortcutHint("settings") }),
     paletteItem("partner", "cmd.askPartnerAboutSelection", "partner", () => revealContextPanel("partner")),
-  ];
+  ].filter(command => !exhibition || command.group !== "app");
   const paletteGroupLabel = (group: PaletteGroup): string => ({
     transport: t("shortcuts.groupTransport"),
     edit: t("shortcuts.groupEdit"),
@@ -4398,7 +4404,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             <span>{t("arrangement.selected", { count: selectedClipIds.size })}</span>
           </div>
           <div className="timeline-viewport" style={{ position: "relative" }}>
-              {tracks.length === 0 && (
+              {tracks.length === 0 && !exhibition && (
                 <EmptyTimelinePrompt
                   busy={ui.busy}
                   onImportFile={() => void chooseAndImportFiles()}
@@ -4765,8 +4771,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             <div>
               <h2>{t("partner.title")}</h2>
             </div>
-          <label className="partner-backend"><span className="sr-only">{t("acp.backend")}</span>
-            <select name="partner-backend" value={partnerBackend} disabled={aiGenerating || externalBusy} onChange={event => {
+          <label className="partner-backend" hidden={exhibitionShowcase}><span className="sr-only">{t("acp.backend")}</span>
+            <select name="partner-backend" value={partnerBackend} disabled={exhibition || aiGenerating || externalBusy} onChange={event => {
               const value = event.target.value;
               if (value === "builtin" || value === "codex" || value === "claude" || value === "antigravity" || value === "opencode") setPartnerBackend(value);
             }}>
@@ -4778,6 +4784,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             </select>
           </label>
           </div>
+          {exhibitionShowcase && <div className="acp-onboarding"><h3>{language === "en" ? "Finished demo" : "完成済みデモ"}</h3><p>{language === "en" ? "Created by Claude Opus 5.5." : "Claude Opus 5.5が制作したプロジェクトです。"}</p><p>{language === "en" ? "Explore the mixer, inspector, and MIDI editor. Return home and reopen to restore the original." : "ミキサー、インスペクター、MIDIエディタで自由に編集できます。ホームへ戻って開き直すと元の状態に戻ります。"}</p></div>}
           {partnerBackend === "builtin" && (
             <div className="acp-session-bar">
               <span className="acp-session-status" data-connected={Boolean(appSettings?.ai?.provider)} role="status">
@@ -4805,7 +4812,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             </div>
           )}
 
-          <ExternalPartnerPanel agent="codex" active={partnerBackend === "codex"} onBusy={setExternalBusy} onSettingsControllerChange={updateCodexSettings} />
+          <ExternalPartnerPanel locked={exhibition} agent="codex" active={!exhibitionShowcase && partnerBackend === "codex"} onBusy={setExternalBusy} onSettingsControllerChange={exhibition ? undefined : updateCodexSettings} exhibition={exhibition && new URLSearchParams(window.location.search).get("exhibitionReadOnly") !== "1"} />
           <ExternalPartnerPanel agent="claude" active={partnerBackend === "claude"} onBusy={setExternalBusy} onSettingsControllerChange={updateClaudeSettings} />
           <ExternalPartnerPanel agent={"antigravity" as AcpAgent} active={partnerBackend === "antigravity"} onBusy={setExternalBusy} onSettingsControllerChange={updateAntigravitySettings} />
           <ExternalPartnerPanel agent={"opencode" as AcpAgent} active={partnerBackend === "opencode"} onBusy={setExternalBusy} onSettingsControllerChange={updateOpenCodeSettings} />
@@ -5363,7 +5370,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           </div>
         </div>
       )}
-      {showSettings && appSettings && (
+      {!exhibition && showSettings && appSettings && (
         <SettingsModal
           initialTab={settingsInitialTab}
           settings={appSettings}

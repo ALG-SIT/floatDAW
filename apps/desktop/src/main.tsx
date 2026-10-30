@@ -7,6 +7,7 @@ import { installRemoteBackend } from "./remoteBackend";
 import { installUiHealth } from "./uiHealth";
 import { installAutomationHooks } from "./automationHooks";
 import { installTheme } from "./theme";
+import { exhibitionLanguage } from "./exhibitionLocale";
 import { OverlayScrollbars } from "./OverlayScrollbars";
 import "./styles.css";
 import "./song-map.css";
@@ -43,7 +44,7 @@ const pluginEditorInstance = params?.get("plugin-editor") || params?.get("plugin
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <I18nProvider>
+    <I18nProvider initialLanguage={params?.get("exhibitionDaw") === "1" ? exhibitionLanguage(params.get("exhibitionLang")) : undefined}>
       <OverlayScrollbars />
       {pluginEditorInstance ? (
         <PluginEditorPage instanceId={pluginEditorInstance} />

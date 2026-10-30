@@ -11,6 +11,7 @@ import type { ActivityEntry, PartnerActivity } from "../partnerActivity";
 import type { KeyboardEvent } from "react";
 import type { MessageKey } from "../locales/en";
 import "../acp.css";
+import { exhibitionStartTicket, runExhibitionPartner, type ExhibitionContext, type ExhibitionProgress } from "../exhibition";
 const request = <T,>(value: object): Promise<T> => invoke<T>("acp_request", { request: value });
 const advertised = (value: unknown): boolean => value !== null && typeof value === "object" && !Array.isArray(value);
 
@@ -76,7 +77,7 @@ function acpTimeline(entries: AcpEntry[], settled: ReturnType<typeof emptyAcpVie
   return { requestId: "acp", entries: timeline, stage: "finished" };
 }
 
-export default function ExternalPartnerPanel({ agent, active, onBusy, onSettingsControllerChange }: { agent: AcpAgent; active: boolean; onBusy: (busy: boolean) => void; onSettingsControllerChange?: (controller: AcpSettingsController | null) => void }) {
+export default function ExternalPartnerPanel({ agent, active, onBusy, onSettingsControllerChange, exhibition = false, locked = false }: { agent: AcpAgent; active: boolean; onBusy: (busy: boolean) => void; onSettingsControllerChange?: (controller: AcpSettingsController | null) => void; exhibition?: boolean; locked?: boolean }) {
   const { t } = useI18n();
   const [session, setSession] = useState<AcpSession | null>(null);
   const [sessionId, setSessionId] = useState("");
@@ -100,6 +101,13 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
   const sessionHistory = useRef(new Map<string, AcpEntry[]>());
   const [commandIndex, setCommandIndex] = useState(0);
   const follow = useRef(true);
+  const exhibitionStarted = useRef(false);
+  const exhibitionContext = useRef<ExhibitionContext | null>(null);
+  const exhibitionIntentionalStop = useRef(false);
+  const reportExhibition = useCallback(async (progress: ExhibitionProgress) => {
+    const response = await fetch("/exhibition/progress", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(progress) });
+    if (!response.ok) throw new Error("展示の進行情報を送れませんでした。");
+  }, []);
   const label = acpAgentLabel(agent);
   const ready = Boolean(session?.session && view.connected && view.authKind !== "none");
   useEffect(() => {
@@ -118,12 +126,18 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
         if (result.events.length) {
           setView(previous => applyAcpEvents(previous, result.events));
         }
-        if (!result.connected) { setView(previous => ({ ...previous, connected: false, permissions: [], loginRunning: false, loginOutput: "" })); return; }
-      } catch (e) { if (!stopped) { setError(String(e)); setView(previous => ({ ...previous, connected: false, permissions: [], loginRunning: false, loginOutput: "" })); } return; }
+        if (exhibition && result.events.some(event => typeof event === "object" && event !== null && "type" in event && event.type === "permission")) {
+          if (exhibitionContext.current) await reportExhibition({ runtimeId: exhibitionContext.current.runtimeId, failed: true });
+          await request({ action: "disconnect", connection: session.connection });
+        }
+        if (!result.connected) { setView(previous => ({ ...previous, connected: false, permissions: [], loginRunning: false, loginOutput: "" }));
+          if (exhibitionContext.current && !exhibitionIntentionalStop.current) void reportExhibition({ runtimeId: exhibitionContext.current.runtimeId, failed: true }).catch(() => {});
+          return; }
+      } catch (e) { if (!stopped) { if (!exhibitionIntentionalStop.current) setError(String(e)); setView(previous => ({ ...previous, connected: false, permissions: [], loginRunning: false, loginOutput: "" })); } return; }
       if (!stopped) timer = setTimeout(() => void poll(), 250);
     };
     void poll(); return () => { stopped = true; clearTimeout(timer); };
-  }, [session, switchingSession]);
+  }, [session, switchingSession, exhibition, reportExhibition]);
   useEffect(() => {
     if (!session?.session) { setSessions([]); setSessionListSupported(false); return; }
     const capabilities = session.initialize.agentCapabilities;
@@ -144,6 +158,36 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
     try { await work(); } catch (e) { if (live.current && !stopping.current) setError(String(e)); }
     finally { operation.current = false; if (live.current) setBusy(false); onBusy(false); }
   }, [onBusy]);
+  useEffect(() => {
+    if (!exhibition || !active || agent !== "codex" || exhibitionStarted.current) return;
+    exhibitionStarted.current = true;
+    void run(async () => {
+      try {
+        const response = await fetch("/exhibition/context", { method: "POST", headers: { "X-Exhibition-Start": exhibitionStartTicket() ?? "" } });
+        if (!response.ok) throw new Error("展示セッションがありません。");
+        const context: ExhibitionContext = await response.json();
+        exhibitionContext.current = context;
+        setConsent(context.cloudConsent);
+        await runExhibitionPartner(context, {
+          request,
+          connected(result) {
+            if (!live.current) { void request({ action: "disconnect", connection: result.connection }); throw new Error("展示画面を閉じました。"); }
+            connection.current = result.connection;
+            setSession(result); setSessionId(result.session_id ?? "");
+            setView({ ...emptyAcpView(), model: acpModel(result.session), configs: acpConfigs(result.session) });
+          },
+          configured(result) { setView(previous => ({ ...previous, model: acpModel(result), configs: acpConfigs(result) })); },
+          message(text) { setView(previous => ({ ...previous, settled: null, entries: [...previous.entries, { id: crypto.randomUUID(), kind: "user", text }] })); },
+          progress: reportExhibition,
+          observe: () => invoke("query_state"),
+          intentionalStop: () => { exhibitionIntentionalStop.current = true; },
+        });
+      } catch (error) {
+        if (exhibitionContext.current) await reportExhibition({ runtimeId: exhibitionContext.current.runtimeId, failed: true }).catch(() => {});
+        throw error;
+      }
+    });
+  }, [exhibition, active, agent, run, reportExhibition]);
   const setModel = useCallback((value: string) => {
     const model = view.model;
     if (!model || !session || busy || !ready) return;
@@ -255,7 +299,7 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
     if (entry.kind === "tool" && last?.[0].kind === "tool") last.push(entry);
     else groups.push([entry]);
   }
-  return <div className="acp-panel" hidden={!active}>
+  return <fieldset disabled={locked} className="acp-panel" hidden={!active} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
     {session && <div className="acp-session-bar">
       <span className="acp-session-status" data-connected={ready} role="status">{view.connected ? (ready ? `${t("acp.connected")}${view.authLabel ? ` · ${view.authLabel}` : ""}` : (view.authLabel || (error && !/auth|login/i.test(error) ? t("acp.stepFailed") : t("acp.loginRequired")))) : t("acp.disconnected")}</span>
       {!view.connected && <button type="button" className="acp-reconnect" disabled={busy} onClick={reconnect}>{t("acp.reconnect")}</button>}
@@ -364,7 +408,7 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
           : <button className="acp-send" type="submit" aria-label={t("partner.send")} title={t("partner.send")} disabled={!ready || !prompt.trim()}><Icon name="send" /></button>}
       </div>
     </PartnerComposer>
-  </div>;
+  </fieldset>;
 }
 
 function objectConfigResult(value: unknown): Record<string, unknown> {

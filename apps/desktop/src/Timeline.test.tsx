@@ -1,7 +1,19 @@
 import { describe, expect, it } from "vitest";
 import { renderToString } from "react-dom/server";
-import Timeline, { timelineContentHeight, timelineTempoViewport, timelineLoopPixels } from "./Timeline";
+import Timeline, { followTimelinePlayhead, timelineContentHeight, timelineTempoViewport, timelineLoopPixels } from "./Timeline";
 import type { ClipDetail, TrackDetail } from "./types";
+
+describe("Transport follow at timeline bounds", () => {
+  it("keeps the same state when a whole song fits and its playhead reaches the right edge", () => {
+    const view = { startSample: 0, samplesPerPixel: 1 };
+    expect(followTimelinePlayhead(view, 990, 1050, 1000)).toBe(view);
+  });
+  it("stays stable at the final scroll position after scrolling to the song end", () => {
+    const view = { startSample: 9000, samplesPerPixel: 1 };
+    expect(followTimelinePlayhead(view, 9990, 1000, 10000)).toBe(view);
+    expect(followTimelinePlayhead({ ...view, startSample: 0 }, 5000, 1000, 10000).startSample).toBe(4850);
+  });
+});
 
 function clip(clipId: string, start: number, len: number): ClipDetail {
   return {

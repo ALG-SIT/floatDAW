@@ -1770,6 +1770,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "tao",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
@@ -1783,6 +1784,7 @@ dependencies = [
  "uuid",
  "walkdir",
  "windows-sys 0.61.2",
+ "wry",
  "zeroize",
 ]
 

@@ -100,6 +100,8 @@ FloatのACPセッションには、上記のプラグイン専用ツールを渡
 
 ## OSごとの対応
 
+芝浦祭向けの開始ボタン・新規作曲・再生の反復展示は[ライブ作曲デモ](../exhibition_demo.md)を参照する。作曲はこのAIパートナーのCodex ACP接続を使う。
+
 共通APIの引数、画像形式、権限、revision検査はOSに依存しない。`open_plugin_editor`の`computer_use.available`と`reason`で専用画面操作の利用可否を確認する。macOS 14.4以降ではScreenCaptureKit、Windows 10 version 1903以降／11ではWindows Graphics CaptureでGPU描画を取得する。どちらもプラグインホスト自身のウィンドウを対象にする。WindowsではD3D11のフレームからクライアント領域を切り出し、DPIの異なる環境でも画像左上原点の座標を使う。入力は所有する子ウィンドウへ送り、システム全体の入力注入は使わない。
 
 AUはmacOS専用で、AUの`.floatsound`をWindowsのVST3へ読み込むことはできない。WindowsではVST3の音色保存を使う。OS固有の取得・入力は`float-plugin-sandbox`のnative adapterへ閉じ込め、PartnerとMCPは共通の操作契約を使う。Linuxとheadlessにはネイティブ画面操作を提供しない。Windowsの描画・入力の実機検証はWindows環境で行う。

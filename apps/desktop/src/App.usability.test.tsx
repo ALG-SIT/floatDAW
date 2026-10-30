@@ -215,3 +215,21 @@ it("add-track Master with an existing master issues no command and selects the e
   const masterHeader = Array.from(host.querySelectorAll<HTMLElement>(".track-header")).find(el => el.getAttribute("aria-label")?.startsWith("Master, "))!;
   expect(masterHeader.classList.contains("selected") || masterHeader.getAttribute("aria-current") === "true").toBe(true);
 });
+
+it("keeps the exhibition language when host preferences use another language", async () => {
+  await act(async () => root.unmount());
+  root = createRoot(host);
+  const original = vi.mocked(invoke).getMockImplementation();
+  vi.mocked(invoke).mockImplementation(async (command, args) => command === "get_app_settings"
+    ? { general: { language: "ja", theme: "system", terminology_mode: "friendly" } }
+    : original?.(command, args) ?? null);
+  window.history.replaceState(null, "", "/?exhibitionDaw=1&exhibitionReadOnly=1&exhibitionShowcase=1&exhibitionLang=en");
+  try {
+    await act(async () => root.render(<I18nProvider initialLanguage="en"><App skipProjectStart /></I18nProvider>));
+    expect(document.documentElement.lang).toBe("en");
+    expect(host.textContent).toContain("Created by Claude Opus 5.5.");
+    expect(host.textContent).not.toContain("ClaudeVoc");
+  } finally {
+    window.history.replaceState(null, "", "/");
+  }
+});

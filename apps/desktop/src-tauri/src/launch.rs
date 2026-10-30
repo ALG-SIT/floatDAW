@@ -25,6 +25,8 @@ pub struct LaunchArgs {
     pub non_interactive: bool,
     /// Do not create a window or initialize Tauri at all. Implies `non_interactive`.
     pub headless: bool,
+    /// Own native editor windows for the exhibition, without a main window.
+    pub exhibition_worker: bool,
     /// Autosave policy after an unclean shutdown.
     pub on_unclean: UncleanShutdownPolicy,
     /// Validated-backup policy.
@@ -46,6 +48,7 @@ impl Default for LaunchArgs {
             no_audio: false,
             non_interactive: false,
             headless: false,
+            exhibition_worker: false,
             on_unclean: UncleanShutdownPolicy::Discard,
             on_backup: BackupPolicy::Abort,
             automation_dir: None,
@@ -111,6 +114,11 @@ impl LaunchArgs {
                     result.automation = true;
                 }
                 "--automation" => result.automation = true,
+                "--exhibition-worker" => {
+                    result.exhibition_worker = true;
+                    result.non_interactive = true;
+                    result.automation = true;
+                }
                 "--automation-dir" => {
                     result.automation_dir = Some(PathBuf::from(value("--automation-dir")?));
                 }
@@ -170,6 +178,13 @@ impl LaunchArgs {
         if result.mcp_stdio && result.project.is_none() {
             return Err(LaunchArgsError::McpProjectRequired);
         }
+        if result.exhibition_worker && (result.headless || result.mcp_stdio) {
+            return Err(LaunchArgsError::InvalidValue {
+                flag: "--exhibition-worker".to_owned(),
+                value: "headless/stdio".to_owned(),
+                expected: "native desktop runtime",
+            });
+        }
         if result.non_interactive && result.project.is_none() && !result.mcp_stdio {
             return Err(LaunchArgsError::ProjectRequired);
         }
@@ -194,6 +209,15 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<LaunchArgs, LaunchArgsError> {
         LaunchArgs::parse(args.iter().map(|s| (*s).to_owned()), false)
+    }
+
+    #[test]
+    fn exhibition_worker_requires_a_project_and_keeps_the_native_shell() {
+        assert!(parse(&["--exhibition-worker"]).is_err());
+        assert!(parse(&["--exhibition-worker", "--headless", "--project", "p"]).is_err());
+        let args = parse(&["--exhibition-worker", "--project", "p"]).unwrap();
+        assert!(args.exhibition_worker && args.automation && args.non_interactive);
+        assert!(!args.headless);
     }
 
     #[test]
