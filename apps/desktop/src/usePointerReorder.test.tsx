@@ -108,3 +108,23 @@ describe("usePointerReorder", () => {
     expect(onReorder).not.toHaveBeenCalled();
   });
 });
+
+it("allows a fresh pointer click immediately after a cancelled drag", () => {
+  const host = document.createElement("div"); document.body.append(host);
+  const root = createRoot(host);
+  const onOpen = vi.fn();
+  const items = [{ id: "one", name: "one" }, { id: "two", name: "two" }];
+  try {
+    act(() => root.render(<Harness items={items} busy={false} onReorder={() => {}} onOpen={onOpen} />));
+    const button = host.querySelector("button")!;
+    act(() => button.dispatchEvent(pointer("pointerdown", { x: 0 })));
+    act(() => host.firstElementChild!.dispatchEvent(pointer("pointermove", { x: 8 })));
+    act(() => host.firstElementChild!.dispatchEvent(pointer("pointerup", { x: 8 })));
+    act(() => button.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 })));
+    expect(onOpen).not.toHaveBeenCalled();
+    act(() => button.dispatchEvent(pointer("pointerdown", { x: 8 })));
+    act(() => host.firstElementChild!.dispatchEvent(pointer("pointerup", { x: 8 })));
+    act(() => button.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 })));
+    expect(onOpen).toHaveBeenCalledTimes(1);
+  } finally { act(() => root.unmount()); host.remove(); }
+});

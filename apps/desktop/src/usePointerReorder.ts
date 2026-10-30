@@ -157,6 +157,8 @@ export function usePointerReorder<T>({ items, scopeKey, disabled, getId, onReord
     style: { touchAction: "none" as const },
     onPointerDown: (event: ReactPointerEvent<HTMLElement>) => {
       if (disabled || !event.isPrimary || event.button !== 0 || index < 0 || index >= items.length) return;
+      // A new deliberate click must not inherit the previous drag's click guard.
+      draggedAtRef.current = 0;
       const handle = event.currentTarget;
       sessionRef.current = {
         pointerId: event.pointerId,
