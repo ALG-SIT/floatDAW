@@ -569,6 +569,23 @@ int float_native_editor_snapshot(void *raw, const char *path, int *width, int *h
                     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.005, true);
                 if (!capturedReady || !captured) return 0;
                 NSData *png = [captured representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                // Detailed editors (e.g. Kontakt browsers) can exceed the 512 KiB PNG budget at full
+                // size. Coordinates are normalized, so shrink the image instead of failing the snapshot.
+                for (int attempt = 0; png && png.length > 512 * 1024 && attempt < 6; ++attempt) {
+                    NSInteger nw = MAX(1, (NSInteger)std::floor(captured.pixelsWide * 0.85));
+                    NSInteger nh = MAX(1, (NSInteger)std::floor(captured.pixelsHigh * 0.85));
+                    NSBitmapImageRep *smaller = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:nw pixelsHigh:nh bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+                    if (!smaller) break;
+                    smaller.size = NSMakeSize(nw, nh);
+                    [NSGraphicsContext saveGraphicsState];
+                    NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:smaller];
+                    [NSGraphicsContext setCurrentContext:ctx];
+                    ctx.imageInterpolation = NSImageInterpolationHigh;
+                    [captured drawInRect:NSMakeRect(0, 0, nw, nh) fromRect:NSZeroRect operation:NSCompositingOperationCopy fraction:1.0 respectFlipped:NO hints:nil];
+                    [NSGraphicsContext restoreGraphicsState];
+                    captured = smaller;
+                    png = [captured representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                }
                 NSString *filename = [[NSString alloc] initWithUTF8String:path];
                 if (!png || png.length > 512 * 1024 || !filename || ![png writeToFile:filename atomically:YES]) return 0;
                 if (width) *width = (int)captured.pixelsWide;
