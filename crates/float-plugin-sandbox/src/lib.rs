@@ -18,6 +18,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod editor_stacking;
+#[cfg(test)]
+mod offline_reset_tests;
 pub mod protocol_v2;
 #[cfg(test)]
 mod protocol_v2_tests;
@@ -3651,15 +3653,18 @@ impl SandboxGainChain {
         self.offline_render_base.store(base, Ordering::Release);
         self.last_block_valid.store(false, Ordering::Release);
         self.last_block_frames.store(0, Ordering::Release);
-        // Clear held voices on instruments before the first new render event.
+        // Clear held voices only on MIDI receivers before the first new render event.
         // AudioUnitReset/VST3 control-thread activation cycling also resets DSP, but some
-        // sample instruments keep voices alive across those lifecycle calls.
-        for channel in 0..16_u8 {
-            for controller in [120_u8, 123_u8] {
-                let _ = self.push_midi_event(SandboxMidiEvent {
-                    sample_offset: 0,
-                    data: [0xB0 | channel, controller, 0],
-                });
+        // sample instruments keep voices alive across those lifecycle calls. Audio-only
+        // effects cannot accept these controllers (AU returns an unsupported MIDI call).
+        if self.accepts_midi {
+            for channel in 0..16_u8 {
+                for controller in [120_u8, 123_u8] {
+                    let _ = self.push_midi_event(SandboxMidiEvent {
+                        sample_offset: 0,
+                        data: [0xB0 | channel, controller, 0],
+                    });
+                }
             }
         }
         Ok(())
