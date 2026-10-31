@@ -399,6 +399,16 @@ impl TransportControl {
         true
     }
 
+    pub(crate) fn note_live_input(&self) {
+        self.shared
+            .live_input_revision
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn live_input_revision(&self) -> u64 {
+        self.shared.live_input_revision.load(Ordering::Acquire)
+    }
+
     /// Returns whether RT is currently advancing.
     pub fn is_playing(&self) -> bool {
         self.shared.playing()
@@ -509,6 +519,7 @@ pub(crate) struct TransportState {
     position: AtomicU64,
     seek_epoch: AtomicU64,
     stop_epoch: AtomicU64,
+    live_input_revision: AtomicU64,
     loop_enabled: AtomicBool,
     loop_start: AtomicU64,
     loop_end: AtomicU64,
@@ -524,6 +535,7 @@ impl TransportState {
             position: AtomicU64::new(0),
             seek_epoch: AtomicU64::new(0),
             stop_epoch: AtomicU64::new(0),
+            live_input_revision: AtomicU64::new(0),
             loop_enabled: AtomicBool::new(false),
             loop_start: AtomicU64::new(0),
             loop_end: AtomicU64::new(0),

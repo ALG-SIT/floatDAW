@@ -11229,6 +11229,13 @@ impl EngineServiceThread {
         block_frames: u32,
         event: BlockEvent,
     ) -> Result<(), EngineServiceThreadError> {
+        // Observe ingress before queuing: the service may be busy capturing state.
+        if !matches!(
+            event.event,
+            RtEvent::SetParam { .. } | RtEvent::SetPluginParam { .. }
+        ) {
+            self.transport.note_live_input();
+        }
         let (response, result) = mpsc::sync_channel(1);
         self.requests
             .send(ServiceRequest::SendEvent {
@@ -12080,7 +12087,14 @@ fn dispatch_plugin_capture(
             .runtime
             .capture_controls_ready_for(target.effect.id())
         {
-            target.editor_token = target.chain.editor_capture_token_after_settlement();
+            target.editor_token = if service
+                .runtime
+                .rearm_sandbox_capture_guarded(target.effect.id())
+            {
+                target.chain.editor_capture_token_after_settlement()
+            } else {
+                None
+            };
         }
     }
     let job_targets = origins.clone();
@@ -12857,6 +12871,10 @@ mod async_plugin_capture_tests {
         let preset = epochs.preset(one);
         let processor = crate::NativePluginEditor {
             chain: Arc::new(float_plugin_sandbox::SandboxGainChain::local_fallback(0)),
+            capture_runtime: None,
+            capture_graph: None,
+            timeline_ledger: None,
+            live_notes: Arc::from([]),
         };
         let fence = PluginEditorGestureFence {
             instance: one,
@@ -12946,9 +12964,17 @@ mod async_plugin_capture_tests {
         let instance = InstanceId::from_uuid(uuid::Uuid::from_u128(0xac02));
         let original = crate::NativePluginEditor {
             chain: Arc::new(float_plugin_sandbox::SandboxGainChain::local_fallback(0)),
+            capture_runtime: None,
+            capture_graph: None,
+            timeline_ledger: None,
+            live_notes: Arc::from([]),
         };
         let replacement = crate::NativePluginEditor {
             chain: Arc::new(float_plugin_sandbox::SandboxGainChain::local_fallback(0)),
+            capture_runtime: None,
+            capture_graph: None,
+            timeline_ledger: None,
+            live_notes: Arc::from([]),
         };
         let epochs = PluginEditorEpochs::default();
         let fence = PluginEditorGestureFence {
@@ -12980,6 +13006,10 @@ mod async_plugin_capture_tests {
         let instance = InstanceId::from_uuid(uuid::Uuid::from_u128(0xac02));
         let processor = crate::NativePluginEditor {
             chain: Arc::new(float_plugin_sandbox::SandboxGainChain::local_fallback(0)),
+            capture_runtime: None,
+            capture_graph: None,
+            timeline_ledger: None,
+            live_notes: Arc::from([]),
         };
         let fence = PluginEditorGestureFence {
             instance,
@@ -13007,6 +13037,10 @@ mod async_plugin_capture_tests {
         let mut replaced_processor = fence.clone();
         replaced_processor.processor = crate::NativePluginEditor {
             chain: Arc::new(float_plugin_sandbox::SandboxGainChain::local_fallback(0)),
+            capture_runtime: None,
+            capture_graph: None,
+            timeline_ledger: None,
+            live_notes: Arc::from([]),
         };
         assert!(!fence.same_target_epoch(&replaced_processor));
     }

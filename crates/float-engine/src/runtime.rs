@@ -205,7 +205,7 @@ struct GraphRuntime {
     retained_program_invalidated: AtomicBool,
 }
 
-struct RtMetricsProbe {
+pub(crate) struct RtMetricsProbe {
     processed_blocks: AtomicU64,
     callback_active: AtomicBool,
     capture_callback_gate: AtomicU8,
@@ -260,6 +260,24 @@ impl FrozenTransportIdentity {
 // nonRT capture transaction. A CAS, not an is_active sample,
 // closes the admission race. No callback waits or takes a lock.
 pub(crate) struct PluginControlCaptureGuard(Arc<RtMetricsProbe>);
+impl PluginControlCaptureGuard {
+    pub(crate) fn begin(metrics: &Arc<RtMetricsProbe>) -> Option<Self> {
+        let previous = metrics.capture_callback_gate.fetch_or(2, Ordering::AcqRel);
+        if previous & 2 != 0 {
+            return None;
+        }
+        let guard = Self(Arc::clone(metrics));
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while metrics.capture_callback_gate.load(Ordering::Acquire) & 1 != 0 {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::yield_now();
+        }
+        Some(guard)
+    }
+}
+
 impl Drop for PluginControlCaptureGuard {
     fn drop(&mut self) {
         self.0
@@ -269,7 +287,7 @@ impl Drop for PluginControlCaptureGuard {
 }
 
 impl RtMetricsProbe {
-    fn new(sample_rate: u32) -> Self {
+    pub(crate) fn new(sample_rate: u32) -> Self {
         Self {
             processed_blocks: AtomicU64::new(0),
             callback_active: AtomicBool::new(false),
@@ -1123,7 +1141,10 @@ impl PlaybackRuntime {
         &self,
         instance: InstanceId,
     ) -> Option<crate::NativePluginEditor> {
-        self.graph.current.get().native_plugin_editor(instance)
+        let mut editor = self.graph.current.get().native_plugin_editor(instance)?;
+        editor.capture_runtime = Some((self.transport.clone(), Arc::clone(&self.rt_metrics)));
+        editor.capture_graph = Some((Arc::downgrade(&self.graph.current), instance));
+        Some(editor)
     }
 
     /// Captures live external plug-in states while holding stopped transport.
@@ -1163,12 +1184,15 @@ impl PlaybackRuntime {
             .into_iter()
             .partition(|instance| self.event_sender.has_pending_for(*instance));
         let mut capture = if pending.is_empty() {
-            self.graph.current.get().capture_external_plugin_states()
+            self.graph
+                .current
+                .get()
+                .capture_external_plugin_states_quiescent(None, Some(&self.transport))
         } else {
             self.graph
                 .current
                 .get()
-                .capture_external_plugin_states_matching(Some(&eligible))
+                .capture_external_plugin_states_quiescent(Some(&eligible), Some(&self.transport))
         };
         capture.failed_instances.extend(pending);
         capture
@@ -1216,7 +1240,7 @@ impl PlaybackRuntime {
             .graph
             .current
             .get()
-            .capture_external_plugin_states_matching(Some(instances));
+            .capture_external_plugin_states_quiescent(Some(instances), Some(&self.transport));
         Some((guard, control_guard, captured))
     }
 
@@ -1249,29 +1273,27 @@ impl PlaybackRuntime {
             .copied()
             .filter(|instance| !recover_unknown || *instance != selected)
             .collect::<Vec<_>>();
-        let captured = graph.capture_external_plugin_states_matching(Some(&required));
+        let captured =
+            graph.capture_external_plugin_states_quiescent(Some(&required), Some(&self.transport));
         Some((guard, control_guard, captured, recover_unknown))
     }
 
     pub(crate) fn begin_plugin_control_capture(&self) -> Option<PluginControlCaptureGuard> {
-        let previous = self
-            .rt_metrics
-            .capture_callback_gate
-            .fetch_or(2, Ordering::AcqRel);
-        if previous & 2 != 0 {
-            return None;
-        }
-        let guard = PluginControlCaptureGuard(Arc::clone(&self.rt_metrics));
-        while self
-            .rt_metrics
-            .capture_callback_gate
-            .load(Ordering::Acquire)
-            & 1
-            != 0
-        {
-            std::thread::yield_now();
-        }
-        Some(guard)
+        PluginControlCaptureGuard::begin(&self.rt_metrics)
+    }
+
+    pub(crate) fn rearm_sandbox_capture_guarded(&self, instance: InstanceId) -> bool {
+        let Some(editor) = self.graph.current.get().native_plugin_editor(instance) else {
+            return false;
+        };
+        let revision = self.transport.live_input_revision();
+        editor
+            .chain
+            .rearm_input_gap_for_capture(
+                || editor.clear_external_notes(),
+                || self.transport.live_input_revision() == revision,
+            )
+            .is_ok()
     }
 
     pub(crate) fn capture_controls_ready_for(&self, instance: InstanceId) -> bool {
