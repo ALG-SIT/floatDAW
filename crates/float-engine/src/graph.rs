@@ -2980,7 +2980,7 @@ impl GraphCompiler {
                 live_notes: (0..TIMELINE_MIDI_NOTE_STATES)
                     .map(|_| AtomicU16::new(0))
                     .collect::<Vec<_>>()
-                    .into_boxed_slice(),
+                    .into(),
                 live_midi_reset: AtomicU8::new(0),
                 live_builtin_reset_done: AtomicBool::new(false),
                 pending_builtin_midi_reset: AtomicBool::new(false),
@@ -5125,14 +5125,24 @@ impl CompiledGraph {
     ) -> Option<crate::NativePluginEditor> {
         self.tracks
             .iter()
-            .flat_map(|track| &track.processors)
-            .find_map(|processor| {
+            .flat_map(|track| {
+                track
+                    .processors
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, processor)| (track, index, processor))
+            })
+            .find_map(|(track, index, processor)| {
                 if processor.instance_id != instance {
                     return None;
                 }
                 match &processor.processor {
                     CompiledProcessorKind::SandboxGain(chain) => Some(crate::NativePluginEditor {
                         chain: Arc::clone(chain),
+                        capture_runtime: None,
+                        capture_graph: None,
+                        timeline_ledger: track.timeline_midi_ledgers[index].clone(),
+                        live_notes: Arc::clone(&track.live_notes),
                     }),
                     _ => None,
                 }
@@ -5177,13 +5187,23 @@ impl CompiledGraph {
     }
 
     /// Captures every live external processor's opaque state outside the RT path.
+    #[cfg(test)]
     pub(crate) fn capture_external_plugin_states(&self) -> ExternalPluginStateCapture {
         self.capture_external_plugin_states_matching(None)
     }
 
+    #[cfg(test)]
     pub(crate) fn capture_external_plugin_states_matching(
         &self,
         instances: Option<&[InstanceId]>,
+    ) -> ExternalPluginStateCapture {
+        self.capture_external_plugin_states_quiescent(instances, None)
+    }
+
+    pub(crate) fn capture_external_plugin_states_quiescent(
+        &self,
+        instances: Option<&[InstanceId]>,
+        transport: Option<&crate::TransportControl>,
     ) -> ExternalPluginStateCapture {
         let mut states = Vec::new();
         let mut failed_instances = Vec::new();
@@ -5203,6 +5223,24 @@ impl CompiledGraph {
                         ) {
                             failed_instances.push(processor.instance_id);
                             continue;
+                        }
+                        if chain.has_input_gap()
+                            && let Some(transport) = transport
+                        {
+                            let revision = transport.live_input_revision();
+                            let editor = self
+                                .native_plugin_editor(processor.instance_id)
+                                .expect("existing processor");
+                            if chain
+                                .rearm_input_gap_for_capture(
+                                    || editor.clear_external_notes(),
+                                    || transport.live_input_revision() == revision,
+                                )
+                                .is_err()
+                            {
+                                failed_instances.push(processor.instance_id);
+                                continue;
+                            }
                         }
                         let Some(token) = chain.editor_capture_token_after_settlement() else {
                             failed_instances.push(processor.instance_id);
@@ -8364,7 +8402,7 @@ struct CompiledTrack {
     processors: Vec<CompiledProcessor>,
     instrument_processors: Vec<usize>,
     /// Counts live key presses by channel; updated by the single RT event consumer.
-    live_notes: Box<[AtomicU16]>,
+    live_notes: Arc<[AtomicU16]>,
     /// 0 normal, 1 reset requested, 2 reset complete until this chunk drains old events.
     live_midi_reset: AtomicU8,
     live_builtin_reset_done: AtomicBool,
@@ -9541,13 +9579,13 @@ struct CompiledProcessor {
     previewed: AtomicBool,
 }
 
-struct TimelineMidiLedger {
-    note_counts: Box<[AtomicU32; TIMELINE_MIDI_NOTE_STATES]>,
-    sustain: AtomicU16,
+pub(crate) struct TimelineMidiLedger {
+    pub(crate) note_counts: Box<[AtomicU32; TIMELINE_MIDI_NOTE_STATES]>,
+    pub(crate) sustain: AtomicU16,
 }
 
 impl TimelineMidiLedger {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             note_counts: Box::new(std::array::from_fn(|_| AtomicU32::new(0))),
             sustain: AtomicU16::new(0),

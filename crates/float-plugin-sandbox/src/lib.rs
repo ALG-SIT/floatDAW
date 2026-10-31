@@ -1604,6 +1604,7 @@ pub struct SandboxEditorCaptureToken {
     vendor_sequence: u64,
     recovery_generation: u64,
     control_input_sequence: u64,
+    midi_input_revision: u64,
 }
 
 impl SandboxEditorCaptureToken {
@@ -1747,6 +1748,15 @@ fn valid_context_subspan_packet(
             == Some(context.delivery_render_start)
 }
 
+// Reuse the existing atomic admission fence while a guarded capture rebases
+// the producer. A prior publisher makes acquisition fail; no RT caller waits.
+struct CaptureSubmissionFence<'a>(&'a AtomicUsize);
+impl Drop for CaptureSubmissionFence<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_and(!ACTIVATION_CLOSED, Ordering::Release);
+    }
+}
+
 /// Wait-free host-side bridge for one stereo sandbox tenant.
 pub struct SandboxGainChain {
     latency_samples: u32,
@@ -1775,6 +1785,8 @@ pub struct SandboxGainChain {
     #[cfg(feature = "test-activation-publisher")]
     validated_watermark_for_test: AtomicU64,
     quiesce_recreate_required: std::sync::atomic::AtomicBool,
+    capture_gap_latched: std::sync::atomic::AtomicBool,
+    midi_input_revision: AtomicU64,
     stream_epoch: AtomicU64,
     render_cursor: AtomicU64,
     output_sequence: AtomicU64,
@@ -3366,6 +3378,8 @@ impl SandboxGainChain {
             #[cfg(feature = "test-activation-publisher")]
             validated_watermark_for_test: AtomicU64::new(0),
             quiesce_recreate_required: std::sync::atomic::AtomicBool::new(false),
+            capture_gap_latched: std::sync::atomic::AtomicBool::new(false),
+            midi_input_revision: AtomicU64::new(0),
             stream_epoch: AtomicU64::new(1),
             render_cursor: AtomicU64::new(0),
             output_sequence: AtomicU64::new(0),
@@ -3520,10 +3534,15 @@ impl SandboxGainChain {
         cmd: &str,
         timeout: Duration,
     ) -> Result<String, SandboxError> {
-        let _request_guard = self
-            .control_request_lock
-            .lock()
-            .map_err(|_| SandboxError::SharedMemory("control lock poisoned".to_owned()))?;
+        let _request_guard = if cmd == "silence_and_authorize_rebase\n" {
+            self.control_request_lock
+                .try_lock()
+                .map_err(|_| SandboxError::Unhealthy)?
+        } else {
+            self.control_request_lock
+                .lock()
+                .map_err(|_| SandboxError::SharedMemory("control lock poisoned".to_owned()))?
+        };
         let tx = self
             .control_tx
             .lock()
@@ -4348,9 +4367,173 @@ impl SandboxGainChain {
         self.editor_capture_token()
     }
 
+    /// Whether the latest receipt reports a sticky Audio IPC discontinuity.
+    pub fn has_input_gap(&self) -> bool {
+        let sequence = self.transport.output_sequence().load(Ordering::Acquire);
+        self.capture_gap_latched.load(Ordering::Acquire)
+            || (sequence != 0
+                && self
+                    .transport
+                    .read_output_header(sequence as usize % SANDBOX_RING_BLOCKS)
+                    .is_ok_and(|receipt| receipt.request_id == sequence && receipt.status == 2))
+    }
+
+    /// Re-arms only under the caller's stopped-transport and callback-exclusion guards.
+    /// `clear_notes` clears external note ledgers; `input_unchanged` must observe
+    /// live input at ingress, including input still waiting in a service queue.
+    /// A failed attempt remains latched until another successful rebase and receipt.
+    pub fn rearm_input_gap_for_capture(
+        &self,
+        clear_notes: impl FnOnce(),
+        input_unchanged: impl Fn() -> bool,
+    ) -> Result<(), SandboxError> {
+        if !self.has_input_gap() {
+            return Ok(());
+        }
+        if self.recovery_pending() {
+            return Err(SandboxError::Unhealthy);
+        }
+        self.submission_gate
+            .compare_exchange(0, ACTIVATION_CLOSED, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| SandboxError::Unhealthy)?;
+        let _submissions = CaptureSubmissionFence(&self.submission_gate);
+        let deadline = Instant::now() + Duration::from_millis(1800);
+        self.capture_gap_latched.store(true, Ordering::Release);
+        self.editor_uncertainty_revision
+            .fetch_add(1, Ordering::AcqRel);
+        let midi_revision = self.midi_input_revision.load(Ordering::Acquire);
+        // The worker command runs after its current render and retires skipped
+        // Ready slots at the barrier. Waiting for every Ready slot here would
+        // deadlock on precisely the abandoned blocks that caused InputGap.
+        let previous_sequence = self.input_sequence.load(Ordering::Acquire);
+        // Drain the final publication (including its parameter controls), not
+        // abandoned Ready slots. Its InputGap receipt is sufficient for rebase,
+        // but can never grant a capture token.
+        while self.transport.output_sequence().load(Ordering::Acquire) < previous_sequence {
+            if !input_unchanged()
+                || self.midi_input_revision.load(Ordering::Acquire) != midi_revision
+            {
+                return Err(SandboxError::SharedMemory(
+                    "live MIDI arrived during audio re-arm".into(),
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(SandboxError::SharedMemory(
+                    "audio re-arm timed out waiting for a clean receipt".into(),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let previous_slot = previous_sequence as usize % SANDBOX_RING_BLOCKS;
+        let offset = v2_header_offset(previous_slot);
+        let previous =
+            protocol_v2::Header::decode(&self.transport.mmap[offset..offset + V2_HEADER_BYTES])
+                .map_err(|_| SandboxError::Unhealthy)?;
+        let mut previous_transport = self
+            .transport
+            .try_read_transport_info(previous_slot)
+            .unwrap_or_default();
+        previous_transport.flags &= !(TRANSPORT_FLAG_PLAYING | TRANSPORT_FLAG_RECORDING);
+        self.stream_epoch.fetch_add(1, Ordering::AcqRel);
+        clear_notes();
+        let rebase = if self.cross_process {
+            let response = self
+                .send_command_and_wait_timeout(
+                    "silence_and_authorize_rebase\n",
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(750)),
+                )
+                .map_err(|error| {
+                    SandboxError::SharedMemory(format!(
+                        "audio re-arm worker acknowledgement failed: {error}"
+                    ))
+                })?;
+            if response != "ok" {
+                return Err(SandboxError::SharedMemory(response));
+            }
+            Ok(())
+        } else {
+            silence_and_authorize_capture_rebase(&self.transport, false, |_, _, _| Ok(()))
+                .map_err(SandboxError::SharedMemory)
+        };
+        rebase?;
+        // Retire staged old MIDI as well as published input. The worker has sent
+        // CC120/123 before rebase; old note-ons must never be replayed afterwards.
+        let next = self.input_sequence.load(Ordering::Acquire) + 1;
+        if !self.transport.reserve_event_staging_slot(next) {
+            return Err(SandboxError::Unhealthy);
+        }
+        // Keep accepted parameter controls, but discard old audition notes.
+        self.transport
+            .note_event_count(next as usize % SANDBOX_RING_BLOCKS)
+            .store(0, Ordering::Release);
+        self.last_block_valid.store(false, Ordering::Release);
+        for sample in &self.input_block {
+            sample.store(0, Ordering::Relaxed);
+        }
+        let frames = self.block_frames.min(64);
+        let fresh = self
+            .advance_input_sequence()
+            .ok_or(SandboxError::Unhealthy)?;
+        if fresh <= previous_sequence {
+            return Err(SandboxError::Unhealthy);
+        }
+        let slot = fresh as usize % SANDBOX_RING_BLOCKS;
+        self.transport
+            .write_transport_info(slot, &previous_transport);
+        self.capture_legacy_context(fresh, frames);
+        for (base, value) in [
+            (INPUT_TRANSPORT_EPOCH_BASE, previous.transport_epoch),
+            (INPUT_PLAN_REVISION_BASE, previous.plan_revision),
+            (INPUT_STATE_EPOCH_BASE, previous.state_epoch),
+        ] {
+            self.transport
+                .atomic_u64(base + slot * 8)
+                .store(value, Ordering::Release);
+        }
+        for bus in self.bus_inputs.iter().filter(|bus| bus.active) {
+            self.transport
+                .clear_bus_input(fresh, bus.index as usize, frames);
+        }
+        self.transport
+            .write_input(fresh, frames, &self.input_block, true, None);
+        if !self.cross_process {
+            self.process_locally(fresh, frames);
+        }
+        loop {
+            if !input_unchanged()
+                || self.midi_input_revision.load(Ordering::Acquire) != midi_revision
+            {
+                return Err(SandboxError::SharedMemory(
+                    "live MIDI arrived during audio re-arm".into(),
+                ));
+            }
+            if self.settled_control_input_sequence() == Some(fresh) {
+                // Receipt validation can overlap ingress. The final input check
+                // is the re-arm boundary; anything observed here keeps the gap.
+                if !input_unchanged()
+                    || self.midi_input_revision.load(Ordering::Acquire) != midi_revision
+                {
+                    return Err(SandboxError::SharedMemory(
+                        "live MIDI arrived during audio re-arm".into(),
+                    ));
+                }
+                self.capture_gap_latched.store(false, Ordering::Release);
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(SandboxError::SharedMemory(
+                    "audio re-arm timed out waiting for a clean receipt".into(),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Returns a drained editor boundary only after accepted controls have actually completed.
     pub fn editor_capture_token(&self) -> Option<SandboxEditorCaptureToken> {
-        if self.recovery_pending() {
+        if self.recovery_pending() || self.capture_gap_latched.load(Ordering::Acquire) {
             return None;
         }
         let control_input_sequence = self.settled_control_input_sequence()?;
@@ -4418,6 +4601,7 @@ impl SandboxGainChain {
                 .load(Ordering::Acquire),
             recovery_generation: self.recovery_generation.load(Ordering::Acquire),
             control_input_sequence,
+            midi_input_revision: self.midi_input_revision.load(Ordering::Acquire),
         })
     }
 
@@ -4471,6 +4655,7 @@ impl SandboxGainChain {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let read_sequence = self.editor_read_sequence.load(Ordering::Acquire);
         self.settled_control_input_sequence() == Some(token.control_input_sequence)
+            && self.midi_input_revision.load(Ordering::Acquire) == token.midi_input_revision
             && !gesture_state.uncertain
             && gesture_state.active.is_empty()
             && !gesture_state.consumer_pending
@@ -4486,6 +4671,7 @@ impl SandboxGainChain {
             && self.editor_restore_revision.load(Ordering::Acquire) == token.restore_revision
             && self.editor_uncertainty_revision.load(Ordering::Acquire)
                 == token.uncertainty_revision
+            && !self.capture_gap_latched.load(Ordering::Acquire)
             && !self.recovery_pending()
             && self.recovery_generation.load(Ordering::Acquire) == token.recovery_generation
     }
@@ -4814,6 +5000,7 @@ impl SandboxGainChain {
 
     /// Queues one sample-accurate raw MIDI event without allocation or locks.
     pub fn push_midi_event(&self, event: SandboxMidiEvent) -> bool {
+        self.midi_input_revision.fetch_add(1, Ordering::AcqRel);
         if self.recovery_phase.load(Ordering::Acquire) != RECOVERY_RUNNING {
             return false;
         }
@@ -6117,6 +6304,8 @@ enum PluginWorkerCommand {
     Parameter(u32, std::sync::mpsc::SyncSender<String>),
     RestoreProcessor(u32, f64, std::sync::mpsc::SyncSender<String>),
     AudioUnitReset(std::sync::mpsc::SyncSender<String>),
+    #[cfg_attr(not(feature = "au-child"), allow(dead_code))]
+    SilenceAndAuthorizeRebase(std::sync::mpsc::SyncSender<String>),
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     WindowClosed,
     WindowClosedSync(std::sync::mpsc::SyncSender<String>),
@@ -7811,6 +8000,9 @@ fn run_vst3_processor_worker(
                 PluginWorkerCommand::AudioUnitReset(response) => {
                     let _ = response.send("error VST3 reset must run on control thread".to_owned());
                 }
+                PluginWorkerCommand::SilenceAndAuthorizeRebase(response) => {
+                    let _ = response.send("error capture rebase unsupported for VST3".to_owned());
+                }
                 PluginWorkerCommand::WindowClosed => {
                     transport.push_editor_event(SandboxEditorEvent {
                         kind: SandboxEditorEventKind::WindowClosed,
@@ -9303,6 +9495,39 @@ pub fn run_vst3_audio_child_with_options(
     )
 }
 
+fn silence_and_authorize_capture_rebase(
+    transport: &SandboxTransport,
+    accepts_midi: bool,
+    mut send_midi: impl FnMut(u8, u8, u8) -> Result<(), String>,
+) -> Result<(), String> {
+    if !transport.begin_epoch_barrier() {
+        return Err("audio publications did not quiesce for the epoch barrier".to_owned());
+    }
+    // This command only silences notes. Never reset a vendor processor here:
+    // capture can repeat while a vendor is loading an instrument.
+    let result = (|| {
+        if accepts_midi {
+            for channel in 0..16_u8 {
+                for controller in [123, 120] {
+                    send_midi(0xb0 | channel, controller, 0)?;
+                }
+            }
+        }
+        Ok(())
+    })();
+    if result.is_ok() {
+        transport.retire_ready_inputs();
+        transport
+            .producer_rebase_authorized
+            .store(true, Ordering::Release);
+        transport
+            .producer_initialized
+            .store(false, Ordering::Release);
+    }
+    transport.end_epoch_barrier();
+    result
+}
+
 /// Runs an AUv2 AudioComponent audio child loop.
 #[cfg(feature = "au-child")]
 pub fn run_au_audio_child(path: impl AsRef<Path>, component_id: &str) -> Result<(), SandboxError> {
@@ -9313,6 +9538,7 @@ pub fn run_au_audio_child(path: impl AsRef<Path>, component_id: &str) -> Result<
 fn run_au_processor_worker(
     transport: Pin<Box<SandboxTransport>>,
     mut processor: float_au::AuProcessor,
+    accepts_midi: bool,
     command_rx: std::sync::mpsc::Receiver<PluginWorkerCommand>,
 ) -> Result<(), SandboxError> {
     let _scheduling = AudioWorkerScheduling::enter_pro_audio();
@@ -9383,6 +9609,24 @@ fn run_au_processor_worker(
                     } else {
                         Err("audio publications did not quiesce for the epoch barrier".to_owned())
                     };
+                    let _ = response.send(match result {
+                        Ok(()) => "ok".to_owned(),
+                        Err(error) => format!("error {error}"),
+                    });
+                }
+                PluginWorkerCommand::SilenceAndAuthorizeRebase(response) => {
+                    let result = silence_and_authorize_capture_rebase(
+                        &transport,
+                        accepts_midi,
+                        |status, controller, value| {
+                            processor
+                                .send_midi_event(status, controller, value, 0)
+                                .map_err(|error| error.to_string())
+                        },
+                    );
+                    if result.is_ok() {
+                        last_sequence = transport.retired_input_sequence().load(Ordering::Acquire);
+                    }
                     let _ = response.send(match result {
                         Ok(()) => "ok".to_owned(),
                         Err(error) => format!("error {error}"),
@@ -9799,7 +10043,8 @@ pub fn run_au_audio_child_with_options(
     let (worker_tx, worker_rx) = std::sync::mpsc::sync_channel(8);
     let worker_path = observer.path().to_path_buf();
     let worker = std::thread::spawn(move || {
-        let result = run_au_processor_worker(transport, processor, worker_rx);
+        let result =
+            run_au_processor_worker(transport, processor, descriptor.accepts_midi(), worker_rx);
         if let Err(error) = &result {
             eprintln!("float-plugin-host: processor worker stopped: {error}");
         }
@@ -9867,6 +10112,11 @@ pub fn run_au_audio_child_with_options(
                 "reset" => worker_request_pumping(
                     &worker_tx,
                     PluginWorkerCommand::AudioUnitReset,
+                    SANDBOX_CONTROL_TIMEOUT,
+                ),
+                "silence_and_authorize_rebase" => worker_request_pumping(
+                    &worker_tx,
+                    PluginWorkerCommand::SilenceAndAuthorizeRebase,
                     SANDBOX_CONTROL_TIMEOUT,
                 ),
                 "save" => worker_request_pumping(
@@ -14966,6 +15216,60 @@ mod editor_event_tests {
     }
 
     #[test]
+    fn capture_rebase_sends_all_notes_off_before_authorization_and_fresh_receipt() {
+        let owner = SandboxTransport::create(0).unwrap();
+        let worker = SandboxTransport::open(owner.path()).unwrap();
+        let publish = |sequence: u64, render: u64| {
+            let block = sequence as usize % SANDBOX_RING_BLOCKS;
+            make_input_ready(&owner, sequence, 64);
+            owner
+                .input_render_start(block)
+                .store(render, Ordering::Release);
+            owner.input_frame_count(block).store(64, Ordering::Release);
+            assert!(worker.begin_output_block(sequence));
+            worker.publish_output_block(sequence);
+            worker.read_output_header(block).unwrap().status
+        };
+        assert_eq!(publish(1, 0), 0);
+        assert_eq!(publish(3, 64), 2);
+        assert!(
+            silence_and_authorize_capture_rebase(&worker, true, |_, _, _| Err(
+                "MIDI release failed".into()
+            ))
+            .is_err()
+        );
+        assert_eq!(publish(4, 128), 2);
+        make_input_ready(&owner, 5, 64);
+        owner.input_sequence().store(5, Ordering::Release);
+        let mut sent = Vec::new();
+        assert!(
+            silence_and_authorize_capture_rebase(&worker, true, |status, controller, value| {
+                assert!(!worker.producer_rebase_authorized.load(Ordering::Acquire));
+                assert!(worker.producer_gap.load(Ordering::Acquire));
+                sent.push([status, controller, value]);
+                Ok(())
+            })
+            .is_ok()
+        );
+        let expected: Vec<_> = (0..16)
+            .flat_map(|channel| [[0xb0 | channel, 123, 0], [0xb0 | channel, 120, 0]])
+            .collect();
+        assert_eq!(sent, expected);
+        assert_eq!(owner.retired_input_sequence().load(Ordering::Acquire), 5);
+        assert_eq!(
+            owner.input_owner_load(5 % SANDBOX_RING_BLOCKS),
+            protocol_v2::SlotOwner::Empty as u32
+        );
+        assert!(worker.producer_gap.load(Ordering::Acquire));
+        assert!(!worker.producer_initialized.load(Ordering::Acquire));
+        assert!(worker.producer_rebase_authorized.load(Ordering::Acquire));
+        assert_eq!(publish(6, 512), 0);
+        assert!(!worker.producer_gap.load(Ordering::Acquire));
+        assert!(!worker.producer_rebase_authorized.load(Ordering::Acquire));
+        assert_eq!(publish(8, 576), 2);
+    }
+
+    #[test]
     fn vst3_epoch_reset_rebases_worker_mapping_not_observer() {
         let owner = SandboxTransport::create(0).unwrap();
         let worker = SandboxTransport::open(owner.path()).unwrap();
@@ -15153,6 +15457,231 @@ mod editor_event_tests {
             chain.poll_activation_quiesce_status(),
             SandboxActivationQuiesceStatus::RecreateRequired
         );
+    }
+
+    fn gapped_capture_chain() -> SandboxGainChain {
+        let chain = SandboxGainChain::local_fallback(0);
+        chain.process_block_rt(64);
+        chain.render_cursor.fetch_add(64, Ordering::AcqRel);
+        chain.process_block_rt(64);
+        assert!(chain.has_input_gap());
+        chain
+    }
+
+    #[test]
+    fn stopped_rearm_requires_fresh_clean_receipt_and_invalidates_old_token() {
+        let chain = SandboxGainChain::local_fallback(0);
+        chain.process_block_rt(64);
+        let old = chain.editor_capture_token().unwrap();
+        chain.render_cursor.fetch_add(64, Ordering::AcqRel);
+        chain.process_block_rt(64);
+        let before = chain.input_sequence.load(Ordering::Acquire);
+        let epoch = chain.stream_epoch.load(Ordering::Acquire);
+        chain
+            .rearm_input_gap_for_capture(
+                || {
+                    // Preparing rebase never grants a token from the old InputGap receipt.
+                    assert!(chain.editor_capture_token().is_none());
+                    assert!(chain.transport.producer_gap.load(Ordering::Acquire));
+                },
+                || true,
+            )
+            .unwrap();
+        let token = chain.editor_capture_token().unwrap();
+        assert!(token.control_input_sequence > before);
+        let receipt = chain
+            .transport
+            .read_output_header(token.control_input_sequence as usize % SANDBOX_RING_BLOCKS)
+            .unwrap();
+        assert_eq!(receipt.status, 0);
+        assert_eq!(receipt.stream_epoch, epoch + 1);
+        assert!(!chain.editor_capture_token_is_current(old));
+        chain.render_cursor.fetch_add(64, Ordering::AcqRel);
+        chain.process_block_rt(64);
+        assert!(chain.editor_capture_token().is_none());
+        assert!(!chain.editor_capture_token_is_current(token));
+    }
+
+    #[test]
+    fn stopped_rearm_retires_skipped_ready_blocks_and_flushes_staged_midi() {
+        let chain = gapped_capture_chain();
+        let abandoned = 7 % SANDBOX_RING_BLOCKS;
+        chain
+            .transport
+            .input_owner_store(abandoned, protocol_v2::SlotOwner::Ready);
+        assert!(chain.push_midi_event(SandboxMidiEvent {
+            sample_offset: 0,
+            data: [0x90, 60, 100]
+        }));
+        chain.rearm_input_gap_for_capture(|| {}, || true).unwrap();
+        assert_eq!(
+            chain.transport.input_owner_load(abandoned),
+            protocol_v2::SlotOwner::Empty as u32
+        );
+        assert!(chain.queued_midi_events_for_test().is_empty());
+        assert!(chain.editor_capture_token().is_some());
+    }
+
+    #[test]
+    fn rearm_refuses_an_admitted_publisher_and_releases_its_submission_fence() {
+        let chain = gapped_capture_chain();
+        let publisher = chain.begin_submission().unwrap();
+        let epoch = chain.stream_epoch.load(Ordering::Acquire);
+        assert!(chain.rearm_input_gap_for_capture(|| {}, || true).is_err());
+        assert_eq!(chain.stream_epoch.load(Ordering::Acquire), epoch);
+        assert!(chain.has_input_gap());
+        drop(publisher);
+        chain.rearm_input_gap_for_capture(|| {}, || true).unwrap();
+        assert!(chain.begin_submission().is_some());
+        assert!(chain.editor_capture_token().is_some());
+    }
+
+    #[test]
+    fn rearm_command_has_no_reset_clears_ledger_before_ack_and_times_out_without_clean_receipt() {
+        let mut chain = gapped_capture_chain();
+        chain.cross_process = true;
+        let (commands, requests) = std::sync::mpsc::sync_channel(1);
+        let (responses, results) = std::sync::mpsc::channel();
+        *chain.control_tx.lock().unwrap() = Some(commands);
+        *chain.control_rx.lock().unwrap() = Some(results);
+        let ledger_cleared = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cleared = Arc::clone(&ledger_cleared);
+        let control = std::thread::spawn(move || {
+            let (command, _) = requests.recv().unwrap();
+            assert_eq!(command, "silence_and_authorize_rebase\n");
+            assert!(cleared.load(Ordering::Acquire));
+            responses.send("ok".into()).unwrap();
+            assert!(requests.try_recv().is_err(), "no separate reset command");
+        });
+        let started = Instant::now();
+        let error = chain
+            .rearm_input_gap_for_capture(|| ledger_cleared.store(true, Ordering::Release), || true)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("audio re-arm timed out"),
+            "{error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(chain.has_input_gap());
+        assert!(chain.editor_capture_token().is_none());
+        control.join().unwrap();
+    }
+
+    #[cfg(all(target_os = "macos", feature = "au-child"))]
+    #[test]
+    #[ignore = "requires a system AU and the freshly built same-worktree helper"]
+    fn system_au_quiescent_rearm_roundtrip_without_editor() {
+        let descriptor = float_au::scan_components()
+            .unwrap()
+            .into_iter()
+            .find(|descriptor| {
+                descriptor.is_instrument()
+                    && descriptor.accepts_midi()
+                    && descriptor.component_manufacturer == u32::from_be_bytes(*b"appl")
+            })
+            .expect("installed Apple MIDI instrument");
+        let executable = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("float-plugin-host");
+        let chain = SandboxGainChain::spawn_au(executable, &descriptor.stable_id()).unwrap();
+        assert!(chain.push_midi_event(SandboxMidiEvent {
+            sample_offset: 0,
+            data: [0x90, 60, 100]
+        }));
+        chain.process_block_rt(64);
+        assert!(chain.wait_for_output_offline(1));
+        let old = chain.editor_capture_token().unwrap();
+        chain.render_cursor.fetch_add(64, Ordering::AcqRel);
+        chain.process_block_rt(64);
+        assert!(chain.wait_for_output_offline(2));
+        assert!(chain.has_input_gap());
+        assert!(chain.editor_capture_token().is_none());
+        chain.rearm_input_gap_for_capture(|| {}, || true).unwrap();
+        let token = chain.editor_capture_token().unwrap();
+        assert!(!chain.editor_capture_token_is_current(old));
+        assert!(!chain.save_state().unwrap().is_empty());
+        assert!(chain.editor_capture_token_is_current(token));
+    }
+
+    #[test]
+    fn midi_arrival_at_clean_receipt_still_aborts_rearm() {
+        let chain = gapped_capture_chain();
+        let checks = AtomicU32::new(0);
+        let result = chain.rearm_input_gap_for_capture(
+            || {},
+            || {
+                if checks.fetch_add(1, Ordering::AcqRel) == 1 {
+                    assert!(!chain.push_midi_event(SandboxMidiEvent {
+                        sample_offset: 0,
+                        data: [0x90, 64, 100]
+                    }));
+                }
+                true
+            },
+        );
+        assert!(result.unwrap_err().to_string().contains("live MIDI"));
+        assert!(chain.has_input_gap());
+        assert!(chain.editor_capture_token().is_none());
+    }
+
+    #[test]
+    fn midi_arriving_during_rearm_keeps_capture_gap_latched_until_another_rebase() {
+        let chain = gapped_capture_chain();
+        let arrived = std::sync::atomic::AtomicBool::new(false);
+        let result = chain.rearm_input_gap_for_capture(
+            || {},
+            || {
+                if !arrived.swap(true, Ordering::AcqRel) {
+                    // The fenced submission is rejected, but its ingress still aborts capture.
+                    assert!(!chain.push_midi_event(SandboxMidiEvent {
+                        sample_offset: 0,
+                        data: [0x90, 64, 100],
+                    }));
+                }
+                true
+            },
+        );
+        assert!(result.unwrap_err().to_string().contains("live MIDI"));
+        assert!(chain.has_input_gap());
+        assert!(chain.editor_capture_token().is_none());
+        chain.rearm_input_gap_for_capture(|| {}, || true).unwrap();
+        assert!(chain.editor_capture_token().is_some());
+    }
+
+    #[test]
+    fn editor_settlement_refuses_input_gap_and_invalidates_prior_token() {
+        let chain = SandboxGainChain::local_fallback(0);
+        let token = chain.editor_capture_token().expect("initial boundary");
+        assert!(!chain.process_block_rt(64));
+        let blocked_slot = 2 % SANDBOX_RING_BLOCKS;
+        chain
+            .transport
+            .input_owner_store(blocked_slot, protocol_v2::SlotOwner::Ready);
+        assert!(!chain.process_block_rt(64));
+        chain
+            .transport
+            .input_owner_store(blocked_slot, protocol_v2::SlotOwner::Empty);
+        let _ = chain.process_block_rt(64);
+        let _ = chain.process_block_rt(64);
+        let sequence = chain.input_sequence.load(Ordering::Acquire);
+        assert_eq!(sequence, 3);
+        assert_eq!(
+            chain
+                .transport
+                .read_output_header(sequence as usize % SANDBOX_RING_BLOCKS)
+                .unwrap()
+                .status,
+            2
+        );
+        assert!(!chain.editor_capture_token_is_current(token));
+        assert!(chain.editor_capture_token().is_none());
+        let started = Instant::now();
+        assert!(chain.editor_capture_token_after_settlement().is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

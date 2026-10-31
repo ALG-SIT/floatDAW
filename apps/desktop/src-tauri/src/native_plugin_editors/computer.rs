@@ -19,6 +19,21 @@ fn unavailable(_: impl std::fmt::Display) -> ToolError {
     )
 }
 
+fn settlement_unavailable(error: String) -> ToolError {
+    let reason = if error.contains("stop playback to re-arm") {
+        "Audio discontinuity: stop playback, recording and seeking before re-arming capture."
+    } else if error.contains("live MIDI arrived during audio re-arm") {
+        "Live MIDI arrived during audio re-arm; capture remains blocked."
+    } else if error.contains("audio re-arm timed out") {
+        "Audio re-arm timed out waiting for a clean receipt; capture remains blocked."
+    } else if error.contains("audio re-arm worker acknowledgement failed") {
+        "Audio re-arm worker acknowledgement failed; capture remains blocked."
+    } else {
+        return unavailable(error);
+    };
+    ToolError::new(ToolErrorCode::NotAvailable, reason)
+}
+
 fn stale() -> ToolError {
     ToolError::new(ToolErrorCode::StaleDraft, "The plug-in observation is stale, expired, or already used.")
         .with_hint("Get a fresh get_plugin_editor_snapshot, inspect the image, and use its snapshot_id and revision for one input.")
@@ -79,7 +94,8 @@ impl NativeEditors {
         facade: &DesktopFacade,
         instance: InstanceId,
     ) -> ToolResult<Value> {
-        self.flush_pending_gestures().map_err(unavailable)?;
+        self.flush_pending_gestures()
+            .map_err(settlement_unavailable)?;
         let lock = self.instance_lock(instance).map_err(unavailable)?;
         let _guard = lock.lock().map_err(unavailable)?;
         let (session_id, editor, size) = self.computer_session(facade, instance)?;
@@ -149,8 +165,8 @@ impl NativeEditors {
         drop(_guard);
         // The native supervisor commits/rolls back gestures through the existing
         // CommandBus fences. Never report the dispatch alone as a saved sound.
-        self.flush_pending_gestures().map_err(|_| {
-            unavailable("gesture settling failed").with_detail("input_dispatched", json!(true))
+        self.flush_pending_gestures().map_err(|error| {
+            settlement_unavailable(error).with_detail("input_dispatched", json!(true))
         })?;
         Ok(json!({"instance_id":instance, "input_dispatched":true,
             "observed_revision":facade.revision().map_err(unavailable)?,
@@ -179,5 +195,29 @@ mod tests {
         assert!(!frame.matches(id, session, 7, (900, 600)));
         frame.taken = Instant::now() - Duration::from_secs(121);
         assert!(!frame.matches(id, session, 7, (800, 600)));
+    }
+}
+
+#[cfg(test)]
+mod settlement_tests {
+    use super::*;
+
+    #[test]
+    fn capture_reports_distinct_playback_midi_and_timeout_errors_without_internal_paths() {
+        let messages: Vec<_> = [
+            "audio discontinuity; stop playback to re-arm",
+            "live MIDI arrived during audio re-arm",
+            "audio re-arm timed out waiting for a clean receipt",
+            "audio re-arm worker acknowledgement failed: /private/internal",
+        ]
+        .into_iter()
+        .map(|error| serde_json::to_value(settlement_unavailable(error.into())).unwrap())
+        .collect();
+        for (index, message) in messages.iter().enumerate() {
+            assert!(!message.to_string().contains("/private/internal"));
+            for other in &messages[..index] {
+                assert_ne!(message, other);
+            }
+        }
     }
 }

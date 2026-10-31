@@ -21,13 +21,14 @@ pub(crate) struct NativeEditors {
 struct Session {
     id: uuid::Uuid,
     stop: Arc<AtomicBool>,
-    flush_requests: std::sync::mpsc::SyncSender<std::sync::mpsc::SyncSender<bool>>,
+    flush_requests: std::sync::mpsc::SyncSender<std::sync::mpsc::SyncSender<Result<bool, String>>>,
     editor: NativePluginEditor,
     worker: Option<std::thread::JoinHandle<Result<(), &'static str>>>,
 }
 
-type FlushRequestSender = std::sync::mpsc::SyncSender<std::sync::mpsc::SyncSender<bool>>;
-type FlushResponseReceiver = std::sync::mpsc::Receiver<bool>;
+type FlushRequestSender =
+    std::sync::mpsc::SyncSender<std::sync::mpsc::SyncSender<Result<bool, String>>>;
+type FlushResponseReceiver = std::sync::mpsc::Receiver<Result<bool, String>>;
 
 fn request_session_flush(
     request: &FlushRequestSender,
@@ -63,8 +64,9 @@ fn flush_session_requests(
     for (instance, session_id, response) in responses {
         let remaining = deadline.saturating_duration_since(Instant::now());
         match response.recv_timeout(remaining) {
-            Ok(true) => {}
-            Ok(false) => return Err("finish the active native plug-in gesture first".into()),
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => return Err("finish the active native plug-in gesture first".into()),
+            Ok(Err(error)) => return Err(error),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 reap_disconnected(instance, session_id)?;
             }
@@ -74,6 +76,16 @@ fn flush_session_requests(
         }
     }
     Ok(())
+}
+
+// Receipt waits run on the caller after the supervisor has consumed every flush
+// request. A timeout cannot leave a re-arm occupying the supervisor or its queue.
+fn flush_then_settle_capture(
+    flush: impl FnOnce() -> Result<(), String>,
+    settle: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    flush()?;
+    settle()
 }
 
 impl NativeEditors {
@@ -305,12 +317,45 @@ impl NativeEditors {
                 .map_err(|_| "plugin editor registry unavailable")?;
             sessions
                 .iter()
-                .map(|(instance, session)| (*instance, session.id, session.flush_requests.clone()))
+                .map(|(instance, session)| {
+                    (
+                        (*instance, session.id, session.flush_requests.clone()),
+                        (*instance, session.id, session.editor.clone()),
+                    )
+                })
                 .collect::<Vec<_>>()
         };
-        flush_session_requests(requests, |instance, session_id| {
-            self.reap_disconnected_session(instance, session_id)
-        })
+        let (requests, editors): (Vec<_>, Vec<_>) = requests.into_iter().unzip();
+        flush_then_settle_capture(
+            || {
+                flush_session_requests(requests, |instance, session_id| {
+                    self.reap_disconnected_session(instance, session_id)
+                })
+            },
+            || {
+                for (instance, session_id, editor) in editors {
+                    let current = self
+                        .sessions
+                        .lock()
+                        .map_err(|_| "plugin editor registry unavailable")?
+                        .get(&instance)
+                        .is_some_and(|session| {
+                            session.id == session_id && session.editor.same_processor(&editor)
+                        });
+                    if !current {
+                        continue;
+                    }
+                    match editor.settle_editor_events_for_capture() {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Err("finish the active native plug-in gesture first".into());
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    }
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Prevents new native editor windows and closes existing ones before a project handoff.
@@ -970,7 +1015,7 @@ fn supervise(
     instance: InstanceId,
     editor: &NativePluginEditor,
     stop: &AtomicBool,
-    flush_requests: &std::sync::mpsc::Receiver<std::sync::mpsc::SyncSender<bool>>,
+    flush_requests: &std::sync::mpsc::Receiver<std::sync::mpsc::SyncSender<Result<bool, String>>>,
 ) -> Result<(), &'static str> {
     let result = supervise_session(facade, instance, editor, stop, flush_requests);
     facade.native_toggle_close(instance, &native_source(instance));
@@ -982,7 +1027,7 @@ fn supervise_session(
     instance: InstanceId,
     editor: &NativePluginEditor,
     stop: &AtomicBool,
-    flush_requests: &std::sync::mpsc::Receiver<std::sync::mpsc::SyncSender<bool>>,
+    flush_requests: &std::sync::mpsc::Receiver<std::sync::mpsc::SyncSender<Result<bool, String>>>,
 ) -> Result<(), &'static str> {
     let mut gestures: HashMap<u32, Gesture> = HashMap::new();
     let mut pending_synthetic: HashMap<u32, PendingSyntheticGesture<Gesture>> = HashMap::new();
@@ -1437,11 +1482,11 @@ fn supervise_session(
                 {
                     pending_ack_sequence = None;
                 }
-                settled = pending_ack_sequence.is_none() && editor.editor_events_settled();
+                settled = pending_ack_sequence.is_none();
             } else {
                 settled = false;
             }
-            let _ = response.send(settled);
+            let _ = response.send(Ok(settled));
         }
 
         if can_acknowledge_event_batch(
@@ -2074,6 +2119,64 @@ mod tests {
     }
 
     #[test]
+    fn timed_out_capture_rearm_leaves_supervisor_free_and_next_flush_succeeds() {
+        let (request, receiver) =
+            std::sync::mpsc::sync_channel::<std::sync::mpsc::SyncSender<Result<bool, String>>>(1);
+        let worker = std::thread::spawn(move || {
+            for _ in 0..3 {
+                receiver.recv().unwrap().send(Ok(true)).unwrap();
+            }
+        });
+        let flush = || {
+            flush_session_requests(
+                vec![(
+                    InstanceId::from_uuid(uuid::Uuid::new_v4()),
+                    uuid::Uuid::new_v4(),
+                    request.clone(),
+                )],
+                |_, _| panic!("live supervisor"),
+            )
+        };
+        let result = flush_then_settle_capture(flush, || {
+            // The supervisor still services requests while the caller awaits a receipt.
+            flush()?;
+            Err("audio re-arm timed out waiting for a clean receipt".into())
+        });
+        assert_eq!(
+            result.unwrap_err(),
+            "audio re-arm timed out waiting for a clean receipt"
+        );
+        flush_then_settle_capture(flush, || Ok(())).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn flush_preserves_distinct_playback_rearm_error() {
+        let (request, receiver) =
+            std::sync::mpsc::sync_channel::<std::sync::mpsc::SyncSender<Result<bool, String>>>(1);
+        let worker = std::thread::spawn(move || {
+            receiver
+                .recv()
+                .unwrap()
+                .send(Err("audio discontinuity; stop playback to re-arm".into()))
+                .unwrap();
+        });
+        let result = flush_session_requests(
+            vec![(
+                InstanceId::from_uuid(uuid::Uuid::new_v4()),
+                uuid::Uuid::new_v4(),
+                request,
+            )],
+            |_, _| panic!("live session"),
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            "audio discontinuity; stop playback to re-arm"
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn flush_reaps_finished_session_and_flushes_live_session_in_same_call() {
         let (finished_sender, finished_receiver) = std::sync::mpsc::sync_channel(1);
         drop(finished_receiver);
@@ -2083,10 +2186,10 @@ mod tests {
         let live_instance = InstanceId::from_uuid(uuid::Uuid::new_v4());
 
         let (live_sender, live_receiver) =
-            std::sync::mpsc::sync_channel::<std::sync::mpsc::SyncSender<bool>>(1);
+            std::sync::mpsc::sync_channel::<std::sync::mpsc::SyncSender<Result<bool, String>>>(1);
         let live_worker = std::thread::spawn(move || {
             let response = live_receiver.recv().expect("flush request");
-            response.send(true).expect("flush response receiver");
+            response.send(Ok(true)).expect("flush response receiver");
             Ok(())
         });
         let finished_session = uuid::Uuid::new_v4();
@@ -2111,7 +2214,7 @@ mod tests {
     #[test]
     fn flush_reaps_when_response_disconnects_after_request_was_accepted() {
         let (request_sender, request_receiver) =
-            std::sync::mpsc::sync_channel::<std::sync::mpsc::SyncSender<bool>>(1);
+            std::sync::mpsc::sync_channel::<std::sync::mpsc::SyncSender<Result<bool, String>>>(1);
         let worker = std::thread::spawn(move || {
             let response = request_receiver.recv().expect("accepted request");
             drop(response);
@@ -2130,7 +2233,7 @@ mod tests {
     #[test]
     fn flush_propagates_failure_from_a_finished_disconnected_supervisor() {
         let (request_sender, request_receiver) =
-            std::sync::mpsc::sync_channel::<std::sync::mpsc::SyncSender<bool>>(1);
+            std::sync::mpsc::sync_channel::<std::sync::mpsc::SyncSender<Result<bool, String>>>(1);
         drop(request_receiver);
         let worker = std::thread::spawn(|| Err("plugin editor lifecycle failed"));
         let mut worker = Some(worker);
@@ -2150,7 +2253,7 @@ mod tests {
     #[test]
     fn flush_queue_full_remains_a_safe_busy_error() {
         let (request_sender, request_receiver) =
-            std::sync::mpsc::sync_channel::<std::sync::mpsc::SyncSender<bool>>(1);
+            std::sync::mpsc::sync_channel::<std::sync::mpsc::SyncSender<Result<bool, String>>>(1);
         let (occupied_sender, occupied_receiver) = std::sync::mpsc::sync_channel(1);
         request_sender.send(occupied_sender).unwrap();
         let result = flush_session_requests(

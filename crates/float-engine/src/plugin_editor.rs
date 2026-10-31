@@ -10,9 +10,80 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct NativePluginEditor {
     pub(crate) chain: Arc<SandboxGainChain>,
+    pub(crate) capture_runtime:
+        Option<(crate::TransportControl, Arc<crate::runtime::RtMetricsProbe>)>,
+    pub(crate) capture_graph: Option<(
+        std::sync::Weak<basedrop::SharedCell<crate::CompiledGraph>>,
+        float_core::InstanceId,
+    )>,
+    pub(crate) timeline_ledger: Option<Arc<crate::graph::TimelineMidiLedger>>,
+    pub(crate) live_notes: Arc<[std::sync::atomic::AtomicU16]>,
 }
 
 impl NativePluginEditor {
+    fn capture_guards(
+        &self,
+    ) -> Result<
+        (
+            crate::transport::PluginStateCaptureGuard,
+            crate::runtime::PluginControlCaptureGuard,
+        ),
+        SandboxError,
+    > {
+        let (transport, metrics) = self
+            .capture_runtime
+            .as_ref()
+            .ok_or(SandboxError::Unhealthy)?;
+        let idle = transport.begin_plugin_state_capture().ok_or_else(|| SandboxError::SharedMemory(
+            "audio discontinuity; stop playback to re-arm (recording, seeking or capture active)".into()))?;
+        let callbacks = crate::runtime::PluginControlCaptureGuard::begin(metrics)
+            .ok_or(SandboxError::Unhealthy)?;
+        let current = self
+            .capture_graph
+            .as_ref()
+            .and_then(|(graph, instance)| graph.upgrade()?.get().native_plugin_editor(*instance));
+        if self.capture_graph.is_some()
+            && !current
+                .as_ref()
+                .is_some_and(|editor| self.same_processor(editor))
+        {
+            return Err(SandboxError::Unhealthy);
+        }
+        let revision = transport.live_input_revision();
+        self.chain.rearm_input_gap_for_capture(
+            || {
+                self.clear_external_notes();
+                if let Some(editor) = &current {
+                    editor.clear_external_notes();
+                }
+            },
+            || transport.live_input_revision() == revision,
+        )?;
+        Ok((idle, callbacks))
+    }
+
+    pub(crate) fn clear_external_notes(&self) {
+        use std::sync::atomic::Ordering;
+        if let Some(ledger) = &self.timeline_ledger {
+            for count in ledger.note_counts.iter() {
+                count.store(0, Ordering::Release);
+            }
+            ledger.sustain.store(0, Ordering::Release);
+        }
+        for count in self.live_notes.iter() {
+            count.store(0, Ordering::Release);
+        }
+    }
+
+    /// Settles a native capture boundary, lazily re-arming a stopped gapped processor.
+    pub fn settle_editor_events_for_capture(&self) -> Result<bool, SandboxError> {
+        if self.chain.has_input_gap() {
+            let _guards = self.capture_guards()?;
+            return Ok(self.chain.editor_capture_token_after_settlement().is_some());
+        }
+        Ok(self.editor_events_settled())
+    }
+
     /// Reports availability of the OS-specific scoped computer-use adapter.
     pub fn computer_use_supported() -> bool {
         float_plugin_sandbox::editor_computer_use_supported()
@@ -42,18 +113,24 @@ impl NativePluginEditor {
         &self,
         transport: &crate::TransportControl,
     ) -> Result<Vec<u8>, SandboxError> {
-        let _idle = transport
-            .begin_plugin_state_capture()
-            .ok_or(SandboxError::Unhealthy)?;
+        // Handles obtained from the runtime carry the callback fence as well as
+        // transport. Keep both through the post-save token check.
+        let revision = transport.live_input_revision();
+        let _guards = self.capture_guards()?;
+        if !transport.plugin_state_capture_active() {
+            return Err(SandboxError::Unhealthy);
+        }
         if !self.chain.is_instrument() {
             return Err(SandboxError::Unhealthy);
         }
         let token = self
             .chain
-            .editor_capture_token()
+            .editor_capture_token_after_settlement()
             .ok_or(SandboxError::Unhealthy)?;
         let state = self.chain.save_state()?;
-        if !self.chain.editor_capture_token_is_current(token) {
+        if transport.live_input_revision() != revision
+            || !self.chain.editor_capture_token_is_current(token)
+        {
             return Err(SandboxError::Unhealthy);
         }
         Ok(state)
@@ -133,5 +210,83 @@ impl NativePluginEditor {
     /// Whether both handles refer to the same live processor.
     pub fn same_processor(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.chain, &other.chain)
+    }
+}
+
+#[cfg(test)]
+mod rearm_tests {
+    use super::*;
+    use float_plugin_sandbox::SandboxTransportInfo;
+
+    fn gapped_editor() -> (NativePluginEditor, crate::TransportControl) {
+        let (transport, _) = crate::transport::transport_pair();
+        let chain = Arc::new(SandboxGainChain::local_fallback(0));
+        chain.process_block_rt(64);
+        chain.push_transport_info(SandboxTransportInfo {
+            timeline_epoch: 7,
+            ..Default::default()
+        });
+        chain.process_block_rt(64);
+        assert!(chain.has_input_gap());
+        let editor = NativePluginEditor {
+            chain,
+            capture_runtime: Some((
+                transport.clone(),
+                Arc::new(crate::runtime::RtMetricsProbe::new(48_000)),
+            )),
+            capture_graph: None,
+            timeline_ledger: Some(Arc::new(crate::graph::TimelineMidiLedger::new())),
+            live_notes: Arc::from([std::sync::atomic::AtomicU16::new(1)]),
+        };
+        (editor, transport)
+    }
+
+    #[test]
+    fn input_gap_stays_sticky_and_rearm_is_distinctly_refused_while_playing() {
+        let (editor, transport) = gapped_editor();
+        assert!(transport.play());
+        let before = editor.chain.input_submission_sequence_for_test();
+        let error = editor
+            .settle_editor_events_for_capture()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("stop playback to re-arm"), "{error}");
+        assert_eq!(editor.chain.input_submission_sequence_for_test(), before);
+        editor.chain.process_block_rt(64);
+        assert!(editor.chain.has_input_gap());
+        assert!(editor.chain.editor_capture_token().is_none());
+    }
+
+    #[test]
+    fn stopped_rearm_clears_external_ledgers_and_issues_capture_token() {
+        use std::sync::atomic::Ordering;
+        let (editor, transport) = gapped_editor();
+        let ledger = editor.timeline_ledger.as_ref().unwrap();
+        ledger.note_counts[60].store(2, Ordering::Release);
+        ledger.sustain.store(u16::MAX, Ordering::Release);
+        assert!(editor.settle_editor_events_for_capture().unwrap());
+        assert!(editor.chain.editor_capture_token().is_some());
+        assert!(!editor.chain.has_input_gap());
+        assert_eq!(ledger.note_counts[60].load(Ordering::Acquire), 0);
+        assert_eq!(ledger.sustain.load(Ordering::Acquire), 0);
+        assert_eq!(editor.live_notes[0].load(Ordering::Acquire), 0);
+        assert!(!transport.plugin_state_capture_active());
+    }
+
+    #[test]
+    fn midi_ingress_during_rearm_aborts_even_before_service_queue_drains() {
+        let (editor, transport) = gapped_editor();
+        let revision = transport.live_input_revision();
+        let error = editor
+            .chain
+            .rearm_input_gap_for_capture(
+                || transport.note_live_input(),
+                || transport.live_input_revision() == revision,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("live MIDI"));
+        assert!(editor.chain.has_input_gap());
+        assert!(editor.chain.editor_capture_token().is_none());
+        assert!(editor.settle_editor_events_for_capture().unwrap());
     }
 }
