@@ -8001,7 +8001,102 @@ fn run_vst3_processor_worker(
                     let _ = response.send("error VST3 reset must run on control thread".to_owned());
                 }
                 PluginWorkerCommand::SilenceAndAuthorizeRebase(response) => {
-                    let _ = response.send("error capture rebase unsupported for VST3".to_owned());
+                    let result = authorize_capture_rebase_after_silence(&transport, || {
+                        // VST3 CC120/123 may have no MIDI mapping. Send explicit
+                        // note-offs for every voice actually delivered by this worker.
+                        let held = events.held;
+                        let sustained = events.sustained;
+                        events.midi_len = 0;
+                        events.release_all(0);
+                        let result = (|| {
+                            while events.midi_len != 0 {
+                                processor.clear_parameter_changes();
+                                processor.clear_note_events();
+                                for event in events.midi_events() {
+                                    if !processor
+                                        .add_midi_event(
+                                            0,
+                                            event.data[0],
+                                            event.data[1],
+                                            event.data[2],
+                                        )
+                                        .map_err(|e| e.to_string())?
+                                    {
+                                        return Err("VST3 rejected a release event".to_owned());
+                                    }
+                                }
+                                // A queued VST3 event has no effect until process.
+                                // Discard the silent block's output; the worker owns
+                                // the processor and the publication barrier is held.
+                                for samples in
+                                    bus_input_left.iter_mut().chain(bus_input_right.iter_mut())
+                                {
+                                    samples[..64].fill(0.0);
+                                }
+                                let inputs: [float_vst3::Vst3InputBus<'_>; MAX_AUDIO_BUSES] =
+                                    std::array::from_fn(|index| {
+                                        let bus = bus_descriptor.inputs.get(index);
+                                        let channels = bus.map_or(2, |bus| bus.channels);
+                                        float_vst3::Vst3InputBus {
+                                            channels,
+                                            left: bus
+                                                .is_some_and(|bus| bus.active)
+                                                .then_some(&bus_input_left[index][..64]),
+                                            right: (channels == 2
+                                                && bus.is_some_and(|bus| bus.active))
+                                            .then_some(&bus_input_right[index][..64]),
+                                        }
+                                    });
+                                let mut left = bus_output_left.iter_mut();
+                                let mut right = bus_output_right.iter_mut();
+                                let mut outputs: [float_vst3::Vst3OutputBus<'_>; MAX_AUDIO_BUSES] =
+                                    std::array::from_fn(|index| {
+                                        let channels = bus_descriptor
+                                            .outputs
+                                            .get(index)
+                                            .map_or(2, |bus| bus.channels);
+                                        let left = &mut left.next().expect("fixed bus slot")[..64];
+                                        let right =
+                                            &mut right.next().expect("fixed bus slot")[..64];
+                                        float_vst3::Vst3OutputBus {
+                                            channels,
+                                            left,
+                                            right: if channels == 2 {
+                                                right
+                                            } else {
+                                                &mut right[..0]
+                                            },
+                                        }
+                                    });
+                                processor
+                                    .process_buses(
+                                        &inputs[..bus_descriptor.inputs.len().min(MAX_AUDIO_BUSES)],
+                                        &mut outputs
+                                            [..bus_descriptor.outputs.len().min(MAX_AUDIO_BUSES)],
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                events.midi_len = 0;
+                                events.flush_owed(0);
+                            }
+                            Ok(())
+                        })();
+                        if result.is_err() {
+                            for (channel, notes) in held.into_iter().enumerate() {
+                                events.held[channel] |= notes;
+                            }
+                            events.sustained |= sustained;
+                            events.owe_all_releases();
+                        }
+                        result
+                    });
+                    if result.is_ok() {
+                        last_sequence = transport.retired_input_sequence().load(Ordering::Acquire);
+                        event_cursor.delivered = last_sequence;
+                        event_cursor.recover_retired = false;
+                    }
+                    let _ = response.send(
+                        result.map_or_else(|error| format!("error {error}"), |_| "ok".to_owned()),
+                    );
                 }
                 PluginWorkerCommand::WindowClosed => {
                     transport.push_editor_event(SandboxEditorEvent {
@@ -9141,6 +9236,11 @@ pub fn run_vst3_audio_child_with_options(
                     editor_visible = false;
                     worker_request(&worker_tx, PluginWorkerCommand::Quit)
                 }
+                "silence_and_authorize_rebase" => worker_request_pumping(
+                    &worker_tx,
+                    PluginWorkerCommand::SilenceAndAuthorizeRebase,
+                    SANDBOX_CONTROL_TIMEOUT,
+                ),
                 "reset" => {
                     restart_vst3_component_on_main(&editor_host, &observer, &control_generation)
                         .map_or_else(|error| format!("error {error}"), |_| "ok".to_owned())
@@ -9500,12 +9600,7 @@ fn silence_and_authorize_capture_rebase(
     accepts_midi: bool,
     mut send_midi: impl FnMut(u8, u8, u8) -> Result<(), String>,
 ) -> Result<(), String> {
-    if !transport.begin_epoch_barrier() {
-        return Err("audio publications did not quiesce for the epoch barrier".to_owned());
-    }
-    // This command only silences notes. Never reset a vendor processor here:
-    // capture can repeat while a vendor is loading an instrument.
-    let result = (|| {
+    authorize_capture_rebase_after_silence(transport, || {
         if accepts_midi {
             for channel in 0..16_u8 {
                 for controller in [123, 120] {
@@ -9514,7 +9609,18 @@ fn silence_and_authorize_capture_rebase(
             }
         }
         Ok(())
-    })();
+    })
+}
+
+fn authorize_capture_rebase_after_silence(
+    transport: &SandboxTransport,
+    silence: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if !transport.begin_epoch_barrier() {
+        return Err("audio publications did not quiesce for the epoch barrier".to_owned());
+    }
+    // Never reset a vendor processor: it may still be loading an instrument.
+    let result = silence();
     if result.is_ok() {
         transport.retire_ready_inputs();
         transport
@@ -15466,6 +15572,77 @@ mod editor_event_tests {
         chain.process_block_rt(64);
         assert!(chain.has_input_gap());
         chain
+    }
+
+    #[test]
+    fn real_vst3_gap_rearm_produces_fresh_capture_receipt() {
+        let Some(bundle) = std::env::var_os("FLOAT_TEST_VST3_REBASE_BUNDLE") else {
+            eprintln!("FLOAT_TEST_VST3_REBASE_BUNDLE unset; skipping real VST3 test");
+            return;
+        };
+        let host =
+            std::env::var_os("FLOAT_PLUGIN_HOST").expect("explicit worktree helper required");
+        let chain = SandboxGainChain::spawn_vst3(host, bundle, None).unwrap();
+        if chain.is_instrument() {
+            assert!(chain.push_note_event(SandboxNoteEvent {
+                channel: 0,
+                sample_offset: 0,
+                key: 60,
+                velocity: 100,
+                note_on: true,
+            }));
+        }
+        chain.process_block_rt(64);
+        std::thread::sleep(Duration::from_millis(100));
+        chain.render_cursor.fetch_add(64, Ordering::AcqRel);
+        chain.process_block_rt(64);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            chain.has_input_gap(),
+            "real helper must publish an InputGap"
+        );
+        assert!(chain.editor_capture_token().is_none());
+        chain.rearm_input_gap_for_capture(|| {}, || true).unwrap();
+        assert!(chain.editor_capture_token().is_some());
+        assert!(!chain.save_state().unwrap().is_empty());
+    }
+
+    #[test]
+    fn real_vst3_parameter_change_capture_survives_new_helper() {
+        let Some(bundle) = std::env::var_os("FLOAT_TEST_VST3_REBASE_BUNDLE") else {
+            return;
+        };
+        let host =
+            std::env::var_os("FLOAT_PLUGIN_HOST").expect("explicit worktree helper required");
+        let chain = SandboxGainChain::spawn_vst3(&host, &bundle, None).unwrap();
+        let parameter = chain
+            .plugin_parameters()
+            .iter()
+            .find(|p| p.step_count == 0 && p.min_plain < p.max_plain)
+            .unwrap();
+        let id = parameter.id;
+        let value = parameter.min_plain + (parameter.max_plain - parameter.min_plain) * 0.37;
+        let before = chain.save_state().unwrap();
+        assert!(chain.push_parameter_event(SandboxParameterEvent {
+            sample_offset: 0,
+            parameter_id: id,
+            value
+        }));
+        chain.process_block_rt(64);
+        std::thread::sleep(Duration::from_millis(100));
+        let changed = chain.save_state().unwrap();
+        assert_ne!(
+            before, changed,
+            "vendor component state must reflect the edit"
+        );
+        chain.shutdown_child_with_status();
+        let reopened = SandboxGainChain::spawn_vst3(&host, &bundle, None).unwrap();
+        reopened.load_state(&changed).unwrap();
+        let restored = reopened.save_state().unwrap();
+        assert_eq!(
+            changed, restored,
+            "fresh helper must retain the edited vendor state"
+        );
     }
 
     #[test]
