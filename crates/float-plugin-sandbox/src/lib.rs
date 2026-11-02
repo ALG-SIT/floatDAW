@@ -4409,17 +4409,7 @@ impl SandboxGainChain {
         // Drain the final publication (including its parameter controls), not
         // abandoned Ready slots. Its InputGap receipt is sufficient for rebase,
         // but can never grant a capture token.
-        let mut retired_without_receipt = false;
         while self.transport.output_sequence().load(Ordering::Acquire) < previous_sequence {
-            if self
-                .transport
-                .retired_input_sequence()
-                .load(Ordering::Acquire)
-                >= previous_sequence
-            {
-                retired_without_receipt = true;
-                break;
-            }
             if !input_unchanged()
                 || self.midi_input_revision.load(Ordering::Acquire) != midi_revision
             {
@@ -4429,7 +4419,7 @@ impl SandboxGainChain {
             }
             if Instant::now() >= deadline {
                 return Err(SandboxError::SharedMemory(
-                    "audio re-arm timed out waiting for previous publication receipt".into(),
+                    "audio re-arm timed out waiting for a clean receipt".into(),
                 ));
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -4468,77 +4458,12 @@ impl SandboxGainChain {
                 .map_err(SandboxError::SharedMemory)
         };
         rebase?;
-        // The acknowledgement quiesces the worker. Preserve every still
-        // unreceipted generation before its ring slot can be reused; if any
-        // generation is no longer recoverable, keep capture failed closed.
-        let mut replay = Vec::new();
-        if retired_without_receipt {
-            let received = self.transport.output_sequence().load(Ordering::Acquire);
-            for sequence in received.saturating_add(1)..=previous_sequence {
-                let mut notes = [SandboxMidiEvent {
-                    sample_offset: 0,
-                    data: [0; 3],
-                }; MAX_BLOCK_PARAM_EVENTS];
-                let mut params = [InputParamEvent::default(); MAX_BLOCK_PARAM_EVENTS];
-                let (_, count, _) = self
-                    .transport
-                    .read_input_events_allow_retired(sequence, &mut notes, &mut params, true, false)
-                    .ok_or_else(|| {
-                        SandboxError::SharedMemory(
-                            "audio re-arm cannot recover retired controls".into(),
-                        )
-                    })?;
-                replay.extend_from_slice(&params[..count]);
-            }
-        }
         // Retire staged old MIDI as well as published input. The worker has sent
         // CC120/123 before rebase; old note-ons must never be replayed afterwards.
         let next = self.input_sequence.load(Ordering::Acquire) + 1;
         if !self.transport.reserve_event_staging_slot(next) {
             return Err(SandboxError::Unhealthy);
         }
-        let staged = next as usize % SANDBOX_RING_BLOCKS;
-        let staged_count = self
-            .transport
-            .param_event_count(staged)
-            .load(Ordering::Acquire) as usize;
-        if replay.len() + staged_count > MAX_BLOCK_PARAM_EVENTS {
-            return Err(SandboxError::SharedMemory(
-                "audio re-arm retired controls exceed packet capacity".into(),
-            ));
-        }
-        for index in (0..staged_count).rev() {
-            let target = index + replay.len();
-            self.transport.param_event_id(staged, target).store(
-                self.transport
-                    .param_event_id(staged, index)
-                    .load(Ordering::Acquire),
-                Ordering::Release,
-            );
-            self.transport.param_event_value(staged, target).store(
-                self.transport
-                    .param_event_value(staged, index)
-                    .load(Ordering::Acquire),
-                Ordering::Release,
-            );
-            self.transport
-                .param_event_offset(staged, target)
-                .store(0, Ordering::Release);
-        }
-        for (index, event) in replay.iter().enumerate() {
-            self.transport
-                .param_event_id(staged, index)
-                .store(event.parameter_id, Ordering::Release);
-            self.transport
-                .param_event_value(staged, index)
-                .store(event.value.to_bits(), Ordering::Release);
-            self.transport
-                .param_event_offset(staged, index)
-                .store(0, Ordering::Release);
-        }
-        self.transport
-            .param_event_count(staged)
-            .store((replay.len() + staged_count) as u32, Ordering::Release);
         // Keep accepted parameter controls, but discard old audition notes.
         self.transport
             .note_event_count(next as usize % SANDBOX_RING_BLOCKS)
@@ -15777,37 +15702,6 @@ mod editor_event_tests {
         chain.process_block_rt(64);
         assert!(chain.editor_capture_token().is_none());
         assert!(!chain.editor_capture_token_is_current(token));
-    }
-
-    #[test]
-    fn stopped_rearm_after_epoch_retirement_replays_unprocessed_parameter() {
-        let chain = gapped_capture_chain();
-        assert!(chain.push_parameter_event(SandboxParameterEvent {
-            sample_offset: 0,
-            parameter_id: 0,
-            value: 0.37,
-        }));
-        let sequence = chain.advance_input_sequence().unwrap();
-        chain.capture_legacy_context(sequence, 64);
-        chain
-            .transport
-            .write_input(sequence, 64, &chain.input_block, true, None);
-        chain.transport.retire_ready_inputs();
-        assert!(chain.transport.output_sequence().load(Ordering::Acquire) < sequence);
-        chain.rearm_input_gap_for_capture(|| {}, || true).unwrap();
-        let fresh = chain.input_sequence.load(Ordering::Acquire);
-        let mut notes = [SandboxMidiEvent {
-            sample_offset: 0,
-            data: [0; 3],
-        }; MAX_BLOCK_PARAM_EVENTS];
-        let mut params = [InputParamEvent::default(); MAX_BLOCK_PARAM_EVENTS];
-        let (_, count, _) = chain
-            .transport
-            .read_input_events(fresh, &mut notes, &mut params)
-            .unwrap();
-        assert_eq!(count, 1);
-        assert_eq!(params[0].value, 0.37);
-        assert!(chain.editor_capture_token().is_some());
     }
 
     #[test]
