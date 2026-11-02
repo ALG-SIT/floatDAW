@@ -735,12 +735,12 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       y: rulerRect ? event.clientY - rulerRect.top : event.clientY - rect.top,
     };
   };
-  const seekAt = useCallback((cssX: number) => {
+  const seekAt = useCallback((cssX: number, bypassSnap = false) => {
     const vp = buildViewport();
     if (!vp) return;
     const sample = Math.max(0, Math.round(xToSample(cssX * vp.dpr, vp)));
-    void invoke("transport_control", { action: { action: "seek", sample } });
-  }, [buildViewport]);
+    void invoke("transport_control", { action: { action: "seek", sample: quantize(sample, bypassSnap) } });
+  }, [buildViewport, quantize]);
   const hitTest = useCallback((cssX: number, cssY: number) => {
     if (cssY < RULER_HEIGHT_PX) return null;
     const vp = buildViewport();
@@ -769,15 +769,15 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     if (y < RULER_HEIGHT_PX) {
       seekingRef.current = true;
       const vp = buildViewport();
-      if (vp) {
+      if (vp && event.shiftKey) {
         const sample = Math.max(0, Math.round(xToSample(x * vp.dpr, vp)));
-        const snapped = quantize(sample);
+        const snapped = quantize(sample, event.altKey);
         loopDragStartRef.current = snapped;
         setLoopDragStart(snapped);
         setDraggedLoopEnd(snapped);
       }
       event.currentTarget.setPointerCapture(event.pointerId);
-      seekAt(x);
+      if (!event.shiftKey) seekAt(x, event.altKey);
       return;
     }
     const hit = hitTest(x, y);
@@ -808,7 +808,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       return;
     }
     if (seekingRef.current) {
-      seekAt(x);
+      if (loopDragStartRef.current === null) seekAt(x, event.altKey);
       if (loopDragStartRef.current !== null) {
         const vp = buildViewport();
         if (vp) {
@@ -891,7 +891,6 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         const endpoint = quantize(Math.max(0, Math.round(xToSample(x * vp.dpr, vp))), event.altKey);
         const start = Math.min(anchor, endpoint);
         const end = Math.max(anchor, endpoint);
-        seekAt(x);
         if (end > start) {
           onApplyBatch({
             label: t("cmd.setLoopRegion"),
