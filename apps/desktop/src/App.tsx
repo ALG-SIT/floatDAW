@@ -1,3 +1,4 @@
+import { canCreateTrackGroup, visibleGroupTracks } from "./trackGroups";
 import { useTrackSelection, bulkTrackTargets, makeBulkTrackToggle, makeBulkPluginInsert, isTrackControl, type TrackSelectionModifiers } from "./trackSelection";
 import "./track-selection.css";
 import { TempoLane } from "./components/TempoLane";
@@ -894,6 +895,7 @@ export function getEffectDisplayName(
 
 export const DESTRUCTIVE_COMMAND_KINDS = new Set<string>([
   "delete_track",
+  "ungroup_tracks",
   "delete_clip",
   "delete_marker",
   "delete_tempo_change",
@@ -1744,6 +1746,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const trackSelection = useTrackSelection(tracks, ui.project?.project_path);
   const selectedTrackId = trackSelection.active;
   const selectedTrackIds = trackSelection.ids;
+  const trackGroups = ui.project?.track_groups ?? [];
+  const arrangementTracks = visibleGroupTracks(tracks, trackGroups);
   const setSelectedTrackId = trackSelection.focus;
   const mixerTracks = [...tracks].sort((a, b) => Number(a.kind === "master" || a.kind === "bus") - Number(b.kind === "master" || b.kind === "bus"));
   const selectTrackOnSurface = (id: string, event: TrackSelectionModifiers, order: TrackDetail[]) => {
@@ -4437,14 +4441,22 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             <div className={`arrangement-grid${tempoMapOpen ? " has-tempo-lane" : ""}`} style={{ position: "relative" }}>
               <div className="track-headers">
                 <div className="track-header-ruler">{tempoMapOpen && <span className="track-tempo-label">{t("tempomap.title")}<small>BPM</small></span>}{t("arrangement.tracksHeader")}</div>
-                {tracks.map((track, index) => <TrackHeader key={track.track_id} track={track} index={index} selected={selectedTrackIds.has(track.track_id)} active={selectedTrackId === track.track_id} busy={ui.busy} onDuplicate={() => void duplicateTracks(track.track_id)} gain={pendingMix[track.track_id]?.gain ?? track.gain_db} pan={pendingMix[track.track_id]?.pan ?? track.pan}
-                  isLast={index === tracks.length - 1}
+                {arrangementTracks.map((track) => <TrackHeader key={track.track_id} track={track} index={tracks.findIndex(item => item.track_id === track.track_id)} selected={selectedTrackIds.has(track.track_id)} active={selectedTrackId === track.track_id} busy={ui.busy} onDuplicate={() => void duplicateTracks(track.track_id)} gain={pendingMix[track.track_id]?.gain ?? track.gain_db} pan={pendingMix[track.track_id]?.pan ?? track.pan}
+                  isLast={tracks.findIndex(item => item.track_id === track.track_id) === tracks.length - 1}
+                  groupMember={trackGroups.some(group => group.members.includes(track.track_id))}
+                  groupCollapsed={trackGroups.find(group => group.bus === track.track_id)?.collapsed}
+                  onToggleGroup={trackGroups.some(group => group.bus === track.track_id) ? () => {
+                    const group = trackGroups.find(item => item.bus === track.track_id)!;
+                    void applyBatch({ label: t(group.collapsed ? "trackGroup.expand" : "trackGroup.collapse"), commands: [{ kind: "set_track_group_collapsed", payload: { bus: group.bus, collapsed: !group.collapsed } }] }, "ui", undefined, ui.project?.revision);
+                  } : undefined}
+                  onCreateGroup={canCreateTrackGroup(tracks, trackGroups, selectedTrackIds, track.track_id) ? () => void applyBatch({ label: t("trackGroup.create"), commands: [{ kind: "create_track_group", payload: { bus: crypto.randomUUID(), name: t("trackGroup.defaultName"), members: tracks.filter(item => selectedTrackIds.has(item.track_id)).map(item => item.track_id) } }] }, "ui", undefined, ui.project?.revision) : undefined}
+                  onUngroup={trackGroups.some(group => group.bus === track.track_id) ? () => void applyBatch({ label: t("trackGroup.ungroup"), commands: [{ kind: "ungroup_tracks", payload: { bus: track.track_id } }] }, "ui", undefined, ui.project?.revision) : undefined}
                   armed={ui.project?.recording.armed_track === track.track_id}
                   inputSource={ui.project?.recording.armed_track === track.track_id ? ui.project.recording.input_source : null}
                   inputDevices={inputDevices}
                   onArm={() => void armTrack(track)}
                   onInputSource={source => void armTrack(track, source)}
-                  onSelect={event => selectTrackOnSurface(track.track_id, event, tracks)}
+                  onSelect={event => selectTrackOnSurface(track.track_id, event, arrangementTracks)}
                   onMixChange={(type, value) => previewMix(track, type, value)}
                   onCommit={(type, value) => commitMix(track, type, value)}
                   onCancel={type => cancelMix(track, type)}
@@ -4524,7 +4536,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 onDelete={id => applyBatch({ label: t("cmd.deleteTempoChange"),
                   commands: [{ kind: "delete_tempo_change", payload: { id } }] }).then(() => {})} /> : undefined}
               ref={timelineRef}
-              tracks={tracks}
+              tracks={arrangementTracks}
               markers={ui.project.markers || []}
               sampleRate={ui.project.sample_rate}
               tempoBpm={ui.project.tempo_bpm}

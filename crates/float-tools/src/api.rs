@@ -944,6 +944,7 @@ impl ToolApi {
             tempo_segments: project.meta().tempo_map().segments().to_vec(),
             meter_segments: project.meta().meter_map().segments().to_vec(),
             time_signature: TimeSignatureView::from(signature),
+            track_groups: project.track_groups().to_vec(),
             tracks,
             plugin_health,
             length_samples: project_length_samples(project),
@@ -3697,6 +3698,8 @@ pub struct ProjectOverview {
     pub meter_segments: Vec<MeterSegment>,
     /// Project meter.
     pub time_signature: TimeSignatureView,
+    /// Output groups and their members.
+    pub track_groups: Vec<float_core::TrackOutputGroup>,
     /// Track summaries with untrusted names isolated as data.
     pub tracks: Vec<TrackSummary>,
     /// Runtime plug-in health keyed by effect instance.

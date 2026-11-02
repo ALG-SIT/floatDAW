@@ -3,15 +3,16 @@
 use float_core::{
     AutomationLane, Clip, CreativeIntent, Db, EffectInstance, LoopRegion, Marker, MediaAsset,
     MeterMap, MixerState, Pan, Project, ProjectError, ProjectId, ProjectMeta, ProjectRevision,
-    SendRoute, TempoMap, TimeSignature, Track, TrackId, TrackKind, TrackMixState,
+    SendRoute, TempoMap, TimeSignature, Track, TrackId, TrackKind, TrackMixState, TrackOutputGroup,
 };
 use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// v3.3 §6 Phase 0 project schema version.
-pub const SCHEMA_VERSION: u32 = 11;
+pub const SCHEMA_VERSION: u32 = 12;
 const PRE_PITCH_BEND_RANGE_SCHEMA_VERSION: u32 = 10;
+const PRE_TRACK_GROUP_SCHEMA_VERSION: u32 = 11;
 /// Schema before per-event MIDI channels and Program Change.
 const PRE_PROGRAM_CHANGE_SCHEMA_VERSION: u32 = 9;
 const LEGACY_SCHEMA_VERSION: u32 = 1;
@@ -36,6 +37,7 @@ fn supported_schema(version: u32) -> bool {
             | PRE_PLUGIN_MEDIA_SCHEMA_VERSION
             | PRE_PROGRAM_CHANGE_SCHEMA_VERSION
             | PRE_PITCH_BEND_RANGE_SCHEMA_VERSION
+            | PRE_TRACK_GROUP_SCHEMA_VERSION
             | SCHEMA_VERSION
     )
 }
@@ -75,6 +77,8 @@ pub struct ProjectEnvelope {
     tempo_map: TempoMap,
     meter_map: MeterMap,
     tracks: Vec<TrackEnvelope>,
+    #[serde(default)]
+    track_groups: Vec<TrackOutputGroup>,
     mixer: MixerEnvelope,
     pool: Vec<MediaAsset>,
     #[serde(default)]
@@ -130,6 +134,7 @@ impl ProjectEnvelope {
             tempo_map: project.meta().tempo_map().clone(),
             meter_map: project.meta().meter_map().clone(),
             tracks: project.tracks().iter().map(TrackEnvelope::from).collect(),
+            track_groups: project.track_groups().to_vec(),
             mixer: MixerEnvelope {
                 master_track: project.mixer().master_track(),
                 sends: project.mixer().sends().to_vec(),
@@ -192,7 +197,8 @@ impl ProjectEnvelope {
             self.markers,
             self.creative_intents,
             LoopRegion::new(self.loop_enabled, self.loop_start, self.loop_end)?,
-        )?;
+        )?
+        .with_track_groups(self.track_groups)?;
 
         Ok(LoadedProject {
             project,

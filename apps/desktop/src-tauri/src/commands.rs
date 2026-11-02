@@ -3878,6 +3878,7 @@ mod tests {
             tempo_bpm: 120.0,
             tempo_changes: vec![],
             meter_segments: vec![],
+            track_groups: vec![],
             tracks: vec![float_tools::TrackDetail {
                 track_id: TrackId::from_uuid(track_uuid),
                 name: "Test Track".to_string(),

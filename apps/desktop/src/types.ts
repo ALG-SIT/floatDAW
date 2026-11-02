@@ -432,6 +432,8 @@ export interface MeterSegment {
   time_signature: { numerator: number; denominator: number };
 }
 
+export interface TrackGroup { bus: string; members: string[]; collapsed: boolean }
+
 export interface DesktopState {
   project_path: string;
   load_notice: string | null;
@@ -445,6 +447,7 @@ export interface DesktopState {
   tempo_changes: TempoChange[];
   meter_segments: MeterSegment[];
   tracks: TrackDetail[];
+  track_groups?: TrackGroup[];
   sends: SendRoute[];
   markers: MarkerDetail[];
   history: HistoryEntry[];
@@ -590,6 +593,9 @@ export interface Batch {
 }
 
 export type Command =
+  | { kind: "create_track_group"; payload: { bus: string; name: string; members: string[] } }
+  | { kind: "ungroup_tracks"; payload: { bus: string } }
+  | { kind: "set_track_group_collapsed"; payload: { bus: string; collapsed: boolean } }
   | {
       kind: "add_track";
       payload: { id: string; kind: "audio" | "midi" | "bus" | "master"; name: string };

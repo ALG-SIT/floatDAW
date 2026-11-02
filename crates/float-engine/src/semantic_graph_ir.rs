@@ -469,7 +469,13 @@ pub fn lower_project(
         ));
         edges.push(edge(
             post,
-            NodeId::Mix(master),
+            NodeId::Mix(
+                project
+                    .track_groups()
+                    .iter()
+                    .find(|group| group.members.contains(&track.id()))
+                    .map_or(master, |group| group.bus),
+            ),
             Tap::Main,
             0.0,
             true,

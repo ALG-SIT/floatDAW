@@ -28,6 +28,11 @@ interface Props {
   onSelect: (modifiers: TrackSelectionModifiers) => void;
   active?: boolean;
   onDuplicate?: () => void;
+  onCreateGroup?: () => void;
+  onUngroup?: () => void;
+  groupCollapsed?: boolean;
+  onToggleGroup?: () => void;
+  groupMember?: boolean;
   busy?: boolean;
   onMixChange: (type: "volume" | "pan", value: number) => void;
   onCommit: (type: "volume" | "pan", value?: number) => void;
@@ -70,6 +75,7 @@ export default function TrackHeader({
   selected,
   active = selected,
   onDuplicate,
+  onCreateGroup, onUngroup, groupCollapsed, onToggleGroup, groupMember,
   busy = false,
   gain,
   pan,
@@ -99,6 +105,7 @@ export default function TrackHeader({
   const [editing, setEditing] = useState(false);
   const reorderDrag = useTrackReorderDrag({ trackId: track.track_id, busy, onReorder });
   const [menu, setMenu] = useState(false);
+  const [confirmUngroup, setConfirmUngroup] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [automationPickerOpen, setAutomationPickerOpen] = useState(false);
   const [automationSearch, setAutomationSearch] = useState("");
@@ -114,6 +121,8 @@ export default function TrackHeader({
   const automationPickerTriggerRef = useRef<HTMLButtonElement>(null);
   const automationPickerRef = useRef<HTMLDivElement>(null);
   const automationPickerSearchRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => { if (!menu) setConfirmUngroup(false); }, [menu]);
 
   useLayoutEffect(() => {
     if (!menu && !pickerOpen) return;
@@ -347,7 +356,7 @@ export default function TrackHeader({
     <article
       ref={menuTriggerRef}
       {...reorderDrag}
-      onContextMenu={event => { event.preventDefault(); setPickerOpen(false); setMenu(true); }}
+      onContextMenu={event => { event.preventDefault(); setPickerOpen(false); setConfirmUngroup(false); setMenu(true); }}
       className={`track-header${selected ? " selected" : ""}`}
       aria-label={t("track.headerAriaLabel", { name: track.name, kind: track.kind })}
       aria-current={active ? "true" : undefined}
@@ -364,13 +373,14 @@ export default function TrackHeader({
           if (!busy && ((event.key === "ArrowUp" && index > 0) || (event.key === "ArrowDown" && !isLast))) onReorder(track.track_id, index + (event.key === "ArrowUp" ? -1 : 1));
         }
       }}
-      style={{ borderLeftColor: activeColor, height: `${headerHeight}px` }}
+      style={{ borderLeftColor: activeColor, height: `${headerHeight}px`, paddingLeft: groupMember ? 20 : undefined }}
       data-track-index={index}
       data-track-id={track.track_id}
       draggable={false}
       onDragStart={event => event.preventDefault()}
     >
       <div className="track-header-title">
+        {onToggleGroup && <button type="button" aria-label={t(groupCollapsed ? "trackGroup.expand" : "trackGroup.collapse")} aria-expanded={!groupCollapsed} disabled={busy} onClick={onToggleGroup}>{groupCollapsed ? "▸" : "▾"}</button>}
         <div className="track-color-picker-container" style={{ position: "relative", display: "inline-block", marginRight: "6px" }}>
           <button
             ref={colorTriggerRef}
@@ -585,6 +595,11 @@ export default function TrackHeader({
             </button>
             {onDuplicate && track.kind !== "master" && <button type="button" role="menuitem" disabled={busy}
               onClick={() => { setMenu(false); onDuplicate(); }}>{t("trackBulk.duplicate")}</button>}
+            {onCreateGroup && <button type="button" role="menuitem" disabled={busy} onClick={() => { setMenu(false); onCreateGroup(); }}>{t("trackGroup.create")}</button>}
+            {onUngroup && <button type="button" role="menuitem" disabled={busy} onClick={() => {
+              if (!confirmUngroup) { setConfirmUngroup(true); return; }
+              setConfirmUngroup(false); setMenu(false); onUngroup();
+            }}>{t(confirmUngroup ? "trackGroup.confirmUngroup" : "trackGroup.ungroup")}</button>}
             <hr role="separator" className="track-menu-divider" />
             <button
               type="button"
