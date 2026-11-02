@@ -1,4 +1,5 @@
 import { canCreateTrackGroup, visibleGroupTracks } from "./trackGroups";
+import { clampAutomationLaneHeight, readAutomationLaneHeights, writeAutomationLaneHeights } from "./automationLaneHeight";
 import { useTrackSelection, bulkTrackTargets, makeBulkTrackToggle, makeBulkPluginInsert, isTrackControl, type TrackSelectionModifiers } from "./trackSelection";
 import "./track-selection.css";
 import { TempoLane } from "./components/TempoLane";
@@ -1554,6 +1555,14 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const handlePluginCatalogChange = useCallback((catalog: PluginCatalogSnapshot) => {
     setPluginNames(catalog.plugins);
   }, []);
+  const [automationLaneHeights, setAutomationLaneHeights] = useState(readAutomationLaneHeights);
+  const resizeAutomationLane = (id: string, height: number) => {
+    setAutomationLaneHeights(previous => {
+      const next = { ...previous, [id]: clampAutomationLaneHeight(height) };
+      writeAutomationLaneHeights(next);
+      return next;
+    });
+  };
   const [expandedTrackIds, setExpandedTrackIds] = useState<Set<string>>(() => new Set());
   const [refineFeedback, setRefineFeedback] = useState<Record<string, string>>({});
   const [refineRouting, setRefineRouting] = useState<Record<string, "replace" | "extend" | "adjust">>({});
@@ -4473,6 +4482,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   }}
                   customColor={trackColors[track.track_id]}
                   onColorChange={color => handleTrackColorChange(track.track_id, color)}
+                  automationLaneHeights={automationLaneHeights}
+                  onResizeAutomationLane={resizeAutomationLane}
                   expanded={expandedTrackIds.has(track.track_id)}
                   onToggleExpand={() => {
                     setExpandedTrackIds((prev) => {
@@ -4545,6 +4556,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               revision={ui.project.revision}
               magicCommit={partnerMagic}
               expandedTrackIds={expandedTrackIds}
+              automationLaneHeights={automationLaneHeights}
               parameterMetadata={parameterMetadata}
               onDroppedFiles={handleDroppedFiles}
               onCreateMidiClip={(trackId, sample) => void createMidiClip(trackId, sample)}

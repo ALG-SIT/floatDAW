@@ -1,3 +1,4 @@
+import { DEFAULT_AUTOMATION_LANE_HEIGHT } from "./automationLaneHeight";
 import { readEditorPreferences, writeFollowPlayhead, subscribeEditorPreferences } from "./editorPreferences";
 import { quantizeRegionCommands, readQuantizePreferences } from "./quantizePreferences";
 import { Icon } from "./components/Icon";
@@ -100,6 +101,7 @@ interface Props {
   loopStart: number;
   loopEnd: number;
   expandedTrackIds: Set<string>;
+  automationLaneHeights?: Record<string, number>;
   parameterMetadata: ParameterMetadata[];
   onDroppedFiles?: (paths: string[], trackId: string | null, sample: number) => void;
   onToggleTempoLane?: () => void;
@@ -198,16 +200,15 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     return tracks.map((track) => {
       const isExpanded = expandedTrackIds.has(track.track_id);
       const top = currentTop;
-      const automationCount = isExpanded ? (track.automation?.length ?? 0) : 0;
-      const automationHeight = automationCount * 60; // 60px per lane
-      const height = LANE_HEIGHT_PX + automationHeight + (isExpanded ? 24 : 0);
+      const automationHeight = isExpanded ? (track.automation ?? []).reduce((sum, lane) => sum + (props.automationLaneHeights?.[lane.id] ?? DEFAULT_AUTOMATION_LANE_HEIGHT), 0) : 0;
+      const height = LANE_HEIGHT_PX + automationHeight + (isExpanded ? 40 : 0);
 
-      const lanes = (isExpanded ? (track.automation ?? []) : []).map((lane, idx) => {
-        return {
-          lane,
-          top: top + LANE_HEIGHT_PX + idx * 60,
-          height: 60,
-        };
+      let laneTop = top + LANE_HEIGHT_PX;
+      const lanes = (isExpanded ? (track.automation ?? []) : []).map((lane) => {
+        const height = props.automationLaneHeights?.[lane.id] ?? DEFAULT_AUTOMATION_LANE_HEIGHT;
+        const result = { lane, top: laneTop, height };
+        laneTop += height;
+        return result;
       });
 
       currentTop += height;
@@ -220,7 +221,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         lanes,
       };
     });
-  }, [tracks, expandedTrackIds, tempoLaneOpen]);
+  }, [tracks, expandedTrackIds, tempoLaneOpen, props.automationLaneHeights]);
 
   const loopDragStartRef = useRef<number | null>(null);
   const [loopDragStart, setLoopDragStart] = useState<number | null>(null);
@@ -1585,6 +1586,7 @@ const AutomationLaneView = ({
   buildViewport,
 }: AutomationLaneViewProps) => {
   const { t } = useI18n();
+  const [focusedPoint, setFocusedPoint] = useState<number | null>(null);
   const [draggedPoints, setDraggedPoints] = useState<AutomationPoint[] | null>(null);
   const [pointMenu, setPointMenu] = useState<{ index: number; expected: AutomationPoint; target: string; x: number; y: number } | null>(null);
   const [curveType, setCurveType] = useState<"linear" | "hold" | "bezier">("linear");
@@ -1778,6 +1780,7 @@ const AutomationLaneView = ({
   };
 
   const pointsToDraw = draggedPoints ?? lane.points;
+  const valueLabelPoint = draggedPoints && dragRef.current ? dragRef.current.index : focusedPoint;
   const pointsWithCoords = pointsToDraw.map((pt, idx) => {
     const sample = pointToSample(pt.at);
     const cx = sampleToXCss(sample);
@@ -1852,6 +1855,10 @@ const AutomationLaneView = ({
   return (
     <div
       className="automation-lane"
+      onPointerDown={event => event.stopPropagation()}
+      onPointerMove={event => event.stopPropagation()}
+      onPointerUp={event => event.stopPropagation()}
+      onPointerCancel={event => event.stopPropagation()}
       style={{
         position: "absolute",
         top,
@@ -1908,7 +1915,19 @@ const AutomationLaneView = ({
             fill="var(--surface-1)"
             stroke="var(--accent)"
             strokeWidth="2"
+            tabIndex={0}
+            role="button"
+            aria-label={`${t("automation.deletePoint")} · ${pt.val.toFixed(3)}`}
             style={{ cursor: "move" }}
+            onFocus={() => setFocusedPoint(pt.idx)}
+            onBlur={() => setFocusedPoint(null)}
+            onPointerEnter={() => setFocusedPoint(pt.idx)}
+            onPointerLeave={() => setFocusedPoint(null)}
+            onKeyDown={(event) => {
+              if (event.key !== "Delete" && event.key !== "Backspace") return;
+              event.preventDefault(); event.stopPropagation();
+              onApplyBatch({ label: t("cmd.deleteAutomationPoint"), commands: [{ kind: "delete_automation_point", payload: { target: commandTarget, point_index: pt.idx, expected: lane.points[pt.idx] } }] });
+            }}
             onPointerDown={(e) => {
               e.stopPropagation();
               if (e.button !== 0) return;
@@ -1921,6 +1940,7 @@ const AutomationLaneView = ({
             <title>{`Value: ${lane.target.kind === "track_pan" ? panToPercent(pt.val) : pt.val.toFixed(3)}`}</title>
           </circle>
         ))}
+        {valueLabelPoint !== null && pointsWithCoords[valueLabelPoint] && <text x={Math.max(4, pointsWithCoords[valueLabelPoint].cx + 8)} y={Math.max(12, pointsWithCoords[valueLabelPoint].cy - 8)} fill="var(--text-primary)" fontSize="11" pointerEvents="none">{lane.target.kind === "track_pan" ? panToPercent(pointsWithCoords[valueLabelPoint].val) : pointsWithCoords[valueLabelPoint].val.toFixed(3)}</text>}
       </svg>
     </div>
   );

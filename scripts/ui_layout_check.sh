@@ -101,6 +101,47 @@ floatui --timeout 60000 eval '(async () => {
   }
 })()' >/dev/null
 
+# Expanded automation must align with the timeline and keep its picker inside
+# the track header. The two independently laid-out surfaces must not drift.
+floatui eval '(async () => {
+  const header = document.querySelector(".track-header");
+  const toggle = header?.querySelector("button[title=\"Toggle Automation Lane\"]");
+  if (!toggle) throw new Error("automation toggle not found");
+  toggle.click();
+  await new Promise(resolve => setTimeout(resolve, 100));
+  const trigger = header.querySelector(".automation-picker-trigger");
+  if (!trigger) throw new Error("automation picker not found");
+  trigger.click();
+  await new Promise(resolve => setTimeout(resolve, 100));
+  const select = document.querySelector(".automation-target-picker select");
+  if (!select || !select.querySelector("option[value=\"native:fader\"]")) throw new Error("fader target not found");
+  select.value = "native:fader";
+  select.dispatchEvent(new Event("change", { bubbles: true }));
+  const deadline = Date.now() + 5000;
+  while (!header.querySelector(".automation-lane-header") || !document.querySelector(".automation-lane")) {
+    if (Date.now() > deadline) throw new Error("automation lane not created");
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  const h = header.getBoundingClientRect();
+  const p = trigger.getBoundingClientRect();
+  const a = header.querySelector(".automation-lane-header").getBoundingClientRect();
+  const lane = document.querySelector(".automation-lane").getBoundingClientRect();
+  if (p.bottom > h.bottom + 0.5 || Math.abs(a.top - lane.top) > 0.5 || Math.abs(a.height - lane.height) > 0.5)
+    throw new Error(`automation geometry: picker overhang ${p.bottom - h.bottom}, lane offset ${a.top - lane.top}`);
+})()' >/dev/null
+floatui screenshot "$WORK_DIR/layout-automation.png" >/dev/null
+# A genuine browser click must reach the SVG rather than being captured by the
+# timeline's rubber-band gesture; verify the new point in the projected UI.
+floatui click '.automation-lane svg' >/dev/null
+floatui eval '(async () => {
+  const deadline = Date.now() + 5000;
+  while (document.querySelectorAll(".automation-lane circle").length < 2) {
+    if (Date.now() > deadline) throw new Error("automation background click did not create a point");
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+})()' >/dev/null
+floatui eval 'document.querySelector(".track-header button[title=\"Toggle Automation Lane\"]").click()' >/dev/null
+
 # 1. Open Mixer explicitly: the current initial dock is Clip, not Mixer.
 floatui eval '(async () => {
   const tabs = Array.from(document.querySelectorAll(".deck-tabs button[role=\"tab\"]"));

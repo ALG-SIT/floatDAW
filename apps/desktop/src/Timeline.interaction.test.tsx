@@ -631,3 +631,36 @@ it("extends a held automation value across the viewport when every point is to i
   const path = svg.querySelector("path")?.getAttribute("d") ?? "";
   expect(path).toMatch(new RegExp(`^M 0 ${y} L [1-9][0-9.]* ${y}$`));
 });
+
+it("does not let timeline capture a pointer starting on automation background", async () => {
+  const lane: TrackDetail["automation"][number] = { id: "lane", target: { kind: "track_fader", track: "native" }, timebase: "musical", state: { state: "active" }, points: [] };
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={[audioTrack("native", [], [lane])]} markers={[]} sampleRate={48000} tempoBpm={120} revision={0} playheadSample={0} playing={false}
+    selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="off"
+    onSnapModeChange={() => {}} onSelectionChange={() => {}} onApplyBatch={apply}
+    onApplyInternalBatch={() => {}} onConsolidate={() => {}}
+    loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={new Set(["native"])} parameterMetadata={[]}
+  /></I18nProvider>));
+  vi.mocked(HTMLElement.prototype.setPointerCapture).mockClear();
+  const svg = document.querySelector<SVGSVGElement>(".automation-lane svg")!;
+  await act(async () => svg.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 300, clientY: 150 })));
+  expect(HTMLElement.prototype.setPointerCapture).not.toHaveBeenCalled();
+});
+
+it("uses resized lane geometry and deletes a focused point with its identity fence", async () => {
+  const point = { at: { type: "absolute" as const, start: 0 }, value: -12 };
+  const lane: TrackDetail["automation"][number] = { id: "resized", target: { kind: "track_fader", track: "native" }, timebase: "absolute_sample", state: { state: "active" }, points: [point] };
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={[audioTrack("native", [], [lane])]} markers={[]} sampleRate={48000} tempoBpm={120} revision={0} playheadSample={0} playing={false}
+    selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="off" onSnapModeChange={() => {}} onSelectionChange={() => {}}
+    onApplyBatch={apply} onApplyInternalBatch={() => {}} onConsolidate={() => {}} loopEnabled={false} loopStart={0} loopEnd={0}
+    expandedTrackIds={new Set(["native"])} automationLaneHeights={{ resized: 120 }} parameterMetadata={[]}
+  /></I18nProvider>));
+  const laneElement = document.querySelector<HTMLElement>(".automation-lane")!;
+  expect(laneElement.style.height).toBe("120px");
+  const circle = laneElement.querySelector("circle")!;
+  await act(async () => { circle.dispatchEvent(new FocusEvent("focusin", { bubbles: true })); });
+  expect(laneElement.querySelector("text")?.textContent).toBe("-12.000");
+  await act(async () => { circle.dispatchEvent(new KeyboardEvent("keydown", { key: "Delete", bubbles: true })); });
+  expect(apply.mock.calls[0][0].commands).toEqual([{ kind: "delete_automation_point", payload: { target: "track:native:fader", point_index: 0, expected: point } }]);
+});
