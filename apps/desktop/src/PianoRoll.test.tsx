@@ -317,6 +317,24 @@ describe("PianoRoll Coordinates and Helpers", () => {
       await act(async () => root.unmount()); host.remove();
     });
 
+    it("quantizes selected notes with Q without intercepting modified shortcuts", async () => {
+      const host = document.createElement("div"); document.body.append(host);
+      const root = createRoot(host);
+      const apply = vi.fn();
+      const note = { start: 0, len: DEFAULT_NOTE_LEN, key: 127, velocity: 96 };
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
+        clip={makeMidiClip([note])} busy={false} onApplyBatch={apply} playheadSample={0} playing={false}
+        sampleRate={48_000} tempoBpm={120} tempoChanges={[]} snapMode="off" onSnapModeChange={() => {}}
+      /></I18nProvider>));
+      const editor = host.querySelector<HTMLElement>(".piano-roll-container")!;
+      await act(async () => host.querySelector<HTMLElement>(".grid-notes-area")!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 4, clientY: 4 })));
+      await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "q", metaKey: true, bubbles: true, cancelable: true })));
+      expect(apply).not.toHaveBeenCalled();
+      await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "q", bubbles: true, cancelable: true })));
+      expect(apply).toHaveBeenCalledWith(expect.objectContaining({ commands: [{ kind: "quantize_notes", payload: { clip_id: "clip-1", note_ids: [note], grid: TICKS_PER_QUARTER / 4, strength: 1 } }] }));
+      await act(async () => root.unmount()); host.remove();
+    });
+
     it("copies and pastes selected MIDI notes through CommandBus", async () => {
       const host = document.createElement("div");
       document.body.append(host);

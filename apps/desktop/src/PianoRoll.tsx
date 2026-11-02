@@ -759,6 +759,25 @@ const PianoRollBody = memo(function PianoRollBody({
     if (pending.top !== undefined) container.scrollTop = pending.top;
   }, [zoomX, zoomY]);
 
+  const handleQuantize = useCallback(() => {
+    if (selectedNotes.length === 0) return;
+    const gridVal = getSnapTicks(snapMode);
+    onApplyBatch({
+      label: t("cmd.quantizeMidiNotes"),
+      commands: [
+        {
+          kind: "quantize_notes",
+          payload: {
+            clip_id: clip.clip_id,
+            note_ids: selectedNotes,
+            grid: gridVal === 1 ? TICKS_PER_QUARTER / 4 : gridVal, // Default to 16th if off
+            strength: 1.0,
+          },
+        },
+      ],
+    });
+  }, [selectedNotes, snapMode, onApplyBatch, clip.clip_id]);
+
   // Keyboard Shortcuts handler
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLDivElement>) => {
@@ -779,6 +798,13 @@ const PianoRollBody = memo(function PianoRollBody({
           e.preventDefault();
           e.stopPropagation();
         }
+        return;
+      }
+
+      if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "q") {
+        e.preventDefault();
+        e.stopPropagation();
+        handleQuantize();
         return;
       }
 
@@ -982,7 +1008,7 @@ const PianoRollBody = memo(function PianoRollBody({
         setDraggedNotes(null);
       }
     },
-    [selectedNotes, selectedEventIndices, clip.clip_id, clipLen, localStartTick, noteAtEditorPosition, busy, midiContent, notes, snapMode, onApplyBatch]
+    [selectedNotes, selectedEventIndices, clip.clip_id, clipLen, localStartTick, noteAtEditorPosition, busy, midiContent, notes, snapMode, onApplyBatch, handleQuantize]
   );
 
   // Mouse handlers for Note Grid
@@ -1626,26 +1652,6 @@ const PianoRollBody = memo(function PianoRollBody({
     }
     return arr;
   }, []);
-
-  // Toolbar operations for selected notes
-  const handleQuantize = () => {
-    if (selectedNotes.length === 0) return;
-    const gridVal = getSnapTicks(snapMode);
-    onApplyBatch({
-      label: t("cmd.quantizeMidiNotes"),
-      commands: [
-        {
-          kind: "quantize_notes",
-          payload: {
-            clip_id: clip.clip_id,
-            note_ids: selectedNotes,
-            grid: gridVal === 1 ? TICKS_PER_QUARTER / 4 : gridVal, // Default to 16th if off
-            strength: 1.0,
-          },
-        },
-      ],
-    });
-  };
 
   const handleTranspose = (semitones: number) => {
     if (selectedNotes.length === 0) return;
