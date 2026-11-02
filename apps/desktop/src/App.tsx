@@ -38,6 +38,7 @@ import {
 import { initialUiState, reduceUiState } from "./state";
 import Timeline, { TimelineRef } from "./Timeline";
 import { PianoRoll } from "./PianoRoll";
+import { selectedPianoRegions } from "./pianoRegions";
 import { type SnapMode } from "./arrangementEditing";
 import Knob from "./components/Knob";
 import { TrackChannelControls } from "./components/TrackChannelControls";
@@ -3427,6 +3428,13 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     return null;
   }, [tracks, lastSelectedClipId]);
 
+  const pianoRegions = useMemo(() => selectedPianoRegions(tracks, selectedClipIds), [tracks, selectedClipIds]);
+  const pianoClip = selectedClip?.clip.content.type === "midi" ? selectedClip : (() => {
+    const clip = pianoRegions.at(-1)?.clip;
+    const track = tracks.find(track => track.clips.some(candidate => candidate.clip_id === clip?.clip_id));
+    return clip && track ? { clip, track } : null;
+  })();
+
   const clearMixDraft = (trackId: string, type: "volume" | "pan", expected?: number) => {
     const field = type === "volume" ? "gain" : "pan";
     setMixDraft(current => {
@@ -4731,9 +4739,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   }}>{track.name}</button>}<small>{t(TRACK_KIND_KEYS[track.kind])}</small>
             </article>)}
           </div>}
-          {activeBottomTab === "piano" && (selectedClip?.clip.content.type === "midi" ? (
+          {activeBottomTab === "piano" && (pianoClip?.clip.content.type === "midi" ? (
             <PianoRoll
-              clip={selectedClip.clip}
+              clip={pianoClip.clip}
+              regions={pianoRegions}
               busy={ui.busy}
               onApplyBatch={batch => applyBatch(batch)}
               playheadSample={transport?.position_sample ?? 0}
@@ -4746,9 +4755,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               meterSegments={ui.project.meter_segments || []}
               snapMode={snapMode}
               onSnapModeChange={setSnapMode}
-              auditionInstanceId={selectedClip.track.effects.find((effect) => effect.enabled && isInstrumentEffect(effect, pluginNames))?.id ?? null}
-              onAudition={(note, velocity = 96) => {
-                const instanceId = selectedClip.track.effects.find((effect) => effect.enabled && isInstrumentEffect(effect, pluginNames))?.id;
+              auditionInstanceId={pianoClip.track.effects.find((effect) => effect.enabled && isInstrumentEffect(effect, pluginNames))?.id ?? null}
+              onAudition={(note, velocity = 96, clipId) => {
+                const owner = tracks.find(track => track.clips.some(clip => clip.clip_id === clipId)) ?? pianoClip.track;
+                const instanceId = owner.effects.find((effect) => effect.enabled && isInstrumentEffect(effect, pluginNames))?.id;
                 if (!instanceId) return;
                 auditionSchedulerRef.current?.audition(instanceId, note, velocity);
               }}
