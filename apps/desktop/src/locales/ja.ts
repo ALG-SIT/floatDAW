@@ -217,6 +217,8 @@ export const ja: Record<MessageKey, string> = {
   "settings.tabAi": "AI パートナー",
   "settings.tabIntegrations": "連携",
   "settings.language": "言語",
+  "settings.outputMode": "出力モード",
+  "settings.outputChannel": "出力開始チャンネル",
   "settings.outputDevice": "出力デバイス",
   "settings.systemDefault": "システムデフォルト",
   "settings.sampleRate": "サンプルレート",

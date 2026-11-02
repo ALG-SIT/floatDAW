@@ -1132,6 +1132,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         "set_app_settings" => {
             let settings: crate::settings::AppSettings = param(params, "settings")?;
             let apply_audio: bool = param_opt(params, "apply_audio")?.unwrap_or(false);
+            crate::settings::validate_audio_settings(&settings.audio)?;
             if apply_audio {
                 if let Some(audio_host) = ctx
                     .runtime
@@ -1142,6 +1143,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                 {
                     audio_host.reconfigure(
                         settings.audio.output_device.clone(),
+                        settings.audio.master_output,
                         settings.audio.sample_rate_for_project(
                             ctx.runtime
                                 .service()

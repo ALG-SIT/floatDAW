@@ -42,8 +42,8 @@ const settings: AppSettings = {
 };
 
 const outputDevices = [
-  { id: "dev-1", name: "Studio Interface", is_default_output: true },
-  { id: "dev-2", name: "Built-in Output", is_default_output: false },
+  { id: "dev-1", name: "Studio Interface", is_default_output: true, max_output_channels: 4 },
+  { id: "dev-2", name: "Built-in Output", is_default_output: false, max_output_channels: 2 },
 ];
 
 const inputDevices = [{ id: "in-1", name: "Mic In", is_default: true }];
@@ -71,6 +71,31 @@ function renderServerString(language: "en" | "ja", extra?: Partial<React.Compone
 }
 
 describe("SettingsModal", () => {
+  it("shows mono and stereo output choices and a one-based channel", () => {
+    const html = renderServerString("en", { initialTab: "audio" });
+    expect(html).toContain('id="settings-output-mode"');
+    expect(html).toContain('value="mono"');
+    expect(html).toContain('id="settings-output-channel"');
+    expect(html).toContain('1–2');
+    expect(html).toContain('3–4');
+    expect(html).not.toContain('4–5');
+  });
+  it("lists only channels on the selected or default device", () => {
+    const mono = renderServerString("en", {
+      initialTab: "audio",
+      settings: { ...settings, audio: { ...settings.audio, output_device: null, master_output: { mode: "mono", first_channel: 1 } } },
+    });
+    expect(mono).toContain('<option value="4">4</option>');
+    expect(mono).not.toContain('<option value="5">5</option>');
+    const stereo = renderServerString("en", {
+      initialTab: "audio",
+      settings: { ...settings, audio: { ...settings.audio, output_device: "dev-2" } },
+    });
+    expect(stereo).toContain('1–2');
+    expect(stereo).not.toContain('2–3');
+    const unknown = renderServerString("en", { initialTab: "audio", outputDevices: [] });
+    expect(unknown).toContain('id="settings-output-channel" disabled');
+  });
   it("keeps automation-only recording sources out of device preferences", () => {
     const html = renderServerString("en", {
       initialTab: "audio",
@@ -277,7 +302,7 @@ describe("SettingsModal", () => {
   it("keeps long audio device labels inside the keyboard-scrollable settings region across tabs", async () => {
     const longDeviceName = `Interface ${"Studio Monitor ".repeat(18)}`;
     const longDevices = [
-      { id: "long-device", name: longDeviceName, is_default_output: true },
+      { id: "long-device", name: longDeviceName, is_default_output: true, max_output_channels: 2 },
     ];
 
     await act(async () => {
@@ -358,6 +383,16 @@ describe("SettingsModal", () => {
     const outputDeviceSelect = container.querySelector("#settings-output-device") as HTMLSelectElement;
     const outputEmptyOption = outputDeviceSelect.querySelector("option[value='']") as HTMLOptionElement;
     expect(outputEmptyOption.textContent).toBe("System Default");
+
+    const outputMode = container.querySelector("#settings-output-mode") as HTMLSelectElement;
+    act(() => {
+      outputMode.value = "mono";
+      outputMode.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(onChangeAudio).toHaveBeenLastCalledWith(expect.objectContaining({
+      master_output: { mode: "mono", first_channel: 1 },
+    }));
+
 
     const bufferSizeSelect = container.querySelector("#settings-buffer-size") as HTMLSelectElement;
     const bufferEmptyOption = bufferSizeSelect.querySelector("option[value='']") as HTMLOptionElement;

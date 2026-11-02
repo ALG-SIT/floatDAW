@@ -89,6 +89,13 @@ export default function SettingsModal({
   const [preferredPartnerBackend, setPreferredPartnerBackend] = useState(readPartnerBackendPreference);
   const [editorPreferences, setEditorPreferences] = useState(readEditorPreferences);
   const audio = settings.audio;
+  const selectedOutput = audio.output_device === null
+    ? outputDevices.find((device) => device.is_default_output)
+    : outputDevices.find((device) => device.id === audio.output_device);
+  const outputChannels = selectedOutput?.max_output_channels ?? 0;
+  const outputMode = audio.master_output?.mode ?? "stereo";
+  const channelCount = Math.max(0, outputChannels - (outputMode === "stereo" ? 1 : 0));
+  const currentChannel = audio.master_output?.first_channel ?? 1;
   const dialogRef = useRef<HTMLDivElement>(null);
 
   // AI related states
@@ -462,9 +469,12 @@ export default function SettingsModal({
               <select
                 id="settings-output-device"
                 value={audio.output_device ?? ""}
-                onChange={(e) =>
-                  onChangeAudio({ ...audio, output_device: e.target.value === "" ? null : e.target.value })
-                }
+                onChange={(e) => {
+                  const id = e.target.value || null;
+                  const device = id === null ? outputDevices.find((d) => d.is_default_output) : outputDevices.find((d) => d.id === id);
+                  const mode = device?.max_output_channels === 1 ? "mono" : outputMode;
+                  onChangeAudio({ ...audio, output_device: id, master_output: { mode, first_channel: 1 } });
+                }}
               >
                 <option value="">{t("settings.systemDefault")}</option>
                 {outputDevices.map((device) => (
@@ -472,6 +482,42 @@ export default function SettingsModal({
                     {device.name}
                     {device.is_default_output ? ` (${t("settings.defaultDevice")})` : ""}
                   </option>
+                ))}
+              </select>
+            </div>
+            <div className="export-field">
+              <label htmlFor="settings-output-mode">{t("settings.outputMode")}</label>
+              <select
+                id="settings-output-mode"
+                value={outputMode}
+                onChange={(e) => {
+                  const mode = e.target.value === "mono" ? "mono" : "stereo";
+                  onChangeAudio({ ...audio, master_output: {
+                    mode,
+                    first_channel: currentChannel <= outputChannels - (mode === "stereo" ? 1 : 0) ? currentChannel : 1,
+                  } });
+                }}
+              >
+                <option value="stereo" disabled={outputChannels === 1}>Stereo</option>
+                <option value="mono">Mono</option>
+              </select>
+            </div>
+            <div className="export-field">
+              <label htmlFor="settings-output-channel">{t("settings.outputChannel")}</label>
+              <select
+                id="settings-output-channel"
+                disabled={channelCount === 0}
+                value={currentChannel <= channelCount && currentChannel >= 1 ? currentChannel : ""}
+                onChange={(e) => {
+                  const channel = Number(e.target.value);
+                  if (Number.isInteger(channel) && channel >= 1 && channel <= channelCount) {
+                    onChangeAudio({ ...audio, master_output: { mode: outputMode, first_channel: channel } });
+                  }
+                }}
+              >
+                {(currentChannel > channelCount || currentChannel < 1) && <option value="" disabled>—</option>}
+                {Array.from({ length: channelCount }, (_, index) => index + 1).map((channel) => (
+                  <option key={channel} value={channel}>{outputMode === "stereo" ? `${channel}–${channel + 1}` : channel}</option>
                 ))}
               </select>
             </div>

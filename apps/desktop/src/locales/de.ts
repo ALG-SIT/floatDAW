@@ -201,6 +201,8 @@ export const de: Record<MessageKey, string> = {
   "settings.tabGeneral": "Allgemein",
   "settings.tabAudio": "Audio",
   "settings.language": "Sprache",
+  "settings.outputMode": "Ausgabemodus",
+  "settings.outputChannel": "Erster Ausgangskanal",
   "settings.outputDevice": "Ausgabegerät",
   "settings.systemDefault": "Systemstandard",
   "settings.sampleRate": "Samplerate",

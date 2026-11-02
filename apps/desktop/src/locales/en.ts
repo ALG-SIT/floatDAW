@@ -210,6 +210,8 @@ export const en = {
   "settings.tabAi": "AI Partner",
   "settings.tabIntegrations": "Integrations",
   "settings.language": "Language",
+  "settings.outputMode": "Output mode",
+  "settings.outputChannel": "First output channel",
   "settings.outputDevice": "Output Device",
   "settings.systemDefault": "System Default",
   "settings.sampleRate": "Sample Rate",
