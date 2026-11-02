@@ -3,6 +3,7 @@ import {
   clipLengthSamples,
   clipStartSample,
   clipStartTick,
+  clipEndTick,
   durationFromSamples,
   placementAtSample,
   type Viewport,
@@ -104,6 +105,44 @@ export function pasteStartSamples(starts: number[], atSample: number): number[] 
 }
 
 import type { Command } from "./types";
+
+/** Builds one atomic batch for every track with at least two selected MIDI clips. */
+export function createMidiJoinCommands(items: LocatedClip[], vp: Viewport, newId: () => string = () => crypto.randomUUID()): Command[] | null {
+  if (items.some(({ clip }) => clip.content.type !== "midi" || clip.placement.type !== "musical" || clip.extent.type !== "musical" || clip.muted || clip.reversed || clip.gain_db !== 0 || clip.fades.fade_in || clip.fades.fade_out)) return null;
+  const groups = new Map<string, LocatedClip[]>();
+  for (const item of items) groups.set(item.track.track_id, [...(groups.get(item.track.track_id) ?? []), item]);
+  const commands: Command[] = [];
+  for (const [track, group] of groups) {
+    if (group.length < 2) continue;
+    // Match engine traversal when events share a timestamp.
+    group.sort((a, b) => a.track.clips.indexOf(a.clip) - b.track.clips.indexOf(b.clip));
+    const start = Math.min(...group.map(({ clip }) => clipStartTick(clip, vp)));
+    const end = Math.max(...group.map(({ clip }) => clipEndTick(clip, vp)));
+    const notes: import("./types").MidiNote[] = [];
+    const events: import("./types").MidiEvent[] = [];
+    for (const { clip } of group) {
+      if (clip.content.type !== "midi") return null;
+      const value = clip.content.value;
+      const clipStart = clipStartTick(clip, vp);
+      const offset = clipStart - start - value.local_start;
+      // The engine compiles all stored notes and events, including those outside
+      // the visible extent. Preserve their absolute timeline positions exactly.
+      notes.push(...value.notes.map(note => ({ ...note, start: note.start + offset })));
+      events.push(...(value.events ?? []).map(event => ({ ...event, at: event.at + offset })));
+    }
+    // MIDI local coordinates cannot be negative. Shift the content origin while
+    // retaining the visible region placement and every compiled event time.
+    const localStart = Math.max(0, ...notes.map(note => -note.start), ...events.map(event => -event.at));
+    for (const note of notes) note.start += localStart;
+    for (const event of events) event.at += localStart;
+    commands.push(...group.map(({ clip }): Command => ({ kind: "delete_clip", payload: { clip: clip.clip_id } })));
+    const joinedId = newId();
+    commands.push({ kind: "add_clip", payload: { track, clip: joinedId, placement: { type: "musical", start }, extent: { type: "musical", len: end - start }, content: { type: "midi", value: { notes, events, local_start: localStart, local_len: end - start } } } });
+    const earliest = group.reduce((a, b) => clipStartTick(a.clip, vp) <= clipStartTick(b.clip, vp) ? a : b);
+    if (earliest.clip.color) commands.push({ kind: "set_clip_color", payload: { clip_id: joinedId, color: earliest.clip.color } });
+  }
+  return commands.length ? commands : null;
+}
 
 export function resolveOverlaps(
   tracks: TrackDetail[],

@@ -4568,7 +4568,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   pendingTimelineSource.current = "ui";
                   const count = batch.commands.filter((c) => c.kind === "delete_clip").length;
                   void applyBatch(batch, source, "command.delete_clip", ui.project?.revision)
-                    .then(applied => { if (applied) showUndoNotice(t("notice.clipsDeleted", { count })); });
+                    .then(applied => { if (applied && count === batch.commands.length) showUndoNotice(t("notice.clipsDeleted", { count })); });
                 } else {
                   const source = pendingTimelineSource.current;
                   pendingTimelineSource.current = "ui";

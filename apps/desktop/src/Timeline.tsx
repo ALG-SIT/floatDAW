@@ -17,6 +17,7 @@ import {
   snapSample,
   resolveOverlaps,
   createCrossfadeCommands,
+  createMidiJoinCommands,
   type LocatedClip,
   type SnapMode,
 } from "./arrangementEditing";
@@ -1064,15 +1065,15 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     });
   }, [onApplyBatch]);
 
-  const toggleMute = useCallback((clipId: string) => {
-    const item = located.get(clipId);
-    if (!item) return;
-    const currentMuted = item.clip.muted ?? false;
+  const toggleMute = useCallback(() => {
+    const clips = selectedLocated();
+    if (!clips.length) return;
+    const muted = clips.some(item => !item.clip.muted);
     onApplyBatch({
-      label: currentMuted ? t("cmd.unmuteClip") : t("cmd.muteClip"),
-      commands: [{ kind: "set_clip_muted", payload: { clip_id: clipId, muted: !currentMuted } }]
+      label: muted ? t("cmd.muteClip") : t("cmd.unmuteClip"),
+      commands: clips.map(item => ({ kind: "set_clip_muted", payload: { clip_id: item.clip.clip_id, muted } }))
     });
-  }, [located, onApplyBatch]);
+  }, [selectedLocated, onApplyBatch]);
 
   const changeColor = useCallback((clipId: string, x: number, y: number) => {
     const item = located.get(clipId);
@@ -1403,7 +1404,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
             <button onClick={() => { duplicate(); setMenu(null); }}>{t("timeline.menuDuplicate")}</button>
             <button onClick={() => { split(); setMenu(null); }}>{t("timeline.menuSplit")}</button>
             <button onClick={() => { remove(); setMenu(null); }}>{t("timeline.menuDelete")}</button>
-            <button onClick={() => { toggleMute(menu.clipId!); setMenu(null); }}>{t("timeline.menuMute")}</button>
+            <button onClick={() => { toggleMute(); setMenu(null); }}>{t("timeline.menuMute")}</button>
             <button onClick={() => { changeColor(menu.clipId!, menu.x, menu.y); setMenu(null); }}>{t("timeline.menuColor")}</button>
             <button onClick={() => { toggleReverse(menu.clipId!); setMenu(null); }}>{t("timeline.menuReverse")}</button>
             <button disabled={!quantizeRegionCommands(selectedLocated().map(item => item.clip), readQuantizePreferences()).length} onClick={() => {
@@ -1411,6 +1412,13 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
               if (commands.length) onApplyBatch({ label: t("cmd.quantizeMidiNotes"), commands });
               setMenu(null);
             }}>{t("piano.quantize")}</button>
+            <button disabled={!createMidiJoinCommands(selectedLocated(), timebase, () => "preview")}
+              title={selectedLocated().some(item => item.clip.content.type === "audio") ? t("timeline.joinAudioReason") : t("timeline.joinMidiReason")}
+              onClick={() => {
+                const commands = createMidiJoinCommands(selectedLocated(), timebase);
+                if (commands) onApplyBatch({ label: t("timeline.menuJoin"), commands });
+                setMenu(null);
+              }}>{t("timeline.menuJoin")}</button>
             <button disabled={selectedLocated().some((item) => item.clip.content.type !== "audio")
               || new Set(selectedLocated().map((item) => item.track.track_id)).size !== 1}
               onClick={() => { onConsolidate(selectedLocated().map((item) => item.clip.clip_id)); setMenu(null); }}>
