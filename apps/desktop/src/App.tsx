@@ -845,12 +845,21 @@ function catalogEntryForEffect(effect: TrackDetail["effects"][number], catalog: 
   return candidates.length === 1 && candidates[0].available === true ? candidates[0] : undefined;
 }
 
+function auComponentRole(effect: TrackDetail["effects"][number]): "instrument" | "effect" | undefined {
+  if (effect.plugin_id.backend !== "au") return undefined;
+  const parts = effect.plugin_id.id.split(":");
+  if (parts.length !== 3 || parts.some(part => part.length !== 4)) return undefined;
+  if (parts[0] === "aumu") return "instrument";
+  if (parts[0] === "aufx" || parts[0] === "aumf") return "effect";
+  return undefined;
+}
+
 export function isInstrumentEffect(
   effect: TrackDetail["effects"][number],
   catalog: PluginCatalogEntry[] = [],
 ): boolean {
   if (effect.plugin_id.id in BUILTIN_INSTRUMENT_TITLES) return true;
-  return catalogEntryForEffect(effect, catalog)?.role === "instrument";
+  return (catalogEntryForEffect(effect, catalog)?.role ?? auComponentRole(effect)) === "instrument";
 }
 
 /** Only classify plug-ins whose role is known; missing catalog entries stay separate. */
@@ -858,7 +867,7 @@ export function isEffectRoleKnown(effect: TrackDetail["effects"][number], catalo
   if (effect.plugin_id.backend === "built_in" && (
     effect.plugin_id.id in BUILTIN_INSTRUMENT_TITLES || BUILTIN_EFFECT_CATALOG.some(item => item.id === effect.plugin_id.id)
   )) return true;
-  const role = catalogEntryForEffect(effect, catalog)?.role;
+  const role = catalogEntryForEffect(effect, catalog)?.role ?? auComponentRole(effect);
   return role === "instrument" || role === "effect" || role === "midi_effect";
 }
 

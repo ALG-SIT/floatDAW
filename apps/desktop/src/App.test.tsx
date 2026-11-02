@@ -665,6 +665,20 @@ describe("instrument and destructive batch helpers", () => {
     expect(isInstrumentEffect(eqEffect)).toBe(false);
   });
 
+  it("uses a well-formed AU component type when the catalog is absent", () => {
+    const effect: EffectInstance = { id: "au", stable_slot_id: "slot", plugin_id: { backend: "au", id: "aumu:NiK8:-NI-" }, params: {}, enabled: true, state_ref: null, latency_samples: 0 };
+    expect(isEffectRoleKnown(effect)).toBe(true);
+    expect(isInstrumentEffect(effect)).toBe(true);
+    for (const id of ["aufx:Ni$Q:-NI-", "aumf:Ni$Q:-NI-"]) {
+      const fx = { ...effect, plugin_id: { backend: "au" as const, id } };
+      expect(isEffectRoleKnown(fx)).toBe(true);
+      expect(isInstrumentEffect(fx)).toBe(false);
+    }
+    for (const id of ["aumu:short:-NI-", "aumu:NiK8", "xxxx:NiK8:-NI-"]) {
+      expect(isEffectRoleKnown({ ...effect, plugin_id: { backend: "au", id } })).toBe(false);
+    }
+  });
+
   it("identifies a legacy VST3 bundle path using its unique catalog descriptor", () => {
     const effect: EffectInstance = {
       id: "kontakt", stable_slot_id: "kontakt", plugin_id: { backend: "vst3", id: "/Library/Audio/Plug-Ins/VST3/Kontakt 8.vst3" },
