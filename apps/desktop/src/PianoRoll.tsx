@@ -361,7 +361,9 @@ const PianoRollBody = memo(function PianoRollBody({
 
   const multiRegion = (regions?.length ?? 0) > 1;
   const [activeRegionId, setActiveRegionId] = useState(selectedClip.clip_id);
-  const clip = multiRegion ? regions?.find(region => region.clip.clip_id === activeRegionId)?.clip ?? selectedClip : selectedClip;
+  const activeRegion = multiRegion ? regions?.find(region => region.clip.clip_id === activeRegionId) : undefined;
+  const clip = activeRegion?.clip ?? selectedClip;
+  const activePitchBendRange = activeRegion?.pitchBendRange ?? pitchBendRange;
   const auditionNote = (note: number, velocity?: number) => multiRegion
     ? onAudition(note, velocity, clip.clip_id) : onAudition(note, velocity);
   const pendingRegionPress = useRef<MouseEvent<HTMLDivElement> | null>(null);
@@ -2362,7 +2364,7 @@ const PianoRollBody = memo(function PianoRollBody({
           </output>}
         </div>
 
-        {laneType === "pitch_bend" && <div className="piano-pitch-axis" aria-hidden="true"><span>+{pitchBendRange} st</span><span>0</span><span>−{pitchBendRange} st</span></div>}
+        {laneType === "pitch_bend" && <div className="piano-pitch-axis" aria-hidden="true"><span>+{activePitchBendRange} st</span><span>0</span><span>−{activePitchBendRange} st</span></div>}
 
         {/* Right timeline grid area */}
         <div

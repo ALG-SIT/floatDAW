@@ -19,7 +19,7 @@ async function setup() {
   const host = document.createElement("div"); document.body.append(host);
   const root = createRoot(host);
   const a = clip("a", 2 * Q, Q); const b = clip("b", 6 * Q, 3 * Q);
-  const regions = [{ clip: a, trackName: "Piano" }, { clip: b, trackName: "Bass" }];
+  const regions = [{ clip: a, trackName: "Piano", pitchBendRange: 2 }, { clip: b, trackName: "Bass", pitchBendRange: 12 }];
   const apply = vi.fn((_batch: Batch) => true);
   const audition = vi.fn();
   const render = async (sample = 0, multi = true, currentRegions = regions) => {
@@ -94,6 +94,15 @@ describe("multi-region piano timeline", () => {
     expect(s.host.querySelectorAll(".grid-note.selected")).toHaveLength(1);
     await act(async () => s.host.querySelector(".piano-roll-container")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Delete", bubbles: true })));
     expect(s.apply.mock.calls[0]?.[0].commands[0]).toMatchObject({ kind: "delete_notes", payload: { clip: "b", notes: [expect.objectContaining({ start: 3 * Q })] } });
+    await s.cleanup();
+  });
+  it("shows the active track's pitch bend range when switching regions", async () => {
+    const s = await setup();
+    const select = s.host.querySelector<HTMLSelectElement>('select[title="Lane type"]')!;
+    await act(async () => { select.value = "pitch_bend"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+    expect(s.host.querySelector(".piano-pitch-axis")?.textContent).toContain("+2 st");
+    await s.mouse("mousedown", 904); await s.mouse("mouseup", 904);
+    expect(s.host.querySelector(".piano-pitch-axis")?.textContent).toContain("+12 st");
     await s.cleanup();
   });
   it("auditions the active region's track without changing arrangement selection", async () => {

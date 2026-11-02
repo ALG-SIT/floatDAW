@@ -2,13 +2,13 @@ import type { ClipDetail, TrackDetail } from "./types";
 import { sampleToBeatTick, clipEndSample } from "./renderer";
 
 type Timebase = Parameters<typeof sampleToBeatTick>[1];
-export interface PianoRegion { clip: ClipDetail; trackName: string }
+export interface PianoRegion { clip: ClipDetail; trackName: string; pitchBendRange?: number }
 
 /** Keeps arrangement order across tracks and excludes non-MIDI selections. */
-export function selectedPianoRegions(tracks: Pick<TrackDetail, "name" | "clips">[], selected: ReadonlySet<string>): PianoRegion[] {
+export function selectedPianoRegions(tracks: (Pick<TrackDetail, "name" | "clips"> & Partial<Pick<TrackDetail, "pitch_bend_range">>)[], selected: ReadonlySet<string>): PianoRegion[] {
   return tracks.flatMap(track => track.clips
     .filter(clip => selected.has(clip.clip_id) && clip.content.type === "midi")
-    .map(clip => ({ clip, trackName: track.name })));
+    .map(clip => ({ clip, trackName: track.name, pitchBendRange: track.pitch_bend_range ?? 2 })));
 }
 
 /** Song bounds and source offset share the renderer's tempo-map conversion. */
