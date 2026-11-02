@@ -4,6 +4,9 @@ import type { MessageKey } from "./en";
 /** French UI dictionary. Keys must exactly match the English dictionary. */
 export const fr: Record<MessageKey, string> = {
   ...en,
+  "timeline.menuJoin": "Joindre les régions MIDI",
+  "timeline.joinAudioReason": "Les régions audio ne peuvent pas être jointes ici ; utilisez Consolider.",
+  "timeline.joinMidiReason": "Sélectionnez au moins deux régions MIDI en temps musical sur une piste, avec les réglages par défaut.",
   "trackGroup.create": "Créer un groupe",
   "trackGroup.confirmUngroup": "Supprimer le bus de groupe, les inserts et les départs ? Confirmer",
   "trackGroup.ungroup": "Dissocier",

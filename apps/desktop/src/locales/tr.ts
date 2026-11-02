@@ -4,6 +4,9 @@ import type { MessageKey } from "./en";
 /** Turkish UI dictionary. Keys must exactly match the English dictionary. */
 export const tr: Record<MessageKey, string> = {
   ...en,
+  "timeline.menuJoin": "MIDI bölgelerini birleştir",
+  "timeline.joinAudioReason": "Ses bölgeleri burada birleştirilemez; Konsolide Et seçeneğini kullanın.",
+  "timeline.joinMidiReason": "Bir kanalda varsayılan ayarlı en az iki müzikal zamanlı MIDI bölgesi seçin.",
   "trackGroup.create": "Grup oluştur",
   "trackGroup.confirmUngroup": "Grup veri yolu, ekler ve gönderimler silinsin mi? Onayla",
   "trackGroup.ungroup": "Grubu çöz",

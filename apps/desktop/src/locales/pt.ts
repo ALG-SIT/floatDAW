@@ -4,6 +4,9 @@ import type { MessageKey } from "./en";
 /** Portuguese (Brazilian) UI dictionary. Keys must exactly match the English dictionary. */
 export const pt: Record<MessageKey, string> = {
   ...en,
+  "timeline.menuJoin": "Unir regiões MIDI",
+  "timeline.joinAudioReason": "Não é possível unir regiões de áudio aqui; use Consolidar.",
+  "timeline.joinMidiReason": "Selecione pelo menos duas regiões MIDI musicais na mesma faixa com configurações padrão.",
   "track.addMasterDescription": "Estágio final de saída. Um projeto tem um único master.",
   "track.addMasterExistingDescription": "Este projeto já tem um master. Ele será selecionado.",
   "cmd.addMasterTrack": "Adicionar faixa master",
