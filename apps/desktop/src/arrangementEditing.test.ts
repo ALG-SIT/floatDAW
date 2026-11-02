@@ -49,7 +49,7 @@ const vp: Viewport = {
 };
 
 describe("MIDI region join", () => {
-  it("clips notes and events to each source region before joining", () => {
+  it("preserves compiled notes and events outside a visible region", () => {
     const clip: ClipDetail = {
       clip_id: "a", placement: { type: "musical", start: 100 }, extent: { type: "musical", len: 100 },
       content: { type: "midi", value: { local_start: 20, local_len: 100,
@@ -60,8 +60,9 @@ describe("MIDI region join", () => {
     const track: TrackDetail = { track_id: "t", kind: "midi", name: "T", gain_db: 0, pan: 0, mute: false, solo: false, effects: [], plugin_health: [], automation: [], clips: [clip, { ...clip, clip_id: "b", placement: { type: "musical", start: 300 }, content: { type: "midi", value: { local_start: 0, local_len: 100, notes: [], events: [] } } }] };
     const commands = createMidiJoinCommands(track.clips.map(clip => ({ track, trackIndex: 0, clip })), vp, () => "joined");
     expect(commands?.at(-1)).toMatchObject({ payload: { content: { value: {
-      notes: [{ start: 0, len: 20, key: 60 }, { start: 90, len: 10, key: 61 }],
-      events: [{ at: 0 }, { at: 99 }],
+      local_start: 10,
+      notes: [{ start: 0, len: 30, key: 60 }, { start: 100, len: 30, key: 61 }, { start: 120, len: 10, key: 62 }],
+      events: [{ at: 0 }, { at: 10 }, { at: 109 }, { at: 110 }],
     } } } });
   });
   it("inherits the earliest selected region color regardless of selection order", () => {

@@ -114,6 +114,8 @@ export function createMidiJoinCommands(items: LocatedClip[], vp: Viewport, newId
   const commands: Command[] = [];
   for (const [track, group] of groups) {
     if (group.length < 2) continue;
+    // Match engine traversal when events share a timestamp.
+    group.sort((a, b) => a.track.clips.indexOf(a.clip) - b.track.clips.indexOf(b.clip));
     const start = Math.min(...group.map(({ clip }) => clipStartTick(clip, vp)));
     const end = Math.max(...group.map(({ clip }) => clipEndTick(clip, vp)));
     const notes: import("./types").MidiNote[] = [];
@@ -122,21 +124,20 @@ export function createMidiJoinCommands(items: LocatedClip[], vp: Viewport, newId
       if (clip.content.type !== "midi") return null;
       const value = clip.content.value;
       const clipStart = clipStartTick(clip, vp);
-      const visibleEnd = value.local_start + clipEndTick(clip, vp) - clipStart;
       const offset = clipStart - start - value.local_start;
-      for (const note of value.notes) {
-        const noteStart = Math.max(note.start, value.local_start);
-        const noteEnd = Math.min(note.start + note.len, visibleEnd);
-        if (noteEnd > noteStart) notes.push({ ...note, start: noteStart + offset, len: noteEnd - noteStart });
-      }
-      events.push(...(value.events ?? []).filter(event => event.at >= value.local_start && event.at < visibleEnd)
-        .map(event => ({ ...event, at: event.at + offset })));
+      // The engine compiles all stored notes and events, including those outside
+      // the visible extent. Preserve their absolute timeline positions exactly.
+      notes.push(...value.notes.map(note => ({ ...note, start: note.start + offset })));
+      events.push(...(value.events ?? []).map(event => ({ ...event, at: event.at + offset })));
     }
-    notes.sort((a, b) => a.start - b.start);
-    events.sort((a, b) => a.at - b.at);
+    // MIDI local coordinates cannot be negative. Shift the content origin while
+    // retaining the visible region placement and every compiled event time.
+    const localStart = Math.max(0, ...notes.map(note => -note.start), ...events.map(event => -event.at));
+    for (const note of notes) note.start += localStart;
+    for (const event of events) event.at += localStart;
     commands.push(...group.map(({ clip }): Command => ({ kind: "delete_clip", payload: { clip: clip.clip_id } })));
     const joinedId = newId();
-    commands.push({ kind: "add_clip", payload: { track, clip: joinedId, placement: { type: "musical", start }, extent: { type: "musical", len: end - start }, content: { type: "midi", value: { notes, events, local_start: 0, local_len: end - start } } } });
+    commands.push({ kind: "add_clip", payload: { track, clip: joinedId, placement: { type: "musical", start }, extent: { type: "musical", len: end - start }, content: { type: "midi", value: { notes, events, local_start: localStart, local_len: end - start } } } });
     const earliest = group.reduce((a, b) => clipStartTick(a.clip, vp) <= clipStartTick(b.clip, vp) ? a : b);
     if (earliest.clip.color) commands.push({ kind: "set_clip_color", payload: { clip_id: joinedId, color: earliest.clip.color } });
   }

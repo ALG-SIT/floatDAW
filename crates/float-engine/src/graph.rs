@@ -16345,3 +16345,100 @@ pub(crate) fn buffer_plan_minimum_for_test(track_count: usize, frames: usize) ->
         MAX_GRAPH_TRACK_SCRATCH_BYTES,
     )
 }
+
+#[cfg(test)]
+mod midi_join_compilation_tests {
+    use super::*;
+    use float_core::{MidiClipContent, MidiEvent, MidiEventKind, Note, TempoMap};
+
+    #[test]
+    fn joined_content_preserves_compiled_stream_for_clip_topologies() {
+        let tick = |n| BeatTick::new(n).unwrap();
+        let tempo = TempoMap::constant(48_000, 120.0).unwrap();
+        let id = float_core::ClipId::from_uuid(uuid::Uuid::from_u128(1));
+        for (second_start, trimmed) in [
+            (4_000_000, false),
+            (4_000_000, true),
+            (2_500_000, true),
+            (8_000_000, true),
+        ] {
+            let local = if trimmed { 960_000 } else { 0 };
+            let first = MidiClipContent {
+                local_start: tick(local),
+                local_len: tick(1_920_000),
+                notes: vec![Note::new(
+                    tick(if trimmed { 480_000 } else { 100_000 }),
+                    tick(960_000),
+                    60,
+                    90,
+                )],
+                events: vec![
+                    MidiEvent::new(
+                        tick(200_000),
+                        MidiEventKind::ControlChange {
+                            controller: 1,
+                            value: 23,
+                        },
+                    ),
+                    MidiEvent::new(tick(400_000), MidiEventKind::PitchBend { value: 9000 }),
+                    MidiEvent::new(tick(1_200_000), MidiEventKind::ProgramChange { program: 8 }),
+                ],
+            };
+            let second = MidiClipContent {
+                local_start: tick(0),
+                local_len: tick(1_920_000),
+                notes: vec![Note::new(tick(100_000), tick(960_000), 64, 80)],
+                events: vec![],
+            };
+            let start = 1_920_000;
+            let shift = if trimmed { 760_000 } else { 0 };
+            let mut joined = first.clone();
+            joined.local_start = tick(shift);
+            joined.local_len = tick(second_start + 1_920_000 - start);
+            for note in &mut joined.notes {
+                note.start = tick(note.start.get() - local + shift);
+            }
+            for event in &mut joined.events {
+                event.at = tick(event.at.get() - local + shift);
+            }
+            joined.notes.extend(second.notes.iter().map(|n| Note {
+                start: tick(n.start.get() + second_start - start + shift),
+                ..*n
+            }));
+            let mut original_events = Vec::new();
+            let mut original_notes = Vec::new();
+            for (at, clip) in [(start, &first), (second_start, &second)] {
+                let placement = ClipPlacement::Musical { start: tick(at) };
+                compile_midi_events(id, placement, clip, false, &tempo, &mut original_events)
+                    .unwrap();
+                compile_midi_notes(id, placement, clip, false, &tempo, &mut original_notes)
+                    .unwrap();
+            }
+            let mut joined_events = Vec::new();
+            let mut joined_notes = Vec::new();
+            let placement = ClipPlacement::Musical { start: tick(start) };
+            compile_midi_events(id, placement, &joined, false, &tempo, &mut joined_events).unwrap();
+            compile_midi_notes(id, placement, &joined, false, &tempo, &mut joined_notes).unwrap();
+            assert_eq!(
+                original_events
+                    .iter()
+                    .map(|e| (e.sample, e.kind, e.channel))
+                    .collect::<Vec<_>>(),
+                joined_events
+                    .iter()
+                    .map(|e| (e.sample, e.kind, e.channel))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                original_notes
+                    .iter()
+                    .map(|n| (n.start_sample, n.end_sample, n.key, n.velocity, n.channel))
+                    .collect::<Vec<_>>(),
+                joined_notes
+                    .iter()
+                    .map(|n| (n.start_sample, n.end_sample, n.key, n.velocity, n.channel))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+}
