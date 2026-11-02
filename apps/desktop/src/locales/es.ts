@@ -4,6 +4,12 @@ import type { MessageKey } from "./en";
 /** Spanish UI dictionary. Keys must exactly match the English dictionary. */
 export const es: Record<MessageKey, string> = {
   ...en,
+  "trackGroup.create": "Crear grupo",
+  "trackGroup.confirmUngroup": "¿Eliminar bus, inserciones y envíos del grupo? Confirmar",
+  "trackGroup.ungroup": "Desagrupar",
+  "trackGroup.defaultName": "Grupo",
+  "trackGroup.expand": "Expandir grupo",
+  "trackGroup.collapse": "Contraer grupo",
   "track.addMasterDescription": "Etapa de salida final. Un proyecto tiene un solo master.",
   "track.addMasterExistingDescription": "Este proyecto ya tiene un master. Se seleccionará.",
   "cmd.addMasterTrack": "Añadir pista master",

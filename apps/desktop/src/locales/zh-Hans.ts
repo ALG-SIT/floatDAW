@@ -4,6 +4,12 @@ import type { MessageKey } from "./en";
 /** Simplified Chinese UI dictionary. Keys must exactly match the English dictionary. */
 export const zhHans: Record<MessageKey, string> = {
   ...en,
+  "trackGroup.create": "创建编组",
+  "trackGroup.confirmUngroup": "删除编组总线、插入效果和发送？确认",
+  "trackGroup.ungroup": "取消编组",
+  "trackGroup.defaultName": "编组",
+  "trackGroup.expand": "展开编组",
+  "trackGroup.collapse": "折叠编组",
   "send.expand": "展开发送控制",
   "send.createBus": "创建总线并发送",
   "send.operationFailed": "发送更改失败。请重试。",

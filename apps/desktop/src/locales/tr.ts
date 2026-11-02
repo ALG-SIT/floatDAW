@@ -4,6 +4,12 @@ import type { MessageKey } from "./en";
 /** Turkish UI dictionary. Keys must exactly match the English dictionary. */
 export const tr: Record<MessageKey, string> = {
   ...en,
+  "trackGroup.create": "Grup oluştur",
+  "trackGroup.confirmUngroup": "Grup veri yolu, ekler ve gönderimler silinsin mi? Onayla",
+  "trackGroup.ungroup": "Grubu çöz",
+  "trackGroup.defaultName": "Grup",
+  "trackGroup.expand": "Grubu genişlet",
+  "trackGroup.collapse": "Grubu daralt",
   "track.addMasterDescription": "Son çıkış aşaması. Bir projede tek master bulunur.",
   "track.addMasterExistingDescription": "Bu projede zaten bir master var. Seçilecek.",
   "cmd.addMasterTrack": "Master kanalı ekle",

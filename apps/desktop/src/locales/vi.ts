@@ -4,6 +4,12 @@ import type { MessageKey } from "./en";
 /** Vietnamese UI dictionary. Keys must exactly match the English dictionary. */
 export const vi: Record<MessageKey, string> = {
   ...en,
+  "trackGroup.create": "Tạo nhóm",
+  "trackGroup.confirmUngroup": "Xóa bus nhóm, hiệu ứng chèn và đường gửi? Xác nhận",
+  "trackGroup.ungroup": "Bỏ nhóm",
+  "trackGroup.defaultName": "Nhóm",
+  "trackGroup.expand": "Mở rộng nhóm",
+  "trackGroup.collapse": "Thu gọn nhóm",
   "send.expand": "Mở rộng điều khiển send",
   "send.createBus": "Tạo bus và send",
   "send.operationFailed": "Không thể thay đổi send. Hãy thử lại.",

@@ -4,6 +4,12 @@ import type { MessageKey } from "./en";
 /** French UI dictionary. Keys must exactly match the English dictionary. */
 export const fr: Record<MessageKey, string> = {
   ...en,
+  "trackGroup.create": "Créer un groupe",
+  "trackGroup.confirmUngroup": "Supprimer le bus de groupe, les inserts et les départs ? Confirmer",
+  "trackGroup.ungroup": "Dissocier",
+  "trackGroup.defaultName": "Groupe",
+  "trackGroup.expand": "Développer le groupe",
+  "trackGroup.collapse": "Réduire le groupe",
   "send.expand": "Agrandir les contrôles d’envoi",
   "send.createBus": "Créer un bus et un envoi",
   "send.operationFailed": "Échec de la modification de l’envoi. Réessayez.",
