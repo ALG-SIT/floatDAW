@@ -829,7 +829,7 @@ fn schema_nine_channel_less_midi_defaults_to_channel_one_and_upgrades() {
     midi["events"] =
         serde_json::json!([{"at":120,"kind":{"kind":"control_change","controller":1,"value":64}}]);
     let loaded = deserialize_project_json(&serde_json::to_vec(&json).unwrap()).unwrap();
-    assert_eq!(loaded.project().meta().schema_version(), 10);
+    assert_eq!(loaded.project().meta().schema_version(), SCHEMA_VERSION);
     let ClipContent::Midi(midi) = &loaded.project().tracks()[3].clips()[0].content else {
         panic!("expected MIDI clip");
     };
@@ -839,7 +839,7 @@ fn schema_nine_channel_less_midi_defaults_to_channel_one_and_upgrades() {
         serialize_project_json(loaded.project(), loaded.revision(), loaded.app_version()).unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&encoded).unwrap()["schema_version"],
-        10
+        SCHEMA_VERSION
     );
     assert_eq!(
         deserialize_project_json(&encoded).unwrap().project(),

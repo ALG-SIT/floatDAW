@@ -16,6 +16,9 @@ use crate::{
 /// Errors raised while constructing or validating v3 §3.1 project state.
 #[derive(Clone, Debug, Error, PartialEq)]
 pub enum ProjectError {
+    /// Track group structure or references are invalid.
+    #[error("invalid track group")]
+    InvalidTrackGroup,
     /// The project sample rate was zero.
     #[error("project sample rate must be greater than zero")]
     ZeroSampleRate,
@@ -227,6 +230,26 @@ impl ProjectId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
 pub struct TrackId(Uuid);
+
+/// Reasons a selection cannot be used to create a track group.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum TrackGroupSelectionError {
+    /// A group needs at least two distinct tracks.
+    #[error("a track group requires at least two tracks")]
+    TooFewTracks,
+    /// The selection contains the same track more than once.
+    #[error("duplicate track in group selection: {0:?}")]
+    DuplicateTrack(TrackId),
+    /// A selected track does not exist in the project.
+    #[error("track in group selection does not exist: {0:?}")]
+    MissingTrack(TrackId),
+    /// The master cannot be placed inside a group.
+    #[error("the master track cannot be grouped")]
+    MasterTrack,
+    /// Bus tracks cannot be placed inside a group.
+    #[error("a bus track cannot be grouped")]
+    BusTrack,
+}
 
 impl TrackId {
     /// Creates an ID from an already allocated UUID.
@@ -1830,6 +1853,17 @@ impl MixerState {
     }
 }
 
+/// A set of tracks whose output is assigned to a dedicated bus.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TrackOutputGroup {
+    /// Dedicated output bus and stable group identifier.
+    pub bus: TrackId,
+    /// Member tracks in project order.
+    pub members: Vec<TrackId>,
+    /// Whether the members are hidden in the track list.
+    pub collapsed: bool,
+}
+
 /// v3 §3.1: immutable Phase 0 project snapshot.
 ///
 /// `tracks`, each track's `clips`, `mixer`, and `pool` are independently shared.
@@ -1843,6 +1877,7 @@ pub struct Project {
     markers: Arc<Vec<Marker>>,
     creative_intents: Arc<Vec<CreativeIntent>>,
     loop_region: LoopRegion,
+    track_groups: Arc<Vec<TrackOutputGroup>>,
 }
 
 fn rate_scoped_proxy_ref(asset: &MediaAsset, sample_rate: u32) -> String {
@@ -1990,9 +2025,29 @@ impl Project {
             markers: Arc::new(markers),
             creative_intents: Arc::new(creative_intents),
             loop_region,
+            track_groups: Arc::new(Vec::new()),
         };
         project.validate()?;
         Ok(project)
+    }
+
+    /// Restores persisted groups and validates their references.
+    pub fn with_track_groups(
+        mut self,
+        groups: Vec<TrackOutputGroup>,
+    ) -> Result<Self, ProjectError> {
+        self.track_groups = Arc::new(groups);
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Returns the persisted output groups.
+    pub fn track_groups(&self) -> &[TrackOutputGroup] {
+        &self.track_groups
+    }
+
+    pub(crate) fn track_groups_mut(&mut self) -> &mut Vec<TrackOutputGroup> {
+        Arc::make_mut(&mut self.track_groups)
     }
 
     /// Returns immutable project metadata.
@@ -2033,6 +2088,32 @@ impl Project {
     /// Finds one track by stable identifier.
     pub fn track(&self, id: TrackId) -> Option<&Track> {
         self.tracks.iter().find(|track| track.id == id)
+    }
+
+    /// Validates a track selection before constructing a group command.
+    pub fn validate_track_group_selection(
+        &self,
+        members: &[TrackId],
+    ) -> Result<(), TrackGroupSelectionError> {
+        if members.len() < 2 {
+            return Err(TrackGroupSelectionError::TooFewTracks);
+        }
+        let mut seen = std::collections::HashSet::with_capacity(members.len());
+        for &id in members {
+            if !seen.insert(id) {
+                return Err(TrackGroupSelectionError::DuplicateTrack(id));
+            }
+            let track = self
+                .track(id)
+                .ok_or(TrackGroupSelectionError::MissingTrack(id))?;
+            if track.kind() == TrackKind::Master {
+                return Err(TrackGroupSelectionError::MasterTrack);
+            }
+            if track.kind() == TrackKind::Bus {
+                return Err(TrackGroupSelectionError::BusTrack);
+            }
+        }
+        Ok(())
     }
 
     /// Finds one media asset by stable identifier.
@@ -2213,7 +2294,8 @@ impl Project {
             markers,
             creative_intents,
             loop_region,
-        )
+        )?
+        .with_track_groups(self.track_groups.to_vec())
     }
 
     /// Re-validates all Phase 0 project invariants.
@@ -2239,6 +2321,20 @@ impl Project {
                 .any(|other| other.id == track.id)
             {
                 return Err(ProjectError::DuplicateTrackId(track.id));
+            }
+        }
+
+        let mut grouped = std::collections::HashSet::new();
+        let mut buses = std::collections::HashSet::new();
+        for group in self.track_groups.iter() {
+            if !buses.insert(group.bus)
+                || self
+                    .track(group.bus)
+                    .is_none_or(|track| track.kind() != TrackKind::Bus)
+                || self.validate_track_group_selection(&group.members).is_err()
+                || group.members.iter().any(|id| !grouped.insert(*id))
+            {
+                return Err(ProjectError::InvalidTrackGroup);
             }
         }
 
@@ -2592,6 +2688,66 @@ pub(crate) fn track_accepts_clip(kind: TrackKind, content: &ClipContent) -> bool
 mod phase3_compatibility_tests {
     use super::*;
     use crate::{AudioClipContent, BeatTick, ClipFades, StretchMode};
+
+    #[test]
+    fn group_selection_checks_members_before_any_edit() {
+        let audio = TrackId::from_uuid(Uuid::from_u128(1));
+        let midi = TrackId::from_uuid(Uuid::from_u128(2));
+        let master = TrackId::from_uuid(Uuid::from_u128(3));
+        let missing = TrackId::from_uuid(Uuid::from_u128(4));
+        let bus = TrackId::from_uuid(Uuid::from_u128(6));
+        let project = Project::new(
+            ProjectMeta::new(
+                1,
+                ProjectId::from_uuid(Uuid::from_u128(5)),
+                48_000,
+                TempoMap::constant(48_000, 120.0).unwrap(),
+                TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+            vec![
+                Track::new(audio, TrackKind::Audio, "Audio"),
+                Track::new(midi, TrackKind::Midi, "MIDI"),
+                Track::new(master, TrackKind::Master, "Master"),
+                Track::new(bus, TrackKind::Bus, "Bus"),
+            ],
+            MixerState::new(Some(master)),
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(
+            project.validate_track_group_selection(&[audio, midi]),
+            Ok(())
+        );
+        assert_eq!(
+            project.validate_track_group_selection(&[audio]),
+            Err(TrackGroupSelectionError::TooFewTracks)
+        );
+        assert_eq!(
+            project.validate_track_group_selection(&[]),
+            Err(TrackGroupSelectionError::TooFewTracks)
+        );
+        assert_eq!(
+            project.validate_track_group_selection(&[audio, audio]),
+            Err(TrackGroupSelectionError::DuplicateTrack(audio))
+        );
+        assert_eq!(
+            project.validate_track_group_selection(&[audio, missing]),
+            Err(TrackGroupSelectionError::MissingTrack(missing))
+        );
+        assert_eq!(
+            project.validate_track_group_selection(&[audio, master]),
+            Err(TrackGroupSelectionError::MasterTrack)
+        );
+        assert_eq!(
+            project.validate_track_group_selection(&[audio, bus]),
+            Err(TrackGroupSelectionError::BusTrack)
+        );
+        assert_eq!(
+            project.validate_track_group_selection(&[midi, audio]),
+            Ok(())
+        );
+    }
 
     #[test]
     fn phase2_placeholder_effect_and_lane_json_remain_loadable() {

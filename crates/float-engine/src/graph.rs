@@ -254,6 +254,33 @@ pub(crate) struct ExternalPluginStateCapture {
     pub(crate) sandbox_boundaries: Vec<CapturedSandboxBoundary>,
 }
 
+fn group_destination(project: &Project, id: TrackId) -> Option<TrackId> {
+    project
+        .track_groups()
+        .iter()
+        .find(|group| group.members.contains(&id))
+        .map(|group| group.bus)
+}
+
+fn audible_by_solo(project: &Project, track: &float_core::Track) -> bool {
+    if !matches!(track.kind(), TrackKind::Audio | TrackKind::Midi) {
+        return true;
+    }
+    let any_solo = project.tracks().iter().any(|other| {
+        (matches!(other.kind(), TrackKind::Audio | TrackKind::Midi)
+            || project
+                .track_groups()
+                .iter()
+                .any(|group| group.bus == other.id()))
+            && other.solo()
+    });
+    !any_solo
+        || track.solo()
+        || group_destination(project, track.id())
+            .and_then(|bus| project.track(bus))
+            .is_some_and(float_core::Track::solo)
+}
+
 /// Whether an enabled send taps this track before its fader and mute, or
 /// routes a plug-in output bus elsewhere. Such a route keeps reaching its
 /// destination when the track is muted or silenced by another track's solo.
@@ -279,16 +306,8 @@ pub fn track_reaches_output_target(
     track: &float_core::Track,
     master_sum_target: Option<TrackId>,
 ) -> bool {
-    let any_solo = project
-        .tracks()
-        .iter()
-        .any(|other| matches!(other.kind(), TrackKind::Audio | TrackKind::Midi) && other.solo());
-    let output_enabled = |track: &float_core::Track| {
-        !(track.mute()
-            || any_solo
-                && matches!(track.kind(), TrackKind::Audio | TrackKind::Midi)
-                && !track.solo())
-    };
+    let output_enabled =
+        |track: &float_core::Track| !track.mute() && audible_by_solo(project, track);
     if project
         .tracks()
         .iter()
@@ -310,8 +329,15 @@ pub fn track_reaches_output_target(
             continue;
         };
         let direct = output_enabled(source);
-        if direct && master_sum_target.is_none_or(|target| target == id) {
-            return true;
+        if direct {
+            if master_sum_target == Some(id) {
+                return true;
+            }
+            if let Some(bus) = group_destination(project, id) {
+                pending.push(bus);
+            } else if master_sum_target.is_none_or(|target| target == id) {
+                return true;
+            }
         }
         for send in project.mixer().sends() {
             if send.source != id
@@ -1982,9 +2008,6 @@ impl GraphCompiler {
             .count();
         BufferPlan::preflight_minimum(compiled_track_count, block_frames)?;
         let route_payload_reserved = preflight_route_payload(project, block_frames)?;
-        let any_solo = project.tracks().iter().any(|track| {
-            matches!(track.kind(), TrackKind::Audio | TrackKind::Midi) && track.solo()
-        });
         let mut tracks = Vec::new();
         let mut warnings = Vec::new();
         let mut preloaded = preload_foreign_processors(self, project, pool, block_frames);
@@ -2970,6 +2993,7 @@ impl GraphCompiler {
                 chain_latency: std::sync::atomic::AtomicU32::new(chain_latency),
                 id: track.id(),
                 kind: track.kind(),
+                group_bus: group_destination(project, track.id()),
                 clips,
                 midi_notes,
                 midi_note_off_indices,
@@ -3004,11 +3028,7 @@ impl GraphCompiler {
                 peak_left_bits: std::sync::atomic::AtomicU32::new(0),
                 peak_right_bits: std::sync::atomic::AtomicU32::new(0),
                 mute: AtomicBool::new(track.mute()),
-                audible_by_solo: AtomicBool::new(
-                    !matches!(track.kind(), TrackKind::Audio | TrackKind::Midi)
-                        || !any_solo
-                        || track.solo(),
-                ),
+                audible_by_solo: AtomicBool::new(audible_by_solo(project, track)),
                 last_midi_sample: AtomicI64::new(i64::MIN),
                 nonfinite_samples_before_sanitization: AtomicU64::new(0),
             });
@@ -3024,7 +3044,7 @@ impl GraphCompiler {
                 .compensated_delay
                 .store(maximum_latency.saturating_sub(chain_lat), Ordering::Release);
         }
-        let sends = project
+        let mut sends = project
             .mixer()
             .sends()
             .iter()
@@ -3053,6 +3073,29 @@ impl GraphCompiler {
                 })
             })
             .collect::<Vec<_>>();
+        for group in project.track_groups() {
+            let destination = tracks
+                .iter()
+                .position(|track| track.id == group.bus)
+                .ok_or(GraphCompileError::InvalidPluginBusRoute(
+                    "group bus is missing",
+                ))?;
+            for member in &group.members {
+                let source = tracks.iter().position(|track| track.id == *member).ok_or(
+                    GraphCompileError::InvalidPluginBusRoute("group member is missing"),
+                )?;
+                sends.push(CompiledSend {
+                    source,
+                    destination,
+                    gain: 1.0,
+                    enabled: true,
+                    pre_fader: false,
+                    delay: crate::bus_stage::RouteDelay::new(
+                        crate::bus_stage::RouteDelay::MAX_DELAY_FRAMES,
+                    ),
+                });
+            }
+        }
         let port_routes = compile_port_routes(project, &tracks, &mut warnings);
         for route in &port_routes {
             let track = &mut tracks[route.source_track];
@@ -4498,10 +4541,17 @@ impl CompiledGraph {
         {
             return false;
         }
-        if self.tracks.len() != project.tracks().len() {
+        if self.tracks.len() != project.tracks().len()
+            || self
+                .tracks
+                .iter()
+                .zip(project.tracks())
+                .any(|(compiled, track)| {
+                    compiled.group_bus != group_destination(project, track.id())
+                })
+        {
             return false;
         }
-        let any_solo = project.tracks().iter().any(float_core::Track::solo);
         for (compiled, track) in self.tracks.iter().zip(project.tracks()) {
             if compiled.id != track.id() || compiled.clips.len() != track.clips().len() {
                 return false;
@@ -4525,12 +4575,9 @@ impl CompiledGraph {
                 Ordering::Release,
             );
             compiled.mute.store(track.mute(), Ordering::Release);
-            compiled.audible_by_solo.store(
-                !matches!(track.kind(), TrackKind::Audio | TrackKind::Midi)
-                    || !any_solo
-                    || track.solo(),
-                Ordering::Release,
-            );
+            compiled
+                .audible_by_solo
+                .store(audible_by_solo(project, track), Ordering::Release);
             for (compiled_clip, clip) in compiled.clips.iter().zip(track.clips()) {
                 if compiled_clip.id != clip.id {
                     return false;
@@ -4610,6 +4657,7 @@ impl CompiledGraph {
                         .filter(|clip| matches!(&clip.content, ClipContent::Audio(_)));
                     compiled.id == track.id()
                         && compiled.kind == track.kind()
+                        && compiled.group_bus == group_destination(project, track.id())
                         && compiled.clips.len()
                             == track
                                 .clips()
@@ -4632,9 +4680,6 @@ impl CompiledGraph {
         if !self.can_update_mix_parameters(project) {
             return false;
         }
-        let any_solo = project.tracks().iter().any(|track| {
-            matches!(track.kind(), TrackKind::Audio | TrackKind::Midi) && track.solo()
-        });
         for (compiled, track) in self.tracks.iter().zip(project.tracks()) {
             compiled
                 .gain_db_bits
@@ -4655,12 +4700,9 @@ impl CompiledGraph {
                 Ordering::Release,
             );
             compiled.mute.store(track.mute(), Ordering::Release);
-            compiled.audible_by_solo.store(
-                !matches!(track.kind(), TrackKind::Audio | TrackKind::Midi)
-                    || !any_solo
-                    || track.solo(),
-                Ordering::Release,
-            );
+            compiled
+                .audible_by_solo
+                .store(audible_by_solo(project, track), Ordering::Release);
             for (compiled_clip, clip) in compiled.clips.iter().zip(
                 track
                     .clips()
@@ -6362,7 +6404,10 @@ impl CompiledGraph {
         let track = &self.tracks[source];
         let direct =
             !track.mute.load(Ordering::Acquire) && track.audible_by_solo.load(Ordering::Acquire);
-        if Some(source) == self.master || (direct && target.is_none_or(|target| source == target)) {
+        if Some(source) == self.master
+            || (direct
+                && (target == Some(source) || (track.group_bus.is_none() && target.is_none())))
+        {
             return true;
         }
         self.sends.iter().any(|send| {
@@ -6783,10 +6828,12 @@ impl CompiledGraph {
                 }
             } else {
                 for (track_index, track) in self.tracks.iter().enumerate() {
-                    if matches!(
-                        track.kind,
-                        TrackKind::Audio | TrackKind::Midi | TrackKind::Bus
-                    ) {
+                    if track.group_bus.is_none()
+                        && matches!(
+                            track.kind,
+                            TrackKind::Audio | TrackKind::Midi | TrackKind::Bus
+                        )
+                    {
                         let (track_left, track_right) =
                             self.track_output_scratch[track_index][frame].load();
                         left += track_left;
@@ -8394,6 +8441,7 @@ struct CompiledTrack {
     route_tap: Option<RouteTap>,
     id: TrackId,
     kind: TrackKind,
+    group_bus: Option<TrackId>,
     clips: Vec<CompiledClip>,
     midi_notes: Vec<CompiledMidiNote>,
     midi_note_off_indices: Vec<usize>,
@@ -10470,7 +10518,13 @@ fn preflight_route_payload(
             )
         })
         .count();
-    let sends = project.mixer().sends().len();
+    let sends = project.mixer().sends().len().saturating_add(
+        project
+            .track_groups()
+            .iter()
+            .map(|group| group.members.len())
+            .sum::<usize>(),
+    );
     let one_delay = (crate::bus_stage::RouteDelay::MAX_DELAY_FRAMES + 1)
         .saturating_mul(2 * std::mem::size_of::<AtomicU32>());
     let route_delays = sends.saturating_mul(one_delay);

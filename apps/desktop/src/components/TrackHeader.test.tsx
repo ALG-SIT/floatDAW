@@ -802,3 +802,24 @@ it("forwards selection modifiers but keeps controls from selecting or starting a
   expect(drag.defaultPrevented).toBe(true);
   await act(async () => root.unmount()); host.remove();
 });
+
+it("confirms removal of the group bus before ungrouping", async () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const onUngroup = vi.fn();
+  const onToggleGroup = vi.fn();
+  await act(async () => root.render(<I18nProvider initialLanguage="en"><TrackHeader {...defaultProps}
+    track={{ ...track, kind: "bus" }} onUngroup={onUngroup} onToggleGroup={onToggleGroup} groupCollapsed={false} /></I18nProvider>));
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Collapse group"]')!.click());
+  expect(onToggleGroup).toHaveBeenCalledOnce();
+  await act(async () => host.querySelector("article")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+  const item = () => Array.from(document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find(button => button.textContent?.includes("Ungroup") || button.textContent?.includes("Confirm"))!;
+  await act(async () => item().click());
+  expect(onUngroup).not.toHaveBeenCalled();
+  expect(item().textContent).toContain("inserts and sends");
+  await act(async () => item().click());
+  expect(onUngroup).toHaveBeenCalledOnce();
+  await act(async () => root.unmount());
+  host.remove();
+});
