@@ -3458,6 +3458,11 @@ impl EngineService {
                         | Command::SetCreativeIntentVector(_)
                 )
         });
+        let loop_only = !batch.commands.is_empty()
+            && batch
+                .commands
+                .iter()
+                .all(|command| matches!(command, Command::SetLoopRegion(_)));
         let mix_only = commands_are_mix_only(&batch.commands);
         let metadata_only = batch.commands.iter().all(|command| {
             matches!(
@@ -3606,7 +3611,7 @@ impl EngineService {
                 self.compiler
                     .compile(draft.project(), &self.media, self.next_generation)?,
             )
-        } else if parameter_only && !may_rebuild {
+        } else if loop_only || (parameter_only && !may_rebuild) {
             // A mix-only edit the live graph cannot apply already sets may_rebuild.
             None
         } else {
@@ -3645,6 +3650,11 @@ impl EngineService {
             self.runtime.publish_reserved(publication, graph);
             self.next_generation = self.next_generation.saturating_add(1);
             self.apply_committed_foreign_parameter_updates(&foreign_parameter_updates)?;
+        } else if loop_only {
+            let region = self.bus.project().loop_region();
+            self.runtime
+                .transport()
+                .set_loop(region.enabled(), region.start(), region.end());
         } else if let Some(edit) = queued_edit {
             // The serialized Service is the only producer. The consumer can only
             // free FIFO slots after preflight, so these sends cannot overflow.
@@ -4983,6 +4993,10 @@ impl EngineService {
     ) -> Result<HistoryMoveResult, EngineServiceError> {
         self.ensure_no_unsettled_native_editor_gestures()?;
         let epoch_commands = history_move_commands(&self.bus, true);
+        let loop_only = !epoch_commands.is_empty()
+            && epoch_commands
+                .iter()
+                .all(|command| matches!(command, Command::SetLoopRegion(_)));
         let mix_only = history_move_is_mix_only(&self.bus, true);
         let mut base = self.bus.clone();
         let mut candidate = base.clone();
@@ -4993,7 +5007,9 @@ impl EngineService {
             mix_only && projects_differ_only_in_mix(self.bus.project(), candidate.project());
         // Permission/history validation above must succeed before capture has any
         // vendor or storage side effects. Rebase only on a detached CommandBus.
-        let capture = if !mix_only || !self.runtime.can_update_mix_parameters(candidate.project()) {
+        let capture = if !loop_only
+            && (!mix_only || !self.runtime.can_update_mix_parameters(candidate.project()))
+        {
             self.stage_live_states_for_edit(&mut base, &self.live_clap_instances())?
         } else {
             None
@@ -5007,9 +5023,10 @@ impl EngineService {
         } else {
             committed_foreign_parameter_updates(base.project(), candidate.project())
         };
-        let graph = if mix_only
-            && !self.strict_supported_profile
-            && self.runtime.can_update_mix_parameters(candidate.project())
+        let graph = if loop_only
+            || (mix_only
+                && !self.strict_supported_profile
+                && self.runtime.can_update_mix_parameters(candidate.project()))
         {
             None
         } else {
@@ -5034,6 +5051,11 @@ impl EngineService {
             self.runtime.publish_reserved(publication, graph);
             self.next_generation = self.next_generation.saturating_add(1);
             self.apply_committed_foreign_parameter_updates(&foreign_parameter_updates)?;
+        } else if loop_only {
+            let region = self.bus.project().loop_region();
+            self.runtime
+                .transport()
+                .set_loop(region.enabled(), region.start(), region.end());
         } else {
             debug_assert!(mix_only);
             let _updated = self.runtime.update_mix_parameters(self.bus.project());
@@ -5068,6 +5090,10 @@ impl EngineService {
     ) -> Result<HistoryMoveResult, EngineServiceError> {
         self.ensure_no_unsettled_native_editor_gestures()?;
         let epoch_commands = history_move_commands(&self.bus, false);
+        let loop_only = !epoch_commands.is_empty()
+            && epoch_commands
+                .iter()
+                .all(|command| matches!(command, Command::SetLoopRegion(_)));
         let mix_only = history_move_is_mix_only(&self.bus, false);
         let mut base = self.bus.clone();
         let mut candidate = base.clone();
@@ -5078,7 +5104,9 @@ impl EngineService {
             mix_only && projects_differ_only_in_mix(self.bus.project(), candidate.project());
         // Permission/history validation above must succeed before capture has any
         // vendor or storage side effects. Rebase only on a detached CommandBus.
-        let capture = if !mix_only || !self.runtime.can_update_mix_parameters(candidate.project()) {
+        let capture = if !loop_only
+            && (!mix_only || !self.runtime.can_update_mix_parameters(candidate.project()))
+        {
             self.stage_live_states_for_edit(&mut base, &self.live_clap_instances())?
         } else {
             None
@@ -5092,9 +5120,10 @@ impl EngineService {
         } else {
             committed_foreign_parameter_updates(base.project(), candidate.project())
         };
-        let graph = if mix_only
-            && !self.strict_supported_profile
-            && self.runtime.can_update_mix_parameters(candidate.project())
+        let graph = if loop_only
+            || (mix_only
+                && !self.strict_supported_profile
+                && self.runtime.can_update_mix_parameters(candidate.project()))
         {
             None
         } else {
@@ -5119,6 +5148,11 @@ impl EngineService {
             self.runtime.publish_reserved(publication, graph);
             self.next_generation = self.next_generation.saturating_add(1);
             self.apply_committed_foreign_parameter_updates(&foreign_parameter_updates)?;
+        } else if loop_only {
+            let region = self.bus.project().loop_region();
+            self.runtime
+                .transport()
+                .set_loop(region.enabled(), region.start(), region.end());
         } else {
             debug_assert!(mix_only);
             let _updated = self.runtime.update_mix_parameters(self.bus.project());
