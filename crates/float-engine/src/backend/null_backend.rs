@@ -216,6 +216,7 @@ impl AudioBackendAdapter for NullBackend {
                 id: "null".to_owned(),
                 name: "Null manual backend".to_owned(),
                 is_default_output: true,
+                max_output_channels: None,
             },
             sample_formats: vec![AudioSampleFormat::F32],
             buffer_sizes: vec![SupportedBufferSize::Range {

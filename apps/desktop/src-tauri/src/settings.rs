@@ -172,6 +172,9 @@ pub struct LoopEntry {
 pub struct AudioSettings {
     /// CPAL device identifier (stable ID or name).
     pub output_device: Option<String>,
+    /// Physical output channels for the stereo master.
+    #[serde(default)]
+    pub master_output: float_engine::MasterOutputMapping,
     /// Negotiated target sample rate.
     pub sample_rate: Option<u32>,
     /// Block size in frames (64 to 2048).
@@ -180,6 +183,15 @@ pub struct AudioSettings {
     pub default_input_device: Option<String>,
     /// Global default volume for the metronome click.
     pub metronome_volume: f32,
+}
+
+/// Reject invalid hardware channel assignments before changing the audio host.
+pub fn validate_audio_settings(audio: &AudioSettings) -> Result<(), String> {
+    audio
+        .master_output
+        .required_channels()
+        .ok_or_else(|| "Invalid master output channel".to_owned())
+        .map(|_| ())
 }
 
 impl AudioSettings {
@@ -235,6 +247,7 @@ impl Default for AppSettings {
             },
             audio: AudioSettings {
                 output_device: None,
+                master_output: float_engine::MasterOutputMapping::default(),
                 sample_rate: None,
                 buffer_size: None,
                 default_input_device: None,
@@ -541,6 +554,7 @@ pub fn add_loop_folder(path: &Path, folder: std::path::PathBuf) -> Result<bool, 
 /// Updates only the sections owned by the settings panel, preserving independently
 /// edited library folders, plug-in preferences and recent projects from disk.
 pub fn update_panel_settings(path: &Path, requested: &AppSettings) -> Result<(), String> {
+    validate_audio_settings(&requested.audio)?;
     update_settings(path, |current| {
         current.general = requested.general.clone();
         current.audio = requested.audio.clone();
@@ -553,6 +567,32 @@ pub fn update_panel_settings(path: &Path, requested: &AppSettings) -> Result<(),
 mod tests {
     use super::*;
     use std::process::{Child, Command};
+
+    #[test]
+    fn master_output_roundtrips_and_rejects_invalid_channels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = AppSettings::default();
+        settings.audio.master_output = float_engine::MasterOutputMapping {
+            mode: float_engine::MasterOutputMode::Mono,
+            first_channel: 4,
+        };
+        update_panel_settings(&path, &settings).unwrap();
+        assert_eq!(
+            load_settings(&path).unwrap().audio.master_output,
+            settings.audio.master_output
+        );
+        settings.audio.master_output.first_channel = 0;
+        assert!(update_panel_settings(&path, &settings).is_err());
+        assert_eq!(
+            load_settings(&path)
+                .unwrap()
+                .audio
+                .master_output
+                .first_channel,
+            4
+        );
+    }
 
     #[test]
     fn default_audio_rate_preserves_non_44100_projects_and_explicit_request_wins() {
@@ -847,6 +887,10 @@ mod tests {
         let settings: AppSettings = serde_json::from_str(encoded).unwrap();
         assert_eq!(settings.general.terminology_mode, TerminologyMode::Friendly);
         assert_eq!(settings.general.theme, ThemePreference::System);
+        assert_eq!(
+            settings.audio.master_output,
+            float_engine::MasterOutputMapping::default()
+        );
         assert!(settings.library.loop_folders.is_empty());
         assert_eq!(settings.ai, AiSettings::default());
     }

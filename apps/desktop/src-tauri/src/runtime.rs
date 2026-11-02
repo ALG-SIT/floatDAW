@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use float_engine::{
     AudioBackendAdapter, AudioOutputStream, BackendEvent, CpalBackend, CpalOutputStream,
-    EngineServiceThread, RtCallback, RtProcessor, StreamRequest,
+    EngineServiceThread, MasterOutputMapping, RtCallback, RtProcessor, StreamRequest,
 };
 use float_tools::{HttpAuthRegistry, StreamableHttpHandle, ToolApiBackend, serve_streamable_http};
 use rubato::{FftFixedOut, Resampler};
@@ -68,6 +68,7 @@ pub enum AudioHostMessage {
     Stop,
     Reconfigure {
         device_id: Option<String>,
+        master_output: MasterOutputMapping,
         sample_rate: u32,
         buffer_size: u32,
         response: mpsc::SyncSender<Result<(), String>>,
@@ -123,7 +124,7 @@ impl AudioHost {
     pub fn start(
         rt: RtProcessor,
         mode: AudioMode,
-        device_id: Option<String>,
+        output_target: (Option<String>, MasterOutputMapping),
         sample_rate: u32,
         buffer_size: u32,
         status: Arc<Mutex<BackendStatusView>>,
@@ -135,7 +136,7 @@ impl AudioHost {
             .spawn(move || match mode {
                 AudioMode::Device => run_audio_host(
                     rt,
-                    device_id,
+                    output_target,
                     sample_rate,
                     buffer_size,
                     receiver,
@@ -153,6 +154,7 @@ impl AudioHost {
     pub fn reconfigure(
         &self,
         device_id: Option<String>,
+        master_output: MasterOutputMapping,
         sample_rate: u32,
         buffer_size: u32,
     ) -> Result<(), String> {
@@ -160,6 +162,7 @@ impl AudioHost {
         self.sender
             .send(AudioHostMessage::Reconfigure {
                 device_id,
+                master_output,
                 sample_rate,
                 buffer_size,
                 response,
@@ -182,7 +185,7 @@ impl Drop for AudioHost {
 #[allow(unused_assignments)]
 fn run_audio_host(
     rt: RtProcessor,
-    initial_device_id: Option<String>,
+    initial_output_target: (Option<String>, MasterOutputMapping),
     initial_sample_rate: u32,
     initial_buffer_size: u32,
     receiver: mpsc::Receiver<AudioHostMessage>,
@@ -194,7 +197,8 @@ fn run_audio_host(
 
     let mut rt_slot = Some(rt);
 
-    let mut current_device_id = initial_device_id;
+    let (mut current_device_id, initial_master_output) = initial_output_target;
+    let mut prev_master_output = initial_master_output;
     let mut current_sample_rate = initial_sample_rate;
     let mut current_buffer_size = initial_buffer_size;
 
@@ -211,7 +215,7 @@ fn run_audio_host(
 
     let open_res = open_stream(
         &mut backend,
-        &current_device_id,
+        (&current_device_id, initial_master_output),
         current_sample_rate,
         current_buffer_size,
         &mut rt_slot,
@@ -240,6 +244,7 @@ fn run_audio_host(
             }
             Ok(AudioHostMessage::Reconfigure {
                 device_id,
+                master_output,
                 sample_rate,
                 buffer_size,
                 response,
@@ -255,7 +260,7 @@ fn run_audio_host(
 
                 let open_res = open_stream(
                     &mut backend,
-                    &device_id,
+                    (&device_id, master_output),
                     sample_rate,
                     buffer_size,
                     &mut rt_slot,
@@ -273,6 +278,7 @@ fn run_audio_host(
                         current_sample_rate = sample_rate;
                         current_buffer_size = buffer_size;
 
+                        prev_master_output = master_output;
                         prev_device_id = current_device_id.clone();
                         prev_sr = current_sample_rate;
                         prev_buffer_size = current_buffer_size;
@@ -288,7 +294,7 @@ fn run_audio_host(
 
                         let rollback_res = open_stream(
                             &mut backend,
-                            &prev_device_id,
+                            (&prev_device_id, prev_master_output),
                             prev_sr,
                             prev_buffer_size,
                             &mut rt_slot,
@@ -494,13 +500,14 @@ fn graph_sample_rate(service: &EngineServiceThread, fallback: u32) -> u32 {
 
 fn open_stream(
     backend: &mut CpalBackend,
-    device_id: &Option<String>,
+    output_target: (&Option<String>, MasterOutputMapping),
     sample_rate: u32,
     buffer_size: u32,
     rt_slot: &mut Option<RtProcessor>,
     project_sr: &mut u32,
     control: &AudioHostControl,
 ) -> Result<(CpalOutputStream, mpsc::Receiver<RtProcessor>), String> {
+    let (device_id, master_output) = output_target;
     let resolved_device_id = if let Some(id) = device_id {
         let exists = backend
             .enumerate_devices()
@@ -555,6 +562,7 @@ fn open_stream(
             device_id: resolved_device_id.clone(),
             sample_rate: device_sr,
             channels: 2,
+            master_output,
             block_size: buffer_size,
             sample_format: None,
             max_callback_frames: MIN_CALLBACK_CAPACITY_FRAMES,
@@ -593,6 +601,7 @@ fn open_stream(
         device_id: resolved_device_id,
         sample_rate: device_sr,
         channels: 2,
+        master_output,
         block_size: buffer_size,
         sample_format: None,
         max_callback_frames: usize::try_from(buffer_size)
@@ -620,6 +629,14 @@ fn open_stream(
         format!("Resampled {sample_rate} Hz → {device_sr} Hz output active")
     } else {
         format!("Native {sample_rate} Hz output active")
+    };
+
+    let detail = if stream.mapping_fallback() {
+        format!(
+            "{detail}; Warning: requested output channels unavailable; using first available channels"
+        )
+    } else {
+        detail
     };
 
     let detail = match rate_fallback {

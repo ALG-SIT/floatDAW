@@ -1783,6 +1783,7 @@ pub async fn set_app_settings(
     // both run on the blocking pool so the async executor is never parked on them.
     let saved = run_service_call("set_app_settings", move || {
         let path = config_dir.join("settings.json");
+        crate::settings::validate_audio_settings(&settings.audio)?;
 
         let persist = || crate::settings::update_panel_settings(&path, &settings);
         if !apply_audio {
@@ -1805,7 +1806,12 @@ pub async fn set_app_settings(
                 let sample_rate = settings.audio.sample_rate_for_project(project_rate);
                 let buffer_size = settings.audio.buffer_size.unwrap_or(256);
                 let device_id = settings.audio.output_device.clone();
-                audio_host.reconfigure(device_id, sample_rate, buffer_size)?;
+                audio_host.reconfigure(
+                    device_id,
+                    settings.audio.master_output,
+                    sample_rate,
+                    buffer_size,
+                )?;
             }
             // Read the metronome flag straight from the shared transport atomics instead of
             // building a full project state snapshot through the Service thread.
@@ -2050,6 +2056,21 @@ pub struct OutputDeviceView {
     pub name: String,
     /// Whether this was the default output when enumerated.
     pub is_default_output: bool,
+    /// Maximum reported output channels, if known.
+    pub max_output_channels: Option<u16>,
+}
+
+#[cfg(test)]
+#[test]
+fn output_device_view_serializes_channel_count() {
+    let view = OutputDeviceView {
+        id: "device".into(),
+        name: "Interface".into(),
+        is_default_output: true,
+        max_output_channels: Some(8),
+    };
+    let json = serde_json::to_value(view).unwrap();
+    assert_eq!(json["max_output_channels"], 8);
 }
 
 #[tauri::command]
@@ -2064,6 +2085,7 @@ pub async fn output_devices() -> Result<Vec<OutputDeviceView>, String> {
                 id: d.id,
                 name: d.name,
                 is_default_output: d.is_default_output,
+                max_output_channels: d.max_output_channels,
             })
             .collect())
     })

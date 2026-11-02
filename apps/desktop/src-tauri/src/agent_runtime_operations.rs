@@ -310,6 +310,7 @@ pub(crate) fn call(
                                 id: device.id,
                                 name: device.name,
                                 is_default_output: device.is_default_output,
+                                max_output_channels: device.max_output_channels,
                             })
                             .collect::<Vec<_>>(),
                     )
@@ -406,6 +407,7 @@ struct OutputDevice {
     id: String,
     name: String,
     is_default_output: bool,
+    max_output_channels: Option<u16>,
 }
 
 #[cfg(test)]

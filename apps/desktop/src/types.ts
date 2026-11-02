@@ -362,6 +362,7 @@ export interface AppSettings {
   };
   audio: {
     output_device: string | null;
+    master_output?: { mode: "stereo" | "mono"; first_channel: number };
     sample_rate: number | null;
     buffer_size: number | null;
     default_input_device: string | null;
@@ -396,6 +397,7 @@ export interface OutputDeviceView {
   id: string;
   name: string;
   is_default_output: boolean;
+  max_output_channels: number | null;
 }
 
 export type MediaStorageMode =
