@@ -832,13 +832,34 @@ function builtinInstrumentBrowserEntries(t: TranslateFn): BuiltinPluginBrowserEn
   }));
 }
 
+function catalogEntryForEffect(effect: TrackDetail["effects"][number], catalog: PluginCatalogEntry[]): PluginCatalogEntry | undefined {
+  const backend = effect.plugin_id.backend === "built_in" ? "builtin" : effect.plugin_id.backend;
+  const exact = catalog.find(plugin => plugin.id === `${backend}:${effect.plugin_id.id}`);
+  if (exact) {
+    // Scan failures synthesize an effect role without inspecting a descriptor.
+    if (exact.backend === "vst3" && !exact.available && exact.bundle_path != null && exact.id === `vst3:${exact.bundle_path}`) return undefined;
+    return exact;
+  }
+  if (backend !== "vst3") return undefined;
+  const candidates = catalog.filter(plugin => plugin.backend === "vst3" && plugin.bundle_path === effect.plugin_id.id);
+  return candidates.length === 1 && candidates[0].available === true ? candidates[0] : undefined;
+}
+
+function auComponentRole(effect: TrackDetail["effects"][number]): "instrument" | "effect" | undefined {
+  if (effect.plugin_id.backend !== "au") return undefined;
+  const parts = effect.plugin_id.id.split(":");
+  if (parts.length !== 3 || parts.some(part => part.length !== 4)) return undefined;
+  if (parts[0] === "aumu") return "instrument";
+  if (parts[0] === "aufx" || parts[0] === "aumf") return "effect";
+  return undefined;
+}
+
 export function isInstrumentEffect(
   effect: TrackDetail["effects"][number],
   catalog: PluginCatalogEntry[] = [],
 ): boolean {
   if (effect.plugin_id.id in BUILTIN_INSTRUMENT_TITLES) return true;
-  const backend = effect.plugin_id.backend === "built_in" ? "builtin" : effect.plugin_id.backend;
-  return catalog.some((plugin) => plugin.id === `${backend}:${effect.plugin_id.id}` && plugin.role === "instrument");
+  return (catalogEntryForEffect(effect, catalog)?.role ?? auComponentRole(effect)) === "instrument";
 }
 
 /** Only classify plug-ins whose role is known; missing catalog entries stay separate. */
@@ -846,9 +867,8 @@ export function isEffectRoleKnown(effect: TrackDetail["effects"][number], catalo
   if (effect.plugin_id.backend === "built_in" && (
     effect.plugin_id.id in BUILTIN_INSTRUMENT_TITLES || BUILTIN_EFFECT_CATALOG.some(item => item.id === effect.plugin_id.id)
   )) return true;
-  const backend = effect.plugin_id.backend === "built_in" ? "builtin" : effect.plugin_id.backend;
-  return catalog.some(plugin => plugin.id === `${backend}:${effect.plugin_id.id}` &&
-    (plugin.role === "instrument" || plugin.role === "effect" || plugin.role === "midi_effect"));
+  const role = catalogEntryForEffect(effect, catalog)?.role ?? auComponentRole(effect);
+  return role === "instrument" || role === "effect" || role === "midi_effect";
 }
 
 /** Get localized or clean display name for any effect (built-in instrument, built-in effect, catalog plugin, or AU/VST3) */

@@ -665,6 +665,77 @@ describe("instrument and destructive batch helpers", () => {
     expect(isInstrumentEffect(eqEffect)).toBe(false);
   });
 
+  it("uses a well-formed AU component type when the catalog is absent", () => {
+    const effect: EffectInstance = { id: "au", stable_slot_id: "slot", plugin_id: { backend: "au", id: "aumu:NiK8:-NI-" }, params: {}, enabled: true, state_ref: null, latency_samples: 0 };
+    expect(isEffectRoleKnown(effect)).toBe(true);
+    expect(isInstrumentEffect(effect)).toBe(true);
+    for (const id of ["aufx:Ni$Q:-NI-", "aumf:Ni$Q:-NI-"]) {
+      const fx = { ...effect, plugin_id: { backend: "au" as const, id } };
+      expect(isEffectRoleKnown(fx)).toBe(true);
+      expect(isInstrumentEffect(fx)).toBe(false);
+    }
+    for (const id of ["aumu:short:-NI-", "aumu:NiK8", "xxxx:NiK8:-NI-"]) {
+      expect(isEffectRoleKnown({ ...effect, plugin_id: { backend: "au", id } })).toBe(false);
+    }
+  });
+
+  it("identifies a legacy VST3 bundle path using its unique catalog descriptor", () => {
+    const effect: EffectInstance = {
+      id: "kontakt", stable_slot_id: "kontakt", plugin_id: { backend: "vst3", id: "/Library/Audio/Plug-Ins/VST3/Kontakt 8.vst3" },
+      params: {}, enabled: true, state_ref: null, latency_samples: 0,
+    };
+    const catalog: Parameters<typeof isEffectRoleKnown>[1] = [{ id: "vst3:5653544E694B386B6F6E74616B742038", backend: "vst3", name: "Kontakt 8", role: "instrument", available: true, enabled: true, bundle_path: effect.plugin_id.id }];
+    expect(isEffectRoleKnown(effect, catalog)).toBe(true);
+    expect(isInstrumentEffect(effect, catalog)).toBe(true);
+  });
+
+  it("does not classify a unique unavailable VST3 bundle descriptor", () => {
+    const path = "/Library/Audio/Plug-Ins/VST3/Kontakt 8.vst3";
+    const effect: EffectInstance = { id: "kontakt", stable_slot_id: "slot", plugin_id: { backend: "vst3", id: path }, params: {}, enabled: true, state_ref: null, latency_samples: 0 };
+    const catalog = [{ id: "vst3:instrument-class", backend: "vst3" as const, name: "Kontakt", role: "instrument" as const, available: false, enabled: true, bundle_path: path }];
+    expect(isEffectRoleKnown(effect, catalog)).toBe(false);
+    expect(isInstrumentEffect(effect, catalog)).toBe(false);
+  });
+
+  it("refuses instrument replacement for a unique unavailable VST3 bundle descriptor", () => {
+    const path = "/Library/Audio/Plug-Ins/VST3/Kontakt 8.vst3";
+    const effect: EffectInstance = { id: "kontakt", stable_slot_id: "slot", plugin_id: { backend: "vst3", id: path }, params: {}, enabled: true, state_ref: null, latency_samples: 0 };
+    const catalog = [{ id: "vst3:instrument-class", backend: "vst3" as const, name: "Kontakt", role: "instrument" as const, available: false, enabled: true, bundle_path: path }];
+    const track = { track_id: "track", kind: "midi", name: "Drums", effects: [effect], gain_db: 0, pan: 0, mute: false, solo: false, plugin_health: [], automation: [], clips: [] } as TrackDetail;
+    expect(() => makeInsertOrReplaceInstrumentCommand(track, "builtin:float.synth", "new", "Synth", catalog)).toThrow("unconfirmed");
+  });
+
+  it("does not infer a role from an ambiguous VST3 bundle", () => {
+    const path = "/Library/Audio/Plug-Ins/VST3/Multi.vst3";
+    const effect: EffectInstance = { id: "multi", stable_slot_id: "slot", plugin_id: { backend: "vst3", id: path }, params: {}, enabled: true, state_ref: null, latency_samples: 0 };
+    const catalog = [
+      { id: "vst3:instrument-class", backend: "vst3" as const, name: "Instrument", role: "instrument" as const, available: true, enabled: true, bundle_path: path },
+      { id: "vst3:effect-class", backend: "vst3" as const, name: "Effect", role: "effect" as const, available: true, enabled: true, bundle_path: path },
+    ];
+    expect(isEffectRoleKnown(effect, catalog)).toBe(false);
+    expect(isInstrumentEffect(effect, catalog)).toBe(false);
+  });
+
+  it("recognizes an exact VST3 class ID even with a shared bundle", () => {
+    const path = "/Library/Audio/Plug-Ins/VST3/Multi.vst3";
+    const effect: EffectInstance = { id: "multi", stable_slot_id: "slot", plugin_id: { backend: "vst3", id: "instrument-class" }, params: {}, enabled: true, state_ref: null, latency_samples: 0 };
+    const catalog = [
+      { id: "vst3:instrument-class", backend: "vst3" as const, name: "Instrument", role: "instrument" as const, available: true, enabled: true, bundle_path: path },
+      { id: "vst3:effect-class", backend: "vst3" as const, name: "Effect", role: "effect" as const, available: true, enabled: true, bundle_path: path },
+    ];
+    expect(isEffectRoleKnown(effect, catalog)).toBe(true);
+    expect(isInstrumentEffect(effect, catalog)).toBe(true);
+  });
+
+  it("does not trust the synthetic effect role of a failed VST3 scan", () => {
+    const path = "/Library/Audio/Plug-Ins/VST3/Kontakt 8.vst3";
+    const effect: EffectInstance = { id: "kontakt", stable_slot_id: "slot", plugin_id: { backend: "vst3", id: path }, params: {}, enabled: true, state_ref: null, latency_samples: 0 };
+    const placeholder = { id: `vst3:${path}`, backend: "vst3" as const, name: "Kontakt 8", role: "effect" as const, available: false, enabled: false, bundle_path: path, availability_reason: "plugin scanner could not inspect this bundle" };
+    const track = { track_id: "track", kind: "midi", name: "Drums", effects: [effect], gain_db: 0, pan: 0, mute: false, solo: false, plugin_health: [], automation: [], clips: [] } as TrackDetail;
+    expect(isEffectRoleKnown(effect, [placeholder])).toBe(false);
+    expect(() => makeInsertOrReplaceInstrumentCommand(track, "builtin:float.synth", "new", "Synth", [placeholder])).toThrow("unconfirmed");
+  });
+
   it("keeps missing catalog roles unknown until metadata identifies them", () => {
     const effect: EffectInstance = {
       id: "missing-synth", stable_slot_id: "missing-slot", plugin_id: { backend: "vst3", id: "synth" },
