@@ -2050,6 +2050,11 @@ impl RtProcessor {
                             }
                         }
                     }
+                    // Trigger offsets are relative to this chunk, not the next one.
+                    // Carrying them forward inserts silence into clicks crossing a block.
+                    for slot in &mut self.active_clicks {
+                        slot.trigger_frame = 0;
+                    }
                 } else {
                     for slot in &mut self.active_clicks {
                         slot.buffer = None;

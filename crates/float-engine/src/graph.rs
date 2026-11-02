@@ -3109,8 +3109,8 @@ impl GraphCompiler {
             &serial_order,
         )?;
         let sample_rate = project.meta().sample_rate();
-        let accent_click = Arc::new(generate_click_buffer(1000.0, 0.05, sample_rate));
-        let normal_click = Arc::new(generate_click_buffer(500.0, 0.05, sample_rate));
+        let accent_click = Arc::new(generate_click_buffer(1800.0, 0.05, sample_rate));
+        let normal_click = Arc::new(generate_click_buffer(1100.0, 0.05, sample_rate));
         let master = project
             .mixer()
             .master_track()
@@ -3487,7 +3487,9 @@ fn generate_click_buffer(frequency: f32, duration_secs: f32, sample_rate: u32) -
     let mut buffer = Vec::with_capacity(num_samples * 2);
     for i in 0..num_samples {
         let t = i as f32 / sample_rate as f32;
-        let envelope = 1.0 - (t / duration_secs);
+        // A 0.5 ms attack and 6 ms exponential time constant reach -60 dB
+        // in roughly 41 ms. Buffers are built off the audio thread.
+        let envelope = (t / 0.0005).min(1.0) * (-t / 0.006).exp();
         let sample = (2.0 * std::f32::consts::PI * frequency * t).sin() * envelope;
         buffer.push(sample); // L
         buffer.push(sample); // R
