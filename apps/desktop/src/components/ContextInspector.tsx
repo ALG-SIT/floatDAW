@@ -249,6 +249,10 @@ function TrackPanel({
       </div>
 
       {/* Shared mixer controls for the selected track. */}
+      {track.kind === "midi" && <label>{t("piano.bendRange")} <select aria-label={t("piano.bendRange")} disabled={busy} value={track.pitch_bend_range ?? 2} onChange={event => {
+        const value = Number(event.target.value);
+        void onApplyBatch({ label: t("piano.bendRange"), commands: [{ kind: "set_track_param", payload: { track: track.track_id, value: { type: "pitch_bend_range", value } } }] });
+      }}>{Array.from({ length: 24 }, (_, index) => <option key={index + 1} value={index + 1}>±{index + 1}</option>)}</select> {t("piano.semitones")}</label>}
       <div className="ci-channel-control-wrap" data-testid="ci-track-channel-controls">
         <TrackChannelControls
           key={track.track_id}

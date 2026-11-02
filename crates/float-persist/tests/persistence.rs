@@ -829,7 +829,7 @@ fn schema_nine_channel_less_midi_defaults_to_channel_one_and_upgrades() {
     midi["events"] =
         serde_json::json!([{"at":120,"kind":{"kind":"control_change","controller":1,"value":64}}]);
     let loaded = deserialize_project_json(&serde_json::to_vec(&json).unwrap()).unwrap();
-    assert_eq!(loaded.project().meta().schema_version(), 10);
+    assert_eq!(loaded.project().meta().schema_version(), SCHEMA_VERSION);
     let ClipContent::Midi(midi) = &loaded.project().tracks()[3].clips()[0].content else {
         panic!("expected MIDI clip");
     };
@@ -839,10 +839,40 @@ fn schema_nine_channel_less_midi_defaults_to_channel_one_and_upgrades() {
         serialize_project_json(loaded.project(), loaded.revision(), loaded.app_version()).unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&encoded).unwrap()["schema_version"],
-        10
+        SCHEMA_VERSION
     );
     assert_eq!(
         deserialize_project_json(&encoded).unwrap().project(),
         loaded.project()
     );
+}
+
+#[test]
+fn schema_ten_pitch_bend_range_migrates_and_roundtrips() {
+    let project = simple_project("pitch bend");
+    let mut json: Value = serde_json::from_slice(
+        &serialize_project_json(&project, ProjectRevision::new(1), "0.1.0").unwrap(),
+    )
+    .unwrap();
+    json["schema_version"] = Value::from(10);
+    for track in json["tracks"].as_array_mut().unwrap() {
+        track.as_object_mut().unwrap().remove("pitch_bend_range");
+    }
+    let loaded = deserialize_project_json(&serde_json::to_vec(&json).unwrap()).unwrap();
+    assert!(
+        loaded
+            .project()
+            .tracks()
+            .iter()
+            .all(|track| track.pitch_bend_range() == 2)
+    );
+    let mut upgraded: Value = serde_json::from_slice(
+        &serialize_project_json(loaded.project(), loaded.revision(), loaded.app_version()).unwrap(),
+    )
+    .unwrap();
+    upgraded["tracks"][0]["pitch_bend_range"] = Value::from(24);
+    let roundtrip = deserialize_project_json(&serde_json::to_vec(&upgraded).unwrap()).unwrap();
+    assert_eq!(roundtrip.project().tracks()[0].pitch_bend_range(), 24);
+    upgraded["tracks"][0]["pitch_bend_range"] = Value::from(25);
+    assert!(deserialize_project_json(&serde_json::to_vec(&upgraded).unwrap()).is_err());
 }

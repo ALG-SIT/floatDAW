@@ -987,6 +987,7 @@ impl ToolApi {
             pan: track.pan().get(),
             mute: track.mute(),
             solo: track.solo(),
+            pitch_bend_range: track.pitch_bend_range(),
             effects: track.chain().to_vec(),
             plugin_health: plugin_health_for_effects(plugin_health, track.chain()),
             automation: track.automation().to_vec(),
@@ -3764,6 +3765,8 @@ pub struct TrackDetail {
     pub mute: bool,
     /// Solo state.
     pub solo: bool,
+    /// Pitch bend sensitivity in semitones.
+    pub pitch_bend_range: u8,
     /// Ordered effect chain.
     pub effects: Vec<float_core::EffectInstance>,
     /// Runtime health for effects on this track.

@@ -13,8 +13,8 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use crate::{
-    EnvelopeStage, PITCH_BEND_CENTER, PITCH_BEND_RANGE_SEMITONES, PadSample, ParameterMetadata,
-    StereoProcessor, envelope_coefficient, flush_denormal,
+    EnvelopeStage, PITCH_BEND_CENTER, PadSample, ParameterMetadata, StereoProcessor,
+    envelope_coefficient, flush_denormal,
 };
 
 /// Number of key zones the built-in sampler provides.
@@ -346,6 +346,7 @@ pub struct Sampler {
     filter_resonance: AtomicU64,
     velocity_sensitivity: AtomicU64,
     pitch_bend: AtomicU32,
+    pitch_bend_range: AtomicU32,
     sustain_pedal_scopes: AtomicU32,
     next_age: AtomicU64,
     zones: [Zone; SAMPLER_ZONE_COUNT],
@@ -374,6 +375,7 @@ impl Sampler {
             filter_resonance: AtomicU64::new(0.0_f64.to_bits()),
             velocity_sensitivity: AtomicU64::new(0.7_f64.to_bits()),
             pitch_bend: AtomicU32::new(u32::from(PITCH_BEND_CENTER)),
+            pitch_bend_range: AtomicU32::new(2),
             sustain_pedal_scopes: AtomicU32::new(0),
             next_age: AtomicU64::new(1),
             zones: samples.map(Zone::new),
@@ -690,6 +692,12 @@ impl Sampler {
             .store(u32::from(value.min(16_383)), Ordering::Release);
     }
 
+    /// Sets the pitch bend sensitivity in semitones.
+    pub fn set_pitch_bend_range(&self, value: u8) {
+        self.pitch_bend_range
+            .store(u32::from(value.clamp(1, 24)), Ordering::Release);
+    }
+
     /// Applies the sustain pedal and harmlessly ignores unknown controllers.
     pub fn control_change(&self, controller: u8, value: u8) {
         self.control_change_scoped(controller, value, 0);
@@ -930,7 +938,7 @@ impl Sampler {
         } else {
             -f64::from(PITCH_BEND_CENTER - bend) / 8_192.0
         };
-        normalized * PITCH_BEND_RANGE_SEMITONES
+        normalized * f64::from(self.pitch_bend_range.load(Ordering::Acquire))
     }
 }
 
@@ -1060,6 +1068,17 @@ mod tests {
     use std::sync::Arc;
 
     const SAMPLE_RATE: u32 = 48_000;
+
+    #[test]
+    fn pitch_bend_uses_configured_range() {
+        let sampler = Sampler::new(SAMPLE_RATE);
+        sampler.pitch_bend(16_383);
+        assert_eq!(sampler.bend_semitones(), 2.0);
+        sampler.set_pitch_bend_range(24);
+        assert_eq!(sampler.bend_semitones(), 24.0);
+        sampler.pitch_bend(0);
+        assert_eq!(sampler.bend_semitones(), -24.0);
+    }
 
     /// A short stereo ramp: every frame differs, so a transposition is visible.
     fn test_sample(frames: usize) -> PadSample {

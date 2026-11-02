@@ -4714,6 +4714,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           {activeBottomTab === "piano" && (selectedClip?.clip.content.type === "midi" ? (
             <PianoRoll
               clip={selectedClip.clip}
+              pitchBendRange={selectedClip.track.pitch_bend_range ?? 2}
               busy={ui.busy}
               onApplyBatch={batch => applyBatch(batch)}
               playheadSample={transport?.position_sample ?? 0}

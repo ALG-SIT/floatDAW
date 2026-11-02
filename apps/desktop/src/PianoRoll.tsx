@@ -13,6 +13,8 @@ export const TICKS_PER_QUARTER = 960_000;
 export const DEFAULT_NOTE_LEN = 480_000; // 8分音符
 export const MIN_NOTE_LEN = 60_000; // 64分音符
 
+import { QUANTIZE_GRIDS, quantizePayload, readQuantizePreferences, saveQuantizePreferences, type QuantizeGrid, type QuantizePreferences } from "./quantizePreferences";
+
 // Pure helper functions for coordinate conversions and snapping (exported for testing)
 export function tickToX(tick: number, zoomX: number): number {
   return (tick / TICKS_PER_QUARTER) * zoomX;
@@ -278,6 +280,7 @@ export function getKeyName(key: number): string {
 
 export interface PianoRollProps {
   clip: ClipDetail;
+  pitchBendRange?: number;
   revision?: number;
   magicCommit?: MagicCommitSignal | null;
   busy: boolean;
@@ -330,6 +333,7 @@ function PianoPlayheadLayer({ clip, sampleRate, tempoBpm, tempoChanges, zoomX, p
 
 const PianoRollBody = memo(function PianoRollBody({
   clip,
+  pitchBendRange = 2,
   revision = 0,
   magicCommit,
   busy,
@@ -395,6 +399,11 @@ const PianoRollBody = memo(function PianoRollBody({
   const [pasteFeedback, setPasteFeedback] = useState<string | null>(null);
   const [lastNoteLen, setLastNoteLen] = useState(DEFAULT_NOTE_LEN);
   const [followPlayhead, setFollowPlayhead] = useState(true);
+  const [quantizePreferences, setQuantizePreferences] = useState(readQuantizePreferences);
+  const updateQuantizePreferences = (next: QuantizePreferences) => {
+    setQuantizePreferences(next);
+    saveQuantizePreferences(next);
+  };
   const [toolMode, setToolMode] = useState<"select" | "draw">("draw");
   const [velocityOpen, setVelocityOpen] = useState(false);
   const [controllersOpen, setControllersOpen] = useState(false);
@@ -761,7 +770,6 @@ const PianoRollBody = memo(function PianoRollBody({
 
   const handleQuantize = useCallback(() => {
     if (selectedNotes.length === 0) return;
-    const gridVal = getSnapTicks(snapMode);
     onApplyBatch({
       label: t("cmd.quantizeMidiNotes"),
       commands: [
@@ -770,13 +778,12 @@ const PianoRollBody = memo(function PianoRollBody({
           payload: {
             clip_id: clip.clip_id,
             note_ids: selectedNotes,
-            grid: gridVal === 1 ? TICKS_PER_QUARTER / 4 : gridVal, // Default to 16th if off
-            strength: 1.0,
+            ...quantizePayload(quantizePreferences),
           },
         },
       ],
     });
-  }, [selectedNotes, snapMode, onApplyBatch, clip.clip_id]);
+  }, [selectedNotes, quantizePreferences, onApplyBatch, clip.clip_id]);
 
   // Keyboard Shortcuts handler
   const handleKeyDown = useCallback(
@@ -1866,6 +1873,10 @@ const PianoRollBody = memo(function PianoRollBody({
         }}>
           <summary>{t("piano.noteActions")}</summary>
         <div className="toolbar-right">
+          <label>{t("piano.quantizeGrid")} <select aria-label={t("piano.quantizeGrid")} value={quantizePreferences.grid} onChange={e => updateQuantizePreferences({ ...quantizePreferences, grid: e.target.value as QuantizeGrid })}>{QUANTIZE_GRIDS.map(grid => <option key={grid} value={grid}>{grid}</option>)}</select></label>
+          <label>{t("piano.quantizeStrength")} <input aria-label={t("piano.quantizeStrength")} type="number" min="0" max="100" value={Math.round(quantizePreferences.strength * 100)} onChange={e => updateQuantizePreferences({ ...quantizePreferences, strength: Math.max(0, Math.min(100, Number(e.target.value))) / 100 })} />%</label>
+          <label>{t("piano.quantizeSwing")} <input aria-label={t("piano.quantizeSwing")} type="number" min="0" max="100" value={Math.round(quantizePreferences.swing * 100)} onChange={e => updateQuantizePreferences({ ...quantizePreferences, swing: Math.max(0, Math.min(100, Number(e.target.value))) / 100 })} />%</label>
+          <label><input type="checkbox" checked={quantizePreferences.quantizeEnd} onChange={e => updateQuantizePreferences({ ...quantizePreferences, quantizeEnd: e.target.checked })} />{t("piano.quantizeEnds")}</label>
           <button
             className="tool-btn action-btn"
             disabled={busy || selectedNotes.length === 0}
@@ -2262,7 +2273,7 @@ const PianoRollBody = memo(function PianoRollBody({
           </output>}
         </div>
 
-        {laneType === "pitch_bend" && <div className="piano-pitch-axis" aria-hidden="true"><span>+8191</span><span>0</span><span>−8192</span></div>}
+        {laneType === "pitch_bend" && <div className="piano-pitch-axis" aria-hidden="true"><span>+{pitchBendRange} st</span><span>0</span><span>−{pitchBendRange} st</span></div>}
 
         {/* Right timeline grid area */}
         <div

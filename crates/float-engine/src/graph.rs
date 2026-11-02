@@ -2970,6 +2970,9 @@ impl GraphCompiler {
                 chain_latency: std::sync::atomic::AtomicU32::new(chain_latency),
                 id: track.id(),
                 kind: track.kind(),
+                pitch_bend_range: track.pitch_bend_range(),
+                pending_pitch_bend_range: AtomicBool::new(true),
+                live_pitch_bend_channels: AtomicU16::new(0),
                 clips,
                 midi_notes,
                 midi_note_off_indices,
@@ -4701,7 +4704,9 @@ impl CompiledGraph {
                 track.pan_bits.store(pan.get().to_bits(), Ordering::Release)
             }
             float_core::TrackParam::Mute(mute) => track.mute.store(*mute, Ordering::Release),
-            float_core::TrackParam::Solo(_) => return false,
+            float_core::TrackParam::Solo(_) | float_core::TrackParam::PitchBendRange(_) => {
+                return false;
+            }
         }
         if matches!(
             value,
@@ -7936,6 +7941,10 @@ impl CompiledGraph {
         if track.live_midi_reset.load(Ordering::Acquire) != 0 {
             return;
         }
+        if !track.initialize_live_pitch_bend_range(channel, sample_offset) {
+            track.request_live_reset();
+            return;
+        }
         let count = &track.live_notes[usize::from(channel) * 128 + usize::from(key)];
         if velocity != 0 {
             count.store(
@@ -7943,6 +7952,11 @@ impl CompiledGraph {
                 Ordering::Relaxed,
             );
             for &processor in &track.instrument_processors {
+                if let CompiledProcessorKind::BuiltIn(instrument) =
+                    &track.processors[processor].processor
+                {
+                    instrument.set_pitch_bend_range(track.pitch_bend_range);
+                }
                 track.processors[processor].note_on_scoped(key, velocity, channel, true);
             }
             for &processor in &track.external_midi_processors {
@@ -7996,7 +8010,16 @@ impl CompiledGraph {
         if track.live_midi_reset.load(Ordering::Acquire) != 0 {
             return;
         }
+        if !track.initialize_live_pitch_bend_range(channel, sample_offset) {
+            track.request_live_reset();
+            return;
+        }
         for &processor in &track.instrument_processors {
+            if let CompiledProcessorKind::BuiltIn(instrument) =
+                &track.processors[processor].processor
+            {
+                instrument.set_pitch_bend_range(track.pitch_bend_range);
+            }
             track.processors[processor].midi_event_scoped(kind, channel, true);
         }
         for &processor in &track.external_midi_processors {
@@ -8394,6 +8417,9 @@ struct CompiledTrack {
     route_tap: Option<RouteTap>,
     id: TrackId,
     kind: TrackKind,
+    pitch_bend_range: u8,
+    pending_pitch_bend_range: AtomicBool,
+    live_pitch_bend_channels: AtomicU16,
     clips: Vec<CompiledClip>,
     midi_notes: Vec<CompiledMidiNote>,
     midi_note_off_indices: Vec<usize>,
@@ -8789,6 +8815,9 @@ impl CompiledTrack {
         right: &mut f32,
     ) {
         let source_sample = time.source_sample;
+        if mode.idle {
+            self.initialize_pitch_bend_range(0);
+        }
         let mut track_left = 0.0;
         let mut track_right = 0.0;
         if !mode.idle {
@@ -8846,6 +8875,13 @@ impl CompiledTrack {
             chase = true;
         }
         if chase {
+            for &processor in &self.instrument_processors {
+                if let CompiledProcessorKind::BuiltIn(instrument) =
+                    &self.processors[processor].processor
+                {
+                    instrument.set_pitch_bend_range(self.pitch_bend_range);
+                }
+            }
             if !self.resume_after_stop.load(Ordering::Acquire) && !self.has_live_notes() {
                 for &processor in &self.instrument_processors {
                     self.processors[processor].reset_instrument();
@@ -8934,6 +8970,11 @@ impl CompiledTrack {
         // input, so the chain stays tied to the timeline (phase 0086).
         let mut left = 0.0;
         let mut right = 0.0;
+        if frame_offset == 0
+            && (mode.idle || self.last_midi_sample.load(Ordering::Acquire) != i64::MIN)
+        {
+            self.initialize_pitch_bend_range(0);
+        }
         if !mode.idle {
             let discontinuous = if self.instrument_processors.is_empty()
                 && self.external_midi_processors.is_empty()
@@ -9097,6 +9138,10 @@ impl CompiledTrack {
         };
         let mut left = 0.0;
         let mut right = 0.0;
+        if frame_offset == 0 && (idle || self.last_midi_sample.load(Ordering::Acquire) != i64::MIN)
+        {
+            self.initialize_pitch_bend_range(0);
+        }
         let source_sample = timeline_sample
             .saturating_sub(i64::from(self.compensated_delay.load(Ordering::Acquire)));
         if !idle {
@@ -9178,6 +9223,7 @@ impl CompiledTrack {
             chase_after_reset = true;
         }
         if chase_after_reset {
+            let mut chase_sent = true;
             self.for_each_controller_chase(source_sample, |channel, kind| {
                 for &processor in &self.external_midi_processors {
                     let sent = self.processors[processor].midi_event_external(
@@ -9189,8 +9235,11 @@ impl CompiledTrack {
                     if sent {
                         self.record_timeline_controller(processor, channel, kind);
                     }
+                    chase_sent &= sent;
                 }
             });
+            self.pending_pitch_bend_range
+                .store(!chase_sent, Ordering::Release);
             if note_chase_enabled {
                 for note in &self.midi_notes {
                     if note.active_at(source_sample) {
@@ -9257,11 +9306,114 @@ impl CompiledTrack {
         }
     }
 
+    fn initialize_live_pitch_bend_range(&self, channel: u8, sample_offset: u32) -> bool {
+        let channel = channel.min(15);
+        let bit = 1_u16 << channel;
+        if self.live_pitch_bend_channels.load(Ordering::Acquire) & bit != 0 {
+            return true;
+        }
+        let mut sent = true;
+        for (controller, value) in [
+            (101, 0),
+            (100, 0),
+            (6, self.pitch_bend_range),
+            (38, 0),
+            (101, 127),
+            (100, 127),
+        ] {
+            for &processor in &self.external_midi_processors {
+                sent &= self.processors[processor].midi_event_external(
+                    self.hosted_chain.as_deref(),
+                    MidiEventKind::ControlChange { controller, value },
+                    channel,
+                    sample_offset,
+                );
+            }
+        }
+        if sent {
+            self.live_pitch_bend_channels
+                .fetch_or(bit, Ordering::Release);
+        }
+        sent
+    }
+
+    fn initialize_pitch_bend_range(&self, sample_offset: u32) {
+        if !self.pending_pitch_bend_range.load(Ordering::Acquire) {
+            return;
+        }
+        for &processor in &self.instrument_processors {
+            if let CompiledProcessorKind::BuiltIn(instrument) =
+                &self.processors[processor].processor
+            {
+                instrument.set_pitch_bend_range(self.pitch_bend_range);
+            }
+        }
+        let mut sent = true;
+        self.for_each_pitch_bend_rpn(|channel, kind| {
+            for &processor in &self.external_midi_processors {
+                sent &= self.processors[processor].midi_event_external(
+                    self.hosted_chain.as_deref(),
+                    kind,
+                    channel,
+                    sample_offset,
+                );
+            }
+        });
+        if sent {
+            self.pending_pitch_bend_range
+                .store(false, Ordering::Release);
+        }
+    }
+
+    fn for_each_pitch_bend_rpn(&self, mut dispatch: impl FnMut(u8, MidiEventKind)) {
+        let mut channels = [false; 16];
+        channels[0] = true;
+        for note in &self.midi_notes {
+            channels[usize::from(note.channel.min(15))] = true;
+        }
+        for event in &self.midi_events {
+            channels[usize::from(event.channel.min(15))] = true;
+        }
+        for (channel, active) in channels.into_iter().enumerate() {
+            if active {
+                for (controller, value) in [
+                    (101, 0),
+                    (100, 0),
+                    (6, self.pitch_bend_range),
+                    (38, 0),
+                    (101, 127),
+                    (100, 127),
+                ] {
+                    dispatch(
+                        channel as u8,
+                        MidiEventKind::ControlChange { controller, value },
+                    );
+                }
+            }
+        }
+    }
+
     fn for_each_controller_chase(
         &self,
         source_sample: i64,
-        dispatch: impl FnMut(u8, MidiEventKind),
+        mut dispatch: impl FnMut(u8, MidiEventKind),
     ) {
+        self.for_each_pitch_bend_rpn(&mut dispatch);
+        let mut channels = [false; 16];
+        let mut event_channels = [false; 16];
+        channels[0] = true;
+        for note in &self.midi_notes {
+            channels[usize::from(note.channel.min(15))] = true;
+        }
+        for event in &self.midi_events {
+            channels[usize::from(event.channel.min(15))] = true;
+            event_channels[usize::from(event.channel.min(15))] = true;
+        }
+        for (channel, active) in channels.into_iter().enumerate().skip(1) {
+            if active && !event_channels[channel] {
+                dispatch(channel as u8, MidiEventKind::PitchBend { value: 8_192 });
+            }
+        }
         for_each_controller_chase(&self.midi_events, source_sample, dispatch);
     }
 
@@ -13062,6 +13214,28 @@ mod stop_release_queue_tests {
     }
 
     #[test]
+    fn track_chase_emits_pitch_bend_sensitivity_before_pitch() {
+        let mut graph = builtin_midi_graph();
+        let track = &mut graph.tracks[0];
+        track.pitch_bend_range = 12;
+        let mut events = Vec::new();
+        track.for_each_controller_chase(0, |channel, kind| events.push((channel, kind)));
+        let expected = [(101, 0), (100, 0), (6, 12), (38, 0), (101, 127), (100, 127)];
+        for (index, (controller, value)) in expected.into_iter().enumerate() {
+            assert_eq!(
+                events[index],
+                (0, MidiEventKind::ControlChange { controller, value })
+            );
+        }
+        assert!(
+            events
+                .iter()
+                .skip(6)
+                .any(|(_, kind)| matches!(kind, MidiEventKind::PitchBend { .. }))
+        );
+    }
+
+    #[test]
     fn hosted_effects_reject_instrument_audition() {
         let mut graph = builtin_midi_graph();
         let processor = &mut graph.tracks[0].processors[0];
@@ -13807,12 +13981,113 @@ mod stop_release_queue_tests {
             });
         }
         let events = chain.queued_midi_events_for_test();
+        for data in [
+            [0xb9, 101, 0],
+            [0xb9, 100, 0],
+            [0xb9, 6, 2],
+            [0xb9, 38, 0],
+            [0xb9, 101, 127],
+            [0xb9, 100, 127],
+        ] {
+            assert!(events.contains(&float_plugin_sandbox::SandboxMidiEvent {
+                sample_offset: 3,
+                data
+            }));
+        }
         for data in [[0xc9, 7, 0], [0xb9, 64, 127], [0xe9, 4, 65]] {
             assert!(events.contains(&float_plugin_sandbox::SandboxMidiEvent {
                 sample_offset: 3,
                 data
             }));
         }
+    }
+
+    #[test]
+    fn external_playback_chase_queues_pitch_bend_range_rpn() {
+        let mut graph = external_midi_graph();
+        let track = &mut graph.tracks[0];
+        track.pitch_bend_range = 12;
+        track.queue_external_midi_events_at(0, 0, false, true);
+        let processor = track.external_midi_processors[0];
+        let CompiledProcessorKind::SandboxGain(chain) = &track.processors[processor].processor
+        else {
+            panic!("sandbox fixture")
+        };
+        let events = chain.queued_midi_events_for_test();
+        let bytes: Vec<_> = events.iter().map(|event| event.data).collect();
+        let sequence = [
+            [0xb0, 101, 0],
+            [0xb0, 100, 0],
+            [0xb0, 6, 12],
+            [0xb0, 38, 0],
+            [0xb0, 101, 127],
+            [0xb0, 100, 127],
+        ];
+        assert!(
+            bytes
+                .windows(sequence.len())
+                .any(|window| window == sequence)
+        );
+    }
+
+    #[test]
+    fn stopped_range_update_retries_after_a_full_external_queue() {
+        let graph = external_midi_graph();
+        let track = &graph.tracks[0];
+        let processor = track.external_midi_processors[0];
+        let CompiledProcessorKind::SandboxGain(chain) = &track.processors[processor].processor
+        else {
+            panic!("sandbox fixture")
+        };
+        for _ in 0..float_plugin_sandbox::MAX_BLOCK_PARAM_EVENTS {
+            assert!(
+                chain.push_midi_event(float_plugin_sandbox::SandboxMidiEvent {
+                    sample_offset: 0,
+                    data: [0xb0, 1, 0]
+                })
+            );
+        }
+        track.initialize_pitch_bend_range(0);
+        assert!(track.pending_pitch_bend_range.load(Ordering::Acquire));
+        let _ = chain.process_block_rt(128);
+        track.initialize_pitch_bend_range(0);
+        assert!(!track.pending_pitch_bend_range.load(Ordering::Acquire));
+        assert!(
+            chain
+                .queued_midi_events_for_test()
+                .iter()
+                .any(|event| event.data == [0xb0, 6, 2])
+        );
+    }
+
+    #[test]
+    fn playback_range_chase_retries_after_a_full_external_queue() {
+        let graph = external_midi_graph();
+        let track = &graph.tracks[0];
+        let processor = track.external_midi_processors[0];
+        let CompiledProcessorKind::SandboxGain(chain) = &track.processors[processor].processor
+        else {
+            panic!("sandbox fixture")
+        };
+        for _ in 0..float_plugin_sandbox::MAX_BLOCK_PARAM_EVENTS {
+            assert!(
+                chain.push_midi_event(float_plugin_sandbox::SandboxMidiEvent {
+                    sample_offset: 0,
+                    data: [0xb0, 1, 0]
+                })
+            );
+        }
+        track.queue_external_midi_events_at(0, 0, false, true);
+        assert!(track.pending_pitch_bend_range.load(Ordering::Acquire));
+        let _ = chain.process_block_rt(128);
+        track.initialize_pitch_bend_range(0);
+        assert!(!track.pending_pitch_bend_range.load(Ordering::Acquire));
+        assert!(
+            chain
+                .queued_midi_events_for_test()
+                .iter()
+                .any(|event| event.data == [0xb0, 6, 2])
+        );
     }
 
     #[test]

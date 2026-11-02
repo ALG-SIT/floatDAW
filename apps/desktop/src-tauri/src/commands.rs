@@ -3886,6 +3886,7 @@ mod tests {
                 pan: 0.0,
                 mute: false,
                 solo: false,
+                pitch_bend_range: 2,
                 effects: vec![],
                 plugin_health: vec![],
                 automation: vec![],

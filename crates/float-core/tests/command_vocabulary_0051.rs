@@ -172,6 +172,110 @@ fn midi_notes(project: &Project) -> &[Note] {
 }
 
 #[test]
+fn quantize_swing_end_and_legacy_payload() {
+    let mut bus = CommandBus::new(fixture());
+    let notes = midi_notes(bus.project()).to_vec();
+    let command: QuantizeNotes = serde_json::from_value(serde_json::json!({
+        "clip_id": clip_id(10), "note_ids": notes, "grid": 480,
+        "strength": 1.0, "swing": 0.5, "quantize_end": true
+    }))
+    .unwrap();
+    let after = apply_roundtrip(&mut bus, Command::QuantizeNotes(command), 100);
+    assert_eq!(midi_notes(&after)[1].start.get(), 600);
+    assert_eq!(midi_notes(&after)[1].len.get(), 1);
+    let legacy: QuantizeNotes = serde_json::from_value(serde_json::json!({
+        "clip_id": clip_id(10), "note_ids": [], "grid": 480, "strength": 1.0
+    }))
+    .unwrap();
+    assert_eq!(legacy.swing, 0.0);
+    assert!(!legacy.quantize_end);
+}
+
+#[test]
+fn quantize_rejects_invalid_grid_and_swing_without_mutation() {
+    for (grid, swing) in [(0, 0.0), (480, -0.01), (480, 1.01)] {
+        let mut bus = CommandBus::new(fixture());
+        let before = bus.project().clone();
+        let command = QuantizeNotes {
+            clip_id: clip_id(10),
+            note_ids: midi_notes(&before).to_vec(),
+            grid: BeatTick::new(grid).unwrap(),
+            strength: 1.0,
+            swing,
+            quantize_end: true,
+        };
+        assert!(
+            bus.apply_batch(
+                Batch::new("invalid quantize", vec![Command::QuantizeNotes(command)]),
+                context(101)
+            )
+            .is_err()
+        );
+        assert_eq!(bus.project(), &before);
+    }
+}
+
+#[test]
+fn quantize_strength_interpolates_and_legacy_ties_round_up() {
+    let mut bus = CommandBus::new(fixture());
+    let command = QuantizeNotes {
+        clip_id: clip_id(10),
+        note_ids: midi_notes(bus.project()).to_vec(),
+        grid: BeatTick::new(200).unwrap(),
+        strength: 0.5,
+        swing: 0.0,
+        quantize_end: false,
+    };
+    let after = apply_roundtrip(&mut bus, Command::QuantizeNotes(command), 102);
+    assert_eq!(midi_notes(&after)[0].start.get(), 150);
+    assert_eq!(midi_notes(&after)[0].len.get(), 100);
+}
+
+#[test]
+fn track_pitch_bend_range_validates_and_undoes() {
+    let mut bus = CommandBus::new(fixture());
+    assert_eq!(
+        bus.project().track(track_id(2)).unwrap().pitch_bend_range(),
+        2
+    );
+    let after = apply_roundtrip(
+        &mut bus,
+        Command::SetTrackParam(float_core::SetTrackParam {
+            track: track_id(2),
+            value: float_core::TrackParam::PitchBendRange(24),
+        }),
+        103,
+    );
+    assert_eq!(after.track(track_id(2)).unwrap().pitch_bend_range(), 24);
+    for value in [0, 25] {
+        let before = bus.project().clone();
+        let command = Command::SetTrackParam(float_core::SetTrackParam {
+            track: track_id(2),
+            value: float_core::TrackParam::PitchBendRange(value),
+        });
+        assert!(
+            bus.apply_batch(Batch::new("invalid range", vec![command]), context(104))
+                .is_err()
+        );
+        assert_eq!(bus.project(), &before);
+    }
+}
+
+#[test]
+fn quantize_schema_describes_optional_extensions_and_bounds() {
+    let schema = serde_json::to_value(schema_for!(QuantizeNotes)).unwrap();
+    let required = schema["required"].as_array().unwrap();
+    assert!(!required.contains(&serde_json::json!("swing")));
+    assert!(!required.contains(&serde_json::json!("quantize_end")));
+    assert_eq!(schema["properties"]["swing"]["minimum"], 0.0);
+    assert_eq!(schema["properties"]["swing"]["maximum"], 1.0);
+    assert_eq!(schema["properties"]["grid"]["minimum"], 1);
+    let track_param = serde_json::to_string(&schema_for!(float_core::TrackParam)).unwrap();
+    assert!(track_param.contains("pitch_bend_range"));
+    assert!(track_param.contains("\"maximum\":24"));
+}
+
+#[test]
 fn all_twelve_new_commands_apply_undo_and_redo() {
     let mut bus = CommandBus::new(fixture());
     let source_notes = midi_notes(bus.project()).to_vec();
@@ -266,6 +370,8 @@ fn all_twelve_new_commands_apply_undo_and_redo() {
             note_ids: source_notes.clone(),
             grid: BeatTick::new(480).unwrap(),
             strength: 1.0,
+            swing: 0.0,
+            quantize_end: false,
         }),
         8,
     );
