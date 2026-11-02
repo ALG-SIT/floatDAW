@@ -769,15 +769,16 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     if (y < RULER_HEIGHT_PX) {
       seekingRef.current = true;
       const vp = buildViewport();
-      if (vp && event.shiftKey) {
+      const handle = (event.target as HTMLElement).closest<HTMLElement>("[data-loop-handle]")?.dataset.loopHandle;
+      if (vp && (event.shiftKey || handle)) {
         const sample = Math.max(0, Math.round(xToSample(x * vp.dpr, vp)));
-        const snapped = quantize(sample, event.altKey);
+        const snapped = handle === "start" ? loopEnd : handle === "end" ? loopStart : quantize(sample, event.altKey);
         loopDragStartRef.current = snapped;
         setLoopDragStart(snapped);
         setDraggedLoopEnd(snapped);
       }
       event.currentTarget.setPointerCapture(event.pointerId);
-      if (!event.shiftKey) seekAt(x, event.altKey);
+      if (!event.shiftKey && !handle) seekAt(x, event.altKey);
       return;
     }
     const hit = hitTest(x, y);
@@ -797,7 +798,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       pointerStartY: event.clientY, deltaSamples: 0, trackDelta: 0, duplicate: event.altKey };
     event.currentTarget.setPointerCapture(event.pointerId);
     setDragVersion((n) => n + 1);
-  }, [buildViewport, quantize, hitTest, located, onSelectionChange, seekAt, selectedClipIds]);
+  }, [buildViewport, quantize, hitTest, located, onSelectionChange, seekAt, selectedClipIds, loopStart, loopEnd]);
 
   const onPointerMove = useCallback((event: React.PointerEvent) => {
     const { x, y } = pointerPosition(event);
@@ -1348,6 +1349,13 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       {loopPixels && <div className="timeline-loop-highlight" aria-hidden="true"
         style={{ left: loopPixels.left, width: loopPixels.width,
           borderLeftWidth: loopPixels.startVisible ? 1 : 0, borderRightWidth: loopPixels.endVisible ? 1 : 0 }} />}
+      {loopEnabled && loopPixels && !draggingLoop && (["start", "end"] as const).map(edge =>
+        (edge === "start" ? loopPixels.startVisible : loopPixels.endVisible) && <div key={edge}
+          data-loop-handle={edge} title={edge === "start" ? "Loop start" : "Loop end"}
+          style={{ position: "absolute", zIndex: 7, top: 0, height: RULER_HEIGHT_PX, width: 10,
+            left: (edge === "start" ? loopPixels.left : loopPixels.left + loopPixels.width) - 5,
+            cursor: "ew-resize", background: "rgba(255, 165, 0, .65)" }} />
+      )}
       {playheadVisible && <div
         className="timeline-playhead"
         aria-hidden="true"
