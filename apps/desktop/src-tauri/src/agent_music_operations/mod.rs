@@ -338,7 +338,20 @@ fn commit(
     let commit = facade
         .apply_batch_with_context(edit.batch, base_revision, context)
         .map_err(commit_error)?;
-    let saved = facade.save_project_result().is_ok();
+    let save_result = facade.save_project_result();
+    let saved = save_result.as_ref().is_ok_and(|result| {
+        !result.plugin_state_capture_incomplete && !result.plugin_state_capture_deferred
+    });
+    let capture_incomplete = save_result
+        .as_ref()
+        .is_ok_and(|result| result.plugin_state_capture_incomplete);
+    let capture_deferred = save_result
+        .as_ref()
+        .is_ok_and(|result| result.plugin_state_capture_deferred);
+    let failed_instances = save_result
+        .as_ref()
+        .map(|result| result.plugin_state_capture_failed_instances.clone())
+        .unwrap_or_default();
     let track_id = edit.created.get("track_id").cloned();
     let mut result = json!({
         "outcome": if saved { "committed" } else { "committed_save_failed" },
@@ -350,7 +363,10 @@ fn commit(
         "base_revision": base_revision.get(),
         "revision": commit.revision,
         "created": Value::Object(edit.created),
-        "save_error": if saved { Value::Null } else { json!("The edit is committed, but saving the project failed. Retry save_project.") },
+        "plugin_state_capture_incomplete": capture_incomplete,
+        "plugin_state_capture_deferred": capture_deferred,
+        "plugin_state_capture_failed_instances": failed_instances,
+        "save_error": if saved { Value::Null } else if capture_incomplete || capture_deferred { json!("The edit is committed, but plugin state capture was incomplete or deferred. Stop playback and retry save_project; unavailable plugins retain their previous state.") } else { json!("The edit is committed, but saving the project failed. Retry save_project.") },
     });
     if method == "write_notes" {
         result["track_id"] = track_id.unwrap_or(Value::Null);

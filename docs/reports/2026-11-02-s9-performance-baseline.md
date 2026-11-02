@@ -25,3 +25,11 @@ referenceのshutdown応答直後の再起動は `acquire session lock ... operat
 - `agent_accept.sh` FAIL 2回。上記参照。
 - `verify_installed_headless.py` はrelease binariesに配布版のLAMEリソースがないため検査開始前に停止。インストール版の結果ではない。
 - 実プラグインの正常復元、first-audio latency、64 tracks、音声付き合成プロジェクト、操作別遅延、autosave増幅、WAV/FLAC/MP3書き出しと実時間比、機器使用時のxrun、修正前後比較は未実施。
+
+## Round 2 追補（未完了）
+
+- P1 / S9: 音楽制作APIは保存が `Ok` でもプラグインcaptureが不完全・延期なら `committed_save_failed` を返すよう修正。編集は既に確定しているため再実行ではなく停止後の保存再試行を案内し、失敗instance IDを返す。実runtimeで存在しないVST3を挿入し、`set_track_mix` による再現を確認。RED: 従来 `committed`、GREEN: 1 test PASS。音色preset API等の別経路は未修正。ADR-0095上、失敗instanceは最後のblobを保持し、最新vendor変更は保存保証されない。reference cloneの個別失敗instanceおよびreloadの実測は未実施で、データ保全を保証できない。
+- P1 / S9: `agent_accept.sh` は `capture --seconds 1` でwall clock sleep後に停止する。追加試行はload average 26.65で38656 frames、drop 0、FAIL。NullBackendの実時間追従不能を示唆するが、低負荷比較およびmain比較は未実施のため原因確定不可。閾値は変更しない。
+- P1 / S9: 64 MIDI tracks、内蔵音源、release、NullBackend、48 kHz/256、5秒、3回。開始時load 28.50 / 30.37 / 34.62、CPU中央値 66.1 / 18.7 / 56.1%、RSS最大 164656 / 179904 / 179984 KiB、xrun差 11 / 151 / 207、capture drop 0、frames 247296 / 71936 / 166144。いずれもtiming gate FAIL、capture signal gate PASS。並列負荷が大きく安定基準とは見なせない。各report.jsonとruntime.logは `_fixtures/logs/s9-verify-perf/load-64-{1,2,3}/`。
+- 検証: `cargo fmt --all -- --check` PASS、個別回帰1件 PASS、`cargo clippy -p float-desktop --all-targets -- -D warnings` PASS。runtime 2件一括は長いTMPDIRのUnix socket長制限で2件FAIL、別の回では個別テストPASS。解消再実行未完。Round 1 frontend 109 files / 1188 PASS、build PASS（今回のRust差分前）。
+- 未実施: 低負荷/main比較、実referenceの失敗instance・再起動確認、WAV/FLAC/MP3各3回、編集遅延・autosave/history増幅、測定に基づく高速化とbefore/after。担当S9、継続必要。
