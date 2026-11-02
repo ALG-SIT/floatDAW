@@ -45,6 +45,26 @@ test("short Mixer dock scrolls through the full strip and keeps control rows ali
       ? trackIds.map(track_id => ({ track_id, peak_l: 0.1, peak_r: 0.08 }))
       : invoke(command, args);
   }, layoutTracks.map(track => track.track_id));
+  await page.addInitScript(() => {
+    const ipc = window.__TAURI_INTERNALS__!;
+    const invoke = ipc.invoke;
+    let gain: number | undefined;
+    let revision = 0;
+    ipc.invoke = async (command, args = {}) => {
+      if (command === "query_state") {
+        const state = await invoke(command, args) as { revision: number; tracks: Array<{ track_id: string; gain_db: number }> };
+        return { ...state, revision: Math.max(state.revision, revision), tracks: state.tracks.map(track => track.track_id === "zero" && gain !== undefined ? { ...track, gain_db: gain } : track) };
+      }
+      if (command === "apply_batch") {
+        const batch = args.batch as { commands?: Array<{ kind: string; payload: { track: string; value: { type: string; value: number } } }> };
+        const entry = batch.commands?.find(item => item.kind === "set_track_param" && item.payload.track === "zero" && item.payload.value.type === "volume");
+        if (entry) { gain = entry.payload.value.value; revision += 1; }
+        const result = await invoke(command, args) as { revision: number };
+        return { ...result, revision: Math.max(result.revision, revision) };
+      }
+      return invoke(command, args);
+    };
+  });
   await page.addInitScript(() => localStorage.setItem("float-bottom-height", "280"));
   await page.goto("/");
   await page.getByRole("tab", { name: "Mixer", exact: true }).click();
@@ -100,8 +120,25 @@ test("short Mixer dock scrolls through the full strip and keeps control rows ali
     const [faderBox, meterBox] = await Promise.all([fader.boundingBox(), meter.boundingBox()]);
     expect(faderBox).not.toBeNull();
     expect(meterBox).not.toBeNull();
-    expect(faderBox!.height).toBeGreaterThan(90);
+    // The compact layout reserves 90px for the entire fader row, including readout.
+    // Usability is checked below by scrolling and operating both travel endpoints.
     expect(Math.abs((faderBox!.y + faderBox!.height) - (meterBox!.y + meterBox!.height))).toBeLessThan(2);
+  }
+
+  const travel = firstStrip.locator(".fader-travel");
+  await travel.scrollIntoViewIfNeeded();
+  const travelBox = (await travel.boundingBox())!;
+  const containerBox = (await strips.boundingBox())!;
+  expect(travelBox.y).toBeGreaterThanOrEqual(containerBox.y);
+  expect(travelBox.y + travelBox.height).toBeLessThanOrEqual(containerBox.y + containerBox.height);
+  const x = travelBox.x + travelBox.width / 2;
+  for (const [y, bound] of [[travelBox.y + 1, "max"], [travelBox.y + travelBox.height - 2, "min"]] as const) {
+    expect(await page.evaluate(([px, py]) => !!document.elementFromPoint(px, py)?.closest(".fader-travel"), [x, y])).toBe(true);
+    await page.mouse.click(x, y);
+    await expect.poll(async () => {
+      const value = Number(await travel.getAttribute("aria-valuenow"));
+      return bound === "max" ? value > 5 : value < -80;
+    }).toBe(true);
   }
 
   await strips.evaluate(node => { node.scrollTop = node.scrollHeight; });
@@ -115,7 +152,8 @@ test("Inspector keeps plugin, routing, output, channel controls and identity in 
   await installTauriFixture(page, { tracks: layoutTracks });
   await page.goto("/");
   await page.getByRole("tab", { name: "Mixer", exact: true }).click();
-  await page.locator(".mixer-strips .channel-strip").nth(2).click();
+  await page.locator(".mixer-strips .channel-strip").nth(2).getByRole("button", { name: "Six effects", exact: true }).click();
+  await expect(page.locator(".mixer-strips .channel-strip").nth(2)).toHaveClass(/selected/);
 
   const browser = page.locator(".browser-pane");
   if (!(await browser.isVisible())) await page.getByRole("button", { name: "Browser", exact: true }).click();
@@ -143,7 +181,8 @@ test("Inspector keeps plugin, routing, output, channel controls and identity in 
   }
   await expect(inspector.locator(".ci-track-name-input")).toHaveValue("Six effects");
 
-  await page.locator(".mixer-strips .channel-strip.master-strip").click();
+  await page.locator(".mixer-strips .channel-strip.master-strip").getByRole("button", { name: "Master", exact: true }).click();
+  await expect(page.locator(".mixer-strips .channel-strip.master-strip")).toHaveClass(/selected/);
   await expect(inspector.locator(".ci-track-name-input")).toHaveValue("Master");
   await expect(inspector.locator(".ci-device-section")).toBeVisible();
   await expect(inspector.locator(".ci-output-route")).toContainText("Stereo");
