@@ -1,4 +1,5 @@
 import { Icon } from "./components/Icon";
+import { velocityColor } from "./velocityColor";
 import { useState, useEffect, useLayoutEffect, useId, useRef, useMemo, useCallback, useSyncExternalStore, memo } from "react";
 import type { KeyboardEvent, MouseEvent, RefObject, SetStateAction } from "react";
 import type { CSSProperties } from "react";
@@ -2064,6 +2065,10 @@ const PianoRollBody = memo(function PianoRollBody({
               const noteY = keyToY(note.key, zoomY);
               const selectionNote = (editMode === "move" || editMode === "resize") ? notes[index] ?? sourceNote : sourceNote;
               const isSelected = isNoteSelected(selectionNote, selectedNotes);
+              const originalVelocity = velocityDragBaseRef.current?.values.get(JSON.stringify(sourceNote)) ?? note.velocity;
+              const displayVelocity = isSelected && editMode === "velocity" && velocityDragVal !== null
+                ? Math.max(1, Math.min(127, originalVelocity + velocityDragVal - velocityDragPeak))
+                : note.velocity;
               const magicId = magicNoteIdsByIndex[index];
               const magicDelay = magicArrival.get(magicId);
               return (
@@ -2076,6 +2081,7 @@ const PianoRollBody = memo(function PianoRollBody({
                     top: `${noteY}px`,
                     height: `${zoomY - 1}px`,
                     position: "absolute",
+                    backgroundColor: velocityColor(displayVelocity),
                     ...(magicDelay !== undefined ? { "--partner-magic-delay": `${magicDelay}ms` } : {}),
                   } as CSSProperties}
                   title={`${t("piano.noteTitle", { key: note.key, velocity: note.velocity })} · ${t("piano.deleteNoteHint")}`}
