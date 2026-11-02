@@ -1064,15 +1064,15 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     });
   }, [onApplyBatch]);
 
-  const toggleMute = useCallback((clipId: string) => {
-    const item = located.get(clipId);
-    if (!item) return;
-    const currentMuted = item.clip.muted ?? false;
+  const toggleMute = useCallback(() => {
+    const clips = selectedLocated();
+    if (!clips.length) return;
+    const muted = clips.some(item => !item.clip.muted);
     onApplyBatch({
-      label: currentMuted ? t("cmd.unmuteClip") : t("cmd.muteClip"),
-      commands: [{ kind: "set_clip_muted", payload: { clip_id: clipId, muted: !currentMuted } }]
+      label: muted ? t("cmd.muteClip") : t("cmd.unmuteClip"),
+      commands: clips.map(item => ({ kind: "set_clip_muted", payload: { clip_id: item.clip.clip_id, muted } }))
     });
-  }, [located, onApplyBatch]);
+  }, [selectedLocated, onApplyBatch]);
 
   const changeColor = useCallback((clipId: string, x: number, y: number) => {
     const item = located.get(clipId);
@@ -1396,7 +1396,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
             <button onClick={() => { duplicate(); setMenu(null); }}>{t("timeline.menuDuplicate")}</button>
             <button onClick={() => { split(); setMenu(null); }}>{t("timeline.menuSplit")}</button>
             <button onClick={() => { remove(); setMenu(null); }}>{t("timeline.menuDelete")}</button>
-            <button onClick={() => { toggleMute(menu.clipId!); setMenu(null); }}>{t("timeline.menuMute")}</button>
+            <button onClick={() => { toggleMute(); setMenu(null); }}>{t("timeline.menuMute")}</button>
             <button onClick={() => { changeColor(menu.clipId!, menu.x, menu.y); setMenu(null); }}>{t("timeline.menuColor")}</button>
             <button onClick={() => { toggleReverse(menu.clipId!); setMenu(null); }}>{t("timeline.menuReverse")}</button>
             <button disabled={!createMidiJoinCommands(selectedLocated(), timebase, () => "preview")}

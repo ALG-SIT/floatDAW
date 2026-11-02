@@ -135,7 +135,10 @@ export function createMidiJoinCommands(items: LocatedClip[], vp: Viewport, newId
     notes.sort((a, b) => a.start - b.start);
     events.sort((a, b) => a.at - b.at);
     commands.push(...group.map(({ clip }): Command => ({ kind: "delete_clip", payload: { clip: clip.clip_id } })));
-    commands.push({ kind: "add_clip", payload: { track, clip: newId(), placement: { type: "musical", start }, extent: { type: "musical", len: end - start }, content: { type: "midi", value: { notes, events, local_start: 0, local_len: end - start } } } });
+    const joinedId = newId();
+    commands.push({ kind: "add_clip", payload: { track, clip: joinedId, placement: { type: "musical", start }, extent: { type: "musical", len: end - start }, content: { type: "midi", value: { notes, events, local_start: 0, local_len: end - start } } } });
+    const earliest = group.reduce((a, b) => clipStartTick(a.clip, vp) <= clipStartTick(b.clip, vp) ? a : b);
+    if (earliest.clip.color) commands.push({ kind: "set_clip_color", payload: { clip_id: joinedId, color: earliest.clip.color } });
   }
   return commands.length ? commands : null;
 }

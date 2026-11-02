@@ -67,6 +67,14 @@ it("offers one batch for joining selected MIDI regions and disables audio with a
   await render(track);
   container = document.querySelector<HTMLElement>(".timeline-container")!;
   await act(async () => container.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 60 })));
+  const mute = Array.from(document.querySelectorAll(".timeline-context-menu button")).find(button => button.textContent === "Mute/Unmute") as HTMLButtonElement;
+  await act(async () => mute.click());
+  expect(apply.mock.calls[0][0].commands).toEqual([
+    { kind: "set_clip_muted", payload: { clip_id: "one", muted: true } },
+    { kind: "set_clip_muted", payload: { clip_id: "two", muted: true } },
+  ]);
+  apply.mockClear();
+  await act(async () => container.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 60 })));
   const join = Array.from(document.querySelectorAll(".timeline-context-menu button")).find(button => button.textContent === "Join MIDI regions") as HTMLButtonElement;
   expect(join.disabled).toBe(false);
   await act(async () => join.click());

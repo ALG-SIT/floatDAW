@@ -64,6 +64,16 @@ describe("MIDI region join", () => {
       events: [{ at: 0 }, { at: 99 }],
     } } } });
   });
+  it("inherits the earliest selected region color regardless of selection order", () => {
+    const clip = (id: string, start: number, color: string): ClipDetail => ({
+      clip_id: id, placement: { type: "musical", start }, extent: { type: "musical", len: 100 },
+      content: { type: "midi", value: { notes: [], events: [], local_start: 0, local_len: 100 } },
+      fades: { fade_in: null, fade_out: null }, gain_db: 0, color,
+    });
+    const track: TrackDetail = { track_id: "t", kind: "midi", name: "T", gain_db: 0, pan: 0, mute: false, solo: false, effects: [], plugin_health: [], automation: [], clips: [clip("late", 200, "#ff0000"), clip("early", 0, "#0000ff")] };
+    const result = createMidiJoinCommands(track.clips.map(clip => ({ track, trackIndex: 0, clip })), vp, () => "joined");
+    expect(result).toContainEqual({ kind: "set_clip_color", payload: { clip_id: "joined", color: "#0000ff" } });
+  });
   it("keeps note and controller positions across gaps and tracks in one batch", () => {
     const clip = (id: string, start: number): ClipDetail => ({
       clip_id: id, placement: { type: "musical", start }, extent: { type: "musical", len: 100 },
