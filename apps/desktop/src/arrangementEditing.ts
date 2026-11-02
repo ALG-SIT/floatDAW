@@ -3,6 +3,7 @@ import {
   clipLengthSamples,
   clipStartSample,
   clipStartTick,
+  clipEndTick,
   durationFromSamples,
   placementAtSample,
   type Viewport,
@@ -104,6 +105,40 @@ export function pasteStartSamples(starts: number[], atSample: number): number[] 
 }
 
 import type { Command } from "./types";
+
+/** Builds one atomic batch for every track with at least two selected MIDI clips. */
+export function createMidiJoinCommands(items: LocatedClip[], vp: Viewport, newId: () => string = () => crypto.randomUUID()): Command[] | null {
+  if (items.some(({ clip }) => clip.content.type !== "midi" || clip.placement.type !== "musical" || clip.extent.type !== "musical" || clip.muted || clip.reversed || clip.gain_db !== 0 || clip.fades.fade_in || clip.fades.fade_out)) return null;
+  const groups = new Map<string, LocatedClip[]>();
+  for (const item of items) groups.set(item.track.track_id, [...(groups.get(item.track.track_id) ?? []), item]);
+  const commands: Command[] = [];
+  for (const [track, group] of groups) {
+    if (group.length < 2) continue;
+    const start = Math.min(...group.map(({ clip }) => clipStartTick(clip, vp)));
+    const end = Math.max(...group.map(({ clip }) => clipEndTick(clip, vp)));
+    const notes: import("./types").MidiNote[] = [];
+    const events: import("./types").MidiEvent[] = [];
+    for (const { clip } of group) {
+      if (clip.content.type !== "midi") return null;
+      const value = clip.content.value;
+      const clipStart = clipStartTick(clip, vp);
+      const visibleEnd = value.local_start + clipEndTick(clip, vp) - clipStart;
+      const offset = clipStart - start - value.local_start;
+      for (const note of value.notes) {
+        const noteStart = Math.max(note.start, value.local_start);
+        const noteEnd = Math.min(note.start + note.len, visibleEnd);
+        if (noteEnd > noteStart) notes.push({ ...note, start: noteStart + offset, len: noteEnd - noteStart });
+      }
+      events.push(...(value.events ?? []).filter(event => event.at >= value.local_start && event.at < visibleEnd)
+        .map(event => ({ ...event, at: event.at + offset })));
+    }
+    notes.sort((a, b) => a.start - b.start);
+    events.sort((a, b) => a.at - b.at);
+    commands.push(...group.map(({ clip }): Command => ({ kind: "delete_clip", payload: { clip: clip.clip_id } })));
+    commands.push({ kind: "add_clip", payload: { track, clip: newId(), placement: { type: "musical", start }, extent: { type: "musical", len: end - start }, content: { type: "midi", value: { notes, events, local_start: 0, local_len: end - start } } } });
+  }
+  return commands.length ? commands : null;
+}
 
 export function resolveOverlaps(
   tracks: TrackDetail[],

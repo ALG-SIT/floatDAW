@@ -1574,6 +1574,7 @@ pub async fn redo(
 
 #[tauri::command]
 pub async fn confirm_destructive(
+    app: tauri::AppHandle,
     state: State<'_, Arc<DesktopRuntime>>,
     batch: Batch,
     source: Option<ActionSource>,
@@ -1582,18 +1583,62 @@ pub async fn confirm_destructive(
 ) -> Result<Option<CommitView>, String> {
     let facade = state.facade.clone();
     run_service_call("confirm_destructive", move || {
+        let Some(revision) = confirm_batch(&batch, base_revision, |message| {
+            native_confirmation(&app, "Apply destructive edit?", message)
+        })?
+        else {
+            return Ok(None);
+        };
         facade
             .apply_confirmed_destructive_with_metadata(
                 batch,
                 true,
                 source.unwrap_or(ActionSource::Ui),
                 action_id.map(ActionId::new),
-                base_revision,
+                Some(revision),
             )
             .map(Some)
             .map_err(error_string)
     })
     .await
+}
+
+fn confirm_batch(
+    batch: &Batch,
+    base_revision: Option<u64>,
+    confirm: impl FnOnce(&str) -> bool,
+) -> Result<Option<u64>, String> {
+    let revision = base_revision
+        .ok_or_else(|| "destructive confirmation requires a target revision".to_owned())?;
+    let details = serde_json::to_string_pretty(batch).map_err(error_string)?;
+    Ok(confirm(&format!("Target revision: {revision}\n\n{details}")).then_some(revision))
+}
+
+#[cfg(test)]
+mod destructive_confirmation_tests {
+    use super::*;
+
+    #[test]
+    fn approval_covers_revision_and_complete_batch_and_can_be_cancelled() {
+        let batch = Batch::new(
+            "Join",
+            vec![float_core::Command::DeleteClip(float_core::DeleteClip {
+                clip: float_core::ClipId::from_uuid(uuid::Uuid::nil()),
+            })],
+        );
+        assert!(confirm_batch(&batch, None, |_| panic!("missing revision must fail")).is_err());
+        assert_eq!(
+            confirm_batch(&batch, Some(7), |message| {
+                assert!(message.contains("Target revision: 7"));
+                assert!(message.contains("Join"));
+                assert!(message.contains("delete_clip"));
+                false
+            })
+            .unwrap(),
+            None
+        );
+        assert_eq!(confirm_batch(&batch, Some(7), |_| true).unwrap(), Some(7));
+    }
 }
 
 fn native_confirmation(app: &tauri::AppHandle, title: &str, message: &str) -> bool {

@@ -50,6 +50,35 @@ const audioTrack = (trackId: string, clips: ClipDetail[] = [], automation: Track
   mute: false, solo: false, effects: [], plugin_health: [], automation, clips,
 });
 
+it("offers one batch for joining selected MIDI regions and disables audio with a reason", async () => {
+  const midi = (id: string, start: number): ClipDetail => ({
+    clip_id: id, placement: { type: "musical", start }, extent: { type: "musical", len: 960000 },
+    content: { type: "midi", value: { notes: [], events: [], local_start: 0, local_len: 960000 } },
+    fades: { fade_in: null, fade_out: null }, gain_db: 0,
+  });
+  const clips = [midi("one", 0), midi("two", 960000)];
+  const track = { ...audioTrack("track", clips), kind: "midi" as const };
+  const render = async (current: TrackDetail) => act(async () => root.render(<I18nProvider><Timeline
+    tracks={[current]} markers={[]} sampleRate={48000} tempoBpm={120} revision={0} playheadSample={0} playing={false}
+    selectedClipIds={new Set(current.clips.map(clip => clip.clip_id))} lastSelectedClipId={current.clips[0].clip_id} snapMode="off"
+    onSnapModeChange={() => {}} onSelectionChange={() => {}} onApplyBatch={apply} onApplyInternalBatch={() => {}} onConsolidate={() => {}}
+    loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={new Set()} parameterMetadata={[]}
+  /></I18nProvider>));
+  await render(track);
+  container = document.querySelector<HTMLElement>(".timeline-container")!;
+  await act(async () => container.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 60 })));
+  const join = Array.from(document.querySelectorAll(".timeline-context-menu button")).find(button => button.textContent === "Join MIDI regions") as HTMLButtonElement;
+  expect(join.disabled).toBe(false);
+  await act(async () => join.click());
+  expect(apply).toHaveBeenCalledTimes(1);
+  expect(apply.mock.calls[0][0].commands.map((command: { kind: string }) => command.kind)).toEqual(["delete_clip", "delete_clip", "add_clip"]);
+  await render(audioTrack("audio", [audioClip("audio1"), audioClip("audio2", 48000)]));
+  await act(async () => container.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 60 })));
+  const disabled = Array.from(document.querySelectorAll(".timeline-context-menu button")).find(button => button.textContent === "Join MIDI regions") as HTMLButtonElement;
+  expect(disabled.disabled).toBe(true);
+  expect(disabled.title).toContain("Audio regions cannot be joined");
+});
+
 it("keeps a move region at the centre of a clip narrower than both trim handles", async () => {
   const clip = audioClip("short");
   clip.extent = { type: "samples", len: 4032 }; // Eight CSS pixels after the initial song fit.

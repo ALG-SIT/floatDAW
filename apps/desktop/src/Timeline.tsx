@@ -16,6 +16,7 @@ import {
   snapSample,
   resolveOverlaps,
   createCrossfadeCommands,
+  createMidiJoinCommands,
   type LocatedClip,
   type SnapMode,
 } from "./arrangementEditing";
@@ -1398,6 +1399,13 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
             <button onClick={() => { toggleMute(menu.clipId!); setMenu(null); }}>{t("timeline.menuMute")}</button>
             <button onClick={() => { changeColor(menu.clipId!, menu.x, menu.y); setMenu(null); }}>{t("timeline.menuColor")}</button>
             <button onClick={() => { toggleReverse(menu.clipId!); setMenu(null); }}>{t("timeline.menuReverse")}</button>
+            <button disabled={!createMidiJoinCommands(selectedLocated(), timebase, () => "preview")}
+              title={selectedLocated().some(item => item.clip.content.type === "audio") ? t("timeline.joinAudioReason") : t("timeline.joinMidiReason")}
+              onClick={() => {
+                const commands = createMidiJoinCommands(selectedLocated(), timebase);
+                if (commands) onApplyBatch({ label: t("timeline.menuJoin"), commands });
+                setMenu(null);
+              }}>{t("timeline.menuJoin")}</button>
             <button disabled={selectedLocated().some((item) => item.clip.content.type !== "audio")
               || new Set(selectedLocated().map((item) => item.track.track_id)).size !== 1}
               onClick={() => { onConsolidate(selectedLocated().map((item) => item.clip.clip_id)); setMenu(null); }}>
