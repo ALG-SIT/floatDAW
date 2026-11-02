@@ -1657,7 +1657,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     }
     const initialEditorHeight = typeof window !== "undefined" ? window.innerHeight : 800;
     // Give the vertical channel layout room while retaining a usable timeline on short windows.
-    const defaultHeight = Math.max(PIANO_ROLL_MIN_DOCK_HEIGHT, Math.min(680, Math.round(initialEditorHeight * 0.6)));
+    const defaultHeight = Math.max(PIANO_ROLL_MIN_DOCK_HEIGHT, Math.min(400, Math.round(initialEditorHeight * 0.35)));
     return clampBottomHeight(saved ?? defaultHeight, initialEditorHeight);
   });
 
@@ -1757,6 +1757,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const selectedTrackIds = trackSelection.ids;
   const trackGroups = ui.project?.track_groups ?? [];
   const arrangementTracks = visibleGroupTracks(tracks, trackGroups);
+  const outputLabel = (track: TrackDetail) => track.kind === "master" ? t("send.stereo") : tracks.find(item => item.track_id === trackGroups.find(group => group.members.includes(track.track_id))?.bus)?.name ?? t("track.kindMaster");
   const setSelectedTrackId = trackSelection.focus;
   const mixerTracks = [...tracks].sort((a, b) => Number(a.kind === "master" || a.kind === "bus") - Number(b.kind === "master" || b.kind === "bus"));
   const selectTrackOnSurface = (id: string, event: TrackSelectionModifiers, order: TrackDetail[]) => {
@@ -4207,6 +4208,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 : { kind: "none" }
             ) satisfies InspectorSelection}
             sampleRate={ui.project.sample_rate}
+            outputLabel={selectedTrack ? outputLabel(selectedTrack) : undefined}
             busy={ui.busy}
             onApplyBatch={(batch) => {
               const command = batch.commands.length === 1 ? batch.commands[0] : undefined;
@@ -4724,9 +4726,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   />
                 </details>
               )}
-              <div className="mixer-output-row" role="group" aria-label={`${t("device.output")}: ${t(track.kind === "master" ? "send.stereo" : "track.kindMaster")}`}>
+              <div className="mixer-output-row" role="group" aria-label={`${t("device.output")}: ${outputLabel(track)}`}>
                 <span>{t("device.output")}</span>
-                <strong>{t(track.kind === "master" ? "send.stereo" : "track.kindMaster")}</strong>
+                <strong>{outputLabel(track)}</strong>
               </div>
               <TrackChannelControls
                 track={track}

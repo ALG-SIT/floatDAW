@@ -40,6 +40,7 @@ function NoSelectionPanel() {
 
 interface TrackPanelProps {
   track: TrackDetail;
+  outputLabel?: string;
   sampleRate: number;
   busy: boolean;
   onApplyBatch: (batch: Batch) => void | boolean | Promise<boolean>;
@@ -74,6 +75,7 @@ export interface InspectorPluginActions {
 
 function TrackPanel({
   track,
+  outputLabel,
   sampleRate,
   busy,
   onApplyBatch,
@@ -245,7 +247,7 @@ function TrackPanel({
 
       <div className="ci-output-route" data-testid="ci-track-output">
         <span>{t("device.output")}</span>
-        <strong>{track.kind === "master" ? t("send.stereo") : t("track.kindMaster")}</strong>
+        <strong>{outputLabel ?? (track.kind === "master" ? t("send.stereo") : t("track.kindMaster"))}</strong>
       </div>
 
       {/* Shared mixer controls for the selected track. */}
@@ -358,6 +360,7 @@ export type InspectorSelection =
 
 export interface ContextInspectorProps {
   selection: InspectorSelection;
+  outputLabel?: string;
   sampleRate: number;
   busy: boolean;
   onApplyBatch: (batch: Batch) => void | boolean | Promise<boolean>;
@@ -386,6 +389,7 @@ export interface ContextInspectorProps {
  */
 export function ContextInspector({
   selection,
+  outputLabel,
   sampleRate,
   busy,
   onApplyBatch,
@@ -399,6 +403,7 @@ export function ContextInspector({
     return (
       <TrackPanel
         track={selection.track}
+        outputLabel={outputLabel}
         sampleRate={sampleRate}
         busy={busy}
         onApplyBatch={onApplyBatch}

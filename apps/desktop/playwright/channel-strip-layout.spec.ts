@@ -226,3 +226,48 @@ test("dynamics inserts keep the same row height as other plugins", async ({ page
   for (const row of await inspectorRows.all()) expect((await row.boundingBox())!.height).toBe(20);
   await expect(page.locator(".ci-device-section .dynamics-gr-meter")).toHaveCount(0);
 });
+
+for (const viewport of [{ width: 1280, height: 800 }, { width: 1920, height: 1080 }]) {
+  test(`default Mixer leaves room for arrangement at ${viewport.width}x${viewport.height}`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    await installTauriFixture(page, { tracks: layoutTracks });
+    await page.goto("/");
+    const dock = page.locator(".bottom-dock");
+    await expect(dock).toBeVisible();
+    expect((await dock.boundingBox())!.height).toBeLessThanOrEqual(viewport.height * 0.4);
+    expect((await page.locator(".timeline-viewport").boundingBox())!.height).toBeGreaterThan(250);
+    const strips = page.locator(".mixer-strips");
+    if (viewport.height === 800) await expect.poll(() => strips.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true);
+    await strips.evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await expect(strips.locator(".strip-name").first()).toBeInViewport();
+  });
+}
+
+test("Mixer projects group output and restores Master for ungrouped tracks", async ({ page }) => {
+  const group = makeTrack("bus", "My Group", 0, "bus");
+  await installTauriFixture(page, { tracks: [layoutTracks[0], group, layoutTracks[4]], track_groups: [{ bus: "bus", members: ["zero"], collapsed: false }] });
+  await page.goto("/");
+  const cards = page.locator(".mixer-strips .channel-strip");
+  await expect(cards.filter({ has: page.locator(".strip-name", { hasText: "Zero effects" }) }).locator(".mixer-output-row")).toContainText("My Group");
+  await expect(cards.filter({ has: page.locator(".strip-name", { hasText: "My Group" }) }).locator(".mixer-output-row")).toContainText("Master");
+});
+
+test("ungrouped track output is Master", async ({ page }) => {
+  await installTauriFixture(page, { tracks: [layoutTracks[0], layoutTracks[4]], track_groups: [] });
+  await page.goto("/");
+  await expect(page.locator(".mixer-strips .channel-strip").first().locator(".mixer-output-row")).toContainText("Master");
+});
+
+test("manual Mixer resize survives reload", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await installTauriFixture(page, { tracks: layoutTracks });
+  await page.goto("/");
+  const separator = page.locator(".resizer-bottom");
+  await separator.focus();
+  await separator.press("ArrowUp");
+  const stored = await page.evaluate(() => localStorage.getItem("float-bottom-height"));
+  expect(Number(stored)).toBeGreaterThan(280);
+  await page.reload();
+  await expect.poll(() => page.evaluate(() => localStorage.getItem("float-bottom-height"))).toBe(stored);
+  await expect.poll(async () => (await page.locator(".bottom-dock").boundingBox())!.height).toBe(Number(stored));
+});
