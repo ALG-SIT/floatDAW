@@ -15608,6 +15608,31 @@ mod editor_event_tests {
     }
 
     #[test]
+    fn real_vst3_project_blob_reads_expected_parameter() {
+        let Some(blob) = std::env::var_os("FLOAT_TEST_VST3_PROJECT_BLOB") else {
+            return;
+        };
+        let host =
+            std::env::var_os("FLOAT_PLUGIN_HOST").expect("explicit worktree helper required");
+        let bundle = std::env::var_os("FLOAT_TEST_VST3_REBASE_BUNDLE").expect("bundle required");
+        let id: u32 = std::env::var("FLOAT_TEST_VST3_PARAMETER_ID")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let expected: f64 = std::env::var("FLOAT_TEST_VST3_PARAMETER_VALUE")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let chain = SandboxGainChain::spawn_vst3(host, bundle, None).unwrap();
+        chain.load_state(&std::fs::read(blob).unwrap()).unwrap();
+        let actual = chain.read_parameter(id).unwrap();
+        assert!(
+            (actual - expected).abs() < 1e-5,
+            "vendor state parameter {id}: expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
     fn real_vst3_parameter_change_capture_survives_new_helper() {
         let Some(bundle) = std::env::var_os("FLOAT_TEST_VST3_REBASE_BUNDLE") else {
             return;
