@@ -539,3 +539,18 @@ it("extends a held automation value across the viewport when every point is to i
   const path = svg.querySelector("path")?.getAttribute("d") ?? "";
   expect(path).toMatch(new RegExp(`^M 0 ${y} L [1-9][0-9.]* ${y}$`));
 });
+
+it("does not let timeline capture a pointer starting on automation background", async () => {
+  const lane: TrackDetail["automation"][number] = { id: "lane", target: { kind: "track_fader", track: "native" }, timebase: "musical", state: { state: "active" }, points: [] };
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={[audioTrack("native", [], [lane])]} markers={[]} sampleRate={48000} tempoBpm={120} revision={0} playheadSample={0} playing={false}
+    selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="off"
+    onSnapModeChange={() => {}} onSelectionChange={() => {}} onApplyBatch={apply}
+    onApplyInternalBatch={() => {}} onConsolidate={() => {}}
+    loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={new Set(["native"])} parameterMetadata={[]}
+  /></I18nProvider>));
+  vi.mocked(HTMLElement.prototype.setPointerCapture).mockClear();
+  const svg = document.querySelector<SVGSVGElement>(".automation-lane svg")!;
+  await act(async () => svg.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 300, clientY: 150 })));
+  expect(HTMLElement.prototype.setPointerCapture).not.toHaveBeenCalled();
+});

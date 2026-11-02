@@ -198,7 +198,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       const top = currentTop;
       const automationCount = isExpanded ? (track.automation?.length ?? 0) : 0;
       const automationHeight = automationCount * 60; // 60px per lane
-      const height = LANE_HEIGHT_PX + automationHeight + (isExpanded ? 24 : 0);
+      const height = LANE_HEIGHT_PX + automationHeight + (isExpanded ? 40 : 0);
 
       const lanes = (isExpanded ? (track.automation ?? []) : []).map((lane, idx) => {
         return {
@@ -1831,6 +1831,10 @@ const AutomationLaneView = ({
   return (
     <div
       className="automation-lane"
+      onPointerDown={event => event.stopPropagation()}
+      onPointerMove={event => event.stopPropagation()}
+      onPointerUp={event => event.stopPropagation()}
+      onPointerCancel={event => event.stopPropagation()}
       style={{
         position: "absolute",
         top,

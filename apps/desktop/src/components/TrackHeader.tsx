@@ -301,7 +301,7 @@ export default function TrackHeader({
   const automationCount = expanded ? (track.automation?.length ?? 0) : 0;
   // The expanded automation-picker trigger occupies a row in the track layout;
   // keep this reserved height in sync with Timeline. Its popover is portaled.
-  const headerHeight = 80 + (automationCount * 60) + (expanded ? 24 : 0);
+  const headerHeight = 80 + (automationCount * 60) + (expanded ? 40 : 0);
   const automationTargets = useMemo(() => {
     if (!expanded || !automationPickerOpen) return [];
     const indexedMetadata = indexParameterMetadata(parameterMetadata);
@@ -688,7 +688,7 @@ export default function TrackHeader({
       </div>
       <PeakMeter trackId={track.track_id} orientation="horizontal" />
       {expanded && (
-        <div className="track-automation-headers" style={{ borderTop: "1px solid var(--line)", padding: "4px 8px 4px 12px", background: "var(--surface-2)" }}>
+        <div className="track-automation-headers" style={{ position: "absolute", top: 80, left: 0, right: 0, padding: "0 8px 0 12px", background: "var(--surface-2)" }}>
           {(track.automation ?? []).map((lane, index) => {
             const { prefix, paramId, meta, metadataIndex, labelKey, minimum, maximum } =
               automationTargetDetails(lane.target, parameterMetadata);
@@ -744,7 +744,7 @@ export default function TrackHeader({
                 setAutomationPickerOpen((open) => !open);
                 setAutomationSearch("");
               }}
-              style={{ fontSize: "9px", width: "100%", padding: "2px" }}
+              style={{ fontSize: "11px", width: "100%", padding: "2px" }}
             >{t("automation.paramSelect")}</button>
           </div>
         </div>
@@ -785,7 +785,7 @@ export default function TrackHeader({
               automationPickerTriggerRef.current?.focus();
             }
           }}
-          style={{ fontSize: "9px", width: "100%", background: "var(--surface-1)", color: "var(--text-primary)", border: "1px solid var(--line)", padding: "2px" }}
+          style={{ fontSize: "12px", width: "100%", background: "var(--surface-1)", color: "var(--text-primary)", border: "1px solid var(--line)", padding: "2px" }}
         >
           <option value="">{t("automation.paramSelect")}</option>
           {visibleAutomationTargets.map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
