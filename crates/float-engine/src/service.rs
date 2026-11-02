@@ -5560,6 +5560,27 @@ impl EngineService {
                 failed_instances.push(effect.id());
             }
         }
+        if std::env::var_os("FLOAT_SANDBOX_DIAGNOSTICS").is_some() {
+            for track in bus.project().tracks() {
+                for effect in track.chain() {
+                    if effect.plugin_id().backend != PluginBackendKind::BuiltIn
+                        && !successful_instances.contains(&effect.id())
+                    {
+                        let reason = if captured.failed_instances.contains(&effect.id()) {
+                            "capture_rejected"
+                        } else {
+                            "no_capture_result"
+                        };
+                        eprintln!(
+                            "plugin_capture instance={:?} track={:?} plugin={:?} reason={reason}",
+                            effect.id(),
+                            track.name(),
+                            effect.plugin_id()
+                        );
+                    }
+                }
+            }
+        }
         failed_instances.sort_by_key(|instance| instance.as_uuid());
         failed_instances.dedup();
 
@@ -12100,18 +12121,36 @@ fn dispatch_plugin_capture(
         .runtime
         .sandbox_capture_targets(service.bus.project());
     for target in &mut origins {
-        if service
+        let controls_ready = service
             .runtime
-            .capture_controls_ready_for(target.effect.id())
-        {
-            target.editor_token = if service
+            .capture_controls_ready_for(target.effect.id());
+        if controls_ready {
+            let rearmed = service
                 .runtime
-                .rearm_sandbox_capture_guarded(target.effect.id())
-            {
+                .rearm_sandbox_capture_guarded(target.effect.id());
+            target.editor_token = if rearmed {
                 target.chain.editor_capture_token_after_settlement()
             } else {
                 None
             };
+            if target.editor_token.is_none()
+                && std::env::var_os("FLOAT_SANDBOX_DIAGNOSTICS").is_some()
+            {
+                let reason = if rearmed {
+                    "token_settlement_failed"
+                } else {
+                    "rearm_failed"
+                };
+                eprintln!(
+                    "plugin_capture instance={:?} reason={reason}",
+                    target.effect.id()
+                );
+            }
+        } else if std::env::var_os("FLOAT_SANDBOX_DIAGNOSTICS").is_some() {
+            eprintln!(
+                "plugin_capture instance={:?} reason=controls_not_ready",
+                target.effect.id()
+            );
         }
     }
     let job_targets = origins.clone();
