@@ -1,5 +1,13 @@
 # S9 検証結果と優先度
 
+## Round 4: 保存capture切り分け（未修正）
+
+SDK有効release・reference clone・NullBackendでcapture失敗を再現。`FLOAT_SANDBOX_DIAGNOSTICS=1`時、非RTでinstance・track・pluginと取得拒否段階を記録する診断を追加。`/tmp/s9/floatctl-runtime-1793634113662.log` では7 KontaktとOzone EQの計8件が `rearm_reason=unsupported_command`、tokenを取得できずcapture失敗。保存直後はincomplete=true、dirty=true。既存blob保持の実測はRound 3参照。
+
+コード上、input gap検出後、親は `silence_and_authorize_rebase` を送るがVST3のcontrol dispatcherには同コマンドがなく `error unsupported_command` を返す。VST3 worker側もrebaseをunsupportedとしており、単に失敗を無視してtokenを付与する修正は安全でない。これは観測された失敗経路の原因であり、input gap発生自体の原因は未特定。新規build helper指定では3回成功したが、未発生条件を示すだけで修正の証明ではない。ログにはtrack名とplugin pathが含まれるため共有時は注意。
+
+`cargo fmt --all -- --check`、`cargo clippy -p float-engine --all-targets -- -D warnings` PASS。`cargo test -p float-engine capture_control_acceptance_tests -- --test-threads=1` は最初helper未指定で7件失敗（fixture開始前）。同一worktreeのhelperをbuildし `FLOAT_PLUGIN_HOST` に指定して再実行、7件PASS。既存テストでありVST3 gap修正・vendor state変更→save→reloadを証明しない。安全なVST3 rebase実装、失敗時既存blobとdirtyを含む実sandbox回帰、最新vendor変更の再起動後検証は未実施。
+
 ## P1候補: AI制作操作が不完全な保存を成功扱いする
 `apps/desktop/src-tauri/src/agent_music_operations/mod.rs:341` は `save_project_result().is_ok()` だけで `outcome: committed` を返す。`EngineSaveResult` はプラグイン状態の incomplete/deferred を別途返すため、不完全な保存を正常完了と区別できない。実プロジェクトでは `save_project` が revision 103 を返した一方、直後の `query_state` は `plugin_state_capture_incomplete=true`、`has_unsaved_changes=true`（2回）。未利用プラグイン8、利用可能11。AI制作操作自体を通した再現は未実施で、コードから到達可能性を確認した候補。保存結果の不完全・延期を操作結果に伝え、回帰テストを追加する必要がある。通常UIには不完全状態を示す表示がある。
 

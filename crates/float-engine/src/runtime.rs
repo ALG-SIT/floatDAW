@@ -1287,13 +1287,40 @@ impl PlaybackRuntime {
             return false;
         };
         let revision = self.transport.live_input_revision();
-        editor
-            .chain
-            .rearm_input_gap_for_capture(
-                || editor.clear_external_notes(),
-                || self.transport.live_input_revision() == revision,
-            )
-            .is_ok()
+        let result = editor.chain.rearm_input_gap_for_capture(
+            || editor.clear_external_notes(),
+            || self.transport.live_input_revision() == revision,
+        );
+        if let Err(error) = &result
+            && std::env::var_os("FLOAT_SANDBOX_DIAGNOSTICS").is_some()
+        {
+            let reason = match error {
+                float_plugin_sandbox::SandboxError::SharedMemory(message)
+                    if message == "error unsupported_command" =>
+                {
+                    "unsupported_command"
+                }
+                float_plugin_sandbox::SandboxError::SharedMemory(message)
+                    if message == "audio re-arm timed out waiting for a clean receipt" =>
+                {
+                    "receipt_timeout"
+                }
+                float_plugin_sandbox::SandboxError::SharedMemory(message)
+                    if message == "live MIDI arrived during audio re-arm" =>
+                {
+                    "live_midi_changed"
+                }
+                float_plugin_sandbox::SandboxError::SharedMemory(message)
+                    if message.starts_with("audio re-arm worker acknowledgement failed:") =>
+                {
+                    "worker_ack_failed"
+                }
+                float_plugin_sandbox::SandboxError::Unhealthy => "unhealthy_or_gate_busy",
+                _ => "other_error",
+            };
+            eprintln!("plugin_capture instance={instance:?} rearm_reason={reason}");
+        }
+        result.is_ok()
     }
 
     pub(crate) fn capture_controls_ready_for(&self, instance: InstanceId) -> bool {
