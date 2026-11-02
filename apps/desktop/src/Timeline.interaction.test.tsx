@@ -36,7 +36,7 @@ beforeEach(async () => {
   container = host.querySelector<HTMLElement>(".timeline-container")!;
 });
 afterEach(async () => { await act(async () => root.unmount()); document.body.innerHTML = ""; vi.restoreAllMocks(); });
-const pointer = (type: string, x: number) => container.dispatchEvent(new MouseEvent(type, { bubbles: true, clientX: x, clientY: 10 }));
+const pointer = (type: string, x: number, shiftKey = false) => container.dispatchEvent(new MouseEvent(type, { bubbles: true, clientX: x, clientY: 10, shiftKey }));
 const audioClip = (clipId: string, start = 0): ClipDetail => ({
   clip_id: clipId,
   placement: { type: "absolute", start },
@@ -116,16 +116,71 @@ it("rubber-band selects clips at their visible position below expanded tracks", 
   expect(onSelectionChange).toHaveBeenLastCalledWith(new Set(["clip"]), "clip");
 });
 it.each([[100, 400], [400, 100]])("commits the release coordinate without waiting for move state (%s to %s)", async (start, end) => {
-  await act(async () => { pointer("pointerdown", start); });
-  await act(async () => { pointer("pointermove", 200); pointer("pointerup", end); });
+  await act(async () => { pointer("pointerdown", start, true); });
+  await act(async () => { pointer("pointermove", 200, true); pointer("pointerup", end, true); });
   const first = apply.mock.calls[0][0].commands[0].payload;
   apply.mockClear();
-  await act(async () => { pointer("pointerdown", start); });
-  await act(async () => { pointer("pointermove", end); });
-  await act(async () => { pointer("pointerup", end); });
+  await act(async () => { pointer("pointerdown", start, true); });
+  await act(async () => { pointer("pointermove", end, true); });
+  await act(async () => { pointer("pointerup", end, true); });
   expect(apply.mock.calls[0][0].commands[0].payload).toEqual(first);
   expect(first.enabled).toBe(true);
   expect(first.end_sample).toBeGreaterThan(first.start_sample);
+});
+it("does not create a loop when dragging the playhead", async () => {
+  await act(async () => { pointer("pointerdown", 100); pointer("pointermove", 400); pointer("pointerup", 400); });
+  expect(apply).not.toHaveBeenCalled();
+  expect(invoke).toHaveBeenCalledWith("transport_control", expect.objectContaining({ action: expect.objectContaining({ action: "seek" }) }));
+});
+it("snaps playhead moves to the selected beat grid unless Alt is held", async () => {
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={[]} markers={[]} sampleRate={48000} tempoBpm={120} revision={0} playheadSample={0} playing={false}
+    selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="beat"
+    onSnapModeChange={() => {}} onSelectionChange={() => {}} onApplyBatch={apply}
+    onApplyInternalBatch={() => {}} onConsolidate={() => {}}
+    loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={new Set()} parameterMetadata={[]}
+  /></I18nProvider>));
+  await act(async () => container.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 120, clientY: 10 })));
+  expect(invoke).toHaveBeenLastCalledWith("transport_control", { action: { action: "seek", sample: 48000 } });
+  await act(async () => container.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 120, clientY: 10, altKey: true })));
+  expect(invoke).toHaveBeenLastCalledWith("transport_control", { action: { action: "seek", sample: 57600 } });
+});
+it("creates a grid-snapped loop with Shift and bypasses the grid with Alt", async () => {
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={[]} markers={[]} sampleRate={48000} tempoBpm={120} revision={0} playheadSample={0} playing={false}
+    selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="beat"
+    onSnapModeChange={() => {}} onSelectionChange={() => {}} onApplyBatch={apply}
+    onApplyInternalBatch={() => {}} onConsolidate={() => {}}
+    loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={new Set()} parameterMetadata={[]}
+  /></I18nProvider>));
+  await act(async () => { pointer("pointerdown", 120, true); pointer("pointerup", 270, true); });
+  expect(apply.mock.calls.at(-1)![0].commands[0].payload).toEqual({ enabled: true, start_sample: 48000, end_sample: 120000 });
+  await act(async () => {
+    container.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 120, clientY: 10, shiftKey: true, altKey: true }));
+    container.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 270, clientY: 10, shiftKey: true, altKey: true }));
+  });
+  expect(apply.mock.calls.at(-1)![0].commands[0].payload).toEqual({ enabled: true, start_sample: 57600, end_sample: 129600 });
+});
+it("resizes the loop end on the beat grid and Alt bypasses snapping", async () => {
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={[]} markers={[]} sampleRate={48000} tempoBpm={120} revision={0} playheadSample={0} playing={false}
+    selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="beat"
+    onSnapModeChange={() => {}} onSelectionChange={() => {}} onApplyBatch={apply}
+    onApplyInternalBatch={() => {}} onConsolidate={() => {}}
+    loopEnabled={true} loopStart={24000} loopEnd={96000} expandedTrackIds={new Set()} parameterMetadata={[]}
+  /></I18nProvider>));
+  const handle = container.querySelector<HTMLElement>('[data-loop-handle="end"]');
+  expect(handle).not.toBeNull();
+  await act(async () => {
+    handle!.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 200, clientY: 10 }));
+    pointer("pointerup", 270);
+  });
+  expect(apply.mock.calls.at(-1)![0].commands[0].payload).toEqual({ enabled: true, start_sample: 24000, end_sample: 120000 });
+  await act(async () => {
+    handle!.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 200, clientY: 10 }));
+    container.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 270, clientY: 10, altKey: true }));
+  });
+  expect(apply.mock.calls.at(-1)![0].commands[0].payload).toEqual({ enabled: true, start_sample: 24000, end_sample: 129600 });
 });
 it("does not enable a zero-length loop on a ruler click", async () => {
   await act(async () => { pointer("pointerdown", 100); pointer("pointerup", 100); });
