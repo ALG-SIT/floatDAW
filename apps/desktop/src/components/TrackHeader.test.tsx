@@ -802,3 +802,22 @@ it("forwards selection modifiers but keeps controls from selecting or starting a
   expect(drag.defaultPrevented).toBe(true);
   await act(async () => root.unmount()); host.remove();
 });
+
+it("resizes an automation lane with keyboard and keeps header geometry aligned", async () => {
+  const host = document.createElement("div"); document.body.append(host); const root = createRoot(host); const resize = vi.fn();
+  const lane: TrackDetail["automation"][number] = { id: "lane", target: { kind: "track_fader", track: "audio-1" }, timebase: "musical", state: { state: "active" }, points: [] };
+  await act(async () => root.render(<I18nProvider><TrackHeader {...defaultProps} track={{ ...track, automation: [lane] }} expanded automationLaneHeights={{ lane: 120 }} onResizeAutomationLane={resize} /></I18nProvider>));
+  expect(host.querySelector<HTMLElement>(".track-header")?.style.height).toBe("240px");
+  expect(host.querySelector<HTMLElement>(".automation-lane-header")?.style.height).toBe("120px");
+  const separator = host.querySelector<HTMLElement>('[role="separator"]')!;
+  await act(async () => separator.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
+  expect(resize).toHaveBeenCalledWith("lane", 130);
+  separator.setPointerCapture = vi.fn();
+  await act(async () => {
+    separator.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientY: 100 }));
+    separator.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientY: 135 }));
+    separator.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientY: 135 }));
+  });
+  expect(resize).toHaveBeenCalledWith("lane", 155);
+  await act(async () => root.unmount()); host.remove();
+});

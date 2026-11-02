@@ -1,3 +1,4 @@
+import { DEFAULT_AUTOMATION_LANE_HEIGHT, MIN_AUTOMATION_LANE_HEIGHT, MAX_AUTOMATION_LANE_HEIGHT } from "../automationLaneHeight";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTrackReorderDrag } from "../useTrackReorderDrag";
 import { isTrackControl, type TrackSelectionModifiers } from "../trackSelection";
@@ -38,6 +39,8 @@ interface Props {
   onReorder: (trackId: string, toIndex: number) => void;
   customColor?: string;
   onColorChange?: (color: string) => void;
+  automationLaneHeights?: Record<string, number>;
+  onResizeAutomationLane?: (id: string, height: number) => void;
   expanded: boolean;
   onToggleExpand: () => void;
   parameterMetadata: ParameterMetadata[];
@@ -89,6 +92,8 @@ export default function TrackHeader({
   onReorder,
   customColor,
   onColorChange,
+  automationLaneHeights = {},
+  onResizeAutomationLane,
   expanded,
   onToggleExpand,
   parameterMetadata,
@@ -298,10 +303,9 @@ export default function TrackHeader({
 
   const activeColor = customColor || trackColor(index);
 
-  const automationCount = expanded ? (track.automation?.length ?? 0) : 0;
   // The expanded automation-picker trigger occupies a row in the track layout;
   // keep this reserved height in sync with Timeline. Its popover is portaled.
-  const headerHeight = 80 + (automationCount * 60) + (expanded ? 40 : 0);
+  const headerHeight = 80 + (expanded ? (track.automation ?? []).reduce((sum, lane) => sum + (automationLaneHeights[lane.id] ?? DEFAULT_AUTOMATION_LANE_HEIGHT), 0) : 0) + (expanded ? 40 : 0);
   const automationTargets = useMemo(() => {
     if (!expanded || !automationPickerOpen) return [];
     const indexedMetadata = indexParameterMetadata(parameterMetadata);
@@ -700,7 +704,7 @@ export default function TrackHeader({
             const rangeStr = lane.target.kind === "track_pan" ? `[${panToPercent(minimum)}..${panToPercent(maximum)}]` : `[${minimum}..${maximum}]`;
             
             return (
-              <div key={lane.id} className="automation-lane-header" style={{ height: "60px", display: "flex", flexDirection: "column", justifyContent: "center", borderBottom: "1px solid var(--line)" }}>
+              <div key={lane.id} className="automation-lane-header" style={{ height: automationLaneHeights[lane.id] ?? DEFAULT_AUTOMATION_LANE_HEIGHT, position: "relative", flexShrink: 0, display: "flex", flexDirection: "column", justifyContent: "center", borderBottom: "1px solid var(--line)" }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                   <strong style={{ fontSize: "12px", color: "var(--text-primary)" }}>{label}</strong>
                   <span style={{ fontSize: "10px", color: "var(--text-secondary)" }}>{rangeStr}</span>
@@ -730,6 +734,12 @@ export default function TrackHeader({
                     </button>
                   )}
                 </div>
+                <div role="separator" tabIndex={0} aria-label={label} aria-orientation="horizontal"
+                  aria-valuemin={MIN_AUTOMATION_LANE_HEIGHT} aria-valuemax={MAX_AUTOMATION_LANE_HEIGHT}
+                  aria-valuenow={automationLaneHeights[lane.id] ?? DEFAULT_AUTOMATION_LANE_HEIGHT}
+                  style={{ position: "absolute", bottom: -3, left: 0, right: 0, height: 6, cursor: "ns-resize", zIndex: 1, touchAction: "none" }}
+                  onPointerDown={event => { event.stopPropagation(); event.preventDefault(); const startY = event.clientY; const startHeight = automationLaneHeights[lane.id] ?? DEFAULT_AUTOMATION_LANE_HEIGHT; const target = event.currentTarget; target.setPointerCapture(event.pointerId); const move = (e: PointerEvent) => onResizeAutomationLane?.(lane.id, startHeight + e.clientY - startY); const end = () => { target.removeEventListener("pointermove", move); target.removeEventListener("pointerup", end); target.removeEventListener("pointercancel", end); }; target.addEventListener("pointermove", move); target.addEventListener("pointerup", end); target.addEventListener("pointercancel", end); }}
+                  onKeyDown={event => { if (event.key === "ArrowUp" || event.key === "ArrowDown") { event.preventDefault(); event.stopPropagation(); onResizeAutomationLane?.(lane.id, (automationLaneHeights[lane.id] ?? DEFAULT_AUTOMATION_LANE_HEIGHT) + (event.key === "ArrowUp" ? -10 : 10)); } }} />
               </div>
             );
           })}
