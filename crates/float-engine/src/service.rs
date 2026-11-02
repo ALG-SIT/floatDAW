@@ -158,9 +158,19 @@ fn default_export_tail_seconds() -> f32 {
 
 fn commands_are_mix_only(commands: &[Command]) -> bool {
     !commands.is_empty()
-        && commands
-            .iter()
-            .all(|command| matches!(command, Command::SetTrackParam(_) | Command::SetClipGain(_)))
+        && commands.iter().all(|command| {
+            matches!(
+                command,
+                Command::SetClipGain(_)
+                    | Command::SetTrackParam(float_core::SetTrackParam {
+                        value: float_core::TrackParam::Volume(_)
+                            | float_core::TrackParam::Pan(_)
+                            | float_core::TrackParam::Mute(_)
+                            | float_core::TrackParam::Solo(_),
+                        ..
+                    })
+            )
+        })
 }
 
 /// Forward commands of every history entry the next undo or redo would move.
@@ -3430,6 +3440,13 @@ impl EngineService {
         .with_confirmation(context.confirmed());
         let parameter_only = batch.commands.iter().all(|command| {
             !command.kind().is_structural()
+                && !matches!(
+                    command,
+                    Command::SetTrackParam(float_core::SetTrackParam {
+                        value: float_core::TrackParam::PitchBendRange(_),
+                        ..
+                    })
+                )
                 && matches!(
                     command,
                     Command::SetTrackParam(_)

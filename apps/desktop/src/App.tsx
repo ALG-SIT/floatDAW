@@ -4743,6 +4743,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             <PianoRoll
               clip={pianoClip.clip}
               regions={pianoRegions}
+              pitchBendRange={pianoClip.track.pitch_bend_range ?? 2}
               busy={ui.busy}
               onApplyBatch={batch => applyBatch(batch)}
               playheadSample={transport?.position_sample ?? 0}

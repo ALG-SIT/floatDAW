@@ -16,6 +16,9 @@ use crate::{
 /// Errors raised while constructing or validating v3 §3.1 project state.
 #[derive(Clone, Debug, Error, PartialEq)]
 pub enum ProjectError {
+    /// Pitch bend sensitivity must fit the supported MIDI semitone range.
+    #[error("pitch bend range must be between 1 and 24 semitones, got {0}")]
+    InvalidPitchBendRange(u8),
     /// The project sample rate was zero.
     #[error("project sample rate must be greater than zero")]
     ZeroSampleRate,
@@ -1521,6 +1524,12 @@ pub struct Track {
     pan: Pan,
     mute: bool,
     solo: bool,
+    #[serde(default = "default_pitch_bend_range")]
+    pitch_bend_range: u8,
+}
+
+const fn default_pitch_bend_range() -> u8 {
+    2
 }
 
 impl Track {
@@ -1537,6 +1546,7 @@ impl Track {
             pan: Pan::CENTER,
             mute: false,
             solo: false,
+            pitch_bend_range: default_pitch_bend_range(),
         }
     }
 
@@ -1574,6 +1584,7 @@ impl Track {
             pan: mix.pan,
             mute: mix.mute,
             solo: mix.solo,
+            pitch_bend_range: default_pitch_bend_range(),
         }
     }
 
@@ -1629,6 +1640,24 @@ impl Track {
     /// Returns whether the track is soloed.
     pub const fn solo(&self) -> bool {
         self.solo
+    }
+
+    /// Returns pitch bend sensitivity in semitones.
+    pub const fn pitch_bend_range(&self) -> u8 {
+        self.pitch_bend_range
+    }
+
+    /// Restores a validated pitch bend sensitivity.
+    pub fn with_pitch_bend_range(mut self, value: u8) -> Result<Self, ProjectError> {
+        if !(1..=24).contains(&value) {
+            return Err(ProjectError::InvalidPitchBendRange(value));
+        }
+        self.pitch_bend_range = value;
+        Ok(self)
+    }
+
+    pub(crate) fn set_pitch_bend_range(&mut self, value: u8) {
+        self.pitch_bend_range = value;
     }
 
     pub(crate) fn clips_mut(&mut self) -> &mut Vec<Clip> {
@@ -2234,6 +2263,9 @@ impl Project {
         }
 
         for (index, track) in self.tracks.iter().enumerate() {
+            if !(1..=24).contains(&track.pitch_bend_range) {
+                return Err(ProjectError::InvalidPitchBendRange(track.pitch_bend_range));
+            }
             if self.tracks[..index]
                 .iter()
                 .any(|other| other.id == track.id)

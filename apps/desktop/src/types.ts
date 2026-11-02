@@ -164,6 +164,7 @@ export interface TrackDetail {
   pan: number;
   mute: boolean;
   solo: boolean;
+  pitch_bend_range?: number;
   effects: EffectInstance[];
   plugin_health: PluginHealthView[];
   automation: AutomationLane[];
@@ -621,6 +622,7 @@ export type Command =
         track: string;
         value:
           | { type: "volume"; value: number }
+          | { type: "pitch_bend_range"; value: number }
           | { type: "pan"; value: number }
           | { type: "mute"; value: boolean }
           | { type: "solo"; value: boolean };
@@ -806,7 +808,7 @@ export type Command =
     }
   | {
       kind: "quantize_notes";
-      payload: { clip_id: string; note_ids: MidiNote[]; grid: number; strength: number };
+      payload: { clip_id: string; note_ids: MidiNote[]; grid: number; strength: number; swing?: number; quantize_end?: boolean };
     }
   | {
       kind: "transpose_notes";

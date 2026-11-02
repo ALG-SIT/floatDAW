@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// v3.3 §6 Phase 0 project schema version.
-pub const SCHEMA_VERSION: u32 = 10;
+pub const SCHEMA_VERSION: u32 = 11;
+const PRE_PITCH_BEND_RANGE_SCHEMA_VERSION: u32 = 10;
 /// Schema before per-event MIDI channels and Program Change.
 const PRE_PROGRAM_CHANGE_SCHEMA_VERSION: u32 = 9;
 const LEGACY_SCHEMA_VERSION: u32 = 1;
@@ -34,6 +35,7 @@ fn supported_schema(version: u32) -> bool {
             | MIDI_EXPRESSION_SCHEMA_VERSION
             | PRE_PLUGIN_MEDIA_SCHEMA_VERSION
             | PRE_PROGRAM_CHANGE_SCHEMA_VERSION
+            | PRE_PITCH_BEND_RANGE_SCHEMA_VERSION
             | SCHEMA_VERSION
     )
 }
@@ -181,7 +183,7 @@ impl ProjectEnvelope {
             .tracks
             .into_iter()
             .map(TrackEnvelope::into_track)
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let project = Project::with_project_state(
             meta,
             tracks,
@@ -262,6 +264,12 @@ struct TrackEnvelope {
     pan: Pan,
     mute: bool,
     solo: bool,
+    #[serde(default = "default_pitch_bend_range")]
+    pitch_bend_range: u8,
+}
+
+fn default_pitch_bend_range() -> u8 {
+    2
 }
 
 impl From<&Track> for TrackEnvelope {
@@ -277,12 +285,13 @@ impl From<&Track> for TrackEnvelope {
             pan: track.pan(),
             mute: track.mute(),
             solo: track.solo(),
+            pitch_bend_range: track.pitch_bend_range(),
         }
     }
 }
 
 impl TrackEnvelope {
-    fn into_track(self) -> Track {
+    fn into_track(self) -> Result<Track, ProjectError> {
         Track::from_parts(
             self.id,
             self.kind,
@@ -297,6 +306,7 @@ impl TrackEnvelope {
                 solo: self.solo,
             },
         )
+        .with_pitch_bend_range(self.pitch_bend_range)
     }
 }
 

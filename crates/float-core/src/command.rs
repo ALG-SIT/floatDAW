@@ -37,6 +37,9 @@ pub fn is_track_gain_db_valid(value: f64) -> bool {
 /// v3 §3.2: command validation, dry-run, and availability failures.
 #[derive(Clone, Debug, Error, PartialEq)]
 pub enum CommandError {
+    /// Invalid quantization parameters.
+    #[error("quantize grid must be positive and strength and swing must be within 0..=1")]
+    InvalidQuantizeParameters,
     /// A typed but unavailable command was submitted.
     #[error("command {kind:?} is not available (planned phase: {planned_phase:?})")]
     NotAvailable {
@@ -748,6 +751,8 @@ pub enum TrackParam {
     Mute(bool),
     /// Solo state.
     Solo(bool),
+    /// Pitch bend sensitivity in semitones, from 1 through 24.
+    PitchBendRange(#[schemars(range(min = 1, max = 24))] u8),
 }
 
 /// Duplicates a track selection in one reversible transaction.
@@ -1469,9 +1474,18 @@ pub struct QuantizeNotes {
     /// List of notes to quantize.
     pub note_ids: Vec<Note>,
     /// Grid tick resolution.
+    #[schemars(with = "i64", range(min = 1))]
     pub grid: BeatTick,
     /// Strength of quantization between 0.0 and 1.0.
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub strength: f32,
+    /// Delay of odd grid points as a fraction of half a grid interval (0 to 1).
+    #[serde(default)]
+    #[schemars(range(min = 0.0, max = 1.0))]
+    pub swing: f32,
+    /// Quantize note ends as well as starts.
+    #[serde(default)]
+    pub quantize_end: bool,
 }
 
 /// Transpose MIDI notes in a clip.
@@ -2328,6 +2342,7 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
                 TrackParam::Pan(value) => track.set_pan(value),
                 TrackParam::Mute(value) => track.set_mute(value),
                 TrackParam::Solo(value) => track.set_solo(value),
+                TrackParam::PitchBendRange(value) => track.set_pitch_bend_range(value),
             }
         }
         Command::AddClip(command) => {
@@ -2828,15 +2843,31 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
             project.markers_mut().remove(index);
         }
         Command::QuantizeNotes(command) => {
-            let grid = command.grid;
+            let grid = command.grid.get() as f64;
             let strength = command.strength as f64;
+            let swing = command.swing as f64;
+            let quantize = |tick: i64| {
+                let value = tick as f64;
+                let index = (value / grid).floor() as i64;
+                let target = ((index - 1).max(0)..=index.saturating_add(1))
+                    .map(|i| (i as f64 + if i % 2 == 1 { swing * 0.5 } else { 0.0 }) * grid)
+                    .min_by(|a, b| {
+                        (a - value)
+                            .abs()
+                            .total_cmp(&(b - value).abs())
+                            .then_with(|| b.total_cmp(a))
+                    })
+                    .unwrap_or(value);
+                (value + (target - value) * strength).round().max(0.0) as i64
+            };
             replace_notes(project, command.clip_id, &command.note_ids, |mut note| {
-                let start_val = note.start.get() as f64;
-                let grid_val = grid.get() as f64;
-                let target = (start_val / grid_val).round() * grid_val;
-                let diff = target - start_val;
-                let new_start = (start_val + diff * strength).round() as i64;
-                note.start = BeatTick::new(new_start.max(0)).ok()?;
+                let old_end = note.start.get().saturating_add(note.len.get());
+                let new_start = quantize(note.start.get());
+                if command.quantize_end {
+                    let new_end = quantize(old_end).max(new_start.saturating_add(1));
+                    note.len = BeatTick::new(new_end.saturating_sub(new_start)).ok()?;
+                }
+                note.start = BeatTick::new(new_start).ok()?;
                 Some(note)
             })?;
         }
@@ -3118,12 +3149,13 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
         Command::QuantizeNotes(command) => {
             validate_notes(&command.note_ids)?;
             command.grid.validate()?;
-            if !command.strength.is_finite() || command.strength < 0.0 || command.strength > 1.0 {
-                return Err(ClipModelError::NonFiniteValue {
-                    field: "quantize strength",
-                    value: command.strength as f64,
-                }
-                .into());
+            if command.grid == BeatTick::ZERO
+                || !command.swing.is_finite()
+                || !(0.0..=1.0).contains(&command.swing)
+                || !command.strength.is_finite()
+                || !(0.0..=1.0).contains(&command.strength)
+            {
+                return Err(CommandError::InvalidQuantizeParameters);
             }
         }
         Command::TransposeNotes(command) => {
@@ -5160,6 +5192,10 @@ fn validate_track_param(value: TrackParam) -> Result<(), CommandError> {
             Pan::new(value.get())?;
         }
         TrackParam::Mute(_) | TrackParam::Solo(_) => {}
+        TrackParam::PitchBendRange(value) if !(1..=24).contains(&value) => {
+            return Err(ProjectError::InvalidPitchBendRange(value).into());
+        }
+        TrackParam::PitchBendRange(_) => {}
     }
     Ok(())
 }
@@ -5590,6 +5626,7 @@ fn read_track_param(track: &Track, template: TrackParam) -> TrackParam {
         TrackParam::Pan(_) => TrackParam::Pan(track.pan()),
         TrackParam::Mute(_) => TrackParam::Mute(track.mute()),
         TrackParam::Solo(_) => TrackParam::Solo(track.solo()),
+        TrackParam::PitchBendRange(_) => TrackParam::PitchBendRange(track.pitch_bend_range()),
     }
 }
 

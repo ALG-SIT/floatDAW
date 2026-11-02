@@ -803,7 +803,6 @@ pub const SYNTH_PARAMETERS: &[ParameterMetadata] = &[
 const SYNTH_VOICE_FREE: u8 = u8::MAX;
 const SYNTH_VOICE_RESERVED: u8 = u8::MAX - 1;
 const PITCH_BEND_CENTER: u16 = 8_192;
-const PITCH_BEND_RANGE_SEMITONES: f64 = 2.0;
 
 fn pack_synth_gain(gain_db: f64) -> u64 {
     let db = gain_db as f32;
@@ -922,6 +921,8 @@ pub struct PolySynth {
     velocity_sensitivity: AtomicU64,
     gain: AtomicU64,
     pitch_bend_ratio: AtomicU64,
+    pitch_bend_value: AtomicU32,
+    pitch_bend_range: AtomicU8,
     sustain_pedal_scopes: AtomicU32,
     mod_wheel: AtomicU8,
     channel_pressure: AtomicU8,
@@ -967,6 +968,8 @@ impl PolySynth {
             velocity_sensitivity: AtomicU64::new(0.8_f64.to_bits()),
             gain: AtomicU64::new(pack_synth_gain(-12.0)),
             pitch_bend_ratio: AtomicU64::new(1.0_f64.to_bits()),
+            pitch_bend_value: AtomicU32::new(u32::from(PITCH_BEND_CENTER)),
+            pitch_bend_range: AtomicU8::new(2),
             sustain_pedal_scopes: AtomicU32::new(0),
             mod_wheel: AtomicU8::new(0),
             channel_pressure: AtomicU8::new(0),
@@ -1242,13 +1245,23 @@ impl PolySynth {
     /// Applies one fourteen-bit MIDI pitch-bend value to every active voice.
     pub fn pitch_bend(&self, value: u16) {
         let value = value.min(16_383);
+        self.pitch_bend_value
+            .store(u32::from(value), Ordering::Release);
         let semitones = if value >= PITCH_BEND_CENTER {
             f64::from(value - PITCH_BEND_CENTER) / 8_191.0
         } else {
             -f64::from(PITCH_BEND_CENTER - value) / 8_192.0
-        } * PITCH_BEND_RANGE_SEMITONES;
+        } * f64::from(self.pitch_bend_range.load(Ordering::Acquire));
         self.pitch_bend_ratio
             .store(2.0_f64.powf(semitones / 12.0).to_bits(), Ordering::Release);
+    }
+
+    /// Sets the pitch bend sensitivity in semitones.
+    pub fn set_pitch_bend_range(&self, value: u8) {
+        let value = value.clamp(1, 24);
+        if self.pitch_bend_range.swap(value, Ordering::AcqRel) != value {
+            self.pitch_bend(self.pitch_bend_value.load(Ordering::Acquire) as u16);
+        }
     }
 
     /// Applies a supported MIDI controller and harmlessly ignores unknown controllers.
@@ -4625,6 +4638,18 @@ mod tests {
             (bent_hz / center_hz - expected_ratio).abs() < 0.005,
             "center={center_hz}, bent={bent_hz}"
         );
+    }
+
+    #[test]
+    fn changing_bend_range_updates_an_existing_bend() {
+        let synth = PolySynth::new(48_000);
+        synth.pitch_bend(16_383);
+        synth.set_pitch_bend_range(12);
+        let ratio = f64::from_bits(synth.pitch_bend_ratio.load(Ordering::Acquire));
+        assert!((ratio - 2.0).abs() < 1e-12);
+        synth.set_pitch_bend_range(1);
+        let ratio = f64::from_bits(synth.pitch_bend_ratio.load(Ordering::Acquire));
+        assert!((ratio - 2.0_f64.powf(1.0 / 12.0)).abs() < 1e-12);
     }
 
     #[test]

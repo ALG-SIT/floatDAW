@@ -777,6 +777,15 @@ impl RtPluginProcessor {
         }
     }
 
+    /// Sets the pitch bend sensitivity of supported built-in instruments.
+    pub fn set_pitch_bend_range(&self, value: u8) {
+        match self {
+            Self::Synth(processor) => processor.set_pitch_bend_range(value),
+            Self::Sampler(processor) => processor.set_pitch_bend_range(value),
+            _ => {}
+        }
+    }
+
     /// Applies a MIDI control change when this processor is an instrument.
     pub fn control_change(&self, controller: u8, value: u8) {
         match self {

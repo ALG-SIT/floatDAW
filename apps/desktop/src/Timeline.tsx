@@ -1,4 +1,5 @@
 import { readEditorPreferences, writeFollowPlayhead, subscribeEditorPreferences } from "./editorPreferences";
+import { quantizeRegionCommands, readQuantizePreferences } from "./quantizePreferences";
 import { Icon } from "./components/Icon";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
@@ -1398,6 +1399,11 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
             <button onClick={() => { toggleMute(menu.clipId!); setMenu(null); }}>{t("timeline.menuMute")}</button>
             <button onClick={() => { changeColor(menu.clipId!, menu.x, menu.y); setMenu(null); }}>{t("timeline.menuColor")}</button>
             <button onClick={() => { toggleReverse(menu.clipId!); setMenu(null); }}>{t("timeline.menuReverse")}</button>
+            <button disabled={!quantizeRegionCommands(selectedLocated().map(item => item.clip), readQuantizePreferences()).length} onClick={() => {
+              const commands = quantizeRegionCommands(selectedLocated().map(item => item.clip), readQuantizePreferences());
+              if (commands.length) onApplyBatch({ label: t("cmd.quantizeMidiNotes"), commands });
+              setMenu(null);
+            }}>{t("piano.quantize")}</button>
             <button disabled={selectedLocated().some((item) => item.clip.content.type !== "audio")
               || new Set(selectedLocated().map((item) => item.track.track_id)).size !== 1}
               onClick={() => { onConsolidate(selectedLocated().map((item) => item.clip.clip_id)); setMenu(null); }}>

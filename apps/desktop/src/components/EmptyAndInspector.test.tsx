@@ -244,6 +244,19 @@ describe("ContextInspector – track selection state", () => {
     container.remove();
   });
 
+  it("sets a MIDI track pitch bend range through the command bus", async () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const onApplyBatch = vi.fn();
+    await act(async () => root.render(<ContextInspector selection={{ kind: "track", track: makeTrack({ kind: "midi", pitch_bend_range: 2 }) }} sampleRate={48000} busy={false}
+      onApplyBatch={onApplyBatch} onOpenPartner={() => {}} onShowDeviceChain={() => {}} />));
+    const select = container.querySelector<HTMLSelectElement>('select[aria-label="Pitch bend range"]')!;
+    expect(select.options).toHaveLength(24);
+    await act(async () => { select.value = "12"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+    expect(onApplyBatch.mock.calls[0][0].commands).toEqual([{ kind: "set_track_param", payload: { track: "track-1", value: { type: "pitch_bend_range", value: 12 } } }]);
+    await act(async () => root.unmount());
+  });
+
   it("keeps mix gestures live while busy but disables mute and solo", async () => {
     const container = document.createElement("div");
     const root = createRoot(container);
