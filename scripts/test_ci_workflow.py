@@ -42,7 +42,7 @@ class WorkflowWiringTests(unittest.TestCase):
             'rust-test': (
                 'cargo test -p float-engine --lib -- --test-threads=1',
                 'cargo test -p float-plugin --test vst3_scanner -- --test-threads=1',
-                'cargo test --workspace -- --test-threads=1',
+                'python3 scripts/ci_test_progress.py cargo test --workspace -- --test-threads=1',
             ),
             'backend': (
                 'scripts/plugin_degrade_matrix.sh --work "$RUNNER_TEMP/float-degrade" --keep',
@@ -66,6 +66,23 @@ class WorkflowWiringTests(unittest.TestCase):
                         'cargo test --workspace'):
             with self.subTest(command=command):
                 self.assertLess(body.index(build), body.index(command))
+
+    def test_rust_workspace_observability_keeps_serial_suite_and_finite_budget(self):
+        match = re.search(r'(?ms)^  rust-test:\n(.*?)(?=^  [a-z][a-z-]*:\n|\Z)', WORKFLOW)
+        assert match is not None
+        body = match.group(1)
+        self.assertIn('timeout-minutes: 90', body)
+        self.assertIn('python3 scripts/ci_test_progress.py cargo test --workspace -- --test-threads=1', body)
+
+    def test_progress_wrapper_exposes_partial_output_and_propagates_failure(self):
+        import subprocess
+        import sys
+        helper = Path(__file__).resolve().parent / 'ci_test_progress.py'
+        code = "import sys,time; print('test running ... ', end='', flush=True); time.sleep(.25); print('failed'); sys.exit(7)"
+        result = subprocess.run([sys.executable, str(helper), '--interval', '0.05', sys.executable, '-c', code], capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertIn('[ci-progress] test running ...', result.stdout)
+        self.assertIn('failed', result.stdout)
 
     def test_dispatch_is_an_unconditional_full_escape_hatch(self):
         self.assertNotIn('force_full:', WORKFLOW)
