@@ -331,6 +331,8 @@ test("timeline context menu stays inside the window at the lower right and dismi
 test("mixer controls remain reachable in the short dock and routing stays optional", async ({ page }) => {
   const effects = Array.from({ length: 6 }, (_, index) => ({ id: `mix-fx-${index}`, stable_slot_id: `mix-fx-${index}`, plugin_id: { backend: "built_in" as const, id: "float.chorus" }, enabled: true, params: {}, state_ref: null, latency_samples: 0 }));
   await installTauriFixture(page, { tracks: [{ ...track, effects }, { ...track, track_id: "master", name: "Master", kind: "master", clips: [] }] });
+  // Exercise a genuinely short dock, independent of the default dock height.
+  await page.addInitScript(() => localStorage.setItem("float-bottom-height", "280"));
   await page.goto("/");
   await page.getByRole("tab", { name: "Mixer", exact: true }).click();
   const strips = page.locator(".mixer-strips");

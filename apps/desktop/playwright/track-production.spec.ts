@@ -64,7 +64,7 @@ test("background plugin capture disables playback and recording until completion
         } });
         return null;
       }
-      if (command === "transport_control" || command === "start_recording") starts++;
+      if (command === "transport_toggle" || command === "transport_control" || command === "start_recording") starts++;
       if (command === "test_starts") return starts;
       return originalInvoke(command, args);
     };
@@ -129,6 +129,8 @@ test("recording and input controls fit inside the compact track header", async (
 
 test("dropping a track header reorders the dragged track through CommandBus", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track("Voice"), track("Bass")] });
+  // Keep both headers in the visible timeline while performing the pointer drag.
+  await page.addInitScript(() => localStorage.setItem("float-bottom-height", "280"));
   await page.addInitScript(() => {
     const original = window.__TAURI_INTERNALS__!.invoke;
     let moved: unknown = null;
@@ -141,7 +143,14 @@ test("dropping a track header reorders the dragged track through CommandBus", as
   await page.goto("/");
   const headers = page.locator(".track-header");
   await expect(headers).toHaveCount(2);
-  await headers.nth(0).dragTo(headers.nth(1));
+  // Reorder is a pointer gesture on the header, not native HTML drag-and-drop.
+  const from = (await headers.nth(0).locator(".track-header-title strong").boundingBox())!;
+  const to = (await headers.nth(1).boundingBox())!;
+  const x = from.x + from.width / 2;
+  await page.mouse.move(x, from.y + from.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(x, to.y + to.height / 2, { steps: 12 });
+  await page.mouse.up();
   await expect.poll(() => page.evaluate(() => window.__TAURI_INTERNALS__!.invoke("test_reorder_batch"))).toMatchObject({
     commands: [{ kind: "reorder_track", payload: { track: "Voice", to_index: 1 } }],
   });
