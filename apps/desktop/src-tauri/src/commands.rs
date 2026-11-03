@@ -1574,6 +1574,7 @@ pub async fn redo(
 
 #[tauri::command]
 pub async fn confirm_destructive(
+    app: tauri::AppHandle,
     state: State<'_, Arc<DesktopRuntime>>,
     batch: Batch,
     source: Option<ActionSource>,
@@ -1582,18 +1583,62 @@ pub async fn confirm_destructive(
 ) -> Result<Option<CommitView>, String> {
     let facade = state.facade.clone();
     run_service_call("confirm_destructive", move || {
+        let Some(revision) = confirm_batch(&batch, base_revision, |message| {
+            native_confirmation(&app, "Apply destructive edit?", message)
+        })?
+        else {
+            return Ok(None);
+        };
         facade
             .apply_confirmed_destructive_with_metadata(
                 batch,
                 true,
                 source.unwrap_or(ActionSource::Ui),
                 action_id.map(ActionId::new),
-                base_revision,
+                Some(revision),
             )
             .map(Some)
             .map_err(error_string)
     })
     .await
+}
+
+fn confirm_batch(
+    batch: &Batch,
+    base_revision: Option<u64>,
+    confirm: impl FnOnce(&str) -> bool,
+) -> Result<Option<u64>, String> {
+    let revision = base_revision
+        .ok_or_else(|| "destructive confirmation requires a target revision".to_owned())?;
+    let details = serde_json::to_string_pretty(batch).map_err(error_string)?;
+    Ok(confirm(&format!("Target revision: {revision}\n\n{details}")).then_some(revision))
+}
+
+#[cfg(test)]
+mod destructive_confirmation_tests {
+    use super::*;
+
+    #[test]
+    fn approval_covers_revision_and_complete_batch_and_can_be_cancelled() {
+        let batch = Batch::new(
+            "Join",
+            vec![float_core::Command::DeleteClip(float_core::DeleteClip {
+                clip: float_core::ClipId::from_uuid(uuid::Uuid::nil()),
+            })],
+        );
+        assert!(confirm_batch(&batch, None, |_| panic!("missing revision must fail")).is_err());
+        assert_eq!(
+            confirm_batch(&batch, Some(7), |message| {
+                assert!(message.contains("Target revision: 7"));
+                assert!(message.contains("Join"));
+                assert!(message.contains("delete_clip"));
+                false
+            })
+            .unwrap(),
+            None
+        );
+        assert_eq!(confirm_batch(&batch, Some(7), |_| true).unwrap(), Some(7));
+    }
 }
 
 fn native_confirmation(app: &tauri::AppHandle, title: &str, message: &str) -> bool {
@@ -1783,6 +1828,7 @@ pub async fn set_app_settings(
     // both run on the blocking pool so the async executor is never parked on them.
     let saved = run_service_call("set_app_settings", move || {
         let path = config_dir.join("settings.json");
+        crate::settings::validate_audio_settings(&settings.audio)?;
 
         let persist = || crate::settings::update_panel_settings(&path, &settings);
         if !apply_audio {
@@ -1805,7 +1851,12 @@ pub async fn set_app_settings(
                 let sample_rate = settings.audio.sample_rate_for_project(project_rate);
                 let buffer_size = settings.audio.buffer_size.unwrap_or(256);
                 let device_id = settings.audio.output_device.clone();
-                audio_host.reconfigure(device_id, sample_rate, buffer_size)?;
+                audio_host.reconfigure(
+                    device_id,
+                    settings.audio.master_output,
+                    sample_rate,
+                    buffer_size,
+                )?;
             }
             // Read the metronome flag straight from the shared transport atomics instead of
             // building a full project state snapshot through the Service thread.
@@ -2050,6 +2101,21 @@ pub struct OutputDeviceView {
     pub name: String,
     /// Whether this was the default output when enumerated.
     pub is_default_output: bool,
+    /// Maximum reported output channels, if known.
+    pub max_output_channels: Option<u16>,
+}
+
+#[cfg(test)]
+#[test]
+fn output_device_view_serializes_channel_count() {
+    let view = OutputDeviceView {
+        id: "device".into(),
+        name: "Interface".into(),
+        is_default_output: true,
+        max_output_channels: Some(8),
+    };
+    let json = serde_json::to_value(view).unwrap();
+    assert_eq!(json["max_output_channels"], 8);
 }
 
 #[tauri::command]
@@ -2064,6 +2130,7 @@ pub async fn output_devices() -> Result<Vec<OutputDeviceView>, String> {
                 id: d.id,
                 name: d.name,
                 is_default_output: d.is_default_output,
+                max_output_channels: d.max_output_channels,
             })
             .collect())
     })
@@ -3878,6 +3945,7 @@ mod tests {
             tempo_bpm: 120.0,
             tempo_changes: vec![],
             meter_segments: vec![],
+            track_groups: vec![],
             tracks: vec![float_tools::TrackDetail {
                 track_id: TrackId::from_uuid(track_uuid),
                 name: "Test Track".to_string(),
@@ -3886,6 +3954,7 @@ mod tests {
                 pan: 0.0,
                 mute: false,
                 solo: false,
+                pitch_bend_range: 2,
                 effects: vec![],
                 plugin_health: vec![],
                 automation: vec![],

@@ -3,7 +3,9 @@
 use std::path::Path;
 use std::time::Duration;
 
-use float_core::{AddTrack, Batch, Command, SetEffectParam, TrackId, TrackKind};
+use float_core::{
+    AddTrack, Batch, ClipId, Command, DurationValue, SetEffectParam, SplitClip, TrackId, TrackKind,
+};
 use float_desktop::AudioMode;
 use float_desktop::boot::{
     BackupPolicy, BootOptions, BootedRuntime, NonInteractivePrompter, UncleanShutdownPolicy,
@@ -142,6 +144,48 @@ fn file_input_records_an_audible_clip_without_hardware() {
         })
         .unwrap();
     assert!(preview.audio.iter().any(|sample| sample.abs() > 0.01));
+    runtime.close_session().unwrap();
+}
+
+#[test]
+fn recorded_audio_split_and_recording_undo_redo() {
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("sine.wav");
+    sine(&input);
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot(&directory.path().join("edit.floatproj"), directory.path());
+    let track = add_track(&facade, TrackKind::Audio);
+    facade
+        .arm_recording(Some(track), Some(format!("file:{}", input.display())), 0)
+        .unwrap();
+    facade.start_recording().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    facade.stop_recording().unwrap();
+    let clip = facade.query_state().unwrap().tracks[0].clips[0].clip_id;
+    let right = ClipId::from_uuid(uuid::Uuid::new_v4());
+    facade
+        .apply_batch(Batch::new(
+            "split recording",
+            vec![Command::SplitClip(SplitClip {
+                clip,
+                right_clip: right,
+                at: DurationValue::Samples(2_400),
+            })],
+        ))
+        .unwrap();
+    assert_eq!(facade.query_state().unwrap().tracks[0].clips.len(), 2);
+    facade.undo(false).unwrap();
+    assert_eq!(facade.query_state().unwrap().tracks[0].clips.len(), 1);
+    facade.undo(true).unwrap();
+    assert!(facade.query_state().unwrap().tracks[0].clips.is_empty());
+    facade.redo(true).unwrap();
+    assert_eq!(
+        facade.query_state().unwrap().tracks[0].clips[0].clip_id,
+        clip
+    );
+    facade.redo(false).unwrap();
+    assert_eq!(facade.query_state().unwrap().tracks[0].clips.len(), 2);
     runtime.close_session().unwrap();
 }
 

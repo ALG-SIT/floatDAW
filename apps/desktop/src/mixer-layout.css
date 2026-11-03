@@ -224,3 +224,56 @@
 .ai-pane .context-header { display: flex; align-items: stretch; gap: 0; min-height: 0; padding: 0 4px 0 16px; margin: 0 -16px 12px; border-bottom: 1px solid var(--line); }
 .ai-pane .context-header .context-tabs { position: static; flex: 1 1 auto; min-width: 0; margin: 0; border-bottom: 0; background: transparent; }
 .dock-content .mixer-strips .insert-extra:empty { display: none; }
+
+/* Keep the mixer usable in a short dock while preserving aligned strip rows. */
+.dock-content .mixer-strips .channel-strip {
+  height: max(100%, 300px);
+  min-height: 300px;
+  grid-template-rows: minmax(40px, 168px) 30px 18px 48px minmax(90px, 1fr) 24px 20px;
+}
+.dock-content .mixer-strips .track-channel-controls-compact {
+  grid-template-rows: 48px minmax(90px, 1fr) 24px;
+}
+.dock-content .mixer-strips .mixer-routing,
+.dock-content .mixer-strips .master-detail-dock { height: 30px; max-height: 30px; }
+
+/*
+ * Height contract: inserts and routing rows take the tallest content of any
+ * strip, so rows stay aligned and an empty mixer fits the default dock while a
+ * long insert chain scrolls the dock instead of clipping its own controls.
+ * Without subgrid the fixed rows above still apply.
+ */
+@supports (grid-template-rows: subgrid) {
+  .dock-content > .mixer-strips {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: var(--strip-w);
+    /* Edge rows include the strip's own border and padding. */
+    grid-template-rows: min-content min-content 18px 36px minmax(64px, 1fr) 24px 24px;
+    row-gap: 2px;
+    justify-content: start;
+  }
+  .dock-content .mixer-strips .channel-strip {
+    grid-row: 1 / -1;
+    height: auto;
+    min-height: 0;
+    padding-block: 4px;
+    grid-template-rows: subgrid;
+    row-gap: 2px;
+  }
+  .dock-content .mixer-strips .channel-strip .channel-strip-inserts { min-height: 40px; padding-block: 2px; }
+  .dock-content .mixer-strips .plugin-insert-group + .plugin-insert-group { margin-top: 2px; padding-top: 2px; }
+  .dock-content .mixer-strips .plugin-insert-list:empty { display: none; }
+  .dock-content .mixer-strips .insert-slot.empty { min-height: 16px; padding-block: 0; }
+  .dock-content .mixer-strips .track-channel-controls-compact {
+    grid-template-rows: subgrid;
+    row-gap: 2px;
+  }
+  .dock-content .mixer-strips .mixer-routing,
+  .dock-content .mixer-strips .master-detail-dock { height: auto; min-height: 20px; max-height: 150px; }
+  .dock-content .mixer-strips .track-channel-controls-compact > .knob-control {
+    grid-template-columns: 36px minmax(0, 1fr);
+    align-items: center;
+    gap: 4px;
+  }
+}

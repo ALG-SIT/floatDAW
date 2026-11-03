@@ -1,3 +1,4 @@
+import { DEFAULT_AUTOMATION_LANE_HEIGHT, MIN_AUTOMATION_LANE_HEIGHT, MAX_AUTOMATION_LANE_HEIGHT } from "../automationLaneHeight";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTrackReorderDrag } from "../useTrackReorderDrag";
 import { isTrackControl, type TrackSelectionModifiers } from "../trackSelection";
@@ -28,6 +29,11 @@ interface Props {
   onSelect: (modifiers: TrackSelectionModifiers) => void;
   active?: boolean;
   onDuplicate?: () => void;
+  onCreateGroup?: () => void;
+  onUngroup?: () => void;
+  groupCollapsed?: boolean;
+  onToggleGroup?: () => void;
+  groupMember?: boolean;
   busy?: boolean;
   onMixChange: (type: "volume" | "pan", value: number) => void;
   onCommit: (type: "volume" | "pan", value?: number) => void;
@@ -38,6 +44,8 @@ interface Props {
   onReorder: (trackId: string, toIndex: number) => void;
   customColor?: string;
   onColorChange?: (color: string) => void;
+  automationLaneHeights?: Record<string, number>;
+  onResizeAutomationLane?: (id: string, height: number) => void;
   expanded: boolean;
   onToggleExpand: () => void;
   parameterMetadata: ParameterMetadata[];
@@ -70,6 +78,7 @@ export default function TrackHeader({
   selected,
   active = selected,
   onDuplicate,
+  onCreateGroup, onUngroup, groupCollapsed, onToggleGroup, groupMember,
   busy = false,
   gain,
   pan,
@@ -89,6 +98,8 @@ export default function TrackHeader({
   onReorder,
   customColor,
   onColorChange,
+  automationLaneHeights = {},
+  onResizeAutomationLane,
   expanded,
   onToggleExpand,
   parameterMetadata,
@@ -99,6 +110,7 @@ export default function TrackHeader({
   const [editing, setEditing] = useState(false);
   const reorderDrag = useTrackReorderDrag({ trackId: track.track_id, busy, onReorder });
   const [menu, setMenu] = useState(false);
+  const [confirmUngroup, setConfirmUngroup] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [automationPickerOpen, setAutomationPickerOpen] = useState(false);
   const [automationSearch, setAutomationSearch] = useState("");
@@ -114,6 +126,8 @@ export default function TrackHeader({
   const automationPickerTriggerRef = useRef<HTMLButtonElement>(null);
   const automationPickerRef = useRef<HTMLDivElement>(null);
   const automationPickerSearchRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => { if (!menu) setConfirmUngroup(false); }, [menu]);
 
   useLayoutEffect(() => {
     if (!menu && !pickerOpen) return;
@@ -298,10 +312,9 @@ export default function TrackHeader({
 
   const activeColor = customColor || trackColor(index);
 
-  const automationCount = expanded ? (track.automation?.length ?? 0) : 0;
   // The expanded automation-picker trigger occupies a row in the track layout;
   // keep this reserved height in sync with Timeline. Its popover is portaled.
-  const headerHeight = 80 + (automationCount * 60) + (expanded ? 24 : 0);
+  const headerHeight = 80 + (expanded ? (track.automation ?? []).reduce((sum, lane) => sum + (automationLaneHeights[lane.id] ?? DEFAULT_AUTOMATION_LANE_HEIGHT), 0) : 0) + (expanded ? 40 : 0);
   const automationTargets = useMemo(() => {
     if (!expanded || !automationPickerOpen) return [];
     const indexedMetadata = indexParameterMetadata(parameterMetadata);
@@ -347,7 +360,7 @@ export default function TrackHeader({
     <article
       ref={menuTriggerRef}
       {...reorderDrag}
-      onContextMenu={event => { event.preventDefault(); setPickerOpen(false); setMenu(true); }}
+      onContextMenu={event => { event.preventDefault(); setPickerOpen(false); setConfirmUngroup(false); setMenu(true); }}
       className={`track-header${selected ? " selected" : ""}`}
       aria-label={t("track.headerAriaLabel", { name: track.name, kind: track.kind })}
       aria-current={active ? "true" : undefined}
@@ -364,13 +377,14 @@ export default function TrackHeader({
           if (!busy && ((event.key === "ArrowUp" && index > 0) || (event.key === "ArrowDown" && !isLast))) onReorder(track.track_id, index + (event.key === "ArrowUp" ? -1 : 1));
         }
       }}
-      style={{ borderLeftColor: activeColor, height: `${headerHeight}px` }}
+      style={{ borderLeftColor: activeColor, height: `${headerHeight}px`, paddingLeft: groupMember ? 20 : undefined }}
       data-track-index={index}
       data-track-id={track.track_id}
       draggable={false}
       onDragStart={event => event.preventDefault()}
     >
       <div className="track-header-title">
+        {onToggleGroup && <button type="button" aria-label={t(groupCollapsed ? "trackGroup.expand" : "trackGroup.collapse")} aria-expanded={!groupCollapsed} disabled={busy} onClick={onToggleGroup}>{groupCollapsed ? "▸" : "▾"}</button>}
         <div className="track-color-picker-container" style={{ position: "relative", display: "inline-block", marginRight: "6px" }}>
           <button
             ref={colorTriggerRef}
@@ -585,6 +599,11 @@ export default function TrackHeader({
             </button>
             {onDuplicate && track.kind !== "master" && <button type="button" role="menuitem" disabled={busy}
               onClick={() => { setMenu(false); onDuplicate(); }}>{t("trackBulk.duplicate")}</button>}
+            {onCreateGroup && <button type="button" role="menuitem" disabled={busy} onClick={() => { setMenu(false); onCreateGroup(); }}>{t("trackGroup.create")}</button>}
+            {onUngroup && <button type="button" role="menuitem" disabled={busy} onClick={() => {
+              if (!confirmUngroup) { setConfirmUngroup(true); return; }
+              setConfirmUngroup(false); setMenu(false); onUngroup();
+            }}>{t(confirmUngroup ? "trackGroup.confirmUngroup" : "trackGroup.ungroup")}</button>}
             <hr role="separator" className="track-menu-divider" />
             <button
               type="button"
@@ -637,6 +656,7 @@ export default function TrackHeader({
         </button>
         <button
           className={expanded ? "active" : ""}
+          data-testid="automation-toggle"
           title={t("automation.toggle")}
           aria-label={`${track.name}, ${t("automation.toggle")}`}
           aria-pressed={expanded}
@@ -688,7 +708,7 @@ export default function TrackHeader({
       </div>
       <PeakMeter trackId={track.track_id} orientation="horizontal" />
       {expanded && (
-        <div className="track-automation-headers" style={{ borderTop: "1px solid var(--line)", padding: "4px 8px 4px 12px", background: "var(--surface-2)" }}>
+        <div className="track-automation-headers" style={{ position: "absolute", top: 80, left: 0, right: 0, padding: "0 8px 0 12px", background: "var(--surface-2)" }}>
           {(track.automation ?? []).map((lane, index) => {
             const { prefix, paramId, meta, metadataIndex, labelKey, minimum, maximum } =
               automationTargetDetails(lane.target, parameterMetadata);
@@ -700,7 +720,7 @@ export default function TrackHeader({
             const rangeStr = lane.target.kind === "track_pan" ? `[${panToPercent(minimum)}..${panToPercent(maximum)}]` : `[${minimum}..${maximum}]`;
             
             return (
-              <div key={lane.id} className="automation-lane-header" style={{ height: "60px", display: "flex", flexDirection: "column", justifyContent: "center", borderBottom: "1px solid var(--line)" }}>
+              <div key={lane.id} className="automation-lane-header" style={{ height: automationLaneHeights[lane.id] ?? DEFAULT_AUTOMATION_LANE_HEIGHT, position: "relative", flexShrink: 0, display: "flex", flexDirection: "column", justifyContent: "center", borderBottom: "1px solid var(--line)" }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                   <strong style={{ fontSize: "12px", color: "var(--text-primary)" }}>{label}</strong>
                   <span style={{ fontSize: "10px", color: "var(--text-secondary)" }}>{rangeStr}</span>
@@ -730,6 +750,12 @@ export default function TrackHeader({
                     </button>
                   )}
                 </div>
+                <div role="separator" tabIndex={0} aria-label={label} aria-orientation="horizontal"
+                  aria-valuemin={MIN_AUTOMATION_LANE_HEIGHT} aria-valuemax={MAX_AUTOMATION_LANE_HEIGHT}
+                  aria-valuenow={automationLaneHeights[lane.id] ?? DEFAULT_AUTOMATION_LANE_HEIGHT}
+                  style={{ position: "absolute", bottom: -3, left: 0, right: 0, height: 6, cursor: "ns-resize", zIndex: 1, touchAction: "none" }}
+                  onPointerDown={event => { event.stopPropagation(); event.preventDefault(); const startY = event.clientY; const startHeight = automationLaneHeights[lane.id] ?? DEFAULT_AUTOMATION_LANE_HEIGHT; const target = event.currentTarget; target.setPointerCapture(event.pointerId); const move = (e: PointerEvent) => onResizeAutomationLane?.(lane.id, startHeight + e.clientY - startY); const end = () => { target.removeEventListener("pointermove", move); target.removeEventListener("pointerup", end); target.removeEventListener("pointercancel", end); }; target.addEventListener("pointermove", move); target.addEventListener("pointerup", end); target.addEventListener("pointercancel", end); }}
+                  onKeyDown={event => { if (event.key === "ArrowUp" || event.key === "ArrowDown") { event.preventDefault(); event.stopPropagation(); onResizeAutomationLane?.(lane.id, (automationLaneHeights[lane.id] ?? DEFAULT_AUTOMATION_LANE_HEIGHT) + (event.key === "ArrowUp" ? -10 : 10)); } }} />
               </div>
             );
           })}
@@ -744,7 +770,7 @@ export default function TrackHeader({
                 setAutomationPickerOpen((open) => !open);
                 setAutomationSearch("");
               }}
-              style={{ fontSize: "9px", width: "100%", padding: "2px" }}
+              style={{ fontSize: "11px", width: "100%", padding: "2px" }}
             >{t("automation.paramSelect")}</button>
           </div>
         </div>
@@ -785,7 +811,7 @@ export default function TrackHeader({
               automationPickerTriggerRef.current?.focus();
             }
           }}
-          style={{ fontSize: "9px", width: "100%", background: "var(--surface-1)", color: "var(--text-primary)", border: "1px solid var(--line)", padding: "2px" }}
+          style={{ fontSize: "12px", width: "100%", background: "var(--surface-1)", color: "var(--text-primary)", border: "1px solid var(--line)", padding: "2px" }}
         >
           <option value="">{t("automation.paramSelect")}</option>
           {visibleAutomationTargets.map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}

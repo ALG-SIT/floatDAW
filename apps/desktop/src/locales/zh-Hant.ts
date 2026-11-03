@@ -4,6 +4,15 @@ import type { MessageKey } from "./en";
 /** Traditional Chinese UI dictionary. Keys must exactly match the English dictionary. */
 export const zhHant: Record<MessageKey, string> = {
   ...en,
+  "timeline.menuJoin": "合併 MIDI 區域",
+  "timeline.joinAudioReason": "此處無法合併音訊區域；請使用整合功能。",
+  "timeline.joinMidiReason": "請選取同一軌道上至少兩個使用預設設定的音樂時間 MIDI 區域。",
+  "trackGroup.create": "建立群組",
+  "trackGroup.confirmUngroup": "刪除群組匯流排、插入效果及傳送？確認",
+  "trackGroup.ungroup": "取消群組",
+  "trackGroup.defaultName": "群組",
+  "trackGroup.expand": "展開群組",
+  "trackGroup.collapse": "收合群組",
   "send.expand": "展開傳送控制",
   "send.createBus": "建立匯流排並傳送",
   "send.operationFailed": "傳送變更失敗。請重試。",

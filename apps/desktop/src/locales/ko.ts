@@ -4,6 +4,9 @@ import type { MessageKey } from "./en";
 /** Korean UI dictionary. Keys must exactly match the English dictionary. */
 export const ko: Record<MessageKey, string> = {
   ...en,
+  "timeline.menuJoin": "MIDI 리전 합치기",
+  "timeline.joinAudioReason": "여기서는 오디오 리전을 합칠 수 없습니다. 통합을 사용하세요.",
+  "timeline.joinMidiReason": "한 트랙에서 기본 설정의 음악 시간 MIDI 리전을 둘 이상 선택하세요.",
   "track.addMasterDescription": "최종 출력 단계입니다. 프로젝트에는 마스터가 하나만 있습니다.",
   "track.addMasterExistingDescription": "이 프로젝트에는 이미 마스터가 있습니다. 해당 마스터를 선택합니다.",
   "cmd.addMasterTrack": "마스터 트랙 추가",

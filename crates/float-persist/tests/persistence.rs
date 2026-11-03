@@ -792,6 +792,50 @@ fn manifest_hash_matches_exact_project_bytes() {
 }
 
 #[test]
+fn schema_eleven_project_loads_current_and_saves_as_twelve() {
+    let project = simple_project("schema eleven");
+    let temp = TempDir::new().unwrap();
+    let dir = project_dir(&temp);
+    let revision = ProjectRevision::new(11);
+    save_project(&dir, &project, revision, "0.1.0").unwrap();
+
+    // Schema 11 predates track groups. Keep the manifest and its hash consistent
+    // with the actual legacy project bytes, as in a previously saved project.
+    let project_path = dir.join("project.json");
+    let mut json: Value = serde_json::from_slice(&fs::read(&project_path).unwrap()).unwrap();
+    json["schema_version"] = 11.into();
+    json.as_object_mut().unwrap().remove("track_groups");
+    let bytes = serde_json::to_vec_pretty(&json).unwrap();
+    fs::write(&project_path, &bytes).unwrap();
+    let manifest_path = dir.join("manifests/current.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["schema_version"] = 11.into();
+    manifest["project_json_hash"] = blake3::hash(&bytes).to_hex().to_string().into();
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let outcome = load_project(&dir);
+    assert_eq!(outcome.decision(), &LoadDecision::UseCurrent);
+    let loaded = outcome.loaded().unwrap();
+    assert_eq!(loaded.revision(), revision);
+    assert_eq!(loaded.project(), &project);
+    assert!(loaded.project().track_groups().is_empty());
+    assert_eq!(loaded.project().mixer(), project.mixer());
+
+    save_project(&dir, loaded.project(), revision, "0.1.0").unwrap();
+    let saved: Value = serde_json::from_slice(&fs::read(&project_path).unwrap()).unwrap();
+    let saved_manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    assert_eq!(saved["schema_version"], 12);
+    assert_eq!(saved_manifest["schema_version"], 12);
+    let reloaded = load_project(&dir);
+    assert_eq!(reloaded.decision(), &LoadDecision::UseCurrent);
+    assert_eq!(reloaded.loaded().unwrap().project(), &project);
+}
+
+#[test]
 fn schema_mismatch_enters_recovery_in_phase0() {
     let project = simple_project("schema");
     let temp = TempDir::new().unwrap();
@@ -829,7 +873,7 @@ fn schema_nine_channel_less_midi_defaults_to_channel_one_and_upgrades() {
     midi["events"] =
         serde_json::json!([{"at":120,"kind":{"kind":"control_change","controller":1,"value":64}}]);
     let loaded = deserialize_project_json(&serde_json::to_vec(&json).unwrap()).unwrap();
-    assert_eq!(loaded.project().meta().schema_version(), 10);
+    assert_eq!(loaded.project().meta().schema_version(), SCHEMA_VERSION);
     let ClipContent::Midi(midi) = &loaded.project().tracks()[3].clips()[0].content else {
         panic!("expected MIDI clip");
     };
@@ -839,10 +883,40 @@ fn schema_nine_channel_less_midi_defaults_to_channel_one_and_upgrades() {
         serialize_project_json(loaded.project(), loaded.revision(), loaded.app_version()).unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&encoded).unwrap()["schema_version"],
-        10
+        SCHEMA_VERSION
     );
     assert_eq!(
         deserialize_project_json(&encoded).unwrap().project(),
         loaded.project()
     );
+}
+
+#[test]
+fn schema_ten_pitch_bend_range_migrates_and_roundtrips() {
+    let project = simple_project("pitch bend");
+    let mut json: Value = serde_json::from_slice(
+        &serialize_project_json(&project, ProjectRevision::new(1), "0.1.0").unwrap(),
+    )
+    .unwrap();
+    json["schema_version"] = Value::from(10);
+    for track in json["tracks"].as_array_mut().unwrap() {
+        track.as_object_mut().unwrap().remove("pitch_bend_range");
+    }
+    let loaded = deserialize_project_json(&serde_json::to_vec(&json).unwrap()).unwrap();
+    assert!(
+        loaded
+            .project()
+            .tracks()
+            .iter()
+            .all(|track| track.pitch_bend_range() == 2)
+    );
+    let mut upgraded: Value = serde_json::from_slice(
+        &serialize_project_json(loaded.project(), loaded.revision(), loaded.app_version()).unwrap(),
+    )
+    .unwrap();
+    upgraded["tracks"][0]["pitch_bend_range"] = Value::from(24);
+    let roundtrip = deserialize_project_json(&serde_json::to_vec(&upgraded).unwrap()).unwrap();
+    assert_eq!(roundtrip.project().tracks()[0].pitch_bend_range(), 24);
+    upgraded["tracks"][0]["pitch_bend_range"] = Value::from(25);
+    assert!(deserialize_project_json(&serde_json::to_vec(&upgraded).unwrap()).is_err());
 }

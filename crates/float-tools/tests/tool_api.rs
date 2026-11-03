@@ -388,8 +388,8 @@ fn ai_plan_can_be_pruned_retried_cancelled_and_marked_outdated() {
 fn schema_v14_capabilities_publish_embedding_analysis() {
     let (_service, api) = service_and_api(PermissionLevel::ProposeOnly, "session-schema-v12");
     let capabilities = api.get_capabilities().unwrap();
-    assert_eq!(COMMAND_SCHEMA_VERSION, 14);
-    assert_eq!(capabilities.command_schema_version, 14);
+    assert_eq!(COMMAND_SCHEMA_VERSION, 15);
+    assert_eq!(capabilities.command_schema_version, 15);
     assert!(
         capabilities
             .supported_analysis_kinds

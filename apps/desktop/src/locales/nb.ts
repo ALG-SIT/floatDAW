@@ -4,6 +4,9 @@ import type { MessageKey } from "./en";
 /** Norwegian Bokmål UI dictionary. Keys must exactly match the English dictionary. */
 export const nb: Record<MessageKey, string> = {
   ...en,
+  "timeline.menuJoin": "Slå sammen MIDI-regioner",
+  "timeline.joinAudioReason": "Lydregioner kan ikke slås sammen her; bruk Konsolider.",
+  "timeline.joinMidiReason": "Velg minst to musikalske MIDI-regioner på ett spor med standardinnstillinger.",
   "track.addMasterDescription": "Siste utgangstrinn. Et prosjekt har én master.",
   "track.addMasterExistingDescription": "Prosjektet har allerede en master. Den velges.",
   "cmd.addMasterTrack": "Legg til masterspor",

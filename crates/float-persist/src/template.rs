@@ -125,7 +125,8 @@ fn copy_into_reserved(
         project.markers().to_vec(),
         project.creative_intents().to_vec(),
         project.loop_region(),
-    )?;
+    )?
+    .with_track_groups(project.track_groups().to_vec())?;
     crate::save_project(destination, &copied, ProjectRevision::ZERO, app_version)?;
     Ok(copied)
 }

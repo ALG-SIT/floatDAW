@@ -36,7 +36,7 @@ beforeEach(async () => {
   container = host.querySelector<HTMLElement>(".timeline-container")!;
 });
 afterEach(async () => { await act(async () => root.unmount()); document.body.innerHTML = ""; vi.restoreAllMocks(); });
-const pointer = (type: string, x: number) => container.dispatchEvent(new MouseEvent(type, { bubbles: true, clientX: x, clientY: 10 }));
+const pointer = (type: string, x: number, shiftKey = false) => container.dispatchEvent(new MouseEvent(type, { bubbles: true, clientX: x, clientY: 10, shiftKey }));
 const audioClip = (clipId: string, start = 0): ClipDetail => ({
   clip_id: clipId,
   placement: { type: "absolute", start },
@@ -48,6 +48,43 @@ const audioClip = (clipId: string, start = 0): ClipDetail => ({
 const audioTrack = (trackId: string, clips: ClipDetail[] = [], automation: TrackDetail["automation"] = []): TrackDetail => ({
   track_id: trackId, kind: "audio", name: trackId, gain_db: 0, pan: 0,
   mute: false, solo: false, effects: [], plugin_health: [], automation, clips,
+});
+
+it("offers one batch for joining selected MIDI regions and disables audio with a reason", async () => {
+  const midi = (id: string, start: number): ClipDetail => ({
+    clip_id: id, placement: { type: "musical", start }, extent: { type: "musical", len: 960000 },
+    content: { type: "midi", value: { notes: [], events: [], local_start: 0, local_len: 960000 } },
+    fades: { fade_in: null, fade_out: null }, gain_db: 0,
+  });
+  const clips = [midi("one", 0), midi("two", 960000)];
+  const track = { ...audioTrack("track", clips), kind: "midi" as const };
+  const render = async (current: TrackDetail) => act(async () => root.render(<I18nProvider><Timeline
+    tracks={[current]} markers={[]} sampleRate={48000} tempoBpm={120} revision={0} playheadSample={0} playing={false}
+    selectedClipIds={new Set(current.clips.map(clip => clip.clip_id))} lastSelectedClipId={current.clips[0].clip_id} snapMode="off"
+    onSnapModeChange={() => {}} onSelectionChange={() => {}} onApplyBatch={apply} onApplyInternalBatch={() => {}} onConsolidate={() => {}}
+    loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={new Set()} parameterMetadata={[]}
+  /></I18nProvider>));
+  await render(track);
+  container = document.querySelector<HTMLElement>(".timeline-container")!;
+  await act(async () => container.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 60 })));
+  const mute = Array.from(document.querySelectorAll(".timeline-context-menu button")).find(button => button.textContent === "Mute/Unmute") as HTMLButtonElement;
+  await act(async () => mute.click());
+  expect(apply.mock.calls[0][0].commands).toEqual([
+    { kind: "set_clip_muted", payload: { clip_id: "one", muted: true } },
+    { kind: "set_clip_muted", payload: { clip_id: "two", muted: true } },
+  ]);
+  apply.mockClear();
+  await act(async () => container.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 60 })));
+  const join = Array.from(document.querySelectorAll(".timeline-context-menu button")).find(button => button.textContent === "Join MIDI regions") as HTMLButtonElement;
+  expect(join.disabled).toBe(false);
+  await act(async () => join.click());
+  expect(apply).toHaveBeenCalledTimes(1);
+  expect(apply.mock.calls[0][0].commands.map((command: { kind: string }) => command.kind)).toEqual(["delete_clip", "delete_clip", "add_clip"]);
+  await render(audioTrack("audio", [audioClip("audio1"), audioClip("audio2", 48000)]));
+  await act(async () => container.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 60 })));
+  const disabled = Array.from(document.querySelectorAll(".timeline-context-menu button")).find(button => button.textContent === "Join MIDI regions") as HTMLButtonElement;
+  expect(disabled.disabled).toBe(true);
+  expect(disabled.title).toContain("Audio regions cannot be joined");
 });
 
 it("keeps a move region at the centre of a clip narrower than both trim handles", async () => {
@@ -116,16 +153,71 @@ it("rubber-band selects clips at their visible position below expanded tracks", 
   expect(onSelectionChange).toHaveBeenLastCalledWith(new Set(["clip"]), "clip");
 });
 it.each([[100, 400], [400, 100]])("commits the release coordinate without waiting for move state (%s to %s)", async (start, end) => {
-  await act(async () => { pointer("pointerdown", start); });
-  await act(async () => { pointer("pointermove", 200); pointer("pointerup", end); });
+  await act(async () => { pointer("pointerdown", start, true); });
+  await act(async () => { pointer("pointermove", 200, true); pointer("pointerup", end, true); });
   const first = apply.mock.calls[0][0].commands[0].payload;
   apply.mockClear();
-  await act(async () => { pointer("pointerdown", start); });
-  await act(async () => { pointer("pointermove", end); });
-  await act(async () => { pointer("pointerup", end); });
+  await act(async () => { pointer("pointerdown", start, true); });
+  await act(async () => { pointer("pointermove", end, true); });
+  await act(async () => { pointer("pointerup", end, true); });
   expect(apply.mock.calls[0][0].commands[0].payload).toEqual(first);
   expect(first.enabled).toBe(true);
   expect(first.end_sample).toBeGreaterThan(first.start_sample);
+});
+it("does not create a loop when dragging the playhead", async () => {
+  await act(async () => { pointer("pointerdown", 100); pointer("pointermove", 400); pointer("pointerup", 400); });
+  expect(apply).not.toHaveBeenCalled();
+  expect(invoke).toHaveBeenCalledWith("transport_control", expect.objectContaining({ action: expect.objectContaining({ action: "seek" }) }));
+});
+it("snaps playhead moves to the selected beat grid unless Alt is held", async () => {
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={[]} markers={[]} sampleRate={48000} tempoBpm={120} revision={0} playheadSample={0} playing={false}
+    selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="beat"
+    onSnapModeChange={() => {}} onSelectionChange={() => {}} onApplyBatch={apply}
+    onApplyInternalBatch={() => {}} onConsolidate={() => {}}
+    loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={new Set()} parameterMetadata={[]}
+  /></I18nProvider>));
+  await act(async () => container.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 120, clientY: 10 })));
+  expect(invoke).toHaveBeenLastCalledWith("transport_control", { action: { action: "seek", sample: 48000 } });
+  await act(async () => container.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 120, clientY: 10, altKey: true })));
+  expect(invoke).toHaveBeenLastCalledWith("transport_control", { action: { action: "seek", sample: 57600 } });
+});
+it("creates a grid-snapped loop with Shift and bypasses the grid with Alt", async () => {
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={[]} markers={[]} sampleRate={48000} tempoBpm={120} revision={0} playheadSample={0} playing={false}
+    selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="beat"
+    onSnapModeChange={() => {}} onSelectionChange={() => {}} onApplyBatch={apply}
+    onApplyInternalBatch={() => {}} onConsolidate={() => {}}
+    loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={new Set()} parameterMetadata={[]}
+  /></I18nProvider>));
+  await act(async () => { pointer("pointerdown", 120, true); pointer("pointerup", 270, true); });
+  expect(apply.mock.calls.at(-1)![0].commands[0].payload).toEqual({ enabled: true, start_sample: 48000, end_sample: 120000 });
+  await act(async () => {
+    container.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 120, clientY: 10, shiftKey: true, altKey: true }));
+    container.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 270, clientY: 10, shiftKey: true, altKey: true }));
+  });
+  expect(apply.mock.calls.at(-1)![0].commands[0].payload).toEqual({ enabled: true, start_sample: 57600, end_sample: 129600 });
+});
+it("resizes the loop end on the beat grid and Alt bypasses snapping", async () => {
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={[]} markers={[]} sampleRate={48000} tempoBpm={120} revision={0} playheadSample={0} playing={false}
+    selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="beat"
+    onSnapModeChange={() => {}} onSelectionChange={() => {}} onApplyBatch={apply}
+    onApplyInternalBatch={() => {}} onConsolidate={() => {}}
+    loopEnabled={true} loopStart={24000} loopEnd={96000} expandedTrackIds={new Set()} parameterMetadata={[]}
+  /></I18nProvider>));
+  const handle = container.querySelector<HTMLElement>('[data-loop-handle="end"]');
+  expect(handle).not.toBeNull();
+  await act(async () => {
+    handle!.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 200, clientY: 10 }));
+    pointer("pointerup", 270);
+  });
+  expect(apply.mock.calls.at(-1)![0].commands[0].payload).toEqual({ enabled: true, start_sample: 24000, end_sample: 120000 });
+  await act(async () => {
+    handle!.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 200, clientY: 10 }));
+    container.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 270, clientY: 10, altKey: true }));
+  });
+  expect(apply.mock.calls.at(-1)![0].commands[0].payload).toEqual({ enabled: true, start_sample: 24000, end_sample: 129600 });
 });
 it("does not enable a zero-length loop on a ruler click", async () => {
   await act(async () => { pointer("pointerdown", 100); pointer("pointerup", 100); });
@@ -538,4 +630,37 @@ it("extends a held automation value across the viewport when every point is to i
   const y = Number(first.getAttribute("cy"));
   const path = svg.querySelector("path")?.getAttribute("d") ?? "";
   expect(path).toMatch(new RegExp(`^M 0 ${y} L [1-9][0-9.]* ${y}$`));
+});
+
+it("does not let timeline capture a pointer starting on automation background", async () => {
+  const lane: TrackDetail["automation"][number] = { id: "lane", target: { kind: "track_fader", track: "native" }, timebase: "musical", state: { state: "active" }, points: [] };
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={[audioTrack("native", [], [lane])]} markers={[]} sampleRate={48000} tempoBpm={120} revision={0} playheadSample={0} playing={false}
+    selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="off"
+    onSnapModeChange={() => {}} onSelectionChange={() => {}} onApplyBatch={apply}
+    onApplyInternalBatch={() => {}} onConsolidate={() => {}}
+    loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={new Set(["native"])} parameterMetadata={[]}
+  /></I18nProvider>));
+  vi.mocked(HTMLElement.prototype.setPointerCapture).mockClear();
+  const svg = document.querySelector<SVGSVGElement>(".automation-lane svg")!;
+  await act(async () => svg.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 300, clientY: 150 })));
+  expect(HTMLElement.prototype.setPointerCapture).not.toHaveBeenCalled();
+});
+
+it("uses resized lane geometry and deletes a focused point with its identity fence", async () => {
+  const point = { at: { type: "absolute" as const, start: 0 }, value: -12 };
+  const lane: TrackDetail["automation"][number] = { id: "resized", target: { kind: "track_fader", track: "native" }, timebase: "absolute_sample", state: { state: "active" }, points: [point] };
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={[audioTrack("native", [], [lane])]} markers={[]} sampleRate={48000} tempoBpm={120} revision={0} playheadSample={0} playing={false}
+    selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="off" onSnapModeChange={() => {}} onSelectionChange={() => {}}
+    onApplyBatch={apply} onApplyInternalBatch={() => {}} onConsolidate={() => {}} loopEnabled={false} loopStart={0} loopEnd={0}
+    expandedTrackIds={new Set(["native"])} automationLaneHeights={{ resized: 120 }} parameterMetadata={[]}
+  /></I18nProvider>));
+  const laneElement = document.querySelector<HTMLElement>(".automation-lane")!;
+  expect(laneElement.style.height).toBe("120px");
+  const circle = laneElement.querySelector("circle")!;
+  await act(async () => { circle.dispatchEvent(new FocusEvent("focusin", { bubbles: true })); });
+  expect(laneElement.querySelector("text")?.textContent).toBe("-12.000");
+  await act(async () => { circle.dispatchEvent(new KeyboardEvent("keydown", { key: "Delete", bubbles: true })); });
+  expect(apply.mock.calls[0][0].commands).toEqual([{ kind: "delete_automation_point", payload: { target: "track:native:fader", point_index: 0, expected: point } }]);
 });

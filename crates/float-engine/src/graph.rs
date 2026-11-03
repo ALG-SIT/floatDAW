@@ -254,6 +254,49 @@ pub(crate) struct ExternalPluginStateCapture {
     pub(crate) sandbox_boundaries: Vec<CapturedSandboxBoundary>,
 }
 
+#[cfg(test)]
+thread_local! { static GROUP_LOOKUP_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+fn count_group_lookup_visit() {
+    GROUP_LOOKUP_VISITS.with(|v| v.set(v.get() + 1));
+}
+
+fn group_destination(project: &Project, id: TrackId) -> Option<TrackId> {
+    project
+        .track_groups()
+        .iter()
+        .find(|group| {
+            group.members.iter().any(|member| {
+                #[cfg(test)]
+                count_group_lookup_visit();
+                *member == id
+            })
+        })
+        .map(|group| group.bus)
+}
+
+fn audible_by_solo(project: &Project, track: &float_core::Track) -> bool {
+    if !matches!(track.kind(), TrackKind::Audio | TrackKind::Midi) {
+        return true;
+    }
+    let any_solo = project.tracks().iter().any(|other| {
+        #[cfg(test)]
+        count_group_lookup_visit();
+        (matches!(other.kind(), TrackKind::Audio | TrackKind::Midi)
+            || project.track_groups().iter().any(|group| {
+                #[cfg(test)]
+                count_group_lookup_visit();
+                group.bus == other.id()
+            }))
+            && other.solo()
+    });
+    !any_solo
+        || track.solo()
+        || group_destination(project, track.id())
+            .and_then(|bus| project.track(bus))
+            .is_some_and(float_core::Track::solo)
+}
+
 /// Whether an enabled send taps this track before its fader and mute, or
 /// routes a plug-in output bus elsewhere. Such a route keeps reaching its
 /// destination when the track is muted or silenced by another track's solo.
@@ -279,16 +322,8 @@ pub fn track_reaches_output_target(
     track: &float_core::Track,
     master_sum_target: Option<TrackId>,
 ) -> bool {
-    let any_solo = project
-        .tracks()
-        .iter()
-        .any(|other| matches!(other.kind(), TrackKind::Audio | TrackKind::Midi) && other.solo());
-    let output_enabled = |track: &float_core::Track| {
-        !(track.mute()
-            || any_solo
-                && matches!(track.kind(), TrackKind::Audio | TrackKind::Midi)
-                && !track.solo())
-    };
+    let output_enabled =
+        |track: &float_core::Track| !track.mute() && audible_by_solo(project, track);
     if project
         .tracks()
         .iter()
@@ -310,8 +345,15 @@ pub fn track_reaches_output_target(
             continue;
         };
         let direct = output_enabled(source);
-        if direct && master_sum_target.is_none_or(|target| target == id) {
-            return true;
+        if direct {
+            if master_sum_target == Some(id) {
+                return true;
+            }
+            if let Some(bus) = group_destination(project, id) {
+                pending.push(bus);
+            } else if master_sum_target.is_none_or(|target| target == id) {
+                return true;
+            }
         }
         for send in project.mixer().sends() {
             if send.source != id
@@ -1698,6 +1740,21 @@ impl GraphCompiler {
         Ok(())
     }
 
+    pub(crate) fn validate_music_loop_edit(
+        &self,
+        project: &Project,
+    ) -> Result<(), GraphCompileError> {
+        if matches!(
+            self.profile,
+            CompileProfile::SemanticTrackFader
+                | CompileProfile::SemanticMultiTrackFader
+                | CompileProfile::SemanticMusicMaking
+        ) {
+            self.validate_compile_profile(project)?;
+        }
+        Ok(())
+    }
+
     fn validate_compile_profile(&self, project: &Project) -> Result<(), GraphCompileError> {
         if self.profile != CompileProfile::LegacyCompatible {
             let mut active_lane_seen = false;
@@ -1705,10 +1762,6 @@ impl GraphCompiler {
                 self.profile,
                 CompileProfile::SemanticTrackFader
                     | CompileProfile::SemanticMultiTrackFader
-                    | CompileProfile::SemanticCompressorMakeup
-                    | CompileProfile::SemanticTrackPan
-                    | CompileProfile::SemanticBusFader
-                    | CompileProfile::SemanticBusPan
                     | CompileProfile::SemanticSelfClap
                     | CompileProfile::SemanticMusicMaking
             ) && project.loop_region().enabled()
@@ -1982,9 +2035,34 @@ impl GraphCompiler {
             .count();
         BufferPlan::preflight_minimum(compiled_track_count, block_frames)?;
         let route_payload_reserved = preflight_route_payload(project, block_frames)?;
-        let any_solo = project.tracks().iter().any(|track| {
-            matches!(track.kind(), TrackKind::Audio | TrackKind::Midi) && track.solo()
-        });
+        // Construct once on the control-side compile path, preserving ordered first membership.
+        let mut destinations = HashMap::new();
+        let mut group_buses = std::collections::HashSet::new();
+        for group in project.track_groups() {
+            #[cfg(test)]
+            count_group_lookup_visit();
+            group_buses.insert(group.bus);
+            for member in &group.members {
+                #[cfg(test)]
+                count_group_lookup_visit();
+                destinations.entry(*member).or_insert(group.bus);
+            }
+        }
+        let mut solo_buses = std::collections::HashSet::new();
+        let mut any_solo = false;
+        for track in project.tracks() {
+            #[cfg(test)]
+            count_group_lookup_visit();
+            if track.solo() {
+                let is_group_bus = group_buses.contains(&track.id());
+                if is_group_bus {
+                    solo_buses.insert(track.id());
+                }
+                if is_group_bus || matches!(track.kind(), TrackKind::Audio | TrackKind::Midi) {
+                    any_solo = true;
+                }
+            }
+        }
         let mut tracks = Vec::new();
         let mut warnings = Vec::new();
         let mut preloaded = preload_foreign_processors(self, project, pool, block_frames);
@@ -2959,6 +3037,10 @@ impl GraphCompiler {
                 chain_latency: std::sync::atomic::AtomicU32::new(chain_latency),
                 id: track.id(),
                 kind: track.kind(),
+                pitch_bend_range: track.pitch_bend_range(),
+                pending_pitch_bend_range: AtomicBool::new(true),
+                live_pitch_bend_channels: AtomicU16::new(0),
+                group_bus: destinations.get(&track.id()).copied(),
                 clips,
                 midi_notes,
                 midi_note_off_indices,
@@ -2996,7 +3078,10 @@ impl GraphCompiler {
                 audible_by_solo: AtomicBool::new(
                     !matches!(track.kind(), TrackKind::Audio | TrackKind::Midi)
                         || !any_solo
-                        || track.solo(),
+                        || track.solo()
+                        || destinations
+                            .get(&track.id())
+                            .is_some_and(|bus| solo_buses.contains(bus)),
                 ),
                 last_midi_sample: AtomicI64::new(i64::MIN),
                 nonfinite_samples_before_sanitization: AtomicU64::new(0),
@@ -3013,7 +3098,7 @@ impl GraphCompiler {
                 .compensated_delay
                 .store(maximum_latency.saturating_sub(chain_lat), Ordering::Release);
         }
-        let sends = project
+        let mut sends = project
             .mixer()
             .sends()
             .iter()
@@ -3042,6 +3127,29 @@ impl GraphCompiler {
                 })
             })
             .collect::<Vec<_>>();
+        for group in project.track_groups() {
+            let destination = tracks
+                .iter()
+                .position(|track| track.id == group.bus)
+                .ok_or(GraphCompileError::InvalidPluginBusRoute(
+                    "group bus is missing",
+                ))?;
+            for member in &group.members {
+                let source = tracks.iter().position(|track| track.id == *member).ok_or(
+                    GraphCompileError::InvalidPluginBusRoute("group member is missing"),
+                )?;
+                sends.push(CompiledSend {
+                    source,
+                    destination,
+                    gain: 1.0,
+                    enabled: true,
+                    pre_fader: false,
+                    delay: crate::bus_stage::RouteDelay::new(
+                        crate::bus_stage::RouteDelay::MAX_DELAY_FRAMES,
+                    ),
+                });
+            }
+        }
         let port_routes = compile_port_routes(project, &tracks, &mut warnings);
         for route in &port_routes {
             let track = &mut tracks[route.source_track];
@@ -3098,8 +3206,8 @@ impl GraphCompiler {
             &serial_order,
         )?;
         let sample_rate = project.meta().sample_rate();
-        let accent_click = Arc::new(generate_click_buffer(1000.0, 0.05, sample_rate));
-        let normal_click = Arc::new(generate_click_buffer(500.0, 0.05, sample_rate));
+        let accent_click = Arc::new(generate_click_buffer(1800.0, 0.05, sample_rate));
+        let normal_click = Arc::new(generate_click_buffer(1100.0, 0.05, sample_rate));
         let master = project
             .mixer()
             .master_track()
@@ -3488,7 +3596,9 @@ fn generate_click_buffer(frequency: f32, duration_secs: f32, sample_rate: u32) -
     let mut buffer = Vec::with_capacity(num_samples * 2);
     for i in 0..num_samples {
         let t = i as f32 / sample_rate as f32;
-        let envelope = 1.0 - (t / duration_secs);
+        // A 0.5 ms attack and 6 ms exponential time constant reach -60 dB
+        // in roughly 41 ms. Buffers are built off the audio thread.
+        let envelope = (t / 0.0005).min(1.0) * (-t / 0.006).exp();
         let sample = (2.0 * std::f32::consts::PI * frequency * t).sin() * envelope;
         buffer.push(sample); // L
         buffer.push(sample); // R
@@ -4499,10 +4609,17 @@ impl CompiledGraph {
         {
             return false;
         }
-        if self.tracks.len() != project.tracks().len() {
+        if self.tracks.len() != project.tracks().len()
+            || self
+                .tracks
+                .iter()
+                .zip(project.tracks())
+                .any(|(compiled, track)| {
+                    compiled.group_bus != group_destination(project, track.id())
+                })
+        {
             return false;
         }
-        let any_solo = project.tracks().iter().any(float_core::Track::solo);
         for (compiled, track) in self.tracks.iter().zip(project.tracks()) {
             if compiled.id != track.id() || compiled.clips.len() != track.clips().len() {
                 return false;
@@ -4526,12 +4643,9 @@ impl CompiledGraph {
                 Ordering::Release,
             );
             compiled.mute.store(track.mute(), Ordering::Release);
-            compiled.audible_by_solo.store(
-                !matches!(track.kind(), TrackKind::Audio | TrackKind::Midi)
-                    || !any_solo
-                    || track.solo(),
-                Ordering::Release,
-            );
+            compiled
+                .audible_by_solo
+                .store(audible_by_solo(project, track), Ordering::Release);
             for (compiled_clip, clip) in compiled.clips.iter().zip(track.clips()) {
                 if compiled_clip.id != clip.id {
                     return false;
@@ -4611,6 +4725,7 @@ impl CompiledGraph {
                         .filter(|clip| matches!(&clip.content, ClipContent::Audio(_)));
                     compiled.id == track.id()
                         && compiled.kind == track.kind()
+                        && compiled.group_bus == group_destination(project, track.id())
                         && compiled.clips.len()
                             == track
                                 .clips()
@@ -4633,9 +4748,6 @@ impl CompiledGraph {
         if !self.can_update_mix_parameters(project) {
             return false;
         }
-        let any_solo = project.tracks().iter().any(|track| {
-            matches!(track.kind(), TrackKind::Audio | TrackKind::Midi) && track.solo()
-        });
         for (compiled, track) in self.tracks.iter().zip(project.tracks()) {
             compiled
                 .gain_db_bits
@@ -4656,12 +4768,9 @@ impl CompiledGraph {
                 Ordering::Release,
             );
             compiled.mute.store(track.mute(), Ordering::Release);
-            compiled.audible_by_solo.store(
-                !matches!(track.kind(), TrackKind::Audio | TrackKind::Midi)
-                    || !any_solo
-                    || track.solo(),
-                Ordering::Release,
-            );
+            compiled
+                .audible_by_solo
+                .store(audible_by_solo(project, track), Ordering::Release);
             for (compiled_clip, clip) in compiled.clips.iter().zip(
                 track
                     .clips()
@@ -4702,7 +4811,9 @@ impl CompiledGraph {
                 track.pan_bits.store(pan.get().to_bits(), Ordering::Release)
             }
             float_core::TrackParam::Mute(mute) => track.mute.store(*mute, Ordering::Release),
-            float_core::TrackParam::Solo(_) => return false,
+            float_core::TrackParam::Solo(_) | float_core::TrackParam::PitchBendRange(_) => {
+                return false;
+            }
         }
         if matches!(
             value,
@@ -6363,7 +6474,10 @@ impl CompiledGraph {
         let track = &self.tracks[source];
         let direct =
             !track.mute.load(Ordering::Acquire) && track.audible_by_solo.load(Ordering::Acquire);
-        if Some(source) == self.master || (direct && target.is_none_or(|target| source == target)) {
+        if Some(source) == self.master
+            || (direct
+                && (target == Some(source) || (track.group_bus.is_none() && target.is_none())))
+        {
             return true;
         }
         self.sends.iter().any(|send| {
@@ -6784,10 +6898,12 @@ impl CompiledGraph {
                 }
             } else {
                 for (track_index, track) in self.tracks.iter().enumerate() {
-                    if matches!(
-                        track.kind,
-                        TrackKind::Audio | TrackKind::Midi | TrackKind::Bus
-                    ) {
+                    if track.group_bus.is_none()
+                        && matches!(
+                            track.kind,
+                            TrackKind::Audio | TrackKind::Midi | TrackKind::Bus
+                        )
+                    {
                         let (track_left, track_right) =
                             self.track_output_scratch[track_index][frame].load();
                         left += track_left;
@@ -7937,6 +8053,10 @@ impl CompiledGraph {
         if track.live_midi_reset.load(Ordering::Acquire) != 0 {
             return;
         }
+        if !track.initialize_live_pitch_bend_range(channel, sample_offset) {
+            track.request_live_reset();
+            return;
+        }
         let count = &track.live_notes[usize::from(channel) * 128 + usize::from(key)];
         if velocity != 0 {
             count.store(
@@ -7944,6 +8064,11 @@ impl CompiledGraph {
                 Ordering::Relaxed,
             );
             for &processor in &track.instrument_processors {
+                if let CompiledProcessorKind::BuiltIn(instrument) =
+                    &track.processors[processor].processor
+                {
+                    instrument.set_pitch_bend_range(track.pitch_bend_range);
+                }
                 track.processors[processor].note_on_scoped(key, velocity, channel, true);
             }
             for &processor in &track.external_midi_processors {
@@ -7997,7 +8122,16 @@ impl CompiledGraph {
         if track.live_midi_reset.load(Ordering::Acquire) != 0 {
             return;
         }
+        if !track.initialize_live_pitch_bend_range(channel, sample_offset) {
+            track.request_live_reset();
+            return;
+        }
         for &processor in &track.instrument_processors {
+            if let CompiledProcessorKind::BuiltIn(instrument) =
+                &track.processors[processor].processor
+            {
+                instrument.set_pitch_bend_range(track.pitch_bend_range);
+            }
             track.processors[processor].midi_event_scoped(kind, channel, true);
         }
         for &processor in &track.external_midi_processors {
@@ -8395,6 +8529,10 @@ struct CompiledTrack {
     route_tap: Option<RouteTap>,
     id: TrackId,
     kind: TrackKind,
+    pitch_bend_range: u8,
+    pending_pitch_bend_range: AtomicBool,
+    live_pitch_bend_channels: AtomicU16,
+    group_bus: Option<TrackId>,
     clips: Vec<CompiledClip>,
     midi_notes: Vec<CompiledMidiNote>,
     midi_note_off_indices: Vec<usize>,
@@ -8790,6 +8928,9 @@ impl CompiledTrack {
         right: &mut f32,
     ) {
         let source_sample = time.source_sample;
+        if mode.idle {
+            self.initialize_pitch_bend_range(0);
+        }
         let mut track_left = 0.0;
         let mut track_right = 0.0;
         if !mode.idle {
@@ -8847,6 +8988,13 @@ impl CompiledTrack {
             chase = true;
         }
         if chase {
+            for &processor in &self.instrument_processors {
+                if let CompiledProcessorKind::BuiltIn(instrument) =
+                    &self.processors[processor].processor
+                {
+                    instrument.set_pitch_bend_range(self.pitch_bend_range);
+                }
+            }
             if !self.resume_after_stop.load(Ordering::Acquire) && !self.has_live_notes() {
                 for &processor in &self.instrument_processors {
                     self.processors[processor].reset_instrument();
@@ -8935,6 +9083,11 @@ impl CompiledTrack {
         // input, so the chain stays tied to the timeline (phase 0086).
         let mut left = 0.0;
         let mut right = 0.0;
+        if frame_offset == 0
+            && (mode.idle || self.last_midi_sample.load(Ordering::Acquire) != i64::MIN)
+        {
+            self.initialize_pitch_bend_range(0);
+        }
         if !mode.idle {
             let discontinuous = if self.instrument_processors.is_empty()
                 && self.external_midi_processors.is_empty()
@@ -9098,6 +9251,10 @@ impl CompiledTrack {
         };
         let mut left = 0.0;
         let mut right = 0.0;
+        if frame_offset == 0 && (idle || self.last_midi_sample.load(Ordering::Acquire) != i64::MIN)
+        {
+            self.initialize_pitch_bend_range(0);
+        }
         let source_sample = timeline_sample
             .saturating_sub(i64::from(self.compensated_delay.load(Ordering::Acquire)));
         if !idle {
@@ -9179,6 +9336,7 @@ impl CompiledTrack {
             chase_after_reset = true;
         }
         if chase_after_reset {
+            let mut chase_sent = true;
             self.for_each_controller_chase(source_sample, |channel, kind| {
                 for &processor in &self.external_midi_processors {
                     let sent = self.processors[processor].midi_event_external(
@@ -9190,8 +9348,11 @@ impl CompiledTrack {
                     if sent {
                         self.record_timeline_controller(processor, channel, kind);
                     }
+                    chase_sent &= sent;
                 }
             });
+            self.pending_pitch_bend_range
+                .store(!chase_sent, Ordering::Release);
             if note_chase_enabled {
                 for note in &self.midi_notes {
                     if note.active_at(source_sample) {
@@ -9258,11 +9419,114 @@ impl CompiledTrack {
         }
     }
 
+    fn initialize_live_pitch_bend_range(&self, channel: u8, sample_offset: u32) -> bool {
+        let channel = channel.min(15);
+        let bit = 1_u16 << channel;
+        if self.live_pitch_bend_channels.load(Ordering::Acquire) & bit != 0 {
+            return true;
+        }
+        let mut sent = true;
+        for (controller, value) in [
+            (101, 0),
+            (100, 0),
+            (6, self.pitch_bend_range),
+            (38, 0),
+            (101, 127),
+            (100, 127),
+        ] {
+            for &processor in &self.external_midi_processors {
+                sent &= self.processors[processor].midi_event_external(
+                    self.hosted_chain.as_deref(),
+                    MidiEventKind::ControlChange { controller, value },
+                    channel,
+                    sample_offset,
+                );
+            }
+        }
+        if sent {
+            self.live_pitch_bend_channels
+                .fetch_or(bit, Ordering::Release);
+        }
+        sent
+    }
+
+    fn initialize_pitch_bend_range(&self, sample_offset: u32) {
+        if !self.pending_pitch_bend_range.load(Ordering::Acquire) {
+            return;
+        }
+        for &processor in &self.instrument_processors {
+            if let CompiledProcessorKind::BuiltIn(instrument) =
+                &self.processors[processor].processor
+            {
+                instrument.set_pitch_bend_range(self.pitch_bend_range);
+            }
+        }
+        let mut sent = true;
+        self.for_each_pitch_bend_rpn(|channel, kind| {
+            for &processor in &self.external_midi_processors {
+                sent &= self.processors[processor].midi_event_external(
+                    self.hosted_chain.as_deref(),
+                    kind,
+                    channel,
+                    sample_offset,
+                );
+            }
+        });
+        if sent {
+            self.pending_pitch_bend_range
+                .store(false, Ordering::Release);
+        }
+    }
+
+    fn for_each_pitch_bend_rpn(&self, mut dispatch: impl FnMut(u8, MidiEventKind)) {
+        let mut channels = [false; 16];
+        channels[0] = true;
+        for note in &self.midi_notes {
+            channels[usize::from(note.channel.min(15))] = true;
+        }
+        for event in &self.midi_events {
+            channels[usize::from(event.channel.min(15))] = true;
+        }
+        for (channel, active) in channels.into_iter().enumerate() {
+            if active {
+                for (controller, value) in [
+                    (101, 0),
+                    (100, 0),
+                    (6, self.pitch_bend_range),
+                    (38, 0),
+                    (101, 127),
+                    (100, 127),
+                ] {
+                    dispatch(
+                        channel as u8,
+                        MidiEventKind::ControlChange { controller, value },
+                    );
+                }
+            }
+        }
+    }
+
     fn for_each_controller_chase(
         &self,
         source_sample: i64,
-        dispatch: impl FnMut(u8, MidiEventKind),
+        mut dispatch: impl FnMut(u8, MidiEventKind),
     ) {
+        self.for_each_pitch_bend_rpn(&mut dispatch);
+        let mut channels = [false; 16];
+        let mut event_channels = [false; 16];
+        channels[0] = true;
+        for note in &self.midi_notes {
+            channels[usize::from(note.channel.min(15))] = true;
+        }
+        for event in &self.midi_events {
+            channels[usize::from(event.channel.min(15))] = true;
+            event_channels[usize::from(event.channel.min(15))] = true;
+        }
+        for (channel, active) in channels.into_iter().enumerate().skip(1) {
+            if active && !event_channels[channel] {
+                dispatch(channel as u8, MidiEventKind::PitchBend { value: 8_192 });
+            }
+        }
         for_each_controller_chase(&self.midi_events, source_sample, dispatch);
     }
 
@@ -10471,7 +10735,13 @@ fn preflight_route_payload(
             )
         })
         .count();
-    let sends = project.mixer().sends().len();
+    let sends = project.mixer().sends().len().saturating_add(
+        project
+            .track_groups()
+            .iter()
+            .map(|group| group.members.len())
+            .sum::<usize>(),
+    );
     let one_delay = (crate::bus_stage::RouteDelay::MAX_DELAY_FRAMES + 1)
         .saturating_mul(2 * std::mem::size_of::<AtomicU32>());
     let route_delays = sends.saturating_mul(one_delay);
@@ -13106,6 +13376,28 @@ mod stop_release_queue_tests {
     }
 
     #[test]
+    fn track_chase_emits_pitch_bend_sensitivity_before_pitch() {
+        let mut graph = builtin_midi_graph();
+        let track = &mut graph.tracks[0];
+        track.pitch_bend_range = 12;
+        let mut events = Vec::new();
+        track.for_each_controller_chase(0, |channel, kind| events.push((channel, kind)));
+        let expected = [(101, 0), (100, 0), (6, 12), (38, 0), (101, 127), (100, 127)];
+        for (index, (controller, value)) in expected.into_iter().enumerate() {
+            assert_eq!(
+                events[index],
+                (0, MidiEventKind::ControlChange { controller, value })
+            );
+        }
+        assert!(
+            events
+                .iter()
+                .skip(6)
+                .any(|(_, kind)| matches!(kind, MidiEventKind::PitchBend { .. }))
+        );
+    }
+
+    #[test]
     fn hosted_effects_reject_instrument_audition() {
         let mut graph = builtin_midi_graph();
         let processor = &mut graph.tracks[0].processors[0];
@@ -13853,12 +14145,113 @@ mod stop_release_queue_tests {
             });
         }
         let events = chain.queued_midi_events_for_test();
+        for data in [
+            [0xb9, 101, 0],
+            [0xb9, 100, 0],
+            [0xb9, 6, 2],
+            [0xb9, 38, 0],
+            [0xb9, 101, 127],
+            [0xb9, 100, 127],
+        ] {
+            assert!(events.contains(&float_plugin_sandbox::SandboxMidiEvent {
+                sample_offset: 3,
+                data
+            }));
+        }
         for data in [[0xc9, 7, 0], [0xb9, 64, 127], [0xe9, 4, 65]] {
             assert!(events.contains(&float_plugin_sandbox::SandboxMidiEvent {
                 sample_offset: 3,
                 data
             }));
         }
+    }
+
+    #[test]
+    fn external_playback_chase_queues_pitch_bend_range_rpn() {
+        let mut graph = external_midi_graph();
+        let track = &mut graph.tracks[0];
+        track.pitch_bend_range = 12;
+        track.queue_external_midi_events_at(0, 0, false, true);
+        let processor = track.external_midi_processors[0];
+        let CompiledProcessorKind::SandboxGain(chain) = &track.processors[processor].processor
+        else {
+            panic!("sandbox fixture")
+        };
+        let events = chain.queued_midi_events_for_test();
+        let bytes: Vec<_> = events.iter().map(|event| event.data).collect();
+        let sequence = [
+            [0xb0, 101, 0],
+            [0xb0, 100, 0],
+            [0xb0, 6, 12],
+            [0xb0, 38, 0],
+            [0xb0, 101, 127],
+            [0xb0, 100, 127],
+        ];
+        assert!(
+            bytes
+                .windows(sequence.len())
+                .any(|window| window == sequence)
+        );
+    }
+
+    #[test]
+    fn stopped_range_update_retries_after_a_full_external_queue() {
+        let graph = external_midi_graph();
+        let track = &graph.tracks[0];
+        let processor = track.external_midi_processors[0];
+        let CompiledProcessorKind::SandboxGain(chain) = &track.processors[processor].processor
+        else {
+            panic!("sandbox fixture")
+        };
+        for _ in 0..float_plugin_sandbox::MAX_BLOCK_PARAM_EVENTS {
+            assert!(
+                chain.push_midi_event(float_plugin_sandbox::SandboxMidiEvent {
+                    sample_offset: 0,
+                    data: [0xb0, 1, 0]
+                })
+            );
+        }
+        track.initialize_pitch_bend_range(0);
+        assert!(track.pending_pitch_bend_range.load(Ordering::Acquire));
+        let _ = chain.process_block_rt(128);
+        track.initialize_pitch_bend_range(0);
+        assert!(!track.pending_pitch_bend_range.load(Ordering::Acquire));
+        assert!(
+            chain
+                .queued_midi_events_for_test()
+                .iter()
+                .any(|event| event.data == [0xb0, 6, 2])
+        );
+    }
+
+    #[test]
+    fn playback_range_chase_retries_after_a_full_external_queue() {
+        let graph = external_midi_graph();
+        let track = &graph.tracks[0];
+        let processor = track.external_midi_processors[0];
+        let CompiledProcessorKind::SandboxGain(chain) = &track.processors[processor].processor
+        else {
+            panic!("sandbox fixture")
+        };
+        for _ in 0..float_plugin_sandbox::MAX_BLOCK_PARAM_EVENTS {
+            assert!(
+                chain.push_midi_event(float_plugin_sandbox::SandboxMidiEvent {
+                    sample_offset: 0,
+                    data: [0xb0, 1, 0]
+                })
+            );
+        }
+        track.queue_external_midi_events_at(0, 0, false, true);
+        assert!(track.pending_pitch_bend_range.load(Ordering::Acquire));
+        let _ = chain.process_block_rt(128);
+        track.initialize_pitch_bend_range(0);
+        assert!(!track.pending_pitch_bend_range.load(Ordering::Acquire));
+        assert!(
+            chain
+                .queued_midi_events_for_test()
+                .iter()
+                .any(|event| event.data == [0xb0, 6, 2])
+        );
     }
 
     #[test]
@@ -16390,4 +16783,207 @@ pub(crate) fn buffer_plan_minimum_for_test(track_count: usize, frames: usize) ->
         BufferPlan::minimum_payload_bytes(track_count, frames),
         MAX_GRAPH_TRACK_SCRATCH_BYTES,
     )
+}
+
+#[cfg(test)]
+mod midi_join_compilation_tests {
+    use super::*;
+    use float_core::{MidiClipContent, MidiEvent, MidiEventKind, Note, TempoMap};
+
+    #[test]
+    fn joined_content_preserves_compiled_stream_for_clip_topologies() {
+        let tick = |n| BeatTick::new(n).unwrap();
+        let tempo = TempoMap::constant(48_000, 120.0).unwrap();
+        let id = float_core::ClipId::from_uuid(uuid::Uuid::from_u128(1));
+        for (second_start, trimmed) in [
+            (4_000_000, false),
+            (4_000_000, true),
+            (2_500_000, true),
+            (8_000_000, true),
+        ] {
+            let local = if trimmed { 960_000 } else { 0 };
+            let first = MidiClipContent {
+                local_start: tick(local),
+                local_len: tick(1_920_000),
+                notes: vec![Note::new(
+                    tick(if trimmed { 480_000 } else { 100_000 }),
+                    tick(960_000),
+                    60,
+                    90,
+                )],
+                events: vec![
+                    MidiEvent::new(
+                        tick(200_000),
+                        MidiEventKind::ControlChange {
+                            controller: 1,
+                            value: 23,
+                        },
+                    ),
+                    MidiEvent::new(tick(400_000), MidiEventKind::PitchBend { value: 9000 }),
+                    MidiEvent::new(tick(1_200_000), MidiEventKind::ProgramChange { program: 8 }),
+                ],
+            };
+            let second = MidiClipContent {
+                local_start: tick(0),
+                local_len: tick(1_920_000),
+                notes: vec![Note::new(tick(100_000), tick(960_000), 64, 80)],
+                events: vec![],
+            };
+            let start = 1_920_000;
+            let shift = if trimmed { 760_000 } else { 0 };
+            let mut joined = first.clone();
+            joined.local_start = tick(shift);
+            joined.local_len = tick(second_start + 1_920_000 - start);
+            for note in &mut joined.notes {
+                note.start = tick(note.start.get() - local + shift);
+            }
+            for event in &mut joined.events {
+                event.at = tick(event.at.get() - local + shift);
+            }
+            joined.notes.extend(second.notes.iter().map(|n| Note {
+                start: tick(n.start.get() + second_start - start + shift),
+                ..*n
+            }));
+            let mut original_events = Vec::new();
+            let mut original_notes = Vec::new();
+            for (at, clip) in [(start, &first), (second_start, &second)] {
+                let placement = ClipPlacement::Musical { start: tick(at) };
+                compile_midi_events(id, placement, clip, false, &tempo, &mut original_events)
+                    .unwrap();
+                compile_midi_notes(id, placement, clip, false, &tempo, &mut original_notes)
+                    .unwrap();
+            }
+            let mut joined_events = Vec::new();
+            let mut joined_notes = Vec::new();
+            let placement = ClipPlacement::Musical { start: tick(start) };
+            compile_midi_events(id, placement, &joined, false, &tempo, &mut joined_events).unwrap();
+            compile_midi_notes(id, placement, &joined, false, &tempo, &mut joined_notes).unwrap();
+            assert_eq!(
+                original_events
+                    .iter()
+                    .map(|e| (e.sample, e.kind, e.channel))
+                    .collect::<Vec<_>>(),
+                joined_events
+                    .iter()
+                    .map(|e| (e.sample, e.kind, e.channel))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                original_notes
+                    .iter()
+                    .map(|n| (n.start_sample, n.end_sample, n.key, n.velocity, n.channel))
+                    .collect::<Vec<_>>(),
+                joined_notes
+                    .iter()
+                    .map(|n| (n.start_sample, n.end_sample, n.key, n.velocity, n.channel))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod group_compile_cost_regression {
+    use super::*;
+    use float_core::{
+        Db, EffectInstance, MixerState, PluginBackendKind, PluginId, ProjectId, ProjectMeta,
+        TimeSignature, Track, TrackMixState, TrackOutputGroup,
+    };
+
+    #[test]
+    fn many_groups_compile_with_bounded_routing_solo_input_visits() {
+        const N: usize = 16;
+        let id = |n| TrackId::from_uuid(uuid::Uuid::from_u128(0x10000 + n as u128));
+        let insert_id = InstanceId::from_uuid(uuid::Uuid::from_u128(0x22222));
+        let mut tracks = Vec::new();
+        let mut groups = Vec::new();
+        for n in 0..N {
+            for m in 0..2 {
+                tracks.push(Track::from_parts(
+                    id(n * 2 + m),
+                    TrackKind::Audio,
+                    "source",
+                    vec![],
+                    if n == 0 && m == 0 {
+                        vec![EffectInstance::new(
+                            insert_id,
+                            PluginId {
+                                backend: PluginBackendKind::BuiltIn,
+                                id: "float.limiter".into(),
+                            },
+                            "limiter",
+                            0,
+                        )]
+                    } else {
+                        vec![]
+                    },
+                    vec![],
+                    TrackMixState {
+                        volume: Db::new(-3.0).unwrap(),
+                        ..Default::default()
+                    },
+                ));
+            }
+            groups.push(TrackOutputGroup {
+                bus: id(2 * N + n),
+                members: vec![id(n * 2), id(n * 2 + 1)],
+                collapsed: n % 2 == 0,
+            });
+        }
+        for n in 0..N {
+            tracks.push(Track::from_parts(
+                id(2 * N + n),
+                TrackKind::Bus,
+                "bus",
+                vec![],
+                vec![],
+                vec![],
+                TrackMixState {
+                    solo: n == N - 1,
+                    ..Default::default()
+                },
+            ));
+        }
+        let meta = ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(uuid::Uuid::from_u128(0x999)),
+            48000,
+            TempoMap::constant(48000, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let project = Project::new(meta, tracks, MixerState::default(), vec![])
+            .unwrap()
+            .with_track_groups(groups)
+            .unwrap();
+        GROUP_LOOKUP_VISITS.with(|v| v.set(0));
+        let graph = GraphCompiler::default()
+            .compile(&project, &PlaybackMedia::new(), 1)
+            .unwrap();
+        let visits = GROUP_LOOKUP_VISITS.with(|v| v.get());
+        assert_eq!(graph.tracks.len(), 3 * N);
+        for (n, track) in graph.tracks.iter().enumerate() {
+            assert_eq!(track.id, id(n));
+            assert_eq!(track.group_bus, (n < 2 * N).then(|| id(2 * N + n / 2)));
+            assert_eq!(
+                track.audible_by_solo.load(Ordering::Relaxed),
+                n >= 2 * N || n / 2 == N - 1
+            );
+            assert_eq!(
+                f64::from_bits(track.gain_db_bits.load(Ordering::Relaxed)),
+                if n < 2 * N { -3.0 } else { 0.0 }
+            );
+            if n == 0 {
+                assert_eq!(track.processors.len(), 1);
+                assert_eq!(track.processors[0].instance_id, insert_id);
+            } else {
+                assert!(track.processors.is_empty());
+            }
+        }
+        println!("routing/solo input visits: {visits}");
+        assert!(
+            visits <= 8 * (3 * N + 2 * N + N),
+            "routing/solo input visits: {visits}"
+        );
+    }
 }

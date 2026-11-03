@@ -53,6 +53,7 @@
   --region-text: #37352f;
   --region-inset: rgb(255 255 255 / 60%);
   --playhead: #525759;
+  --piano-playhead: #a32225;
   --meter-track: #e0dfd9;
   --scrollbar-thumb: #bab4ac;
   --knob-highlight: #ffffff;
@@ -133,6 +134,7 @@
   --region-text: #f2eee8;
   --region-inset: rgb(255 255 255 / 22%);
   --playhead: #d2cdc5;
+  --piano-playhead: #ffdc68;
   --meter-track: #3a3733;
   --scrollbar-thumb: #5c574f;
   --knob-highlight: #4c4842;

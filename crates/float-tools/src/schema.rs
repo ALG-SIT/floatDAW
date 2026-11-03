@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::{ToolError, ToolErrorCode};
 
 /// v3 §6 command envelope schema version.
-pub const COMMAND_SCHEMA_VERSION: u32 = 14;
+pub const COMMAND_SCHEMA_VERSION: u32 = 15;
 
 /// Returns the Batch-visible command schema containing no Planned commands.
 pub fn published_command_schema() -> Value {
@@ -161,7 +161,7 @@ mod tests {
         assert!(serde_json::to_vec(&schema).unwrap().len() < 4000);
         assert!(schema["$defs"].get("MidiClipContent").is_none());
         assert!(schema["$defs"].get("SetTrackParam").is_some());
-        assert_eq!(COMMAND_SCHEMA_VERSION, 14);
+        assert_eq!(COMMAND_SCHEMA_VERSION, 15);
         let volume = &schema["$defs"]["TrackParam"]["oneOf"];
         let volume = volume
             .as_array()
@@ -171,5 +171,28 @@ mod tests {
             .unwrap();
         assert_eq!(volume["properties"]["value"]["minimum"], -90.0);
         assert_eq!(volume["properties"]["value"]["maximum"], 6.0);
+    }
+
+    #[test]
+    fn group_commands_publish_their_payloads() {
+        for (kind, name, fields) in [
+            (
+                CommandKind::CreateTrackGroup,
+                "CreateTrackGroup",
+                &["bus", "name", "members"][..],
+            ),
+            (CommandKind::UngroupTracks, "UngroupTracks", &["bus"][..]),
+            (
+                CommandKind::SetTrackGroupCollapsed,
+                "SetTrackGroupCollapsed",
+                &["bus", "collapsed"][..],
+            ),
+        ] {
+            let schema = command_schema(kind).unwrap();
+            let required = schema["$defs"][name]["required"].as_array().unwrap();
+            for field in fields {
+                assert!(required.iter().any(|value| value.as_str() == Some(*field)));
+            }
+        }
     }
 }

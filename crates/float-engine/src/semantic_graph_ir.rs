@@ -8,6 +8,16 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+#[cfg(test)]
+thread_local! {
+    static GROUP_INPUT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn group_input_visit() {
+    GROUP_INPUT_VISITS.with(|visits| visits.set(visits.get() + 1));
+}
+
 use float_core::{
     AutomationLane, Clip, EffectInstance, InstanceId, LoopRegion, PluginBusPort, Project, TempoMap,
     TrackId, TrackKind,
@@ -352,6 +362,16 @@ pub fn lower_project(
     if !tracks.contains_key(&master) {
         return Err(LowerError::UnknownTrack(master));
     }
+    let mut member_to_bus = HashMap::new();
+    for group in project.track_groups() {
+        #[cfg(test)]
+        group_input_visit();
+        for member in &group.members {
+            #[cfg(test)]
+            group_input_visit();
+            member_to_bus.entry(*member).or_insert(group.bus);
+        }
+    }
     let instance_tracks: HashMap<_, _> = project
         .tracks()
         .iter()
@@ -469,7 +489,7 @@ pub fn lower_project(
         ));
         edges.push(edge(
             post,
-            NodeId::Mix(master),
+            NodeId::Mix(member_to_bus.get(&track.id()).copied().unwrap_or(master)),
             Tap::Main,
             0.0,
             true,
@@ -940,4 +960,166 @@ fn detect_cycles(nodes: &[NodeId], edges: &[Edge]) -> Result<(), LowerError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod group_lowering_cost_regression {
+    use super::*;
+    use float_core::{
+        Db, MixerState, PluginBackendKind, PluginId, ProjectId, ProjectMeta, SendRoute,
+        TimeSignature, Track, TrackOutputGroup,
+    };
+
+    #[test]
+    fn many_groups_lower_with_bounded_membership_input_visits() {
+        const N: usize = 16;
+        let id = |n: usize| TrackId::from_uuid(uuid::Uuid::from_u128(0x10000 + n as u128));
+        let master = id(3 * N + 1);
+        let fx = EffectInstance::new(
+            InstanceId::from_uuid(uuid::Uuid::from_u128(0x22222)),
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.eq".into(),
+            },
+            "eq",
+            0,
+        );
+        let mut tracks = Vec::new();
+        let mut groups = Vec::new();
+        for n in 0..N {
+            for m in 0..2 {
+                tracks.push(Track::from_parts(
+                    id(2 * n + m),
+                    TrackKind::Audio,
+                    "source",
+                    vec![],
+                    if n == 0 && m == 0 {
+                        vec![fx.clone()]
+                    } else {
+                        vec![]
+                    },
+                    vec![],
+                    Default::default(),
+                ));
+            }
+            groups.push(TrackOutputGroup {
+                bus: id(2 * N + n),
+                members: vec![id(2 * n), id(2 * n + 1)],
+                collapsed: n % 2 == 0,
+            });
+        }
+        for n in 0..N {
+            tracks.push(Track::new(id(2 * N + n), TrackKind::Bus, "bus"));
+        }
+        tracks.push(Track::new(id(3 * N), TrackKind::Audio, "ungrouped"));
+        tracks.push(Track::new(master, TrackKind::Master, "master"));
+        let meta = ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(uuid::Uuid::from_u128(0x999)),
+            48_000,
+            float_core::TempoMap::constant(48_000, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let send = SendRoute {
+            source: id(0),
+            destination: id(2 * N + 1),
+            gain: Db::new(-6.0).unwrap(),
+            enabled: true,
+            pre_fader: true,
+            source_output: None,
+            destination_input: None,
+        };
+        let project = Project::new(
+            meta,
+            tracks,
+            MixerState::with_sends(Some(master), vec![send]),
+            vec![],
+        )
+        .unwrap()
+        .with_track_groups(groups)
+        .unwrap();
+        project.validate().unwrap();
+        GROUP_INPUT_VISITS.with(|v| v.set(0));
+        let graph = lower_project(
+            &project,
+            &HashMap::from([(fx.id(), InstanceCaps::default())]),
+            Capacity {
+                max_nodes: 1024,
+                max_edges: 1024,
+                max_delay_frames: 65_536,
+                sample_format: SampleFormat::PlanarF32,
+            },
+        )
+        .unwrap();
+        let visits = GROUP_INPUT_VISITS.with(|v| v.get());
+        let mut nodes = vec![NodeId::Output];
+        let mut edges = Vec::new();
+        for n in 0..=3 * N {
+            let t = id(n);
+            let mix = NodeId::Mix(t);
+            let pre = NodeId::PreFaderTap(t);
+            let gp = NodeId::GainPan(t);
+            let post = NodeId::PostFaderTap(t);
+            if n < 2 * N || n == 3 * N {
+                nodes.push(NodeId::Source(t));
+                edges.push(edge(NodeId::Source(t), mix, Tap::Main, 0.0, true, false));
+            }
+            nodes.push(mix);
+            let prior = if n == 0 {
+                let processor = NodeId::Processor(fx.id());
+                nodes.push(processor);
+                edges.push(edge(mix, processor, Tap::Main, 0.0, true, false));
+                processor
+            } else {
+                mix
+            };
+            nodes.extend([pre, gp, post]);
+            edges.extend([
+                edge(prior, pre, Tap::PreFader, 0.0, true, false),
+                edge(pre, gp, Tap::Main, 0.0, true, false),
+                edge(gp, post, Tap::PostFader, 0.0, true, false),
+                edge(
+                    post,
+                    NodeId::Mix(if n < 2 * N { id(2 * N + n / 2) } else { master }),
+                    Tap::Main,
+                    0.0,
+                    true,
+                    false,
+                ),
+            ]);
+        }
+        let mut send_edge = edge(
+            NodeId::PreFaderTap(id(0)),
+            NodeId::Mix(id(2 * N + 1)),
+            Tap::PreFader,
+            -6.0,
+            true,
+            false,
+        );
+        send_edge.pre_fader_requested = Some(true);
+        edges.push(send_edge);
+        let mix = NodeId::Mix(master);
+        let pre = NodeId::PreFaderTap(master);
+        let gp = NodeId::GainPan(master);
+        let post = NodeId::PostFaderTap(master);
+        nodes.extend([mix, pre, gp, post]);
+        edges.extend([
+            edge(mix, pre, Tap::PreFader, 0.0, true, false),
+            edge(pre, gp, Tap::Main, 0.0, true, false),
+            edge(gp, post, Tap::PostFader, 0.0, true, false),
+            edge(post, NodeId::Output, Tap::Main, 0.0, true, false),
+        ]);
+        assert_eq!(graph.nodes, nodes);
+        assert_eq!(graph.edges, edges);
+        assert_eq!(
+            graph.track_mix.iter().map(|t| t.track).collect::<Vec<_>>(),
+            (0..=3 * N + 1).map(id).collect::<Vec<_>>()
+        );
+        assert_eq!(graph.sources.len(), 2 * N + 1);
+        assert_eq!(graph.processors, vec![processor_model(&fx)]);
+        assert_eq!(graph.sample_rate, 48_000);
+        println!("membership input visits: {visits}");
+        assert!(visits <= N * 3, "membership input visits: {visits}");
+    }
 }

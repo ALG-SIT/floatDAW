@@ -1209,6 +1209,8 @@ fn inverse_history_kinds(commands: &[Command], diff: &StructuredDiff) -> Vec<Com
 
 fn inverse_history_kind(kind: CommandKind) -> CommandKind {
     match kind {
+        CommandKind::CreateTrackGroup => CommandKind::UngroupTracks,
+        CommandKind::UngroupTracks => CommandKind::CreateTrackGroup,
         CommandKind::AddTrack => CommandKind::DeleteTrack,
         CommandKind::DeleteTrack => CommandKind::AddTrack,
         CommandKind::AddClip | CommandKind::DuplicateClip => CommandKind::DeleteClip,

@@ -37,6 +37,9 @@ pub fn is_track_gain_db_valid(value: f64) -> bool {
 /// v3 §3.2: command validation, dry-run, and availability failures.
 #[derive(Clone, Debug, Error, PartialEq)]
 pub enum CommandError {
+    /// Invalid quantization parameters.
+    #[error("quantize grid must be positive and strength and swing must be within 0..=1")]
+    InvalidQuantizeParameters,
     /// A typed but unavailable command was submitted.
     #[error("command {kind:?} is not available (planned phase: {planned_phase:?})")]
     NotAvailable {
@@ -51,6 +54,9 @@ pub enum CommandError {
         /// Rejected command kind.
         kind: CommandKind,
     },
+    /// A group request violates the group invariants.
+    #[error("invalid track group request")]
+    InvalidTrackGroup,
     /// A track index was out of bounds.
     #[error("track index {index} is out of bounds (track count: {count})")]
     TrackIndexOutOfBounds {
@@ -451,6 +457,12 @@ pub enum CommandKind {
     SetMediaStorage,
     /// Add an empty track.
     AddTrack,
+    /// Create a track output group.
+    CreateTrackGroup,
+    /// Remove a track output group.
+    UngroupTracks,
+    /// Change whether a group is collapsed.
+    SetTrackGroupCollapsed,
     /// Duplicate a selection with independent editable identifiers.
     DuplicateTracks,
     /// Reorder a track to a new index.
@@ -590,6 +602,9 @@ pub const COMMAND_KINDS: &[CommandKind] = &[
     CommandKind::AddMediaAsset,
     CommandKind::SetMediaStorage,
     CommandKind::AddTrack,
+    CommandKind::CreateTrackGroup,
+    CommandKind::UngroupTracks,
+    CommandKind::SetTrackGroupCollapsed,
     CommandKind::DuplicateTracks,
     CommandKind::ReorderTrack,
     CommandKind::DeleteTrack,
@@ -718,6 +733,7 @@ pub fn command_capability(kind: CommandKind) -> CommandCapability {
     let availability = CommandAvailability::Available;
     let permission_class = match kind {
         CommandKind::DeleteTrack
+        | CommandKind::UngroupTracks
         | CommandKind::DeleteClip
         | CommandKind::DeleteMarker
         | CommandKind::DeleteTempoChange
@@ -748,6 +764,8 @@ pub enum TrackParam {
     Mute(bool),
     /// Solo state.
     Solo(bool),
+    /// Pitch bend sensitivity in semitones, from 1 through 24.
+    PitchBendRange(#[schemars(range(min = 1, max = 24))] u8),
 }
 
 /// Duplicates a track selection in one reversible transaction.
@@ -780,6 +798,33 @@ pub enum Edge {
     Start,
     /// Timeline end.
     End,
+}
+
+/// Create a dedicated bus and assign tracks to it atomically.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CreateTrackGroup {
+    /// Caller-allocated bus identifier.
+    pub bus: TrackId,
+    /// Name of the new bus.
+    pub name: String,
+    /// Tracks assigned to the bus.
+    pub members: Vec<TrackId>,
+}
+
+/// Remove a group and its bus, restoring the members to the main output.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UngroupTracks {
+    /// Group bus identifier.
+    pub bus: TrackId,
+}
+
+/// Set a group's persisted track-list visibility.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SetTrackGroupCollapsed {
+    /// Group bus identifier.
+    pub bus: TrackId,
+    /// New collapsed state.
+    pub collapsed: bool,
 }
 
 /// v3 §3.2: add an empty deterministic track.
@@ -1469,9 +1514,18 @@ pub struct QuantizeNotes {
     /// List of notes to quantize.
     pub note_ids: Vec<Note>,
     /// Grid tick resolution.
+    #[schemars(with = "i64", range(min = 1))]
     pub grid: BeatTick,
     /// Strength of quantization between 0.0 and 1.0.
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub strength: f32,
+    /// Delay of odd grid points as a fraction of half a grid interval (0 to 1).
+    #[serde(default)]
+    #[schemars(range(min = 0.0, max = 1.0))]
+    pub swing: f32,
+    /// Quantize note ends as well as starts.
+    #[serde(default)]
+    pub quantize_end: bool,
 }
 
 /// Transpose MIDI notes in a clip.
@@ -1528,6 +1582,12 @@ pub enum Command {
     SetMediaStorage(SetMediaStorage),
     /// Add an empty track.
     AddTrack(AddTrack),
+    /// Create a group and its bus.
+    CreateTrackGroup(CreateTrackGroup),
+    /// Remove a group.
+    UngroupTracks(UngroupTracks),
+    /// Set group visibility.
+    SetTrackGroupCollapsed(SetTrackGroupCollapsed),
     /// Duplicate a selection atomically.
     DuplicateTracks(DuplicateTracks),
     /// Reorder a track.
@@ -1669,6 +1729,9 @@ enum PublishedCommandSchema {
     AddMediaAsset(AddMediaAsset),
     SetMediaStorage(SetMediaStorage),
     AddTrack(AddTrack),
+    CreateTrackGroup(CreateTrackGroup),
+    UngroupTracks(UngroupTracks),
+    SetTrackGroupCollapsed(SetTrackGroupCollapsed),
     /// Duplicate a selection atomically.
     DuplicateTracks(DuplicateTracks),
     ReorderTrack(ReorderTrack),
@@ -1839,6 +1902,8 @@ pub struct ClipState {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum DiffValue {
+    /// All persisted output groups.
+    TrackGroups(Vec<crate::TrackOutputGroup>),
     /// Full media-pool record.
     MediaAsset(MediaAsset),
     /// Full track state.
@@ -2056,6 +2121,13 @@ macro_rules! impl_command {
 }
 
 impl_command!(AddTrack, AddTrack, AddTrack);
+impl_command!(CreateTrackGroup, CreateTrackGroup, CreateTrackGroup);
+impl_command!(UngroupTracks, UngroupTracks, UngroupTracks);
+impl_command!(
+    SetTrackGroupCollapsed,
+    SetTrackGroupCollapsed,
+    SetTrackGroupCollapsed
+);
 impl_command!(DuplicateTracks, DuplicateTracks, DuplicateTracks);
 impl_command!(AddMediaAsset, AddMediaAsset, AddMediaAsset);
 impl_command!(SetMediaStorage, SetMediaStorage, SetMediaStorage);
@@ -2275,6 +2347,36 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
             let meter_map = project.meta().meter_map().delete_change(command.id)?;
             project.meta_mut().set_meter_map(meter_map)?;
         }
+        Command::CreateTrackGroup(command) => {
+            project
+                .tracks_mut()
+                .push(Track::new(command.bus, TrackKind::Bus, &command.name));
+            project.track_groups_mut().push(crate::TrackOutputGroup {
+                bus: command.bus,
+                members: command.members.clone(),
+                collapsed: false,
+            });
+        }
+        Command::UngroupTracks(command) => {
+            project
+                .track_groups_mut()
+                .retain(|group| group.bus != command.bus);
+            project
+                .tracks_mut()
+                .retain(|track| track.id() != command.bus);
+            project
+                .mixer_mut()
+                .sends_mut()
+                .retain(|route| route.source != command.bus && route.destination != command.bus);
+        }
+        Command::SetTrackGroupCollapsed(command) => {
+            let group = project
+                .track_groups_mut()
+                .iter_mut()
+                .find(|group| group.bus == command.bus)
+                .ok_or(CommandError::InvalidTrackGroup)?;
+            group.collapsed = command.collapsed;
+        }
         Command::DuplicateTracks(command) => project.duplicate_tracks(command)?,
         Command::AddTrack(command) => {
             project
@@ -2328,6 +2430,7 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
                 TrackParam::Pan(value) => track.set_pan(value),
                 TrackParam::Mute(value) => track.set_mute(value),
                 TrackParam::Solo(value) => track.set_solo(value),
+                TrackParam::PitchBendRange(value) => track.set_pitch_bend_range(value),
             }
         }
         Command::AddClip(command) => {
@@ -2828,15 +2931,31 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
             project.markers_mut().remove(index);
         }
         Command::QuantizeNotes(command) => {
-            let grid = command.grid;
+            let grid = command.grid.get() as f64;
             let strength = command.strength as f64;
+            let swing = command.swing as f64;
+            let quantize = |tick: i64| {
+                let value = tick as f64;
+                let index = (value / grid).floor() as i64;
+                let target = ((index - 1).max(0)..=index.saturating_add(1))
+                    .map(|i| (i as f64 + if i % 2 == 1 { swing * 0.5 } else { 0.0 }) * grid)
+                    .min_by(|a, b| {
+                        (a - value)
+                            .abs()
+                            .total_cmp(&(b - value).abs())
+                            .then_with(|| b.total_cmp(a))
+                    })
+                    .unwrap_or(value);
+                (value + (target - value) * strength).round().max(0.0) as i64
+            };
             replace_notes(project, command.clip_id, &command.note_ids, |mut note| {
-                let start_val = note.start.get() as f64;
-                let grid_val = grid.get() as f64;
-                let target = (start_val / grid_val).round() * grid_val;
-                let diff = target - start_val;
-                let new_start = (start_val + diff * strength).round() as i64;
-                note.start = BeatTick::new(new_start.max(0)).ok()?;
+                let old_end = note.start.get().saturating_add(note.len.get());
+                let new_start = quantize(note.start.get());
+                if command.quantize_end {
+                    let new_end = quantize(old_end).max(new_start.saturating_add(1));
+                    note.len = BeatTick::new(new_end.saturating_sub(new_start)).ok()?;
+                }
+                note.start = BeatTick::new(new_start).ok()?;
                 Some(note)
             })?;
         }
@@ -2902,6 +3021,10 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
         Command::SetMediaStorage(command) => {
             validate_media_storage(command)?;
         }
+        Command::CreateTrackGroup(command) => {
+            require_non_empty("track name", &command.name)?;
+        }
+        Command::UngroupTracks(_) | Command::SetTrackGroupCollapsed(_) => {}
         Command::DuplicateTracks(_) => {}
         Command::AddTrack(command) => {
             require_non_empty("track name", &command.name)?;
@@ -3118,12 +3241,13 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
         Command::QuantizeNotes(command) => {
             validate_notes(&command.note_ids)?;
             command.grid.validate()?;
-            if !command.strength.is_finite() || command.strength < 0.0 || command.strength > 1.0 {
-                return Err(ClipModelError::NonFiniteValue {
-                    field: "quantize strength",
-                    value: command.strength as f64,
-                }
-                .into());
+            if command.grid == BeatTick::ZERO
+                || !command.swing.is_finite()
+                || !(0.0..=1.0).contains(&command.swing)
+                || !command.strength.is_finite()
+                || !(0.0..=1.0).contains(&command.strength)
+            {
+                return Err(CommandError::InvalidQuantizeParameters);
             }
         }
         Command::TransposeNotes(command) => {
@@ -3246,6 +3370,38 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
         Command::DeleteMeterChange(command) => {
             project.meta().meter_map().delete_change(command.id)?;
         }
+        Command::CreateTrackGroup(command) => {
+            require_non_empty("track name", &command.name)?;
+            if project.track(command.bus).is_some()
+                || project
+                    .validate_track_group_selection(&command.members)
+                    .is_err()
+                || project
+                    .track_groups()
+                    .iter()
+                    .any(|group| group.members.iter().any(|id| command.members.contains(id)))
+            {
+                return Err(CommandError::InvalidTrackGroup);
+            }
+        }
+        Command::UngroupTracks(command) => {
+            if !project
+                .track_groups()
+                .iter()
+                .any(|group| group.bus == command.bus)
+            {
+                return Err(CommandError::InvalidTrackGroup);
+            }
+        }
+        Command::SetTrackGroupCollapsed(command) => {
+            if !project
+                .track_groups()
+                .iter()
+                .any(|group| group.bus == command.bus)
+            {
+                return Err(CommandError::InvalidTrackGroup);
+            }
+        }
         Command::DuplicateTracks(command) => {
             let mut copy = project.clone();
             copy.duplicate_tracks(command)?;
@@ -3266,6 +3422,13 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
         }
         Command::DeleteTrack(command) => {
             require_track(project, command.track)?;
+            if project
+                .track_groups()
+                .iter()
+                .any(|group| group.bus == command.track || group.members.contains(&command.track))
+            {
+                return Err(CommandError::InvalidTrackGroup);
+            }
         }
         Command::ReorderTrack(command) => {
             let count = project.tracks().len();
@@ -3773,15 +3936,20 @@ fn send_update_creates_cycle(project: &Project, update: &UpsertSend) -> bool {
             return false;
         }
         visited.push(current);
-        project
-            .mixer()
-            .sends()
-            .iter()
-            .filter(|route| {
-                route.source == current
-                    && !(route.source == update.source && route.destination == update.destination)
-            })
-            .any(|route| reaches(project, update, route.destination, target, visited))
+        let group_reaches_target = project.track_groups().iter().any(|group| {
+            group.members.contains(&current) && reaches(project, update, group.bus, target, visited)
+        });
+        group_reaches_target
+            || project
+                .mixer()
+                .sends()
+                .iter()
+                .filter(|route| {
+                    route.source == current
+                        && !(route.source == update.source
+                            && route.destination == update.destination)
+                })
+                .any(|route| reaches(project, update, route.destination, target, visited))
     }
 
     reaches(
@@ -3797,6 +3965,9 @@ fn command_kind(command: &Command) -> CommandKind {
     match command {
         Command::AddMediaAsset(_) => CommandKind::AddMediaAsset,
         Command::SetMediaStorage(_) => CommandKind::SetMediaStorage,
+        Command::CreateTrackGroup(_) => CommandKind::CreateTrackGroup,
+        Command::UngroupTracks(_) => CommandKind::UngroupTracks,
+        Command::SetTrackGroupCollapsed(_) => CommandKind::SetTrackGroupCollapsed,
         Command::AddTrack(_) => CommandKind::AddTrack,
         Command::DuplicateTracks(_) => CommandKind::DuplicateTracks,
         Command::ReorderTrack(_) => CommandKind::ReorderTrack,
@@ -3871,6 +4042,60 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
     let mut after = project.clone();
     if apply_command(command, &mut after).is_err() {
         return StructuredDiff::empty();
+    }
+
+    if matches!(
+        command,
+        Command::CreateTrackGroup(_)
+            | Command::UngroupTracks(_)
+            | Command::SetTrackGroupCollapsed(_)
+    ) {
+        let mut changes = vec![DiffChange {
+            target: DiffTarget::Project,
+            operation: DiffOperation::Set,
+            before: Some(DiffValue::TrackGroups(project.track_groups().to_vec())),
+            after: Some(DiffValue::TrackGroups(after.track_groups().to_vec())),
+            quantize_error_samples: None,
+        }];
+        if let Command::UngroupTracks(ungroup) = command {
+            for route in project
+                .mixer()
+                .sends()
+                .iter()
+                .filter(|route| route.source == ungroup.bus || route.destination == ungroup.bus)
+            {
+                changes.push(DiffChange {
+                    target: DiffTarget::Project,
+                    operation: DiffOperation::Delete,
+                    before: Some(DiffValue::SendRoute(route.clone())),
+                    after: None,
+                    quantize_error_samples: None,
+                });
+            }
+            changes.push(DiffChange {
+                target: DiffTarget::Track(ungroup.bus),
+                operation: DiffOperation::Delete,
+                before: project.track(ungroup.bus).cloned().map(DiffValue::Track),
+                after: None,
+                quantize_error_samples: None,
+            });
+        }
+        if let Command::CreateTrackGroup(create) = command {
+            changes.push(DiffChange {
+                target: DiffTarget::Track(create.bus),
+                operation: DiffOperation::Add,
+                before: None,
+                after: after.track(create.bus).cloned().map(DiffValue::Track),
+                quantize_error_samples: None,
+            });
+        }
+        return StructuredDiff {
+            impact: DiffImpact {
+                affected_entities: changes.len(),
+                destructive_effects: usize::from(matches!(command, Command::UngroupTracks(_))),
+            },
+            changes,
+        };
     }
 
     if let Command::DuplicateTracks(_) = command {
@@ -5160,6 +5385,10 @@ fn validate_track_param(value: TrackParam) -> Result<(), CommandError> {
             Pan::new(value.get())?;
         }
         TrackParam::Mute(_) | TrackParam::Solo(_) => {}
+        TrackParam::PitchBendRange(value) if !(1..=24).contains(&value) => {
+            return Err(ProjectError::InvalidPitchBendRange(value).into());
+        }
+        TrackParam::PitchBendRange(_) => {}
     }
     Ok(())
 }
@@ -5590,6 +5819,7 @@ fn read_track_param(track: &Track, template: TrackParam) -> TrackParam {
         TrackParam::Pan(_) => TrackParam::Pan(track.pan()),
         TrackParam::Mute(_) => TrackParam::Mute(track.mute()),
         TrackParam::Solo(_) => TrackParam::Solo(track.solo()),
+        TrackParam::PitchBendRange(_) => TrackParam::PitchBendRange(track.pitch_bend_range()),
     }
 }
 

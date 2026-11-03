@@ -12,6 +12,9 @@ use float_engine::{EngineService, ExportConfig, PlaybackMedia};
 use float_media::MediaBuffer;
 use uuid::Uuid;
 
+#[global_allocator]
+static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
+
 const SAMPLE_RATE: u32 = 48_000;
 
 /// Helper to construct a ProjectId.
@@ -647,4 +650,118 @@ fn metronome_beat_and_bar_grid_switches_at_meter_change_without_rt_allocations()
     assert!(new_eighth_note_beat > 0.0);
     assert_eq!(between_new_beats, 0.0);
     assert!(next_three_eight_bar > new_eighth_note_beat);
+}
+
+#[test]
+fn metronome_click_pitch_decay_and_spacing() {
+    let meta = ProjectMeta::with_meter_map(
+        7,
+        project_id(701),
+        SAMPLE_RATE,
+        float_core::TempoMap::constant(SAMPLE_RATE, 120.0).unwrap(),
+        MeterMap::constant(TimeSignature::new(4, 4).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let project = Project::new(meta, Vec::new(), MixerState::default(), Vec::new()).unwrap();
+    let mut service = EngineService::new(
+        float_core::CommandBus::new(project),
+        PlaybackMedia::new(),
+        128,
+    )
+    .unwrap();
+    service.transport().set_metronome_enabled(true);
+    service.transport().set_metronome_volume(1.0);
+    service.transport().play();
+    let mut processor = service.take_rt_processor().unwrap();
+    let mut samples = Vec::new();
+    for _ in 0..800 {
+        let mut block = [0.0_f32; 256];
+        assert_no_alloc::assert_no_alloc(|| processor.process(&mut block));
+        samples.extend_from_slice(&block);
+    }
+    if let Ok(path) = std::env::var("FLOAT_METRONOME_EVIDENCE") {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: SAMPLE_RATE,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(path, spec).unwrap();
+        for &sample in &samples {
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+    let mono: Vec<f32> = samples
+        .chunks_exact(2)
+        .map(|x| {
+            assert_eq!(x[0], x[1]);
+            x[0]
+        })
+        .collect();
+    for (start, lo, hi) in [(0, 1500.0, 2000.0), (24000, 1000.0, 1200.0)] {
+        let click = &mono[start..start + 4800];
+        let crossings = click[..960]
+            .windows(2)
+            .filter(|w| w[0] <= 0.0 && w[1] > 0.0)
+            .count();
+        let frequency = crossings as f32 / 0.02;
+        assert!(
+            (lo..=hi).contains(&frequency),
+            "frequency {frequency} at {start}"
+        );
+        let peak = click.iter().copied().map(f32::abs).fold(0.0, f32::max);
+        let last = click.iter().rposition(|x| x.abs() >= peak * 0.001).unwrap();
+        assert!(
+            (1440..=2400).contains(&last),
+            "-60 dB duration {} samples at {start}",
+            last
+        );
+        assert!(click[2400..].iter().all(|x| x.abs() < peak * 0.001));
+    }
+    for beat in 0..4 {
+        let start = beat * 24000;
+        assert!(
+            mono[start + 1..start + 64].iter().any(|x| x.abs() > 0.001),
+            "missing beat {beat}"
+        );
+        assert!(
+            mono[start + 4800..start + 24000]
+                .iter()
+                .all(|x| x.abs() < 0.001),
+            "extra click after beat {beat}"
+        );
+    }
+}
+
+#[test]
+fn metronome_click_crossing_callback_boundary_has_no_gap() {
+    let meta = ProjectMeta::with_meter_map(
+        7,
+        project_id(702),
+        SAMPLE_RATE,
+        float_core::TempoMap::constant(SAMPLE_RATE, 120.0).unwrap(),
+        MeterMap::constant(TimeSignature::new(4, 4).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let project = Project::new(meta, Vec::new(), MixerState::default(), Vec::new()).unwrap();
+    let mut service = EngineService::new(
+        float_core::CommandBus::new(project),
+        PlaybackMedia::new(),
+        128,
+    )
+    .unwrap();
+    service.transport().set_metronome_enabled(true);
+    service.transport().set_metronome_volume(1.0);
+    service.transport().play();
+    let mut processor = service.take_rt_processor().unwrap();
+    let mut samples = Vec::new();
+    for _ in 0..400 {
+        let mut block = [0.0_f32; 256];
+        assert_no_alloc::assert_no_alloc(|| processor.process(&mut block));
+        samples.extend(block.chunks_exact(2).map(|frame| frame[0]));
+    }
+    // Beat 1 starts 64 frames into a block, beat 2 at its beginning.
+    // Both normal clicks must be identical across subsequent block boundaries.
+    assert_eq!(&samples[24_000..26_400], &samples[48_000..50_400]);
 }

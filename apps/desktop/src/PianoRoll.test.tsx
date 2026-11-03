@@ -32,6 +32,7 @@ import { midiNoteMagicId } from "./partnerMagic";
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  localStorage.clear();
   document.body.innerHTML = "";
 });
 
@@ -77,6 +78,22 @@ describe("PianoRoll Coordinates and Helpers", () => {
       { ...note, start: 120 },
       { ...note, start: 240 },
     ], 0, 0, 240, 120)).toBeNull();
+  });
+
+  it("renders distinct fills for notes with different velocities", async () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
+      clip={makeMidiClip([{ start: 0, len: DEFAULT_NOTE_LEN, key: 127, velocity: 32 }, { start: DEFAULT_NOTE_LEN, len: DEFAULT_NOTE_LEN, key: 126, velocity: 127 }])}
+      busy={false} onApplyBatch={() => {}} playheadSample={0} playing={false} sampleRate={48_000}
+      tempoBpm={120} tempoChanges={[]} meterSegments={[]} snapMode="1/16" onSnapModeChange={() => {}} onAudition={() => {}} />
+    </I18nProvider>));
+    const notes = host.querySelectorAll<HTMLElement>(".grid-note");
+    expect(notes).toHaveLength(2);
+    expect(notes[0].style.backgroundColor).toBe("rgb(68, 165, 125)");
+    expect(notes[1].style.backgroundColor).toBe("rgb(225, 65, 45)");
+    await act(async () => root.unmount());
   });
 
   describe("Coordinate conversion", () => {
@@ -314,6 +331,40 @@ describe("PianoRoll Coordinates and Helpers", () => {
       await act(async () => host.querySelector<HTMLElement>('.keyboard-key[data-key="60"]')!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 })));
       expect(oldAudition).not.toHaveBeenCalled();
       expect(newAudition).toHaveBeenCalledWith(60, undefined);
+      await act(async () => root.unmount()); host.remove();
+    });
+
+    it("quantizes selected notes with Q without intercepting modified shortcuts", async () => {
+      const host = document.createElement("div"); document.body.append(host);
+      const root = createRoot(host);
+      const apply = vi.fn();
+      const note = { start: 0, len: DEFAULT_NOTE_LEN, key: 127, velocity: 96 };
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
+        clip={makeMidiClip([note])} busy={false} onApplyBatch={apply} playheadSample={0} playing={false}
+        sampleRate={48_000} tempoBpm={120} tempoChanges={[]} snapMode="off" onSnapModeChange={() => {}}
+      /></I18nProvider>));
+      const editor = host.querySelector<HTMLElement>(".piano-roll-container")!;
+      await act(async () => host.querySelector<HTMLElement>(".grid-notes-area")!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 4, clientY: 4 })));
+      await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "q", metaKey: true, bubbles: true, cancelable: true })));
+      expect(apply).not.toHaveBeenCalled();
+      await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "q", bubbles: true, cancelable: true })));
+      expect(apply).toHaveBeenCalledWith(expect.objectContaining({ commands: [{ kind: "quantize_notes", payload: { clip_id: "clip-1", note_ids: [note], grid: TICKS_PER_QUARTER / 4, strength: 1 } }] }));
+      await act(async () => root.unmount()); host.remove();
+    });
+
+    it("uses saved quantize settings for selected notes", async () => {
+      localStorage.setItem("float.quantize.preferences", JSON.stringify({ grid: "1/64t", strength: 0.5, swing: 0.75, quantizeEnd: true }));
+      const host = document.createElement("div"); document.body.append(host);
+      const root = createRoot(host);
+      const apply = vi.fn();
+      const note = { start: 0, len: DEFAULT_NOTE_LEN, key: 127, velocity: 96 };
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
+        clip={makeMidiClip([note])} pitchBendRange={12} busy={false} onApplyBatch={apply} playheadSample={0} playing={false}
+        sampleRate={48_000} tempoBpm={120} tempoChanges={[]} snapMode="off" onSnapModeChange={() => {}}
+      /></I18nProvider>));
+      await act(async () => host.querySelector<HTMLElement>(".grid-notes-area")!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 4, clientY: 4 })));
+      await act(async () => host.querySelector<HTMLElement>(".piano-roll-container")!.dispatchEvent(new KeyboardEvent("keydown", { key: "q", bubbles: true })));
+      expect(apply).toHaveBeenCalledWith(expect.objectContaining({ commands: [{ kind: "quantize_notes", payload: { clip_id: "clip-1", note_ids: [note], grid: 40_000, strength: 0.5, swing: 0.75, quantize_end: true } }] }));
       await act(async () => root.unmount()); host.remove();
     });
 
@@ -630,15 +681,19 @@ describe("PianoRoll Coordinates and Helpers", () => {
       const root = createRoot(host);
       const apply = vi.fn(() => false);
       await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
-        clip={makeMidiClip([{ start: 0, len: DEFAULT_NOTE_LEN, key: 60, velocity: 72 }])}
+        clip={makeMidiClip([{ start: 0, len: DEFAULT_NOTE_LEN, key: 127, velocity: 72 }])}
         busy={false} onApplyBatch={apply} playheadSample={0} playing={false} sampleRate={48_000}
         tempoBpm={120} tempoChanges={[]} snapMode="off" onSnapModeChange={() => {}}
       /></I18nProvider>));
+      const noteElement = host.querySelector<HTMLElement>(".grid-note")!;
+      const initialColor = noteElement.style.backgroundColor;
       const lane = host.querySelector<HTMLElement>(".velocity-timeline-wrapper")!;
       Object.defineProperty(lane, "getBoundingClientRect", { value: () => ({ left: 0, top: 0, right: 900, bottom: 100, width: 900, height: 100, x: 0, y: 0, toJSON() {} }) });
       await act(async () => lane.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 26, clientY: 40 })));
       await act(async () => lane.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, buttons: 1, clientX: 26, clientY: 30 })));
+      expect(noteElement.style.backgroundColor).not.toBe(initialColor);
       await act(async () => lane.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, button: 0, clientX: 26, clientY: 30 })));
+      expect(noteElement.style.backgroundColor).toBe(initialColor);
       expect(apply).toHaveBeenCalledTimes(1);
       expect(host.querySelector(".piano-ux-velocity-lane .piano-expression-lane-heading output")?.textContent).toBe("72");
       expect(host.querySelector<HTMLElement>(".velocity-bar")?.style.height).toBe(`${(72 / 127) * 100}%`);

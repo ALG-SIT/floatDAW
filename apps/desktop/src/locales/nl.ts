@@ -4,6 +4,9 @@ import type { MessageKey } from "./en";
 /** Dutch UI dictionary. Keys must exactly match the English dictionary. */
 export const nl: Record<MessageKey, string> = {
   ...en,
+  "timeline.menuJoin": "MIDI-regio’s samenvoegen",
+  "timeline.joinAudioReason": "Audioregio’s kunnen hier niet worden samengevoegd; gebruik Consolideren.",
+  "timeline.joinMidiReason": "Selecteer minstens twee muzikale MIDI-regio’s op één spoor met standaardinstellingen.",
   "track.addMasterDescription": "Laatste uitgangstrap. Een project heeft één master.",
   "track.addMasterExistingDescription": "Dit project heeft al een master. Die wordt geselecteerd.",
   "cmd.addMasterTrack": "Master-spoor toevoegen",

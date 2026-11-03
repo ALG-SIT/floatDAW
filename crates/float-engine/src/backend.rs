@@ -74,6 +74,8 @@ pub struct DeviceInfo {
     pub name: String,
     /// Whether this was the default output when enumerated.
     pub is_default_output: bool,
+    /// Maximum reported output channels, or None when unavailable.
+    pub max_output_channels: Option<u16>,
 }
 
 /// v3.2 §12 structured backend/device capabilities.
@@ -104,6 +106,8 @@ pub struct StreamRequest {
     pub sample_rate: u32,
     /// Requested output channels.
     pub channels: u16,
+    /// Physical channel assignment for the stereo master.
+    pub master_output: crate::MasterOutputMapping,
     /// Requested callback size in frames.
     pub block_size: u32,
     /// Preferred sample format; `None` chooses a backend-supported format.
@@ -119,6 +123,7 @@ impl StreamRequest {
             device_id: None,
             sample_rate,
             channels: 2,
+            master_output: crate::MasterOutputMapping::default(),
             block_size,
             sample_format: None,
             max_callback_frames: usize::try_from(block_size).unwrap_or(usize::MAX),

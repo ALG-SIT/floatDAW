@@ -1115,6 +1115,47 @@ mod runtime {
     }
 
     #[test]
+    fn committed_edit_reports_incomplete_plugin_capture() {
+        use float_core::{AddTrack, InsertEffect, InstanceId};
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot(directory.path());
+        let facade = &booted.facade;
+        let track = TrackId::from_uuid(Uuid::new_v4());
+        let instance = InstanceId::from_uuid(Uuid::new_v4());
+        facade
+            .apply_batch(Batch::new(
+                "missing plugin",
+                vec![
+                    Command::AddTrack(AddTrack {
+                        id: track,
+                        kind: TrackKind::Midi,
+                        name: "Missing".into(),
+                    }),
+                    Command::InsertEffect(InsertEffect {
+                        track,
+                        instance,
+                        plugin_id: "vst3:missing-capture-test".into(),
+                        at: 0,
+                    }),
+                ],
+            ))
+            .unwrap();
+        let result = facade
+            .agent_call(
+                "set_track_mix".into(),
+                json!({"track": "Missing", "gain_db": -3.0}),
+            )
+            .unwrap();
+        assert_eq!(result["outcome"], json!("committed_save_failed"));
+        assert_eq!(result["plugin_state_capture_incomplete"], json!(true));
+        assert_eq!(
+            result["plugin_state_capture_failed_instances"],
+            json!([instance])
+        );
+        assert!(result["history_entry_id"].is_u64());
+    }
+
+    #[test]
     fn shared_operations_commit_with_entry_ids_and_revisions() {
         let directory = tempfile::tempdir().unwrap();
         let booted = boot(directory.path());

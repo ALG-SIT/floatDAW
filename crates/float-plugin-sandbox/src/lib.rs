@@ -247,7 +247,11 @@ const PARAMETER_DOMAIN_KIND: usize = INPUT_RELEASE_ALL_PENDING + 4;
 const AU_PARAMETER_DOMAIN_COUNT: usize = PARAMETER_DOMAIN_KIND + 4;
 const AU_PARAMETER_DOMAINS_BASE: usize = (AU_PARAMETER_DOMAIN_COUNT + 4 + 7) & !7;
 const AU_PARAMETER_DOMAIN_CAPACITY: usize = 4096;
-const MAP_LEN: usize = AU_PARAMETER_DOMAINS_BASE + AU_PARAMETER_DOMAIN_CAPACITY * 24;
+// Sticky, mapping/session-bound evidence that accepted parameter controls were
+// retired without a DSP receipt. Included in the negotiated control envelope.
+const UNCERTAIN_PARAMETER_SEQUENCE: usize =
+    AU_PARAMETER_DOMAINS_BASE + AU_PARAMETER_DOMAIN_CAPACITY * 24;
+const MAP_LEN: usize = UNCERTAIN_PARAMETER_SEQUENCE + 8;
 const OUTPUT_HEADERS_BASE: usize = (MAP_LEN + 127) & !127;
 const OUTPUT_HEADERS_BYTES: usize = SANDBOX_RING_BLOCKS * protocol_v2::HEADER_BYTES;
 const V2_HEADERS_BASE: usize = OUTPUT_HEADERS_BASE + OUTPUT_HEADERS_BYTES;
@@ -652,6 +656,12 @@ pub enum SandboxError {
     /// The child exited or did not report readiness.
     #[error("sandbox process is not healthy")]
     Unhealthy,
+    /// Capture cannot prove application of parameter controls retired from this session.
+    #[error("sandbox capture incomplete: parameter controls retired at input {sequence}")]
+    RetiredParameterControls {
+        /// Input publication retired before the processor consumed its controls.
+        sequence: u64,
+    },
     /// A native processor worker unwound before returning a typed result.
     #[error("native processor worker panicked")]
     WorkerPanicked,
@@ -1988,6 +1998,7 @@ fn sandbox_error_diagnostic_category(
         SandboxError::Unhealthy if command_elapsed >= SANDBOX_STATE_TIMEOUT => "timeout",
         SandboxError::Unhealthy => "unavailable",
         SandboxError::WorkerPanicked => "worker_panicked",
+        SandboxError::RetiredParameterControls { .. } => "capture_incomplete",
         SandboxError::SharedMemory(_) | SandboxError::UnknownParameter(_) => "sandbox_error",
     }
 }
@@ -2180,6 +2191,9 @@ fn control_broker(context: ControlBrokerContext) {
                                 == generation
                                 && transport.output_owner_load(old_block)
                                     != protocol_v2::SlotOwner::Writing as u32;
+                            if still_same {
+                                transport.mark_retired_parameter_controls(old_block);
+                            }
                             transport.input_owner_store(
                                 old_block,
                                 if still_same {
@@ -2598,6 +2612,9 @@ impl SandboxGainChain {
                         == generation
                         && self.transport.output_owner_load(block)
                             != protocol_v2::SlotOwner::Writing as u32;
+                    if still_skipped {
+                        self.transport.mark_retired_parameter_controls(block);
+                    }
                     self.transport.input_owner_store(
                         block,
                         if still_skipped {
@@ -3709,6 +3726,7 @@ impl SandboxGainChain {
 
     /// Saves the VST3 plug-in state from the child process.
     pub fn save_state(&self) -> Result<Vec<u8>, SandboxError> {
+        self.transport.require_certain_parameter_controls()?;
         if !self.cross_process {
             return Ok(Vec::new());
         }
@@ -3742,6 +3760,7 @@ impl SandboxGainChain {
         if let Some(diagnostic) = diagnostic {
             self.finish_state_save_diagnostic(diagnostic, result_category);
         }
+        self.transport.require_certain_parameter_controls()?;
         result
     }
 
@@ -4313,7 +4332,12 @@ impl SandboxGainChain {
     fn settled_control_input_sequence(&self) -> Option<u64> {
         // Writing includes accepted events that have not yet been published;
         // Ready/Reading includes published controls not yet applied by the DSP.
-        if self.submission_gate.load(Ordering::Acquire) >> ADMITTED_SHIFT != 0
+        if self
+            .transport
+            .uncertain_parameter_sequence()
+            .load(Ordering::Acquire)
+            != 0
+            || self.submission_gate.load(Ordering::Acquire) >> ADMITTED_SHIFT != 0
             || (0..SANDBOX_RING_BLOCKS).any(|block| {
                 self.transport.input_owner_load(block) != protocol_v2::SlotOwner::Empty as u32
             })
@@ -4382,11 +4406,14 @@ impl SandboxGainChain {
     /// `clear_notes` clears external note ledgers; `input_unchanged` must observe
     /// live input at ingress, including input still waiting in a service queue.
     /// A failed attempt remains latched until another successful rebase and receipt.
+    /// Retired parameter controls fail closed for the processor session: this
+    /// path cannot prove their application and never clears them on later audio.
     pub fn rearm_input_gap_for_capture(
         &self,
         clear_notes: impl FnOnce(),
         input_unchanged: impl Fn() -> bool,
     ) -> Result<(), SandboxError> {
+        self.transport.require_certain_parameter_controls()?;
         if !self.has_input_gap() {
             return Ok(());
         }
@@ -4458,6 +4485,9 @@ impl SandboxGainChain {
                 .map_err(SandboxError::SharedMemory)
         };
         rebase?;
+        // The barrier itself may have retired controls. A newer clean output
+        // cannot prove that those earlier parameter writes reached the DSP.
+        self.transport.require_certain_parameter_controls()?;
         // Retire staged old MIDI as well as published input. The worker has sent
         // CC120/123 before rebase; old note-ons must never be replayed afterwards.
         let next = self.input_sequence.load(Ordering::Acquire) + 1;
@@ -8001,7 +8031,102 @@ fn run_vst3_processor_worker(
                     let _ = response.send("error VST3 reset must run on control thread".to_owned());
                 }
                 PluginWorkerCommand::SilenceAndAuthorizeRebase(response) => {
-                    let _ = response.send("error capture rebase unsupported for VST3".to_owned());
+                    let result = authorize_capture_rebase_after_silence(&transport, || {
+                        // VST3 CC120/123 may have no MIDI mapping. Send explicit
+                        // note-offs for every voice actually delivered by this worker.
+                        let held = events.held;
+                        let sustained = events.sustained;
+                        events.midi_len = 0;
+                        events.release_all(0);
+                        let result = (|| {
+                            while events.midi_len != 0 {
+                                processor.clear_parameter_changes();
+                                processor.clear_note_events();
+                                for event in events.midi_events() {
+                                    if !processor
+                                        .add_midi_event(
+                                            0,
+                                            event.data[0],
+                                            event.data[1],
+                                            event.data[2],
+                                        )
+                                        .map_err(|e| e.to_string())?
+                                    {
+                                        return Err("VST3 rejected a release event".to_owned());
+                                    }
+                                }
+                                // A queued VST3 event has no effect until process.
+                                // Discard the silent block's output; the worker owns
+                                // the processor and the publication barrier is held.
+                                for samples in
+                                    bus_input_left.iter_mut().chain(bus_input_right.iter_mut())
+                                {
+                                    samples[..64].fill(0.0);
+                                }
+                                let inputs: [float_vst3::Vst3InputBus<'_>; MAX_AUDIO_BUSES] =
+                                    std::array::from_fn(|index| {
+                                        let bus = bus_descriptor.inputs.get(index);
+                                        let channels = bus.map_or(2, |bus| bus.channels);
+                                        float_vst3::Vst3InputBus {
+                                            channels,
+                                            left: bus
+                                                .is_some_and(|bus| bus.active)
+                                                .then_some(&bus_input_left[index][..64]),
+                                            right: (channels == 2
+                                                && bus.is_some_and(|bus| bus.active))
+                                            .then_some(&bus_input_right[index][..64]),
+                                        }
+                                    });
+                                let mut left = bus_output_left.iter_mut();
+                                let mut right = bus_output_right.iter_mut();
+                                let mut outputs: [float_vst3::Vst3OutputBus<'_>; MAX_AUDIO_BUSES] =
+                                    std::array::from_fn(|index| {
+                                        let channels = bus_descriptor
+                                            .outputs
+                                            .get(index)
+                                            .map_or(2, |bus| bus.channels);
+                                        let left = &mut left.next().expect("fixed bus slot")[..64];
+                                        let right =
+                                            &mut right.next().expect("fixed bus slot")[..64];
+                                        float_vst3::Vst3OutputBus {
+                                            channels,
+                                            left,
+                                            right: if channels == 2 {
+                                                right
+                                            } else {
+                                                &mut right[..0]
+                                            },
+                                        }
+                                    });
+                                processor
+                                    .process_buses(
+                                        &inputs[..bus_descriptor.inputs.len().min(MAX_AUDIO_BUSES)],
+                                        &mut outputs
+                                            [..bus_descriptor.outputs.len().min(MAX_AUDIO_BUSES)],
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                events.midi_len = 0;
+                                events.flush_owed(0);
+                            }
+                            Ok(())
+                        })();
+                        if result.is_err() {
+                            for (channel, notes) in held.into_iter().enumerate() {
+                                events.held[channel] |= notes;
+                            }
+                            events.sustained |= sustained;
+                            events.owe_all_releases();
+                        }
+                        result
+                    });
+                    if result.is_ok() {
+                        last_sequence = transport.retired_input_sequence().load(Ordering::Acquire);
+                        event_cursor.delivered = last_sequence;
+                        event_cursor.recover_retired = false;
+                    }
+                    let _ = response.send(
+                        result.map_or_else(|error| format!("error {error}"), |_| "ok".to_owned()),
+                    );
                 }
                 PluginWorkerCommand::WindowClosed => {
                     transport.push_editor_event(SandboxEditorEvent {
@@ -9141,6 +9266,11 @@ pub fn run_vst3_audio_child_with_options(
                     editor_visible = false;
                     worker_request(&worker_tx, PluginWorkerCommand::Quit)
                 }
+                "silence_and_authorize_rebase" => worker_request_pumping(
+                    &worker_tx,
+                    PluginWorkerCommand::SilenceAndAuthorizeRebase,
+                    SANDBOX_CONTROL_TIMEOUT,
+                ),
                 "reset" => {
                     restart_vst3_component_on_main(&editor_host, &observer, &control_generation)
                         .map_or_else(|error| format!("error {error}"), |_| "ok".to_owned())
@@ -9500,12 +9630,7 @@ fn silence_and_authorize_capture_rebase(
     accepts_midi: bool,
     mut send_midi: impl FnMut(u8, u8, u8) -> Result<(), String>,
 ) -> Result<(), String> {
-    if !transport.begin_epoch_barrier() {
-        return Err("audio publications did not quiesce for the epoch barrier".to_owned());
-    }
-    // This command only silences notes. Never reset a vendor processor here:
-    // capture can repeat while a vendor is loading an instrument.
-    let result = (|| {
+    authorize_capture_rebase_after_silence(transport, || {
         if accepts_midi {
             for channel in 0..16_u8 {
                 for controller in [123, 120] {
@@ -9514,7 +9639,18 @@ fn silence_and_authorize_capture_rebase(
             }
         }
         Ok(())
-    })();
+    })
+}
+
+fn authorize_capture_rebase_after_silence(
+    transport: &SandboxTransport,
+    silence: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if !transport.begin_epoch_barrier() {
+        return Err("audio publications did not quiesce for the epoch barrier".to_owned());
+    }
+    // Never reset a vendor processor: it may still be loading an instrument.
+    let result = silence();
     if result.is_ok() {
         transport.retire_ready_inputs();
         transport
@@ -10473,6 +10609,8 @@ impl SandboxTransport {
     }
 
     fn initialize(&self, latency_samples: u32) {
+        self.uncertain_parameter_sequence()
+            .store(0, Ordering::Release);
         self.input_sequence().store(0, Ordering::Release);
         self.output_sequence().store(0, Ordering::Release);
         self.input_frames()
@@ -12163,6 +12301,34 @@ impl SandboxTransport {
         self.epoch_gate().store(0, Ordering::Release);
     }
 
+    fn uncertain_parameter_sequence(&self) -> &AtomicU64 {
+        self.atomic_u64(UNCERTAIN_PARAMETER_SEQUENCE)
+    }
+
+    fn require_certain_parameter_controls(&self) -> Result<(), SandboxError> {
+        let sequence = self.uncertain_parameter_sequence().load(Ordering::Acquire);
+        if sequence == 0 {
+            Ok(())
+        } else {
+            Err(SandboxError::RetiredParameterControls { sequence })
+        }
+    }
+
+    // Caller exclusively owns Reading for a generation being discarded, not
+    // applied. Keep the first uncertainty for this mapping's entire lifetime:
+    // later output/rebase/other parameters are not an application receipt.
+    fn mark_retired_parameter_controls(&self, block: usize) {
+        if self.param_event_count(block).load(Ordering::Acquire) != 0 {
+            let sequence = self.input_generation(block).load(Ordering::Acquire).max(1);
+            let _ = self.uncertain_parameter_sequence().compare_exchange(
+                0,
+                sequence,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
     fn retire_ready_inputs(&self) {
         self.retired_input_sequence().store(
             self.input_sequence().load(Ordering::Acquire),
@@ -12174,6 +12340,7 @@ impl SandboxTransport {
                 protocol_v2::SlotOwner::Ready,
                 protocol_v2::SlotOwner::Reading,
             ) {
+                self.mark_retired_parameter_controls(block);
                 self.input_owner_store(block, protocol_v2::SlotOwner::Empty);
             }
         }
@@ -15469,6 +15636,102 @@ mod editor_event_tests {
     }
 
     #[test]
+    fn real_vst3_gap_rearm_produces_fresh_capture_receipt() {
+        let Some(bundle) = std::env::var_os("FLOAT_TEST_VST3_REBASE_BUNDLE") else {
+            eprintln!("FLOAT_TEST_VST3_REBASE_BUNDLE unset; skipping real VST3 test");
+            return;
+        };
+        let host =
+            std::env::var_os("FLOAT_PLUGIN_HOST").expect("explicit worktree helper required");
+        let chain = SandboxGainChain::spawn_vst3(host, bundle, None).unwrap();
+        if chain.is_instrument() {
+            assert!(chain.push_note_event(SandboxNoteEvent {
+                channel: 0,
+                sample_offset: 0,
+                key: 60,
+                velocity: 100,
+                note_on: true,
+            }));
+        }
+        chain.process_block_rt(64);
+        std::thread::sleep(Duration::from_millis(100));
+        chain.render_cursor.fetch_add(64, Ordering::AcqRel);
+        chain.process_block_rt(64);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            chain.has_input_gap(),
+            "real helper must publish an InputGap"
+        );
+        assert!(chain.editor_capture_token().is_none());
+        chain.rearm_input_gap_for_capture(|| {}, || true).unwrap();
+        assert!(chain.editor_capture_token().is_some());
+        assert!(!chain.save_state().unwrap().is_empty());
+    }
+
+    #[test]
+    fn real_vst3_project_blob_reads_expected_parameter() {
+        let Some(blob) = std::env::var_os("FLOAT_TEST_VST3_PROJECT_BLOB") else {
+            return;
+        };
+        let host =
+            std::env::var_os("FLOAT_PLUGIN_HOST").expect("explicit worktree helper required");
+        let bundle = std::env::var_os("FLOAT_TEST_VST3_REBASE_BUNDLE").expect("bundle required");
+        let id: u32 = std::env::var("FLOAT_TEST_VST3_PARAMETER_ID")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let expected: f64 = std::env::var("FLOAT_TEST_VST3_PARAMETER_VALUE")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let chain = SandboxGainChain::spawn_vst3(host, bundle, None).unwrap();
+        chain.load_state(&std::fs::read(blob).unwrap()).unwrap();
+        let actual = chain.read_parameter(id).unwrap();
+        assert!(
+            (actual - expected).abs() < 1e-5,
+            "vendor state parameter {id}: expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn real_vst3_parameter_change_capture_survives_new_helper() {
+        let Some(bundle) = std::env::var_os("FLOAT_TEST_VST3_REBASE_BUNDLE") else {
+            return;
+        };
+        let host =
+            std::env::var_os("FLOAT_PLUGIN_HOST").expect("explicit worktree helper required");
+        let chain = SandboxGainChain::spawn_vst3(&host, &bundle, None).unwrap();
+        let parameter = chain
+            .plugin_parameters()
+            .iter()
+            .find(|p| p.step_count == 0 && p.min_plain < p.max_plain)
+            .unwrap();
+        let id = parameter.id;
+        let value = parameter.min_plain + (parameter.max_plain - parameter.min_plain) * 0.37;
+        let before = chain.save_state().unwrap();
+        assert!(chain.push_parameter_event(SandboxParameterEvent {
+            sample_offset: 0,
+            parameter_id: id,
+            value
+        }));
+        chain.process_block_rt(64);
+        std::thread::sleep(Duration::from_millis(100));
+        let changed = chain.save_state().unwrap();
+        assert_ne!(
+            before, changed,
+            "vendor component state must reflect the edit"
+        );
+        chain.shutdown_child_with_status();
+        let reopened = SandboxGainChain::spawn_vst3(&host, &bundle, None).unwrap();
+        reopened.load_state(&changed).unwrap();
+        let restored = reopened.save_state().unwrap();
+        assert_eq!(
+            changed, restored,
+            "fresh helper must retain the edited vendor state"
+        );
+    }
+
+    #[test]
     fn stopped_rearm_requires_fresh_clean_receipt_and_invalidates_old_token() {
         let chain = SandboxGainChain::local_fallback(0);
         chain.process_block_rt(64);
@@ -15500,6 +15763,162 @@ mod editor_event_tests {
         chain.process_block_rt(64);
         assert!(chain.editor_capture_token().is_none());
         assert!(!chain.editor_capture_token_is_current(token));
+    }
+
+    #[test]
+    fn rearm_must_not_lose_parameter_when_output_advances_past_retired_packet() {
+        let chain = gapped_capture_chain();
+        assert!(chain.push_parameter_event(SandboxParameterEvent {
+            sample_offset: 0,
+            parameter_id: 0,
+            value: 0.37,
+        }));
+        let abandoned = chain.advance_input_sequence().unwrap();
+        chain.capture_legacy_context(abandoned, 64);
+        chain
+            .transport
+            .write_input(abandoned, 64, &chain.input_block, true, None);
+        chain.transport.retire_ready_inputs();
+        chain.process_block_rt(64);
+        assert!(chain.transport.output_sequence().load(Ordering::Acquire) > abandoned);
+        // Accepted fail-closed contract: no exact application receipt exists,
+        // so re-arm and capture must explicitly refuse, not certify later audio.
+        assert!(matches!(
+            chain.rearm_input_gap_for_capture(|| panic!("must refuse before rebase"), || true),
+            Err(SandboxError::RetiredParameterControls { sequence }) if sequence == abandoned
+        ));
+        assert!(matches!(
+            chain.save_state(),
+            Err(SandboxError::RetiredParameterControls { sequence }) if sequence == abandoned
+        ));
+        assert!(chain.editor_capture_token().is_none());
+
+        // Slot reuse and fresh controls for another parameter cannot repair the
+        // missing write, nor may the host lose evidence when the ring wraps.
+        assert!(chain.push_parameter_event(SandboxParameterEvent {
+            sample_offset: 0,
+            parameter_id: 1,
+            value: 0.81,
+        }));
+        for _ in 0..SANDBOX_RING_BLOCKS + 1 {
+            chain.process_block_rt(64);
+        }
+        assert!(matches!(
+            chain.rearm_input_gap_for_capture(|| {}, || true),
+            Err(SandboxError::RetiredParameterControls { sequence }) if sequence == abandoned
+        ));
+        assert!(chain.editor_capture_token().is_none());
+        assert!(chain.save_state().is_err());
+
+        // Even a genuinely clean audio boundary after a worker-side rebase is
+        // not proof of the missing control. Refuse also when has_input_gap=false.
+        silence_and_authorize_capture_rebase(&chain.transport, false, |_, _, _| Ok(())).unwrap();
+        chain.process_block_rt(64);
+        assert!(!chain.has_input_gap());
+        assert!(chain.editor_capture_token().is_none());
+        assert!(matches!(
+            chain.rearm_input_gap_for_capture(|| {}, || true),
+            Err(SandboxError::RetiredParameterControls { sequence }) if sequence == abandoned
+        ));
+        assert!(chain.save_state().is_err());
+
+        // The watermark belongs to this processor session, not a global latch.
+        let healthy = SandboxGainChain::local_fallback(0);
+        healthy.process_block_rt(64);
+        assert!(healthy.editor_capture_token().is_some());
+        assert!(healthy.save_state().is_ok());
+    }
+
+    #[test]
+    fn rearm_barrier_refuses_parameters_it_retires_during_the_attempt() {
+        let chain = gapped_capture_chain();
+        assert!(chain.push_parameter_event(SandboxParameterEvent {
+            sample_offset: 0,
+            parameter_id: 0,
+            value: 0.37,
+        }));
+        let abandoned = chain.advance_input_sequence().unwrap();
+        chain.capture_legacy_context(abandoned, 64);
+        chain
+            .transport
+            .write_input(abandoned, 64, &chain.input_block, true, None);
+        chain.process_block_rt(64);
+        assert_eq!(
+            chain
+                .transport
+                .uncertain_parameter_sequence()
+                .load(Ordering::Acquire),
+            0
+        );
+        assert!(matches!(chain.rearm_input_gap_for_capture(|| {}, || true),
+            Err(SandboxError::RetiredParameterControls { sequence }) if sequence == abandoned));
+        assert!(chain.has_input_gap());
+        assert!(chain.editor_capture_token().is_none());
+        assert!(matches!(
+            chain.save_state(),
+            Err(SandboxError::RetiredParameterControls { .. })
+        ));
+    }
+
+    #[cfg(feature = "vst3-child")]
+    #[test]
+    fn real_vst3_retired_parameter_refuses_capture_after_later_dsp_receipt() {
+        let Some(bundle) = std::env::var_os("FLOAT_TEST_VST3_REBASE_BUNDLE") else {
+            return;
+        };
+        let host = std::env::var_os("FLOAT_PLUGIN_HOST").expect("same-tree helper required");
+        let chain = SandboxGainChain::spawn_vst3(host, bundle, None).unwrap();
+        let id = chain
+            .plugin_parameters()
+            .iter()
+            .find(|p| p.step_count == 0)
+            .unwrap()
+            .id;
+        let value = 0.73;
+        let saved = chain.save_state().unwrap();
+        assert!(!saved.is_empty());
+        let observer = SandboxTransport::open_observer(chain.transport.path()).unwrap();
+        observer
+            .restart_component_flags()
+            .fetch_or(RESTART_PAUSE_REQUEST, Ordering::AcqRel);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while observer.restart_component_flags().load(Ordering::Acquire) & RESTART_PAUSED == 0 {
+            assert!(Instant::now() < deadline, "worker pause timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(chain.push_parameter_event(SandboxParameterEvent {
+            sample_offset: 0,
+            parameter_id: id,
+            value,
+        }));
+        let abandoned = chain.advance_input_sequence().unwrap();
+        chain.capture_legacy_context(abandoned, 64);
+        chain
+            .transport
+            .write_input(abandoned, 64, &chain.input_block, true, None);
+        observer.retire_ready_inputs();
+        resume_vst3_worker(&observer);
+        chain.process_block_rt(64);
+        let fresh = chain.input_sequence.load(Ordering::Acquire);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while chain.transport.output_sequence().load(Ordering::Acquire) < fresh {
+            assert!(Instant::now() < deadline, "real DSP receipt timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(fresh > abandoned);
+        // The paused worker never owned the retired parameter packet; this
+        // later, parameter-free DSP receipt is deliberately not its receipt.
+        assert_eq!(
+            observer
+                .uncertain_parameter_sequence()
+                .load(Ordering::Acquire),
+            abandoned
+        );
+        assert!(matches!(chain.rearm_input_gap_for_capture(|| {}, || true),
+            Err(SandboxError::RetiredParameterControls { sequence }) if sequence == abandoned));
+        assert!(matches!(chain.save_state(),
+            Err(SandboxError::RetiredParameterControls { sequence }) if sequence == abandoned));
+        assert!(chain.editor_capture_token().is_none());
     }
 
     #[test]

@@ -23,16 +23,31 @@ pub(crate) fn capture_sandbox_targets(
         sandbox_boundaries: Vec::new(),
     };
     for target in targets {
-        if cancelled.load(Ordering::Acquire)
-            || !target
-                .editor_token
-                .is_some_and(|token| target.chain.editor_capture_token_is_current(token))
-            || !matches!(
-                target.chain.health(),
-                float_plugin_sandbox::PluginHealth::Available
-                    | float_plugin_sandbox::PluginHealth::BypassedUnhealthy
-            )
+        let reason = if cancelled.load(Ordering::Acquire) {
+            Some("cancelled")
+        } else if target.editor_token.is_none() {
+            Some("capture_token_unavailable")
+        } else if !target
+            .editor_token
+            .is_some_and(|token| target.chain.editor_capture_token_is_current(token))
         {
+            Some("capture_token_stale")
+        } else if !matches!(
+            target.chain.health(),
+            float_plugin_sandbox::PluginHealth::Available
+                | float_plugin_sandbox::PluginHealth::BypassedUnhealthy
+        ) {
+            Some("unhealthy")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            if std::env::var_os("FLOAT_SANDBOX_DIAGNOSTICS").is_some() {
+                eprintln!(
+                    "plugin_capture instance={:?} reason={reason}",
+                    target.effect.id()
+                );
+            }
             captured.failed_instances.push(target.effect.id());
             continue;
         }
@@ -50,7 +65,20 @@ pub(crate) fn capture_sandbox_targets(
                     token,
                 });
             }
-            Ok(_) | Err(_) => captured.failed_instances.push(target.effect.id()),
+            result => {
+                if std::env::var_os("FLOAT_SANDBOX_DIAGNOSTICS").is_some() {
+                    let reason = if result.is_ok() {
+                        "token_changed_during_save"
+                    } else {
+                        "save_state_error_see_sandbox_diagnostic"
+                    };
+                    eprintln!(
+                        "plugin_capture instance={:?} reason={reason}",
+                        target.effect.id()
+                    );
+                }
+                captured.failed_instances.push(target.effect.id());
+            }
         }
     }
     captured

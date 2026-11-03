@@ -158,9 +158,19 @@ fn default_export_tail_seconds() -> f32 {
 
 fn commands_are_mix_only(commands: &[Command]) -> bool {
     !commands.is_empty()
-        && commands
-            .iter()
-            .all(|command| matches!(command, Command::SetTrackParam(_) | Command::SetClipGain(_)))
+        && commands.iter().all(|command| {
+            matches!(
+                command,
+                Command::SetClipGain(_)
+                    | Command::SetTrackParam(float_core::SetTrackParam {
+                        value: float_core::TrackParam::Volume(_)
+                            | float_core::TrackParam::Pan(_)
+                            | float_core::TrackParam::Mute(_)
+                            | float_core::TrackParam::Solo(_),
+                        ..
+                    })
+            )
+        })
 }
 
 /// Forward commands of every history entry the next undo or redo would move.
@@ -3430,6 +3440,13 @@ impl EngineService {
         .with_confirmation(context.confirmed());
         let parameter_only = batch.commands.iter().all(|command| {
             !command.kind().is_structural()
+                && !matches!(
+                    command,
+                    Command::SetTrackParam(float_core::SetTrackParam {
+                        value: float_core::TrackParam::PitchBendRange(_),
+                        ..
+                    })
+                )
                 && matches!(
                     command,
                     Command::SetTrackParam(_)
@@ -3441,6 +3458,11 @@ impl EngineService {
                         | Command::SetCreativeIntentVector(_)
                 )
         });
+        let loop_only = !batch.commands.is_empty()
+            && batch
+                .commands
+                .iter()
+                .all(|command| matches!(command, Command::SetLoopRegion(_)));
         let mix_only = commands_are_mix_only(&batch.commands);
         let metadata_only = batch.commands.iter().all(|command| {
             matches!(
@@ -3508,6 +3530,9 @@ impl EngineService {
         };
         self.compiler
             .validate_self_clap_rebuild(self.bus.project(), draft.project())?;
+        if loop_only {
+            self.compiler.validate_music_loop_edit(draft.project())?;
+        }
         // An explicit preset load can reload native state even when the reference
         // equals the current one. Recovery likewise cannot reuse a failed graph.
         if self.compiler.is_semantic_self_clap_profile()
@@ -3589,7 +3614,7 @@ impl EngineService {
                 self.compiler
                     .compile(draft.project(), &self.media, self.next_generation)?,
             )
-        } else if parameter_only && !may_rebuild {
+        } else if loop_only || (parameter_only && !may_rebuild) {
             // A mix-only edit the live graph cannot apply already sets may_rebuild.
             None
         } else {
@@ -3628,6 +3653,11 @@ impl EngineService {
             self.runtime.publish_reserved(publication, graph);
             self.next_generation = self.next_generation.saturating_add(1);
             self.apply_committed_foreign_parameter_updates(&foreign_parameter_updates)?;
+        } else if loop_only {
+            let region = self.bus.project().loop_region();
+            self.runtime
+                .transport()
+                .set_loop(region.enabled(), region.start(), region.end());
         } else if let Some(edit) = queued_edit {
             // The serialized Service is the only producer. The consumer can only
             // free FIFO slots after preflight, so these sends cannot overflow.
@@ -4966,17 +4996,27 @@ impl EngineService {
     ) -> Result<HistoryMoveResult, EngineServiceError> {
         self.ensure_no_unsettled_native_editor_gestures()?;
         let epoch_commands = history_move_commands(&self.bus, true);
+        let loop_only = !epoch_commands.is_empty()
+            && epoch_commands
+                .iter()
+                .all(|command| matches!(command, Command::SetLoopRegion(_)));
         let mix_only = history_move_is_mix_only(&self.bus, true);
         let mut base = self.bus.clone();
         let mut candidate = base.clone();
         let mut result = candidate.undo(policy, confirmed)?;
         self.compiler
             .validate_self_clap_rebuild(self.bus.project(), candidate.project())?;
+        if loop_only {
+            self.compiler
+                .validate_music_loop_edit(candidate.project())?;
+        }
         let mix_only =
             mix_only && projects_differ_only_in_mix(self.bus.project(), candidate.project());
         // Permission/history validation above must succeed before capture has any
         // vendor or storage side effects. Rebase only on a detached CommandBus.
-        let capture = if !mix_only || !self.runtime.can_update_mix_parameters(candidate.project()) {
+        let capture = if !loop_only
+            && (!mix_only || !self.runtime.can_update_mix_parameters(candidate.project()))
+        {
             self.stage_live_states_for_edit(&mut base, &self.live_clap_instances())?
         } else {
             None
@@ -4990,9 +5030,10 @@ impl EngineService {
         } else {
             committed_foreign_parameter_updates(base.project(), candidate.project())
         };
-        let graph = if mix_only
-            && !self.strict_supported_profile
-            && self.runtime.can_update_mix_parameters(candidate.project())
+        let graph = if loop_only
+            || (mix_only
+                && !self.strict_supported_profile
+                && self.runtime.can_update_mix_parameters(candidate.project()))
         {
             None
         } else {
@@ -5017,6 +5058,11 @@ impl EngineService {
             self.runtime.publish_reserved(publication, graph);
             self.next_generation = self.next_generation.saturating_add(1);
             self.apply_committed_foreign_parameter_updates(&foreign_parameter_updates)?;
+        } else if loop_only {
+            let region = self.bus.project().loop_region();
+            self.runtime
+                .transport()
+                .set_loop(region.enabled(), region.start(), region.end());
         } else {
             debug_assert!(mix_only);
             let _updated = self.runtime.update_mix_parameters(self.bus.project());
@@ -5051,17 +5097,27 @@ impl EngineService {
     ) -> Result<HistoryMoveResult, EngineServiceError> {
         self.ensure_no_unsettled_native_editor_gestures()?;
         let epoch_commands = history_move_commands(&self.bus, false);
+        let loop_only = !epoch_commands.is_empty()
+            && epoch_commands
+                .iter()
+                .all(|command| matches!(command, Command::SetLoopRegion(_)));
         let mix_only = history_move_is_mix_only(&self.bus, false);
         let mut base = self.bus.clone();
         let mut candidate = base.clone();
         let mut result = candidate.redo(policy, confirmed)?;
         self.compiler
             .validate_self_clap_rebuild(self.bus.project(), candidate.project())?;
+        if loop_only {
+            self.compiler
+                .validate_music_loop_edit(candidate.project())?;
+        }
         let mix_only =
             mix_only && projects_differ_only_in_mix(self.bus.project(), candidate.project());
         // Permission/history validation above must succeed before capture has any
         // vendor or storage side effects. Rebase only on a detached CommandBus.
-        let capture = if !mix_only || !self.runtime.can_update_mix_parameters(candidate.project()) {
+        let capture = if !loop_only
+            && (!mix_only || !self.runtime.can_update_mix_parameters(candidate.project()))
+        {
             self.stage_live_states_for_edit(&mut base, &self.live_clap_instances())?
         } else {
             None
@@ -5075,9 +5131,10 @@ impl EngineService {
         } else {
             committed_foreign_parameter_updates(base.project(), candidate.project())
         };
-        let graph = if mix_only
-            && !self.strict_supported_profile
-            && self.runtime.can_update_mix_parameters(candidate.project())
+        let graph = if loop_only
+            || (mix_only
+                && !self.strict_supported_profile
+                && self.runtime.can_update_mix_parameters(candidate.project()))
         {
             None
         } else {
@@ -5102,6 +5159,11 @@ impl EngineService {
             self.runtime.publish_reserved(publication, graph);
             self.next_generation = self.next_generation.saturating_add(1);
             self.apply_committed_foreign_parameter_updates(&foreign_parameter_updates)?;
+        } else if loop_only {
+            let region = self.bus.project().loop_region();
+            self.runtime
+                .transport()
+                .set_loop(region.enabled(), region.start(), region.end());
         } else {
             debug_assert!(mix_only);
             let _updated = self.runtime.update_mix_parameters(self.bus.project());
@@ -5541,6 +5603,27 @@ impl EngineService {
         {
             if !successful_instances.contains(&effect.id()) {
                 failed_instances.push(effect.id());
+            }
+        }
+        if std::env::var_os("FLOAT_SANDBOX_DIAGNOSTICS").is_some() {
+            for track in bus.project().tracks() {
+                for effect in track.chain() {
+                    if effect.plugin_id().backend != PluginBackendKind::BuiltIn
+                        && !successful_instances.contains(&effect.id())
+                    {
+                        let reason = if captured.failed_instances.contains(&effect.id()) {
+                            "capture_rejected"
+                        } else {
+                            "no_capture_result"
+                        };
+                        eprintln!(
+                            "plugin_capture instance={:?} track={:?} plugin={:?} reason={reason}",
+                            effect.id(),
+                            track.name(),
+                            effect.plugin_id()
+                        );
+                    }
+                }
             }
         }
         failed_instances.sort_by_key(|instance| instance.as_uuid());
@@ -12083,18 +12166,36 @@ fn dispatch_plugin_capture(
         .runtime
         .sandbox_capture_targets(service.bus.project());
     for target in &mut origins {
-        if service
+        let controls_ready = service
             .runtime
-            .capture_controls_ready_for(target.effect.id())
-        {
-            target.editor_token = if service
+            .capture_controls_ready_for(target.effect.id());
+        if controls_ready {
+            let rearmed = service
                 .runtime
-                .rearm_sandbox_capture_guarded(target.effect.id())
-            {
+                .rearm_sandbox_capture_guarded(target.effect.id());
+            target.editor_token = if rearmed {
                 target.chain.editor_capture_token_after_settlement()
             } else {
                 None
             };
+            if target.editor_token.is_none()
+                && std::env::var_os("FLOAT_SANDBOX_DIAGNOSTICS").is_some()
+            {
+                let reason = if rearmed {
+                    "token_settlement_failed"
+                } else {
+                    "rearm_failed"
+                };
+                eprintln!(
+                    "plugin_capture instance={:?} reason={reason}",
+                    target.effect.id()
+                );
+            }
+        } else if std::env::var_os("FLOAT_SANDBOX_DIAGNOSTICS").is_some() {
+            eprintln!(
+                "plugin_capture instance={:?} reason=controls_not_ready",
+                target.effect.id()
+            );
         }
     }
     let job_targets = origins.clone();

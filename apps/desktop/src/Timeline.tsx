@@ -1,4 +1,6 @@
+import { DEFAULT_AUTOMATION_LANE_HEIGHT } from "./automationLaneHeight";
 import { readEditorPreferences, writeFollowPlayhead, subscribeEditorPreferences } from "./editorPreferences";
+import { quantizeRegionCommands, readQuantizePreferences } from "./quantizePreferences";
 import { Icon } from "./components/Icon";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
@@ -16,6 +18,7 @@ import {
   snapSample,
   resolveOverlaps,
   createCrossfadeCommands,
+  createMidiJoinCommands,
   type LocatedClip,
   type SnapMode,
 } from "./arrangementEditing";
@@ -98,6 +101,7 @@ interface Props {
   loopStart: number;
   loopEnd: number;
   expandedTrackIds: Set<string>;
+  automationLaneHeights?: Record<string, number>;
   parameterMetadata: ParameterMetadata[];
   onDroppedFiles?: (paths: string[], trackId: string | null, sample: number) => void;
   onToggleTempoLane?: () => void;
@@ -196,16 +200,15 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     return tracks.map((track) => {
       const isExpanded = expandedTrackIds.has(track.track_id);
       const top = currentTop;
-      const automationCount = isExpanded ? (track.automation?.length ?? 0) : 0;
-      const automationHeight = automationCount * 60; // 60px per lane
-      const height = LANE_HEIGHT_PX + automationHeight + (isExpanded ? 24 : 0);
+      const automationHeight = isExpanded ? (track.automation ?? []).reduce((sum, lane) => sum + (props.automationLaneHeights?.[lane.id] ?? DEFAULT_AUTOMATION_LANE_HEIGHT), 0) : 0;
+      const height = LANE_HEIGHT_PX + automationHeight + (isExpanded ? 40 : 0);
 
-      const lanes = (isExpanded ? (track.automation ?? []) : []).map((lane, idx) => {
-        return {
-          lane,
-          top: top + LANE_HEIGHT_PX + idx * 60,
-          height: 60,
-        };
+      let laneTop = top + LANE_HEIGHT_PX;
+      const lanes = (isExpanded ? (track.automation ?? []) : []).map((lane) => {
+        const height = props.automationLaneHeights?.[lane.id] ?? DEFAULT_AUTOMATION_LANE_HEIGHT;
+        const result = { lane, top: laneTop, height };
+        laneTop += height;
+        return result;
       });
 
       currentTop += height;
@@ -218,7 +221,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         lanes,
       };
     });
-  }, [tracks, expandedTrackIds, tempoLaneOpen]);
+  }, [tracks, expandedTrackIds, tempoLaneOpen, props.automationLaneHeights]);
 
   const loopDragStartRef = useRef<number | null>(null);
   const [loopDragStart, setLoopDragStart] = useState<number | null>(null);
@@ -735,12 +738,12 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       y: rulerRect ? event.clientY - rulerRect.top : event.clientY - rect.top,
     };
   };
-  const seekAt = useCallback((cssX: number) => {
+  const seekAt = useCallback((cssX: number, bypassSnap = false) => {
     const vp = buildViewport();
     if (!vp) return;
     const sample = Math.max(0, Math.round(xToSample(cssX * vp.dpr, vp)));
-    void invoke("transport_control", { action: { action: "seek", sample } });
-  }, [buildViewport]);
+    void invoke("transport_control", { action: { action: "seek", sample: quantize(sample, bypassSnap) } });
+  }, [buildViewport, quantize]);
   const hitTest = useCallback((cssX: number, cssY: number) => {
     if (cssY < RULER_HEIGHT_PX) return null;
     const vp = buildViewport();
@@ -769,15 +772,16 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     if (y < RULER_HEIGHT_PX) {
       seekingRef.current = true;
       const vp = buildViewport();
-      if (vp) {
+      const handle = (event.target as HTMLElement).closest<HTMLElement>("[data-loop-handle]")?.dataset.loopHandle;
+      if (vp && (event.shiftKey || handle)) {
         const sample = Math.max(0, Math.round(xToSample(x * vp.dpr, vp)));
-        const snapped = quantize(sample);
+        const snapped = handle === "start" ? loopEnd : handle === "end" ? loopStart : quantize(sample, event.altKey);
         loopDragStartRef.current = snapped;
         setLoopDragStart(snapped);
         setDraggedLoopEnd(snapped);
       }
       event.currentTarget.setPointerCapture(event.pointerId);
-      seekAt(x);
+      if (!event.shiftKey && !handle) seekAt(x, event.altKey);
       return;
     }
     const hit = hitTest(x, y);
@@ -797,7 +801,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       pointerStartY: event.clientY, deltaSamples: 0, trackDelta: 0, duplicate: event.altKey };
     event.currentTarget.setPointerCapture(event.pointerId);
     setDragVersion((n) => n + 1);
-  }, [buildViewport, quantize, hitTest, located, onSelectionChange, seekAt, selectedClipIds]);
+  }, [buildViewport, quantize, hitTest, located, onSelectionChange, seekAt, selectedClipIds, loopStart, loopEnd]);
 
   const onPointerMove = useCallback((event: React.PointerEvent) => {
     const { x, y } = pointerPosition(event);
@@ -808,7 +812,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       return;
     }
     if (seekingRef.current) {
-      seekAt(x);
+      if (loopDragStartRef.current === null) seekAt(x, event.altKey);
       if (loopDragStartRef.current !== null) {
         const vp = buildViewport();
         if (vp) {
@@ -891,7 +895,6 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         const endpoint = quantize(Math.max(0, Math.round(xToSample(x * vp.dpr, vp))), event.altKey);
         const start = Math.min(anchor, endpoint);
         const end = Math.max(anchor, endpoint);
-        seekAt(x);
         if (end > start) {
           onApplyBatch({
             label: t("cmd.setLoopRegion"),
@@ -1063,15 +1066,15 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     });
   }, [onApplyBatch]);
 
-  const toggleMute = useCallback((clipId: string) => {
-    const item = located.get(clipId);
-    if (!item) return;
-    const currentMuted = item.clip.muted ?? false;
+  const toggleMute = useCallback(() => {
+    const clips = selectedLocated();
+    if (!clips.length) return;
+    const muted = clips.some(item => !item.clip.muted);
     onApplyBatch({
-      label: currentMuted ? t("cmd.unmuteClip") : t("cmd.muteClip"),
-      commands: [{ kind: "set_clip_muted", payload: { clip_id: clipId, muted: !currentMuted } }]
+      label: muted ? t("cmd.muteClip") : t("cmd.unmuteClip"),
+      commands: clips.map(item => ({ kind: "set_clip_muted", payload: { clip_id: item.clip.clip_id, muted } }))
     });
-  }, [located, onApplyBatch]);
+  }, [selectedLocated, onApplyBatch]);
 
   const changeColor = useCallback((clipId: string, x: number, y: number) => {
     const item = located.get(clipId);
@@ -1349,6 +1352,13 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       {loopPixels && <div className="timeline-loop-highlight" aria-hidden="true"
         style={{ left: loopPixels.left, width: loopPixels.width,
           borderLeftWidth: loopPixels.startVisible ? 1 : 0, borderRightWidth: loopPixels.endVisible ? 1 : 0 }} />}
+      {loopEnabled && loopPixels && !draggingLoop && (["start", "end"] as const).map(edge =>
+        (edge === "start" ? loopPixels.startVisible : loopPixels.endVisible) && <div key={edge}
+          data-loop-handle={edge} title={edge === "start" ? "Loop start" : "Loop end"}
+          style={{ position: "absolute", zIndex: 7, top: 0, height: RULER_HEIGHT_PX, width: 10,
+            left: (edge === "start" ? loopPixels.left : loopPixels.left + loopPixels.width) - 5,
+            cursor: "ew-resize", background: "rgba(255, 165, 0, .65)" }} />
+      )}
       {playheadVisible && <div
         className="timeline-playhead"
         aria-hidden="true"
@@ -1395,9 +1405,21 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
             <button onClick={() => { duplicate(); setMenu(null); }}>{t("timeline.menuDuplicate")}</button>
             <button onClick={() => { split(); setMenu(null); }}>{t("timeline.menuSplit")}</button>
             <button onClick={() => { remove(); setMenu(null); }}>{t("timeline.menuDelete")}</button>
-            <button onClick={() => { toggleMute(menu.clipId!); setMenu(null); }}>{t("timeline.menuMute")}</button>
+            <button onClick={() => { toggleMute(); setMenu(null); }}>{t("timeline.menuMute")}</button>
             <button onClick={() => { changeColor(menu.clipId!, menu.x, menu.y); setMenu(null); }}>{t("timeline.menuColor")}</button>
             <button onClick={() => { toggleReverse(menu.clipId!); setMenu(null); }}>{t("timeline.menuReverse")}</button>
+            <button disabled={!quantizeRegionCommands(selectedLocated().map(item => item.clip), readQuantizePreferences()).length} onClick={() => {
+              const commands = quantizeRegionCommands(selectedLocated().map(item => item.clip), readQuantizePreferences());
+              if (commands.length) onApplyBatch({ label: t("cmd.quantizeMidiNotes"), commands });
+              setMenu(null);
+            }}>{t("piano.quantize")}</button>
+            <button disabled={!createMidiJoinCommands(selectedLocated(), timebase, () => "preview")}
+              title={selectedLocated().some(item => item.clip.content.type === "audio") ? t("timeline.joinAudioReason") : t("timeline.joinMidiReason")}
+              onClick={() => {
+                const commands = createMidiJoinCommands(selectedLocated(), timebase);
+                if (commands) onApplyBatch({ label: t("timeline.menuJoin"), commands });
+                setMenu(null);
+              }}>{t("timeline.menuJoin")}</button>
             <button disabled={selectedLocated().some((item) => item.clip.content.type !== "audio")
               || new Set(selectedLocated().map((item) => item.track.track_id)).size !== 1}
               onClick={() => { onConsolidate(selectedLocated().map((item) => item.clip.clip_id)); setMenu(null); }}>
@@ -1564,6 +1586,7 @@ const AutomationLaneView = ({
   buildViewport,
 }: AutomationLaneViewProps) => {
   const { t } = useI18n();
+  const [focusedPoint, setFocusedPoint] = useState<number | null>(null);
   const [draggedPoints, setDraggedPoints] = useState<AutomationPoint[] | null>(null);
   const [pointMenu, setPointMenu] = useState<{ index: number; expected: AutomationPoint; target: string; x: number; y: number } | null>(null);
   const [curveType, setCurveType] = useState<"linear" | "hold" | "bezier">("linear");
@@ -1757,6 +1780,7 @@ const AutomationLaneView = ({
   };
 
   const pointsToDraw = draggedPoints ?? lane.points;
+  const valueLabelPoint = draggedPoints && dragRef.current ? dragRef.current.index : focusedPoint;
   const pointsWithCoords = pointsToDraw.map((pt, idx) => {
     const sample = pointToSample(pt.at);
     const cx = sampleToXCss(sample);
@@ -1831,6 +1855,10 @@ const AutomationLaneView = ({
   return (
     <div
       className="automation-lane"
+      onPointerDown={event => event.stopPropagation()}
+      onPointerMove={event => event.stopPropagation()}
+      onPointerUp={event => event.stopPropagation()}
+      onPointerCancel={event => event.stopPropagation()}
       style={{
         position: "absolute",
         top,
@@ -1887,7 +1915,19 @@ const AutomationLaneView = ({
             fill="var(--surface-1)"
             stroke="var(--accent)"
             strokeWidth="2"
+            tabIndex={0}
+            role="button"
+            aria-label={`${t("automation.deletePoint")} · ${pt.val.toFixed(3)}`}
             style={{ cursor: "move" }}
+            onFocus={() => setFocusedPoint(pt.idx)}
+            onBlur={() => setFocusedPoint(null)}
+            onPointerEnter={() => setFocusedPoint(pt.idx)}
+            onPointerLeave={() => setFocusedPoint(null)}
+            onKeyDown={(event) => {
+              if (event.key !== "Delete" && event.key !== "Backspace") return;
+              event.preventDefault(); event.stopPropagation();
+              onApplyBatch({ label: t("cmd.deleteAutomationPoint"), commands: [{ kind: "delete_automation_point", payload: { target: commandTarget, point_index: pt.idx, expected: lane.points[pt.idx] } }] });
+            }}
             onPointerDown={(e) => {
               e.stopPropagation();
               if (e.button !== 0) return;
@@ -1900,6 +1940,7 @@ const AutomationLaneView = ({
             <title>{`Value: ${lane.target.kind === "track_pan" ? panToPercent(pt.val) : pt.val.toFixed(3)}`}</title>
           </circle>
         ))}
+        {valueLabelPoint !== null && pointsWithCoords[valueLabelPoint] && <text x={Math.max(4, pointsWithCoords[valueLabelPoint].cx + 8)} y={Math.max(12, pointsWithCoords[valueLabelPoint].cy - 8)} fill="var(--text-primary)" fontSize="11" pointerEvents="none">{lane.target.kind === "track_pan" ? panToPercent(pointsWithCoords[valueLabelPoint].val) : pointsWithCoords[valueLabelPoint].val.toFixed(3)}</text>}
       </svg>
     </div>
   );

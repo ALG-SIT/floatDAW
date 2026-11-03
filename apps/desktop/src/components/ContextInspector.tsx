@@ -40,6 +40,7 @@ function NoSelectionPanel() {
 
 interface TrackPanelProps {
   track: TrackDetail;
+  outputLabel?: string;
   sampleRate: number;
   busy: boolean;
   onApplyBatch: (batch: Batch) => void | boolean | Promise<boolean>;
@@ -74,6 +75,7 @@ export interface InspectorPluginActions {
 
 function TrackPanel({
   track,
+  outputLabel,
   sampleRate,
   busy,
   onApplyBatch,
@@ -245,10 +247,14 @@ function TrackPanel({
 
       <div className="ci-output-route" data-testid="ci-track-output">
         <span>{t("device.output")}</span>
-        <strong>{track.kind === "master" ? t("send.stereo") : t("track.kindMaster")}</strong>
+        <strong>{outputLabel ?? (track.kind === "master" ? t("send.stereo") : t("track.kindMaster"))}</strong>
       </div>
 
       {/* Shared mixer controls for the selected track. */}
+      {track.kind === "midi" && <label>{t("piano.bendRange")} <select aria-label={t("piano.bendRange")} disabled={busy} value={track.pitch_bend_range ?? 2} onChange={event => {
+        const value = Number(event.target.value);
+        void onApplyBatch({ label: t("piano.bendRange"), commands: [{ kind: "set_track_param", payload: { track: track.track_id, value: { type: "pitch_bend_range", value } } }] });
+      }}>{Array.from({ length: 24 }, (_, index) => <option key={index + 1} value={index + 1}>±{index + 1}</option>)}</select> {t("piano.semitones")}</label>}
       <div className="ci-channel-control-wrap" data-testid="ci-track-channel-controls">
         <TrackChannelControls
           key={track.track_id}
@@ -354,6 +360,7 @@ export type InspectorSelection =
 
 export interface ContextInspectorProps {
   selection: InspectorSelection;
+  outputLabel?: string;
   sampleRate: number;
   busy: boolean;
   onApplyBatch: (batch: Batch) => void | boolean | Promise<boolean>;
@@ -382,6 +389,7 @@ export interface ContextInspectorProps {
  */
 export function ContextInspector({
   selection,
+  outputLabel,
   sampleRate,
   busy,
   onApplyBatch,
@@ -395,6 +403,7 @@ export function ContextInspector({
     return (
       <TrackPanel
         track={selection.track}
+        outputLabel={outputLabel}
         sampleRate={sampleRate}
         busy={busy}
         onApplyBatch={onApplyBatch}

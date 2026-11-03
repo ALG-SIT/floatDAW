@@ -198,6 +198,9 @@ fn command_label(kind: CommandKind) -> &'static str {
         AddMediaAsset => "Add media",
         SetMediaStorage => "Change media storage",
         DuplicateTracks => "Duplicate tracks",
+        CreateTrackGroup => "Create track group",
+        UngroupTracks => "Ungroup tracks",
+        SetTrackGroupCollapsed => "Set group visibility",
         AddTrack => "Add track",
         ReorderTrack => "Reorder track",
         DeleteTrack => "Delete track",
@@ -290,7 +293,9 @@ fn command_scope(kind: CommandKind) -> ActionScope {
         | MoveMarker
         | RenameMarker
         | DeleteMarker => ActionScope::Project,
-        DuplicateTracks => ActionScope::Selection,
+        CreateTrackGroup | UngroupTracks | SetTrackGroupCollapsed | DuplicateTracks => {
+            ActionScope::Selection
+        }
         ReorderTrack | DeleteTrack | RenameTrack | SetTrackParam | UpsertSend | RemoveSend => {
             ActionScope::Track
         }

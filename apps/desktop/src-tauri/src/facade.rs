@@ -495,6 +495,8 @@ pub struct DesktopStateView {
     pub meter_segments: Vec<float_core::MeterSegment>,
     /// Complete Phase 0 track views.
     pub tracks: Vec<TrackDetail>,
+    /// Output groups and their members.
+    pub track_groups: Vec<float_core::TrackOutputGroup>,
     /// Mixer send routes, including pre/post-fader tap selection.
     pub sends: Vec<float_core::SendRoute>,
     /// Project-level markers.
@@ -1388,6 +1390,7 @@ impl DesktopFacade {
             tempo_changes: overview.tempo_segments,
             meter_segments: overview.meter_segments,
             tracks,
+            track_groups: snapshot.project().track_groups().to_vec(),
             sends: snapshot.project().mixer().sends().to_vec(),
             markers: snapshot.project().markers().to_vec(),
             history,

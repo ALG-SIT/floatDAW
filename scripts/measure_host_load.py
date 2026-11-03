@@ -78,7 +78,7 @@ def main():
                         help="SHA-256 of graph.rs captured before the release build, if included")
     parser.add_argument("--engine-source-binary-status", choices=["included", "excluded", "unknown"],
                         default="unknown", help="Whether graph.rs changes are reflected in these binaries")
-    parser.add_argument("--tracks", type=int, choices=[1, 8, 32], default=8)
+    parser.add_argument("--tracks", type=int, choices=[1, 8, 32, 64], default=8)
     parser.add_argument("--seconds", type=int, default=30)
     parser.add_argument("--song-seconds", type=float,
                         help="MIDI note/clip duration, independent of measured runtime (default: seconds + 12)")

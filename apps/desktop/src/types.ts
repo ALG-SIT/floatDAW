@@ -164,6 +164,7 @@ export interface TrackDetail {
   pan: number;
   mute: boolean;
   solo: boolean;
+  pitch_bend_range?: number;
   effects: EffectInstance[];
   plugin_health: PluginHealthView[];
   automation: AutomationLane[];
@@ -361,6 +362,7 @@ export interface AppSettings {
   };
   audio: {
     output_device: string | null;
+    master_output?: { mode: "stereo" | "mono"; first_channel: number };
     sample_rate: number | null;
     buffer_size: number | null;
     default_input_device: string | null;
@@ -395,6 +397,7 @@ export interface OutputDeviceView {
   id: string;
   name: string;
   is_default_output: boolean;
+  max_output_channels: number | null;
 }
 
 export type MediaStorageMode =
@@ -431,6 +434,8 @@ export interface MeterSegment {
   time_signature: { numerator: number; denominator: number };
 }
 
+export interface TrackGroup { bus: string; members: string[]; collapsed: boolean }
+
 export interface DesktopState {
   project_path: string;
   load_notice: string | null;
@@ -444,6 +449,7 @@ export interface DesktopState {
   tempo_changes: TempoChange[];
   meter_segments: MeterSegment[];
   tracks: TrackDetail[];
+  track_groups?: TrackGroup[];
   sends: SendRoute[];
   markers: MarkerDetail[];
   history: HistoryEntry[];
@@ -589,6 +595,9 @@ export interface Batch {
 }
 
 export type Command =
+  | { kind: "create_track_group"; payload: { bus: string; name: string; members: string[] } }
+  | { kind: "ungroup_tracks"; payload: { bus: string } }
+  | { kind: "set_track_group_collapsed"; payload: { bus: string; collapsed: boolean } }
   | {
       kind: "add_track";
       payload: { id: string; kind: "audio" | "midi" | "bus" | "master"; name: string };
@@ -621,6 +630,7 @@ export type Command =
         track: string;
         value:
           | { type: "volume"; value: number }
+          | { type: "pitch_bend_range"; value: number }
           | { type: "pan"; value: number }
           | { type: "mute"; value: boolean }
           | { type: "solo"; value: boolean };
@@ -806,7 +816,7 @@ export type Command =
     }
   | {
       kind: "quantize_notes";
-      payload: { clip_id: string; note_ids: MidiNote[]; grid: number; strength: number };
+      payload: { clip_id: string; note_ids: MidiNote[]; grid: number; strength: number; swing?: number; quantize_end?: boolean };
     }
   | {
       kind: "transpose_notes";

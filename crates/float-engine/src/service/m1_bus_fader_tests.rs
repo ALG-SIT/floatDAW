@@ -929,3 +929,144 @@ fn m1_bus_fader_composite_sends_and_automation_follow_content_time() {
         }
     }
 }
+
+#[test]
+fn track_group_routes_once_through_bus_and_respects_solo() {
+    use float_core::TrackOutputGroup;
+    const FRAMES: usize = 128;
+    let ids: Vec<_> = (0..5)
+        .map(|n| TrackId::from_uuid(uuid::Uuid::from_u128(0xabc00 + n)))
+        .collect();
+    let media_ids: Vec<_> = (0..3)
+        .map(|n| MediaId::from_uuid(uuid::Uuid::from_u128(0xabd00 + n)))
+        .collect();
+    let make_project = |solo: Option<usize>, mute_bus: bool| {
+        let mut tracks = Vec::new();
+        for n in 0..3 {
+            let clip = Clip::new(
+                ClipId::from_uuid(uuid::Uuid::from_u128(0xabe00 + n as u128)),
+                ClipPlacement::Absolute {
+                    start: SampleTime::ZERO,
+                },
+                ClipExtent::samples(FRAMES as i64).unwrap(),
+                ClipContent::Audio(
+                    AudioClipContent::new(
+                        media_ids[n],
+                        SampleTime::ZERO,
+                        FRAMES as i64,
+                        StretchMode::None,
+                    )
+                    .unwrap(),
+                ),
+                ClipFades::default(),
+                Db::UNITY,
+            )
+            .unwrap();
+            tracks.push(Track::from_parts(
+                ids[n],
+                TrackKind::Audio,
+                "source",
+                vec![clip],
+                vec![],
+                vec![],
+                TrackMixState {
+                    solo: solo == Some(n),
+                    ..Default::default()
+                },
+            ));
+        }
+        // CreateTrackGroup appends the bus after every existing track, including master.
+        tracks.push(Track::new(ids[4], TrackKind::Master, "master"));
+        tracks.push(Track::from_parts(
+            ids[3],
+            TrackKind::Bus,
+            "group",
+            vec![],
+            vec![],
+            vec![],
+            TrackMixState {
+                volume: Db::new(-6.0).unwrap(),
+                solo: solo == Some(3),
+                mute: mute_bus,
+                ..Default::default()
+            },
+        ));
+        Project::new(
+            ProjectMeta::new(
+                1,
+                ProjectId::from_uuid(uuid::Uuid::from_u128(0xabfff)),
+                48000,
+                TempoMap::constant(48000, 120.0).unwrap(),
+                TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+            tracks,
+            MixerState::with_sends(Some(ids[4]), vec![]),
+            media_ids
+                .iter()
+                .map(|id| {
+                    MediaAsset::new(
+                        *id,
+                        None,
+                        "media/proxy/a.wav",
+                        "A",
+                        MediaStorageMode::ProxyOnlyRecovered,
+                    )
+                })
+                .collect(),
+        )
+        .unwrap()
+        .with_track_groups(vec![TrackOutputGroup {
+            bus: ids[3],
+            members: vec![ids[0], ids[1]],
+            collapsed: false,
+        }])
+        .unwrap()
+    };
+    let media: PlaybackMedia = media_ids
+        .iter()
+        .enumerate()
+        .map(|(n, id)| {
+            (
+                *id,
+                MediaBuffer::new(
+                    Arc::<[f32]>::from(vec![(n + 1) as f32 * 0.01; FRAMES * 2]),
+                    2,
+                    48000,
+                )
+                .unwrap(),
+            )
+        })
+        .collect();
+    let gain = 10.0_f32.powf(-6.0 / 20.0);
+    for (solo, muted, expected) in [
+        (None, false, 0.03 * gain + 0.03),
+        (Some(3), false, 0.03 * gain),
+        (Some(0), false, 0.01 * gain),
+        (Some(2), false, 0.03),
+        (None, true, 0.03),
+    ] {
+        for semantic in [false, true] {
+            let bus = CommandBus::new(make_project(solo, muted));
+            let mut service = if semantic {
+                EngineService::new_with_semantic_bus_fader_profile(bus, media.clone(), 16)
+            } else {
+                EngineService::new(bus, media.clone(), 16)
+            }
+            .unwrap();
+            let samples = service.render_current(0, FRAMES as u64).unwrap().samples;
+            service.transport().play();
+            let mut rt = service.take_rt_processor().unwrap();
+            let mut callback = vec![0.0; FRAMES * 2];
+            for chunk in callback.chunks_mut(26) {
+                rt.process(chunk);
+            }
+            for sample in samples.iter().chain(&callback) {
+                assert!(
+                    (sample - expected).abs() < 1e-6,
+                    "semantic={semantic} solo={solo:?} mute={muted}: {sample} != {expected}"
+                );
+            }
+        }
+    }
+}

@@ -24,6 +24,104 @@ fn project(pool: Vec<MediaAsset>) -> Project {
 }
 
 #[test]
+fn grouped_template_save_and_instantiate_preserve_routing_and_state() {
+    use float_core::*;
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    let id = |n| TrackId::from_uuid(uuid::Uuid::from_u128(n));
+    let state = float_persist::store_plugin_state(&source, b"bus effect state").unwrap();
+    let effect: EffectInstance = serde_json::from_value(serde_json::json!({
+        "id": InstanceId::from_uuid(uuid::Uuid::from_u128(8)),
+        "plugin_id": {"backend":"vst3", "id":"fixture"},
+        "stable_slot_id":"bus-slot", "params":{"vst3:0":0.25},
+        "enabled":false, "state_ref":state, "media_slots":[]
+    }))
+    .unwrap();
+    let len = BeatTick::new(960).unwrap();
+    let clip = Clip::new(
+        ClipId::from_uuid(uuid::Uuid::from_u128(7)),
+        ClipPlacement::Musical {
+            start: BeatTick::ZERO,
+        },
+        ClipExtent::Musical { len },
+        ClipContent::Midi(MidiClipContent {
+            notes: vec![],
+            events: vec![],
+            local_start: BeatTick::ZERO,
+            local_len: len,
+        }),
+        ClipFades::default(),
+        Db::UNITY,
+    )
+    .unwrap();
+    let tracks = vec![
+        Track::with_clips(
+            id(1),
+            TrackKind::Midi,
+            "member",
+            vec![clip],
+            TrackMixState::default(),
+        ),
+        Track::new(id(2), TrackKind::Audio, "other member"),
+        Track::from_parts(
+            id(3),
+            TrackKind::Bus,
+            "bus",
+            vec![],
+            vec![effect],
+            vec![],
+            TrackMixState {
+                volume: Db::new(-6.0).unwrap(),
+                ..TrackMixState::default()
+            },
+        ),
+    ];
+    let group = TrackOutputGroup {
+        bus: id(3),
+        members: vec![id(1), id(2)],
+        collapsed: true,
+    };
+    let original = Project::new(
+        project(vec![]).meta().clone(),
+        tracks,
+        MixerState::default(),
+        vec![],
+    )
+    .unwrap()
+    .with_track_groups(vec![group.clone()])
+    .unwrap();
+    let template_dir = root.path().join("template");
+    let saved = copy_project_snapshot(&source, &original, &template_dir, "test").unwrap();
+    assert_eq!(saved.tracks().len(), 3);
+    assert_eq!(
+        saved.track_groups(),
+        std::slice::from_ref(&group),
+        "template save lost output routing groups"
+    );
+    let loaded = float_persist::load_project(&template_dir)
+        .into_loaded()
+        .unwrap();
+    let instance_dir = root.path().join("instance");
+    let instance =
+        copy_project_snapshot(&template_dir, loaded.project(), &instance_dir, "test").unwrap();
+    let reopened = float_persist::load_project(&instance_dir)
+        .into_loaded()
+        .unwrap();
+    for copy in [&saved, loaded.project(), &instance, reopened.project()] {
+        assert_eq!(copy.track_groups(), std::slice::from_ref(&group));
+        assert_eq!(copy.tracks(), original.tracks());
+        assert_eq!(copy.mixer(), original.mixer());
+        assert_ne!(copy.meta().project_id(), original.meta().project_id());
+    }
+    assert_ne!(instance.meta().project_id(), saved.meta().project_id());
+    assert_eq!(
+        float_persist::load_plugin_state(&instance_dir, &state).unwrap(),
+        b"bus effect state"
+    );
+}
+
+#[test]
 fn copy_has_fresh_identity_and_no_source_session_or_history() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("source");

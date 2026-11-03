@@ -700,6 +700,73 @@ fn destructive_command_is_rejected_or_requires_confirmation() {
 }
 
 #[test]
+fn midi_join_batch_enforces_delete_permission_and_restores_exact_snapshots() {
+    let before = project(vec![midi_track(
+        2,
+        vec![
+            midi_clip(20, 100, 100, vec![midi_note(0, 20, 60, 90)]),
+            midi_clip(21, 300, 100, vec![midi_note(10, 20, 62, 90)]),
+        ],
+        "MIDI",
+    )]);
+    let batch = Batch::new(
+        "Join",
+        vec![
+            Command::DeleteClip(DeleteClip { clip: clip_id(20) }),
+            Command::DeleteClip(DeleteClip { clip: clip_id(21) }),
+            Command::AddClip(AddClip {
+                track: track_id(2),
+                clip: clip_id(22),
+                placement: ClipPlacement::Musical {
+                    start: BeatTick::new(100).unwrap(),
+                },
+                extent: ClipExtent::Musical {
+                    len: BeatTick::new(300).unwrap(),
+                },
+                content: ClipContent::Midi(MidiClipContent {
+                    notes: vec![midi_note(0, 20, 60, 90), midi_note(210, 20, 62, 90)],
+                    events: vec![],
+                    local_start: BeatTick::ZERO,
+                    local_len: BeatTick::new(300).unwrap(),
+                }),
+            }),
+        ],
+    );
+    let mut bus = CommandBus::new(before.clone());
+    let safe = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+    assert_eq!(
+        bus.apply_batch(batch.clone(), user_context(1, safe))
+            .unwrap_err(),
+        CommandError::DestructiveNotAllowed
+    );
+    assert_eq!(bus.project(), &before);
+    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 16);
+    assert_eq!(
+        bus.apply_batch(batch.clone(), user_context(2, policy.clone()))
+            .unwrap_err(),
+        CommandError::ConfirmationRequired {
+            kind: Some(CommandKind::DeleteClip)
+        }
+    );
+    assert_eq!(bus.project(), &before);
+    bus.apply_batch(
+        batch,
+        user_context(3, policy.clone()).with_confirmation(true),
+    )
+    .unwrap();
+    let after = bus.project().clone();
+    assert_eq!(after.track(track_id(2)).unwrap().clips().len(), 1);
+    assert!(bus.undo(&policy, false).is_err());
+    assert_eq!(bus.project(), &after);
+    bus.undo(&policy, true).unwrap();
+    assert_eq!(bus.project(), &before);
+    assert!(bus.redo(&policy, false).is_err());
+    assert_eq!(bus.project(), &before);
+    bus.redo(&policy, true).unwrap();
+    assert_eq!(bus.project(), &after);
+}
+
+#[test]
 fn result_diff_can_make_a_safe_command_destructive() {
     let track = audio_track(2, vec![audio_clip(20, 0, 48_000)]);
     let mut bus = CommandBus::new(project(vec![track]));

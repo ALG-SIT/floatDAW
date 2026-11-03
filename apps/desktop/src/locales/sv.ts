@@ -4,6 +4,15 @@ import type { MessageKey } from "./en";
 /** Swedish UI dictionary. Keys must exactly match the English dictionary. */
 export const sv: Record<MessageKey, string> = {
   ...en,
+  "timeline.menuJoin": "Slå ihop MIDI-regioner",
+  "timeline.joinAudioReason": "Ljudregioner kan inte slås ihop här; använd Konsolidera.",
+  "timeline.joinMidiReason": "Välj minst två musikaliska MIDI-regioner på ett spår med standardinställningar.",
+  "trackGroup.create": "Skapa grupp",
+  "trackGroup.confirmUngroup": "Ta bort gruppbuss, insatser och sändningar? Bekräfta",
+  "trackGroup.ungroup": "Dela upp grupp",
+  "trackGroup.defaultName": "Grupp",
+  "trackGroup.expand": "Expandera grupp",
+  "trackGroup.collapse": "Fäll ihop grupp",
   "track.addMasterDescription": "Sista utgångssteget. Ett projekt har en master.",
   "track.addMasterExistingDescription": "Projektet har redan en master. Den markeras.",
   "cmd.addMasterTrack": "Lägg till masterspår",

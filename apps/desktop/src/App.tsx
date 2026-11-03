@@ -1,3 +1,5 @@
+import { canCreateTrackGroup, visibleGroupTracks } from "./trackGroups";
+import { clampAutomationLaneHeight, readAutomationLaneHeights, writeAutomationLaneHeights } from "./automationLaneHeight";
 import { useTrackSelection, bulkTrackTargets, makeBulkTrackToggle, makeBulkPluginInsert, isTrackControl, type TrackSelectionModifiers } from "./trackSelection";
 import "./track-selection.css";
 import { TempoLane } from "./components/TempoLane";
@@ -38,6 +40,7 @@ import {
 import { initialUiState, reduceUiState } from "./state";
 import Timeline, { TimelineRef } from "./Timeline";
 import { PianoRoll } from "./PianoRoll";
+import { selectedPianoRegions } from "./pianoRegions";
 import { type SnapMode } from "./arrangementEditing";
 import Knob from "./components/Knob";
 import { TrackChannelControls } from "./components/TrackChannelControls";
@@ -832,13 +835,34 @@ function builtinInstrumentBrowserEntries(t: TranslateFn): BuiltinPluginBrowserEn
   }));
 }
 
+function catalogEntryForEffect(effect: TrackDetail["effects"][number], catalog: PluginCatalogEntry[]): PluginCatalogEntry | undefined {
+  const backend = effect.plugin_id.backend === "built_in" ? "builtin" : effect.plugin_id.backend;
+  const exact = catalog.find(plugin => plugin.id === `${backend}:${effect.plugin_id.id}`);
+  if (exact) {
+    // Scan failures synthesize an effect role without inspecting a descriptor.
+    if (exact.backend === "vst3" && !exact.available && exact.bundle_path != null && exact.id === `vst3:${exact.bundle_path}`) return undefined;
+    return exact;
+  }
+  if (backend !== "vst3") return undefined;
+  const candidates = catalog.filter(plugin => plugin.backend === "vst3" && plugin.bundle_path === effect.plugin_id.id);
+  return candidates.length === 1 && candidates[0].available === true ? candidates[0] : undefined;
+}
+
+function auComponentRole(effect: TrackDetail["effects"][number]): "instrument" | "effect" | undefined {
+  if (effect.plugin_id.backend !== "au") return undefined;
+  const parts = effect.plugin_id.id.split(":");
+  if (parts.length !== 3 || parts.some(part => part.length !== 4)) return undefined;
+  if (parts[0] === "aumu") return "instrument";
+  if (parts[0] === "aufx" || parts[0] === "aumf") return "effect";
+  return undefined;
+}
+
 export function isInstrumentEffect(
   effect: TrackDetail["effects"][number],
   catalog: PluginCatalogEntry[] = [],
 ): boolean {
   if (effect.plugin_id.id in BUILTIN_INSTRUMENT_TITLES) return true;
-  const backend = effect.plugin_id.backend === "built_in" ? "builtin" : effect.plugin_id.backend;
-  return catalog.some((plugin) => plugin.id === `${backend}:${effect.plugin_id.id}` && plugin.role === "instrument");
+  return (catalogEntryForEffect(effect, catalog)?.role ?? auComponentRole(effect)) === "instrument";
 }
 
 /** Only classify plug-ins whose role is known; missing catalog entries stay separate. */
@@ -846,9 +870,8 @@ export function isEffectRoleKnown(effect: TrackDetail["effects"][number], catalo
   if (effect.plugin_id.backend === "built_in" && (
     effect.plugin_id.id in BUILTIN_INSTRUMENT_TITLES || BUILTIN_EFFECT_CATALOG.some(item => item.id === effect.plugin_id.id)
   )) return true;
-  const backend = effect.plugin_id.backend === "built_in" ? "builtin" : effect.plugin_id.backend;
-  return catalog.some(plugin => plugin.id === `${backend}:${effect.plugin_id.id}` &&
-    (plugin.role === "instrument" || plugin.role === "effect" || plugin.role === "midi_effect"));
+  const role = catalogEntryForEffect(effect, catalog)?.role ?? auComponentRole(effect);
+  return role === "instrument" || role === "effect" || role === "midi_effect";
 }
 
 /** Get localized or clean display name for any effect (built-in instrument, built-in effect, catalog plugin, or AU/VST3) */
@@ -873,6 +896,7 @@ export function getEffectDisplayName(
 
 export const DESTRUCTIVE_COMMAND_KINDS = new Set<string>([
   "delete_track",
+  "ungroup_tracks",
   "delete_clip",
   "delete_marker",
   "delete_tempo_change",
@@ -1531,6 +1555,14 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const handlePluginCatalogChange = useCallback((catalog: PluginCatalogSnapshot) => {
     setPluginNames(catalog.plugins);
   }, []);
+  const [automationLaneHeights, setAutomationLaneHeights] = useState(readAutomationLaneHeights);
+  const resizeAutomationLane = (id: string, height: number) => {
+    setAutomationLaneHeights(previous => {
+      const next = { ...previous, [id]: clampAutomationLaneHeight(height) };
+      writeAutomationLaneHeights(next);
+      return next;
+    });
+  };
   const [expandedTrackIds, setExpandedTrackIds] = useState<Set<string>>(() => new Set());
   const [refineFeedback, setRefineFeedback] = useState<Record<string, string>>({});
   const [refineRouting, setRefineRouting] = useState<Record<string, "replace" | "extend" | "adjust">>({});
@@ -1625,7 +1657,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     }
     const initialEditorHeight = typeof window !== "undefined" ? window.innerHeight : 800;
     // Give the vertical channel layout room while retaining a usable timeline on short windows.
-    const defaultHeight = Math.max(PIANO_ROLL_MIN_DOCK_HEIGHT, Math.min(680, Math.round(initialEditorHeight * 0.6)));
+    const defaultHeight = Math.max(PIANO_ROLL_MIN_DOCK_HEIGHT, Math.min(400, Math.round(initialEditorHeight * 0.4)));
     return clampBottomHeight(saved ?? defaultHeight, initialEditorHeight);
   });
 
@@ -1723,6 +1755,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const trackSelection = useTrackSelection(tracks, ui.project?.project_path);
   const selectedTrackId = trackSelection.active;
   const selectedTrackIds = trackSelection.ids;
+  const trackGroups = ui.project?.track_groups ?? [];
+  const arrangementTracks = visibleGroupTracks(tracks, trackGroups);
+  const outputLabel = (track: TrackDetail) => track.kind === "master" ? t("send.stereo") : tracks.find(item => item.track_id === trackGroups.find(group => group.members.includes(track.track_id))?.bus)?.name ?? t("track.kindMaster");
   const setSelectedTrackId = trackSelection.focus;
   const mixerTracks = [...tracks].sort((a, b) => Number(a.kind === "master" || a.kind === "bus") - Number(b.kind === "master" || b.kind === "bus"));
   const selectTrackOnSurface = (id: string, event: TrackSelectionModifiers, order: TrackDetail[]) => {
@@ -3407,6 +3442,13 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     return null;
   }, [tracks, lastSelectedClipId]);
 
+  const pianoRegions = useMemo(() => selectedPianoRegions(tracks, selectedClipIds), [tracks, selectedClipIds]);
+  const pianoClip = selectedClip?.clip.content.type === "midi" ? selectedClip : (() => {
+    const clip = pianoRegions.at(-1)?.clip;
+    const track = tracks.find(track => track.clips.some(candidate => candidate.clip_id === clip?.clip_id));
+    return clip && track ? { clip, track } : null;
+  })();
+
   const clearMixDraft = (trackId: string, type: "volume" | "pan", expected?: number) => {
     const field = type === "volume" ? "gain" : "pan";
     setMixDraft(current => {
@@ -4166,6 +4208,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 : { kind: "none" }
             ) satisfies InspectorSelection}
             sampleRate={ui.project.sample_rate}
+            outputLabel={selectedTrack ? outputLabel(selectedTrack) : undefined}
             busy={ui.busy}
             onApplyBatch={(batch) => {
               const command = batch.commands.length === 1 ? batch.commands[0] : undefined;
@@ -4409,14 +4452,22 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             <div className={`arrangement-grid${tempoMapOpen ? " has-tempo-lane" : ""}`} style={{ position: "relative" }}>
               <div className="track-headers">
                 <div className="track-header-ruler">{tempoMapOpen && <span className="track-tempo-label">{t("tempomap.title")}<small>BPM</small></span>}{t("arrangement.tracksHeader")}</div>
-                {tracks.map((track, index) => <TrackHeader key={track.track_id} track={track} index={index} selected={selectedTrackIds.has(track.track_id)} active={selectedTrackId === track.track_id} busy={ui.busy} onDuplicate={() => void duplicateTracks(track.track_id)} gain={pendingMix[track.track_id]?.gain ?? track.gain_db} pan={pendingMix[track.track_id]?.pan ?? track.pan}
-                  isLast={index === tracks.length - 1}
+                {arrangementTracks.map((track) => <TrackHeader key={track.track_id} track={track} index={tracks.findIndex(item => item.track_id === track.track_id)} selected={selectedTrackIds.has(track.track_id)} active={selectedTrackId === track.track_id} busy={ui.busy} onDuplicate={() => void duplicateTracks(track.track_id)} gain={pendingMix[track.track_id]?.gain ?? track.gain_db} pan={pendingMix[track.track_id]?.pan ?? track.pan}
+                  isLast={tracks.findIndex(item => item.track_id === track.track_id) === tracks.length - 1}
+                  groupMember={trackGroups.some(group => group.members.includes(track.track_id))}
+                  groupCollapsed={trackGroups.find(group => group.bus === track.track_id)?.collapsed}
+                  onToggleGroup={trackGroups.some(group => group.bus === track.track_id) ? () => {
+                    const group = trackGroups.find(item => item.bus === track.track_id)!;
+                    void applyBatch({ label: t(group.collapsed ? "trackGroup.expand" : "trackGroup.collapse"), commands: [{ kind: "set_track_group_collapsed", payload: { bus: group.bus, collapsed: !group.collapsed } }] }, "ui", undefined, ui.project?.revision);
+                  } : undefined}
+                  onCreateGroup={canCreateTrackGroup(tracks, trackGroups, selectedTrackIds, track.track_id) ? () => void applyBatch({ label: t("trackGroup.create"), commands: [{ kind: "create_track_group", payload: { bus: crypto.randomUUID(), name: t("trackGroup.defaultName"), members: tracks.filter(item => selectedTrackIds.has(item.track_id)).map(item => item.track_id) } }] }, "ui", undefined, ui.project?.revision) : undefined}
+                  onUngroup={trackGroups.some(group => group.bus === track.track_id) ? () => void applyBatch({ label: t("trackGroup.ungroup"), commands: [{ kind: "ungroup_tracks", payload: { bus: track.track_id } }] }, "ui", undefined, ui.project?.revision) : undefined}
                   armed={ui.project?.recording.armed_track === track.track_id}
                   inputSource={ui.project?.recording.armed_track === track.track_id ? ui.project.recording.input_source : null}
                   inputDevices={inputDevices}
                   onArm={() => void armTrack(track)}
                   onInputSource={source => void armTrack(track, source)}
-                  onSelect={event => selectTrackOnSurface(track.track_id, event, tracks)}
+                  onSelect={event => selectTrackOnSurface(track.track_id, event, arrangementTracks)}
                   onMixChange={(type, value) => previewMix(track, type, value)}
                   onCommit={(type, value) => commitMix(track, type, value)}
                   onCancel={type => cancelMix(track, type)}
@@ -4433,6 +4484,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   }}
                   customColor={trackColors[track.track_id]}
                   onColorChange={color => handleTrackColorChange(track.track_id, color)}
+                  automationLaneHeights={automationLaneHeights}
+                  onResizeAutomationLane={resizeAutomationLane}
                   expanded={expandedTrackIds.has(track.track_id)}
                   onToggleExpand={() => {
                     setExpandedTrackIds((prev) => {
@@ -4496,7 +4549,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 onDelete={id => applyBatch({ label: t("cmd.deleteTempoChange"),
                   commands: [{ kind: "delete_tempo_change", payload: { id } }] }).then(() => {})} /> : undefined}
               ref={timelineRef}
-              tracks={tracks}
+              tracks={arrangementTracks}
               markers={ui.project.markers || []}
               sampleRate={ui.project.sample_rate}
               tempoBpm={ui.project.tempo_bpm}
@@ -4505,6 +4558,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               revision={ui.project.revision}
               magicCommit={partnerMagic}
               expandedTrackIds={expandedTrackIds}
+              automationLaneHeights={automationLaneHeights}
               parameterMetadata={parameterMetadata}
               onDroppedFiles={handleDroppedFiles}
               onCreateMidiClip={(trackId, sample) => void createMidiClip(trackId, sample)}
@@ -4528,7 +4582,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   pendingTimelineSource.current = "ui";
                   const count = batch.commands.filter((c) => c.kind === "delete_clip").length;
                   void applyBatch(batch, source, "command.delete_clip", ui.project?.revision)
-                    .then(applied => { if (applied) showUndoNotice(t("notice.clipsDeleted", { count })); });
+                    .then(applied => { if (applied && count === batch.commands.length) showUndoNotice(t("notice.clipsDeleted", { count })); });
                 } else {
                   const source = pendingTimelineSource.current;
                   pendingTimelineSource.current = "ui";
@@ -4672,9 +4726,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   />
                 </details>
               )}
-              <div className="mixer-output-row" role="group" aria-label={`${t("device.output")}: ${t(track.kind === "master" ? "send.stereo" : "track.kindMaster")}`}>
+              <div className="mixer-output-row" role="group" aria-label={`${t("device.output")}: ${outputLabel(track)}`}>
                 <span>{t("device.output")}</span>
-                <strong>{t(track.kind === "master" ? "send.stereo" : "track.kindMaster")}</strong>
+                <strong>{outputLabel(track)}</strong>
               </div>
               <TrackChannelControls
                 track={track}
@@ -4711,9 +4765,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   }}>{track.name}</button>}<small>{t(TRACK_KIND_KEYS[track.kind])}</small>
             </article>)}
           </div>}
-          {activeBottomTab === "piano" && (selectedClip?.clip.content.type === "midi" ? (
+          {activeBottomTab === "piano" && (pianoClip?.clip.content.type === "midi" ? (
             <PianoRoll
-              clip={selectedClip.clip}
+              clip={pianoClip.clip}
+              regions={pianoRegions}
+              pitchBendRange={pianoClip.track.pitch_bend_range ?? 2}
               busy={ui.busy}
               onApplyBatch={batch => applyBatch(batch)}
               playheadSample={transport?.position_sample ?? 0}
@@ -4726,9 +4782,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               meterSegments={ui.project.meter_segments || []}
               snapMode={snapMode}
               onSnapModeChange={setSnapMode}
-              auditionInstanceId={selectedClip.track.effects.find((effect) => effect.enabled && isInstrumentEffect(effect, pluginNames))?.id ?? null}
-              onAudition={(note, velocity = 96) => {
-                const instanceId = selectedClip.track.effects.find((effect) => effect.enabled && isInstrumentEffect(effect, pluginNames))?.id;
+              auditionInstanceId={pianoClip.track.effects.find((effect) => effect.enabled && isInstrumentEffect(effect, pluginNames))?.id ?? null}
+              onAudition={(note, velocity = 96, clipId) => {
+                const owner = tracks.find(track => track.clips.some(clip => clip.clip_id === clipId)) ?? pianoClip.track;
+                const instanceId = owner.effects.find((effect) => effect.enabled && isInstrumentEffect(effect, pluginNames))?.id;
                 if (!instanceId) return;
                 auditionSchedulerRef.current?.audition(instanceId, note, velocity);
               }}

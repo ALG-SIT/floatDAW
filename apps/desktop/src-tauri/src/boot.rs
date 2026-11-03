@@ -236,7 +236,7 @@ pub fn boot_runtime<P: StartupPrompter>(
         let audio = AudioHost::start(
             rt,
             options.audio,
-            device_id,
+            (device_id, settings.audio.master_output),
             sample_rate,
             buffer_size,
             Arc::clone(&backend),

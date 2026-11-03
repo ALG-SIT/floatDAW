@@ -38,6 +38,8 @@ pub mod jev_router;
 /// Launch argument parsing.
 pub mod launch;
 mod loop_search;
+#[cfg(target_os = "macos")]
+mod macos_terminate;
 mod native_plugin_editors;
 mod partner;
 /// Projectless plug-in catalog and discovery lifecycle.
@@ -818,6 +820,7 @@ pub fn run() {
         .manage(Arc::clone(&launch_document))
         .manage(Arc::clone(&handoff_successor))
         .manage(Arc::clone(&handoff_windows))
+        .manage(Arc::new(CloseInProgress::default()))
         .manage(HandoffAudioPolicy {
             no_audio: args.no_audio,
         })
@@ -840,7 +843,13 @@ pub fn run() {
     let exit_code = builder
         .on_menu_event(|app, event| {
             let action = event.id().as_ref();
-            if NATIVE_MENU_ACTIONS.contains(&action) {
+            if action == "app.quit" {
+                if app.try_state::<Arc<DesktopRuntime>>().is_some() {
+                    begin_close(app.clone());
+                } else {
+                    app.exit(0);
+                }
+            } else if NATIVE_MENU_ACTIONS.contains(&action) {
                 if matches!(action, "edit.undo" | "edit.redo") {
                     if let Some(window) = app
                         .webview_windows()
@@ -860,6 +869,8 @@ pub fn run() {
         })
         .setup(move |app| {
             let app_handle = app.handle().clone();
+            #[cfg(target_os = "macos")]
+            macos_terminate::install(&app_handle)?;
             // The menu reads settings through the path resolver, which Tauri
             // only manages after the builder's menu hook has already run.
             app.set_menu(build_native_menu(&app_handle)?)?;
@@ -879,7 +890,18 @@ pub fn run() {
                     app.manage(std::sync::Arc::clone(geometry));
                 }
                 let win = window.clone();
+                let close_app = app_handle.clone();
                 window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                        && close_app.try_state::<Arc<DesktopRuntime>>().is_some()
+                        && !close_app
+                            .state::<Arc<CloseInProgress>>()
+                            .approved
+                            .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        api.prevent_close();
+                        begin_close(close_app.clone());
+                    }
                     if let tauri::WindowEvent::Resized(_) = event
                         && let (Ok(size), Ok(scale)) = (win.inner_size(), win.scale_factor())
                         && let Some(geometry) = geometry.as_ref()
@@ -951,6 +973,18 @@ pub fn run() {
                 && let Some(code) = handoff_windows.destroyed(label)
             {
                 app_handle.exit(code);
+            }
+            if let tauri::RunEvent::ExitRequested {
+                code: None, api, ..
+            } = &event
+                && app_handle.try_state::<Arc<DesktopRuntime>>().is_some()
+                && !app_handle
+                    .state::<Arc<CloseInProgress>>()
+                    .approved
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                api.prevent_exit();
+                begin_close(app_handle.clone());
             }
             if let tauri::RunEvent::Exit = event {
                 if let Some(document) = app_handle.try_state::<Arc<LaunchDocument>>()
@@ -1255,6 +1289,10 @@ impl<R: tauri::Runtime> HandoffEnv for TauriHandoffEnv<'_, R> {
     }
 
     fn exit(&self, code: i32) {
+        self.app_handle
+            .state::<Arc<CloseInProgress>>()
+            .approved
+            .store(true, std::sync::atomic::Ordering::Release);
         if tauri::is_dev() {
             let app = self.app_handle.clone();
             if self
@@ -1360,20 +1398,82 @@ fn run_warm_open_handoff<R: tauri::Runtime>(
     }
 }
 
+// A single in-flight close decision covers simultaneous window-close and OS-quit events.
+#[derive(Default)]
+struct CloseInProgress {
+    busy: std::sync::atomic::AtomicBool,
+    approved: std::sync::atomic::AtomicBool,
+}
+struct CloseGuard(Arc<CloseInProgress>);
+impl Drop for CloseGuard {
+    fn drop(&mut self) {
+        self.0
+            .busy
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+enum TransitionTarget {
+    Handoff(Option<PathBuf>),
+    Close(CloseGuard),
+}
+impl CloseInProgress {
+    fn try_begin(self: &Arc<Self>) -> Option<CloseGuard> {
+        self.busy
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| CloseGuard(Arc::clone(self)))
+    }
+}
+fn begin_close<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
+    let state = app.state::<Arc<CloseInProgress>>().inner().clone();
+    if let Some(guard) = state.try_begin() {
+        begin_project_transition(app, TransitionTarget::Close(guard));
+    }
+}
+fn finish_transition<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    target: TransitionTarget,
+    lease: HandoffEditLease,
+) {
+    match target {
+        TransitionTarget::Handoff(path) => spawn_handoff_thread(app, path, lease),
+        TransitionTarget::Close(_guard) => {
+            if let Err(error) = lease.seal() {
+                show_error_dialog(
+                    &app,
+                    "Could not close project",
+                    format!("{error}\n\nThe current project remains open."),
+                );
+                return;
+            }
+            lease.keep_frozen_for_exit();
+            app.state::<Arc<CloseInProgress>>()
+                .approved
+                .store(true, std::sync::atomic::Ordering::Release);
+            app.exit(0);
+        }
+    }
+}
+
 /// Entry point for a warm open: asks about unsaved changes if needed, then hands off.
 ///
 /// Returns immediately; all work happens on worker threads or dialog callbacks.
 #[cfg(target_os = "macos")]
 fn begin_warm_open_handoff<R: tauri::Runtime>(app: tauri::AppHandle<R>, path: PathBuf) {
-    begin_project_handoff(app, Some(path));
+    begin_project_transition(app, TransitionTarget::Handoff(Some(path)));
 }
 
 /// Starts a safe child-process transition back to the project hub.
 pub(crate) fn begin_return_to_startup_hub<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
-    begin_project_handoff(app, None);
+    begin_project_transition(app, TransitionTarget::Handoff(None));
 }
 
-fn begin_project_handoff<R: tauri::Runtime>(app: tauri::AppHandle<R>, path: Option<PathBuf>) {
+fn begin_project_transition<R: tauri::Runtime>(app: tauri::AppHandle<R>, target: TransitionTarget) {
     let worker_app = app.clone();
     if std::thread::Builder::new()
         .name("float-settle-before-handoff".to_owned())
@@ -1442,7 +1542,7 @@ fn begin_project_handoff<R: tauri::Runtime>(app: tauri::AppHandle<R>, path: Opti
                 agent_adapter: Arc::clone(&runtime.agent_adapter),
                 release_on_drop: true,
             };
-            continue_warm_open_handoff(worker_app, path, lease);
+            continue_warm_open_handoff(worker_app, target, lease);
         })
         .is_err()
     {
@@ -1457,7 +1557,7 @@ fn begin_project_handoff<R: tauri::Runtime>(app: tauri::AppHandle<R>, path: Opti
 
 fn continue_warm_open_handoff<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
-    path: Option<PathBuf>,
+    target: TransitionTarget,
     lease: HandoffEditLease,
 ) {
     let Some(runtime) = app.try_state::<Arc<DesktopRuntime>>() else {
@@ -1486,13 +1586,19 @@ fn continue_warm_open_handoff<R: tauri::Runtime>(
     };
 
     if !has_unsaved {
-        spawn_handoff_thread(app, path, lease);
+        finish_transition(app, target, lease);
         return;
     }
 
-    let returning_to_hub = path.is_none();
+    let returning_to_hub = matches!(&target, TransitionTarget::Handoff(None));
     let japanese = native_menu_is_japanese(&app);
-    let unsaved_message = if returning_to_hub {
+    let unsaved_message = if matches!(&target, TransitionTarget::Close(_)) {
+        native_menu_text(
+            japanese,
+            "未保存の変更があります。終了する前に保存しますか？",
+            "You have unsaved changes. Save them before closing?",
+        )
+    } else if returning_to_hub {
         native_menu_text(
             japanese,
             "未保存の変更があります。保存してプロジェクト選択画面に戻りますか？",
@@ -1534,7 +1640,7 @@ fn continue_warm_open_handoff<R: tauri::Runtime>(
                                 .map_err(|error| error.to_string())
                         });
                     match saved {
-                        Some(Ok(_)) => spawn_handoff_thread(worker_app, path, lease),
+                        Some(Ok(_)) => finish_transition(worker_app, target, lease),
                         Some(Err(e)) => show_error_dialog(
                             &worker_app,
                             "Could not save project",
@@ -1554,7 +1660,7 @@ fn continue_warm_open_handoff<R: tauri::Runtime>(
                 );
             }
         }
-        HandoffDecision::SpawnWithoutSaving => spawn_handoff_thread(app, path, lease),
+        HandoffDecision::SpawnWithoutSaving => finish_transition(app, target, lease),
         HandoffDecision::Cancel => drop(lease),
     });
 }
@@ -2108,7 +2214,13 @@ fn build_native_menu<R: tauri::Runtime>(
             &PredefinedMenuItem::hide(app, None)?,
             &PredefinedMenuItem::hide_others(app, None)?,
             &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::quit(app, None)?,
+            &MenuItem::with_id(
+                app,
+                "app.quit",
+                native_menu_text(japanese, "Float DAWを終了", "Quit Float DAW"),
+                true,
+                Some("CmdOrCtrl+Q"),
+            )?,
         ],
     )?;
     let file = Submenu::with_items(
@@ -2687,6 +2799,21 @@ fn spawn_event_pump<S: EventSink>(
 
 #[cfg(test)]
 mod startup_tests {
+    #[test]
+    fn overlapping_close_and_quit_share_one_decision_and_cancel_reopens_admission() {
+        let state = std::sync::Arc::new(super::CloseInProgress::default());
+        let first = state.try_begin().expect("first close admitted");
+        assert!(
+            state.try_begin().is_none(),
+            "concurrent quit must not prompt twice"
+        );
+        drop(first);
+        assert!(
+            state.try_begin().is_some(),
+            "cancel or failure must allow retry"
+        );
+    }
+
     use super::*;
 
     #[test]

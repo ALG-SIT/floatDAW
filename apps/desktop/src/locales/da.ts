@@ -4,6 +4,15 @@ import type { MessageKey } from "./en";
 /** Danish UI dictionary. Keys must exactly match the English dictionary. */
 export const da: Record<MessageKey, string> = {
   ...en,
+  "timeline.menuJoin": "Saml MIDI-regioner",
+  "timeline.joinAudioReason": "Lydregioner kan ikke samles her; brug Konsolider.",
+  "timeline.joinMidiReason": "Vælg mindst to musikalske MIDI-regioner på ét spor med standardindstillinger.",
+  "trackGroup.create": "Opret gruppe",
+  "trackGroup.confirmUngroup": "Fjern gruppebus, indsatser og sends? Bekræft",
+  "trackGroup.ungroup": "Ophæv gruppe",
+  "trackGroup.defaultName": "Gruppe",
+  "trackGroup.expand": "Udvid gruppe",
+  "trackGroup.collapse": "Sammenfold gruppe",
   "track.addMasterDescription": "Sidste udgangstrin. Et projekt har én master.",
   "track.addMasterExistingDescription": "Projektet har allerede en master. Den vælges.",
   "cmd.addMasterTrack": "Tilføj masterspor",

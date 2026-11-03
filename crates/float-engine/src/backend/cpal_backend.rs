@@ -80,6 +80,10 @@ impl CpalBackend {
             .map(|value| value.to_string());
         Ok(DeviceInfo {
             is_default_output: default_id.as_deref() == Some(id.as_str()),
+            max_output_channels: device
+                .supported_output_configs()
+                .ok()
+                .and_then(|configs| configs.map(|config| config.channels()).max()),
             id,
             name,
         })
@@ -102,12 +106,20 @@ pub struct CpalOutputStream {
     timing: CallbackTimingProbe,
     last_timing_measurement_count: u64,
     callback_frames: Arc<AtomicU32>,
+    mapping_fallback: bool,
 }
 
 /// Open CPAL input stream with preallocated sample-format conversion.
 pub struct CpalInputStream {
     stream: cpal::Stream,
     error_code: Arc<AtomicU8>,
+}
+
+impl CpalOutputStream {
+    /// Whether the requested physical output assignment was unavailable.
+    pub fn mapping_fallback(&self) -> bool {
+        self.mapping_fallback
+    }
 }
 
 impl AudioInputStream for CpalInputStream {
@@ -200,7 +212,8 @@ impl AudioInputAdapter for CpalBackend {
             .supported_input_configs()
             .map_err(map_cpal_error)?
             .filter(|config| {
-                config.min_sample_rate() <= request.sample_rate
+                input_config_channel_candidate(request.channels, config.channels())
+                    && config.min_sample_rate() <= request.sample_rate
                     && config.max_sample_rate() >= request.sample_rate
                     && from_cpal_sample_format(config.sample_format()).is_some()
             })
@@ -463,11 +476,17 @@ impl AudioBackendAdapter for CpalBackend {
         let device = self.resolve_device(request.device_id.as_deref())?;
         let supported = select_output_config(&device, &request)?;
         let sample_format = supported.sample_format();
+        let requested_mapping = request.master_output;
+        let (mapping, mapping_fallback) = if request.channels == 2 {
+            resolve_output_mapping(requested_mapping, supported.channels())
+        } else {
+            (requested_mapping, false)
+        };
         let mut config = supported.with_sample_rate(request.sample_rate).config();
         config.buffer_size = cpal::BufferSize::Fixed(request.block_size);
         let maximum_frames = request.max_callback_frames;
         let maximum_samples = maximum_frames
-            .checked_mul(usize::from(request.channels))
+            .checked_mul(usize::from(config.channels).max(usize::from(request.channels)))
             .ok_or_else(|| {
                 AudioError::new(
                     AudioErrorKind::UnsupportedConfiguration,
@@ -482,6 +501,7 @@ impl AudioBackendAdapter for CpalBackend {
                 config,
                 callback,
                 maximum_samples,
+                (mapping, request.channels),
                 &error_code,
                 &callback_too_large,
             ),
@@ -490,6 +510,7 @@ impl AudioBackendAdapter for CpalBackend {
                 config,
                 callback,
                 maximum_samples,
+                (mapping, request.channels),
                 &error_code,
                 &callback_too_large,
             ),
@@ -498,6 +519,7 @@ impl AudioBackendAdapter for CpalBackend {
                 config,
                 callback,
                 maximum_samples,
+                (mapping, request.channels),
                 &error_code,
                 &callback_too_large,
             ),
@@ -506,6 +528,7 @@ impl AudioBackendAdapter for CpalBackend {
                 config,
                 callback,
                 maximum_samples,
+                (mapping, request.channels),
                 &error_code,
                 &callback_too_large,
             ),
@@ -514,6 +537,7 @@ impl AudioBackendAdapter for CpalBackend {
                 config,
                 callback,
                 maximum_samples,
+                (mapping, request.channels),
                 &error_code,
                 &callback_too_large,
             ),
@@ -522,6 +546,7 @@ impl AudioBackendAdapter for CpalBackend {
                 config,
                 callback,
                 maximum_samples,
+                (mapping, request.channels),
                 &error_code,
                 &callback_too_large,
             ),
@@ -530,6 +555,7 @@ impl AudioBackendAdapter for CpalBackend {
                 config,
                 callback,
                 maximum_samples,
+                (mapping, request.channels),
                 &error_code,
                 &callback_too_large,
             ),
@@ -538,6 +564,7 @@ impl AudioBackendAdapter for CpalBackend {
                 config,
                 callback,
                 maximum_samples,
+                (mapping, request.channels),
                 &error_code,
                 &callback_too_large,
             ),
@@ -546,6 +573,7 @@ impl AudioBackendAdapter for CpalBackend {
                 config,
                 callback,
                 maximum_samples,
+                (mapping, request.channels),
                 &error_code,
                 &callback_too_large,
             ),
@@ -554,6 +582,7 @@ impl AudioBackendAdapter for CpalBackend {
                 config,
                 callback,
                 maximum_samples,
+                (mapping, request.channels),
                 &error_code,
                 &callback_too_large,
             ),
@@ -562,6 +591,7 @@ impl AudioBackendAdapter for CpalBackend {
                 config,
                 callback,
                 maximum_samples,
+                (mapping, request.channels),
                 &error_code,
                 &callback_too_large,
             ),
@@ -570,6 +600,7 @@ impl AudioBackendAdapter for CpalBackend {
                 config,
                 callback,
                 maximum_samples,
+                (mapping, request.channels),
                 &error_code,
                 &callback_too_large,
             ),
@@ -587,6 +618,7 @@ impl AudioBackendAdapter for CpalBackend {
             timing,
             last_timing_measurement_count: 0,
             callback_frames,
+            mapping_fallback,
         })
     }
 
@@ -639,19 +671,27 @@ fn select_output_config(
         .supported_output_configs()
         .map_err(map_cpal_error)?
         .filter(|config| {
-            config.channels() == request.channels
+            (request.channels == 2 || config.channels() == request.channels)
                 && config.min_sample_rate() <= request.sample_rate
                 && config.max_sample_rate() >= request.sample_rate
                 && requested_format.is_none_or(|format| format == config.sample_format())
                 && from_cpal_sample_format(config.sample_format()).is_some()
         })
         .collect();
+    let required = request
+        .master_output
+        .required_channels()
+        .unwrap_or(u16::MAX);
     candidates.sort_by_key(|config| {
-        if config.sample_format() == cpal::SampleFormat::F32 {
-            0
-        } else {
-            1
-        }
+        (
+            output_channel_rank(config.channels(), required),
+            config.channels(),
+            if config.sample_format() == cpal::SampleFormat::F32 {
+                0
+            } else {
+                1
+            },
+        )
     });
     candidates.into_iter().next().ok_or_else(|| {
         AudioError::new(
@@ -664,18 +704,52 @@ fn select_output_config(
     })
 }
 
+fn output_channel_rank(channels: u16, required: u16) -> u8 {
+    if channels >= required {
+        0
+    } else if channels >= 2 {
+        1
+    } else {
+        2
+    }
+}
+
+fn resolve_output_mapping(
+    mapping: crate::MasterOutputMapping,
+    channels: u16,
+) -> (crate::MasterOutputMapping, bool) {
+    if mapping.required_channels().is_some_and(|n| n <= channels) {
+        return (mapping, false);
+    }
+    (
+        crate::MasterOutputMapping {
+            mode: if channels < 2 {
+                crate::MasterOutputMode::Mono
+            } else {
+                mapping.mode
+            },
+            first_channel: 1,
+        },
+        true,
+    )
+}
+
 fn build_stream<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     mut callback: RtCallback,
     maximum_samples: usize,
+    output_layout: (crate::MasterOutputMapping, u16),
     error_code: &Arc<AtomicU8>,
     callback_too_large: &Arc<AtomicBool>,
 ) -> Result<(cpal::Stream, CallbackTimingProbe, Arc<AtomicU32>), AudioError>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
+    let (mapping, source_channels) = output_layout;
+    let source_channels = usize::from(source_channels);
     let mut scratch = vec![0.0; maximum_samples];
+    let mut mapped = vec![0.0; maximum_samples];
     let timing = CallbackTimingProbe::new_arrival_intervals();
     let callback_timing = timing.clone();
     let callback_frames = Arc::new(AtomicU32::new(0));
@@ -699,14 +773,24 @@ where
                 // Arrival spacing belongs to the *previous* delivered block;
                 // using this block or the requested size miscounts variable IO.
                 previous_deadline_ns = callback_period_ns(frames, sample_rate);
-                if output.len() > scratch.len() {
+                if output.len() > mapped.len()
+                    || (output.len() / channels).saturating_mul(source_channels) > scratch.len()
+                {
                     output.fill(<T as cpal::Sample>::EQUILIBRIUM);
                     overflow.store(true, Ordering::Release);
                     return;
                 }
-                let working = &mut scratch[..output.len()];
+                let frames = output.len() / channels;
+                let working = &mut scratch[..frames * source_channels];
                 callback(working);
-                for (destination, source) in output.iter_mut().zip(working) {
+                let mapped = &mut mapped[..output.len()];
+                if source_channels == 2 {
+                    crate::map_master_output(working, mapped, channels as u16, mapping);
+                } else {
+                    mapped.fill(0.0);
+                    mapped[..working.len()].copy_from_slice(working);
+                }
+                for (destination, source) in output.iter_mut().zip(mapped) {
                     *destination = <T as cpal::Sample>::from_sample(*source);
                 }
             },
@@ -726,6 +810,33 @@ fn callback_period_ns(frames: u32, sample_rate: u32) -> u64 {
 #[cfg(test)]
 mod callback_buffer_tests {
     use super::*;
+
+    #[test]
+    fn invalid_mono_target_falls_back_to_mono_channel_one() {
+        let requested = crate::MasterOutputMapping {
+            mode: crate::MasterOutputMode::Mono,
+            first_channel: 5,
+        };
+        let (mapping, fallback) = resolve_output_mapping(requested, 2);
+        assert!(fallback);
+        assert_eq!(
+            mapping,
+            crate::MasterOutputMapping {
+                mode: crate::MasterOutputMode::Mono,
+                first_channel: 1
+            }
+        );
+        let mut output = [0.0; 2];
+        crate::map_master_output(&[0.8, 0.2], &mut output, 2, mapping);
+        assert_eq!(output, [0.5, 0.0]);
+    }
+
+    #[test]
+    fn output_config_prefers_sufficient_channels_then_stereo_fallback() {
+        assert!(output_channel_rank(8, 4) < output_channel_rank(2, 4));
+        assert!(output_channel_rank(2, 4) < output_channel_rank(1, 4));
+        assert_eq!(output_channel_rank(4, 4), 0);
+    }
 
     #[test]
     fn host_callback_budget_detects_missed_periods_after_buffer_rounding() {
@@ -752,6 +863,22 @@ mod callback_buffer_tests {
         probe.record_timestamp(1 + long, long);
         probe.record_timestamp(1 + long + short, short);
         assert_eq!(probe.summary().xrun_count, 0);
+    }
+
+    #[test]
+    fn input_config_filter_preserves_stereo_fallback_for_mono_capture() {
+        let select = |requested, configs: &[u16]| {
+            let candidates: Vec<_> = configs
+                .iter()
+                .copied()
+                .filter(|&channels| input_config_channel_candidate(requested, channels))
+                .collect();
+            choose_input_source_channels(requested, &candidates)
+        };
+        assert_eq!(select(1, &[2]), Some(2));
+        assert_eq!(select(1, &[2, 1]), Some(1));
+        assert_eq!(select(2, &[1]), None);
+        assert_eq!(select(2, &[1, 2]), Some(2));
     }
 
     #[test]
@@ -811,6 +938,10 @@ where
             None,
         )
         .map_err(map_cpal_error)
+}
+
+fn input_config_channel_candidate(requested: u16, channels: u16) -> bool {
+    requested == 2 || channels == requested || (requested == 1 && channels == 2)
 }
 
 fn choose_input_source_channels(requested: u16, available: &[u16]) -> Option<u16> {
