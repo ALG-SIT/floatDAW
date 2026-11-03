@@ -3,8 +3,21 @@ import type { TrackDetail, TrackGroup } from "./types";
 /** Project group rows ahead of their members without changing persisted track order. */
 export function visibleGroupTracks(tracks: TrackDetail[], groups: TrackGroup[]): TrackDetail[] {
   const byId = new Map(tracks.map(track => [track.track_id, track]));
-  const memberIds = new Set(groups.flatMap(group => group.members));
+  const groupByMember = new Map<string, TrackGroup>();
+  for (const group of groups) for (const id of group.members) {
+    if (!groupByMember.has(id)) groupByMember.set(id, group);
+  }
   const groupByBus = new Map(groups.map(group => [group.bus, group]));
+  const orderedMembers = new Map<TrackGroup, TrackDetail[]>();
+  for (const track of tracks) {
+    const group = groupByMember.get(track.track_id);
+    if (group) {
+      const members = orderedMembers.get(group) ?? [];
+      members.push(track);
+      orderedMembers.set(group, members);
+    }
+  }
+  const expanded = new Set<TrackGroup>();
   const emitted = new Set<string>();
   const result: TrackDetail[] = [];
   const emit = (track: TrackDetail) => {
@@ -13,12 +26,13 @@ export function visibleGroupTracks(tracks: TrackDetail[], groups: TrackGroup[]):
     result.push(track);
   };
   for (const track of tracks) {
-    const group = groups.find(item => item.members.includes(track.track_id)) ?? groupByBus.get(track.track_id);
-    if (!group) { if (!memberIds.has(track.track_id)) emit(track); continue; }
+    const group = groupByMember.get(track.track_id) ?? groupByBus.get(track.track_id);
+    if (!group) { emit(track); continue; }
     const bus = byId.get(group.bus);
     if (bus) emit(bus);
-    if (!group.collapsed) for (const item of tracks) {
-      if (group.members.includes(item.track_id)) emit(item);
+    if (!group.collapsed && !expanded.has(group)) {
+      expanded.add(group);
+      for (const item of orderedMembers.get(group) ?? []) emit(item);
     }
   }
   return result;
