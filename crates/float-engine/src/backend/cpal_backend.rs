@@ -212,7 +212,7 @@ impl AudioInputAdapter for CpalBackend {
             .supported_input_configs()
             .map_err(map_cpal_error)?
             .filter(|config| {
-                (request.channels == 2 || config.channels() == request.channels)
+                input_config_channel_candidate(request.channels, config.channels())
                     && config.min_sample_rate() <= request.sample_rate
                     && config.max_sample_rate() >= request.sample_rate
                     && from_cpal_sample_format(config.sample_format()).is_some()
@@ -866,6 +866,22 @@ mod callback_buffer_tests {
     }
 
     #[test]
+    fn input_config_filter_preserves_stereo_fallback_for_mono_capture() {
+        let select = |requested, configs: &[u16]| {
+            let candidates: Vec<_> = configs
+                .iter()
+                .copied()
+                .filter(|&channels| input_config_channel_candidate(requested, channels))
+                .collect();
+            choose_input_source_channels(requested, &candidates)
+        };
+        assert_eq!(select(1, &[2]), Some(2));
+        assert_eq!(select(1, &[2, 1]), Some(1));
+        assert_eq!(select(2, &[1]), None);
+        assert_eq!(select(2, &[1, 2]), Some(2));
+    }
+
+    #[test]
     fn mono_capture_uses_stereo_only_hardware_with_allocation_free_downmix() {
         assert_eq!(choose_input_source_channels(1, &[2]), Some(2));
         assert_eq!(choose_input_source_channels(1, &[1, 2]), Some(1));
@@ -922,6 +938,10 @@ where
             None,
         )
         .map_err(map_cpal_error)
+}
+
+fn input_config_channel_candidate(requested: u16, channels: u16) -> bool {
+    requested == 2 || channels == requested || (requested == 1 && channels == 2)
 }
 
 fn choose_input_source_channels(requested: u16, available: &[u16]) -> Option<u16> {

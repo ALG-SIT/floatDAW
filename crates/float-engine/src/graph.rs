@@ -2936,18 +2936,7 @@ impl GraphCompiler {
                 .enumerate()
                 .filter_map(|(index, processor)| processor.is_instrument().then_some(index))
                 .collect();
-            let external_midi_processors: Vec<usize> = processors
-                .iter()
-                .enumerate()
-                .filter_map(|(index, processor)| {
-                    matches!(
-                        &processor.processor,
-                        CompiledProcessorKind::Hosted { .. }
-                            | CompiledProcessorKind::SandboxGain(_)
-                    )
-                    .then_some(index)
-                })
-                .collect();
+            let external_midi_processors = external_midi_processor_indices(&processors);
             let timeline_midi_ledgers = processors
                 .iter()
                 .map(|processor| processor.timeline_midi_ledger.clone())
@@ -3254,6 +3243,18 @@ struct SemanticProductionBundle {
     master_input_lag: u32,
     endpoint_lag: u32,
     serial_order: Vec<usize>,
+}
+
+fn external_midi_processor_indices(processors: &[CompiledProcessor]) -> Vec<usize> {
+    processors
+        .iter()
+        .enumerate()
+        .filter_map(|(index, processor)| match &processor.processor {
+            CompiledProcessorKind::Hosted { .. } => Some(index),
+            CompiledProcessorKind::SandboxGain(chain) if chain.accepts_midi() => Some(index),
+            _ => None,
+        })
+        .collect()
 }
 
 fn validate_music_vst3_chain(
@@ -12835,10 +12836,53 @@ mod stop_release_queue_tests {
 
     fn external_midi_graph() -> CompiledGraph {
         let project = external_midi_project("MIDI test");
-        GraphCompiler::new()
+        let mut graph = GraphCompiler::new()
             .with_disabled_backends(DisabledPluginBackends::NONE)
             .compile(&project, &PlaybackMedia::new(), 1)
-            .unwrap()
+            .unwrap();
+        // The gain fixture is used as a synthetic MIDI queue for ledger tests.
+        let track = &mut graph.tracks[0];
+        let sandbox_index = track
+            .processors
+            .iter()
+            .position(|processor| {
+                matches!(&processor.processor, CompiledProcessorKind::SandboxGain(_))
+            })
+            .expect("fixture needs a sandbox effect");
+        track.external_midi_processors = vec![sandbox_index];
+        track.live_reset_controls = (0..track.external_midi_processors.len())
+            .map(|_| AtomicU8::new(0))
+            .collect();
+        graph
+    }
+
+    #[test]
+    fn external_midi_fixture_targets_its_sandbox_processor() {
+        let graph = external_midi_graph();
+        let track = &graph.tracks[0];
+        assert_eq!(track.external_midi_processors.len(), 1);
+        assert_eq!(track.live_reset_controls.len(), 1);
+        let index = track.external_midi_processors[0];
+        assert!(matches!(
+            &track.processors[index].processor,
+            CompiledProcessorKind::SandboxGain(_)
+        ));
+    }
+
+    #[test]
+    fn non_midi_sandbox_effect_is_excluded_from_track_event_routing() {
+        let mut graph = external_midi_graph();
+        let track = &mut graph.tracks[0];
+        let index = track
+            .processors
+            .iter()
+            .position(|processor| {
+                matches!(&processor.processor, CompiledProcessorKind::SandboxGain(_))
+            })
+            .expect("fixture needs a sandbox effect");
+        track.processors[index].processor =
+            CompiledProcessorKind::SandboxGain(Arc::new(SandboxGainChain::local_fallback(0)));
+        assert!(!external_midi_processor_indices(&track.processors).contains(&index));
     }
 
     fn stateful_limiter_graph() -> CompiledGraph {
@@ -13506,6 +13550,8 @@ mod stop_release_queue_tests {
                 matches!(processor.processor, CompiledProcessorKind::SandboxGain(_))
             })
             .expect("retained foreign processor remains in new graph");
+        new_track.external_midi_processors = vec![new_processor];
+        new_track.live_reset_controls = vec![AtomicU8::new(0)].into_boxed_slice();
         let new_ledger = new_track.timeline_midi_ledgers[new_processor]
             .as_ref()
             .expect("foreign processor retains timeline MIDI ledger");

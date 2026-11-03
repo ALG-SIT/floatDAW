@@ -480,11 +480,29 @@ impl ArtifactLease {
     }
 
     fn mark_created(&self, path: &Path) {
-        if let Some(registry) = ARTIFACT_USES.get()
-            && let Ok(mut uses) = registry.uses.lock()
-            && let Some(use_state) = uses.get_mut(path)
-        {
-            use_state.created_by_attempt = true;
+        if let Some(registry) = ARTIFACT_USES.get() {
+            let backup = {
+                let mut uses = registry
+                    .uses
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while uses.get(path).is_some_and(|state| state.backing_up) {
+                    uses = registry
+                        .changed
+                        .wait(uses)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                uses.get_mut(path).and_then(|use_state| {
+                    use_state.created_by_attempt = true;
+                    // A successful publish-if-absent proves there was no previous file.
+                    // A backup made before this bookkeeping therefore captured our own
+                    // newly published file, not a preexisting artifact to restore.
+                    use_state.backup_path.take()
+                })
+            };
+            if let Some(backup) = backup {
+                let _ = fs::remove_file(backup);
+            }
         }
     }
 
@@ -2018,6 +2036,28 @@ fn create_parent(path: &Path) -> Result<(), MediaError> {
 mod publish_if_absent_tests {
     use super::*;
     use std::io::ErrorKind;
+
+    #[test]
+    fn concurrent_backup_of_newly_published_proxy_is_not_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("proxy.wav");
+        let temp = dir.path().join("new.tmp");
+        let publisher = ArtifactLease::acquire(vec![path.clone()], true);
+        let competitor = ArtifactLease::acquire(vec![path.clone()], true);
+        fs::write(&temp, b"new proxy").unwrap();
+        // The publisher can be descheduled after publish_if_absent succeeds but before
+        // mark_created; another importer can mistake that new proxy for a preexisting one.
+        assert!(publish_if_absent(&temp, &path).unwrap());
+        competitor.back_up_existing(&path).unwrap();
+        publisher.mark_created(&path);
+        drop(publisher);
+        drop(competitor);
+        assert!(
+            !path.exists(),
+            "a proxy created by failed attempts must be removed"
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 
     fn unsupported_link(_: &Path, _: &Path) -> std::io::Result<()> {
         Err(std::io::Error::from(ErrorKind::Unsupported))

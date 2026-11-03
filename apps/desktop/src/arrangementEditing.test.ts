@@ -49,6 +49,23 @@ const vp: Viewport = {
 };
 
 describe("MIDI region join", () => {
+  it("rejects a join that would move a program change after an unselected clip", () => {
+    const clip = (id: string, program?: number): ClipDetail => ({
+      clip_id: id, placement: { type: "musical", start: 0 }, extent: { type: "musical", len: 100 },
+      content: { type: "midi", value: { local_start: 0, local_len: 100, notes: [], events: program === undefined ? [] : [{ at: 0, kind: { kind: "program_change", program } }] } },
+      fades: { fade_in: null, fade_out: null }, gain_db: 0,
+    });
+    const track: TrackDetail = { track_id: "t", kind: "midi", name: "T", gain_db: 0, pan: 0, mute: false, solo: false, effects: [], plugin_health: [], automation: [], clips: [clip("a", 1), clip("c", 2), clip("b")] };
+    // Engine traverses track.clips and stable-sorts events by sample; AddClip
+    // appends. Deleting A/B then adding would change program order [1, 2] to [2, 1].
+    const selected = [track.clips[0], track.clips[2]].map(clip => ({ track, trackIndex: 0, clip }));
+    expect(createMidiJoinCommands(selected, vp, () => "joined")).toBeNull();
+    const other: TrackDetail = { ...track, track_id: "other", clips: [clip("x"), clip("y")] };
+    expect(createMidiJoinCommands([...other.clips.map(clip => ({ track: other, trackIndex: 1, clip })), ...selected], vp, () => "joined")).toBeNull();
+    // An unselected event preceding the selected events retains its order.
+    track.clips = [track.clips[1], track.clips[0], track.clips[2]];
+    expect(createMidiJoinCommands(selected, vp, () => "joined")).not.toBeNull();
+  });
   it("preserves compiled notes and events outside a visible region", () => {
     const clip: ClipDetail = {
       clip_id: "a", placement: { type: "musical", start: 100 }, extent: { type: "musical", len: 100 },

@@ -1657,7 +1657,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     }
     const initialEditorHeight = typeof window !== "undefined" ? window.innerHeight : 800;
     // Give the vertical channel layout room while retaining a usable timeline on short windows.
-    const defaultHeight = Math.max(PIANO_ROLL_MIN_DOCK_HEIGHT, Math.min(400, Math.round(initialEditorHeight * 0.35)));
+    const defaultHeight = Math.max(PIANO_ROLL_MIN_DOCK_HEIGHT, Math.min(400, Math.round(initialEditorHeight * 0.4)));
     return clampBottomHeight(saved ?? defaultHeight, initialEditorHeight);
   });
 

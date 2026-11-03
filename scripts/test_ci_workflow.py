@@ -37,6 +37,36 @@ class WorkflowWiringTests(unittest.TestCase):
         self.assertIn('actions/cache/save@v4', backend)
         self.assertIn("github.ref == 'refs/heads/main'", backend)
 
+    def test_linux_sandbox_steps_inherit_bounded_memlock_in_same_shell(self):
+        for job, commands in {
+            'rust-test': (
+                'cargo test -p float-engine --lib -- --test-threads=1',
+                'cargo test -p float-plugin --test vst3_scanner -- --test-threads=1',
+                'cargo test --workspace -- --test-threads=1',
+            ),
+            'backend': (
+                'scripts/plugin_degrade_matrix.sh --work "$RUNNER_TEMP/float-degrade" --keep',
+                'scripts/ui_layout_check.sh --work "$RUNNER_TEMP/float-ui-layout" --keep',
+            ),
+        }.items():
+            body = re.search(r'(?ms)^  ' + job + r':\n(.*?)(?=^  [a-z][a-z-]*:\n|\Z)', WORKFLOW).group(1)
+            for command in commands:
+                with self.subTest(job=job, command=command):
+                    self.assertIn('run: |\n          sudo prlimit --pid $$ --memlock=268435456:268435456\n          ' + command, body)
+
+    def test_rust_tests_build_and_select_same_worktree_plugin_host(self):
+        body = re.search(r'(?ms)^  rust-test:\n(.*?)(?=^  [a-z][a-z-]*:\n|\Z)', WORKFLOW).group(1)
+        host = "FLOAT_PLUGIN_HOST: ${{ github.workspace }}/target/debug/float-plugin-host"
+        build = 'cargo build --locked -p float-plugin-sandbox --bin float-plugin-host'
+        self.assertIn(host, body)
+        self.assertNotIn('FLOAT_PLUGIN_HOST_PATH:', body)
+        self.assertIn(build, body)
+        for command in ('cargo test -p float-engine --lib',
+                        'cargo test -p float-plugin --test vst3_scanner',
+                        'cargo test --workspace'):
+            with self.subTest(command=command):
+                self.assertLess(body.index(build), body.index(command))
+
     def test_dispatch_is_an_unconditional_full_escape_hatch(self):
         self.assertNotIn('force_full:', WORKFLOW)
         self.assertNotIn('CI_FORCE_FULL', WORKFLOW)

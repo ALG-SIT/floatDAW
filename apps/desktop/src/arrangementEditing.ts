@@ -114,6 +114,16 @@ export function createMidiJoinCommands(items: LocatedClip[], vp: Viewport, newId
   const commands: Command[] = [];
   for (const [track, group] of groups) {
     if (group.length < 2) continue;
+    // AddClip appends; any selected event would move behind events in later
+    // unselected clips. Reject that potential ordering change conservatively:
+    // only the engine has the canonical tempo-to-sample conversion.
+    const selected = new Set(group.map(({ clip }) => clip.clip_id));
+    let selectedEventsSeen = false;
+    for (const clip of group[0].track.clips) {
+      if (clip.content.type !== "midi" || !(clip.content.value.events?.length)) continue;
+      if (selected.has(clip.clip_id)) selectedEventsSeen = true;
+      else if (selectedEventsSeen) return null;
+    }
     // Match engine traversal when events share a timestamp.
     group.sort((a, b) => a.track.clips.indexOf(a.clip) - b.track.clips.indexOf(b.clip));
     const start = Math.min(...group.map(({ clip }) => clipStartTick(clip, vp)));

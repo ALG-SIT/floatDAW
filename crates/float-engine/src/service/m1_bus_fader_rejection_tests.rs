@@ -224,6 +224,15 @@ fn expected_sample(source: &[f32], frame: usize, channel: usize) -> f32 {
 }
 
 fn check_audio(rt: &mut crate::RtProcessor, source: &[f32], start: usize) {
+    check_audio_with_loop_fade(rt, source, start, None);
+}
+
+fn check_audio_with_loop_fade(
+    rt: &mut crate::RtProcessor,
+    source: &[f32],
+    start: usize,
+    loop_fade: Option<(usize, u32)>,
+) {
     assert!(start + BLOCK <= FRAMES);
     assert_eq!(source.len(), FRAMES * 2);
     let mut actual = vec![0.0; BLOCK * 2];
@@ -234,6 +243,13 @@ fn check_audio(rt: &mut crate::RtProcessor, source: &[f32], start: usize) {
     assert_eq!(actual.len(), BLOCK * 2);
     assert_eq!(expected.len(), BLOCK * 2);
     for (i, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+        // Loop playback fades out before the end even when this block does not wrap.
+        let expected = if let Some((end, ramp)) = loop_fade {
+            let remaining = end.saturating_sub(start + i / 2).min(ramp as usize);
+            expected * (remaining as f32 / ramp as f32)
+        } else {
+            expected
+        };
         assert!(
             (actual - expected).abs() <= 1.0e-6,
             "frame {} channel {}: {actual} != {expected}",
@@ -514,31 +530,6 @@ fn bus_fader_public_refusals_preserve_live_state_and_stereo() {
         "{result:?}"
     );
     unchanged!(before);
-    let before = snapshot!();
-    let result = service.apply_batch(
-        Batch::new(
-            "loop",
-            vec![Command::SetLoopRegion(float_core::SetLoopRegion {
-                enabled: true,
-                start_sample: 0,
-                end_sample: 1000,
-            })],
-        ),
-        service_user_context(2, policy.clone()).with_confirmation(true),
-    );
-    assert!(
-        matches!(
-            result,
-            Err(EngineServiceError::Graph(
-                GraphCompileError::UnsupportedProfile {
-                    feature: "loop",
-                    ..
-                }
-            ))
-        ),
-        "{result:?}"
-    );
-    unchanged!(before);
     for (bad, missing) in [
         ("track:not-a-uuid:fader".to_owned(), None),
         (
@@ -691,4 +682,57 @@ fn bus_fader_public_refusals_preserve_live_state_and_stereo() {
             position + frame
         );
     }
+}
+
+#[test]
+fn loop_only_edit_preserves_live_graph_and_continuous_stereo() {
+    let (project, media, source, ..) = fixture();
+    let mut service =
+        EngineService::new_with_semantic_bus_fader_profile(CommandBus::new(project), media, 16)
+            .unwrap();
+    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 64);
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    for start in (0..BLOCK * 4).step_by(BLOCK) {
+        check_audio(&mut rt, &source, start);
+    }
+    let published = service.runtime.published_graph_for_test();
+    let generation = service.runtime.graph_generation();
+    let revision = service.bus.revision();
+    service
+        .apply_batch(
+            Batch::new(
+                "loop",
+                vec![Command::SetLoopRegion(float_core::SetLoopRegion {
+                    enabled: true,
+                    start_sample: 0,
+                    end_sample: 1000,
+                })],
+            ),
+            service_user_context(2, policy).with_confirmation(true),
+        )
+        .unwrap();
+    assert_ne!(service.bus.revision(), revision);
+    assert_eq!(
+        service.project().loop_region(),
+        float_core::LoopRegion::new(true, 0, 1000).unwrap()
+    );
+    let transport = service.transport();
+    assert!(transport.is_playing());
+    assert!(transport.loop_enabled());
+    assert_eq!((transport.loop_start(), transport.loop_end()), (0, 1000));
+    assert_eq!(transport.position(), (BLOCK * 4) as u64);
+    assert_eq!(service.runtime.graph_generation(), generation);
+    assert!(std::ptr::eq(
+        &*published,
+        &*service.runtime.published_graph_for_test()
+    ));
+    let ramp = published.declick_ramp_samples();
+    assert!(ramp > 0);
+    check_audio_with_loop_fade(&mut rt, &source, BLOCK * 4, Some((1000, ramp)));
+    assert_eq!(transport.position(), (BLOCK * 5) as u64);
+    assert!(std::ptr::eq(
+        rt.active_graph_for_test().unwrap(),
+        &*published
+    ));
 }

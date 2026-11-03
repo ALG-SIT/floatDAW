@@ -792,6 +792,50 @@ fn manifest_hash_matches_exact_project_bytes() {
 }
 
 #[test]
+fn schema_eleven_project_loads_current_and_saves_as_twelve() {
+    let project = simple_project("schema eleven");
+    let temp = TempDir::new().unwrap();
+    let dir = project_dir(&temp);
+    let revision = ProjectRevision::new(11);
+    save_project(&dir, &project, revision, "0.1.0").unwrap();
+
+    // Schema 11 predates track groups. Keep the manifest and its hash consistent
+    // with the actual legacy project bytes, as in a previously saved project.
+    let project_path = dir.join("project.json");
+    let mut json: Value = serde_json::from_slice(&fs::read(&project_path).unwrap()).unwrap();
+    json["schema_version"] = 11.into();
+    json.as_object_mut().unwrap().remove("track_groups");
+    let bytes = serde_json::to_vec_pretty(&json).unwrap();
+    fs::write(&project_path, &bytes).unwrap();
+    let manifest_path = dir.join("manifests/current.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["schema_version"] = 11.into();
+    manifest["project_json_hash"] = blake3::hash(&bytes).to_hex().to_string().into();
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let outcome = load_project(&dir);
+    assert_eq!(outcome.decision(), &LoadDecision::UseCurrent);
+    let loaded = outcome.loaded().unwrap();
+    assert_eq!(loaded.revision(), revision);
+    assert_eq!(loaded.project(), &project);
+    assert!(loaded.project().track_groups().is_empty());
+    assert_eq!(loaded.project().mixer(), project.mixer());
+
+    save_project(&dir, loaded.project(), revision, "0.1.0").unwrap();
+    let saved: Value = serde_json::from_slice(&fs::read(&project_path).unwrap()).unwrap();
+    let saved_manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    assert_eq!(saved["schema_version"], 12);
+    assert_eq!(saved_manifest["schema_version"], 12);
+    let reloaded = load_project(&dir);
+    assert_eq!(reloaded.decision(), &LoadDecision::UseCurrent);
+    assert_eq!(reloaded.loaded().unwrap().project(), &project);
+}
+
+#[test]
 fn schema_mismatch_enters_recovery_in_phase0() {
     let project = simple_project("schema");
     let temp = TempDir::new().unwrap();

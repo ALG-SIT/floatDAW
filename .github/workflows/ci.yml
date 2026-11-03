@@ -196,6 +196,8 @@ jobs:
     if: ${{ !cancelled() && needs.selector.result == 'success' && needs.rust-clippy.result == 'success' && needs.selector.outputs.mode == 'full' && needs.selector.outputs.rust == 'true' && (github.event_name != 'push' || needs.evidence-lookup.result != 'success' || needs.evidence-lookup.outputs.reuse != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      FLOAT_PLUGIN_HOST: ${{ github.workspace }}/target/debug/float-plugin-host
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust test system dependencies
@@ -229,14 +231,22 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build self-CLAP fixture
         run: cargo build --locked -p float-self-clap
+      - name: Build same-worktree plugin host
+        run: cargo build --locked -p float-plugin-sandbox --bin float-plugin-host
+      # Sandbox mappings are ~4.5 MiB each; 8 MiB cannot hold two in one process.
+      # Limits belong to each step's shell and are inherited by its non-root children.
       - name: Test engine unit regressions before full workspace build
         run: |
-          ulimit -l
+          sudo prlimit --pid $$ --memlock=268435456:268435456
           cargo test -p float-engine --lib -- --test-threads=1
       - name: Test scanner IPC regressions before full workspace build
-        run: cargo test -p float-plugin --test vst3_scanner -- --test-threads=1
+        run: |
+          sudo prlimit --pid $$ --memlock=268435456:268435456
+          cargo test -p float-plugin --test vst3_scanner -- --test-threads=1
       - name: Test Rust workspace serially
-        run: cargo test --workspace -- --test-threads=1
+        run: |
+          sudo prlimit --pid $$ --memlock=268435456:268435456
+          cargo test --workspace -- --test-threads=1
 
   training:
     name: Python training and Rust ONNX contracts
@@ -286,7 +296,9 @@ jobs:
       - run: cargo build -p float-desktop -p float-tools --bins
       - run: scripts/agent_accept.sh --work "$RUNNER_TEMP/float-agent-accept" --keep
       - run: python3 scripts/shared_production_accept.py --work "$RUNNER_TEMP/float-shared-production" --keep
-      - run: scripts/plugin_degrade_matrix.sh --work "$RUNNER_TEMP/float-degrade" --keep
+      - run: |
+          sudo prlimit --pid $$ --memlock=268435456:268435456
+          scripts/plugin_degrade_matrix.sh --work "$RUNNER_TEMP/float-degrade" --keep
       - name: Cache Playwright browsers
         id: playwright-cache
         uses: actions/cache/restore@v4
@@ -307,7 +319,9 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.playwright-cache.outputs.cache-primary-key }}
-      - run: scripts/ui_layout_check.sh --work "$RUNNER_TEMP/float-ui-layout" --keep
+      - run: |
+          sudo prlimit --pid $$ --memlock=268435456:268435456
+          scripts/ui_layout_check.sh --work "$RUNNER_TEMP/float-ui-layout" --keep
       - name: Upload backend acceptance artifacts
         if: always()
         uses: actions/upload-artifact@v4
