@@ -669,3 +669,99 @@ fn loop_only_edit_preserves_live_graph_and_continuous_stereo() {
         &*published
     ));
 }
+
+#[test]
+fn loop_enabled_then_rename_keeps_playback_running() {
+    let (project, media, source, ..) = fixture();
+    let track = project
+        .tracks()
+        .iter()
+        .find(|t| t.kind() == float_core::TrackKind::Audio)
+        .unwrap()
+        .id();
+    let original_name = project.track(track).unwrap().name().to_owned();
+    let original_loop = project.loop_region();
+    let mut service =
+        EngineService::new_with_semantic_track_pan_profile(CommandBus::new(project), media, 16)
+            .unwrap();
+    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 64);
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    service
+        .apply_batch(
+            Batch::new(
+                "loop",
+                vec![Command::SetLoopRegion(float_core::SetLoopRegion {
+                    enabled: true,
+                    start_sample: 0,
+                    end_sample: 1000,
+                })],
+            ),
+            service_user_context(2, policy.clone()).with_confirmation(true),
+        )
+        .unwrap();
+    service
+        .apply_batch(
+            Batch::new(
+                "rename",
+                vec![Command::RenameTrack(float_core::RenameTrack {
+                    track,
+                    name: "renamed".into(),
+                })],
+            ),
+            service_user_context(3, policy.clone()).with_confirmation(true),
+        )
+        .unwrap();
+    assert_eq!(
+        service.project().loop_region(),
+        float_core::LoopRegion::new(true, 0, 1000).unwrap()
+    );
+    let transport = service.transport();
+    assert!(transport.is_playing());
+    assert!(transport.loop_enabled());
+    let ramp = service
+        .runtime
+        .published_graph_for_test()
+        .declick_ramp_samples();
+    check_audio_with_loop_fade(&mut rt, &source, 0, Some((1000, ramp)));
+    assert_eq!(transport.position(), BLOCK as u64);
+    let denied = CommandPolicy::for_level(PermissionLevel::ReadOnly, 64);
+    let revision = service.bus.revision();
+    let cursor = service.bus.history_cursor();
+    assert!(service.undo(&denied, true).is_err());
+    assert_eq!(service.bus.revision(), revision);
+    assert_eq!(service.bus.history_cursor(), cursor);
+    assert_eq!(service.project().track(track).unwrap().name(), "renamed");
+    assert_eq!(
+        service.project().loop_region(),
+        float_core::LoopRegion::new(true, 0, 1000).unwrap()
+    );
+    service.undo(&policy, true).unwrap();
+    assert_eq!(
+        service.project().track(track).unwrap().name(),
+        original_name
+    );
+    assert!(service.project().loop_region().enabled());
+    service.redo(&policy, true).unwrap();
+    assert_eq!(service.project().track(track).unwrap().name(), "renamed");
+    service.undo(&policy, true).unwrap();
+    service.undo(&policy, true).unwrap();
+    assert_eq!(service.project().loop_region(), original_loop);
+    assert_eq!(transport.loop_enabled(), original_loop.enabled());
+    let revision = service.bus.revision();
+    let cursor = service.bus.history_cursor();
+    assert!(service.redo(&denied, true).is_err());
+    assert_eq!(service.bus.revision(), revision);
+    assert_eq!(service.bus.history_cursor(), cursor);
+    assert_eq!(service.project().loop_region(), original_loop);
+    assert_eq!(
+        service.project().track(track).unwrap().name(),
+        original_name
+    );
+    service.redo(&policy, true).unwrap();
+    assert!(service.project().loop_region().enabled());
+    assert!(transport.loop_enabled());
+    service.redo(&policy, true).unwrap();
+    assert_eq!(service.project().track(track).unwrap().name(), "renamed");
+    assert!(service.project().loop_region().enabled());
+}

@@ -127,6 +127,48 @@ describe("MIDI region join", () => {
     // One conservative-order scan plus at most one indexing pass.
     expect(reads).toBeLessThanOrEqual(count * 2);
   });
+  it("does not reorder tied notes across an unselected clip", () => {
+    const clip = (id: string, velocities: number[]): ClipDetail => ({
+      clip_id: id, placement: { type: "musical", start: 0 }, extent: { type: "musical", len: 100 },
+      content: { type: "midi", value: { local_start: 0, local_len: 100, notes: velocities.map(velocity => ({ start: 0, len: 10, key: 60, velocity })), events: [] } },
+      fades: { fade_in: null, fade_out: null }, gain_db: 0,
+    });
+    const track: TrackDetail = { track_id: "t", kind: "midi", name: "T", gain_db: 0, pan: 0, mute: false, solo: false, effects: [], plugin_health: [], automation: [], clips: [clip("a", [10]), clip("c", Array(16).fill(100)), clip("b", [])] };
+    const selected = [track.clips[0], track.clips[2]].map(clip => ({ track, trackIndex: 0, clip }));
+    const result = createMidiJoinCommands(selected, vp, () => "joined");
+    // A rejection is safe; if commands are emitted, the stable tie order must remain.
+    if (result) {
+      const add = result.find(command => command.kind === "add_clip");
+      expect(add?.kind).toBe("add_clip");
+      if (add?.kind !== "add_clip" || add.payload.content.type !== "midi") throw new Error("missing MIDI add");
+      const c = track.clips[1].content;
+      if (c.type !== "midi") throw new Error("expected MIDI");
+      expect([...c.value.notes, ...add.payload.content.value.notes].map(note => note.velocity)).toEqual([10, ...Array(16).fill(100)]);
+    }
+  });
+  it("allows safe note traversal and protects hidden or offset overlapping notes", () => {
+    const clip = (id: string, placement: number, local: number, start: number, len: number, key = 60): ClipDetail => ({
+      clip_id: id, placement: { type: "musical", start: placement }, extent: { type: "musical", len: 10 },
+      content: { type: "midi", value: { local_start: local, local_len: 10, notes: [{ start, len, key, velocity: 90 }], events: [] } },
+      fades: { fade_in: null, fade_out: null }, gain_db: 0,
+    });
+    const a = clip("a", 100, 20, 30, 10); // absolute 110..120, outside visible extent
+    const b = clip("b", 300, 0, 0, 10);
+    const track: TrackDetail = { track_id: "t", kind: "midi", name: "T", gain_db: 0, pan: 0, mute: false, solo: false, effects: [], plugin_health: [], automation: [], clips: [] };
+    const join = (middle: ClipDetail) => {
+      track.clips = [a, middle, b];
+      return createMidiJoinCommands([b, a].map(clip => ({ track, trackIndex: 0, clip })), vp, () => "joined");
+    };
+    expect(join(clip("c", 110, 0, 0, 10))).toBeNull();
+    expect(join(clip("c", 120, 0, 0, 10))).not.toBeNull();
+    expect(join(clip("c", 110, 0, 0, 10, 61))).not.toBeNull();
+    const c = clip("c", 110, 0, 0, 10);
+    track.clips = [c, a, b];
+    expect(createMidiJoinCommands([b, a].map(clip => ({ track, trackIndex: 0, clip })), vp, () => "joined")).not.toBeNull();
+    track.clips = [a, { ...a, clip_id: "b" }];
+    const result = createMidiJoinCommands([...track.clips].reverse().map(clip => ({ track, trackIndex: 0, clip })), vp, () => "joined");
+    expect(result?.find(command => command.kind === "add_clip")).toMatchObject({ payload: { content: { value: { notes: [{ start: 10 }, { start: 10 }] } } } });
+  });
   it("rejects a join that would move a program change after an unselected clip", () => {
     const clip = (id: string, program?: number): ClipDetail => ({
       clip_id: id, placement: { type: "musical", start: 0 }, extent: { type: "musical", len: 100 },

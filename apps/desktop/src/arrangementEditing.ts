@@ -123,10 +123,33 @@ export function createMidiJoinCommands(items: LocatedClip[], vp: Viewport, newId
     // only the engine has the canonical tempo-to-sample conversion.
     const selected = new Set(group.map(({ clip }) => clip.clip_id));
     let selectedEventsSeen = false;
+    // A stable note sort can also retain clip traversal order for equal
+    // (start sample, key, end sample). With no canonical tempo map here,
+    // overlapping tick intervals of the same key may quantize to that tie.
+    // Disjoint intervals cannot tie unless at least one note quantizes to zero
+    // length, in which case the engine discards it.
+    const selectedNoteBounds = new Map<number, { start: number; end: number }>();
     for (const clip of group[0].track.clips) {
-      if (clip.content.type !== "midi" || !(clip.content.value.events?.length)) continue;
-      if (selected.has(clip.clip_id)) selectedEventsSeen = true;
-      else if (selectedEventsSeen) return null;
+      if (clip.content.type !== "midi") continue;
+      const isSelected = selected.has(clip.clip_id);
+      if (clip.content.value.events?.length) {
+        if (isSelected) selectedEventsSeen = true;
+        else if (selectedEventsSeen) return null;
+      }
+      for (const note of clip.content.value.notes) {
+        if (note.velocity === 0 || note.len === 0) continue;
+        const start = clip.placement.type === "musical" ? clip.placement.start - clip.content.value.local_start + note.start : NaN;
+        const end = start + note.len;
+        const valid = Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 && end > start;
+        const bounds = { start: valid ? start : -Infinity, end: valid ? end : Infinity };
+        const previous = selectedNoteBounds.get(note.key);
+        if (isSelected) {
+          if (previous) {
+            previous.start = Math.min(previous.start, bounds.start);
+            previous.end = Math.max(previous.end, bounds.end);
+          } else selectedNoteBounds.set(note.key, bounds);
+        } else if (previous && bounds.start < previous.end && previous.start < bounds.end) return null;
+      }
     }
     // Match engine traversal when events share a timestamp, without scanning
     // the clip array on every comparison. Preserve indexOf's first match.

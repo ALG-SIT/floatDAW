@@ -254,11 +254,24 @@ pub(crate) struct ExternalPluginStateCapture {
     pub(crate) sandbox_boundaries: Vec<CapturedSandboxBoundary>,
 }
 
+#[cfg(test)]
+thread_local! { static GROUP_LOOKUP_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+fn count_group_lookup_visit() {
+    GROUP_LOOKUP_VISITS.with(|v| v.set(v.get() + 1));
+}
+
 fn group_destination(project: &Project, id: TrackId) -> Option<TrackId> {
     project
         .track_groups()
         .iter()
-        .find(|group| group.members.contains(&id))
+        .find(|group| {
+            group.members.iter().any(|member| {
+                #[cfg(test)]
+                count_group_lookup_visit();
+                *member == id
+            })
+        })
         .map(|group| group.bus)
 }
 
@@ -267,11 +280,14 @@ fn audible_by_solo(project: &Project, track: &float_core::Track) -> bool {
         return true;
     }
     let any_solo = project.tracks().iter().any(|other| {
+        #[cfg(test)]
+        count_group_lookup_visit();
         (matches!(other.kind(), TrackKind::Audio | TrackKind::Midi)
-            || project
-                .track_groups()
-                .iter()
-                .any(|group| group.bus == other.id()))
+            || project.track_groups().iter().any(|group| {
+                #[cfg(test)]
+                count_group_lookup_visit();
+                group.bus == other.id()
+            }))
             && other.solo()
     });
     !any_solo
@@ -1741,10 +1757,6 @@ impl GraphCompiler {
                 self.profile,
                 CompileProfile::SemanticTrackFader
                     | CompileProfile::SemanticMultiTrackFader
-                    | CompileProfile::SemanticCompressorMakeup
-                    | CompileProfile::SemanticTrackPan
-                    | CompileProfile::SemanticBusFader
-                    | CompileProfile::SemanticBusPan
                     | CompileProfile::SemanticSelfClap
                     | CompileProfile::SemanticMusicMaking
             ) && project.loop_region().enabled()
@@ -2018,6 +2030,34 @@ impl GraphCompiler {
             .count();
         BufferPlan::preflight_minimum(compiled_track_count, block_frames)?;
         let route_payload_reserved = preflight_route_payload(project, block_frames)?;
+        // Construct once on the control-side compile path, preserving ordered first membership.
+        let mut destinations = HashMap::new();
+        let mut group_buses = std::collections::HashSet::new();
+        for group in project.track_groups() {
+            #[cfg(test)]
+            count_group_lookup_visit();
+            group_buses.insert(group.bus);
+            for member in &group.members {
+                #[cfg(test)]
+                count_group_lookup_visit();
+                destinations.entry(*member).or_insert(group.bus);
+            }
+        }
+        let mut solo_buses = std::collections::HashSet::new();
+        let mut any_solo = false;
+        for track in project.tracks() {
+            #[cfg(test)]
+            count_group_lookup_visit();
+            if track.solo() {
+                let is_group_bus = group_buses.contains(&track.id());
+                if is_group_bus {
+                    solo_buses.insert(track.id());
+                }
+                if is_group_bus || matches!(track.kind(), TrackKind::Audio | TrackKind::Midi) {
+                    any_solo = true;
+                }
+            }
+        }
         let mut tracks = Vec::new();
         let mut warnings = Vec::new();
         let mut preloaded = preload_foreign_processors(self, project, pool, block_frames);
@@ -2995,7 +3035,7 @@ impl GraphCompiler {
                 pitch_bend_range: track.pitch_bend_range(),
                 pending_pitch_bend_range: AtomicBool::new(true),
                 live_pitch_bend_channels: AtomicU16::new(0),
-                group_bus: group_destination(project, track.id()),
+                group_bus: destinations.get(&track.id()).copied(),
                 clips,
                 midi_notes,
                 midi_note_off_indices,
@@ -3030,7 +3070,14 @@ impl GraphCompiler {
                 peak_left_bits: std::sync::atomic::AtomicU32::new(0),
                 peak_right_bits: std::sync::atomic::AtomicU32::new(0),
                 mute: AtomicBool::new(track.mute()),
-                audible_by_solo: AtomicBool::new(audible_by_solo(project, track)),
+                audible_by_solo: AtomicBool::new(
+                    !matches!(track.kind(), TrackKind::Audio | TrackKind::Midi)
+                        || !any_solo
+                        || track.solo()
+                        || destinations
+                            .get(&track.id())
+                            .is_some_and(|bus| solo_buses.contains(bus)),
+                ),
                 last_midi_sample: AtomicI64::new(i64::MIN),
                 nonfinite_samples_before_sanitization: AtomicU64::new(0),
             });
@@ -16827,5 +16874,111 @@ mod midi_join_compilation_tests {
                     .collect::<Vec<_>>()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod group_compile_cost_regression {
+    use super::*;
+    use float_core::{
+        Db, EffectInstance, MixerState, PluginBackendKind, PluginId, ProjectId, ProjectMeta,
+        TimeSignature, Track, TrackMixState, TrackOutputGroup,
+    };
+
+    #[test]
+    fn many_groups_compile_with_bounded_routing_solo_input_visits() {
+        const N: usize = 16;
+        let id = |n| TrackId::from_uuid(uuid::Uuid::from_u128(0x10000 + n as u128));
+        let insert_id = InstanceId::from_uuid(uuid::Uuid::from_u128(0x22222));
+        let mut tracks = Vec::new();
+        let mut groups = Vec::new();
+        for n in 0..N {
+            for m in 0..2 {
+                tracks.push(Track::from_parts(
+                    id(n * 2 + m),
+                    TrackKind::Audio,
+                    "source",
+                    vec![],
+                    if n == 0 && m == 0 {
+                        vec![EffectInstance::new(
+                            insert_id,
+                            PluginId {
+                                backend: PluginBackendKind::BuiltIn,
+                                id: "float.limiter".into(),
+                            },
+                            "limiter",
+                            0,
+                        )]
+                    } else {
+                        vec![]
+                    },
+                    vec![],
+                    TrackMixState {
+                        volume: Db::new(-3.0).unwrap(),
+                        ..Default::default()
+                    },
+                ));
+            }
+            groups.push(TrackOutputGroup {
+                bus: id(2 * N + n),
+                members: vec![id(n * 2), id(n * 2 + 1)],
+                collapsed: n % 2 == 0,
+            });
+        }
+        for n in 0..N {
+            tracks.push(Track::from_parts(
+                id(2 * N + n),
+                TrackKind::Bus,
+                "bus",
+                vec![],
+                vec![],
+                vec![],
+                TrackMixState {
+                    solo: n == N - 1,
+                    ..Default::default()
+                },
+            ));
+        }
+        let meta = ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(uuid::Uuid::from_u128(0x999)),
+            48000,
+            TempoMap::constant(48000, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let project = Project::new(meta, tracks, MixerState::default(), vec![])
+            .unwrap()
+            .with_track_groups(groups)
+            .unwrap();
+        GROUP_LOOKUP_VISITS.with(|v| v.set(0));
+        let graph = GraphCompiler::default()
+            .compile(&project, &PlaybackMedia::new(), 1)
+            .unwrap();
+        let visits = GROUP_LOOKUP_VISITS.with(|v| v.get());
+        assert_eq!(graph.tracks.len(), 3 * N);
+        for (n, track) in graph.tracks.iter().enumerate() {
+            assert_eq!(track.id, id(n));
+            assert_eq!(track.group_bus, (n < 2 * N).then(|| id(2 * N + n / 2)));
+            assert_eq!(
+                track.audible_by_solo.load(Ordering::Relaxed),
+                n >= 2 * N || n / 2 == N - 1
+            );
+            assert_eq!(
+                f64::from_bits(track.gain_db_bits.load(Ordering::Relaxed)),
+                if n < 2 * N { -3.0 } else { 0.0 }
+            );
+            if n == 0 {
+                assert_eq!(track.processors.len(), 1);
+                assert_eq!(track.processors[0].instance_id, insert_id);
+            } else {
+                assert!(track.processors.is_empty());
+            }
+        }
+        println!("routing/solo input visits: {visits}");
+        assert!(
+            visits <= 8 * (3 * N + 2 * N + N),
+            "routing/solo input visits: {visits}"
+        );
     }
 }
