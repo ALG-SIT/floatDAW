@@ -2,6 +2,8 @@
 // @ts-expect-error IS_REACT_ACT_ENVIRONMENT is standard for React 18/19
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 import React from "react";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToString } from "react-dom/server";
@@ -24,6 +26,49 @@ const defaultProps = {
   onDelete: () => {}, onReorder: () => {}, expanded: false, onToggleExpand: () => {},
   parameterMetadata: [], onAddAutomationLane: () => {}, onClearAutomation: () => {},
 };
+
+describe("layout audit automation selectors", () => {
+  const shell = readFileSync(resolve(process.cwd(), "../../scripts/ui_layout_check.sh"), "utf8");
+  const audit = readFileSync(resolve(process.cwd(), "scripts/layout-audit.mjs"), "utf8");
+  const shellSelectors = [...shell.matchAll(/querySelector\("((?:\\.|[^"\\])*)"\)/g)]
+    .map(match => JSON.parse(`"${match[1]}"`) as string)
+    .filter(selector => selector.includes("Toggle Automation Lane") || selector.includes("automation-toggle"));
+  const auditSelectors = [...audit.matchAll(/\.locator\('([^']+)'\)/g)]
+    .map(match => match[1])
+    .filter(selector => selector.includes("Toggle Automation Lane") || selector.includes("automation-toggle"));
+  it("binds both shell operations and the audit operation", () => {
+    expect(shellSelectors).toHaveLength(2);
+    expect(auditSelectors).toHaveLength(1);
+  });
+  for (const language of ["ja", "en"] as const) {
+    for (const [operation, selector] of [["shell open", shellSelectors[0]], ["shell close", shellSelectors[1]], ["audit open", auditSelectors[0]]] as const) {
+      it(`${operation} locates and toggles a ${language} track`, async () => {
+        const host = document.createElement("div"); document.body.append(host);
+        const root = createRoot(host);
+        const onToggleExpand = vi.fn();
+        let expanded = operation === "shell close";
+        const render = () => root.render(<I18nProvider initialLanguage={language}><TrackHeader
+          {...defaultProps} expanded={expanded} onToggleExpand={() => { onToggleExpand(); expanded = !expanded; render(); }}
+        /></I18nProvider>);
+        try {
+          await act(async () => render());
+          const header = host.querySelector(".track-header")!;
+          const button = (operation === "shell open" ? header : host).querySelector<HTMLButtonElement>(selector);
+          expect(button, `${operation} selector ${selector} must match the translated button`).not.toBeNull();
+          expect(button!.title).toBe(language === "ja" ? "オートメーションレーン切り替え" : "Toggle Automation Lane");
+          expect(button!.getAttribute("aria-label")).toBe(`Voice, ${button!.title}`);
+          expect(button!.getAttribute("aria-pressed")).toBe(String(expanded));
+          await act(async () => button!.click());
+          expect(onToggleExpand).toHaveBeenCalledTimes(1);
+          expect(button!.getAttribute("aria-pressed")).toBe(String(expanded));
+          expect(expanded).toBe(operation !== "shell close");
+        } finally {
+          await act(async () => root.unmount()); host.remove();
+        }
+      });
+    }
+  }
+});
 
 it("renders transient arm state and filters the audio input selector", () => {
   const html = renderToString(<TrackHeader {...defaultProps}

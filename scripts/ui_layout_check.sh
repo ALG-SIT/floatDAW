@@ -105,7 +105,7 @@ floatui --timeout 60000 eval '(async () => {
 # the track header. The two independently laid-out surfaces must not drift.
 floatui eval '(async () => {
   const header = document.querySelector(".track-header");
-  const toggle = header?.querySelector("button[title=\"Toggle Automation Lane\"]");
+  const toggle = header?.querySelector("button[data-testid=\"automation-toggle\"]");
   if (!toggle) throw new Error("automation toggle not found");
   toggle.click();
   await new Promise(resolve => setTimeout(resolve, 100));
@@ -140,7 +140,7 @@ floatui eval '(async () => {
     await new Promise(resolve => setTimeout(resolve, 50));
   }
 })()' >/dev/null
-floatui eval 'document.querySelector(".track-header button[title=\"Toggle Automation Lane\"]").click()' >/dev/null
+floatui eval 'document.querySelector(".track-header button[data-testid=\"automation-toggle\"]").click()' >/dev/null
 
 # 1. Open Mixer explicitly: the current initial dock is Clip, not Mixer.
 floatui eval '(async () => {

@@ -656,6 +656,7 @@ export default function TrackHeader({
         </button>
         <button
           className={expanded ? "active" : ""}
+          data-testid="automation-toggle"
           title={t("automation.toggle")}
           aria-label={`${track.name}, ${t("automation.toggle")}`}
           aria-pressed={expanded}

@@ -1744,7 +1744,12 @@ impl GraphCompiler {
         &self,
         project: &Project,
     ) -> Result<(), GraphCompileError> {
-        if self.profile == CompileProfile::SemanticMusicMaking {
+        if matches!(
+            self.profile,
+            CompileProfile::SemanticTrackFader
+                | CompileProfile::SemanticMultiTrackFader
+                | CompileProfile::SemanticMusicMaking
+        ) {
             self.validate_compile_profile(project)?;
         }
         Ok(())

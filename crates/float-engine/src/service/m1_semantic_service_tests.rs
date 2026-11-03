@@ -3001,3 +3001,116 @@ fn music_loop_wraps_mixed_graph_after_public_command() {
         );
     }
 }
+
+fn assert_fader_loop_rejected_atomically(mut service: EngineService, track: TrackId) {
+    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 64);
+    service
+        .apply_batch(
+            Batch::new(
+                "rename",
+                vec![Command::RenameTrack(float_core::RenameTrack {
+                    track,
+                    name: "before".into(),
+                })],
+            ),
+            service_user_context(1, policy.clone()).with_confirmation(true),
+        )
+        .unwrap();
+    service.undo(&policy, true).unwrap();
+    let revision = service.bus.revision();
+    let project =
+        float_persist::serialize_project_json(service.project(), revision, "test").unwrap();
+    let history = service.bus.history().to_vec();
+    let cursor = service.bus.history_cursor();
+    let published = service.runtime.published_graph_for_test();
+    let generation = service.runtime.graph_generation();
+    let transport = service.transport();
+    transport.play();
+    let before_transport = (
+        transport.is_playing(),
+        transport.position(),
+        transport.loop_enabled(),
+        transport.loop_start(),
+        transport.loop_end(),
+    );
+    let result = service.apply_batch(
+        Batch::new(
+            "loop",
+            vec![Command::SetLoopRegion(float_core::SetLoopRegion {
+                enabled: true,
+                start_sample: 0,
+                end_sample: 1024,
+            })],
+        ),
+        service_user_context(2, policy.clone()).with_confirmation(true),
+    );
+    assert!(
+        matches!(
+            result,
+            Err(EngineServiceError::Graph(
+                GraphCompileError::UnsupportedProfile {
+                    feature: "loop",
+                    ..
+                }
+            ))
+        ),
+        "unexpected result: {result:?}"
+    );
+    assert_eq!(
+        float_persist::serialize_project_json(service.project(), service.bus.revision(), "test")
+            .unwrap(),
+        project
+    );
+    assert_eq!(service.bus.revision(), revision);
+    assert_eq!(service.bus.history(), history);
+    assert_eq!(service.bus.history_cursor(), cursor);
+    assert_eq!(service.runtime.graph_generation(), generation);
+    assert!(std::ptr::eq(
+        &*published,
+        &*service.runtime.published_graph_for_test()
+    ));
+    assert_eq!(
+        (
+            transport.is_playing(),
+            transport.position(),
+            transport.loop_enabled(),
+            transport.loop_start(),
+            transport.loop_end()
+        ),
+        before_transport
+    );
+    service.redo(&policy, true).unwrap();
+    service
+        .apply_batch(
+            Batch::new(
+                "rename after rejection",
+                vec![Command::RenameTrack(float_core::RenameTrack {
+                    track,
+                    name: "after".into(),
+                })],
+            ),
+            service_user_context(3, policy).with_confirmation(true),
+        )
+        .unwrap();
+}
+
+#[test]
+fn track_fader_loop_only_rejected_atomically() {
+    let (project, media, track, _) = track_fader_fixture();
+    let service =
+        EngineService::new_with_semantic_track_fader_profile(CommandBus::new(project), media, 16)
+            .unwrap();
+    assert_fader_loop_rejected_atomically(service, track);
+}
+
+#[test]
+fn multi_track_fader_loop_only_rejected_atomically() {
+    let (project, media, track, _) = track_fader_fixture();
+    let service = EngineService::new_with_semantic_multi_track_fader_profile(
+        CommandBus::new(project),
+        media,
+        16,
+    )
+    .unwrap();
+    assert_fader_loop_rejected_atomically(service, track);
+}
