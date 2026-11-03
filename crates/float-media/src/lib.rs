@@ -481,24 +481,27 @@ impl ArtifactLease {
 
     fn mark_created(&self, path: &Path) {
         if let Some(registry) = ARTIFACT_USES.get() {
-            let mut uses = registry
-                .uses
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while uses.get(path).is_some_and(|state| state.backing_up) {
-                uses = registry
-                    .changed
-                    .wait(uses)
+            let backup = {
+                let mut uses = registry
+                    .uses
+                    .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
-            if let Some(use_state) = uses.get_mut(path) {
-                use_state.created_by_attempt = true;
-                // A successful publish-if-absent proves there was no previous file.
-                // A backup made before this bookkeeping therefore captured our own
-                // newly published file, not a preexisting artifact to restore.
-                if let Some(backup) = use_state.backup_path.take() {
-                    let _ = fs::remove_file(backup);
+                while uses.get(path).is_some_and(|state| state.backing_up) {
+                    uses = registry
+                        .changed
+                        .wait(uses)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
+                uses.get_mut(path).and_then(|use_state| {
+                    use_state.created_by_attempt = true;
+                    // A successful publish-if-absent proves there was no previous file.
+                    // A backup made before this bookkeeping therefore captured our own
+                    // newly published file, not a preexisting artifact to restore.
+                    use_state.backup_path.take()
+                })
+            };
+            if let Some(backup) = backup {
+                let _ = fs::remove_file(backup);
             }
         }
     }
