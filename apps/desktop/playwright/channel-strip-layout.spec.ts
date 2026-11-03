@@ -329,16 +329,16 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 1920, height: 108
           .filter(el => getComputedStyle(el).display !== "none")
           .map(el => ({ text: el.textContent, top: el.getBoundingClientRect().top, bottom: el.getBoundingClientRect().bottom }))
           .sort((a, b) => a.top - b.top);
-        const row = card.querySelector(".channel-fader")!.getBoundingClientRect();
+        const control = card.querySelector(".fader-control")!.getBoundingClientRect();
         const dock = card.closest(".bottom-dock")!.getBoundingClientRect();
         const strip = card.closest(".mixer-strips")!;
-        return { labels, rowHeight: row.height, dockHeight: dock.height, clientHeight: strip.clientHeight, scrollHeight: strip.scrollHeight };
+        return { labels, controlHeight: control.height, dockHeight: dock.height, clientHeight: strip.clientHeight, scrollHeight: strip.scrollHeight };
       });
       await testInfo.attach("mixer-geometry", { body: JSON.stringify({ viewport, theme, geometry }, null, 2), contentType: "application/json" });
-      expect(geometry.labels.map(label => label.text)).toEqual(geometry.rowHeight <= 75 ? ["0", "-60", "−∞"] : geometry.rowHeight <= 110 ? ["+6", "0", "-60", "−∞"] : ["+6", "0", "-30", "-60", "−∞"]);
+      expect(geometry.labels.map(label => label.text)).toEqual(geometry.controlHeight <= 75 ? ["0", "-60", "−∞"] : geometry.controlHeight <= 110 ? ["+6", "0", "-60", "−∞"] : ["+6", "0", "-30", "-60", "−∞"]);
       expect(geometry.dockHeight).toBeLessThanOrEqual(viewport.height * 0.4);
       expect(geometry.scrollHeight).toBeLessThanOrEqual(geometry.clientHeight);
-      expect(geometry.rowHeight).toBeGreaterThanOrEqual(64);
+      expect(geometry.controlHeight).toBeGreaterThanOrEqual(64);
       for (let i = 1; i < geometry.labels.length; i++) {
         expect(geometry.labels[i].top, JSON.stringify(geometry.labels)).toBeGreaterThanOrEqual(geometry.labels[i - 1].bottom);
       }
