@@ -2538,8 +2538,15 @@ mod input_tests {
         drop(monitor);
         assert_eq!(first.status & 0xf0, 0x90);
         assert_eq!(second.status & 0xf0, 0x80);
+        // Overdue callbacks can run back-to-back; check both take-relative deadlines.
         assert!(first_at.duration_since(started) >= std::time::Duration::from_millis(35));
-        assert!(second_at.duration_since(first_at) >= std::time::Duration::from_millis(15));
+        assert!(
+            second_at.duration_since(started) >= std::time::Duration::from_millis(55),
+            "first_since_started={:?}, second_since_started={:?}, gap={:?}",
+            first_at.duration_since(started),
+            second_at.duration_since(started),
+            second_at.duration_since(first_at)
+        );
     }
 
     #[test]

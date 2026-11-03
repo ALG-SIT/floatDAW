@@ -11,7 +11,7 @@ use float_desktop::{BackendStatusView, DesktopFacade};
 use float_tools::open_project_service;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use tauri::Listener;
 use tempfile::{TempDir, tempdir};
@@ -84,6 +84,61 @@ impl ProgressLog {
             std::thread::sleep(Duration::from_millis(10));
         }
         None
+    }
+}
+
+/// What a thread reported when it delivered the event that closed a [`DecodeGate`].
+struct DecodeGateReceipt {
+    thread: Option<String>,
+    progress: f32,
+}
+
+/// Parks the thread delivering the first decode event past `threshold` until released.
+///
+/// Tauri runs a listener on the emitting thread unless its handler lock is contended, in which
+/// case it queues the event, so reaching this listener does not by itself prove the worker has
+/// stopped. The receipt therefore names the delivering thread for the test to check.
+///
+/// Dropping the gate releases the thread, so a failing test unwinds without leaving it parked.
+struct DecodeGate {
+    reached: mpsc::Receiver<DecodeGateReceipt>,
+    release: mpsc::Sender<()>,
+}
+
+impl DecodeGate {
+    fn attach<R: tauri::Runtime>(app: &tauri::AppHandle<R>, job_id: &str, threshold: f32) -> Self {
+        let (reached_tx, reached) = mpsc::sync_channel(1);
+        let (release, release_rx) = mpsc::channel::<()>();
+        let job_id = job_id.to_owned();
+        let armed = Mutex::new(Some((reached_tx, release_rx)));
+        app.listen("float://import-progress", move |event| {
+            let Ok(payload) = serde_json::from_str::<serde_json::Value>(event.payload()) else {
+                return;
+            };
+            let progress = payload["progress"].as_f64().unwrap_or_default() as f32;
+            if payload["job_id"].as_str() != Some(job_id.as_str())
+                || payload["stage"].as_str() != Some("decode")
+                || progress <= threshold
+            {
+                return;
+            }
+            let Some((reached_tx, release_rx)) = armed.lock().ok().and_then(|mut gate| gate.take())
+            else {
+                return;
+            };
+            let thread = std::thread::current().name().map(str::to_owned);
+            let _ = reached_tx.send(DecodeGateReceipt { thread, progress });
+            let _ = release_rx.recv();
+        });
+        Self { reached, release }
+    }
+
+    fn await_reached(&self, timeout: Duration) -> Option<DecodeGateReceipt> {
+        self.reached.recv_timeout(timeout).ok()
+    }
+
+    fn release(self) {
+        let _ = self.release.send(());
     }
 }
 
@@ -264,6 +319,8 @@ fn mid_decode_cancellation_is_prompt_and_leaves_the_project_untouched() {
     let clips_before = harness.clip_count();
 
     let job = "job-cancel".to_owned();
+    // Declared after the harness and app so that a panic releases the worker before they drop.
+    let gate = DecodeGate::attach(app.handle(), &job, 0.05);
     harness
         .facade
         .import_media_to_track(app.handle().clone(), &wav, track, 0, job.clone())
@@ -271,16 +328,32 @@ fn mid_decode_cancellation_is_prompt_and_leaves_the_project_untouched() {
 
     // Wait until decode has actually started producing progress. Cancelling before any work
     // begins is the weak test the previous suite shipped; it never exercised the decode loop.
-    let observed_decode = log.await_matching(
-        |event| {
-            (event.job_id == job && event.stage == "decode" && event.progress > 0.05).then_some(())
-        },
-        Duration::from_secs(30),
-    );
+    // The worker stays parked here, so caller scheduling cannot add decode work before the
+    // request and the final progress bound measures only what happens after it.
+    let observed_decode = gate.await_reached(Duration::from_secs(30));
     assert!(
         observed_decode.is_some(),
         "decode should report incremental progress before completing"
     );
+    let receipt = observed_decode.unwrap();
+    assert_eq!(
+        receipt.thread.as_deref(),
+        Some(format!("import-job-{job}").as_str()),
+        "the gate must park the import worker itself, or the decoder keeps running"
+    );
+    assert!(
+        receipt.progress < 0.50,
+        "the gate must hold the worker mid-decode, but progress was {}",
+        receipt.progress
+    );
+
+    let max_decode_progress = || {
+        log.snapshot()
+            .iter()
+            .filter(|event| event.job_id == job && event.stage == "decode")
+            .map(|event| event.progress)
+            .fold(0.0f32, f32::max)
+    };
 
     let requested_at = Instant::now();
     harness.facade.cancel_import(&job);
@@ -289,29 +362,19 @@ fn mid_decode_cancellation_is_prompt_and_leaves_the_project_untouched() {
         cancel_returned < Duration::from_millis(250),
         "cancel_import must not block on the worker; took {cancel_returned:?}"
     );
+    let recorded_while_parked = max_decode_progress();
+    assert!(
+        recorded_while_parked <= receipt.progress,
+        "decode advanced to {recorded_while_parked} past the gate at {} while parked",
+        receipt.progress
+    );
+    gate.release();
 
     let terminal = log.await_terminal(&job, Duration::from_secs(60));
     assert_eq!(
         terminal.as_deref(),
         Some("cancelled"),
         "a cancel during decode must end the job as cancelled, not run to completion"
-    );
-
-    // The decisive check is how far the decode got, not how long it took: a wall-clock bound
-    // cannot tell "aborted inside the decode loop" apart from "decoded the whole file quickly".
-    // The decode stage occupies 0.05..0.50 of the progress bar, so a decode that ran to
-    // completion reports ~0.50 while one abandoned just past 5% reports ~0.07.
-    let max_decode_progress = log
-        .snapshot()
-        .iter()
-        .filter(|event| event.job_id == job && event.stage == "decode")
-        .map(|event| event.progress)
-        .fold(0.0f32, f32::max);
-    assert!(
-        max_decode_progress < 0.25,
-        "decode must stop shortly after cancellation, but progress reached \
-         {max_decode_progress} (decode completes at 0.50) — cancellation is not observed \
-         inside the decode loop"
     );
 
     assert_eq!(
@@ -331,6 +394,24 @@ fn mid_decode_cancellation_is_prompt_and_leaves_the_project_untouched() {
                 .next()
                 .is_none(),
         "a cancelled import must not leave a published proxy behind"
+    );
+
+    // The decisive check is how far the decode got, not how long it took: a wall-clock bound
+    // cannot tell "aborted inside the decode loop" apart from "decoded the whole file quickly".
+    // The decode stage occupies 0.05..0.50 of the progress bar, so a decode that ran to
+    // completion reports ~0.50 while one abandoned just past 5% reports ~0.07.
+    let max_decode_progress = max_decode_progress();
+    println!(
+        "FLOAT_IMPORT_CANCEL_RECEIPT thread={:?} progress_at_request={} recorded_while_parked={recorded_while_parked} max_decode={max_decode_progress} increment_after_request={} cancel_returned={cancel_returned:?} terminal={terminal:?}",
+        receipt.thread,
+        receipt.progress,
+        max_decode_progress - receipt.progress,
+    );
+    assert!(
+        max_decode_progress < 0.25,
+        "decode must stop shortly after cancellation, but progress reached \
+         {max_decode_progress} (decode completes at 0.50) — cancellation is not observed \
+         inside the decode loop"
     );
 }
 

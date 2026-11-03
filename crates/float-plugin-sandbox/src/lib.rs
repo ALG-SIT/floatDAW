@@ -4436,7 +4436,15 @@ impl SandboxGainChain {
         // Drain the final publication (including its parameter controls), not
         // abandoned Ready slots. Its InputGap receipt is sufficient for rebase,
         // but can never grant a capture token.
-        while self.transport.output_sequence().load(Ordering::Acquire) < previous_sequence {
+        // A worker skips inputs retired by a reset barrier without a receipt. Any
+        // parameter controls among them are latched and refused after the ack below.
+        while self.transport.output_sequence().load(Ordering::Acquire) < previous_sequence
+            && self
+                .transport
+                .retired_input_sequence()
+                .load(Ordering::Acquire)
+                < previous_sequence
+        {
             if !input_unchanged()
                 || self.midi_input_revision.load(Ordering::Acquire) != midi_revision
             {
@@ -8235,7 +8243,7 @@ fn run_vst3_processor_worker(
             continue;
         };
         if transport.observe_timeline_epoch(transport_info.timeline_epoch) {
-            transport.abort_output_block(sequence);
+            transport.abort_output_block_for_epoch_reset(sequence);
             transport.request_epoch_reset(transport_info.timeline_epoch);
             awaiting_epoch_reset = Some(transport_info.timeline_epoch);
             event_cursor.epoch_reset_requested(control_generation.load(Ordering::Acquire));
@@ -9837,7 +9845,7 @@ fn run_au_processor_worker(
             continue;
         };
         if transport.observe_timeline_epoch(transport_info.timeline_epoch) {
-            transport.abort_output_block(sequence);
+            transport.abort_output_block_for_epoch_reset(sequence);
             if !transport.begin_epoch_barrier() {
                 return Err(SandboxError::SharedMemory(
                     "audio publications did not quiesce for the epoch barrier".to_owned(),
@@ -11851,6 +11859,14 @@ impl SandboxTransport {
             protocol_v2::SlotOwner::Empty,
         );
         self.end_input_read(sequence);
+    }
+
+    /// Abandons `sequence` because its timeline epoch requires a processor reset.
+    /// The caller owns its input Reading state. The reset retires this block, so
+    /// recovery never replays its parameter controls and capture must refuse them.
+    fn abort_output_block_for_epoch_reset(&self, sequence: u64) {
+        self.mark_retired_parameter_controls(sequence as usize % SANDBOX_RING_BLOCKS);
+        self.abort_output_block(sequence);
     }
 
     fn output_owner_ptr(&self, block: usize) -> *mut u32 {
@@ -15984,6 +16000,89 @@ mod editor_event_tests {
         assert!(chain.has_input_gap());
         assert!(chain.editor_capture_token().is_none());
         control.join().unwrap();
+    }
+
+    /// Leaves the final publication without a receipt, as a worker does while a
+    /// timeline epoch reset is pending, and reports whether re-arm reached the worker.
+    fn rearm_with_unreceipted_final_publication(retired: bool) -> (SandboxGainChain, bool) {
+        let mut chain = gapped_capture_chain();
+        chain.cross_process = true;
+        let final_publication = chain.input_sequence.load(Ordering::Acquire);
+        chain
+            .transport
+            .output_sequence()
+            .store(final_publication - 1, Ordering::Release);
+        chain.capture_gap_latched.store(true, Ordering::Release);
+        if retired {
+            chain
+                .transport
+                .retired_input_sequence()
+                .store(final_publication, Ordering::Release);
+        }
+        let (commands, requests) = std::sync::mpsc::sync_channel(1);
+        let (responses, results) = std::sync::mpsc::channel();
+        *chain.control_tx.lock().unwrap() = Some(commands);
+        *chain.control_rx.lock().unwrap() = Some(results);
+        let control = std::thread::spawn(move || {
+            let reached = requests.recv_timeout(Duration::from_secs(3)).is_ok();
+            if reached {
+                responses.send("ok".into()).unwrap();
+            }
+            reached
+        });
+        let error = chain
+            .rearm_input_gap_for_capture(|| {}, || true)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("audio re-arm timed out"),
+            "{error}"
+        );
+        // Drop the sender so a worker that was never reached stops waiting.
+        chain.control_tx.lock().unwrap().take();
+        (chain, control.join().unwrap())
+    }
+
+    #[test]
+    fn rearm_rebases_after_epoch_reset_retires_the_final_publication() {
+        let (chain, reached_worker) = rearm_with_unreceipted_final_publication(true);
+        assert!(reached_worker, "a retired publication never gets a receipt");
+        // Skipping that receipt does not grant capture: only the fresh one can.
+        assert!(chain.has_input_gap());
+        assert!(chain.editor_capture_token().is_none());
+    }
+
+    #[test]
+    fn rearm_keeps_waiting_for_a_final_publication_that_was_not_retired() {
+        let (chain, reached_worker) = rearm_with_unreceipted_final_publication(false);
+        assert!(!reached_worker);
+        assert!(chain.has_input_gap());
+    }
+
+    #[test]
+    fn epoch_reset_abort_latches_the_abandoned_parameter_controls() {
+        let chain = SandboxGainChain::local_fallback(0);
+        let sequence = 3;
+        let block = sequence as usize % SANDBOX_RING_BLOCKS;
+        chain
+            .transport
+            .input_generation(block)
+            .store(sequence, Ordering::SeqCst);
+        chain
+            .transport
+            .param_event_count(block)
+            .store(1, Ordering::SeqCst);
+        chain
+            .transport
+            .input_owner_store(block, protocol_v2::SlotOwner::Reading);
+        chain.transport.abort_output_block_for_epoch_reset(sequence);
+        assert_eq!(
+            chain.transport.input_owner_load(block),
+            protocol_v2::SlotOwner::Empty as u32
+        );
+        assert!(matches!(
+            chain.transport.require_certain_parameter_controls(),
+            Err(SandboxError::RetiredParameterControls { sequence: 3 })
+        ));
     }
 
     #[cfg(all(target_os = "macos", feature = "au-child"))]
