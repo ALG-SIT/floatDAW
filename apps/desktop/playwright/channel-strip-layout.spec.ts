@@ -310,3 +310,43 @@ test("manual Mixer resize survives reload", async ({ page }) => {
   await expect.poll(() => page.evaluate(() => localStorage.getItem("float-bottom-height"))).toBe(stored);
   await expect.poll(async () => (await page.locator(".bottom-dock").boundingBox())!.height).toBe(Number(stored));
 });
+
+for (const viewport of [{ width: 1280, height: 800 }, { width: 1920, height: 1080 }]) {
+  for (const theme of ["dark", "light"] as const) {
+    test(`default Mixer scale labels do not overlap at ${viewport.width} ${theme}`, async ({ page }, testInfo) => {
+      await page.setViewportSize(viewport);
+      await page.emulateMedia({ colorScheme: theme });
+      await installTauriFixture(page, { tracks: [layoutTracks[0], layoutTracks[4]] });
+      await page.goto("/");
+      await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+      const strips = page.locator(".mixer-strips");
+      const card = strips.locator(".channel-strip").first();
+      await expect(card.locator(".fader-travel")).toBeVisible();
+      await page.screenshot({ path: testInfo.outputPath("mixer.png") });
+      const geometry = await card.evaluate(card => {
+        const labels = Array.from(card.querySelectorAll<HTMLElement>(".fader-scale i"))
+          .filter(el => getComputedStyle(el).display !== "none")
+          .map(el => ({ text: el.textContent, top: el.getBoundingClientRect().top, bottom: el.getBoundingClientRect().bottom }))
+          .sort((a, b) => a.top - b.top);
+        const row = card.querySelector(".channel-fader")!.getBoundingClientRect();
+        const dock = card.closest(".bottom-dock")!.getBoundingClientRect();
+        const strip = card.closest(".mixer-strips")!;
+        return { labels, rowHeight: row.height, dockHeight: dock.height, clientHeight: strip.clientHeight, scrollHeight: strip.scrollHeight };
+      });
+      console.log(JSON.stringify({ viewport, theme, geometry }));
+      expect(geometry.dockHeight).toBeLessThanOrEqual(viewport.height * 0.4);
+      expect(geometry.scrollHeight).toBeLessThanOrEqual(geometry.clientHeight);
+      expect(geometry.rowHeight).toBeGreaterThanOrEqual(64);
+      for (let i = 1; i < geometry.labels.length; i++) {
+        expect(geometry.labels[i].top, JSON.stringify(geometry.labels)).toBeGreaterThanOrEqual(geometry.labels[i - 1].bottom);
+      }
+      const travel = card.locator(".fader-travel");
+      const before = await travel.getAttribute("aria-valuenow");
+      const box = (await travel.boundingBox())!;
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height - 2);
+      await page.mouse.down();
+      await expect.poll(() => travel.getAttribute("aria-valuenow")).not.toBe(before);
+      await page.mouse.up();
+    });
+  }
+}

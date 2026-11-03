@@ -121,6 +121,14 @@
   flex: 0 0 auto;
   display: grid; grid-template-columns: 20px 24px; grid-template-rows: 20px minmax(0, 1fr);
   height: 100%; min-height: 0; width: 44px;
+  container: mixer-fader / size;
+}
+/* Keep each retained label at its true gain position as travel shrinks. */
+@container mixer-fader (max-height: 110px) {
+  .fader-scale i:nth-child(3) { display: none; }
+}
+@container mixer-fader (max-height: 75px) {
+  .fader-scale i:first-child { display: none; }
 }
 .dock-content .mixer-strips .fader-readout-above { grid-column: 1 / -1; grid-row: 1; min-width: 0; }
 .dock-content .mixer-strips .fader-scale { grid-column: 1; grid-row: 2; margin: 4px 0; }
