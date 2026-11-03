@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { installTauriFixture } from "./tauriFixture";
 import type { TrackDetail } from "../src/types";
+import { dbToUnit } from "../src/components/dbMapping";
 
 const SHOTS = process.env.USABILITY_SHOTS ?? "../../tmp/usability-ui/screens";
 test.use({ launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
@@ -14,7 +15,7 @@ const tracks = [
 ];
 
 for (const size of [{ width: 1280, height: 800 }, { width: 1920, height: 1200 }]) {
-  test(`mixer fader dB scale is visible, mapped to dbMapping, and never blocks the fader @${size.width}`, async ({ page }) => {
+  test(`mixer fader dB scale is visible, mapped to dbMapping, and never blocks the fader @${size.width}x${size.height}`, async ({ page }, testInfo) => {
     await page.setViewportSize(size);
     await installTauriFixture(page, { tracks });
     await page.goto("/");
@@ -31,21 +32,28 @@ for (const size of [{ width: 1280, height: 800 }, { width: 1920, height: 1200 }]
       return {
         scale: { top: scale.top, bottom: scale.bottom, left: scale.left, right: scale.right, width: scale.width, height: scale.height },
         travel: { top: travel.top, bottom: travel.bottom, left: travel.left, right: travel.right },
+        controlHeight: node.querySelector<HTMLElement>(".fader-control")!.getBoundingClientRect().height,
         ticks: Array.from(node.querySelectorAll<HTMLElement>(".fader-scale i")).map(el => {
           const r = el.getBoundingClientRect(); const cs = getComputedStyle(el);
-          return { text: el.textContent, top: r.top, bottom: r.bottom, left: r.left, right: r.right, fontSize: cs.fontSize, opacity: cs.opacity, visibility: cs.visibility, pointerEvents: cs.pointerEvents, color: cs.color };
+          return { text: el.textContent, top: r.top, bottom: r.bottom, left: r.left, right: r.right, fontSize: cs.fontSize, opacity: cs.opacity, visibility: cs.visibility, display: cs.display, pointerEvents: cs.pointerEvents, color: cs.color };
         }),
       };
     });
-    console.log(JSON.stringify(geo));
-    for (const tick of geo.ticks) {
+    await testInfo.attach("scale-geometry", { body: JSON.stringify(geo, null, 2), contentType: "application/json" });
+    const visible = geo.ticks.filter(tick => tick.display !== "none");
+    const expected = geo.controlHeight <= 75 ? ["0", "-60", "−∞"] : geo.controlHeight <= 110 ? ["+6", "0", "-60", "−∞"] : ["+6", "0", "-30", "-60", "−∞"];
+    expect(visible.map(tick => tick.text)).toEqual(expected);
+    const db: Record<string, number> = { "+6": 6, "0": 0, "-30": -30, "-60": -60, "−∞": -90 };
+    for (const tick of visible) {
       expect(tick.visibility).toBe("visible");
       expect(Number(tick.opacity)).toBeGreaterThan(0.5);
       expect(Number.parseFloat(tick.fontSize)).toBeGreaterThanOrEqual(9);
       expect(tick.top).toBeGreaterThanOrEqual(geo.scale.top - 8);
       expect(tick.bottom).toBeLessThanOrEqual(geo.scale.bottom + 8);
       expect(tick.right).toBeLessThanOrEqual(geo.travel.left + 1); // never overlaps the draggable travel
+      expect(Math.abs((tick.top + tick.bottom) / 2 - (geo.scale.bottom - dbToUnit(db[tick.text!]) * geo.scale.height))).toBeLessThan(1);
     }
+    for (let i = 1; i < visible.length; i++) expect(visible[i].top).toBeGreaterThanOrEqual(visible[i - 1].bottom);
     // Every strip control must be visible without scrolling inside the real scroll container, or
     // at worst reachable by scrolling it. Full travel (top = max, bottom = min) must be on screen.
     const clip = await strip.evaluate(node => {
@@ -59,7 +67,7 @@ for (const size of [{ width: 1280, height: 800 }, { width: 1920, height: 1200 }]
         name: rect(":scope > .strip-name, :scope > strong"), buttons: rect(".channel-buttons"),
       };
     });
-    console.log(JSON.stringify(clip));
+    await testInfo.attach("clip-geometry", { body: JSON.stringify(clip, null, 2), contentType: "application/json" });
     for (const part of [clip.travel, clip.readout, clip.buttons, clip.name]) {
       expect(part.top).toBeGreaterThanOrEqual(clip.container.top - 1);
       expect(part.bottom).toBeLessThanOrEqual(Math.min(clip.container.bottom, clip.viewport) + 1);

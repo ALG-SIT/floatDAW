@@ -313,11 +313,12 @@ test("manual Mixer resize survives reload", async ({ page }) => {
 
 for (const viewport of [{ width: 1280, height: 800 }, { width: 1920, height: 1080 }]) {
   for (const theme of ["dark", "light"] as const) {
-    test(`default Mixer scale labels do not overlap at ${viewport.width} ${theme}`, async ({ page }, testInfo) => {
+    test(`default Mixer scale labels do not overlap at ${viewport.width}x${viewport.height} ${theme}`, async ({ page }, testInfo) => {
       await page.setViewportSize(viewport);
       await page.emulateMedia({ colorScheme: theme });
       await installTauriFixture(page, { tracks: [layoutTracks[0], layoutTracks[4]] });
       await page.goto("/");
+      await page.locator("#bottom-tab-mixer").click();
       await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
       const strips = page.locator(".mixer-strips");
       const card = strips.locator(".channel-strip").first();
@@ -333,7 +334,8 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 1920, height: 108
         const strip = card.closest(".mixer-strips")!;
         return { labels, rowHeight: row.height, dockHeight: dock.height, clientHeight: strip.clientHeight, scrollHeight: strip.scrollHeight };
       });
-      console.log(JSON.stringify({ viewport, theme, geometry }));
+      await testInfo.attach("mixer-geometry", { body: JSON.stringify({ viewport, theme, geometry }, null, 2), contentType: "application/json" });
+      expect(geometry.labels.map(label => label.text)).toEqual(geometry.rowHeight <= 75 ? ["0", "-60", "−∞"] : geometry.rowHeight <= 110 ? ["+6", "0", "-60", "−∞"] : ["+6", "0", "-30", "-60", "−∞"]);
       expect(geometry.dockHeight).toBeLessThanOrEqual(viewport.height * 0.4);
       expect(geometry.scrollHeight).toBeLessThanOrEqual(geometry.clientHeight);
       expect(geometry.rowHeight).toBeGreaterThanOrEqual(64);
