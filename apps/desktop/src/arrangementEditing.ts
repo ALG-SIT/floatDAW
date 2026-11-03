@@ -124,8 +124,18 @@ export function createMidiJoinCommands(items: LocatedClip[], vp: Viewport, newId
       if (selected.has(clip.clip_id)) selectedEventsSeen = true;
       else if (selectedEventsSeen) return null;
     }
-    // Match engine traversal when events share a timestamp.
-    group.sort((a, b) => a.track.clips.indexOf(a.clip) - b.track.clips.indexOf(b.clip));
+    // Match engine traversal when events share a timestamp, without scanning
+    // the clip array on every comparison. Preserve indexOf's first match.
+    const indices = new Map<TrackDetail, Map<ClipDetail, number>>();
+    for (const { track } of group) {
+      if (indices.has(track)) continue;
+      const positions = new Map<ClipDetail, number>();
+      track.clips.forEach((clip, index) => {
+        if (!positions.has(clip)) positions.set(clip, index);
+      });
+      indices.set(track, positions);
+    }
+    group.sort((a, b) => (indices.get(a.track)?.get(a.clip) ?? -1) - (indices.get(b.track)?.get(b.clip) ?? -1));
     const start = Math.min(...group.map(({ clip }) => clipStartTick(clip, vp)));
     const end = Math.max(...group.map(({ clip }) => clipEndTick(clip, vp)));
     const notes: import("./types").MidiNote[] = [];

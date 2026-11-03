@@ -49,6 +49,39 @@ const vp: Viewport = {
 };
 
 describe("MIDI region join", () => {
+  it("keeps track event order with bounded clip-array reads for a large reversed selection", () => {
+    const count = 256;
+    const clips: ClipDetail[] = Array.from({ length: count }, (_, i) => ({
+      clip_id: `clip-${i}`, placement: { type: "musical", start: count - 1 - i },
+      extent: { type: "musical", len: 100 },
+      content: { type: "midi", value: { local_start: 20, local_len: 100,
+        notes: [{ start: 0, len: 10, key: 60, velocity: 90 }],
+        events: [{ at: 420 - (count - 1 - i), kind: { kind: "program_change", program: i % 128 } }] } },
+      fades: { fade_in: null, fade_out: null }, gain_db: 0,
+    }));
+    const original = structuredClone(clips);
+    let reads = 0;
+    const counted = new Proxy(clips, { get(target, key, receiver) {
+      if (typeof key === "string" && /^(0|[1-9]\d*)$/.test(key)) reads++;
+      return Reflect.get(target, key, receiver);
+    } });
+    const track: TrackDetail = { track_id: "t", kind: "midi", name: "T", gain_db: 0, pan: 0, mute: false, solo: false, effects: [], plugin_health: [], automation: [], clips: counted };
+    const selected = clips.map(clip => ({ track, trackIndex: 0, clip })).reverse();
+    let ids = 0;
+    const commands = createMidiJoinCommands(selected, vp, () => { ids++; return "joined"; });
+    expect(commands).toEqual([
+      ...clips.map(clip => ({ kind: "delete_clip", payload: { clip: clip.clip_id } })),
+      { kind: "add_clip", payload: { track: "t", clip: "joined", placement: { type: "musical", start: 0 }, extent: { type: "musical", len: 355 }, content: { type: "midi", value: {
+        notes: clips.map((_, i) => ({ start: count - 1 - i, len: 10, key: 60, velocity: 90 })),
+        events: clips.map((_, i) => ({ at: 420, kind: { kind: "program_change", program: i % 128 } })),
+        local_start: 20, local_len: 355,
+      } } } },
+    ]);
+    expect(ids).toBe(1);
+    expect(clips).toEqual(original);
+    // One conservative-order scan plus at most one indexing pass.
+    expect(reads).toBeLessThanOrEqual(count * 2);
+  });
   it("rejects a join that would move a program change after an unselected clip", () => {
     const clip = (id: string, program?: number): ClipDetail => ({
       clip_id: id, placement: { type: "musical", start: 0 }, extent: { type: "musical", len: 100 },
