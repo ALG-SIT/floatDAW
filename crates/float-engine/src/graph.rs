@@ -12633,9 +12633,32 @@ mod stop_release_queue_tests {
             .compile(&project, &PlaybackMedia::new(), 1)
             .unwrap();
         // The gain fixture is used as a synthetic MIDI queue for ledger tests.
-        graph.tracks[0].external_midi_processors = vec![0];
-        graph.tracks[0].live_reset_controls = vec![AtomicU8::new(0)].into_boxed_slice();
+        let track = &mut graph.tracks[0];
+        let sandbox_index = track
+            .processors
+            .iter()
+            .position(|processor| {
+                matches!(&processor.processor, CompiledProcessorKind::SandboxGain(_))
+            })
+            .expect("fixture needs a sandbox effect");
+        track.external_midi_processors = vec![sandbox_index];
+        track.live_reset_controls = (0..track.external_midi_processors.len())
+            .map(|_| AtomicU8::new(0))
+            .collect();
         graph
+    }
+
+    #[test]
+    fn external_midi_fixture_targets_its_sandbox_processor() {
+        let graph = external_midi_graph();
+        let track = &graph.tracks[0];
+        assert_eq!(track.external_midi_processors.len(), 1);
+        assert_eq!(track.live_reset_controls.len(), 1);
+        let index = track.external_midi_processors[0];
+        assert!(matches!(
+            &track.processors[index].processor,
+            CompiledProcessorKind::SandboxGain(_)
+        ));
     }
 
     #[test]
