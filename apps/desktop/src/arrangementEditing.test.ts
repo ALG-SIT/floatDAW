@@ -49,6 +49,51 @@ const vp: Viewport = {
 };
 
 describe("MIDI region join", () => {
+  it.each([
+    ["notes append", 150_000, 0],
+    ["event append", 0, 150_000],
+    ["combined origin maximum", 75_000, 75_000],
+  ])("joins large MIDI payloads: %s", (_label, noteCount, eventCount) => {
+    const notes = Array.from({ length: noteCount }, (_, i) => ({ start: i % 100, len: 1, key: 60, velocity: 90 }));
+    const events = Array.from({ length: eventCount }, (_, i) => ({ at: i % 100, kind: { kind: "program_change" as const, program: i % 128 } }));
+    const clip = (id: string, start: number, filled: boolean): ClipDetail => ({
+      clip_id: id, placement: { type: "musical", start }, extent: { type: "musical", len: 100 },
+      content: { type: "midi", value: { local_start: 20, local_len: 100, notes: filled ? notes : [], events: filled ? events : [] } },
+      fades: { fade_in: null, fade_out: null }, gain_db: 0,
+    });
+    const track: TrackDetail = { track_id: "t", kind: "midi", name: "T", gain_db: 0, pan: 0, mute: false, solo: false, effects: [], plugin_health: [], automation: [], clips: [clip("a", 0, true), clip("b", 100, false)] };
+    const before = JSON.stringify(track);
+    const selected = track.clips.map(clip => ({ track, trackIndex: 0, clip })).reverse();
+    let ids = 0;
+    const result = createMidiJoinCommands(selected, vp, () => { ids++; return "joined"; });
+    expect(result).toEqual([
+      { kind: "delete_clip", payload: { clip: "a" } },
+      { kind: "delete_clip", payload: { clip: "b" } },
+      { kind: "add_clip", payload: { track: "t", clip: "joined", placement: { type: "musical", start: 0 }, extent: { type: "musical", len: 200 }, content: { type: "midi", value: { notes, events, local_start: 20, local_len: 200 } } } },
+    ]);
+    expect(ids).toBe(1);
+    expect(JSON.stringify(track)).toBe(before);
+    expect(selected.map(item => item.clip.clip_id)).toEqual(["b", "a"]);
+  }, 30_000);
+
+  it("joins a large group in original track order without mutating input", () => {
+    const count = 2048;
+    const clips: ClipDetail[] = Array.from({ length: count }, (_, i) => ({
+      clip_id: `group-${i}`, placement: { type: "musical", start: i }, extent: { type: "musical", len: 1 },
+      content: { type: "midi", value: { notes: [], events: [], local_start: 0, local_len: 1 } },
+      fades: { fade_in: null, fade_out: null }, gain_db: 0,
+    }));
+    const track: TrackDetail = { track_id: "group", kind: "midi", name: "G", gain_db: 0, pan: 0, mute: false, solo: false, effects: [], plugin_health: [], automation: [], clips };
+    const before = JSON.stringify(track);
+    const selected = clips.map(clip => ({ track, trackIndex: 0, clip })).reverse();
+    const result = createMidiJoinCommands(selected, vp, () => "joined");
+    expect(result).toEqual([
+      ...clips.map(clip => ({ kind: "delete_clip", payload: { clip: clip.clip_id } })),
+      { kind: "add_clip", payload: { track: "group", clip: "joined", placement: { type: "musical", start: 0 }, extent: { type: "musical", len: count }, content: { type: "midi", value: { notes: [], events: [], local_start: 0, local_len: count } } } },
+    ]);
+    expect(JSON.stringify(track)).toBe(before);
+    expect(selected.map(item => item.clip.clip_id)).toEqual(clips.map(clip => clip.clip_id).reverse());
+  });
   it("keeps track event order with bounded clip-array reads for a large reversed selection", () => {
     const count = 256;
     const clips: ClipDetail[] = Array.from({ length: count }, (_, i) => ({

@@ -110,7 +110,11 @@ import type { Command } from "./types";
 export function createMidiJoinCommands(items: LocatedClip[], vp: Viewport, newId: () => string = () => crypto.randomUUID()): Command[] | null {
   if (items.some(({ clip }) => clip.content.type !== "midi" || clip.placement.type !== "musical" || clip.extent.type !== "musical" || clip.muted || clip.reversed || clip.gain_db !== 0 || clip.fades.fade_in || clip.fades.fade_out)) return null;
   const groups = new Map<string, LocatedClip[]>();
-  for (const item of items) groups.set(item.track.track_id, [...(groups.get(item.track.track_id) ?? []), item]);
+  for (const item of items) {
+    const group = groups.get(item.track.track_id);
+    if (group) group.push(item);
+    else groups.set(item.track.track_id, [item]);
+  }
   const commands: Command[] = [];
   for (const [track, group] of groups) {
     if (group.length < 2) continue;
@@ -136,8 +140,12 @@ export function createMidiJoinCommands(items: LocatedClip[], vp: Viewport, newId
       indices.set(track, positions);
     }
     group.sort((a, b) => (indices.get(a.track)?.get(a.clip) ?? -1) - (indices.get(b.track)?.get(b.clip) ?? -1));
-    const start = Math.min(...group.map(({ clip }) => clipStartTick(clip, vp)));
-    const end = Math.max(...group.map(({ clip }) => clipEndTick(clip, vp)));
+    let start = Infinity;
+    let end = -Infinity;
+    for (const { clip } of group) {
+      start = Math.min(start, clipStartTick(clip, vp));
+      end = Math.max(end, clipEndTick(clip, vp));
+    }
     const notes: import("./types").MidiNote[] = [];
     const events: import("./types").MidiEvent[] = [];
     for (const { clip } of group) {
@@ -147,15 +155,17 @@ export function createMidiJoinCommands(items: LocatedClip[], vp: Viewport, newId
       const offset = clipStart - start - value.local_start;
       // The engine compiles all stored notes and events, including those outside
       // the visible extent. Preserve their absolute timeline positions exactly.
-      notes.push(...value.notes.map(note => ({ ...note, start: note.start + offset })));
-      events.push(...(value.events ?? []).map(event => ({ ...event, at: event.at + offset })));
+      for (const note of value.notes) notes.push({ ...note, start: note.start + offset });
+      for (const event of value.events ?? []) events.push({ ...event, at: event.at + offset });
     }
     // MIDI local coordinates cannot be negative. Shift the content origin while
     // retaining the visible region placement and every compiled event time.
-    const localStart = Math.max(0, ...notes.map(note => -note.start), ...events.map(event => -event.at));
+    let localStart = 0;
+    for (const note of notes) localStart = Math.max(localStart, -note.start);
+    for (const event of events) localStart = Math.max(localStart, -event.at);
     for (const note of notes) note.start += localStart;
     for (const event of events) event.at += localStart;
-    commands.push(...group.map(({ clip }): Command => ({ kind: "delete_clip", payload: { clip: clip.clip_id } })));
+    for (const { clip } of group) commands.push({ kind: "delete_clip", payload: { clip: clip.clip_id } });
     const joinedId = newId();
     commands.push({ kind: "add_clip", payload: { track, clip: joinedId, placement: { type: "musical", start }, extent: { type: "musical", len: end - start }, content: { type: "midi", value: { notes, events, local_start: localStart, local_len: end - start } } } });
     const earliest = group.reduce((a, b) => clipStartTick(a.clip, vp) <= clipStartTick(b.clip, vp) ? a : b);
