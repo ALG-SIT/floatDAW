@@ -3530,6 +3530,9 @@ impl EngineService {
         };
         self.compiler
             .validate_self_clap_rebuild(self.bus.project(), draft.project())?;
+        if loop_only {
+            self.compiler.validate_music_loop_edit(draft.project())?;
+        }
         // An explicit preset load can reload native state even when the reference
         // equals the current one. Recovery likewise cannot reuse a failed graph.
         if self.compiler.is_semantic_self_clap_profile()
@@ -5003,6 +5006,10 @@ impl EngineService {
         let mut result = candidate.undo(policy, confirmed)?;
         self.compiler
             .validate_self_clap_rebuild(self.bus.project(), candidate.project())?;
+        if loop_only {
+            self.compiler
+                .validate_music_loop_edit(candidate.project())?;
+        }
         let mix_only =
             mix_only && projects_differ_only_in_mix(self.bus.project(), candidate.project());
         // Permission/history validation above must succeed before capture has any
@@ -5100,6 +5107,10 @@ impl EngineService {
         let mut result = candidate.redo(policy, confirmed)?;
         self.compiler
             .validate_self_clap_rebuild(self.bus.project(), candidate.project())?;
+        if loop_only {
+            self.compiler
+                .validate_music_loop_edit(candidate.project())?;
+        }
         let mix_only =
             mix_only && projects_differ_only_in_mix(self.bus.project(), candidate.project());
         // Permission/history validation above must succeed before capture has any

@@ -1724,6 +1724,16 @@ impl GraphCompiler {
         Ok(())
     }
 
+    pub(crate) fn validate_music_loop_edit(
+        &self,
+        project: &Project,
+    ) -> Result<(), GraphCompileError> {
+        if self.profile == CompileProfile::SemanticMusicMaking {
+            self.validate_compile_profile(project)?;
+        }
+        Ok(())
+    }
+
     fn validate_compile_profile(&self, project: &Project) -> Result<(), GraphCompileError> {
         if self.profile != CompileProfile::LegacyCompatible {
             let mut active_lane_seen = false;
