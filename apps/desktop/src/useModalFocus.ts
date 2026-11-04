@@ -10,6 +10,22 @@ export interface UseModalFocusOptions {
 /** Keeps keyboard focus inside an open modal and restores it to the opener on close. */
 export function useModalFocus({ open = true, onEscape, initialFocusRef }: UseModalFocusOptions = {}) {
   const dialogRef = useRef<HTMLDivElement>(null);
+  const composing = useRef(false);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    const start = () => { composing.current = true; };
+    const end = () => { composing.current = false; };
+    dialog?.addEventListener("compositionstart", start);
+    dialog?.addEventListener("compositionend", end);
+    dialog?.addEventListener("focusout", end);
+    return () => {
+      end();
+      dialog?.removeEventListener("compositionstart", start);
+      dialog?.removeEventListener("compositionend", end);
+      dialog?.removeEventListener("focusout", end);
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -27,6 +43,7 @@ export function useModalFocus({ open = true, onEscape, initialFocusRef }: UseMod
     // Prevent application-level transport and editing shortcuts from escaping a modal.
     event.stopPropagation();
     if (event.key === "Escape") {
+      if (composing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
       event.preventDefault();
       onEscape?.();
       return;

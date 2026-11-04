@@ -59,6 +59,32 @@ describe("useModalFocus", () => {
     outside.remove();
   });
 
+  it.each(["composition", "native", "229"])("keeps composing Escape inside the modal (%s)", async (signal) => {
+    const onEscape = vi.fn();
+    await act(async () => root.render(<Probe onEscape={onEscape} />));
+    const control = container.querySelector("button")!;
+    if (signal === "composition") {
+      await act(async () => control.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })));
+    }
+    const globalKeydown = vi.fn();
+    window.addEventListener("keydown", globalKeydown);
+    try {
+      const escape = new KeyboardEvent("keydown", {
+        key: "Escape", bubbles: true, cancelable: true,
+        isComposing: signal === "native", keyCode: signal === "229" ? 229 : 27,
+      });
+      await act(async () => control.dispatchEvent(escape));
+      expect(onEscape).not.toHaveBeenCalled();
+      expect(escape.defaultPrevented).toBe(false);
+      expect(globalKeydown).not.toHaveBeenCalled();
+      await act(async () => control.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })));
+      await act(async () => control.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
+      expect(onEscape).toHaveBeenCalledOnce();
+    } finally {
+      window.removeEventListener("keydown", globalKeydown);
+    }
+  });
+
   it("wraps Tab at both ends of the focusable controls", async () => {
     await act(async () => root.render(<Probe />));
     const controls = container.querySelectorAll<HTMLButtonElement>("button");

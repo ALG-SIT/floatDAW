@@ -64,6 +64,103 @@ describe("CommandPalette", () => {
     expect(onClose).toHaveBeenCalledOnce();
   });
 
+  it.each(["Enter", "ArrowDown", "ArrowUp", "Home", "End"])("leaves composing %s to the IME", async (key) => {
+    await renderPalette();
+    const input = container.querySelector<HTMLInputElement>("input")!;
+    // Start from the second item so Home and Arrow keys have observable effects.
+    await act(async () => input.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true })));
+    await act(async () => input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })));
+    const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+    await act(async () => input.dispatchEvent(event));
+    expect(firstAction).not.toHaveBeenCalled();
+    expect(secondAction).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(input.getAttribute("aria-activedescendant")).toMatch(/option-1$/);
+    expect(event.defaultPrevented).toBe(false);
+  });
+
+  it.each([13, 229])("ignores Safari's compositionend-before-Enter (%s) and its repeats", async (keyCode) => {
+    await renderPalette();
+    const input = container.querySelector<HTMLInputElement>("input")!;
+    await act(async () => {
+      input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode, bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", repeat: true, bubbles: true }));
+    });
+    expect(firstAction).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(firstAction).toHaveBeenCalledOnce();
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it.each(["Enter", "ArrowDown", "ArrowUp", "Home", "End"].flatMap(key => [
+    { key, isComposing: true }, { key, keyCode: 229 },
+  ]))("respects native IME keyboard signals %j", async (signal) => {
+    await renderPalette();
+    const input = container.querySelector<HTMLInputElement>("input")!;
+    const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...signal });
+    await act(async () => input.dispatchEvent(event));
+    expect(firstAction).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(event.defaultPrevented).toBe(false);
+  });
+
+  it.each(["keyup-before-end", "end-before-keyup", "shift-enter"])("allows the next physical Enter after IME confirmation (%s)", async (ordering) => {
+    await renderPalette();
+    const input = container.querySelector<HTMLInputElement>("input")!;
+    await act(async () => {
+      input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: ordering === "shift-enter", isComposing: true, bubbles: true }));
+    });
+    expect(firstAction).not.toHaveBeenCalled();
+    await act(async () => {
+      if (ordering === "keyup-before-end") input.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", bubbles: true }));
+      input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+      if (ordering !== "keyup-before-end") input.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(firstAction).toHaveBeenCalledOnce();
+  });
+
+  it.each(["timeout", "pointer", "Escape", "1"])("does not swallow deliberate Enter after non-Enter IME completion (%s)", async (completion) => {
+    vi.useFakeTimers();
+    try {
+      await renderPalette();
+      const input = container.querySelector<HTMLInputElement>("input")!;
+      await act(async () => {
+        input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+        if (completion === "Escape" || completion === "1") input.dispatchEvent(new KeyboardEvent("keydown", { key: completion, isComposing: true, bubbles: true }));
+        input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+        if (completion === "pointer") input.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+        if (completion === "timeout") vi.advanceTimersByTime(100);
+      });
+      expect(onClose).not.toHaveBeenCalled();
+      await act(async () => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+      expect(firstAction).toHaveBeenCalledOnce();
+      expect(onClose).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("searches normally and executes the matching command", async () => {
+    await renderPalette();
+    const input = container.querySelector<HTMLInputElement>("input")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, "save");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(container.querySelectorAll("[role='option']")).toHaveLength(1);
+    expect(container.querySelector("[role='option']")?.textContent).toContain("Save project");
+    await act(async () => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    expect(secondAction).toHaveBeenCalledOnce();
+  });
+
   it("shows a no-match state and lets the user clear the query", async () => {
     await renderPalette();
     const input = container.querySelector<HTMLInputElement>("input")!;

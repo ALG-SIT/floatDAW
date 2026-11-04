@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Icon, type IconName } from "./Icon";
 import { useModalFocus } from "../useModalFocus";
+import { handleImeEnterKeyDown, imeCompositionEnded, imeCompositionInterrupted, imeCompositionStarted, imeConfirmationTaskEnded, imeEnterKeyUp, type ImeEnterState } from "../imeEnter";
 
 export interface PaletteCommand {
   label: string;
@@ -39,6 +40,10 @@ export function CommandPalette({
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const composing = useRef(false);
+  const enterState = useRef<ImeEnterState>("idle");
+  const confirmationTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(confirmationTimer.current), []);
   const id = useId();
   const { dialogRef, onKeyDown } = useModalFocus({ onEscape: onClose, initialFocusRef: inputRef });
   const filteredCommands = useMemo(() => {
@@ -67,6 +72,15 @@ export function CommandPalette({
   };
 
   const handleInputKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    const isComposing = composing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229;
+    if (composing.current && event.key !== "Enter" && (/^[0-9]$/.test(event.key) || [" ", "ArrowDown", "ArrowUp", "Escape"].includes(event.key) || !event.nativeEvent.isComposing)) {
+      enterState.current = imeCompositionInterrupted(enterState.current);
+    }
+    // Palette Enter has no Shift variant: both forms must respect IME confirmation.
+    const result = handleImeEnterKeyDown(enterState.current, event.key, false, isComposing, event.nativeEvent.keyCode);
+    enterState.current = result.state;
+    // Do not preventDefault: candidate navigation/confirmation belongs to the IME.
+    if (isComposing || result.suppress) return;
     if (!filteredCommands.length) return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
@@ -122,6 +136,28 @@ export function CommandPalette({
               setActiveIndex(0);
             }}
             onKeyDown={handleInputKeyDown}
+            onKeyUp={(event) => { enterState.current = imeEnterKeyUp(enterState.current, event.key); }}
+            onCompositionStart={() => {
+              clearTimeout(confirmationTimer.current);
+              composing.current = true;
+              enterState.current = imeCompositionStarted();
+            }}
+            onCompositionEnd={() => {
+              composing.current = false;
+              enterState.current = document.activeElement === inputRef.current ? imeCompositionEnded(enterState.current) : "idle";
+              if (enterState.current === "awaiting-confirm") {
+                // Match PartnerComposer's bounded Safari compositionend fallback.
+                confirmationTimer.current = setTimeout(() => {
+                  enterState.current = imeConfirmationTaskEnded(enterState.current);
+                }, 100);
+              }
+            }}
+            onBlur={() => {
+              clearTimeout(confirmationTimer.current);
+              composing.current = false;
+              enterState.current = "idle";
+            }}
+            onPointerDown={() => { enterState.current = imeCompositionInterrupted(enterState.current); }}
             placeholder={searchPlaceholder}
           />
           {query ? (
