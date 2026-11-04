@@ -592,7 +592,7 @@ fn legacy_recording_status_defaults_independent_monitor_metrics() {
 }
 
 #[test]
-fn midi_drop_count_is_exact_and_resets_for_the_next_take() {
+fn midi_drop_count_is_consistent_with_concurrent_drain_and_resets_for_the_next_take() {
     const MIDI_RING_CAPACITY: usize = 65_536;
     let directory = tempfile::tempdir().unwrap();
     let BootedRuntime {
@@ -618,19 +618,35 @@ fn midi_drop_count_is_exact_and_resets_for_the_next_take() {
         data2: 0,
     }));
     facade.inject_midi(events).unwrap();
-    assert_eq!(facade.query_state().unwrap().recording.dropped_samples, 1);
+    // The worker drains concurrently with this N+1-event batch. An empty ring
+    // can lose at most one event, but zero loss is also correct when it drains.
+    // Exact overflow/retention counts are covered by the engine's bounded tests;
+    // this integration test checks per-take status consistency, not forced loss.
+    let during = facade.query_state().unwrap().recording;
+    assert!(
+        during.dropped_samples <= 1,
+        "N+1 events must drop zero or one event, got {}",
+        during.dropped_samples
+    );
     let first = facade.stop_recording().unwrap();
     assert_eq!(
-        first.dropped_samples, 1,
-        "final status is per-take, not doubled"
+        first.dropped_samples, during.dropped_samples,
+        "stop must preserve the exact per-take count, not double it"
+    );
+    assert_eq!(
+        facade.query_state().unwrap().recording.dropped_samples,
+        during.dropped_samples,
+        "the finalized count must remain visible after stop"
     );
 
     let second_started = facade.start_recording().unwrap();
     assert_eq!(second_started.dropped_samples, 0);
     assert_eq!(second_started.monitor_dropped_events, 0);
     assert_eq!(second_started.monitor_forward_failures, 0);
+    assert_eq!(facade.query_state().unwrap().recording.dropped_samples, 0);
     let second = facade.stop_recording().unwrap();
     assert_eq!(second.dropped_samples, 0);
+    assert_eq!(facade.query_state().unwrap().recording.dropped_samples, 0);
     runtime.close_session().unwrap();
 }
 
