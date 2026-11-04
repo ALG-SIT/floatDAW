@@ -2199,12 +2199,19 @@ impl DesktopFacade {
             ActiveRecording::Midi {
                 _stream,
                 injected,
-                mut writer,
+                writer,
                 live_monitor,
                 monitor,
                 start_sample,
                 track,
             } => {
+                // Freeze take-relative time before disconnecting and joining the
+                // monitoring workers. Their cleanup time is not recorded music.
+                // The existing clock excludes the remaining count-in prefix.
+                let capture_stop_frames = {
+                    let controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
+                    capture_clock_frames(&controller).unwrap_or(0)
+                };
                 drop(_stream);
                 drop(injected);
                 drop(live_monitor);
@@ -2215,24 +2222,29 @@ impl DesktopFacade {
                     controller.status.monitor_dropped_events = monitor.monitor_dropped_events();
                     controller.status.monitor_forward_failures = monitor.forward_failures();
                 }
-                writer.drain();
-                let (events, dropped) = writer.finish();
-                let stop_offset = self
-                    .service
-                    .transport()
-                    .position()
-                    .saturating_sub(start_sample)
-                    .max(
-                        events
-                            .last()
-                            .map_or(1, |event| event.sample_offset.saturating_add(1)),
-                    );
-                let (placement, content) = match float_engine::recorded_midi_content(
-                    &events,
-                    start_sample,
-                    stop_offset,
-                    snapshot.project().meta().tempo_map(),
-                ) {
+                let finalized = writer.finish().and_then(|(events, dropped)| {
+                    let stop_offset = self
+                        .service
+                        .transport()
+                        .position()
+                        .saturating_sub(start_sample)
+                        // Keep transport and explicit injection offsets as lower
+                        // bounds; an idle transport must not shorten held notes.
+                        .max(capture_stop_frames)
+                        .max(
+                            events
+                                .last()
+                                .map_or(1, |event| event.sample_offset.saturating_add(1)),
+                        );
+                    float_engine::recorded_midi_content(
+                        &events,
+                        start_sample,
+                        stop_offset,
+                        snapshot.project().meta().tempo_map(),
+                    )
+                    .map(|(placement, content)| (placement, content, dropped))
+                });
+                let (placement, content, dropped) = match finalized {
                     Ok(recording) => recording,
                     Err(error) => {
                         // Finalization failures must still release the capture owner and

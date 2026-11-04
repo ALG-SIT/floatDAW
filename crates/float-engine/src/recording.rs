@@ -1661,12 +1661,11 @@ impl Drop for MidiLiveMonitor {
     }
 }
 
-/// Service-side MIDI ring consumer.
+/// Owned non-RT MIDI ring consumer, stopped and joined on finish or drop.
 pub struct MidiRecordingWriter {
-    consumer: Consumer<MidiInputEvent>,
-    events: Vec<MidiInputEvent>,
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<Vec<MidiInputEvent>>>,
     dropped: Arc<AtomicU64>,
-    max_retained_events: usize,
 }
 
 impl MidiRecordingWriter {
@@ -1688,8 +1687,34 @@ impl MidiRecordingWriter {
                 "MIDI ring capacity must be non-zero",
             ));
         }
-        let (producer, consumer) = RingBuffer::new(capacity);
+        let (producer, mut consumer) = RingBuffer::new(capacity);
         let dropped = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker_dropped = Arc::clone(&dropped);
+        let worker = std::thread::Builder::new()
+            .name("midi-recording-writer".to_owned())
+            .spawn(move || {
+                let mut events = Vec::with_capacity(capacity.min(max_retained_events));
+                loop {
+                    // A bounded pass guarantees shutdown even if a producer is
+                    // still live when this owner is dropped during cancellation.
+                    let stopping = worker_stop.load(Ordering::Acquire);
+                    for _ in 0..capacity {
+                        let Ok(event) = consumer.pop() else { break };
+                        if events.len() < max_retained_events {
+                            events.push(event);
+                        } else {
+                            worker_dropped.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    if stopping {
+                        return events;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            })
+            .map_err(|_| RecordingError::InvalidConfiguration("could not start MIDI writer"))?;
         let capture_gate = MidiCaptureGate::new_disabled();
         capture_gate.arm(0, 0);
         Ok((
@@ -1706,29 +1731,33 @@ impl MidiRecordingWriter {
                 latest_sample: Arc::new(AtomicU64::new(0)),
             },
             Self {
-                consumer,
-                events: Vec::with_capacity(capacity.min(max_retained_events)),
+                stop,
+                worker: Some(worker),
                 dropped,
-                max_retained_events,
             },
         ))
     }
 
-    /// Drains received events outside the MIDI callback.
-    pub fn drain(&mut self) {
-        while let Ok(event) = self.consumer.pop() {
-            if self.events.len() < self.max_retained_events {
-                self.events.push(event);
-            } else {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+    /// Stops and joins the consumer, returning events in callback order.
+    /// Disconnect the input producer first to retain every event queued at stop.
+    pub fn finish(mut self) -> Result<(Vec<MidiInputEvent>, u64), RecordingError> {
+        self.stop.store(true, Ordering::Release);
+        let events = self
+            .worker
+            .take()
+            .expect("MIDI writer owns its worker")
+            .join()
+            .map_err(|_| RecordingError::InvalidConfiguration("MIDI writer panicked"))?;
+        Ok((events, self.dropped.load(Ordering::Acquire)))
     }
+}
 
-    /// Finishes capture and returns events in callback order.
-    pub fn finish(mut self) -> (Vec<MidiInputEvent>, u64) {
-        self.drain();
-        (self.events, self.dropped.load(Ordering::Acquire))
+impl Drop for MidiRecordingWriter {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -2374,7 +2403,7 @@ mod input_tests {
         let monitored: Vec<_> = rx.try_iter().collect();
         assert_eq!(monitored.len(), 3);
         assert_eq!(monitored.last().unwrap().status, 0x80);
-        let (recorded, dropped) = writer.finish();
+        let (recorded, dropped) = writer.finish().unwrap();
         assert_eq!(dropped, 0);
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].sample_offset, 24_000);
@@ -2626,8 +2655,117 @@ mod input_tests {
     }
 
     #[test]
+    fn midi_writer_continuously_drains_a_small_ring_without_polling() {
+        let (mut sink, writer) = MidiRecordingWriter::create_with_limit(4, 32).unwrap();
+        for index in 0..12 {
+            sink.push(MidiInputEvent {
+                sample_offset: index,
+                status: 0xb0,
+                data1: 1,
+                data2: index as u8,
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while sink.producer.slots() != 4 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the owned writer must drain during capture, without query_state or finish"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        // Finish must also retain a final queued event after disconnecting input.
+        sink.push(MidiInputEvent {
+            sample_offset: 12,
+            status: 0x80,
+            data1: 60,
+            data2: 0,
+        });
+        drop(sink);
+        let (events, dropped) = writer.finish().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.sample_offset)
+                .collect::<Vec<_>>(),
+            (0..13).collect::<Vec<_>>()
+        );
+        assert_eq!(dropped, 0);
+    }
+
+    #[test]
+    fn midi_retention_cap_drops_are_reported_during_continuous_drain() {
+        let (mut sink, writer) = MidiRecordingWriter::create_with_limit(2, 5).unwrap();
+        let monitor = sink.monitor();
+        for index in 0..12 {
+            // Waiting for free space distinguishes retention loss from ring overflow.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while sink.producer.slots() != 2 {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            sink.push(MidiInputEvent {
+                sample_offset: index,
+                status: 0xb0,
+                data1: 1,
+                data2: index as u8,
+            });
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while monitor.dropped_events() != 7 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "retention drops must be visible before stop"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        drop(sink);
+        let (events, dropped) = writer.finish().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.sample_offset)
+                .collect::<Vec<_>>(),
+            (0..5).collect::<Vec<_>>()
+        );
+        assert_eq!(dropped, 7);
+        assert_eq!(monitor.monitor_dropped_events(), 0);
+    }
+
+    #[test]
+    fn midi_callback_allocates_nothing_with_owned_writer_and_live_monitor() {
+        let (mut sink, writer) = MidiRecordingWriter::create(4).unwrap();
+        let live = sink.live_monitor(|_| {}).unwrap();
+        assert_no_alloc::reset_violation_count();
+        assert_no_alloc::assert_no_alloc(|| {
+            for index in 0..128 {
+                sink.push(MidiInputEvent {
+                    sample_offset: index,
+                    status: 0xb0,
+                    data1: 1,
+                    data2: index as u8,
+                });
+            }
+        });
+        assert_eq!(assert_no_alloc::violation_count(), 0);
+        drop(sink);
+        drop(live);
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn dropping_midi_writer_joins_worker_with_input_still_alive() {
+        let (sink, writer) = MidiRecordingWriter::create(2).unwrap();
+        assert!(!sink.producer.is_abandoned());
+        drop(writer);
+        assert!(
+            sink.producer.is_abandoned(),
+            "drop must join, not detach, the consumer"
+        );
+    }
+
+    #[test]
     fn midi_retention_limit_counts_discarded_events() {
-        let (mut sink, mut writer) = MidiRecordingWriter::create_with_limit(8, 2).unwrap();
+        let (mut sink, writer) = MidiRecordingWriter::create_with_limit(8, 2).unwrap();
         for index in 0..5 {
             sink.push(MidiInputEvent {
                 sample_offset: index,
@@ -2636,8 +2774,7 @@ mod input_tests {
                 data2: 2,
             });
         }
-        writer.drain();
-        let (events, dropped) = writer.finish();
+        let (events, dropped) = writer.finish().unwrap();
         assert_eq!(events.len(), 2);
         assert_eq!(dropped, 3);
     }

@@ -225,6 +225,160 @@ fn finalized_audio_take_survives_a_failed_track_commit_and_can_be_retried() {
 }
 
 #[test]
+fn stopped_transport_held_midi_note_lasts_until_capture_stop() {
+    let directory = tempfile::tempdir().unwrap();
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot(
+        &directory.path().join("midi-held.floatproj"),
+        directory.path(),
+    );
+    let track = add_track(&facade, TrackKind::Midi);
+    facade
+        .transport_control(float_desktop::TransportAction::Seek { sample: 200_000 })
+        .unwrap();
+    let before = facade.query_state().unwrap();
+    assert!(!before.transport.playing);
+    facade
+        .arm_recording(Some(track), Some("midi-inject".to_owned()), 0)
+        .unwrap();
+    facade.start_recording().unwrap();
+    facade
+        .inject_midi(vec![InjectedMidiEvent::note_on(0, 60, 100, 0.0)])
+        .unwrap();
+    // No state polling: neither retention nor capture duration may depend on it.
+    std::thread::sleep(Duration::from_millis(150));
+    facade.stop_recording().unwrap();
+    let state = facade.query_state().unwrap();
+    assert!(!state.transport.playing);
+    assert_eq!(state.transport.position_sample, 200_000);
+    let clip = &state
+        .tracks
+        .iter()
+        .find(|item| item.track_id == track)
+        .unwrap()
+        .clips[0];
+    match &clip.content {
+        float_core::ClipContent::Midi(content) => {
+            assert_eq!(content.notes.len(), 1);
+            let min_len = float_core::BeatTick::new(
+                (0.150 * before.tempo_bpm * float_core::TICKS_PER_QUARTER as f64 / 60.0).floor()
+                    as i64,
+            )
+            .unwrap();
+            assert!(
+                content.notes[0].len >= min_len,
+                "held note was truncated: {:?}",
+                content.notes[0]
+            );
+        }
+        other => panic!("expected MIDI clip, got {other:?}"),
+    }
+    runtime.close_session().unwrap();
+}
+
+#[test]
+fn playing_transport_preserves_explicit_injected_note_times() {
+    let directory = tempfile::tempdir().unwrap();
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot(
+        &directory.path().join("midi-playing.floatproj"),
+        directory.path(),
+    );
+    let track = add_track(&facade, TrackKind::Midi);
+    facade
+        .transport_control(float_desktop::TransportAction::Seek { sample: 200_000 })
+        .unwrap();
+    facade
+        .transport_control(float_desktop::TransportAction::Play)
+        .unwrap();
+    let before = facade.query_state().unwrap();
+    assert!(before.transport.playing);
+    facade
+        .arm_recording(Some(track), Some("midi-inject".to_owned()), 0)
+        .unwrap();
+    facade.start_recording().unwrap();
+    facade
+        .inject_midi(vec![
+            InjectedMidiEvent::note_on(0, 60, 100, 250.0),
+            InjectedMidiEvent::note_off(0, 60, 350.0),
+        ])
+        .unwrap();
+    facade.stop_recording().unwrap();
+    let state = facade.query_state().unwrap();
+    assert!(state.transport.playing);
+    let clip = &state
+        .tracks
+        .iter()
+        .find(|item| item.track_id == track)
+        .unwrap()
+        .clips[0];
+    let tempo = float_core::TempoMap::constant(before.sample_rate, before.tempo_bpm).unwrap();
+    match &clip.content {
+        float_core::ClipContent::Midi(content) => {
+            assert_eq!(content.notes.len(), 1);
+            assert_eq!(
+                content.notes[0].start,
+                tempo.sample_to_beat(
+                    float_core::SampleTime::new(i64::from(before.sample_rate) / 4).unwrap()
+                )
+            );
+            assert_eq!(
+                content.notes[0].len,
+                tempo.sample_to_beat(
+                    float_core::SampleTime::new(i64::from(before.sample_rate) / 10).unwrap()
+                )
+            );
+        }
+        other => panic!("expected MIDI clip, got {other:?}"),
+    }
+    runtime.close_session().unwrap();
+}
+
+#[test]
+fn count_in_does_not_extend_a_held_injected_note_by_the_preroll() {
+    let directory = tempfile::tempdir().unwrap();
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot(
+        &directory.path().join("midi-count-in-held.floatproj"),
+        directory.path(),
+    );
+    let track = add_track(&facade, TrackKind::Midi);
+    facade
+        .transport_control(float_desktop::TransportAction::Seek { sample: 200_000 })
+        .unwrap();
+    let before = facade.query_state().unwrap();
+    facade
+        .arm_recording(Some(track), Some("midi-inject".to_owned()), 1)
+        .unwrap();
+    facade.start_recording().unwrap();
+    facade
+        .inject_midi(vec![InjectedMidiEvent::note_on(0, 60, 100, 0.0)])
+        .unwrap();
+    facade.stop_recording().unwrap();
+    let state = facade.query_state().unwrap();
+    let clip = &state
+        .tracks
+        .iter()
+        .find(|item| item.track_id == track)
+        .unwrap()
+        .clips[0];
+    match &clip.content {
+        float_core::ClipContent::Midi(content) => {
+            assert_eq!(content.notes.len(), 1);
+            let one_frame = float_core::TempoMap::constant(before.sample_rate, before.tempo_bpm)
+                .unwrap()
+                .sample_to_beat(float_core::SampleTime::new(1).unwrap());
+            assert_eq!(content.notes[0].len, one_frame);
+        }
+        other => panic!("expected MIDI clip, got {other:?}"),
+    }
+    runtime.close_session().unwrap();
+}
+
+#[test]
 fn midi_injection_records_notes_without_hardware() {
     let directory = tempfile::tempdir().unwrap();
     let BootedRuntime {
@@ -241,6 +395,8 @@ fn midi_injection_records_notes_without_hardware() {
             InjectedMidiEvent::note_off(0, 60, 100.0),
         ])
         .unwrap();
+    // A later stop must not stretch an explicitly released injected note.
+    std::thread::sleep(Duration::from_millis(150));
     facade.stop_recording().unwrap();
     let state = facade.query_state().unwrap();
     assert_eq!(state.history[0].source, float_core::ActionSource::Midi);
@@ -251,7 +407,15 @@ fn midi_injection_records_notes_without_hardware() {
         .unwrap()
         .clips[0];
     match &clip.content {
-        float_core::ClipContent::Midi(content) => assert!(!content.notes.is_empty()),
+        float_core::ClipContent::Midi(content) => {
+            assert_eq!(content.notes.len(), 1);
+            let expected_len = float_core::BeatTick::new(
+                (0.100 * state.tempo_bpm * float_core::TICKS_PER_QUARTER as f64 / 60.0).round()
+                    as i64,
+            )
+            .unwrap();
+            assert_eq!(content.notes[0].len, expected_len);
+        }
         other => panic!("expected MIDI clip, got {other:?}"),
     }
     runtime.close_session().unwrap();
@@ -311,6 +475,15 @@ fn count_in_keeps_take_relative_injected_note_and_requested_clip_placement() {
             assert_eq!(content.notes.len(), 1);
             assert_eq!(content.notes[0].start, float_core::BeatTick::ZERO);
             assert_eq!(content.notes[0].key, 60);
+            assert_eq!(
+                content.notes[0].len,
+                float_core::TempoMap::constant(before.sample_rate, before.tempo_bpm)
+                    .unwrap()
+                    .sample_to_beat(
+                        float_core::SampleTime::new(i64::from(before.sample_rate) / 10).unwrap()
+                    ),
+                "count-in must not change explicit take-relative note duration"
+            );
         }
         other => panic!("expected MIDI clip, got {other:?}"),
     }
