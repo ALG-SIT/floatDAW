@@ -2897,7 +2897,7 @@ details.inactive-drafts:not([open]) > :not(summary) { display: none; }
 .ai-status-text { flex: 1; }
 .ai-error-container { margin: 0; overflow-wrap: anywhere; }
 
-.export-feedback-slot { height: 108px; overflow-y: auto; overflow-wrap: anywhere; }
+.export-feedback-slot { height: 144px; overflow-y: auto; overflow-wrap: anywhere; }
 .export-audio-dialog { display: flex; flex-direction: column; }
 /* Only configuration fields scroll; progress and actions remain visible and
    keep their position through preparing, exporting, failure, and retry. */

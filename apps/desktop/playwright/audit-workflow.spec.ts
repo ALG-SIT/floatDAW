@@ -139,7 +139,7 @@ test("tempo restores authoritative BPM after immediate and delayed rejection, th
 });
 
 for (const language of ["en", "ja"] as const) {
-  for (const viewport of [{ width: 1280, height: 800 }, { width: 1920, height: 1200 }]) {
+  for (const viewport of [{ width: 1280, height: 800 }, { width: 1920, height: 1200 }, { width: 800, height: 600 }, { width: 640, height: 480 }]) {
     test(`export preflight and corrected submission ${language} ${viewport.width}x${viewport.height}`, async ({ page }, testInfo) => {
       await page.setViewportSize(viewport);
       await installTauriFixture(page);
@@ -184,15 +184,18 @@ for (const language of ["en", "ja"] as const) {
       const feedback = dialog.locator(".export-feedback-slot");
       const visibility = await feedback.evaluate(node => ({ clientHeight: node.clientHeight, scrollHeight: node.scrollHeight, overflowY: getComputedStyle(node).overflowY }));
       await testInfo.attach(`feedback-${label}`, { body: JSON.stringify(visibility), contentType: "application/json" });
-      // Longer Japanese copy may need the feedback slot's own vertical scroll.
-      const lastIssue = issues.getByRole("listitem").last();
-      await lastIssue.scrollIntoViewIfNeeded();
-      const visibleLastIssue = await lastIssue.evaluate(node => {
-        const slot = node.closest(".export-feedback-slot")!.getBoundingClientRect();
-        const item = node.getBoundingClientRect();
-        return item.top >= slot.top && item.bottom <= slot.bottom;
-      });
-      expect(visibleLastIssue).toBe(true);
+      // All three messages must fit without scrolling the fixed feedback slot.
+      expect(visibility.scrollHeight).toBeLessThanOrEqual(visibility.clientHeight);
+      expect(await feedback.evaluate(node => node.scrollTop)).toBe(0);
+      for (const item of await issues.getByRole("listitem").all()) {
+        expect(await item.evaluate(node => {
+          const slot = node.closest(".export-feedback-slot")!.getBoundingClientRect();
+          const item = node.getBoundingClientRect();
+          return item.top >= slot.top && item.bottom <= slot.bottom;
+        })).toBe(true);
+        await inViewport(item);
+      }
+      const invalidButtonBox = await start.boundingBox();
       await inViewport(start);
       await screenshot(page, `export-invalid-last-message-${label}`);
       await path.fill("/tmp/audit-fixture-only.wav");
@@ -207,6 +210,19 @@ for (const language of ["en", "ja"] as const) {
       await expect(issues).toHaveCount(0);
       await expect(start).toBeEnabled();
       await inViewport(start);
+      expect(await start.boundingBox()).toEqual(invalidButtonBox);
+      const fields = dialog.locator(".export-fields");
+      const layout = await fields.evaluate(node => ({ clientHeight: node.clientHeight, scrollHeight: node.scrollHeight, overflowY: getComputedStyle(node).overflowY }));
+      expect(layout.overflowY).toBe("auto");
+      if (viewport.height <= 600) {
+        expect(layout.scrollHeight).toBeGreaterThan(layout.clientHeight);
+        await path.focus();
+        await inViewport(path);
+        await tail.focus();
+        await inViewport(tail);
+        await inViewport(start);
+      }
+      await testInfo.attach(`fields-${label}`, { body: JSON.stringify(layout), contentType: "application/json" });
       await screenshot(page, `export-corrected-${label}`);
       await start.click();
       await expect.poll(() => page.locator("body").getAttribute("data-audit-export")).toContain('"output_path":"/tmp/audit-fixture-only.wav"');
