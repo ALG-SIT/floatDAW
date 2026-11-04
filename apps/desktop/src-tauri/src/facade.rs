@@ -3724,7 +3724,7 @@ impl DesktopFacade {
         }
         self.save_complete_project()?;
         let _save = self.save_lock.lock().map_err(|_| DesktopError::StateLock)?;
-        float_persist::container::pack_container(&self.project_dir, destination)
+        float_persist::container::pack_new_container(&self.project_dir, destination)
             .map_err(DesktopError::ConversionFailed)
     }
 
