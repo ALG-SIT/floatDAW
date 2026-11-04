@@ -49,6 +49,30 @@ for (const order of ["keydown-first", "compositionend-first"] as const) {
   });
 }
 
+test("palette candidate navigation must still protect Safari compositionend-first confirmation Enter", async ({ page }) => {
+  await installTauriFixture(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: /^Empty project/ }).click();
+  await page.getByRole("button", { name: "Commands", exact: true }).click();
+  const palette = page.getByTestId("command-palette");
+  const search = palette.getByRole("combobox");
+  await search.fill("Add audio track");
+  await expect(palette.getByRole("option")).toHaveCount(1);
+  await search.evaluate(input => {
+    input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", keyCode: 229, isComposing: true, bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowDown", bubbles: true }));
+    // Safari can report compositionend before the confirming Enter keydown.
+    input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "音声" }));
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 13, isComposing: false, bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", bubbles: true }));
+  });
+  await screenshot(page, "ime-candidate-navigation-safari-confirmation");
+  // Soft assertions preserve independent evidence of both leaked action and closure.
+  await expect.soft(palette).toBeVisible();
+  await expect.soft(page.locator(".track-header")).toHaveCount(0);
+});
+
 test("palette protects composing Escape and recovers ordinary Escape and Enter", async ({ page }) => {
   await installTauriFixture(page);
   await page.goto("/");
