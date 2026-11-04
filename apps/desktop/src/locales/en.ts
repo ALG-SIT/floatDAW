@@ -1,5 +1,8 @@
 /** English UI dictionary. The key set here is the source of truth (ja must match). */
 export const en = {
+  "export.preflightPath": "Choose an output file path (not only whitespace).",
+  "export.preflightTail": "Enter a finite tail duration from 0 to 120 seconds.",
+  "export.preflightLoop": "Set a non-empty loop range before exporting the loop.",
   "acp.analysisAccepted": "Mix analysis job accepted",
   "acp.analysisInterrupted": "Mix analysis interrupted",
   "acp.analysisChecking": "Checking mix analysis status",

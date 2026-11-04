@@ -4,6 +4,9 @@ import type { MessageKey } from "./en";
 /** Japanese UI dictionary. Keys must exactly match the English dictionary. */
 export const ja: Record<MessageKey, string> = {
   ...en,
+  "export.preflightPath": "出力先のファイルパスを入力してください（空白のみは無効です）。",
+  "export.preflightTail": "余韻の長さは0〜120秒の有限の数値で入力してください。",
+  "export.preflightLoop": "ループを書き出すには、長さのあるループ範囲を設定してください。",
   "acp.analysisAccepted": "ミックス解析ジョブを受理しました",
   "acp.analysisInterrupted": "ミックス解析が中断されました",
   "acp.analysisChecking": "ミックス解析の状態を確認中",
