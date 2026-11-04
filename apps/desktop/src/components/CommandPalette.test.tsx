@@ -98,6 +98,42 @@ describe("CommandPalette", () => {
     expect(onClose).toHaveBeenCalledOnce();
   });
 
+  it.each([" ", "ArrowDown", "ArrowUp", "1"].flatMap(key => [
+    { key, isComposing: true },
+    { key, isComposing: false, keyCode: 229 },
+    { key, isComposing: false, keyCode: 0 },
+  ]))("keeps Safari confirmation guarded after IME candidate navigation %j", async (signal) => {
+    vi.useFakeTimers();
+    try {
+      await renderPalette();
+      const input = container.querySelector<HTMLInputElement>("input")!;
+      const candidate = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...signal });
+      const confirmation = new KeyboardEvent("keydown", {
+        key: "Enter", isComposing: false, keyCode: 13, bubbles: true, cancelable: true,
+      });
+      await act(async () => {
+        input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+        input.dispatchEvent(candidate);
+        input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+        input.dispatchEvent(confirmation);
+      });
+      expect(firstAction).not.toHaveBeenCalled();
+      expect(secondAction).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+      expect(input.getAttribute("aria-activedescendant")).toMatch(/option-0$/);
+      expect(candidate.defaultPrevented).toBe(false);
+      expect(confirmation.defaultPrevented).toBe(false);
+      await act(async () => {
+        input.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", bubbles: true }));
+        input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: false, keyCode: 13, bubbles: true }));
+      });
+      expect(firstAction).toHaveBeenCalledOnce();
+      expect(onClose).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each(["Enter", "ArrowDown", "ArrowUp", "Home", "End"].flatMap(key => [
     { key, isComposing: true }, { key, keyCode: 229 },
   ]))("respects native IME keyboard signals %j", async (signal) => {
@@ -127,14 +163,15 @@ describe("CommandPalette", () => {
     expect(firstAction).toHaveBeenCalledOnce();
   });
 
-  it.each(["timeout", "pointer", "Escape", "1"])("does not swallow deliberate Enter after non-Enter IME completion (%s)", async (completion) => {
+  it.each(["timeout", "pointer", "pointer-before-end", "Escape"])("does not swallow deliberate Enter after non-Enter IME completion (%s)", async (completion) => {
     vi.useFakeTimers();
     try {
       await renderPalette();
       const input = container.querySelector<HTMLInputElement>("input")!;
       await act(async () => {
         input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
-        if (completion === "Escape" || completion === "1") input.dispatchEvent(new KeyboardEvent("keydown", { key: completion, isComposing: true, bubbles: true }));
+        if (completion === "Escape") input.dispatchEvent(new KeyboardEvent("keydown", { key: completion, isComposing: true, bubbles: true }));
+        if (completion === "pointer-before-end") input.dispatchEvent(new Event("pointerdown", { bubbles: true }));
         input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
         if (completion === "pointer") input.dispatchEvent(new Event("pointerdown", { bubbles: true }));
         if (completion === "timeout") vi.advanceTimersByTime(100);

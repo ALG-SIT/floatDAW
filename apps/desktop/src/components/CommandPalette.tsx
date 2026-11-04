@@ -73,7 +73,9 @@ export function CommandPalette({
 
   const handleInputKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
     const isComposing = composing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229;
-    if (composing.current && event.key !== "Enter" && (/^[0-9]$/.test(event.key) || [" ", "ArrowDown", "ArrowUp", "Escape"].includes(event.key) || !event.nativeEvent.isComposing)) {
+    // Candidate navigation/selection does not end composition. Only an explicit
+    // cancellation disarms the following Safari compositionend-before-Enter guard.
+    if (composing.current && event.key === "Escape") {
       enterState.current = imeCompositionInterrupted(enterState.current);
     }
     // Palette Enter has no Shift variant: both forms must respect IME confirmation.
