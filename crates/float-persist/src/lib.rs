@@ -789,9 +789,25 @@ fn preserve_previous_generation(project_dir: &Path) -> Result<(), SaveError> {
             });
         }
     };
-    // Recovery may have selected .bak while current remains corrupt. Never
-    // replace that recovery copy with a candidate that cannot itself be loaded.
-    if deserialize_project_json(&bytes).is_err() {
+    // Recovery may have rejected current even when its JSON is valid. Promote
+    // only a committed candidate eligible for UseCurrent, using this exact snapshot.
+    let Ok(manifest) = read_manifest(&project_dir.join(MANIFESTS_DIR).join(CURRENT_MANIFEST))
+    else {
+        return Ok(());
+    };
+    if !matches!(
+        manifest.schema_version,
+        1 | 2 | 3 | 4 | 5 | 6 | 8 | 9 | 10 | 11 | SCHEMA_VERSION
+    ) || blake3::hash(&bytes).to_hex().as_str() != manifest.project_json_hash
+    {
+        return Ok(());
+    }
+    let Ok(loaded) = deserialize_project_json(&bytes) else {
+        return Ok(());
+    };
+    if loaded.revision() != manifest.project_revision()
+        || loaded.project().meta().schema_version() != SCHEMA_VERSION
+    {
         return Ok(());
     }
 
