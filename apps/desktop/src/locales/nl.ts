@@ -4,6 +4,9 @@ import type { MessageKey } from "./en";
 /** Dutch UI dictionary. Keys must exactly match the English dictionary. */
 export const nl: Record<MessageKey, string> = {
   ...en,
+  "export.preflightPath": "Kies een pad voor het uitvoerbestand (niet alleen witruimte).",
+  "export.preflightTail": "Voer een eindige duur voor de effectstaart in tussen 0 en 120 seconden.",
+  "export.preflightLoop": "Stel een niet-leeg loopbereik in voordat je de loop exporteert.",
   "timeline.menuJoin": "MIDI-regio’s samenvoegen",
   "timeline.joinAudioReason": "Audioregio’s kunnen hier niet worden samengevoegd; gebruik Consolideren.",
   "timeline.joinMidiReason": "Selecteer minstens twee muzikale MIDI-regio’s op één spoor met standaardinstellingen.",

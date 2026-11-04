@@ -4,6 +4,9 @@ import type { MessageKey } from "./en";
 /** German UI dictionary. Keys must exactly match the English dictionary. */
 export const de: Record<MessageKey, string> = {
   ...en,
+  "export.preflightPath": "Wähle einen Ausgabedateipfad (nicht nur Leerzeichen).",
+  "export.preflightTail": "Gib eine endliche Dauer für den Effekt-Ausklang zwischen 0 und 120 Sekunden ein.",
+  "export.preflightLoop": "Lege einen nicht leeren Loop-Bereich fest, bevor du den Loop exportierst.",
   "track.addMasterDescription": "Endstufe des Ausgangs. Ein Projekt hat einen Master.",
   "track.addMasterExistingDescription": "Dieses Projekt hat bereits einen Master. Er wird ausgewählt.",
   "cmd.addMasterTrack": "Master-Spur hinzufügen",

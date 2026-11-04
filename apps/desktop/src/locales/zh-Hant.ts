@@ -4,6 +4,9 @@ import type { MessageKey } from "./en";
 /** Traditional Chinese UI dictionary. Keys must exactly match the English dictionary. */
 export const zhHant: Record<MessageKey, string> = {
   ...en,
+  "export.preflightPath": "請選擇輸出檔案路徑（不能僅包含空白字元）。",
+  "export.preflightTail": "請輸入 0 到 120 秒之間的有限效果尾音長度。",
+  "export.preflightLoop": "匯出循環前，請設定非空的循環範圍。",
   "timeline.menuJoin": "合併 MIDI 區域",
   "timeline.joinAudioReason": "此處無法合併音訊區域；請使用整合功能。",
   "timeline.joinMidiReason": "請選取同一軌道上至少兩個使用預設設定的音樂時間 MIDI 區域。",

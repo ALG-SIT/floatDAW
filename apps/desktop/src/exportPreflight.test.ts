@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { exportPreflight } from "./exportPreflight";
-import { dictionaryFor, formatMessage } from "./i18n";
+import { LANGUAGE_OPTIONS, dictionaryFor, formatMessage } from "./i18n";
 
 const config = { output_path: " mix ", range_kind: "all" as const, tail_seconds: 2 };
 describe("export preflight", () => {
@@ -22,10 +22,15 @@ describe("export preflight", () => {
     expect(exportPreflight({ ...config, range_kind: "loop" })).toContain("export.preflightLoop");
     expect(exportPreflight({ ...config, range_kind: "loop" }, { loop_start: 10, loop_end: 20 })).toEqual([]);
   });
-  it("uses Japanese translations and the existing English fallback for other locales", () => {
-    for (const key of ["export.preflightPath", "export.preflightTail", "export.preflightLoop"] as const) {
-      expect(formatMessage("ja", key)).not.toBe(formatMessage("en", key));
-      expect(dictionaryFor("fr")[key]).toBe(formatMessage("en", key));
-    }
-  });
+  it.each(LANGUAGE_OPTIONS.filter(({ code }) => code !== "en"))(
+    "translates all preflight messages for $code",
+    ({ code }) => {
+      for (const key of ["export.preflightPath", "export.preflightTail", "export.preflightLoop"] as const) {
+        const message = dictionaryFor(code)[key];
+        expect(message.trim().length, key).toBeGreaterThan(0);
+        expect(message, key).not.toBe(formatMessage("en", key));
+        expect(formatMessage(code, key), key).toBe(message);
+      }
+    },
+  );
 });

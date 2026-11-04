@@ -4,6 +4,9 @@ import type { MessageKey } from "./en";
 /** Korean UI dictionary. Keys must exactly match the English dictionary. */
 export const ko: Record<MessageKey, string> = {
   ...en,
+  "export.preflightPath": "출력 파일 경로를 입력하세요(공백만 입력할 수 없습니다).",
+  "export.preflightTail": "이펙트 테일 길이를 0~120초 범위의 유한한 숫자로 입력하세요.",
+  "export.preflightLoop": "루프를 내보내기 전에 길이가 있는 루프 범위를 설정하세요.",
   "timeline.menuJoin": "MIDI 리전 합치기",
   "timeline.joinAudioReason": "여기서는 오디오 리전을 합칠 수 없습니다. 통합을 사용하세요.",
   "timeline.joinMidiReason": "한 트랙에서 기본 설정의 음악 시간 MIDI 리전을 둘 이상 선택하세요.",

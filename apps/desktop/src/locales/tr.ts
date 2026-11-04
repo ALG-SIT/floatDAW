@@ -4,6 +4,9 @@ import type { MessageKey } from "./en";
 /** Turkish UI dictionary. Keys must exactly match the English dictionary. */
 export const tr: Record<MessageKey, string> = {
   ...en,
+  "export.preflightPath": "Bir çıktı dosyası yolu seçin (yalnızca boşluklardan oluşmamalıdır).",
+  "export.preflightTail": "Efekt kuyruğu için 0 ile 120 saniye arasında sonlu bir süre girin.",
+  "export.preflightLoop": "Döngüyü dışa aktarmadan önce boş olmayan bir döngü aralığı belirleyin.",
   "timeline.menuJoin": "MIDI bölgelerini birleştir",
   "timeline.joinAudioReason": "Ses bölgeleri burada birleştirilemez; Konsolide Et seçeneğini kullanın.",
   "timeline.joinMidiReason": "Bir kanalda varsayılan ayarlı en az iki müzikal zamanlı MIDI bölgesi seçin.",

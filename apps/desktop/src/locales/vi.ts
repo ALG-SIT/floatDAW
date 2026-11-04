@@ -4,6 +4,9 @@ import type { MessageKey } from "./en";
 /** Vietnamese UI dictionary. Keys must exactly match the English dictionary. */
 export const vi: Record<MessageKey, string> = {
   ...en,
+  "export.preflightPath": "Chọn đường dẫn tệp đầu ra (không được chỉ chứa khoảng trắng).",
+  "export.preflightTail": "Nhập thời lượng hữu hạn cho đuôi hiệu ứng từ 0 đến 120 giây.",
+  "export.preflightLoop": "Đặt phạm vi vòng lặp có độ dài lớn hơn 0 trước khi xuất vòng lặp.",
   "timeline.menuJoin": "Nối các vùng MIDI",
   "timeline.joinAudioReason": "Không thể nối vùng âm thanh tại đây; hãy dùng Hợp nhất.",
   "timeline.joinMidiReason": "Chọn ít nhất hai vùng MIDI theo nhịp trên cùng một rãnh với cài đặt mặc định.",

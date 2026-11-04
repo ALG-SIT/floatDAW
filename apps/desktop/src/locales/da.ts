@@ -4,6 +4,9 @@ import type { MessageKey } from "./en";
 /** Danish UI dictionary. Keys must exactly match the English dictionary. */
 export const da: Record<MessageKey, string> = {
   ...en,
+  "export.preflightPath": "Vælg en sti til outputfilen (ikke kun blanktegn).",
+  "export.preflightTail": "Angiv en endelig varighed for effekthalen mellem 0 og 120 sekunder.",
+  "export.preflightLoop": "Angiv et ikke-tomt loopområde, før du eksporterer loopet.",
   "timeline.menuJoin": "Saml MIDI-regioner",
   "timeline.joinAudioReason": "Lydregioner kan ikke samles her; brug Konsolider.",
   "timeline.joinMidiReason": "Vælg mindst to musikalske MIDI-regioner på ét spor med standardindstillinger.",

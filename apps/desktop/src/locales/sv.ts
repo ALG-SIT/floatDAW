@@ -4,6 +4,9 @@ import type { MessageKey } from "./en";
 /** Swedish UI dictionary. Keys must exactly match the English dictionary. */
 export const sv: Record<MessageKey, string> = {
   ...en,
+  "export.preflightPath": "Välj en sökväg för utdatafilen (inte bara blanktecken).",
+  "export.preflightTail": "Ange en ändlig längd för effektsvansen mellan 0 och 120 sekunder.",
+  "export.preflightLoop": "Ange ett icke-tomt loopintervall innan du exporterar loopen.",
   "timeline.menuJoin": "Slå ihop MIDI-regioner",
   "timeline.joinAudioReason": "Ljudregioner kan inte slås ihop här; använd Konsolidera.",
   "timeline.joinMidiReason": "Välj minst två musikaliska MIDI-regioner på ett spår med standardinställningar.",
