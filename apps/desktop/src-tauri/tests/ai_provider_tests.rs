@@ -17,7 +17,7 @@ use std::time::Duration;
 /// A helper mock server running on an ephemeral loopback port.
 struct MockServer {
     port: u16,
-    _handle: thread::JoinHandle<()>,
+    handle: Option<thread::JoinHandle<()>>,
 }
 
 #[test]
@@ -289,6 +289,222 @@ async fn gemini_reports_blocked_prompts_and_empty_abnormal_finishes() {
     }
 }
 
+#[tokio::test]
+async fn mock_server_close_contract_does_not_depend_on_fin_timing() {
+    // Keeping clones alive withholds FIN until both POSTs complete. Without
+    // Connection: close, the pool reuses the first socket and the second stalls.
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let sockets = Arc::clone(&held);
+    let server = MockServer::start_many_after_response(
+        2,
+        |_| ("HTTP/1.1 200 OK".into(), "{}".into()),
+        move |stream| sockets.lock().unwrap().push(stream.try_clone().unwrap()),
+    );
+    let client = reqwest::Client::builder()
+        .http1_only()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    for _ in 0..2 {
+        let response = client
+            .post(server.endpoint())
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), "{}");
+    }
+    drop(server);
+    let sockets = held.lock().unwrap();
+    assert_eq!(sockets.len(), 2);
+    assert_ne!(
+        sockets[0].peer_addr().unwrap(),
+        sockets[1].peer_addr().unwrap()
+    );
+}
+
+#[test]
+fn mock_server_propagates_thread_panics_on_drop() {
+    let panic = std::panic::catch_unwind(|| {
+        let server = MockServer {
+            port: 0,
+            handle: Some(thread::spawn(|| panic!("fixture assertion failed"))),
+        };
+        drop(server);
+    })
+    .unwrap_err();
+    assert_eq!(
+        panic.downcast_ref::<&str>(),
+        Some(&"fixture assertion failed")
+    );
+}
+
+#[test]
+fn mock_server_rejects_incomplete_or_oversized_requests() {
+    use std::io::ErrorKind;
+    for (request, expected) in [
+        (
+            "POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\n{}",
+            ErrorKind::UnexpectedEof,
+        ),
+        (
+            "POST / HTTP/1.1\r\nContent-Length: 1048576\r\n\r\n",
+            ErrorKind::InvalidData,
+        ),
+        (
+            "POST / HTTP/1.1\r\nContent-Length: nope\r\n\r\n",
+            ErrorKind::InvalidData,
+        ),
+    ] {
+        assert_eq!(
+            read_mock_request(&mut request.as_bytes())
+                .unwrap_err()
+                .kind(),
+            expected
+        );
+    }
+    let request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    assert_eq!(read_mock_request(&mut request.as_bytes()).unwrap(), request);
+}
+
+// Each read deliberately returns one fragment, independent of TCP coalescing.
+#[test]
+fn mock_server_reads_fragmented_body_past_the_old_buffer_limit() {
+    let body = "あ".repeat(4_000);
+    let headers = format!("POST / HTTP/1.1\r\ncOnTeNt-LeNgTh: {}\r\n\r\n", body.len());
+    let fragments = [
+        headers.as_bytes(),
+        &body.as_bytes()[..7],
+        &body.as_bytes()[7..],
+    ];
+    let mut reader = FragmentReader {
+        fragments: fragments.into_iter(),
+        current: &[],
+    };
+    assert_eq!(
+        read_mock_request(&mut reader).unwrap(),
+        format!("{headers}{body}")
+    );
+}
+
+struct FragmentReader<'a, I> {
+    fragments: I,
+    current: &'a [u8],
+}
+
+impl<'a, I: Iterator<Item = &'a [u8]>> Read for FragmentReader<'a, I> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.current.is_empty() {
+            self.current = self.fragments.next().unwrap_or_default();
+        }
+        self.current.read(buf)
+    }
+}
+
+fn read_mock_request(reader: &mut impl Read) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind};
+    const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut bytes = Vec::new();
+    let mut expected_len = None;
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(Error::new(
+                ErrorKind::TimedOut,
+                "mock request read timed out",
+            ));
+        }
+        let mut buf = [0; 8192];
+        let limit = expected_len.unwrap_or(MAX_REQUEST_BYTES) - bytes.len();
+        let n = reader.read(&mut buf[..limit.min(8192)])?;
+        if n == 0 {
+            return Err(Error::new(
+                ErrorKind::UnexpectedEof,
+                "incomplete mock request",
+            ));
+        }
+        bytes.extend_from_slice(&buf[..n]);
+        if expected_len.is_none()
+            && let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n")
+        {
+            let headers = std::str::from_utf8(&bytes[..end])
+                .map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
+            let mut content_length = 0;
+            for line in headers.lines().skip(1) {
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("transfer-encoding") {
+                        return Err(Error::new(
+                            ErrorKind::InvalidData,
+                            "chunked mock requests are unsupported",
+                        ));
+                    }
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value
+                            .trim()
+                            .parse::<usize>()
+                            .map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
+                    }
+                }
+            }
+            expected_len = Some(
+                (end + 4)
+                    .checked_add(content_length)
+                    .filter(|length| *length <= MAX_REQUEST_BYTES)
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidData, "mock request too large"))?,
+            );
+        }
+        if let Some(length) = expected_len
+            && bytes.len() >= length
+        {
+            bytes.truncate(length);
+            return String::from_utf8(bytes)
+                .map_err(|error| Error::new(ErrorKind::InvalidData, error));
+        }
+        if bytes.len() == MAX_REQUEST_BYTES {
+            return Err(Error::new(ErrorKind::InvalidData, "mock headers too large"));
+        }
+    }
+}
+
+fn accept_mock_connection(listener: &TcpListener) -> std::net::TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                // Accepted sockets inherit O_NONBLOCK on some platforms.
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                return stream;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "mock accept timed out"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => panic!("mock accept failed: {error}"),
+        }
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take()
+            && let Err(panic) = handle.join()
+            && !thread::panicking()
+        {
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
 impl MockServer {
     fn start<F>(handler: F) -> Self
     where
@@ -301,31 +517,42 @@ impl MockServer {
     where
         F: Fn(String) -> (String, String) + Send + 'static,
     {
+        Self::start_many_after_response(request_count, handler, |_| {})
+    }
+
+    // Retain a flushed socket in regressions to control FIN observation.
+    fn start_many_after_response<F, A>(
+        request_count: usize,
+        handler: F,
+        mut after_response: A,
+    ) -> Self
+    where
+        F: Fn(String) -> (String, String) + Send + 'static,
+        A: FnMut(&std::net::TcpStream) + Send + 'static,
+    {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = thread::spawn(move || {
             for _ in 0..request_count {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    return;
-                };
-                let mut buf = [0; 8192];
-                if let Ok(n) = stream.read(&mut buf) {
-                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
-                    let (status_line, body) = handler(request);
-                    let response = format!(
-                        "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                        status_line,
-                        body.len(),
-                        body
-                    );
-                    let _ = stream.write_all(response.as_bytes());
-                    let _ = stream.flush();
-                }
+                let mut stream = accept_mock_connection(&listener);
+                let request = read_mock_request(&mut stream).expect("read complete mock request");
+                let (status_line, body) = handler(request);
+                let response = format!(
+                    "{}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    status_line,
+                    body.len(),
+                    body
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("write mock response");
+                stream.flush().expect("flush mock response");
+                after_response(&stream);
             }
         });
         Self {
             port,
-            _handle: handle,
+            handle: Some(handle),
         }
     }
 
@@ -2515,20 +2742,21 @@ fn excessive_length_server(status: &str) -> MockServer {
     let port = listener.local_addr().unwrap().port();
     let status = status.to_owned();
     let handle = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut request = [0; 8192];
-        let _ = stream.read(&mut request);
+        let mut stream = accept_mock_connection(&listener);
+        read_mock_request(&mut stream).expect("read complete mock request");
         // Declare an oversized body but send no body: rejection must happen
         // from the header, without allocating or waiting for those bytes.
         let header = format!(
-            "HTTP/1.1 {status}\r\nContent-Length: 67108865\r\nContent-Type: application/json\r\n\r\n"
+            "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 67108865\r\nContent-Type: application/json\r\n\r\n"
         );
-        let _ = stream.write_all(header.as_bytes());
-        let _ = stream.flush();
+        stream
+            .write_all(header.as_bytes())
+            .expect("write oversized length header");
+        stream.flush().expect("flush oversized length header");
     });
     MockServer {
         port,
-        _handle: handle,
+        handle: Some(handle),
     }
 }
 

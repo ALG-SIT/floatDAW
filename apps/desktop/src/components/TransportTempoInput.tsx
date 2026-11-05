@@ -71,6 +71,9 @@ export function TransportTempoInput({
   const focusedRef = useRef(false);
   const focusSnapshot = useRef<TempoAtSample | null>(null);
   const cancelFocusRef = useRef(false);
+  const editGenerationRef = useRef(0);
+  const authoritativeBpmRef = useRef(activeTempo.bpm);
+  authoritativeBpmRef.current = activeTempo.bpm;
 
   useEffect(() => {
     if (!focusedRef.current) setDraft(String(activeTempo.bpm));
@@ -96,13 +99,21 @@ export function TransportTempoInput({
       return;
     }
     const command = tempoEditCommandForSegment(snapshot.segment, bpm);
+    const generation = ++editGenerationRef.current;
+    const restoreTempo = () => {
+      // A later focus owns its draft, even if it was subsequently cancelled.
+      if (generation === editGenerationRef.current) {
+        setDraft(String(authoritativeBpmRef.current));
+      }
+    };
     const result = onCommit(command);
     if (typeof result === "object" && result !== null && "then" in result) {
       void Promise.resolve(result).then((applied) => {
-        if (!applied) setDraft(String(activeTempo.bpm));
-      }).catch(() => setDraft(String(activeTempo.bpm)));
+        if (!applied) restoreTempo();
+      }).catch(restoreTempo);
     } else if (result === false) {
-      setDraft(String(activeTempo.bpm));
+      restoreTempo();
+      return;
     }
     setDraft(String(bpm));
   };
@@ -117,6 +128,7 @@ export function TransportTempoInput({
       value={draft}
       disabled={busy}
       onFocus={() => {
+        editGenerationRef.current += 1;
         focusSnapshot.current = activeTempo;
         cancelFocusRef.current = false;
         focusedRef.current = true;

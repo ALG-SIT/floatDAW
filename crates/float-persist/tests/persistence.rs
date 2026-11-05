@@ -764,7 +764,9 @@ fn backup_retains_exactly_the_previous_saved_generation() {
     let dir = project_dir(&temp);
 
     save_project(&dir, &first, ProjectRevision::new(10), "0.1.0").unwrap();
+    let first_bytes = fs::read(dir.join("project.json")).unwrap();
     save_project(&dir, &second, ProjectRevision::new(11), "0.1.0").unwrap();
+    assert_eq!(fs::read(dir.join("project.json.bak")).unwrap(), first_bytes);
     fs::write(dir.join("project.json"), b"corrupt current").unwrap();
 
     let outcome = load_project(&dir);
@@ -775,6 +777,141 @@ fn backup_retains_exactly_the_previous_saved_generation() {
     let loaded = outcome.loaded().unwrap();
     assert_eq!(loaded.project(), &first);
     assert_eq!(loaded.revision(), ProjectRevision::new(10));
+}
+
+fn assert_recovered_backup_survives_interrupted_save(
+    corrupt: impl FnOnce(&std::path::Path, &[u8]) -> Vec<u8>,
+) {
+    use float_persist::{SaveControl, SaveError, SaveStep, save_project_with_observer};
+
+    let temp = TempDir::new().unwrap();
+    let dir = project_dir(&temp);
+    let first = simple_project("generation A");
+    let second = simple_project("generation B");
+    save_project(&dir, &first, ProjectRevision::new(1), "0.1.0").unwrap();
+    save_project(&dir, &second, ProjectRevision::new(2), "0.1.0").unwrap();
+    let backup_bytes = fs::read(dir.join("project.json.bak")).unwrap();
+    let current_path = dir.join("project.json");
+    fs::write(
+        &current_path,
+        corrupt(&dir, &fs::read(&current_path).unwrap()),
+    )
+    .unwrap();
+
+    let recovered = load_project(&dir);
+    assert!(matches!(
+        recovered.decision(),
+        LoadDecision::UseProjectBak { .. }
+    ));
+    let loaded = recovered.loaded().unwrap();
+    assert_eq!(loaded.project(), &first);
+    assert_eq!(loaded.revision(), ProjectRevision::new(1));
+    let result = save_project_with_observer(
+        &dir,
+        loaded.project(),
+        ProjectRevision::new(3),
+        "0.1.0",
+        0,
+        &mut |step| {
+            if step == SaveStep::PreserveBackup {
+                SaveControl::Abort
+            } else {
+                SaveControl::Continue
+            }
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(SaveError::Aborted {
+            after: SaveStep::PreserveBackup
+        })
+    ));
+
+    let reopened = load_project(&dir);
+    assert!(matches!(
+        reopened.decision(),
+        LoadDecision::UseProjectBak { .. }
+    ));
+    assert_eq!(reopened.loaded().unwrap().project(), &first);
+    assert_eq!(
+        reopened.loaded().unwrap().revision(),
+        ProjectRevision::new(1)
+    );
+    assert_eq!(
+        fs::read(dir.join("project.json.bak")).unwrap(),
+        backup_bytes
+    );
+}
+
+#[test]
+fn recovered_backup_survives_interrupted_save_with_malformed_current() {
+    assert_recovered_backup_survives_interrupted_save(|_, _| b"{broken".to_vec());
+}
+
+#[test]
+fn recovered_backup_survives_interrupted_save_with_core_invalid_current() {
+    assert_recovered_backup_survives_interrupted_save(|_, bytes| {
+        let mut json: Value = serde_json::from_slice(bytes).unwrap();
+        let duplicate_track = json["tracks"][0].clone();
+        json["tracks"].as_array_mut().unwrap().push(duplicate_track);
+        let bytes = serde_json::to_vec_pretty(&json).unwrap();
+        assert!(matches!(
+            deserialize_project_json(&bytes),
+            Err(float_persist::SchemaError::Project(_))
+        ));
+        bytes
+    });
+}
+
+#[test]
+fn recovered_backup_survives_interrupted_save_with_hash_mismatched_valid_current() {
+    assert_recovered_backup_survives_interrupted_save(|_, bytes| {
+        let replacement = simple_project("generation C");
+        let bytes = serialize_project_json(
+            &replacement,
+            deserialize_project_json(bytes).unwrap().revision(),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(
+            deserialize_project_json(&bytes).unwrap().project(),
+            &replacement
+        );
+        bytes
+    });
+}
+
+#[test]
+fn recovered_backup_survives_interrupted_save_with_manifest_revision_mismatch() {
+    assert_recovered_backup_survives_interrupted_save(|dir, bytes| {
+        let path = dir.join("manifests/current.json");
+        let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        manifest["project_revision"] = Value::from(99);
+        fs::write(path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+        assert_eq!(
+            load_project(dir).decision(),
+            &LoadDecision::UseProjectBak {
+                reason: CurrentFailureReason::ManifestMetadataMismatch,
+            }
+        );
+        bytes.to_vec()
+    });
+}
+
+#[test]
+fn recovered_backup_survives_interrupted_save_with_missing_manifest() {
+    assert_recovered_backup_survives_interrupted_save(|dir, bytes| {
+        fs::remove_file(dir.join("manifests/current.json")).unwrap();
+        bytes.to_vec()
+    });
+}
+
+#[test]
+fn recovered_backup_survives_interrupted_save_with_corrupt_manifest() {
+    assert_recovered_backup_survives_interrupted_save(|dir, bytes| {
+        fs::write(dir.join("manifests/current.json"), b"{broken").unwrap();
+        bytes.to_vec()
+    });
 }
 
 #[test]
@@ -826,6 +963,7 @@ fn schema_eleven_project_loads_current_and_saves_as_twelve() {
     assert_eq!(loaded.project().mixer(), project.mixer());
 
     save_project(&dir, loaded.project(), revision, "0.1.0").unwrap();
+    assert_eq!(fs::read(dir.join("project.json.bak")).unwrap(), bytes);
     let saved: Value = serde_json::from_slice(&fs::read(&project_path).unwrap()).unwrap();
     let saved_manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
     assert_eq!(saved["schema_version"], 12);

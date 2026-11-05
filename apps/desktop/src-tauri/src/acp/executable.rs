@@ -398,65 +398,342 @@ mod tests {
         assert!(Launcher::windows_npm(root.path().join("npx.cmd"), &[]).is_ok());
     }
 
+    // Diagnostics belong only to this fixed `npm --version` test, never to login sessions.
     #[cfg(windows)]
-    #[tokio::test]
-    #[ignore = "requires Node.js/npm and Windows ConPTY"]
-    async fn windows_npm_can_start_in_a_login_terminal() {
-        use std::io::{Read, Write};
-        let launcher = Launcher::resolve().await.unwrap();
-        eprintln!("Resolved the npm entry point");
+    #[derive(Debug, Default)]
+    struct NpmTerminalOutput {
+        tail: std::collections::VecDeque<u8>,
+        bytes: usize,
+        reads: usize,
+        has_digit: bool,
+        eof: bool,
+        read_error: Option<std::io::ErrorKind>,
+        cpr_attempts: usize,
+        cpr_written: usize,
+        cpr_flushed: usize,
+        cpr_error: Option<std::io::ErrorKind>,
+    }
+
+    #[cfg(windows)]
+    impl NpmTerminalOutput {
+        const LIMIT: usize = 8192;
+
+        fn receive(&mut self, bytes: &[u8]) {
+            self.bytes = self.bytes.saturating_add(bytes.len());
+            self.reads += 1;
+            self.has_digit |= bytes.iter().any(u8::is_ascii_digit);
+            self.tail.extend(bytes);
+            self.tail
+                .drain(..self.tail.len().saturating_sub(Self::LIMIT));
+        }
+
+        fn diagnostic(&self) -> String {
+            // Debug escaping prevents terminal control sequences from affecting CI logs.
+            let bytes = self.tail.iter().copied().collect::<Vec<_>>();
+            format!(
+                "PTY bytes={} reads={} eof={} read_error={:?}; CPR attempts={} written={} flushed={} error={:?}; output_tail({}/{} bytes)={:?}",
+                self.bytes,
+                self.reads,
+                self.eof,
+                self.read_error,
+                self.cpr_attempts,
+                self.cpr_written,
+                self.cpr_flushed,
+                self.cpr_error,
+                bytes.len(),
+                Self::LIMIT,
+                String::from_utf8_lossy(&bytes)
+            )
+        }
+    }
+
+    #[cfg(windows)]
+    fn read_npm_terminal(
+        mut reader: impl std::io::Read,
+        mut writer: impl std::io::Write,
+        output: &std::sync::Mutex<NpmTerminalOutput>,
+    ) {
+        let mut bytes = [0_u8; 4096];
+        let mut queries = super::super::login::CursorQueries::default();
+        loop {
+            let n = match reader.read(&mut bytes) {
+                Ok(0) => {
+                    output.lock().unwrap().eof = true;
+                    break;
+                }
+                Ok(n) => n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    output.lock().unwrap().read_error = Some(error.kind());
+                    break;
+                }
+            };
+            // Publish the bytes before a potentially blocking CPR write.
+            output.lock().unwrap().receive(&bytes[..n]);
+            for _ in 0..queries.feed(&bytes[..n]) {
+                if output.lock().unwrap().cpr_error.is_some() {
+                    break;
+                }
+                output.lock().unwrap().cpr_attempts += 1;
+                if let Err(error) = writer.write_all(b"\x1b[1;1R") {
+                    output.lock().unwrap().cpr_error = Some(error.kind());
+                    break;
+                }
+                output.lock().unwrap().cpr_written += 1;
+                if let Err(error) = writer.flush() {
+                    output.lock().unwrap().cpr_error = Some(error.kind());
+                    break;
+                }
+                output.lock().unwrap().cpr_flushed += 1;
+            }
+            // Even a failed CPR must leave output draining during ClosePseudoConsole.
+        }
+    }
+
+    #[cfg(windows)]
+    struct NpmTerminalResult {
+        failure: Option<String>,
+        child_reaped: bool,
+        reader_joined: bool,
+        output: std::sync::Arc<std::sync::Mutex<NpmTerminalOutput>>,
+    }
+
+    #[cfg(windows)]
+    fn run_npm_terminal(launcher: Launcher, timeout: std::time::Duration) -> NpmTerminalResult {
+        use std::time::{Duration, Instant};
+        // Do not log PATH, environment, general launcher arguments or authenticated output.
+        eprintln!(
+            "npm --version timeout={timeout:?} executable={:?} npm_script={:?}",
+            launcher.executable,
+            launcher.arguments.first()
+        );
         let pair = portable_pty::native_pty_system()
             .openpty(portable_pty::PtySize::default())
             .unwrap();
-        eprintln!("Opened the login pseudoterminal");
         let mut command = portable_pty::CommandBuilder::new(&launcher.executable);
         command.env("PATH", &launcher.path);
         command.args(&launcher.arguments);
         command.arg("--version");
-        let mut reader = pair.master.try_clone_reader().unwrap();
-        let mut writer = pair.master.take_writer().unwrap();
-        let reading = std::thread::spawn(move || {
-            let mut output = Vec::new();
-            let mut bytes = [0_u8; 4096];
-            let mut queries = super::super::login::CursorQueries::default();
-            while let Ok(n) = reader.read(&mut bytes) {
-                if n == 0 {
-                    break;
-                }
-                for _ in 0..queries.feed(&bytes[..n]) {
-                    writer.write_all(b"\x1b[1;1R").unwrap();
-                    writer.flush().unwrap();
-                }
-                output.extend_from_slice(&bytes[..n]);
-            }
-            output
-        });
-        let child = pair.slave.spawn_command(command);
+        let reader = pair.master.try_clone_reader().unwrap();
+        let writer = pair.master.take_writer().unwrap();
+        let output = std::sync::Arc::new(std::sync::Mutex::new(NpmTerminalOutput::default()));
+        let reader_output = output.clone();
+        let reading = std::thread::spawn(move || read_npm_terminal(reader, writer, &reader_output));
+        let spawned = pair.slave.spawn_command(command);
         drop(pair.slave);
-        let mut child = match child {
-            Ok(child) => child,
-            Err(error) => {
-                drop(pair.master);
-                let _ = reading.join();
-                panic!("Cannot start npm in the login terminal: {error}");
+        let mut child_reaped = false;
+        let failure = match spawned {
+            Err(error) => Some(format!("Cannot start npm in the login terminal: {error}")),
+            Ok(mut child) => {
+                let pid = child.process_id();
+                eprintln!("npm --version child_pid={pid:?}");
+                let deadline = Instant::now() + timeout;
+                let failure = loop {
+                    // Check the deadline first, also permitting deterministic cleanup tests.
+                    if Instant::now() >= deadline {
+                        break Some(
+                            "npm did not exit from its login terminal within the deadline".into(),
+                        );
+                    }
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            child_reaped = true;
+                            eprintln!("npm --version child_pid={pid:?} exit={status:?}");
+                            break (!status.success())
+                                .then(|| format!("npm exited unsuccessfully: {status:?}"));
+                        }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                        Err(error) => {
+                            break Some(format!("npm try_wait failed: {:?}", error.kind()));
+                        }
+                    }
+                };
+                if failure.is_some() {
+                    // Snapshot before cleanup can alter the terminal or child state.
+                    eprintln!(
+                        "npm --version failure child_pid={pid:?}: {}",
+                        output.lock().unwrap().diagnostic()
+                    );
+                }
+                if !child_reaped {
+                    let killed = child.kill().map_err(|error| error.kind());
+                    eprintln!("npm --version child_pid={pid:?} kill={killed:?}");
+                    let cleanup_deadline = Instant::now() + Duration::from_secs(5);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(status)) => {
+                                child_reaped = true;
+                                eprintln!("npm --version child_pid={pid:?} reaped={status:?}");
+                                break;
+                            }
+                            Ok(None) if Instant::now() < cleanup_deadline => {
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                            result => {
+                                eprintln!(
+                                    "npm --version child_pid={pid:?} cleanup_wait={result:?}"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+                failure
             }
         };
-        eprintln!("Started npm in the login pseudoterminal");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            if std::time::Instant::now() >= deadline {
-                let _ = child.kill();
-                panic!("npm did not exit from its login terminal");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        };
+        // Keep draining while ClosePseudoConsole runs; closing it unblocks the reader.
         drop(pair.master);
-        eprintln!("Closed the login pseudoterminal");
-        assert!(status.success());
-        assert!(reading.join().unwrap().iter().any(u8::is_ascii_digit));
+        let reader_deadline = Instant::now() + Duration::from_secs(5);
+        while !reading.is_finished() && Instant::now() < reader_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let reader_joined = reading.is_finished() && reading.join().is_ok();
+        eprintln!(
+            "npm --version cleanup child_reaped={child_reaped} reader_joined={reader_joined}: {}",
+            output.lock().unwrap().diagnostic()
+        );
+        NpmTerminalResult {
+            failure,
+            child_reaped,
+            reader_joined,
+            output,
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_npm_terminal_output_is_bounded_and_escaped() {
+        let mut output = NpmTerminalOutput::default();
+        output.receive(b"9");
+        output.receive(&vec![b'x'; NpmTerminalOutput::LIMIT + 1]);
+        output.receive(b"\x1b[6n");
+        assert_eq!(output.tail.len(), NpmTerminalOutput::LIMIT);
+        assert_eq!(output.bytes, NpmTerminalOutput::LIMIT + 6);
+        assert!(output.has_digit);
+        assert!(!output.diagnostic().contains('\x1b'));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_npm_terminal_records_cpr_and_read_failures() {
+        use std::io::{self, Cursor};
+        let output = std::sync::Mutex::new(NpmTerminalOutput::default());
+        let mut response = Vec::new();
+        read_npm_terminal(Cursor::new(b"\x1b[6n11.0.0\r\n"), &mut response, &output);
+        assert_eq!(response, b"\x1b[1;1R");
+        let observed = output.lock().unwrap();
+        assert_eq!(
+            (
+                observed.cpr_attempts,
+                observed.cpr_written,
+                observed.cpr_flushed
+            ),
+            (1, 1, 1)
+        );
+        assert!(observed.eof);
+        drop(observed);
+
+        struct BrokenIo;
+        impl io::Read for BrokenIo {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        impl io::Write for BrokenIo {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let output = std::sync::Mutex::new(NpmTerminalOutput::default());
+        read_npm_terminal(Cursor::new(b"\x1b[6n"), BrokenIo, &output);
+        let observed = output.lock().unwrap();
+        assert_eq!(observed.cpr_attempts, 1);
+        assert_eq!(observed.cpr_written, 0);
+        assert_eq!(observed.cpr_error, Some(io::ErrorKind::BrokenPipe));
+        assert_eq!(observed.bytes, 4);
+        drop(observed);
+        read_npm_terminal(BrokenIo, Vec::new(), &output);
+        assert_eq!(
+            output.lock().unwrap().read_error,
+            Some(io::ErrorKind::BrokenPipe)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_npm_terminal_keeps_draining_after_cpr_failure() {
+        use std::io::{self, Cursor, Read};
+        struct FailedCpr {
+            fail_flush: bool,
+        }
+        impl io::Write for FailedCpr {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.fail_flush {
+                    Ok(bytes.len())
+                } else {
+                    Err(io::ErrorKind::BrokenPipe.into())
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        for fail_flush in [false, true] {
+            let output = std::sync::Mutex::new(NpmTerminalOutput::default());
+            let reader = Cursor::new(b"\x1b[6n").chain(Cursor::new(b"after"));
+            read_npm_terminal(reader, FailedCpr { fail_flush }, &output);
+            let output = output.lock().unwrap();
+            assert_eq!(output.bytes, 9, "CPR failure must not stop draining ConPTY");
+            assert!(output.eof);
+            assert_eq!(output.cpr_attempts, 1);
+            assert_eq!(output.cpr_written, usize::from(fail_flush));
+            assert_eq!(output.cpr_flushed, 0);
+            assert_eq!(output.cpr_error, Some(io::ErrorKind::BrokenPipe));
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires Node.js/npm and Windows ConPTY"]
+    async fn windows_npm_can_start_in_a_login_terminal() {
+        let result = run_npm_terminal(
+            Launcher::resolve().await.unwrap(),
+            std::time::Duration::from_secs(20),
+        );
+        assert!(result.failure.is_none(), "{:?}", result.failure);
+        assert!(result.child_reaped, "npm child was not reaped");
+        assert!(
+            result.reader_joined,
+            "npm terminal reader was not recovered"
+        );
+        let output = result.output.lock().unwrap();
+        assert!(output.read_error.is_none(), "{:?}", output.read_error);
+        assert!(output.cpr_error.is_none(), "{:?}", output.cpr_error);
+        assert!(output.has_digit, "npm did not print a version");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires Node.js/npm and Windows ConPTY"]
+    async fn windows_npm_terminal_timeout_reaps_child_and_reader() {
+        let result = run_npm_terminal(
+            Launcher::resolve().await.unwrap(),
+            std::time::Duration::ZERO,
+        );
+        assert!(
+            result
+                .failure
+                .as_deref()
+                .is_some_and(|failure| failure.contains("deadline"))
+        );
+        assert!(result.child_reaped, "timed-out npm child was not reaped");
+        assert!(
+            result.reader_joined,
+            "timed-out npm terminal reader was not recovered"
+        );
     }
 
     #[test]

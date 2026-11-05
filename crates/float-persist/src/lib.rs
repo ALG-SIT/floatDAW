@@ -138,7 +138,7 @@ pub enum SaveStep {
     CommitStaging,
     /// `project.json.tmp` was written and fsynced.
     WriteProjectTmp,
-    /// The previous `project.json` generation was preserved as `.bak`.
+    /// Valid previous `project.json` was preserved as `.bak`, or the backup was retained.
     PreserveBackup,
     /// `project.json` was atomically replaced.
     ReplaceProject,
@@ -778,27 +778,43 @@ fn write_and_sync(path: &Path, bytes: &[u8]) -> Result<(), SaveError> {
 
 fn preserve_previous_generation(project_dir: &Path) -> Result<(), SaveError> {
     let current = project_dir.join(PROJECT_JSON);
-    if !current.exists() {
+    let bytes = match fs::read(&current) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(SaveError::Io {
+                operation: "read previous project generation",
+                path: current,
+                source,
+            });
+        }
+    };
+    // Recovery may have rejected current even when its JSON is valid. Promote
+    // only a committed candidate eligible for UseCurrent, using this exact snapshot.
+    let Ok(manifest) = read_manifest(&project_dir.join(MANIFESTS_DIR).join(CURRENT_MANIFEST))
+    else {
+        return Ok(());
+    };
+    if !matches!(
+        manifest.schema_version,
+        1 | 2 | 3 | 4 | 5 | 6 | 8 | 9 | 10 | 11 | SCHEMA_VERSION
+    ) || blake3::hash(&bytes).to_hex().as_str() != manifest.project_json_hash
+    {
+        return Ok(());
+    }
+    let Ok(loaded) = deserialize_project_json(&bytes) else {
+        return Ok(());
+    };
+    if loaded.revision() != manifest.project_revision()
+        || loaded.project().meta().schema_version() != SCHEMA_VERSION
+    {
         return Ok(());
     }
 
     let backup_tmp = project_dir.join(PROJECT_JSON_BAK_TMP);
     let backup = project_dir.join(PROJECT_JSON_BAK);
-    fs::copy(&current, &backup_tmp).map_err(|source| SaveError::Io {
-        operation: "copy previous project generation",
-        path: backup_tmp.clone(),
-        source,
-    })?;
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&backup_tmp)
-        .and_then(|file| file.sync_all())
-        .map_err(|source| SaveError::Io {
-            operation: "fsync backup temporary file",
-            path: backup_tmp.clone(),
-            source,
-        })?;
+    // Persist the exact validated bytes rather than rereading current via copy.
+    write_and_sync(&backup_tmp, &bytes)?;
     replace_and_sync(&backup_tmp, &backup)
 }
 

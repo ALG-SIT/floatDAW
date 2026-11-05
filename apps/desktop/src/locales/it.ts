@@ -4,6 +4,9 @@ import type { MessageKey } from "./en";
 /** Italian UI dictionary. Keys must exactly match the English dictionary. */
 export const it: Record<MessageKey, string> = {
   ...en,
+  "export.preflightPath": "Scegli un percorso per il file di uscita (non solo spazi vuoti).",
+  "export.preflightTail": "Inserisci una durata finita per la coda degli effetti compresa tra 0 e 120 secondi.",
+  "export.preflightLoop": "Imposta un intervallo di loop non vuoto prima di esportare il loop.",
   "timeline.menuJoin": "Unisci regioni MIDI",
   "timeline.joinAudioReason": "Le regioni audio non possono essere unite qui; usa Consolida.",
   "timeline.joinMidiReason": "Seleziona almeno due regioni MIDI musicali sulla stessa traccia con impostazioni predefinite.",

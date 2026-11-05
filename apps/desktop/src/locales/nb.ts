@@ -4,6 +4,9 @@ import type { MessageKey } from "./en";
 /** Norwegian Bokmål UI dictionary. Keys must exactly match the English dictionary. */
 export const nb: Record<MessageKey, string> = {
   ...en,
+  "export.preflightPath": "Velg en filbane for utdatafilen (ikke bare blanktegn).",
+  "export.preflightTail": "Angi en endelig varighet for effekthalen mellom 0 og 120 sekunder.",
+  "export.preflightLoop": "Angi et ikke-tomt loopområde før du eksporterer loopen.",
   "timeline.menuJoin": "Slå sammen MIDI-regioner",
   "timeline.joinAudioReason": "Lydregioner kan ikke slås sammen her; bruk Konsolider.",
   "timeline.joinMidiReason": "Velg minst to musikalske MIDI-regioner på ett spor med standardinnstillinger.",

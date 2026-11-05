@@ -323,7 +323,8 @@ fn create_container_from_template(
                 .map_err(error_string)
         })
         .and_then(|_| {
-            float_persist::container::pack_container(&project, destination).map_err(error_string)
+            float_persist::container::pack_new_container(&project, destination)
+                .map_err(error_string)
         });
     let _ = std::fs::remove_dir_all(&scratch);
     result

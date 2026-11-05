@@ -72,6 +72,7 @@ export { SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 import { formatMessage, resolveLanguage, useI18n } from "./i18n";
 import type { MessageKey } from "./locales/en";
 import { describeExportError } from "./exportErrors";
+import { exportPreflight } from "./exportPreflight";
 import { EXPORT_FORMATS, EXPORT_FORMAT_LABELS, exportFormatFromPath, withExportExtension, normalizeExportOptions, supportsFloatBitDepth, type ExportFileFormat } from "./exportFormat";
 
 export interface ChatMessage {
@@ -1797,6 +1798,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     is_stem: false,
     tail_seconds: 2,
   });
+  const exportPreflightIssues = exportPreflight(exportConfig, transport);
   const [exportFileFormat, setExportFileFormat] = useState<ExportFileFormat>("wav");
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
   const [isExporting, setIsExporting] = useState(false);
@@ -2441,6 +2443,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   }, [transport]);
 
   const startExport = useCallback(async () => {
+    if (isExporting || exportPreflight(exportConfig, transport).length > 0) return;
     let unlisten: (() => void) | undefined;
     try {
       setIsExporting(true);
@@ -2480,7 +2483,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         degraded: false,
       });
     }
-  }, [exportConfig, exportFileFormat]);
+  }, [exportConfig, exportFileFormat, transport, isExporting]);
 
   const armTrack = useCallback(async (track: TrackDetail, source?: string | null) => {
     const current = ui.project?.recording;
@@ -5365,14 +5368,19 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   max={120}
                   step={0.1}
                   id="export-tail-seconds"
-                  value={exportConfig.tail_seconds}
-                  onChange={(e) => setExportConfig({ ...exportConfig, tail_seconds: Number(e.target.value) })}
+                  value={Number.isNaN(exportConfig.tail_seconds) ? "" : exportConfig.tail_seconds}
+                  onChange={(e) => setExportConfig({ ...exportConfig, tail_seconds: e.target.valueAsNumber })}
                   disabled={isExporting}
                 />
               </div>
 
             </div>
             <div className="export-feedback-slot">
+            {exportPreflightIssues.length > 0 && (
+              <ul id="export-preflight" className="export-error" role="status">
+                {exportPreflightIssues.map(issue => <li key={issue}>{t(issue)}</li>)}
+              </ul>
+            )}
             {exportProgress && (
               <div className="export-progress-container">
                 {!exportProgress.done && <ProgressIndicator variant="bar" label={t("export.title")}
@@ -5411,7 +5419,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               )}
               <button
                 className="btn-confirm"
-                disabled={isExporting || !exportConfig.output_path}
+                disabled={isExporting || exportPreflightIssues.length > 0}
+                aria-describedby={exportPreflightIssues.length > 0 ? "export-preflight" : undefined}
                 onClick={startExport}
               >
                 {t("export.start")}
