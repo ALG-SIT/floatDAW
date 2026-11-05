@@ -192,6 +192,9 @@ pub fn create_container_work_dir(
 ///
 /// Session-only state (autosave generations, staging, session lock, caches) is not packed.
 /// The caller must hold off other saves into `work_dir` while this runs.
+///
+/// A directory-sync or working-origin update error can be returned after `document` has
+/// already been replaced; an error does not imply that the previous container remains.
 pub fn pack_container(work_dir: &Path, document: &Path) -> Result<(), ContainerError> {
     pack_container_with(work_dir, document, atomic_replace)
 }
@@ -203,13 +206,31 @@ pub fn pack_container(work_dir: &Path, document: &Path) -> Result<(), ContainerE
 /// failure, even if they appear during packing. Filesystems without hard-link support
 /// fail closed; there is no check-then-rename fallback. Session-only state is excluded,
 /// and the caller must hold off other saves into `work_dir` while this runs.
+///
+/// Successful hard-link publication commits the new container. Cleanup of its temporary
+/// sibling is best effort and cannot turn publication into an error. As with
+/// [`pack_container`], a later directory-sync or working-origin update can still return an
+/// error with `document` already published; callers must not assume an error means the
+/// destination is absent or remove it to roll back.
 pub fn pack_new_container(work_dir: &Path, document: &Path) -> Result<(), ContainerError> {
     pack_container_with(work_dir, document, publish_new_archive)
 }
 
 fn publish_new_archive(temporary: &Path, document: &Path) -> io::Result<()> {
+    publish_new_archive_with_cleanup(temporary, document, |path| fs::remove_file(path))
+}
+
+fn publish_new_archive_with_cleanup(
+    temporary: &Path,
+    document: &Path,
+    cleanup: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     fs::hard_link(temporary, document)?;
-    fs::remove_file(temporary)
+    // The hard link commits publication. Removing the temporary name is best effort:
+    // failure leaves a second link to the complete archive, not a failed creation.
+    // Never roll back by removing `document`, which another process may already use.
+    let _ = cleanup(temporary);
+    Ok(())
 }
 
 fn pack_container_with(
@@ -544,6 +565,95 @@ mod tests {
             b"new project"
         );
         assert_no_temporary_archives(temp.path());
+    }
+
+    #[test]
+    fn new_pack_succeeds_when_temporary_link_cleanup_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let document = root.join("New.floatproj");
+        let work_root = root.join("work");
+        let work = create_container_work_dir(&document, &work_root).unwrap();
+        fs::write(work.join("project.json"), b"new project").unwrap();
+        let mut leftover = None;
+        let result = pack_container_with(&work, &document, |temporary, target| {
+            publish_new_archive_with_cleanup(temporary, target, |path| {
+                assert_eq!(path, temporary);
+                assert!(is_project_container(target));
+                leftover = Some(path.to_path_buf());
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            })
+        });
+        assert!(result.is_ok(), "publication already committed: {result:?}");
+        let leftover = leftover.expect("cleanup must be attempted");
+        let published = fs::read(&document).unwrap();
+        assert_eq!(fs::read(&leftover).unwrap(), published);
+        assert!(open_container(&document, &work_root).unwrap().reused);
+        let other = open_container(&document, &root.join("other")).unwrap();
+        assert_eq!(
+            fs::read(other.work_dir.join("project.json")).unwrap(),
+            b"new project"
+        );
+        assert!(pack_new_container(&work, &document).is_err());
+        assert_eq!(fs::read(&document).unwrap(), published);
+        fs::remove_file(leftover).unwrap();
+        assert_eq!(fs::read(&document).unwrap(), published);
+        assert_no_temporary_archives(&root);
+    }
+
+    #[test]
+    fn failed_publication_does_not_run_post_commit_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        let temporary = temp.path().join("archive.tmp");
+        let document = temp.path().join("Song.floatproj");
+        fs::write(&temporary, b"complete archive").unwrap();
+        fs::write(&document, b"existing project").unwrap();
+        let result = publish_new_archive_with_cleanup(&temporary, &document, |_| {
+            panic!("cleanup must not run before publication commits")
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&document).unwrap(), b"existing project");
+        assert_eq!(fs::read(&temporary).unwrap(), b"complete archive");
+    }
+
+    #[test]
+    fn origin_update_error_keeps_published_container_for_both_pack_modes() {
+        for new in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let document = temp.path().join("Song.floatproj");
+            let work = create_container_work_dir(&document, &temp.path().join("work")).unwrap();
+            fs::write(work.join("project.json"), b"committed project").unwrap();
+            let slot = work.parent().unwrap();
+            let previous_origin = fs::read(slot.join(ORIGIN_FILE)).unwrap();
+            // A directory at the origin's staging path deterministically rejects its write.
+            fs::create_dir(slot.join("origin.json.tmp")).unwrap();
+            if !new {
+                fs::write(&document, b"previous container").unwrap();
+            }
+            let result = if new {
+                pack_new_container(&work, &document)
+            } else {
+                pack_container(&work, &document)
+            };
+            assert!(
+                matches!(
+                    result,
+                    Err(ContainerError::Io {
+                        operation: "write working copy origin",
+                        ..
+                    })
+                ),
+                "new={new}"
+            );
+            assert!(is_project_container(&document));
+            assert_eq!(fs::read(slot.join(ORIGIN_FILE)).unwrap(), previous_origin);
+            let opened = open_container(&document, &temp.path().join("other")).unwrap();
+            assert_eq!(
+                fs::read(opened.work_dir.join("project.json")).unwrap(),
+                b"committed project"
+            );
+            assert_no_temporary_archives(temp.path());
+        }
     }
 
     #[test]
