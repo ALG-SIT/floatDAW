@@ -71,38 +71,45 @@ const openExport = async () => {
   await act(async () => Array.from(document.querySelectorAll<HTMLElement>('[role="option"], button')).find(b => b.textContent?.includes("Export audio"))!.click());
 };
 
-// Invoke the real rendered handler directly, bypassing the disabled DOM control.
-const forceStart = async () => {
-  const button = start();
-  const key = Object.keys(button).find(key => key.startsWith("__reactProps$"))!;
-  const props = (button as unknown as Record<string, { onClick: () => Promise<void> }>)[key];
-  await act(async () => props.onClick());
+// Exercise the public DOM control; disabled clicks do not invoke the handler.
+const clickStart = async () => {
+  await act(async () => start().click());
 };
-it("handler rejects invalid path before progress listener or export IPC", async () => {
+it("disables export for an invalid path without registering progress or sending IPC, then exports after correction", async () => {
   await openExport(); await change("#export-output-path", "   ");
+  expect(start().disabled).toBe(true);
   const count = vi.mocked(listen).mock.calls.length;
-  await forceStart();
+  await clickStart();
   expect(exportsSent()).toHaveLength(0);
   expect(vi.mocked(listen).mock.calls.length).toBe(count);
+  await change("#export-output-path", "mix.wav");
+  expect(start().disabled).toBe(false);
+  await clickStart();
+  expect(exportsSent()).toHaveLength(1);
+  expect(exportsSent()[0].args).toMatchObject({ config: { output_path: "mix.wav" } });
 });
-it.each(["", "-1", "121"])("rejects tail %j, blocks handler, and recovers after correction", async value => {
+it.each(["", "-1", "121"])("disables export for tail %j without sending IPC, then exports after correction", async value => {
   await openExport(); await change("#export-output-path", "mix.wav");
   await change("#export-tail-seconds", value);
   expect(start().disabled).toBe(true);
   expect(host.querySelector("#export-preflight")?.textContent).toContain("0 to 120");
   expect((host.querySelector("#export-tail-seconds") as HTMLInputElement).value).toBe(value);
-  await forceStart(); expect(exportsSent()).toHaveLength(0);
+  await clickStart(); expect(exportsSent()).toHaveLength(0);
   await change("#export-tail-seconds", "0"); expect(start().disabled).toBe(false);
+  await clickStart(); expect(exportsSent()).toHaveLength(1);
+  expect(exportsSent()[0].args).toMatchObject({ config: { output_path: "mix.wav", tail_seconds: 0 } });
 });
-it.each([{ start: 0, end: 0 }, { start: 20, end: 10 }])("rejects empty/reversed loop %j before IPC", async range => {
+it.each([{ start: 0, end: 0 }, { start: 20, end: 10 }])("disables export for empty/reversed loop %j without sending IPC, then exports the whole project", async range => {
   project.transport.loop_start = range.start; project.transport.loop_end = range.end;
   await act(async () => { root.unmount(); }); root = createRoot(host);
   await act(async () => root.render(<I18nProvider initialLanguage="en"><App skipProjectStart /></I18nProvider>));
   await openExport(); await change("#export-output-path", "mix.wav"); await change("#export-range", "loop");
   expect(start().disabled).toBe(true);
   expect(host.querySelector("#export-preflight")?.textContent).toContain("non-empty loop range");
-  await forceStart(); expect(exportsSent()).toHaveLength(0);
+  await clickStart(); expect(exportsSent()).toHaveLength(0);
   await change("#export-range", "all"); expect(start().disabled).toBe(false);
+  await clickStart(); expect(exportsSent()).toHaveLength(1);
+  expect(exportsSent()[0].args).toMatchObject({ config: { output_path: "mix.wav", range_kind: "all" } });
 });
 it("exports a valid loop even when loop playback is disabled", async () => {
   project.transport.loop_start = 10; project.transport.loop_end = 20;
@@ -110,7 +117,7 @@ it("exports a valid loop even when loop playback is disabled", async () => {
   await act(async () => root.render(<I18nProvider initialLanguage="en"><App skipProjectStart /></I18nProvider>));
   await openExport(); await change("#export-output-path", "mix.mp3"); await change("#export-range", "loop");
   expect(start().disabled).toBe(false);
-  await forceStart(); expect(exportsSent()).toHaveLength(1);
+  await clickStart(); expect(exportsSent()).toHaveLength(1);
   expect(exportsSent()[0].args).toMatchObject({ config: { output_path: "mix.mp3", range_kind: "loop" } });
 });
 
