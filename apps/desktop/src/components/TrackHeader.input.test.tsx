@@ -121,7 +121,7 @@ it.each([[1, 1], [1, 1.25], [1, 1.5], [1.25, 1], [1.5, 1], [1.25, 1.5], [1.5, 1.
     return rect(0, 0, 0, 0);
   });
   try {
-    await open();
+    await act(async () => trigger().dispatchEvent(new KeyboardEvent('keydown', { key: 'ContextMenu', bubbles: true, cancelable: true })));
     const popup = menu()!;
     expect(popup.parentElement).toBe(document.body);
     expect(popup.style.position).toBe('fixed');

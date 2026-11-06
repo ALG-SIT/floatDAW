@@ -5,9 +5,8 @@ import { isTrackControl, type TrackSelectionModifiers } from "../trackSelection"
 import { createPortal } from "react-dom";
 import type { AutomationTarget, TrackDetail, ParameterMetadata } from "../types";
 import { Icon } from "./Icon";
-import Knob from "./Knob";
-import { PAN_ENTRY, formatPan, panToPercent } from "../panUnits";
-import { dbToUnit, FADER_MIN_DB, formatDb, unitToDb } from "./dbMapping";
+import { TrackChannelControls } from "./TrackChannelControls";
+import { panToPercent } from "../panUnits";
 import PeakMeter from "./PeakMeter";
 import { TRACK_COLORS, trackColor } from "./trackColors";
 import { getParamDisplayName } from "./PluginEditorPage";
@@ -110,6 +109,7 @@ export default function TrackHeader({
   const [editing, setEditing] = useState(false);
   const reorderDrag = useTrackReorderDrag({ trackId: track.track_id, busy, onReorder });
   const [menu, setMenu] = useState(false);
+  const [menuPoint, setMenuPoint] = useState<{ x: number; y: number } | null>(null);
   const [confirmUngroup, setConfirmUngroup] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [automationPickerOpen, setAutomationPickerOpen] = useState(false);
@@ -149,9 +149,9 @@ export default function TrackHeader({
       const anchor = trigger.getBoundingClientRect();
       const rect = popup.getBoundingClientRect();
       const below = anchor.bottom + 4;
-      const top = below + rect.height <= window.innerHeight - 8
+      const top = menu && menuPoint ? menuPoint.y : below + rect.height <= window.innerHeight - 8
         ? below : anchor.top - rect.height - 4;
-      const left = menu ? anchor.right - rect.width : anchor.left;
+      const left = menu && menuPoint ? menuPoint.x : menu ? anchor.right - rect.width : anchor.left;
       popup.style.left = `${Math.max(8, Math.min(left, window.innerWidth - rect.width - 8)) / zoom}px`;
       popup.style.top = `${Math.max(8, Math.min(top, window.innerHeight - rect.height - 8)) / zoom}px`;
     };
@@ -166,7 +166,7 @@ export default function TrackHeader({
       window.removeEventListener("resize", positionPopover);
       document.removeEventListener("scroll", onScroll, true);
     };
-  }, [menu, pickerOpen]);
+  }, [menu, menuPoint, pickerOpen]);
 
   useEffect(() => {
     if (!pickerOpen) return;
@@ -360,7 +360,7 @@ export default function TrackHeader({
     <article
       ref={menuTriggerRef}
       {...reorderDrag}
-      onContextMenu={event => { event.preventDefault(); setPickerOpen(false); setConfirmUngroup(false); setMenu(true); }}
+      onContextMenu={event => { event.preventDefault(); setMenuPoint({ x: event.clientX, y: event.clientY }); setPickerOpen(false); setConfirmUngroup(false); setMenu(true); }}
       className={`track-header${selected ? " selected" : ""}`}
       aria-label={t("track.headerAriaLabel", { name: track.name, kind: track.kind })}
       aria-current={active ? "true" : undefined}
@@ -371,20 +371,21 @@ export default function TrackHeader({
       onKeyDown={event => {
         if (event.target !== event.currentTarget) return;
         if (event.key === "Enter") { event.preventDefault(); onSelect(event); }
-        else if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) { event.preventDefault(); setPickerOpen(false); setMenu(true); }
+        else if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) { event.preventDefault(); setMenuPoint(null); setPickerOpen(false); setMenu(true); }
         else if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
           event.preventDefault();
           if (!busy && ((event.key === "ArrowUp" && index > 0) || (event.key === "ArrowDown" && !isLast))) onReorder(track.track_id, index + (event.key === "ArrowUp" ? -1 : 1));
         }
       }}
-      style={{ borderLeftColor: activeColor, height: `${headerHeight}px`, paddingLeft: groupMember ? 20 : undefined }}
+      style={{ borderLeftColor: activeColor, height: `${headerHeight}px` }}
+      data-group-member={groupMember || undefined}
       data-track-index={index}
       data-track-id={track.track_id}
       draggable={false}
       onDragStart={event => event.preventDefault()}
     >
       <div className="track-header-title">
-        {onToggleGroup && <button type="button" aria-label={t(groupCollapsed ? "trackGroup.expand" : "trackGroup.collapse")} aria-expanded={!groupCollapsed} disabled={busy} onClick={onToggleGroup}>{groupCollapsed ? "▸" : "▾"}</button>}
+        {onToggleGroup && <button className="track-group-toggle" type="button" aria-label={t(groupCollapsed ? "trackGroup.expand" : "trackGroup.collapse")} aria-expanded={!groupCollapsed} disabled={busy} onClick={event => { event.stopPropagation(); onToggleGroup(); }}>{groupCollapsed ? "▸" : "▾"}</button>}
         <div className="track-color-picker-container" style={{ position: "relative", display: "inline-block", marginRight: "6px" }}>
           <button
             ref={colorTriggerRef}
@@ -620,40 +621,10 @@ export default function TrackHeader({
           document.body,
         )}
       </div>
-      <div className="track-header-controls">
-        <div className="track-mix-knobs">
-          <Knob size="small" label={`${track.name}, ${t("track.gain")}`} value={gain} min={FADER_MIN_DB} max={6} step={0.5} defaultValue={0}
-            taper={{ toUnit: dbToUnit, fromUnit: unitToDb }} tickValue={0}
-            format={value => `${formatDb(value)} dB`} onChange={value => onMixChange("volume", value)} onCommit={value => onCommit("volume", value)} onCancel={() => onCancel("volume")} />
-          <Knob size="small" label={`${track.name}, ${t("track.panLabel")}`} value={pan} min={-1} max={1} step={0.01} defaultValue={0} centerSnap
-            format={formatPan} entry={PAN_ENTRY} onChange={value => onMixChange("pan", value)} onCommit={value => onCommit("pan", value)} onCancel={() => onCancel("pan")} />
-        </div>
-        <button
-          disabled={busy}
-          className={track.mute ? "active" : ""}
-          title={t("contextInspector.track.muteLabel")}
-          aria-label={`${track.name}, ${t("contextInspector.track.muteLabel")}`}
-          aria-pressed={track.mute}
-          onClick={(e) => {
-            e.stopPropagation();
-            onToggle("mute");
-          }}
-        >
-          M
-        </button>
-        <button
-          disabled={busy}
-          className={track.solo ? "active" : ""}
-          title={t("contextInspector.track.soloLabel")}
-          aria-label={`${track.name}, ${t("contextInspector.track.soloLabel")}`}
-          aria-pressed={track.solo}
-          onClick={(e) => {
-            e.stopPropagation();
-            onToggle("solo");
-          }}
-        >
-          S
-        </button>
+      <TrackChannelControls track={track} variant="header" gain={gain} pan={pan} mute={track.mute} solo={track.solo} busy={busy}
+        onPreviewGain={value => onMixChange("volume", value)} onCommitGain={value => onCommit("volume", value)} onCancelGain={() => onCancel("volume")}
+        onPreviewPan={value => onMixChange("pan", value)} onCommitPan={value => onCommit("pan", value)} onCancelPan={() => onCancel("pan")}
+        onToggleMute={() => onToggle("mute")} onToggleSolo={() => onToggle("solo")}>
         <button
           className={expanded ? "active" : ""}
           data-testid="automation-toggle"
@@ -705,7 +676,7 @@ export default function TrackHeader({
               ))}
           </select>
         )}
-      </div>
+      </TrackChannelControls>
       <PeakMeter trackId={track.track_id} orientation="horizontal" />
       {expanded && (
         <div className="track-automation-headers" style={{ position: "absolute", top: 80, left: 0, right: 0, padding: "0 8px 0 12px", background: "var(--surface-2)" }}>

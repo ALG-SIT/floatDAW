@@ -1,4 +1,6 @@
 import { useI18n } from "../i18n";
+import type { ReactNode } from "react";
+import { dbToUnit, FADER_MIN_DB, formatDb, unitToDb } from "./dbMapping";
 import type { TrackDetail } from "../types";
 import Fader from "./Fader";
 import Knob from "./Knob";
@@ -7,7 +9,8 @@ import PeakMeter from "./PeakMeter";
 
 export interface TrackChannelControlsProps {
   track: TrackDetail;
-  variant: "compact" | "inspector";
+  variant: "compact" | "inspector" | "header";
+  children?: ReactNode;
   gain: number;
   pan: number;
   mute: boolean;
@@ -24,7 +27,7 @@ export interface TrackChannelControlsProps {
   onToggleSolo: () => void;
 }
 
-/** Shared single-track level and state controls for the Mixer and Inspector. */
+/** Shared single-track controls for the arrangement headers, Mixer and Inspector. */
 export function TrackChannelControls({
   track,
   variant,
@@ -42,19 +45,25 @@ export function TrackChannelControls({
   onCancelPan,
   onToggleMute,
   onToggleSolo,
+  children,
 }: TrackChannelControlsProps) {
   const { t } = useI18n();
-  const compact = variant === "compact";
+  const compact = variant !== "inspector";
+  const header = variant === "header";
 
   return (
-    <div className={`track-channel-controls track-channel-controls-${variant}${busy ? " busy" : ""}`}>
+    <div className={`track-channel-controls track-channel-controls-${variant}${header ? " track-header-controls" : ""}${busy ? " busy" : ""}`}>
+      {header && <Knob size="small" label={`${track.name}, ${t("track.gain")}`} value={gain} min={FADER_MIN_DB} max={6} step={0.5} defaultValue={0}
+        taper={{ toUnit: dbToUnit, fromUnit: unitToDb }} tickValue={0}
+        format={value => `${formatDb(value)} dB`} onChange={onPreviewGain} onCommit={onCommitGain} onCancel={onCancelGain} />}
       <Knob
+        size={header ? "small" : undefined}
         value={pan}
         min={-1}
         max={1}
         defaultValue={0}
         centerSnap
-        label={t("track.panLabel")}
+        label={header ? `${track.name}, ${t("track.panLabel")}` : t("track.panLabel")}
         format={formatPan}
         entry={PAN_ENTRY}
         step={0.01}
@@ -62,10 +71,10 @@ export function TrackChannelControls({
         onCommit={onCommitPan}
         onCancel={onCancelPan}
       />
-      <div className="channel-fader">
+      {!header && <div className="channel-fader">
         <Fader value={gain} onChange={onPreviewGain} onCommit={onCommitGain} onCancel={onCancelGain} readoutPosition="above" />
         {meter && <PeakMeter trackId={track.track_id} />}
-      </div>
+      </div>}
       <div className="channel-buttons">
         <button
           type="button"
@@ -86,6 +95,7 @@ export function TrackChannelControls({
           onClick={(event) => { event.stopPropagation(); onToggleSolo(); }}
         >{compact ? "S" : t("contextInspector.track.soloLabel")}</button>
       </div>
+      {children}
     </div>
   );
 }
