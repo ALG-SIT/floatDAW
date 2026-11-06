@@ -58,14 +58,18 @@ for (const width of [320, 760]) {
     await page.evaluate(() => (window as unknown as { draw: (streaming: boolean) => void }).draw(false));
     await expect(toggle).toHaveAttribute("aria-expanded", "false");
     await expect(page.locator('[data-testid="partner-thinking"]')).toHaveCount(0);
-    const collapsed = await toggle.locator(".partner-activity-chevron").evaluate(el => getComputedStyle(el).transform);
+    const rotation = () => toggle.locator(".partner-activity-chevron").evaluate(el => getComputedStyle(el).transform);
+    // aria-expanded updates before the 120ms transform transition settles.
+    await expect.poll(rotation).toBe("matrix(0, -1, 1, 0, 0, 0)");
     await toggle.click();
     await expect(toggle).toHaveAttribute("aria-expanded", "true");
     await expect(page.locator('[data-testid="partner-thinking"]')).toBeVisible();
-    await expect.poll(() => toggle.locator(".partner-activity-chevron").evaluate(el => getComputedStyle(el).transform)).not.toBe(collapsed);
+    await expect.poll(rotation).toBe("matrix(1, 0, 0, 1, 0, 0)");
     await page.screenshot({ path: testInfo.outputPath('settled-open-' + width + '.png'), fullPage: true });
     await toggle.click();
     await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await expect(page.locator('[data-testid="partner-thinking"]')).toHaveCount(0);
+    await expect.poll(rotation).toBe("matrix(0, -1, 1, 0, 0, 0)");
     await page.screenshot({ path: testInfo.outputPath('settled-closed-' + width + '.png'), fullPage: true });
   });
 }
