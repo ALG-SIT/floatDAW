@@ -65,7 +65,6 @@ export const es: Record<MessageKey, string> = {
   "acp.backend": "Agente externo",
   "acp.builtin": "Partner integrado",
   "acp.description": "Usa tu cuenta de {agent}. El agente gestiona el acceso y la facturación.",
-  "acp.consent": "Permito enviar solicitudes y datos necesarios de la canción a {agent}. npm descargará el adaptador ACP en la primera conexión.",
   "acp.connecting": "Conectando…",
   "acp.connect": "Conectar {agent}",
   "acp.connected": "Conectado",

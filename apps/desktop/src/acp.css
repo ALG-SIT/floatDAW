@@ -27,8 +27,6 @@
 .acp-onboarding h3 { margin: 12px 0 8px; font-size: 16px; }
 .acp-onboarding p, .acp-empty { color: var(--text-secondary); }
 .acp-history-unavailable { margin: 10px 0; padding: 8px 10px; border-left: 2px solid var(--draft-accent); color: var(--text-secondary); font-size: 12px; }
-.acp-consent { display: flex; align-items: flex-start; gap: 8px; margin: 20px 0; font-size: 12px; color: var(--text-secondary); }
-.acp-consent input { flex-shrink: 0; margin-top: 5px; }
 .acp-auth-methods { display: flex; flex-direction: column; gap: 6px; }
 .acp-message { display: flex; align-items: flex-start; gap: 10px; margin: 0 0 24px; }
 .acp-message > div { min-width: 0; flex: 1; }
@@ -85,8 +83,17 @@
 .partner-panel .chat-messages-list .partner-activity { padding: 0; background: transparent; }
 .partner-panel .partner-activity-list { gap: 0; }
 .partner-panel .partner-activity-step { position: relative; grid-template-columns: 14px minmax(0, 1fr); gap: 10px; padding: 0 0 16px; font-size: 13px; align-items: start; }
-.partner-panel .partner-activity-step::before { content: ''; position: absolute; top: 12px; bottom: 0; left: 6px; border-left: 1px solid var(--line); }
-.partner-panel .partner-activity-step:last-child::before { content: none; }
+.partner-panel .partner-activity-list > li { position: relative; }
+/* Connect every entry, not just adjacent tools: prose and thinking belong to the same run. */
+.partner-panel .partner-activity-list > li::before { content: ''; position: absolute; top: 14px; bottom: -14px; left: 6px; border-left: 1px solid var(--line); pointer-events: none; }
+.partner-panel .partner-activity-list > li:last-child::before { content: none; }
+.partner-panel .partner-activity-list > .partner-activity-thinking { border: 0; padding: 0 0 16px 24px; }
+.partner-panel .partner-activity-thinking-toggle { display: flex; margin-left: -24px; min-height: 28px; gap: 10px; }
+.partner-panel .partner-activity-chevron { display: inline-flex; align-items: center; justify-content: center; width: 14px; flex: 0 0 14px; transform: rotate(-90deg); transition: transform 120ms ease; }
+.partner-panel .partner-activity-thinking-toggle[aria-expanded="true"] .partner-activity-chevron { transform: rotate(0deg); }
+.partner-panel .partner-activity-list > .partner-activity-narration { padding: 2px 0 16px 24px; overflow-wrap: anywhere; }
+.partner-panel .partner-activity-list > li:last-child { padding-bottom: 0; }
+@media (prefers-reduced-motion: reduce) { .partner-panel .partner-activity-chevron { transition: none; } }
 .partner-panel .partner-activity-mark { width: 14px; height: 28px; color: var(--draft-accent); }
 .partner-panel .partner-step-detail { min-width: 0; }
 .partner-panel .partner-step-detail summary { display: flex; justify-content: space-between; align-items: center; gap: 8px; min-height: 28px; cursor: pointer; list-style: none; }

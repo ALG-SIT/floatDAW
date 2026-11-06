@@ -62,7 +62,6 @@ export const zhHans: Record<MessageKey, string> = {
   "acp.backend": "外部代理",
   "acp.builtin": "内置Partner",
   "acp.description": "使用您自己的{agent}账户。身份验证和计费由代理管理。",
-  "acp.consent": "我同意向{agent}发送请求和所需的歌曲数据。首次连接时，npm将下载ACP适配器。",
   "acp.connecting": "正在连接…",
   "acp.connect": "连接{agent}",
   "acp.connected": "已连接",

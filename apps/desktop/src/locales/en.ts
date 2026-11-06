@@ -40,7 +40,6 @@ export const en = {
   "acp.backend": "Agent",
   "acp.builtin": "Built-in Partner",
   "acp.description": "Use your own {agent} account. Authentication and billing are managed by the agent.",
-  "acp.consent": "Allow sending prompts and requested song data to {agent}. First connection downloads its ACP adapter using npm.",
   "acp.connecting": "Connecting…",
   "acp.connect": "Connect {agent}",
   "acp.connected": "Connected",

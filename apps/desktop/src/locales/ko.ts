@@ -69,7 +69,6 @@ export const ko: Record<MessageKey, string> = {
   "acp.backend": "외부 에이전트",
   "acp.builtin": "내장 Partner",
   "acp.description": "자신의 {agent} 계정으로 연결합니다. 인증과 결제는 에이전트에서 관리합니다.",
-  "acp.consent": "요청과 필요한 곡 정보를 {agent}에 전송하는 데 동의합니다. 처음 연결할 때 npm으로 ACP 어댑터를 받습니다.",
   "acp.connecting": "연결 중…",
   "acp.connect": "{agent} 연결",
   "acp.connected": "연결됨",

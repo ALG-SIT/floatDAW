@@ -65,7 +65,6 @@ export const da: Record<MessageKey, string> = {
   "acp.backend": "Ekstern agent",
   "acp.builtin": "Indbygget Partner",
   "acp.description": "Brug din egen {agent}-konto. Agenten håndterer login og betaling.",
-  "acp.consent": "Jeg tillader at sende anmodninger og nødvendige sangdata til {agent}. npm henter ACP-adapteren ved første forbindelse.",
   "acp.connecting": "Opretter forbindelse…",
   "acp.connect": "Forbind {agent}",
   "acp.connected": "Forbundet",

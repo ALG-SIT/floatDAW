@@ -59,7 +59,6 @@ export const tr: Record<MessageKey, string> = {
   "acp.backend": "Harici aracı",
   "acp.builtin": "Yerleşik Partner",
   "acp.description": "Kendi {agent} hesabınızı kullanın. Kimlik doğrulama ve faturalandırmayı aracı yönetir.",
-  "acp.consent": "İsteklerin ve gerekli şarkı verilerinin {agent} hizmetine gönderilmesini kabul ediyorum. İlk bağlantıda npm ACP bağdaştırıcısını indirir.",
   "acp.connecting": "Bağlanıyor…",
   "acp.connect": "{agent} bağla",
   "acp.connected": "Bağlandı",

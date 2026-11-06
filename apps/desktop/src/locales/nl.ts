@@ -69,7 +69,6 @@ export const nl: Record<MessageKey, string> = {
   "acp.backend": "Externe agent",
   "acp.builtin": "Ingebouwde Partner",
   "acp.description": "Gebruik je eigen {agent}-account. De agent beheert aanmelding en facturering.",
-  "acp.consent": "Ik sta toe dat verzoeken en benodigde songgegevens naar {agent} worden verzonden. npm downloadt de ACP-adapter bij de eerste verbinding.",
   "acp.connecting": "Verbinden…",
   "acp.connect": "{agent} verbinden",
   "acp.connected": "Verbonden",
