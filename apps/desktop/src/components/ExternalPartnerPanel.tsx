@@ -7,6 +7,7 @@ import { Icon } from "./Icon";
 import PartnerActivityTimeline from "./PartnerActivityTimeline";
 import { PartnerComposer } from "./PartnerComposer";
 import { PartnerMessageFrame } from "./PartnerMessageFrame";
+import { PartnerResponse } from "./PartnerResponse";
 import type { ActivityEntry, PartnerActivity } from "../partnerActivity";
 import type { KeyboardEvent } from "react";
 import type { MessageKey } from "../locales/en";
@@ -84,7 +85,6 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
   const [sessionListSupported, setSessionListSupported] = useState(false);
   const [resumeHistoryUnavailable, setResumeHistoryUnavailable] = useState(false);
   const [view, setView] = useState(emptyAcpView);
-  const [consent, setConsent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [prompt, setPrompt] = useState("");
   const [loginInput, setLoginInput] = useState("");
@@ -179,7 +179,7 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
     setView(previous => ({ ...previous, connected: false, permissions: [], loginRunning: false, loginOutput: "" }));
   });
   const reconnect = () => {
-    if (busy || !consent) return;
+    if (busy) return;
     setSwitchingSession(true);
     void run(async () => {
       const previousId = sessionId;
@@ -188,7 +188,7 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
       if (connection.current) await request({ action: "disconnect", connection: connection.current }).catch(() => {});
       connection.current = null;
       setSession(null);
-      const result = await request<AcpSession>({ action: "connect", agent, cloud_consent: consent });
+      const result = await request<AcpSession>({ action: "connect", agent, cloud_consent: true });
       if (!live.current) { void request({ action: "disconnect", connection: result.connection }); return; }
       connection.current = result.connection;
       setSession(result);
@@ -302,9 +302,8 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
       const node = event.currentTarget; follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 64;
     }}>
       {!session && <div className="acp-onboarding"><Icon name="audio" size={28} /><h3>{t("acp.connect", { agent: label })}</h3><p>{t("acp.description", { agent: label })}</p>
-        <label className="acp-consent"><input name={`acp-consent-${agent}`} type="checkbox" checked={consent} onChange={event => setConsent(event.target.checked)} disabled={busy} />{t("acp.consent", { agent: label })}</label>
-        <button className="btn-confirm" type="button" disabled={!consent || busy} onClick={() => void run(async () => {
-          const result = await request<AcpSession>({ action: "connect", agent, cloud_consent: consent });
+        <button className="btn-confirm" type="button" disabled={busy} onClick={() => void run(async () => {
+          const result = await request<AcpSession>({ action: "connect", agent, cloud_consent: true });
           if (!live.current) { void request({ action: "disconnect", connection: result.connection }); return; }
           connection.current = result.connection; setSessionId(result.session_id ?? ""); setView({ ...emptyAcpView(), model: acpModel(result.session), configs: acpConfigs(result.session) }); setResumeHistoryUnavailable(false); setSession(result);
           if (result.session_error) setError(result.session_error);
@@ -325,7 +324,7 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
         const message = group[0] as AcpMessageEntry;
         return <PartnerMessageFrame as="article" key={message.id} messageId={message.id} role={message.kind === "user" ? "user" : "model"} className={`acp-message acp-message-${message.kind}`}>
           {message.kind === "text" && <span className="acp-avatar" aria-label={label}><Icon name="audio" size={18} /></span>}
-          <div>{message.text && <MarkdownMessage>{message.text}</MarkdownMessage>}
+          <div>{message.kind === "text" ? <PartnerResponse text={message.text} streaming={busy && message === view.entries.at(-1)} /> : message.text && <MarkdownMessage>{message.text}</MarkdownMessage>}
             {message.media?.map((media, index) => media.type === "image"
               ? <img key={`${message.id}-media-${index}`} className="acp-media-image" src={`data:${media.mimeType};base64,${media.data}`} alt={t("acp.imageOutput")} />
               : <audio key={`${message.id}-media-${index}`} className="acp-media-audio" controls preload="metadata" aria-label={t("acp.audioOutput")} src={`data:${media.mimeType};base64,${media.data}`} />)}

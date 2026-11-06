@@ -36,7 +36,7 @@ for (const width of [1280, 1920]) {
     await openContextPanel(page);
     await page.locator('[name="partner-backend"]').selectOption("codex");
     const panel = page.locator(".acp-panel:visible");
-    await panel.getByRole("checkbox").check();
+    await expect(panel.getByRole("checkbox")).toHaveCount(0);
     await panel.getByRole("button", { name: "Connect Codex" }).click();
     const detail = panel.locator(".partner-activity-detail");
     for (const text of ["scope isolated clip", "measurement r17", "observed r19", "range 48000–144000 samples", "project end 240000 samples", "fidelity degraded", "clipping 2", "partial project", "6.30 dBTP"]) {

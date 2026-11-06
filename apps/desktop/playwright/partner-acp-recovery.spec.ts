@@ -26,7 +26,7 @@ test("streams Codex text once across polls under React StrictMode", async ({ pag
   await openContextPanel(page);
   await page.locator('[name="partner-backend"]').selectOption("codex");
   const panel = page.locator(".acp-panel:visible");
-  await panel.getByRole("checkbox").check();
+  await expect(panel.getByRole("checkbox")).toHaveCount(0);
   await panel.getByRole("button", { name: "Connect Codex" }).click();
   let expected = "";
   for (const chunk of ["音源", "を", "確認", "します", "。"]) {
@@ -70,7 +70,7 @@ test("keeps the ACP composer compact and resumes a conversation after a disconne
   await openContextPanel(page);
   await page.locator('[name="partner-backend"]').selectOption("codex");
   const panel = page.locator(".acp-panel:visible");
-  await panel.getByRole("checkbox").check();
+  await expect(panel.getByRole("checkbox")).toHaveCount(0);
   await panel.getByRole("button", { name: "Connect Codex" }).click();
   const composer = panel.locator(".acp-composer");
   const input = composer.locator("textarea");
@@ -184,7 +184,7 @@ test("keeps the ACP composer compact when the slash command menu is open and sup
   await page.locator('[name="partner-backend"]').selectOption("opencode");
   await expect(page.locator(".acp-panel:visible").getByRole("heading", { name: "Connect OpenCode" })).toBeVisible();
   await page.locator('[name="partner-backend"]').selectOption("antigravity");
-  await panel.getByRole("checkbox").check();
+  await expect(panel.getByRole("checkbox")).toHaveCount(0);
   await panel.getByRole("button", { name: "Connect Antigravity" }).click();
   const composer = panel.locator(".acp-composer");
   const input = composer.locator("textarea");

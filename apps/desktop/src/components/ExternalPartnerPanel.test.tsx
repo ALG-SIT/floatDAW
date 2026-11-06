@@ -14,16 +14,16 @@ function button(label: string) { const element = [...container.querySelectorAll(
 beforeEach(() => { mockInvoke.mockReset(); container = document.createElement("div"); document.body.appendChild(container); root = createRoot(container); });
 afterEach(() => { act(() => root.unmount()); container.remove(); });
 describe("external Partner connection", () => {
-  it("requires cloud consent and uses the agent's advertised subscription login", async () => {
+  it("connects on explicit user action without a consent checkbox and retains subscription login", async () => {
     mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
       if (request.action === "connect") return Promise.resolve({ connection: "c", initialize: { authMethods: [{ id: "claude-ai-login", name: "Claude Subscription", type: "terminal" }] }, session: null, session_error: null });
       if (request.action === "poll") return Promise.resolve({ events: [], connected: true });
       return Promise.resolve({ sessionId: "s" });
     });
     await mount();
-    expect(button("Claude Agentに接続").disabled).toBe(true);
-    const checkbox = container.querySelector("input"); if (!checkbox) throw new Error("checkbox");
-    await act(async () => checkbox.click());
+    expect(button("Claude Agentに接続").disabled).toBe(false);
+    expect(container.querySelector('input[type="checkbox"]')).toBeNull();
+    expect(mockInvoke).not.toHaveBeenCalled();
     await act(async () => button("Claude Agentに接続").click());
     expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "connect", agent: "claude", cloud_consent: true } });
     await act(async () => button("Claude Subscription").click());
@@ -32,12 +32,31 @@ describe("external Partner connection", () => {
   });
   it("retains recovery controls and the entered prompt when connecting fails", async () => {
     mockInvoke.mockRejectedValue("Node.js/npm is missing"); await mount();
-    const input = container.querySelector("input"); if (!input) throw new Error("checkbox");
-    await act(async () => input.click());
+
     await act(async () => button("Claude Agentに接続").click());
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("Node.js/npm is missing");
     expect(button("Claude Agentに接続").disabled).toBe(false);
   });
+});
+
+it("still requires an explicit tool permission choice after connecting without a consent checkbox", async () => {
+  let polled = false;
+  mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
+    if (request.action === "connect") return Promise.resolve({ connection: "c", initialize: {}, session: modelSession });
+    if (request.action === "poll") {
+      const events = polled ? [] : [{ type: "permission", request_id: "review", tool: { title: "Run external tool", rawInput: { command: "example" } }, options: [{ optionId: "deny", name: "Deny once" }, { optionId: "allow", name: "Allow once" }] }];
+      polled = true;
+      return Promise.resolve({ connected: true, events });
+    }
+    return Promise.resolve({});
+  });
+  await mount();
+  await act(async () => button("Claude Agentに接続").click());
+  expect(container.querySelector(".acp-permission")?.textContent).toContain("Run external tool");
+  expect(mockInvoke.mock.calls.filter(call => call[1]?.request.action === "permission")).toHaveLength(0);
+  await act(async () => button("Deny once").click());
+  expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "permission", connection: "c", request_id: "review", option_id: "deny" } });
+  expect(container.querySelector(".acp-permission")).toBeNull();
 });
 
 const modelSession = { sessionId: "s", configOptions: [{ id: "model", category: "model", type: "select", currentValue: "a", options: [{ value: "a", name: "Model A" }, { value: "b", name: "Model B" }] }] };
@@ -50,7 +69,7 @@ it("hides login choices after connecting and changes only the model acknowledged
     return Promise.resolve({});
   });
   await mount();
-  await act(async () => container.querySelector("input")?.click());
+
   await act(async () => button("Claude Agentに接続").click());
   expect(container.querySelector(".acp-sign-in")).toBeNull();
   expect(button("Subscription").closest("details")?.open).toBe(false);
@@ -85,7 +104,7 @@ it("exposes live ACP model controls to the Settings controller", async () => {
   });
   const controllerRef: { current: import("../acp").AcpSettingsController | null } = { current: null };
   await mount(value => { controllerRef.current = value; });
-  await act(async () => container.querySelector("input")?.click());
+
   await act(async () => button("Claude Agentに接続").click());
   expect(controllerRef.current?.model?.current).toBe("a");
   await act(async () => controllerRef.current?.setModel("b"));
@@ -100,7 +119,7 @@ it("renders streamed tool work as a connected timeline with expandable status", 
     return Promise.resolve({});
   });
   await mount();
-  await act(async () => container.querySelector("input")?.click());
+
   await act(async () => button("Claude Agentに接続").click());
   expect(container.querySelectorAll(".partner-activity-list > li")).toHaveLength(1);
   expect(container.querySelector(".partner-activity")?.textContent).not.toContain("get_project_overview");
@@ -114,7 +133,7 @@ it("shows the musical target, input and observed result without opening technica
     return Promise.resolve({});
   });
   await mount();
-  await act(async () => container.querySelector("input")?.click());
+
   await act(async () => button("Claude Agentに接続").click());
   const timeline = container.querySelector(".partner-activity");
   expect(timeline?.querySelector("summary")?.textContent).toContain("Drums");
@@ -141,7 +160,7 @@ it("offers live ACP slash commands, plans and non-model settings", async () => {
     return Promise.resolve({});
   });
   await mount();
-  await act(async () => container.querySelector("input")?.click());
+
   await act(async () => button("Claude Agentに接続").click());
   expect(container.querySelector(".acp-plan")?.textContent).toContain("Inspect the mix");
   const prompt = container.querySelector("textarea"); if (!prompt) throw new Error("prompt composer");
@@ -178,7 +197,7 @@ it("resumes sessions only when advertised and explains that ACP resume does not 
     return Promise.resolve({});
   });
   await mount();
-  await act(async () => container.querySelector("input")?.click());
+
   await act(async () => button("Claude Agentに接続").click());
   const select = container.querySelector<HTMLSelectElement>('select[aria-label="会話履歴"]');
   if (!select) throw new Error("session picker");
@@ -195,7 +214,7 @@ it("does not reopen editors from legacy poll events after the backend owns openi
     return Promise.resolve({});
   });
   await mount();
-  await act(async () => container.querySelector("input")?.click());
+
   await act(async () => button("Claude Agentに接続").click());
   expect(mockInvoke).not.toHaveBeenCalledWith("open_plugin_editor", expect.anything());
 });
@@ -213,7 +232,7 @@ it("keeps drafts editable while working and reconnects the same conversation aft
     return Promise.resolve({});
   });
   await mount();
-  await act(async () => container.querySelector("input")?.click());
+
   await act(async () => button("Claude Agentに接続").click());
   const input = container.querySelector("textarea")!;
   const type = async (text: string) => act(async () => {
@@ -254,7 +273,7 @@ it("exposes reconnect after polling fails and retains a draft if reconnect fails
     return Promise.resolve({});
   });
   await mount();
-  await act(async () => container.querySelector("input")?.click());
+
   await act(async () => button("Claude Agentに接続").click());
   const input = container.querySelector("textarea")!;
   await act(async () => {
@@ -277,10 +296,8 @@ it("renders correct onboarding and connects with antigravity and opencode agents
   });
 
   await mount(undefined, "antigravity");
-  expect(button("Antigravityに接続").disabled).toBe(true);
-  const checkboxAntigravity = container.querySelector("input");
-  if (!checkboxAntigravity) throw new Error("checkbox");
-  await act(async () => checkboxAntigravity.click());
+  expect(button("Antigravityに接続").disabled).toBe(false);
+
   await act(async () => button("Antigravityに接続").click());
   expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "connect", agent: "antigravity", cloud_consent: true } });
 
@@ -288,10 +305,8 @@ it("renders correct onboarding and connects with antigravity and opencode agents
   root = createRoot(container);
 
   await mount(undefined, "opencode");
-  expect(button("OpenCodeに接続").disabled).toBe(true);
-  const checkboxOpencode = container.querySelector("input");
-  if (!checkboxOpencode) throw new Error("checkbox");
-  await act(async () => checkboxOpencode.click());
+  expect(button("OpenCodeに接続").disabled).toBe(false);
+
   await act(async () => button("OpenCodeに接続").click());
   expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "connect", agent: "opencode", cloud_consent: true } });
 });
@@ -311,9 +326,7 @@ it("displays safe rate limit error with reset time and does not suggest re-login
   });
 
   await mount();
-  const checkbox = container.querySelector("input");
-  if (!checkbox) throw new Error("checkbox");
-  await act(async () => checkbox.click());
+
   await act(async () => button("Claude Agentに接続").click());
 
   const alert = container.querySelector('[role="alert"]');
@@ -338,9 +351,7 @@ it("displays safe generic error for unknown failures without asserting login pro
   });
 
   await mount();
-  const checkbox = container.querySelector("input");
-  if (!checkbox) throw new Error("checkbox");
-  await act(async () => checkbox.click());
+
   await act(async () => button("Claude Agentに接続").click());
 
   const alert = container.querySelector('[role="alert"]');
@@ -359,7 +370,7 @@ it("renders measurement revision scope fidelity and clipping instead of unlabele
     return Promise.resolve({});
   });
   await mount();
-  await act(async () => container.querySelector("input")?.click());
+
   await act(async () => button("Claude Agent\u306b\u63a5\u7d9a").click());
   expect(container.textContent).toContain("scope isolated clip");
   expect(container.textContent).toContain("measurement r17");
@@ -392,7 +403,7 @@ it.each([
     return Promise.resolve({});
   });
   await mount();
-  await act(async () => container.querySelector("input")?.click());
+
   await act(async () => button("Claude Agentに接続").click());
   const timeline = container.querySelector(".partner-activity");
   if (recovered) expect(timeline?.textContent).toContain("persisted record · not reverified");
@@ -435,7 +446,7 @@ it.each(["start_analysis_job", "get_analysis_job_status"].flatMap(method => [
     return Promise.resolve({});
   });
   await mount();
-  await act(async () => container.querySelector("input")?.click());
+
   await act(async () => button("Claude Agentに接続").click());
   const step = container.querySelector(".partner-activity-step");
   expect(step?.getAttribute("data-status")).toBe(style);
@@ -458,7 +469,7 @@ it.each([
     return Promise.resolve({});
   });
   await mount();
-  await act(async () => container.querySelector("input")?.click());
+
   await act(async () => button("Claude Agentに接続").click());
   const step = container.querySelector(".partner-activity-step");
   expect(step?.getAttribute("data-status")).toBe("ok");

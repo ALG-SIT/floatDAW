@@ -66,7 +66,11 @@ describe("PartnerActivityTimeline", () => {
     expect(container.querySelector("[data-testid=partner-thinking]")).toBeNull();
     const toggle = container.querySelector<HTMLButtonElement>(".partner-activity-thinking-toggle")!;
     expect(toggle.textContent).toContain("Thought it through");
+    expect(toggle.querySelector('[data-icon="chevronDown"]')).not.toBeNull();
+    expect(toggle.querySelector('[data-icon="arrowRight"]')).toBeNull();
     await act(async () => { toggle.click(); });
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(toggle.querySelector('[data-icon="chevronDown"]')).not.toBeNull();
     expect(container.querySelector("[data-testid=partner-thinking]")?.textContent).toBe("reasoning here");
   });
 

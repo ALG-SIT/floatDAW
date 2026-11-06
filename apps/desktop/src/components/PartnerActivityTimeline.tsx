@@ -70,7 +70,7 @@ function ThinkingBlock({ entry }: { entry: Extract<ActivityEntry, { kind: "think
   return (
     <li className={`partner-activity-thinking${entry.streaming ? " is-live" : ""}`}>
       <button type="button" className="partner-activity-thinking-toggle" aria-expanded={open} onClick={() => setUserOpen(!open)}>
-        <span className="partner-activity-chevron" aria-hidden="true"><Icon name={open ? "chevronDown" : "arrowRight"} size={12} /></span>
+        <span className="partner-activity-chevron" aria-hidden="true"><Icon name="chevronDown" size={12} /></span>
         <span>{entry.streaming ? t("partner.activityThinking") : t("partner.activityThought")}</span>
       </button>
       {open && <div ref={bodyRef} className="partner-activity-thinking-body" data-testid="partner-thinking">{entry.text}</div>}

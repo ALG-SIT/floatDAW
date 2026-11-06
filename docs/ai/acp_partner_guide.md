@@ -6,7 +6,7 @@ Partner画面の「エージェント」で、内蔵Partner、Codex、Claude Age
 
 1. Node.jsとnpmをインストールする（またはOpenCode / Antigravityのローカルバイナリを配置する）。FloatはPATHから`npx`を探す。macOSではHomebrewの標準配置とログインシェルの設定も使う。OpenCodeやAntigravityでは、ローカルの実行可能バイナリ（`opencode`、`agy_acp_server.par` / `agy_acp_server.exe`）が見つかった場合は優先して直接起動し、見つからない場合は固定バージョンのnpmパッケージ（`opencode-ai@1.19.3`、`@bamoo456/antigravity-acp@0.1.1`）をフォールバックとして使用する。
 2. Partner画面でCodex、Claude Agent、Antigravity、またはOpenCodeを選ぶ。
-3. 外部送信への同意を選び、「接続」を押す。初回またはバイナリ未検出時は固定バージョンのACPアダプターをnpmから取得する。
+3. 「接続」を押す。別の同意チェックやクラウド送信警告は表示しない。依頼は「送信」で実行し、ツールの実行許可と破壊的変更の承認は引き続き個別に行う。初回またはバイナリ未検出時は固定バージョンのACPアダプターをnpmから取得する。
 4. ログインが必要な場合は、画面の認証方法を選ぶ。サブスクを使う場合、Codexは「ChatGPT」、Claudeは「Claude Subscription」を選ぶ。
 5. ブラウザーの案内に従って認証する。端末へコードを入力する場合は、Partnerのログイン入力欄から送る。
 6. 接続後は、同じ画面から曲について相談し、編集を依頼する。ログイン方法のボタンは閉じ、アカウントの状態を表示する。認証方法の変更と切断は右上のメニューから行う。

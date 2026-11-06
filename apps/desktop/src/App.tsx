@@ -271,7 +271,7 @@ import type {
 import { formatMusicalTick, clipStartSample, meterPosition, sampleToBeatTick, type Viewport } from "./renderer";
 import { noteName } from "./components/devices/deviceMath";
 import PartnerRunSummary from "./components/PartnerRunSummary";
-import PartnerActivityTimeline from "./components/PartnerActivityTimeline";
+import { PartnerResponse } from "./components/PartnerResponse";
 import { applyPartnerProgress, emptyActivity, finalizeActivity, type PartnerActivity, type PartnerProgressPayload } from "./partnerActivity";
 import PreferenceCandidateCard from "./components/PreferenceCandidateCard";
 import { partnerRun, preferenceCandidate } from "./partnerArtifacts";
@@ -4938,8 +4938,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                                 </div>}
                                 {msg.streaming && aiProgressPlan.length > 0 && <LivePartnerPlan plan={aiProgressPlan} t={t} />}
                                 {msg.streaming && aiProgressSummary && <PartnerDecisionSummary summary={aiProgressSummary} t={t} />}
-                                {msg.activity && <PartnerActivityTimeline activity={msg.activity} />}
-                                {msg.content && <div className={`chat-message-text${msg.streaming ? " is-streaming" : ""}`}><MarkdownMessage>{msg.content}</MarkdownMessage></div>}
+                                <PartnerResponse activity={msg.activity} text={msg.content} streaming={msg.streaming} />
                               </>
                             )}
                             {msg.draftId && (() => {

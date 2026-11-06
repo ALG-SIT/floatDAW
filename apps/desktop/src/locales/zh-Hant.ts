@@ -62,7 +62,6 @@ export const zhHant: Record<MessageKey, string> = {
   "acp.backend": "外部代理程式",
   "acp.builtin": "內建Partner",
   "acp.description": "使用您自己的{agent}帳戶。驗證和計費由代理程式管理。",
-  "acp.consent": "我同意向{agent}傳送請求和所需的歌曲資料。首次連線時，npm會下載ACP轉接器。",
   "acp.connecting": "正在連線…",
   "acp.connect": "連線至{agent}",
   "acp.connected": "已連線",

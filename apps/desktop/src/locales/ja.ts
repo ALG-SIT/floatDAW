@@ -44,7 +44,6 @@ export const ja: Record<MessageKey, string> = {
   "acp.backend": "エージェント",
   "acp.builtin": "内蔵Partner",
   "acp.description": "自分の{agent}アカウントで接続します。認証と課金はエージェント側で管理します。",
-  "acp.consent": "依頼文と、操作に必要な曲の情報を{agent}へ送信することに同意します。初回接続時にnpmでACPアダプターを取得します。",
   "acp.connecting": "接続中…",
   "acp.connect": "{agent}に接続",
   "acp.connected": "接続済み",

@@ -62,7 +62,6 @@ export const vi: Record<MessageKey, string> = {
   "acp.backend": "Tác nhân bên ngoài",
   "acp.builtin": "Partner tích hợp",
   "acp.description": "Dùng tài khoản {agent} của bạn. Tác nhân quản lý xác thực và thanh toán.",
-  "acp.consent": "Tôi đồng ý gửi yêu cầu và dữ liệu bài hát cần thiết đến {agent}. npm sẽ tải bộ chuyển đổi ACP trong lần kết nối đầu tiên.",
   "acp.connecting": "Đang kết nối…",
   "acp.connect": "Kết nối {agent}",
   "acp.connected": "Đã kết nối",
