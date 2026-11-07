@@ -1,67 +1,54 @@
-# Musicのforeign cycleに必要な時刻処理
+# Musicのforeign cycle（VST3/AUを含むproject loop）
 
 ## 受付範囲
 
-この変更は、Musicのnative processorへ渡す入力時刻と、loop wrap時のepochを修正する。VST3/AUを含むproject loopの公開受付は、固定量のhost submissionとMIDIをまとめる処理の実装に残す。
+Musicは、VST3/AUを含むprojectの公開`SetLoopRegion`を受け付ける。native processorは、loop wrapを含むhost callbackでも1 callbackにつき1 packetを受け取る。
 
 | projectの構成 | 公開SetLoopRegion |
 | --- | --- |
-| 既存のBuiltIn Audio/MIDI、own-fader/pan | 従来どおり受付 |
-| VST3/AUのAudio＋FX | `UnsupportedProfile { feature: "loop" }` |
-| VST3/AUのMIDI instrument | `UnsupportedProfile { feature: "loop" }` |
-| retained self-CLAP | 従来どおりloopを拒否 |
+| BuiltIn Audio/MIDI、own-fader/pan、安全なBuiltIn automation | 受付（従来どおり） |
+| VST3/AUのAudio＋FX | 受付 |
+| VST3/AUのMIDI instrument | 受付 |
+| retained CLAP（self-CLAPを含む） | `UnsupportedProfile { feature: "loop" }` |
+| native parameter automation、looped audio clip | `UnsupportedProfile { feature: "loop" }` |
 
-公開ServiceのApple low-pass AUとApple DLS AUの各試験は、native childのロード成功を確認してからSetLoopRegionを要求する。両試験の失敗を独立して記録した。受付だけを広げる変更や、Legacyへの自動切替は加えていない。
+拒否はBatch単位で原子的である。Legacyへの自動切替はない。
 
-## 入力時刻とepochの修正
+## 固定量packetが必要な理由
 
-Musicは、staged processorの入力時刻をtransport historyから求める。callback先頭のcontent位置からlatencyを単純に引くと、loop startより前の架空の位置になる。入力lagとprocessor prefix latencyを物理sample数として履歴へ照会し、その位置のcontent sample、beat、tempo、拍子、transport flagsをnative contextへ渡す。
+AUのmaximum frames per sliceとVST3の`maxSamplesPerBlock`は上限であり、小さいblockの処理は両規格の範囲内である。child workerも、packetの`frames`をそのままAU/VST3へ渡している。したがって、規格上の制約は固定量packetの理由にならない。
 
-従来この処理を使っていたのはstrict-subspan資格のあるhelperだけだった。native VST3/AUの経路も、Musicでは同じ履歴から先頭の入力時刻を求める。Legacyのcontextは変更しない。Apple low-passを二段置いた実callbackでは、seek位置500に対する二段目の時刻が500から372へ変わった。seek 0のsigned prerollとseek 1337も確認した。各callbackでallocation violationは0だった。
+制約はsandbox ringのdeadlineにある。`SANDBOX_TRANSPORT_LATENCY_BLOCKS`は1で、submission Sは直前のS−1のreceiptをその場で読む。cross-process childには、通常1 callback周期の処理時間がある。loop wrapごとにsubmissionを分けると、同じcallbackの2回目以降のsubmissionは、childが処理を終える前にreceiptを読む。
 
-Musicのnative packet epochには`TransportRenderContext::transport_epoch`を使う。`timeline_epoch`はcontentのwrapでも進むため、これをnative packetへ渡すと、AU/VST3 workerの`observe_timeline_epoch`がDSP resetとinput retirementを要求する。seek/stopの不連続と、通常のloop wrapを分けた。Apple low-passの実submissionを8周観測し、wrapの前後でpacket epochを維持する試験がREDからGREENになった。
+実Apple low-pass AUで、128-frame callbackと460–537のloopを測定した。loop OFFでは、毎callback 1 submission、0 underrunだった。loop ONの旧方式では、callbackごとに(2,1)または(3,2)になった。k回のsubmissionのうちk−1回がunderrunになり、dry fallbackに置き換わった。
 
-`staged_transport_info`は既存のqualified経路とも共有する。packetの配送座標とcontent座標は分けたままとし、先頭contextの修正をnativeのvariable-subspan資格へ読み替えない。37-frame cycle、128-frame input lag、12周の内部clock試験では、各物理offsetに対応する遅延content sampleとseek後のprerollを照合した。
+## 実装
 
-## 固定量submissionの境界
+loop wrapは、content区間を分けるだけにした。native packetはhost callback単位で作る。
 
-native Apple low-passを使った独立したexecutor試験は、128-frame callbackでloop 460–537を実行する。callback index 4では、一つのcallbackから3回のsandbox submissionが発生した。これはPCMの誤差ではなく、固定量submissionという要求のREDである。
+1. Runtimeは、segmentのcallback内offsetとcallback長を`render_callback_segment`へ渡す。
+2. callback全体を1回のchunkで描画できる場合は、従来のsubmissionを使う。loopなしの再生では処理経路が変わらない。
+3. loop wrapでcallbackが複数区間に分かれた場合、`Arc<ForeignStage>`の`open_frames`までに入力busを蓄積する。sandboxの`event_offset_base`がMIDIとparameterのeventを同じ量だけずらす。
+4. 最初の区間は`consume_bus_buffers_rt_receipt`を呼び、前packetのreceiptをFIFOへ入れる。これは、単一区間のcallbackがsubmitする時点と同じである。各区間は自分のframe数だけFIFOから取り出す。
+5. callbackの最終区間は、`publish_bus_buffers_rt_block`でcallback全体を1 packetとしてpublishする。sequence、render/delivery座標、identity検査は通常のRT submissionと同じである。
+6. FIFOの占有はD−Q≥0のままで、latencyはD（graph block）のまま変わらない。PDCはloop ON/OFFで同じである。
 
-現在の処理は次の順序である。
+packetのcontextは、最初のinput sampleのcontent時刻（6a920f1の物理transport history）を使う。packet内のwrapは、`kCycleActive`に相当するflagとcycle start/endで伝える。native packet epochは`transport_epoch`のままである。wrapはDSP resetを起こさず、seek/stopだけが新しいepochを作る。
 
-1. `RtProcessor::process_untapped`がcallbackをloop endで分割する。
-2. `render_staged_source_sample`がその区間のlocal `frame_offset`でtimeline MIDIをqueueする。
-3. `run_stages`が同じ区間の`frames`を`process_bus_buffers_rt_block_with_transport`へ渡す。
-4. `SandboxGainChain::process_buses_rt_impl`がsubmissionごとにsequenceを進め、当該`frames`からdelivery位置を計算する。
-5. `SandboxBusBlock::output_frames`のreceiptを`ForeignStage::fifos`へ入れ、現在区間のframe数だけ取り出す。
+lease fallbackで最終区間を描画できなかった場合は、次callbackの先頭でsource描画の前に、蓄積済みframeをpublishする。packet数とreceipt数は一致し続ける。bypass、recovery、またはcontextを拒否した区間では、未publishのquantumを破棄する。callback中の割当、lock、待機、graph rebuildはない。Legacyと、strict-subspanに対応したhelperの経路は変更していない。
 
-したがって、host quantumを固定する実装は、audioだけを連結しても成立しない。MIDI offset、複数のcontent context、epoch、receiptの配送座標を同じprepared streamへ蓄積し、区間ごとの出力消費と固定量のinput publicationを分ける必要がある。seek/stopでは未送信区間と古いreceiptを処理し、late childとadoptionでも同じ所有権を維持する。
+## 検証
 
-この境界は、別担当の`e96a0240df7ea96ad8711484d9670af59f84ef96`が保持する`Arc<ForeignStage>`、exact DSP/index/quantum、既存state lease、quiesce後の最終READY receiptと共有する。同commitの差分を確認した。この変更では、競合するstage所有権や別のFIFO所有権を追加していない。同commitはこのbranchへcherry-pickしていない。
+Rust 1.97、jobs 2、incremental 0、既存の専用targetを使用した。
 
-## PCMの確認範囲
+- 実Apple low-pass AUを2段置き、公開`SetLoopRegion`で77-frame loopを鳴らした。callback長は128/100/37/77/91を混ぜた。全callbackで、stageごとに1 packetかつ0 underrunだった。各stageの最初の入力sampleのcontent時刻は、二段目のprefix 128と負のprerollを含めて一致した。cycling flag、cycle境界、wrapをまたぐepochも一致した。seek、stop/restart、Undo/Redo、save/reopenも確認した。
+- 再生中にloop endを537から600へ公開編集した。live native instanceはそのまま保持され、新しいcycleのcontextが一致した。
+- 実Apple DLS AUで、packetごとのnote on/offのoffsetを完全一致で照合した。対象は、loop先頭のmid-note chase、loop内のnote-off、wrapを跨ぐ音のrelease、外部live held noteである。live held noteはwrapでreleaseされなかった。
+- 所有protocol child（cross-process、raw latency 37）で、dry PDCとwet出力が全physical frameでbit一致した。旧方式の負対照では、frame 640で不一致になった。dry fallbackが128 frameだけ揃うためである。
+- 既存のVST3 bypass（8件）、engine lib、playback、state lease、sandbox lib、strict Clippy、fmtも確認した。
 
-owned protocol childのlatency 0/pass-throughを使い、Music executorで77-frame loopを実行した。公開projectのloopはOFFのまま、transport handleからexecutorだけを運転する。dry PDCとwet outputは全frameで一致した。この試験は既存のvariable-chunk処理が成立する条件の確認であり、固定量submission試験のREDとは区別する。
+## 残り
 
-Apple low-passとDLSの既存ordinary playback、state、Save/reopen、note-on/off試験も実行した。DLSは既存のonsetとheld-note対照を使う。独立した二つのnative instanceの全波形一致を新しい合格条件には加えていない。VST3 SDKのnoise、velocity、block rampに関する別担当の診断も、foreign cycleの新しい製品不具合として扱わない。
-
-## 実行結果
-
-Rust 1.97、jobs 2、incremental 0、既存の専用targetを使用した。最終の実行単位ごとの結果は次のとおりである。
-
-- nativeを含むforeign focused：7 passed。
-- engine lib（`test-activation-publisher`）：545 passed、48 ignored。
-- playback：90 passed、3 ignored。
-- async foreign activation stress：1 passed。state lease：13 passed。
-- owned protocol：3 passed。raw 4113のPDCとraw 70000のatomic refusalを含む。
-- engine all-targets Clippy：`-D warnings`でexit 0。workspaceとincludeファイルのfmt check：exit 0。
-- 公開AU Audio＋FX、公開AU MIDI、固定量native submissionのacceptance RED：3 failed、exit 101。通常のtest runでは、未実装要件とnative prerequisiteを明記したignored試験として保持する。
-
-raw log、即時exit、source hashはcampaignの`engine/foreign-cycle/`へ保存する。長い一括runnerはtoolの420秒制限でClippy中に中断した。完了済みの個別exitを保持し、Clippyとfmtを独立したcommandで再実行してexit 0を得た。
-
-## 同campaignに残る実装
-
-- 既存のretained stage primitive上で固定量inputと区間出力を接続し、MIDI/contextを同じclockへ蓄積する。
-- native/owned protocolのAudio＋FXとMIDIで、loop startのmid-note chase、loop内note-off、wrapを跨ぐnote、external held notesを個別に照合する。
-- 非整列callback、quantumより短いloop、seek/stop/restart、late child、deadline miss、adoption、Save/reopen、Undo/Redoを公開Serviceのloop受付まで通す。
-- foreign parameter automationは別担当の実装と統合する。VST3 effect bypassは上記commitを統合し、AU effect bypassの受付は別途実装する。instrument bypass、unsupported routing、capacityを超えるlatencyのatomic denialは各既存境界を維持する。
+- native parameter automationを含むloopは、別担当のnative event seamと統合する。
+- AU effect bypass、retained CLAPのloop、Legacyのloop deadline（loopで複数submissionになる）は対象外とした。
+- 実GUIと実deviceでの確認は、統合側で行う。

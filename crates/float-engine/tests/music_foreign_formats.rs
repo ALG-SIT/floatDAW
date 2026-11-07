@@ -218,37 +218,57 @@ fn render(service: &mut EngineService, blocks: usize) -> Vec<f32> {
 }
 
 #[test]
-#[ignore = "requires owned latency fixture; serial variable-chunk characterization, not fixed-quantum qualification"]
-fn music_foreign_cycle_executor_variable_chunks_pcm_characterization() {
+#[ignore = "requires FLOAT_PLUGIN_HOST=<vst3_latency_fixture_child>; see module docs"]
+fn music_foreign_cycle_public_loop_wet_matches_dry_pdc() {
     let _host = use_fixture_host();
-    let bundle = FixtureBundle::new("0");
-    let source = (0..2048).map(|n| 0.1 + (n % 31) as f32 * 0.01).collect();
+    // An unaligned raw latency makes wet distinguishable from the dry fallback
+    // pushed when a receipt is missing: the fallback is aligned by the 128-frame
+    // transport block only, the correct wet by 37 + 128 frames.
+    let bundle = FixtureBundle::new("37");
+    let source = (0..4096).map(|n| (n + 1) as f32 / 4096.0).collect();
     let mut service = service(source, bundle.path());
     service
         .apply_batch(
             Batch::new(
-                "Music executor prequalification",
-                vec![insert_fixture(&bundle)],
+                "native cycle",
+                vec![
+                    insert_fixture(&bundle),
+                    Command::SetLoopRegion(float_core::SetLoopRegion {
+                        enabled: true,
+                        start_sample: 460,
+                        end_sample: 537,
+                    }),
+                ],
             ),
             context(1),
         )
-        .unwrap();
-    // Exercise only the executor; persisted-loop admission has its own REDs.
-    assert!(service.transport().set_loop(true, 460, 537));
-    let pcm = render(&mut service, 16);
+        .expect("a supported native cycle must be admitted with its insert");
+    assert!(service.project().loop_region().enabled());
+    let pcm = render(&mut service, 24);
     let frames = pcm.as_chunks::<2>().0;
-    assert!(frames.iter().any(|frame| frame[0].abs() > 0.01));
-    assert!(frames.iter().any(|frame| frame[1].abs() > 0.01));
-    // The fixture has no native latency or DSP. With the advertised fixed
-    // 128-sample pipeline, dry PDC and owned protocol output must align at
-    // every frame, including the first wrap. This is not a native two-instance
-    // bit-exact oracle and must not be used to qualify vendor DSP.
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame.iter().all(|v| v.is_finite()))
+    );
+    // Both tracks pass the same master de-click gain, so dry PDC (left) and the
+    // owned cross-process protocol output (right) must be bit-identical at every
+    // physical frame, through every 77-frame wrap and 128-frame callback.
+    let first = frames.iter().position(|frame| frame[0] != 0.0);
+    assert!(first.is_some(), "dry PDC must become audible");
     for (physical, frame) in frames.iter().enumerate() {
         assert_eq!(
             frame[0], frame[1],
-            "fixed pipeline mismatch at physical frame {physical}"
+            "wet/dry PDC mismatch at physical frame {physical}"
         );
     }
+    // Negative control: the comparison discriminates a 37-frame misalignment
+    // (dry fallback) because the looped signal changes within 37 frames.
+    let start = first.unwrap();
+    assert!(
+        (start + 37..frames.len()).any(|p| frames[p][0] != frames[p - 37][0]),
+        "the oracle must distinguish raw-latency alignment"
+    );
     service.shutdown().unwrap();
 }
 

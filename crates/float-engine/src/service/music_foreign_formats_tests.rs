@@ -1,5 +1,7 @@
 use super::*;
 
+// The cycle acceptance observes packets through activation-publisher test hooks.
+#[cfg(feature = "test-activation-publisher")]
 #[path = "music_foreign_cycle_tests.rs"]
 mod music_foreign_cycle_tests;
 

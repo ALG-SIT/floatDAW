@@ -1780,8 +1780,16 @@ impl GraphCompiler {
                     && project.tracks().iter().any(|track| matches!(track.kind(), TrackKind::Audio | TrackKind::Midi))
                     && project.tracks().iter().all(|track| {
                         matches!(track.kind(), TrackKind::Audio | TrackKind::Midi | TrackKind::Bus | TrackKind::Master)
+                            // Native VST3/AU stages publish one packet per host
+                            // callback; a wrap splits only content intervals.
+                            // Retained CLAP chains keep their loop refusal.
                             && track.chain().iter().all(|effect| {
-                                effect.plugin_id().backend == float_core::PluginBackendKind::BuiltIn
+                                matches!(
+                                    effect.plugin_id().backend,
+                                    float_core::PluginBackendKind::BuiltIn
+                                        | float_core::PluginBackendKind::Vst3
+                                        | float_core::PluginBackendKind::Au
+                                )
                             })
                             && track.automation().iter().all(|lane| {
                                 lane.state() != &AutomationLaneState::Active
@@ -1798,7 +1806,7 @@ impl GraphCompiler {
             {
                 return Err(GraphCompileError::UnsupportedProfile {
                     feature: "loop",
-                    reason: "loop requires the Music profile with built-in processors, Audio or MIDI sources, unlooped clips and own-fader/pan automation",
+                    reason: "loop requires the Music profile with built-in, VST3 or AU processors, Audio or MIDI sources, unlooped clips and own-fader/pan automation",
                 });
             }
             let mut plugin_targets = std::collections::HashSet::new();
@@ -4003,6 +4011,18 @@ struct BlockRenderContext<'a> {
     offline: bool,
     transport: &'a SandboxTransportInfo,
     render_transport: TransportRenderContext,
+    /// Whether this chunk ends its host callback. Native stages publish one
+    /// packet per callback; a loop wrap only splits the content intervals.
+    quantum_end: bool,
+}
+
+/// Position of a render chunk inside its host callback.
+#[derive(Clone, Copy)]
+struct CallbackQuantum {
+    /// Callback-relative first frame of the chunk.
+    offset: usize,
+    /// Frames in the whole callback, or the chunk itself when it is not one.
+    frames: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -5919,6 +5939,7 @@ impl CompiledGraph {
         events: &mut crate::event::RtEventReceiver,
         transport: TransportRenderContext,
         event_base: usize,
+        callback_frames: usize,
     ) {
         self.external_rt_event_receiver_used
             .store(true, Ordering::Release);
@@ -5928,7 +5949,10 @@ impl CompiledGraph {
             Some(events),
             transport,
             None,
-            Some(event_base),
+            Some(CallbackQuantum {
+                offset: event_base,
+                frames: callback_frames,
+            }),
         );
         self.master_meter.capture(output);
     }
@@ -6886,7 +6910,7 @@ impl CompiledGraph {
         )
     }
 
-    // None preserves direct-graph whole-block aging. Some(base) belongs to the
+    // None preserves direct-graph whole-block aging. Some(callback) belongs to the
     // Runtime physical callback, whose owner ages FIFO/overflow exactly once.
     fn render_block_impl_context(
         &self,
@@ -6895,8 +6919,9 @@ impl CompiledGraph {
         mut events: Option<&mut crate::event::RtEventReceiver>,
         transport: TransportRenderContext,
         master_sum_target: Option<usize>,
-        callback_event_base: Option<usize>,
+        callback: Option<CallbackQuantum>,
     ) -> Option<GraphRenderFailure> {
+        let callback_event_base = callback.map(|callback| callback.offset);
         let event_base = callback_event_base.unwrap_or(0);
         let Some(_state_lease) = self.try_state_lease() else {
             output.fill(0.0);
@@ -6907,6 +6932,11 @@ impl CompiledGraph {
         debug_assert!(self.buffer_plan.bytes <= MAX_GRAPH_TRACK_SCRATCH_BYTES);
         let frames = output.len() / 2;
         if frames <= self.block_frames {
+            // A callback within the compiled block is one native packet even
+            // when a loop wrap splits it into several content intervals.
+            let quantum = callback
+                .filter(|callback| callback.frames <= self.block_frames)
+                .unwrap_or(CallbackQuantum { offset: 0, frames });
             let failure = self.render_chunk(
                 timeline_start,
                 output,
@@ -6914,6 +6944,7 @@ impl CompiledGraph {
                 event_base,
                 transport,
                 master_sum_target,
+                quantum,
             );
             if callback_event_base.is_none()
                 && frames != 0
@@ -6937,6 +6968,10 @@ impl CompiledGraph {
                 event_base.saturating_add(offset),
                 transport,
                 master_sum_target,
+                CallbackQuantum {
+                    offset: 0,
+                    frames: chunk,
+                },
             );
             first_failure = first_failure.or(failure);
             offset += chunk;
@@ -7185,6 +7220,7 @@ impl CompiledGraph {
         master.apply_mix(mix_sample, left, right);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_chunk(
         &self,
         timeline_start: u64,
@@ -7193,6 +7229,7 @@ impl CompiledGraph {
         event_base: usize,
         transport: TransportRenderContext,
         master_sum_target: Option<usize>,
+        quantum: CallbackQuantum,
     ) -> Option<GraphRenderFailure> {
         let offline = events.is_none();
         let render_frame_base =
@@ -7210,7 +7247,10 @@ impl CompiledGraph {
             offline,
             transport: &transport_info,
             render_transport: transport,
+            quantum_end: quantum.offset.saturating_add(output.len() / 2) >= quantum.frames,
         };
+        // Before any event is queued for this chunk.
+        self.prepare_foreign_quanta(quantum.offset == 0, offline);
         output.fill(0.0);
         let frames = output.len() / 2;
         assert!(
@@ -7747,6 +7787,45 @@ impl CompiledGraph {
         }
     }
 
+    /// Whether a staged foreign processor assembles one packet per host
+    /// callback. Strict-subspan helpers keep their variable-interval protocol,
+    /// and Legacy keeps its original per-interval submissions.
+    fn foreign_stage_accumulates(&self, stage: &ForeignStage, offline: bool) -> bool {
+        let qualification = stage.chain.subspan_qualification();
+        !offline
+            && self.semantic_bundle.is_some()
+            && !(qualification.strict_context
+                && qualification.variable_frames
+                && qualification.prepared_frames as usize == stage.chain.block_frames())
+    }
+
+    /// Rebases this chunk's queued events onto each open native quantum.
+    fn prepare_foreign_quanta(&self, callback_start: bool, offline: bool) {
+        for track in &self.tracks {
+            let Some(staged) = &track.staged else {
+                continue;
+            };
+            for segment in &staged.segments {
+                let StageSegment::Foreign(stage) = segment else {
+                    continue;
+                };
+                if !self.foreign_stage_accumulates(stage, offline) {
+                    continue;
+                }
+                let open = stage.open_frames.load(Ordering::Relaxed);
+                if callback_start && open != 0 {
+                    // The previous callback's final interval was not rendered
+                    // (lease fallback). Publish what was assembled so packet
+                    // and receipt counts, and thus the FIFO delay, stay exact.
+                    stage.publish_quantum(open);
+                }
+                stage
+                    .chain
+                    .set_event_offset_base(stage.open_frames.load(Ordering::Relaxed) as u32);
+            }
+        }
+    }
+
     /// Runs a staged track chain on its plane, from the first sandbox onward.
     fn run_stages(&self, track_index: usize, block: &BlockRenderContext<'_>) -> Option<InstanceId> {
         let BlockRenderContext {
@@ -7756,6 +7835,7 @@ impl CompiledGraph {
             offline,
             transport,
             render_transport,
+            quantum_end,
         } = *block;
         use crate::bus_stage::{load, store};
         let track = &self.tracks[track_index];
@@ -7828,6 +7908,23 @@ impl CompiledGraph {
                     }
                 }
                 StageSegment::Foreign(stage) => {
+                    // A native packet spans the whole host callback. Earlier loop
+                    // intervals of this callback are already assembled at `open`.
+                    let mut open = stage.open_frames.load(Ordering::Relaxed);
+                    let accumulating = self.foreign_stage_accumulates(stage, offline);
+                    if accumulating
+                        && open != 0
+                        && open.saturating_add(frames)
+                            > stage
+                                .chain
+                                .block_frames()
+                                .min(stage.inputs.first().map_or(usize::MAX, |bus| bus.frames()))
+                    {
+                        stage.publish_quantum(open);
+                        open = 0;
+                    }
+                    let accumulate = accumulating && (open != 0 || !quantum_end);
+                    let base = if accumulate { open } else { 0 };
                     for (position, bus) in stage.inputs.iter().enumerate() {
                         for frame in 0..frames {
                             let (mut left, mut right) = if Some(position) == stage.main_input {
@@ -7851,9 +7948,9 @@ impl CompiledGraph {
                                     right += route_right;
                                 }
                             }
-                            store(bus.left(), frame, left);
+                            store(bus.left(), base + frame, left);
                             if bus.channels() == 2 {
-                                store(bus.right(), frame, right);
+                                store(bus.right(), base + frame, right);
                             }
                         }
                     }
@@ -7876,6 +7973,7 @@ impl CompiledGraph {
                         }
                     }
                     if processor.is_bypassed() && !continuous_bypass {
+                        stage.abandon_quantum();
                         // A bypassed instance passes the plane through untouched. Its
                         // buses are silent, so routes tapping them must not replay the
                         // last block the instance produced.
@@ -7898,6 +7996,7 @@ impl CompiledGraph {
                         && qualification.variable_frames
                         && qualification.prepared_frames as usize == stage.chain.block_frames();
                     if stage.chain.recovery_pending() && !stage.chain.recovery_admits_submission() {
+                        stage.abandon_quantum();
                         for sample in &staged.plane_left {
                             sample.store(0, Ordering::Relaxed);
                         }
@@ -7956,6 +8055,7 @@ impl CompiledGraph {
                             input_lag,
                             render_transport,
                         ) else {
+                            stage.abandon_quantum();
                             self.invalidate_refused_staged_chain(staged, segment_index, frames);
                             first_failure
                                 .get_or_insert(track.processors[stage.processor].instance_id);
@@ -8020,6 +8120,26 @@ impl CompiledGraph {
                                         context,
                                         subspans,
                                     ),
+                                false,
+                            )
+                        }
+                    } else if accumulate {
+                        if open == 0 {
+                            // Consume the previous packet's receipt where a whole
+                            // callback would submit. One packet carries the
+                            // input-content context of its first sample; cycle
+                            // bounds let the processor place a wrap inside it.
+                            stage.chain.push_transport_info(native_transport);
+                            (
+                                stage.chain.consume_bus_buffers_rt_receipt(&stage.outputs),
+                                false,
+                            )
+                        } else {
+                            (
+                                float_plugin_sandbox::SandboxBusBlock {
+                                    output_frames: 0,
+                                    ready: false,
+                                },
                                 false,
                             )
                         }
@@ -8121,22 +8241,18 @@ impl CompiledGraph {
                             fifos[1].push(right);
                         }
                     }
-                    for frame in 0..frames {
-                        let (left, right) = match stage.main_input {
-                            Some(main) => {
-                                let bus = &stage.inputs[main];
-                                let left = load(bus.left(), frame);
-                                let right = if bus.channels() == 2 {
-                                    load(bus.right(), frame)
-                                } else {
-                                    left
-                                };
-                                (left, right)
-                            }
-                            None => (0.0, 0.0),
-                        };
-                        store(&stage.previous_left, frame, left);
-                        store(&stage.previous_right, frame, right);
+                    if !accumulate {
+                        stage.remember_dry(frames);
+                    } else if quantum_end {
+                        #[cfg(debug_assertions)]
+                        foreign_stage_trace::record(
+                            track.processors[stage.processor].instance_id,
+                            timeline_start,
+                            open + frames,
+                        );
+                        stage.publish_quantum(open + frames);
+                    } else {
+                        stage.open_frames.store(open + frames, Ordering::Relaxed);
                     }
                     for (position, fifos) in stage.fifos.iter().enumerate() {
                         let bus = &stage.aligned[position];
@@ -11522,6 +11638,50 @@ struct ForeignStage {
     previous_right: Vec<AtomicU32>,
     main_input: Option<usize>,
     main_output: Option<usize>,
+    /// Frames of the current host callback already assembled in `inputs` but
+    /// not yet published. A cross-process child needs one callback period per
+    /// packet, so a loop wrap must not become a second submission.
+    open_frames: AtomicUsize,
+}
+
+impl ForeignStage {
+    /// Keeps the main input as the latency-aligned dry fallback for the next receipt.
+    fn remember_dry(&self, frames: usize) {
+        use crate::bus_stage::{load, store};
+        for frame in 0..frames {
+            let (left, right) = match self.main_input {
+                Some(main) => {
+                    let bus = &self.inputs[main];
+                    let left = load(bus.left(), frame);
+                    let right = if bus.channels() == 2 {
+                        load(bus.right(), frame)
+                    } else {
+                        left
+                    };
+                    (left, right)
+                }
+                None => (0.0, 0.0),
+            };
+            store(&self.previous_left, frame, left);
+            store(&self.previous_right, frame, right);
+        }
+    }
+
+    /// Publishes the assembled callback quantum; its receipt is consumed at
+    /// the start of the next callback.
+    fn publish_quantum(&self, frames: usize) {
+        let _ = self
+            .chain
+            .publish_bus_buffers_rt_block(frames, &self.inputs, &self.outputs);
+        self.remember_dry(frames);
+        self.abandon_quantum();
+    }
+
+    /// Forgets an unpublished quantum after a refused or bypassed interval.
+    fn abandon_quantum(&self) {
+        self.open_frames.store(0, Ordering::Relaxed);
+        self.chain.set_event_offset_base(0);
+    }
 }
 
 /// Latency of a sandboxed processor in a graph handing it `block_frames` per call.
@@ -11760,6 +11920,7 @@ impl ForeignStage {
             main_output: active_outputs
                 .iter()
                 .position(|bus| bus.role == SandboxBusRole::Main),
+            open_frames: AtomicUsize::new(0),
             chain,
         }
     }

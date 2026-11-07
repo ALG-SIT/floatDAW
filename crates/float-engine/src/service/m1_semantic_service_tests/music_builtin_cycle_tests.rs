@@ -604,10 +604,11 @@ fn music_builtin_cycle_unsupported_mixed_batches_are_atomic() {
                 clip,
                 looped: true,
             })),
+            // Native VST3/AU cycles are admitted; retained CLAP keeps its refusal.
             "foreign" => commands.push(Command::InsertEffect(float_core::InsertEffect {
                 track,
                 instance,
-                plugin_id: "vst3:cycle-unsupported".into(),
+                plugin_id: "clap:cycle-unsupported".into(),
                 at: 0,
             })),
             // Own Master pan and latency-safe processor lanes are now supported.

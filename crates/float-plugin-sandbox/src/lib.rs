@@ -1835,6 +1835,9 @@ pub struct SandboxGainChain {
     offline_render_base: AtomicU64,
     last_block_frames: AtomicUsize,
     last_block_valid: std::sync::atomic::AtomicBool,
+    /// Frames already assembled into the next packet by an accumulating host
+    /// quantum. Queued events are relative to the caller's current interval.
+    event_offset_base: AtomicU32,
     editor_read_sequence: AtomicU64,
     editor_gesture_state: Mutex<SandboxEditorGestureState>,
     editor_restore_revision: AtomicU64,
@@ -3461,6 +3464,7 @@ impl SandboxGainChain {
             offline_render_base: AtomicU64::new(0),
             last_block_frames: AtomicUsize::new(0),
             last_block_valid: std::sync::atomic::AtomicBool::new(false),
+            event_offset_base: AtomicU32::new(0),
             editor_read_sequence: AtomicU64::new(0),
             editor_gesture_state: Mutex::new(SandboxEditorGestureState::default()),
             editor_restore_revision: AtomicU64::new(0),
@@ -5062,12 +5066,15 @@ impl SandboxGainChain {
         }
 
         let index = current_count as usize;
+        let sample_offset = event
+            .sample_offset
+            .saturating_add(self.event_offset_base.load(Ordering::Acquire));
         self.transport
             .param_event_id(block, index)
             .store(event.parameter_id, Ordering::Release);
         self.transport
             .param_event_offset(block, index)
-            .store(event.sample_offset as i32, Ordering::Release);
+            .store(sample_offset as i32, Ordering::Release);
         self.transport
             .param_event_value(block, index)
             .store(event.value.to_bits(), Ordering::Release);
@@ -5151,9 +5158,12 @@ impl SandboxGainChain {
             }
         }
         let index = current_count as usize;
-        self.transport
-            .note_event_offset(block, index)
-            .store(event.sample_offset, Ordering::Release);
+        self.transport.note_event_offset(block, index).store(
+            event
+                .sample_offset
+                .saturating_add(self.event_offset_base.load(Ordering::Acquire)),
+            Ordering::Release,
+        );
         self.transport
             .note_event_key(block, index)
             .store(u32::from(event.data[1]), Ordering::Release);
@@ -5195,6 +5205,45 @@ impl SandboxGainChain {
                 }
             })
             .collect()
+    }
+
+    /// Returns the frame count and the in-range raw MIDI events of the latest
+    /// published packet, as the child receives them, for timing contract tests.
+    #[doc(hidden)]
+    pub fn published_midi_events_for_test(&self) -> (usize, Vec<SandboxMidiEvent>) {
+        let block = self.input_sequence.load(Ordering::Acquire) as usize % SANDBOX_RING_BLOCKS;
+        let frames = self
+            .transport
+            .input_frame_count(block)
+            .load(Ordering::Acquire) as usize;
+        let count = self
+            .transport
+            .note_event_count(block)
+            .load(Ordering::Acquire)
+            .min(MAX_BLOCK_PARAM_EVENTS as u32) as usize;
+        let events = (0..count)
+            .filter_map(|index| {
+                let sample_offset = self
+                    .transport
+                    .note_event_offset(block, index)
+                    .load(Ordering::Acquire);
+                let flags = self
+                    .transport
+                    .note_event_flags(block, index)
+                    .load(Ordering::Acquire);
+                ((sample_offset as usize) < frames).then(|| SandboxMidiEvent {
+                    sample_offset,
+                    data: [
+                        ((flags >> 8) & 0xff) as u8,
+                        self.transport
+                            .note_event_key(block, index)
+                            .load(Ordering::Acquire) as u8,
+                        (flags & 0xff) as u8,
+                    ],
+                })
+            })
+            .collect();
+        (frames, events)
     }
 
     /// Last accepted event offset, exposed for bridge timing tests.
@@ -5825,6 +5874,119 @@ impl SandboxGainChain {
         subspans: Option<&[protocol_v2::SubspanRecord]>,
         strict_output_status: bool,
     ) -> SandboxBlockStatus {
+        self.process_buses_rt_inner(
+            frames,
+            inputs,
+            outputs,
+            context,
+            subspans,
+            strict_output_status,
+            false,
+        )
+    }
+
+    /// Reads the receipt that the next publication would read, without
+    /// publishing. An accumulating host quantum consumes it at the start of
+    /// its first interval, exactly when a single-interval callback would
+    /// submit, so the child keeps a full callback period per packet.
+    ///
+    /// Call from the sole audio producer, after queueing the next packet's
+    /// transport info, and follow it with [`Self::publish_bus_buffers_rt_block`].
+    /// Only the unqualified legacy-context path is supported.
+    pub fn consume_bus_buffers_rt_receipt(&self, outputs: &[SandboxBusBuffer]) -> SandboxBusBlock {
+        let output_frames = self.last_block_frames.load(Ordering::Acquire);
+        let mut sinks = AtomicSinks(outputs);
+        let not_ready = SandboxBusBlock {
+            output_frames,
+            ready: false,
+        };
+        let Some(_submission) = self.begin_submission() else {
+            sinks.zero(output_frames.min(self.block_frames));
+            return not_ready;
+        };
+        let Some(_publication) = self.transport.begin_epoch_publication() else {
+            sinks.zero(output_frames.min(self.block_frames));
+            return not_ready;
+        };
+        if self.recovery_phase.load(Ordering::Acquire) != RECOVERY_RUNNING
+            || self.health() != PluginHealth::Available
+            || sinks.count() > MAX_AUDIO_BUSES
+        {
+            sinks.zero(output_frames.min(self.block_frames));
+            return not_ready;
+        }
+        let sequence = self
+            .input_sequence
+            .load(Ordering::Acquire)
+            .saturating_add(1);
+        let slot = sequence as usize % SANDBOX_RING_BLOCKS;
+        let context = SandboxBlockContext {
+            session_id: self.transport.session_id,
+            stream_epoch: self.stream_epoch.load(Ordering::Acquire),
+            transport_epoch: self
+                .transport
+                .try_read_transport_info(slot)
+                .map_or(0, |info| info.timeline_epoch),
+            plan_revision: 0,
+            state_epoch: 0,
+            render_start: self.render_cursor.load(Ordering::Acquire),
+            delivery_render_start: 0,
+        };
+        let previous_valid = self.last_block_valid.load(Ordering::Acquire);
+        let status = self.read_rt_receipt(
+            sequence,
+            context,
+            &mut sinks,
+            output_frames,
+            previous_valid,
+            false,
+            false,
+        );
+        SandboxBusBlock {
+            output_frames,
+            ready: status == SandboxBlockStatus::Ready,
+        }
+    }
+
+    /// Sets the packet offset added to every subsequently queued parameter and
+    /// MIDI event. An accumulating host quantum sets the frames it has already
+    /// assembled, so events stay relative to the interval that produced them.
+    pub fn set_event_offset_base(&self, frames: u32) {
+        self.event_offset_base.store(frames, Ordering::Release);
+    }
+
+    /// Publishes one accumulated packet whose receipt was consumed by
+    /// [`Self::consume_bus_buffers_rt_receipt`]. Validation, sequence and
+    /// render/delivery coordinates are those of an ordinary RT submission;
+    /// `outputs` are only cleared on refusal. Returns whether it was published.
+    pub fn publish_bus_buffers_rt_block(
+        &self,
+        frames: usize,
+        inputs: &[SandboxBusBuffer],
+        outputs: &[SandboxBusBuffer],
+    ) -> bool {
+        self.process_buses_rt_inner(
+            frames,
+            inputs,
+            &mut AtomicSinks(outputs),
+            None,
+            None,
+            false,
+            true,
+        ) == SandboxBlockStatus::Priming
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_buses_rt_inner<S: BusSources + ?Sized, O: BusSinks + ?Sized>(
+        &self,
+        frames: usize,
+        inputs: &S,
+        outputs: &mut O,
+        context: Option<SandboxBlockContext>,
+        subspans: Option<&[protocol_v2::SubspanRecord]>,
+        strict_output_status: bool,
+        defer_receipt: bool,
+    ) -> SandboxBlockStatus {
         // Check the acknowledged S+1 identity while the sequence, event
         // staging, and shared slot are still untouched. A wrong first packet
         // permanently closes this generation before it can publish anything.
@@ -6083,10 +6245,42 @@ impl SandboxGainChain {
                 );
             }
         }
+        if defer_receipt {
+            // The receipt this publication would read was already consumed.
+            self.last_block_valid.store(true, Ordering::Release);
+            return SandboxBlockStatus::Priming;
+        }
+        self.read_rt_receipt(
+            sequence,
+            context,
+            outputs,
+            output_frames,
+            previous_valid,
+            strict_output_status,
+            true,
+        )
+    }
+
+    /// Reads the fixed-latency receipt owed to the submission `sequence`.
+    /// `context` is that submission's identity; `mark_valid` records that the
+    /// submission itself completed (false when only consuming ahead of it).
+    #[allow(clippy::too_many_arguments)]
+    fn read_rt_receipt<O: BusSinks + ?Sized>(
+        &self,
+        sequence: u64,
+        context: SandboxBlockContext,
+        outputs: &mut O,
+        output_frames: usize,
+        previous_valid: bool,
+        strict_output_status: bool,
+        mark_valid: bool,
+    ) -> SandboxBlockStatus {
         let expected = sequence.saturating_sub(u64::from(SANDBOX_TRANSPORT_LATENCY_BLOCKS));
         if expected <= self.offline_render_base.load(Ordering::Acquire) {
             outputs.zero(output_frames);
-            self.last_block_valid.store(true, Ordering::Release);
+            if mark_valid {
+                self.last_block_valid.store(true, Ordering::Release);
+            }
             return SandboxBlockStatus::Priming;
         }
         self.transport.reclaim_late_output_blocks(expected);
@@ -6095,13 +6289,17 @@ impl SandboxGainChain {
         {
             self.underruns.fetch_add(1, Ordering::AcqRel);
             outputs.zero(output_frames);
-            self.last_block_valid.store(true, Ordering::Release);
+            if mark_valid {
+                self.last_block_valid.store(true, Ordering::Release);
+            }
             return SandboxBlockStatus::Failed;
         }
         if !self.transport.begin_output_read(expected) {
             self.underruns.fetch_add(1, Ordering::AcqRel);
             outputs.zero(output_frames);
-            self.last_block_valid.store(true, Ordering::Release);
+            if mark_valid {
+                self.last_block_valid.store(true, Ordering::Release);
+            }
             return SandboxBlockStatus::Failed;
         }
         let output_header = self
@@ -6121,7 +6319,9 @@ impl SandboxGainChain {
         if !previous_valid || !output_identity_matches {
             self.transport.end_output_read(expected);
             outputs.zero(output_frames);
-            self.last_block_valid.store(true, Ordering::Release);
+            if mark_valid {
+                self.last_block_valid.store(true, Ordering::Release);
+            }
             return SandboxBlockStatus::Failed;
         }
         if self.recovery_phase.load(Ordering::Acquire) == RECOVERY_AWAITING_RECEIPT
@@ -6169,7 +6369,9 @@ impl SandboxGainChain {
         }
         self.transport.end_output_read(expected);
         self.output_sequence.store(expected, Ordering::Release);
-        self.last_block_valid.store(true, Ordering::Release);
+        if mark_valid {
+            self.last_block_valid.store(true, Ordering::Release);
+        }
         SandboxBlockStatus::Ready
     }
 

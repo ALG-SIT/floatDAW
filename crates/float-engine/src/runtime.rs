@@ -1980,6 +1980,7 @@ impl RtProcessor {
                     transport_epoch: self.transport_epoch,
                 },
                 0,
+                output.len() / 2,
             );
             if let Some((transport, sample)) = self.post_render_seek_for_test.take() {
                 assert!(transport.seek(sample));
@@ -2062,6 +2063,7 @@ impl RtProcessor {
                             transport_epoch: self.transport_epoch,
                         },
                         offset,
+                        total_frames,
                     );
                 } else {
                     active.capture_master_output(chunk_output);
