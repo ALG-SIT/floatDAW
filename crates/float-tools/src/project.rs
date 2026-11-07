@@ -364,6 +364,13 @@ mod new_music_project_tests {
             .with_pitch_bend_range(12)
             .unwrap(),
         );
+        // Track groups require at least two non-Bus/non-Master members.
+        let second = float_core::TrackId::from_uuid(Uuid::new_v4());
+        old.tracks_mut().push(float_core::Track::new(
+            second,
+            float_core::TrackKind::Audio,
+            "Existing second",
+        ));
         let bus = float_core::TrackId::from_uuid(Uuid::new_v4());
         old.tracks_mut().push(float_core::Track::new(
             bus,
@@ -382,7 +389,7 @@ mod new_music_project_tests {
         .unwrap()
         .with_track_groups(vec![float_core::TrackOutputGroup {
             bus,
-            members: vec![id],
+            members: vec![id, second],
             collapsed: true,
         }])
         .unwrap();
