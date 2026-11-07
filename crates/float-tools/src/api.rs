@@ -1155,8 +1155,16 @@ impl ToolApi {
                     )
                 } else {
                     let batch = track_isolation_batch(snapshot.project(), track_id)?;
-                    let project =
-                        self.draft_project_from_snapshot(snapshot, batch, self.policy.clone())?;
+                    // Isolation only proposes changes on a detached snapshot; it must
+                    // not inherit (or change) the live caller's edit permission.
+                    let project = self.draft_project_from_snapshot(
+                        snapshot,
+                        batch,
+                        CommandPolicy::for_level(
+                            PermissionLevel::ProposeOnly,
+                            DEFAULT_MAX_BATCH_SIZE,
+                        ),
+                    )?;
                     let render = render_project(project, range, None)?;
                     (render, Some(track_id), AnalysisRenderScope::IsolatedTrack)
                 }

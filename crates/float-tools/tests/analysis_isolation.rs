@@ -104,6 +104,148 @@ fn assert_full_result(result: &float_tools::AnalyzeAudioResult, revision: u64) {
 }
 
 #[test]
+fn readonly_bulk_audio_track_analysis_preserves_live_state() {
+    assert_readonly_source_track_analysis(TrackKind::Audio);
+}
+
+#[test]
+fn readonly_bulk_midi_track_analysis_preserves_live_state() {
+    assert_readonly_source_track_analysis(TrackKind::Midi);
+}
+
+fn assert_readonly_source_track_analysis(kind: TrackKind) {
+    use float_core::{
+        BeatTick, EffectInstance, InstanceId, MidiClipContent, Note, PluginBackendKind, PluginId,
+    };
+    use serde_json::json;
+
+    let target = TrackId::from_uuid(uid(80));
+    let other = TrackId::from_uuid(uid(81));
+    let media_id = media_id(82);
+    let (clips, effects, assets, media) = if kind == TrackKind::Audio {
+        (
+            vec![clip(83, media_id, FRAMES)],
+            vec![],
+            vec![asset(media_id, "readonly")],
+            HashMap::from([(media_id, sine(220.0, 0.2, FRAMES))]),
+        )
+    } else {
+        let len = BeatTick::new(2 * float_core::TICKS_PER_QUARTER).unwrap();
+        let clip = Clip::new(
+            float_core::ClipId::from_uuid(uid(83)),
+            ClipPlacement::Musical {
+                start: BeatTick::ZERO,
+            },
+            ClipExtent::Musical { len },
+            ClipContent::Midi(MidiClipContent {
+                notes: vec![Note::new(BeatTick::ZERO, len, 60, 100)],
+                events: vec![],
+                local_start: BeatTick::ZERO,
+                local_len: len,
+            }),
+            ClipFades::default(),
+            Db::UNITY,
+        )
+        .unwrap();
+        (
+            vec![clip],
+            vec![EffectInstance::new(
+                InstanceId::from_uuid(uid(84)),
+                PluginId {
+                    backend: PluginBackendKind::BuiltIn,
+                    id: "float.synth".into(),
+                },
+                "Synth",
+                0,
+            )],
+            vec![],
+            HashMap::new(),
+        )
+    };
+    let source = project(
+        vec![
+            Track::from_parts(
+                target,
+                kind,
+                "Source",
+                clips,
+                effects,
+                vec![],
+                TrackMixState::default(),
+            ),
+            Track::with_clips(
+                other,
+                TrackKind::Audio,
+                "Already soloed",
+                vec![],
+                TrackMixState {
+                    solo: true,
+                    ..TrackMixState::default()
+                },
+            ),
+        ],
+        assets,
+    );
+    let engine = EngineService::new(float_core::CommandBus::new(source), media, 32).unwrap();
+    let (service, runtime) = EngineServiceThread::spawn(engine).unwrap();
+    drop(runtime);
+    let service = Arc::new(service);
+    let api = ToolApi::new(
+        Arc::clone(&service),
+        "readonly-source-analysis",
+        float_core::PermissionLevel::ReadOnly,
+        None,
+    );
+    let before = service.snapshot().unwrap();
+    let wire_target = json!({"type":"track", "track_id":target});
+    let bulk = api
+        .agent_call(
+            "analyze_audio_bulk",
+            json!({"targets":[wire_target], "kind":"full"}),
+        )
+        .unwrap();
+    assert_eq!(bulk["revision"], before.revision().get());
+    let measured: float_tools::AnalyzeAudioResult =
+        serde_json::from_value(bulk["results"][0].clone()).unwrap();
+    assert_full_result(&measured, before.revision().get());
+    assert_eq!(measured.render_scope, AnalysisRenderScope::IsolatedTrack);
+    assert_eq!(measured.isolated_track, Some(target));
+    assert!(
+        measured.analysis.loudness.as_ref().unwrap().true_peak_dbtp > -60.0,
+        "must measure actual source sound: {measured:?}"
+    );
+    // The single-target public caller shares the same detached isolation helper.
+    let single = api
+        .agent_call(
+            "analyze_audio",
+            json!({"target":wire_target, "kind":"full"}),
+        )
+        .unwrap();
+    assert_eq!(bulk["results"][0], single);
+    let denied = api
+        .execute_commands_at_revision(
+            Batch::new(
+                "Live edit must remain denied",
+                vec![Command::SetTrackParam(SetTrackParam {
+                    track: target,
+                    value: TrackParam::Solo(true),
+                })],
+            ),
+            before.revision().get(),
+        )
+        .unwrap_err();
+    assert_eq!(denied.code(), float_tools::ToolErrorCode::PermissionDenied);
+    let after = service.snapshot().unwrap();
+    assert_eq!(
+        after.project(),
+        before.project(),
+        "including all solo flags"
+    );
+    assert_eq!(after.revision(), before.revision());
+    assert_eq!(after.history(), before.history());
+}
+
+#[test]
 fn track_analysis_isolated_from_other_tracks_while_mix_contains_both() {
     let low_track_id = TrackId::from_uuid(uid(10));
     let high_track_id = TrackId::from_uuid(uid(11));

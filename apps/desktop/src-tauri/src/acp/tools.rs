@@ -459,6 +459,81 @@ mod tests {
     }
 
     #[test]
+    fn offline_bulk_source_tracks_dispatch_with_read_only_permissions() {
+        use float_core::{AddTrack, Batch, Command, PermissionLevel, TrackId, TrackKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (service, runtime, _) =
+            float_tools::open_project_service(dir.path(), "bulk-source-read-only").unwrap();
+        drop(runtime);
+        let writer = ToolApi::new(
+            Arc::clone(&service),
+            "setup",
+            PermissionLevel::ExecuteSafe,
+            None,
+        );
+        let midi = TrackId::from_uuid(uuid::Uuid::from_u128(802));
+        let len = float_core::BeatTick::new(float_core::TICKS_PER_QUARTER).unwrap();
+        writer
+            .execute_commands(Batch::new(
+                "Fixture source track",
+                vec![
+                    Command::AddTrack(AddTrack {
+                        id: midi,
+                        kind: TrackKind::Midi,
+                        name: "MIDI".into(),
+                    }),
+                    Command::AddClip(float_core::AddClip {
+                        track: midi,
+                        clip: float_core::ClipId::from_uuid(uuid::Uuid::from_u128(803)),
+                        placement: float_core::ClipPlacement::Musical {
+                            start: float_core::BeatTick::ZERO,
+                        },
+                        extent: float_core::ClipExtent::Musical { len },
+                        content: float_core::ClipContent::Midi(float_core::MidiClipContent {
+                            notes: vec![],
+                            events: vec![],
+                            local_start: float_core::BeatTick::ZERO,
+                            local_len: len,
+                        }),
+                    }),
+                ],
+            ))
+            .unwrap();
+        let before = service.snapshot().unwrap();
+        let api = Arc::new(ToolApi::new(
+            Arc::clone(&service),
+            "bulk-source-read-only",
+            PermissionLevel::ReadOnly,
+            None,
+        ));
+        let gate = Gate {
+            api: Some(api),
+            ..Gate::default()
+        };
+        let result = gate.call(
+            "analyze_audio_bulk",
+            json!({
+                "targets":[{"type":"track","track_id":midi}],
+                "kind":"full", "range":{"start_sample":0,"end_sample":128}
+            }),
+        );
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let value = result.structured_content.unwrap();
+        assert_eq!(value["revision"], before.revision().get());
+        assert_eq!(value["results"].as_array().unwrap().len(), 1);
+        for (result, target) in value["results"].as_array().unwrap().iter().zip([midi]) {
+            assert_eq!(result["target"]["track_id"], json!(target));
+            assert_eq!(result["revision"], before.revision().get());
+            assert_eq!(result["render_scope"], "isolated_track");
+        }
+        let after = service.snapshot().unwrap();
+        assert_eq!(after.project(), before.project());
+        assert_eq!(after.revision(), before.revision());
+        assert_eq!(after.history(), before.history());
+    }
+
+    #[test]
     fn analysis_jobs_are_visible_and_dispatch_with_read_only_permissions() {
         let dir = tempfile::tempdir().unwrap();
         let (service, runtime, _) =
