@@ -1,6 +1,154 @@
 use super::ordinary_editing_tests::{context, policy};
 use super::*;
 
+#[test]
+fn music_native_self_clap_audio_bus_master_prefix_pcm() {
+    for location in [0, 2, 3] {
+        let (base, _, _, _, _) = production_fixture(false);
+        let (_, media, _, source) = track_fader_fixture();
+        let instance = InstanceId::from_uuid(uuid::Uuid::from_u128(0xfac0 + location as u128));
+        let mut comp = EffectInstance::new(
+            instance,
+            PluginId {
+                backend: PluginBackendKind::Clap,
+                id: "dev.floatdaw.self-comp".into(),
+            },
+            "native comp",
+            0,
+        );
+        comp.set_param("threshold_db".into(), 0.0);
+        let tracks = base
+            .tracks()
+            .iter()
+            .enumerate()
+            .map(|(index, track)| {
+                Track::from_parts(
+                    track.id(),
+                    track.kind(),
+                    track.name(),
+                    track.clips().to_vec(),
+                    if index == location {
+                        vec![comp.clone()]
+                    } else {
+                        track.chain().to_vec()
+                    },
+                    vec![],
+                    TrackMixState::default(),
+                )
+            })
+            .collect();
+        let project = Project::new(
+            base.meta().clone(),
+            tracks,
+            base.mixer().clone(),
+            base.pool().to_vec(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = EngineService::new_music_making_with_plugin_exclusions(
+            CommandBus::new(project),
+            media,
+            16,
+            dir.path(),
+            vec![],
+        )
+        .unwrap();
+        service
+            .apply_batch(
+                Batch::new(
+                    "native comp lane",
+                    points(&format!("{}:makeup_gain_db", instance.as_uuid()), false),
+                ),
+                context(),
+            )
+            .unwrap();
+        let lag = match location {
+            0 => 320,
+            2 => 384,
+            _ => 192,
+        };
+        let mut rt = service.take_rt_processor().unwrap();
+        let actual = render(&service, &mut rt, 0);
+        for frame in lag..1024 {
+            let content = frame - lag;
+            let db = if content < 37 {
+                0.0
+            } else if content < 149 {
+                -6.0
+            } else {
+                -3.0
+            };
+            let gain = 10.0_f64.powf(db / 20.0) as f32;
+            let multiplier = match location {
+                0 => 1.0 + 2.0 * gain,
+                2 => 2.0 + gain,
+                _ => 3.0 * gain,
+            };
+            for ch in 0..2 {
+                assert!(
+                    (actual[frame * 2 + ch] - source[content * 2 + ch] * multiplier).abs() < 2e-6,
+                    "native location {location} frame {frame}"
+                );
+            }
+        }
+        assert_eq!(rt.worker_rendered_track_count(), 0);
+    }
+}
+
+#[test]
+fn music_native_self_clap_midi_without_instrument_rejected() {
+    let (base, media) = music_flow_project(false, true, false, false, false);
+    let instance = InstanceId::from_uuid(uuid::Uuid::from_u128(0xfad0));
+    let mut comp = EffectInstance::new(
+        instance,
+        PluginId {
+            backend: PluginBackendKind::Clap,
+            id: "dev.floatdaw.self-comp".into(),
+        },
+        "native comp",
+        0,
+    );
+    comp.set_param("threshold_db".into(), 0.0);
+    let tracks = base
+        .tracks()
+        .iter()
+        .map(|track| {
+            Track::from_parts(
+                track.id(),
+                track.kind(),
+                track.name(),
+                track.clips().to_vec(),
+                if track.kind() == TrackKind::Midi {
+                    vec![comp.clone()]
+                } else {
+                    track.chain().to_vec()
+                },
+                vec![],
+                TrackMixState::default(),
+            )
+        })
+        .collect();
+    let project = Project::new(
+        base.meta().clone(),
+        tracks,
+        base.mixer().clone(),
+        base.pool().to_vec(),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        EngineService::new_music_making_with_plugin_exclusions(
+            CommandBus::new(project),
+            media,
+            16,
+            dir.path(),
+            vec![]
+        )
+        .is_err(),
+        "a note-only track with no hosted instrument is not qualified"
+    );
+}
+
 fn service() -> (EngineService, tempfile::TempDir, Vec<f32>) {
     let (project, _, _, _, _) = production_fixture(false);
     let (_, media, _, source) = track_fader_fixture();

@@ -1963,30 +1963,60 @@ impl GraphCompiler {
                                         && effect.stable_slot_id() == stable_slot_id
                                         && effect.plugin_id() == plugin_id
                                 });
-                                let metadata = float_core::builtin_effect_parameters(&plugin_id.id)
-                                    .and_then(|parameters| {
-                                        parameters.iter().find(|parameter| parameter.id == param_id)
+                                let metadata = music_fixed_parameter_bounds(plugin_id, param_id)
+                                    .or_else(|| {
+                                        if self.profile != CompileProfile::SemanticMusicMaking {
+                                            return None;
+                                        }
+                                        let raw = match plugin_id.backend {
+                                            float_core::PluginBackendKind::Vst3 => {
+                                                param_id.strip_prefix("vst3:").unwrap_or(param_id)
+                                            }
+                                            float_core::PluginBackendKind::Au => {
+                                                param_id.strip_prefix("au:").unwrap_or(param_id)
+                                            }
+                                            _ => return None,
+                                        };
+                                        raw.parse::<u32>().ok()?;
+                                        Some(
+                                            if plugin_id.backend
+                                                == float_core::PluginBackendKind::Vst3
+                                            {
+                                                (0.0, 1.0)
+                                            } else {
+                                                (-f64::MAX, f64::MAX)
+                                            },
+                                        )
                                     });
                                 effect.is_some()
-                                    && plugin_id.backend == float_core::PluginBackendKind::BuiltIn
                                     && (if self.profile == CompileProfile::SemanticMusicMaking {
-                                        music_builtin_automation_parameter_is_safe(
-                                            &plugin_id.id,
-                                            param_id,
-                                        )
+                                        metadata.is_some()
                                     } else {
-                                        track.kind() == TrackKind::Audio
+                                        plugin_id.backend == float_core::PluginBackendKind::BuiltIn
+                                            && track.kind() == TrackKind::Audio
                                             && plugin_id.id == "float.comp"
                                             && param_id == "makeup_gain_db"
                                     })
-                                    && metadata.is_some_and(|parameter| {
+                                    && metadata.is_some_and(|(min, max)| {
                                         lane.points().iter().all(|point| {
                                             point.value.is_finite()
-                                                && (parameter.min..=parameter.max)
-                                                    .contains(&point.value)
+                                                && (min..=max).contains(&point.value)
                                         })
                                     })
-                                    && plugin_targets.insert((*instance_id, param_id.clone()))
+                                    && plugin_targets.insert((
+                                        *instance_id,
+                                        match plugin_id.backend {
+                                            float_core::PluginBackendKind::Vst3 => param_id
+                                                .strip_prefix("vst3:")
+                                                .unwrap_or(param_id)
+                                                .to_owned(),
+                                            float_core::PluginBackendKind::Au => param_id
+                                                .strip_prefix("au:")
+                                                .unwrap_or(param_id)
+                                                .to_owned(),
+                                            _ => param_id.clone(),
+                                        },
+                                    ))
                             }
                             AutomationTarget::TrackPan { track: target } => {
                                 let valid = matches!(
@@ -2779,6 +2809,37 @@ impl GraphCompiler {
             } else {
                 None
             };
+            // Catalog validation precedes any lane setter, especially on an adopted
+            // live native instance. Provisional shape admission above is not permission.
+            if self.profile == CompileProfile::SemanticMusicMaking {
+                for lane in track
+                    .automation()
+                    .iter()
+                    .filter(|lane| lane.state() == &AutomationLaneState::Active)
+                {
+                    if let AutomationTarget::Plugin {
+                        instance_id,
+                        param_id,
+                        ..
+                    } = lane.target()
+                    {
+                        let valid = processors
+                            .iter()
+                            .find(|p| p.instance_id == *instance_id)
+                            .is_some_and(|p| {
+                                lane.points().iter().all(|point| {
+                                    p.music_parameter_value_is_safe(param_id, point.value)
+                                })
+                            });
+                        if !valid {
+                            return Err(GraphCompileError::UnsupportedProfile {
+                                feature: "Music parameter capability",
+                                reason: "exact native ID, realtime writable capability and actual value domain are required",
+                            });
+                        }
+                    }
+                }
+            }
             let mut automation = Vec::new();
             let mut track_automation = Vec::new();
             for lane in track
@@ -2832,12 +2893,14 @@ impl GraphCompiler {
                             }
                             continue;
                         }
-                        if processors[processor].set_parameter_rt(
-                            hosted_chain.as_deref(),
-                            param_id,
-                            points[0].value,
-                            0,
-                        ) {
+                        if self.profile == CompileProfile::SemanticMusicMaking
+                            || processors[processor].set_parameter_rt(
+                                hosted_chain.as_deref(),
+                                param_id,
+                                points[0].value,
+                                0,
+                            )
+                        {
                             automation.push(CompiledAutomation {
                                 processor,
                                 parameter: param_id.clone(),
@@ -3114,6 +3177,7 @@ impl GraphCompiler {
             tracks.push(CompiledTrack {
                 staged,
                 input_lag: AtomicU32::new(0),
+                native_automation_epoch: AtomicU64::new(0),
                 main_output_delay: crate::bus_stage::RouteDelay::new(
                     crate::bus_stage::RouteDelay::MAX_DELAY_FRAMES,
                 ),
@@ -4554,7 +4618,7 @@ impl CompiledGraph {
             CompiledProcessorKind::Hosted { kind, .. } => kind
                 .parameter_id(parameter)
                 .map(RtPluginParameter::ClapParamId),
-            CompiledProcessorKind::SandboxGain(_) => {
+            CompiledProcessorKind::SandboxGain(chain) => {
                 let id = if parameter == "gain" {
                     0
                 } else {
@@ -4565,8 +4629,16 @@ impl CompiledGraph {
                         .parse()
                         .ok()?
                 };
-                // Both sandbox backends consume the same numeric event address.
-                Some(RtPluginParameter::Vst3ParamId(id))
+                Some(
+                    if chain.plugin_parameters().iter().any(|p| {
+                        p.id == id
+                            && p.value_domain == float_plugin_sandbox::SandboxParameterDomain::Plain
+                    }) {
+                        RtPluginParameter::AuParamId(id)
+                    } else {
+                        RtPluginParameter::Vst3ParamId(id)
+                    },
+                )
             }
         }
     }
@@ -7081,6 +7153,11 @@ impl CompiledGraph {
         let render_frame_base =
             self.record_render_time(timeline_start, output.len() / 2, transport);
         let transport_info = self.transport_info(timeline_start, transport);
+        for track in &self.tracks {
+            track
+                .native_automation_epoch
+                .store(transport.timeline_epoch, Ordering::Release);
+        }
         let block = BlockRenderContext {
             timeline_start,
             render_frame_base,
@@ -7189,10 +7266,11 @@ impl CompiledGraph {
                     if track.hosted_chain.is_some() {
                         track.render_hosted_input_sample(
                             timeline_sample,
+                            &self.transport_map,
+                            render_frame,
                             frame_offset,
                             self.note_chase_enabled.load(Ordering::Relaxed),
-                            idle,
-                            offline,
+                            SourceRenderMode { idle, offline },
                         );
                     } else if let Some(staged) = &track.staged {
                         let source_sample = self
@@ -7345,7 +7423,14 @@ impl CompiledGraph {
                 let master = &self.tracks[master_index];
                 let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
                 if master.hosted_chain.is_some() {
-                    master.set_hosted_input_sample(timeline_sample, frame, left, right);
+                    master.set_hosted_input_sample(
+                        timeline_sample,
+                        &self.transport_map,
+                        render_frame_base + frame as u64,
+                        frame,
+                        left,
+                        right,
+                    );
                 } else if let Some(staged) = &master.staged {
                     master.apply_staged_foreign_automation(
                         master,
@@ -7464,7 +7549,14 @@ impl CompiledGraph {
             }
             let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
             if track.hosted_chain.is_some() {
-                track.set_hosted_input_sample(timeline_sample, frame, left, right);
+                track.set_hosted_input_sample(
+                    timeline_sample,
+                    &self.transport_map,
+                    render_frame_base + frame as u64,
+                    frame,
+                    left,
+                    right,
+                );
             } else if let Some(staged) = &track.staged {
                 track.process_staged_input_prefix(
                     staged,
@@ -8261,10 +8353,8 @@ impl CompiledGraph {
                 value,
                 write,
             } => {
-                let Some(name) = parameter.builtin_id() else {
-                    return false;
-                };
                 matches!(write, AutomationWrite::Touch | AutomationWrite::TouchEnd)
+                    && value.is_finite()
                     && self.tracks.iter().any(|track| {
                         track
                             .processors
@@ -8272,16 +8362,21 @@ impl CompiledGraph {
                             .enumerate()
                             .any(|(index, processor)| {
                                 processor.instance_id == instance
-                                    && matches!(
-                                        processor.processor,
-                                        CompiledProcessorKind::BuiltIn(_)
-                                    )
-                                    && !processor.parameter_affects_latency(name)
-                                    && float_core::builtin_effect_parameters(&processor.plugin_id)
-                                        .and_then(|catalog| catalog.iter().find(|p| p.id == name))
-                                        .is_some_and(|p| (p.min..=p.max).contains(&value))
                                     && track.automation.iter().any(|lane| {
-                                        lane.processor == index && lane.parameter == name
+                                        lane.processor == index
+                                            && processor
+                                                .music_rt_parameter_domain_matches(parameter)
+                                            && (parameter.builtin_id()
+                                                == Some(lane.parameter.as_str())
+                                                || lane.matches_rt_parameter(parameter)
+                                                || processor.matches_hosted_automation_parameter(
+                                                    parameter,
+                                                    &lane.parameter,
+                                                ))
+                                            && processor.music_parameter_value_is_safe(
+                                                &lane.parameter,
+                                                value,
+                                            )
                                     })
                             })
                     })
@@ -9107,6 +9202,7 @@ struct CompiledTrack {
     staged: Option<StagedChain>,
     /// Timeline lag of the signal entering this track's chain, for route PDC.
     input_lag: AtomicU32,
+    native_automation_epoch: AtomicU64,
     /// Delay applied only to this track's direct mix output; sends use edge delays.
     main_output_delay: crate::bus_stage::RouteDelay,
     /// Early taps and output alignment for a track that feeds plug-in bus routes.
@@ -9165,6 +9261,42 @@ struct CompiledTrack {
 // Catalog entries are scalar RT setters, not sample/media or lifecycle commands.
 // Limiter lookahead is the one catalog setter which changes reported latency;
 // reject it before candidate publication, including in otherwise-safe batches.
+fn music_fixed_parameter_bounds(
+    plugin: &float_core::PluginId,
+    parameter: &str,
+) -> Option<(f64, f64)> {
+    music_fixed_bounds(plugin.backend, &plugin.id, parameter)
+}
+
+fn music_fixed_bounds(
+    backend: float_core::PluginBackendKind,
+    plugin: &str,
+    parameter: &str,
+) -> Option<(f64, f64)> {
+    use float_core::PluginBackendKind;
+    match backend {
+        PluginBackendKind::BuiltIn
+            if music_builtin_automation_parameter_is_safe(plugin, parameter) =>
+        {
+            float_core::builtin_effect_parameters(plugin)?
+                .iter()
+                .find(|p| p.id == parameter)
+                .map(|p| (p.min, p.max))
+        }
+        PluginBackendKind::Clap => {
+            let catalog = match HostedProcessorKind::from_plugin_id(plugin)? {
+                HostedProcessorKind::Eq => float_dsp::EQ_PARAMETERS,
+                HostedProcessorKind::Compressor => float_dsp::COMPRESSOR_PARAMETERS,
+            };
+            catalog
+                .iter()
+                .find(|p| p.id == parameter)
+                .map(|p| (p.min, p.max))
+        }
+        _ => None,
+    }
+}
+
 fn music_builtin_automation_parameter_is_safe(plugin: &str, parameter: &str) -> bool {
     !matches!((plugin, parameter), ("float.limiter", "lookahead_ms"))
         && float_core::builtin_effect_parameters(plugin)
@@ -9758,6 +9890,16 @@ impl CompiledTrack {
                     CompiledProcessorKind::SandboxGain(_)
                 )
         }) {
+            let CompiledProcessorKind::SandboxGain(chain) =
+                &self.processors[lane.processor].processor
+            else {
+                continue;
+            };
+            if !chain
+                .automation_epoch_is_ready(self.native_automation_epoch.load(Ordering::Acquire))
+            {
+                continue;
+            }
             let lag = track
                 .input_lag
                 .load(Ordering::Acquire)
@@ -9811,6 +9953,8 @@ impl CompiledTrack {
     fn set_hosted_input_sample(
         &self,
         timeline_sample: i64,
+        transport_map: &crate::transport_map::TransportMap,
+        render_frame: u64,
         frame_offset: usize,
         left: f32,
         right: f32,
@@ -9819,10 +9963,16 @@ impl CompiledTrack {
             return;
         };
         for lane in &self.automation {
-            if let Some(value) = lane.rendered_value(
-                self.processor_content_sample(timeline_sample, lane.processor)
-                    .max(0) as u64,
-            ) {
+            let lag = self
+                .input_lag
+                .load(Ordering::Acquire)
+                .saturating_add(chain_prefix_latency(self, lane.processor));
+            let content = transport_map.lookup(render_frame, lag).unwrap_or_else(|| {
+                crate::transport_map::TransportMap::signed_projection(timeline_sample, lag)
+            });
+            if let Ok(content) = u64::try_from(content)
+                && let Some(value) = lane.rendered_value(content)
+            {
                 self.processors[lane.processor].set_parameter_rt(
                     Some(chain),
                     &lane.parameter,
@@ -9837,11 +9987,13 @@ impl CompiledTrack {
     fn render_hosted_input_sample(
         &self,
         timeline_sample: i64,
+        transport_map: &crate::transport_map::TransportMap,
+        render_frame: u64,
         frame_offset: usize,
         note_chase_enabled: bool,
-        idle: bool,
-        offline: bool,
+        mode: SourceRenderMode,
     ) {
+        let SourceRenderMode { idle, offline } = mode;
         let Some(chain) = &self.hosted_chain else {
             return;
         };
@@ -9851,8 +10003,14 @@ impl CompiledTrack {
         {
             self.initialize_pitch_bend_range(0);
         }
-        let source_sample = timeline_sample
-            .saturating_sub(i64::from(self.compensated_delay.load(Ordering::Acquire)));
+        let source_sample = transport_map
+            .lookup(render_frame, self.input_lag.load(Ordering::Acquire))
+            .unwrap_or_else(|| {
+                crate::transport_map::TransportMap::signed_projection(
+                    timeline_sample,
+                    self.input_lag.load(Ordering::Acquire),
+                )
+            });
         if !idle {
             self.queue_external_midi_events(source_sample, frame_offset, note_chase_enabled);
             for clip in &self.clips {
@@ -9865,10 +10023,16 @@ impl CompiledTrack {
             }
         }
         for lane in &self.automation {
-            if let Some(value) = lane.rendered_value(
-                self.processor_content_sample(timeline_sample, lane.processor)
-                    .max(0) as u64,
-            ) {
+            let lag = self
+                .input_lag
+                .load(Ordering::Acquire)
+                .saturating_add(chain_prefix_latency(self, lane.processor));
+            let content = transport_map.lookup(render_frame, lag).unwrap_or_else(|| {
+                crate::transport_map::TransportMap::signed_projection(timeline_sample, lag)
+            });
+            if let Ok(content) = u64::try_from(content)
+                && let Some(value) = lane.rendered_value(content)
+            {
                 self.processors[lane.processor].set_parameter_rt(
                     Some(chain),
                     &lane.parameter,
@@ -10808,6 +10972,69 @@ impl CompiledProcessor {
         self.bypassed.store(bypassed, Ordering::Release);
     }
 
+    fn music_rt_parameter_domain_matches(
+        &self,
+        parameter: crate::event::RtPluginParameter,
+    ) -> bool {
+        use crate::event::RtPluginParameter;
+        use float_plugin_sandbox::SandboxParameterDomain;
+        match (&self.processor, parameter) {
+            (CompiledProcessorKind::BuiltIn(_), _) => parameter.builtin_id().is_some(),
+            (CompiledProcessorKind::Hosted { .. }, RtPluginParameter::ClapParamId(_)) => true,
+            (CompiledProcessorKind::SandboxGain(chain), RtPluginParameter::AuParamId(id)) => chain
+                .plugin_parameters()
+                .iter()
+                .any(|p| p.id == id && p.value_domain == SandboxParameterDomain::Plain),
+            (CompiledProcessorKind::SandboxGain(chain), RtPluginParameter::Vst3ParamId(id)) => {
+                chain
+                    .plugin_parameters()
+                    .iter()
+                    .any(|p| p.id == id && p.value_domain == SandboxParameterDomain::Normalized)
+            }
+            _ => false,
+        }
+    }
+
+    fn music_parameter_value_is_safe(&self, parameter: &str, value: f64) -> bool {
+        let backend = match self.processor {
+            CompiledProcessorKind::BuiltIn(_) => float_core::PluginBackendKind::BuiltIn,
+            CompiledProcessorKind::Hosted { .. } => float_core::PluginBackendKind::Clap,
+            CompiledProcessorKind::SandboxGain(ref chain) => {
+                let raw = parameter
+                    .strip_prefix("vst3:")
+                    .or_else(|| parameter.strip_prefix("au:"))
+                    .unwrap_or(parameter);
+                let Ok(id) = raw.parse::<u32>() else {
+                    return false;
+                };
+                return chain
+                    .plugin_parameters()
+                    .iter()
+                    .find(|p| p.id == id)
+                    .is_some_and(|p| {
+                        use float_plugin_sandbox::SandboxParameterDomain;
+                        let domain_matches = match p.value_domain {
+                            SandboxParameterDomain::Normalized => !parameter.starts_with("au:"),
+                            SandboxParameterDomain::Plain => {
+                                !parameter.starts_with("vst3:") && !chain.accepts_midi()
+                            }
+                            SandboxParameterDomain::Unknown => false,
+                        };
+                        domain_matches
+                            && p.native_flags.is_some()
+                            && p.automatable
+                            && !p.read_only
+                            && value.is_finite()
+                            && p.min_plain.is_finite()
+                            && p.max_plain.is_finite()
+                            && (p.min_plain..=p.max_plain).contains(&value)
+                    });
+            }
+        };
+        music_fixed_bounds(backend, &self.plugin_id, parameter)
+            .is_some_and(|(min, max)| value.is_finite() && (min..=max).contains(&value))
+    }
+
     fn set_parameter_event_rt(
         &self,
         hosted_chain: Option<&RetainedClapChain>,
@@ -10870,7 +11097,10 @@ impl CompiledProcessor {
             CompiledProcessorKind::SandboxGain(processor) => {
                 let parameter_id = if parameter == "gain" {
                     0
-                } else if let Some(id_str) = parameter.strip_prefix("vst3:") {
+                } else if let Some(id_str) = parameter
+                    .strip_prefix("vst3:")
+                    .or_else(|| parameter.strip_prefix("au:"))
+                {
                     let Ok(id) = id_str.parse::<u32>() else {
                         return false;
                     };

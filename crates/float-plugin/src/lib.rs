@@ -2449,6 +2449,11 @@ impl PluginBackend for Vst3Backend {
         } else if id.id == "mock.vst3.gain" {
             let parameters =
                 build_static_parameters(&[float_plugin_sandbox::SandboxParameterInfo {
+                    value_domain: float_plugin_sandbox::SandboxParameterDomain::Unknown,
+                    native_flags: None,
+                    automatable: false,
+                    read_only: true,
+                    can_ramp: false,
                     id: 0,
                     name: "Gain".to_owned(),
                     step_count: 0,
@@ -2923,6 +2928,11 @@ mod tests {
     #[test]
     fn foreign_parameter_units_match_the_exchanged_value_domain() {
         let info = float_plugin_sandbox::SandboxParameterInfo {
+            value_domain: float_plugin_sandbox::SandboxParameterDomain::Unknown,
+            native_flags: None,
+            automatable: false,
+            read_only: true,
+            can_ramp: false,
             id: 1,
             name: "Frequency".to_owned(),
             step_count: 0,

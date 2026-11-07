@@ -1803,6 +1803,7 @@ dependencies = [
  "basedrop",
  "blake3",
  "cpal",
+ "float-au",
  "float-clap-host-adapter",
  "float-core",
  "float-dsp",

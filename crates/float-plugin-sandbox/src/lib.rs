@@ -1648,9 +1648,41 @@ impl Drop for SandboxEditorRestoreGuard<'_> {
     }
 }
 
+/// Numeric domain actually consumed by the native process API.
+#[derive(serde::Deserialize, serde::Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxParameterDomain {
+    /// Legacy or unavailable capability; never admit automation.
+    #[default]
+    Unknown,
+    /// VST3 normalized values, including the endpoints zero and one.
+    Normalized,
+    /// Audio Unit native plain values.
+    Plain,
+}
+
+fn parameter_read_only_default() -> bool {
+    true
+}
+
 /// Parameter metadata exposed from a plugin instance.
 #[derive(serde::Deserialize, serde::Serialize, Clone, Debug, PartialEq)]
 pub struct SandboxParameterInfo {
+    /// Actual native value domain; absent old READY metadata fails closed.
+    #[serde(default)]
+    pub value_domain: SandboxParameterDomain,
+    /// Original backend parameter flags, absent when the native query failed.
+    #[serde(default)]
+    pub native_flags: Option<u32>,
+    /// Explicit backend permission for realtime automation.
+    #[serde(default)]
+    pub automatable: bool,
+    /// Whether realtime writes are forbidden or unknown.
+    #[serde(default = "parameter_read_only_default")]
+    pub read_only: bool,
+    /// AU native ramp capability; false is not a claim of ramp support.
+    #[serde(default)]
+    pub can_ramp: bool,
     /// Numeric parameter ID.
     pub id: u32,
     /// Human-readable name.
@@ -4963,6 +4995,25 @@ impl SandboxGainChain {
         }
     }
 
+    /// Whether generated lane values can be applied without retirement by a native
+    /// epoch reset. A first epoch needs no reset; changed epochs replay their lane
+    /// after reset acknowledgement, never as unreceipted manual controls.
+    pub fn automation_epoch_is_ready(&self, epoch: u64) -> bool {
+        !self.cross_process
+            || self
+                .transport
+                .atomic_u32(EPOCH_ACCEPTED_VALID)
+                .load(Ordering::Acquire)
+                == 0
+            || (self
+                .transport
+                .atomic_u64(EPOCH_ACCEPTED_TARGET)
+                .load(Ordering::Acquire)
+                == epoch
+                && self.transport.pending_epoch_reset().is_none()
+                && self.transport.epoch_gate().load(Ordering::Acquire) & EPOCH_GATE_BARRIER == 0)
+    }
+
     /// Applies one sample-accurate parameter event without allocation or locks.
     pub fn push_parameter_event(&self, event: SandboxParameterEvent) -> bool {
         if !matches!(
@@ -7077,7 +7128,28 @@ pub fn run_vst3_latency_fixture_child(
     // acknowledgement and the default (fixed-size) subspan qualification.
     let ready = ReadyMessage {
         latency,
-        parameters: Vec::new(),
+        parameters: [0, 1, 2, 7]
+            .into_iter()
+            .map(|id| SandboxParameterInfo {
+                id,
+                name: format!("owned protocol parameter {id}"),
+                step_count: 0,
+                default_value: 1.0,
+                default_plain: 1.0,
+                unit: "normalized".into(),
+                min_plain: 0.0,
+                max_plain: 1.0,
+                value_domain: SandboxParameterDomain::Normalized,
+                native_flags: if id == 2 {
+                    None
+                } else {
+                    Some(if id == 1 { 2 } else { 1 })
+                },
+                automatable: id != 1 && id != 2,
+                read_only: id == 1 || id == 2,
+                can_ramp: false,
+            })
+            .collect(),
         bus_inputs: default_bus_descriptors(SandboxBusDirection::Input, true),
         bus_outputs: default_bus_descriptors(SandboxBusDirection::Output, true),
         accepts_midi: false,
@@ -7393,7 +7465,7 @@ fn run_audio_child_with_delay<D: ChildDelayLine>(
             .input_frame_count(sequence as usize % SANDBOX_RING_BLOCKS)
             .load(Ordering::Acquire)
             .min(MAX_SANDBOX_BLOCK_FRAMES as u32) as usize;
-        let gain = if context_gain_probe {
+        let gain = if context_gain_probe || native_fixture {
             let mut notes = [SandboxMidiEvent {
                 sample_offset: 0,
                 data: [0; 3],
@@ -7412,6 +7484,18 @@ fn run_audio_child_with_delay<D: ChildDelayLine>(
                     {
                         if params[event_index].parameter_id == 0 {
                             probe_gain = params[event_index].value as f32;
+                        }
+                        #[cfg(all(feature = "vst3-latency-fixture", feature = "vst3-child"))]
+                        if native_fixture && params[event_index].parameter_id == 7 {
+                            // Controlled reported-latency fault; never a claim of dynamic PDC.
+                            admit_vst3_ready_latency(
+                                &transport,
+                                if params[event_index].value > 0.5 {
+                                    64
+                                } else {
+                                    fixture_latency.unwrap_or(0)
+                                },
+                            );
                         }
                         event_index += 1;
                     }
@@ -7533,7 +7617,7 @@ fn run_audio_child_with_delay<D: ChildDelayLine>(
                 {
                     let sample = frame * CHANNELS + channel;
                     let input = transport.read_v2_f32(plane + frame * 4);
-                    let sample_gain = if context_gain_probe {
+                    let sample_gain = if context_gain_probe || native_fixture {
                         *probe_frame_gain * context_gain
                     } else {
                         span_gain
@@ -8347,7 +8431,13 @@ fn run_vst3_processor_worker(
                     },
                 }
             });
-        for (span_index, span) in subspans.iter().enumerate() {
+        for (span_index, span) in native_parameter_subspans(
+            subspans,
+            events.parameter_events(),
+            transport_info.sample_rate,
+        )
+        .enumerate()
+        {
             let start = span.frame_offset as usize;
             let end = start + span.frames as usize;
             let beat = f64::from_bits(span.beat_f64_bits);
@@ -8383,7 +8473,7 @@ fn run_vst3_processor_worker(
                 restores,
                 events.parameter_events(),
                 events.midi_events(),
-                *span,
+                span,
                 &transport,
                 sequence,
             )?;
@@ -8442,6 +8532,53 @@ fn run_vst3_processor_worker(
         last_sequence = sequence;
     }
     Ok(())
+}
+
+// Internal native rendering boundaries, not parent transport/loop qualification.
+// Some valid VST3 processors (including SDK AGain) consume only the last point
+// in a process call. Preserve sample time by never spanning a parameter edge.
+#[cfg(feature = "vst3-child")]
+fn native_parameter_subspans<'a>(
+    spans: &'a [protocol_v2::SubspanRecord],
+    parameters: &'a [InputParamEvent],
+    sample_rate: f64,
+) -> impl Iterator<Item = protocol_v2::SubspanRecord> + 'a {
+    spans.iter().flat_map(move |original| {
+        let mut cursor = original.frame_offset;
+        let end = cursor + original.frames;
+        std::iter::from_fn(move || {
+            if cursor >= end {
+                return None;
+            }
+            let next = parameters
+                .iter()
+                .enumerate()
+                .filter(|(index, event)| {
+                    parameters[..*index]
+                        .iter()
+                        .rev()
+                        .find(|previous| previous.parameter_id == event.parameter_id)
+                        .is_none_or(|previous| previous.value.to_bits() != event.value.to_bits())
+                })
+                .map(|(_, e)| e.sample_offset.max(0) as u32)
+                .filter(|offset| *offset > cursor && *offset < end)
+                .min()
+                .unwrap_or(end);
+            let delta = cursor - original.frame_offset;
+            let span = protocol_v2::SubspanRecord {
+                frame_offset: cursor,
+                frames: next - cursor,
+                content_start: original.content_start.saturating_add(i64::from(delta)),
+                beat_f64_bits: (f64::from_bits(original.beat_f64_bits)
+                    + f64::from(delta) * f64::from_bits(original.tempo_f64_bits)
+                        / (sample_rate * 60.0))
+                    .to_bits(),
+                ..*original
+            };
+            cursor = next;
+            Some(span)
+        })
+    })
 }
 
 #[cfg(feature = "vst3-child")]
@@ -9148,6 +9285,11 @@ pub fn run_vst3_audio_child_with_options(
                 .to_string_lossy()
                 .into_owned();
             params.push(SandboxParameterInfo {
+                value_domain: SandboxParameterDomain::Normalized,
+                native_flags: Some(info.flags as u32),
+                automatable: info.flags & 1 != 0,
+                read_only: info.flags & 2 != 0,
+                can_ramp: false,
                 id: info.id,
                 name,
                 step_count: info.step_count,
@@ -10205,6 +10347,17 @@ pub fn run_au_audio_child_with_options(
         .parameters()
         .iter()
         .map(|parameter| SandboxParameterInfo {
+            value_domain: SandboxParameterDomain::Plain,
+            native_flags: parameter.native_flags,
+            automatable: parameter
+                .native_flags
+                .is_some_and(|flags| flags & (1 << 31) != 0 && flags & (1 << 24) == 0),
+            read_only: parameter
+                .native_flags
+                .is_none_or(|flags| flags & (1 << 31) == 0),
+            can_ramp: parameter
+                .native_flags
+                .is_some_and(|flags| flags & (1 << 25) != 0),
             id: parameter.id,
             name: parameter.name.clone(),
             step_count: 0,
@@ -19067,6 +19220,11 @@ mod parameter_domain_wire_regressions {
     use super::*;
     fn parameter(id: u32, min: f64, max: f64) -> SandboxParameterInfo {
         SandboxParameterInfo {
+            value_domain: SandboxParameterDomain::Unknown,
+            native_flags: None,
+            automatable: false,
+            read_only: true,
+            can_ramp: false,
             id,
             name: "domain".into(),
             step_count: 0,

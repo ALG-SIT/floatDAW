@@ -789,6 +789,8 @@ impl AuDescriptor {
 /// Minimal AU parameter metadata.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AuParameter {
+    /// Native AudioUnitParameterInfo flags, absent if that property query failed.
+    pub native_flags: Option<u32>,
     /// Numeric AudioUnit parameter id.
     pub id: u32,
     /// Human-readable name reported by the component.
@@ -1087,6 +1089,8 @@ pub fn scan_components() -> Result<Vec<AuDescriptor>, AuError> {
 /// One initialized AU processor: effect, instrument, or MIDI processor.
 pub struct AuProcessor {
     owner: Arc<AuProcessorOwner>,
+    pending_parameters: Vec<(u32, u32, f64)>,
+    transport_context: AuTransportContext,
 }
 
 /// Render context requested before an Audio Unit initializes its resources.
@@ -1253,6 +1257,8 @@ impl AuProcessor {
             platform::AuProcessorInner::instantiate(descriptor, sample_rate, max_frames, mode)?;
         Ok((
             Self {
+                pending_parameters: Vec::with_capacity(4096),
+                transport_context: AuTransportContext::default(),
                 owner: Arc::new(AuProcessorOwner {
                     inner: UnsafeCell::new(inner),
                 }),
@@ -1263,6 +1269,7 @@ impl AuProcessor {
 
     /// Clears accumulated DSP history while retaining the loaded AU state.
     pub fn reset(&mut self) -> Result<(), AuError> {
+        self.pending_parameters.clear();
         self.inner_mut().reset()
     }
 
@@ -1308,19 +1315,31 @@ impl AuProcessor {
 
     /// Sets one global-scope parameter at a block-local sample offset.
     ///
-    /// `sample_offset` is passed to `AudioUnitSetParameter` as the buffer offset,
-    /// so a value scheduled inside the current block applies from that frame.
+    /// Nonzero offsets are retained in a bounded prepared queue. Rendering is
+    /// split at those offsets because non-ramp AUs may ignore SetParameter offsets.
+    /// This is a native child adapter detail, not foreign-loop qualification.
     pub fn set_parameter(
         &mut self,
         parameter_id: u32,
         value: f64,
         sample_offset: u32,
     ) -> Result<(), AuError> {
-        self.inner_mut()
-            .set_parameter(parameter_id, value, sample_offset)
+        if !value.is_finite() {
+            return Err(AuError::InvalidBuffer);
+        }
+        if sample_offset != 0 {
+            if self.pending_parameters.len() == self.pending_parameters.capacity() {
+                return Err(AuError::InvalidBuffer);
+            }
+            self.pending_parameters
+                .push((parameter_id, sample_offset, value));
+            Ok(())
+        } else {
+            self.inner_mut().set_parameter(parameter_id, value, 0)
+        }
     }
 
-    /// Applies pre-expanded points through AudioUnitSetParameter's buffer offsets.
+    /// Applies pre-expanded points through the bounded native offset queue.
     pub fn apply_prepared_automation(
         &mut self,
         events: &PreparedAuAutomation,
@@ -1413,7 +1432,35 @@ impl AuProcessor {
         input: &[f32],
         output: &mut [f32],
     ) -> Result<(), AuError> {
-        self.inner_mut().process_interleaved(input, output)
+        if self.pending_parameters.is_empty() {
+            return self.inner_mut().process_interleaved(input, output);
+        }
+        if input.len() != output.len() || !input.len().is_multiple_of(2) {
+            return Err(AuError::InvalidBuffer);
+        }
+        // Preserve this legacy API's packed-planar layout; production child uses buses.
+        let frames = input.len() / 2;
+        let (left, right) = input.split_at(frames);
+        let (out_left, out_right) = output.split_at_mut(frames);
+        self.process_buses(
+            &[AuInputBus {
+                channels: 2,
+                left: Some(left),
+                right: Some(right),
+            }],
+            &mut [AuOutputBus {
+                channels: 2,
+                left: out_left,
+                right: out_right,
+            }],
+        )
+    }
+
+    fn set_parameter_span_context(&mut self, offset: usize) {
+        let mut context = self.transport_context;
+        context.current_sample += offset as f64;
+        context.current_beat += offset as f64 * context.tempo / (context.sample_rate * 60.0);
+        self.inner_mut().set_transport_context(&context);
     }
 
     /// Renders every output element into caller-owned preallocated buffers.
@@ -1426,7 +1473,89 @@ impl AuProcessor {
         inputs: &[AuInputBus<'_>],
         outputs: &mut [AuOutputBus<'_>],
     ) -> Result<(), AuError> {
-        self.inner_mut().process_buses(inputs, outputs)
+        if self.pending_parameters.is_empty() {
+            return self.inner_mut().process_buses(inputs, outputs);
+        }
+        let frames = outputs.first().map_or(0, |bus| bus.left.len());
+        if inputs.len() > MAX_AUDIO_BUSES
+            || outputs.len() > MAX_AUDIO_BUSES
+            || inputs.iter().any(|b| {
+                b.left.is_some_and(|s| s.len() != frames)
+                    || b.right.is_some_and(|s| s.len() != frames)
+            })
+            || outputs
+                .iter()
+                .any(|b| b.left.len() != frames || (b.channels == 2 && b.right.len() != frames))
+        {
+            return Err(AuError::InvalidBuffer);
+        }
+        self.pending_parameters
+            .sort_unstable_by_key(|event| event.1);
+        if self
+            .pending_parameters
+            .last()
+            .is_some_and(|e| e.1 as usize >= frames)
+        {
+            self.pending_parameters.clear();
+            return Err(AuError::InvalidBuffer);
+        }
+        let mut start = 0;
+        let mut event = 0;
+        while start < frames {
+            while event < self.pending_parameters.len()
+                && self.pending_parameters[event].1 as usize == start
+            {
+                let (id, _, value) = self.pending_parameters[event];
+                self.inner_mut().set_parameter(id, value, 0)?;
+                event += 1;
+            }
+            let end = self
+                .pending_parameters
+                .get(event)
+                .map_or(frames, |e| e.1 as usize);
+            let span_inputs: [AuInputBus<'_>; MAX_AUDIO_BUSES] = std::array::from_fn(|index| {
+                inputs.get(index).map_or(
+                    AuInputBus {
+                        channels: 2,
+                        left: None,
+                        right: None,
+                    },
+                    |bus| AuInputBus {
+                        channels: bus.channels,
+                        left: bus.left.map(|s| &s[start..end]),
+                        right: bus.right.map(|s| &s[start..end]),
+                    },
+                )
+            });
+            let output_count = outputs.len();
+            let mut iter = outputs.iter_mut();
+            let mut span_outputs: [AuOutputBus<'_>; MAX_AUDIO_BUSES] = std::array::from_fn(|_| {
+                iter.next().map_or(
+                    AuOutputBus {
+                        channels: 1,
+                        left: &mut [],
+                        right: &mut [],
+                    },
+                    |bus| AuOutputBus {
+                        channels: bus.channels,
+                        left: &mut bus.left[start..end],
+                        right: if bus.channels == 2 {
+                            &mut bus.right[start..end]
+                        } else {
+                            &mut []
+                        },
+                    },
+                )
+            });
+            self.set_parameter_span_context(start);
+            self.inner_mut().process_buses(
+                &span_inputs[..inputs.len()],
+                &mut span_outputs[..output_count],
+            )?;
+            start = end;
+        }
+        self.pending_parameters.clear();
+        Ok(())
     }
 
     /// Sends one sample-offset MIDI event through the Audio Unit music-device API.
@@ -1457,6 +1586,7 @@ impl AuProcessor {
 
     /// Sets host playback and transport state for Audio Unit host callbacks.
     pub fn set_transport_context(&mut self, context: &AuTransportContext) {
+        self.transport_context = *context;
         self.inner_mut().set_transport_context(context);
     }
 }
@@ -2279,6 +2409,7 @@ mod platform {
         /// dropping it would hide a parameter the AU does accept writes for.
         fn parameter_info(&self, id: u32) -> AuParameter {
             let fallback = AuParameter {
+                native_flags: None,
                 id,
                 name: format!("AU Parameter {id}"),
                 min: 0.0,
@@ -2325,6 +2456,7 @@ mod platform {
                 cf_string_to_string(info.unitName).unwrap_or_default()
             };
             AuParameter {
+                native_flags: Some(info.flags),
                 id,
                 name: if name.is_empty() { fallback.name } else { name },
                 min: f64::from(info.minValue),

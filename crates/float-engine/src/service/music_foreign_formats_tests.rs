@@ -1,5 +1,234 @@
 use super::*;
 
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires owned native AU child"]
+fn music_native_apple_lowpass_lane_public_pcm() {
+    let (base, media, _) = m1_self_clap_fixture();
+    let track = &base.tracks()[0];
+    let instance = InstanceId::from_uuid(uuid::Uuid::from_u128(0xfa51));
+    let mut fx = EffectInstance::new(
+        instance,
+        PluginId {
+            backend: PluginBackendKind::Au,
+            id: "aufx:lpas:appl".into(),
+        },
+        "Lowpass",
+        0,
+    );
+    fx.set_param("au:0".into(), 500.0);
+    let project = Project::new(
+        base.meta().clone(),
+        vec![
+            Track::from_parts(
+                track.id(),
+                track.kind(),
+                track.name(),
+                track.clips().to_vec(),
+                vec![fx],
+                vec![],
+                TrackMixState::default(),
+            ),
+            base.tracks()[1].clone(),
+        ],
+        base.mixer().clone(),
+        base.pool().to_vec(),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = music(project, media, dir.path());
+    let initial = service
+        .render_current(0, M1_SELF_CLAP_FRAMES as u64)
+        .unwrap();
+    let mut initial_reference = float_au::AuProcessor::instantiate(
+        &float_au::AuDescriptor::from_stable_id("aufx:lpas:appl").unwrap(),
+        48000.0,
+        128,
+    )
+    .unwrap();
+    initial_reference.set_parameter(0, 500.0, 0).unwrap();
+    let mut initial_expected = Vec::new();
+    for frame in 0..M1_SELF_CLAP_FRAMES {
+        let stereo = m1_self_clap_source(frame);
+        let mut left = [0.0];
+        let mut right = [0.0];
+        initial_reference
+            .process_buses(
+                &[float_au::AuInputBus {
+                    channels: 2,
+                    left: Some(&stereo[..1]),
+                    right: Some(&stereo[1..]),
+                }],
+                &mut [float_au::AuOutputBus {
+                    channels: 2,
+                    left: &mut left,
+                    right: &mut right,
+                }],
+            )
+            .unwrap();
+        initial_expected.extend([left[0], right[0]]);
+    }
+    m1_self_clap_callback_check(
+        &initial.samples[256..],
+        &initial_expected[..initial_expected.len() - 256],
+        M1_SELF_CLAP_FRAMES - 128,
+    );
+    let target = format!("{}:au:0", instance.as_uuid());
+    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+    service
+        .apply_batch(
+            Batch::new(
+                "AU native lane",
+                [(0, 16000.0), (37, 100.0), (149, 5000.0)]
+                    .into_iter()
+                    .map(|(at, value)| {
+                        Command::AddAutomationPoint(float_core::AddAutomationPoint {
+                            target: target.clone(),
+                            at: ClipPlacement::Absolute {
+                                start: SampleTime::new(at).unwrap(),
+                            },
+                            value,
+                            curve: Some(float_core::CurveShape::Hold),
+                        })
+                    })
+                    .collect(),
+            ),
+            service_user_context(1, policy),
+        )
+        .expect("writable native plain AU lane");
+    let actual = service
+        .render_current(0, M1_SELF_CLAP_FRAMES as u64)
+        .unwrap();
+    let descriptor = float_au::AuDescriptor::from_stable_id("aufx:lpas:appl").unwrap();
+    let mut reference = float_au::AuProcessor::instantiate(&descriptor, 48000.0, 128).unwrap();
+    let mut expected = Vec::new();
+    for frame in 0..M1_SELF_CLAP_FRAMES {
+        let value = if frame < 37 {
+            16000.0
+        } else if frame < 149 {
+            100.0
+        } else {
+            5000.0
+        };
+        reference.set_parameter(0, value, 0).unwrap();
+        let stereo = m1_self_clap_source(frame);
+        let mut l = [0.0];
+        let mut rr = [0.0];
+        reference
+            .process_buses(
+                &[float_au::AuInputBus {
+                    channels: 2,
+                    left: Some(&stereo[..1]),
+                    right: Some(&stereo[1..]),
+                }],
+                &mut [float_au::AuOutputBus {
+                    channels: 2,
+                    left: &mut l,
+                    right: &mut rr,
+                }],
+            )
+            .unwrap();
+        expected.extend([l[0], rr[0]]);
+    }
+    // Native helper has the prepared one-quantum (128-frame) IPC latency.
+    assert!(actual.samples[..256].iter().all(|s| *s == 0.0));
+    m1_self_clap_callback_check(
+        &actual.samples[256..],
+        &expected[..expected.len() - 256],
+        M1_SELF_CLAP_FRAMES - 128,
+    );
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn music_native_self_clap_lane_public_pcm_and_touch_end() {
+    let (project, media, instance) = m1_self_clap_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = music(project, media, dir.path());
+    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+    let target = format!("{}:low_gain_db", instance.as_uuid());
+    service
+        .apply_batch(
+            Batch::new(
+                "native lane",
+                [(0, 0.0), (37, -6.0), (149, -3.0)]
+                    .into_iter()
+                    .map(|(at, value)| {
+                        Command::AddAutomationPoint(float_core::AddAutomationPoint {
+                            target: target.clone(),
+                            at: ClipPlacement::Absolute {
+                                start: SampleTime::new(at).unwrap(),
+                            },
+                            value,
+                            curve: Some(float_core::CurveShape::Hold),
+                        })
+                    })
+                    .collect(),
+            ),
+            service_user_context(1, policy),
+        )
+        .expect("supported self-CLAP lane");
+    let actual = service
+        .render_current(0, M1_SELF_CLAP_FRAMES as u64)
+        .unwrap();
+    // Independent DSP reference uses the public fixture input, not compiled lanes.
+    let mut eq = float_dsp::ThreeBandEq::new(48_000);
+    for (name, value) in M1_SELF_CLAP_SEED {
+        assert!(eq.set_parameter(name, value));
+    }
+    let mut expected = Vec::new();
+    for frame in 0..M1_SELF_CLAP_FRAMES {
+        let db = if frame < 37 {
+            0.0
+        } else if frame < 149 {
+            -6.0
+        } else {
+            -3.0
+        };
+        assert!(eq.set_parameter("low_gain_db", db));
+        let mut stereo = m1_self_clap_source(frame);
+        eq.process_stereo(&mut stereo);
+        expected.extend(stereo);
+    }
+    m1_self_clap_callback_check(&actual.samples, &expected, M1_SELF_CLAP_FRAMES);
+    let lane_target = service.project().tracks()[0].automation()[0]
+        .target()
+        .clone();
+    assert!(
+        service
+            .preview_automation_value(lane_target.clone(), -12.0, false)
+            .unwrap()
+    );
+    let mut rt = service.take_rt_processor().unwrap();
+    service.transport().seek(0);
+    service.transport().play();
+    let mut out = vec![0.0; M1_SELF_CLAP_FRAMES * 2];
+    assert_no_alloc::assert_no_alloc(|| rt.process(&mut out));
+    assert_eq!(
+        service
+            .runtime
+            .published_graph_for_test()
+            .automation_write_state_for_test(&lane_target),
+        Some(1)
+    );
+    assert!(
+        service
+            .preview_automation_value(lane_target.clone(), -12.0, true)
+            .unwrap()
+    );
+    service.transport().seek(0);
+    assert_no_alloc::assert_no_alloc(|| rt.process(&mut out));
+    assert_eq!(
+        service
+            .runtime
+            .published_graph_for_test()
+            .automation_write_state_for_test(&lane_target),
+        Some(0)
+    );
+    drop(rt);
+    service.shutdown().unwrap();
+}
+
 #[test]
 fn music_foreign_self_clap_serial_eq_comp_and_parameter_refusal() {
     let (project, media, _) = m1_self_clap_fixture();
