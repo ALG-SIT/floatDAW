@@ -1,5 +1,6 @@
 //! Service entry points retain the explicit static semantic profile.
 
+mod music_builtin_cycle_tests;
 mod music_multicore_tests;
 
 use super::*;

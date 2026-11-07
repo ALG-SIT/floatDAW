@@ -5573,7 +5573,7 @@ fn music_static_two_audio_tracks_sum_across_cycle() {
 }
 
 #[test]
-fn music_cycle_rejects_unqualified_shapes_without_mutation() {
+fn music_cycle_admits_own_pan_but_rejects_looped_clips_without_mutation() {
     for shape in ["looped clip", "pan automation"] {
         let id = media_id(997);
         let source = [0.25_f32; 100];
@@ -5633,6 +5633,14 @@ fn music_cycle_rejects_unqualified_shapes_without_mutation() {
                 CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
             ),
         );
+        if shape == "pan automation" {
+            result.expect("Music now admits own-pan cycles; nonempty PCM/PDC cases live in music_builtin_cycle_tests");
+            assert!(service.snapshot().revision() > before.revision());
+            assert!(service.project().loop_region().enabled());
+            assert_eq!(service.transport().position(), position);
+            service.shutdown().unwrap();
+            continue;
+        }
         assert!(
             matches!(
                 &result,

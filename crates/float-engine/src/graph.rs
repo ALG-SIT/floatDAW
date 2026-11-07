@@ -1770,7 +1770,9 @@ impl GraphCompiler {
                         project.tracks().iter().filter(|track| track.kind() == TrackKind::Master).count() == 1
                             && project.track(master).is_some_and(|track| track.kind() == TrackKind::Master)
                     })
-                    && project.tracks().iter().any(|track| track.kind() == TrackKind::Audio)
+                    // MIDI sources use the same retained transport map as Audio;
+                    // built-in instruments reset/chase on a source-time wrap.
+                    && project.tracks().iter().any(|track| matches!(track.kind(), TrackKind::Audio | TrackKind::Midi))
                     && project.tracks().iter().all(|track| {
                         matches!(track.kind(), TrackKind::Audio | TrackKind::Midi | TrackKind::Bus | TrackKind::Master)
                             && track.chain().iter().all(|effect| {
@@ -1778,7 +1780,7 @@ impl GraphCompiler {
                             })
                             && track.automation().iter().all(|lane| {
                                 lane.state() != &AutomationLaneState::Active
-                                    || matches!(lane.target(), AutomationTarget::TrackFader { track: target } if *target == track.id() && track.kind() != TrackKind::Master)
+                                    || matches!(lane.target(), AutomationTarget::TrackFader { track: target } | AutomationTarget::TrackPan { track: target } if *target == track.id() && track.kind() != TrackKind::Master)
                             })
                             && track.clips().iter().all(|clip| {
                                 match &clip.content {
@@ -1790,7 +1792,7 @@ impl GraphCompiler {
             {
                 return Err(GraphCompileError::UnsupportedProfile {
                     feature: "loop",
-                    reason: "loop requires the Music profile with built-in processors, unlooped clips and own-fader automation",
+                    reason: "loop requires the Music profile with built-in processors, Audio or MIDI sources, unlooped clips and own-fader/pan automation",
                 });
             }
             let mut plugin_targets = std::collections::HashSet::new();
