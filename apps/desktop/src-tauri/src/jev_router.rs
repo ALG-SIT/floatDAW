@@ -306,6 +306,9 @@ pub struct RoutePlan {
     /// Whether the requested change must create a new audio clip.
     #[serde(default)]
     pub requires_new_clip: bool,
+    /// Require grounded registered-sample consideration for an open musical role.
+    #[serde(default)]
+    pub sample_consideration: bool,
     /// Typed project-state condition controlling whether a no-change request applies.
     pub no_change_guard: NoChangeGuard,
     /// Secret-free route provenance code for diagnostics and UI.
@@ -342,6 +345,7 @@ impl RoutePlan {
             remember_preference: false,
             requires_new_track: false,
             requires_new_clip: false,
+            sample_consideration: false,
             no_change_guard: NoChangeGuard::Unconditional,
             source: RouteSource::Fallback,
             reason: "conservative_read_only_route".to_owned(),
@@ -380,6 +384,7 @@ impl RoutePlan {
                 self.draft_only = false;
                 self.requires_new_track = false;
                 self.requires_new_clip = false;
+                self.sample_consideration = false;
             }
             ResponseMode::AnswerWithProjectContext => {
                 self.command_schema = false;
@@ -387,6 +392,7 @@ impl RoutePlan {
                 self.draft_only = false;
                 self.requires_new_track = false;
                 self.requires_new_clip = false;
+                self.sample_consideration = false;
             }
             ResponseMode::ProposeProjectEdit => {
                 self.project_summary = true;
@@ -528,6 +534,7 @@ fn clarification_route(reason: &str) -> RoutePlan {
         remember_preference: false,
         requires_new_track: false,
         requires_new_clip: false,
+        sample_consideration: false,
         source: RouteSource::Fallback,
         reason: reason.to_owned(),
         confidence: None,
@@ -553,6 +560,8 @@ struct RouteClassification {
     remember_preference: bool,
     requires_new_track: bool,
     requires_new_clip: bool,
+    #[serde(default)]
+    sample_consideration: bool,
     no_change_guard: NoChangeGuard,
     #[serde(deserialize_with = "deserialize_required_confidence")]
     confidence: Option<f64>,
@@ -593,6 +602,7 @@ impl RouteClassification {
             remember_preference: self.remember_preference,
             requires_new_track: self.requires_new_track,
             requires_new_clip: self.requires_new_clip,
+            sample_consideration: self.sample_consideration,
             no_change_guard: self.no_change_guard,
             source,
             reason: reason.to_owned(),
@@ -655,6 +665,8 @@ fn valid_language_tag(language: &str) -> bool {
             .is_some_and(|byte| byte.is_ascii_alphabetic())
 }
 
+const SAMPLE_CONSIDERATION_INSTRUCTION: &str = "True for a composition, arrangement or sound-selection edit with an open musical role that registered loops or one-shots could usefully serve (for example dry drums in a lo-fi groove or an added shaker). Judge musical intent, not keywords or all composition indiscriminately. False for gain/parameter-only edits, unrelated reads, explicit no-samples/no-search instructions, and parts whose instrument is explicitly specified (never replace that instrument). Preserving existing instruments does not exclude a newly requested open percussion role. This requires bounded candidate consideration, not forced import.";
+
 fn route_tool() -> ToolSpec {
     ToolSpec {
         name: ROUTE_TOOL_NAME.to_owned(),
@@ -678,10 +690,11 @@ fn route_tool() -> ToolSpec {
                 "remember_preference": {"type":"boolean","description":"True only when the user explicitly asks to save a lasting preference; the application separately obtains confirmation."},
                 "requires_new_track": {"type":"boolean","description":"True only when the user explicitly requests creation of a new track; modifying an existing track is false."},
                 "requires_new_clip": {"type":"boolean","description":REQUIRES_NEW_CLIP_INSTRUCTION},
+                "sample_consideration": {"type":"boolean","description": SAMPLE_CONSIDERATION_INSTRUCTION},
                 "no_change_guard": guard_schema(),
                 "confidence": {"type":"number","minimum":0.45,"maximum":1.0}
             },
-            "required": ["mode","project_summary","selection_detail","timeline_structure","plugin_catalog","action_catalog","command_schema","plan_required","audio_analysis","draft_only","response_language","plan_kind","remember_preference","requires_new_track","requires_new_clip","no_change_guard","confidence"]
+            "required": ["mode","project_summary","selection_detail","timeline_structure","plugin_catalog","action_catalog","command_schema","plan_required","audio_analysis","draft_only","response_language","plan_kind","remember_preference","requires_new_track","requires_new_clip","sample_consideration","no_change_guard","confidence"]
         }),
     }
 }
@@ -919,6 +932,7 @@ async fn route_with_jev(
         "remember_preference": { "type": "noul", "instructions": "Did the user explicitly ask the app to remember a lasting preference?" },
         "requires_new_track": { "type": "noul", "instructions": "Does the user's requested edit explicitly require creating a new track? Existing-track note edits do not require this." },
         "requires_new_clip": { "type": "noul", "instructions": REQUIRES_NEW_CLIP_INSTRUCTION },
+        "sample_consideration": { "type": "noul", "instructions": SAMPLE_CONSIDERATION_INSTRUCTION },
         "no_change_guard": { "type": "choice", "instructions": "Does the user conditionally prohibit project changes based on project state? Jev cannot return a typed condition, so select unsupported for any such request.", "criteria": { "unconditional": "No conditional no-change guard applies.", "unsupported": "A conditional no-change guard applies but cannot be represented here." } },
         "plan_kind": { "type": "choice", "instructions": "Select the matching project-edit category.", "criteria": plan_kind_criteria.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect::<std::collections::HashMap<_, _>>() },
         "response_language": { "type": "choice", "instructions": "Choose the ISO 639-1 language code matching the latest user message.", "criteria": language_criteria }
@@ -1131,6 +1145,7 @@ fn plan_from_jev_answers(
         remember_preference: parse_bool("remember_preference")?,
         requires_new_track: parse_bool("requires_new_track")?,
         requires_new_clip: parse_bool("requires_new_clip")?,
+        sample_consideration: parse_bool("sample_consideration")?,
         no_change_guard,
         confidence,
     }
@@ -1288,6 +1303,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sample_consideration_is_typed_and_only_applies_to_edit_routes() {
+        for (case, required) in [
+            ("C01", true),
+            ("A01", true),
+            ("G01", false),
+            ("N01", false),
+            ("I01", false),
+        ] {
+            let mut args = valid_route_args("propose_project_edit");
+            args["sample_consideration"] = json!(required);
+            let classification: RouteClassification = serde_json::from_value(args).unwrap();
+            let route = classification.into_route(RouteSource::Llm, case).unwrap();
+            assert_eq!(route.sample_consideration, required);
+            assert!(
+                !RoutePlan {
+                    mode: ResponseMode::AnswerWithProjectContext,
+                    ..route
+                }
+                .normalize(true, false, false)
+                .sample_consideration
+            );
+        }
+        let tool = route_tool();
+        assert_eq!(
+            tool.parameters["properties"]["sample_consideration"]["description"],
+            SAMPLE_CONSIDERATION_INSTRUCTION
+        );
+        assert!(
+            tool.parameters["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("sample_consideration"))
+        );
+    }
+
     fn valid_route_args(mode: &str) -> Value {
         json!({
             "mode": mode,
@@ -1305,6 +1356,7 @@ mod tests {
             "remember_preference": true,
             "requires_new_track": true,
             "requires_new_clip": false,
+            "sample_consideration": false,
             "no_change_guard": {"kind":"unconditional"},
             "confidence": 0.9
         })

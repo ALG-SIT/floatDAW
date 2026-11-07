@@ -2,6 +2,105 @@
 //! model succeeds; live checks run through `scripts/ai_partner_accept.py`.
 
 use super::*;
+
+#[test]
+fn sample_consideration_g01_n01_i01_do_not_require_unrelated_search() {
+    for (prompt, instrument) in [
+        ("Bass gain only minus 2 dB", None),
+        (
+            "Float Synth only; no sample search or additions",
+            Some("Float Synth"),
+        ),
+        ("Create a soft bass using Float Synth", Some("Float Synth")),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot_for_test(directory.path());
+        booted.facade.agent_call("create_midi_part".into(), json!({"name":"Bass","instrument":"Float Synth","bars":"1-1","notes":"1:1 C2 1 60"})).unwrap();
+        let edit = if let Some(instrument) = instrument {
+            call(
+                "create_midi_part",
+                json!({"name":"New part","instrument":instrument,"bars":"1-1","notes":"1:1 C3 1 80"}),
+            )
+        } else {
+            call("set_track_mix", json!({"track":"Bass","gain_change_db":-2}))
+        };
+        let provider = ScriptedProvider::new(vec![edit, finish("Done")]);
+        let result = run_scripted_with_route(&booted.facade, &provider, prompt, edit_route());
+        assert_eq!(provider.requests.lock().unwrap().len(), 2);
+        assert!(result.response.text.contains("Done"));
+        booted.runtime.close_session().unwrap();
+    }
+}
+
+#[test]
+fn sample_consideration_empty_library_is_grounded_and_prose_cannot_bypass() {
+    for end in [finish("Skipped samples"), prose("Skipped samples", None)] {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot_for_test(directory.path());
+        let provider = ScriptedProvider::new(vec![
+            call(
+                "search_loop_library",
+                json!({"query":"dry lo-fi drums","limit":3}),
+            ),
+            call(
+                "create_midi_part",
+                json!({"name":"Drums","instrument":"Float Drums","bars":"1-1","notes":"1:1 C2 1 80"}),
+            ),
+            end,
+            call(
+                "finish",
+                json!({"message":"No registered candidates; used MIDI", "sample_decision":{"choice":"empty","reason":"The registered library search returned no candidates"}}),
+            ),
+        ]);
+        let result = run_scripted_with_route(
+            &booted.facade,
+            &provider,
+            "Create dry drums",
+            RoutePlan {
+                sample_consideration: true,
+                ..edit_route()
+            },
+        );
+        assert_eq!(provider.requests.lock().unwrap().len(), 4);
+        assert!(result.response.text.contains("No registered candidates"));
+        booted.runtime.close_session().unwrap();
+    }
+}
+
+// Contract regressions use the typed route chosen by the intent classifier;
+// these scripted calls are not live-model evaluation.
+#[test]
+fn sample_consideration_c01_a01_cannot_finish_with_midi_only_or_bare_excuse() {
+    for prompt in [
+        "Create a dry lo-fi drum groove and soft bass",
+        "Add light shaker to the chorus",
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot_for_test(directory.path());
+        let mut value = serde_json::to_value(edit_route()).unwrap();
+        value["sample_consideration"] = json!(true);
+        let route: RoutePlan = serde_json::from_value(value).unwrap();
+        let provider = ScriptedProvider::new(vec![
+            call(
+                "create_midi_part",
+                json!({"name":"Groove","instrument":"Float Drums","bars":"1-1","notes":"1:1 C2 1 90"}),
+            ),
+            finish("Samples would not fit; done."),
+            call(
+                "ask_user",
+                json!({"question":"Cannot inspect the library."}),
+            ),
+        ]);
+        let result = run_scripted_with_route(&booted.facade, &provider, prompt, route);
+        assert!(
+            provider.requests.lock().unwrap().len() >= 3,
+            "must reject an ungrounded completion"
+        );
+        assert_ne!(result.response.text, "Samples would not fit; done.");
+        booted.runtime.close_session().unwrap();
+    }
+}
+
 use crate::ai_provider::{AiModelInfo, BoxFuture};
 use crate::ai_tools::ToolChatResponse;
 use std::collections::VecDeque;
@@ -220,6 +319,7 @@ fn edit_route() -> RoutePlan {
         remember_preference: false,
         requires_new_track: false,
         requires_new_clip: false,
+        sample_consideration: false,
         no_change_guard: crate::jev_router::NoChangeGuard::Unconditional,
         response_language: "en".into(),
         plan_kind: crate::jev_router::RoutePlanKind::Mix,

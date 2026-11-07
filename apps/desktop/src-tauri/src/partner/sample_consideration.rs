@@ -1,0 +1,154 @@
+//! Run-local evidence for the router's conditional sample obligation.
+//! Musical suitability belongs to the model; membership and actual reads do not.
+use std::collections::BTreeSet;
+
+use serde_json::Value;
+
+#[derive(Default)]
+pub(super) struct Consideration {
+    pub required: bool,
+    searched: bool,
+    unavailable: bool,
+    candidates: BTreeSet<String>,
+    inspected: BTreeSet<String>,
+    loaded: BTreeSet<String>,
+    pub satisfied: bool,
+    pub repair_sent: bool,
+}
+
+impl Consideration {
+    pub fn new(required: bool) -> Self {
+        Self {
+            required,
+            ..Self::default()
+        }
+    }
+    pub fn observe(&mut self, name: &str, args: &Value, result: Option<&Value>) {
+        match name {
+            "search_loop_library" => {
+                // Only actual results establish empty/unavailable evidence;
+                // invalid calls and model assertions cannot discharge the obligation.
+                if args["query"].as_str().is_none_or(|s| s.trim().is_empty()) {
+                    return;
+                }
+                if let Some(rows) = result.and_then(|r| r["results"].as_array()) {
+                    self.searched = true;
+                    self.unavailable =
+                        result.is_some_and(|r| r["degraded"] == true && rows.is_empty());
+                    self.candidates.extend(
+                        rows.iter()
+                            .filter_map(|r| r["id"].as_str().map(str::to_owned)),
+                    );
+                }
+            }
+            "inspect_loop_library_item" => {
+                if let Some(id) = result.and_then(|r| r["id"].as_str())
+                    && self.candidates.contains(id)
+                    && args["id"].as_str() == Some(id)
+                {
+                    self.inspected.insert(id.to_owned());
+                }
+            }
+            "load_loop_into_track" => {
+                if result.and_then(|r| r["job_id"].as_str()).is_some()
+                    && let Some(id) = args["id"].as_str()
+                    && self.inspected.contains(id)
+                {
+                    self.loaded.insert(id.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn considered(&self) -> bool {
+        !self.required
+            || self.unavailable
+            || (self.searched && (self.candidates.is_empty() || !self.inspected.is_empty()))
+    }
+
+    pub fn accept(&mut self, decision: &Value) -> bool {
+        if !self.required {
+            return true;
+        }
+        if !self.considered() {
+            return false;
+        }
+        let reason = decision["reason"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty());
+        let id = decision["candidate_id"].as_str().unwrap_or_default();
+        self.satisfied = match decision["choice"].as_str() {
+            Some("adopted") => self.loaded.contains(id),
+            Some("not_adopted") => reason && self.inspected.contains(id),
+            Some("empty") => reason && self.searched && self.candidates.is_empty(),
+            Some("unavailable") => reason && self.unavailable,
+            _ => false,
+        };
+        self.satisfied
+    }
+}
+
+pub(super) const INSTRUCTION: &str = "[Harness] This route has an open musical role that may benefit from registered samples. Before project edits, make one bounded search_loop_library query for that role, then inspect a promising returned ID with inspect_loop_library_item (unless results are empty or the search is unavailable). Decide fit from actual duration, format, level and musical evidence, not similarity or filename alone. Do not force an unsuitable import or change the requested instrument. If fitting, discover load_loop_into_track/get_import_status with find_tools, load the inspected stable ID at the intended position using current revision, poll to terminal and read back the clip. At finish supply sample_decision: {choice: adopted|not_adopted|empty|unavailable, candidate_id: the actually inspected ID when applicable, reason: musical rationale grounded in that observation}. A bare prose excuse or MIDI-only completion is insufficient. For not_adopted, explain the observed mismatch and permitted alternative. Do not delete or replace existing parts merely to add a new part. In Draft mode describe the candidate without importing. If unable to obtain evidence, ask_user rather than claim completion.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn consideration_requires_actual_search_inspection_and_grounded_decision() {
+        let mut c = Consideration {
+            required: true,
+            ..Default::default()
+        };
+        let no = json!({"choice":"not_adopted","candidate_id":"loop:a","reason":"Too long for the requested fill"});
+        assert!(!c.accept(&no));
+        c.observe(
+            "search_loop_library",
+            &json!({"query":"dry drum loop"}),
+            Some(&json!({"results":[{"id":"loop:a"}]})),
+        );
+        assert!(!c.accept(&no));
+        c.observe(
+            "inspect_loop_library_item",
+            &json!({"id":"loop:invented"}),
+            Some(&json!({"id":"loop:invented"})),
+        );
+        assert!(!c.accept(&no));
+        c.observe(
+            "inspect_loop_library_item",
+            &json!({"id":"loop:a"}),
+            Some(&json!({"id":"loop:a","analysis":{"duration_seconds":8}})),
+        );
+        assert!(c.considered());
+        assert!(!c.accept(&json!({"choice":"adopted","candidate_id":"loop:a"})));
+        assert!(c.accept(&no));
+        c.observe(
+            "load_loop_into_track",
+            &json!({"id":"loop:a"}),
+            Some(&json!({"job_id":"j"})),
+        );
+        assert!(c.accept(&json!({"choice":"adopted","candidate_id":"loop:a"})));
+        // Import completion is independently verified by the existing settling harness.
+    }
+
+    #[test]
+    fn consideration_empty_and_unavailable_must_be_observed_not_asserted() {
+        for unavailable in [false, true] {
+            let mut c = Consideration {
+                required: true,
+                ..Default::default()
+            };
+            let decision = json!({"choice":if unavailable {"unavailable"} else {"empty"},"reason":"No usable candidate returned"});
+            assert!(!c.accept(&decision));
+            let empty = json!({"results":[], "degraded":unavailable});
+            c.observe(
+                "search_loop_library",
+                &json!({"query":"shaker"}),
+                Some(&empty),
+            );
+            assert!(c.accept(&decision));
+        }
+    }
+}

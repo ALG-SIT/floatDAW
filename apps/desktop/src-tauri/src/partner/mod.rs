@@ -7,6 +7,7 @@
 
 mod context;
 pub(crate) mod memory;
+mod sample_consideration;
 mod session;
 #[cfg(test)]
 mod tests;
@@ -201,6 +202,7 @@ struct Run<'a> {
     no_change_guard_initial: Option<bool>,
     no_change_guard_revision: Option<u64>,
     guard_finish_repair_sent: bool,
+    samples: sample_consideration::Consideration,
     run_created_tracks: HashSet<uuid::Uuid>,
     run_created_clips: HashSet<uuid::Uuid>,
     /// A single repair turn is allowed when the model tries to edit first.
@@ -373,6 +375,9 @@ pub(crate) async fn run(
         no_change_guard_initial: None,
         no_change_guard_revision: None,
         guard_finish_repair_sent: false,
+        samples: sample_consideration::Consideration::new(
+            route.sample_consideration && project_edit_allowed,
+        ),
         run_created_tracks: HashSet::new(),
         run_created_clips: HashSet::new(),
         plan_repair_sent: false,
@@ -882,6 +887,7 @@ Example:\n1:1 C4 1 96\n1:2.5 E4 1/2 80\n\n\
 - Do not repeat a failed call unchanged; read the error and change the request.\n\
 - When a detail is not given but a sensible default exists (for example where to place a short part, or which instrument to use), choose it, say which you chose, and proceed; ask only when no reasonable choice exists.\n\
 - When the user explicitly says to ask if an edit target cannot be identified, a plausible guess is not enough. Use a target identified from project facts; otherwise call ask_user. Choosing defaults applies to unspecified nonblocking details, never to a required prerequisite or an explicit condition.\n\
+- Adding a new part does not authorize deleting, renaming or replacing an existing same-named track. Choose a distinct new track name and preserve the existing part unless the user explicitly requests replacement.\n\
 - Apply numerical parameter changes exactly as requested. A warning about possible clipping does not authorize clamping a gain or making additional adjustments. Preserve the requested delta and report the warning; use actual verification results to distinguish a warning from a measured failure.\n\
 - Audio, Bus and Master tracks have no MIDI notes to read. Do not retry read_notes after it reports that a track is not MIDI. For an independent new MIDI part, compose original notes using the project tempo and meter; existing audio notes are not a prerequisite. For a counter-melody explicitly tied to an existing Lead, require readable pitch data and explain or ask when it is absent.\n\
 - Honor every condition in the request. A conditional no-change guard is evaluated by the router and harness; never invent a condition in finish. If a guard cannot be represented or verified, ask_user without editing.\n\
@@ -891,6 +897,10 @@ Example:\n1:1 C4 1 96\n1:2.5 E4 1/2 80\n\n\
 ## Other Skills (read_skill)\n{skill_index}\n",
             skill_body(root)
         );
+        if self.samples.required {
+            prompt.push_str("\n## Required registered-sample consideration\n");
+            prompt.push_str(sample_consideration::INSTRUCTION);
+        }
         if self.plan_required {
             prompt.push_str("\n## Requested plan\nThe user explicitly requested a work plan. Before any project-changing tool or finish, call update_plan with concise steps in the user's language and a short public musical rationale. The harness will prevent project changes until a valid plan is recorded.\n");
         }
@@ -1399,6 +1409,22 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     });
                     continue;
                 }
+                if self.samples.required && !self.samples.satisfied {
+                    if self.samples.repair_sent {
+                        self.note(("登録サンプルの検討を確認できず、完了扱いにしませんでした。", "Registered-sample consideration was not evidenced; the request is incomplete."));
+                        return self.stopped_terminal_or_input();
+                    }
+                    self.samples.repair_sent = true;
+                    self.messages.push(HarnessMessage::Assistant {
+                        text: response.text.clone(),
+                        tool_calls: Vec::new(),
+                        provider_echo: response.provider_echo.clone(),
+                    });
+                    self.messages.push(HarnessMessage::User {
+                        content: sample_consideration::INSTRUCTION.into(),
+                    });
+                    continue;
+                }
                 // After the model has used tools, a prose-only reply is its
                 // answer (some local servers do not enforce required calls).
                 // Before any tool call it is asked once to inspect first.
@@ -1894,6 +1920,13 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         let guard_revision_before = self.no_change_guard_revision;
         let previous_edits = self.edits.len();
         let outcome = self.execute(call).await;
+        if matches!(
+            call.name.as_str(),
+            "search_loop_library" | "inspect_loop_library_item" | "load_loop_into_track"
+        ) {
+            self.samples
+                .observe(&call.name, &call.arguments, outcome_value(&outcome));
+        }
         if matches!(&outcome, Outcome::Result(_))
             && let Some(revision_before) = inspected_revision_before
             && self.facade.revision().ok() == Some(revision_before)
@@ -2027,6 +2060,9 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             return Outcome::Error(format!(
                 "{name} is unavailable because this route does not allow project edits."
             ));
+        }
+        if project_changing_tool(name) && !self.samples.considered() {
+            return Outcome::Error(sample_consideration::INSTRUCTION.into());
         }
         match name {
             "finish" => self.finish_call(call).await,
@@ -3176,6 +3212,11 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
     // ----- finish, settle, verify -----
 
     async fn finish_call(&mut self, call: &ToolCall) -> Outcome {
+        if !self.finish_declares_valid_noop(call)
+            && !self.samples.accept(&call.arguments["sample_decision"])
+        {
+            return Outcome::Error(sample_consideration::INSTRUCTION.into());
+        }
         let requested_outcome = call
             .arguments
             .get("outcome")
@@ -3666,6 +3707,17 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             self.verification = self.verify().await;
         }
         let mut terminal = terminal;
+        if terminal == Terminal::Completed
+            && self.samples.required
+            && !self.samples.satisfied
+            && !self.explicit_noop
+        {
+            self.note((
+                "登録サンプルの検討を確認できず、完了扱いにしませんでした。",
+                "Registered-sample consideration was not evidenced; the request is incomplete.",
+            ));
+            terminal = self.stopped_terminal_or_input();
+        }
         if terminal == Terminal::Completed && !self.approvals.is_empty() {
             self.note((
                 "置き換えや削除を伴う変更は反映せず、承認待ちのDraftにしました。内容を確認して採用してください。",

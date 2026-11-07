@@ -4033,6 +4033,7 @@ mod tests {
                 remember_preference: false,
                 requires_new_track: false,
                 requires_new_clip: false,
+                sample_consideration: false,
                 no_change_guard: crate::jev_router::NoChangeGuard::Unconditional,
                 source: crate::jev_router::RouteSource::Llm,
                 reason: "test".to_owned(),

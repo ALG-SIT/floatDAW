@@ -407,6 +407,7 @@ mod tests {
                 remember_preference: false,
                 requires_new_track: true,
                 requires_new_clip: true,
+                sample_consideration: false,
                 no_change_guard: crate::jev_router::NoChangeGuard::Unconditional,
                 source: crate::jev_router::RouteSource::Fallback,
                 reason: "test".to_owned(),

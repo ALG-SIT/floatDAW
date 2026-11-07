@@ -152,6 +152,11 @@ pub(crate) fn harness_tool_specs(include_memory: bool) -> Vec<ToolSpec> {
             "End the request. Call it when the work is done or cannot continue. The harness verifies edits before reporting, so describe what you did and anything you could not do.",
             json!({"type":"object","properties":{
                 "message":{"type":"string","description":"Final reply to the user, in the user's language."},
+                "sample_decision":{"type":"object","description":"Required only when the route requires registered-sample consideration. Cite actual search/inspection evidence; never invent an ID or a reason without considering candidates.","properties":{
+                    "choice":{"type":"string","enum":["adopted","not_adopted","empty","unavailable"]},
+                    "candidate_id":{"type":"string"},
+                    "reason":{"type":"string"}
+                },"required":["choice","reason"]},
                 "outcome":{"type":"string","enum":["complete","no_change"],"description":"Use no_change only when the harness-verified conditional project-state guard is true. The harness supplies the explanation."}
             },"required":["message"]}),
         ),
