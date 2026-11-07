@@ -162,7 +162,23 @@ fn recorded_audio_split_and_recording_undo_redo() {
     facade.start_recording().unwrap();
     std::thread::sleep(Duration::from_millis(300));
     facade.stop_recording().unwrap();
-    let clip = facade.query_state().unwrap().tracks[0].clips[0].clip_id;
+    let clip_ids = || {
+        let state = facade.query_state().unwrap();
+        let recorded = state
+            .tracks
+            .iter()
+            .find(|item| item.track_id == track)
+            .unwrap();
+        assert_eq!(recorded.kind, TrackKind::Audio);
+        recorded
+            .clips
+            .iter()
+            .map(|clip| clip.clip_id)
+            .collect::<Vec<_>>()
+    };
+    let recorded = clip_ids();
+    assert_eq!(recorded.len(), 1);
+    let clip = recorded[0];
     let right = ClipId::from_uuid(uuid::Uuid::new_v4());
     facade
         .apply_batch(Batch::new(
@@ -174,18 +190,15 @@ fn recorded_audio_split_and_recording_undo_redo() {
             })],
         ))
         .unwrap();
-    assert_eq!(facade.query_state().unwrap().tracks[0].clips.len(), 2);
+    assert_eq!(clip_ids(), vec![clip, right]);
     facade.undo(false).unwrap();
-    assert_eq!(facade.query_state().unwrap().tracks[0].clips.len(), 1);
+    assert_eq!(clip_ids(), vec![clip]);
     facade.undo(true).unwrap();
-    assert!(facade.query_state().unwrap().tracks[0].clips.is_empty());
+    assert!(clip_ids().is_empty());
     facade.redo(true).unwrap();
-    assert_eq!(
-        facade.query_state().unwrap().tracks[0].clips[0].clip_id,
-        clip
-    );
+    assert_eq!(clip_ids(), vec![clip]);
     facade.redo(false).unwrap();
-    assert_eq!(facade.query_state().unwrap().tracks[0].clips.len(), 2);
+    assert_eq!(clip_ids(), vec![clip, right]);
     runtime.close_session().unwrap();
 }
 
@@ -650,8 +663,44 @@ fn midi_drop_count_is_consistent_with_concurrent_drain_and_resets_for_the_next_t
     runtime.close_session().unwrap();
 }
 
+// Only these unavailable-processor fixtures need the diagnostic Legacy backend.
+// Keep the suite's environment untouched; --exact and the marker prevent recursion.
+fn legacy_fixture_child(test: &str) -> bool {
+    const MARKER: &str = "FLOAT_TEST_LEGACY_PROCESSOR_FIXTURE";
+    if let Some(selected) = std::env::var_os(MARKER) {
+        assert_eq!(selected, std::ffi::OsStr::new(test));
+        assert_eq!(
+            std::env::var_os("FLOAT_MUSIC_MAKING_ENGINE").as_deref(),
+            Some(std::ffi::OsStr::new("0"))
+        );
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(MARKER, test)
+        .env("FLOAT_MUSIC_MAKING_ENGINE", "0")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "Legacy fixture failed: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+        "Legacy child must execute the exact test"
+    );
+    false
+}
+
 #[test]
 fn recording_before_play_defers_vendor_capture_and_rejects_complete_handoff() {
+    if !legacy_fixture_child(
+        "recording_before_play_defers_vendor_capture_and_rejects_complete_handoff",
+    ) {
+        return;
+    }
     let directory = tempfile::tempdir().unwrap();
     let BootedRuntime {
         runtime, facade, ..

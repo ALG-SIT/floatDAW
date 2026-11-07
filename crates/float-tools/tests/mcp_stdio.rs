@@ -207,7 +207,21 @@ fn stdio_initialize_list_capabilities_and_authorized_adoption() {
         "execute_safe"
     );
 
+    let initial = call_tool(
+        &mut stdin,
+        &mut stdout,
+        7,
+        "get_project_overview",
+        json!({}),
+    );
+    let initial = &initial["result"]["structuredContent"]["result"];
+    let initial_tracks = initial["tracks"].as_array().unwrap();
+    assert_eq!(initial_tracks.len(), 1);
+    assert_eq!(initial_tracks[0]["kind"], "master");
+    let master_id = initial_tracks[0]["track_id"].clone();
+    let initial_revision = initial["revision"].as_u64().unwrap();
     let track_id = Uuid::from_u128(100);
+    assert_ne!(master_id, json!(track_id));
     let proposal = call_tool(
         &mut stdin,
         &mut stdout,
@@ -247,13 +261,30 @@ fn stdio_initialize_list_capabilities_and_authorized_adoption() {
         "get_project_overview",
         json!({}),
     );
+    let overview = &state["result"]["structuredContent"]["result"];
+    assert_eq!(overview["revision"], initial_revision + 1);
+    let tracks = overview["tracks"].as_array().unwrap();
     assert_eq!(
-        state["result"]["structuredContent"]["result"]["tracks"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
+        tracks.len(),
+        initial_tracks.len() + 1,
+        "Master plus adopted track"
     );
+    let master = tracks
+        .iter()
+        .find(|track| track["track_id"] == master_id)
+        .unwrap();
+    assert_eq!(
+        master, &initial_tracks[0],
+        "adoption must leave the Master intact"
+    );
+    let users: Vec<_> = tracks
+        .iter()
+        .filter(|track| track["track_id"] != master_id)
+        .collect();
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0]["track_id"], json!(track_id));
+    assert_eq!(users[0]["kind"], "audio");
+    assert_eq!(users[0]["name"], "MCP track");
 
     drop(stdin);
     assert!(child.wait().unwrap().success());
