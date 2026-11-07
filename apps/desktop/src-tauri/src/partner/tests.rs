@@ -60,6 +60,47 @@ fn n01_new_material_rejects_existing_eight_to_twelve_notes_before_first_mutation
 }
 
 #[test]
+fn new_material_rejects_ambiguous_existing_track_name_before_creation() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    booted
+        .facade
+        .agent_call(
+            "create_midi_part".into(),
+            json!({"name":"Lead","instrument":"Float Synth","bars":"1-4","notes":"1:1 A4 4 70"}),
+        )
+        .unwrap();
+    let before = booted.facade.revision().unwrap();
+    let facade = booted.facade.clone();
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "create_midi_part",
+            json!({"name":"Lead","instrument":"Float Synth","bars":"1-4","notes":"1:1 C5 4 80"}),
+        ),
+        call("ask_user", json!({"question":"Stopped"})),
+    ])
+    .before_request(1, move || {
+        assert_eq!(
+            facade.revision().unwrap(),
+            before,
+            "same-name creation must be rejected before it can misdirect subsequent note tools"
+        );
+    });
+    run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Create a new lead",
+        RoutePlan {
+            existing_clip_edits_requested: false,
+            ..edit_route()
+        },
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert!(format!("{:?}", requests[1].1).contains("distinct new name"));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
 fn clip_intent_allows_explicit_existing_and_mixed_edits_with_one_undo() {
     for mixed in [false, true] {
         let directory = tempfile::tempdir().unwrap();
@@ -270,6 +311,23 @@ fn sample_consideration_c01_a01_cannot_finish_with_midi_only_or_bare_excuse() {
             "must reject an ungrounded completion"
         );
         assert_ne!(result.response.text, "Samples would not fit; done.");
+        let requests = provider.requests.lock().unwrap();
+        assert!(
+            !requests[1].0.iter().any(|name| name == "create_midi_part"),
+            "after a prerequisite rejection expose its missing operations, not the blocked edit"
+        );
+        assert!(
+            requests[1]
+                .0
+                .iter()
+                .any(|name| name == "search_loop_library")
+        );
+        assert!(
+            requests[1]
+                .0
+                .iter()
+                .any(|name| name == "inspect_loop_library_item")
+        );
         booted.runtime.close_session().unwrap();
     }
 }

@@ -204,6 +204,7 @@ struct Run<'a> {
     no_change_guard_revision: Option<u64>,
     guard_finish_repair_sent: bool,
     samples: sample_consideration::Consideration,
+    sample_prerequisite_blocked: bool,
     run_created_tracks: HashSet<uuid::Uuid>,
     run_created_clips: HashSet<uuid::Uuid>,
     /// A single repair turn is allowed when the model tries to edit first.
@@ -380,6 +381,7 @@ pub(crate) async fn run(
         samples: sample_consideration::Consideration::new(
             route.sample_consideration && project_edit_allowed,
         ),
+        sample_prerequisite_blocked: false,
         run_created_tracks: HashSet::new(),
         run_created_clips: HashSet::new(),
         plan_repair_sent: false,
@@ -1230,10 +1232,33 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             self.progress("partner_thinking");
             self.model_calls += 1;
             self.progress_detail("partner_turn_started", json!({"turn": self.model_calls}));
+            // After an executable prerequisite rejection, narrow the next
+            // native tool menu to its missing evidence operations. Restore the
+            // normal menu as soon as actual search/inspection satisfies it.
+            let prerequisite_tools;
+            let tools = if self.sample_prerequisite_blocked && !self.samples.considered() {
+                prerequisite_tools = self
+                    .active
+                    .iter()
+                    .filter(|tool| {
+                        matches!(
+                            tool.name.as_str(),
+                            "search_loop_library"
+                                | "inspect_loop_library_item"
+                                | "get_loop_library_index_status"
+                                | "ask_user"
+                        )
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                &prerequisite_tools
+            } else {
+                &self.active
+            };
             let request = ToolChatRequest {
                 system: &self.system,
                 messages: &request_messages,
-                tools: &self.active,
+                tools,
                 require_tool: true,
                 on_stream: self.stream_callback(),
                 reasoning: self.reasoning,
@@ -2070,6 +2095,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             ));
         }
         if project_changing_tool(name) && !self.samples.considered() {
+            self.sample_prerequisite_blocked = true;
             return Outcome::Error(self.samples.feedback());
         }
         match name {
@@ -2650,6 +2676,20 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             Ok(project) => project,
             Err(error) => return Outcome::Error(error),
         };
+        if self.preserve_existing_clips
+            && name == "create_midi_part"
+            && let Some(requested) = args.get("name").and_then(Value::as_str)
+            && project
+                .tracks()
+                .iter()
+                .any(|track| track.name().trim().to_lowercase() == requested.trim().to_lowercase())
+        {
+            self.failed_edit_attempts += 1;
+            return Outcome::Error(format!(
+                "preserve_existing_clips: '{}' already names an existing track. Nothing was applied. Replan create_midi_part with a distinct new name, for example New {}. Do not create an ambiguous duplicate or merge/delete the old part; later note tools must target the new track returned by creation.",
+                requested, requested
+            ));
+        }
         let catalog = self.sound_catalog().await;
         let compiled = match crate::agent_music_operations::compile_music_edit(
             name,
