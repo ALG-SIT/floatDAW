@@ -404,6 +404,7 @@ export const ko: Record<MessageKey, string> = {
   "effect.preamp.description": "클린 또는 아날로그 방식의 입력 단으로 입력/출력 게인과 드라이브를 조절합니다.",
   "effect.preamp.mode.clean": "클린",
   "effect.preamp.mode.analog": "아날로그",
+  "effect.preamp.cleanHint": "드라이브 값은 유지되며 아날로그 모드에서만 적용됩니다.",
   "synth.title": "Float 신스",
   "synth.waveform": "파형",
   "synth.waveform.sine": "사인",

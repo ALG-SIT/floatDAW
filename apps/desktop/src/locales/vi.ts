@@ -391,6 +391,7 @@ export const vi: Record<MessageKey, string> = {
   "effect.preamp.description": "Tầng đầu vào sạch hoặc kiểu analog với độ lợi vào/ra và drive.",
   "effect.preamp.mode.clean": "Sạch",
   "effect.preamp.mode.analog": "Analog",
+  "effect.preamp.cleanHint": "Giữ nguyên drive; chỉ áp dụng ở chế độ Analog.",
   "synth.title": "Float Synth",
   "synth.waveform": "Dạng sóng",
   "synth.waveform.sine": "Sin",

@@ -397,6 +397,7 @@ export const nb: Record<MessageKey, string> = {
   "effect.preamp.description": "Ren eller analog inngangstrinn med inn-/utgangsgain og drive.",
   "effect.preamp.mode.clean": "Ren",
   "effect.preamp.mode.analog": "Analog",
+  "effect.preamp.cleanHint": "Drive beholdes og brukes bare i analog modus.",
   "synth.title": "Float Synth",
   "synth.waveform": "Bølgeform",
   "synth.waveform.sine": "Sinus",

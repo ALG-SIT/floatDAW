@@ -391,6 +391,7 @@ export const zhHant: Record<MessageKey, string> = {
   "effect.preamp.description": "乾淨或類比風格的輸入級，可調輸入/輸出增益與驅動。",
   "effect.preamp.mode.clean": "乾淨",
   "effect.preamp.mode.analog": "類比",
+  "effect.preamp.cleanHint": "保留驅動值，僅在類比模式下生效。",
   "synth.title": "Float Synth",
   "synth.waveform": "波形",
   "synth.waveform.sine": "正弦波",

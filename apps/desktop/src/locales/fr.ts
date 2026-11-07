@@ -391,6 +391,7 @@ export const fr: Record<MessageKey, string> = {
   "effect.preamp.description": "Étage d'entrée propre ou analogique avec gain d'entrée/sortie et drive.",
   "effect.preamp.mode.clean": "Propre",
   "effect.preamp.mode.analog": "Analogique",
+  "effect.preamp.cleanHint": "Le drive est conservé ; il agit uniquement en mode analogique.",
   "synth.title": "Float Synth",
   "synth.waveform": "Forme d’onde",
   "synth.waveform.sine": "Sinus",

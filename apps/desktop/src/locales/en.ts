@@ -431,6 +431,7 @@ export const en = {
   "effect.preamp.description": "Clean or analog-style input stage with input/output gain and drive.",
   "effect.preamp.mode.clean": "Clean",
   "effect.preamp.mode.analog": "Analog",
+  "effect.preamp.cleanHint": "Drive is preserved; only applied in Analog mode.",
   "synth.title": "Float Synth",
   "synth.waveform": "Waveform",
   "synth.waveform.sine": "Sine",

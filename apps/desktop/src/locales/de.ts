@@ -402,6 +402,7 @@ export const de: Record<MessageKey, string> = {
   "effect.preamp.description": "Sauberer oder analog gefärbter Eingangsverstärker mit Ein-/Ausgangspegel und Drive.",
   "effect.preamp.mode.clean": "Clean",
   "effect.preamp.mode.analog": "Analog",
+  "effect.preamp.cleanHint": "Drive bleibt gespeichert und wirkt nur im Analogmodus.",
   "synth.title": "Float Synth",
   "synth.waveform": "Wellenform",
   "synth.waveform.sine": "Sinus",

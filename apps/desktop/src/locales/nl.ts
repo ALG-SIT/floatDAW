@@ -397,6 +397,7 @@ export const nl: Record<MessageKey, string> = {
   "effect.preamp.description": "Schone of analoge ingangstrap met in-/uitgangsgain en drive.",
   "effect.preamp.mode.clean": "Schoon",
   "effect.preamp.mode.analog": "Analoog",
+  "effect.preamp.cleanHint": "Drive blijft bewaard en werkt alleen in de analoge modus.",
   "synth.title": "Float Synth",
   "synth.waveform": "Golfvorm",
   "synth.waveform.sine": "Sinus",
