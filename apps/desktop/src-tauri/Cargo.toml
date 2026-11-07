@@ -102,7 +102,7 @@ objc2-web-kit = { version = "0.3", features = [
     "WKWebViewConfiguration",
     "WKPreferences",
 ] }
-objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSResponder"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSResponder", "NSRunningApplication"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", default-features = false, features = ["windows-native"] }

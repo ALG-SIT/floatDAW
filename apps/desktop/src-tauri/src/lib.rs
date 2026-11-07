@@ -1083,17 +1083,7 @@ impl HandoffSuccessor {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(child) = child.as_ref() {
-            match std::env::current_exe() {
-                Ok(exe) => {
-                    let error = handoff_supervisor::exec(&exe, child.id());
-                    eprintln!(
-                        "Could not exec project handoff supervisor: {error}; falling back to child wait"
-                    );
-                }
-                Err(error) => eprintln!(
-                    "Could not locate project handoff supervisor: {error}; falling back to child wait"
-                ),
-            }
+            handoff_supervisor::exec_or_hide(std::env::current_exe(), child.id());
         }
     }
 
