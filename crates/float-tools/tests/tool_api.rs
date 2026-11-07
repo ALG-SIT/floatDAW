@@ -1635,13 +1635,8 @@ fn test_refine_draft_with_model_success_and_degrade_and_routing_violation() {
 
     // 2. Success with model
     // Prepare ONNX model by running python smoke
-    let root_dir = std::env::current_dir().unwrap();
-    // Since cargo test runs with Cwd in crates/float-tools, find the workspace root
-    let root_dir = if root_dir.ends_with("crates/float-tools") {
-        root_dir.parent().unwrap().parent().unwrap().to_path_buf()
-    } else {
-        root_dir
-    };
+    // The test runner may use an isolated CWD outside the workspace.
+    let root_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let onnx_path = root_dir.join("training/out/smoke/refine_adjustment.onnx");
     if !onnx_path.exists() {
         let status = std::process::Command::new(training_python(&root_dir))
@@ -1653,13 +1648,16 @@ fn test_refine_draft_with_model_success_and_degrade_and_routing_violation() {
     }
 
     let worker_bin = worker_binary_from_target_dir();
-    // Ensure ml-worker is compiled
-    let status = std::process::Command::new("cargo")
-        .args(["build", "-p", "float-ml-worker"])
-        .current_dir(&root_dir)
-        .status()
-        .unwrap();
-    assert!(status.success());
+    // Reuse the workspace-built worker; retain the standalone-test fallback.
+    if !worker_bin.is_file() {
+        let status = std::process::Command::new("cargo")
+            .args(["build", "-p", "float-ml-worker"])
+            .current_dir(&root_dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    assert!(worker_bin.is_file(), "missing ml-worker: {worker_bin:?}");
 
     let supervisor =
         float_ml::MlWorkerSupervisor::new(float_ml::SupervisorConfig::new(&worker_bin));
