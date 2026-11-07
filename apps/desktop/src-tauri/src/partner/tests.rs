@@ -181,6 +181,31 @@ fn sample_consideration_g01_n01_i01_do_not_require_unrelated_search() {
 }
 
 #[test]
+fn filtered_sample_search_exposes_exact_unfiltered_continuation_before_edit_retry() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "search_loop_library",
+            json!({"query":"dry lo-fi drums","limit":3,"filters":{"mood":"calm"}}),
+        ),
+        call("ask_user", json!({"question":"Stopped"})),
+    ]);
+    run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Create drums",
+        RoutePlan {
+            sample_consideration: true,
+            ..edit_route()
+        },
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert!(requests[1].1.iter().any(|m| matches!(m, HarnessMessage::ToolResult {name,content,is_error:false,..} if name == "search_loop_library" && content.contains("next_action") && content.contains("omit filters"))));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
 fn sample_consideration_empty_library_is_grounded_and_prose_cannot_bypass() {
     for end in [finish("Skipped samples"), prose("Skipped samples", None)] {
         let directory = tempfile::tempdir().unwrap();

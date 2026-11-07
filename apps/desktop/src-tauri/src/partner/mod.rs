@@ -2305,6 +2305,27 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         let args = self.bind_owned_ids(name, args);
         match self.call_api(name, args.clone()).await {
             Ok(mut result) => {
+                if self.samples.required && name == "search_loop_library" {
+                    let rows = result.get("results").and_then(Value::as_array);
+                    if let Some(rows) = rows.filter(|rows| !rows.is_empty()) {
+                        result["next_action"] = json!({
+                            "tool":"inspect_loop_library_item",
+                            "candidate_ids":rows.iter().filter_map(|row| row["id"].as_str()).collect::<Vec<_>>(),
+                            "instruction":"Before editing or rejecting these candidates, inspect a promising returned ID. A mood/genre filter is an uncalibrated candidate filter, not proof of suitability. If the returned candidates do not serve the requested role, also try one bounded search for that role with limit 3 and omit filters; do not repeatedly tighten filters. Choose suitability yourself from actual inspection."
+                        });
+                    } else if rows.is_some()
+                        && args
+                            .get("filters")
+                            .and_then(Value::as_object)
+                            .is_some_and(|f| !f.is_empty())
+                    {
+                        result["next_action"] = json!({
+                            "tool":"search_loop_library",
+                            "arguments":{"query":args["query"],"limit":3},
+                            "instruction":"The filtered search is empty. Run this same-role bounded search and omit filters before concluding that no registered material fits; inspect a promising returned ID."
+                        });
+                    }
+                }
                 if matches!(
                     name,
                     "import_media_to_track" | "import_media_new_track" | "load_loop_into_track"
