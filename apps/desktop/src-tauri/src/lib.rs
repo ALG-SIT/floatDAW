@@ -26,6 +26,7 @@ pub mod automation;
 pub mod boot;
 mod commands;
 mod conversation_log;
+pub mod engine_policy;
 /// Backend event delivery abstraction.
 pub mod events;
 mod facade;

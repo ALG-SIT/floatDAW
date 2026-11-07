@@ -21,6 +21,8 @@ pub enum ProjectOpenDecision {
     LoadedCurrent,
     /// The validated one-generation backup was loaded explicitly.
     LoadedBackup,
+    /// Current state gained an explicit Master in memory; it must be saved by the user.
+    LoadedCurrentInitialized,
 }
 
 /// Caller-visible plan used to avoid silent backup or recovery selection.
@@ -149,10 +151,9 @@ fn open_project_service_with_profile(
     music_making: bool,
 ) -> Result<(Arc<EngineServiceThread>, RtProcessor, ProjectOpenDecision), ProjectOpenError> {
     let project_dir = project_dir.as_ref();
-    let (project, revision, decision) = match plan {
+    let (project, revision, mut decision) = match plan {
         ProjectOpenPlan::CreateNew => {
             let project = new_project(music_making)?;
-            float_persist::save_project(project_dir, &project, ProjectRevision::ZERO, app_version)?;
             (project, ProjectRevision::ZERO, ProjectOpenDecision::Created)
         }
         ProjectOpenPlan::LoadCurrent(loaded) => (
@@ -170,8 +171,16 @@ fn open_project_service_with_profile(
         }
     };
 
-    // v3 §8.1 Phase 1: cut a corrupted history.jsonl suffix before the session appends.
-    let _ = float_persist::repair_history_log(project_dir);
+    // Initialization is detached from persisted state and the CommandBus. Unsupported
+    // processors/automation still reach the strict compiler unchanged and fail closed.
+    let project = if music_making && project.mixer().master_track().is_none() {
+        if decision == ProjectOpenDecision::LoadedCurrent {
+            decision = ProjectOpenDecision::LoadedCurrentInitialized;
+        }
+        initialize_music_master(&project)?
+    } else {
+        project
+    };
 
     let instrument_media: HashSet<_> = project
         .tracks()
@@ -219,6 +228,7 @@ fn open_project_service_with_profile(
         playback_media.insert(asset.id(), buffer);
     }
 
+    let initial_project = (decision == ProjectOpenDecision::Created).then(|| project.clone());
     let bus = CommandBus::with_revision(project, revision);
     let mut service = if music_making {
         EngineService::new_music_making_with_plugin_exclusions(
@@ -240,8 +250,62 @@ fn open_project_service_with_profile(
     for (media_id, peaks) in peak_pyramids {
         service.install_peak_pyramid(media_id, peaks);
     }
+    // A failed admission must not save a new project or truncate existing history.
+    if let Some(project) = initial_project {
+        float_persist::save_project(project_dir, &project, revision, app_version)?;
+    }
     let (service, rt) = EngineServiceThread::spawn(service)?;
+    // v3 §8.1: repair only after successful engine admission, before returning to callers.
+    let _ = float_persist::repair_history_log(project_dir);
     Ok((Arc::new(service), rt, decision))
+}
+
+/// Materialize the implicit legacy sum as an explicit unity Master, without editing disk.
+/// All existing IDs, metadata/schema, groups, routing, loop and track state are retained.
+fn initialize_music_master(project: &Project) -> Result<Project, ProjectOpenError> {
+    if project.mixer().master_track().is_some() {
+        return Ok(project.clone());
+    }
+    let mut tracks = project.tracks().to_vec();
+    let master = if let Some(track) = tracks
+        .iter()
+        .find(|track| track.kind() == float_core::TrackKind::Master)
+    {
+        track.id()
+    } else {
+        // Stable even across two opens before the first Save. Namespace by project
+        // and domain; a collision must never steal an existing track's identity.
+        let mut counter = 0_u64;
+        let id = loop {
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"float-daw:implicit-master:v1");
+            hash.update(project.meta().project_id().as_uuid().as_bytes());
+            hash.update(&counter.to_le_bytes());
+            let mut bytes = [0; 16];
+            bytes.copy_from_slice(&hash.finalize().as_bytes()[..16]);
+            let id = float_core::TrackId::from_uuid(Uuid::from_bytes(bytes));
+            if project.track(id).is_none() {
+                break id;
+            }
+            counter += 1;
+        };
+        tracks.push(float_core::Track::new(
+            id,
+            float_core::TrackKind::Master,
+            "Master",
+        ));
+        id
+    };
+    Ok(Project::with_project_state(
+        project.meta().clone(),
+        tracks,
+        MixerState::with_sends(Some(master), project.mixer().sends().to_vec()),
+        project.pool().to_vec(),
+        project.markers().to_vec(),
+        project.creative_intents().to_vec(),
+        project.loop_region(),
+    )?
+    .with_track_groups(project.track_groups().to_vec())?)
 }
 
 fn new_project(music_making: bool) -> Result<Project, ProjectOpenError> {
@@ -273,6 +337,153 @@ fn new_project(music_making: bool) -> Result<Project, ProjectOpenError> {
 #[cfg(test)]
 mod new_music_project_tests {
     use super::*;
+
+    #[test]
+    fn implicit_master_initialization_is_stable_and_preserves_the_entire_snapshot() {
+        let mut old = new_project(false).unwrap();
+        let id = float_core::TrackId::from_uuid(Uuid::new_v4());
+        let mut effect = float_core::EffectInstance::placeholder(
+            float_core::InstanceId::from_uuid(Uuid::new_v4()),
+        );
+        effect.set_param("retained_parameter".into(), 0.25);
+        old.tracks_mut().push(
+            float_core::Track::from_parts(
+                id,
+                float_core::TrackKind::Audio,
+                "Existing",
+                vec![],
+                vec![effect],
+                vec![float_core::AutomationLane::placeholder(
+                    float_core::AutomationLaneId::from_uuid(Uuid::new_v4()),
+                )],
+                float_core::TrackMixState {
+                    mute: true,
+                    ..Default::default()
+                },
+            )
+            .with_pitch_bend_range(12)
+            .unwrap(),
+        );
+        let bus = float_core::TrackId::from_uuid(Uuid::new_v4());
+        old.tracks_mut().push(float_core::Track::new(
+            bus,
+            float_core::TrackKind::Bus,
+            "Group",
+        ));
+        let old = Project::with_project_state(
+            old.meta().clone(),
+            old.tracks().to_vec(),
+            old.mixer().clone(),
+            old.pool().to_vec(),
+            old.markers().to_vec(),
+            old.creative_intents().to_vec(),
+            float_core::LoopRegion::new(true, 120, 960).unwrap(),
+        )
+        .unwrap()
+        .with_track_groups(vec![float_core::TrackOutputGroup {
+            bus,
+            members: vec![id],
+            collapsed: true,
+        }])
+        .unwrap();
+        let initialized = initialize_music_master(&old).unwrap();
+        assert_eq!(initialize_music_master(&old).unwrap(), initialized);
+        assert_eq!(initialize_music_master(&initialized).unwrap(), initialized);
+        assert_eq!(initialized.meta(), old.meta());
+        assert_eq!(&initialized.tracks()[..old.tracks().len()], old.tracks());
+        assert_eq!(initialized.pool(), old.pool());
+        assert_eq!(initialized.markers(), old.markers());
+        assert_eq!(initialized.creative_intents(), old.creative_intents());
+        assert_eq!(initialized.loop_region(), old.loop_region());
+        assert_eq!(initialized.track_groups(), old.track_groups());
+        assert_eq!(initialized.mixer().sends(), old.mixer().sends());
+        assert_eq!(old.mixer().master_track(), None);
+    }
+
+    #[test]
+    fn unlinked_master_keeps_its_identity_instead_of_being_replaced() {
+        let mut old = new_project(false).unwrap();
+        let id = float_core::TrackId::from_uuid(Uuid::new_v4());
+        old.tracks_mut().push(float_core::Track::new(
+            id,
+            float_core::TrackKind::Master,
+            "Original Master",
+        ));
+        let initialized = initialize_music_master(&old).unwrap();
+        assert_eq!(initialized.tracks(), old.tracks());
+        assert_eq!(initialized.mixer().master_track(), Some(id));
+    }
+
+    #[test]
+    fn music_open_initializes_old_project_without_rewriting_revision_schema_or_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = new_project(false).unwrap();
+        let revision = ProjectRevision::new(17);
+        float_persist::save_project(dir.path(), &old, revision, "old").unwrap();
+        let bytes = std::fs::read(dir.path().join("project.json")).unwrap();
+        let (service, rt, decision) = open_music_making_project_service_with_plugin_exclusions(
+            dir.path(),
+            "test",
+            plan_project_open(dir.path()),
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(decision, ProjectOpenDecision::LoadedCurrentInitialized);
+        let snapshot = service.snapshot().unwrap();
+        assert_eq!(snapshot.revision(), revision);
+        assert_eq!(snapshot.project(), &initialize_music_master(&old).unwrap());
+        assert_eq!(
+            std::fs::read(dir.path().join("project.json")).unwrap(),
+            bytes
+        );
+        drop(rt);
+        drop(service);
+    }
+
+    #[test]
+    fn unsupported_music_open_does_not_repair_history_or_save_a_filtered_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = new_project(false).unwrap();
+        // Missing external processors must never be removed to obtain a playable graph.
+        old.tracks_mut().push(float_core::Track::from_parts(
+            float_core::TrackId::from_uuid(Uuid::new_v4()),
+            float_core::TrackKind::Audio,
+            "Retained missing processor",
+            vec![],
+            vec![float_core::EffectInstance::new(
+                float_core::InstanceId::from_uuid(Uuid::new_v4()),
+                float_core::PluginId {
+                    backend: float_core::PluginBackendKind::Au,
+                    id: "float.test.unavailable.application-admission".into(),
+                },
+                "retained-slot",
+                0,
+            )],
+            vec![float_core::AutomationLane::placeholder(
+                float_core::AutomationLaneId::from_uuid(Uuid::new_v4()),
+            )],
+            Default::default(),
+        ));
+        float_persist::save_project(dir.path(), &old, ProjectRevision::ZERO, "old").unwrap();
+        let bytes = std::fs::read(dir.path().join("project.json")).unwrap();
+        let history = b"unrepaired history suffix\n";
+        std::fs::write(dir.path().join("history.jsonl"), history).unwrap();
+        let result = open_music_making_project_service_with_plugin_exclusions(
+            dir.path(),
+            "test",
+            plan_project_open(dir.path()),
+            vec![],
+        );
+        assert!(matches!(result, Err(ProjectOpenError::Engine(_))));
+        assert_eq!(
+            std::fs::read(dir.path().join("project.json")).unwrap(),
+            bytes
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("history.jsonl")).unwrap(),
+            history
+        );
+    }
 
     #[test]
     fn public_music_factory_creates_openable_new_song_with_master() {
