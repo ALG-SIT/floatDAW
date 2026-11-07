@@ -456,6 +456,19 @@ fn music_foreign_apple_au_instrument_note_on_off_state_reopen() {
     );
     drop(probe);
     let mut service = music(project, PlaybackMedia::default(), dir.path());
+    let before_bypass = service.project().clone();
+    let before_revision = service.revision();
+    let before_activation = service.activation_status();
+    let denied = service.apply_batch(
+        Batch::new("deny AU instrument bypass", vec![Command::SetEffectEnabled(float_core::SetEffectEnabled {
+            instance, enabled: false,
+        })]),
+        service_user_context(1, CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16)),
+    );
+    assert!(matches!(denied, Err(EngineServiceError::Graph(GraphCompileError::UnsupportedProfile { feature: "bypassed AU instrument", .. }))));
+    assert_eq!(service.project(), &before_bypass);
+    assert_eq!(service.revision(), before_revision);
+    assert_eq!(service.activation_status(), before_activation);
     let output = service.render_current(0, 96_000).unwrap();
     assert_eq!(
         service
@@ -708,6 +721,28 @@ fn music_foreign_apple_au_effect_public_insert() {
         &candidate.offline_processors(None)[0].1
     ));
     assert_no_alloc::assert_no_alloc(|| rt.process(&mut callback));
+    assert!(!foreign[0].1.accepts_midi(), "Apple lowpass has no MIDI input");
+    for enabled in [false, true] {
+        let cursor = service.transport().position();
+        service.apply_batch(
+            Batch::new("native AU bypass", vec![Command::SetEffectEnabled(float_core::SetEffectEnabled {
+                instance: foreign[0].0,
+                enabled,
+            })]),
+            service_user_context(3, policy.clone()).with_confirmation(true),
+        ).unwrap();
+        let toggled = service.runtime.published_graph_for_test();
+        assert!(Arc::ptr_eq(&foreign[0].1, &toggled.offline_processors(None)[0].1));
+        assert!(live.retains_foreign_bypass_state_for_test(&toggled),
+            "exact DSP, stage/FIFO, dry delay and rendering lease must be retained");
+        assert_eq!(service.transport().position(), cursor);
+        for _ in 0..12 {
+            assert_no_alloc::reset_violation_count();
+            assert_no_alloc::assert_no_alloc(|| rt.process(&mut callback));
+            assert_eq!(assert_no_alloc::violation_count(), 0);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
     drop(candidate);
     assert!(live.kill_sandbox_child_for_test(foreign[0].0));
     assert!(

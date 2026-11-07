@@ -1830,12 +1830,13 @@ impl GraphCompiler {
                                 effect.plugin_id().backend,
                                 float_core::PluginBackendKind::BuiltIn
                                     | float_core::PluginBackendKind::Vst3
+                                    | float_core::PluginBackendKind::Au
                             ))
                     {
                         return Err(GraphCompileError::UnsupportedProfile {
                             feature: "bypassed processor",
                             reason: if self.profile == CompileProfile::SemanticMusicMaking {
-                                "Music bypass requires a built-in processor or stereo VST3 effect"
+                                "Music bypass requires a built-in processor or a qualified stereo foreign effect"
                             } else {
                                 "every processor must be enabled in the static profile"
                             },
@@ -2246,7 +2247,7 @@ impl GraphCompiler {
                                 validate_music_vst3_chain(&chain, track.kind(), effect.enabled())?
                             }
                             float_core::PluginBackendKind::Au => {
-                                validate_music_au_chain(&chain, track.kind())?
+                                validate_music_au_chain(&chain, track.kind(), effect.enabled())?
                             }
                             _ => {}
                         }
@@ -2555,7 +2556,7 @@ impl GraphCompiler {
                         continue;
                     };
                     if self.profile == CompileProfile::SemanticMusicMaking {
-                        validate_music_au_chain(&chain, track.kind())?;
+                        validate_music_au_chain(&chain, track.kind(), effect.enabled())?;
                     }
                     if self.offline_rendering
                         && let Some(code) =
@@ -3573,7 +3574,14 @@ fn validate_music_vst3_chain(
 fn validate_music_au_chain(
     chain: &SandboxGainChain,
     track_kind: TrackKind,
+    enabled: bool,
 ) -> Result<(), GraphCompileError> {
+    if !enabled && chain.is_instrument() {
+        return Err(GraphCompileError::UnsupportedProfile {
+            feature: "bypassed AU instrument",
+            reason: "Music foreign bypass is qualified only for effects",
+        });
+    }
     use float_plugin_sandbox::{SandboxBusDescriptor, SandboxBusRole};
     if chain.dynamic_latency_samples() != chain.latency_samples() {
         return Err(GraphCompileError::UnsupportedProfile {
@@ -3705,7 +3713,7 @@ fn compile_semantic_bundle(
                         reason: "the AU instance must be hosted in the sandbox",
                     });
                 };
-                validate_music_au_chain(chain, track.kind())?;
+                validate_music_au_chain(chain, track.kind(), effect.enabled())?;
             }
             let latency = processor.latency_samples();
             // The semantic track chain carries stereo between nodes. A zero-input
@@ -6057,6 +6065,21 @@ impl CompiledGraph {
                     }
                     _ => None,
                 }
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retains_foreign_bypass_state_for_test(&self, candidate: &Self) -> bool {
+        self.shares_state_lease_with(candidate)
+            && self.tracks.iter().flat_map(|track| &track.processors).all(|source| {
+                let CompiledProcessorKind::SandboxGain(chain) = &source.processor else {
+                    return true;
+                };
+                self.retains_sandbox_stream(candidate, chain)
+                    && candidate.tracks.iter().flat_map(|track| &track.processors).any(|target| {
+                        target.instance_id == source.instance_id
+                            && matches!((&source.bypass_delay, &target.bypass_delay), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+                    })
             })
     }
 

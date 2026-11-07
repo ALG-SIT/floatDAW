@@ -31,7 +31,7 @@ impl Drop for PausedChild {
 #[ignore = "requires protocol child; pauses only its recorded PID"]
 fn music_vst3_paused_child_resume_has_no_stale_pcm() {
     let _host = use_fixture_host();
-    let bundle = FixtureBundle::new("37");
+    let bundle = FixtureBundle::new("257");
     let source: Vec<f32> = (0..16384).map(|i| (i % 197 + 1) as f32 / 1024.0).collect();
     let mut service = service(source.clone());
     service
@@ -67,7 +67,12 @@ fn music_vst3_paused_child_resume_has_no_stale_pcm() {
     let frozen = service.transport().position();
     for _ in 0..3 {
         assert_no_alloc::reset_violation_count();
+        let start = std::time::Instant::now();
         assert_no_alloc::assert_no_alloc(|| rt.process(&mut output));
+        assert!(
+            start.elapsed() < Duration::from_millis(100),
+            "callback must not wait for the stopped owned child"
+        );
         assert_eq!(assert_no_alloc::violation_count(), 0);
         assert!(output.iter().all(|sample| *sample == 0.0));
         assert_eq!(service.transport().position(), frozen);
@@ -86,7 +91,7 @@ fn music_vst3_paused_child_resume_has_no_stale_pcm() {
                 "{status:?}"
             );
             for (offset, frame) in output.chunks_exact(2).enumerate() {
-                let expected = source[position + offset - 37 - BLOCK as usize];
+                let expected = source[position + offset - 257 - BLOCK as usize];
                 assert!((frame[0] - expected).abs() < 1e-6);
                 assert!(
                     (frame[1] - expected * 0.5).abs() < 1e-6,

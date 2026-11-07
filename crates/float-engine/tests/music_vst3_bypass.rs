@@ -4,7 +4,8 @@
 //! `float-plugin-sandbox`: it reports a raw READY latency and physically
 //! delays stereo audio by the same amount. It is a deterministic protocol
 //! fixture, not SDK or native plug-in qualification. Build it first and name
-//! it explicitly:
+//! it explicitly. Set `FLOAT_TEST_FIXTURE_BACKEND=au` to exercise the same
+//! assertions through AU admission (still a protocol child, not a native AU):
 //!
 //! ```sh
 //! cargo build -p float-plugin-sandbox --features vst3-latency-fixture \
@@ -97,7 +98,11 @@ impl FixtureBundle {
     }
 
     fn plugin_id(&self) -> String {
-        format!("vst3:{}", self.0.display())
+        // Exercise the same retained-stream contract through both native-format
+        // admissions. The child is an owned protocol fixture, never a vendor AU.
+        let backend = std::env::var("FLOAT_TEST_FIXTURE_BACKEND").unwrap_or_else(|_| "vst3".into());
+        assert!(matches!(backend.as_str(), "vst3" | "au"));
+        format!("{backend}:{}", self.0.display())
     }
 }
 
@@ -220,7 +225,9 @@ fn render(service: &mut EngineService, blocks: usize) -> Vec<f32> {
     let block_samples = BLOCK as usize * 2;
     let mut output = vec![0.0; blocks * block_samples];
     for block in output.chunks_mut(block_samples) {
-        stream.process_block(block).unwrap();
+        assert_no_alloc::reset_violation_count();
+        assert_no_alloc::assert_no_alloc(|| stream.process_block(block).unwrap());
+        assert_eq!(assert_no_alloc::violation_count(), 0);
         std::thread::sleep(Duration::from_millis(20));
     }
     drop(stream);
@@ -255,6 +262,46 @@ fn music_vst3_effect_bypass_public_latency_and_history() {
     let output = render(&mut service, 8);
     let first = output.chunks_exact(2).position(|f| f[1] != 0.0);
     assert_eq!(first, Some(37 + BLOCK as usize));
+}
+
+#[test]
+#[ignore = "requires protocol child; not vendor qualification"]
+fn music_foreign_bypass_long_latency_complete_pcm() {
+    let _host = use_fixture_host();
+    let latency = 4113usize;
+    let bundle = FixtureBundle::new(&latency.to_string());
+    let source: Vec<f32> = (0..32768).map(|i| (i % 197 + 1) as f32 / 1024.0).collect();
+    for enabled in [true, false] {
+        let mut service = service(source.clone());
+        service
+            .apply_batch(
+                Batch::new(
+                    "long latency",
+                    vec![insert_fixture(&bundle), gain(0.5), enable(enabled)],
+                ),
+                context(1),
+            )
+            .unwrap();
+        assert_eq!(
+            service.snapshot().plugin_health()[0].raw_latency as usize,
+            latency
+        );
+        let output = render(&mut service, 64);
+        for (frame_index, frame) in output.chunks_exact(2).enumerate() {
+            let dry = frame_index
+                .checked_sub(latency + BLOCK as usize)
+                .map_or(0.0, |i| source[i]);
+            assert!(
+                (frame[0] - dry).abs() < 1e-6,
+                "dry frame={frame_index}: {frame:?}"
+            );
+            assert!(
+                (frame[1] - dry * if enabled { 0.5 } else { 1.0 }).abs() < 1e-6,
+                "wet enabled={enabled} frame={frame_index}: {frame:?}"
+            );
+        }
+        service.shutdown().unwrap();
+    }
 }
 
 fn enable(enabled: bool) -> Command {
