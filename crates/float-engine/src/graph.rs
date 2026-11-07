@@ -10090,9 +10090,9 @@ impl CompiledTrack {
             let content_sample = transport_map.lookup(render_frame, lag).unwrap_or_else(|| {
                 crate::transport_map::TransportMap::signed_projection(timeline_sample, lag)
             });
-            if let Some(value) = u64::try_from(content_sample)
+            if let Some((value, origin)) = u64::try_from(content_sample)
                 .ok()
-                .and_then(|sample| lane.rendered_value(sample))
+                .and_then(|sample| lane.values.rendered_value_with_origin(sample))
             {
                 let parameter_id = lane
                     .parameter
@@ -10101,11 +10101,19 @@ impl CompiledTrack {
                     .unwrap_or(&lane.parameter)
                     .parse::<u32>();
                 if let Ok(parameter_id) = parameter_id {
-                    chain.push_automation_parameter_event(SandboxParameterEvent {
+                    let event = SandboxParameterEvent {
                         sample_offset: frame_offset as u32,
                         parameter_id,
                         value,
-                    });
+                    };
+                    match origin {
+                        AutomationValueOrigin::Generated => {
+                            chain.push_automation_parameter_event(event);
+                        }
+                        AutomationValueOrigin::Manual => {
+                            chain.push_parameter_event(event);
+                        }
+                    }
                 }
             }
         }
@@ -11470,6 +11478,12 @@ impl CompiledAutomation {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutomationValueOrigin {
+    Generated,
+    Manual,
+}
+
 struct CompiledAutomationValues {
     points: Vec<CompiledAutomationPoint>,
     write_state: AtomicU8,
@@ -11533,9 +11547,21 @@ impl CompiledAutomationValues {
     }
 
     fn rendered_value(&self, sample: u64) -> Option<f64> {
+        self.rendered_value_with_origin(sample)
+            .map(|(value, _)| value)
+    }
+
+    fn rendered_value_with_origin(&self, sample: u64) -> Option<(f64, AutomationValueOrigin)> {
+        // Value and provenance must follow the same write-state observation:
+        // a Touch/Latch/Suspend override is not replayable content automation.
         match self.write_state.load(Ordering::Acquire) {
-            0 => self.value_at(sample),
-            1..=3 => Some(f64::from_bits(self.manual_value.load(Ordering::Acquire))),
+            0 => self
+                .value_at(sample)
+                .map(|value| (value, AutomationValueOrigin::Generated)),
+            1..=3 => Some((
+                f64::from_bits(self.manual_value.load(Ordering::Acquire)),
+                AutomationValueOrigin::Manual,
+            )),
             _ => None,
         }
     }
@@ -13796,6 +13822,41 @@ mod automation_tests {
             .unwrap();
 
         assert!(original.same_processor(&second.native_plugin_editor(instance).unwrap()));
+    }
+
+    #[test]
+    fn automation_value_provenance_follows_write_state_transitions() {
+        let lane = CompiledAutomationValues::new(vec![CompiledAutomationPoint {
+            sample: 0,
+            value: 0.25,
+            curve: CurveShape::Hold,
+        }]);
+        use AutomationValueOrigin::{Generated, Manual};
+        assert_eq!(lane.rendered_value_with_origin(17), Some((0.25, Generated)));
+        for (write, value, expected) in [
+            (AutomationWrite::Touch, 0.75, (0.75, Manual)),
+            (AutomationWrite::TouchEnd, 0.0, (0.25, Generated)),
+            (AutomationWrite::Latch, 0.5, (0.5, Manual)),
+            (AutomationWrite::LatchEnd, 0.0, (0.5, Manual)),
+            (AutomationWrite::Resume, 0.0, (0.25, Generated)),
+            (AutomationWrite::Suspend, 0.6, (0.6, Manual)),
+            (AutomationWrite::Commit, 0.0, (0.6, Manual)),
+            (AutomationWrite::Resume, 0.0, (0.25, Generated)),
+        ] {
+            lane.apply_write(write, value);
+            assert_eq!(
+                lane.rendered_value_with_origin(17),
+                Some(expected),
+                "{write:?}"
+            );
+            assert_eq!(
+                lane.rendered_value(17),
+                Some(expected.0),
+                "built-in value semantics"
+            );
+        }
+        lane.write_state.store(255, Ordering::Release);
+        assert_eq!(lane.rendered_value_with_origin(17), None);
     }
 
     #[test]
