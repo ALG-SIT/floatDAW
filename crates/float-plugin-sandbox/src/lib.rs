@@ -2556,6 +2556,20 @@ impl SandboxGainChain {
 
     /// Polls the bounded frozen barrier and distinguishes an invalid receipt from pending work.
     pub fn poll_activation_quiesce_status(&self) -> SandboxActivationQuiesceStatus {
+        self.poll_activation_quiesce_status_with_output(false)
+    }
+
+    /// Checks the same barrier but retains its final validated READY output for
+    /// the next process call. Only a caller retaining the exact streaming FIFO
+    /// and render clock across adoption may use this; no new work is admitted.
+    pub fn poll_activation_quiesce_preserving_output(&self) -> SandboxActivationQuiesceStatus {
+        self.poll_activation_quiesce_status_with_output(true)
+    }
+
+    fn poll_activation_quiesce_status_with_output(
+        &self,
+        preserve_output: bool,
+    ) -> SandboxActivationQuiesceStatus {
         if self.quiesce_recreate_required.load(Ordering::Acquire) {
             return SandboxActivationQuiesceStatus::RecreateRequired;
         }
@@ -2741,7 +2755,15 @@ impl SandboxGainChain {
                     && h.input_render_start == input_render
                     && h.delivery_render_start == input_delivery
             });
-        self.transport.end_output_read(watermark);
+        if valid && preserve_output {
+            // The frozen publisher and completed child cannot rewrite this slot.
+            // Return Read ownership to Ready, not Empty: the resumed stream still
+            // owes this exact previous-block receipt to its retained FIFO.
+            self.transport
+                .output_owner_store(block, protocol_v2::SlotOwner::Ready);
+        } else {
+            self.transport.end_output_read(watermark);
+        }
         if valid {
             #[cfg(feature = "test-activation-publisher")]
             self.validated_watermark_for_test
@@ -7178,6 +7200,7 @@ fn run_audio_child_with_delay<D: ChildDelayLine>(
     let transport = SandboxTransport::open(path)?;
     #[cfg(all(feature = "vst3-latency-fixture", feature = "vst3-child"))]
     let fixture_latency = ready_override.as_ref().map(|ready| ready.latency);
+    let native_fixture = ready_override.is_some();
     let gate_file = gate_path
         .map(|path| OpenOptions::new().read(true).write(true).open(path))
         .transpose()?;
@@ -7406,6 +7429,27 @@ fn run_audio_child_with_delay<D: ChildDelayLine>(
         };
         let input_block = sequence as usize % SANDBOX_RING_BLOCKS;
         let output_block = sequence as usize % SANDBOX_RING_BLOCKS;
+        // Match native epoch admission for the protocol fixture. Its delay has
+        // no vendor thread-affinity requirement, so resetting it here is safe.
+        if native_fixture {
+            let epoch = transport
+                .atomic_u64(INPUT_TRANSPORT_EPOCH_BASE + input_block * 8)
+                .load(Ordering::Acquire);
+            if transport.observe_timeline_epoch(epoch) {
+                transport.abort_output_block_for_epoch_reset(sequence);
+                if !transport.begin_epoch_barrier() {
+                    return Err(SandboxError::SharedMemory(
+                        "fixture epoch barrier busy".into(),
+                    ));
+                }
+                transport.retire_ready_inputs();
+                reset_child_delay(&mut delay, &transport);
+                transport.complete_epoch_reset(epoch);
+                transport.end_epoch_barrier();
+                last_sequence = sequence;
+                continue;
+            }
+        }
         let input_header_offset = v2_header_offset(input_block);
         let Ok(input_header) = protocol_v2::Header::decode(
             &transport.mmap[input_header_offset..input_header_offset + V2_HEADER_BYTES],

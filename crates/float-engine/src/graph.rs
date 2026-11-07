@@ -1826,12 +1826,16 @@ impl GraphCompiler {
                 for effect in track.chain() {
                     if !effect.enabled()
                         && !(self.profile == CompileProfile::SemanticMusicMaking
-                            && effect.plugin_id().backend == float_core::PluginBackendKind::BuiltIn)
+                            && matches!(
+                                effect.plugin_id().backend,
+                                float_core::PluginBackendKind::BuiltIn
+                                    | float_core::PluginBackendKind::Vst3
+                            ))
                     {
                         return Err(GraphCompileError::UnsupportedProfile {
                             feature: "bypassed processor",
                             reason: if self.profile == CompileProfile::SemanticMusicMaking {
-                                "Music bypass is qualified only for built-in processors"
+                                "Music bypass requires a built-in processor or stereo VST3 effect"
                             } else {
                                 "every processor must be enabled in the static profile"
                             },
@@ -2209,7 +2213,7 @@ impl GraphCompiler {
                     if self.profile == CompileProfile::SemanticMusicMaking {
                         match effect.plugin_id().backend {
                             float_core::PluginBackendKind::Vst3 => {
-                                validate_music_vst3_chain(&chain, track.kind())?
+                                validate_music_vst3_chain(&chain, track.kind(), effect.enabled())?
                             }
                             float_core::PluginBackendKind::Au => {
                                 validate_music_au_chain(&chain, track.kind())?
@@ -2332,7 +2336,7 @@ impl GraphCompiler {
                             continue;
                         };
                         if self.profile == CompileProfile::SemanticMusicMaking {
-                            validate_music_vst3_chain(&chain, track.kind())?;
+                            validate_music_vst3_chain(&chain, track.kind(), effect.enabled())?;
                         }
                         let reflected = effect.state_ref().map(|state_ref| state_ref.hash.clone());
                         if let Some(state) = state.as_deref() {
@@ -3101,7 +3105,12 @@ impl GraphCompiler {
                     budget_bytes: MAX_GRAPH_TRACK_SCRATCH_BYTES,
                 });
             }
-            let staged = build_staged_chain(&processors, block_frames);
+            let staged = build_staged_chain(
+                &processors,
+                block_frames,
+                pool,
+                self.profile == CompileProfile::SemanticMusicMaking,
+            );
             tracks.push(CompiledTrack {
                 staged,
                 input_lag: AtomicU32::new(0),
@@ -3255,7 +3264,20 @@ impl GraphCompiler {
         if self.profile == CompileProfile::SemanticMusicMaking {
             let mut bypass_payload_reserved = 0usize;
             for processor in tracks.iter_mut().flat_map(|track| &mut track.processors) {
-                if let CompiledProcessorKind::BuiltIn(plugin) = &processor.processor {
+                let retained_delay = match &processor.processor {
+                    CompiledProcessorKind::BuiltIn(plugin) => pool
+                        .entries
+                        .get(&processor.instance_id)
+                        .filter(|entry| Arc::ptr_eq(&entry.processor, plugin))
+                        .and_then(|entry| entry.bypass_delay.as_ref()),
+                    CompiledProcessorKind::SandboxGain(chain) if !chain.is_instrument() => pool
+                        .foreign
+                        .get(&processor.instance_id)
+                        .filter(|entry| Arc::ptr_eq(&entry.processor, chain))
+                        .and_then(|entry| entry.bypass_delay.as_ref()),
+                    _ => continue,
+                };
+                {
                     let latency = processor.latency_samples();
                     if latency as usize > crate::bus_stage::RouteDelay::MAX_DELAY_FRAMES {
                         return Err(GraphCompileError::PdcCapacityExceeded {
@@ -3279,11 +3301,7 @@ impl GraphCompiler {
                     {
                         // Retain the dry clock only with the exact adopted DSP instance.
                         // Both are governed by the graph's shared rendering state lease.
-                        processor.bypass_delay = pool
-                            .entries
-                            .get(&processor.instance_id)
-                            .filter(|entry| Arc::ptr_eq(&entry.processor, plugin))
-                            .and_then(|entry| entry.bypass_delay.as_ref())
+                        processor.bypass_delay = retained_delay
                             .filter(|delay| delay.delay() == latency)
                             .map(Arc::clone)
                             .or_else(|| {
@@ -3444,7 +3462,14 @@ fn external_midi_processor_indices(processors: &[CompiledProcessor]) -> Vec<usiz
 fn validate_music_vst3_chain(
     chain: &SandboxGainChain,
     track_kind: TrackKind,
+    enabled: bool,
 ) -> Result<(), GraphCompileError> {
+    if !enabled && chain.is_instrument() {
+        return Err(GraphCompileError::UnsupportedProfile {
+            feature: "bypassed VST3 instrument",
+            reason: "Music foreign bypass is qualified only for effects",
+        });
+    }
     if !chain.is_cross_process() {
         return Err(GraphCompileError::UnsupportedProfile {
             feature: "VST3 sandbox",
@@ -3605,7 +3630,7 @@ fn compile_semantic_bundle(
                         reason: "the VST3 instance must be hosted in the sandbox",
                     });
                 };
-                validate_music_vst3_chain(chain, track.kind())?;
+                validate_music_vst3_chain(chain, track.kind(), effect.enabled())?;
             }
             if profile == CompileProfile::SemanticMusicMaking
                 && effect.plugin_id().backend == float_core::PluginBackendKind::Au
@@ -4697,6 +4722,18 @@ impl CompiledGraph {
                     foreign.insert(
                         processor.instance_id,
                         PooledForeignProcessor {
+                            bypass_delay: processor.bypass_delay.clone(),
+                            stage: track.staged.as_ref().and_then(|staged| {
+                                staged.segments.iter().find_map(|segment| match segment {
+                                    StageSegment::Foreign(stage)
+                                        if track.processors[stage.processor].instance_id
+                                            == processor.instance_id =>
+                                    {
+                                        Some(Arc::clone(stage))
+                                    }
+                                    _ => None,
+                                })
+                            }),
                             effect: effect.clone(),
                             sample_rate: self.sample_rate,
                             processor: Arc::clone(chain),
@@ -4794,7 +4831,9 @@ impl CompiledGraph {
             })
             .flat_map(|(_, track)| &track.processors)
             .filter_map(|processor| match &processor.processor {
-                CompiledProcessorKind::SandboxGain(chain) if !processor.is_bypassed() => {
+                CompiledProcessorKind::SandboxGain(chain)
+                    if !processor.is_bypassed() || processor.bypass_delay.is_some() =>
+                {
                     Some((processor.instance_id, Arc::clone(chain)))
                 }
                 _ => None,
@@ -5900,7 +5939,12 @@ impl CompiledGraph {
                 if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor
                     && candidate.shares_sandbox_chain(processor.instance_id, chain)
                 {
-                    ready &= chain.poll_activation_quiesce();
+                    ready &= if self.retains_sandbox_stream(candidate, chain) {
+                        chain.poll_activation_quiesce_preserving_output()
+                            == float_plugin_sandbox::SandboxActivationQuiesceStatus::Ready
+                    } else {
+                        chain.poll_activation_quiesce()
+                    };
                 }
             }
         }
@@ -5915,7 +5959,11 @@ impl CompiledGraph {
                 if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor
                     && candidate.shares_sandbox_chain(processor.instance_id, chain)
                 {
-                    return chain.poll_activation_quiesce_status()
+                    return (if self.retains_sandbox_stream(candidate, chain) {
+                        chain.poll_activation_quiesce_preserving_output()
+                    } else {
+                        chain.poll_activation_quiesce_status()
+                    })
                         == float_plugin_sandbox::SandboxActivationQuiesceStatus::RecreateRequired;
                 }
                 false
@@ -5938,6 +5986,13 @@ impl CompiledGraph {
                     _ => None,
                 }
             })
+    }
+
+    fn retains_sandbox_stream(&self, candidate: &Self, chain: &Arc<SandboxGainChain>) -> bool {
+        self.tracks.iter().filter_map(|track| track.staged.as_ref()).flat_map(|staged| &staged.segments).any(|segment| {
+            let StageSegment::Foreign(source) = segment else { return false; };
+            Arc::ptr_eq(&source.chain, chain) && candidate.tracks.iter().filter_map(|track| track.staged.as_ref()).flat_map(|staged| &staged.segments).any(|target| matches!(target, StageSegment::Foreign(target) if Arc::ptr_eq(source,target)))
+        })
     }
 
     fn shares_sandbox_chain(&self, instance: InstanceId, expected: &Arc<SandboxGainChain>) -> bool {
@@ -6047,6 +6102,28 @@ impl CompiledGraph {
             .semantic_bundle
             .as_ref()
             .is_some_and(|bundle| bundle.profile == CompileProfile::SemanticSelfClap);
+        if self
+            .semantic_bundle
+            .as_ref()
+            .is_some_and(|bundle| bundle.profile == CompileProfile::SemanticMusicMaking)
+            && candidate
+                .semantic_bundle
+                .as_ref()
+                .is_some_and(|bundle| bundle.profile == CompileProfile::SemanticMusicMaking)
+        {
+            for target in &candidate.tracks {
+                if let Some(source) = self.tracks.iter().find(|source| source.id == target.id)
+                    && retained_midi_clock_compatible(source, target)
+                {
+                    // Copy at callback adoption, under both leases, from the graph
+                    // actually rendered. A compile-time cursor snapshot would be stale.
+                    target.last_midi_sample.store(
+                        source.last_midi_sample.load(Ordering::Acquire),
+                        Ordering::Release,
+                    );
+                }
+            }
+        }
         let send_base = candidate.tracks.len();
         // A separate source-program plan avoids tying send eligibility to the
         // source's main-output ring. The bounded fixed point handles nested buses
@@ -7643,7 +7720,25 @@ impl CompiledGraph {
                             }
                         }
                     }
-                    if track.processors[stage.processor].is_bypassed() {
+                    let processor = &track.processors[stage.processor];
+                    let continuous_bypass =
+                        processor.is_bypassed() && processor.bypass_delay.is_some();
+                    // Continue wet CPU, state, context and events even while muted.
+                    // Input buses already hold the original plane, so the plane can
+                    // retain delayed dry without another scratch allocation.
+                    if let Some(delay) = &processor.bypass_delay {
+                        for frame in 0..frames {
+                            let (left, right) = delay.process(
+                                load(&staged.plane_left, frame),
+                                load(&staged.plane_right, frame),
+                            );
+                            if continuous_bypass {
+                                store(&staged.plane_left, frame, left);
+                                store(&staged.plane_right, frame, right);
+                            }
+                        }
+                    }
+                    if processor.is_bypassed() && !continuous_bypass {
                         // A bypassed instance passes the plane through untouched. Its
                         // buses are silent, so routes tapping them must not replay the
                         // last block the instance produced.
@@ -7924,8 +8019,20 @@ impl CompiledGraph {
                             }
                             None => (0.0, 0.0),
                         };
-                        store(&staged.plane_left, frame, left);
-                        store(&staged.plane_right, frame, right);
+                        if !continuous_bypass {
+                            store(&staged.plane_left, frame, left);
+                            store(&staged.plane_right, frame, right);
+                        }
+                    }
+                    if continuous_bypass {
+                        for bus in &stage.aligned {
+                            for frame in 0..frames {
+                                store(bus.left(), frame, 0.0);
+                                if bus.channels() == 2 {
+                                    store(bus.right(), frame, 0.0);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -8764,6 +8871,38 @@ impl Drop for CompiledGraph {
             "compiled graph dropped more than once"
         );
     }
+}
+
+/// A retained timeline instrument must not retrigger or release its held notes
+/// merely because a post-instrument effect was bypassed. Live audition/reset
+/// transitions retain their separate reset contracts.
+fn retained_midi_clock_compatible(source: &CompiledTrack, target: &CompiledTrack) -> bool {
+    source.kind == TrackKind::Midi && target.kind == TrackKind::Midi
+        && source.has_external_instrument == target.has_external_instrument
+        && !source.has_live_notes() && !target.has_live_notes()
+        && source.live_midi_reset.load(Ordering::Acquire) == 0
+        && !source.pending_builtin_midi_reset.load(Ordering::Acquire)
+        && !source.pending_external_midi_reset.load(Ordering::Acquire)
+        && source.pitch_bend_range == target.pitch_bend_range
+        && source.input_lag.load(Ordering::Acquire) == target.input_lag.load(Ordering::Acquire)
+        && source.instrument_processors == target.instrument_processors
+        && (!source.instrument_processors.is_empty() || source.has_external_instrument)
+        && source.external_midi_processors == target.external_midi_processors
+        && source.external_midi_processors.iter().all(|&index| matches!(
+            (&source.processors[index].processor, &target.processors[index].processor),
+            (CompiledProcessorKind::SandboxGain(a), CompiledProcessorKind::SandboxGain(b)) if Arc::ptr_eq(a,b)))
+        && source.instrument_processors.iter().all(|&index| matches!(
+            (&source.processors[index].processor, &target.processors[index].processor),
+            (CompiledProcessorKind::BuiltIn(a), CompiledProcessorKind::BuiltIn(b)) if Arc::ptr_eq(a,b)))
+        && source.midi_notes.len() == target.midi_notes.len()
+        && source.midi_notes.iter().zip(&target.midi_notes).all(|(a,b)|
+            a.clip_id == b.clip_id && a.start_sample == b.start_sample && a.end_sample == b.end_sample
+            && a.key == b.key && a.velocity == b.velocity && a.channel == b.channel
+            && a.frequency_hz == b.frequency_hz && a.muted.load(Ordering::Acquire) == b.muted.load(Ordering::Acquire))
+        && source.midi_events.len() == target.midi_events.len()
+        && source.midi_events.iter().zip(&target.midi_events).all(|(a,b)|
+            a.clip_id == b.clip_id && a.sample == b.sample && a.kind == b.kind && a.channel == b.channel
+            && a.muted.load(Ordering::Acquire) == b.muted.load(Ordering::Acquire))
 }
 
 /// Whether a track has compatible processing and source program in both graphs.
@@ -10108,6 +10247,8 @@ struct PooledClipReader {
 }
 
 struct PooledForeignProcessor {
+    bypass_delay: Option<Arc<crate::bus_stage::RouteDelay>>,
+    stage: Option<Arc<ForeignStage>>,
     effect: float_core::EffectInstance,
     sample_rate: u32,
     processor: Arc<SandboxGainChain>,
@@ -11064,7 +11205,7 @@ enum StageSegment {
     /// Built-in processors `start..end`, run per sample.
     BuiltIn { start: usize, end: usize },
     /// One sandboxed plug-in instance.
-    Foreign(ForeignStage),
+    Foreign(Arc<ForeignStage>),
 }
 
 /// Pre-allocated bus buffers and latency FIFOs for one sandboxed instance.
@@ -11125,6 +11266,8 @@ fn bypassed_chain_latency(track: &CompiledTrack) -> u32 {
 fn build_staged_chain(
     processors: &[CompiledProcessor],
     block_frames: usize,
+    pool: &BuiltinProcessorPool,
+    retain_stream: bool,
 ) -> Option<StagedChain> {
     let first_foreign = processors.iter().position(|processor| {
         matches!(processor.processor, CompiledProcessorKind::SandboxGain(_))
@@ -11137,11 +11280,25 @@ fn build_staged_chain(
                 if let Some(start) = builtin_start.take() {
                     segments.push(StageSegment::BuiltIn { start, end: index });
                 }
-                segments.push(StageSegment::Foreign(ForeignStage::new(
-                    index,
-                    Arc::clone(chain),
-                    block_frames,
-                )));
+                // Retain streaming history only with the exact DSP, index and
+                // quantum, under its existing shared graph state lease.
+                let retained = pool
+                    .foreign
+                    .get(&processor.instance_id)
+                    .and_then(|entry| entry.stage.as_ref())
+                    .filter(|stage| {
+                        retain_stream
+                            && stage.processor == index
+                            && stage.fifo_delay == block_frames
+                            && stage.committed_latency.load(Ordering::Acquire)
+                                == processor.latency_samples()
+                            && Arc::ptr_eq(&stage.chain, chain)
+                    });
+                segments.push(StageSegment::Foreign(
+                    retained.map(Arc::clone).unwrap_or_else(|| {
+                        Arc::new(ForeignStage::new(index, Arc::clone(chain), block_frames))
+                    }),
+                ));
             }
             // Retained CLAP chains never share a track with sandboxes: a mixed
             // chain is compiled without its CLAP effects.
