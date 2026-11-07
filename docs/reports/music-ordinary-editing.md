@@ -8,7 +8,7 @@ Musicでは、`AddTrack(Midi)`を単独のBatchで確定できる。音源を選
 
 trackのgain/panと、既存BuiltInのlatencyを変えないparameterは、通常のService previewで試聴できる。取消は保存済みの値を同じpreview APIへ戻す。確定は既存の`SetTrackParam`または`SetEffectParam`をCommandBusへ送り、Music graphを再構築する。Undo/Redoも同じ確定経路を使う。
 
-active automation laneのtouch/endは、track fader、track pan、およびMusicが既に受け入れるBuiltIn automationへ接続する。現行のprocessor automationの対象はaudio track上のCompressorの`makeup_gain_db`である。Touchは一時的なmanual値を使い、TouchEndは元のcontent-time programへ戻す。touch自体はproject、revision、履歴へ点を追加しない。録音中の状態も維持する。
+active automation laneのtouch/endは、track fader、track pan、およびMusicが受け入れるBuiltIn automationへ接続する。本報告の通常編集単位ではAudio上のCompressor `makeup_gain_db`を検証し、その後の[MasterとBuiltIn parameterの拡張](music-essential-automation.md)で対象を広げた。Touchは一時的なmanual値を使い、TouchEndは元のcontent-time programへ戻す。touch自体はproject、revision、履歴へ点を追加しない。録音中の状態も維持する。
 
 ## 実装の境界
 
@@ -49,4 +49,4 @@ raw log、各exit code、source freezeはcampaignの`engine/ordinary-editing/`�
 
 この単位は通常編集のService/compiler/runtimeを対象とする。application defaultの変更は別担当の統合とnative起動検証へ引き継ぐ。GUI操作、native desktop build、実deviceによる制作手順の認定は本結果に含めない。
 
-既存projectの全面的な互換性には、AU/CLAP、一般plugin automation、Master automation、plugin port routeなど、現行Music profileが拒否する機能への対応が残る。BuiltIn cycleとVST3 bypassは並行担当の変更と統合する。外部音源・FXを含むcycleは別のvariable-block/context検証を要する。これらの拒否をLegacyの成功で置き換える扱いは採らない。
+既存projectの全面的な互換性には、AU/CLAP、native/vendor plugin automation、plugin port routeなど、現行Music profileが拒否する機能への対応が残る。Master automationとBuiltIn scalar parameter laneは[後続のautomation単位](music-essential-automation.md)で対応した。BuiltIn cycleとVST3 bypassは並行担当の変更と統合する。外部音源・FXを含むcycleは別のvariable-block/context検証を要する。これらの拒否をLegacyの成功で置き換える扱いは採らない。

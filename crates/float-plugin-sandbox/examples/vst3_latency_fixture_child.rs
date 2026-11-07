@@ -16,9 +16,9 @@ fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.len() < 6
         || args[0] != "--tenant"
-        || args[1] != "vst3:bundle"
+        || !((args[1] == "vst3:bundle" && args[4] == "--vst3-bundle")
+            || (args[1] == "au:audio-component-effect" && args[4] == "--au-id"))
         || args[2] != "--audio-shm"
-        || args[4] != "--vst3-bundle"
     {
         std::process::exit(2);
     }
@@ -35,6 +35,12 @@ fn main() {
     {
         std::process::exit(2);
     }
+    // Test-only identity for pausing this tenant, never unrelated plug-ins.
+    std::fs::write(
+        std::path::Path::new(&args[5]).join("child.pid"),
+        std::process::id().to_string(),
+    )
+    .expect("fixture pid receipt");
     float_plugin_sandbox::exit_plugin_child(float_plugin_sandbox::run_vst3_latency_fixture_child(
         &args[3],
         &args[5],

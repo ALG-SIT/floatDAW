@@ -626,7 +626,7 @@ export default function TrackHeader({
         onPreviewPan={value => onMixChange("pan", value)} onCommitPan={value => onCommit("pan", value)} onCancelPan={() => onCancel("pan")}
         onToggleMute={() => onToggle("mute")} onToggleSolo={() => onToggle("solo")}>
         <button
-          className={expanded ? "active" : ""}
+          className={`track-channel-button${expanded ? " active" : ""}`}
           data-testid="automation-toggle"
           title={t("automation.toggle")}
           aria-label={`${track.name}, ${t("automation.toggle")}`}
@@ -635,7 +635,6 @@ export default function TrackHeader({
             e.stopPropagation();
             onToggleExpand();
           }}
-          style={{ fontWeight: "bold" }}
         >
           A
         </button>
@@ -644,7 +643,7 @@ export default function TrackHeader({
             title={t(armed ? "track.disarmAriaLabel" : "track.armAriaLabel", { name: track.name })}
             aria-label={t(armed ? "track.disarmAriaLabel" : "track.armAriaLabel", { name: track.name })}
             aria-pressed={armed}
-            className={armed ? "record-arm active" : "record-arm"}
+            className={`track-channel-button record-arm${armed ? " active" : ""}`}
             onClick={(e) => {
               e.stopPropagation();
               onArm?.();

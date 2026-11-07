@@ -6335,6 +6335,34 @@ fn music_profile_vst3_instrument_and_effect_render() {
             .any(|(effect, control)| (effect - control).abs() > 1e-5),
         "AGain must change the instrument output"
     );
+    // An instrument bypass is unsupported in Music; the batch must stay atomic.
+    let bypass_command = |instance, enabled| {
+        Command::SetEffectEnabled(float_core::SetEffectEnabled {
+            instance: InstanceId::from_uuid(Uuid::from_u128(instance)),
+            enabled,
+        })
+    };
+    let before_rejected = service.project().clone();
+    let rejected_revision = service.snapshot().revision();
+    assert!(
+        service
+            .apply_batch(
+                Batch::new(
+                    "instrument bypass must remain atomic",
+                    vec![bypass_command(81_003, false), bypass_command(81_002, false)],
+                ),
+                ApplyContext::execute(
+                    Actor::User,
+                    Timestamp::new(2),
+                    CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+                ),
+            )
+            .is_err()
+    );
+    assert_eq!(service.project(), &before_rejected);
+    assert_eq!(service.snapshot().revision(), rejected_revision);
+    // Held-note/note-off continuity across a live post-instrument bypass is
+    // judged in music_vst3_sdk_bypass.rs against a deterministic pre-FX oracle.
     let (rt_audio, mut service) = render_sandbox(service, 0, 64, 64);
     assert!(
         rt_audio.iter().any(|x| x.abs() > 1e-6),

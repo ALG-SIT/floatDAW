@@ -539,8 +539,8 @@ fn music_builtin_cycle_unsupported_mixed_batches_are_atomic() {
     for case in [
         "looped audio",
         "foreign",
-        "Master pan",
-        "processor automation",
+        "Master latency automation",
+        "processor latency automation",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let (project, media) = fixture(false, true);
@@ -604,32 +604,43 @@ fn music_builtin_cycle_unsupported_mixed_batches_are_atomic() {
                 clip,
                 looped: true,
             })),
+            // Native VST3/AU cycles are admitted; retained CLAP keeps its refusal.
             "foreign" => commands.push(Command::InsertEffect(float_core::InsertEffect {
                 track,
                 instance,
-                plugin_id: "vst3:cycle-unsupported".into(),
+                plugin_id: "clap:cycle-unsupported".into(),
                 at: 0,
             })),
-            "Master pan" => commands.push(Command::AddAutomationPoint(
-                float_core::AddAutomationPoint {
-                    target: format!("track:{}:pan", master.as_uuid()),
-                    at: ClipPlacement::Absolute {
-                        start: SampleTime::ZERO,
-                    },
-                    value: 0.5,
-                    curve: None,
-                },
-            )),
-            "processor automation" => {
+            // Own Master pan and latency-safe processor lanes are now supported.
+            // Preserve the atomic rejection oracle using actual latency controls.
+            "Master latency automation" => {
                 commands.push(Command::InsertEffect(float_core::InsertEffect {
-                    track,
+                    track: master,
                     instance,
-                    plugin_id: "builtin:float.comp".into(),
+                    plugin_id: "builtin:float.limiter".into(),
                     at: 0,
                 }));
                 commands.push(Command::AddAutomationPoint(
                     float_core::AddAutomationPoint {
-                        target: format!("{}:makeup_gain_db", instance.as_uuid()),
+                        target: format!("{}:lookahead_ms", instance.as_uuid()),
+                        at: ClipPlacement::Absolute {
+                            start: SampleTime::ZERO,
+                        },
+                        value: 0.5,
+                        curve: None,
+                    },
+                ));
+            }
+            "processor latency automation" => {
+                commands.push(Command::InsertEffect(float_core::InsertEffect {
+                    track,
+                    instance,
+                    plugin_id: "builtin:float.limiter".into(),
+                    at: 0,
+                }));
+                commands.push(Command::AddAutomationPoint(
+                    float_core::AddAutomationPoint {
+                        target: format!("{}:lookahead_ms", instance.as_uuid()),
                         at: ClipPlacement::Absolute {
                             start: SampleTime::ZERO,
                         },

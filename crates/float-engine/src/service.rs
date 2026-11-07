@@ -5361,6 +5361,11 @@ impl EngineService {
         self.runtime.collect_retired();
     }
 
+    /// Reports publication and callback adoption, including a deferred sandbox barrier.
+    pub fn activation_status(&self) -> crate::runtime::ActivationStatus {
+        self.runtime.activation_status()
+    }
+
     /// Returns current graph publication/reclamation counters.
     pub fn runtime_metrics(&self) -> RuntimeMetrics {
         let mut metrics = self.runtime.metrics();
