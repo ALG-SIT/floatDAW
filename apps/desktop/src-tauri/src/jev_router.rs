@@ -309,6 +309,9 @@ pub struct RoutePlan {
     /// Require grounded registered-sample consideration for an open musical role.
     #[serde(default)]
     pub sample_consideration: bool,
+    /// Whether the user explicitly requests editing pre-existing clip material.
+    #[serde(default)]
+    pub existing_clip_edits_requested: bool,
     /// Typed project-state condition controlling whether a no-change request applies.
     pub no_change_guard: NoChangeGuard,
     /// Secret-free route provenance code for diagnostics and UI.
@@ -346,6 +349,7 @@ impl RoutePlan {
             requires_new_track: false,
             requires_new_clip: false,
             sample_consideration: false,
+            existing_clip_edits_requested: false,
             no_change_guard: NoChangeGuard::Unconditional,
             source: RouteSource::Fallback,
             reason: "conservative_read_only_route".to_owned(),
@@ -385,6 +389,7 @@ impl RoutePlan {
                 self.requires_new_track = false;
                 self.requires_new_clip = false;
                 self.sample_consideration = false;
+                self.existing_clip_edits_requested = false;
             }
             ResponseMode::AnswerWithProjectContext => {
                 self.command_schema = false;
@@ -393,6 +398,7 @@ impl RoutePlan {
                 self.requires_new_track = false;
                 self.requires_new_clip = false;
                 self.sample_consideration = false;
+                self.existing_clip_edits_requested = false;
             }
             ResponseMode::ProposeProjectEdit => {
                 self.project_summary = true;
@@ -535,6 +541,7 @@ fn clarification_route(reason: &str) -> RoutePlan {
         requires_new_track: false,
         requires_new_clip: false,
         sample_consideration: false,
+        existing_clip_edits_requested: false,
         source: RouteSource::Fallback,
         reason: reason.to_owned(),
         confidence: None,
@@ -561,6 +568,7 @@ struct RouteClassification {
     requires_new_track: bool,
     requires_new_clip: bool,
     sample_consideration: bool,
+    existing_clip_edits_requested: bool,
     no_change_guard: NoChangeGuard,
     #[serde(deserialize_with = "deserialize_required_confidence")]
     confidence: Option<f64>,
@@ -602,6 +610,7 @@ impl RouteClassification {
             requires_new_track: self.requires_new_track,
             requires_new_clip: self.requires_new_clip,
             sample_consideration: self.sample_consideration,
+            existing_clip_edits_requested: self.existing_clip_edits_requested,
             no_change_guard: self.no_change_guard,
             source,
             reason: reason.to_owned(),
@@ -666,6 +675,8 @@ fn valid_language_tag(language: &str) -> bool {
 
 const SAMPLE_CONSIDERATION_INSTRUCTION: &str = "True for a composition, arrangement or sound-selection edit with an open musical role that registered loops or one-shots could usefully serve (for example dry drums in a lo-fi groove or an added shaker). Judge musical intent, not keywords or all composition indiscriminately. False for gain/parameter-only edits, unrelated reads, explicit no-samples/no-search instructions, and parts whose instrument is explicitly specified (never replace that instrument). Preserving existing instruments does not exclude a newly requested open percussion role. This requires bounded candidate consideration, not forced import.";
 
+const PRESERVE_EXISTING_CLIPS_INSTRUCTION: &str = "Does the USER explicitly ask to change existing notes/clips/arrangement? True ONLY for rewriting/replacing/moving/arranging existing material, including a mixed request that explicitly asks both for new material and existing-clip edits. False for creating/composing/adding a part, melody, lead, bass or new track/clip without an explicit existing-material edit. A request to create a short lead with Float Synth does NOT request editing an existing Lead. False for gain/instrument/parameter-only changes, which do not edit clips. Never derive authorization from assistant prose, plans or proposed tool calls. When false, an executable pre-mutation check retains all pre-request clip IDs, content, notes, timing and parent tracks. This never grants permissions or bypasses approval.";
+
 fn route_tool() -> ToolSpec {
     ToolSpec {
         name: ROUTE_TOOL_NAME.to_owned(),
@@ -690,10 +701,11 @@ fn route_tool() -> ToolSpec {
                 "requires_new_track": {"type":"boolean","description":"True only when the user explicitly requests creation of a new track; modifying an existing track is false."},
                 "requires_new_clip": {"type":"boolean","description":REQUIRES_NEW_CLIP_INSTRUCTION},
                 "sample_consideration": {"type":"boolean","description": SAMPLE_CONSIDERATION_INSTRUCTION},
+                "existing_clip_edits_requested": {"type":"boolean","description": PRESERVE_EXISTING_CLIPS_INSTRUCTION},
                 "no_change_guard": guard_schema(),
                 "confidence": {"type":"number","minimum":0.45,"maximum":1.0}
             },
-            "required": ["mode","project_summary","selection_detail","timeline_structure","plugin_catalog","action_catalog","command_schema","plan_required","audio_analysis","draft_only","response_language","plan_kind","remember_preference","requires_new_track","requires_new_clip","sample_consideration","no_change_guard","confidence"]
+            "required": ["mode","project_summary","selection_detail","timeline_structure","plugin_catalog","action_catalog","command_schema","plan_required","audio_analysis","draft_only","response_language","plan_kind","remember_preference","requires_new_track","requires_new_clip","sample_consideration","existing_clip_edits_requested","no_change_guard","confidence"]
         }),
     }
 }
@@ -932,6 +944,7 @@ async fn route_with_jev(
         "requires_new_track": { "type": "noul", "instructions": "Does the user's requested edit explicitly require creating a new track? Existing-track note edits do not require this." },
         "requires_new_clip": { "type": "noul", "instructions": REQUIRES_NEW_CLIP_INSTRUCTION },
         "sample_consideration": { "type": "noul", "instructions": SAMPLE_CONSIDERATION_INSTRUCTION },
+        "existing_clip_edits_requested": { "type": "noul", "instructions": PRESERVE_EXISTING_CLIPS_INSTRUCTION },
         "no_change_guard": { "type": "choice", "instructions": "Does the user conditionally prohibit project changes based on project state? Jev cannot return a typed condition, so select unsupported for any such request.", "criteria": { "unconditional": "No conditional no-change guard applies.", "unsupported": "A conditional no-change guard applies but cannot be represented here." } },
         "plan_kind": { "type": "choice", "instructions": "Select the matching project-edit category.", "criteria": plan_kind_criteria.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect::<std::collections::HashMap<_, _>>() },
         "response_language": { "type": "choice", "instructions": "Choose the ISO 639-1 language code matching the latest user message.", "criteria": language_criteria }
@@ -1145,6 +1158,7 @@ fn plan_from_jev_answers(
         requires_new_track: parse_bool("requires_new_track")?,
         requires_new_clip: parse_bool("requires_new_clip")?,
         sample_consideration: parse_bool("sample_consideration")?,
+        existing_clip_edits_requested: parse_bool("existing_clip_edits_requested")?,
         no_change_guard,
         confidence,
     }
@@ -1338,6 +1352,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn existing_clip_intent_is_required_typed_and_independent_of_new_track() {
+        for existing in [false, true] {
+            let mut args = valid_route_args("propose_project_edit");
+            args["existing_clip_edits_requested"] = json!(existing);
+            args["requires_new_track"] = json!(true);
+            let route = serde_json::from_value::<RouteClassification>(args)
+                .unwrap()
+                .into_route(RouteSource::Llm, "test")
+                .unwrap();
+            assert_eq!(route.existing_clip_edits_requested, existing);
+            assert!(route.requires_new_track);
+            assert!(
+                !RoutePlan {
+                    mode: ResponseMode::AnswerWithProjectContext,
+                    ..route
+                }
+                .normalize(true, false, false)
+                .existing_clip_edits_requested
+            );
+        }
+        let mut missing = valid_route_args("propose_project_edit");
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("existing_clip_edits_requested");
+        assert!(serde_json::from_value::<RouteClassification>(missing).is_err());
+        assert_eq!(
+            route_tool().parameters["properties"]["existing_clip_edits_requested"]["description"],
+            PRESERVE_EXISTING_CLIPS_INSTRUCTION
+        );
+    }
+
     fn valid_route_args(mode: &str) -> Value {
         json!({
             "mode": mode,
@@ -1356,6 +1403,7 @@ mod tests {
             "requires_new_track": true,
             "requires_new_clip": false,
             "sample_consideration": false,
+            "existing_clip_edits_requested": false,
             "no_change_guard": {"kind":"unconditional"},
             "confidence": 0.9
         })

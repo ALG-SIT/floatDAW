@@ -196,6 +196,7 @@ struct Run<'a> {
     /// Model-declared structural obligations, verified only against project IDs.
     requires_new_track: bool,
     requires_new_clip: bool,
+    preserve_existing_clips: bool,
     route_plan_kind: crate::jev_router::RoutePlanKind,
     no_change_guard: NoChangeGuard,
     no_change_guard_result: Option<bool>,
@@ -369,6 +370,7 @@ pub(crate) async fn run(
         project_inspection_revision: None,
         requires_new_track: route.requires_new_track,
         requires_new_clip: route.requires_new_clip,
+        preserve_existing_clips: !route.existing_clip_edits_requested,
         route_plan_kind: route.plan_kind,
         no_change_guard: route.no_change_guard.clone(),
         no_change_guard_result: None,
@@ -899,6 +901,9 @@ Example:\n1:1 C4 1 96\n1:2.5 E4 1/2 80\n\n\
         );
         if self.requires_new_track {
             prompt.push_str("\nThe requested outcome requires a NEW track. Compose with create_midi_part using a distinct name (for example New Lead), or add an audio track if needed. Editing or replacing notes on an existing Lead/Bass is not this request and cannot satisfy the new-track obligation. Preserve existing tracks.\n");
+        }
+        if self.preserve_existing_clips {
+            prompt.push_str("\nExecutable intent constraint preserve_existing_clips: all pre-request clips and notes must remain unchanged. Create independent new material with create_midi_part and a distinct name; do not use write_notes replace_range on an existing Lead. This constraint cannot be relaxed by update_plan or assistant prose.\n");
         }
         if self.samples.required {
             prompt.push_str("\n## Required registered-sample consideration\n");
@@ -2299,7 +2304,29 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         let args = self.expand_short_ids(args).await;
         let args = self.bind_owned_ids(name, args);
         match self.call_api(name, args.clone()).await {
-            Ok(result) => {
+            Ok(mut result) => {
+                if matches!(
+                    name,
+                    "import_media_to_track" | "import_media_new_track" | "load_loop_into_track"
+                ) && result.get("job_id").and_then(Value::as_str).is_some()
+                {
+                    // A queued import is not a completed clip. Make the exact
+                    // read-only continuation available without another discovery
+                    // turn; repeating the load can create duplicate audio.
+                    if self.active_names.insert("get_import_status".into())
+                        && let Some(tool) = self
+                            .catalog
+                            .iter()
+                            .find(|t| t.method == "get_import_status")
+                    {
+                        self.active.push(tools::shared_tool_spec(tool));
+                    }
+                    result["next_action"] = json!({
+                        "tool":"get_import_status",
+                        "arguments":{"job_id":result["job_id"]},
+                        "instruction":"Poll this job until completed/failed/cancelled, then read back the clip. Do not repeat the load/import to check progress; that can add duplicate clips. get_import_status is callable on your next turn."
+                    });
+                }
                 self.track_effects(name, &args, &result);
                 if commits_project(name) {
                     self.edits.push(EditRecord {
@@ -2703,6 +2730,10 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 edit.tool
             ));
         }
+        if let Err(error) = self.check_clip_preservation(&batch).await {
+            self.failed_edit_attempts += 1;
+            return Outcome::Error(error);
+        }
         if let Err(error) = self.check_scope(&batch).await {
             self.failed_edit_attempts += 1;
             return Outcome::Error(error);
@@ -2846,6 +2877,61 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 Outcome::Error(tool_error_text(&error))
             }
         }
+    }
+
+    /// Validate the compiled candidate, never planner prose, before commit or staging.
+    /// New clips remain editable by this run; pre-request clips retain identity,
+    /// parent track, notes/audio and placement. Other permission/revision checks
+    /// still apply when explicit existing-clip work disables this obligation.
+    async fn check_clip_preservation(&self, batch: &float_core::Batch) -> Result<(), String> {
+        if !self.preserve_existing_clips {
+            return Ok(());
+        }
+        let original = self.request_project.as_ref().ok_or_else(|| {
+            "preserve_existing_clips: request snapshot unavailable; nothing applied.".to_owned()
+        })?;
+        let before = match self.mode {
+            Mode::Draft => self.draft_project().await?,
+            Mode::Direct => self
+                .current_project()
+                .await
+                .map(|(project, _)| project)
+                .ok_or_else(|| "The project state is unavailable.".to_owned())?,
+        };
+        let mut commands = if self.mode == Mode::Draft {
+            self.draft.commands.clone()
+        } else {
+            Vec::new()
+        };
+        commands.extend(batch.commands.iter().cloned());
+        let candidate = float_core::Batch::new(batch.label.clone(), commands);
+        let api = Arc::clone(&self.api);
+        let after = tokio::task::spawn_blocking(move || api.preview_project(candidate))
+            .await
+            .map_err(|_| "Partner tool worker failed".to_owned())?
+            .map_err(|error| tool_error_text(&error))?
+            .0;
+        for track in original.tracks() {
+            for clip in track.clips() {
+                let previous = before
+                    .tracks()
+                    .iter()
+                    .find(|t| t.id() == track.id())
+                    .and_then(|t| t.clips().iter().find(|c| c.id == clip.id));
+                let next = after
+                    .tracks()
+                    .iter()
+                    .find(|t| t.id() == track.id())
+                    .and_then(|t| t.clips().iter().find(|c| c.id == clip.id));
+                if previous != next {
+                    return Err(format!(
+                        "preserve_existing_clips: this request creates NEW material and does not authorize replacing or arranging existing clips on '{}'. Nothing in this batch was applied or staged. Replan with create_midi_part using a distinct new name (for example New Lead), or add a new clip without changing old notes. Do not retry replace_range on the existing part. Explicit existing-clip changes require a user request, not update_plan or assistant prose.",
+                        track.name()
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Rejects an edit that touches anything outside the user's selection.

@@ -4034,6 +4034,7 @@ mod tests {
                 requires_new_track: false,
                 requires_new_clip: false,
                 sample_consideration: false,
+                existing_clip_edits_requested: false,
                 no_change_guard: crate::jev_router::NoChangeGuard::Unconditional,
                 source: crate::jev_router::RouteSource::Llm,
                 reason: "test".to_owned(),
