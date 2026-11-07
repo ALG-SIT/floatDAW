@@ -81,11 +81,13 @@ fn real_exec_reaches_early_entry_and_waits_for_owned_child() {
     if let Some(trace) = std::env::var_os(ROLE) {
         let child = spawn_successor();
         std::fs::write(trace, format!("{} {}", std::process::id(), child.0.id())).unwrap();
-        let error = handoff_supervisor::exec(
-            std::path::Path::new(env!("CARGO_BIN_EXE_float-desktop")),
+        handoff_supervisor::exec_or_hide(
+            Ok(std::path::PathBuf::from(env!(
+                "CARGO_BIN_EXE_float-desktop"
+            ))),
             child.0.id(),
         );
-        panic!("supervisor exec failed: {error}");
+        panic!("supervisor exec unexpectedly returned to the fallback path");
     }
 
     let temp = tempfile::tempdir().unwrap();
