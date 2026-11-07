@@ -1968,11 +1968,20 @@ mod tests {
         settings.library.loop_folders.push(root);
         let entry = list_approved_library(&settings).remove(0);
         let (size, modified_ns) = file_stamp(Path::new(&entry.path));
+        let active = crate::sound_embedding::active_audio_space_for(dir.path()).ok();
         for rejected in [false, true] {
-            let embedding = (!rejected).then(test_embedding);
+            let embedding = (!rejected).then(|| {
+                let mut embedding = test_embedding();
+                if let Some(space) = &active {
+                    embedding.model_id = space.model_id.clone();
+                    embedding.revision = space.revision.clone();
+                    embedding.space_profile = space.profile.clone();
+                }
+                embedding
+            });
             let failure = rejected.then(|| EmbeddingFailureCache {
                 code: "invalid_input".into(),
-                space: String::new(),
+                space: active.as_ref().map_or_else(String::new, space_key),
                 worker: EMBEDDING_WORKER_VERSION,
             });
             let index = LoopIndex {
@@ -1991,7 +2000,7 @@ mod tests {
                 &index.entries[0],
                 size,
                 modified_ns,
-                None
+                active.as_ref()
             ));
             write_index(&dir.path().join(INDEX_FILE), &index).unwrap();
             refresh_with_settings_using(dir.path(), &settings, |_, _| {
