@@ -6425,6 +6425,19 @@ impl CompiledGraph {
             })
     }
 
+    /// The complete worker chunk is recorded before any delayed node reads history.
+    /// Use the prepared output lags, including Master, rather than the compile block size.
+    pub(crate) fn retains_parallel_transport_history(&self, frames: usize) -> bool {
+        !self.is_music_parallel_profile()
+            || self.latency_plan.output_lags.iter().all(|lag| {
+                frames
+                    .checked_add(lag.load(Ordering::Acquire) as usize)
+                    .is_some_and(|required| {
+                        required <= crate::transport_map::maximum_retained_lag(0) as usize
+                    })
+            })
+    }
+
     pub(crate) fn render_static_track_to_atomic(
         &self,
         track_index: usize,

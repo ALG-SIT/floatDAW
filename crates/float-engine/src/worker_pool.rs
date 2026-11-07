@@ -741,6 +741,9 @@ impl DeadlineWorkerPool {
             || tracks == 0
             || tracks > self.control.max_tracks
             || !graph.can_render_static_tracks_parallel()
+            // Reject before recording history or advancing any source/Master DSP.
+            // The caller falls back to the serial renderer's compiled-size chunks.
+            || !graph.retains_parallel_transport_history(frames)
             || self.schedule_plan.should_render_serially(tracks)
         {
             return false;

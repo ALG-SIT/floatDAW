@@ -341,6 +341,211 @@ fn music_multicore_content_time_loop_seek_and_meters_match_serial() {
     assert!(rt.worker_rendered_track_count() >= 48);
 }
 
+// Real built-in delay processors and public service preparation: no synthetic map history.
+fn long_lag_fixture(total_lag: u32) -> (Project, PlaybackMedia) {
+    let (base, _, _, _) = track_fader_fixture();
+    let media_id = base.pool()[0].id();
+    let delay = |id, frames| {
+        EffectInstance::new(
+            InstanceId::from_uuid(uuid::Uuid::from_u128(id)),
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "test.latency".into(),
+            },
+            "History retention delay",
+            frames,
+        )
+    };
+    let master = &base.tracks()[3];
+    let mut tracks = vec![Track::from_parts(
+        master.id(),
+        TrackKind::Master,
+        "Master",
+        vec![],
+        vec![delay(0xe000, 32)],
+        vec![],
+        TrackMixState::default(),
+    )];
+    for index in 0..8 {
+        let id = TrackId::from_uuid(uuid::Uuid::from_u128(0xe100 + index));
+        let clip = Clip::new(
+            ClipId::from_uuid(id.as_uuid()),
+            ClipPlacement::Absolute {
+                start: SampleTime::ZERO,
+            },
+            ClipExtent::samples(200_704).unwrap(),
+            ClipContent::Audio(
+                AudioClipContent::new(media_id, SampleTime::ZERO, 200_704, StretchMode::None)
+                    .unwrap(),
+            ),
+            ClipFades::default(),
+            Db::UNITY,
+        )
+        .unwrap();
+        let mut lane = serde_json::to_value(&base.tracks()[0].automation()[0]).unwrap();
+        lane["id"] =
+            serde_json::to_value(float_core::AutomationLaneId::from_uuid(id.as_uuid())).unwrap();
+        lane["target"] =
+            serde_json::to_value(float_core::AutomationTarget::TrackFader { track: id }).unwrap();
+        let source_lag = total_lag - 32;
+        tracks.push(Track::from_parts(
+            id,
+            TrackKind::Audio,
+            format!("Long lag {index}"),
+            vec![clip],
+            vec![
+                delay(0xe200 + index * 2, source_lag / 2),
+                delay(0xe201 + index * 2, source_lag - source_lag / 2),
+            ],
+            vec![serde_json::from_value(lane).unwrap()],
+            TrackMixState::default(),
+        ));
+    }
+    let project = Project::new(
+        base.meta().clone(),
+        tracks,
+        MixerState::with_sends(Some(master.id()), vec![]),
+        base.pool().to_vec(),
+    )
+    .unwrap();
+    let media = PlaybackMedia::from([(
+        media_id,
+        MediaBuffer::new(Arc::<[f32]>::from(vec![0.01; 200_704 * 2]), 2, 48_000).unwrap(),
+    )]);
+    (project, media)
+}
+
+#[test]
+fn music_multicore_transport_history_long_lag_first_wrap_matches_serial() {
+    let _budget = crate::worker_pool::m4_tests::test_budget_scope();
+    let dir = tempfile::tempdir().unwrap();
+    let (project, media) = long_lag_fixture(129_600);
+    let mut parallel = service(project.clone(), media.clone(), dir.path());
+    let mut serial = service(project, media, dir.path());
+    for service in [&mut parallel, &mut serial] {
+        assert!(service.transport().set_loop(true, 0, 200_704));
+        service.transport().play();
+    }
+    let mut rt = explicit_pool(&mut parallel);
+    let mut reference = serial
+        .take_rt_processor_with_worker_pool(WorkerPoolConfig::new(0, 1, 1, 0))
+        .unwrap();
+    let mut actual = vec![0.0; 4096 * 2];
+    let mut expected = actual.clone();
+    for block in 0..51 {
+        no_alloc(|| {
+            rt.process(&mut actual);
+            reference.process(&mut expected);
+        });
+        assert_eq!(rt.xrun_count(), 0);
+        if block == 49 {
+            eprintln!(
+                "first-wrap workers={} watermark={} xruns={} actual={} serial={}",
+                rt.worker_rendered_track_count(),
+                rt.worker_submission_watermark_for_test(),
+                rt.xrun_count(),
+                actual[512 * 2],
+                expected[512 * 2]
+            );
+            assert!(expected[512 * 2] > 0.01, "first-wrap PCM must be audible");
+            assert_eq!(
+                actual[512 * 2],
+                expected[512 * 2],
+                "first wrap own-fader content time"
+            );
+        }
+        assert_eq!(actual, expected, "long-lag block {block}");
+    }
+    assert_eq!(
+        rt.worker_rendered_track_count(),
+        0,
+        "unsafe full chunks use serial bounded chunks"
+    );
+    assert_eq!(rt.worker_submission_watermark_for_test(), 0);
+}
+
+#[test]
+fn music_multicore_transport_history_boundary_and_normal_chunks() {
+    let _budget = crate::worker_pool::m4_tests::test_budget_scope();
+    let dir = tempfile::tempdir().unwrap();
+    // Retention = 131072 - 129600 = 1472, including the 32-frame Master.
+    // The last two cases protect normal 512/4096 worker execution above compile size 128.
+    for (lag, frames) in [
+        (129_600, 1471),
+        (129_600, 1472),
+        (129_600, 1473),
+        (384, 512),
+        (384, 4096),
+    ] {
+        let (project, media) = long_lag_fixture(lag);
+        let mut parallel = service(project.clone(), media.clone(), dir.path());
+        let mut serial = service(project, media, dir.path());
+        for service in [&mut parallel, &mut serial] {
+            assert!(service.transport().set_loop(true, 0, 200_704));
+            service.transport().play();
+        }
+        let mut rt = explicit_pool(&mut parallel);
+        let mut reference = serial
+            .take_rt_processor_with_worker_pool(WorkerPoolConfig::new(0, 1, 1, 0))
+            .unwrap();
+        let mut actual = vec![0.0; frames * 2];
+        let mut expected = actual.clone();
+        let mut position = 0;
+        let mut worker_tracks = 0;
+        let mut checked_wrap = false;
+        for block in 0..(200_704 + frames * 2).div_ceil(frames) {
+            let mut remaining = frames;
+            while remaining > 0 {
+                position %= 200_704;
+                let segment = remaining.min(200_704 - position);
+                if segment + lag as usize <= 131_072 {
+                    worker_tracks += 8;
+                }
+                position += segment;
+                remaining -= segment;
+            }
+            no_alloc(|| {
+                rt.process(&mut actual);
+                reference.process(&mut expected);
+            });
+            assert_eq!(
+                rt.xrun_count(),
+                0,
+                "lag={lag} frames={frames} block={block}"
+            );
+            assert_eq!(
+                rt.worker_rendered_track_count(),
+                worker_tracks,
+                "only retained chunks may advance workers: lag={lag} frames={frames} block={block}"
+            );
+            let first_wrap_sample = 200_704 + 512;
+            if (block * frames..(block + 1) * frames).contains(&first_wrap_sample) {
+                assert!(expected[(first_wrap_sample - block * frames) * 2] > 0.01);
+                checked_wrap = true;
+            }
+            assert_eq!(actual, expected, "lag={lag} frames={frames} block={block}");
+            assert_eq!(
+                rt.active_graph_for_test().unwrap().take_track_meters(),
+                reference
+                    .active_graph_for_test()
+                    .unwrap()
+                    .take_track_meters(),
+                "source/Master must advance once: lag={lag} frames={frames} block={block}"
+            );
+        }
+        assert!(checked_wrap);
+        let graph = rt.active_graph_for_test().unwrap();
+        assert!(graph.retains_parallel_transport_history(131_072 - lag as usize));
+        assert!(!graph.retains_parallel_transport_history(131_073 - lag as usize));
+        assert!(!graph.retains_parallel_transport_history(usize::MAX));
+        assert!(!graph.retains_parallel_transport_history(131_073));
+        eprintln!(
+            "history boundary lag={lag} frames={frames} workers={worker_tracks} xruns={}",
+            rt.xrun_count()
+        );
+    }
+}
+
 #[test]
 fn music_multicore_identity_failure_cannot_replay_previous_epoch() {
     let _budget = crate::worker_pool::m4_tests::test_budget_scope();
