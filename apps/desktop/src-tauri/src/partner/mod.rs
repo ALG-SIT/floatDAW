@@ -203,6 +203,7 @@ struct Run<'a> {
     no_change_guard_initial: Option<bool>,
     no_change_guard_revision: Option<u64>,
     guard_finish_repair_sent: bool,
+    structure_repair_sent: bool,
     samples: sample_consideration::Consideration,
     sample_prerequisite_blocked: bool,
     run_created_tracks: HashSet<uuid::Uuid>,
@@ -378,6 +379,7 @@ pub(crate) async fn run(
         no_change_guard_initial: None,
         no_change_guard_revision: None,
         guard_finish_repair_sent: false,
+        structure_repair_sent: false,
         samples: sample_consideration::Consideration::new(
             route.sample_consideration && project_edit_allowed,
         ),
@@ -1442,7 +1444,25 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     });
                     continue;
                 }
-                if self.samples.required && !self.samples.satisfied {
+                if let Some(feedback) = self.new_track_completion_feedback().await {
+                    if self.structure_repair_sent {
+                        return self.stopped_terminal_or_input();
+                    }
+                    self.structure_repair_sent = true;
+                    self.messages.push(HarnessMessage::Assistant {
+                        text: response.text.clone(),
+                        tool_calls: Vec::new(),
+                        provider_echo: response.provider_echo.clone(),
+                    });
+                    self.messages.push(HarnessMessage::User {
+                        content: format!("[Harness] {feedback}"),
+                    });
+                    continue;
+                }
+                if self.samples.required
+                    && !self.samples.satisfied
+                    && !self.samples.accept(&Value::Null)
+                {
                     if self.samples.repair_sent {
                         self.note(("登録サンプルの検討を確認できず、完了扱いにしませんでした。", "Registered-sample consideration was not evidenced; the request is incomplete."));
                         return self.stopped_terminal_or_input();
@@ -3361,6 +3381,29 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
 
     // ----- finish, settle, verify -----
 
+    async fn new_track_completion_feedback(&self) -> Option<String> {
+        if !self.requires_new_track
+            || self.explicit_noop
+            || self.no_change_guard_initial == Some(true)
+            || !self.settle.pending_imports.is_empty()
+            || self.settle.recording_session_id.is_some()
+        {
+            return None;
+        }
+        let project = match self.mode {
+            Mode::Draft => self.draft_project().await.ok(),
+            Mode::Direct => self.current_project().await.map(|(project, _)| project),
+        }?;
+        if project
+            .tracks()
+            .iter()
+            .any(|track| self.run_created_tracks.contains(&track.id().as_uuid()))
+        {
+            return None;
+        }
+        Some("Not complete: the typed plan requires a NEW track, but none created by this run remains in the project. Imports into the old Audio track or edits to existing Lead/Bass do not fulfill that obligation. Continue the requested work on a distinct new track; for imported audio, create a new audio track and move this run's newly imported clip there with edit_commands using the exact schema/IDs. Respect the existing-clip intent constraint and the user's explicit existing-edit requests. Then verify and finish again; do not repeat the import or claim completion yet.".into())
+    }
+
     async fn finish_call(&mut self, call: &ToolCall) -> Outcome {
         if !self.finish_declares_valid_noop(call)
             && !self.samples.accept(&call.arguments["sample_decision"])
@@ -3403,19 +3446,8 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         let settled = self.settle.pending_imports.is_empty()
             && !self.settle.export_pending
             && self.settle.recording_session_id.is_none();
-        if settled && !self.explicit_noop && self.requires_new_track {
-            let project = match self.mode {
-                Mode::Draft => self.draft_project().await.ok(),
-                Mode::Direct => self.current_project().await.map(|(project, _)| project),
-            };
-            if project.as_ref().is_some_and(|project| {
-                !project
-                    .tracks()
-                    .iter()
-                    .any(|track| self.run_created_tracks.contains(&track.id().as_uuid()))
-            }) {
-                return Outcome::Error("Not complete: the typed plan requires a NEW track, but none created by this run remains in the project. Imports into the old Audio track or edits to existing Lead/Bass do not fulfill that obligation. Continue the requested work on a distinct new track; for imported audio, create a new audio track and move this run's newly imported clip there with edit_commands using the exact schema/IDs. Respect the existing-clip intent constraint and the user's explicit existing-edit requests. Then verify and finish again; do not repeat the import or claim completion yet.".into());
-            }
+        if let Some(feedback) = self.new_track_completion_feedback().await {
+            return Outcome::Error(feedback);
         }
         if self.verification_retries == 0 && settled {
             let verification = self.verify().await;
