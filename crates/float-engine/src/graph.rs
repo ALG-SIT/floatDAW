@@ -1785,7 +1785,8 @@ impl GraphCompiler {
                             })
                             && track.automation().iter().all(|lane| {
                                 lane.state() != &AutomationLaneState::Active
-                                    || matches!(lane.target(), AutomationTarget::TrackFader { track: target } | AutomationTarget::TrackPan { track: target } if *target == track.id() && track.kind() != TrackKind::Master)
+                                    || matches!(lane.target(), AutomationTarget::TrackFader { track: target } | AutomationTarget::TrackPan { track: target } if *target == track.id() )
+                                    || matches!(lane.target(), AutomationTarget::Plugin { plugin_id, param_id, .. } if plugin_id.backend == float_core::PluginBackendKind::BuiltIn && music_builtin_automation_parameter_is_safe(&plugin_id.id, param_id))
                             })
                             && track.clips().iter().all(|clip| {
                                 match &clip.content {
@@ -1932,7 +1933,10 @@ impl GraphCompiler {
                             AutomationTarget::TrackFader { track: target } => {
                                 let valid = ((track.kind() == TrackKind::Audio
                                     || (self.profile == CompileProfile::SemanticMusicMaking
-                                        && track.kind() == TrackKind::Midi))
+                                        && matches!(
+                                            track.kind(),
+                                            TrackKind::Midi | TrackKind::Master
+                                        )))
                                     || (matches!(
                                         self.profile,
                                         CompileProfile::SemanticBusFader
@@ -1959,11 +1963,18 @@ impl GraphCompiler {
                                     .and_then(|parameters| {
                                         parameters.iter().find(|parameter| parameter.id == param_id)
                                     });
-                                track.kind() == TrackKind::Audio
-                                    && effect.is_some()
+                                effect.is_some()
                                     && plugin_id.backend == float_core::PluginBackendKind::BuiltIn
-                                    && plugin_id.id == "float.comp"
-                                    && param_id == "makeup_gain_db"
+                                    && (if self.profile == CompileProfile::SemanticMusicMaking {
+                                        music_builtin_automation_parameter_is_safe(
+                                            &plugin_id.id,
+                                            param_id,
+                                        )
+                                    } else {
+                                        track.kind() == TrackKind::Audio
+                                            && plugin_id.id == "float.comp"
+                                            && param_id == "makeup_gain_db"
+                                    })
                                     && metadata.is_some_and(|parameter| {
                                         lane.points().iter().all(|point| {
                                             point.value.is_finite()
@@ -1982,7 +1993,10 @@ impl GraphCompiler {
                                         | CompileProfile::SemanticMusicMaking
                                 ) && ((track.kind() == TrackKind::Audio
                                     || (self.profile == CompileProfile::SemanticMusicMaking
-                                        && track.kind() == TrackKind::Midi))
+                                        && matches!(
+                                            track.kind(),
+                                            TrackKind::Midi | TrackKind::Master
+                                        )))
                                     || (matches!(
                                         self.profile,
                                         CompileProfile::SemanticBusPan
@@ -2001,7 +2015,9 @@ impl GraphCompiler {
                         if !valid {
                             return Err(GraphCompileError::UnsupportedProfile {
                                 feature: "active automation",
-                                reason: if self.profile == CompileProfile::SemanticBusPan {
+                                reason: if self.profile == CompileProfile::SemanticMusicMaking {
+                                    "Music requires unique own-mix lanes or exact latency-safe BuiltIn parameter lanes with catalog values; native/vendor automation is not qualified"
+                                } else if self.profile == CompileProfile::SemanticBusPan {
                                     "only unique own-Audio and own-Bus pan and fader, and exact built-in compressor makeup lanes are supported"
                                 } else if self.profile == CompileProfile::SemanticBusFader {
                                     "only unique own-Audio pan and fader, own-Bus fader, and exact built-in compressor makeup lanes are supported"
@@ -6552,6 +6568,9 @@ impl CompiledGraph {
             && self.tracks.iter().all(|track| {
                 track.hosted_chain.is_none()
                     && track.staged.is_none()
+                    // General processor lanes are evaluated by the retained serial
+                    // content-time path; they are not qualified worker-pool jobs.
+                    && track.automation.is_empty()
                     && track.group_bus.is_none()
                     && track.route_tap.is_none()
                     && matches!(track.kind, TrackKind::Audio | TrackKind::Master)
@@ -9002,6 +9021,16 @@ struct CompiledTrack {
     audible_by_solo: AtomicBool,
     last_midi_sample: AtomicI64,
     nonfinite_samples_before_sanitization: AtomicU64,
+}
+
+// Catalog entries are scalar RT setters, not sample/media or lifecycle commands.
+// Limiter lookahead is the one catalog setter which changes reported latency;
+// reject it before candidate publication, including in otherwise-safe batches.
+fn music_builtin_automation_parameter_is_safe(plugin: &str, parameter: &str) -> bool {
+    !matches!((plugin, parameter), ("float.limiter", "lookahead_ms"))
+        && float_core::builtin_effect_parameters(plugin)
+            .is_some_and(|catalog| catalog.iter().any(|p| p.id == parameter))
+        && crate::RtPluginParameter::from_builtin_id(parameter).is_some()
 }
 
 impl CompiledTrack {
