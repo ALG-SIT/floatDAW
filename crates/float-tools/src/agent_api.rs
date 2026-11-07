@@ -66,6 +66,11 @@ arguments!(AnalysisArgs {
     kind: float_dsp::AnalysisKind,
     range: Option<SampleRange>
 });
+arguments!(BulkAnalysisArgs {
+    targets: Vec<AnalysisTarget>,
+    kind: float_dsp::AnalysisKind,
+    range: Option<SampleRange>
+});
 arguments!(ProjectAnalysisArgs { range: Option<SampleRange> });
 arguments!(AnalysisJobIdArgs { job_id: String });
 #[derive(Deserialize, JsonSchema)]
@@ -293,6 +298,10 @@ pub fn agent_tool_descriptions() -> Vec<AgentToolDescription> {
         entry::<AnalysisArgs>(
             "analyze_audio",
             "Render and measure a clip, track or mix range with scope and fidelity.",
+        ),
+        entry::<BulkAnalysisArgs>(
+            "analyze_audio_bulk",
+            "Measure 1..=32 targets from one immutable revision with bounded parallelism; results retain input order.",
         ),
         entry::<ProjectAnalysisArgs>(
             "analyze_project",
@@ -548,6 +557,10 @@ impl ToolApi {
             "analyze_audio" => {
                 let p: AnalysisArgs = decode(params)?;
                 encode(self.analyze_audio_in_range(p.target, p.kind, p.range)?)
+            }
+            "analyze_audio_bulk" => {
+                let p: BulkAnalysisArgs = decode(params)?;
+                encode(self.analyze_audio_bulk(p.targets, p.kind, p.range)?)
             }
             "analyze_project" => {
                 let p: ProjectAnalysisArgs = decode(params)?;

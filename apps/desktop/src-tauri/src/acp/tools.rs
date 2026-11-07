@@ -70,6 +70,7 @@ fn allowed(name: &str) -> bool {
             | "get_parameter_metadata"
             | "set_plugin_parameter"
             | "analyze_audio"
+            | "analyze_audio_bulk"
             | "analyze_project"
             | "start_analysis_job"
             | "get_analysis_job_status"
@@ -423,6 +424,39 @@ pub(super) async fn serve(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn offline_bulk_analysis_is_catalogued_and_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, runtime, _) =
+            float_tools::open_project_service(dir.path(), "bulk-read-only").unwrap();
+        drop(runtime);
+        let api = Arc::new(ToolApi::new(
+            service,
+            "bulk-read-only",
+            float_core::PermissionLevel::ReadOnly,
+            None,
+        ));
+        assert!(allowed("analyze_audio_bulk"));
+        let gate = Gate {
+            api: Some(api),
+            ..Gate::default()
+        };
+        let schema = gate.call(
+            "get_agent_tool_schema",
+            json!({"method":"analyze_audio_bulk"}),
+        );
+        assert_ne!(schema.is_error, Some(true));
+        let result = gate.call(
+            "analyze_audio_bulk",
+            json!({
+                "targets":[{"type":"range","range":{"start_sample":0,"end_sample":128}}],
+                "kind":"full"
+            }),
+        );
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let value = result.structured_content.unwrap();
+        assert_eq!(value["results"][0]["revision"], 0);
+    }
 
     #[test]
     fn analysis_jobs_are_visible_and_dispatch_with_read_only_permissions() {

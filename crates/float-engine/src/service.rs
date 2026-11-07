@@ -345,6 +345,9 @@ impl ExportArtifactFile {
 pub struct ExportArtifactProvenance {
     /// Manifest schema version.
     pub schema_version: u16,
+    /// Observed peak concurrently executing offline items (not configured capacity).
+    #[serde(default)]
+    pub peak_active_workers: usize,
     /// Unique identifier assigned before the render starts.
     pub job_id: String,
     /// Exact project identity captured with the rendered snapshot.
@@ -1913,6 +1916,7 @@ pub struct EngineService {
     export_active: Arc<AtomicBool>,
     export_cancel: Arc<AtomicBool>,
     offline_graph: Arc<Mutex<Option<OfflineGraphCache>>>,
+    bulk_analysis_active: Arc<AtomicBool>,
     /// Only populated while an async capture is pending; monotonically records
     /// touched instances, including A→B→A, without penalizing arrangement edits.
     capture_touched_instances: Option<std::collections::HashSet<InstanceId>>,
@@ -1924,6 +1928,45 @@ pub struct EngineService {
     capture_test_next: Option<Arc<crate::plugin_capture::TestCaptureJob>>,
     #[cfg(test)]
     capture_test_current: Option<Arc<crate::plugin_capture::TestCaptureJob>>,
+}
+
+use crate::offline_batch;
+
+/// Immutable offline compiler/media inputs captured at one Service boundary.
+/// Each call creates independent mutable DSP and foreign plug-in child state.
+pub struct OfflineSnapshotRenderer {
+    compiler: GraphCompiler,
+    media: PlaybackMedia,
+    generation: u64,
+    batch_active: Arc<AtomicBool>,
+}
+
+impl Drop for OfflineSnapshotRenderer {
+    fn drop(&mut self) {
+        self.batch_active.store(false, Ordering::Release);
+    }
+}
+
+impl OfflineSnapshotRenderer {
+    /// Renders a caller-isolated project using the captured media and compiler.
+    pub fn render_project_target(
+        &self,
+        project: &Project,
+        start_sample: u64,
+        end_sample: u64,
+        master_sum_target: Option<TrackId>,
+    ) -> Result<OfflineRender, EngineServiceError> {
+        render_project_snapshot(
+            &Mutex::new(None),
+            &self.compiler,
+            project,
+            &self.media,
+            self.generation,
+            start_sample,
+            end_sample,
+            master_sum_target,
+        )
+    }
 }
 
 struct OfflineGraphCache {
@@ -2263,6 +2306,21 @@ fn with_offline_graph_cancellable<T>(
     render(&entry.graph)
 }
 
+fn stem_render_project(project: &Project, track: &float_core::Track) -> (Project, Option<TrackId>) {
+    let mut isolated = project.clone();
+    let is_bus = track.kind() == float_core::TrackKind::Bus;
+    for candidate in isolated.tracks_mut() {
+        // Bus selects its full upstream return at the master input. Source
+        // stems retain established solo + sends + master-FX behavior.
+        candidate.set_solo(!is_bus && candidate.id() == track.id());
+    }
+    (isolated, is_bus.then_some(track.id()))
+}
+
+#[cfg(test)]
+#[path = "offline_batch_service_tests.rs"]
+mod offline_batch_service_tests;
+
 enum OfflineRenderResponse {
     Render(mpsc::SyncSender<Result<OfflineRender, EngineServiceError>>),
     Draft(
@@ -2597,6 +2655,7 @@ impl EngineService {
             export_active: Arc::new(AtomicBool::new(false)),
             export_cancel: Arc::new(AtomicBool::new(false)),
             offline_graph: Arc::new(Mutex::new(None)),
+            bulk_analysis_active: Arc::new(AtomicBool::new(false)),
             capture_touched_instances: None,
             capture_outcome_sequence: 0,
             plugin_editor_epochs: PluginEditorEpochs::default(),
@@ -2818,6 +2877,7 @@ impl EngineService {
             export_active: Arc::new(AtomicBool::new(false)),
             export_cancel: Arc::new(AtomicBool::new(false)),
             offline_graph: Arc::new(Mutex::new(None)),
+            bulk_analysis_active: Arc::new(AtomicBool::new(false)),
             capture_touched_instances: None,
             capture_outcome_sequence: 0,
             plugin_editor_epochs: PluginEditorEpochs::default(),
@@ -4389,6 +4449,7 @@ impl EngineService {
             .map_err(EngineServiceError::ExportPublication)?;
         let initial_artifact = ExportArtifactProvenance {
             schema_version: 1,
+            peak_active_workers: 0,
             job_id: job_id.clone(),
             project_id: project.meta().project_id(),
             project_sample_rate_hz: project.meta().sample_rate(),
@@ -4427,6 +4488,13 @@ impl EngineService {
         self.export_cancel.store(false, Ordering::Release);
 
         thread::spawn(move || {
+            let progress_sink = Mutex::new(progress_callback);
+            let progress_callback = |progress| {
+                let callback = progress_sink
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                callback(progress);
+            };
             let mut publication =
                 match StemExportPublication::new_for_recovery_id(&config.output_path, &job_id) {
                     Ok(publication) => publication,
@@ -4446,6 +4514,7 @@ impl EngineService {
                     }
                 };
             let result = (|| -> Result<ExportProgress, EngineServiceError> {
+                let mut peak_active_workers = 1;
                 let mut export_warnings = Vec::new();
                 let mut export_readiness_notes = Vec::new();
                 let mut rendered_project_frames = 0_u64;
@@ -4473,27 +4542,10 @@ impl EngineService {
                         .collect::<Vec<_>>();
 
                     let total_tracks = tracks_to_export.len();
+                    let mut jobs = Vec::with_capacity(total_tracks);
                     for (track_idx, track) in tracks_to_export.iter().enumerate() {
                         let track_name = track.name();
                         let track_id = track.id();
-
-                        let mut solo_project = project.clone();
-                        let master_sum_target = if track.kind() == float_core::TrackKind::Bus {
-                            // A bus stem processes the full upstream graph, then selects this
-                            // bus return at the master input. Bus solo flags do not mute source
-                            // tracks in the live mixer, and must not change that behavior here.
-                            for t in solo_project.tracks_mut() {
-                                t.set_solo(false);
-                            }
-                            Some(track_id)
-                        } else {
-                            // Preserve the established source-track solo/send/master-FX stem
-                            // semantics for audio and MIDI tracks.
-                            for t in solo_project.tracks_mut() {
-                                t.set_solo(t.id() == track_id);
-                            }
-                            None
-                        };
 
                         let sanitized_track = track_name
                             .chars()
@@ -4527,22 +4579,70 @@ impl EngineService {
                         let destination = publication.files.last().unwrap().destination.clone();
                         output_files.push((track_output_path.clone(), destination, Some(track_id)));
 
-                        let render_result = render_export_graph(
-                            &offline_graph,
-                            &compiler,
-                            &solo_project,
-                            &media,
-                            next_generation,
-                            export_render_request(start_sample, selected_end_sample, tail_frames)?,
-                            &config,
-                            &track_output_path,
-                            track_idx as f32 / total_tracks as f32,
-                            1.0 / total_tracks as f32,
-                            Some(track_name),
-                            master_sum_target,
-                            &progress_with_job,
-                            &export_cancel,
-                        )?;
+                        jobs.push((track_id, track_output_path, track_name.to_owned()));
+                    }
+                    let completed = Mutex::new(0);
+                    let (results, active_workers) = offline_batch::ordered_map(
+                        &jobs,
+                        offline_batch::worker_limit(total_tracks),
+                        &export_cancel,
+                        |_, (track_id, track_output_path, track_name)| {
+                            // Isolate only admitted work: queue descriptors are small, so
+                            // at most two isolated rendering jobs exist regardless of stem count.
+                            let track = project
+                                .track(*track_id)
+                                .expect("captured stem track exists");
+                            let (solo_project, master_sum_target) =
+                                stem_render_project(&project, track);
+                            // A fresh session per item, including foreign children. Sharing a
+                            // cached graph/pool here would share mutable plug-in state.
+                            let cache = Mutex::new(None);
+                            let result = render_export_graph(
+                                &cache,
+                                &compiler,
+                                &solo_project,
+                                &media,
+                                next_generation,
+                                export_render_request(
+                                    start_sample,
+                                    selected_end_sample,
+                                    tail_frames,
+                                )?,
+                                &config,
+                                track_output_path,
+                                0.0,
+                                1.0,
+                                Some(track_name),
+                                master_sum_target,
+                                &|_| {},
+                                &export_cancel,
+                            )?;
+                            let mut done = completed
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            *done += 1;
+                            progress_with_job(ExportProgress {
+                                progress: *done as f32 / total_tracks as f32,
+                                current_track: Some(track_name.clone()),
+                                error: None,
+                                done: false,
+                                warnings: Vec::new(),
+                                readiness_notes: Vec::new(),
+                                degraded: false,
+                                artifact: None,
+                            });
+                            Ok(result)
+                        },
+                    )
+                    .map_err(|error| match error {
+                        offline_batch::BatchError::Failed(error) => error,
+                        offline_batch::BatchError::Cancelled => EngineServiceError::ExportCancelled,
+                        offline_batch::BatchError::WorkerUnavailable => {
+                            EngineServiceError::OfflineRenderWorkerUnavailable
+                        }
+                    })?;
+                    peak_active_workers = active_workers;
+                    for render_result in results {
                         export_warnings.extend(render_result.warnings);
                         export_readiness_notes.extend(render_result.readiness_notes);
                         rendered_project_frames = rendered_project_frames
@@ -4617,6 +4717,7 @@ impl EngineService {
 
                 let mut completed_artifact = initial_artifact.clone();
                 completed_artifact.rendered_project_frames = rendered_project_frames;
+                completed_artifact.peak_active_workers = peak_active_workers;
                 export_warnings.sort();
                 export_warnings.dedup();
                 export_readiness_notes.sort();
@@ -6025,6 +6126,7 @@ mod export_artifact_provenance_tests {
         );
         let provenance = ExportArtifactProvenance {
             schema_version: 1,
+            peak_active_workers: 0,
             job_id,
             project_id: float_core::ProjectId::from_uuid(uuid::Uuid::nil()),
             project_sample_rate_hz: 48_000,
@@ -6091,6 +6193,7 @@ mod export_artifact_provenance_tests {
         assert!(ensure_manifest_destination_available(&sidecar).is_err());
         let provenance = ExportArtifactProvenance {
             schema_version: 1,
+            peak_active_workers: 0,
             job_id,
             project_id: float_core::ProjectId::from_uuid(uuid::Uuid::nil()),
             project_sample_rate_hz: 48_000,
@@ -6129,6 +6232,7 @@ mod export_artifact_provenance_tests {
         let job_id = uuid::Uuid::new_v4().to_string();
         let provenance = ExportArtifactProvenance {
             schema_version: 1,
+            peak_active_workers: 0,
             job_id: job_id.clone(),
             project_id: float_core::ProjectId::from_uuid(uuid::Uuid::nil()),
             project_sample_rate_hz: 48_000,
@@ -6288,6 +6392,7 @@ mod export_artifact_provenance_tests {
         std::fs::write(&sidecar, b"foreign manifest").unwrap();
         let provenance = ExportArtifactProvenance {
             schema_version: 1,
+            peak_active_workers: 0,
             job_id,
             project_id: float_core::ProjectId::from_uuid(uuid::Uuid::nil()),
             project_sample_rate_hz: 48_000,
@@ -6328,6 +6433,7 @@ mod export_artifact_provenance_tests {
         let project_id = float_core::ProjectId::from_uuid(uuid::Uuid::nil());
         let artifact = ExportArtifactProvenance {
             schema_version: 1,
+            peak_active_workers: 0,
             job_id: first,
             project_id,
             project_sample_rate_hz: 48_000,
@@ -6367,6 +6473,7 @@ mod export_artifact_provenance_tests {
         let job_id = uuid::Uuid::new_v4().to_string();
         let artifact = ExportArtifactProvenance {
             schema_version: 1,
+            peak_active_workers: 0,
             job_id: job_id.clone(),
             project_id: float_core::ProjectId::from_uuid(uuid::Uuid::new_v4()),
             project_sample_rate_hz: 48_000,
@@ -6489,6 +6596,7 @@ mod export_artifact_provenance_tests {
         let project_id = float_core::ProjectId::from_uuid(uuid::Uuid::from_u128(0x8118));
         let mut artifact = ExportArtifactProvenance {
             schema_version: 1,
+            peak_active_workers: 0,
             job_id: job_id.clone(),
             project_id,
             project_sample_rate_hz: 48_000,
@@ -7890,8 +7998,8 @@ mod offline_graph_cache_tests {
                     tail_seconds: 0.0,
                 },
                 Box::new(move |progress| {
-                    // The first stem has finished staging when the second starts.
-                    if progress.current_track.as_deref() == Some("Second") {
+                    // Cancel at the first completed item regardless of scheduling order.
+                    if progress.current_track.is_some() {
                         cancelled.store(true, Ordering::Release);
                     }
                     let _ = sender.send(progress);
@@ -7901,7 +8009,7 @@ mod offline_graph_cache_tests {
         let mut first_completed = false;
         loop {
             let progress = receiver.recv_timeout(Duration::from_secs(30)).unwrap();
-            if progress.current_track.as_deref() == Some("First") && progress.progress == 0.5 {
+            if progress.current_track.is_some() && progress.progress == 0.5 {
                 first_completed = true;
             }
             if progress.done {
@@ -10441,6 +10549,10 @@ enum ServiceRequest {
     Snapshot {
         response: mpsc::SyncSender<EngineSnapshot>,
     },
+    OfflineSnapshot {
+        response:
+            mpsc::SyncSender<Result<(EngineSnapshot, OfflineSnapshotRenderer), EngineServiceError>>,
+    },
     QueryPluginBusLayouts {
         response: mpsc::SyncSender<PluginBusLayoutSnapshot>,
     },
@@ -10855,6 +10967,20 @@ impl EngineServiceThread {
         result
             .recv()
             .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
+    /// Captures project/revision/health and immutable render inputs atomically.
+    pub fn offline_snapshot(
+        &self,
+    ) -> Result<(EngineSnapshot, OfflineSnapshotRenderer), EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::OfflineSnapshot { response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)?
+            .map_err(EngineServiceThreadError::Service)
     }
 
     /// Returns one atomic project/live-graph plug-in bus layout snapshot.
@@ -12368,6 +12494,19 @@ fn service_thread_loop(
             }
             ServiceRequest::Snapshot { response } => {
                 let _ = response.send(service.snapshot());
+            }
+            ServiceRequest::OfflineSnapshot { response } => {
+                if service.bulk_analysis_active.swap(true, Ordering::AcqRel) {
+                    let _ = response.send(Err(EngineServiceError::OfflineRenderBusy));
+                    continue;
+                }
+                let renderer = OfflineSnapshotRenderer {
+                    compiler: service.compiler.clone(),
+                    media: service.media.clone(),
+                    generation: service.next_generation,
+                    batch_active: Arc::clone(&service.bulk_analysis_active),
+                };
+                let _ = response.send(Ok((service.snapshot(), renderer)));
             }
             ServiceRequest::QueryPluginBusLayouts { response } => {
                 let _ = response.send(service.plugin_bus_layout_snapshot());

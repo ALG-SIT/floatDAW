@@ -11,6 +11,9 @@ mod graph;
 mod injection;
 mod master_output;
 mod metering;
+/// Bounded scheduling shared by offline engine and analysis clients.
+#[doc(hidden)]
+pub mod offline_batch;
 mod recording;
 mod render_audit;
 mod runtime;

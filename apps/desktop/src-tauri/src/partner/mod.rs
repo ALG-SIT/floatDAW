@@ -3409,7 +3409,58 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     .and_then(|result| result.pointer("/range/end_sample"))
                     .and_then(Value::as_u64);
                 if let Some((project, _)) = &project {
-                    for (track_id, name, range) in self.edited_ranges(project) {
+                    let edited_ranges = self.edited_ranges(project);
+                    let mut groups = std::collections::BTreeMap::<(u64, u64), Vec<String>>::new();
+                    for (track_id, _, range) in &edited_ranges {
+                        if let Some(track_id) = track_id {
+                            groups
+                                .entry((
+                                    range["start_sample"].as_u64().unwrap_or_default(),
+                                    range["end_sample"].as_u64().unwrap_or_default(),
+                                ))
+                                .or_default()
+                                .push(track_id.clone());
+                        }
+                    }
+                    let mut part_measurements = std::collections::BTreeMap::new();
+                    for ((start, end), mut ids) in groups {
+                        ids.sort();
+                        ids.dedup();
+                        for chunk in ids.chunks(32) {
+                            let targets = chunk
+                                .iter()
+                                .map(|id| json!({"type":"track", "track_id":id}))
+                                .collect::<Vec<_>>();
+                            let batch = self
+                                .call_api(
+                                    "analyze_audio_bulk",
+                                    json!({
+                                        "targets":targets, "kind":"full",
+                                        "range":{"start_sample":start,"end_sample":end}
+                                    }),
+                                )
+                                .await;
+                            for (index, id) in chunk.iter().enumerate() {
+                                let result =
+                                    batch.as_ref().map_err(Clone::clone).and_then(|batch| {
+                                        batch
+                                            .get("results")
+                                            .and_then(Value::as_array)
+                                            .filter(|results| results.len() == chunk.len())
+                                            .and_then(|results| results.get(index))
+                                            .cloned()
+                                            .ok_or_else(|| {
+                                                float_tools::ToolError::new(
+                                                    float_tools::ToolErrorCode::Internal,
+                                                    "Bulk analysis omitted an ordered result.",
+                                                )
+                                            })
+                                    });
+                                part_measurements.insert((id.clone(), start, end), result);
+                            }
+                        }
+                    }
+                    for (track_id, name, range) in edited_ranges {
                         let label = name.unwrap_or_else(|| "edit".into());
                         // An edit past the measured mix range is measured on
                         // its own range instead of passing unseen.
@@ -3432,12 +3483,19 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                         let Some(track_id) = track_id else {
                             continue;
                         };
-                        let part = self
-                            .call_api(
-                                "analyze_audio",
-                                json!({"target": {"type": "track", "track_id": track_id}, "kind": "full", "range": range}),
-                            )
-                            .await;
+                        let part = part_measurements
+                            .get(&(
+                                track_id.clone(),
+                                range["start_sample"].as_u64().unwrap_or_default(),
+                                range["end_sample"].as_u64().unwrap_or_default(),
+                            ))
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                Err(float_tools::ToolError::new(
+                                    float_tools::ToolErrorCode::Internal,
+                                    "Bulk analysis target was not measured.",
+                                ))
+                            });
                         measurement_revisions_match &= part
                             .as_ref()
                             .ok()
