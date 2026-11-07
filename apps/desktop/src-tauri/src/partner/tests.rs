@@ -35,7 +35,7 @@ fn n01_new_material_rejects_existing_eight_to_twelve_notes_before_first_mutation
         serde_json::from_value(route).unwrap(),
     );
     let requests = provider.requests.lock().unwrap();
-    let feedback = format!("{:?}", &requests[1].1);
+    let feedback = format!("{:?}", requests[1].1);
     assert!(
         feedback.contains("preserve_existing_clips"),
         "specific executable intent denial required: {feedback}"
@@ -142,7 +142,7 @@ fn clip_intent_raw_batch_cannot_partially_commit_tempo_before_clip_deletion_or_s
             },
         );
         let requests = provider.requests.lock().unwrap();
-        let feedback = format!("{:?}", &requests[2].1);
+        let feedback = format!("{:?}", requests[2].1);
         assert!(
             feedback.contains("preserve_existing_clips"),
             "must reach intent guard, not fail schema: {feedback}"
