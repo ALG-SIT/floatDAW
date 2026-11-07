@@ -82,7 +82,7 @@ export function TrackChannelControls({
           aria-label={`${track.name}, ${t("contextInspector.track.muteLabel")}`}
           title={t("contextInspector.track.muteLabel")}
           aria-pressed={mute}
-          className={mute ? "active" : ""}
+          className={`track-channel-button${mute ? " active" : ""}`}
           onClick={(event) => { event.stopPropagation(); onToggleMute(); }}
         >{compact ? "M" : t("contextInspector.track.muteLabel")}</button>
         <button
@@ -91,7 +91,7 @@ export function TrackChannelControls({
           aria-label={`${track.name}, ${t("contextInspector.track.soloLabel")}`}
           title={t("contextInspector.track.soloLabel")}
           aria-pressed={solo}
-          className={solo ? "active" : ""}
+          className={`track-channel-button${solo ? " active" : ""}`}
           onClick={(event) => { event.stopPropagation(); onToggleSolo(); }}
         >{compact ? "S" : t("contextInspector.track.soloLabel")}</button>
       </div>
