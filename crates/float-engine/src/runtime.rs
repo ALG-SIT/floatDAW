@@ -1437,6 +1437,23 @@ impl PlaybackRuntime {
             .preview_effect_parameter(instance, parameter, value)
     }
 
+    // Publishes only a compiled, fixed-latency Music automation target.
+    pub(crate) fn publish_music_automation_event(
+        &mut self,
+        event: crate::BlockEvent,
+    ) -> Result<bool, crate::EventQueueError> {
+        if !self
+            .graph
+            .current
+            .get()
+            .accepts_music_automation_event(event)
+        {
+            return Ok(false);
+        }
+        self.event_sender.send_validated(1, event)?;
+        Ok(true)
+    }
+
     /// Checks that an automated parameter does not require PDC re-resolution.
     pub fn automation_parameter_is_latency_safe(
         &self,

@@ -3248,7 +3248,7 @@ impl EngineService {
         parameter: &str,
         value: f64,
     ) -> bool {
-        if self.strict_supported_profile {
+        if self.strict_supported_profile && !self.compiler.is_music_making_profile() {
             return false;
         }
         let Some(effect) = self
@@ -3280,7 +3280,9 @@ impl EngineService {
         value: f64,
         end: bool,
     ) -> Result<bool, EngineServiceError> {
-        if self.strict_supported_profile || !value.is_finite() {
+        if (self.strict_supported_profile && !self.compiler.is_music_making_profile())
+            || !value.is_finite()
+        {
             return Ok(false);
         }
         let project = self.bus.project();
@@ -3428,6 +3430,12 @@ impl EngineService {
                 }
             }
         };
+        if self.compiler.is_music_making_profile() {
+            return Ok(self.runtime.publish_music_automation_event(BlockEvent {
+                sample_offset: 0,
+                event,
+            })?);
+        }
         self.runtime.event_sender().send(
             1,
             BlockEvent {
@@ -4032,7 +4040,10 @@ impl EngineService {
 
     /// Writes a live compiled-graph target without CommandBus or project-state mutation.
     pub fn preview_track_param(&self, track: TrackId, value: &TrackParam) -> bool {
-        if self.strict_supported_profile {
+        if self.strict_supported_profile
+            && (!self.compiler.is_music_making_profile()
+                || !matches!(value, TrackParam::Volume(_) | TrackParam::Pan(_)))
+        {
             return false;
         }
         if let TrackParam::Volume(volume) = value

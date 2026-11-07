@@ -1481,6 +1481,10 @@ impl GraphCompiler {
         self.project_dir.as_deref()
     }
 
+    pub(crate) fn is_music_making_profile(&self) -> bool {
+        self.profile == CompileProfile::SemanticMusicMaking
+    }
+
     pub(crate) fn register_captured_state_location(
         &mut self,
         before: float_core::EffectInstance,
@@ -3049,6 +3053,9 @@ impl GraphCompiler {
                 ),
                 route_tap: None,
                 has_external_instrument,
+                silent_event_only: self.profile == CompileProfile::SemanticMusicMaking
+                    && track.kind() == TrackKind::Midi
+                    && track.chain().is_empty(),
                 chain_latency: std::sync::atomic::AtomicU32::new(chain_latency),
                 id: track.id(),
                 kind: track.kind(),
@@ -3608,6 +3615,7 @@ fn compile_semantic_bundle(
     let owner = |node: NodeId| -> Option<TrackId> {
         match node {
             NodeId::Source(track)
+            | NodeId::Silence(track)
             | NodeId::GainPan(track)
             | NodeId::PreFaderTap(track)
             | NodeId::PostFaderTap(track)
@@ -7926,6 +7934,109 @@ impl CompiledGraph {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn automation_write_state_for_test(&self, target: &AutomationTarget) -> Option<u8> {
+        match target {
+            AutomationTarget::TrackFader { track } | AutomationTarget::TrackPan { track } => {
+                let kind = if matches!(target, AutomationTarget::TrackFader { .. }) {
+                    CompiledTrackParamKind::Fader
+                } else {
+                    CompiledTrackParamKind::Pan
+                };
+                self.tracks
+                    .iter()
+                    .find(|t| t.id == *track)?
+                    .track_automation
+                    .iter()
+                    .find(|lane| lane.kind == kind)
+                    .map(|lane| lane.values.write_state.load(Ordering::Acquire))
+            }
+            AutomationTarget::Plugin {
+                instance_id,
+                param_id,
+                ..
+            } => self.tracks.iter().find_map(|track| {
+                let index = track
+                    .processors
+                    .iter()
+                    .position(|p| p.instance_id == *instance_id)?;
+                track
+                    .automation
+                    .iter()
+                    .find(|lane| lane.processor == index && lane.parameter == *param_id)
+                    .map(|lane| lane.values.write_state.load(Ordering::Acquire))
+            }),
+        }
+    }
+
+    // Service admission and callback consumption share the same bounded check.
+    // Recheck after graph adoption: a queued gesture must not reach an unrelated
+    // processor, latency control, or unsupported semantic profile.
+    pub(crate) fn accepts_music_automation_event(&self, event: BlockEvent) -> bool {
+        if !self.is_music_parallel_profile() {
+            return false;
+        }
+        match event.event {
+            RtEvent::SetParam {
+                track,
+                parameter,
+                value,
+                write: Some(write),
+            } => {
+                let valid = match parameter {
+                    RtTrackParameter::GainDb => {
+                        float_core::is_track_gain_db_valid(value)
+                            || (write == AutomationWrite::TouchEnd && value.is_finite())
+                    }
+                    RtTrackParameter::Pan => (-1.0..=1.0).contains(&value),
+                };
+                valid
+                    && matches!(write, AutomationWrite::Touch | AutomationWrite::TouchEnd)
+                    && self.tracks.iter().find(|t| t.id == track).is_some_and(|t| {
+                        t.track_automation.iter().any(|lane| {
+                            lane.kind
+                                == match parameter {
+                                    RtTrackParameter::GainDb => CompiledTrackParamKind::Fader,
+                                    RtTrackParameter::Pan => CompiledTrackParamKind::Pan,
+                                }
+                        })
+                    })
+            }
+            RtEvent::SetPluginParam {
+                instance,
+                parameter,
+                value,
+                write,
+            } => {
+                let Some(name) = parameter.builtin_id() else {
+                    return false;
+                };
+                matches!(write, AutomationWrite::Touch | AutomationWrite::TouchEnd)
+                    && self.tracks.iter().any(|track| {
+                        track
+                            .processors
+                            .iter()
+                            .enumerate()
+                            .any(|(index, processor)| {
+                                processor.instance_id == instance
+                                    && matches!(
+                                        processor.processor,
+                                        CompiledProcessorKind::BuiltIn(_)
+                                    )
+                                    && !processor.parameter_affects_latency(name)
+                                    && float_core::builtin_effect_parameters(&processor.plugin_id)
+                                        .and_then(|catalog| catalog.iter().find(|p| p.id == name))
+                                        .is_some_and(|p| (p.min..=p.max).contains(&value))
+                                    && track.automation.iter().any(|lane| {
+                                        lane.processor == index && lane.parameter == name
+                                    })
+                            })
+                    })
+            }
+            _ => false,
+        }
+    }
+
     fn apply_event(&self, event: BlockEvent) {
         match event.event {
             RtEvent::SetParam {
@@ -7934,7 +8045,7 @@ impl CompiledGraph {
                 value,
                 write,
             } => {
-                if self.semantic_bundle.is_some() {
+                if self.semantic_bundle.is_some() && !self.accepts_music_automation_event(event) {
                     self.static_rebuild_required_events
                         .fetch_add(1, Ordering::AcqRel);
                     return;
@@ -7977,7 +8088,7 @@ impl CompiledGraph {
                 value,
                 write,
             } => {
-                if self.semantic_bundle.is_some() {
+                if self.semantic_bundle.is_some() && !self.accepts_music_automation_event(event) {
                     self.static_rebuild_required_events
                         .fetch_add(1, Ordering::AcqRel);
                     return;
@@ -8746,6 +8857,8 @@ struct CompiledTrack {
     /// is full. Cleared once all retained processor ledgers have been released.
     pending_external_midi_reset: AtomicBool,
     has_external_instrument: bool,
+    // Explicit Music empty-MIDI semantics: retain events, never synthesize a fallback tone.
+    silent_event_only: bool,
     automation: Vec<CompiledAutomation>,
     track_automation: Vec<CompiledTrackParam>,
     hosted_chain: Option<Arc<RetainedClapChain>>,
@@ -9137,7 +9250,7 @@ impl CompiledTrack {
                     note_chase_enabled,
                     previous.checked_add(1) != Some(source_sample),
                 );
-            } else {
+            } else if !self.silent_event_only {
                 for note in &self.midi_notes {
                     note.render_sample(
                         source_sample,
@@ -9296,7 +9409,7 @@ impl CompiledTrack {
             }
             if !self.instrument_processors.is_empty() {
                 self.dispatch_builtin_midi(source_sample, note_chase_enabled, discontinuous);
-            } else if !self.has_external_instrument {
+            } else if !self.has_external_instrument && !self.silent_event_only {
                 for note in &self.midi_notes {
                     note.render_sample(source_sample, self.sample_rate, &mut left, &mut right);
                 }
@@ -9450,7 +9563,7 @@ impl CompiledTrack {
             for clip in &self.clips {
                 clip.render_sample(source_sample, offline, &mut left, &mut right);
             }
-            if !self.has_external_instrument {
+            if !self.has_external_instrument && !self.silent_event_only {
                 for note in &self.midi_notes {
                     note.render_sample(source_sample, self.sample_rate, &mut left, &mut right);
                 }

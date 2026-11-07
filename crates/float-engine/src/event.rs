@@ -356,6 +356,17 @@ impl RtEventSender {
         {
             return Err(EventQueueError::UnsupportedProfile);
         }
+        self.send_validated(block_frames, event)
+    }
+
+    // Crate-private: Music Service has already checked the compiled target,
+    // active lane, catalog range and fixed latency boundary. Public raw send
+    // remains closed for semantic profiles.
+    pub(crate) fn send_validated(
+        &mut self,
+        block_frames: u32,
+        event: BlockEvent,
+    ) -> Result<(), EventQueueError> {
         if event.sample_offset >= block_frames {
             return Err(EventQueueError::OffsetOutOfRange {
                 sample_offset: event.sample_offset,

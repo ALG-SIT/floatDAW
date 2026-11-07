@@ -26,6 +26,8 @@ use float_core::{
 /// Stable semantic node identity. UUID-backed project identities remain unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NodeId {
+    /// Explicit silent audio source for a MIDI track awaiting its instrument.
+    Silence(TrackId),
     /// Source belonging to one project track.
     Source(TrackId),
     /// A persisted processor instance.
@@ -404,13 +406,11 @@ pub fn lower_project(
         let gp = NodeId::GainPan(track.id());
         let pre = NodeId::PreFaderTap(track.id());
         let post = NodeId::PostFaderTap(track.id());
-        let instrument = if track.kind() == TrackKind::Midi {
-            let fx = track
-                .chain()
-                .first()
-                .ok_or(LowerError::UnsupportedSemantic(
-                    "MIDI track has no instrument",
-                ))?;
+        let instrument = if let Some(fx) = track
+            .chain()
+            .first()
+            .filter(|_| track.kind() == TrackKind::Midi)
+        {
             if !fx.plugin_id().is_instrument()
                 && !caps
                     .get(&fx.id())
@@ -452,6 +452,12 @@ pub fn lower_project(
                     pre_fader_requested: None,
                 });
                 edges.push(edge(instrument_node, mix, Tap::Main, 0.0, true, false));
+            } else if track.kind() == TrackKind::Midi {
+                // Keep the event source (and its clips) but never wire its event
+                // stream into an audio mix. Choosing an instrument is a later edit.
+                let silence = NodeId::Silence(track.id());
+                nodes.push(silence);
+                edges.push(edge(silence, mix, Tap::Main, 0.0, true, false));
             } else {
                 edges.push(edge(source, mix, Tap::Main, 0.0, true, false));
             }

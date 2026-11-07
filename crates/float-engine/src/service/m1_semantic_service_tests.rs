@@ -2,6 +2,9 @@
 
 mod music_builtin_cycle_tests;
 mod music_multicore_tests;
+mod ordinary_automation_tests;
+mod ordinary_editing_tests;
+mod ordinary_flow_tests;
 
 use super::*;
 use float_core::{
