@@ -38,8 +38,8 @@ pub const TOOL_API_VERSION: &str = "0.1.0";
 /// MCP protocol revision used by the Phase 0 stdio server.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 /// Default Core safety budget for one external batch.
-pub const DEFAULT_MAX_BATCH_SIZE: usize = 64;
-/// Bounded aggregate history budget, independent of each 64-command transaction.
+pub const DEFAULT_MAX_BATCH_SIZE: usize = 4096;
+/// Bounded aggregate history budget, configured independently of each transaction.
 pub const DEFAULT_MAX_HISTORY_SIZE: usize = 4096;
 
 /// Machine-readable Tool API error categories.

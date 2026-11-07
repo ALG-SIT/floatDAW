@@ -320,7 +320,7 @@ pub fn agent_tool_descriptions() -> Vec<AgentToolDescription> {
         ),
         entry::<ExecuteArgs>(
             "execute_commands",
-            "Commit an atomic batch at the observed revision and retain Undo. Each transaction is limited to max_batch_size from get_capabilities (normally 64 commands/affected entities); aggregate Undo uses a separate budget. Prefer create_midi_part/write_notes for note sequences instead of one Command per note.",
+            "Commit an atomic batch at the observed revision and retain Undo. Each transaction is limited to max_batch_size from get_capabilities (normally 4096 commands/affected entities); aggregate Undo uses a separate budget. Prefer create_midi_part/write_notes for note sequences instead of one Command per note.",
         ),
         entry::<Empty>(
             "list_drafts",
@@ -419,7 +419,7 @@ pub fn agent_tool_descriptions() -> Vec<AgentToolDescription> {
         if let Some(properties) = properties {
             for field in ["batch", "batch_delta"] {
                 if properties.contains_key(field) {
-                    properties.insert(field.into(), json!({"type":"object","additionalProperties":false,"required":["label","commands"],"properties":{"label":{"type":"string"},"commands":{"type":"array","minItems":1,"maxItems":64,"items":command_items}}}));
+                    properties.insert(field.into(), json!({"type":"object","additionalProperties":false,"required":["label","commands"],"properties":{"label":{"type":"string"},"commands":{"type":"array","minItems":1,"maxItems":crate::DEFAULT_MAX_BATCH_SIZE,"items":command_items}}}));
                 }
             }
             if properties.contains_key("commands") {

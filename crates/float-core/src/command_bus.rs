@@ -2502,6 +2502,35 @@ mod plugin_capture_history_tests {
     }
 
     #[test]
+    fn caller_batch_limit_remains_independent_of_history_limit() {
+        let (project, track, _) = fixture();
+        let mut bus = CommandBus::new(project);
+        let before = bus.project().clone();
+        let policy =
+            CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 64).with_history_budget(4096);
+        let error = bus
+            .apply_batch(
+                volume_batch("Caller limit", track, 65, -1.0),
+                ApplyContext::execute(Actor::User, Timestamp::new(1), policy),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CommandError::BatchTooLarge {
+                actual: 65,
+                maximum: 64
+            }
+        ));
+        assert_eq!(bus.project(), &before);
+        assert_eq!(bus.history_cursor(), 0);
+        assert_eq!(bus.revision(), ProjectRevision::ZERO);
+        let policy =
+            CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 4096).with_history_budget(64);
+        assert_eq!(policy.max_batch_size(), 4096);
+        assert_eq!(policy.max_history_size(), 64);
+    }
+
+    #[test]
     fn grouped_history_moves_enforce_the_combined_command_budget() {
         let (project, track, _) = fixture();
         let mut bus = CommandBus::new(project);

@@ -4,6 +4,7 @@ pub(crate) mod errors;
 mod executable;
 mod jobs;
 mod login;
+mod process;
 mod tools;
 
 use crate::facade::DesktopFacade;
@@ -642,7 +643,9 @@ impl Drop for ProcessGroup {
             }
             #[cfg(windows)]
             {
-                let _ = std::process::Command::new("taskkill")
+                let mut command = std::process::Command::new("taskkill");
+                process::hide_console(&mut command);
+                let _ = command
                     .args(["/PID", &pid.to_string(), "/T", "/F"])
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -674,6 +677,7 @@ async fn launch(agent: Agent, facade: &DesktopFacade) -> Result<Arc<Connection>,
     }
     let launcher = executable::Launcher::resolve_for(agent).await?;
     let mut command = Command::new(&launcher.executable);
+    process::hide_console(command.as_std_mut());
     command.env("PATH", &launcher.path);
     command
         .args(&launcher.arguments)

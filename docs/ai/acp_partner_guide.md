@@ -58,7 +58,7 @@ floatctl --project P acp_request '{"request":{"action":"disconnect","connection"
 
 内蔵PartnerとACPの制作操作は、設定フォルダーの`partner-traces`へローカルJSONLとして残る。ACPではモデル設定、依頼、実際のツール引数と結果、所要時間、revisionを確認できる。ログインコード、認証情報、PCMは記録しない。容量で打ち切った記録には`trace_truncated`が残る。
 
-一回の編集は64件、依頼全体のUndoは4,096件を上限にする。エージェントは`get_capabilities`から実際の上限を取得できる。65回目の小さな編集で一律に止まる扱いをやめ、個別の編集と依頼全体の履歴を別々に検査する。
+一回の編集は既定で4,096コマンドと4,096件の影響、依頼全体のUndoは別の予算で4,096件を上限にする。エージェントは`get_capabilities`から実際の上限を取得できる。65回目の小さな編集で一律に止まる扱いをやめ、個別の編集と依頼全体の履歴を別々に検査する。
 
 実モデルの検証には`scripts/acp_production_accept.py`を使う。専用のプロジェクトを起動し、`--project`、`--out`、`--model`、工程ごとの`--prompt`を渡す。runnerは接続先が公開したモデルを選び、ツールイベントと工程前後の状態を記録する。許可要求を自動承認しない。
 

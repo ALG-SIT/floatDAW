@@ -355,10 +355,17 @@ fn destructive_approval_is_exact_single_use_and_not_gui_bound() {
     let (_, external, internal) = api();
     let id = TrackId::from_uuid(Uuid::new_v4());
     external.execute_commands(track(id)).unwrap();
-    let batch = Batch::new(
-        "Delete lead",
-        vec![Command::DeleteTrack(float_core::DeleteTrack { track: id })],
+    let mut batch = mute_commands(id, 65);
+    batch
+        .commands
+        .push(Command::DeleteTrack(float_core::DeleteTrack { track: id }));
+    let before = external.current_project().unwrap();
+    assert!(
+        external
+            .execute_commands_at_revision(batch.clone(), before.1)
+            .is_err()
     );
+    assert_eq!(external.current_project().unwrap(), before);
     let proposal = external.propose_commands(batch, None).unwrap();
     assert!(external.adopt_draft(proposal.draft_id).is_err());
     let approval = external
@@ -384,15 +391,11 @@ fn approval_rejects_a_changed_base_and_restricted_principals() {
     let (service, external, internal) = api();
     let id = TrackId::from_uuid(Uuid::new_v4());
     external.execute_commands(track(id)).unwrap();
-    let proposal = external
-        .propose_commands(
-            Batch::new(
-                "Delete lead",
-                vec![Command::DeleteTrack(float_core::DeleteTrack { track: id })],
-            ),
-            None,
-        )
-        .unwrap();
+    let mut batch = mute_commands(id, 65);
+    batch
+        .commands
+        .push(Command::DeleteTrack(float_core::DeleteTrack { track: id }));
+    let proposal = external.propose_commands(batch, None).unwrap();
     let approval = external
         .agent_call(
             "request_draft_confirmation",
@@ -699,6 +702,139 @@ fn proposal_and_preview_revision_fences_are_published_and_enforced() {
 }
 
 #[test]
+#[ignore = "release latency/RSS probe; run explicitly"]
+fn external_batch_release_probe() {
+    let count: usize = std::env::var("FLOAT_BATCH_PROBE_COUNT")
+        .unwrap_or_else(|_| "64".into())
+        .parse()
+        .unwrap();
+    for sample in 0..20 {
+        let (_, external, _) = api();
+        let id = TrackId::from_uuid(Uuid::new_v4());
+        external.execute_commands_at_revision(track(id), 0).unwrap();
+        let batch = mute_commands(id, count);
+        let start = std::time::Instant::now();
+        external.execute_commands_at_revision(batch, 1).unwrap();
+        println!(
+            "batch_probe count={count} sample={sample} elapsed_us={}",
+            start.elapsed().as_micros()
+        );
+    }
+}
+
+fn mute_commands(track: TrackId, count: usize) -> Batch {
+    Batch::new(
+        "Bounded edit",
+        (0..count)
+            .map(|index| {
+                Command::SetTrackParam(float_core::SetTrackParam {
+                    track,
+                    value: float_core::TrackParam::Mute(index % 2 == 0),
+                })
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn external_batch_accepts_more_than_64_commands_atomically() {
+    let (_, external, _) = api();
+    let id = TrackId::from_uuid(Uuid::new_v4());
+    external.execute_commands_at_revision(track(id), 0).unwrap();
+    external
+        .agent_call(
+            "execute_commands",
+            json!({"batch":mute_commands(id, 65),"expected_revision":1}),
+        )
+        .unwrap();
+    assert_eq!(external.current_project().unwrap().1, 2);
+}
+
+#[test]
+fn external_batch_4096_boundary_rejections_preserve_state_and_history() {
+    let (service, external, internal) = api();
+    let id = TrackId::from_uuid(Uuid::new_v4());
+    external.execute_commands_at_revision(track(id), 0).unwrap();
+    let before = external.current_project().unwrap();
+    let history = service.snapshot().unwrap().history().len();
+    let error = external
+        .execute_commands_at_revision(mute_commands(id, 4097), 1)
+        .unwrap_err();
+    assert_eq!(error.details()["maximum"], 4096);
+    assert_eq!(error.details()["commit_applied"], false);
+    assert_eq!(external.current_project().unwrap(), before);
+    assert_eq!(service.snapshot().unwrap().history().len(), history);
+    // A late invalid command cannot leave the preceding 4095 edits applied.
+    let mut invalid = mute_commands(id, 4095);
+    invalid
+        .commands
+        .push(Command::SetTrackParam(float_core::SetTrackParam {
+            track: TrackId::from_uuid(Uuid::new_v4()),
+            value: float_core::TrackParam::Mute(true),
+        }));
+    assert!(external.execute_commands_at_revision(invalid, 1).is_err());
+    assert_eq!(external.current_project().unwrap(), before);
+    assert_eq!(service.snapshot().unwrap().history().len(), history);
+    // Exercise the JSON agent entrypoint, not just the in-process API.
+    external
+        .agent_call(
+            "execute_commands",
+            json!({"batch":mute_commands(id,4096),"expected_revision":1}),
+        )
+        .unwrap();
+    let after = external.current_project().unwrap();
+    assert_eq!(after.1, 2);
+    assert_eq!(service.snapshot().unwrap().history().len(), history + 1);
+    assert!(
+        external
+            .execute_commands_at_revision(mute_commands(id, 65), 1)
+            .is_err()
+    );
+    assert_eq!(external.current_project().unwrap(), after);
+    let undo = internal.history_move_confirmed(false, 2).unwrap();
+    assert_eq!(internal.current_project().unwrap().0, before.0);
+    internal
+        .history_move_confirmed(true, undo["revision"].as_u64().unwrap())
+        .unwrap();
+    assert_eq!(internal.current_project().unwrap().0, after.0);
+}
+
+#[test]
+fn large_batch_does_not_elevate_restricted_principals() {
+    let (service, external, _) = api();
+    let id = TrackId::from_uuid(Uuid::new_v4());
+    external.execute_commands_at_revision(track(id), 0).unwrap();
+    let before = external.current_project().unwrap();
+    for permission in [PermissionLevel::ReadOnly, PermissionLevel::ProposeOnly] {
+        let restricted = ToolApi::new(service.clone(), "restricted", permission, None);
+        let error = restricted
+            .execute_commands_at_revision(mute_commands(id, 4096), 1)
+            .unwrap_err();
+        assert_eq!(error.code(), ToolErrorCode::PermissionDenied);
+        assert_eq!(external.current_project().unwrap(), before);
+        assert_eq!(service.snapshot().unwrap().history().len(), 1);
+    }
+}
+
+#[test]
+fn advertised_batch_schema_matches_default_without_changing_branch_limit() {
+    let tools = float_tools::agent_tool_descriptions();
+    let execute = tools
+        .iter()
+        .find(|t| t.method == "execute_commands")
+        .unwrap();
+    assert_eq!(
+        execute.parameters["properties"]["batch"]["properties"]["commands"]["maxItems"],
+        4096
+    );
+    let branch = tools
+        .iter()
+        .find(|t| t.method == "apply_branch_commands")
+        .unwrap();
+    assert_eq!(branch.parameters["properties"]["commands"]["maxItems"], 64);
+}
+
+#[test]
 fn agent_run_crosses_64_commands_and_keeps_exact_grouped_undo() {
     let (_, external, internal) = api();
     let id = TrackId::from_uuid(Uuid::new_v4());
@@ -711,7 +847,7 @@ fn agent_run_crosses_64_commands_and_keeps_exact_grouped_undo() {
         }),
     );
     let capabilities = run.get_capabilities().unwrap();
-    assert_eq!(capabilities.max_batch_size, 64);
+    assert_eq!(capabilities.max_batch_size, 4096);
     assert_eq!(capabilities.max_history_size, 4096);
     let before = run.current_project().unwrap().0;
     for index in 0..65 {
@@ -728,7 +864,7 @@ fn agent_run_crosses_64_commands_and_keeps_exact_grouped_undo() {
     assert_eq!(revision, 66);
     let oversized = Batch::new(
         "Too many",
-        (0..65)
+        (0..4097)
             .map(|_| {
                 Command::SetTrackParam(float_core::SetTrackParam {
                     track: id,
@@ -740,7 +876,7 @@ fn agent_run_crosses_64_commands_and_keeps_exact_grouped_undo() {
     let error = run
         .execute_commands_at_revision(oversized, revision)
         .unwrap_err();
-    assert_eq!(error.details()["maximum"], 64);
+    assert_eq!(error.details()["maximum"], 4096);
     assert_eq!(error.details()["commit_applied"], false);
     let undo = internal.history_move_confirmed(false, revision).unwrap();
     assert_eq!(internal.current_project().unwrap().0, before);
