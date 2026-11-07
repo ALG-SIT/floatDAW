@@ -1089,7 +1089,7 @@ fn vst3_dynamic_latency_pdc_resolution() {
 }
 
 #[test]
-fn vst3_latency_clamp_surfacing() {
+fn vst3_native_latency_publication_preserves_raw_and_resets() {
     unsafe {
         std::env::set_var("FLOAT_PLUGIN_HOST", host_binary());
     }
@@ -1111,42 +1111,45 @@ fn vst3_latency_clamp_surfacing() {
 
     let input = [1.0; 256];
     let mut output = [0.0; 256];
-    // Bounded poll, as in vst3_dynamic_latency_pdc_resolution.
+    // Native DSP owns its delay: the deterministic tenant's 4096-sample
+    // delay-line bound must not clamp the published native latency. Wait for
+    // the restart notification, not a clamp flag or a fixed block count.
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while !chain.is_latency_clamped() && std::time::Instant::now() < deadline {
+    while chain.raw_latency_samples() <= 4096 && std::time::Instant::now() < deadline {
         let _ = chain.process_interleaved_block_rt(&input, &mut output);
         std::thread::sleep(Duration::from_millis(15));
-        chain.poll_health();
+        assert_eq!(chain.poll_health(), PluginHealth::Available);
     }
 
-    // Verify clamp condition
-    assert!(chain.is_latency_clamped());
     let raw_lat = chain.raw_latency_samples();
-    assert!(raw_lat > 4096);
-    // dynamic_latency_samples returns the clamped latency (4096 + transport blocks)
-    let clamped_lat = chain.dynamic_latency_samples();
-    assert_eq!(
-        clamped_lat,
-        4096 + float_plugin_sandbox::SANDBOX_TRANSPORT_LATENCY_BLOCKS
-            * float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES as u32
+    assert!(
+        raw_lat > 4096,
+        "native high-latency notification not received: {raw_lat}"
     );
+    assert!(!chain.is_latency_clamped());
+    let transport_latency =
+        float_plugin_sandbox::SANDBOX_TRANSPORT_LATENCY_BLOCKS * chain.block_frames() as u32;
+    assert_eq!(chain.dynamic_latency_samples(), raw_lat + transport_latency);
 
-    // Dynamic transition back to unclamped: Set Latency parameter (ID 1002) to 0.0
+    // HostChecker computes uint32(value * 10 seconds * process sample rate),
+    // so zero must publish exactly zero on the same child, at any sample rate.
     assert!(chain.push_parameter_event(SandboxParameterEvent {
         sample_offset: 0,
         parameter_id: 1002,
         value: 0.0,
     }));
 
-    for _ in 0..15 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while chain.raw_latency_samples() != 0 && std::time::Instant::now() < deadline {
         let _ = chain.process_interleaved_block_rt(&input, &mut output);
         std::thread::sleep(Duration::from_millis(15));
-        chain.poll_health();
+        assert_eq!(chain.poll_health(), PluginHealth::Available);
     }
 
-    // Verify clamp flag is cleared
+    assert_eq!(chain.poll_health(), PluginHealth::Available);
+    assert_eq!(chain.raw_latency_samples(), 0);
     assert!(!chain.is_latency_clamped());
-    assert!(chain.raw_latency_samples() <= 4096);
+    assert_eq!(chain.dynamic_latency_samples(), transport_latency);
 }
 
 #[test]
