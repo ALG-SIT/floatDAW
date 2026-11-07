@@ -1,3 +1,12 @@
+/* The toolbar spans the window; resizable panes share only the work-area row. */
+.song-map-shell { grid-template-rows: auto minmax(0, 1fr) 30px; }
+.song-map-shell > .workspace-toolbar { grid-column: 1 / -1; grid-row: 1; min-width: 0; }
+.song-map-shell > .browser-pane,
+.song-map-shell > .resizer-left,
+.song-map-shell > .editor-pane,
+.song-map-shell > .resizer-right,
+.song-map-shell > .ai-pane { grid-row: 2; }
+.song-map-shell > .status-bar { grid-row: 3; }
 /* The arrangement and dock share the window; opening a tab never maximizes it. */
 .song-map-shell .workspace-toolbar { min-height: 52px; padding: 6px 0; gap: 6px 12px; }
 .song-map-shell .topbar-actions { width: auto; flex: 0 0 auto; gap: 4px; }

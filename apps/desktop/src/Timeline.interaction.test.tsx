@@ -50,6 +50,24 @@ const audioTrack = (trackId: string, clips: ClipDetail[] = [], automation: Track
   mute: false, solo: false, effects: [], plugin_health: [], automation, clips,
 });
 
+it("repaints inherited track colors while preserving explicit clip colors", async () => {
+  const inherited = audioClip("inherited");
+  const explicit = { ...audioClip("explicit", 48000), color: "#c48872" };
+  const renderColors = async (color: string) => act(async () => root.render(<I18nProvider><Timeline
+    tracks={[audioTrack("bass", [inherited, explicit])]} trackColors={{ bass: color }}
+    markers={[]} sampleRate={48000} tempoBpm={120} revision={0} playheadSample={0} playing={false}
+    selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="off"
+    onSnapModeChange={() => {}} onSelectionChange={() => {}} onApplyBatch={apply}
+    onApplyInternalBatch={() => {}} onConsolidate={() => {}}
+    loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={new Set()} parameterMetadata={[]}
+  /></I18nProvider>));
+  await renderColors("#91a38a");
+  expect(document.querySelector<HTMLElement>('[data-clip-id="inherited"]')!.style.borderColor).toBe("rgb(145, 163, 138)");
+  await renderColors("#8d9fba");
+  expect(document.querySelector<HTMLElement>('[data-clip-id="inherited"]')!.style.borderColor).toBe("rgb(141, 159, 186)");
+  expect(document.querySelector<HTMLElement>('[data-clip-id="explicit"]')!.style.borderColor).toBe("rgb(196, 136, 114)");
+});
+
 it("offers one batch for joining selected MIDI regions and disables audio with a reason", async () => {
   const midi = (id: string, start: number): ClipDetail => ({
     clip_id: id, placement: { type: "musical", start }, extent: { type: "musical", len: 960000 },

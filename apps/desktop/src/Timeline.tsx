@@ -22,7 +22,7 @@ import {
   type LocatedClip,
   type SnapMode,
 } from "./arrangementEditing";
-import { TRACK_COLORS, trackColor } from "./components/trackColors";
+import { TRACK_COLORS, resolveClipColor, type TrackColors } from "./components/trackColors";
 import {
   beatTickToSample,
   clipEndSample,
@@ -79,6 +79,7 @@ export function timelineContentHeight(availableContentHeight: number, tracksHeig
 }
 
 interface Props {
+  trackColors?: TrackColors;
   tracks: TrackDetail[];
   markers: MarkerDetail[];
   sampleRate: number;
@@ -664,10 +665,11 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         0,
         0,
         trackLayouts,
+        props.trackColors,
       );
       loadVisiblePeaks(vp);
     });
-  }, [buildViewport, loadVisiblePeaks, previewTracks, selectedClipIds, trackLayouts, peakVersion, surfaceVersion, themeVersion]);
+  }, [buildViewport, loadVisiblePeaks, previewTracks, selectedClipIds, trackLayouts, peakVersion, surfaceVersion, themeVersion, props.trackColors]);
 
   useEffect(() => {
     if (!playing || !followPlayhead) return;
@@ -1317,7 +1319,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         if (left + width < 0) return null;
         const isClipMuted = clip.muted ?? false;
         const isClipReversed = clip.reversed ?? false;
-        const baseColor = clip.color || trackColor(trackIndex);
+        const baseColor = resolveClipColor(clip.color, track.track_id, props.trackColors);
         const layout = trackLayouts[trackIndex];
         const magicDelay = magicArrival.get(clip.clip_id);
         return <div key={clip.clip_id} data-clip-id={clip.clip_id} className={`timeline-region${selectedClipIds.has(clip.clip_id) ? " selected" : ""}${(track.mute || isClipMuted) ? " muted" : ""}${magicDelay !== undefined ? " partner-magic-arrival" : ""}`}
