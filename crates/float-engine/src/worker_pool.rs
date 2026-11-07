@@ -14,6 +14,14 @@ use basedrop::SharedCell;
 
 pub use self::SchedulingDiagnostics as WorkerSchedulingDiagnostics;
 use crate::CompiledGraph;
+use crate::graph::TransportRenderContext;
+
+pub(crate) struct ParallelRenderContext {
+    pub timeline_start: u64,
+    pub render_start: u64,
+    pub transport: TransportRenderContext,
+    pub callback_started_at: Instant,
+}
 pub use platform_scheduler::{
     ApiInvocationStatus, RestorationFailure, RestorationStatus, SchedulingApplication,
     SchedulingGuard, SchedulingLevel, SchedulingProvider, SchedulingReason, SchedulingReport,
@@ -342,9 +350,11 @@ struct WorkerControl {
     publish_seq: AtomicU64,
     graph_generation: AtomicU64,
     timeline_start: AtomicU64,
+    render_base: AtomicU64,
     frames: AtomicUsize,
     tracks: AtomicUsize,
     completed_workers: AtomicUsize,
+    rendered_tracks: AtomicU64,
     #[cfg(test)]
     test_panic_after_scheduling: AtomicBool,
     #[cfg(test)]
@@ -497,9 +507,11 @@ impl DeadlineWorkerPool {
             publish_seq: AtomicU64::new(0),
             graph_generation: AtomicU64::new(0),
             timeline_start: AtomicU64::new(0),
+            render_base: AtomicU64::new(0),
             frames: AtomicUsize::new(0),
             tracks: AtomicUsize::new(0),
             completed_workers: AtomicUsize::new(0),
+            rendered_tracks: AtomicU64::new(0),
             #[cfg(test)]
             test_panic_after_scheduling: AtomicBool::new(false),
             #[cfg(test)]
@@ -634,6 +646,7 @@ impl DeadlineWorkerPool {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn try_render(
         &mut self,
         graph: &CompiledGraph,
@@ -655,8 +668,8 @@ impl DeadlineWorkerPool {
     /// Renders from a real callback start timestamp using the configured deadline budget.
     ///
     /// The timestamp must come from `Instant::now()` in the callback using the same monotonic
-    /// clock. The existing runtime entry currently calls `try_render`, which starts this budget
-    /// at pool entry; use this method when the backend can hand off its true callback start.
+    /// clock. This direct-pool entry uses a non-looping transport context; the runtime
+    /// passes the physical callback start and complete transport context through its internal entry.
     pub fn try_render_with_callback_start(
         &mut self,
         graph: &CompiledGraph,
@@ -666,23 +679,40 @@ impl DeadlineWorkerPool {
         output: &mut [f32],
         callback_started_at: Instant,
     ) -> bool {
+        self.try_render_callback(
+            graph,
+            ParallelRenderContext {
+                timeline_start,
+                render_start,
+                transport: TransportRenderContext {
+                    playing: true,
+                    recording: false,
+                    loop_enabled: false,
+                    loop_start: 0,
+                    loop_end: 0,
+                    timeline_epoch: 0,
+                    transport_epoch,
+                },
+                callback_started_at,
+            },
+            output,
+        )
+    }
+
+    pub(crate) fn try_render_callback(
+        &mut self,
+        graph: &CompiledGraph,
+        context: ParallelRenderContext,
+        output: &mut [f32],
+    ) -> bool {
+        let ParallelRenderContext {
+            timeline_start,
+            render_start,
+            transport,
+            callback_started_at,
+        } = context;
+        let transport_epoch = transport.transport_epoch;
         if !output.len().is_multiple_of(2) {
-            output.fill(0.0);
-            self.xrun_count = self.xrun_count.saturating_add(1);
-            return true;
-        }
-        let adoption_deadline = self.callback_budget.map(|budget| {
-            callback_started_at.checked_add(Duration::from_nanos(budget.adoption_window_ns))
-        });
-        let Some(adoption_deadline) = adoption_deadline.unwrap_or(Some(callback_started_at)) else {
-            output.fill(0.0);
-            self.xrun_count = self.xrun_count.saturating_add(1);
-            return true;
-        };
-        if self
-            .callback_budget
-            .is_some_and(|_| Instant::now() >= adoption_deadline)
-        {
             output.fill(0.0);
             self.xrun_count = self.xrun_count.saturating_add(1);
             return true;
@@ -714,6 +744,22 @@ impl DeadlineWorkerPool {
             || self.schedule_plan.should_render_serially(tracks)
         {
             return false;
+        }
+        let adoption_deadline = self.callback_budget.map(|budget| {
+            callback_started_at.checked_add(Duration::from_nanos(budget.adoption_window_ns))
+        });
+        let Some(adoption_deadline) = adoption_deadline.unwrap_or(Some(callback_started_at)) else {
+            output.fill(0.0);
+            self.xrun_count = self.xrun_count.saturating_add(1);
+            return true;
+        };
+        if self
+            .callback_budget
+            .is_some_and(|_| Instant::now() >= adoption_deadline)
+        {
+            output.fill(0.0);
+            self.xrun_count = self.xrun_count.saturating_add(1);
+            return true;
         }
         #[cfg(test)]
         if let Some(hook) = self.before_admission_for_test {
@@ -752,6 +798,13 @@ impl DeadlineWorkerPool {
             self.xrun_count = self.xrun_count.saturating_add(1);
             return true;
         }
+        // Record content time under the lease before the final deadline gate. Cancellation
+        // may leave a time-map span for a silent callback, but never advances DSP state.
+        let render_base = if graph.is_music_parallel_profile() {
+            graph.record_render_time(timeline_start, frames, transport)
+        } else {
+            timeline_start
+        };
         // Snapshot the prior completed publication before entering the odd preparation
         // state. The previous job has passed the completion gate above, so workers no
         // longer consume its metadata and its done words are safe to restore.
@@ -814,6 +867,9 @@ impl DeadlineWorkerPool {
         }
         // The final deadline observation above is the decision boundary. This Release is
         // the worker visibility linearization point and the next product action on success.
+        self.control
+            .render_base
+            .store(render_base, Ordering::Relaxed);
         self.control.publish_seq.store(seq, Ordering::Release);
         self.last_published_seq = seq;
         self.last_submitted_render_end = render_start.saturating_add(frames as u64);
@@ -853,8 +909,24 @@ impl DeadlineWorkerPool {
             return true;
         }
         self.mix_scratch_to_output(tracks, frames, output);
+        graph.finish_parallel_master(timeline_start, render_base, output);
         self.store_previous(output);
         true
+    }
+
+    pub(crate) fn configure_live_callback_budget(&mut self, frames: usize, sample_rate: u64) {
+        let callback_ns = (frames as u64).saturating_mul(1_000_000_000) / sample_rate.max(1);
+        // An explicit conservative reserve, not a claim of calibrated break-even or workgroup support.
+        self.callback_budget = CallbackBudget::new(
+            callback_ns.max(2),
+            (callback_ns / 2).max(1),
+            BudgetProvenance::Configured,
+        );
+    }
+
+    /// Number of source tracks actually rendered by worker threads (not submitted jobs).
+    pub fn rendered_track_count(&self) -> u64 {
+        self.control.rendered_tracks.load(Ordering::Acquire)
     }
 
     /// Returns worker-pool deadline misses handled by the bounded fallback path.
@@ -1144,6 +1216,7 @@ fn worker_loop(
         let graph_generation = control.graph_generation.load(Ordering::Relaxed);
         let timeline_start = control.timeline_start.load(Ordering::Relaxed);
         let frames = control.frames.load(Ordering::Relaxed);
+        let render_base = control.render_base.load(Ordering::Relaxed);
         let tracks = control.tracks.load(Ordering::Relaxed);
         while control.hold_for_test.load(Ordering::Acquire)
             && !control.shutdown.load(Ordering::Acquire)
@@ -1169,9 +1242,11 @@ fn worker_loop(
                 graph.render_static_track_to_atomic(
                     track_index,
                     timeline_start,
+                    render_base,
                     frames,
                     &control.scratch[track_index],
                 );
+                control.rendered_tracks.fetch_add(1, Ordering::Relaxed);
             }
         } else {
             control.render_failed_seq.store(seq, Ordering::Relaxed);
@@ -1183,7 +1258,7 @@ fn worker_loop(
 }
 
 #[cfg(test)]
-mod m4_tests {
+pub(crate) mod m4_tests {
     include!("worker_pool_scheduling_tests.rs");
     #[cfg(target_os = "macos")]
     #[test]
@@ -1248,7 +1323,7 @@ mod m4_tests {
         }
     }
 
-    fn test_budget_scope() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn test_budget_scope() -> std::sync::MutexGuard<'static, ()> {
         let scope = TEST_POOL_BUDGET
             .lock()
             .unwrap_or_else(|error| error.into_inner());

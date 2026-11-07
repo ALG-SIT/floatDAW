@@ -6177,7 +6177,7 @@ impl CompiledGraph {
     }
 
     pub(crate) fn parallel_track_count(&self) -> usize {
-        self.tracks.len()
+        self.tracks.len() - usize::from(self.master.is_some())
     }
 
     /// Atomically drains post-fader peak amplitudes accumulated since the last query.
@@ -6372,19 +6372,56 @@ impl CompiledGraph {
         self.master_meter.capture(output);
     }
 
+    pub(crate) fn is_music_parallel_profile(&self) -> bool {
+        self.semantic_bundle
+            .as_ref()
+            .is_some_and(|bundle| bundle.profile == CompileProfile::SemanticMusicMaking)
+    }
+
+    // Only called after all source workers completed, while the pool retains the state lease.
+    pub(crate) fn finish_parallel_master(
+        &self,
+        timeline_start: u64,
+        render_base: u64,
+        output: &mut [f32],
+    ) {
+        if let Some(index) = self.master {
+            for (frame, samples) in output.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let [mut left, mut right] = *samples;
+                self.process_serial_master_frame(
+                    &self.tracks[index],
+                    timeline_start.saturating_add(frame as u64) as i64,
+                    render_base + frame as u64,
+                    &mut left,
+                    &mut right,
+                );
+                *samples = [left, right];
+            }
+        }
+        for sample in output {
+            if !sample.is_finite() {
+                self.output_nonfinite_samples_before_sanitization
+                    .fetch_add(1, Ordering::Relaxed);
+                *sample = 0.0;
+            }
+        }
+    }
+
     pub(crate) fn can_render_static_tracks_parallel(&self) -> bool {
-        (self.semantic_bundle.is_none()
-            || self
-                .tracks
-                .iter()
-                .all(|track| track.track_automation.is_empty()))
-            && self.master.is_none()
+        (self.semantic_bundle.is_none() && self.master.is_none()
+            || self.is_music_parallel_profile())
             && self.sends.is_empty()
             && self.port_routes.is_empty()
             && self.tracks.iter().all(|track| {
                 track.hosted_chain.is_none()
                     && track.staged.is_none()
-                    && track.kind == TrackKind::Audio
+                    && track.group_bus.is_none()
+                    && track.route_tap.is_none()
+                    && matches!(track.kind, TrackKind::Audio | TrackKind::Master)
+                    && (!self.is_music_parallel_profile()
+                        || track.processors.iter().all(|processor| {
+                            matches!(processor.processor, CompiledProcessorKind::BuiltIn(_))
+                        }))
             })
     }
 
@@ -6392,12 +6429,70 @@ impl CompiledGraph {
         &self,
         track_index: usize,
         timeline_start: u64,
+        render_base: u64,
         frames: usize,
         scratch: &[std::sync::atomic::AtomicU32],
     ) {
+        let track_index =
+            track_index + usize::from(self.master.is_some_and(|master| master <= track_index));
         let Some(track) = self.tracks.get(track_index) else {
             return;
         };
+        if self.is_music_parallel_profile() {
+            for frame in 0..frames {
+                let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
+                let render_frame = render_base + frame as u64;
+                let source_sample = self
+                    .transport_map
+                    .lookup(render_frame, track.input_lag.load(Ordering::Acquire))
+                    .unwrap_or_else(|| {
+                        crate::transport_map::TransportMap::signed_projection(
+                            timeline_sample,
+                            track.input_lag.load(Ordering::Relaxed),
+                        )
+                    });
+                let (mut left, mut right) = (0.0, 0.0);
+                track.render_source_sample_pre_fader(
+                    SourceRenderTime {
+                        timeline_sample,
+                        source_sample,
+                        render_frame,
+                    },
+                    self.note_chase_enabled.load(Ordering::Relaxed),
+                    SourceRenderMode {
+                        idle: self.timeline_idle.load(Ordering::Relaxed),
+                        offline: false,
+                    },
+                    &mut left,
+                    &mut right,
+                );
+                self.process_track_input_frame(
+                    track,
+                    timeline_sample,
+                    render_frame,
+                    &mut left,
+                    &mut right,
+                );
+                let lag = track
+                    .input_lag
+                    .load(Ordering::Acquire)
+                    .saturating_add(track.chain_latency.load(Ordering::Acquire));
+                let mix_sample =
+                    self.transport_map
+                        .lookup(render_frame, lag)
+                        .unwrap_or_else(|| {
+                            crate::transport_map::TransportMap::signed_projection(
+                                timeline_sample,
+                                lag,
+                            )
+                        });
+                track.apply_mix(mix_sample, &mut left, &mut right);
+                let (left, right) = track.main_output_delay.process(left, right);
+                scratch[frame * 2].store(left.to_bits(), Ordering::Relaxed);
+                scratch[frame * 2 + 1].store(right.to_bits(), Ordering::Relaxed);
+            }
+            return;
+        }
         for frame_offset in 0..frames {
             let sample = frame_offset * 2;
             let mut left = 0.0;
@@ -6659,26 +6754,22 @@ impl CompiledGraph {
         (count != 0).then_some((records, count))
     }
 
-    fn render_chunk(
+    pub(crate) fn record_render_time(
         &self,
         timeline_start: u64,
-        output: &mut [f32],
-        mut events: Option<&mut crate::event::RtEventReceiver>,
-        event_base: usize,
+        frames: usize,
         transport: TransportRenderContext,
-        master_sum_target: Option<usize>,
-    ) -> Option<GraphRenderFailure> {
+    ) -> u64 {
         self.last_rendered_timeline_sample.store(
             timeline_start
-                .saturating_add((output.len() / 2).saturating_sub(1) as u64)
+                .saturating_add((frames).saturating_sub(1) as u64)
                 .min(i64::MAX as u64) as i64,
             Ordering::Release,
         );
-        let offline = events.is_none();
         let timeline_start_signed = i64::try_from(timeline_start).unwrap_or(i64::MAX);
-        let render_frame_base = self.transport_map.record_with_context(
+        self.transport_map.record_with_context(
             timeline_start_signed,
-            output.len() / 2,
+            frames,
             transport.transport_epoch,
             transport.playing,
             transport.loop_enabled && transport.loop_start < transport.loop_end,
@@ -6706,7 +6797,43 @@ impl CompiledGraph {
                     flags,
                 }
             },
-        );
+        )
+    }
+
+    fn process_serial_master_frame(
+        &self,
+        master: &CompiledTrack,
+        timeline_sample: i64,
+        render_frame: u64,
+        left: &mut f32,
+        right: &mut f32,
+    ) {
+        self.process_track_input_frame(master, timeline_sample, render_frame, left, right);
+        let lag = master
+            .input_lag
+            .load(Ordering::Acquire)
+            .saturating_add(master.chain_latency.load(Ordering::Acquire));
+        let mix_sample = self
+            .transport_map
+            .lookup(render_frame, lag)
+            .unwrap_or_else(|| {
+                crate::transport_map::TransportMap::signed_projection(timeline_sample, lag)
+            });
+        master.apply_mix(mix_sample, left, right);
+    }
+
+    fn render_chunk(
+        &self,
+        timeline_start: u64,
+        output: &mut [f32],
+        mut events: Option<&mut crate::event::RtEventReceiver>,
+        event_base: usize,
+        transport: TransportRenderContext,
+        master_sum_target: Option<usize>,
+    ) -> Option<GraphRenderFailure> {
+        let offline = events.is_none();
+        let render_frame_base =
+            self.record_render_time(timeline_start, output.len() / 2, transport);
         let transport_info = self.transport_info(timeline_start, transport);
         let block = BlockRenderContext {
             timeline_start,
@@ -6992,27 +7119,13 @@ impl CompiledGraph {
                     crate::bus_stage::store(&staged.plane_left, frame, left);
                     crate::bus_stage::store(&staged.plane_right, frame, right);
                 } else {
-                    self.process_track_input_frame(
+                    self.process_serial_master_frame(
                         master,
                         timeline_sample,
                         render_frame_base + frame as u64,
                         &mut left,
                         &mut right,
                     );
-                    let lag = master
-                        .input_lag
-                        .load(Ordering::Acquire)
-                        .saturating_add(master.chain_latency.load(Ordering::Acquire));
-                    let mix_sample = self
-                        .transport_map
-                        .lookup(render_frame_base + frame as u64, lag)
-                        .unwrap_or_else(|| {
-                            crate::transport_map::TransportMap::signed_projection(
-                                timeline_sample,
-                                lag,
-                            )
-                        });
-                    master.apply_mix(mix_sample, &mut left, &mut right);
                     output[frame * 2] = left;
                     output[frame * 2 + 1] = right;
                 }

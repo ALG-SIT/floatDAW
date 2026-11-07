@@ -669,6 +669,18 @@ impl PlaybackRuntime {
 
     /// Moves the single RT processor into an audio backend callback.
     pub fn take_rt_processor(&mut self) -> Option<RtProcessor> {
+        let graph = self.graph.current.get();
+        if graph.is_music_parallel_profile()
+            && graph.can_render_static_tracks_parallel()
+            && graph.parallel_track_count() >= 8
+        {
+            drop(graph);
+            let mut processor = self.take_rt_processor_with_worker_pool(
+                WorkerPoolConfig::new(2, 4096, 256, usize::MAX).with_serial_track_threshold(7),
+            )?;
+            processor.automatic_worker_budget = true;
+            return Some(processor);
+        }
         let output_tap = self.output_tap_sink.take();
         self.event_receiver.take().map(|events| RtProcessor {
             current: Arc::clone(&self.graph.current),
@@ -681,6 +693,7 @@ impl PlaybackRuntime {
             processed_blocks: 0,
             rt_metrics: Arc::clone(&self.rt_metrics),
             worker_pool: None,
+            automatic_worker_budget: false,
             active_clicks: [
                 ActiveClick::default(),
                 ActiveClick::default(),
@@ -731,6 +744,7 @@ impl PlaybackRuntime {
                 processed_blocks: 0,
                 rt_metrics: Arc::clone(&self.rt_metrics),
                 worker_pool,
+                automatic_worker_budget: false,
                 active_clicks: [
                     ActiveClick::default(),
                     ActiveClick::default(),
@@ -1515,6 +1529,7 @@ pub struct RtProcessor {
     processed_blocks: u64,
     rt_metrics: Arc<RtMetricsProbe>,
     worker_pool: Option<DeadlineWorkerPool>,
+    automatic_worker_budget: bool,
     active_clicks: [ActiveClick; 4],
     loop_ramp_in_remaining: u32,
     transition: OutputTransition,
@@ -1567,7 +1582,15 @@ impl RtProcessor {
         }
         let _callback_guard = CallbackGuard(&callback_metrics);
         let started = Instant::now();
-        self.process_untapped(output);
+        if self.automatic_worker_budget
+            && let Some(pool) = &mut self.worker_pool
+        {
+            pool.configure_live_callback_budget(
+                output.len() / 2,
+                self.rt_metrics.sample_rate.load(Ordering::Acquire),
+            );
+        }
+        self.process_untapped(output, started);
         // Receiver offsets belong to this admitted physical callback, not to
         // graph chunks or loop/transport segments. Keep this under CallbackGuard
         // so capture cannot observe a partially completed callback boundary.
@@ -1600,7 +1623,7 @@ impl RtProcessor {
         );
     }
 
-    fn process_untapped(&mut self, output: &mut [f32]) {
+    fn process_untapped(&mut self, output: &mut [f32], callback_started_at: Instant) {
         if !output.len().is_multiple_of(2) {
             output.fill(0.0);
             return;
@@ -1986,11 +2009,24 @@ impl RtProcessor {
                 let rendered_by_workers = self.worker_pool.as_mut().is_some_and(|pool| {
                     !rendering_unadopted
                         && self.events.peek().is_none()
-                        && pool.try_render(
+                        && pool.try_render_callback(
                             active,
-                            position,
-                            self.render_frame_cursor.saturating_add(offset as u64),
-                            self.transport_epoch,
+                            crate::worker_pool::ParallelRenderContext {
+                                timeline_start: position,
+                                render_start: self
+                                    .render_frame_cursor
+                                    .saturating_add(offset as u64),
+                                transport: TransportRenderContext {
+                                    playing: true,
+                                    recording,
+                                    loop_enabled,
+                                    loop_start,
+                                    loop_end,
+                                    timeline_epoch: self.timeline_epoch,
+                                    transport_epoch: self.transport_epoch,
+                                },
+                                callback_started_at,
+                            },
                             chunk_output,
                         )
                 });
@@ -2174,11 +2210,32 @@ impl RtProcessor {
         self.processed_blocks
     }
 
+    /// Number of source-track renders completed on actual worker threads.
+    pub fn worker_rendered_track_count(&self) -> u64 {
+        self.worker_pool
+            .as_ref()
+            .map_or(0, DeadlineWorkerPool::rendered_track_count)
+    }
+
     /// Returns worker-pool deadline misses observed by this RT processor.
     pub fn xrun_count(&self) -> u64 {
         self.worker_pool
             .as_ref()
             .map_or(0, DeadlineWorkerPool::xrun_count)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn worker_job_quiescent_for_test(&self) -> bool {
+        self.worker_pool
+            .as_ref()
+            .is_none_or(DeadlineWorkerPool::is_quiescent)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn workers_claimed_for_test(&self) -> bool {
+        self.worker_pool
+            .as_ref()
+            .is_some_and(|pool| pool.worker_claimed_for_test(pool.submission_watermark_for_test()))
     }
 
     #[doc(hidden)]

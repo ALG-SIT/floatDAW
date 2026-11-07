@@ -1,5 +1,7 @@
 //! Service entry points retain the explicit static semantic profile.
 
+mod music_multicore_tests;
+
 use super::*;
 use float_core::{
     AudioClipContent, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement, Db,
