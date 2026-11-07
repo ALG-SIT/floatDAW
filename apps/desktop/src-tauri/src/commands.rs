@@ -3731,7 +3731,7 @@ mod tests {
     #[test]
     fn template_save_rejects_incomplete_vendor_state_and_keeps_current_project() {
         let directory = tempfile::tempdir().unwrap();
-        let booted = crate::boot::boot_runtime(
+        let booted = crate::boot::boot_legacy_fixture(
             &crate::boot::BootOptions {
                 project_dir: directory.path().join("template-source.floatproj"),
                 force_new: true,

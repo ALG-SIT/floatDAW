@@ -484,7 +484,18 @@ mod tests {
             committed.history_entry_id,
             state.history[0].history_entry_id.get()
         );
-        assert_eq!(state.tracks[0].clips.len(), 1);
+        let recorded = state
+            .tracks
+            .iter()
+            .find(|row| row.track_id == track)
+            .unwrap();
+        assert_eq!(recorded.clips.len(), 1);
+        let notes = booted
+            .facade
+            .agent_call("read_notes".into(), json!({"track": track}))
+            .unwrap();
+        assert_eq!(notes["note_count"], 1);
+        assert_eq!(notes["pitch_range"], json!({"low": "C4", "high": "C4"}));
         assert!(matches!(state.history[0].actor, Actor::AI { .. }));
         assert_eq!(state.history[0].source, ActionSource::Ai);
         booted
@@ -521,7 +532,20 @@ mod tests {
             .stop_recording_session_with_context(&second_session_id, ai_context())
             .unwrap();
         let finished = booted.facade.query_state().unwrap();
-        assert_eq!(finished.tracks[0].clips.len(), 2);
+        let recorded = finished
+            .tracks
+            .iter()
+            .find(|row| row.track_id == track)
+            .unwrap();
+        assert_eq!(recorded.clips.len(), 2);
+        let notes = booted
+            .facade
+            .agent_call("read_notes".into(), json!({"track": track}))
+            .unwrap();
+        assert_eq!(notes["note_count"], 2);
+        assert_eq!(notes["pitch_range"], json!({"low": "C4", "high": "D4"}));
+        assert!(matches!(finished.history[0].actor, Actor::AI { .. }));
+        assert_eq!(finished.history[0].source, ActionSource::Ai);
         assert!(finished.recording.recording_session_id.is_none());
         booted.runtime.close_session().unwrap();
     }

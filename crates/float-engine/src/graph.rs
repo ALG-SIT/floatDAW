@@ -61,6 +61,46 @@ const STOP_RELEASE_EVENT_BUDGET: usize = 1_024;
 const MULTIBUS_TEST_PLUGIN_ID: &str = "dev.floatdaw.sandbox-multibus-test";
 const CONTEXT_GAIN_TEST_PLUGIN_ID: &str = "dev.floatdaw.sandbox-context-gain-test";
 
+// The staged producer and the direct setter accept the same legacy IDs.
+fn sandbox_parameter_id(parameter: &str) -> Option<u32> {
+    if parameter == "gain" {
+        Some(0)
+    } else {
+        parameter
+            .strip_prefix("vst3:")
+            .or_else(|| parameter.strip_prefix("au:"))
+            .unwrap_or(parameter)
+            .parse()
+            .ok()
+    }
+}
+
+#[cfg(test)]
+mod sandbox_parameter_id_tests {
+    #[test]
+    fn preserves_legacy_gain_and_native_id_contract() {
+        for (parameter, expected) in [
+            ("gain", Some(0)),
+            ("0", Some(0)),
+            ("vst3:0", Some(0)),
+            ("au:0", Some(0)),
+            ("42", Some(42)),
+            ("vst3:42", Some(42)),
+            ("au:42", Some(42)),
+            ("invalid", None),
+            ("vst3:", None),
+            ("au:-1", None),
+            ("4294967296", None),
+        ] {
+            assert_eq!(
+                super::sandbox_parameter_id(parameter),
+                expected,
+                "{parameter}"
+            );
+        }
+    }
+}
+
 #[cfg(debug_assertions)]
 mod foreign_stage_trace {
     use super::InstanceId;
@@ -10093,26 +10133,19 @@ impl CompiledTrack {
             if let Some((value, origin)) = u64::try_from(content_sample)
                 .ok()
                 .and_then(|sample| lane.values.rendered_value_with_origin(sample))
+                && let Some(parameter_id) = sandbox_parameter_id(&lane.parameter)
             {
-                let parameter_id = lane
-                    .parameter
-                    .strip_prefix("vst3:")
-                    .or_else(|| lane.parameter.strip_prefix("au:"))
-                    .unwrap_or(&lane.parameter)
-                    .parse::<u32>();
-                if let Ok(parameter_id) = parameter_id {
-                    let event = SandboxParameterEvent {
-                        sample_offset: frame_offset as u32,
-                        parameter_id,
-                        value,
-                    };
-                    match origin {
-                        AutomationValueOrigin::Generated => {
-                            chain.push_automation_parameter_event(event);
-                        }
-                        AutomationValueOrigin::Manual => {
-                            chain.push_parameter_event(event);
-                        }
+                let event = SandboxParameterEvent {
+                    sample_offset: frame_offset as u32,
+                    parameter_id,
+                    value,
+                };
+                match origin {
+                    AutomationValueOrigin::Generated => {
+                        chain.push_automation_parameter_event(event);
+                    }
+                    AutomationValueOrigin::Manual => {
+                        chain.push_parameter_event(event);
                     }
                 }
             }
@@ -11293,21 +11326,8 @@ impl CompiledProcessor {
                 changed
             }
             CompiledProcessorKind::SandboxGain(processor) => {
-                let parameter_id = if parameter == "gain" {
-                    0
-                } else if let Some(id_str) = parameter
-                    .strip_prefix("vst3:")
-                    .or_else(|| parameter.strip_prefix("au:"))
-                {
-                    let Ok(id) = id_str.parse::<u32>() else {
-                        return false;
-                    };
-                    id
-                } else {
-                    let Ok(id) = parameter.parse::<u32>() else {
-                        return false;
-                    };
-                    id
+                let Some(parameter_id) = sandbox_parameter_id(parameter) else {
+                    return false;
                 };
                 processor.push_parameter_event(SandboxParameterEvent {
                     sample_offset,

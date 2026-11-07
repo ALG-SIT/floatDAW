@@ -4479,7 +4479,7 @@ mod loaded_sound_capture_tests {
             enabled: true,
             bundle_path: None,
         }]);
-        let booted = crate::boot::boot_runtime(
+        let booted = crate::boot::boot_legacy_fixture(
             &crate::boot::BootOptions {
                 project_dir: directory.path().join("project"),
                 force_new: true,
@@ -4669,7 +4669,7 @@ mod loaded_sound_capture_tests {
         // Start from an already scanned, empty catalog so boot does not race a real
         // scan that publishes the built-in plug-ins before the assertion below.
         catalog.publish_test_catalog(Vec::new());
-        let booted = crate::boot::boot_runtime(
+        let booted = crate::boot::boot_legacy_fixture(
             &crate::boot::BootOptions {
                 project_dir: directory.path().join("project"),
                 force_new: true,

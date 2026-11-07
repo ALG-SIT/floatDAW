@@ -1099,7 +1099,17 @@ mod runtime {
     use crate::runtime::AudioMode;
 
     fn boot(directory: &std::path::Path) -> crate::boot::BootedRuntime {
-        boot_runtime(
+        boot_with(directory, boot_runtime)
+    }
+
+    fn boot_with(
+        directory: &std::path::Path,
+        boot: impl FnOnce(
+            &BootOptions,
+            &NonInteractivePrompter,
+        ) -> Result<crate::boot::BootedRuntime, Box<dyn std::error::Error>>,
+    ) -> crate::boot::BootedRuntime {
+        boot(
             &BootOptions {
                 project_dir: directory.join("music.floatproj"),
                 force_new: true,
@@ -1118,7 +1128,7 @@ mod runtime {
     fn committed_edit_reports_incomplete_plugin_capture() {
         use float_core::{AddTrack, InsertEffect, InstanceId};
         let directory = tempfile::tempdir().unwrap();
-        let booted = boot(directory.path());
+        let booted = boot_with(directory.path(), crate::boot::boot_legacy_fixture);
         let facade = &booted.facade;
         let track = TrackId::from_uuid(Uuid::new_v4());
         let instance = InstanceId::from_uuid(Uuid::new_v4());
@@ -1202,7 +1212,12 @@ mod runtime {
         let summary = facade
             .agent_call("project_summary".into(), json!({}))
             .unwrap();
-        assert_eq!(summary["tracks"][0]["gain_db"], json!(-2.0));
+        let tracks = summary["tracks"].as_array().unwrap();
+        let bass = tracks.iter().find(|row| row["id"] == track).unwrap();
+        assert_eq!(bass["name"], "Bass");
+        assert_eq!(bass["gain_db"], json!(-2.0));
+        let master = tracks.iter().find(|row| row["kind"] == "master").unwrap();
+        assert_eq!(master["gain_db"], json!(0.0));
 
         let effect = facade
             .agent_call(

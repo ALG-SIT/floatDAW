@@ -1276,16 +1276,23 @@ mod loop_index_agent_api_tests {
         );
         let adapter: Arc<dyn SharedAgentAdapter> = runtime.agent_adapter.clone();
         api.install_agent_adapter(&adapter);
-        api.agent_call(
-            "create_midi_part",
-            json!({
-                "name":"Editor test", "instrument":"synth", "bars":"1-1",
-                "notes":"1:1 C4 1",
-            }),
-        )
-        .unwrap();
+        let created = api
+            .agent_call(
+                "create_midi_part",
+                json!({
+                    "name":"Editor test", "instrument":"synth", "bars":"1-1",
+                    "notes":"1:1 C4 1",
+                }),
+            )
+            .unwrap();
         let (project, revision) = api.current_project().unwrap();
-        let instance = project.tracks()[0].chain()[0].id();
+        let track_id: float_core::TrackId =
+            serde_json::from_value(created["created"]["track_id"].clone()).unwrap();
+        let instance = project.track(track_id).unwrap().chain()[0].id();
+        assert_eq!(
+            serde_json::to_value(instance).unwrap(),
+            created["created"]["instrument_instance_id"]
+        );
         let args = json!({"instance_id":instance});
         let error = api
             .agent_call("open_plugin_editor", args.clone())

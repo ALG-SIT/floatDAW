@@ -3175,7 +3175,7 @@ mod startup_tests {
             .unwrap(),
         )
         .unwrap();
-        let booted = boot_runtime(
+        let booted = crate::boot::boot_legacy_fixture(
             &BootOptions {
                 project_dir: directory.path().join("catalog-boot"),
                 force_new: true,

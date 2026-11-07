@@ -141,6 +141,28 @@ pub fn boot_runtime<P: StartupPrompter>(
         release_reserved_container(&options.project_dir, options.force_new);
         std::io::Error::other(error)
     })?;
+    boot_runtime_with_resolved_engine(options, prompter, engine)
+}
+
+// Unsupported plug-in fixtures must select Legacy locally, never by mutating
+// process-global environment while the default-Music suite runs concurrently.
+#[cfg(test)]
+pub(crate) fn boot_legacy_fixture<P: StartupPrompter>(
+    options: &BootOptions,
+    prompter: &P,
+) -> Result<BootedRuntime, Box<dyn std::error::Error>> {
+    boot_runtime_with_resolved_engine(
+        options,
+        prompter,
+        crate::engine_policy::ApplicationEngine::DiagnosticLegacy,
+    )
+}
+
+fn boot_runtime_with_resolved_engine<P: StartupPrompter>(
+    options: &BootOptions,
+    prompter: &P,
+    engine: crate::engine_policy::ApplicationEngine,
+) -> Result<BootedRuntime, Box<dyn std::error::Error>> {
     let music_making = engine == crate::engine_policy::ApplicationEngine::Music;
     let settings = crate::settings::load_settings(&options.config_dir.join("settings.json"))
         .map_err(|error| {
