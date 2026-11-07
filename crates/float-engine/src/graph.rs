@@ -7095,6 +7095,28 @@ impl CompiledGraph {
         (count != 0).then_some((records, count))
     }
 
+    /// Projects host musical time from the physical sample entering a stage.
+    /// Packet delivery/epoch identity remains that of the current submission;
+    /// neither the content sample nor a loop iteration is an IPC render offset.
+    fn staged_transport_info(
+        &self,
+        mut info: float_plugin_sandbox::SandboxTransportInfo,
+        first: float_plugin_sandbox::protocol_v2::SubspanRecord,
+    ) -> float_plugin_sandbox::SandboxTransportInfo {
+        info.project_time_samples = first.content_start;
+        info.project_time_music = f64::from_bits(first.beat_f64_bits);
+        info.tempo = f64::from_bits(first.tempo_f64_bits);
+        info.time_sig_numerator = first.signature_numerator as i32;
+        info.time_sig_denominator = first.signature_denominator as i32;
+        info.flags = first.transport_flags;
+        let beat_tick =
+            BeatTick::new((info.project_time_music * TICKS_PER_QUARTER as f64).round() as i64)
+                .unwrap_or(BeatTick::ZERO);
+        let (_, bar_start) = meter_position(&self.meter_map, beat_tick);
+        info.bar_position_music = bar_start as f64 / TICKS_PER_QUARTER as f64;
+        info
+    }
+
     pub(crate) fn record_render_time(
         &self,
         timeline_start: u64,
@@ -7924,6 +7946,25 @@ impl CompiledGraph {
                         .committed_latency
                         .swap(accepted_latency, Ordering::Relaxed)
                         != accepted_latency;
+                    let native_transport = if self.semantic_bundle.is_some() && !qualified {
+                        // Native adapters are not thereby variable-subspan qualified.
+                        // Project the first input sample only; fixed-quantum cycle
+                        // assembly must preserve later boundaries separately.
+                        let Some((records, _)) = self.staged_transport_subspans(
+                            render_frame_base,
+                            1,
+                            input_lag,
+                            render_transport,
+                        ) else {
+                            self.invalidate_refused_staged_chain(staged, segment_index, frames);
+                            first_failure
+                                .get_or_insert(track.processors[stage.processor].instance_id);
+                            break;
+                        };
+                        self.staged_transport_info(*transport, records[0])
+                    } else {
+                        *transport
+                    };
                     let (block, offline_failed) = if qualified {
                         let Some((records, count)) = self.staged_transport_subspans(
                             render_frame_base,
@@ -7936,26 +7977,12 @@ impl CompiledGraph {
                                 .get_or_insert(track.processors[stage.processor].instance_id);
                             break;
                         };
-                        let first = records[0];
-                        let mut delayed_info = *transport;
-                        delayed_info.project_time_samples = first.content_start;
-                        delayed_info.project_time_music = f64::from_bits(first.beat_f64_bits);
-                        delayed_info.tempo = f64::from_bits(first.tempo_f64_bits);
-                        delayed_info.time_sig_numerator = first.signature_numerator as i32;
-                        delayed_info.time_sig_denominator = first.signature_denominator as i32;
-                        delayed_info.flags = first.transport_flags;
-                        let beat_tick = BeatTick::new(
-                            (delayed_info.project_time_music * TICKS_PER_QUARTER as f64).round()
-                                as i64,
-                        )
-                        .unwrap_or(BeatTick::ZERO);
-                        let (_, bar_start) = meter_position(&self.meter_map, beat_tick);
-                        delayed_info.bar_position_music =
-                            bar_start as f64 / TICKS_PER_QUARTER as f64;
-                        stage.chain.push_transport_info(delayed_info);
+                        stage.chain.push_transport_info(
+                            self.staged_transport_info(*transport, records[0]),
+                        );
                         let Some(context) = stage.chain.prepare_block_context(
                             frames,
-                            render_transport.timeline_epoch,
+                            native_transport.timeline_epoch,
                             self.generation,
                             0, // Known legacy processor-state identity; never a vendor qualification.
                         ) else {
@@ -7997,8 +8024,9 @@ impl CompiledGraph {
                             )
                         }
                     } else if offline {
-                        // Unqualified native/legacy adapters retain their existing approximate context path.
-                        stage.chain.push_transport_info(*transport);
+                        // Native Music uses input-content time without claiming strict
+                        // subspan qualification; Legacy keeps its original context.
+                        stage.chain.push_transport_info(native_transport);
                         #[cfg(debug_assertions)]
                         foreign_stage_trace::record(
                             track.processors[stage.processor].instance_id,
@@ -8046,7 +8074,7 @@ impl CompiledGraph {
                                 frames,
                                 &stage.inputs,
                                 &stage.outputs,
-                                Some(transport),
+                                Some(&native_transport),
                             ),
                             false,
                         )
@@ -8919,7 +8947,19 @@ impl CompiledGraph {
             _reserved: [0; 3],
             cycle_start_music: loop_beat(loop_start),
             cycle_end_music: loop_beat(loop_end),
-            timeline_epoch,
+            // Native workers reset DSP on a changed packet epoch. A Music
+            // content wrap only releases/chases timeline-owned voices; it must
+            // not retire in-flight audio or reset externally held notes/tails.
+            // Seek/stop/restart retain their explicit discontinuity epoch.
+            timeline_epoch: if self
+                .semantic_bundle
+                .as_ref()
+                .is_some_and(|bundle| bundle.profile == CompileProfile::SemanticMusicMaking)
+            {
+                transport.transport_epoch
+            } else {
+                timeline_epoch
+            },
         }
     }
 }
@@ -14124,6 +14164,62 @@ mod stop_release_queue_tests {
             f32::from_bits(right[0].load(Ordering::Relaxed)),
             expected_right
         );
+    }
+
+    #[test]
+    fn foreign_cycle_context_keeps_physical_offsets_distinct_from_delayed_content() {
+        let graph = external_midi_graph();
+        let mut transport = TransportRenderContext {
+            playing: true,
+            recording: false,
+            loop_enabled: true,
+            loop_start: 460,
+            loop_end: 497,
+            timeline_epoch: 10,
+            transport_epoch: 20,
+        };
+        // This is a clock/seam test, not native fixed-quantum cycle qualification.
+        // A stage lags by 128 physical samples across a 37-sample cycle.
+        for cycle in 0..12_u64 {
+            transport.timeline_epoch = 10 + cycle;
+            let physical = graph.record_render_time(460, 37, transport);
+            assert_eq!(physical, cycle * 37);
+            let (records, count) = graph
+                .staged_transport_subspans(physical, 37, 128, transport)
+                .unwrap();
+            assert_eq!(records[0].frame_offset, 0);
+            let mut covered = 0;
+            for record in &records[..count] {
+                assert_eq!(record.frame_offset, covered);
+                for local in 0..record.frames {
+                    let delayed = physical as i64 + i64::from(covered + local) - 128;
+                    let expected = 460 + if delayed < 0 { delayed } else { delayed % 37 };
+                    assert_eq!(record.content_start + i64::from(local), expected);
+                }
+                covered += record.frames;
+            }
+            assert_eq!(covered, 37);
+            let base = graph.transport_info(460, transport);
+            assert_no_alloc::reset_violation_count();
+            let mut projected = base;
+            assert_no_alloc::assert_no_alloc(|| {
+                projected = graph.staged_transport_info(base, records[0]);
+            });
+            assert_eq!(assert_no_alloc::violation_count(), 0);
+            assert_eq!(projected.project_time_samples, records[0].content_start);
+            assert_eq!(projected.timeline_epoch, transport.timeline_epoch);
+            assert_eq!(projected.cycle_start_music, base.cycle_start_music);
+            assert_eq!(projected.cycle_end_music, base.cycle_end_music);
+        }
+        // A seek starts a new physical history epoch, not another old-cycle wrap.
+        transport.transport_epoch += 1;
+        transport.timeline_epoch += 1;
+        let physical = graph.record_render_time(5_000, 128, transport);
+        let (records, count) = graph
+            .staged_transport_subspans(physical, 128, 128, transport)
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(records[0].content_start, 4_872);
     }
 
     #[test]

@@ -218,6 +218,41 @@ fn render(service: &mut EngineService, blocks: usize) -> Vec<f32> {
 }
 
 #[test]
+#[ignore = "requires owned latency fixture; serial variable-chunk characterization, not fixed-quantum qualification"]
+fn music_foreign_cycle_executor_variable_chunks_pcm_characterization() {
+    let _host = use_fixture_host();
+    let bundle = FixtureBundle::new("0");
+    let source = (0..2048).map(|n| 0.1 + (n % 31) as f32 * 0.01).collect();
+    let mut service = service(source, bundle.path());
+    service
+        .apply_batch(
+            Batch::new(
+                "Music executor prequalification",
+                vec![insert_fixture(&bundle)],
+            ),
+            context(1),
+        )
+        .unwrap();
+    // Exercise only the executor; persisted-loop admission has its own REDs.
+    assert!(service.transport().set_loop(true, 460, 537));
+    let pcm = render(&mut service, 16);
+    let frames = pcm.as_chunks::<2>().0;
+    assert!(frames.iter().any(|frame| frame[0].abs() > 0.01));
+    assert!(frames.iter().any(|frame| frame[1].abs() > 0.01));
+    // The fixture has no native latency or DSP. With the advertised fixed
+    // 128-sample pipeline, dry PDC and owned protocol output must align at
+    // every frame, including the first wrap. This is not a native two-instance
+    // bit-exact oracle and must not be used to qualify vendor DSP.
+    for (physical, frame) in frames.iter().enumerate() {
+        assert_eq!(
+            frame[0], frame[1],
+            "fixed pipeline mismatch at physical frame {physical}"
+        );
+    }
+    service.shutdown().unwrap();
+}
+
+#[test]
 #[ignore = "requires FLOAT_PLUGIN_HOST=<vst3_latency_fixture_child>; see module docs"]
 fn music_au_protocol_aligns_raw_4113_latency_exactly() {
     let _host = use_fixture_host();

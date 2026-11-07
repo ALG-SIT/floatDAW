@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "music_foreign_cycle_tests.rs"]
+mod music_foreign_cycle_tests;
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires owned native AU child"]
@@ -228,6 +231,7 @@ fn music_native_self_clap_lane_public_pcm_and_touch_end() {
     drop(rt);
     service.shutdown().unwrap();
 }
+
 
 #[test]
 fn music_foreign_self_clap_serial_eq_comp_and_parameter_refusal() {
