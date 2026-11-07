@@ -4686,6 +4686,90 @@ fn system_prompt_asks_for_a_sentence_before_tool_calls() {
 }
 
 #[test]
+fn registered_sample_discovery_is_available_for_composition_and_arrangement() {
+    // Scripted choices prove prompt injection and activation, not model initiative.
+    for prompt in [
+        "Compose a four-bar laid-back groove at the current tempo.",
+        "Give the chorus a light organic percussion layer without changing the melody.",
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot_for_test(directory.path());
+        let provider = ScriptedProvider::new(vec![
+            call("find_tools", json!({"query": "registered samples"})),
+            finish("候補を確認しました。"),
+        ]);
+        run_scripted_with_route(&booted.facade, &provider, prompt, edit_route());
+        let instructions = provider.system_instructions.lock().unwrap();
+        assert!(instructions[0].contains("## Registered samples"));
+        assert!(instructions[0].contains("明示的な検索指示を待たず登録サンプル"));
+        let requests = provider.requests.lock().unwrap();
+        for method in [
+            "search_loop_library",
+            "inspect_loop_library_item",
+            "load_loop_into_track",
+            "get_import_status",
+        ] {
+            assert!(requests[1].0.iter().any(|name| name == method), "{method}");
+        }
+        booted.runtime.close_session().unwrap();
+    }
+}
+
+#[test]
+fn sample_guidance_does_not_force_imports_for_gain_or_explicit_no_samples() {
+    for (prompt, responses) in [
+        (
+            "Lower Bass by exactly 2 dB.",
+            vec![
+                call("set_track_mix", json!({"track":"Bass", "gain_db":-2.0})),
+                finish("ゲインを変更しました。"),
+            ],
+        ),
+        (
+            "Compose a short lead with Float Synth only; no samples.",
+            vec![
+                call(
+                    "create_midi_part",
+                    json!({"name":"Lead","instrument":"Float Synth","bars":"1-1","notes":"1:1 C4 1 80"}),
+                ),
+                finish("Float Synthで作成しました。"),
+            ],
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot_for_test(directory.path());
+        booted
+            .facade
+            .agent_call(
+                "create_midi_part".into(),
+                json!({
+                    "name":"Bass", "instrument":"Float Synth", "bars":"1-1", "notes":"1:1 C2 4 80"
+                }),
+            )
+            .unwrap();
+        let provider = ScriptedProvider::new(responses);
+        let result = run_scripted_with_route(&booted.facade, &provider, prompt, edit_route());
+        assert_eq!(
+            run_artifact(&result).status,
+            "completed",
+            "{}",
+            result.response.text
+        );
+        assert!(
+            project_snapshot(&booted.facade)
+                .tracks()
+                .iter()
+                .all(|track| { track.kind() != float_core::TrackKind::Audio })
+        );
+        let instructions = provider.system_instructions.lock().unwrap();
+        assert!(instructions[0].contains("simple gain/parameter edits"));
+        assert!(instructions[0].contains("no samples"));
+        assert!(instructions[0].contains("never replace a requested instrument with a sample"));
+        booted.runtime.close_session().unwrap();
+    }
+}
+
+#[test]
 fn command_schema_errors_name_the_failing_field() {
     let decode = |events: Value| {
         serde_path_to_error::deserialize::<_, float_core::Batch>(json!({

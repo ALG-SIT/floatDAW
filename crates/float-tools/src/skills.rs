@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::{ToolError, ToolErrorCode, ToolResult};
 
 /// Current version of the bundled production skill package.
-pub const PRODUCTION_SKILLS_VERSION: &str = "1.2.0";
+pub const PRODUCTION_SKILLS_VERSION: &str = "1.3.0";
 
 const PRODUCTION: &str = include_str!("../skills/production/SKILL.md");
 const COMPOSITION: &str = include_str!("../skills/composition/SKILL.md");
@@ -57,7 +57,7 @@ const ENTRIES: &[Entry] = &[
     Entry {
         id: "sound-selection",
         name: "Sound selection",
-        description: "Choose instruments, patches, articulation, and sound character.",
+        description: "Choose instruments, patches, registered local samples, articulation, and sound character.",
         children: &["evaluation", "mixing"],
         content: SOUND_SELECTION,
     },

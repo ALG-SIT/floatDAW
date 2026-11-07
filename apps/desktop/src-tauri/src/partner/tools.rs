@@ -302,6 +302,30 @@ pub(crate) fn search_tools<'a>(
     catalog: &'a [float_tools::AgentToolDescription],
     limit: usize,
 ) -> Vec<&'a float_tools::AgentToolDescription> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    // An exact operation request must not be crowded out by schema readers or
+    // unrelated operations sharing words such as "track" and "load".
+    if let Some(tool) = catalog
+        .iter()
+        .find(|tool| tool.method == query.trim() && visible_shared_tool(&tool.method))
+    {
+        return vec![tool];
+    }
+    let normalized_query = query.to_lowercase();
+    let local_samples = [
+        "registered sample",
+        "local sample",
+        "samples",
+        "oneshot",
+        "one-shot",
+        "one shot",
+        "サンプル",
+        "ワンショット",
+    ]
+    .iter()
+    .any(|keyword| normalized_query.contains(keyword));
     let mut words = query
         .to_lowercase()
         .split(|character: char| !character.is_alphanumeric())
@@ -323,13 +347,26 @@ pub(crate) fn search_tools<'a>(
         .filter_map(|tool| {
             let name = tool.method.to_lowercase();
             let description = tool.description.to_lowercase();
-            let score = words
-                .iter()
-                .map(|word| {
-                    usize::from(name.contains(word.as_str())) * 3
-                        + usize::from(description.contains(word.as_str()))
-                })
-                .sum::<usize>();
+            let workflow_score = if local_samples {
+                match tool.method.as_str() {
+                    "search_loop_library" => 25,
+                    "inspect_loop_library_item" => 24,
+                    "load_loop_into_track" => 23,
+                    "get_import_status" => 22,
+                    "get_loop_library_index_status" => 21,
+                    _ => 0,
+                }
+            } else {
+                0
+            };
+            let score = workflow_score
+                + words
+                    .iter()
+                    .map(|word| {
+                        usize::from(name.contains(word.as_str())) * 3
+                            + usize::from(description.contains(word.as_str()))
+                    })
+                    .sum::<usize>();
             (score > 0).then_some((score, tool))
         })
         .collect::<Vec<_>>();
