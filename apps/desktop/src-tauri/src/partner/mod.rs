@@ -3529,6 +3529,15 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             });
         self.changed_tracks
             .values()
+            // Intermediate edits can return a pre-request track to its exact
+            // original state (e.g. importing then moving a new clip elsewhere).
+            // It is not a retained changed stem; an empty source also must not
+            // poison the bulk analysis of the actual new destination.
+            .filter(|track| {
+                let before = self.request_project.as_ref().and_then(|p| p.track(track.track_id));
+                let after = project.track(track.track_id);
+                before.is_none() || before != after
+            })
             .flat_map(|track| {
                 // Removed tracks cannot sound; deletion is a structural edit.
                 let present = project.track(track.track_id).is_some();

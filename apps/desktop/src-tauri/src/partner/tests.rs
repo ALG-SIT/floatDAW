@@ -187,6 +187,74 @@ fn prose_cannot_bypass_unmet_new_track_replanning() {
 }
 
 #[test]
+fn moving_new_audio_off_unchanged_empty_source_verifies_only_retained_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../crates/float-engine/tests/golden/dry_fader_pan.wav");
+    booted.facade.import_media_path(&wav).unwrap();
+    let project = project_snapshot(&booted.facade);
+    let source = project
+        .tracks()
+        .iter()
+        .find(|t| t.kind() == float_core::TrackKind::Audio)
+        .unwrap();
+    let original_clip = &source.clips()[0];
+    let source_id = float_core::TrackId::from_uuid(uuid::Uuid::new_v4());
+    booted
+        .facade
+        .apply_batch(float_core::Batch::new(
+            "Empty baseline source",
+            vec![float_core::Command::AddTrack(float_core::AddTrack {
+                id: source_id,
+                kind: float_core::TrackKind::Audio,
+                name: "Transit".into(),
+            })],
+        ))
+        .unwrap();
+    let new_clip = float_core::ClipId::from_uuid(uuid::Uuid::new_v4());
+    let new_track = float_core::TrackId::from_uuid(uuid::Uuid::new_v4());
+    let add = float_core::Command::AddClip(float_core::AddClip {
+        track: source_id,
+        clip: new_clip,
+        placement: original_clip.placement,
+        extent: original_clip.extent,
+        content: original_clip.content.clone(),
+    });
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "edit_commands",
+            json!({"label":"Add audio", "commands":[add]}),
+        ),
+        call(
+            "edit_commands",
+            json!({"label":"Move new audio onto its own track","commands":[
+                float_core::Command::AddTrack(float_core::AddTrack {id:new_track,kind:float_core::TrackKind::Audio,name:"New Audio".into()}),
+                float_core::Command::MoveClip(float_core::MoveClip {clip:new_clip,to:original_clip.placement,track:Some(new_track)})
+            ]}),
+        ),
+        finish("Done"),
+    ]);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Add new audio on a new track",
+        RoutePlan {
+            existing_clip_edits_requested: false,
+            requires_new_track: true,
+            ..edit_route()
+        },
+    );
+    assert_eq!(
+        run_artifact(&result).status,
+        "completed",
+        "{}",
+        run_artifact(&result).content
+    );
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
 fn clip_intent_allows_explicit_existing_and_mixed_edits_with_one_undo() {
     for mixed in [false, true] {
         let directory = tempfile::tempdir().unwrap();
