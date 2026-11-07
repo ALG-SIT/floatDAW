@@ -8,6 +8,7 @@ use serde_json::Value;
 pub(super) struct Consideration {
     pub required: bool,
     searched: bool,
+    needs_broader_query: bool,
     unavailable: bool,
     candidates: BTreeSet<String>,
     inspected: BTreeSet<String>,
@@ -33,6 +34,11 @@ impl Consideration {
                 }
                 if let Some(rows) = result.and_then(|r| r["results"].as_array()) {
                     self.searched = true;
+                    self.needs_broader_query = rows.is_empty()
+                        && args
+                            .get("filters")
+                            .and_then(Value::as_object)
+                            .is_some_and(|filters| !filters.is_empty());
                     self.unavailable =
                         result.is_some_and(|r| r["degraded"] == true && rows.is_empty());
                     self.candidates.extend(
@@ -62,6 +68,9 @@ impl Consideration {
     }
 
     pub fn feedback(&self) -> String {
+        if self.needs_broader_query {
+            return "Not run: the filtered search was empty, which does not establish that the registered library lacks fitting material. Make one bounded search_loop_library query for the same musical role with limit 3 and omit filters (in particular loop/oneshot); inspect a promising returned ID. If that broader search is also empty, a grounded empty decision is allowed. Do not run unrelated searches.".into();
+        }
         if !self.searched && !self.unavailable {
             return "Not run: this open musical role requires candidate consideration before edits. Call search_loop_library with a concise musical query and limit 3; then inspect a promising returned ID. Do not change existing instruments or delete parts to add a new one.".into();
         }
@@ -76,8 +85,10 @@ impl Consideration {
 
     pub fn considered(&self) -> bool {
         !self.required
-            || self.unavailable
-            || (self.searched && (self.candidates.is_empty() || !self.inspected.is_empty()))
+            || (!self.needs_broader_query
+                && (self.unavailable
+                    || (self.searched
+                        && (self.candidates.is_empty() || !self.inspected.is_empty()))))
     }
 
     pub fn accept(&mut self, decision: &Value) -> bool {
@@ -105,7 +116,7 @@ impl Consideration {
     }
 }
 
-pub(super) const INSTRUCTION: &str = "[Harness] This route has an open musical role that may benefit from registered samples. Before project edits, make one bounded search_loop_library query (limit 3) for that role, then inspect a promising returned ID with inspect_loop_library_item (unless results are empty or the search is unavailable). Decide fit from actual duration, format, level and musical evidence, not similarity or filename alone. Do not force an unsuitable import or change the requested instrument. If fitting, discover load_loop_into_track/get_import_status with find_tools, load the inspected stable ID at the intended position using current revision, poll to terminal and read back the clip. For non-adoption, at finish supply sample_decision: {choice: adopted|not_adopted|empty|unavailable, candidate_id: the actually inspected ID when applicable, reason: musical rationale grounded in that observation}. A bare prose excuse or MIDI-only completion is insufficient. For not_adopted, explain the observed mismatch and permitted alternative. Do not delete or replace existing parts merely to add a new part. In Draft mode describe the candidate without importing. If unable to obtain evidence, ask_user rather than claim completion.";
+pub(super) const INSTRUCTION: &str = "[Harness] This route has an open musical role that may benefit from registered samples. Before project edits, make one bounded search_loop_library query (limit 3) for that role, then inspect a promising returned ID with inspect_loop_library_item (unless results are empty or the search is unavailable). If a filtered search is empty, make just one broader query for the same role without filters before declaring empty. Decide fit from actual duration, format, level and musical evidence, not similarity or filename alone. Do not force an unsuitable import or change the requested instrument. If fitting, discover load_loop_into_track/get_import_status with find_tools, load the inspected stable ID at the intended position using current revision, poll to terminal and read back the clip. For non-adoption, at finish supply sample_decision: {choice: adopted|not_adopted|empty|unavailable, candidate_id: the actually inspected ID when applicable, reason: musical rationale grounded in that observation}. A bare prose excuse or MIDI-only completion is insufficient. For not_adopted, explain the observed mismatch and permitted alternative. Do not delete or replace existing parts merely to add a new part. In Draft mode describe the candidate without importing. If unable to obtain evidence, ask_user rather than claim completion.";
 
 #[cfg(test)]
 mod tests {
@@ -151,6 +162,36 @@ mod tests {
             c.accept(&json!({"choice":"adopted","reason":"Inspected and loaded the fitting loop"})),
             "actual observed adoption must not depend on repeating its ID in finish"
         );
+    }
+
+    #[test]
+    fn consideration_filtered_empty_requires_one_bounded_broader_query() {
+        let mut c = Consideration::new(true);
+        c.observe(
+            "search_loop_library",
+            &json!({"query":"light shaker groove","filters":{"sample_kind":"oneshot"}}),
+            Some(&json!({"results":[]})),
+        );
+        assert!(
+            !c.considered(),
+            "a narrow empty search is not evidence the registered library lacks fitting loops"
+        );
+        assert!(!c.accept(&json!({"choice":"empty","reason":"No hits"})));
+        c.observe(
+            "search_loop_library",
+            &json!({"query":"light shaker groove","limit":3}),
+            Some(&json!({"results":[{"id":"loop:shaker"}]})),
+        );
+        assert!(
+            !c.considered(),
+            "the broader candidate still needs inspection"
+        );
+        c.observe(
+            "inspect_loop_library_item",
+            &json!({"id":"loop:shaker"}),
+            Some(&json!({"id":"loop:shaker"})),
+        );
+        assert!(c.considered());
     }
 
     #[test]

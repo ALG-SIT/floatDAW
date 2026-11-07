@@ -897,6 +897,9 @@ Example:\n1:1 C4 1 96\n1:2.5 E4 1/2 80\n\n\
 ## Other Skills (read_skill)\n{skill_index}\n",
             skill_body(root)
         );
+        if self.requires_new_track {
+            prompt.push_str("\nThe requested outcome requires a NEW track. Compose with create_midi_part using a distinct name (for example New Lead), or add an audio track if needed. Editing or replacing notes on an existing Lead/Bass is not this request and cannot satisfy the new-track obligation. Preserve existing tracks.\n");
+        }
         if self.samples.required {
             prompt.push_str("\n## Required registered-sample consideration\n");
             prompt.push_str(sample_consideration::INSTRUCTION);
